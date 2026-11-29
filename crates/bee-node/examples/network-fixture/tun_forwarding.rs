@@ -208,7 +208,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "delivered_packets":delivered,
         "reserved_before_drain":reserved_before_drain,"drain_ms":drain.elapsed().as_millis(),
         "reassembly_reserved":[nodes[0].resources().reassembly_reserved_bytes,nodes[2].resources().reassembly_reserved_bytes],
-        "controlled_public_relay_test_allowed":false,"public_deployment_allowed":false})
+        })
     );
     if passed {
         Ok(())

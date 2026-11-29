@@ -3,6 +3,8 @@ mod punch;
 mod reflection;
 pub use punch::{PunchCandidateStatus, PunchStatus};
 pub use reflection::BootstrapObservation;
+#[cfg(test)]
+pub(crate) use reflection::reflected_observation_refused;
 
 use crate::{Bucket, Node};
 use bee_core::{
@@ -13,7 +15,7 @@ use bee_core::{
     native::NativePermit,
     session::Mode,
     topology::{Body, GraphSnapshot, Record, Topology},
-    transport::{NetScope, TransportKind},
+    transport::TransportKind,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -153,8 +155,8 @@ impl State {
         }
         Ok(())
     }
-    pub(crate) fn new(network: [u8; 32], scope: NetScope) -> Result<Self> {
-        Self::from_parts(Topology::new(network)?, Directory::new(scope)?)
+    pub(crate) fn new(network: [u8; 32]) -> Result<Self> {
+        Self::from_parts(Topology::new(network)?, Directory::new())
     }
     pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
         permit.check()?;
@@ -230,12 +232,7 @@ impl Node {
     fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
         #[cfg(feature = "connectivity-mapping")]
         {
-            if self.tcp_only
-                || !self.require_hop_auth
-                || (self.native.is_none()
-                    && !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab))
-                || self.trust.member(&self.id()).is_err()
-            {
+            if self.tcp_only || !self.require_hop_auth || self.trust.member(&self.id()).is_err() {
                 return None;
             }
             let observation = self.port_mapping_observation()?;
@@ -697,21 +694,10 @@ impl Node {
                             TransportKind::Udp4 | TransportKind::Udp6 => {
                                 self.autonomy_udp_permitted(id, h.address)
                             }
-                            TransportKind::Tcp4 | TransportKind::Tcp6 => {
-                                self.native.as_ref().map_or_else(
-                                    || self.scope.permits_address(h.address.ip()),
-                                    |permit| {
-                                        permit
-                                            .core()
-                                            .check_peer(
-                                                bee_core::native::Protocol::Tcp,
-                                                id,
-                                                h.address,
-                                            )
-                                            .is_ok()
-                                    },
-                                )
-                            }
+                            TransportKind::Tcp4 | TransportKind::Tcp6 => self
+                                .transport_policy()
+                                .check_peer(bee_core::native::Protocol::Tcp, id, h.address)
+                                .is_ok(),
                         }
                 })
                 .cloned()
@@ -721,7 +707,7 @@ impl Node {
         // A restart may leave the record without a dialable listener (wildcard bind or a
         // hidden mapping correctly publishes no private tuple). The operator's exact pin is
         // trusted host configuration rather than a reachability claim, so keep it a local
-        // candidate. Membership, permit, scope, TTL and sequence still gate the update.
+        // candidate. Membership, policy, TTL and sequence still gate the update.
         let pinned = self
             .enrollment
             .as_ref()
@@ -1317,7 +1303,7 @@ impl Node {
             })
             .unwrap_or_default();
         for (peer, addresses) in stale {
-            // Best effort: membership, native permits and scope still gate this exactly as in
+            // Best effort: membership and the transport policy still gate this exactly as in
             // `add_bootstrap`, and a still-retained tombstone rejects the lower sequence.
             let _ = self.seed_bootstrap(peer, addresses, wall, now);
         }
@@ -1611,7 +1597,6 @@ pub(crate) mod tests {
                             legacy_mode: None,
                         },
                         &addresses(i),
-                        NetScope::LoopbackLab,
                         limits.clone(),
                         WALL,
                         0,
@@ -2907,7 +2892,6 @@ pub(crate) mod tests {
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            NetScope::LoopbackLab,
             Limits::default(),
             WALL + 1,
             0,
@@ -3069,13 +3053,13 @@ pub(crate) mod native_tests {
         let spec = Spec {
             network_id: [1; 32],
             local_node_id: bee_core::identity::node_id(&[2; 32]),
-            pins: Pins {
+            pins: Some(Pins {
                 source: [3; 32],
                 review: [4; 32],
                 authorization: [5; 32],
-            },
-            created_at: wall,
-            expires_at: wall + 900,
+            }),
+            created_at: Some(wall),
+            expires_at: Some(wall + 900),
             hosts: vec![HostBinding {
                 host: Host::new("local").unwrap(),
                 public_key: [2; 32],
@@ -3097,7 +3081,7 @@ pub(crate) mod native_tests {
                 max_bytes_per_second: 1024,
                 control_objects_per_second: rate,
             },
-            cleanup_id: [6; 16],
+            cleanup_id: Some([6; 16]),
             public_dht: false,
             discovery_peers: false,
             gateway_mapping: None,
@@ -3122,7 +3106,7 @@ pub(crate) mod native_tests {
                 assert!(!state.output.take(1, 500));
             }
         }
-        let mut lab = State::new([1; 32], NetScope::LoopbackLab).unwrap();
+        let mut lab = State::new([1; 32]).unwrap();
         assert!(lab.output.take(32, 0));
     }
 
@@ -3133,8 +3117,9 @@ pub(crate) mod native_tests {
             State::new_native([9; 32], permit.clone()),
             Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
         ));
-        assert!(State::new([1; 32], NetScope::ControlledPublic).is_err());
-        assert!(State::new([1; 32], NetScope::LoopbackLab).is_ok());
+        // A direct state needs no topology declaration at all, so any network id is accepted.
+        assert!(State::new([1; 32]).is_ok());
+        assert!(State::new([2; 32]).is_ok());
         let mut state = State::new_native([1; 32], permit.clone()).unwrap();
         assert_eq!(state.topology.resources(), (0, 0));
         assert_eq!(state.directory.resources(), (0, 0));

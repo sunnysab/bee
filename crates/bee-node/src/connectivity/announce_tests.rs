@@ -18,7 +18,7 @@ use crate::{
     experiment::pump,
 };
 #[cfg(feature = "connectivity-mapping")]
-use bee_core::{Error, transport::NetScope};
+use bee_core::Error;
 use bee_core::{
     Result,
     identity::{Identity, network_id},
@@ -37,7 +37,7 @@ use bee_core::management::DhtMode;
 /// One private three-node testnet client the fixture uses to read what the worker published.
 #[cfg(feature = "connectivity-mapping")]
 fn dht_client(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
-    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap, NetScope::LoopbackLab)
+    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)
 }
 
 #[cfg(feature = "connectivity-mapping")]
@@ -144,8 +144,8 @@ fn announcing_config(scratch: &Scratch, seed: [u8; 32], bootstrap: Vec<SocketAdd
         seeds: vec![seed],
         bootstrap,
         bootstrap_names: Vec::new(),
+        source_socket: None,
         announce: true,
-        allow_unverified_announce: true,
     }
 }
 
@@ -268,16 +268,13 @@ fn the_announcement_gate_needs_every_condition_on_its_own() {
     let answer = Some((tuple, 90_000));
     let mut gate = AnnounceGate {
         enabled: true,
-        unverified: true,
         policy: Some((true, Some(DhtMode::Announce))),
         exact: true,
         member: true,
     };
     assert_eq!(announce_candidate(gate, answer, 0), Some(tuple));
-    // A mapping answer is never a reachability proof: publishing it needs its own opt-in.
-    gate.unverified = false;
-    assert_eq!(announce_candidate(gate, answer, 0), None);
-    gate.unverified = true;
+    // The local opt-in is the only switch: publishing is not additionally gated on an inbound
+    // reachability proof, because the announcement path compares the tuple with the confirmed WAN.
     gate.enabled = false;
     assert_eq!(announce_candidate(gate, answer, 0), None);
     gate.enabled = true;

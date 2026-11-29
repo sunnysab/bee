@@ -13,8 +13,7 @@ use crate::{
     telemetry::{Counter, LookupSize},
 };
 use bee_core::management::{DhtMode, SetConnectivityPolicy};
-#[cfg(feature = "connectivity-dht")]
-use bee_core::transport::NetScope;
+#[cfg(feature = "connectivity-mapping")]
 use portmapper::GatewayBinding;
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(feature = "connectivity-dht")]
@@ -27,6 +26,7 @@ fn test_runtime() -> tokio::runtime::Runtime {
         .expect("a test runtime")
 }
 
+#[cfg(feature = "connectivity-mapping")]
 fn binding(local: Ipv4Addr) -> GatewayBinding {
     GatewayBinding {
         local_addr: local,
@@ -413,8 +413,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     let secret = DiscoverySecret::create(&secret_path, [7; 32]).unwrap();
     let key = *secret.current().unwrap().as_bytes();
     drop(secret);
-    let publisher = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)
-        .expect("publisher backend");
+    let publisher = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap).expect("publisher backend");
     let _ = publisher.lookup(key).expect("publisher learns its WAN");
     assert_ne!(publisher.local_addr().port(), b_mesh.port());
     publisher
@@ -431,8 +430,8 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
                 seeds: vec![ids[1]],
                 bootstrap: bootstrap.clone(),
                 bootstrap_names: Vec::new(),
+                source_socket: None,
                 announce: true,
-                allow_unverified_announce: true,
             },
             runtime.handle(),
         )
@@ -464,8 +463,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     assert_eq!(snapshot.counters[Counter::DhtAnnounceSuccess as usize], 0);
 
     // A separate lookup verifies the actual record set: B is present and lookup-only A is absent.
-    let verifier = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)
-        .expect("verifier backend");
+    let verifier = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap).expect("verifier backend");
     let deadline = Instant::now() + Duration::from_secs(15);
     let seen = loop {
         let seen = verifier.lookup(key).expect("independent lookup");

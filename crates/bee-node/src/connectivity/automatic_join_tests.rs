@@ -92,7 +92,6 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     // The existing unmanaged lab gate is legitimate, not a fabricated committed management view.
     let mut publisher = config(&b_files, bootstrap.clone());
     publisher.announce = true;
-    publisher.allow_unverified_announce = true;
     nodes[1].enable_discovery(publisher, runtime.handle())?;
     wait_for_batch(&mut nodes, 1, 0)?;
     // Nobody has published this key yet; the first completed empty lookup is reported only once
@@ -150,7 +149,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
     let seeds = DiscoverySeeds::load(&seeds_path, network, a_id)?;
     let lookup = config(&a_files, bootstrap);
-    assert!(!lookup.announce && !lookup.allow_unverified_announce);
+    assert!(!lookup.announce);
     let neighbor_before = nodes[0].neighbor_epoch(b_id);
     let session_before = nodes[0].session_epoch(b_id);
     let a_enable_started = Instant::now();

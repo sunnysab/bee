@@ -383,6 +383,15 @@ fn scope_room(minted: usize) -> bool {
 }
 
 /// One absolute deadline covering the connect and every byte of one exchange.
+/// The deadline budget of one permit: its remaining lease, or an unbounded one.
+///
+/// A declaration without `expires_at` never retires, so it bounds nothing and every other local
+/// limit decides alone. `check()` is still the authority that refuses a closed permit.
+fn permit_budget(permit: &crate::permit::HostPermit) -> bee_core::Result<Duration> {
+    permit.check()?;
+    Ok(permit.core().remaining()?.unwrap_or(Duration::MAX))
+}
+
 fn http_deadline(
     now: Instant,
     purpose: Purpose,
@@ -1601,7 +1610,9 @@ impl controlled::Factory for Factory {
                             )?
                         }
                     };
-                    let budget = self.inner.permit.core().remaining().map_err(core_error)?;
+                    // A revoked or expired permit is reported as such: collapsing it into a
+                    // deadline would hide the real reason the mapping stopped.
+                    let budget = permit_budget(&self.inner.permit).map_err(core_error)?;
                     let deadline = http_deadline(now, purpose, budget, state.policy.fence)
                         .ok_or_else(|| deny("NATIVE_MAPPING_DEADLINE"))?;
                     (plan, deadline)
@@ -1987,7 +1998,7 @@ impl Datagram {
             Duration::from_secs(2)
         };
         let mut deadline = now
-            .checked_add(duration.min(self.inner.permit.core().remaining().map_err(core_error)?))
+            .checked_add(duration.min(permit_budget(&self.inner.permit).map_err(core_error)?))
             .ok_or_else(|| deny("NATIVE_MAPPING_DEADLINE"))?;
         if self.purpose == Purpose::Live {
             let member = state
@@ -2406,13 +2417,13 @@ mod tests {
         let spec = Spec {
             network_id: [1; 32],
             local_node_id: bee_core::identity::node_id(&[7; 32]),
-            pins: Pins {
+            pins: Some(Pins {
                 source: [2; 32],
                 review: [3; 32],
                 authorization: [4; 32],
-            },
-            created_at: now - 1,
-            expires_at: now + 60,
+            }),
+            created_at: Some(now - 1),
+            expires_at: Some(now + 60),
             hosts: vec![HostBinding {
                 host: Host::new("local").unwrap(),
                 public_key: [7; 32],
@@ -2441,7 +2452,7 @@ mod tests {
                 max_bytes_per_second: bytes,
                 control_objects_per_second: control,
             },
-            cleanup_id: [5; 16],
+            cleanup_id: Some([5; 16]),
             public_dht: false,
             discovery_peers: false,
             gateway_mapping: None,
@@ -3432,7 +3443,7 @@ mod tests {
         assert!(budget.check().is_err());
     }
 
-    // ---- stage 0: real loopback TCP and the real codec, no HostPermit and no HttpStream boundary ----
+    // ---- real loopback TCP and the real codec, no HostPermit and no HttpStream boundary ----
     //
     // `HttpStream` owns a `HostPermit`, which this module cannot build, so these cases stop at the
     // kernel facts a boundary rule would have to read. They are NOT a Host boundary repro and they
@@ -3520,7 +3531,7 @@ mod tests {
     // peer that is recorded and no shutdown is fabricated, otherwise this test performs the real
     // SHUT_WR. Either way the ENOTCONN below is a fresh, bounded kernel read.
     #[test]
-    fn stage0_complete_reply_succeeds_and_the_closed_peer_read_is_enotconn() {
+    fn codec_complete_reply_succeeds_and_the_closed_peer_read_is_enotconn() {
         let body = "<root><specVersion>1</specVersion></root>";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
@@ -3599,7 +3610,7 @@ mod tests {
         // Whether the closed socket kept its local port and address is recorded here instead of
         // asserted: the fix has to decide on that kernel fact, and this test must not assume it.
         eprintln!(
-            "stage0 peer_close local_before={local_before} local_after={local_after} \
+            "codec peer_close local_before={local_before} local_after={local_after} \
              cookie_before={cookie} cookie_after={cookie_after} \
              codec_already_retired={retired_by_codec}"
         );
@@ -3608,7 +3619,7 @@ mod tests {
     // B: the same reply on a connection the server keeps open leaves the peer readable, so the
     // strict comparison still has a peer to compare.
     #[test]
-    fn stage0_an_open_connection_keeps_the_peer_readable() {
+    fn codec_an_open_connection_keeps_the_peer_readable() {
         let body = "<root><device/></root>";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
@@ -3641,7 +3652,7 @@ mod tests {
     // C: a body shorter than its declared length stays a codec error; no boundary rule may turn it
     // into a success.
     #[test]
-    fn stage0_a_truncated_body_is_a_codec_error() {
+    fn codec_a_truncated_body_is_a_codec_error() {
         let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 64\r\nConnection: close\r\n\r\npartial"
             .to_vec();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3669,7 +3680,7 @@ mod tests {
     // D: a socket bound to a nonzero port and never connected also reads ENOTCONN, so the errno
     // alone cannot mean "the peer closed normally"; its identity is a different socket.
     #[test]
-    fn stage0_a_bound_unconnected_socket_shares_enotconn_without_an_exchange() {
+    fn codec_a_bound_unconnected_socket_shares_enotconn_without_an_exchange() {
         use std::os::fd::FromRawFd;
         // SAFETY: a fresh descriptor with no pointer arguments; its ownership moves into the stream.
         let fd = unsafe {
@@ -3732,7 +3743,7 @@ mod tests {
     // E: the peer readback of a connection to another listener is not the declared target, so the
     // strict comparison takes the refusal branch instead of passing.
     #[test]
-    fn stage0_a_peer_readback_that_differs_from_the_target_is_not_the_target() {
+    fn codec_a_peer_readback_that_differs_from_the_target_is_not_the_target() {
         let actual = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let declared = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = declared.local_addr().unwrap();
@@ -3741,7 +3752,7 @@ mod tests {
         assert_ne!(observer.peer_addr().unwrap(), target);
     }
 
-    // ---- stage 0b: the production connection identity, still without a HostPermit ----
+    // ---- the production connection identity, still without a HostPermit ----
 
     // One runtime the stream stays registered with across the separate awaited steps.
     fn current_runtime() -> tokio::runtime::Runtime {
@@ -3751,10 +3762,10 @@ mod tests {
             .unwrap()
     }
 
-    // stage 0b A: the whole reply is a codec success, and the production identity decides the
+    // Case A: the whole reply is a codec success, and the production identity decides the
     // rest: live I/O keeps refusing the retired peer, and only completion accepts it.
     #[test]
-    fn stage0_completion_accepts_a_retired_peer_that_live_io_still_refuses() {
+    fn codec_completion_accepts_a_retired_peer_that_live_io_still_refuses() {
         let body = "<root><specVersion>1</specVersion></root>";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
@@ -3827,9 +3838,9 @@ mod tests {
         assert!(identity.local_matches(observer.local_addr().unwrap()));
     }
 
-    // stage 0b B: an open peer is still readable, so both the live and the completion rule pass.
+    // Case B: an open peer is still readable, so both the live and the completion rule pass.
     #[test]
-    fn stage0_an_open_peer_passes_both_live_and_completion() {
+    fn codec_an_open_peer_passes_both_live_and_completion() {
         let body = "<root><device/></root>";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
@@ -3861,9 +3872,9 @@ mod tests {
         server.join().unwrap();
     }
 
-    // stage 0b D: a bound but never connected socket has no peer, so it cannot produce an identity.
+    // Case D: a bound but never connected socket has no peer, so it cannot produce an identity.
     #[test]
-    fn stage0_identity_capture_refuses_a_bound_unconnected_socket() {
+    fn codec_identity_capture_refuses_a_bound_unconnected_socket() {
         use std::os::fd::FromRawFd;
         // SAFETY: a fresh descriptor with no pointer arguments; its ownership moves into the stream.
         let fd = unsafe {
@@ -3902,10 +3913,10 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN));
     }
 
-    // stage 0b E: the capture reads the peer, so a declared target that is not the connected peer
+    // Case E: the capture reads the peer, so a declared target that is not the connected peer
     // fails.
     #[test]
-    fn stage0_identity_capture_refuses_another_target() {
+    fn codec_identity_capture_refuses_another_target() {
         let actual = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let declared = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (client, _observer) = loopback_client(actual.local_addr().unwrap());
@@ -3918,10 +3929,10 @@ mod tests {
         assert_eq!(error.to_string(), "NATIVE_MAPPING_PEER_CHANGED");
     }
 
-    // stage 0b F: one namespace is not one socket. The identity gate reads SO_COOKIE, and the tuple
+    // Case F: one namespace is not one socket. The identity gate reads SO_COOKIE, and the tuple
     // rule is judged on the locals the kernel really reports.
     #[test]
-    fn stage0_a_replaced_socket_is_refused_even_in_the_same_namespace() {
+    fn codec_a_replaced_socket_is_refused_even_in_the_same_namespace() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
         let (first, first_observer) = loopback_client(target);

@@ -41,7 +41,6 @@ fn member_with_limits(
             legacy_mode: None,
         },
         &[SocketAddr::from(([127, 0, 0, 1], 0))],
-        NetScope::LoopbackLab,
         limits,
         WALL,
         0,
@@ -80,7 +79,6 @@ fn member_of_network(
             legacy_mode: None,
         },
         &[SocketAddr::from(([127, 0, 0, 1], 0))],
-        NetScope::LoopbackLab,
         Limits::default(),
         WALL,
         0,
@@ -94,8 +92,8 @@ pub(super) fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config 
         seeds: Vec::new(),
         bootstrap,
         bootstrap_names: Vec::new(),
+        source_socket: None,
         announce: false,
-        allow_unverified_announce: false,
     }
 }
 
@@ -708,8 +706,8 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
         seeds,
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),
+        source_socket: None,
         announce: false,
-        allow_unverified_announce: false,
     };
     // Both entry points stop at their existing configuration gate, before any worker exists.
     assert!(matches!(

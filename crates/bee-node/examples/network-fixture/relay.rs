@@ -17,7 +17,6 @@ use super::helpers::{
 use bee_core::{
     EpochId, Error, NetworkId, NodeId,
     identity::{Identity, Trust, node_id},
-    transport::NetScope,
 };
 use bee_node::{Limits, Node, Resources, Stats};
 use bee_wire::DataHeader;
@@ -243,14 +242,8 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
         state.peers.insert(*other, node_id(key));
     }
     let binds = role.binds();
-    let mut node = Node::bind_in_scope(
-        identity,
-        trust,
-        &binds,
-        NetScope::IsolatedLab,
-        Limits::default(),
-    )
-    .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
+    let mut node = Node::bind_with_limits(identity, trust, &binds, Limits::default())
+        .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
     let local_addrs = node
         .addresses()
         .map_err(|error| Outcome::Failed("LOCAL_ADDRESS", format!("local address: {error:?}")))?;
@@ -848,8 +841,6 @@ impl State {
             "throughput": Value::Null,
             "stats": measured.stats.as_ref().map(|stats| stats_json(stats, StatsFields::RebindSummary)),
             "resources": measured.resources.as_ref().map(|resources| resources_json(resources, ResourceFields::Rebind)),
-            "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
         });
         let extra = match self.role {
             Some(Role::R) => json!({}),
@@ -1443,8 +1434,6 @@ mod tests {
         assert_eq!(report.get("forwarded"), None);
         assert_eq!(report.get("wire_sent_data"), None);
         assert_eq!(report.get("frame_len"), None);
-        assert_eq!(report["controlled_public_relay_test_allowed"], json!(false));
-        assert_eq!(report["public_deployment_allowed"], json!(false));
     }
 
     #[test]

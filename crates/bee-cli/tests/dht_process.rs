@@ -860,7 +860,6 @@ impl Cell {
                     "roots": [hex(&fixture.authority)],
                     "state_dir": member.state.to_str().unwrap(),
                     "bind": [format!("127.0.0.1:{mesh}")],
-                    "scope": "loopback",
                     // No configured peer endpoint exists at all: only a DHT record can name one.
                     "bootstraps": [],
                     "business_pid": member.keeper.child.id(),
@@ -1176,7 +1175,7 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
         "DHT_PROCESS_EVIDENCE {}",
         json!({
             "status": "PASS",
-            "scope": "two real member-daemon processes in one owned user/network namespace",
+            "topology": "two real member-daemon processes in one owned user/network namespace",
             "private_dht_bootstrap": cell.bootstrap,
             "configured_bootstraps": [],
             "seeds_per_owner": true,
@@ -1189,8 +1188,6 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
             "configured_neighbor_endpoints": [],
             "tcp_bytes": received,
             "tcp_payload_exact": exact,
-            "public_dht": false,
-            "public_deployment_allowed": false,
         })
     );
     let (addresses, mappings) = cell.shutdown();
@@ -1273,14 +1270,12 @@ fn a_cell_without_announcement_reaches_no_authenticated_path() {
         "DHT_PROCESS_NEGATIVE {}",
         json!({
             "status": "PASS",
-            "scope": "same isolated cell with the announcement side off",
+            "topology": "same cell with the announcement side off",
             "private_dht_bootstrap": cell.bootstrap,
             "announce_attempts": 0,
             "neighbors": [],
             "authenticated_paths": 0,
             "quiet_seconds": QUIET.as_secs(),
-            "public_dht": false,
-            "public_deployment_allowed": false,
         })
     );
     let (_addresses, mappings) = cell.shutdown();
@@ -1353,7 +1348,7 @@ fn a_nested_user_namespace_is_refused_before_any_system_operation() {
         "DHT_PROCESS_NESTED_REFUSAL {}",
         json!({
             "status": "PASS",
-            "scope": "a nested user namespace is refused by the ownership check",
+            "topology": "a nested user namespace is refused by the ownership check",
             "refused_by_kernel": refused,
             "different_owner": different,
             "side_effects": false,
@@ -1404,7 +1399,7 @@ fn ownership_check_accepts_only_the_cells_own_network_namespace() {
         "DHT_PROCESS_OWNERSHIP {}",
         json!({
             "status": "PASS",
-            "scope": "the ownership check accepts only the cell's own network namespace",
+            "topology": "the ownership check accepts only the cell's own network namespace",
             "own_owner_matches": true,
             "foreign": refused,
             "side_effects": false,

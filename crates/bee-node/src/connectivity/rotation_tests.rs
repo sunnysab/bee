@@ -11,7 +11,6 @@ use crate::{Node, experiment::WALL};
 use bee_core::{
     Error, Result,
     identity::{Identity, Trust, network_id},
-    transport::NetScope,
 };
 use mainline::Testnet;
 use std::{
@@ -56,7 +55,7 @@ fn testnet() -> (Testnet, Vec<SocketAddrV4>) {
 }
 
 fn backend(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
-    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap, NetScope::LoopbackLab)
+    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)
 }
 
 /// The library's client request budget is the only wait; the Secret window is logical time.

@@ -232,7 +232,6 @@ fn lan_member(
             legacy_mode: None,
         },
         &[SocketAddr::from((CLIENT, port))],
-        NetScope::IsolatedLab,
         Limits::default(),
         WALL,
         0,

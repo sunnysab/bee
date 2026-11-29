@@ -5,27 +5,16 @@
 //! chain. Nothing here creates a Path, Hop key, Session, Label, route or forward permission, and
 //! nothing here writes `configured` or calls the trusted admission helpers.
 use crate::Node;
-use bee_core::{Error, NodeId, PathId, Result, session::Mode, transport::NetScope};
+use bee_core::{Error, NodeId, PathId, Result, session::Mode, transport::is_unicast_target};
 use std::net::SocketAddr;
-
-fn supported_scope(
-    hop_auth: bool,
-    scope: NetScope,
-    native_role: bool,
-    address: SocketAddr,
-) -> bool {
-    hop_auth
-        && (matches!(scope, NetScope::LoopbackLab | NetScope::IsolatedLab)
-            || (scope == NetScope::ControlledPublic && native_role && address.is_ipv4()))
-}
 
 impl Node {
     /// Dials one discovered address for a Neighbor already trusted by identity.
     ///
-    /// The address is untrusted: it must be permitted by the active scope, may not already belong
-    /// to another Peer, and is admitted with a zero deadline so no send target, probe, live link
-    /// or route can select it. Only the authenticated install path of the existing NeighborAuth
-    /// chain promotes the tuple afterwards.
+    /// The address is untrusted: it must be a unicast target this Node's policy admits, may not
+    /// already belong to another Peer, and is admitted with a zero deadline so no send target,
+    /// probe, live link or route can select it. Only the authenticated install path of the
+    /// existing NeighborAuth chain promotes the tuple afterwards.
     pub fn begin_discovered_neighbor(
         &mut self,
         peer: NodeId,
@@ -44,16 +33,16 @@ impl Node {
         now: u64,
     ) -> Result<PathId> {
         self.check_native()?;
-        let native_role = self
-            .native
-            .as_ref()
-            .is_some_and(|permit| permit.core().discovery_peers());
-        let native_allowed =
-            self.scope == NetScope::ControlledPublic && native_role && address.is_ipv4();
-        if !supported_scope(self.require_hop_auth, self.scope, native_role, address) {
+        // A discovered address always enters through an authenticated handshake, so a Node that
+        // skips HopAuth has no durable identity to bind the result to and stays out entirely.
+        if !self.require_hop_auth {
             return Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"));
         }
-        if native_allowed {
+        // Only a declared dynamic-peer role may admit an address no operator pinned in advance.
+        let declared_peer_role = self.native.as_ref().is_some_and(|permit| {
+            permit.core().discovery_peers() || permit.core().isolated_dht_role()
+        });
+        if self.native.is_some() {
             self.check_native_sockets()?;
             self.check_member_lease(peer, now, false)?;
             if let Some(enrollment) = &self.enrollment {
@@ -61,6 +50,9 @@ impl Node {
                 enrollment.members.get(&peer, wall, now)?;
             }
             self.check_discovery_management(peer, wall, now)?;
+            if !declared_peer_role {
+                return Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"));
+            }
         }
         // The identity, not the address, is what the caller may assert.
         if peer == self.id() {
@@ -78,9 +70,7 @@ impl Node {
         {
             return Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE"));
         }
-        if address.port() == 0
-            || address.ip().is_unspecified()
-            || address.ip().is_multicast()
+        if !is_unicast_target(address)
             || !self.discovered_peer_address_permitted(peer, address)
             // Our own socket is not a remote transport for anybody.
             || self
@@ -124,28 +114,29 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use bee_core::transport::{is_unicast_ip, is_unicast_target};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn discovered_scope_requires_hop_auth_and_explicit_native_udp4_role() {
-        let v4 = "8.8.4.4:9000".parse().unwrap();
-        let v6 = "[2001:4860:4860::8888]:9000".parse().unwrap();
-        assert!(!supported_scope(false, NetScope::LoopbackLab, false, v4));
-        assert!(supported_scope(true, NetScope::LoopbackLab, false, v4));
-        assert!(supported_scope(true, NetScope::IsolatedLab, false, v6));
-        assert!(!supported_scope(
-            true,
-            NetScope::ControlledPublic,
-            false,
-            v4
+    fn discovered_targets_need_hop_auth_and_a_unicast_shape() {
+        // The shape rule is the policy's, not a scope's: loopback, private, shared and global
+        // unicast addresses are all ordinary transport targets.
+        for accepted in ["8.8.4.4:9000", "10.0.0.1:9000", "127.0.0.1:9000"] {
+            assert!(is_unicast_target(accepted.parse().unwrap()), "{accepted}");
+        }
+        for refused in ["0.0.0.0:9000", "255.255.255.255:9000", "8.8.4.4:0"] {
+            assert!(!is_unicast_target(refused.parse().unwrap()), "{refused}");
+        }
+        assert!(is_unicast_target(
+            "[2001:4860:4860::8888]:9000".parse().unwrap()
         ));
-        assert!(!supported_scope(true, NetScope::ControlledPublic, true, v6));
-        assert!(!supported_scope(
-            false,
-            NetScope::ControlledPublic,
-            true,
-            v4
-        ));
-        assert!(supported_scope(true, NetScope::ControlledPublic, true, v4));
+        assert!(!is_unicast_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(is_unicast_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        // A discovered tuple is only attempted under HopAuth; the identity, not the address,
+        // is what the caller asserts, so a Node without HopAuth refuses first.
+        for hop_auth in [false, true] {
+            let admitted = hop_auth && is_unicast_target("8.8.4.4:9000".parse().unwrap());
+            assert_eq!(admitted, hop_auth);
+        }
     }
 }

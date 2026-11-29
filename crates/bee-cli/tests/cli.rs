@@ -87,6 +87,23 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
             let help = String::from_utf8(output.stdout).unwrap();
             assert!(help.contains("Usage:"), "{name} {flag}");
             assert!(help.contains(name), "{name} {flag}");
+            // 每个能承载一次运行的入口都把可选策略文件写进自己的用法行。
+            if matches!(
+                name,
+                "member"
+                    | "member-native"
+                    | "member-daemon"
+                    | "member-daemon-native"
+                    | "member-host"
+                    | "member-host-native"
+                    | "guest"
+                    | "guest-native"
+            ) {
+                assert!(
+                    help.contains("--policy"),
+                    "{name} {flag} does not document --policy: {help}"
+                );
+            }
 
             // 指向不存在的配置文件也必须先给出帮助，而不是报配置错误。
             let output = run_in(
@@ -153,6 +170,40 @@ fn explicit_loopback_scenarios_still_report_json() {
             .collect();
         assert_eq!(scenarios, expected);
     }
+}
+
+/// 每个场景的 `transport_policy` 来自它自己实际用的绑定姿势，不是一个固定字符串。
+///
+/// 开了逐跳认证的场景报 `direct`（生产默认策略的名字），关掉它的可信实验报
+/// `trusted_lab`；两者不能写成同一个值。
+#[test]
+fn experiment_json_reports_the_policy_each_scenario_actually_used() {
+    let output = run_in(Path::new("/"), &["--json", "all"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for line in stdout.lines() {
+        let result: serde_json::Value = serde_json::from_str(line).unwrap();
+        let scenario = result["scenario_id"].as_str().unwrap();
+        let mode = result["mode"].as_str().unwrap();
+        let policy = result["transport_policy"].as_str().unwrap();
+        let expected = match mode {
+            "HOP_AUTH" => "direct",
+            "TRUSTED_LAB" => "trusted_lab",
+            other => panic!("{scenario} reported an unknown mode {other}"),
+        };
+        assert_eq!(policy, expected, "{scenario} ({mode})");
+    }
+    // 两种姿势都真的出现过：一个恒定值不可能同时通过上面两条分支。
+    let policies: std::collections::BTreeSet<String> = stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["transport_policy"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(policies.len(), 2, "{policies:?}");
 }
 
 /// 未知参数仍然失败；带 `--help` 也不会把未知名字当成已知子命令。

@@ -71,45 +71,158 @@ fn confirmed_retired_epochs_remain_authorized_while_paths_reference_them() {
 }
 
 #[test]
-fn listener_scope_gate_precedes_any_wildcard_or_public_bind() {
-    for scope in [
-        NetScope::LoopbackLab,
-        NetScope::IsolatedLab,
-        NetScope::ControlledPublic,
-    ] {
-        for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[2001:db8::1]:0"] {
-            let identity = Identity::generate().unwrap();
-            let mut trust = Trust::new([1; 32]);
-            trust.add(identity.public(), true, true);
-            assert!(matches!(
-                Node::bind_in_scope(
+fn a_wildcard_listener_is_refused_before_any_socket_exists() {
+    // A wildcard or group address is never a bind target, whatever else is declared. Port 0 is
+    // not such a refusal: it asks the OS to pick a free port on the named local address.
+    for address in ["0.0.0.0:0", "[::]:0", "224.0.0.1:9000", "0.0.0.0:47817"] {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), true, true);
+        assert!(
+            matches!(
+                Node::bind_with_limits(
                     identity,
                     trust,
                     &[address.parse().unwrap()],
-                    scope,
                     Limits::default()
                 ),
-                Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
-            ));
-        }
+                Err(Error::Invalid("POLICY_BIND_DENIED"))
+            ),
+            "{address}"
+        );
     }
-    // Private fixtures must be explicit; these are address-policy checks, not a NAT assertion.
-    assert!(NetScope::IsolatedLab.permits_address("10.0.0.1".parse().unwrap()));
-    assert!(NetScope::IsolatedLab.permits_address("fd00::1".parse().unwrap()));
-    assert!(!NetScope::LoopbackLab.permits_address("10.0.0.1".parse().unwrap()));
+    // A concrete unicast tuple is an ordinary bind target under the direct policy, including a
+    // globally routable address: the shape rule, not a fixed scope, is what bounds it.
+    let policy = crate::DirectPolicy::default();
+    for address in ["192.0.2.1:47817", "8.8.8.8:47817", "[2001:db8::1]:47817"] {
+        assert!(
+            policy
+                .check_bind(bee_core::native::Protocol::Udp, address.parse().unwrap())
+                .is_ok(),
+            "{address}"
+        );
+    }
+    // A real bind of a loopback tuple does succeed, which is the case a Node can actually use.
+    // Port 0 asks the OS to choose, so it is admitted as an address shape rather than a target.
+    let identity = Identity::generate().unwrap();
+    let mut trust = Trust::new([1; 32]);
+    trust.add(identity.public(), true, true);
+    assert!(
+        Node::bind_with_limits(
+            identity,
+            trust,
+            &["127.0.0.1:0".parse().unwrap()],
+            Limits::default()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
-fn default_hop_listener_cannot_add_a_non_lab_destination() {
+fn a_peer_endpoint_must_be_a_unicast_tuple_and_never_a_duplicate() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     let peer = nodes[1].id();
-    for address in ["192.0.2.1:9000", "10.0.0.1:9000", "[2001:db8::1]:9000"] {
+    // Every shape a transport cannot dial is refused, whatever policy the Node runs.
+    for address in [
+        "0.0.0.0:9000",
+        "224.0.0.1:9000",
+        "255.255.255.255:9000",
+        "192.0.2.1:0",
+    ] {
         assert!(
             nodes[0]
                 .add_peer(peer, vec![address.parse().unwrap()])
-                .is_err()
+                .is_err(),
+            "{address}"
         );
     }
+    // An ordinary unicast tuple is admitted: the shape rule, not a fixed address list, bounds it.
+    let accepted = "192.0.2.1:9000".parse().unwrap();
+    nodes[0].add_peer(peer, vec![accepted]).unwrap();
+    // A second Peer may not claim the same tuple.
+    let mut nodes = setup_hop(3, &[(0, 1), (0, 2)], false).unwrap();
+    let (first, second) = (nodes[1].id(), nodes[2].id());
+    nodes[0].add_peer(first, vec![accepted]).unwrap();
+    assert!(
+        nodes[0].add_peer(second, vec![accepted]).is_err(),
+        "a tuple already owned by another Peer must be refused"
+    );
+}
+
+#[test]
+fn only_a_refused_datagram_is_non_fatal_for_either_carrier() {
+    // A permit answers with `NATIVE_*` and the direct policy with `POLICY_*`; both mean one
+    // refused datagram, so neither may end the poll loop.
+    for code in [
+        "NATIVE_RATE_LIMIT",
+        "NATIVE_ACCEPT_DENIED",
+        "NATIVE_ENDPOINT_DENIED",
+        "POLICY_RATE_LIMIT",
+        "POLICY_ACCEPT_DENIED",
+        "POLICY_ENDPOINT_DENIED",
+    ] {
+        assert!(datagram_refused(&Error::Invalid(code)), "{code}");
+    }
+    // A closed, misdeclared or unreadable carrier is not one refused datagram and stays fatal.
+    for error in [
+        Error::Invalid("NATIVE_CLOSED"),
+        Error::Invalid("POLICY_CLOSED"),
+        Error::Invalid("NATIVE_LIMITS"),
+        Error::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+    ] {
+        assert!(!datagram_refused(&error), "{error:?}");
+    }
+}
+
+#[test]
+fn a_direct_datagram_over_the_byte_rate_is_dropped_instead_of_ending_the_poll() {
+    // A direct Node charges its own `DirectPolicy`, so an exhausted bucket answers
+    // `POLICY_RATE_LIMIT` on the receive path. That refusal is one drop: the daemon loop keeps
+    // running, exactly as a permit-backed Node does for `NATIVE_RATE_LIMIT`.
+    let identity = Identity::generate().unwrap();
+    let mut trust = Trust::new([2; 32]);
+    trust.add(identity.public(), true, true);
+    let policy = DirectPolicy::new(bee_core::policy::Limits {
+        max_bytes_per_second: 1,
+        ..bee_core::policy::Limits::default()
+    })
+    .unwrap();
+    let mut node = Node::bind_with_policy(
+        identity,
+        trust,
+        &["127.0.0.1:0".parse().unwrap()],
+        Limits::default(),
+        Arc::new(policy),
+    )
+    .unwrap();
+    let target = node.addresses().unwrap()[0];
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.send_to(&[0x42; 64], target).unwrap();
+    // Loopback delivery is asynchronous, so poll until the listener's own counter proves the
+    // datagram was seen; the socket is nonblocking, so that same poll then sees `WouldBlock`.
+    for _ in 0..200 {
+        node.poll(WALL, 0)
+            .expect("a refused datagram must not end the poll loop");
+        if node.stats.drop_reasons.contains_key("POLICY_RATE_LIMIT") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        node.stats.drop_reasons.get("POLICY_RATE_LIMIT"),
+        Some(&1),
+        "the refused datagram must be counted once: {:?}",
+        node.stats.drop_reasons
+    );
+    assert_eq!(node.stats.last_drop, Some("POLICY_RATE_LIMIT"));
+    assert_eq!(
+        node.stats.dropped, 1,
+        "only the refused datagram was counted"
+    );
+    assert!(
+        node.addresses().is_ok(),
+        "the listener is still bound after refusing one datagram"
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Real member restores with fresh, test-owned identity and durable state only.
 use super::{Config, LegacyMemberMode};
-use crate::{Limits, NetScope, Node, journal::Journal};
+use crate::{Limits, Node, journal::Journal};
 use bee_core::{
     Error, NodeId,
     identity::Identity,
@@ -69,7 +69,6 @@ impl Fixture {
                 legacy_mode,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            NetScope::LoopbackLab,
             Limits::default(),
             WALL,
             0,
@@ -239,7 +238,6 @@ fn a_failed_live_promotion_blocks_business_even_when_disk_remains_unmanaged() {
             legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
-        NetScope::LoopbackLab,
         Limits {
             memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
             ..Default::default()
@@ -302,7 +300,6 @@ fn a_legacy_unmanaged_member_cannot_enable_management_without_migration() {
             legacy_mode: Some(LegacyMemberMode::Unmanaged),
         },
         &["127.0.0.1:0".parse().unwrap()],
-        NetScope::LoopbackLab,
         Limits {
             memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
             ..Default::default()
@@ -349,7 +346,6 @@ fn an_existing_legacy_managed_binding_restores_but_never_overrides_a_conflicting
                 legacy_mode,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            NetScope::LoopbackLab,
             Limits {
                 memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
                 ..Default::default()

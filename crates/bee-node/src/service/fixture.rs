@@ -68,7 +68,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         &owner_public.expect("nonempty fixture"),
         &namespace,
     );
-    write(&directory.join("public.json"),&(json!({"scope":"fresh local test fixture, not cross-host validation","network":hex(&network),"roots":[hex(&authority.public())],"members":members,"service":{"namespace":hex(&namespace),"id":hex(&service),"vip4":bee_core::service::registry::vip4(&service),"vip6":bee_core::service::registry::vip6(&service),"port":8443},"authority_private_exported":false,"public_deployment_allowed":crate::PUBLIC_DEPLOYMENT_ALLOWED}).to_string()+"\n").into_bytes())?;
+    write(&directory.join("public.json"),&(json!({"scope":"fresh local test fixture, not cross-host validation","network":hex(&network),"roots":[hex(&authority.public())],"members":members,"service":{"namespace":hex(&namespace),"id":hex(&service),"vip4":bee_core::service::registry::vip4(&service),"vip6":bee_core::service::registry::vip6(&service),"port":8443},"authority_private_exported":false}).to_string()+"\n").into_bytes())?;
     fs::File::open(directory)?.sync_all()?;
     Ok(())
 }

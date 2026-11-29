@@ -631,7 +631,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         }
     }
     emit(
-        json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"bee-guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len(),"public_deployment_allowed":false}),
+        json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"bee-guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len()}),
     )?;
     let mut input = commands();
     let mut queued_command = None;
@@ -778,9 +778,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     if let Some(error) = cleanup_error {
         return Err(error);
     }
-    emit(
-        json!({"event":"guest_stopped","ordinary_member_node_created":false,"public_deployment_allowed":false}),
-    )
+    emit(json!({"event":"guest_stopped","ordinary_member_node_created":false}))
 }
 
 #[cfg(test)]

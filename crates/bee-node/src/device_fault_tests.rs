@@ -187,6 +187,7 @@ fn positive(node: &mut Node, state: &Rc<RefCell<State>>, path: PathId, now: u64)
     assert_eq!(&buffer[..result.0], frame.as_slice());
     assert!(state.borrow().io.sendto > 0 && state.borrow().io.recvfrom > 0);
     assert_eq!(state.borrow().consumed, 0);
+    // An unbounded declaration returns no remaining lease; a bounded one must still have time.
     assert!(
         node.native
             .as_ref()
@@ -194,8 +195,7 @@ fn positive(node: &mut Node, state: &Rc<RefCell<State>>, path: PathId, now: u64)
             .core()
             .remaining()
             .unwrap()
-            .as_secs()
-            > 0
+            .is_none_or(|remaining| remaining.as_secs() > 0)
     );
     frame
 }

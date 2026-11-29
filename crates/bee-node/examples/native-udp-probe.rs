@@ -739,7 +739,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     println!(
         "{}",
         json!({"status":"PASS_NATIVE_UDP_LOCAL_FD_COMPONENT","pid":std::process::id(),
-        "wall":wall,"monotonic_ms":mono,"public_deployment_allowed":false,"native_mesh_go":false,
+        "wall":wall,"monotonic_ms":mono,"native_mesh_go":false,
         "sequence_before":prior,"sequence_after":next,"udp_sent_frames":0,"tcp_sent_frames":0,"wire_sent_data":0,
         "expired_socket_identities_absent_before_drop":true,"device_socket_identities_absent_before_drop":true,
         "all_control_sequences_independently_proven":false,"private_node_memory_inspected":false,

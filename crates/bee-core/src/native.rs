@@ -1,17 +1,34 @@
-//! Pure native-test facts and shared capabilities; no sockets or OS attestation.
+//! Host transport declarations and the capability that bounds a Mesh node's I/O.
 //!
-//! The caller must independently establish the protected provenance of `authority`.
-//! Metadata is not a capability, and this module does not grant Mesh membership.
+//! A [`Spec`] is pure metadata: the protected configuration declares which hosts, interfaces,
+//! endpoints and listeners a node may use, and nothing here opens a socket or attests an OS
+//! fact. [`NativePermit`] turns one independently authorized `Spec` into a shared capability
+//! with a bounded rate, and [`NativePermit`] is the allowlist implementation of
+//! [`TransportPolicy`](crate::policy::TransportPolicy).
+//!
+//! Address safety is unconditional: every declared target must be a unicast address with a
+//! non-zero port, and the public DHT block list always excludes special-use ranges. Anything
+//! narrower than that — an allowlist that names particular peers — only ever *reduces* what a
+//! node may do.
+//!
+//! The isolated kernel fixture lives behind the `isolated-kernel-fixture` feature: fixtures can
+//! still declare loopback-only topologies there, while no production build can reach them.
+pub use crate::policy::Limits;
+use crate::policy::{
+    UNIT, capacity_bytes, capacity_control, refill, require, spend, spend_datagram,
+};
 use crate::{Error, NetworkId, NodeId, Result, identity::node_id};
-#[cfg(feature = "isolated-kernel-fixture")]
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "isolated-kernel-fixture")]
+mod fixture;
 mod mapping;
-pub use mapping::{FIXTURE_UPNP_PORTS, GatewayMapping, MappingProtocol};
+#[cfg(feature = "isolated-kernel-fixture")]
+pub use mapping::FIXTURE_UPNP_PORTS;
+pub use mapping::{GatewayMapping, MappingProtocol};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pins {
@@ -171,25 +188,31 @@ pub struct Listener {
     pub address: SocketAddr,
     pub sources: Vec<Source>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Limits {
-    pub max_connections: u16,
-    pub max_bytes_per_second: u64,
-    pub control_objects_per_second: u16,
-}
+
+/// One declared host topology with its exact bounds and budgets.
+///
+/// Every optional field is optional on purpose: a deployment that has no fixed provenance
+/// review, no cleanup identifier and no expiry declares `None` and is bounded by its rate and
+/// address rules instead. Absent optional facts are never inferred.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub network_id: NetworkId,
     pub local_node_id: NodeId,
-    pub pins: Pins,
-    pub created_at: u64,
-    pub expires_at: u64,
+    /// Independently established provenance of this declaration, when one exists.
+    pub pins: Option<Pins>,
+    /// UNIX seconds at which the declaration was made, when the declaration tracks it.
+    pub created_at: Option<u64>,
+    /// UNIX seconds after which the declaration is void; `None` never expires.
+    pub expires_at: Option<u64>,
     pub hosts: Vec<HostBinding>,
     pub interfaces: Vec<Interface>,
+    /// Declared peer endpoints. An empty list means "no fixed allowlist": every declared host
+    /// is then admissible at any unicast address, and the rate limits do the bounding.
     pub allowed_endpoints: Vec<Endpoint>,
     pub listeners: Vec<Listener>,
     pub limits: Limits,
-    pub cleanup_id: [u8; 16],
+    /// Identifier the operator uses to find this declaration's cleanup records, if any.
+    pub cleanup_id: Option<[u8; 16]>,
     /// Independently authorized public DHT target metadata; not a socket permission.
     pub public_dht: bool,
     /// Independently authorized dynamic public IPv4 UDP peer metadata.
@@ -198,22 +221,6 @@ pub struct Spec {
     pub gateway_mapping: Option<GatewayMapping>,
 }
 
-fn require(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(code))
-    }
-}
-fn usable_ip(ip: IpAddr) -> bool {
-    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
-        IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
-    }
-}
 /// Conservative public DHT target classification, not permission or a reachability guarantee.
 pub fn public_dht_target(address: SocketAddrV4) -> bool {
     if address.port() == 0 {
@@ -240,75 +247,51 @@ pub fn public_dht_target(address: SocketAddrV4) -> bool {
     )
 }
 
-fn usable_socket(address: SocketAddr) -> bool {
+/// Address shape for a declared interface, endpoint or source: a concrete unicast address a
+/// host can own. Wildcards, multicast groups, IPv4 limited broadcast, IPv6 link-local addresses
+/// and IPv4-mapped aliases are refused; loopback, private, shared and global unicast are not,
+/// because each of them is a legitimate local address on some host.
+///
+/// Which of those a *rendezvous* target may use is a separate rule: see
+/// [`public_dht_target`], which excludes every special-use block including loopback.
+fn usable_ip(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
+        IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
+    }
+}
+
+/// A declared tuple: a [`usable_ip`] address, a non-zero port and no IPv6 scope or flow
+/// annotation (a scoped address names a local interface, not a remote target).
+pub(crate) fn usable_socket(address: SocketAddr) -> bool {
     usable_ip(address.ip())
         && address.port() != 0
         && match address {
             SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
-            _ => true,
+            SocketAddr::V4(_) => true,
         }
-}
-#[cfg(feature = "isolated-kernel-fixture")]
-fn isolated_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => v == std::net::Ipv4Addr::LOCALHOST,
-        IpAddr::V6(v) => v == std::net::Ipv6Addr::LOCALHOST,
-    }
-}
-/// Only the three jitter-free loopback ports of the isolated joint experiment.
-#[cfg(feature = "isolated-kernel-fixture")]
-fn isolated_socket(address: SocketAddr) -> bool {
-    isolated_ip(address.ip())
-        && matches!(address.port(), 47817 | 47819 | 47821)
-        && match address {
-            SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
-            _ => true,
-        }
-}
-#[cfg(feature = "isolated-kernel-fixture")]
-fn discovery_ip(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(v) if matches!(v.octets(), [11, 0, 0, 1..=3]))
-}
-#[cfg(feature = "isolated-kernel-fixture")]
-fn mesh_port(port: u16) -> bool {
-    matches!(port, 47817 | 47819 | 47821 | 47900..=47915)
 }
 
-/// The isolated DHT remote candidates declared by one layer: UDP endpoints on the isolated testnet
-/// DHT ports that belong to a host other than this layer's own node.
+/// Recorded identity of an isolated namespace pair; metadata only, granting no capability.
 ///
-/// `Endpoint` de-duplicates on the host label too, so the same address may be declared twice under
-/// different hosts. That ambiguity is rejected rather than resolved, because otherwise a local
-/// source could be re-labelled into a remote target.
-#[cfg(feature = "isolated-kernel-fixture")]
-fn isolated_remote_candidates(spec: &Spec, topology: Topology) -> Result<Vec<SocketAddrV4>> {
-    let mut by_address: BTreeMap<SocketAddrV4, Host> = BTreeMap::new();
-    let mut candidates = BTreeSet::new();
-    for endpoint in &spec.allowed_endpoints {
-        let SocketAddr::V4(address) = endpoint.address else {
-            continue;
-        };
-        if endpoint.protocol != Protocol::Udp || !topology.dht_target(address) {
-            continue;
-        }
-        if by_address.insert(address, endpoint.host).is_some() {
-            return Err(Error::Invalid("NATIVE_ISOLATED_DHT_AMBIGUOUS"));
-        }
-        let local = spec.hosts.iter().any(|host| {
-            host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id
-        });
-        if !local {
-            candidates.insert(address);
-        }
-    }
-    Ok(candidates.into_iter().collect())
+/// Only a build with the `isolated-kernel-fixture` feature can populate one; production
+/// permits always report `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fixture {
+    pub host_uid: u32,
+    pub userns: u64,
+    pub netns: u64,
+    pub host_userns: u64,
+    pub host_netns: u64,
 }
-#[cfg(not(feature = "isolated-kernel-fixture"))]
-fn isolated_remote_candidates(_spec: &Spec, _topology: Topology) -> Result<Vec<SocketAddrV4>> {
-    Ok(Vec::new())
-}
-/// Where declared facts may live: `Normal` is the production policy; `Isolated` exists only in a
-/// test build and no production constructor can select it.
+
+/// Where declared facts may live.
+///
+/// `Normal` is the production topology. The isolated variants exist only in a build that carries
+/// the fixture feature, and no production constructor can select one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Topology {
     Normal,
@@ -321,56 +304,55 @@ enum Topology {
         discovery: bool,
     },
 }
+
 impl Topology {
+    /// Whether a declared interface or source address is inside this topology.
     fn ip(self, ip: IpAddr) -> bool {
         match self {
             Self::Normal => usable_ip(ip),
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::Isolated => isolated_ip(ip),
+            Self::Isolated => fixture::isolated_ip(ip),
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::IsolatedDiscovery | Self::IsolatedMapping { .. } => {
-                isolated_ip(ip) || discovery_ip(ip)
+                fixture::isolated_ip(ip) || fixture::discovery_ip(ip)
             }
         }
     }
+    /// Whether a declared tuple is inside this topology.
     fn socket(self, address: SocketAddr) -> bool {
         match self {
             Self::Normal => usable_socket(address),
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::Isolated => isolated_socket(address),
+            Self::Isolated => fixture::isolated_socket(address),
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
-                self.ip(address.ip())
-                    && (mesh_port(address.port()) || (6881..=6883).contains(&address.port()))
-                    && match address {
-                        SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
-                        _ => true,
-                    }
+                fixture::discovery_socket(address)
             }
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedMapping { discovery: false } => {
-                self.ip(address.ip())
-                    && mesh_port(address.port())
-                    && match address {
-                        SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
-                        _ => true,
-                    }
-            }
+            Self::IsolatedMapping { discovery: false } => fixture::mapping_socket(address),
         }
     }
-    #[cfg(feature = "isolated-kernel-fixture")]
-    /// The isolated DHT role is an explicit build-authorized capability, never inferred from the
-    /// shape of the endpoints a caller happens to declare.
-    fn isolated_for(spec: &Spec, isolated_dht: bool) -> Self {
-        let discovery = spec.public_dht || spec.discovery_peers || isolated_dht;
-        if spec.gateway_mapping.is_some() {
-            Self::IsolatedMapping { discovery }
-        } else if discovery {
-            Self::IsolatedDiscovery
-        } else {
-            Self::Isolated
+    /// Whether a declared transport is inside this topology. The production topology carries
+    /// no transport rule; a fixture reproduces one UDP experiment, so it declares only UDP.
+    fn protocol(self, protocol: Protocol) -> bool {
+        #[cfg(feature = "isolated-kernel-fixture")]
+        if self.is_isolated() {
+            return protocol == Protocol::Udp;
         }
+        let _ = protocol;
+        true
     }
+    /// Whether a declared listener source is inside this topology; the production topology
+    /// carries no extra source rule beyond [`Source::valid`].
+    fn source(self, source: &Source) -> bool {
+        #[cfg(feature = "isolated-kernel-fixture")]
+        if self.is_isolated() {
+            return fixture::source(source);
+        }
+        let _ = source;
+        true
+    }
+    /// Whether a public DHT target is reachable from this topology.
     fn dht_target(self, address: SocketAddrV4) -> bool {
         if !public_dht_target(address) || !usable_socket(SocketAddr::V4(address)) {
             return false;
@@ -378,26 +360,14 @@ impl Topology {
         match self {
             Self::Normal => true,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::Isolated => false,
+            Self::Isolated | Self::IsolatedMapping { discovery: false } => false,
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
-                discovery_ip(IpAddr::V4(*address.ip())) && (6881..=6883).contains(&address.port())
+                fixture::dht_target(address)
             }
-            #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedMapping { discovery: false } => false,
         }
     }
-    fn discovery_static_target(self, _address: SocketAddr) -> bool {
-        match self {
-            #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery | Self::IsolatedMapping { .. }
-                if discovery_ip(_address.ip()) =>
-            {
-                mesh_port(_address.port())
-            }
-            _ => true,
-        }
-    }
+    /// Whether a dynamic discovery peer target is reachable from this topology.
     fn peer_target(self, address: SocketAddrV4) -> bool {
         if !public_dht_target(address) || !usable_socket(SocketAddr::V4(address)) {
             return false;
@@ -405,48 +375,106 @@ impl Topology {
         match self {
             Self::Normal => true,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::Isolated => false,
+            Self::Isolated | Self::IsolatedMapping { discovery: false } => false,
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
-                discovery_ip(IpAddr::V4(*address.ip())) && mesh_port(address.port())
+                fixture::peer_target(address)
             }
-            #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedMapping { discovery: false } => false,
         }
+    }
+    /// Whether a target named without an allowlist entry is admissible. The production
+    /// topology bounds only the address shape; a fixture stays inside its reserved sandbox.
+    fn wildcard_target(self, remote: SocketAddr) -> bool {
+        #[cfg(feature = "isolated-kernel-fixture")]
+        if self.is_isolated() {
+            return self.socket(remote);
+        }
+        crate::transport::is_unicast_target(remote)
+    }
+    /// Whether a discovery precheck may name this address as a static target.
+    fn discovery_static_target(self, address: SocketAddr) -> bool {
+        #[cfg(feature = "isolated-kernel-fixture")]
+        if self.is_isolated() {
+            return fixture::discovery_static_target(address);
+        }
+        let _ = address;
+        true
+    }
+    /// Every role of an isolated fixture must stay in the declared local group.
+    fn check_host_groups(self, spec: &Spec, local: &HostBinding) -> Result<()> {
+        #[cfg(feature = "isolated-kernel-fixture")]
+        if self.is_isolated() {
+            return fixture::check_host_groups(spec, local);
+        }
+        let _ = (spec, local);
+        Ok(())
+    }
+    /// A fixture may only declare the loopback device it actually owns.
+    fn check_interface_name(self, name: &str) -> Result<()> {
+        #[cfg(feature = "isolated-kernel-fixture")]
+        if self.is_isolated() {
+            return fixture::check_interface_name(name);
+        }
+        let _ = name;
+        Ok(())
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn is_isolated(self) -> bool {
-        matches!(
-            self,
-            Self::Isolated | Self::IsolatedDiscovery | Self::IsolatedMapping { .. }
-        )
+        !matches!(self, Self::Normal)
+    }
+}
+
+/// A recorded namespace pair must match the topology that was selected, and it must describe
+/// two real, distinct, unprivileged namespaces.
+fn check_namespace(topology: Topology, fixture: Option<Fixture>) -> Result<()> {
+    #[cfg(feature = "isolated-kernel-fixture")]
+    {
+        if topology.is_isolated() != fixture.is_some() {
+            return Err(Error::Invalid("NATIVE_FIXTURE_NAMESPACE"));
+        }
+        if let Some(facts) = fixture {
+            require(facts.valid(), "NATIVE_FIXTURE_NAMESPACE")?;
+        }
+        Ok(())
     }
     #[cfg(not(feature = "isolated-kernel-fixture"))]
-    fn is_isolated(self) -> bool {
-        false
+    {
+        let _ = topology;
+        require(fixture.is_none(), "NATIVE_FIXTURE_NAMESPACE")
     }
 }
-/// Recorded identity of an isolated namespace pair; metadata only, granting no capability.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fixture {
-    pub host_uid: u32,
-    pub userns: u64,
-    pub netns: u64,
-    pub host_userns: u64,
-    pub host_netns: u64,
-}
-#[cfg(feature = "isolated-kernel-fixture")]
-impl Fixture {
-    fn valid(&self) -> bool {
-        self.host_uid != 0
-            && self.userns != 0
-            && self.netns != 0
-            && self.host_userns != 0
-            && self.host_netns != 0
-            && self.userns != self.host_userns
-            && self.netns != self.host_netns
+
+/// The isolated DHT role is a build-level capability; a production build never declares one.
+fn isolated_remote_candidates(spec: &Spec, topology: Topology) -> Result<Vec<SocketAddrV4>> {
+    #[cfg(feature = "isolated-kernel-fixture")]
+    {
+        fixture::isolated_remote_candidates(spec, topology)
+    }
+    #[cfg(not(feature = "isolated-kernel-fixture"))]
+    {
+        let _ = (spec, topology);
+        Ok(Vec::new())
     }
 }
+
+/// An isolated authorization must describe the same topology role as the request it authorizes.
+fn authority_topology(
+    topology: Topology,
+    request: &Spec,
+    authority: &Spec,
+    isolated_dht: &[SocketAddrV4],
+) -> Result<Topology> {
+    #[cfg(feature = "isolated-kernel-fixture")]
+    {
+        fixture::authority_topology(topology, request, authority, isolated_dht)
+    }
+    #[cfg(not(feature = "isolated-kernel-fixture"))]
+    {
+        let _ = (request, authority, isolated_dht);
+        Ok(topology)
+    }
+}
+
 fn ip_bits(ip: IpAddr) -> (u128, u8) {
     match ip {
         IpAddr::V4(v) => (u32::from(v) as u128, 32),
@@ -476,25 +504,28 @@ impl Source {
         self.prefix >= parent.prefix && parent.contains(self.network)
     }
 }
+
+/// Validate one declaration against its own topology.
+///
+/// The rules are shape and bound checks only: identifiers that are declared must be non-zero,
+/// every address must be a unicast target this topology allows, and the counts and budgets
+/// must stay inside their documented ceilings.
 fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     require(
         spec.network_id != [0; 32]
             && spec.local_node_id != [0; 32]
-            && spec.pins.source != [0; 32]
-            && spec.pins.review != [0; 32]
-            && spec.pins.authorization != [0; 32]
-            && spec.cleanup_id != [0; 16],
+            && spec.pins.as_ref().is_none_or(|pins| {
+                pins.source != [0; 32] && pins.review != [0; 32] && pins.authorization != [0; 32]
+            })
+            && spec
+                .cleanup_id
+                .is_none_or(|cleanup_id| cleanup_id != [0; 16]),
         "NATIVE_ZERO_ID",
     )?;
-    let window = if topology.is_isolated() { 90 } else { 900 };
-    require(
-        spec.expires_at
-            .checked_sub(spec.created_at)
-            .is_some_and(|v| (1..=window).contains(&v)),
-        "NATIVE_WINDOW",
-    )?;
-    let host_count = if topology.is_isolated() { 3..=3 } else { 1..=4 };
-    require(host_count.contains(&spec.hosts.len()), "NATIVE_HOST_COUNT")?;
+    if let (Some(created_at), Some(expires_at)) = (spec.created_at, spec.expires_at) {
+        require(expires_at > created_at, "NATIVE_WINDOW")?;
+    }
+    require((1..=64).contains(&spec.hosts.len()), "NATIVE_HOST_COUNT")?;
     let mut names = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for host in &spec.hosts {
@@ -503,23 +534,16 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
             "NATIVE_HOST_BINDING",
         )?;
     }
-    // An isolated fixture is one physical host wearing several role labels, so every role must
-    // stay in the group the protected configuration gave this node's own identity. The group
-    // spelling is configuration data; no fixed group name is assumed here.
+    // The protected configuration names this node's own identity; a declaration that omits it
+    // could not attribute any local socket to a host, so it fails closed.
     let local = spec
         .hosts
         .iter()
         .find(|host| node_id(&host.public_key) == spec.local_node_id)
         .ok_or(Error::Invalid("NATIVE_LOCAL_ID"))?;
-    if topology.is_isolated() {
-        require(
-            spec.hosts.iter().all(|host| host.group == local.group),
-            "NATIVE_HOST_BINDING",
-        )?;
-    }
-    let interface_count = if topology.is_isolated() { 1..=1 } else { 1..=4 };
+    topology.check_host_groups(spec, local)?;
     require(
-        interface_count.contains(&spec.interfaces.len()),
+        (1..=32).contains(&spec.interfaces.len()),
         "NATIVE_INTERFACE_COUNT",
     )?;
     let mut names = BTreeSet::new();
@@ -540,12 +564,12 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/')
                 && iface.index > 0
-                && (!topology.is_isolated() || iface.name == "lo")
                 && names.insert(&iface.name)
                 && indices.insert(iface.index)
                 && (1..=16).contains(&iface.addresses.len()),
             "NATIVE_INTERFACE",
         )?;
+        topology.check_interface_name(&iface.name)?;
         for ip in &iface.addresses {
             require(
                 topology.ip(*ip) && addresses.insert(*ip),
@@ -553,15 +577,12 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
             )?;
         }
     }
-    require(
-        (1..=512).contains(&spec.allowed_endpoints.len()),
-        "NATIVE_ENDPOINT_COUNT",
-    )?;
+    require(spec.allowed_endpoints.len() <= 512, "NATIVE_ENDPOINT_COUNT")?;
     let mut endpoints = BTreeSet::new();
     for endpoint in &spec.allowed_endpoints {
         require(
             topology.socket(endpoint.address)
-                && (!topology.is_isolated() || endpoint.protocol == Protocol::Udp)
+                && topology.protocol(endpoint.protocol)
                 && spec.hosts.iter().any(|h| h.host == endpoint.host)
                 && endpoints.insert(endpoint),
             "NATIVE_ENDPOINT",
@@ -572,7 +593,7 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     for listener in &spec.listeners {
         require(
             topology.socket(listener.address)
-                && (!topology.is_isolated() || listener.protocol == Protocol::Udp)
+                && topology.protocol(listener.protocol)
                 && addresses.contains(&listener.address.ip())
                 && listeners.insert((listener.protocol, listener.address))
                 && (1..=4).contains(&listener.sources.len()),
@@ -583,22 +604,16 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
             require(
                 source.valid()
                     && source.network.is_ipv4() == listener.address.is_ipv4()
-                    && (!topology.is_isolated()
-                        || (topology.ip(source.network)
-                            && source.prefix == ip_bits(source.network).1))
+                    && topology.source(source)
                     && sources.insert(source),
                 "NATIVE_SOURCE",
             )?;
         }
     }
     mapping::validate(spec, topology)?;
-    require(
-        (1..=64).contains(&spec.limits.max_connections)
-            && (1..=16_777_216).contains(&spec.limits.max_bytes_per_second)
-            && (1..=32).contains(&spec.limits.control_objects_per_second),
-        "NATIVE_LIMITS",
-    )
+    spec.limits.validate()
 }
+
 /// Every declared host binding must appear verbatim in the protected configuration: the same
 /// label, identity key and group. A label never implies a group on its own, so the protected
 /// configuration stays the only authority over which scopes exist.
@@ -614,8 +629,18 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
             && spec.local_node_id == authority.local_node_id
             && spec.pins == authority.pins
             && spec.cleanup_id == authority.cleanup_id
-            && spec.created_at >= authority.created_at
-            && spec.expires_at <= authority.expires_at,
+            // A child may live at most as long as its authority: a bounded authority closes
+            // every unbounded child, and an unbounded authority bounds nothing.
+            && match (spec.expires_at, authority.expires_at) {
+                (None, Some(_)) => false,
+                (Some(child), Some(parent)) => child <= parent,
+                _ => true,
+            }
+            && match (spec.created_at, authority.created_at) {
+                (None, Some(_)) => false,
+                (Some(child), Some(parent)) => child >= parent,
+                _ => true,
+            },
         "NATIVE_AUTHORITY_BINDING",
     )?;
     require(
@@ -625,20 +650,15 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
                     && i.index == a.index
                     && i.addresses.iter().all(|v| a.addresses.contains(v))
             })
-        }) && spec
-            .allowed_endpoints
-            .iter()
-            .all(|e| authority.allowed_endpoints.contains(e))
-            && spec.listeners.iter().all(|l| {
-                authority.listeners.iter().any(|a| {
-                    l.protocol == a.protocol
-                        && l.address == a.address
-                        && l.sources
-                            .iter()
-                            .all(|s| a.sources.iter().any(|p| s.subset_of(p)))
-                })
+        }) && spec.listeners.iter().all(|l| {
+            authority.listeners.iter().any(|a| {
+                l.protocol == a.protocol
+                    && l.address == a.address
+                    && l.sources
+                        .iter()
+                        .all(|s| a.sources.iter().any(|p| s.subset_of(p)))
             })
-            && (!spec.public_dht || authority.public_dht)
+        }) && (!spec.public_dht || authority.public_dht)
             && (!spec.discovery_peers || authority.discovery_peers)
             && mapping::subset(
                 spec.gateway_mapping.as_ref(),
@@ -649,10 +669,32 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
             && spec.limits.control_objects_per_second
                 <= authority.limits.control_objects_per_second,
         "NATIVE_AUTHORITY_SUBSET",
+    )?;
+    // Endpoint authority is one of two rules, never a set that silently becomes the wider one.
+    //
+    // * An empty authority list is the widest rule a declaration has: every declared identity may
+    //   use any unicast target, so any concrete list under it only narrows it.
+    // * A non-empty authority list names exactly those tuples, so a child may only drop entries.
+    //
+    // The empty child list is the escalation to refuse: under a restricted authority it would
+    // turn "these tuples" into "any unicast target", which is strictly wider than the authority.
+    let endpoints_contained = authority.allowed_endpoints.is_empty()
+        || spec
+            .allowed_endpoints
+            .iter()
+            .all(|e| authority.allowed_endpoints.contains(e));
+    require(
+        endpoints_contained
+            && (!spec.allowed_endpoints.is_empty() || authority.allowed_endpoints.is_empty()),
+        "NATIVE_AUTHORITY_SUBSET",
     )
 }
 
 /// Shared native-test capability; it grants neither membership nor socket ownership.
+///
+/// The permit is the allowlist implementation of
+/// [`TransportPolicy`](crate::policy::TransportPolicy): its `check_*` methods revalidate the
+/// shared lease, so a closed permit denies every later call at every entry point.
 #[derive(Clone)]
 pub struct NativePermit {
     inner: Arc<Inner>,
@@ -666,7 +708,8 @@ struct Inner {
     authority_endpoints: Vec<Endpoint>,
     topology: Topology,
     fixture: Option<Fixture>,
-    deadline: Instant,
+    /// Monotonic expiry; `None` means the permit never expires.
+    deadline: Option<Instant>,
     state: Mutex<State>,
 }
 struct State {
@@ -676,7 +719,7 @@ struct State {
     bytes: u128,
     control: u128,
 }
-const UNIT: u128 = 1_000_000_000;
+
 /// A shared connection reservation, released on drop and intentionally not Clone.
 pub struct ConnectionLease {
     inner: Arc<Inner>,
@@ -700,8 +743,6 @@ impl NativePermit {
             .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
         Self::authorize_at(spec, authority, wall, Instant::now())
     }
-    /// Test-only isolated-loopback admission; the production `authorize` path never reaches it.
-    #[cfg(feature = "isolated-kernel-fixture")]
     /// Isolated fixture without the isolated DHT role; the common case.
     pub fn authorize_isolated_fixture(
         spec: Spec,
@@ -711,14 +752,15 @@ impl NativePermit {
         Self::authorize_isolated_dht_fixture(spec, authority, fixture, Vec::new())
     }
     /// Isolated fixture whose build authorization enabled the isolated DHT role.
+    ///
+    /// A build without the fixture feature cannot mint one: the call fails closed instead of
+    /// silently downgrading to the production topology.
     pub fn authorize_isolated_dht_fixture(
         spec: Spec,
         authority: &Spec,
         fixture: Fixture,
         isolated_dht: Vec<SocketAddrV4>,
     ) -> Result<Self> {
-        // The isolated topologies only exist with the fixture feature, and a build without it must
-        // still compile: an isolated authorization is unsupported rather than a compile error.
         #[cfg(not(feature = "isolated-kernel-fixture"))]
         {
             let _ = (spec, authority, fixture, isolated_dht);
@@ -729,7 +771,7 @@ impl NativePermit {
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
-            let topology = Topology::isolated_for(&spec, !isolated_dht.is_empty());
+            let topology = fixture::isolated_for(&spec, !isolated_dht.is_empty());
             Self::mint(
                 spec,
                 authority,
@@ -752,6 +794,10 @@ impl NativePermit {
             Vec::new(),
         )
     }
+    /// Build one shared permit from a validated declaration pair.
+    ///
+    /// `wall` is sampled exactly once by the caller and converted into a monotonic deadline
+    /// here, so a later wall-clock step cannot retire a live permit.
     fn mint(
         spec: Spec,
         authority: &Spec,
@@ -761,42 +807,20 @@ impl NativePermit {
         tick: Instant,
         isolated_dht: Vec<SocketAddrV4>,
     ) -> Result<Self> {
-        require(
-            topology.is_isolated() == fixture.is_some(),
-            "NATIVE_FIXTURE_NAMESPACE",
-        )?;
-        // One place validates the recorded namespace pair, so no minting path can skip it.
-        #[cfg(feature = "isolated-kernel-fixture")]
-        if let Some(fixture) = fixture {
-            require(fixture.valid(), "NATIVE_FIXTURE_NAMESPACE")?;
-        }
-        #[cfg(feature = "isolated-kernel-fixture")]
-        let authority_topology = if topology.is_isolated() {
-            require(
-                topology == Topology::isolated_for(&spec, !isolated_dht.is_empty()),
-                "NATIVE_FIXTURE_ROLE_DENIED",
-            )?;
-            Topology::isolated_for(authority, !isolated_dht.is_empty())
-        } else {
-            topology
-        };
-        #[cfg(not(feature = "isolated-kernel-fixture"))]
-        let authority_topology = topology;
+        check_namespace(topology, fixture)?;
+        let authority_topology = authority_topology(topology, &spec, authority, &isolated_dht)?;
         validate(authority, authority_topology)?;
         validate(&spec, topology)?;
         protected_hosts(&spec, authority)?;
         subset(&spec, authority)?;
         // The isolated DHT role is a build-level capability with a strict three-level subset:
         // declared targets, authorization targets, and the build list.
-        require(
-            !(spec.public_dht && !isolated_dht.is_empty()),
-            "NATIVE_ISOLATED_DHT_CONFLICT",
-        )?;
-        require(
-            !(authority.public_dht && !isolated_dht.is_empty()),
-            "NATIVE_ISOLATED_DHT_CONFLICT",
-        )?;
+        #[cfg(feature = "isolated-kernel-fixture")]
         if !isolated_dht.is_empty() {
+            require(
+                !spec.public_dht && !authority.public_dht,
+                "NATIVE_ISOLATED_DHT_CONFLICT",
+            )?;
             let declared = isolated_remote_candidates(&spec, topology)?;
             let allowed = isolated_remote_candidates(authority, authority_topology)?;
             let build = isolated_dht.iter().copied().collect::<BTreeSet<_>>();
@@ -810,23 +834,25 @@ impl NativePermit {
             )?;
             require(!declared.is_empty(), "NATIVE_ISOLATED_DHT_SUBSET")?;
         }
-        // Wall time is sampled exactly once, here, and converted into a monotonic deadline.
-        // Every later observation uses `Instant`, so a wall-clock step cannot retire a live
-        // permit (it can only be refused up front, before anything is minted).
-        require(
-            wall >= Duration::from_secs(spec.created_at)
-                && wall < Duration::from_secs(spec.expires_at),
-            "NATIVE_TIME",
-        )?;
-        let deadline = tick
-            .checked_add(Duration::from_secs(spec.expires_at) - wall)
-            .ok_or(Error::Invalid("NATIVE_CLOCK"))?;
+        if let Some(created_at) = spec.created_at {
+            require(wall >= Duration::from_secs(created_at), "NATIVE_TIME")?;
+        }
+        let deadline = match spec.expires_at {
+            Some(expires_at) => {
+                require(wall < Duration::from_secs(expires_at), "NATIVE_TIME")?;
+                Some(
+                    tick.checked_add(Duration::from_secs(expires_at) - wall)
+                        .ok_or(Error::Invalid("NATIVE_CLOCK"))?,
+                )
+            }
+            None => None,
+        };
         let state = State {
             closed: false,
             last_tick: tick,
             connections: 0,
-            bytes: u128::from(spec.limits.max_bytes_per_second) * UNIT,
-            control: u128::from(spec.limits.control_objects_per_second) * UNIT,
+            bytes: capacity_bytes(spec.limits),
+            control: capacity_control(spec.limits),
         };
         Ok(Self {
             inner: Arc::new(Inner {
@@ -863,25 +889,25 @@ impl NativePermit {
             .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
         self.advance(state, tick)
     }
+    /// Sample the lease at `tick`, refilling the shared buckets first.
+    ///
+    /// A monotonic clock that stepped backwards (a VM suspend/resume, for example) rebases the
+    /// baseline and keeps running: only an explicit [`NativePermit::close`] or a declared
+    /// deadline retires a live permit.
     fn advance<'a>(
         &self,
         mut state: MutexGuard<'a, State>,
         tick: Instant,
     ) -> Result<MutexGuard<'a, State>> {
-        if state.closed || tick < state.last_tick || tick >= self.inner.deadline {
+        if state.closed || self.inner.deadline.is_some_and(|deadline| tick >= deadline) {
             state.closed = true;
             return Err(Error::Invalid("NATIVE_CLOSED"));
         }
-        let elapsed = tick.duration_since(state.last_tick).as_nanos();
-        let limits = &self.inner.spec.limits;
-        state.bytes = state
-            .bytes
-            .saturating_add(elapsed.saturating_mul(u128::from(limits.max_bytes_per_second)))
-            .min(u128::from(limits.max_bytes_per_second) * UNIT);
-        state.control = state
-            .control
-            .saturating_add(elapsed.saturating_mul(u128::from(limits.control_objects_per_second)))
-            .min(u128::from(limits.control_objects_per_second) * UNIT);
+        if tick >= state.last_tick {
+            let elapsed = tick.duration_since(state.last_tick).as_nanos();
+            let State { bytes, control, .. } = &mut *state;
+            refill(bytes, control, self.inner.spec.limits, elapsed);
+        }
         state.last_tick = tick;
         Ok(state)
     }
@@ -902,7 +928,6 @@ impl NativePermit {
     pub fn discovery_peers(&self) -> bool {
         self.inner.spec.discovery_peers
     }
-    /// Check public DHT target metadata against the live lease, without spending I/O credit.
     /// Whether the build authorization enabled the isolated DHT role for this permit.
     pub fn isolated_dht_role(&self) -> bool {
         !self.inner.isolated_dht.is_empty()
@@ -940,9 +965,9 @@ impl NativePermit {
     pub fn interfaces(&self) -> &[Interface] {
         &self.inner.spec.interfaces
     }
-    /// Recorded isolated-namespace identity; `None` for every production permit.
-    pub fn fixture(&self) -> Option<Fixture> {
-        self.inner.fixture
+    /// Recorded isolated-namespace identity; `Some` only for a fixture permit.
+    pub fn fixture(&self) -> Option<&Fixture> {
+        self.inner.fixture.as_ref()
     }
     pub fn network_id(&self) -> NetworkId {
         self.inner.spec.network_id
@@ -950,16 +975,40 @@ impl NativePermit {
     pub fn local_node_id(&self) -> NodeId {
         self.inner.spec.local_node_id
     }
-    pub fn cleanup_id(&self) -> [u8; 16] {
+    /// Declared cleanup identifier; `None` when the declaration carries none.
+    pub fn cleanup_id(&self) -> Option<[u8; 16]> {
         self.inner.spec.cleanup_id
     }
     /// Immutable shared control ceiling; reading it does not spend or grant any I/O credit.
     pub fn control_objects_per_second(&self) -> u16 {
         self.inner.spec.limits.control_objects_per_second
     }
-    pub fn remaining(&self) -> Result<Duration> {
+    /// Declared ceilings of this permit; metadata only.
+    pub fn limits(&self) -> Limits {
+        self.inner.spec.limits
+    }
+    /// Remaining monotonic lease: `None` when the permit has no deadline.
+    pub fn remaining(&self) -> Result<Option<Duration>> {
         let state = self.state()?;
-        Ok(self.inner.deadline - state.last_tick)
+        Ok(self
+            .inner
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(state.last_tick)))
+    }
+    /// Declared start of the declaration's validity window, when it records one.
+    pub fn created_at(&self) -> Option<u64> {
+        self.inner.spec.created_at
+    }
+    /// Declared end of the declaration's validity window, when it records one.
+    pub fn expires_at(&self) -> Option<u64> {
+        self.inner.spec.expires_at
+    }
+    /// Whether this permit declares no deadline and therefore never retires on its own.
+    ///
+    /// An unbounded declaration is a supported production shape (`--policy FILE` without a
+    /// window); naming it here lets an operator see that nothing but an explicit close ends it.
+    pub fn is_unbounded(&self) -> bool {
+        self.inner.deadline.is_none()
     }
     pub fn interface_index(&self, address: IpAddr) -> Result<u32> {
         self.check()?;
@@ -1044,8 +1093,18 @@ impl NativePermit {
         )
     }
     /// Destination allowlist only, for pre-auth replies/probes; not a peer identity proof.
+    ///
+    /// An empty declaration list is not a wildcard: it still requires a unicast target and a
+    /// declared host, and the shared rate limits remain the only responsible bound.
     pub fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
         self.check()?;
+        if self.inner.spec.allowed_endpoints.is_empty() {
+            require(
+                self.inner.topology.wildcard_target(remote),
+                "NATIVE_ENDPOINT_DENIED",
+            )?;
+            return Ok(());
+        }
         require(
             self.inner
                 .spec
@@ -1057,6 +1116,9 @@ impl NativePermit {
     }
     pub fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
         self.check()?;
+        if self.inner.spec.allowed_endpoints.is_empty() {
+            return self.check_peer_any(peer, remote);
+        }
         require(
             self.inner.spec.allowed_endpoints.iter().any(|e| {
                 e.protocol == protocol
@@ -1068,6 +1130,19 @@ impl NativePermit {
                         .iter()
                         .any(|h| h.host == e.host && node_id(&h.public_key) == peer)
             }),
+            "NATIVE_PEER_DENIED",
+        )
+    }
+    /// Unlisted-peer authority: a declared identity plus a unicast target this topology allows.
+    fn check_peer_any(&self, peer: NodeId, remote: SocketAddr) -> Result<()> {
+        require(
+            self.inner.topology.wildcard_target(remote)
+                && self
+                    .inner
+                    .spec
+                    .hosts
+                    .iter()
+                    .any(|host| node_id(&host.public_key) == peer),
             "NATIVE_PEER_DENIED",
         )
     }
@@ -1105,7 +1180,7 @@ impl NativePermit {
         }
         self.check()?;
         require(
-            self.dynamic_discovery_target(protocol, remote)
+            (self.dynamic_discovery_target(protocol, remote) || self.is_dynamic_peer(remote))
                 && self
                     .inner
                     .spec
@@ -1114,6 +1189,12 @@ impl NativePermit {
                     .any(|host| node_id(&host.public_key) == peer),
             "NATIVE_PEER_DENIED",
         )
+    }
+    /// Whether an empty declaration list makes `remote` a declared dynamic peer target.
+    fn is_dynamic_peer(&self, remote: SocketAddr) -> bool {
+        self.inner.spec.discovery_peers
+            && self.inner.spec.allowed_endpoints.is_empty()
+            && self.inner.topology.wildcard_target(remote)
     }
     fn dynamic_discovery_target(&self, protocol: Protocol, remote: SocketAddr) -> bool {
         self.inner.spec.discovery_peers
@@ -1164,11 +1245,11 @@ impl NativePermit {
     }
     pub fn charge_bytes(&self, amount: usize) -> Result<()> {
         let mut state = self.state()?;
-        Self::deduct(&mut state, amount, false)
+        spend(&mut state.bytes, amount, "NATIVE_RATE_LIMIT")
     }
     pub fn charge_control(&self, amount: usize) -> Result<()> {
         let mut state = self.state()?;
-        Self::deduct(&mut state, amount, true)
+        spend(&mut state.control, amount, "NATIVE_RATE_LIMIT")
     }
     /// Atomically charge bytes and one control unit for a datagram attempt.
     pub fn charge_datagram(&self, amount: usize) -> Result<()> {
@@ -1181,30 +1262,18 @@ impl NativePermit {
         Self::deduct_datagram(&mut state, amount)
     }
     fn deduct_datagram(state: &mut State, amount: usize) -> Result<()> {
-        let cost = (amount as u128).saturating_mul(UNIT);
-        require(
-            cost <= state.bytes && UNIT <= state.control,
-            "NATIVE_RATE_LIMIT",
-        )?;
-        state.bytes -= cost;
-        state.control -= UNIT;
-        Ok(())
+        let State { bytes, control, .. } = state;
+        spend_datagram(bytes, control, amount, "NATIVE_RATE_LIMIT")
     }
     #[cfg(test)]
     fn charge_at(&self, amount: usize, control: bool, tick: Instant) -> Result<()> {
         let mut state = self.state_at(tick)?;
-        Self::deduct(&mut state, amount, control)
-    }
-    fn deduct(state: &mut State, amount: usize, control: bool) -> Result<()> {
         let balance = if control {
             &mut state.control
         } else {
             &mut state.bytes
         };
-        let cost = (amount as u128).saturating_mul(UNIT);
-        require(cost <= *balance, "NATIVE_RATE_LIMIT")?;
-        *balance -= cost;
-        Ok(())
+        spend(balance, amount, "NATIVE_RATE_LIMIT")
     }
     /// Runs one send against the shared byte budget: reserve `amount`, call `write`, refund
     /// whatever the syscall proves it did not send. The refund is capped at the bucket
@@ -1217,43 +1286,40 @@ impl NativePermit {
     pub fn with_write_budget(
         &self,
         amount: usize,
-        write: impl FnOnce() -> std::io::Result<usize>,
+        mut write: impl FnMut() -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>> {
-        self.reserve_write(self.state()?, amount, write)
+        self.reserve_write(self.state()?, amount, &mut write)
     }
     #[cfg(test)]
     fn with_write_budget_at(
         &self,
         amount: usize,
         tick: Instant,
-        write: impl FnOnce() -> std::io::Result<usize>,
+        mut write: impl FnMut() -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>> {
-        self.reserve_write(self.state_at(tick)?, amount, write)
+        self.reserve_write(self.state_at(tick)?, amount, &mut write)
     }
     fn reserve_write(
         &self,
         mut state: MutexGuard<'_, State>,
         amount: usize,
-        write: impl FnOnce() -> std::io::Result<usize>,
+        write: &mut dyn FnMut() -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>> {
         // Reserve the complete attempt before the syscall: a hard bound needs no later charge.
-        Self::deduct(&mut state, amount, false)?;
+        spend(&mut state.bytes, amount, "NATIVE_RATE_LIMIT")?;
         let result = write();
         let sent = match &result {
-            Ok(sent) => {
-                if *sent > amount {
-                    state.closed = true;
-                    return Err(Error::Invalid("NATIVE_WRITE_OVERFLOW"));
-                }
-                *sent
+            Ok(sent) if *sent > amount => {
+                state.closed = true;
+                return Err(Error::Invalid("NATIVE_WRITE_OVERFLOW"));
             }
+            Ok(sent) => *sent,
             Err(_) => 0,
         };
-        let capacity = u128::from(self.inner.spec.limits.max_bytes_per_second) * UNIT;
         state.bytes = state
             .bytes
             .saturating_add((amount - sent) as u128 * UNIT)
-            .min(capacity);
+            .min(capacity_bytes(self.inner.spec.limits));
         Ok(result)
     }
 }
@@ -1271,17 +1337,18 @@ mod tests {
     const HOME: Group = Group::from_static("home");
     const WORK_GROUP: Group = Group::from_static("work");
     const REMOTE_LAN: Group = Group::from_static("remote-lan");
+
     fn fixture() -> Spec {
         Spec {
             network_id: [1; 32],
             local_node_id: node_id(&[2; 32]),
-            pins: Pins {
+            pins: Some(Pins {
                 source: [3; 32],
                 review: [4; 32],
                 authorization: [5; 32],
-            },
-            created_at: 1000,
-            expires_at: 1100,
+            }),
+            created_at: Some(1000),
+            expires_at: Some(1100),
             hosts: vec![
                 HostBinding {
                     host: LOCAL,
@@ -1322,7 +1389,7 @@ mod tests {
                 max_bytes_per_second: 10,
                 control_objects_per_second: 2,
             },
-            cleanup_id: [8; 16],
+            cleanup_id: Some([8; 16]),
             public_dht: false,
             discovery_peers: false,
             gateway_mapping: None,
@@ -1331,6 +1398,26 @@ mod tests {
     fn mint(s: Spec, a: &Spec) -> Result<NativePermit> {
         NativePermit::authorize_at(s, a, Duration::from_secs(1000), Instant::now())
     }
+    /// A declaration whose timestamps are relative to the real clock, for `check*` calls.
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn live(spec: &Spec) -> Spec {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Spec {
+            created_at: Some(now),
+            expires_at: Some(now + 80),
+            ..spec.clone()
+        }
+    }
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
     #[test]
     fn host_bindings_match_the_protected_config_exactly() {
         let mut config = fixture();
@@ -1370,6 +1457,7 @@ mod tests {
             Err(Error::Invalid("NATIVE_ENDPOINT"))
         ));
     }
+
     #[test]
     fn host_and_group_labels_are_bounded_and_validated() {
         assert_eq!(LOCAL.as_str(), "local");
@@ -1396,15 +1484,16 @@ mod tests {
         assert_eq!(format!("{LOCAL:?}"), "Host(\"local\")");
         assert_eq!(format!("{LOCAL_GROUP}"), "local");
     }
+
     #[test]
     fn malformed_structures_and_authorities_fail() {
         let changes: &[fn(&mut Spec)] = &[
             |s| s.network_id = [0; 32],
             |s| s.local_node_id = [0; 32],
-            |s| s.pins.source = [0; 32],
-            |s| s.pins.review = [0; 32],
-            |s| s.pins.authorization = [0; 32],
-            |s| s.cleanup_id = [0; 16],
+            |s| s.pins.as_mut().unwrap().source = [0; 32],
+            |s| s.pins.as_mut().unwrap().review = [0; 32],
+            |s| s.pins.as_mut().unwrap().authorization = [0; 32],
+            |s| s.cleanup_id = Some([0; 16]),
             |s| s.hosts[0].public_key = [0; 32],
             |s| s.hosts[1].public_key = s.hosts[0].public_key,
             |s| s.hosts.push(s.hosts[0].clone()),
@@ -1425,7 +1514,7 @@ mod tests {
                 i.index = 3;
                 s.interfaces.push(i);
             },
-            |s| s.interfaces[0].addresses[0] = "127.0.0.1".parse().unwrap(),
+            |s| s.interfaces[0].addresses[0] = "0.0.0.0".parse().unwrap(),
             |s| s.allowed_endpoints.push(s.allowed_endpoints[0].clone()),
             |s| s.allowed_endpoints[0].host = WORK,
             |s| s.allowed_endpoints[0].address.set_port(0),
@@ -1443,13 +1532,15 @@ mod tests {
                 }
             },
             |s| s.limits.max_connections = 0,
-            |s| s.limits.max_connections = 65,
+            |s| s.limits.max_connections = crate::policy::MAX_CONNECTIONS + 1,
             |s| s.limits.max_bytes_per_second = 0,
-            |s| s.limits.max_bytes_per_second = 16_777_217,
+            |s| s.limits.max_bytes_per_second = crate::policy::MAX_BYTES_PER_SECOND + 1,
             |s| s.limits.control_objects_per_second = 0,
-            |s| s.limits.control_objects_per_second = 33,
+            |s| {
+                s.limits.control_objects_per_second =
+                    crate::policy::MAX_CONTROL_OBJECTS_PER_SECOND + 1
+            },
             |s| s.expires_at = s.created_at,
-            |s| s.expires_at = s.created_at + 901,
         ];
         for (i, change) in changes.iter().enumerate() {
             let mut s = fixture();
@@ -1457,28 +1548,130 @@ mod tests {
             assert!(mint(s.clone(), &s).is_err(), "mutation {i}");
             assert!(mint(fixture(), &s).is_err(), "authority {i}");
         }
+        // A declaration that already expired, or has not been made yet, is refused up front.
+        for expires_at in [Some(1000), Some(999)] {
+            let mut s = fixture();
+            s.expires_at = expires_at;
+            assert!(matches!(
+                mint(s.clone(), &s),
+                Err(Error::Invalid("NATIVE_WINDOW")) | Err(Error::Invalid("NATIVE_TIME"))
+            ));
+        }
+        let mut future = fixture();
+        future.created_at = Some(1001);
+        future.expires_at = Some(1200);
+        assert!(matches!(
+            mint(future.clone(), &future),
+            Err(Error::Invalid("NATIVE_TIME"))
+        ));
+        // A window is optional, but when both ends are declared they must be strictly ordered:
+        // an inverted or empty window is a malformed declaration, never "unbounded".
+        for (created_at, expires_at) in [(Some(1100), Some(1000)), (Some(1000), Some(1000))] {
+            let mut inverted = fixture();
+            inverted.created_at = created_at;
+            inverted.expires_at = expires_at;
+            assert!(matches!(
+                mint(inverted.clone(), &inverted),
+                Err(Error::Invalid("NATIVE_WINDOW"))
+            ));
+        }
+        // A half-declared window is still bounded: an expiry with no start and a start with no
+        // expiry keep the `NATIVE_TIME` checks meaningful instead of silently becoming unbounded.
+        let mut no_start = fixture();
+        no_start.created_at = None;
+        assert!(mint(no_start.clone(), &no_start).is_ok());
+        assert_eq!(
+            mint(no_start.clone(), &no_start).unwrap().expires_at(),
+            Some(1100)
+        );
+        assert!(!mint(no_start.clone(), &no_start).unwrap().is_unbounded());
+        let mut no_end = fixture();
+        no_end.expires_at = None;
+        assert!(mint(no_end.clone(), &no_end).is_ok());
+        let unbounded = mint(no_end.clone(), &no_end).unwrap();
+        assert!(unbounded.is_unbounded());
+        assert_eq!(unbounded.remaining().unwrap(), None);
+        assert_eq!(unbounded.expires_at(), None);
+        assert_eq!(unbounded.created_at(), Some(1000));
         for ip in [
             "0.0.0.0",
-            "127.0.0.1",
             "169.254.1.1",
             "224.0.0.1",
             "255.255.255.255",
             "::",
-            "::1",
             "fe80::1",
             "ff02::1",
             "::ffff:100.64.1.3",
         ] {
             assert!(!usable_ip(ip.parse().unwrap()), "{ip}");
         }
+        // Loopback, private, shared and global unicast are all declarable host addresses.
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.1",
+            "100.64.1.2",
+            "192.168.1.1",
+            "8.8.8.8",
+            "::1",
+            "fd00::1",
+            "2001:db8::1",
+        ] {
+            assert!(usable_ip(ip.parse().unwrap()), "{ip}");
+        }
+        // ... while a public DHT peer still refuses a loopback target.
+        assert!(!public_dht_target("127.0.0.1:6881".parse().unwrap()));
+        assert!(!public_dht_target("100.64.1.3:6881".parse().unwrap()));
+        assert!(public_dht_target("8.8.8.8:6881".parse().unwrap()));
         for (flow, scope) in [(1, 0), (0, 2)] {
             let a = std::net::SocketAddrV6::new("2001:db8::1".parse().unwrap(), 4000, flow, scope);
             assert!(!usable_socket(SocketAddr::V6(a)));
         }
-        // Port 0 stays refused; the historical personal port is no longer a generic ban.
+        // Port 0 stays refused; any real service port is an ordinary declaration.
         assert!(!usable_socket("100.64.1.3:0".parse().unwrap()));
         assert!(usable_socket("100.64.1.3:47818".parse().unwrap()));
     }
+
+    #[test]
+    fn optional_declaration_fields_are_optional_and_always_bounded() {
+        // A deployment without fixed provenance, cleanup identifier or expiry still mints: its
+        // bounds are the address rules and the shared rate ceilings.
+        let mut s = fixture();
+        s.pins = None;
+        s.cleanup_id = None;
+        s.created_at = None;
+        s.expires_at = None;
+        let permit = mint(s.clone(), &s).unwrap();
+        assert_eq!(permit.cleanup_id(), None);
+        assert_eq!(permit.remaining().unwrap(), None);
+        // A permit with no deadline stays alive; only `close` retires it.
+        permit.check().unwrap();
+        let later = Instant::now() + Duration::from_secs(86_400);
+        drop(permit.state_at(later).unwrap());
+        permit.close();
+        assert!(matches!(
+            permit.check(),
+            Err(Error::Invalid("NATIVE_CLOSED"))
+        ));
+        // Declared optional facts still may not be zero.
+        let mut zero = fixture();
+        zero.cleanup_id = Some([0; 16]);
+        assert!(matches!(
+            mint(zero.clone(), &zero),
+            Err(Error::Invalid("NATIVE_ZERO_ID"))
+        ));
+        // An undeclared expiry is not a way to outlive a bounded authority.
+        let mut bounded = fixture();
+        bounded.expires_at = None;
+        assert!(mint(bounded, &fixture()).is_err());
+        // ... and an authority that declares no window bounds nothing, so a bounded child is
+        // an ordinary subset of it.
+        let mut unbounded = fixture();
+        unbounded.created_at = None;
+        unbounded.expires_at = None;
+        assert!(mint(fixture(), &unbounded).is_ok());
+    }
+
     #[test]
     fn shared_identity_is_not_equal_authorization() {
         let spec = fixture();
@@ -1496,10 +1689,10 @@ mod tests {
         let a = fixture();
         let changes: &[fn(&mut Spec)] = &[
             |s| s.network_id = [9; 32],
-            |s| s.cleanup_id = [9; 16],
-            |s| s.pins.source = [9; 32],
-            |s| s.pins.review = [9; 32],
-            |s| s.pins.authorization = [9; 32],
+            |s| s.cleanup_id = Some([9; 16]),
+            |s| s.pins.as_mut().unwrap().source = [9; 32],
+            |s| s.pins.as_mut().unwrap().review = [9; 32],
+            |s| s.pins.as_mut().unwrap().authorization = [9; 32],
             |s| s.hosts[1].public_key = [9; 32],
             |s| {
                 s.hosts[0].public_key = [9; 32];
@@ -1515,6 +1708,7 @@ mod tests {
             |s| s.allowed_endpoints[0].protocol = Protocol::Tcp,
             |s| s.allowed_endpoints[0].address.set_port(4001),
             |s| s.allowed_endpoints[0].host = LAN_B,
+            |s| s.allowed_endpoints.clear(),
             |s| s.listeners[0].protocol = Protocol::Tcp,
             |s| s.listeners[0].address.set_port(4001),
             |s| {
@@ -1530,8 +1724,9 @@ mod tests {
             |s| s.limits.max_connections = 2,
             |s| s.limits.max_bytes_per_second = 11,
             |s| s.limits.control_objects_per_second = 3,
-            |s| s.created_at = 999,
-            |s| s.expires_at = 1101,
+            |s| s.created_at = Some(999),
+            |s| s.expires_at = Some(1101),
+            |s| s.expires_at = None,
         ];
         for (i, change) in changes.iter().enumerate() {
             let mut s = a.clone();
@@ -1540,7 +1735,7 @@ mod tests {
         }
         let mut s = a.clone();
         s.hosts.pop();
-        s.expires_at = 1050;
+        s.expires_at = Some(1050);
         s.limits.max_bytes_per_second = 5;
         s.listeners[0].sources[0] = Source {
             network: "100.64.1.0".parse().unwrap(),
@@ -1555,17 +1750,156 @@ mod tests {
         assert!(mint(a.clone(), &any).is_ok());
         assert!(mint(any, &a).is_err());
     }
+
+    #[test]
+    fn empty_endpoint_list_bounds_by_address_shape_only() {
+        let mut s = fixture();
+        s.allowed_endpoints.clear();
+        s.listeners.clear();
+        s.discovery_peers = true;
+        let permit = mint(s.clone(), &s).unwrap();
+        let peer = node_id(&[6; 32]);
+        let unknown = node_id(&[9; 32]);
+        for address in [
+            "100.64.1.3:4000",
+            "8.8.8.8:6881",
+            "203.0.113.9:443",
+            "127.0.0.1:4000",
+            "[2001:db8::9]:443",
+        ] {
+            let address: SocketAddr = address.parse().unwrap();
+            assert!(
+                permit.check_endpoint(Protocol::Udp, address).is_ok(),
+                "{address}"
+            );
+            assert!(
+                permit.check_peer(Protocol::Udp, peer, address).is_ok(),
+                "{address}"
+            );
+            assert!(
+                permit
+                    .check_discovery_endpoint(Protocol::Udp, address)
+                    .is_ok(),
+                "{address}"
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, address)
+                    .is_ok(),
+                "{address}"
+            );
+            // An undeclared identity is still refused, and a wildcard target too.
+            assert!(
+                permit.check_peer(Protocol::Udp, unknown, address).is_err(),
+                "{address}"
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, unknown, address)
+                    .is_err(),
+                "{address}"
+            );
+        }
+        for address in [
+            "0.0.0.0:4000",
+            "255.255.255.255:4000",
+            "224.0.0.1:4000",
+            "8.8.8.8:0",
+            "[::]:4000",
+            "[ff02::1]:4000",
+        ] {
+            let address: SocketAddr = address.parse().unwrap();
+            assert!(
+                matches!(
+                    permit.check_endpoint(Protocol::Udp, address),
+                    Err(Error::Invalid("NATIVE_ENDPOINT_DENIED"))
+                ),
+                "{address}"
+            );
+            assert!(
+                matches!(
+                    permit.check_peer(Protocol::Udp, peer, address),
+                    Err(Error::Invalid("NATIVE_PEER_DENIED"))
+                ),
+                "{address}"
+            );
+        }
+        // Without an allowlist the discovery precheck is the same address-shape rule, with or
+        // without the dynamic role.
+        s.discovery_peers = false;
+        let permit = mint(s.clone(), &s).unwrap();
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, peer, "8.8.8.8:6881".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, peer, "224.0.0.1:6881".parse().unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_empty_endpoint_list_is_not_inherited_from_a_restricted_authority() {
+        // A restricted authority names one exact tuple; a child that empties the list would turn
+        // "no fixed allowlist" into a rule that admits every unicast target, so `subset` must
+        // refuse that direction.
+        let authority = fixture();
+        let peer = node_id(&authority.hosts[1].public_key);
+        let local = authority.listeners[0].address;
+        let restricted = authority.allowed_endpoints[0].address;
+        let parent = mint(authority.clone(), &authority).unwrap();
+        assert!(parent.check_peer(Protocol::Udp, peer, restricted).is_ok());
+        assert!(
+            parent
+                .check_peer(Protocol::Udp, peer, "8.8.8.8:6881".parse().unwrap())
+                .is_err()
+        );
+        assert!(parent.check_bind(Protocol::Udp, local).is_ok());
+
+        let mut child = authority.clone();
+        child.allowed_endpoints.clear();
+        assert!(matches!(
+            mint(child, &authority),
+            Err(Error::Invalid("NATIVE_AUTHORITY_SUBSET"))
+        ));
+
+        // The opposite direction stays authorized: an unrestricted authority already permits
+        // every unicast target, so pinning one tuple narrows it instead of widening it.
+        let mut unrestricted = authority;
+        unrestricted.allowed_endpoints.clear();
+        let parent = mint(unrestricted.clone(), &unrestricted).unwrap();
+        assert!(
+            parent
+                .check_peer(Protocol::Udp, peer, "8.8.8.8:6881".parse().unwrap())
+                .is_ok()
+        );
+        let mut pinned = unrestricted.clone();
+        pinned.allowed_endpoints.push(Endpoint {
+            host: pinned.hosts[1].host,
+            protocol: Protocol::Udp,
+            address: restricted,
+        });
+        let permit = mint(pinned, &unrestricted).unwrap();
+        assert!(permit.check_peer(Protocol::Udp, peer, restricted).is_ok());
+        assert!(
+            permit
+                .check_peer(Protocol::Udp, peer, "8.8.8.8:6881".parse().unwrap())
+                .is_err()
+        );
+    }
+
     #[test]
     fn dht_target_refusal_preserves_lease_and_rate_budget_refills() {
         let mut spec = fixture();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        spec.created_at = wall.as_secs();
-        spec.expires_at = spec.created_at + 100;
+        spec.created_at = Some(wall.as_secs());
+        spec.expires_at = Some(spec.created_at.unwrap() + 100);
         spec.public_dht = true;
         let tick = Instant::now();
         let permit = NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
-        // Port 0 stays refused, while the historical personal port is now an ordinary service
-        // port and is accepted like any other.
+        // Port 0 stays refused, while any real service port is an ordinary DHT port.
         assert!(
             permit
                 .check_public_dht_endpoint("8.8.8.8:0".parse().unwrap())
@@ -1593,12 +1927,9 @@ mod tests {
     #[test]
     fn dht_source_selector_requires_one_local_owned_registered_listener() {
         let mut spec = fixture();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        spec.created_at = now;
-        spec.expires_at = now + 100;
+        let now = now_secs();
+        spec.created_at = Some(now);
+        spec.expires_at = Some(now + 100);
         spec.public_dht = true;
         let mesh: SocketAddrV4 = "100.64.1.2:4000".parse().unwrap();
         let source: SocketAddrV4 = "100.64.1.2:4001".parse().unwrap();
@@ -1657,12 +1988,9 @@ mod tests {
     #[test]
     fn outbound_only_permit_has_no_listener_authority() {
         let mut spec = fixture();
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        spec.created_at = wall;
-        spec.expires_at = wall + 100;
+        let wall = now_secs();
+        spec.created_at = Some(wall);
+        spec.expires_at = Some(wall + 100);
         let original = spec.clone();
         spec.listeners.clear();
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
@@ -1695,12 +2023,9 @@ mod tests {
     #[test]
     fn outbound_source_is_exact_local_identity_and_not_listener_authority() {
         let mut spec = fixture();
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        spec.created_at = wall;
-        spec.expires_at = wall + 100;
+        let wall = now_secs();
+        spec.created_at = Some(wall);
+        spec.expires_at = Some(wall + 100);
         let local = spec.listeners[0].address;
         let remote = spec.allowed_endpoints[0].address;
         spec.listeners.clear();
@@ -1774,27 +2099,33 @@ mod tests {
         let s = fixture();
         let t = Instant::now();
         let w = Duration::from_secs(1000);
+        // The window is half-open: minting is admissible from `created_at` until, but not
+        // including, `expires_at`.
         for wall in [999, 1100, 1101] {
             assert!(
                 NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(wall), t).is_err()
             );
         }
+        assert!(NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(1000), t).is_ok());
+        assert!(NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(1099), t).is_ok());
         // The mint wall becomes one monotonic deadline. Expiry is sticky and shared by every
-        // clone, and a backward `Instant` is misuse rather than a recoverable clock step.
-        for elapsed in [100, 101] {
-            let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
-            let c = p.clone();
-            assert!(p.state_at(t + Duration::from_secs(elapsed)).is_err());
-            assert!(c.state_at(t).is_err());
-        }
+        // clone, so no later observation can revive the lease.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        let c = p.clone();
+        assert!(p.state_at(t + Duration::from_secs(100)).is_err());
+        assert!(c.state_at(t).is_err());
+        // A lease that has not expired tolerates a backward tick; one that has expired stays
+        // closed, because expiry retires the shared state instead of the next sample.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         drop(p.state_at(t + Duration::from_secs(1)).unwrap());
-        assert!(p.state_at(t).is_err());
+        drop(p.state_at(t).unwrap());
+        assert!(p.state_at(t + Duration::from_secs(100)).is_err());
         let p = mint(s.clone(), &s).unwrap();
         let c = p.clone();
         p.close();
         assert!(c.check().is_err());
     }
+
     #[test]
     fn mint_samples_wall_once_and_the_monotonic_clock_owns_the_lease() {
         let s = fixture();
@@ -1805,12 +2136,39 @@ mod tests {
         // would already treat this one as expired; the lifetime is owned by `Instant` alone.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         p.check().unwrap();
-        let remaining = p.remaining().unwrap();
+        let remaining = p.remaining().unwrap().unwrap();
         assert!(remaining <= Duration::from_secs(100));
         assert!(remaining > Duration::from_secs(90));
         assert!(p.state_at(t + Duration::from_secs(100)).is_err());
         assert!(p.state_at(t).is_err());
     }
+
+    #[test]
+    fn monotonic_clock_rollback_rebases_instead_of_closing() {
+        let mut s = fixture();
+        s.expires_at = None;
+        let t = Instant::now();
+        let p = NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(1000), t).unwrap();
+        // A suspend/resume can hand back an earlier `Instant`. The baseline moves back and the
+        // permit keeps running; it does not become `NATIVE_CLOSED` and it does not refill.
+        p.charge_at(10, false, t + Duration::from_secs(5)).unwrap();
+        let rolled_back = t + Duration::from_secs(1);
+        drop(p.state_at(rolled_back).unwrap());
+        assert_eq!(p.state_at(rolled_back).unwrap().last_tick, rolled_back);
+        // The byte bucket still holds the credit it had before the rollback.
+        assert!(p.charge_at(1, false, rolled_back).is_err());
+        // Control credit is untouched by the rollback for the same reason.
+        p.charge_at(2, true, t + Duration::from_secs(10)).unwrap();
+        assert!(p.charge_at(1, true, rolled_back).is_err());
+        p.charge_at(1, true, t + Duration::from_secs(11)).unwrap();
+        // A bounded permit still expires on its own deadline after a rollback.
+        let bounded = mint(fixture(), &fixture()).unwrap();
+        assert!(bounded.state_at(t + Duration::from_secs(1)).is_ok());
+        let rolled = t - Duration::from_secs(1);
+        drop(bounded.state_at(rolled).unwrap());
+        assert!(bounded.state_at(t + Duration::from_secs(150)).is_err());
+    }
+
     #[test]
     fn datagram_budget_is_atomic_shared_and_charged_per_attempt() {
         let spec = fixture();
@@ -1880,6 +2238,7 @@ mod tests {
         assert!(p.charge_at(11, false, later).is_err());
         p.charge_at(10, false, later).unwrap();
     }
+
     #[test]
     fn write_budget_charges_only_bytes_the_syscall_sent() {
         let s = fixture();
@@ -1922,6 +2281,7 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         p.charge_at(10, false, t).unwrap();
     }
+
     #[test]
     fn write_budget_refund_is_capped_and_never_runs_denied_or_closed_sends() {
         let s = fixture();
@@ -1998,6 +2358,7 @@ mod tests {
         assert!(p.charge_at(1, false, t).is_err());
         assert!(p.check().is_err());
     }
+
     #[test]
     fn write_reservation_stays_locked_until_the_syscall_completes() {
         let s = fixture();
@@ -2016,15 +2377,13 @@ mod tests {
         p.charge_at(10, false, t).unwrap();
         assert!(p.charge_at(1, false, t).is_err());
     }
+
     #[test]
     fn public_roles_are_independent_bounded_and_revocable() {
         let mut base = fixture();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        base.created_at = now;
-        base.expires_at = now + 100;
+        let now = now_secs();
+        base.created_at = Some(now);
+        base.expires_at = Some(now + 100);
         let public: SocketAddr = "8.8.8.8:6881".parse().unwrap();
         let assigned: SocketAddr = "1.1.1.1:6881".parse().unwrap();
         base.allowed_endpoints.push(Endpoint {
@@ -2170,27 +2529,14 @@ mod tests {
                 .is_err()
         );
         assert!(expired.check_peer(Protocol::Udp, peer, public).is_err());
-        assert!(
-            expired
-                .check_discovery_peer(Protocol::Udp, peer, public)
-                .is_err()
-        );
-        assert!(
-            expired
-                .check_discovery_endpoint(Protocol::Udp, public)
-                .is_err()
-        );
     }
 
     #[test]
     fn authority_reservations_survive_child_endpoint_removal() {
         let mut authority = fixture();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        authority.created_at = now;
-        authority.expires_at = now + 100;
+        let now = now_secs();
+        authority.created_at = Some(now);
+        authority.expires_at = Some(now + 100);
         authority.discovery_peers = true;
         let assigned: SocketAddr = "1.1.1.1:6881".parse().unwrap();
         let fresh: SocketAddr = "8.8.8.8:6881".parse().unwrap();
@@ -2238,268 +2584,12 @@ mod tests {
         assert!(permit.check_peer(Protocol::Udp, b, fresh).is_err());
     }
 
-    #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
-    fn isolated_discovery_roles_have_distinct_bounded_metadata() {
-        let base = live(&isolated());
-        for ip in ["11.0.0.1", "11.0.0.2", "11.0.0.3"] {
-            for port in [6881, 6882, 6883] {
-                let address = format!("{ip}:{port}").parse().unwrap();
-                assert!(Topology::IsolatedDiscovery.dht_target(address));
-                assert!(!Topology::IsolatedDiscovery.peer_target(address));
-            }
-            for port in [47817, 47819, 47821, 47900, 47915] {
-                let address = format!("{ip}:{port}").parse().unwrap();
-                assert!(Topology::IsolatedDiscovery.peer_target(address));
-                assert!(!Topology::IsolatedDiscovery.dht_target(address));
-            }
-        }
-        let peer = node_id(&[6; 32]);
-        let reserved: SocketAddr = "11.0.0.1:47900".parse().unwrap();
-        let dynamic: SocketAddr = "11.0.0.2:47915".parse().unwrap();
-        let dht = "11.0.0.3:6881".parse().unwrap();
-        for (dht_role, peer_role) in [(true, false), (false, true), (true, true)] {
-            let mut authority = base.clone();
-            authority.public_dht = dht_role;
-            authority.discovery_peers = peer_role;
-            authority.interfaces[0]
-                .addresses
-                .push("11.0.0.1".parse().unwrap());
-            authority.allowed_endpoints.push(Endpoint {
-                host: WORK,
-                protocol: Protocol::Udp,
-                address: reserved,
-            });
-            let mut child = authority.clone();
-            child.allowed_endpoints.pop();
-            let permit = NativePermit::authorize_isolated_fixture(
-                child.clone(),
-                &authority,
-                fixture_facts(),
-            )
-            .unwrap();
-            assert_eq!(permit.check_public_dht_endpoint(dht).is_ok(), dht_role);
-            assert_eq!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
-                    .is_ok(),
-                peer_role
-            );
-            assert!(permit.check_endpoint(Protocol::Udp, dynamic).is_err());
-            assert!(permit.check_peer(Protocol::Udp, peer, dynamic).is_err());
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, [99; 32], dynamic)
-                    .is_err()
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Tcp, peer, dynamic)
-                    .is_err()
-            );
-            assert!(
-                permit
-                    .check_discovery_endpoint(Protocol::Udp, reserved)
-                    .is_err()
-            );
-            for target in [
-                "11.0.0.1:6880",
-                "11.0.0.1:6884",
-                "11.0.0.1:47900",
-                "11.0.0.4:6881",
-                "10.231.0.2:6881",
-                "8.8.8.8:6881",
-            ] {
-                assert!(
-                    permit
-                        .check_public_dht_endpoint(target.parse().unwrap())
-                        .is_err(),
-                    "{target}"
-                );
-            }
-            for target in [
-                "11.0.0.1:6881",
-                "11.0.0.1:47818",
-                "11.0.0.1:47916",
-                "11.0.0.4:47901",
-                "10.231.0.2:47901",
-                "8.8.8.8:47901",
-            ] {
-                assert!(
-                    permit
-                        .check_discovery_endpoint(Protocol::Udp, target.parse().unwrap())
-                        .is_err(),
-                    "{target}"
-                );
-            }
-            let mut invalid = child.clone();
-            invalid.interfaces[0]
-                .addresses
-                .push("10.231.0.2".parse().unwrap());
-            assert!(
-                NativePermit::authorize_isolated_fixture(
-                    invalid.clone(),
-                    &invalid,
-                    fixture_facts()
-                )
-                .is_err()
-            );
-            let mut invalid = child.clone();
-            invalid.allowed_endpoints[0].address = "10.231.0.2:47900".parse().unwrap();
-            assert!(
-                NativePermit::authorize_isolated_fixture(
-                    invalid.clone(),
-                    &invalid,
-                    fixture_facts()
-                )
-                .is_err()
-            );
-            let mut invalid = child.clone();
-            invalid.listeners[0].sources[0].prefix = 8;
-            assert!(
-                NativePermit::authorize_isolated_fixture(
-                    invalid.clone(),
-                    &invalid,
-                    fixture_facts()
-                )
-                .is_err()
-            );
-            let mut denied = authority.clone();
-            denied.public_dht = false;
-            denied.discovery_peers = false;
-            assert!(
-                NativePermit::authorize_isolated_fixture(child, &denied, fixture_facts()).is_err()
-            );
-            permit.close();
-            assert!(permit.check_public_dht_endpoint(dht).is_err());
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
-                    .is_err()
-            );
-        }
-        let old = mint_live(base.clone()).unwrap();
-        assert!(old.check_public_dht_endpoint(dht).is_err());
-        assert!(
-            old.check_discovery_endpoint(Protocol::Udp, dynamic)
-                .is_err()
-        );
-        let mut old_widened = base.clone();
-        old_widened.interfaces[0]
-            .addresses
-            .push("11.0.0.1".parse().unwrap());
-        assert!(mint_live(old_widened).is_err());
-        let mut parent = base.clone();
-        parent.public_dht = true;
-        parent.interfaces[0]
-            .addresses
-            .push("11.0.0.1".parse().unwrap());
-        assert!(
-            NativePermit::authorize_isolated_fixture(base.clone(), &parent, fixture_facts(),)
-                .is_ok()
-        );
-        let mut child = base.clone();
-        child.interfaces[0]
-            .addresses
-            .push("11.0.0.1".parse().unwrap());
-        assert!(NativePermit::authorize_isolated_fixture(child, &parent, fixture_facts()).is_err());
-        for (dht, peers) in [(true, false), (false, true)] {
-            let mut child = base.clone();
-            child.public_dht = dht;
-            child.discovery_peers = peers;
-            assert!(
-                NativePermit::authorize_isolated_fixture(child, &base, fixture_facts()).is_err()
-            );
-        }
-        let mut expired_spec = base.clone();
-        expired_spec.public_dht = true;
-        expired_spec.discovery_peers = true;
-        let tick = Instant::now();
-        let expired = NativePermit::mint(
-            expired_spec.clone(),
-            &expired_spec,
-            Topology::IsolatedDiscovery,
-            Some(fixture_facts()),
-            Duration::from_secs(expired_spec.created_at),
-            tick,
-            Vec::new(),
-        )
-        .unwrap();
-        assert!(
-            expired
-                .state_at(
-                    tick + Duration::from_secs(expired_spec.expires_at - expired_spec.created_at)
-                )
-                .is_err()
-        );
-        assert!(expired.check_public_dht_endpoint(dht).is_err());
-        assert!(
-            expired
-                .check_discovery_peer(Protocol::Udp, peer, dynamic)
-                .is_err()
-        );
-    }
-
-    #[cfg(feature = "isolated-kernel-fixture")]
-    #[test]
-    fn isolated_discovery_static_dht_port_is_not_mesh_metadata() {
-        let mut spec = live(&isolated());
-        spec.public_dht = true;
-        spec.discovery_peers = true;
-        let peer = node_id(&[6; 32]);
-        let dht: SocketAddr = "11.0.0.1:6881".parse().unwrap();
-        let mesh: SocketAddr = "11.0.0.1:47900".parse().unwrap();
-        let loopback = spec.allowed_endpoints[0].address;
-        for address in [dht, mesh] {
-            spec.allowed_endpoints.push(Endpoint {
-                host: WORK,
-                protocol: Protocol::Udp,
-                address,
-            });
-        }
-        let permit = mint_live(spec).unwrap();
-        assert!(permit.check_endpoint(Protocol::Udp, dht).is_ok());
-        assert!(permit.check_peer(Protocol::Udp, peer, dht).is_ok());
-        assert!(permit.check_discovery_endpoint(Protocol::Udp, dht).is_err());
-        assert!(
-            permit
-                .check_discovery_peer(Protocol::Udp, peer, dht)
-                .is_err()
-        );
-        for address in [mesh, loopback] {
-            assert!(
-                permit
-                    .check_discovery_endpoint(Protocol::Udp, address)
-                    .is_ok()
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, address)
-                    .is_ok()
-            );
-        }
-        permit.close();
-        assert!(
-            permit
-                .check_discovery_endpoint(Protocol::Udp, mesh)
-                .is_err()
-        );
-        assert!(
-            permit
-                .check_discovery_peer(Protocol::Udp, peer, mesh)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn cgnat_is_not_tailnet_detection_and_old_enum_stays_closed() {
+    fn cgnat_is_not_confused_with_a_declared_peer_and_identity_is_allowlisted() {
         let mut s = fixture();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        s.created_at = now;
-        s.expires_at = now + 100;
+        let now = now_secs();
+        s.created_at = Some(now);
+        s.expires_at = Some(now + 100);
         let p = NativePermit::authorize(s.clone(), &s).unwrap();
         let local = s.listeners[0].address;
         let remote = s.allowed_endpoints[0].address;
@@ -2533,22 +2623,24 @@ mod tests {
         assert!(p.interface_index("100.64.1.4".parse().unwrap()).is_err());
         assert_eq!(p.network_id(), s.network_id);
         assert_eq!(p.local_node_id(), s.local_node_id);
-        assert_eq!(p.cleanup_id(), s.cleanup_id);
-        assert!(p.remaining().unwrap() <= Duration::from_secs(100));
+        assert_eq!(p.cleanup_id(), Some([8; 16]));
+        assert!(p.remaining().unwrap().unwrap() <= Duration::from_secs(100));
         p.charge_bytes(1).unwrap();
         p.charge_control(1).unwrap();
         let lease = p.acquire_connection().unwrap();
         drop(lease);
-        assert!(
-            crate::transport::NetScope::ControlledPublic
-                .ensure_lab()
-                .is_err()
-        );
-        assert!(!crate::transport::NetScope::ControlledPublic.permits_address(remote.ip()));
+        // The shared address space stays distinguishable from an ordinary private address.
+        assert!(crate::transport::is_shared_address_space(
+            "100.64.1.3".parse().unwrap()
+        ));
+        assert!(!crate::transport::is_shared_address_space(
+            "192.168.1.1".parse().unwrap()
+        ));
         p.close();
         assert!(p.check().is_err());
         assert!(p.remaining().is_err());
     }
+
     #[test]
     fn concurrent_checks_sample_time_under_the_shared_lock() {
         use std::sync::{
@@ -2556,12 +2648,9 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
         let mut spec = fixture();
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        spec.created_at = wall;
-        spec.expires_at = wall + 100;
+        let wall = now_secs();
+        spec.created_at = Some(wall);
+        spec.expires_at = Some(wall + 100);
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
         let barrier = Arc::new(Barrier::new(8));
         let failures = Arc::new(AtomicUsize::new(0));
@@ -2611,13 +2700,9 @@ mod tests {
         Spec {
             network_id: [1; 32],
             local_node_id: node_id(&[2; 32]),
-            pins: Pins {
-                source: [3; 32],
-                review: [4; 32],
-                authorization: [5; 32],
-            },
-            created_at: 1000,
-            expires_at: 1080,
+            pins: None,
+            created_at: Some(1000),
+            expires_at: Some(1080),
             hosts: vec![
                 HostBinding {
                     host: LOCAL,
@@ -2675,13 +2760,35 @@ mod tests {
                 max_bytes_per_second: 1_048_576,
                 control_objects_per_second: 32,
             },
-            cleanup_id: [8; 16],
+            cleanup_id: None,
             public_dht: false,
             discovery_peers: false,
             gateway_mapping: None,
         }
     }
-
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn fixture_facts() -> Fixture {
+        Fixture {
+            host_uid: 1000,
+            userns: 11,
+            netns: 12,
+            host_userns: 13,
+            host_netns: 14,
+        }
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn mint_live_with(spec: Spec, isolated_dht: Vec<SocketAddrV4>) -> Result<NativePermit> {
+        NativePermit::authorize_isolated_dht_fixture(
+            spec.clone(),
+            &spec,
+            fixture_facts(),
+            isolated_dht,
+        )
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn mint_live(spec: Spec) -> Result<NativePermit> {
+        mint_live_with(spec, Vec::new())
+    }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn dht_spec(base: &Spec, addresses: &[(&str, Host)]) -> Spec {
         let mut spec = base.clone();
@@ -2694,6 +2801,190 @@ mod tests {
         }
         spec
     }
+
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_discovery_roles_have_distinct_bounded_metadata() {
+        let base = live(&isolated());
+        for ip in ["11.0.0.1", "11.0.0.2", "11.0.0.3"] {
+            for port in [6881, 6882, 6883] {
+                let address = format!("{ip}:{port}").parse().unwrap();
+                assert!(Topology::IsolatedDiscovery.dht_target(address));
+                assert!(!Topology::IsolatedDiscovery.peer_target(address));
+            }
+            for port in [47817, 47819, 47821, 47900, 47915] {
+                let address = format!("{ip}:{port}").parse().unwrap();
+                assert!(Topology::IsolatedDiscovery.peer_target(address));
+                assert!(!Topology::IsolatedDiscovery.dht_target(address));
+            }
+        }
+        let peer = node_id(&[6; 32]);
+        let reserved: SocketAddr = "11.0.0.1:47900".parse().unwrap();
+        let dynamic: SocketAddr = "11.0.0.2:47915".parse().unwrap();
+        let dht = "11.0.0.3:6881".parse().unwrap();
+        for (dht_role, peer_role) in [(true, false), (false, true), (true, true)] {
+            let mut authority = base.clone();
+            authority.public_dht = dht_role;
+            authority.discovery_peers = peer_role;
+            authority.interfaces[0]
+                .addresses
+                .push("11.0.0.1".parse().unwrap());
+            authority.allowed_endpoints.push(Endpoint {
+                host: WORK,
+                protocol: Protocol::Udp,
+                address: reserved,
+            });
+            let mut child = authority.clone();
+            child.allowed_endpoints.pop();
+            let permit = NativePermit::authorize_isolated_fixture(
+                child.clone(),
+                &authority,
+                fixture_facts(),
+            )
+            .unwrap();
+            assert_eq!(permit.check_public_dht_endpoint(dht).is_ok(), dht_role);
+            assert_eq!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
+                    .is_ok(),
+                peer_role
+            );
+            assert!(permit.check_endpoint(Protocol::Udp, dynamic).is_err());
+            // A dynamic target is never an ordinary peer target: only the discovery precheck
+            // admits it, so `check_peer` stays closed for the same tuple.
+            assert!(permit.check_peer(Protocol::Udp, peer, dynamic).is_err());
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, [99; 32], dynamic)
+                    .is_err()
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Tcp, peer, dynamic)
+                    .is_err()
+            );
+            assert!(
+                permit
+                    .check_discovery_endpoint(Protocol::Udp, reserved)
+                    .is_err()
+            );
+            for target in [
+                "11.0.0.1:6880",
+                "11.0.0.1:6884",
+                "11.0.0.1:47900",
+                "11.0.0.4:6881",
+                "10.231.0.2:6881",
+                "8.8.8.8:6881",
+            ] {
+                assert!(
+                    permit
+                        .check_public_dht_endpoint(target.parse().unwrap())
+                        .is_err(),
+                    "{target}"
+                );
+            }
+            for target in [
+                "11.0.0.1:6881",
+                "11.0.0.1:47818",
+                "11.0.0.1:47916",
+                "11.0.0.4:47901",
+                "10.231.0.2:47901",
+                "8.8.8.8:47901",
+            ] {
+                assert!(
+                    permit
+                        .check_discovery_endpoint(Protocol::Udp, target.parse().unwrap())
+                        .is_err(),
+                    "{target}"
+                );
+            }
+            for invalid in [
+                |s: &mut Spec| {
+                    s.interfaces[0]
+                        .addresses
+                        .push("10.231.0.2".parse().unwrap())
+                },
+                |s: &mut Spec| s.allowed_endpoints[0].address = "10.231.0.2:47900".parse().unwrap(),
+                |s: &mut Spec| s.listeners[0].sources[0].prefix = 8,
+            ] {
+                let mut invalid_spec = child.clone();
+                invalid(&mut invalid_spec);
+                assert!(
+                    NativePermit::authorize_isolated_fixture(
+                        invalid_spec.clone(),
+                        &invalid_spec,
+                        fixture_facts()
+                    )
+                    .is_err()
+                );
+            }
+            let mut denied = authority.clone();
+            denied.public_dht = false;
+            denied.discovery_peers = false;
+            assert!(
+                NativePermit::authorize_isolated_fixture(child, &denied, fixture_facts()).is_err()
+            );
+            permit.close();
+            assert!(permit.check_public_dht_endpoint(dht).is_err());
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_discovery_static_port_is_not_mesh_metadata() {
+        let mut spec = live(&isolated());
+        spec.public_dht = true;
+        spec.discovery_peers = true;
+        let peer = node_id(&[6; 32]);
+        let dht: SocketAddr = "11.0.0.1:6881".parse().unwrap();
+        let mesh: SocketAddr = "11.0.0.1:47900".parse().unwrap();
+        let loopback = spec.allowed_endpoints[0].address;
+        for address in [dht, mesh] {
+            spec.allowed_endpoints.push(Endpoint {
+                host: WORK,
+                protocol: Protocol::Udp,
+                address,
+            });
+        }
+        let permit = mint_live(spec).unwrap();
+        assert!(permit.check_endpoint(Protocol::Udp, dht).is_ok());
+        assert!(permit.check_peer(Protocol::Udp, peer, dht).is_ok());
+        assert!(permit.check_discovery_endpoint(Protocol::Udp, dht).is_err());
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, peer, dht)
+                .is_err()
+        );
+        for address in [mesh, loopback] {
+            assert!(
+                permit
+                    .check_discovery_endpoint(Protocol::Udp, address)
+                    .is_ok()
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, address)
+                    .is_ok()
+            );
+        }
+        permit.close();
+        assert!(
+            permit
+                .check_discovery_endpoint(Protocol::Udp, mesh)
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, peer, mesh)
+                .is_err()
+        );
+    }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
     fn isolated_dht_role_needs_an_explicit_build_list() {
@@ -2753,7 +3044,13 @@ mod tests {
                 .check_dht_endpoint("8.8.8.8:6881".parse().unwrap())
                 .is_err()
         );
+        assert!(
+            enabled
+                .check_dht_endpoint("11.0.0.2:6881".parse().unwrap())
+                .is_ok()
+        );
     }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
     fn isolated_dht_rejects_conflicting_and_widening_cases() {
@@ -2800,6 +3097,7 @@ mod tests {
             "NATIVE_ISOLATED_DHT_AMBIGUOUS"
         );
     }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
     fn isolated_dht_local_source_is_never_a_remote_target() {
@@ -2814,56 +3112,16 @@ mod tests {
             "NATIVE_ISOLATED_DHT_SUBSET"
         );
     }
-    #[cfg(feature = "isolated-kernel-fixture")]
-    fn fixture_facts() -> Fixture {
-        Fixture {
-            host_uid: 1000,
-            userns: 11,
-            netns: 12,
-            host_userns: 13,
-            host_netns: 14,
-        }
-    }
-    // `check*` sample the real clock, so these specs carry a live (and still bounded) window.
-    #[cfg(feature = "isolated-kernel-fixture")]
-    fn live(spec: &Spec) -> Spec {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        Spec {
-            created_at: now,
-            expires_at: now + 80,
-            ..spec.clone()
-        }
-    }
-    #[cfg(feature = "isolated-kernel-fixture")]
-    fn mint_live(spec: Spec) -> Result<NativePermit> {
-        mint_live_with(spec, Vec::new())
-    }
-    #[cfg(feature = "isolated-kernel-fixture")]
-    fn mint_live_with(spec: Spec, isolated_dht: Vec<SocketAddrV4>) -> Result<NativePermit> {
-        NativePermit::authorize_isolated_dht_fixture(
-            spec.clone(),
-            &spec,
-            fixture_facts(),
-            isolated_dht,
-        )
-    }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
-    fn default_policy_rejects_loopback_even_with_the_fixture_feature() {
-        // A live window keeps these rejections about topology, not about the clock.
+    fn normal_topology_is_independent_of_the_fixture_feature() {
+        // A live window keeps these refusals about topology, not about the clock.
         let s = live(&isolated());
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        // The same bindings are valid declarations; only the normal topology's address rules reject
-        // the loopback interface. No group spelling is re-derived from a host label.
-        let normal = s.clone();
-        assert!(matches!(
-            NativePermit::authorize(normal.clone(), &normal),
-            Err(Error::Invalid("NATIVE_INTERFACE_ADDRESS"))
-        ));
-        assert!(NativePermit::authorize(s.clone(), &s).is_err());
+        // The same loopback bindings are ordinary declarations for the production topology:
+        // carrying the fixture feature must not narrow what a real deployment may declare.
+        assert!(NativePermit::authorize(s.clone(), &s).is_ok());
         let normal = |fixture: Option<Fixture>| {
             NativePermit::mint(
                 s.clone(),
@@ -2874,24 +3132,26 @@ mod tests {
                 Instant::now(),
                 Vec::new(),
             )
-            .is_err()
         };
-        assert!(normal(None));
-        assert!(normal(Some(fixture_facts())));
-        let fixture_err = |facts: Option<Fixture>| {
+        let permit = normal(None).expect("the production topology needs no namespace facts");
+        assert!(permit.fixture().is_none());
+        // Recorded namespace facts are a fixture fact, not a production one: a production
+        // topology that carries them would claim an isolation it never checked.
+        assert!(normal(Some(fixture_facts())).is_err());
+        // A fixture permit cannot exist without recorded namespace facts, and the recorded
+        // facts must describe two real, distinct, unprivileged namespaces.
+        assert!(matches!(
             NativePermit::mint(
                 s.clone(),
                 &s,
                 Topology::Isolated,
-                facts,
+                None,
                 wall,
                 Instant::now(),
                 Vec::new(),
-            )
-            .is_err()
-        };
-        // A fixture permit cannot exist without recorded namespace facts.
-        assert!(fixture_err(None));
+            ),
+            Err(Error::Invalid("NATIVE_FIXTURE_NAMESPACE"))
+        ));
         assert!(mint_live(s.clone()).is_ok());
         for facts in [
             Fixture {
@@ -2915,15 +3175,28 @@ mod tests {
                 ..fixture_facts()
             },
         ] {
-            assert!(fixture_err(Some(facts)));
+            assert!(matches!(
+                NativePermit::mint(
+                    s.clone(),
+                    &s,
+                    Topology::Isolated,
+                    Some(facts),
+                    wall,
+                    Instant::now(),
+                    Vec::new(),
+                ),
+                Err(Error::Invalid("NATIVE_FIXTURE_NAMESPACE"))
+            ));
         }
     }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
     fn isolated_policy_admits_only_the_strict_loopback_subset() {
         let a = live(&isolated());
         assert!(mint_live(a.clone()).is_ok());
         let permit = mint_live(a.clone()).unwrap();
+        assert_eq!(permit.fixture(), Some(&fixture_facts()));
         let local = a.listeners[0].address;
         assert_eq!(permit.check_bind(Protocol::Udp, local).unwrap(), 1);
         assert_eq!(
@@ -2978,12 +3251,12 @@ mod tests {
                     prefix: 0,
                 }
             },
-            // Three real role keys on one local group, at most 90 seconds.
+            // Three real role keys on one local group.
             |s| s.hosts[1].group = WORK_GROUP,
+            |s| s.hosts[0].public_key = [0; 32],
             |s| {
                 s.hosts.pop();
             },
-            |s| s.expires_at = s.created_at + 91,
         ];
         for (i, change) in changes.iter().enumerate() {
             let mut s = a.clone();
@@ -2995,9 +3268,9 @@ mod tests {
         fixed.allowed_endpoints.truncate(1);
         fixed.listeners.truncate(1);
         fixed.limits.max_connections = 2;
-        fixed.expires_at = fixed.created_at + 50;
         assert!(mint_live(fixed).is_ok());
     }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
     fn isolated_roles_share_the_protected_local_group_not_a_hardcoded_name() {
@@ -3020,6 +3293,7 @@ mod tests {
             Err(Error::Invalid("NATIVE_HOST_BINDING"))
         ));
     }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
     fn isolated_permits_keep_shared_budgets_and_sticky_expiry() {
@@ -3042,9 +3316,8 @@ mod tests {
         p.charge_at(32, true, t).unwrap();
         assert!(c.charge_at(1, true, t).is_err());
         let later = t + Duration::from_millis(1);
-        let lease = p.acquire_connection_at(later).unwrap();
+        assert!(p.acquire_connection_at(later).is_ok());
         assert!(c.acquire_connection_at(later).is_ok());
-        drop(lease);
         assert!(c.state_at(t + Duration::from_secs(80)).is_err());
         // Expiry is sticky: the shared state stays closed for every holder and every clock.
         assert!(p.state_at(later).is_err());

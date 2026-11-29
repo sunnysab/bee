@@ -8,11 +8,8 @@
 //! answers remain `unknown`. `owned-node` additionally drives real authenticated DATA in a
 //! private three-namespace WAN fixture, without promoting mapping observations to Verified.
 //! `preferred-node` only controls local bind/enable stages while the SDK renews on its real timer.
-use bee_core::{
-    identity::{Identity, Trust, node_id},
-    transport::NetScope,
-};
-use bee_node::{Limits, Node};
+use bee_core::identity::{Identity, Trust, node_id};
+use bee_node::Node;
 use portmapper::{Client, Config, GatewayBinding, Protocol};
 use serde_json::{Value, json};
 use std::{
@@ -151,12 +148,12 @@ fn node(local: Ipv4Addr) -> Result<Node, Box<dyn Error>> {
     let identity = Identity::generate()?;
     let mut trust = Trust::new([0x6a; 32]);
     trust.add(identity.public(), false, true);
-    Ok(Node::bind_in_scope(
+    // The probe binds the production policy: the fixture only needs shape checks, and its own
+    // namespace is what keeps the addresses private.
+    Ok(Node::bind(
         identity,
         trust,
         &[SocketAddr::new(IpAddr::V4(local), 0)],
-        NetScope::IsolatedLab,
-        Limits::default(),
     )?)
 }
 
@@ -337,8 +334,6 @@ async fn map_with_client(
         "observation_cleared": cleared,
         "elapsed_ms": started.elapsed().as_millis() as u64,
         "reachability": "unknown",
-        "public_deployment_allowed": false,
-        "controlled_public_relay_test_allowed": false,
     }))
 }
 
@@ -383,8 +378,6 @@ async fn map_with_node(
         "observation_cleared": cleared,
         "elapsed_ms": started.elapsed().as_millis() as u64,
         "reachability": "unknown",
-        "public_deployment_allowed": false,
-        "controlled_public_relay_test_allowed": false,
     }))
 }
 
@@ -498,11 +491,6 @@ async fn staged(
         object.insert("mesh_protocol_tested".to_string(), json!(false));
         object.insert("node_lifecycle_tested".to_string(), json!(true));
         object.insert("reachability".to_string(), json!("unknown"));
-        object.insert("public_deployment_allowed".to_string(), json!(false));
-        object.insert(
-            "controlled_public_relay_test_allowed".to_string(),
-            json!(false),
-        );
     }
     Ok(answer)
 }
@@ -555,8 +543,6 @@ async fn mismatch(
         "mesh_socket_bound": true,
         "mesh_protocol_tested": false,
         "reachability": "unknown",
-        "public_deployment_allowed": false,
-        "controlled_public_relay_test_allowed": false,
     }))
 }
 
@@ -721,13 +707,7 @@ async fn owned_node(
             path: None,
         });
     }
-    let mut node = Node::bind_in_scope(
-        identity,
-        trust,
-        &[actual.into()],
-        NetScope::IsolatedLab,
-        Limits::default(),
-    )?;
+    let mut node = Node::bind(identity, trust, &[actual.into()])?;
     owned_socket(&node.addresses()?, actual)?;
     for peer in &peers {
         node.add_peer(peer.id, vec![peer.address.into()])?;
@@ -921,7 +901,7 @@ async fn drive_owned_node(
                     Some("stop") => {
                         return Ok(json!({"stage": "stopped", "role": role,
                         "status": "PASS_OWNED_NODE_STOPPED", "sent": sent, "received": received,
-                        "reachability": "unknown", "public_deployment_allowed": false}));
+                        "reachability": "unknown"}));
                     }
                     Some("send") if ready => {
                         let peer = peers
@@ -1001,10 +981,9 @@ mod tests {
             assert!(!owned_peer_address("witness", "a", wrong));
         }
         for role in ["a", "b", "witness"] {
-            assert!(
-                NetScope::IsolatedLab
-                    .permits_address(IpAddr::V4(*owned_address(role).unwrap().ip()))
-            );
+            assert!(bee_core::transport::is_unicast_target(SocketAddr::V4(
+                *owned_address(role).unwrap()
+            )));
         }
         let first = owned_packet("witness", 1);
         bee_core::session::validate_ip(&first).unwrap();

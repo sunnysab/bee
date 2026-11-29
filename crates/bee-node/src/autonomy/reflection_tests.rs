@@ -148,6 +148,38 @@ fn authenticated_bootstrap_reflection_is_only_a_finite_signed_hint() {
 }
 
 #[test]
+fn a_reflected_private_wan_is_kept_only_by_a_loopback_lab() {
+    use crate::autonomy::reflected_observation_refused;
+    let loopback = [SocketAddr::from(([127, 0, 0, 1], 47817u16))];
+    let production = [SocketAddr::from(([192, 0, 2, 10], 47817u16))];
+    // A loopback lab keeps the honest answer its own translator reported.
+    assert!(!reflected_observation_refused(
+        "127.0.0.2".parse().unwrap(),
+        &loopback
+    ));
+    // A production host refuses every special-use block a hostile member could name ...
+    for denied in [
+        "127.0.0.2",
+        "10.0.0.5",
+        "192.168.1.9",
+        "100.64.1.3",
+        "169.254.1.1",
+        "::1",
+        "fd00::1",
+    ] {
+        assert!(
+            reflected_observation_refused(denied.parse().unwrap(), &production),
+            "{denied}"
+        );
+    }
+    // ... and keeps the ordinary public WAN.
+    assert!(!reflected_observation_refused(
+        "8.8.8.8".parse().unwrap(),
+        &production
+    ));
+}
+
+#[test]
 fn wrong_challenge_and_non_bootstrap_cannot_publish_a_reflection() {
     let mut lab = Lab::new(2);
     lab.pump(0, 1000);
@@ -186,6 +218,9 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
         discovery::Directory,
         native::{Endpoint, Host, Protocol},
     };
+    // `declared` pins the remote in the declaration's own endpoint list, which is the only way a
+    // permit-backed Node admits a tuple it never authorized as a dynamic peer. `known` decides
+    // whether the declaration names the peer at all.
     for (discovery, known, own_ticket, declared, accepted) in [
         (true, true, false, false, true),
         (false, true, false, false, false),
@@ -234,8 +269,15 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                     "{discovery}/{known}/{own_ticket}/{declared}: {result:?}"
                 );
                 assert_eq!(node.stats.udp_sent_frames, before);
-                assert_eq!(node.neighbors.contains_key(&peer), accepted && declared);
-                assert_eq!(node.routes.contains_key(&peer), accepted && declared);
+                // A pinned tuple becomes a Neighbor directly. A dynamic role admits it only as a
+                // candidate first, so no Neighbor exists until a handshake authenticates it.
+                let direct = accepted && declared;
+                assert_eq!(
+                    node.neighbors.contains_key(&peer),
+                    direct,
+                    "{discovery}/{known}/{own_ticket}/{declared}"
+                );
+                assert_eq!(node.routes.contains_key(&peer), direct);
                 if accepted {
                     assert!(
                         node.enrollment
@@ -245,14 +287,20 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                             .bootstrap
                             .contains(&peer)
                     );
+                    // A repeated pin is either the same configuration again or another candidate
+                    // for a peer that is still only a candidate; neither may create a second
+                    // Neighbor or spend a datagram.
                     let repeated = node.add_bootstrap(ticket, vec![remote], WALL, 0);
-                    if declared {
+                    if direct {
                         assert!(matches!(
                             repeated,
                             Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"))
                         ));
                     } else {
-                        assert_eq!(repeated.unwrap(), peer);
+                        // A dynamic candidate is not a Neighbor yet, so a repeated pin is either the
+                        // same configuration again or one more candidate, and neither spends a
+                        // datagram or creates routing state.
+                        assert!(repeated.is_ok(), "{repeated:?}");
                         assert!(!node.neighbors.contains_key(&peer));
                         assert_eq!(node.stats.udp_sent_frames, before);
                     }

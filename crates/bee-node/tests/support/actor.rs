@@ -5,7 +5,7 @@ use bee_core::{
     identity::Identity,
     membership::{Ticket, TicketClaims},
 };
-use bee_node::{Limits, NetScope, Node, enrollment::Config};
+use bee_node::{Limits, Node, enrollment::Config};
 use bee_path::manager::FlowKey;
 use serde_json::{Value, json};
 use std::{
@@ -129,12 +129,7 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
 // An entry point for owned subprocesses; its ordinary invocation only checks the public gates.
 pub(super) fn run() {
     let Ok(role) = std::env::var("BEE_TEST_DURABLE_CHILD") else {
-        const {
-            assert!(
-                !bee_node::PUBLIC_DEPLOYMENT_ALLOWED
-                    && !bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED
-            )
-        };
+        // An ordinary invocation is a no-op: the owner of this binary never starts a Node here.
         return;
     };
     let dir = PathBuf::from(std::env::var_os("BEE_TEST_DURABLE_DIR").unwrap());
@@ -162,11 +157,6 @@ pub(super) fn run() {
             .unwrap_or_else(|_| "127.0.0.1:0".into())
             .parse()
             .unwrap()],
-        if std::env::var_os("BEE_TEST_PRIVATE_CELL").is_some() {
-            NetScope::IsolatedLab
-        } else {
-            NetScope::LoopbackLab
-        },
         Limits::default(),
         wall(),
         0,
@@ -372,7 +362,6 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
             legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
-        NetScope::LoopbackLab,
         Limits::default(),
         now,
         0,

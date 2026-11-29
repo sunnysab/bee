@@ -66,9 +66,9 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
     let spec = Spec {
         network_id: network,
         local_node_id: ids[0].id(),
-        pins: build.pins.clone(),
-        created_at: build.created_at,
-        expires_at: build.expires_at,
+        pins: Some(build.pins.clone()),
+        created_at: Some(build.created_at),
+        expires_at: Some(build.expires_at),
         hosts: test_support::hosts(ids),
         interfaces: vec![Interface {
             name: "lo".into(),
@@ -101,7 +101,7 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             max_bytes_per_second: 1_048_576,
             control_objects_per_second: 32,
         },
-        cleanup_id: build.cleanup_id,
+        cleanup_id: Some(build.cleanup_id),
         public_dht: false,
         discovery_peers: false,
         gateway_mapping: None,
@@ -985,8 +985,8 @@ fn fixture(seed: bool) -> Result<()> {
                 seeds: vec![],
                 bootstrap,
                 bootstrap_names: names,
+                source_socket: None,
                 announce: false,
-                allow_unverified_announce: false,
             }
         };
         // B-07: neither a host name nor a missing literal bootstrap may let the library fall back
@@ -1297,8 +1297,8 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
             seeds: vec![],
             bootstrap: vec![BOOTSTRAP],
             bootstrap_names: vec![],
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         },
         runtime.handle(),
     )?;
@@ -1477,9 +1477,9 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
     let spec = Spec {
         network_id: network,
         local_node_id: ids[0].id(),
-        pins: build.pins.clone(),
-        created_at: build.created_at,
-        expires_at: build.expires_at,
+        pins: Some(build.pins.clone()),
+        created_at: Some(build.created_at),
+        expires_at: Some(build.expires_at),
         hosts: vec![
             host(Host::new("local").unwrap(), ids[0].public()),
             // The other node takes the second host label: a discovered tuple is only attributable
@@ -1530,7 +1530,7 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
             max_bytes_per_second: 1_048_576,
             control_objects_per_second: 32,
         },
-        cleanup_id: build.cleanup_id,
+        cleanup_id: Some(build.cleanup_id),
         public_dht: false,
         discovery_peers: discovery,
         gateway_mapping: mapping,
@@ -1538,8 +1538,8 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
     PermitAnchors::from_env("NATIVE_DHT_FIXTURE_ANCHOR")?.authorize(&spec)
 }
 
-/// Gate C stage 2: the announced endpoint comes from a real mapping observation and really reaches
-/// the isolated DHT, without the case ever choosing the address itself.
+/// The announced endpoint comes from a real mapping observation and really reaches the isolated
+/// DHT, without the case ever choosing the address itself.
 #[cfg(feature = "connectivity-mapping")]
 #[test]
 #[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
@@ -2542,10 +2542,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 seeds: vec![],
                 bootstrap: vec![BOOTSTRAP],
                 bootstrap_names: vec![],
+                source_socket: None,
                 announce: true,
                 // A mapping answer is not a reachability proof; the announcement is explicitly
                 // unverified while the observer above proves the tuple forwards.
-                allow_unverified_announce: true,
             },
             runtime.handle(),
             wall,
@@ -2553,7 +2553,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         )?;
         eprintln!("native_isolated_chain stage=put");
         // Read the record back from the store itself; the native GET path is covered by the lookup
-        // cases and by stage 3, not by a second client library bootstrap here.
+        // cases and by the peer-lookup step, not by a second client library bootstrap here.
         let read_key = key;
         let mut published = false;
         let mut forced = 0usize;
@@ -3594,8 +3594,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 seeds: vec![],
                 bootstrap: vec![BOOTSTRAP],
                 bootstrap_names: vec![],
+                source_socket: None,
                 announce: false,
-                allow_unverified_announce: false,
             },
             runtime.handle(),
             wall,
@@ -3697,8 +3697,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             "native_isolated_chain stage=peer-lookup got={got} expected={}",
             observation.external
         );
-        // Stage 3b: the discovered tuple becomes a real session on the original path, and data is
-        // delivered end to end. Nothing here bypasses NeighborAuth, the ACL or the PathManager.
+        // The discovered tuple becomes a real session on the original path, and data is delivered
+        // end to end. Nothing here bypasses NeighborAuth, the ACL or the PathManager.
         eprintln!("native_isolated_chain stage=peer-connect");
         let clock = |started: Instant| -> Result<(u64, u64)> {
             let wall = SystemTime::now()

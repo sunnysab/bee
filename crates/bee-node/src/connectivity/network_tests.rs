@@ -15,7 +15,7 @@ use crate::{
     Limits, Node,
     connectivity::{
         DiscoverySeeds,
-        dht::{DhtBackend, verify_announce},
+        dht::{self, DhtBackend, verify_announce},
         discovery::{Config as DiscoveryConfig, TestAnnounceOutcome},
         mapping::{
             Reachability, injected_discovery_watch,
@@ -31,7 +31,7 @@ use bee_core::{
     EpochId, Error, NodeId, Result,
     identity::{Identity, Trust, network_id},
     membership::{Ticket, TicketClaims},
-    transport::{NetScope, TransportKind},
+    transport::TransportKind,
 };
 use mainline::Testnet;
 use portmapper::GatewayBinding;
@@ -307,7 +307,6 @@ fn member_at(
             legacy_mode: None,
         },
         addresses,
-        NetScope::IsolatedLab,
         Limits::default(),
         WALL,
         0,
@@ -1178,8 +1177,8 @@ fn owned_udp_block_reports_existing_codes_and_tcp_carries_data() -> Result<()> {
             seeds: vec![ids[2]],
             bootstrap: Vec::new(),
             bootstrap_names: Vec::new(),
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         };
         require_code(
             nodes[0].enable_discovery(discovery, runtime.handle()),
@@ -1394,8 +1393,8 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                     seeds: vec![ids[1]],
                     bootstrap,
                     bootstrap_names: Vec::new(),
+                    source_socket: None,
                     announce: false,
-                    allow_unverified_announce: false,
                 },
                 runtime.handle(),
             )?;
@@ -1770,8 +1769,8 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                         seeds: Vec::new(),
                         bootstrap: Vec::new(),
                         bootstrap_names: Vec::new(),
+                        source_socket: None,
                         announce: false,
-                        allow_unverified_announce: false,
                     },
                     runtime.handle(),
                 )?;
@@ -2249,7 +2248,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
         )?;
         // The mesh socket keeps the single mesh default route; the DHT reaches WAN2 through the
         // per-destination route only, so the SDK's one-WAN rule is not weakened.
-        let backend = DhtBackend::open(CLIENT, &bootstrap, NetScope::IsolatedLab)?;
+        let backend = DhtBackend::open(CLIENT, &bootstrap)?;
         super::super::settle();
         let mut nodes = vec![a];
         // Every fact is collected before the teardown, so a failed check can neither skip the
@@ -2338,8 +2337,8 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 seeds: Vec::new(),
                 bootstrap: bootstrap.clone(),
                 bootstrap_names: Vec::new(),
+                source_socket: None,
                 announce: true,
-                allow_unverified_announce: true,
             };
             nodes[0].enable_discovery(options, runtime.handle())?;
             let start = Instant::now();
@@ -2794,11 +2793,10 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
         let mut unauthorized_trust = Trust::new(network_id(&root.public()));
         unauthorized_trust.add(unauthorized.public(), true, true);
         unauthorized_trust.add(read_identity(&input, "a")?.public(), true, true);
-        let unauthorized = Node::bind_in_scope(
+        let unauthorized = Node::bind_with_limits(
             unauthorized,
             unauthorized_trust,
             &[addr(CLIENT, PORT_UNAUTHORIZED)],
-            NetScope::IsolatedLab,
             Limits::default(),
         )?;
         let unauthorized_id = unauthorized.id();
@@ -2935,34 +2933,50 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
 }
 
 #[test]
-fn announce_gate_refuses_unknown_mismatched_and_out_of_scope_wan_before_any_put() -> Result<()> {
+fn announce_gate_refuses_unknown_mismatched_and_unnumbered_wan_before_any_put() -> Result<()> {
     let external = SocketAddrV4::new(WAN1, PORT_A);
-    let scope = NetScope::IsolatedLab;
     let dht_port = 40000;
+    // This fixture is a private testnet, so it is the lab backend (`private = true`) that may
+    // announce its own private WAN. A production backend keeps the public-only rule below.
+    let mesh = |ip| dht::ObservedWan {
+        mesh: None,
+        public: Some(ip),
+    };
     assert!(matches!(
-        verify_announce(None, external, dht_port, scope),
+        verify_announce(dht::ObservedWan::default(), external, dht_port, true),
         Err(Error::Invalid("DHT_WAN_UNKNOWN"))
     ));
     assert!(matches!(
-        verify_announce(Some(SocketAddrV4::new(WAN2, 1)), external, dht_port, scope),
+        verify_announce(mesh(WAN2), external, dht_port, true),
         Err(Error::Invalid("DHT_WAN_MISMATCH"))
     ));
-    assert!(verify_announce(Some(SocketAddrV4::new(WAN1, 1)), external, dht_port, scope).is_ok());
-    // A CGNAT observation may be reported, never announced or bound.
+    assert!(verify_announce(mesh(WAN1), external, dht_port, true).is_ok());
+    // A production backend never publishes this private tuple, whatever WAN it observed.
+    assert!(matches!(
+        verify_announce(mesh(WAN1), external, dht_port, false),
+        Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"))
+    ));
+    // A CGNAT observation is a real answer, but it names a translated address no other node can
+    // dial, so it is reported and never announced.
     assert!(matches!(
         verify_announce(
-            Some(SocketAddrV4::new(WAN1, 1)),
+            mesh(WAN1),
             SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), PORT_A),
             dht_port,
-            scope
+            true,
         ),
         Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"))
     ));
+    // The DHT socket's own port is never borrowed, and an answer whose WAN differs is refused
+    // whatever else the tuple looks like.
     assert!(matches!(
-        verify_announce(Some(external), external, PORT_A, scope),
+        verify_announce(mesh(WAN1), external, PORT_A, true),
         Err(Error::Invalid("DHT_MESH_PORT_REFUSED"))
     ));
-    assert!(verify_announce(Some(external), external, dht_port, NetScope::LoopbackLab).is_err());
+    assert!(matches!(
+        verify_announce(mesh(WAN2), external, dht_port, true),
+        Err(Error::Invalid("DHT_WAN_MISMATCH"))
+    ));
     Ok(())
 }
 

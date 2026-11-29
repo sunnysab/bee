@@ -2,7 +2,7 @@
 use crate::{Node, ReadyTransport};
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
-    topology::GraphSnapshot, transport::NetScope,
+    topology::GraphSnapshot,
 };
 use bee_path::{
     Phase,
@@ -45,8 +45,8 @@ pub(crate) struct State {
     next_tick: u64,
 }
 impl State {
-    pub(crate) fn new(network: [u8; 32], scope: NetScope) -> Result<Self> {
-        Ok(Self::from_manager(Manager::new(network, scope)?))
+    pub(crate) fn new(network: [u8; 32]) -> Result<Self> {
+        Ok(Self::from_manager(Manager::new(network)?))
     }
     pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
         Ok(Self::from_manager(Manager::new_native(network, permit)?))
@@ -1929,7 +1929,6 @@ mod tests {
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            NetScope::LoopbackLab,
             crate::Limits::default(),
             WALL + 5,
             5000,
@@ -2401,8 +2400,9 @@ mod native_tests {
             State::new_native([9; 32], permit.clone()),
             Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
         ));
-        assert!(State::new([1; 32], NetScope::ControlledPublic).is_err());
-        assert!(State::new([1; 32], NetScope::LoopbackLab).is_ok());
+        // A direct state needs no topology declaration at all, so any network id is accepted.
+        assert!(State::new([1; 32]).is_ok());
+        assert!(State::new([2; 32]).is_ok());
         let mut state = State::new_native([1; 32], permit.clone()).unwrap();
         assert!(state.targets.is_empty());
         assert!(state.routes.is_empty());

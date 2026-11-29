@@ -573,15 +573,15 @@ fn permit(ids: &[Identity; 3], protocol: MappingProtocol, limits: Limits) -> Res
     let spec = Spec {
         network_id: network_id(&ids[0].public()),
         local_node_id: ids[0].id(),
-        pins: build.pins,
-        created_at: build.created_at,
-        expires_at: build.expires_at,
+        pins: Some(build.pins),
+        created_at: Some(build.created_at),
+        expires_at: Some(build.expires_at),
         hosts: test_support::hosts(ids),
         interfaces: vec![interface],
         allowed_endpoints: vec![test_support::endpoint(Host::new("local").unwrap(), MESH)],
         listeners: vec![test_support::listener(MESH, &sources)],
         limits,
-        cleanup_id: build.cleanup_id,
+        cleanup_id: Some(build.cleanup_id),
         public_dht: false,
         discovery_peers: false,
         gateway_mapping: Some(mapping),
@@ -841,8 +841,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         if !external_ok || first.local != MESH {
             return Err(Error::Invalid("MAPPING_FIXTURE_FIRST_TUPLE"));
         }
-        // Gate C stage 1: the tuple the mapping just granted must really reach this Node's own
-        // mesh socket. The observer talks from a declared mesh port, the forwarder stands in for
+        // The tuple the mapping just granted must really reach this Node's own mesh socket. The observer talks from a declared mesh port, the forwarder stands in for
         // the NAT, and the Node's own HopAuth failure counter proves the datagram arrived.
         // The IGD fixture records mappings but forwards nothing, so the reachability probe is a
         // wire-protocol fact only.
@@ -1174,7 +1173,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     } else {
         rx_limits()
     };
-    let capability = permit(&ids, MappingProtocol::Upnp, limits.clone())?;
+    let capability = permit(&ids, MappingProtocol::Upnp, limits)?;
     let authority = Identity::generate()?;
     let at = wall()?;
     let member_expires = (at + 60).min(expires);

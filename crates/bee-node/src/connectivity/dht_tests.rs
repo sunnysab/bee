@@ -1,6 +1,6 @@
 //! Fixture tests for the optional DHT backend: real loopback actors only, no public network.
-use super::dht::{DhtBackend, MAX_RESULTS, public_target, verify_announce};
-use bee_core::transport::NetScope;
+use super::dht::{DhtBackend, MAX_RESULTS, ObservedWan, public_target, verify_announce};
+
 use mainline::Testnet;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -11,8 +11,7 @@ const MESH_PORT: u16 = 45_555;
 const DEAD_BOOTSTRAP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
 
 fn backend(bootstrap: &[SocketAddrV4]) -> DhtBackend {
-    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap, NetScope::LoopbackLab)
-        .expect("loopback backend")
+    DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap).expect("loopback backend")
 }
 
 /// Let mainline's fixed client request budget refill between two queries.
@@ -94,38 +93,42 @@ fn announce_refuses_a_foreign_wan_a_zero_port_or_the_dht_port() {
 }
 
 #[test]
-fn an_unknown_wan_is_never_assumed_and_public_scope_stays_closed() {
+fn an_unknown_or_contradicting_wan_is_never_assumed() {
     let mesh = SocketAddrV4::new(Ipv4Addr::LOCALHOST, MESH_PORT);
     let confirmed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881);
 
+    let vote = ObservedWan {
+        mesh: None,
+        public: Some(*confirmed.ip()),
+    };
     assert!(
-        verify_announce(None, mesh, 6881, NetScope::LoopbackLab).is_err(),
+        verify_announce(ObservedWan::default(), mesh, 6881, true).is_err(),
         "an unknown WAN must be refused, not assumed"
     );
-    assert!(verify_announce(Some(confirmed), mesh, 6881, NetScope::LoopbackLab).is_ok());
+    assert!(verify_announce(vote, mesh, 6881, true).is_ok());
+    let contradicting = ObservedWan {
+        mesh: None,
+        public: Some(*confirmed.ip()),
+    };
     assert!(matches!(
         verify_announce(
-            Some(confirmed),
+            contradicting,
             SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), MESH_PORT),
             6881,
-            NetScope::LoopbackLab,
+            true,
         ),
         Err(bee_core::Error::Invalid("DHT_WAN_MISMATCH"))
     ));
     assert!(
-        verify_announce(
-            Some(confirmed),
-            confirmed,
-            confirmed.port(),
-            NetScope::LoopbackLab
-        )
-        .is_err(),
+        verify_announce(vote, confirmed, confirmed.port(), true).is_err(),
         "the DHT socket port never doubles as the mesh port"
     );
-    assert!(
-        verify_announce(Some(mesh), mesh, 6881, NetScope::ControlledPublic).is_err(),
-        "controlled-public scope needs a host permit that does not exist yet"
-    );
+    // The production rule is public-only: the lab opt-in is what admits a loopback tuple, and a
+    // public announcement accepts only the mesh-socket observation, never the KRPC vote.
+    assert!(matches!(
+        verify_announce(vote, mesh, 6881, false),
+        Err(bee_core::Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"))
+    ));
 }
 
 #[test]
@@ -242,11 +245,21 @@ fn public_target_conservatively_rejects_special_use_ranges() {
 }
 
 #[test]
-fn public_target_classification_does_not_open_public_backend() {
+fn a_public_bootstrap_opens_without_a_permit_and_keeps_its_shape_rule() {
     let public = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 6881);
     assert!(public_target(public));
-    assert!(matches!(
-        DhtBackend::open(Ipv4Addr::LOCALHOST, &[public], NetScope::ControlledPublic),
-        Err(bee_core::Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
-    ));
+    // A public rendezvous needs no declaration to be dialable, so the backend opens over an
+    // ordinary socket; the request filter still refuses anything that is not a usable tuple.
+    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST, &[public]).expect("public backend");
+    backend.close().expect("close");
+    for denied in [
+        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 6881),
+        SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 6881),
+        SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 0),
+    ] {
+        assert!(matches!(
+            DhtBackend::open(Ipv4Addr::LOCALHOST, &[denied]),
+            Err(bee_core::Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"))
+        ));
+    }
 }

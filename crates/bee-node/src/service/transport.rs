@@ -54,11 +54,13 @@ impl Config {
             .collect()
     }
 
-    pub(super) fn parse(value: Option<&Value>, native: bool) -> Result<Option<Self>> {
+    /// Parses the optional TCP carrier declaration.
+    ///
+    /// Without a permit the carrier runs over ordinary OS streams, so the shape rules are the
+    /// only thing this can check here; a permit-backed member still resolves every address
+    /// through its own listeners and endpoints when the carrier opens.
+    pub(super) fn parse(value: Option<&Value>, _native: bool) -> Result<Option<Self>> {
         let Some(value) = value else { return Ok(None) };
-        if !native {
-            return Err(Error::Invalid("SERVICE_TCP_NATIVE_REQUIRED"));
-        }
         keys(value, &["listen", "dial"])?;
         let listeners = value
             .get("listen")
@@ -147,28 +149,50 @@ fn mapping(
     outbound: bool,
     now: u64,
 ) -> Result<Mapping> {
-    let permit = node.native.as_ref().ok_or_else(invalid)?;
-    permit.check()?;
+    node.transport_policy().check_alive()?;
     node.trust.member(&peer)?;
     node.check_member_lease(peer, now, false)?;
-    permit.core().check_identity(peer)?;
-    let interface = if outbound {
-        permit.core().check_outbound_source(Protocol::Tcp, local)?
-    } else {
-        permit.core().check_bind(Protocol::Tcp, local)?
+    let interface = match &node.native {
+        Some(permit) => {
+            permit.core().check_identity(peer)?;
+            let interface = if outbound {
+                permit.core().check_outbound_source(Protocol::Tcp, local)?
+            } else {
+                permit.core().check_bind(Protocol::Tcp, local)?
+            };
+            Some(interface)
+        }
+        // Without a permit the OS decided which device carries this stream; the policy still has
+        // to admit the tuple before it can stand for a Mesh peer.
+        None => {
+            if !node
+                .transport_policy()
+                .check_endpoint(Protocol::Tcp, local)
+                .is_ok()
+            {
+                return Err(invalid());
+            }
+            None
+        }
     };
     let neighbor = node.neighbors.get(&peer).ok_or_else(invalid)?;
     for (socket, udp) in node.sockets.iter().enumerate() {
         let udp_local = udp.local_addr()?;
-        if udp_local.is_ipv6() != local.is_ipv6()
-            || permit.core().check_bind(Protocol::Udp, udp_local)? != interface
+        if udp_local.is_ipv6() != local.is_ipv6() {
+            continue;
+        }
+        if let Some(interface) = interface
+            && node
+                .transport_policy()
+                .check_bind(Protocol::Udp, udp_local)?
+                != interface
         {
             continue;
         }
         for logical in &neighbor.configured {
             if logical.is_ipv6() == local.is_ipv6()
-                && permit
-                    .core()
+                && node
+                    .transport_policy()
                     .check_peer(Protocol::Udp, peer, *logical)
                     .is_ok()
             {
@@ -253,43 +277,100 @@ impl Attempt {
         self.next = now.saturating_add(BACKOFF);
     }
 }
+/// One framed Mesh carrier, whichever transport authority opened it.
+///
+/// The two variants differ only in who owns the socket: a permit-backed carrier is revalidated by
+/// the permit on every operation, while a direct one is an ordinary OS stream whose tuple the
+/// Node's policy admitted before the attach. Framing, queues and accounting are shared.
+enum Carrier {
+    Native(stream::NativeTcpFrames),
+    Direct(stream::TcpFrames),
+}
+impl Carrier {
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        match self {
+            Self::Native(frames) => frames.poll_ready(cx),
+            Self::Direct(frames) => frames.poll_ready(cx),
+        }
+    }
+    fn local_addr(&mut self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Native(frames) => frames.local_addr(),
+            Self::Direct(frames) => frames.local_addr(),
+        }
+    }
+    fn peer_addr(&mut self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Native(frames) => frames.peer_addr(),
+            Self::Direct(frames) => frames.peer_addr(),
+        }
+    }
+    /// One bounded frame batch; the carrier keeps its own framing and idle accounting.
+    fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Native(frames) => frames.poll(now),
+            Self::Direct(frames) => frames.poll(now),
+        }
+    }
+}
+
 struct Job {
     dial: Dial,
     mapping: Mapping,
-    thread: JoinHandle<io::Result<stream::NativeTcpFrames>>,
-    completed: Option<std::result::Result<io::Result<stream::NativeTcpFrames>, JoinError>>,
+    thread: JoinHandle<io::Result<Carrier>>,
+    completed: Option<std::result::Result<io::Result<Carrier>, JoinError>>,
 }
 struct Pending {
-    frames: stream::NativeTcpFrames,
+    frames: Carrier,
     expires: u64,
 }
 pub(super) struct Transport {
-    permit: HostPermit,
+    /// The Node's shared capability, when this member runs under one.
+    permit: Option<HostPermit>,
     config: Config,
-    listeners: Vec<stream::NativeTcpListener>,
+    listeners: Vec<Listener>,
     pending: Vec<Pending>,
     jobs: BTreeMap<NodeId, Job>,
     attempts: BTreeMap<NodeId, Attempt>,
     authenticating: BTreeMap<NodeId, u64>,
     budget: Bucket,
 }
+
+/// One accepted or bound TCP entry point, matching the carrier it will produce.
+enum Listener {
+    Native(stream::NativeTcpListener),
+    Direct(stream::DirectTcpListener),
+}
+impl Listener {
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        match self {
+            Self::Native(listener) => listener.poll_ready(cx),
+            Self::Direct(listener) => listener.poll_ready(cx),
+        }
+    }
+    fn accept(&mut self, now: u64) -> io::Result<Carrier> {
+        match self {
+            Self::Native(listener) => listener.accept(now).map(Carrier::Native),
+            Self::Direct(listener) => listener.accept(now).map(Carrier::Direct),
+        }
+    }
+}
+
 impl Transport {
     pub(super) fn open(node: &Node, config: Config) -> Result<Self> {
-        // The Node's shared capability is the sole authority; never reload or mint one here.
-        let permit = node.native.as_ref().ok_or_else(invalid)?.clone();
-        permit.check()?;
+        // The Node's own capability is the sole authority; never reload or mint one here.
+        node.transport_policy().check_alive()?;
         for local in &config.listen {
-            permit.core().check_bind(Protocol::Tcp, *local)?;
+            node.transport_policy().check_bind(Protocol::Tcp, *local)?;
         }
         for dial in &config.dial {
-            permit
-                .core()
-                .check_outbound_source(Protocol::Tcp, dial.source)?;
-            permit
-                .core()
+            node.transport_policy()
+                .check_endpoint(Protocol::Tcp, dial.source)?;
+            node.transport_policy()
                 .check_peer(Protocol::Tcp, dial.peer, dial.endpoint)?;
             mapping(node, dial.peer, dial.source, true, 0)?;
         }
+        let permit = node.native.clone();
         let mut transport = Self {
             permit,
             config,
@@ -301,7 +382,10 @@ impl Transport {
             budget: Bucket::new(8, 4),
         };
         for local in &transport.config.listen {
-            let listener = stream::native_listener(&transport.permit, *local)?;
+            let listener = match &transport.permit {
+                Some(permit) => Listener::Native(stream::native_listener(permit, *local)?),
+                None => Listener::Direct(stream::DirectTcpListener::bind(*local)?),
+            };
             transport.listeners.push(listener);
             // 监听已建立：这是一条观测，不能因日志通道关闭而让传输启动失败。
             emit_best_effort(json!({"event":"tcp_listening","local":local}));
@@ -396,27 +480,46 @@ impl Transport {
         node: &mut Node,
         peer: NodeId,
         expected: Option<Mapping>,
-        mut frames: stream::NativeTcpFrames,
+        mut frames: Carrier,
         wall: u64,
         now: u64,
     ) -> Result<()> {
         if !self.eligible(node, peer, now) {
             return Err(invalid());
         }
-        self.permit.check()?;
-        frames.check_live()?;
         let local = frames.local_addr()?;
         let remote = frames.peer_addr()?;
+        // `expected_peer` is the dialer's own expectation, read before either attach consumes it.
+        let outbound = match &mut frames {
+            Carrier::Native(frames) => {
+                self.permit.as_ref().ok_or_else(invalid)?.check()?;
+                frames.check_live()?;
+                frames.expected_peer().is_some()
+            }
+            Carrier::Direct(_) => expected.is_some(),
+        };
         node.check_host_endpoint(local.ip())?;
         node.check_host_endpoint(remote.ip())?;
-        let outbound = frames.expected_peer().is_some();
         let mapping = mapping(node, peer, local, outbound, now)?;
         if expected.is_some_and(|expected| expected != mapping) {
             return Err(invalid());
         }
-        attach_candidate(node, peer, mapping, outbound, wall, now, |node| {
-            node.attach_native_tcp(peer, mapping.socket, mapping.logical, frames, wall, now)
-        })?;
+        attach_candidate(
+            node,
+            peer,
+            mapping,
+            outbound,
+            wall,
+            now,
+            |node| match frames {
+                Carrier::Native(frames) => {
+                    node.attach_native_tcp(peer, mapping.socket, mapping.logical, frames, wall, now)
+                }
+                Carrier::Direct(frames) => {
+                    node.attach_direct_tcp(peer, mapping.socket, mapping.logical, frames, wall, now)
+                }
+            },
+        )?;
         self.authenticating.insert(peer, now.saturating_add(WINDOW));
         // 附加已经成功。这一行只是观测：写不出去不能把它反成附加失败，也不能引发重试。
         emit_best_effort(json!({
@@ -458,7 +561,7 @@ impl Transport {
     }
 
     pub(super) fn tick(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
-        self.permit.check()?;
+        node.transport_policy().check_alive()?;
         self.detect(node, wall, now);
         let completed: Vec<_> = self
             .jobs
@@ -491,9 +594,8 @@ impl Transport {
                 Some(mut frames) => {
                     let tuple_valid = frames.local_addr().ok() == Some(job.dial.source)
                         && frames.peer_addr().ok() == Some(job.dial.endpoint)
-                        && self
-                            .permit
-                            .core()
+                        && node
+                            .transport_policy()
                             .check_peer(Protocol::Tcp, peer, job.dial.endpoint)
                             .is_ok();
                     if !tuple_valid {
@@ -524,21 +626,22 @@ impl Transport {
             let Ok(mapping) = mapping(node, dial.peer, dial.source, true, now) else {
                 continue;
             };
-            self.permit
-                .core()
+            node.transport_policy()
                 .check_peer(Protocol::Tcp, dial.peer, dial.endpoint)?;
             node.check_host_endpoint(dial.source.ip())?;
             node.check_host_endpoint(dial.endpoint.ip())?;
             let permit = self.permit.clone();
             let requested = dial.clone();
-            let thread = crate::runtime::handle().spawn_blocking(move || {
-                stream::native_client(
-                    &permit,
+            let thread = crate::runtime::handle().spawn_blocking(move || match &permit {
+                Some(permit) => stream::native_client(
+                    permit,
                     requested.source,
                     requested.peer,
                     requested.endpoint,
                     now,
                 )
+                .map(Carrier::Native),
+                None => stream::connect_direct(requested.endpoint, now).map(Carrier::Direct),
             });
             self.jobs.insert(
                 dial.peer,
@@ -641,7 +744,9 @@ impl Transport {
     }
 
     pub(super) fn close(&mut self) {
-        self.permit.close();
+        if let Some(permit) = &self.permit {
+            permit.close();
+        }
         self.pending.clear();
         self.listeners.clear();
         for (_, job) in std::mem::take(&mut self.jobs) {
@@ -659,10 +764,10 @@ impl Drop for Transport {
 }
 
 fn mapping_udp(node: &Node, peer: NodeId, local: SocketAddr, now: u64) -> Result<Mapping> {
-    let permit = node.native.as_ref().ok_or_else(invalid)?;
+    node.transport_policy().check_alive()?;
     node.trust.member(&peer)?;
     node.check_member_lease(peer, now, false)?;
-    permit.core().check_bind(Protocol::Udp, local)?;
+    node.transport_policy().check_bind(Protocol::Udp, local)?;
     let socket = node
         .sockets
         .iter()
@@ -676,8 +781,8 @@ fn mapping_udp(node: &Node, peer: NodeId, local: SocketAddr, now: u64) -> Result
         .iter()
         .find(|address| {
             address.is_ipv6() == local.is_ipv6()
-                && permit
-                    .core()
+                && node
+                    .transport_policy()
                     .check_peer(Protocol::Udp, peer, **address)
                     .is_ok()
         })
@@ -718,7 +823,9 @@ mod tests {
         let valid = json!({"listen":["192.0.2.1:49001"],"dial":[{
             "peer":"ab".repeat(32),"source":"192.0.2.1:49002","endpoint":"192.0.2.2:49001"}]});
         assert!(Config::parse(Some(&valid), true).is_ok());
-        assert!(Config::parse(Some(&valid), false).is_err());
+        // The carrier shape is the same with or without a permit: the authority that admits the
+        // tuple is the Node's policy, checked when the carrier opens.
+        assert!(Config::parse(Some(&valid), false).is_ok());
         assert!(Config::parse(Some(&Value::Null), true).is_err());
         assert!(
             Config::parse(Some(&json!({"listen":["192.0.2.1:47818"],"dial":[]})), true).is_ok()
@@ -1056,7 +1163,7 @@ mod tests {
             let (started, running) = std::sync::mpsc::sync_channel(1);
             let thread = crate::runtime::handle().spawn_blocking(move || {
                 let _ = started.send(());
-                while permit.core().check().is_ok() {
+                while permit.as_ref().expect("permit slot").core().check().is_ok() {
                     std::thread::yield_now();
                 }
                 flag.store(true, Ordering::Release);

@@ -5,7 +5,7 @@
 //! every successful probe still has to pass the existing Cookie/Noise/READY gates.
 use crate::membership::Members;
 use crate::native::{NativePermit, Protocol};
-use crate::transport::{NetScope, TransportKind};
+use crate::transport::TransportKind;
 use crate::{Error, NodeId, Result};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -80,7 +80,7 @@ impl EndpointHint {
             }
             IpAddr::V6(ip) => {
                 // A mapped alias would let a v4 address be checked as v6 and slip past
-                // the family-specific scope rules.
+                // the family-specific target rules.
                 if ip.to_ipv4_mapped().is_some() {
                     return Err(Error::Invalid("HINT_MAPPED_ADDRESS"));
                 }
@@ -179,7 +179,6 @@ struct Probe {
 }
 
 pub struct Directory {
-    scope: NetScope,
     native: Option<NativePermit>,
     peers: BTreeMap<NodeId, Peer>,
     /// Monotonic clock floor in milliseconds, so a rollback cannot earn credit.
@@ -188,23 +187,28 @@ pub struct Directory {
     attempts: VecDeque<u64>,
 }
 
+impl Default for Directory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Directory {
-    pub fn new(scope: NetScope) -> Result<Self> {
-        scope.ensure_lab()?;
-        Ok(Self {
-            scope,
+    /// Directory without an allowlist: hints are bounded by the unicast address rules and the
+    /// shared attempt rate, never by a fixed scope.
+    pub fn new() -> Self {
+        Self {
             native: None,
             peers: BTreeMap::new(),
             clock: 0,
             attempts: VecDeque::new(),
-        })
+        }
     }
 
     /// Explicit capability-gated directory; this does not grant membership or reachability.
     pub fn new_native(permit: NativePermit) -> Result<Self> {
         permit.check()?;
         Ok(Self {
-            scope: NetScope::ControlledPublic,
             native: Some(permit),
             peers: BTreeMap::new(),
             clock: 0,
@@ -259,13 +263,11 @@ impl Directory {
         self.clock = now;
         let mut hints: Vec<EndpointHint> = Vec::with_capacity(update.hints.len());
         for hint in update.hints {
-            if let Some(permit) = &self.native {
-                if let Err(error) = hint.check_native_peer(permit, update.peer) {
-                    self.check_native()?;
-                    return Err(error);
-                }
-            } else if !self.scope.permits_address(hint.address.ip()) {
-                return Err(Error::Invalid("HINT_OUT_OF_SCOPE"));
+            if let Some(permit) = &self.native
+                && let Err(error) = hint.check_native_peer(permit, update.peer)
+            {
+                self.check_native()?;
+                return Err(error);
             }
             hint.validate()?;
             if !hints
@@ -441,7 +443,7 @@ impl Directory {
         Some((probe.peer, probe.address))
     }
 
-    /// Effective signed hints only; callers must still check identity, scope and IO budgets.
+    /// Effective signed hints only; callers must still check identity and IO budgets.
     pub fn current(&self, peer: &NodeId, now: u64) -> Option<(u64, &[EndpointHint])> {
         if self
             .native
@@ -579,13 +581,13 @@ mod tests {
         let spec = Spec {
             network_id: NET,
             local_node_id: node_id(&root().public()),
-            pins: Pins {
+            pins: Some(Pins {
                 source: [1; 32],
                 review: [2; 32],
                 authorization: [3; 32],
-            },
-            created_at: wall,
-            expires_at: wall + 300,
+            }),
+            created_at: Some(wall),
+            expires_at: Some(wall + 300),
             hosts: vec![
                 HostBinding {
                     host: Host::from_static("local"),
@@ -631,7 +633,7 @@ mod tests {
                 max_bytes_per_second: 10,
                 control_objects_per_second: 2,
             },
-            cleanup_id: [1; 16],
+            cleanup_id: Some([1; 16]),
             public_dht: false,
             discovery_peers: role,
             gateway_mapping: None,
@@ -803,10 +805,6 @@ mod tests {
             };
             assert_eq!(directory.next_attempt(0), expected);
         }
-        assert!(matches!(
-            Directory::new(NetScope::ControlledPublic),
-            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
-        ));
     }
 
     #[test]
@@ -945,7 +943,7 @@ mod tests {
     #[test]
     fn directory_requires_current_membership_and_bounded_updates() {
         let (members, peer) = join([9; 32]);
-        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut directory = Directory::new();
         let ok = update(
             peer,
             1,
@@ -984,7 +982,7 @@ mod tests {
             directory.update(too_long, &members, 1000, 0),
             Err(Error::Invalid("HINT_TTL_TOO_LONG"))
         ));
-        // Five hints, an out-of-scope address, a port-0 hint, a wrong transport family.
+        // Five hints, a wildcard address, a port-0 hint, a wrong transport family.
         let five: Vec<EndpointHint> = (1..=5)
             .map(|port| hint(&format!("127.0.0.1:{port}"), TransportKind::Udp4, 1))
             .collect();
@@ -992,15 +990,47 @@ mod tests {
             directory.update(update(peer, 2, five), &members, 1000, 0),
             Err(Error::Invalid("TOO_MANY_HINTS"))
         ));
-        assert!(matches!(
-            directory.update(
-                update(peer, 2, vec![hint("8.8.8.8:1", TransportKind::Udp4, 1)]),
-                &members,
-                1000,
-                0
-            ),
-            Err(Error::Invalid("HINT_OUT_OF_SCOPE"))
-        ));
+        // A globally routable address is an ordinary hint; only its shape can refuse it.
+        assert!(
+            directory
+                .update(
+                    update(peer, 2, vec![hint("8.8.8.8:1", TransportKind::Udp4, 1)]),
+                    &members,
+                    1000,
+                    0
+                )
+                .unwrap()
+        );
+        directory.remove(&peer);
+        for address in ["0.0.0.0:1", "255.255.255.255:1", "[ff02::1]:1"] {
+            assert!(
+                matches!(
+                    directory.update(
+                        update(
+                            peer,
+                            3,
+                            [address]
+                                .into_iter()
+                                .map(|address| hint(
+                                    address,
+                                    if address.starts_with('[') {
+                                        TransportKind::Udp6
+                                    } else {
+                                        TransportKind::Udp4
+                                    },
+                                    1
+                                ))
+                                .collect()
+                        ),
+                        &members,
+                        1000,
+                        0
+                    ),
+                    Err(Error::Invalid("HINT_BAD_ADDRESS"))
+                ),
+                "{address}"
+            );
+        }
         assert!(matches!(
             directory.update(
                 update(peer, 2, vec![hint("127.0.0.1:0", TransportKind::Udp4, 1)]),
@@ -1030,17 +1060,12 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(directory.resources(), (1, 2));
-        // Controlled-public stays closed.
-        assert!(matches!(
-            Directory::new(NetScope::ControlledPublic),
-            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
-        ));
     }
 
     #[test]
     fn duplicate_sequence_neither_extends_nor_resets_credit() {
         let (members, peer) = join([9; 32]);
-        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut directory = Directory::new();
         let first = update(
             peer,
             5,
@@ -1090,7 +1115,7 @@ mod tests {
     #[test]
     fn renewal_does_not_starve_fallback_candidates() {
         let (members, peer) = join([9; 32]);
-        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut directory = Directory::new();
         let hints = vec![
             hint("127.0.0.1:9000", TransportKind::Udp4, 1),
             hint("127.0.0.1:9001", TransportKind::Udp4, 5),
@@ -1112,7 +1137,7 @@ mod tests {
     #[test]
     fn a_new_version_preserves_credit_and_local_round_backoff() {
         let (members, peer) = join([9; 32]);
-        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut directory = Directory::new();
         let v1 = update(
             peer,
             1,
@@ -1143,7 +1168,7 @@ mod tests {
     #[test]
     fn attempts_are_rate_limited_per_peer_and_globally() {
         let mut members = Members::new(NET, vec![root().public()]).unwrap();
-        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut directory = Directory::new();
         // One peer with two hints: hints are dialed in priority order, the 2000 ms
         // peer cooldown bounds the rate on its own, and each hint gets 3 attempts.
         let mut subject = [0u8; 32];
@@ -1221,7 +1246,7 @@ mod tests {
     #[test]
     fn directory_is_capped_at_128_peers() {
         let mut members = Members::new(NET, vec![root().public()]).unwrap();
-        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut directory = Directory::new();
         let mut subject = [0u8; 32];
         for index in 0..MAX_PEERS as u8 {
             subject[0] = index;
@@ -1307,7 +1332,7 @@ mod tests {
     #[test]
     fn tcp_only_hints_are_cached_but_never_dialed() {
         let (members, peer) = join([9; 32]);
-        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut directory = Directory::new();
         assert!(
             directory
                 .update(

@@ -26,43 +26,43 @@ const COMMANDS: &[CommandHelp] = &[
     (
         "join",
         "bee join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR] \
-[--replace-config] <state-dir>",
+[--announce] [--replace-config] <state-dir>",
         "Write the member configuration from a ticket and the trusted network profile",
     ),
     (
         "discovery",
-        "bee discovery <profile> <state-dir>",
-        "Create the private discovery secret and seed list for the pinned trusted bootstrap",
+        "bee discovery [--announce] <profile> <state-dir>",
+        "Create the discovery secret and seed list for the pinned trusted bootstrap",
     ),
     (
         "member",
-        "bee member <config>",
+        "bee member [--policy FILE] <config>",
         "Run a member with the supplied configuration",
     ),
     (
         "member-native",
-        "bee member-native <config> <permit>",
-        "Run a member with an explicit host permit",
+        "bee member-native [--policy FILE] <config> [alias of member]",
+        "Run a member against an explicit host policy file",
     ),
     (
         "member-daemon",
-        "bee member-daemon <config>",
+        "bee member-daemon [--policy FILE] <config>",
         "Run until a local stop command or SIGINT/SIGTERM",
     ),
     (
         "member-daemon-native",
-        "bee member-daemon-native <config> <permit>",
-        "Run until stopped or the explicit host permit retires",
+        "bee member-daemon-native [--policy FILE] <config> [alias of member-daemon]",
+        "Run until stopped or the explicit host policy retires",
     ),
     (
         "member-host",
-        "bee member-host <host-config>",
+        "bee member-host [--policy FILE] <host-config>",
         "Run with an administrator-owned host TUN policy; needs root",
     ),
     (
         "member-host-native",
-        "bee member-host-native <host-config> <permit>",
-        "Run a host member with an explicit native permit; needs root",
+        "bee member-host-native [--policy FILE] <host-config> [alias of member-host]",
+        "Run a host member against an explicit host policy file; needs root",
     ),
     (
         "control",
@@ -89,13 +89,13 @@ exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete
     ),
     (
         "guest",
-        "bee guest <config>",
+        "bee guest [--policy FILE] <config>",
         "Run a guest with the supplied configuration",
     ),
     (
         "guest-native",
-        "bee guest-native <config> <permit>",
-        "Run a guest with an explicit host permit",
+        "bee guest-native [--policy FILE] <config> [alias of guest]",
+        "Run a guest against an explicit host policy file",
     ),
     (
         "guest-key",
@@ -121,9 +121,10 @@ exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete
     (
         "network-profile",
         "bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
---bind ADDR --endpoint HOST:PORT [--endpoint HOST:PORT] [--dht-bootstrap IP:PORT] \
+--bind ADDR --endpoint HOST:PORT [--endpoint HOST:PORT]... [--dht-bootstrap IP:PORT]... \
 [--alias NAME] <output>",
-        "Write the trusted network profile a device needs before join",
+        "Write the trusted network profile a device needs before join (at most 4 --endpoint, 8 \
+--dht-bootstrap)",
     ),
     (
         "host-config",
@@ -219,7 +220,7 @@ fn early_request(args: &[String]) -> Option<Early> {
     }
 }
 
-/// 帮助请求指向的子命令：跳过全局开关和带值选项（`--socket`、`--channel`）的值。
+/// 帮助请求指向的子命令：跳过全局开关和带值选项（`--socket`、`--channel`、`--policy`）的值。
 fn help_subject(args: &[String]) -> Option<&str> {
     let mut index = 0;
     while index < args.len() {
@@ -227,7 +228,7 @@ fn help_subject(args: &[String]) -> Option<&str> {
         index += 1;
         match arg {
             "-h" | "--help" | "--json" => {}
-            "--socket" | "--channel" => index += 1,
+            "--socket" | "--channel" | "--policy" => index += 1,
             _ => return Some(arg),
         }
     }
@@ -283,6 +284,19 @@ fn build_dirty() -> Option<bool> {
     }
 }
 
+/// 一次 loopback 场景实际使用的运输策略名，取自该场景自己的 `mode` 字段。
+///
+/// 场景用 `Node::bind` 时逐跳认证开着（`HOP_AUTH`），用 `Node::bind_trusted_lab` 时它关着
+/// （`TRUSTED_LAB`）。这两个姿势不能都写成 `direct`：那是没有策略文件的成员入口的名字，
+/// 与一个关闭了逐跳认证的本地实验不是一回事。
+fn transport_policy(evidence: &serde_json::Value) -> &'static str {
+    match evidence.get("mode").and_then(serde_json::Value::as_str) {
+        Some("HOP_AUTH") => "direct",
+        Some("TRUSTED_LAB") => "trusted_lab",
+        _ => "unknown",
+    }
+}
+
 /// 版本行只拼编译期常量，运行目录和本机是否有 git 都不影响结果。
 fn version_line() -> String {
     let version = env!("CARGO_PKG_VERSION");
@@ -326,6 +340,41 @@ fn bench_requested(_args: &[String]) -> bool {
     false
 }
 
+/// One local run entry: the configuration path plus the optional host policy file.
+///
+/// A run without a policy file uses the production `DirectPolicy`: any unicast target the
+/// operator configured, with the shared rate ceilings and no address allowlist. A run with one
+/// uses that verified policy file instead and therefore never widens what it declares.
+struct RunEntry<'a> {
+    config: &'a str,
+    policy: Option<&'a str>,
+}
+
+/// `[--policy FILE] <config>`, plus the legacy `<config> <policy>` tail the `*-native` names
+/// shipped with.
+///
+/// Both spellings name the same two values, so an existing unit file or script that calls a
+/// `*-native` alias with the policy positionally keeps working while the option form stays the
+/// documented one. The production names (`member`, `member-daemon`, `member-host`, `guest`)
+/// deliberately accept only the option form: a truncated unit file with a stray second word must
+/// fail as bad arguments instead of silently loading that word as a policy document.
+fn run_entry(args: &[String], positional_policy: bool) -> Option<RunEntry<'_>> {
+    let (config, policy) = match args {
+        [config] if !config.starts_with("--") => (config, None),
+        [flag, policy, config] if flag == "--policy" => (config, Some(policy)),
+        [config, policy]
+            if positional_policy && !config.starts_with("--") && !policy.starts_with("--") =>
+        {
+            (config, Some(policy))
+        }
+        _ => return None,
+    };
+    Some(RunEntry {
+        config: config.as_str(),
+        policy: policy.map(String::as_str),
+    })
+}
+
 fn main() -> std::process::ExitCode {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     // `bench` 自己解析 `--json`，前置写法原样交给它；场景才在这里去掉前缀。
@@ -366,12 +415,6 @@ fn main() -> std::process::ExitCode {
     ) {
         use std::path::Path;
         let result = match args.as_slice() {
-            [mode, config] if mode == "member-host" => {
-                bee_node::service::runtime::run_host(Path::new(config), None)
-            }
-            [mode, config, permit] if mode == "member-host-native" => {
-                bee_node::service::runtime::run_host(Path::new(config), Some(Path::new(permit)))
-            }
             [mode, config, socket] if mode == "__host-service" => {
                 bee_node::service::runtime::run_host_service(Path::new(config), Path::new(socket))
             }
@@ -400,7 +443,23 @@ fn main() -> std::process::ExitCode {
                     _ => Err(bee_core::Error::Invalid("HOST_BAD_ARGUMENTS")),
                 }
             }
-            _ => Err(bee_core::Error::Invalid("HOST_BAD_ARGUMENTS")),
+            // `member-host` and its `member-host-native` alias route through one shape: both
+            // accept `[--policy FILE] <host-config>` and a run without a policy file uses the
+            // production direct policy. Only the `-native` alias keeps the legacy positional
+            // `<host-config> <policy>` tail.
+            [mode, rest @ ..] => {
+                let positional = mode == "member-host-native";
+                run_entry(rest, positional).map_or(
+                    Err(bee_core::Error::Invalid("HOST_BAD_ARGUMENTS")),
+                    |entry| {
+                        bee_node::service::runtime::run_host(
+                            Path::new(entry.config),
+                            entry.policy.map(Path::new),
+                        )
+                    },
+                )
+            }
+            [] => Err(bee_core::Error::Invalid("HOST_BAD_ARGUMENTS")),
         };
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
@@ -423,10 +482,7 @@ fn main() -> std::process::ExitCode {
                 std::path::Path::new(directory),
             ),
             [mode, rest @ ..] if mode == "join" => onboarding::join_arguments(rest),
-            [mode, profile, directory] if mode == "discovery" => onboarding::discovery(
-                std::path::Path::new(profile),
-                std::path::Path::new(directory),
-            ),
+            [mode, rest @ ..] if mode == "discovery" => onboarding::discovery_arguments(rest),
             _ => Err(bee_core::Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
         };
         return match result {
@@ -555,17 +611,16 @@ fn main() -> std::process::ExitCode {
         args.first().map(String::as_str),
         Some("member-daemon" | "member-daemon-native")
     ) {
-        let entry = match args.as_slice() {
-            [mode, config] if mode == "member-daemon" => Some((config, None)),
-            [mode, config, permit] if mode == "member-daemon-native" => {
-                Some((config, Some(permit)))
-            }
-            _ => None,
-        };
-        return match entry {
-            Some((config, permit)) => match bee_node::service::runtime::run_daemon(
-                std::path::Path::new(config),
-                permit.map(std::path::Path::new),
+        // `member-daemon-native` is the historical name of the same entry: both take
+        // `[--policy FILE] <config>`, and the policy file is the only thing that changes. The
+        // legacy positional `<config> <policy>` tail stays on the `-native` alias only.
+        let positional = args
+            .first()
+            .is_some_and(|mode| mode == "member-daemon-native");
+        return match run_entry(&args[1..], positional) {
+            Some(entry) => match bee_node::service::runtime::run_daemon(
+                std::path::Path::new(entry.config),
+                entry.policy.map(std::path::Path::new),
             ) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(error) => {
@@ -667,57 +722,67 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // `member` and its `member-native` alias share one shape: without a policy file the run uses
+    // the production direct policy, with one it uses that verified declaration. A policy file is
+    // only accepted positionally on the `-native` alias; `member` takes the documented
+    // `--policy FILE` form so a stray second word fails as bad arguments.
     #[cfg(target_os = "linux")]
-    if let [mode, config] = args.as_slice()
-        && mode == "member"
-    {
-        return match bee_node::service::runtime::run(std::path::Path::new(config)) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("MEMBER_FAILED: {error}");
-                std::process::ExitCode::FAILURE
+    if matches!(
+        args.first().map(String::as_str),
+        Some("member" | "member-native")
+    ) {
+        let positional = args.first().is_some_and(|mode| mode == "member-native");
+        return match run_entry(&args[1..], positional) {
+            Some(entry) => {
+                let config = std::path::Path::new(entry.config);
+                let result = match entry.policy {
+                    Some(policy) => {
+                        bee_node::service::runtime::run_native(config, std::path::Path::new(policy))
+                    }
+                    None => bee_node::service::runtime::run(config),
+                };
+                match result {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("MEMBER_FAILED: {error}");
+                        std::process::ExitCode::FAILURE
+                    }
+                }
+            }
+            None => {
+                eprintln!("MEMBER_BAD_ARGUMENTS");
+                std::process::ExitCode::from(2)
             }
         };
     }
+    // `guest` and its `guest-native` alias likewise differ only in whether a policy file is named;
+    // again only the `-native` alias keeps the legacy positional `<config> <policy>` tail.
     #[cfg(target_os = "linux")]
-    if let [mode, config, permit] = args.as_slice()
-        && mode == "member-native"
-    {
-        return match bee_node::service::runtime::run_native(
-            std::path::Path::new(config),
-            std::path::Path::new(permit),
-        ) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("MEMBER_NATIVE_FAILED: {error}");
-                std::process::ExitCode::FAILURE
+    if matches!(
+        args.first().map(String::as_str),
+        Some("guest" | "guest-native")
+    ) {
+        let positional = args.first().is_some_and(|mode| mode == "guest-native");
+        return match run_entry(&args[1..], positional) {
+            Some(entry) => {
+                let config = std::path::Path::new(entry.config);
+                let result = match entry.policy {
+                    Some(policy) => {
+                        bee_node::service::run_native_guest(config, std::path::Path::new(policy))
+                    }
+                    None => bee_node::service::run_guest(config),
+                };
+                match result {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("GUEST_FAILED: {error}");
+                        std::process::ExitCode::FAILURE
+                    }
+                }
             }
-        };
-    }
-    #[cfg(target_os = "linux")]
-    if let [mode, config] = args.as_slice()
-        && mode == "guest"
-    {
-        return match bee_node::service::run_guest(std::path::Path::new(config)) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("GUEST_FAILED: {error}");
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
-    #[cfg(target_os = "linux")]
-    if let [mode, config, permit] = args.as_slice()
-        && mode == "guest-native"
-    {
-        return match bee_node::service::run_native_guest(
-            std::path::Path::new(config),
-            std::path::Path::new(permit),
-        ) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("GUEST_NATIVE_FAILED: {error}");
-                std::process::ExitCode::FAILURE
+            None => {
+                eprintln!("GUEST_BAD_ARGUMENTS");
+                std::process::ExitCode::from(2)
             }
         };
     }
@@ -758,8 +823,6 @@ fn main() -> std::process::ExitCode {
         // 与 `--version` 共用构建期快照，运行时不再调用 git。
         "source_dirty": build_dirty(),
         "rustc_version": env!("MESH_RUSTC_VERSION"),
-        "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-        "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
         "os_kernel": command_output("uname", &["-sr"]),
     });
     let mut passed = true;
@@ -768,10 +831,15 @@ fn main() -> std::process::ExitCode {
         passed &= report.passed;
         if structured {
             let mut evidence = report.evidence;
+            // The transport posture belongs to the scenario, not to the binary: two loopback
+            // runs can differ (`hopauth` keeps per-hop authentication, the trusted-lab setups
+            // turn it off), so a single constant would describe both as the same thing.
+            let transport_policy = transport_policy(&evidence);
             evidence
                 .as_object_mut()
                 .expect("report object")
                 .extend(context.as_object().expect("context object").clone());
+            evidence["transport_policy"] = json!(transport_policy);
             println!("{evidence}");
             for line in report.lines {
                 eprintln!("{line}");
@@ -782,9 +850,7 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
-    eprintln!(
-        "仅验证本机 loopback 通信，不测试 NAT 穿越或 TUN。controlled_public_relay_test_allowed=false public_deployment_allowed=false。"
-    );
+    eprintln!("仅验证本机 loopback 通信，不测试 NAT 穿越或 TUN；不证明公网可达性。");
     if passed {
         std::process::ExitCode::SUCCESS
     } else {

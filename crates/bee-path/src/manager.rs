@@ -9,7 +9,7 @@
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
     native::NativePermit,
-    transport::{NetScope, TransportKind, TransportPathId},
+    transport::{TransportKind, TransportPathId},
 };
 use std::{collections::BTreeMap, net::IpAddr};
 
@@ -139,9 +139,9 @@ pub struct Manager {
 }
 
 impl Manager {
-    /// Only loopback/isolated lab scopes are accepted; the public gate stays closed.
-    pub fn new(network: NetworkId, scope: NetScope) -> Result<Self> {
-        scope.ensure_lab()?;
+    /// Selector without an allowlist: the caller has already proved every view it installs,
+    /// so this constructor adds no transport authority of its own.
+    pub fn new(network: NetworkId) -> Result<Self> {
         Ok(Self {
             network,
             native: None,
@@ -868,7 +868,7 @@ mod tests {
     }
 
     fn manager() -> Manager {
-        Manager::new(NET, NetScope::LoopbackLab).unwrap()
+        Manager::new(NET).unwrap()
     }
 
     fn balanced() -> Manager {
@@ -901,13 +901,13 @@ mod tests {
         let spec = Spec {
             network_id: NET,
             local_node_id: bee_core::identity::node_id(&[42; 32]),
-            pins: Pins {
+            pins: Some(Pins {
                 source: [1; 32],
                 review: [2; 32],
                 authorization: [3; 32],
-            },
-            created_at: wall,
-            expires_at: wall + 60,
+            }),
+            created_at: Some(wall),
+            expires_at: Some(wall + 60),
             hosts: vec![
                 HostBinding {
                     host: Host::from_static("local"),
@@ -943,7 +943,7 @@ mod tests {
                 max_bytes_per_second: 1024,
                 control_objects_per_second: 8,
             },
-            cleanup_id: [4; 16],
+            cleanup_id: Some([4; 16]),
             public_dht: false,
             discovery_peers: false,
             gateway_mapping: None,
@@ -1005,7 +1005,6 @@ mod tests {
             manager.flows.is_empty() && manager.priorities.is_empty() && manager.weights.is_empty()
         );
         assert!(manager.flow_bindings().is_empty());
-        assert!(Manager::new(NET, NetScope::ControlledPublic).is_err());
     }
 
     #[test]
@@ -1419,12 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn public_scope_and_unknown_path_id_are_refused() {
-        assert!(matches!(
-            Manager::new(NET, NetScope::ControlledPublic),
-            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
-        ));
-        assert!(Manager::new(NET, NetScope::IsolatedLab).is_ok());
+    fn unknown_and_immutable_path_ids_are_refused() {
         let mut m = manager();
         assert!(matches!(
             m.ready(
@@ -1452,7 +1446,7 @@ mod tests {
     }
     #[test]
     fn local_policy_priority_is_separate_from_rtt_and_keeps_the_existing_move_cooldown() {
-        let mut m = Manager::new(NET, NetScope::LoopbackLab).unwrap();
+        let mut m = Manager::new(NET).unwrap();
         m.ready(view(0, TransportKind::Udp4, 0), 0).unwrap();
         m.prioritize(path_id(0), 3).unwrap();
         assert_eq!(m.select(PEER, flow(42), EPOCH, 0).unwrap().path, path_id(0));

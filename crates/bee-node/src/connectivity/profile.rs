@@ -1,6 +1,6 @@
 //! Exact local selection of operator-provisioned lab discovery records.
 use super::{DiscoverySeeds, discovery};
-use crate::{Limits, NetScope, Node, enrollment, identity, service::runtime::protected};
+use crate::{Limits, Node, enrollment, identity, service::runtime::protected};
 use bee_core::{
     Error, Result,
     membership::{TICKET_LEN, Ticket},
@@ -8,7 +8,10 @@ use bee_core::{
 use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf};
 
 /// Trusted host input, not a persistent format or a network authorization.
-/// Available only for lab scopes; Native discovery is not connected through this API.
+///
+/// The profile starts an ordinary member, so it runs under the production direct policy: the
+/// addresses it names are admitted by their unicast shape, and a permit-backed member goes
+/// through `member.json` instead.
 pub struct NetworkProfile {
     pub alias: String,
     pub identity_file: PathBuf,
@@ -16,7 +19,6 @@ pub struct NetworkProfile {
     pub authorities: Vec<[u8; 32]>,
     pub sequence_file: PathBuf,
     pub bind_addresses: Vec<SocketAddr>,
-    pub scope: NetScope,
     pub limits: Limits,
     /// `seeds` is replaced by identities from `seeds_file`, not merged.
     pub discovery: discovery::Config,
@@ -83,7 +85,6 @@ impl NetworkProfile {
                 legacy_mode: None,
             },
             &self.bind_addresses,
-            self.scope,
             self.limits,
             wall,
             now,

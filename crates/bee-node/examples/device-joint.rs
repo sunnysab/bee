@@ -34,7 +34,7 @@ fn main() {
 fn main() {
     // A test-only artifact: the default build refuses instead of offering a weaker admission path.
     println!(
-        r#"{{"status":"UNAVAILABLE","reason":"linux with --features isolated-kernel-fixture is required","executed":false,"public_deployment_allowed":false}}"#
+        r#"{{"status":"UNAVAILABLE","reason":"linux with --features isolated-kernel-fixture is required","executed":false}}"#
     );
     std::process::exit(2);
 }

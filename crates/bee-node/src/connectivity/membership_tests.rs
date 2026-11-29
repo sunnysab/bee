@@ -39,10 +39,7 @@ fn member() -> Result<(Identity, Identity, Members, Ticket)> {
 #[test]
 fn native_member_fence_expires_with_management_member_before_enrollment_ticket() -> Result<()> {
     use crate::{Node, enrollment, management};
-    use bee_core::{
-        management::{Action, AddMember, Claims, Op, PERMANENT, SetConnectivityPolicy},
-        transport::NetScope,
-    };
+    use bee_core::management::{Action, AddMember, Claims, Op, PERMANENT, SetConnectivityPolicy};
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 
     struct Scratch(PathBuf);
@@ -88,7 +85,6 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
             legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
-        NetScope::LoopbackLab,
         limits,
         WALL,
         0,
@@ -311,7 +307,6 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
             Action, AddMember, ClaimKind, Claims, Op, PERMANENT, PoolKind, ReserveAddress,
             SetConnectivityPolicy, SetIpPool,
         },
-        transport::NetScope,
     };
     use std::{
         os::unix::fs::DirBuilderExt,
@@ -358,7 +353,6 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
             legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
-        NetScope::LoopbackLab,
         crate::Limits {
             memory_bytes: crate::Limits::default().memory_bytes + management::MEMORY_BOUND,
             ..Default::default()

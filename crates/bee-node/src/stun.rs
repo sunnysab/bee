@@ -2,7 +2,7 @@
 //! membership, reachability, PATH_READY or a destination, so nothing here touches Neighbors,
 //! sessions, Labels, Counters or Core Candidates.
 use super::{Bucket, Node};
-use bee_core::{Error, Result, random, transport::NetScope};
+use bee_core::{Error, Result, random, transport::is_unicast_target};
 use bee_wire::{FrameKind, classify_with_stun, stun as wire_stun};
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
@@ -243,7 +243,6 @@ impl Collector {
         matched: Matched,
         bytes: &[u8],
         now: u64,
-        scope: NetScope,
         native: Option<&bee_core::native::NativePermit>,
     ) -> Result<()> {
         if let Some(permit) = native {
@@ -263,10 +262,9 @@ impl Collector {
         }
         let external = success.address;
         if external.is_ipv6() != matched.local_addr.is_ipv6()
-            || external.ip().is_unspecified()
-            || external.ip().is_multicast()
-            // Native mapped addresses remain untrusted observations, never destinations.
-            || (native.is_none() && !scope.permits_address(external.ip()))
+            // A mapped address is always an observation, never a destination: it only has to be a
+            // shape a transport could carry, whatever the policy later decides about reaching it.
+            || !is_unicast_target(external)
         {
             return Err(Error::Invalid("BAD_STUN_MAPPED_ADDRESS"));
         }
@@ -326,21 +324,10 @@ impl Node {
         if server.port() == 0
             || server.ip().is_unspecified()
             || server.ip().is_multicast()
-            || {
-                #[cfg(target_os = "linux")]
-                if let Some(permit) = &self.native {
-                    permit
-                        .core()
-                        .check_endpoint(bee_core::native::Protocol::Udp, server)
-                        .is_err()
-                } else {
-                    !self.scope.permits_address(server.ip())
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    !self.scope.permits_address(server.ip())
-                }
-            }
+            || self
+                .transport_policy()
+                .check_endpoint(bee_core::native::Protocol::Udp, server)
+                .is_err()
             || server.is_ipv6() != local.is_ipv6()
         {
             return Err(Error::Invalid("BAD_STUN_SERVER"));
@@ -548,7 +535,6 @@ impl Node {
         {
             return None;
         }
-        let scope = self.scope;
         let native = {
             #[cfg(target_os = "linux")]
             {
@@ -559,7 +545,7 @@ impl Node {
                 None
             }
         };
-        Some(match self.stun.accept(matched, bytes, now, scope, native) {
+        Some(match self.stun.accept(matched, bytes, now, native) {
             Ok(()) => {
                 self.stats.stun_replies += 1;
                 Ok(())

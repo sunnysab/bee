@@ -9,7 +9,7 @@ use super::{
     RAW_SCRIPT, drop_count, endpoint, lab, raw_inject, synthetic_frame, to_hex, total_drops,
 };
 use crate::{
-    CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, Node, PUBLIC_DEPLOYMENT_ALLOWED,
+    Node,
     experiment::{self, WALL},
 };
 use bee_core::{
@@ -188,10 +188,7 @@ fn assert_empty_state(value: &serde_json::Value, case: &str) {
 }
 
 fn permission_flags() -> serde_json::Value {
-    serde_json::json!({
-        "controlled_public_relay_test_allowed": CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-        "public_deployment_allowed": PUBLIC_DEPLOYMENT_ALLOWED,
-    })
+    serde_json::json!({})
 }
 
 #[test]

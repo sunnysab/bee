@@ -8,7 +8,7 @@
 //! bounded in time: only a genuinely new backend value refreshes it, and a poll that re-reads the
 //! same value never extends that window.
 use crate::Node;
-use bee_core::{Error, Result, transport::NetScope};
+use bee_core::{Error, Result};
 use portmapper::{
     Client, Config, GatewayBinding, MappingFailureCounts, MappingProtocol, MappingSnapshot,
 };
@@ -28,6 +28,9 @@ use std::{
 /// UPnP requests a lease but never confirms one, so a finite window is used instead of trusting the
 /// fact forever. It is this Node's own revalidation bound, never presented as a gateway lease.
 const UNKNOWN_LEASE_TTL_MS: u64 = 30_000;
+
+mod direct;
+pub use direct::Gateway;
 
 #[cfg(target_os = "linux")]
 fn owner_deadline(now: u64, sdk_deadline: u64, remaining: Duration) -> u64 {
@@ -561,10 +564,11 @@ impl Node {
     /// The port is never a caller argument: exactly one already bound IPv4 socket must exist, and
     /// the backend receives only that socket's actual port, pinned to `binding`. Managed Nodes need
     /// a currently valid, durable connectivity policy that allows mapping; a policy never grants
-    /// membership, data, relay or admin. Native requires its current HostPermit and the controlled
-    /// factory's actual socket, namespace, device and mapping-grant checks; a declared mapping alone
-    /// grants no I/O. The fixed isolated fixture keeps its additional exact FD checks. ControlledPublic
-    /// without Native remains refused. An unconfirmed in-flight commit may not create a new lease.
+    /// membership, data, relay or admin. With a permit the controlled factory's actual socket,
+    /// namespace, device and mapping-grant checks still apply, and the fixed isolated fixture keeps
+    /// its additional exact FD checks. Without a permit the request leaves over an ordinary OS
+    /// socket, which is what the direct policy allows. An unconfirmed in-flight commit may not
+    /// create a new lease.
     ///
     /// Needs the handle of the runtime that drives this Node, so the backend's service runs on it.
     /// Only the out-of-band client is created here; nothing is awaited and no thread is started. The
@@ -707,6 +711,38 @@ impl Node {
             suspend_permit_checkpoint: None,
         });
         Ok(())
+    }
+
+    /// Requests UDP port mapping for this Node's single IPv4 socket from a named or discovered
+    /// gateway.
+    ///
+    /// This is the production entry point: it resolves the binding from the socket's own address
+    /// (see [`Gateway`]) and then runs the same gates as [`Self::enable_port_mapping`]. A gateway
+    /// this host cannot prove it reaches fails with `PORT_MAPPING_BAD_BINDING`,
+    /// `PORT_MAPPING_NO_GATEWAY` or `PORT_MAPPING_NO_INTERFACE` before any client exists, so an
+    /// unusable host degrades to "no mapping" instead of a request through another egress.
+    pub fn enable_direct_port_mapping(
+        &mut self,
+        gateway: Gateway,
+        interface: Option<&str>,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        self.telemetry
+            .add(crate::telemetry::Counter::PortMappingEnableAttempts, 1);
+        let result = (|| {
+            let (socket, local) = self.port_mapping_candidate()?;
+            let _ = socket;
+            let binding = direct::resolve(gateway, local, interface)?.gateway_binding()?;
+            self.enable_port_mapping_gated(binding, handle)
+        })();
+        match &result {
+            Ok(()) => self
+                .telemetry
+                .add(crate::telemetry::Counter::PortMappingEnableAccepted, 1),
+            Err(Error::Invalid(code)) => self.telemetry.record_mapping_failure(code),
+            Err(_) => self.telemetry.record_mapping_failure(""),
+        }
+        result
     }
 
     /// The latest observation of this Node's mapping slot, if one is still publishable and its own
@@ -1088,18 +1124,19 @@ impl Node {
         self.sync_mapping_publication(self.port_mapping_epoch());
     }
 
-    /// Admit Native only to the controlled factory below; preserve the fixed fixture's FD gate.
+    /// Whether this Node may request a mapping at all, before any gateway is contacted.
+    ///
+    /// A mapping is requested for one already bound IPv4 socket of a HopAuth node. With a permit
+    /// the declared gateway mapping and the fixture's FD checks decide; without one the request
+    /// goes out over an ordinary OS socket, which is exactly what the direct policy allows.
     fn port_mapping_scope(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        let native = if let Some(permit) = &self.native {
+        if let Some(permit) = &self.native {
             permit.check()?;
             if permit.core().fixture().is_some() {
                 #[cfg(feature = "isolated-kernel-fixture")]
                 {
                     let mesh = SocketAddrV4::new(std::net::Ipv4Addr::new(11, 0, 0, 1), 47817);
-                    if permit.core().mapping_for_mesh(mesh).is_err() {
-                        return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
-                    }
+                    permit.core().mapping_for_mesh(mesh)?;
                     let mut socket = None;
                     for candidate in &self.sockets {
                         if candidate.local_addr()?.is_ipv4() && socket.replace(candidate).is_some()
@@ -1111,25 +1148,14 @@ impl Node {
                     permit.check_mapping_fixture(socket)?;
                 }
                 #[cfg(not(feature = "isolated-kernel-fixture"))]
-                return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
+                return Err(Error::Invalid("NATIVE_FIXTURE_UNSUPPORTED"));
             }
-            true
-        } else {
-            false
-        };
-        #[cfg(not(target_os = "linux"))]
-        let native = false;
-        if (self.native.is_some() || matches!(self.scope, NetScope::ControlledPublic)) && !native {
-            return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
         }
         if !self.require_hop_auth {
             return Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"));
         }
         if self.tcp_only {
             return Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"));
-        }
-        if !native && !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab) {
-            return Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED"));
         }
         Ok(())
     }
@@ -1183,6 +1209,15 @@ impl Node {
         if binding.local_addr.is_unspecified() || binding.interface.is_empty() {
             return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
         }
+        let (index, local) = self.port_mapping_candidate()?;
+        if *local.ip() != binding.local_addr {
+            return Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"));
+        }
+        Ok((index, local))
+    }
+
+    /// The one IPv4 socket this mapping could belong to, before any gateway is named.
+    fn port_mapping_candidate(&self) -> Result<(usize, SocketAddrV4)> {
         let mut candidates = Vec::new();
         for (index, socket) in self.sockets.iter().enumerate() {
             let local = match socket.local_addr()? {
@@ -1194,14 +1229,10 @@ impl Node {
             }
             candidates.push((index, local));
         }
-        let (index, local) = match candidates.as_slice() {
-            [(index, local)] => (*index, *local),
-            _ => return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS")),
-        };
-        if *local.ip() != binding.local_addr {
-            return Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"));
+        match candidates.as_slice() {
+            [(index, local)] => Ok((*index, *local)),
+            _ => Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS")),
         }
-        Ok((index, local))
     }
 }
 

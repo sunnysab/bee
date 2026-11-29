@@ -18,7 +18,6 @@ use bee_core::{
     Error, NetworkId, Result,
     identity::{Identity, Trust, network_id},
     management::DhtMode,
-    transport::NetScope,
 };
 use mainline::Testnet;
 use std::{
@@ -780,8 +779,8 @@ fn a_cancelled_wait_keeps_the_owner_and_can_be_retried() -> Result<()> {
             seeds: vec![b_id],
             bootstrap,
             bootstrap_names: Vec::new(),
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         },
         &handle,
     )?;
@@ -818,7 +817,7 @@ fn poll_until(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Res
 }
 
 fn announce_fixture(bootstrap: &[SocketAddrV4], key: [u8; 20], mesh: SocketAddrV4) -> Result<()> {
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap, NetScope::LoopbackLab)?;
+    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)?;
     // A completed lookup can still lack a WAN vote. Retry only that readiness refusal;
     // the backend must verify the mesh tuple before sending any announcement.
     let announced = poll_until(Duration::from_secs(10), || {
@@ -859,8 +858,8 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
             seeds: vec![b_id],
             bootstrap,
             bootstrap_names: Vec::new(),
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         },
         &handle,
     )?;
@@ -983,8 +982,8 @@ fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
                 seeds: vec![b_id],
                 bootstrap: bootstrap.clone(),
                 bootstrap_names: Vec::new(),
+                source_socket: None,
                 announce: false,
-                allow_unverified_announce: false,
             },
             &handle,
         )?;
@@ -1041,8 +1040,8 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
             seeds: vec![b_id],
             bootstrap,
             bootstrap_names: Vec::new(),
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         },
         &handle,
     )?;
@@ -1086,8 +1085,8 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
         seeds,
         bootstrap,
         bootstrap_names: Vec::new(),
+        source_socket: None,
         announce: false,
-        allow_unverified_announce: false,
     };
     // A stranger is not a seed, and the Node itself never is one.
     assert!(
@@ -1169,8 +1168,8 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
         seeds: vec![b_id],
         bootstrap: Vec::new(),
         bootstrap_names: vec!["resolver-failure.invalid:6881".to_string()],
+        source_socket: None,
         announce: false,
-        allow_unverified_announce: false,
     };
     nodes[0].enable_discovery(config, runtime.handle())?;
     assert!(nodes[0].discovery_enabled());
@@ -1211,10 +1210,10 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
     Ok(())
 }
 
-/// A resolved address is still only a routing candidate: the lab scope refuses a public answer
-/// before any worker exists, so a public name can never become a discovery entry.
+/// A resolved name is checked like a literal one: an address the request filter would never dial
+/// is refused before any worker exists, so a wildcard or group name cannot become an entry.
 #[test]
-fn a_bootstrap_name_outside_the_lab_scope_is_refused_before_any_worker() -> Result<()> {
+fn a_bootstrap_name_without_a_dialable_shape_is_refused_before_any_worker() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
@@ -1227,15 +1226,28 @@ fn a_bootstrap_name_outside_the_lab_scope_is_refused_before_any_worker() -> Resu
         secret: scratch.record(),
         seeds: vec![b_id],
         bootstrap: Vec::new(),
-        // A numeric host: `ToSocketAddrs` resolves it without any DNS lookup.
-        bootstrap_names: vec!["8.8.8.8:6881".to_string()],
+        // A numeric host: `ToSocketAddrs` resolves it without any DNS lookup. A group address is
+        // never a dialable target, so the resolved list is refused as a whole.
+        bootstrap_names: vec!["224.0.0.1:6881".to_string()],
+        source_socket: None,
         announce: false,
-        allow_unverified_announce: false,
     };
     assert!(matches!(
         nodes[0].enable_discovery(config, runtime.handle()),
         Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"))
     ));
+    // A public literal is an ordinary rendezvous: it is a routing candidate, not a policy
+    // violation, and the request filter still bounds every later query.
+    let public = Config {
+        secret: scratch.record(),
+        seeds: vec![b_id],
+        bootstrap: Vec::new(),
+        bootstrap_names: vec!["8.8.8.8:6881".to_string()],
+        source_socket: None,
+        announce: false,
+    };
+    let mut fresh = pair(Identity::generate()?, Identity::generate()?)?;
+    let _ = fresh[0].enable_discovery(public, runtime.handle());
     assert!(!nodes[0].discovery_enabled());
     assert!(nodes[0].discovery_local_addr().is_none());
     assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
@@ -1267,8 +1279,8 @@ fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Res
         seeds: vec![b_id],
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),
+        source_socket: None,
         announce: true,
-        allow_unverified_announce: true,
     };
     assert!(matches!(
         nodes[0].enable_discovery(config, runtime.handle()),
@@ -1280,8 +1292,8 @@ fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Res
         seeds: vec![b_id],
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),
+        source_socket: None,
         announce: false,
-        allow_unverified_announce: false,
     };
     nodes[0].enable_discovery(config, runtime.handle())?;
     assert!(nodes[0].discovery_enabled());

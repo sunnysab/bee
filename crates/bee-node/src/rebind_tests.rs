@@ -263,7 +263,7 @@ fn rb01_source_port_migration() {
     let trigger_counter = DataHeader::decode(&trigger).unwrap().counter;
     assert_eq!(trigger_counter, base_counter + 1);
 
-    // Stage 1: only R observes the new tuple. A bounded candidate and one charged Probe exist, but
+    // First observation: only R sees the new tuple. A bounded candidate and one charged Probe exist, but
     // nothing is committed and the triggering DATA was neither forwarded, delivered nor answered.
     nodes[1].poll(WALL + AT / 1000, AT).unwrap();
     assert_eq!(nodes[1].rebindings.candidate_count(), 1);
@@ -300,7 +300,7 @@ fn rb01_source_port_migration() {
         nodes[1].stats.drop_reasons
     );
 
-    // Stage 2: the already-cached Probe/ProbeAck pair completes over real UDP, in poll order.
+    // The already-cached Probe/ProbeAck pair then completes over real UDP, in poll order.
     nodes[0].poll(WALL + AT / 1000, AT).unwrap();
     nodes[1].poll(WALL + AT / 1000, AT).unwrap();
     assert_eq!(nodes[1].stats.rebind_commits, 1, "exactly one commit");

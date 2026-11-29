@@ -285,6 +285,9 @@ struct StatusView {
     mesh: Value,
     native: bool,
     native_closed: bool,
+    /// Which transport policy the daemon runs: `"file"` for a verified host policy document,
+    /// `"direct"` for the production policy that carries no allowlist.
+    policy: &'static str,
     mode: Option<String>,
     paths_total: u64,
     flows_total: u64,
@@ -353,6 +356,13 @@ impl StatusView {
             mesh,
             native: flag(capability, "native", code)?,
             native_closed: flag(capability, "closed", code)?,
+            // 缺字段的旧 daemon 只报告它确实提供了什么：没有 `policy` 就说 `unknown`，
+            // 不从 `native` 推断。
+            policy: match status.get("policy").and_then(Value::as_str) {
+                Some("direct") => "direct",
+                Some("file") => "file",
+                _ => "unknown",
+            },
             // 没有控制器配置时 status 给 null，这里只说没有模式，不猜一个默认值。
             mode: scheduler
                 .get("mode")
@@ -412,6 +422,15 @@ impl StatusView {
             (false, _) => "absent",
             (true, true) => "closed",
             (true, false) => "open",
+        }
+    }
+
+    /// 文本视图里的一行：策略名与它所隐含的 allowlist 事实分开写。
+    fn policy_line(&self) -> &'static str {
+        match self.policy {
+            "direct" => "direct (no host allowlist; unicast targets only)",
+            "file" => "file (declared host/endpoint allowlist)",
+            _ => "unknown",
         }
     }
 }
@@ -588,6 +607,8 @@ const UNITS: Units = Units {
 struct Native {
     present: bool,
     closed: bool,
+    /// 策略名来自 daemon 自己的报告，不从 `present` 推断。
+    policy: &'static str,
 }
 
 #[derive(serde::Serialize)]
@@ -724,6 +745,7 @@ fn document<'a>(view: &'a StatusView, snapshot: &'a Snapshot<'_>) -> Document<'a
         native: Native {
             present: view.native,
             closed: view.native_closed,
+            policy: view.policy,
         },
         bridge: &view.bridge,
         mesh: &view.mesh,
@@ -811,6 +833,7 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
         count(&view.mesh, "dropped"),
     )?;
     writeln!(out, "  native capability: {}", view.capability())?;
+    writeln!(out, "  transport policy: {}", view.policy_line())?;
     for peer in &view.peers {
         writeln!(out)?;
         writeln!(out, "peer: {}", peer.node)?;
@@ -939,6 +962,7 @@ fn write_text(
         view.paths.len() - direct,
     )?;
     writeln!(out, "  native capability: {}", view.capability())?;
+    writeln!(out, "  transport policy: {}", view.policy_line())?;
     let Some(statistics) = snapshot.statistics() else {
         return Ok(());
     };

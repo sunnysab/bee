@@ -218,8 +218,13 @@ impl Host {
         owner: NodeId,
         initialize: bool,
     ) -> Result<Self> {
+        // An ordinary OS listener carries the guest control plane, which is unauthenticated up to
+        // `guest_initial`: only a permit-less deployment that declared no host policy reaches
+        // this entry, so it stays on loopback unless the operator asked for more. A declared
+        // off-host address can only come from `bind_native`, which checks it against the permit.
+        // Port 0 asks the OS to choose, so only the address shape is a precondition here.
         if !bind.ip().is_loopback() {
-            return Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"));
+            return Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_REQUIRED"));
         }
         let listener = TcpListener::bind(bind)?;
         listener.set_nonblocking(true)?;
@@ -1029,18 +1034,31 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_bind_rejects_native_addresses_before_opening_a_ledger() {
-        for address in ["192.0.2.1:49001", "0.0.0.0:49001", "[::]:49001"] {
-            assert!(matches!(
-                Host::bind(
-                    address.parse().unwrap(),
-                    Path::new("unused-budget"),
-                    [1; 32],
-                    [2; 32],
-                    true
+    fn ordinary_bind_stays_on_loopback_and_rejects_everything_else() {
+        // The permit-less guest control plane has no host declaration behind it, so a wildcard,
+        // a group, a broadcast and an ordinary off-host unicast address are all refused before a
+        // ledger is opened. Only a loopback tuple reaches the OS listener.
+        for address in [
+            "0.0.0.0:49001",
+            "[::]:49001",
+            "224.0.0.1:49001",
+            "255.255.255.255:49001",
+            "192.0.2.10:49001",
+            "[2001:db8::1]:49001",
+        ] {
+            assert!(
+                matches!(
+                    Host::bind(
+                        address.parse().unwrap(),
+                        Path::new("unused-budget"),
+                        [1; 32],
+                        [2; 32],
+                        true
+                    ),
+                    Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_REQUIRED"))
                 ),
-                Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"))
-            ));
+                "{address}"
+            );
         }
     }
 

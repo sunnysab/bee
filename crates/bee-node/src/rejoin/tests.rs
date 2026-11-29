@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Limits, NetScope, Node, enrollment, management};
+use crate::{Limits, Node, enrollment, management};
 use bee_core::{
     management::{Action, AddMember, Claims, Op},
     membership::TicketClaims,
@@ -218,7 +218,6 @@ fn load_at(p: Published, wall: u64, now: u64) -> Result<Node> {
             legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
-        NetScope::LoopbackLab,
         Limits {
             memory_bytes: Limits::default().memory_bytes
                 + management::MEMORY_BOUND

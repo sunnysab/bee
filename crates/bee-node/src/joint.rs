@@ -97,7 +97,6 @@ pub fn run(args: &[String]) -> i32 {
                     "pid": std::process::id(),
                     "reason": describe(&error),
                     "monotonic_ms": start.elapsed().as_millis() as u64,
-                    "public_deployment_allowed": false,
                 })
             );
             if is_blocked(&error) { 2 } else { 1 }
@@ -1172,9 +1171,9 @@ impl Context {
         Spec {
             network_id: self.network,
             local_node_id: node_id(&self.keys[role]),
-            pins: self.pins.clone(),
-            created_at: self.created_at,
-            expires_at: self.expires_at,
+            pins: Some(self.pins.clone()),
+            created_at: Some(self.created_at),
+            expires_at: Some(self.expires_at),
             hosts: (0..3)
                 .map(|other| HostBinding {
                     host: Host::new(HOSTS[other]).unwrap(),
@@ -1208,7 +1207,7 @@ impl Context {
                 max_bytes_per_second: 1_048_576,
                 control_objects_per_second: 32,
             },
-            cleanup_id: self.cleanup_id,
+            cleanup_id: Some(self.cleanup_id),
             public_dht: false,
             discovery_peers: false,
             gateway_mapping: None,
@@ -1484,7 +1483,6 @@ fn coordinator(args: &[String], start: Instant) -> Result<()> {
             "synthetic_os": false,
             "socket_test_spy": false,
             "runtime_fake_permit": false,
-            "public_deployment_allowed": false,
         })
     );
     // The experiment's own invariants are checked after the summary so a refusal is still evidence.
@@ -1510,9 +1508,11 @@ impl Drop for WorkDirectory {
             let removed = self.remove().is_ok();
             println!(
                 "{}",
-                json!({"status":"COORDINATOR_ERROR_CLEANUP",
-                "role":"coordinator", "work_dir_removed":removed,
-                "public_deployment_allowed":false})
+                json!({
+                    "status": "COORDINATOR_ERROR_CLEANUP",
+                    "role": "coordinator",
+                    "work_dir_removed": removed,
+                })
             );
         }
     }
@@ -1687,7 +1687,6 @@ fn fixture(args: &[String], start: Instant) -> Result<()> {
             },
             "original_owner": "actor_node",
             "duplicate_closed": true,
-            "public_deployment_allowed": false,
         })
     );
     require(matched, "FIXTURE_MISMATCH")?;
@@ -1732,7 +1731,7 @@ fn binding_refused(
         "family":family.label(), "field":"not_built", "role_index":role,
         "namespace":namespace.json(), "inherited_fds":inherited_fds,
         "production_error":describe(&error), "diagnostic_probe":false,
-        "fault_injected":false, "public_deployment_allowed":false})
+        "fault_injected":false})
     );
     Err(error)
 }
@@ -2353,7 +2352,6 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
             "synthetic_os": false,
             "socket_test_spy": false,
             "runtime_fake_permit": false,
-            "public_deployment_allowed": false,
             "native_mesh_go": false,
         })
     );

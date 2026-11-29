@@ -64,7 +64,10 @@ fn metrics(tx_frames: u64, via_relay: bool, rtt_us: Option<u64>) -> Value {
 }
 
 /// 一份 `status` 响应：一个直连对端、一个经下一跳中继的对端。
-fn status(monotonic: u64) -> Value {
+///
+/// 形状与 daemon 的真实 `status` 回执一致：`policy` 是 daemon 自己报告的 `direct`／`file`，
+/// 与 `ready` 事件里同名字段同源。这里的假服务只是把那份回执照原样给出来。
+fn status(monotonic: u64, policy: &'static str) -> Value {
     let direct_peer = node(0xa1);
     let relay_peer = node(0xb2);
     let next_hop = node(0xc3);
@@ -86,6 +89,8 @@ fn status(monotonic: u64) -> Value {
             "stun_requests": 0, "stun_replies": 0, "stun_rejected": 0,
         },
         "capability": {"native": true, "closed": false},
+        // 运行期报告自己使用的传输策略：`direct` 没有 allowlist，`file` 来自策略文件。
+        "policy": policy,
         "scheduler": {
             "mode": "mesh",
             "paths_total": 2,
@@ -169,7 +174,6 @@ fn statistics(monotonic: u64, event_time: u64, names: &[&str], counters: usize) 
         "histogram_names": ["path_rtt_micros"],
         "histogram_bounds_us": [1000],
         "transport_order": ["udp4", "udp6", "tcp4", "tcp6"],
-        "public_deployment_allowed": false,
     })
 }
 
@@ -276,13 +280,15 @@ fn single_json(output: &Output) -> Value {
 fn stats_json_is_one_stable_document() {
     let control = FakeControl::new();
     let server = control.serve(vec![
-        line(&status(5_000)),
+        line(&status(5_000, "direct")),
         line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
     ]);
     let document = single_json(&stats(control.socket(), true));
     assert_eq!(document["schema"], "bee.stats.v1");
     assert_eq!(document["reset_on"], "process_restart");
     assert_eq!(document["scope"], "process_lifetime");
+    // 策略名原样来自 daemon：`direct` 与 `present` 是两件事，不互相推断。
+    assert_eq!(document["native"]["policy"], "direct");
     // 单位表用相对字段名，值与文档里的 `expires_in_ms` 一致。
     let units = document["units"].as_object().expect("units object");
     assert_eq!(units.len(), 5);
@@ -361,11 +367,42 @@ fn stats_json_is_one_stable_document() {
     assert_eq!(requests.len(), 2);
 }
 
+/// `show`／`stats` 把 daemon 报告的 `file` 策略原样呈现，而不是推断或回落到 `unknown`。
+///
+/// 两个子命令读同一份 `status` 回执，因此两者的策略名必须与 daemon 自己说的一致。
+#[test]
+fn show_and_stats_name_the_policy_file_the_daemon_reports() {
+    let control = FakeControl::new();
+    let server = control.serve(vec![
+        line(&status(5_000, "file")),
+        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+    ]);
+    let shown = show(control.socket());
+    assert_eq!(shown.status.code(), Some(0), "{shown:?}");
+    assert!(shown.stderr.is_empty(), "{shown:?}");
+    server.join().unwrap();
+    let text = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        text.contains("  transport policy: file (declared host/endpoint allowlist)\n"),
+        "{text}"
+    );
+    // 文本视图不把 `file` 退化成未知。
+    assert!(!text.contains("transport policy: unknown"), "{text}");
+
+    let server = control.serve(vec![
+        line(&status(5_000, "file")),
+        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+    ]);
+    let document = single_json(&stats(control.socket(), true));
+    assert_eq!(document["native"]["policy"], "file");
+    server.join().unwrap();
+}
+
 #[test]
 fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
     let server = control.serve(vec![
-        line(&status(5_000)),
+        line(&status(5_000, "direct")),
         line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
     ]);
     let output = show(control.socket());
@@ -380,6 +417,10 @@ fn show_prints_one_block_per_peer_without_secrets() {
     assert!(text.contains(&direct_block), "{text}");
     assert!(text.contains(&relay_block), "{text}");
     assert!(text.contains("  route: direct\n"), "{text}");
+    assert!(
+        text.contains("  transport policy: direct (no host allowlist"),
+        "{text}"
+    );
     assert!(
         text.contains(&format!("  route: relay via {}\n", node(0xc3))),
         "{text}"
@@ -467,7 +508,7 @@ fn a_rejected_command_exits_three_with_a_single_delivered_result() {
 fn mismatched_counter_names_fail_instead_of_truncating() {
     let control = FakeControl::new();
     let server = control.serve(vec![
-        line(&status(5_000)),
+        line(&status(5_000, "direct")),
         line(&statistics(
             5_100,
             1_700_000_000,
@@ -488,7 +529,7 @@ fn mismatched_counter_names_fail_instead_of_truncating() {
 fn statistics_unavailable_still_delivers_the_status_part() {
     let control = FakeControl::new();
     let server = control.serve(vec![
-        line(&status(5_000)),
+        line(&status(5_000, "direct")),
         line(&json!({
             "event": "command_error",
             "reason": "MANAGEMENT_NOT_ENABLED",

@@ -152,7 +152,6 @@ pub fn run(ipv6: bool) -> Result<Value> {
     Ok(json!({
         "scenario_id": "single-path-baseline",
         "status": "passed",
-        "public_deployment_allowed": false,
         "scope": "loopback_protocol_model",
         "underlay_claimed": false,
         "tcp_single_flow_claimed": false,

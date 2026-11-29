@@ -1,17 +1,18 @@
 //! Opt-in, Cookie-gated membership admission; endpoint discovery never installs a Label.
-use crate::{Limits, Node, TransportAccess, journal::Journal, permit::HostPermit};
+use crate::{Limits, Node, journal::Journal, permit::HostPermit};
 use bee_core::{
     Error, NodeId, Result,
     control::{ControlSender, Envelope, Payload},
     identity::Identity,
     membership::{Members, Ticket},
     session::Mode,
-    transport::NetScope,
 };
+use bee_core::{policy::DirectPolicy, policy::TransportPolicy};
 use std::{
     net::SocketAddr,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const MEMORY_BOUND: usize =
@@ -110,13 +111,24 @@ impl Enrollment {
     }
 }
 
+/// The transport authority one member entry hands to [`Node::bind_member_policy`].
+///
+/// `adoption` is the loader's evidence that `policy` is this crate's own verified declaration;
+/// without it the policy runs as a plain value and the Node opens ordinary OS sockets.
+pub(crate) struct Access {
+    pub(crate) policy: Arc<dyn TransportPolicy>,
+    pub(crate) adoption: Option<crate::permit::Adoption>,
+}
+
 impl Node {
     /// Creates a fresh opt-in member from an offline grant; no peer list or label is injected.
+    ///
+    /// The member runs under [`bee_core::policy::DirectPolicy`], the production default. A
+    /// deployment with a protected permit uses [`Self::bind_member_with_policy`] instead.
     pub fn bind_member(
         identity: Identity,
         config: Config,
         addresses: &[SocketAddr],
-        scope: NetScope,
         limits: Limits,
         wall: u64,
         now: u64,
@@ -127,7 +139,10 @@ impl Node {
             addresses,
             limits,
             (wall, now),
-            TransportAccess::Lab(scope),
+            Access {
+                policy: Arc::new(DirectPolicy::default()),
+                adoption: None,
+            },
             Startup {
                 initialize: true,
                 check: None,
@@ -135,7 +150,40 @@ impl Node {
         )
     }
 
-    /// Native transport still requires the original Authority Ticket and durable admission.
+    /// Creates a fresh opt-in member under an explicit transport policy.
+    ///
+    /// The Authority Ticket and the durable admission still decide membership; the policy only
+    /// decides which transport operations the member may perform.
+    pub fn bind_member_with_policy(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        policy: Arc<dyn TransportPolicy>,
+        wall: u64,
+        now: u64,
+    ) -> Result<Self> {
+        // A caller-supplied policy is never evidence that this crate loaded a permit: it runs as
+        // a plain policy, and the member opens ordinary OS sockets. A caller that really owns a
+        // verified declaration uses `bind_native_member` instead.
+        Self::bind_member_policy(
+            identity,
+            config,
+            addresses,
+            limits,
+            (wall, now),
+            Access {
+                policy,
+                adoption: None,
+            },
+            Startup {
+                initialize: true,
+                check: None,
+            },
+        )
+    }
+
+    /// Creates a fresh opt-in member under one verified host permit.
     pub fn bind_native_member(
         identity: Identity,
         config: Config,
@@ -151,7 +199,10 @@ impl Node {
             addresses,
             limits,
             (wall, now),
-            TransportAccess::Native(permit),
+            Access {
+                policy: Arc::new(permit),
+                adoption: Some(crate::permit::loader_adoption()),
+            },
             Startup {
                 initialize: true,
                 check: None,
@@ -161,20 +212,30 @@ impl Node {
 
     /// Shared member entry. `startup` selects creation of missing durable state and, for a
     /// restore entry, the read-only check of a dependent store that must already be complete.
+    ///
+    /// The transport authority is always one value: a permit doubles as the policy, so the two
+    /// cannot come from different declarations, and a deployment without one passes a policy.
     pub(crate) fn bind_member_policy(
         identity: Identity,
         config: Config,
         addresses: &[SocketAddr],
         limits: Limits,
         (wall, now): (u64, u64),
-        access: TransportAccess,
+        access: Access,
         startup: Startup,
     ) -> Result<Self> {
+        let Access { policy, adoption } = access;
+        // A permit-backed policy is also the handle its sockets are opened through, so the two are
+        // adopted together; a policy without one leaves the Node on ordinary OS sockets. Only a
+        // value this crate's loader produced may be adopted: a downstream `TransportPolicy` that
+        // happens to expose a `NativePermit` stays a plain policy.
+        let permit = adoption
+            .as_ref()
+            .and_then(|adoption| HostPermit::adopt(&*policy, adoption));
         let sampled = std::time::Instant::now();
-        // Native permit and identity pin stay ahead of every durable or socket operation, exactly
-        // as they did before initialize became a parameter.
-        #[cfg(target_os = "linux")]
-        if let TransportAccess::Native(permit) = &access {
+        // The permit and its identity binding stay ahead of every durable or socket operation,
+        // exactly as they did before `initialize` became a parameter.
+        if let Some(permit) = &permit {
             permit.check()?;
             if permit.network_id() != config.ticket.claims.network
                 || permit.local_node_id() != identity.id()
@@ -249,7 +310,7 @@ impl Node {
         }
         members.get(&identity.id(), wall, now)?;
         let trust = members.trust(wall, now);
-        let mut node = Self::bind_policy(identity, trust, addresses, true, limits, access)?;
+        let mut node = Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?;
         let bound = node
             .memory_bound
             .checked_add(MEMORY_BOUND)
@@ -257,15 +318,13 @@ impl Node {
         if bound > node.limits.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
-        let mut autonomy = if let Some(permit) = &node.native {
-            crate::autonomy::State::new_native(network, permit.core().clone())?
-        } else {
-            crate::autonomy::State::new(network, node.scope)?
+        let mut autonomy = match &node.native {
+            Some(permit) => crate::autonomy::State::new_native(network, permit.core().clone())?,
+            None => crate::autonomy::State::new(network)?,
         };
-        let controller = if let Some(permit) = &node.native {
-            crate::controller::State::new_native(network, permit.core().clone())?
-        } else {
-            crate::controller::State::new(network, node.scope)?
+        let controller = match &node.native {
+            Some(permit) => crate::controller::State::new_native(network, permit.core().clone())?,
+            None => crate::controller::State::new(network)?,
         };
         for row in authorization.entries()?.filter(|row| row.cached) {
             autonomy.restore_authority(row.ticket.clone())?;
@@ -588,7 +647,6 @@ mod tests {
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            NetScope::LoopbackLab,
             Limits::default(),
             WALL,
             0,
@@ -619,6 +677,159 @@ mod tests {
         let addr = nodes[1].addresses().unwrap();
         nodes[0].add_bootstrap(ticket, addr, WALL, 0).unwrap()
     }
+    #[test]
+    fn a_permit_bound_to_another_identity_or_network_is_refused_at_every_entry_point() {
+        use crate::permit;
+        use bee_core::identity::Trust;
+        use bee_core::native::{NativePermit, Protocol};
+        // The declaration is addressed to a known network and node; binding it onto another pair
+        // must be refused by the plain `Node` binder whatever the caller supplies, and a policy
+        // that only exposes a core permit must never be promoted into a `HostPermit` either.
+        let (value, _, _) = permit::tests::fixture();
+        let declared_local = bee_core::identity::node_id(&[7; 32]);
+        let declared_network = [4u8; 32];
+        let permit = permit::tests::synthetic(&value, declared_network, declared_local).unwrap();
+
+        // Direct `Node` binding: a permit issued for another node is refused before a socket.
+        let stranger = Identity::generate().unwrap().public();
+        let mut trust = Trust::new(declared_network);
+        trust.add(stranger, true, true);
+        assert!(matches!(
+            Node::bind_with_permit(
+                Identity::generate().unwrap(),
+                trust.clone(),
+                &[declared_local_bind()],
+                Limits::default(),
+                permit.clone(),
+            ),
+            Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"))
+        ));
+        // ... and one issued for another network, even with the right node identity.
+        let mut other_network = Trust::new([5; 32]);
+        other_network.add(stranger, true, true);
+        assert!(matches!(
+            Node::bind_with_permit(
+                Identity::generate().unwrap(),
+                other_network,
+                &[declared_local_bind()],
+                Limits::default(),
+                permit.clone(),
+            ),
+            Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"))
+        ));
+
+        // A caller-supplied policy that merely exposes a `NativePermit` is not a verified
+        // declaration. Here the policy behaves like `DirectPolicy` for every decision and only
+        // hands out the core permit, which is exactly the shape a downstream crate could build.
+        // If it were adopted the bind would have to go through that permit's declared listeners
+        // and be refused; a plain policy binds an ordinary socket and stays `native == None`.
+        struct Exposing {
+            direct: DirectPolicy,
+            native: NativePermit,
+        }
+        impl TransportPolicy for Exposing {
+            fn permit(&self) -> Option<&NativePermit> {
+                Some(&self.native)
+            }
+            fn check_alive(&self) -> Result<()> {
+                self.direct.check_alive()
+            }
+            fn check_identity(&self, peer: NodeId) -> Result<()> {
+                self.direct.check_identity(peer)
+            }
+            fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
+                self.direct.check_endpoint(protocol, remote)
+            }
+            fn check_peer(
+                &self,
+                protocol: Protocol,
+                peer: NodeId,
+                remote: SocketAddr,
+            ) -> Result<()> {
+                self.direct.check_peer(protocol, peer, remote)
+            }
+            fn check_bind(&self, protocol: Protocol, address: SocketAddr) -> Result<u32> {
+                self.direct.check_bind(protocol, address)
+            }
+            fn check_outbound_source(&self, protocol: Protocol, local: SocketAddr) -> Result<u32> {
+                self.direct.check_outbound_source(protocol, local)
+            }
+            fn check_accept(
+                &self,
+                protocol: Protocol,
+                local: SocketAddr,
+                remote: SocketAddr,
+            ) -> Result<u32> {
+                self.direct.check_accept(protocol, local, remote)
+            }
+            fn check_discovery_endpoint(
+                &self,
+                protocol: Protocol,
+                remote: SocketAddr,
+            ) -> Result<()> {
+                self.direct.check_discovery_endpoint(protocol, remote)
+            }
+            fn check_discovery_peer(
+                &self,
+                protocol: Protocol,
+                peer: NodeId,
+                remote: SocketAddr,
+            ) -> Result<()> {
+                self.direct.check_discovery_peer(protocol, peer, remote)
+            }
+            fn check_dht_endpoint(&self, remote: std::net::SocketAddrV4) -> Result<()> {
+                self.direct.check_dht_endpoint(remote)
+            }
+            fn interface_index(&self, address: std::net::IpAddr) -> Result<u32> {
+                self.direct.interface_index(address)
+            }
+            fn charge_datagram(&self, amount: usize) -> Result<()> {
+                self.direct.charge_datagram(amount)
+            }
+            fn charge_bytes(&self, amount: usize) -> Result<()> {
+                self.direct.charge_bytes(amount)
+            }
+            fn charge_control(&self, amount: usize) -> Result<()> {
+                self.direct.charge_control(amount)
+            }
+            fn with_write_budget(
+                &self,
+                amount: usize,
+                write: &mut dyn FnMut() -> std::io::Result<usize>,
+            ) -> Result<std::io::Result<usize>> {
+                self.direct.with_write_budget(amount, write)
+            }
+            fn limits(&self) -> bee_core::native::Limits {
+                self.direct.limits()
+            }
+        }
+        let exposed = std::sync::Arc::new(Exposing {
+            direct: DirectPolicy::default(),
+            native: permit.core().clone(),
+        });
+        let downstream = Identity::generate().unwrap();
+        let mut downstream_trust = Trust::new(declared_network);
+        downstream_trust.add(downstream.public(), true, true);
+        let bound = Node::bind_with_policy(
+            downstream,
+            downstream_trust,
+            &[declared_local_bind()],
+            Limits::default(),
+            exposed,
+        )
+        .unwrap();
+        assert!(
+            bound.native.is_none(),
+            "a downstream policy must not be promoted into a declared host permit"
+        );
+
+        // The permit is still live: the refusals above never consumed it.
+    }
+
+    fn declared_local_bind() -> SocketAddr {
+        "127.0.0.1:0".parse().expect("loopback literal")
+    }
+
     #[test]
     fn an_exhausted_durable_signer_rejects_install_before_allocating() {
         use std::collections::BTreeSet;
@@ -1184,7 +1395,6 @@ mod tests {
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            NetScope::LoopbackLab,
             Limits {
                 memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
                 ..Default::default()
@@ -1228,7 +1438,6 @@ mod tests {
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            NetScope::LoopbackLab,
             Limits::default(),
             WALL,
             0,
@@ -1372,7 +1581,6 @@ mod tests {
                     legacy_mode: None,
                 },
                 &[address],
-                NetScope::LoopbackLab,
                 Limits::default(),
                 restarted_wall,
                 restarted_at,

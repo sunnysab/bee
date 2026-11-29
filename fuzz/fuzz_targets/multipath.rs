@@ -1,17 +1,13 @@
 #![no_main]
 //! Controlled aggregate Manager state fuzz: READY DTOs only, no real I/O.
-use libfuzzer_sys::fuzz_target;
-use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId,
-    transport::{NetScope, PUBLIC_DEPLOYMENT_ALLOWED, TransportKind},
-};
+use bee_core::{EpochId, Error, NetworkId, NodeId, PathId, transport::TransportKind};
 use bee_path::manager::{
     AGGREGATE_LEAD_US, AggregateConfig, FlowKey, Manager, ReadyPath, ScheduleMode,
 };
+use libfuzzer_sys::fuzz_target;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
 
-const _: () = assert!(!PUBLIC_DEPLOYMENT_ALLOWED);
 const NET: NetworkId = [1; 32];
 const PEER: NodeId = [2; 32];
 const EPOCH: EpochId = [3; 16];
@@ -72,7 +68,7 @@ fuzz_target!(|data: &[u8]| {
     let other = flow(40_001);
     let flow = flow(40_000);
 
-    let mut manager = Manager::new(NET, NetScope::LoopbackLab).unwrap();
+    let mut manager = Manager::new(NET).unwrap();
     assert_eq!(manager.mode(), ScheduleMode::Failover);
     let config = AggregateConfig {
         flow,

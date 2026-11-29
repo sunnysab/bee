@@ -57,9 +57,9 @@ fn fixture(control_objects_per_second: u16) -> Result<(Spec, HostPermit, [Identi
     let spec = Spec {
         network_id: network_id(&identities[0].public()),
         local_node_id: identities[0].id(),
-        pins: build.pins,
-        created_at: build.created_at,
-        expires_at: build.expires_at,
+        pins: Some(build.pins),
+        created_at: Some(build.created_at),
+        expires_at: Some(build.expires_at),
         hosts: identities
             .iter()
             .zip(hosts)
@@ -95,7 +95,7 @@ fn fixture(control_objects_per_second: u16) -> Result<(Spec, HostPermit, [Identi
             max_bytes_per_second: 1_048_576,
             control_objects_per_second,
         },
-        cleanup_id: build.cleanup_id,
+        cleanup_id: Some(build.cleanup_id),
         public_dht: true,
         discovery_peers: false,
         gateway_mapping: None,
@@ -105,9 +105,9 @@ fn fixture(control_objects_per_second: u16) -> Result<(Spec, HostPermit, [Identi
     for mutation in 0..3 {
         let mut bad = spec.clone();
         match mutation {
-            0 => bad.pins.source[0] ^= 1,
-            1 => bad.cleanup_id[0] ^= 1,
-            _ => bad.expires_at = spec.expires_at.saturating_add(1),
+            0 => bad.pins.as_mut().unwrap().source[0] ^= 1,
+            1 => bad.cleanup_id.as_mut().unwrap()[0] ^= 1,
+            _ => bad.expires_at = spec.expires_at.map(|at| at.saturating_add(1)),
         }
         assert!(HostPermit::isolated_fixture(bad, &spec, host_userns, host_netns).is_err());
     }

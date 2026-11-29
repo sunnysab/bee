@@ -24,6 +24,10 @@ impl Rate {
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub neighbors: usize,
+    /// Connections one Node may hold open across every carrier. Never inferred from `neighbors`:
+    /// the neighbor table and the connection budget bound different things, and the direct policy
+    /// is built from this value.
+    pub max_connections: u16,
     pub handshakes: usize,
     pub handshakes_per_peer: usize,
     pub sessions: usize,
@@ -51,6 +55,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             neighbors: 64,
+            max_connections: crate::PolicyLimits::default().max_connections,
             handshakes: 32,
             handshakes_per_peer: 4,
             sessions: 128,
@@ -99,6 +104,10 @@ impl Limits {
     pub(crate) fn validate(&self, label_storage: usize, members: usize) -> Result<usize> {
         for (value, maximum) in [
             (self.neighbors, 64),
+            (
+                usize::from(self.max_connections),
+                usize::from(bee_core::policy::MAX_CONNECTIONS),
+            ),
             (self.handshakes, 32),
             (self.handshakes_per_peer, 32),
             (self.sessions, 128),

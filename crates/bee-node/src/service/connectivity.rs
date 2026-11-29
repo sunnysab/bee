@@ -9,9 +9,21 @@ pub(super) struct Config {
     stun: Vec<(usize, SocketAddr)>,
     next_stun: u64,
     #[cfg(feature = "connectivity-mapping")]
-    mapping: Option<portmapper::GatewayBinding>,
+    mapping: Option<Mapping>,
     #[cfg(feature = "connectivity-dht")]
     dht: Option<Dht>,
+}
+
+/// One port-mapping request: either a fully pinned binding or a discovered gateway.
+#[cfg(feature = "connectivity-mapping")]
+enum Mapping {
+    /// Every fact is declared, so the request leaves over exactly this egress.
+    Binding(portmapper::GatewayBinding),
+    /// The gateway is discovered; the local address and device come from the bound socket.
+    Discovered {
+        gateway: crate::connectivity::mapping::Gateway,
+        interface: Option<String>,
+    },
 }
 
 #[cfg(feature = "connectivity-dht")]
@@ -20,7 +32,11 @@ struct Dht {
     seeds_file: Option<std::path::PathBuf>,
     bootstrap: Vec<std::net::SocketAddrV4>,
     announce: bool,
-    allow_unverified_announce: bool,
+    /// Optional index of the local IPv4 socket the discovery source is bound on.
+    ///
+    /// A host with both a public and a management address has two IPv4 sockets; naming one keeps
+    /// the DHT source unambiguous. Absent, a single IPv4 socket is chosen automatically.
+    source_socket: Option<usize>,
 }
 
 fn bad() -> Error {
@@ -86,14 +102,38 @@ impl Config {
             }
             #[cfg(feature = "connectivity-mapping")]
             {
-                keys(mapping, &["local_addr", "gateway_addr", "interface"])?;
-                let binding = portmapper::GatewayBinding {
-                    local_addr: text(mapping, "local_addr")?.parse().map_err(|_| bad())?,
-                    gateway_addr: text(mapping, "gateway_addr")?.parse().map_err(|_| bad())?,
-                    interface: text(mapping, "interface")?.to_owned(),
-                };
-                binding.validate().map_err(|_| bad())?;
-                config.mapping = Some(binding);
+                keys(
+                    mapping,
+                    &["gateway", "local_addr", "gateway_addr", "interface"],
+                )?;
+                config.mapping = Some(match mapping.get("gateway") {
+                    // The small form: only the gateway is named, or it is discovered outright.
+                    Some(_) => {
+                        let gateway = match text(mapping, "gateway")? {
+                            "auto" => crate::connectivity::mapping::Gateway::Auto,
+                            value => crate::connectivity::mapping::Gateway::Explicit(
+                                value.parse().map_err(|_| bad())?,
+                            ),
+                        };
+                        let interface = mapping
+                            .get("interface")
+                            .map(|value| value.as_str().map(str::to_owned).ok_or_else(bad))
+                            .transpose()?;
+                        Mapping::Discovered { gateway, interface }
+                    }
+                    // The pinned form keeps the older meaning: every field is declared.
+                    None => {
+                        let binding = portmapper::GatewayBinding {
+                            local_addr: text(mapping, "local_addr")?.parse().map_err(|_| bad())?,
+                            gateway_addr: text(mapping, "gateway_addr")?
+                                .parse()
+                                .map_err(|_| bad())?,
+                            interface: text(mapping, "interface")?.to_owned(),
+                        };
+                        binding.validate().map_err(|_| bad())?;
+                        Mapping::Binding(binding)
+                    }
+                });
             }
         }
         if let Some(dht) = value.get("dht") {
@@ -111,9 +151,29 @@ impl Config {
                         "seeds_file",
                         "bootstrap",
                         "announce",
+                        // Accepted for compatibility with existing member configs. Publishing is
+                        // no longer gated on an inbound reachability proof here: the announcement
+                        // path itself compares the tuple with the WAN the DHT confirmed.
                         "allow_unverified_announce",
+                        "source_socket",
                     ],
                 )?;
+                let source_socket = dht
+                    .get("source_socket")
+                    .map(|value| {
+                        let index = value
+                            .as_u64()
+                            .and_then(|index| usize::try_from(index).ok())
+                            .ok_or_else(bad)?;
+                        // The index names one of this member's own bound sockets, so it is bounded
+                        // by the same largest bind list the member config accepts. A declared
+                        // index outside it is a configuration error, not a later lookup failure.
+                        if index >= crate::MAX_BIND_ADDRESSES {
+                            return Err(bad());
+                        }
+                        Ok(index)
+                    })
+                    .transpose()?;
                 let secret_file = std::path::PathBuf::from(text(dht, "secret_file")?);
                 if !secret_file.is_absolute() {
                     return Err(bad());
@@ -131,7 +191,8 @@ impl Config {
                     .get("bootstrap")
                     .and_then(Value::as_array)
                     .ok_or_else(bad)?;
-                if bootstrap.is_empty() || bootstrap.len() > 4 {
+                if bootstrap.is_empty() || bootstrap.len() > crate::connectivity::dht::MAX_BOOTSTRAP
+                {
                     return Err(bad());
                 }
                 let bootstrap = bootstrap
@@ -143,7 +204,7 @@ impl Config {
                     seeds_file,
                     bootstrap,
                     announce: flag(dht, "announce")?,
-                    allow_unverified_announce: flag(dht, "allow_unverified_announce")?,
+                    source_socket,
                 });
             }
         }
@@ -164,8 +225,14 @@ impl Config {
 
     pub(super) fn start(&mut self, node: &mut Node, now: u64) -> Result<()> {
         #[cfg(feature = "connectivity-mapping")]
-        if let Some(binding) = self.mapping.take() {
-            node.enable_port_mapping(binding, &tokio::runtime::Handle::current())?;
+        if let Some(mapping) = self.mapping.take() {
+            let handle = tokio::runtime::Handle::current();
+            match mapping {
+                Mapping::Binding(binding) => node.enable_port_mapping(binding, &handle)?,
+                Mapping::Discovered { gateway, interface } => {
+                    node.enable_direct_port_mapping(gateway, interface.as_deref(), &handle)?;
+                }
+            }
         }
         #[cfg(feature = "connectivity-dht")]
         if let Some(dht) = self.dht.take() {
@@ -175,18 +242,18 @@ impl Config {
                 seeds_file,
                 bootstrap,
                 announce,
-                allow_unverified_announce,
+                source_socket,
             } = dht;
             // All members must receive the same protected discovery secret; never invent one here.
             drop(DiscoverySecret::load(&secret_file, node.trust.network)?);
             let config = discovery::Config {
                 secret: secret_file,
+                source_socket,
                 // 声明了 `seeds_file` 时由文件票据填充，见下面的两个分支。
                 seeds: Vec::new(),
                 bootstrap,
                 bootstrap_names: Vec::new(),
                 announce,
-                allow_unverified_announce,
             };
             let runtime = tokio::runtime::Handle::current();
             match seeds_file {
@@ -320,10 +387,49 @@ mod tests {
     fn mapping_config_pins_the_existing_gateway_binding() {
         let value = json!({"mapping":{"local_addr":"192.168.1.2","gateway_addr":"192.168.1.1","interface":"eth0"}});
         let config = Config::parse(Some(&value)).unwrap();
-        assert_eq!(config.mapping.unwrap().interface, "eth0");
+        match config.mapping.unwrap() {
+            Mapping::Binding(binding) => assert_eq!(binding.interface, "eth0"),
+            Mapping::Discovered { .. } => panic!("a fully pinned declaration stays pinned"),
+        }
         let mut invalid = value;
         invalid["mapping"]["local_addr"] = json!("0.0.0.0");
         assert!(Config::parse(Some(&invalid)).is_err());
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn a_deployment_may_name_only_the_gateway_or_discover_it() {
+        // The small form names a gateway and leaves the local address and device to the socket.
+        let config = Config::parse(Some(
+            &json!({"mapping":{"gateway":"192.168.1.1","interface":"eth0"}}),
+        ))
+        .unwrap();
+        match config.mapping.unwrap() {
+            Mapping::Discovered { gateway, interface } => {
+                assert_eq!(
+                    gateway,
+                    crate::connectivity::mapping::Gateway::Explicit("192.168.1.1".parse().unwrap())
+                );
+                assert_eq!(interface.as_deref(), Some("eth0"));
+            }
+            Mapping::Binding(_) => panic!("a gateway-only declaration is not a pinned binding"),
+        }
+        // `auto` reads the host's default route instead of a declared address.
+        let config = Config::parse(Some(&json!({"mapping":{"gateway":"auto"}}))).unwrap();
+        match config.mapping.unwrap() {
+            Mapping::Discovered { gateway, interface } => {
+                assert_eq!(gateway, crate::connectivity::mapping::Gateway::Auto);
+                assert!(interface.is_none());
+            }
+            Mapping::Binding(_) => panic!("`auto` never produces a pinned binding"),
+        }
+        for invalid in [
+            json!({"mapping":{"gateway":"not-an-address"}}),
+            json!({"mapping":{"gateway":"auto","interface":7}}),
+            json!({"mapping":{"gateway":"auto","extra":true}}),
+        ] {
+            assert!(Config::parse(Some(&invalid)).is_err(), "{invalid}");
+        }
     }
 
     #[cfg(feature = "connectivity-dht")]
@@ -331,11 +437,14 @@ mod tests {
     fn dht_requires_an_explicit_protected_secret_and_literal_routers() {
         let value = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","bootstrap":["127.0.0.1:6881"]}});
         let config = Config::parse(Some(&value)).unwrap();
-        assert!(!config.dht.unwrap().announce);
+        let parsed = config.dht.unwrap();
+        assert!(!parsed.announce);
+        // A single IPv4 socket is found automatically, so the index stays unset by default.
+        assert!(parsed.source_socket.is_none());
         let mut invalid = value.clone();
         invalid["dht"]["secret_file"] = json!("relative-record");
         assert!(Config::parse(Some(&invalid)).is_err());
-        let mut invalid = value;
+        let mut invalid = value.clone();
         invalid["dht"]["bootstrap"] = json!(["example.invalid:6881"]);
         assert!(Config::parse(Some(&invalid)).is_err());
         // 可选 seeds_file：绝对路径接受，相对路径拒绝（与 secret_file 同规则）。
@@ -347,6 +456,31 @@ mod tests {
         );
         with_seeds["dht"]["seeds_file"] = json!("relative-seeds");
         assert!(Config::parse(Some(&with_seeds)).is_err());
+        // A host with a public and a management address names the socket the source binds on.
+        let mut indexed = value.clone();
+        indexed["dht"]["source_socket"] = json!(1);
+        assert_eq!(
+            Config::parse(Some(&indexed))
+                .unwrap()
+                .dht
+                .unwrap()
+                .source_socket,
+            Some(1)
+        );
+        // Every declared index has to name one of this member's own bound sockets.
+        for invalid in [
+            json!(-1),
+            json!("0"),
+            json!(1.5),
+            json!(crate::MAX_BIND_ADDRESSES),
+        ] {
+            let mut wrong = value.clone();
+            wrong["dht"]["source_socket"] = invalid.clone();
+            assert!(Config::parse(Some(&wrong)).is_err(), "{invalid}");
+        }
+        let mut last = value;
+        last["dht"]["source_socket"] = json!(crate::MAX_BIND_ADDRESSES - 1);
+        assert!(Config::parse(Some(&last)).is_ok());
     }
 
     #[cfg(not(feature = "connectivity-mapping"))]

@@ -10,7 +10,9 @@
 //! the exact external tuple of its own mapped mesh socket, the generation it was captured in and an
 //! absolute deadline — and the worker publishes it only with the same key it just queried, while
 //! that generation and deadline still hold. A mapping answer is not a reachability proof, so the
-//! whole side stays default-off twice: the local opt-in and the strict `Announce` policy.
+//! side is gated by the local opt-in and the strict `Announce` policy, and the compensating gate is
+//! [`dht::verify_announce`]: the published tuple must name the WAN this backend really observed and
+//! may not borrow the DHT socket's own port.
 //!
 //! Lifecycle: only the worker owns the DHT actor, the secret and the last close, and it does so on
 //! its own blocking thread. A stop is signalled synchronously (hints and approvals of the old
@@ -28,10 +30,7 @@ use super::{
     dht::{DhtBackend, MAX_BOOTSTRAP, MAX_RESULTS, unicast},
 };
 use crate::{Bucket, Node, native::member::MemberFence};
-use bee_core::{
-    Error, NetworkId, NodeId, PathId, Result, identity::Trust, management::DhtMode,
-    transport::NetScope,
-};
+use bee_core::{Error, NetworkId, NodeId, PathId, Result, identity::Trust, management::DhtMode};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -123,9 +122,12 @@ pub struct Config {
     pub bootstrap_names: Vec<String>,
     /// Local opt-in of the announcement side; the lookup side never needs it.
     pub announce: bool,
-    /// Independent opt-in for publishing a mapping answer, which is never a reachability proof:
-    /// without a verified source every announcement would be an unverified hint.
-    pub allow_unverified_announce: bool,
+    /// Optional index of the local IPv4 socket the DHT source is bound on.
+    ///
+    /// A host with a public address and a management address has two IPv4 sockets, so the source
+    /// cannot be inferred. Absent, a single IPv4 socket is chosen automatically and two are
+    /// refused; naming one removes the ambiguity without relaxing anything else.
+    pub source_socket: Option<usize>,
 }
 #[cfg(test)]
 static RESOLVER_PAUSE: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
@@ -139,13 +141,9 @@ impl Config {
     /// Resolve the host names once, then hand only literals to the adapter.
     ///
     /// The merged list stays within [`MAX_BOOTSTRAP`] and every resolved address must pass the
-    /// same lab scope as [`DhtBackend::open`]; a name with no IPv4 answer is an explicit failure,
+    /// same target rule as [`DhtBackend::open`]; a name with no IPv4 answer is an explicit failure,
     /// never an empty bootstrap that would look like a working lookup.
-    fn resolved(
-        bootstrap: Vec<SocketAddrV4>,
-        names: Vec<String>,
-        scope: NetScope,
-    ) -> Result<Vec<SocketAddrV4>> {
+    fn resolved(bootstrap: Vec<SocketAddrV4>, names: Vec<String>) -> Result<Vec<SocketAddrV4>> {
         let mut bootstrap = bootstrap;
         if bootstrap.len().saturating_add(names.len()) > MAX_BOOTSTRAP {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
@@ -163,7 +161,6 @@ impl Config {
                 Self::append_resolved(
                     &mut bootstrap,
                     SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881),
-                    scope,
                 )?;
                 continue;
             }
@@ -180,21 +177,17 @@ impl Config {
                 return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
             }
             for address in ipv4 {
-                Self::append_resolved(&mut bootstrap, address, scope)?;
+                Self::append_resolved(&mut bootstrap, address)?;
             }
         }
         Ok(bootstrap)
     }
 
-    fn append_resolved(
-        bootstrap: &mut Vec<SocketAddrV4>,
-        address: SocketAddrV4,
-        scope: NetScope,
-    ) -> Result<()> {
+    fn append_resolved(bootstrap: &mut Vec<SocketAddrV4>, address: SocketAddrV4) -> Result<()> {
         if address.port() == 0 {
             return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
         }
-        if !unicast(address, scope) {
+        if !unicast(address) {
             return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
         }
         if !bootstrap.contains(&address) {
@@ -206,7 +199,13 @@ impl Config {
         Ok(())
     }
 
-    fn validate(&self, trust: &Trust, own: NodeId, scope: NetScope) -> Result<()> {
+    fn validate(&self, trust: &Trust, own: NodeId) -> Result<()> {
+        if self
+            .source_socket
+            .is_some_and(|index| index >= crate::MAX_BIND_ADDRESSES)
+        {
+            return Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET"));
+        }
         if self.secret.as_os_str().is_empty() {
             return Err(Error::Invalid("DISCOVERY_SECRET_PATH"));
         }
@@ -225,11 +224,9 @@ impl Config {
             if address.port() == 0 {
                 return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
             }
-            if !(if scope == NetScope::ControlledPublic {
-                super::dht::public_target(*address)
-            } else {
-                unicast(*address, scope)
-            }) {
+            // A public rendezvous and a private bootstrap may be mixed in one list: both only
+            // have to be tuples the backend's own request filter would admit.
+            if !unicast(*address) {
                 return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
             }
         }
@@ -251,7 +248,7 @@ impl Config {
                 return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
             }
             if let Ok(ip) = host.parse::<Ipv4Addr>()
-                && !unicast(SocketAddrV4::new(ip, port), scope)
+                && !unicast(SocketAddrV4::new(ip, port))
             {
                 return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
             }
@@ -320,8 +317,6 @@ pub(super) fn managed_announce_allows(gate: Option<(bool, Option<DhtMode>)>) -> 
 pub(super) struct AnnounceGate {
     /// Local opt-in from [`Config`]; the announcement side stays default-off.
     pub(super) enabled: bool,
-    /// Independent opt-in for publishing an answer that no reachability proof backs.
-    pub(super) unverified: bool,
     /// `(healthy, committed mode)`; `None` means the Node has no management plane at all.
     pub(super) policy: Option<(bool, Option<DhtMode>)>,
     /// The answer still belongs to this Node's own bound socket tuple.
@@ -334,14 +329,17 @@ pub(super) struct AnnounceGate {
 ///
 /// Every condition is checked on its own and none is inferred from another: the local opt-in, the
 /// strict `Announce` policy, a current member term, the exact own tuple and an answer whose own
-/// window has not ended. This never upgrades a mapping answer to a verified transport.
+/// window has not ended. Publishing is *not* additionally gated on a reachability proof: the
+/// announcement path itself re-derives the mesh port and compares the tuple with the WAN the DHT
+/// confirmed, so an unpublishable answer is refused there rather than silently dropped here. This
+/// never upgrades a mapping answer to a verified transport.
 #[cfg(feature = "connectivity-mapping")]
 pub(super) fn announce_candidate(
     gate: AnnounceGate,
     answer: Option<(SocketAddrV4, u64)>,
     now: u64,
 ) -> Option<SocketAddrV4> {
-    if !gate.enabled || !gate.unverified || !gate.exact || !gate.member {
+    if !gate.enabled || !gate.exact || !gate.member {
         return None;
     }
     if !managed_announce_allows(gate.policy) {
@@ -932,9 +930,6 @@ pub(crate) struct Discovery {
     /// Local opt-in of the announcement side, from [`Config`].
     #[cfg(feature = "connectivity-mapping")]
     announce: bool,
-    /// Independent opt-in for an answer that no reachability proof backs.
-    #[cfg(feature = "connectivity-mapping")]
-    allow_unverified_announce: bool,
     /// The latest offered host decision; `queued` tracks whether its notification was accepted.
     /// The worker generation is independent of the mapping observation identity.
     approved: Option<(u64, SocketAddrV4, u64)>,
@@ -1175,7 +1170,6 @@ impl Discovery {
         config: Config,
         local: Ipv4Addr,
         network: NetworkId,
-        scope: bee_core::transport::NetScope,
         runtime: &tokio::runtime::Handle,
         telemetry: Arc<crate::telemetry::Registry>,
         native: Option<NativeContext>,
@@ -1200,7 +1194,6 @@ impl Discovery {
             local,
             bootstrap: config.bootstrap,
             bootstrap_names: config.bootstrap_names,
-            scope,
             native,
             control: receiver,
             results: Arc::clone(&results),
@@ -1246,8 +1239,6 @@ impl Discovery {
             admission: Admission::new(),
             #[cfg(feature = "connectivity-mapping")]
             announce: config.announce,
-            #[cfg(feature = "connectivity-mapping")]
-            allow_unverified_announce: config.allow_unverified_announce,
             approved: None,
             queued: false,
             permit_epoch,
@@ -1898,7 +1889,6 @@ struct Worker {
     local: Ipv4Addr,
     bootstrap: Vec<SocketAddrV4>,
     bootstrap_names: Vec<String>,
-    scope: bee_core::transport::NetScope,
     native: Option<NativeContext>,
     control: Receiver<Command>,
     results: Arc<Mutex<Option<Snapshot>>>,
@@ -2031,8 +2021,7 @@ impl Worker {
             }
             if let Some(names) = resolution.take() {
                 let generation = self.generation.load(Ordering::Acquire);
-                let resolved =
-                    Config::resolved(std::mem::take(&mut self.bootstrap), names, self.scope);
+                let resolved = Config::resolved(std::mem::take(&mut self.bootstrap), names);
                 if self.stopping.load(Ordering::Acquire)
                     || !self.allowed.load(Ordering::Acquire)
                     || !batch_valid(generation, self.generation.load(Ordering::Acquire))
@@ -2072,6 +2061,25 @@ impl Worker {
                     None => pending_rotate = Some(overlap),
                 }
             }
+            if secret.is_none() {
+                // The protected record is read before any actor exists: a missing or foreign
+                // record is an error, never a reason to create one, and it must not leave a DHT
+                // socket running that this worker cannot query with.
+                match DiscoverySecret::load(&self.secret, self.network) {
+                    Ok(loaded) => secret = Some(loaded),
+                    Err(_) => {
+                        #[cfg(all(test, feature = "connectivity-mapping"))]
+                        self.finish_test_cycle();
+                        self.publish(Vec::new(), Some("DISCOVERY_SECRET_MISSING"));
+                        match self.wait(RETRY_MS) {
+                            Woke::Stop | Woke::Gone => return self.close(),
+                            Woke::Rotate(overlap) => pending_rotate = Some(overlap),
+                            Woke::Timeout => {}
+                        }
+                        continue;
+                    }
+                }
+            }
             if !open {
                 let open_generation = self.generation.load(Ordering::Acquire);
                 if self.stopping.load(Ordering::Acquire) || !self.allowed.load(Ordering::Acquire) {
@@ -2104,7 +2112,6 @@ impl Worker {
                     DhtBackend::open_guarded(
                         self.local,
                         &self.bootstrap,
-                        self.scope,
                         Some(guard),
                         #[cfg(test)]
                         self.open_pause.take(),
@@ -2159,23 +2166,6 @@ impl Worker {
                 || actor_generation != self.generation.load(Ordering::Acquire)
             {
                 continue;
-            }
-            if secret.is_none() {
-                // A missing or foreign record is an error, never a reason to create one.
-                match DiscoverySecret::load(&self.secret, self.network) {
-                    Ok(loaded) => secret = Some(loaded),
-                    Err(_) => {
-                        #[cfg(all(test, feature = "connectivity-mapping"))]
-                        self.finish_test_cycle();
-                        self.publish(Vec::new(), Some("DISCOVERY_SECRET_MISSING"));
-                        match self.wait(RETRY_MS) {
-                            Woke::Stop | Woke::Gone => return self.close(),
-                            Woke::Rotate(overlap) => pending_rotate = Some(overlap),
-                            Woke::Timeout => {}
-                        }
-                        continue;
-                    }
-                }
             }
             if now >= due {
                 // A cycle is the only blocking step of the loop: its duration is the latency a stop
@@ -2461,7 +2451,15 @@ impl Worker {
         });
         self.telemetry
             .add(crate::telemetry::Counter::DhtAnnounceAttempts, 1);
-        let outcome = backend.announce_guarded(key.bytes, approval.external, Some(guard));
+        // The approval was captured from this Node's own mapping slot for its own bound socket,
+        // so the external tuple *is* the mesh-socket WAN observation. Passing it explicitly keeps
+        // a public announcement from relying on the DHT's untrusted KRPC majority vote.
+        let outcome = backend.announce_with(
+            key.bytes,
+            approval.external,
+            Some(*approval.external.ip()),
+            Some(guard),
+        );
         #[cfg(all(test, feature = "connectivity-mapping"))]
         if self.test_cycle_id.is_some() {
             self.test_cycle_result = Some((
@@ -2712,12 +2710,10 @@ impl Node {
         self.reap_discovery();
         let (local, config, native) = self.validate_discovery_start(config, &self.trust)?;
         let network = self.trust.network;
-        let scope = self.scope;
         self.discovery = Some(Discovery::start(
             config,
             local,
             network,
-            scope,
             runtime,
             self.telemetry.clone(),
             native,
@@ -2740,8 +2736,7 @@ impl Node {
             return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
         }
         let native = if let Some(permit) = &self.native {
-            if self.scope != NetScope::ControlledPublic
-                || permit.network_id() != trust.network
+            if permit.network_id() != trust.network
                 || permit.local_node_id() != self.id()
                 || !(permit.core().public_dht() || permit.core().isolated_dht_role())
                 || !config.bootstrap_names.is_empty()
@@ -2772,13 +2767,10 @@ impl Node {
                 member: Arc::new(Mutex::new(member)),
             })
         } else {
-            if !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab) {
-                return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
-            }
             None
         };
-        let local = self.discovery_local_v4()?;
-        config.validate(trust, self.id(), self.scope)?;
+        let local = self.discovery_local_v4(config.source_socket)?;
+        config.validate(trust, self.id())?;
         let at = if native.is_some() {
             self.native_member_now(0)
         } else {
@@ -3262,7 +3254,23 @@ impl Node {
         }
     }
 
-    fn discovery_local_v4(&self) -> Result<Ipv4Addr> {
+    /// The IPv4 address the DHT source binds on, honouring one declared socket index.
+    fn discovery_local_v4(&self, declared: Option<usize>) -> Result<Ipv4Addr> {
+        if let Some(index) = declared {
+            let address = self
+                .addresses()?
+                .get(index)
+                .copied()
+                .ok_or(Error::Invalid("DISCOVERY_SOURCE_SOCKET"))?;
+            return match address {
+                SocketAddr::V4(address) => Ok(*address.ip()),
+                SocketAddr::V6(_) => Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET")),
+            };
+        }
+        self.discovery_local_v4_auto()
+    }
+
+    fn discovery_local_v4_auto(&self) -> Result<Ipv4Addr> {
         let mut found = None;
         for address in self.addresses()? {
             if let SocketAddr::V4(address) = address
@@ -3303,7 +3311,6 @@ impl Node {
         });
         let gate = AnnounceGate {
             enabled: discovery.announce,
-            unverified: discovery.allow_unverified_announce,
             policy,
             exact,
             member,
@@ -3406,16 +3413,14 @@ mod wait_tests {
             Config::append_resolved(
                 &mut addresses,
                 SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, index as u8), 6881),
-                NetScope::LoopbackLab,
             )?;
         }
         let duplicate = addresses[0];
-        Config::append_resolved(&mut addresses, duplicate, NetScope::LoopbackLab)?;
+        Config::append_resolved(&mut addresses, duplicate)?;
         assert!(matches!(
             Config::append_resolved(
                 &mut addresses,
                 SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 6881),
-                NetScope::LoopbackLab,
             ),
             Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
         ));
@@ -3454,8 +3459,8 @@ mod wait_tests {
                 seeds: vec![seed],
                 bootstrap: vec![address],
                 bootstrap_names: Vec::new(),
+                source_socket: None,
                 announce: false,
-                allow_unverified_announce: false,
             },
             runtime.handle(),
         )?;
@@ -3554,8 +3559,8 @@ mod wait_tests {
             seeds: vec![seed],
             bootstrap: Vec::new(),
             bootstrap_names: vec!["resolver-failure.invalid:6881".to_string()],
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         }
     }
 
@@ -3707,8 +3712,8 @@ mod wait_tests {
             seeds: vec![seed],
             bootstrap: Vec::new(),
             bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         };
         let (entered, observed) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -3776,8 +3781,8 @@ mod wait_tests {
             seeds: vec![seed],
             bootstrap: Vec::new(),
             bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         };
         let (entered, observed) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -3852,7 +3857,6 @@ mod wait_tests {
             local: Ipv4Addr::LOCALHOST,
             bootstrap: Vec::new(),
             bootstrap_names: Vec::new(),
-            scope: bee_core::transport::NetScope::LoopbackLab,
             native: None,
             control: receiver,
             results: Arc::clone(&results),
@@ -3895,8 +3899,6 @@ mod wait_tests {
             admission: Admission::new(),
             #[cfg(feature = "connectivity-mapping")]
             announce: false,
-            #[cfg(feature = "connectivity-mapping")]
-            allow_unverified_announce: false,
             approved: None,
             queued: false,
             permit_epoch,
@@ -5577,8 +5579,8 @@ mod wait_tests {
                     seeds: Vec::new(),
                     bootstrap: Vec::new(),
                     bootstrap_names: Vec::new(),
+                    source_socket: None,
                     announce: false,
-                    allow_unverified_announce: false,
                 },
                 &handle,
             ),

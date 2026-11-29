@@ -76,8 +76,6 @@ fn report(id: &str, model: &str, nodes: &[Node], outcome: &Result<()>) {
         "simulated_clock": true,
         "loopback_only": true,
         "real_nat_evidence": false,
-        "public_deployment_allowed": crate::PUBLIC_DEPLOYMENT_ALLOWED,
-        "controlled_public_relay_test_allowed": crate::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
         "sent_packets": total(nodes, |n| n.stats.sent_data),
         "wire_sent_packets": total(nodes, |n| n.stats.wire_sent_data),
         "forwarded_packets": total(nodes, |n| n.stats.forwarded),
@@ -127,10 +125,6 @@ fn rb03_old_source_replay() {
     let noise = (nodes[0].stats.noise_started, nodes[2].stats.noise_started);
 
     let outcome = (|| -> Result<()> {
-        ensure(
-            !crate::PUBLIC_DEPLOYMENT_ALLOWED && !crate::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            "PUBLIC_GATE_OPEN",
-        )?;
         // The replayed bytes must be one frame R and B really accepted on the original tuple.
         let accepted = experiment::ipv4(b"mesh RB03 accepted on the old tuple");
         let wire = nodes[0].send_ip(forward, &accepted, 8, None, 0)?;
@@ -320,10 +314,6 @@ fn rb05_timeout_preserves_old_path() {
     let noise = (nodes[0].stats.noise_started, nodes[2].stats.noise_started);
 
     let outcome = (|| -> Result<()> {
-        ensure(
-            !crate::PUBLIC_DEPLOYMENT_ALLOWED && !crate::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            "PUBLIC_GATE_OPEN",
-        )?;
         let baseline = experiment::ipv4(b"mesh RB05 accepted on the old tuple");
         nodes[0].send_ip(forward, &baseline, 8, None, 0)?;
         experiment::pump(&mut nodes, 0)?;

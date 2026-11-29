@@ -1284,7 +1284,6 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            bee_core::transport::NetScope::LoopbackLab,
             limits,
             WALL,
             0,
@@ -1430,7 +1429,6 @@ fn managed_binding_requires_the_original_member_state_pair() {
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            bee_core::transport::NetScope::LoopbackLab,
             crate::Limits {
                 memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
                 ..Default::default()

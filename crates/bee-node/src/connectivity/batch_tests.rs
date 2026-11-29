@@ -14,7 +14,6 @@ use crate::{
 use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
-    transport::NetScope,
 };
 use std::{
     collections::BTreeSet,
@@ -74,7 +73,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         .collect();
     assert_eq!(candidates.len(), 16);
 
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)?;
+    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     announcer.lookup(key)?;
     let mut announced = 0;
@@ -94,8 +93,8 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             seeds: vec![seed],
             bootstrap: bootstrap.clone(),
             bootstrap_names: Vec::new(),
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         },
         runtime.handle(),
     )?;
@@ -256,7 +255,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     let own_scratch = Scratch::new()?;
     let own_key = protected_key(&own_scratch, network)?;
     assert!(own_key != key, "independent discovery keys");
-    let own_announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)?;
+    let own_announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     own_announcer.lookup(own_key)?;
     std::thread::sleep(Duration::from_secs(1));
@@ -269,8 +268,8 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             seeds: vec![seed],
             bootstrap,
             bootstrap_names: Vec::new(),
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         },
         runtime.handle(),
     )?;
@@ -368,7 +367,7 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     let SocketAddr::V4(address) = silent.local_addr()? else {
         return Err(Error::Invalid("DISCOVERY_TEST_NOT_IPV4"));
     };
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)?;
+    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     announcer.lookup(key)?;
     std::thread::sleep(Duration::from_secs(1));
@@ -380,8 +379,8 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
             seeds: vec![seed],
             bootstrap,
             bootstrap_names: Vec::new(),
+            source_socket: None,
             announce: false,
-            allow_unverified_announce: false,
         },
         runtime.handle(),
     )?;
@@ -499,7 +498,7 @@ fn zero_port_is_filtered_from_actual_backend_lookup() -> Result<()> {
     // This fixture alone owns this loopback address. Other concurrent DHT fixtures prefer
     // 127.0.0.1:6881 and can take a released port before the immediate close assertion.
     let backend_ip = Ipv4Addr::new(127, 77, 0, 1);
-    let backend = DhtBackend::open(backend_ip, &bootstrap, NetScope::LoopbackLab)?;
+    let backend = DhtBackend::open(backend_ip, &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     assert!(backend.lookup(key)?.is_empty());
     let (raw_count, zero_count, _private_count, accepted) = backend
@@ -532,7 +531,7 @@ fn isolated_private_hint_is_filtered_by_loopback_backend() -> Result<()> {
     };
     let (_testnet, bootstrap) = testnet();
     let key = bee_core::random::<20>()?;
-    let announcer = DhtBackend::open(private_ip, &bootstrap, NetScope::IsolatedLab)?;
+    let announcer = DhtBackend::open(private_ip, &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     announcer.lookup(key)?;
     std::thread::sleep(Duration::from_secs(1));
@@ -562,7 +561,7 @@ fn isolated_private_hint_is_filtered_by_loopback_backend() -> Result<()> {
     raw.shutdown_timeout(Duration::from_secs(2))
         .map_err(|_| Error::Invalid("PRIVATE_HINT_RAW_CLOSE_FAILED"))?;
 
-    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)?;
+    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?;
     std::thread::sleep(Duration::from_secs(1));
     assert!(backend.lookup(key)?.is_empty());
     let (raw_count, _zero_count, private_count, accepted) = backend

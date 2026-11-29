@@ -347,6 +347,13 @@ impl<S: StreamIo> Framed<S> {
     }
 }
 impl Framed<crate::runtime::Io<TcpStream>> {
+    /// Wraps one already accepted OS stream as a Member carrier.
+    ///
+    /// The tuple is admitted by the Node's transport policy before this is called; framing itself
+    /// only bounds lengths, queues and progress.
+    pub(crate) fn from_stream(socket: TcpStream, now: u64) -> Self {
+        Framed::new(socket.into(), now)
+    }
     /// Explicit Guest-only constructor; both endpoints must remain on loopback.
     pub(crate) fn guest(socket: TcpStream, now: u64) -> io::Result<Self> {
         if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
@@ -383,6 +390,63 @@ impl TcpFrames {
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.io.peer_addr()
     }
+}
+
+/// A direct Member listener over an ordinary OS socket.
+///
+/// The address only has to be a unicast tuple: the Node's transport policy admits each accepted
+/// connection before it becomes a Mesh carrier.
+pub struct DirectTcpListener {
+    listener: crate::runtime::Io<TcpListener>,
+}
+impl DirectTcpListener {
+    pub fn bind(local: SocketAddr) -> io::Result<Self> {
+        if !bee_core::transport::is_unicast_target(local) {
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "SERVICE_TCP_BAD_ENDPOINT",
+            ));
+        }
+        let listener = TcpListener::bind(local)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: listener.into(),
+        })
+    }
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.listener.poll_read_ready(cx)
+    }
+    pub fn local_addr(&mut self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+    pub fn accept(&mut self, now: u64) -> io::Result<TcpFrames> {
+        let (socket, _) = self.listener.accept()?;
+        socket.set_nonblocking(true)?;
+        socket.set_nodelay(true)?;
+        Ok(Framed::from_stream(socket, now))
+    }
+}
+
+/// Connects one direct Member carrier to `remote`.
+///
+/// Both endpoints are checked by the Node's transport policy before this runs; the timeout keeps a
+/// silent peer from holding the connect forever. `now` is the local monotonic millisecond clock
+/// that owns every lease and deadline of the returned carrier, so it is the caller's clock — the
+/// native counterpart already receives it — and never `0`.
+pub fn connect_direct(remote: SocketAddr, now: u64) -> io::Result<TcpFrames> {
+    if !bee_core::transport::is_unicast_target(remote) {
+        return Err(error(
+            io::ErrorKind::InvalidInput,
+            "SERVICE_TCP_BAD_ENDPOINT",
+        ));
+    }
+    let socket = TcpStream::connect_timeout(&remote, Duration::from_secs(5))?;
+    socket.set_nonblocking(true)?;
+    socket.set_nodelay(true)?;
+    Ok(Framed::from_stream(socket, now))
 }
 
 /// A controlled real loopback TCP pair; authentication remains in the Mesh protocol.

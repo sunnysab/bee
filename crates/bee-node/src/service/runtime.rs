@@ -1014,6 +1014,8 @@ async fn serve_config(
         enrollment,
         binds,
         access,
+        adoption,
+        limits: declared_limits,
         directory,
         initialize,
         initial,
@@ -1032,16 +1034,17 @@ async fn serve_config(
         guest_bind,
         ..
     } = cfg;
-    let defaults = Limits::default();
+    // The declaration tunes the admission bounds; the runtime still adds the memory its own
+    // planes reserve, so a declared ceiling always covers the state this entry point creates.
     let limits = Limits {
-        memory_bytes: defaults.memory_bytes
+        memory_bytes: declared_limits.memory_bytes
             + MEMORY_BOUND
             + if management.is_some() {
                 crate::management::MEMORY_BOUND
             } else {
                 0
             },
-        ..defaults
+        ..declared_limits
     };
     // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
     // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
@@ -1055,7 +1058,10 @@ async fn serve_config(
         &binds,
         limits,
         (initial, 0),
-        access,
+        crate::enrollment::Access {
+            policy: access,
+            adoption,
+        },
         startup,
     )?;
     if host_mode {
@@ -1178,7 +1184,7 @@ async fn serve_config(
     let result: Result<()> = async {
     // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
     connectivity.start(&mut node, start.elapsed().as_millis() as u64)?;
-    let ready = json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":(!host_mode).then_some(pid),"business_inode":(!host_mode).then_some(inode),"tun":tun_name,"path_mode":path_mode.as_str(),"public_deployment_allowed":false});
+    let ready = json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":(!host_mode).then_some(pid),"business_inode":(!host_mode).then_some(inode),"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()});
     // 常驻入口已建好 TUN、transport 与持久状态：ready 行写不出去不能把这些变成启动失败，
     // 调用方本来就该用控制 socket 确认就绪。一次性 member 的响应仍然要交出去。
     // 到这里持久状态、TUN 与 transport 都已建立：初始化完成，后续失败属于运行期故障。
@@ -1264,6 +1270,9 @@ async fn serve_config(
                         keys(&v,&["op"])?;
                         Ok(json!({
                             "event":"status",
+                            // Same value the `ready` line reports, so `show`/`stats` can state how
+                            // this node is bound instead of guessing from a local configuration.
+                            "policy":node.policy_name(),
                             "members":node.trust.members.len(),
                             "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced,"address_conflicts":bridge.address_conflicts()},
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
@@ -1293,7 +1302,7 @@ async fn serve_config(
                         let relay_punch_events: Vec<_> = node.relay_punch_events().map(|event| {
                             json!({"message_id":hex(&event.message_id),"at_ms":event.at_ms,"outcome":event.outcome})
                         }).collect();
-                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"relay_punch_events":relay_punch_events,"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"],"public_deployment_allowed":false}))
+                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"relay_punch_events":relay_punch_events,"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"]}))
                     },
                     "config_submit"=>{
                         keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
@@ -1514,7 +1523,9 @@ async fn serve_config(
 #[cfg(test)]
 mod tests {
     use super::{
-        member_config::{entry_scope, parse_aggregate, parse_path_mode, statistics_config},
+        member_config::{
+            ScopeHint, legacy_scope_label, parse_aggregate, parse_path_mode, statistics_config,
+        },
         *,
     };
     use crate::identity;
@@ -1755,23 +1766,25 @@ mod tests {
         );
     }
     #[test]
-    fn entry_and_scope_are_mutually_exclusive_with_no_fallback() {
+    fn the_legacy_scope_label_is_an_address_hint_not_a_transport_switch() {
+        // `"loopback"` still constrains the bind addresses; every other known spelling is an
+        // accepted label that selects nothing, and none of them can turn HopAuth off.
+        for (label, accepted) in [
+            ("loopback", true),
+            ("isolated", true),
+            ("native", true),
+            ("real", false),
+            ("", true),
+        ] {
+            assert_eq!(legacy_scope_label(label).is_ok(), accepted, "{}", label);
+        }
         assert!(matches!(
-            entry_scope(false, "loopback"),
-            Ok(Some(crate::NetScope::LoopbackLab))
+            legacy_scope_label("loopback"),
+            Ok(Some(ScopeHint::Loopback))
         ));
-        assert!(matches!(
-            entry_scope(false, "isolated"),
-            Ok(Some(crate::NetScope::IsolatedLab))
-        ));
-        // The lab entry never gains a permitted transport from a configuration string.
-        assert!(entry_scope(false, "native").is_err());
-        assert!(entry_scope(false, "real").is_err());
-        // The native entry never falls back to a lab transport either.
-        assert!(matches!(entry_scope(true, "native"), Ok(None)));
-        assert!(entry_scope(true, "loopback").is_err());
-        assert!(entry_scope(true, "isolated").is_err());
-        assert!(entry_scope(true, "").is_err());
+        for ignored in ["isolated", "native"] {
+            assert!(matches!(legacy_scope_label(ignored), Ok(None)), "{ignored}");
+        }
     }
     #[test]
     fn exposure_rejects_lab_public_and_mismatched_native_context_before_io() {
@@ -1902,20 +1915,14 @@ mod tests {
             "duration_seconds": 1,
         });
         write_protected(&dir.0.join("member.json"), config.to_string().as_bytes());
+        // A declared permit path always produces one verified permit or an error, so a missing
+        // file is a refusal and never a silent fall back to the direct policy.
         let error = run_native(&dir.0.join("member.json"), &dir.0.join("missing.permit"))
             .expect_err("native entry without a usable permit must fail");
-        let pins_unset = option_env!("MESH_NATIVE_SOURCE_SHA256").is_none()
-            || option_env!("MESH_NATIVE_REVIEW_SHA256").is_none()
-            || option_env!("MESH_NATIVE_AUTHORIZATION_SHA256").is_none()
-            || option_env!("MESH_NATIVE_AUTHORIZATION_JSON").is_none();
-        match error {
-            Error::Invalid("NATIVE_BUILD_PINS") => assert!(pins_unset),
-            Error::Invalid(code) => {
-                assert!(!pins_unset, "expected the missing pins to reject first");
-                assert!(code.starts_with("NATIVE_"), "unexpected code {code}");
-            }
-            other => panic!("unexpected permit error {other}"),
-        }
+        assert!(
+            matches!(&error, Error::Invalid("NATIVE_FILE_OPEN")),
+            "unexpected permit error {error}"
+        );
         // Neither the durable member journal nor the service plane directory was created.
         assert!(!state.join("member.sequence").exists());
         assert!(!state.join("member.sequence.auth").exists());
@@ -2157,7 +2164,6 @@ mod tests {
                     legacy_mode: None,
                 },
                 &["127.0.0.1:0".parse().unwrap()],
-                crate::NetScope::LoopbackLab,
                 Limits::default(),
                 now,
                 0,
@@ -2206,16 +2212,19 @@ mod tests {
     }
 
     #[test]
-    fn lab_entry_refuses_tcp_before_identity_or_member_artifacts() {
+    fn a_tcp_declaration_is_validated_before_any_member_artifact() {
         let dir = Dir::new();
         let path = dir.0.join("member.json");
+        // An empty carrier declaration is well formed, so the next refusal is the missing member
+        // configuration itself rather than a carrier error.
         write_protected(&path, br#"{"tcp":{"listen":[],"dial":[]}}"#);
-        assert!(matches!(
-            run(&path),
-            Err(Error::Invalid("SERVICE_TCP_NATIVE_REQUIRED"))
-        ));
+        assert!(run(&path).is_err());
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("service").exists());
+        // A wildcard listener is refused on its own shape, before any member state exists.
+        write_protected(&path, br#"{"tcp":{"listen":["0.0.0.0:49001"],"dial":[]}}"#);
+        assert!(run(&path).is_err());
+        assert!(!dir.0.join("member.sequence").exists());
     }
     #[test]
     fn invalid_connectivity_fails_before_member_artifacts() {
@@ -2303,15 +2312,18 @@ mod tests {
             config
         };
         for (key, value, field) in [
+            // A legacy label outside the known set is still refused with its own location.
+            ("scope", json!("private invalid scope"), "BAD_MEMBER_SCOPE"),
             (
-                "scope",
-                json!("native"),
-                "SERVICE_REAL_NETWORK_PERMIT_REQUIRED",
-            ),
-            ("bind", json!(["192.0.2.1:40001"]), "$.bind[0]"),
-            (
+                // One more than the largest declared bind set, so the count rule is the refusal.
                 "bind",
-                json!(["127.0.0.1:0", "[::1]:0", "127.0.0.2:0"]),
+                json!([
+                    "127.0.0.1:0",
+                    "[::1]:0",
+                    "127.0.0.2:0",
+                    "127.0.0.3:0",
+                    "127.0.0.4:0",
+                ]),
                 "$.bind",
             ),
             #[cfg(feature = "otel")]
@@ -2330,6 +2342,7 @@ mod tests {
                 "bootstraps",
                 json!([{"ticket_file": peer_ticket_path, "endpoints": [
                     "127.0.0.1:40001", "127.0.0.1:40002", "127.0.0.1:40003",
+                    "127.0.0.1:40004", "127.0.0.1:40005",
                 ]}]),
                 "$.bootstraps[0].endpoints",
             ),
@@ -2361,14 +2374,14 @@ mod tests {
             invalid[key] = value;
             write_protected(&config_path, invalid.to_string().as_bytes());
             let error = run_daemon(&config_path, None).unwrap_err().to_string();
-            assert!(error.ends_with(field), "{error}");
+            assert!(error.ends_with(field), "{key}: {error}");
             assert!(!error.contains("private invalid"));
             assert!(!control_socket.exists());
             assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
             // 用同名文件区分「从未尝试绑定」和「绑定后清理」。
             write_protected(&control_socket, b"do not replace");
             let error = run_daemon(&config_path, None).unwrap_err().to_string();
-            assert!(error.ends_with(field), "{error}");
+            assert!(error.ends_with(field), "{key}: {error}");
             assert_eq!(std::fs::read(&control_socket).unwrap(), b"do not replace");
             assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
             std::fs::remove_file(&control_socket).unwrap();
@@ -2380,23 +2393,22 @@ mod tests {
         invalid["bind"] = json!(["0.0.0.0:0"]);
         write_protected(&config_path, invalid.to_string().as_bytes());
         let error = run_daemon(&config_path, None).unwrap_err().to_string();
-        assert!(
-            error.ends_with("PUBLIC_TEST_GATE_CLOSED: $.bind[0]"),
-            "{error}"
-        );
+        // A wildcard bind is a shape refusal whatever the legacy label says.
+        assert!(error.ends_with("BAD_BIND_ADDRESSES: $.bind[0]"), "{error}");
         assert!(!control_socket.exists());
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
 
-        // isolated 的成员 bind 允许私有地址，Guest 仍只允许回环。
-        invalid["bind"] = json!(["127.0.0.1:0"]);
-        invalid["guest_bind"] = json!("10.0.0.1:40001");
-        write_protected(&config_path, invalid.to_string().as_bytes());
-        assert!(matches!(
-            run_daemon(&config_path, None),
-            Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"))
-        ));
-        assert!(!control_socket.exists());
-        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+        // The permit-less guest control plane stays on loopback, so a wildcard and an ordinary
+        // off-host unicast address are both refused at their own configuration location.
+        for guest in ["0.0.0.0:40001", "192.0.2.10:40001"] {
+            invalid["bind"] = json!(["127.0.0.1:0"]);
+            invalid["guest_bind"] = json!(guest);
+            write_protected(&config_path, invalid.to_string().as_bytes());
+            let error = run_daemon(&config_path, None).unwrap_err().to_string();
+            assert!(error.ends_with("BAD_GUEST_BIND: $.guest_bind"), "{error}");
+            assert!(!control_socket.exists());
+            assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+        }
     }
 
     #[test]

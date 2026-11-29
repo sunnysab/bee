@@ -103,7 +103,7 @@ fn three_mode_measurement() {
     let cpu = cpu_seconds(&after) - cpu_seconds(&before);
     println!(
         "MANAGEMENT_STATISTICS_RESULT {}",
-        serde_json::json!({"mode":mode,"scope":"loopback_udp_to_receive_ip","feature_otel":cfg!(feature="otel"),"seconds":elapsed,"packets":delivered,"attempted_packets":attempted,"sent_packets":sent_ok,"send_rejected":rejected,"receiver_dropped":nodes[1].stats.dropped,"receiver_drop_reasons":nodes[1].stats.drop_reasons,"payload_bytes":packet.len(),"pps":delivered as f64/elapsed,"cpu_seconds":cpu,"cpu_percent_one_core":cpu/elapsed*100.0,"peak_rss_kib":after.ru_maxrss,"peak_retained_packet_bytes":max_retained,"latency_sample_count":samples.len(),"latency_sampling":"one_in_16_bounded_ring_8192","one_way_delivery_us":{"p50":percentile(50),"p95":percentile(95),"p99":percentile(99)},"public_deployment_allowed":false})
+        serde_json::json!({"mode":mode,"scope":"loopback_udp_to_receive_ip","feature_otel":cfg!(feature="otel"),"seconds":elapsed,"packets":delivered,"attempted_packets":attempted,"sent_packets":sent_ok,"send_rejected":rejected,"receiver_dropped":nodes[1].stats.dropped,"receiver_drop_reasons":nodes[1].stats.drop_reasons,"payload_bytes":packet.len(),"pps":delivered as f64/elapsed,"cpu_seconds":cpu,"cpu_percent_one_core":cpu/elapsed*100.0,"peak_rss_kib":after.ru_maxrss,"peak_retained_packet_bytes":max_retained,"latency_sample_count":samples.len(),"latency_sampling":"one_in_16_bounded_ring_8192","one_way_delivery_us":{"p50":percentile(50),"p95":percentile(95),"p99":percentile(99)}})
     );
     #[cfg(feature = "otel")]
     for exporter in &mut exporters {

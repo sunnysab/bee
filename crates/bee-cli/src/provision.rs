@@ -12,6 +12,7 @@ use bee_core::{
     Error, Result,
     identity::{network_id, node_id},
     membership::{TICKET_LEN, Ticket, TicketClaims},
+    transport::is_unicast_target,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,13 +31,11 @@ use std::{
 const MAX_CONFIG: usize = 64 * 1024;
 /// `--valid-seconds` bound: a short-lived ticket never outlives one hour.
 const MAX_VALID_SECONDS: u64 = 3600;
-/// Repeated `--endpoint`, matching the profile's own limit for one bootstrap.
-const MAX_ENDPOINTS: usize = 2;
+/// Repeated `--endpoint`, matching the member configuration's own bootstrap endpoint limit.
+const MAX_ENDPOINTS: usize = 4;
 /// Repeated `--dht-bootstrap`, matching the member configuration's `dht.bootstrap`.
-const MAX_DHT_BOOTSTRAP: usize = 4;
+const MAX_DHT_BOOTSTRAP: usize = 8;
 const DEFAULT_ALIAS: &str = "bee";
-/// The only scope the generator writes: first install fixes a private bootstrap.
-const PROFILE_SCOPE: &str = "isolated";
 
 fn bad() -> Error {
     Error::Invalid("BAD_PROVISION_CONFIG")
@@ -314,6 +313,27 @@ struct NetworkProfile {
     output: PathBuf,
 }
 
+/// Whether one operator-supplied address may be published in a network profile.
+///
+/// Any unicast `ADDR:PORT` is accepted — loopback, private, shared and public alike. Wildcards,
+/// multicast, broadcast and port zero are refused: they name no single peer, so a profile that
+/// carried one could never describe a reachable bootstrap.
+fn usable_address(text: &str) -> bool {
+    text.parse::<std::net::SocketAddr>()
+        .is_ok_and(is_unicast_target)
+}
+
+/// The same rule applied to a `HOST:PORT` that may name a literal address or a domain.
+///
+/// `onboarding::resolve` already accepts both when it reads a profile back, and the operator
+/// documentation calls `--endpoint` a `HOST:PORT`, so `network-profile` resolves here too rather
+/// than rejecting a name the loader would accept. A name that does not resolve is still an
+/// invalid profile: the document has to name a peer this build can dial.
+fn usable_endpoint(text: &str) -> bool {
+    crate::onboarding::resolve_bootstrap(text)
+        .is_some_and(|addresses| addresses.iter().all(|address| is_unicast_target(*address)))
+}
+
 /// The document exactly as `onboarding::Profile` reads it: every field name and shape matches
 /// `RawProfile`, and nothing here is spelled another way.
 fn network_profile_document(
@@ -330,7 +350,6 @@ fn network_profile_document(
             "ticket_file": request.bootstrap_ticket.to_string_lossy(),
         },
         "bind": [request.bind],
-        "scope": PROFILE_SCOPE,
         "bootstrap_endpoints": request.endpoints,
     });
     if !request.dht_bootstrap.is_empty() {
@@ -384,6 +403,16 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
         // A profile pins exactly one bootstrap, so its address is never optional here.
         return Err(bad_arguments());
     }
+    // `--bind` names a local tuple this host will own, so it has to be a literal address;
+    // each `--endpoint` names the bootstrap and may be written `HOST:PORT`, exactly as the
+    // `join` loader reads it back. A wildcard, group or zero-port address is refused before any
+    // file is created.
+    if !usable_address(bind)
+        || !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
+        || !dht_bootstrap.iter().all(|dht| usable_address(dht))
+    {
+        return Err(Error::Invalid("NETWORK_PROFILE_INVALID"));
+    }
     let request = NetworkProfile {
         authority: PathBuf::from(authority),
         bootstrap_public: bootstrap_public.to_owned(),
@@ -420,7 +449,6 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
             "ticket_file": request.bootstrap_ticket.to_string_lossy(),
         },
         "bootstrap_endpoints": request.endpoints,
-        "scope": PROFILE_SCOPE,
         "path": request.output.to_string_lossy(),
         "next": "hand this profile and its bootstrap ticket to the device, then run bee join",
     }))

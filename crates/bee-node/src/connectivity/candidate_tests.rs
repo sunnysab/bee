@@ -110,12 +110,23 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
         nodes[0].begin_discovered_neighbor(stranger.id(), b_address, WALL, 0),
         Err(Error::Invalid("NOT_AUTHORIZED"))
     ));
-    for text in ["192.0.2.1:7", "0.0.0.0:7", "224.0.0.1:7", "127.0.0.1:0"] {
-        assert!(matches!(
-            nodes[0].begin_discovered_neighbor(b, text.parse().unwrap(), WALL, 0),
-            Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
-        ));
+    // A wildcard, a group and a port-0 tuple are never dialable, so no lookup result can name
+    // one; a concrete unicast address is an ordinary candidate the policy admits.
+    for text in ["0.0.0.0:7", "224.0.0.1:7", "255.255.255.255:7"] {
+        let result = nodes[0].begin_discovered_neighbor(b, text.parse().unwrap(), WALL, 0);
+        assert!(
+            matches!(
+                result,
+                Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
+            ),
+            "{text}: {result:?}"
+        );
     }
+    // A port-0 tuple is refused by the same address gate, before it can occupy a table.
+    assert!(matches!(
+        nodes[0].begin_discovered_neighbor(b, "127.0.0.1:0".parse().unwrap(), WALL, 0),
+        Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
+    ));
     // Our own bound socket is never a remote transport, even for another trusted identity.
     let own = nodes[0].addresses()?[0];
     assert!(matches!(

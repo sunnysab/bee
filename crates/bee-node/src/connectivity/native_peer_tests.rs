@@ -62,9 +62,9 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
         let spec = Spec {
             network_id: network_id(&ids[0].public()),
             local_node_id: ids[which].id(),
-            pins: build.pins.clone(),
-            created_at: build.created_at,
-            expires_at: build.expires_at,
+            pins: Some(build.pins.clone()),
+            created_at: Some(build.created_at),
+            expires_at: Some(build.expires_at),
             hosts: hosts.clone(),
             interfaces: vec![test_support::loopback(ip, "NATIVE_TEST_LOOPBACK")?],
             allowed_endpoints: addresses
@@ -80,7 +80,7 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
                 max_bytes_per_second: 1_048_576,
                 control_objects_per_second: 32,
             },
-            cleanup_id: build.cleanup_id,
+            cleanup_id: Some(build.cleanup_id),
             public_dht: which == 0,
             discovery_peers: true,
             gateway_mapping: None,
@@ -506,9 +506,9 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
         let spec = Spec {
             network_id: network_id(&ids[0].public()),
             local_node_id: ids[which].id(),
-            pins: build.pins.clone(),
-            created_at: build.created_at,
-            expires_at: build.expires_at,
+            pins: Some(build.pins.clone()),
+            created_at: Some(build.created_at),
+            expires_at: Some(build.expires_at),
             hosts: hosts.clone(),
             interfaces: vec![test_support::loopback(local, "NATIVE_TEST_LOOPBACK")?],
             allowed_endpoints: vec![test_support::endpoint(
@@ -524,7 +524,7 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
                 max_bytes_per_second: 1_048_576,
                 control_objects_per_second: 32,
             },
-            cleanup_id: build.cleanup_id,
+            cleanup_id: Some(build.cleanup_id),
             public_dht: false,
             discovery_peers: true,
             gateway_mapping: None,

@@ -252,22 +252,26 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
 }
 
 #[test]
-fn controlled_public_without_native_is_not_mapping_eligible() {
+fn a_mapping_needs_its_own_hop_auth_and_udp_carrier() {
+    // Without a permit the request leaves over an ordinary OS socket, so the only local
+    // preconditions are the ones that make the answer meaningful.
     let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
-    node.scope = NetScope::ControlledPublic;
-    assert!(matches!(
-        node.port_mapping_scope(),
-        Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"))
-    ));
+    assert!(node.port_mapping_scope().is_ok());
     node.require_hop_auth = false;
     assert!(matches!(
         node.port_mapping_scope(),
-        Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"))
+        Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"))
+    ));
+    node.require_hop_auth = true;
+    node.tcp_only = true;
+    assert!(matches!(
+        node.port_mapping_scope(),
+        Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
     ));
 }
 
 #[test]
-fn confirmed_policy_cannot_substitute_for_a_native_mapping_permit() {
+fn a_node_without_a_permit_still_requests_the_mapping_directly() {
     let runtime = test_runtime();
     let mut node = managed(
         &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
@@ -275,25 +279,26 @@ fn confirmed_policy_cannot_substitute_for_a_native_mapping_permit() {
         PERMANENT,
         true,
     );
-    node.scope = NetScope::ControlledPublic;
     assert!(node.management_view.as_ref().expect("managed").active());
     assert!(matches!(
         node.port_mapping_policy(WALL),
         Ok(Policy::Allow { .. })
     ));
-    assert!(matches!(
-        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
-        Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"))
-    ));
-    assert!(node.port_mapping.is_none(), "no ordinary client fallback");
+    // The declared durable policy is what decides; the client itself is created here and the
+    // backend answers (or does not) on its own schedule.
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .expect("an allowed policy creates the slot");
+    assert!(node.port_mapping.is_some());
     let snapshot = node.statistics_snapshot(WALL, 0);
     assert_eq!(
         snapshot.counters[Counter::PortMappingEnableAttempts as usize],
         1
     );
+    // The enable itself is accepted, because the only authority it needed was the declared
+    // durable policy; whether the gateway answers is a separate, later question.
     assert_eq!(
         snapshot.counters[Counter::PortMappingEnableAccepted as usize],
-        0
+        1
     );
     assert_eq!(snapshot.counters[Counter::PortMappingAttempts as usize], 0);
 }
@@ -653,7 +658,6 @@ pub(crate) fn injected_watch(
 
 /// Inject only the backend inputs; the loopback slot, its client and peer sockets are real.
 fn injected_lab_watch(node: &mut Node) -> watch::Sender<MappingSnapshot> {
-    assert_eq!(node.scope, NetScope::LoopbackLab);
     assert!(node.native.is_none());
     let state = node.port_mapping.as_mut().expect("enabled slot");
     assert!(state.client.is_some());

@@ -15,7 +15,8 @@
 //! Node by 3x its cumulative authenticated input, so no second global ledger can drift.
 use crate::native::{NativePermit, Protocol};
 use crate::transport::{
-    Candidate, NeighborId, NetScope, PathChallenge, PathState, TransportKind, TransportPathId,
+    Candidate, NeighborId, PathChallenge, PathState, TransportKind, TransportPathId,
+    is_unicast_target,
 };
 use crate::{EpochId, Error, NetworkId, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,7 +112,7 @@ pub struct Observation {
     pub challenge: PathChallenge,
     pub local_interface: u32,
     pub kind: TransportKind,
-    pub scope: NetScope,
+    /// Our mapped address observed independently; untrusted metadata, never a send target.
     pub observed_external_addr: Option<SocketAddr>,
     /// Authenticated DATA bytes actually received from this tuple, wire length included.
     pub received_len: u16,
@@ -258,9 +259,6 @@ impl Rebindings {
         if obs.received_len == 0 {
             return Err(Error::Invalid("REBIND_NO_BYTES"));
         }
-        if self.native.is_none() {
-            obs.scope.ensure_lab()?;
-        }
         if challenge.transport == 0
             || challenge.generation == 0
             || challenge.network == [0; 32]
@@ -286,9 +284,9 @@ impl Rebindings {
         {
             return Err(Error::Invalid("BAD_REBIND_TUPLE"));
         }
-        // The scope is an address policy over the addresses we would actually use. An
+        // The address rules apply to the tuple we would actually use. An
         // `observed_external_addr` is only untrusted observation metadata and is never a send
-        // target, so it is deliberately not checked against the scope.
+        // target, so it is deliberately not checked here.
         let candidate = Candidate {
             id: challenge.transport,
             network: challenge.network,
@@ -301,7 +299,6 @@ impl Rebindings {
             observed_external_addr: obs.observed_external_addr,
             observed_at: now,
             expires_at: now.saturating_add(self.config.candidate_ttl_ms),
-            scope: obs.scope,
         };
         check_permission(self.native.as_ref(), &candidate)?;
         if let Some(error) = self
@@ -711,10 +708,7 @@ impl Rebindings {
 fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Result<()> {
     if let Some(permit) = permit {
         permit.check()?;
-        if candidate.scope != NetScope::ControlledPublic
-            || permit.network_id() != candidate.network
-            || !is_udp(candidate.transport)
-        {
+        if permit.network_id() != candidate.network || !is_udp(candidate.transport) {
             return Err(Error::Invalid("REBIND_NATIVE_CONTEXT"));
         }
         let interface = permit.check_bind(Protocol::Udp, candidate.local_addr)?;
@@ -727,15 +721,14 @@ fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Res
             permit.check_peer(Protocol::Udp, candidate.peer, candidate.remote_addr)
         }
     } else {
-        candidate.scope.ensure_lab()?;
-        // Lab mode still only ever uses UDP: TCP has no path-challenge transport here.
+        // Without a permit there is no allowlist, so only the transport shape and the unicast
+        // address rules bound the candidate: TCP has no path-challenge transport here, and a
+        // wildcard, multicast or port-0 tuple is never a usable path.
         if !is_udp(candidate.transport) {
             return Err(Error::Invalid("BAD_REBIND_TUPLE"));
         }
-        if !candidate.scope.permits_address(candidate.local_addr.ip())
-            || !candidate.scope.permits_address(candidate.remote_addr.ip())
-        {
-            return Err(Error::Invalid("REBIND_SCOPE_ADDRESS"));
+        if !is_unicast_target(candidate.local_addr) || !is_unicast_target(candidate.remote_addr) {
+            return Err(Error::Invalid("REBIND_TUPLE_ADDRESS"));
         }
         Ok(())
     }
@@ -820,7 +813,6 @@ mod tests {
             challenge,
             local_interface: 1,
             kind: TransportKind::Udp4,
-            scope: NetScope::LoopbackLab,
             observed_external_addr: None,
             received_len,
         }
@@ -880,13 +872,13 @@ mod tests {
         let spec = Spec {
             network_id: [0x11; 32],
             local_node_id: node_id(&[2; 32]),
-            pins: Pins {
+            pins: Some(Pins {
                 source: [3; 32],
                 review: [4; 32],
                 authorization: [5; 32],
-            },
-            created_at: wall,
-            expires_at: wall + 900,
+            }),
+            created_at: Some(wall),
+            expires_at: Some(wall + 900),
             hosts: vec![
                 HostBinding {
                     host: Host::from_static("local"),
@@ -932,7 +924,7 @@ mod tests {
                 max_bytes_per_second: 1,
                 control_objects_per_second: 1,
             },
-            cleanup_id: [8; 16],
+            cleanup_id: Some([8; 16]),
             public_dht: false,
             discovery_peers: role,
             gateway_mapping: None,
@@ -945,7 +937,6 @@ mod tests {
         });
         let permit = NativePermit::authorize(spec, &authority).unwrap();
         let mut v4 = obs(challenge(1, 0x22), 1_000);
-        v4.scope = NetScope::ControlledPublic;
         v4.local_interface = 7;
         v4.challenge.peer = node_id(&[6; 32]);
         v4.challenge.local_addr = local4;
@@ -1023,7 +1014,6 @@ mod tests {
     fn native_observations_require_exact_registered_context() {
         let (permit, v4, v6) = native_fixture();
         let changes: &[fn(&mut Observation)] = &[
-            |o| o.scope = NetScope::LoopbackLab,
             |o| o.challenge.network = [0x99; 32],
             |o| o.challenge.peer = [0x99; 32],
             |o| o.local_interface += 1,
@@ -1048,10 +1038,7 @@ mod tests {
             }
         }
         let mut legacy = Rebindings::new(Config::default()).unwrap();
-        assert!(matches!(
-            legacy.observe(v4, 0),
-            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
-        ));
+        assert!(legacy.observe(v4, 0).is_ok());
         permit.close();
         assert!(Rebindings::new_native(Config::default(), permit).is_err());
     }
@@ -1483,15 +1470,9 @@ mod tests {
     }
 
     #[test]
-    fn scope_and_context_prechecks_fail_closed() {
+    fn tuple_shape_and_context_prechecks_fail_closed() {
         let c = challenge(1, 0x22);
         let mut r = Rebindings::new(Config::default()).unwrap();
-        let mut wide = obs(c, 100);
-        wide.scope = NetScope::ControlledPublic;
-        assert!(matches!(
-            r.observe(wide, 0),
-            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
-        ));
         assert!(matches!(
             r.observe(obs(c, 0), 0),
             Err(Error::Invalid("REBIND_NO_BYTES"))
@@ -1758,56 +1739,68 @@ mod tests {
     }
 
     #[test]
-    fn scope_rejects_addresses_it_does_not_own() {
+    fn unpermitted_tuples_are_refused_by_address_shape_only() {
         let c = challenge(1, 0x22);
+        // Any unicast tuple is a usable path: loopback, private, shared and global addresses
+        // are all ordinary targets, and only the shape of the tuple is a local precondition.
+        for (index, address) in [
+            "8.8.8.8:9000",
+            "10.0.0.1:9000",
+            "100.64.0.1:9000",
+            "192.168.1.1:9000",
+            "[2001:db8::1]:9000",
+            "[fd00::1]:9000",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = Rebindings::new(Config::default()).unwrap();
+            let mut candidate = challenge(2, 0x22);
+            candidate.transport += index as u64;
+            candidate.remote_addr = address.parse().unwrap();
+            // Each record keeps its own family and its own local socket.
+            let (local_addr, kind) = if candidate.remote_addr.is_ipv4() {
+                ("127.0.0.1:7000", TransportKind::Udp4)
+            } else {
+                ("[::1]:7000", TransportKind::Udp6)
+            };
+            candidate.local_addr = local_addr.parse().unwrap();
+            candidate.socket += index as u32;
+            let mut candidate_obs = obs(candidate, 100);
+            candidate_obs.kind = kind;
+            r.observe(candidate_obs, 0)
+                .unwrap_or_else(|error| panic!("{address}: {error:?}"));
+        }
+        // A wildcard, multicast, broadcast or port-0 tuple is never a usable path.
+        for (index, address) in [
+            "0.0.0.0:9000",
+            "255.255.255.255:9000",
+            "224.0.0.1:9000",
+            "8.8.8.8:0",
+            "[::]:9000",
+            "[ff02::1]:9000",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut r = Rebindings::new(Config::default()).unwrap();
+            let mut candidate = challenge(3, 0x22);
+            candidate.transport += index as u64;
+            candidate.remote_addr = address.parse().unwrap();
+            // A contradictory family is refused as a bad tuple and a wildcard or port-0
+            // target as a bad address; both are local shape refusals.
+            match r.observe(obs(candidate, 100), 0) {
+                Err(Error::Invalid("BAD_REBIND_TUPLE"))
+                | Err(Error::Invalid("REBIND_TUPLE_ADDRESS")) => {}
+                other => panic!("{address}: {other:?}"),
+            }
+        }
+        // An untrusted observed_external_addr is never a send target, so it is not checked.
         let mut r = Rebindings::new(Config::default()).unwrap();
-        // LoopbackLab only accepts loopback tuples.
-        let mut global4 = c;
-        global4.remote_addr = SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
-            9_000,
-        );
-        assert!(matches!(
-            r.observe(obs(global4, 100), 0),
-            Err(Error::Invalid("REBIND_SCOPE_ADDRESS"))
-        ));
-        // An untrusted observed_external_addr is never a send target and is not scope-checked.
         let mut mapped = obs(c, 100);
-        mapped.observed_external_addr = Some(SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
-            9_000,
-        ));
+        mapped.observed_external_addr = Some("8.8.8.8:9000".parse().unwrap());
         r.observe(mapped, 0).unwrap();
         assert_eq!(r.candidate_count(), 1);
-        // IsolatedLab accepts private/ULA but still rejects a global address.
-        let mut isolated = Rebindings::new(Config::default()).unwrap();
-        let mut private4 = obs(c, 100);
-        private4.scope = NetScope::IsolatedLab;
-        private4.challenge.remote_addr = SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
-            9_001,
-        );
-        isolated.observe(private4, 0).unwrap();
-        let mut ula6 = challenge_v6(2, 0x22, 3);
-        ula6.1.scope = NetScope::IsolatedLab;
-        ula6.0.remote_addr = SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
-            9_002,
-        );
-        ula6.1.challenge = ula6.0;
-        isolated.observe(ula6.1, 0).unwrap();
-        assert_eq!(isolated.candidate_count(), 2);
-        let mut global6 = challenge_v6(3, 0x22, 4);
-        global6.1.scope = NetScope::IsolatedLab;
-        global6.0.remote_addr = SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
-            9_003,
-        );
-        global6.1.challenge = global6.0;
-        assert!(matches!(
-            isolated.observe(global6.1, 0),
-            Err(Error::Invalid("REBIND_SCOPE_ADDRESS"))
-        ));
     }
 
     #[test]

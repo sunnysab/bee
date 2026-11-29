@@ -5,7 +5,7 @@
 //! is dropped, so neither an old verification context nor an old retransmission can continue on
 //! the new connection.
 use crate::{Node, stream::TcpFrames};
-use bee_core::{Error, NodeId, Result, session::Mode, transport::NetScope};
+use bee_core::{Error, NodeId, Result, session::Mode, transport::is_unicast_target};
 use std::{io, net::SocketAddr};
 
 pub(crate) enum Carrier {
@@ -244,6 +244,27 @@ fn validate_native_tuple(
 }
 
 impl Node {
+    /// Attaches one direct (ungoverned) TCP carrier.
+    ///
+    /// This is the ordinary-OS counterpart of [`Self::attach_native_tcp`]: the Node's transport
+    /// policy admitted the tuple, and no permit owns the socket, so the carrier is attached as-is.
+    pub fn attach_direct_tcp(
+        &mut self,
+        peer: NodeId,
+        socket: usize,
+        address: SocketAddr,
+        transport: TcpFrames,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self.native.is_some() {
+            // A permit-backed Node opens its streams through the permit; a hand-built carrier
+            // would bypass the declaration that is supposed to own it.
+            return Err(Error::Invalid("TCP_UNGOVERNED_CARRIER_DENIED"));
+        }
+        self.attach_tcp(peer, socket, address, transport, wall, now)
+    }
+
     /// A transport mapping only: it grants no reachability, Noise identity or Label permission.
     /// `wall` signs protocol frames and their expiry; `now` is the local monotonic millisecond
     /// clock that owns every lease, deadline and retransmission.
@@ -256,16 +277,26 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        #[cfg(target_os = "linux")]
+        // An unguarded carrier is a direct OS stream, so it is admissible only while this Node
+        // runs the direct policy: a permit-backed Node opens its streams through the permit, and
+        // attaching a hand-built one would bypass that declaration.
         if self.native.is_some() {
-            return Err(Error::Invalid("TCP_LAB_SCOPE_REQUIRED"));
+            return Err(Error::Invalid("TCP_UNGOVERNED_CARRIER_DENIED"));
         }
-        if self.scope != NetScope::LoopbackLab
-            || !address.ip().is_loopback()
-            || !transport.peer_addr()?.ip().is_loopback()
-            || !transport.local_addr()?.ip().is_loopback()
+        let tuple = (transport.local_addr()?, transport.peer_addr()?);
+        // Two different refusals, each with its own code: an unusable address *shape* is a
+        // malformed carrier, while a well-shaped tuple the policy does not admit is a policy
+        // decision. Collapsing them would report a policy refusal as a bad address.
+        if !is_unicast_target(address) || !is_unicast_target(tuple.0) || !is_unicast_target(tuple.1)
         {
-            return Err(Error::Invalid("TCP_LAB_SCOPE_REQUIRED"));
+            return Err(Error::Invalid("TCP_CARRIER_TUPLE_INVALID"));
+        }
+        if self
+            .transport_policy()
+            .check_accept(bee_core::native::Protocol::Tcp, tuple.0, tuple.1)
+            .is_err()
+        {
+            return Err(Error::Invalid("TCP_CARRIER_NOT_PERMITTED"));
         }
         self.trust.member(&peer)?;
         if self.sockets.get(socket).is_none()
@@ -276,8 +307,14 @@ impl Node {
         {
             return Err(Error::Invalid("TCP_BOOTSTRAP_MISMATCH"));
         }
-        if !self.tcp.contains_key(&(socket, address)) && self.tcp.len() >= self.limits.neighbors * 2
-        {
+        // Two ceilings bound the direct carrier count, and the tighter one wins: the neighbor
+        // table's carrier cap and the transport policy's declared connection ceiling. The latter
+        // is the number `DirectPolicy` advertises, so it has to be enforced where carriers are
+        // actually attached instead of only being declared.
+        let ceiling = (self.limits.neighbors * 2).min(usize::from(
+            self.transport_policy().limits().max_connections,
+        ));
+        if !self.tcp.contains_key(&(socket, address)) && self.tcp.len() >= ceiling {
             return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
         }
         self.install_tcp(peer, socket, address, Carrier::Lab(transport), wall, now);

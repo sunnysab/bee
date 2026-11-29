@@ -1,5 +1,12 @@
+#[cfg(feature = "isolated-kernel-fixture")]
+use super::fixture::{
+    FixtureAuthorization, RawFixtureAuthorization, check_fixture_discovery_authority,
+    fixture_mapping_ready,
+};
 use super::*;
-use crate::permit::tests::{encode, expected, fixture, spec};
+#[cfg(feature = "isolated-kernel-fixture")]
+use crate::permit::tests::encode;
+use crate::permit::tests::{fixture, spec};
 use serde_json::{Value, json};
 
 fn grant() -> Value {
@@ -7,37 +14,23 @@ fn grant() -> Value {
         "protocols":["pcp", "nat-pmp", "upnp"], "upnp_http_ports":[49000, 49001]})
 }
 
-fn documents() -> (Value, Value, NodeId) {
-    let (mut permit, mut auth, local) = fixture();
+fn documents() -> (Value, NodeId) {
+    let (mut permit, _, local) = fixture();
     permit["allowed_endpoints"][0]["address"] = json!("192.0.2.1:49001");
-    auth["subjects"][0]["allowed_endpoints"][0]["address"] = json!("192.0.2.1:49001");
     permit["gateway_mapping"] = grant();
-    auth["subjects"][0]["gateway_mapping"] = grant();
-    let hash = Sha256::digest(auth.to_string().as_bytes());
-    permit["operator_authorization_sha256"] = json!(encode(&hash));
-    (permit, auth, local)
-}
-
-fn authority(auth: &Value, local: NodeId) -> Result<Spec> {
-    let document = auth.to_string();
-    expected(&document).authority([4; 32], local)
+    (permit, local)
 }
 
 #[test]
-fn old_json_defaults_to_no_mapping_and_new_grants_are_bound() {
-    let (old, old_auth, local) = fixture();
+fn declaration_defaults_to_no_mapping_and_a_grant_is_self_checking() {
+    let (old, _, _) = fixture();
     assert!(spec(&old).unwrap().gateway_mapping.is_none());
-    assert!(
-        authority(&old_auth, local)
-            .unwrap()
-            .gateway_mapping
-            .is_none()
-    );
-    let (permit, auth, local) = documents();
-    let parent = authority(&auth, local).unwrap();
-    let child = spec(&permit).unwrap();
-    assert!(NativePermit::authorize(child.clone(), &parent).is_ok());
-    let mut narrowed = child.clone();
+    let (permit, _) = documents();
+    let declared = spec(&permit).unwrap();
+    // The declaration is its own authority, so a complete grant mints while every narrower shape
+    // still has to remain a subset of the declaration it was read from.
+    assert!(NativePermit::authorize(declared.clone(), &declared).is_ok());
+    let mut narrowed = declared.clone();
     narrowed
         .gateway_mapping
         .as_mut()
@@ -50,18 +43,27 @@ fn old_json_defaults_to_no_mapping_and_new_grants_are_bound() {
         .unwrap()
         .upnp_http_ports
         .pop();
-    assert!(NativePermit::authorize(narrowed.clone(), &parent).is_ok());
+    assert!(NativePermit::authorize(narrowed.clone(), &declared).is_ok());
     narrowed.gateway_mapping = None;
-    assert!(NativePermit::authorize(narrowed.clone(), &parent).is_ok());
-    assert!(NativePermit::authorize(child, &narrowed).is_err());
-    let mut bad = auth.clone();
-    bad["subjects"][0]["gateway_mapping"]["protocols"] = json!(["pcp", "pcp"]);
-    assert!(authority(&bad, local).is_err());
+    assert!(NativePermit::authorize(narrowed, &declared).is_ok());
+    // Dropping the mapping from the authority means the child may not declare one either.
+    let mut without = declared.clone();
+    without.gateway_mapping = None;
+    assert!(NativePermit::authorize(declared.clone(), &without).is_err());
+    // A wider child is a wider authority, not a narrower request.
+    let mut wider = declared.clone();
+    wider
+        .gateway_mapping
+        .as_mut()
+        .unwrap()
+        .upnp_http_ports
+        .push(49002);
+    assert!(NativePermit::authorize(wider, &declared).is_err());
 }
 
 #[test]
-fn mapping_json_is_strict_in_permit_and_every_subject() {
-    let (permit, auth, local) = documents();
+fn mapping_json_is_strict_in_the_declaration() {
+    let (permit, _) = documents();
     for (field, value) in [
         ("gateway", json!("::1")),
         ("gateway", json!(3)),
@@ -70,7 +72,6 @@ fn mapping_json_is_strict_in_permit_and_every_subject() {
         ("protocols", json!(["PCP"])),
         ("protocols", json!(["pcp", "pcp"])),
         ("protocols", json!([])),
-        ("protocols", json!(["pcp"])),
         ("protocols", json!(true)),
         ("upnp_http_ports", json!([])),
         ("upnp_http_ports", json!([0])),
@@ -79,15 +80,9 @@ fn mapping_json_is_strict_in_permit_and_every_subject() {
         ("upnp_http_ports", json!(["49000"])),
         ("unexpected", json!(true)),
     ] {
-        let mut bad_permit = permit.clone();
-        bad_permit["gateway_mapping"][field] = value.clone();
-        assert!(spec(&bad_permit).is_err(), "permit {field}: {value}");
-        let mut bad_auth = auth.clone();
-        bad_auth["subjects"][0]["gateway_mapping"][field] = value.clone();
-        assert!(
-            authority(&bad_auth, local).is_err(),
-            "subject {field}: {value}"
-        );
+        let mut bad = permit.clone();
+        bad["gateway_mapping"][field] = value.clone();
+        assert!(spec(&bad).is_err(), "declaration {field}: {value}");
     }
     for field in ["gateway", "mesh", "protocols", "upnp_http_ports"] {
         let mut bad = permit.clone();
@@ -95,13 +90,7 @@ fn mapping_json_is_strict_in_permit_and_every_subject() {
             .as_object_mut()
             .unwrap()
             .remove(field);
-        assert!(spec(&bad).is_err());
-        let mut bad = auth.clone();
-        bad["subjects"][0]["gateway_mapping"]
-            .as_object_mut()
-            .unwrap()
-            .remove(field);
-        assert!(authority(&bad, local).is_err());
+        assert!(spec(&bad).is_err(), "{field}");
     }
     let duplicated = grant()
         .to_string()
@@ -109,33 +98,20 @@ fn mapping_json_is_strict_in_permit_and_every_subject() {
     let bad_permit = permit
         .to_string()
         .replace(&grant().to_string(), &duplicated);
-    let bad_auth = auth.to_string().replace(&grant().to_string(), &duplicated);
     assert!(parse::<RawPermit>(bad_permit.as_bytes()).is_err());
-    assert!(parse::<RawAuthorization>(bad_auth.as_bytes()).is_err());
     let duplicate_role = permit
         .to_string()
         .replacen('{', "{\"gateway_mapping\":null,", 1);
     assert!(parse::<RawPermit>(duplicate_role.as_bytes()).is_err());
-    let mut wrong_owner = auth.clone();
-    wrong_owner["subjects"][0]["allowed_endpoints"][0]["address"] = json!("192.0.2.2:49001");
-    assert!(authority(&wrong_owner, local).is_err());
-    let mut unselected = auth.clone();
-    let second_key = [8; 32];
-    unselected["hosts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"name":"work", "public_key":encode(&second_key), "network_group":"work"}));
-    let mut second = unselected["subjects"][0].clone();
-    second["local_node_id"] = json!(encode(&bee_core::identity::node_id(&second_key)));
-    second["allowed_endpoints"][0]["host"] = json!("work");
-    second["gateway_mapping"]["upnp_http_ports"] = json!([0]);
-    let mut second_valid_shape = second.clone();
-    second_valid_shape["gateway_mapping"]["upnp_http_ports"] = json!([49000]);
-    second_valid_shape["allowed_endpoints"][0]["host"] = json!("local");
-    unselected["subjects"].as_array_mut().unwrap().push(second);
-    assert!(authority(&unselected, local).is_err());
-    unselected["subjects"][1] = second_valid_shape;
-    assert!(authority(&unselected, local).is_err());
+    // The declared tuple still has to be owned by this node: the mapping names one of its own
+    // listeners, which is what makes the granted port the socket actually bound.
+    let mut wrong_owner = permit.clone();
+    wrong_owner["listeners"][0]["address"] = json!("192.0.2.1:49002");
+    let declared = spec(&wrong_owner).unwrap();
+    assert_eq!(
+        crate::permit::tests::code(NativePermit::authorize(declared.clone(), &declared)),
+        "NATIVE_MAPPING_INVALID"
+    );
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -153,18 +129,15 @@ fn fixed_document() -> Value {
 
 #[cfg(feature = "isolated-kernel-fixture")]
 fn fixed(document: &Value) -> Result<FixtureAuthorization> {
-    let text = document.to_string();
-    fixture_authority(expected(&text), 20)
+    FixtureAuthorization::decode(document.to_string().as_bytes(), 20)
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
 #[test]
-fn fixture_grant_is_fixed_strict_and_hash_bound() {
+fn fixture_grant_is_fixed_strict_and_window_bounded() {
     let doc = fixed_document();
     let valid = fixed(&doc).unwrap();
     assert!(valid.gateway_mapping.is_some());
-    let original = doc.to_string();
-    let old_hash = encode(&Sha256::digest(original.as_bytes()));
     for (field, value) in [
         ("gateway", json!("11.0.0.2")),
         ("mesh", json!("11.0.0.1:47819")),
@@ -184,16 +157,6 @@ fn fixture_grant_is_fixed_strict_and_hash_bound() {
         let mut bad = doc.clone();
         bad["gateway_mapping"][field] = value;
         assert!(fixed(&bad).is_err(), "{field}");
-        let changed = bad.to_string();
-        assert!(
-            Expected::from_build_values(
-                Some(&encode(&[1; 32])),
-                Some(&encode(&[2; 32])),
-                Some(&old_hash),
-                Some(&changed)
-            )
-            .is_err()
-        );
     }
     // The grant may hand out the dynamic-peer role next to a mapping, because the fixture relays
     // the dial from the mapped tuple; the public role stays refused.
@@ -220,6 +183,28 @@ fn fixture_grant_is_fixed_strict_and_hash_bound() {
     let mut absent = doc.clone();
     absent.as_object_mut().unwrap().remove("gateway_mapping");
     assert!(fixed(&absent).unwrap().gateway_mapping.is_none());
+    // The grant is bounded in time on both sides, including an inverted window.
+    // Out-of-window, at-the-expiry, inverted and longer-than-allowed grants are each refused.
+    for (created, expires, wall) in [(10, 90, 9), (10, 90, 90), (90, 10, 20), (10, 101, 20)] {
+        let mut windowed = doc.clone();
+        windowed["created_at"] = json!(created);
+        windowed["expires_at"] = json!(expires);
+        assert_eq!(
+            crate::permit::tests::code(FixtureAuthorization::decode(
+                windowed.to_string().as_bytes(),
+                wall
+            )),
+            "FIXTURE_AUTHORIZATION_WINDOW",
+            "{created}..{expires} at {wall}"
+        );
+    }
+    // A stale purpose is a different schema, never a weaker one.
+    let mut purpose = doc;
+    purpose["purpose"] = json!("real_network_test_authorization");
+    assert_eq!(
+        crate::permit::tests::code(fixed(&purpose)),
+        "FIXTURE_AUTHORIZATION_SCHEMA"
+    );
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -228,10 +213,10 @@ fn fixture_mapping_metadata_eligibility_checks_both_grants_without_os_facts() {
     let build = fixed(&fixed_document()).unwrap();
     let (value, _, _) = fixture();
     let mut parent = spec(&value).unwrap();
-    parent.pins = build.pins.clone();
-    parent.cleanup_id = build.cleanup_id;
-    parent.created_at = build.created_at;
-    parent.expires_at = build.expires_at;
+    parent.pins = Some(build.pins.clone());
+    parent.cleanup_id = Some(build.cleanup_id);
+    parent.created_at = Some(build.created_at);
+    parent.expires_at = Some(build.expires_at);
     parent.gateway_mapping = build.gateway_mapping.clone();
     let mut child = parent.clone();
     child
@@ -251,9 +236,9 @@ fn fixture_mapping_metadata_eligibility_checks_both_grants_without_os_facts() {
     no_grant.as_object_mut().unwrap().remove("gateway_mapping");
     let no_grant = fixed(&no_grant).unwrap();
     let mut no_child = child.clone();
-    no_child.pins = no_grant.pins.clone();
+    no_child.pins = Some(no_grant.pins.clone());
     let mut no_parent = parent.clone();
-    no_parent.pins = no_grant.pins.clone();
+    no_parent.pins = Some(no_grant.pins.clone());
     assert!(fixture_mapping_ready(&no_child, &no_parent, &no_grant).is_err());
     let mut excessive = parent.clone();
     let mapping = excessive.gateway_mapping.as_mut().unwrap();
@@ -274,9 +259,9 @@ fn fixture_mapping_metadata_eligibility_checks_both_grants_without_os_facts() {
     restricted_document["gateway_mapping"]["protocols"] = json!(["pcp"]);
     let restricted = fixed(&restricted_document).unwrap();
     let mut rebound_parent = parent.clone();
-    rebound_parent.pins = restricted.pins.clone();
+    rebound_parent.pins = Some(restricted.pins.clone());
     let mut rebound_child = empty.clone();
-    rebound_child.pins = restricted.pins.clone();
+    rebound_child.pins = Some(restricted.pins.clone());
     assert!(
         check_fixture_discovery_authority(&rebound_child, &rebound_parent, &restricted).is_err()
     );
@@ -306,10 +291,10 @@ fn fixture_mapping_metadata_eligibility_checks_both_grants_without_os_facts() {
     for index in 0..4 {
         let mut changed = parent.clone();
         match index {
-            0 => changed.pins.review[0] ^= 1,
-            1 => changed.cleanup_id[0] ^= 1,
-            2 => changed.created_at -= 1,
-            _ => changed.expires_at += 1,
+            0 => changed.pins.as_mut().unwrap().review[0] ^= 1,
+            1 => changed.cleanup_id.as_mut().unwrap()[0] ^= 1,
+            2 => changed.created_at = changed.created_at.map(|at| at - 1),
+            _ => changed.expires_at = changed.expires_at.map(|at| at + 1),
         }
         assert!(check_fixture_discovery_authority(&empty, &changed, &build).is_err());
     }

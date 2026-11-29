@@ -67,7 +67,6 @@ impl Lab {
                     "ticket_file": root.join("bootstrap.ticket"),
                 },
                 "bind": [BIND],
-                "scope": "isolated",
                 "bootstrap_endpoints": [BOOTSTRAP],
             }))
             .unwrap(),
@@ -207,13 +206,113 @@ fn the_switch_keeps_every_existing_check() {
     assert!(error.ends_with("JOIN_TICKET_MISMATCH"), "{error}");
     assert_eq!(before, fs::read(lab.config()).unwrap());
     assert!(!lab.device.join("member.json.previous").exists());
-    // 落在 scope 外的绑定地址同样被拒。
+    // 通配、组播和端口 0 名不到任何单个本机地址，仍然被拒；公网单播不在这个列表里。
     rewrite(
         &lab.device_ticket,
         &ticket(&lab.authority, identity.public(), false),
     );
-    let error = rejected(lab.replace("8.8.8.8:47817"));
+    for bind in [
+        "0.0.0.0:47817",
+        "[::]:47817",
+        "239.1.1.1:47817",
+        "172.29.0.1:0",
+    ] {
+        let error = rejected(lab.replace(bind));
+        assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{bind}: {error}");
+        assert_eq!(before, fs::read(lab.config()).unwrap(), "{bind}");
+        assert!(!lab.device.join("member.json.previous").exists(), "{bind}");
+    }
+}
+
+/// 公网单播绑定和公网 bootstrap 与私网地址走同一条路径：改写只替换值，不改变任何检查。
+#[test]
+fn a_public_unicast_bind_and_bootstrap_replace_like_a_private_one() {
+    const PUBLIC_BIND: &str = "203.0.113.7:47817";
+    const PUBLIC_BOOTSTRAP: &str = "198.51.100.9:6881";
+    let lab = Lab::new("public");
+    success(lab.join(&[]));
+    let old = fs::read(lab.config()).unwrap();
+    let joined = success(lab.join(&[
+        OsStr::new("--bootstrap"),
+        OsStr::new(PUBLIC_BOOTSTRAP),
+        OsStr::new("--bind"),
+        OsStr::new(PUBLIC_BIND),
+        OsStr::new("--replace-config"),
+    ]));
+    assert_eq!(joined["event"], "joined");
+    assert_eq!(joined["bootstraps"], json!([PUBLIC_BOOTSTRAP]));
+    let mut expected: Value = serde_json::from_slice(&old).unwrap();
+    expected["bind"] = json!([PUBLIC_BIND]);
+    expected["bootstraps"][0]["endpoints"] = json!([PUBLIC_BOOTSTRAP]);
+    let replaced: Value = serde_json::from_slice(&fs::read(lab.config()).unwrap()).unwrap();
+    assert_eq!(replaced, expected);
+    assert!(replaced.get("scope").is_none());
+    assert_eq!(
+        old,
+        fs::read(lab.device.join("member.json.previous")).unwrap()
+    );
+}
+
+/// 旧版 profile 里的 `"scope": "loopback"` 仍描述它自己声明的约束，非 loopback 地址被拒。
+#[test]
+fn a_legacy_loopback_scope_label_still_constrains_the_address() {
+    let lab = Lab::new("legacy-loopback");
+    let mut value: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    value["scope"] = json!("loopback");
+    value["bind"] = json!(["127.0.0.1:47817"]);
+    value["bootstrap_endpoints"] = json!(["127.0.0.2:47818"]);
+    rewrite(&lab.profile, &serde_json::to_vec(&value).unwrap());
+    let error = rejected(lab.join(&[OsStr::new("--bind"), OsStr::new("203.0.113.7:47817")]));
     assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
-    assert_eq!(before, fs::read(lab.config()).unwrap());
-    assert!(!lab.device.join("member.json.previous").exists());
+    assert!(!lab.config().exists());
+    // 同一份 profile 里 loopback 地址照旧接受。
+    success(lab.join(&[OsStr::new("--bind"), OsStr::new("127.0.0.1:47817")]));
+}
+
+/// 旧版 `"scope": "isolated"` 只是部署名字：读取时忽略，不阻断任何单播地址。
+///
+/// 忽略本身不是静默行为：进程在 stderr 留一行 `PROFILE_SCOPE_IGNORED`，stdout 仍是严格
+/// 可解析的一行 JSON，因此只看 stdout 的调用方不会被打断。
+#[test]
+fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
+    let lab = Lab::new("legacy-isolated");
+    let mut value: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    value["scope"] = json!("isolated");
+    rewrite(&lab.profile, &serde_json::to_vec(&value).unwrap());
+    let output = lab.join(&[OsStr::new("--bind"), OsStr::new("203.0.113.7:47817")]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // stdout 仍是单行 JSON：提示只走 stderr。
+    assert_eq!(
+        output.stdout.iter().filter(|byte| **byte == b'\n').count(),
+        1
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("PROFILE_SCOPE_IGNORED"), "{stderr}");
+    assert!(stderr.contains("isolated"), "{stderr}");
+    let config: Value = serde_json::from_slice(&fs::read(lab.config()).unwrap()).unwrap();
+    assert_eq!(config["bind"], json!(["203.0.113.7:47817"]));
+    assert!(config.get("scope").is_none());
+}
+
+/// 旧版 `"scope": "native"` 同样是部署名字，同样在 stderr 提示一次。
+#[test]
+fn a_legacy_native_scope_label_is_reported_but_not_enforced() {
+    let lab = Lab::new("legacy-native");
+    let mut value: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    value["scope"] = json!("native");
+    rewrite(&lab.profile, &serde_json::to_vec(&value).unwrap());
+    let output = lab.join(&[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("PROFILE_SCOPE_IGNORED"), "{stderr}");
+    assert!(stderr.contains("native"), "{stderr}");
+}
+
+/// 当前文档不带 `scope`：既没有提示，也没有多余的 stderr 输出。
+#[test]
+fn a_profile_without_a_scope_stays_quiet_on_stderr() {
+    let lab = Lab::new("legacy-none");
+    let output = lab.join(&[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }

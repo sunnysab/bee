@@ -8,10 +8,11 @@ use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
+    transport::is_unicast_target,
 };
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
-use bee_node::{NetScope, identity};
+use bee_node::identity;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -26,20 +27,23 @@ use std::{
 /// 管理员文档的保护上限；未知字段和超长内容一律拒绝。
 const MAX_PROFILE: usize = 8 * 1024;
 /// 与成员配置的 `MAX_BIND_ADDRESSES` 一致。
-const MAX_BIND: usize = 2;
+const MAX_BIND: usize = 4;
 /// 与成员配置的 `MAX_NEIGHBOR_ENDPOINTS` 一致。
-const MAX_ENDPOINTS: usize = 2;
+const MAX_ENDPOINTS: usize = 4;
 /// 与 `Ticket::verify` 接受的 Authority 集合上限一致。
 const MAX_AUTHORITIES: usize = 4;
 const MAX_ALIAS: usize = 128;
 /// profile 可以为私有 DHT 钉住的最多受信 bootstrap 地址数，与成员配置的 `dht.bootstrap` 一致。
-const MAX_DHT_BOOTSTRAP: usize = 4;
+const MAX_DHT_BOOTSTRAP: usize = 8;
 /// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee` 提供的固定路径。
 const CONTROL_SOCKET: &str = "/run/bee/member.sock";
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 const MAX_MEMBER_CONFIG: usize = 64 * 1024;
 
 /// 管理员文档。`deny_unknown_fields` 让拼错或扩展的字段直接失败，不回落到默认值。
+///
+/// `scope` 是旧版文档遗留的可选标签：`"loopback"` 仍然把每个地址约束在 loopback 上，
+/// `"isolated"` / `"native"` 只是部署自己的名字，被接受并忽略，其它拼写仍然拒绝。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawProfile {
@@ -48,7 +52,10 @@ struct RawProfile {
     authorities: Vec<String>,
     bootstrap: RawBootstrap,
     bind: Vec<String>,
-    scope: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    announce: Option<bool>,
     bootstrap_endpoints: Option<Vec<String>>,
     dht_bootstrap: Option<Vec<String>>,
 }
@@ -62,16 +69,27 @@ struct RawBootstrap {
 }
 
 /// 已校验的网络配置。所有值都来自管理员文档，命令行的 `--bootstrap` 只替换候选地址。
+///
+/// 地址只按单播形状校验，不按部署范围划分：loopback、私网、共享地址空间与公网单播都是
+/// 可以出现在 profile 里的目标。`loopback_only` 只服务旧版 `"scope": "loopback"` 文档，
+/// 让既有配置保持它自己声明的约束。
+///
+/// `announce` 只在启用 DHT 后端时可读：没有该后端时 `join`／`discovery` 不会写出公告字段，
+/// 因此这里也保留字段却无人读取。`cfg_attr` 让 `--no-default-features` 构建，无需为一条
+/// 只在缺失特性下才出现的路径放宽任何 lint。
 pub(crate) struct Profile {
     network: [u8; 32],
     authorities: Vec<[u8; 32]>,
     bootstrap_public: [u8; 32],
     bootstrap_ticket: PathBuf,
     bind: Vec<SocketAddr>,
-    scope: NetScope,
-    scope_name: &'static str,
+    loopback_only: bool,
+    #[cfg_attr(not(feature = "connectivity-dht"), allow(dead_code))]
+    announce: bool,
     endpoints: Vec<SocketAddr>,
     dht_bootstrap: Vec<SocketAddrV4>,
+    /// 旧版文档里已被忽略的 `"scope"` 标签，`load` 用它决定是否在 stderr 提示一次。
+    ignored_scope: Option<&'static str>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -104,43 +122,48 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// 只接受字面地址：单播、非 unspecified、端口非零，并且落在管理员声明的 scope 内。
-fn scoped(address: SocketAddr, scope: NetScope) -> std::result::Result<SocketAddr, ()> {
-    let ip = address.ip();
-    if address.port() == 0 || ip.is_unspecified() || ip.is_multicast() || !scope.permits_address(ip)
-    {
+/// 只接受字面地址：单播、非 unspecified、端口非零。
+fn unicast(address: SocketAddr, loopback_only: bool) -> std::result::Result<SocketAddr, ()> {
+    if !is_unicast_target(address) || (loopback_only && !address.ip().is_loopback()) {
         return Err(());
     }
     Ok(address)
 }
 
-fn address(text: &str, scope: NetScope) -> std::result::Result<SocketAddr, ()> {
+fn address(text: &str, loopback_only: bool) -> std::result::Result<SocketAddr, ()> {
     let address = text.parse::<SocketAddr>().map_err(|_| ())?;
-    scoped(address, scope)
+    unicast(address, loopback_only)
 }
 
 /// `--bootstrap` 与 `bootstrap_endpoints` 的共用入口：字面地址只做策略校验，只有真正的域名
 /// 才进入一次有界解析。DNS 只提供候选地址，对端身份仍由 profile 钉住的公钥决定。
-fn resolve(text: &str, scope: NetScope) -> std::result::Result<Vec<SocketAddr>, ()> {
+fn resolve(text: &str, loopback_only: bool) -> std::result::Result<Vec<SocketAddr>, ()> {
     match text.parse::<SocketAddr>() {
-        Ok(address) => Ok(vec![scoped(address, scope)?]),
-        Err(_) => resolve_name(text, scope),
+        Ok(address) => Ok(vec![unicast(address, loopback_only)?]),
+        Err(_) => resolve_name(text, loopback_only),
     }
 }
 
-fn resolve_name(text: &str, scope: NetScope) -> std::result::Result<Vec<SocketAddr>, ()> {
+/// 同一套解析规则，公开给 `network-profile`：它写的 `--endpoint` 就是 `join` 稍后读回的同一个
+/// `HOST:PORT` 字段，两边不能各有一份“什么算地址”的判定。返回全部候选地址，调用方决定是
+/// 否接受多个答案。
+pub(crate) fn resolve_bootstrap(text: &str) -> Option<Vec<SocketAddr>> {
+    resolve(text, false).ok()
+}
+
+fn resolve_name(text: &str, loopback_only: bool) -> std::result::Result<Vec<SocketAddr>, ()> {
     let mut endpoints = Vec::new();
     for candidate in text
         .to_socket_addrs()
         .map_err(|_| ())?
         .take(MAX_ENDPOINTS + 1)
     {
-        endpoints.push(scoped(candidate, scope)?);
+        endpoints.push(unicast(candidate, loopback_only)?);
     }
     bounded(endpoints)
 }
 
-/// 每个 bootstrap 的候选地址恰好 1..=2 个且互不重复，不接受其它数量。
+/// 每个 bootstrap 的候选地址恰好 1..=4 个且互不重复，不接受其它数量。
 fn bounded(mut endpoints: Vec<SocketAddr>) -> std::result::Result<Vec<SocketAddr>, ()> {
     endpoints.sort_unstable();
     endpoints.dedup();
@@ -208,11 +231,21 @@ fn ticket_file(path: &Path) -> Result<Ticket> {
 impl Profile {
     /// 读取并校验管理员文档。任何失败都不写文件、不建目录。
     fn load(path: &Path) -> Result<Self> {
-        Self::parse(&protected(
+        let profile = Self::parse(&protected(
             path,
             MAX_PROFILE,
             "UNSAFE_NETWORK_PROFILE_FILE",
-        )?)
+        )?)?;
+        // 旧版文档的 `"isolated"`／`"native"` 只是部署自己的名字，不再约束地址。在 stderr
+        // 留一行提示，stdout 仍是严格可解析的 JSON；只从 `load` 报告，生成器预校验自己写出
+        // 的字节时不会因为一份本来就不带 `scope` 的文档而报警。
+        if let Some(scope) = profile.ignored_scope {
+            eprintln!(
+                "PROFILE_SCOPE_IGNORED: profile declares legacy \"scope\": \"{scope}\"; \
+addresses are validated by unicast shape only"
+            );
+        }
+        Ok(profile)
     }
 
     /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
@@ -256,11 +289,15 @@ impl Profile {
         if bootstrap_public == [0; 32] || !raw.bootstrap.ticket_file.is_absolute() {
             return Err(Error::Invalid("BAD_NETWORK_PROFILE_BOOTSTRAP"));
         }
-        let (scope, scope_name) = match raw.scope.as_str() {
-            "loopback" => (NetScope::LoopbackLab, "loopback"),
-            "isolated" => (NetScope::IsolatedLab, "isolated"),
-            _ => return Err(Error::Invalid("BAD_NETWORK_PROFILE_SCOPE")),
+        let (loopback_only, announce, ignored_scope) = match raw.scope.as_deref().map(str::trim) {
+            // 旧版文档的 `"loopback"` 仍然描述它自己声明的约束；其它已知拼写只是部署名字。
+            None | Some("") => (false, false, None),
+            Some("loopback") => (true, false, None),
+            Some("isolated") => (false, false, Some("isolated")),
+            Some("native") => (false, false, Some("native")),
+            Some(_) => return Err(Error::Invalid("BAD_NETWORK_PROFILE_SCOPE")),
         };
+        let announce = raw.announce.unwrap_or(announce);
         if !(1..=MAX_BIND).contains(&raw.bind.len()) {
             return Err(Error::Invalid("BAD_NETWORK_PROFILE_BIND"));
         }
@@ -268,7 +305,8 @@ impl Profile {
             .bind
             .iter()
             .map(|value| {
-                address(value, scope).map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_BIND"))
+                address(value, loopback_only)
+                    .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_BIND"))
             })
             .collect::<Result<Vec<_>>>()?;
         let endpoints = match raw.bootstrap_endpoints.as_deref() {
@@ -280,15 +318,15 @@ impl Profile {
                 let mut resolved = Vec::new();
                 for value in values {
                     resolved.extend(
-                        resolve(value, scope)
+                        resolve(value, loopback_only)
                             .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?,
                     );
                 }
                 bounded(resolved).map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?
             }
         };
-        // 私有 DHT 只向这里钉住的受信 bootstrap 查询：每项必须是落在这个 scope 内、端口非零的
-        // 字面 IPv4。域名和 IPv6 一律拒绝，配置里不会出现需要解析或绕过 scope 的地址。
+        // 私有 DHT 只向这里钉住的受信 bootstrap 查询：每项必须是可作单播目标、端口非零的字面
+        // IPv4 —— 公网与私网地址同样接受。域名和 IPv6 一律拒绝，配置里不会出现需要解析的地址。
         let dht_bootstrap = match raw.dht_bootstrap.as_deref() {
             None => Vec::new(),
             Some(values) => {
@@ -300,7 +338,9 @@ impl Profile {
                     let endpoint = value
                         .parse::<SocketAddrV4>()
                         .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_DHT"))?;
-                    if endpoint.port() == 0 || !scope.permits_address(IpAddr::V4(*endpoint.ip())) {
+                    if !is_unicast_target(SocketAddr::V4(endpoint))
+                        || (loopback_only && !IpAddr::V4(*endpoint.ip()).is_loopback())
+                    {
                         return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
                     }
                     parsed.push(endpoint);
@@ -314,10 +354,11 @@ impl Profile {
             bootstrap_public,
             bootstrap_ticket: raw.bootstrap.ticket_file,
             bind,
-            scope,
-            scope_name,
+            loopback_only,
+            announce,
             endpoints,
             dht_bootstrap,
+            ignored_scope,
         })
     }
 }
@@ -386,11 +427,14 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 /// 从既有身份、Authority 票据和管理员钉住的配置写出成员配置。
 ///
 /// profile 声明了私有 DHT bootstrap 时，成员配置只接线到 `discovery` 已经建立的密钥与种子：
-/// 只向钉住的受信 bootstrap 查询，`announce` 恒为 false，不访问公开 DHT。这里不证明查询成功，
+/// 只向钉住的受信 bootstrap 查询，`announce` 取 profile 的声明。这里不证明查询成功，
 /// 也不证明两端可以互通。
 ///
 /// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.json`；重复执行只会拒绝，不会覆盖或
 /// 重建任何既有状态。
+///
+/// `announce` 是公告开关：`--announce` 或 profile 的 `"announce": true` 任一为真都允许公告，
+/// 否则保持关闭。它只写进 `connectivity.dht`，不改变其它字段或检查。
 ///
 /// `replace_config` 是操作员改变监听地址或固定 bootstrap 的唯一入口：它先备份旧文档，再原子
 /// 替换；其余检查与首次 join 一字不变，`state/`、身份、票据与发现材料都不被触碰。
@@ -399,6 +443,8 @@ pub fn join(
     profile: &Path,
     bootstrap: Option<&str>,
     bind: Option<&str>,
+    // 只有 DHT 后端会把这个开关写进成员配置；没有它时该值不参与任何决定。
+    #[cfg_attr(not(feature = "connectivity-dht"), allow(unused_variables))] announce: bool,
     replace_config: bool,
     directory: &Path,
 ) -> Result<Value> {
@@ -431,15 +477,15 @@ pub fn join(
         return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
     }
     let binds = match bind {
-        Some(text) => {
-            vec![address(text, profile.scope).map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?]
-        }
+        Some(text) => vec![
+            address(text, profile.loopback_only)
+                .map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?,
+        ],
         None => profile.bind.clone(),
     };
     let endpoints = match bootstrap {
-        Some(text) => {
-            resolve(text, profile.scope).map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?
-        }
+        Some(text) => resolve(text, profile.loopback_only)
+            .map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?,
         None if profile.endpoints.is_empty() => {
             return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
         }
@@ -457,7 +503,9 @@ pub fn join(
         let seeds_file = directory.join("discovery.seeds");
         DiscoverySeeds::load(&seeds_file, profile.network, device.id())
             .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
-        // `announce` 恒为 false：成员只查询钉住的受信 bootstrap，不向公开 DHT 公告自己。
+        // 公告开关来自 profile：`join` 不替操作员打开 DHT 公告，但也不会把它写成固定值。
+        // 已退役的 `allow_unverified_announce` 不再写出：公告路径自己比对 DHT 已确认的
+        // WAN 元组，成员配置里留一个兼容用的死键只会让读者以为它还管着什么。
         Some(json!({
             "dht": {
                 "secret_file": path_text(&secret_file),
@@ -467,8 +515,7 @@ pub fn join(
                     .iter()
                     .map(SocketAddrV4::to_string)
                     .collect::<Vec<_>>(),
-                "announce": false,
-                "allow_unverified_announce": false,
+                "announce": announce || profile.announce,
             }
         }))
     };
@@ -523,19 +570,20 @@ pub fn join(
         "member_config": path_text(&config_path),
         "bootstraps": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
         "first_start": "run bee.service once to create state; later starts restore only",
-        "public_deployment_allowed": false,
     }))
 }
 
 /// 建立受信节点私有的 DHT 发现材料：一份 100 字节密钥记录和一份只含钉住 bootstrap 的种子列表。
 ///
-/// 成员只向 profile 钉住的受信 bootstrap 查询，配置里不存在公开 DHT 入口，`announce` 恒为
-/// false。这一步只建立发现材料与 `join` 的配置接线，不证明查询成功，也不证明两端可以互通。
+/// 成员只向 profile 钉住的受信 bootstrap 查询；公告是操作员的显式选择，`--announce` 或
+/// profile 里的 `"announce": true` 任一为真就允许公告，否则保持关闭。公告之后仍要由成员
+/// 自己的公告路径比对 DHT 已确认的 WAN 元组。这一步只建立发现材料与 `join` 的配置接线，
+/// 不证明查询成功，也不证明两端可以互通。
 ///
 /// 两个文件分开建立：密钥成功而种子失败时不回滚，状态目录可能只含其中一个文件；重试会因
 /// 存在性检查被拒绝，需要操作员核验后手工处理。
 #[cfg(feature = "connectivity")]
-pub fn discovery(profile: &Path, directory: &Path) -> Result<Value> {
+pub fn discovery(profile: &Path, directory: &Path, announce: bool) -> Result<Value> {
     let profile = Profile::load(profile)?;
     let directory = checked_directory(directory)?;
     let identity_path = directory.join("identity");
@@ -579,15 +627,25 @@ pub fn discovery(profile: &Path, directory: &Path) -> Result<Value> {
             .iter()
             .map(SocketAddrV4::to_string)
             .collect::<Vec<_>>(),
-        "public_dht": false,
-        "announce": false,
+        "announce": announce || profile.announce,
     }))
 }
 
 /// 未启用 `connectivity` 时没有可用的发现材料实现，入口直接拒绝而不是假装成功。
 #[cfg(not(feature = "connectivity"))]
-pub fn discovery(_profile: &Path, _directory: &Path) -> Result<Value> {
+pub fn discovery(_profile: &Path, _directory: &Path, _announce: bool) -> Result<Value> {
     Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"))
+}
+
+/// `discovery [--announce] <profile> <state-dir>`：可选开关只表达公告意愿，不改其它检查。
+pub fn discovery_arguments(args: &[String]) -> Result<Value> {
+    match args {
+        [profile, directory] => discovery(Path::new(profile), Path::new(directory), false),
+        [flag, profile, directory] if flag == "--announce" => {
+            discovery(Path::new(profile), Path::new(directory), true)
+        }
+        _ => Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
+    }
 }
 
 /// 新成员配置只建立一次：`O_EXCL`、0600、不跟随符号链接，并且内容与目录一起落盘。
@@ -644,7 +702,6 @@ fn member_document(
         "bind".into(),
         json!(binds.iter().map(SocketAddr::to_string).collect::<Vec<_>>()),
     );
-    member.insert("scope".into(), json!(profile.scope_name));
     member.insert(
         "bootstraps".into(),
         json!([{
@@ -734,12 +791,14 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
 }
 
 /// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
-/// `--bind` 和裸开关 `--replace-config`，最后是状态目录。缺失、重复、多余或顺序错全部拒绝。
+/// `--bind` 和两个裸开关 `--announce`、`--replace-config`，最后是状态目录。缺失、重复、多余
+/// 或顺序错全部拒绝。
 pub fn join_arguments(args: &[String]) -> Result<Value> {
     let (ticket, rest) = option(args, "--ticket")?;
     let (profile, rest) = option(rest, "--network")?;
     let (bootstrap, rest) = optional(rest, "--bootstrap")?;
     let (bind, rest) = optional(rest, "--bind")?;
+    let (rest, announce) = switch(rest, "--announce");
     let (rest, replace_config) = replace(rest);
     let [directory] = rest else {
         return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
@@ -749,17 +808,23 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
         Path::new(profile),
         bootstrap,
         bind,
+        announce,
         replace_config,
         Path::new(directory),
     )
 }
 
-/// 裸开关，只允许出现在最后一个选项位置；重复或错位都会落到尾部的形状检查里。
-fn replace(args: &[String]) -> (&[String], bool) {
+/// 裸开关只允许出现在它的固定位置；重复或错位都会落到尾部的形状检查里。
+fn switch<'a>(args: &'a [String], flag: &str) -> (&'a [String], bool) {
     match args {
-        [flag, rest @ ..] if flag == "--replace-config" => (rest, true),
+        [first, rest @ ..] if first == flag => (rest, true),
         _ => (args, false),
     }
+}
+
+/// 裸开关，只允许出现在最后一个选项位置；重复或错位都会落到尾部的形状检查里。
+fn replace(args: &[String]) -> (&[String], bool) {
+    switch(args, "--replace-config")
 }
 
 fn option<'a>(args: &'a [String], name: &str) -> Result<(&'a str, &'a [String])> {

@@ -20,6 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::ErrorKind,
     net::{SocketAddr, UdpSocket},
+    sync::Arc,
 };
 mod admission;
 #[cfg(test)]
@@ -69,6 +70,8 @@ mod mtu_tests;
 mod native;
 #[cfg(test)]
 mod neighbor_tests;
+#[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+mod netif;
 #[cfg(target_os = "linux")]
 pub mod permit;
 #[cfg(target_os = "linux")]
@@ -94,15 +97,13 @@ pub mod telemetry;
 pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
-pub use bee_core::transport::{
-    CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, NetScope, PUBLIC_DEPLOYMENT_ALLOWED,
-};
+pub use bee_core::policy::{DirectPolicy, Limits as PolicyLimits, TransportPolicy};
 pub use stun::StunObservation;
 #[cfg(target_os = "linux")]
 pub use stun::{MappingSample, MappingSummary};
 
-pub(crate) const MAX_BIND_ADDRESSES: usize = 2;
-pub(crate) const MAX_NEIGHBOR_ENDPOINTS: usize = 2;
+pub(crate) const MAX_BIND_ADDRESSES: usize = 4;
+pub(crate) const MAX_NEIGHBOR_ENDPOINTS: usize = 4;
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
 /// Longest scheduled interval between transport probes.
@@ -136,6 +137,25 @@ fn validated_native_direct(
     validated: bool,
 ) -> bool {
     dynamic_udp4 && direct && validated && known == Some(claimed)
+}
+
+/// Whether one received datagram was refused instead of the listener being unusable.
+///
+/// A permit answers with `NATIVE_*` and the direct policy with `POLICY_*`; both describe a
+/// single refused datagram, so the poll loop records one drop and keeps receiving. Only a
+/// closed, expired or unusable carrier stays fatal.
+fn datagram_refused(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Invalid(
+            "NATIVE_RATE_LIMIT"
+                | "NATIVE_ACCEPT_DENIED"
+                | "NATIVE_ENDPOINT_DENIED"
+                | "POLICY_RATE_LIMIT"
+                | "POLICY_ACCEPT_DENIED"
+                | "POLICY_ENDPOINT_DENIED"
+        )
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -437,12 +457,6 @@ pub struct Resources {
     pub reassembly_reserved_bytes: usize,
 }
 
-pub(crate) enum TransportAccess {
-    Lab(NetScope),
-    #[cfg(target_os = "linux")]
-    Native(permit::HostPermit),
-}
-
 pub(crate) struct ManagementView {
     pub(crate) state: std::sync::Arc<bee_core::management::State>,
     pub(crate) ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -535,10 +549,14 @@ pub struct Node {
     sockets: Vec<runtime::Io<UdpSocket>>,
     tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
     tcp_only: bool,
-    scope: NetScope,
-    #[cfg(target_os = "linux")]
+    /// The declared host permit, when the deployment adopted one.
+    ///
+    /// Native sockets are always opened through this handle, so the field is present on every
+    /// platform even when it stays `None`.
     native: Option<permit::HostPermit>,
-    #[cfg(target_os = "linux")]
+    /// The one policy that answers every transport question for this Node.
+    native_policy: Arc<dyn TransportPolicy>,
+    /// Re-entrancy depth of `native_operation`; metadata cleanup is deferred to the outer exit.
     native_depth: usize,
     #[cfg(target_os = "linux")]
     host_guard: Option<service::host::guard::Guard>,
@@ -593,6 +611,11 @@ impl Node {
     pub fn bind(identity: Identity, trust: Trust, addresses: &[SocketAddr]) -> Result<Self> {
         Self::bind_with_limits(identity, trust, addresses, Limits::default())
     }
+    /// Binds a Node that needs no per-hop authentication, for local loopback labs only.
+    ///
+    /// Every address must be loopback: a Node that skips HopAuth has no authenticated ingress,
+    /// so it may never be reachable from off-host. The gate is enforced here, at the one place
+    /// that can turn the mode on, instead of being re-derived by each caller.
     pub fn bind_trusted_lab(
         identity: Identity,
         trust: Trust,
@@ -604,7 +627,8 @@ impl Node {
             addresses,
             false,
             Limits::default(),
-            TransportAccess::Lab(NetScope::LoopbackLab),
+            Arc::new(DirectPolicy::default()),
+            None,
         )
     }
     pub fn bind_with_limits(
@@ -613,15 +637,40 @@ impl Node {
         addresses: &[SocketAddr],
         limits: Limits,
     ) -> Result<Self> {
-        Self::bind_in_scope(identity, trust, addresses, NetScope::LoopbackLab, limits)
+        Self::bind_policy(
+            identity,
+            trust,
+            addresses,
+            true,
+            limits,
+            Arc::new(DirectPolicy::default()),
+            None,
+        )
     }
-    /// Non-loopback fixtures require an explicit isolated-lab scope. This never opens public mode.
-    pub fn bind_in_scope(
+    /// Binds under an explicit transport policy that owns no permit.
+    ///
+    /// [`DirectPolicy`] is the production default. A deployment that loads a protected permit
+    /// uses [`Self::bind_with_permit`] instead, because the permit is both the policy and the
+    /// handle every native socket is opened through.
+    pub fn bind_with_policy(
         identity: Identity,
         trust: Trust,
         addresses: &[SocketAddr],
-        scope: NetScope,
         limits: Limits,
+        policy: Arc<dyn TransportPolicy>,
+    ) -> Result<Self> {
+        Self::bind_policy(identity, trust, addresses, true, limits, policy, None)
+    }
+    /// Binds under one verified host permit.
+    ///
+    /// The permit answers every transport question and is the only handle the native sockets are
+    /// opened through, so the policy and the sockets can never come from different declarations.
+    pub fn bind_with_permit(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        permit: permit::HostPermit,
     ) -> Result<Self> {
         Self::bind_policy(
             identity,
@@ -629,53 +678,41 @@ impl Node {
             addresses,
             true,
             limits,
-            TransportAccess::Lab(scope),
+            Arc::new(permit.clone()),
+            Some(permit),
         )
     }
-    fn bind_policy(
+    pub(crate) fn bind_policy(
         identity: Identity,
         trust: Trust,
         addresses: &[SocketAddr],
         require_hop_auth: bool,
         limits: Limits,
-        access: TransportAccess,
+        policy: Arc<dyn TransportPolicy>,
+        permit: Option<permit::HostPermit>,
     ) -> Result<Self> {
-        let scope = match &access {
-            TransportAccess::Lab(scope) => {
-                scope.ensure_lab()?;
-                *scope
-            }
-            #[cfg(target_os = "linux")]
-            TransportAccess::Native(permit) => {
-                permit.check()?;
-                if !require_hop_auth
-                    || permit.network_id() != trust.network
-                    || permit.local_node_id() != identity.id()
-                {
-                    return Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"));
-                }
-                NetScope::ControlledPublic
-            }
-        };
+        policy.check_alive()?;
         if addresses.is_empty() || addresses.len() > MAX_BIND_ADDRESSES {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
+        // Trusted mode is loopback-only for the same reason it exists: without HopAuth there is
+        // no authenticated ingress, so a non-loopback listener would be reachable unauthenticated.
         if !require_hop_auth && addresses.iter().any(|address| !address.ip().is_loopback()) {
             return Err(Error::Invalid("TRUSTED_LAB_REQUIRES_LOOPBACK"));
         }
+        // A permit is a declaration about one network and one node. Binding it elsewhere would
+        // let a permit issued for one identity answer for every later transport decision of
+        // another, so the binding is checked on every entry point, not only the member loader.
+        if let Some(permit) = &permit
+            && (permit.network_id() != trust.network || permit.local_node_id() != identity.id())
+        {
+            return Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"));
+        }
+        // The policy authorizes the bind on both paths: a permit answers with its own declared
+        // listener set, and the default direct policy applies the unicast shape rule. Skipping
+        // the call for one path would leave the documented policy unenforced on it.
         for address in addresses {
-            match &access {
-                TransportAccess::Lab(_) if !scope.permits_address(address.ip()) => {
-                    return Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"));
-                }
-                #[cfg(target_os = "linux")]
-                TransportAccess::Native(permit) => {
-                    permit
-                        .core()
-                        .check_bind(bee_core::native::Protocol::Udp, *address)?;
-                }
-                _ => {}
-            }
+            policy.check_bind(bee_core::native::Protocol::Udp, *address)?;
         }
         let allow_relay = trust.member(&identity.id())?.relay;
         let mut paths = Installer::new(identity.id(), trust.network);
@@ -698,19 +735,15 @@ impl Node {
             challenge_ttl_ms: REBIND_CHALLENGE_TTL_MS,
             cooldown_ms: RebindConfig::default().cooldown_ms,
         };
-        let rebindings = match &access {
-            #[cfg(target_os = "linux")]
-            TransportAccess::Native(permit) => {
-                Rebindings::new_native(rebind_config, permit.core().clone())?
-            }
-            _ => Rebindings::new(rebind_config)?,
+        let rebindings = match &permit {
+            Some(permit) => Rebindings::new_native(rebind_config, permit.core().clone())?,
+            None => Rebindings::new(rebind_config)?,
         };
         let mut sockets = Vec::new();
         for address in addresses {
-            let socket = match &access {
-                #[cfg(target_os = "linux")]
-                TransportAccess::Native(permit) => native::bind_udp(permit, *address)?,
-                _ => UdpSocket::bind(address)?,
+            let socket = match &permit {
+                Some(permit) => native::bind_udp(permit, *address)?,
+                None => UdpSocket::bind(address)?,
             };
             socket.set_nonblocking(true)?;
             sockets.push(socket.into());
@@ -757,13 +790,8 @@ impl Node {
             sockets,
             tcp: BTreeMap::new(),
             tcp_only: false,
-            scope,
-            #[cfg(target_os = "linux")]
-            native: match access {
-                TransportAccess::Native(permit) => Some(permit),
-                TransportAccess::Lab(_) => None,
-            },
-            #[cfg(target_os = "linux")]
+            native: permit.clone(),
+            native_policy: policy,
             native_depth: 0,
             #[cfg(target_os = "linux")]
             host_guard: None,
@@ -809,14 +837,23 @@ impl Node {
             telemetry_pending_since: None,
         })
     }
+    /// Re-reads the transport policy before every entry point that touches transport state.
+    ///
+    /// A policy that has closed tears this Node down instead of limping on: the sockets, the
+    /// retransmission tables and the discovery/mapping jobs all belong to the authority that
+    /// just ended, so keeping any of them would keep acting without it.
     fn check_native(&mut self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if let Some(permit) = self.native.clone()
-            && let Err(error) = permit.check()
-        {
+        // A permit revalidates the kernel facts it declared; a direct policy has none to re-read.
+        let alive = match &self.native {
+            Some(permit) => permit.check(),
+            None => self.transport_policy().check_alive(),
+        };
+        if let Err(error) = alive {
             #[cfg(feature = "connectivity-mapping")]
             self.port_mapping_stop_native();
-            permit.close();
+            if let Some(permit) = &self.native {
+                permit.close();
+            }
             self.sockets.clear();
             self.tcp.clear();
             return Err(error);
@@ -831,32 +868,41 @@ impl Node {
         Ok(())
     }
 
+    /// Runs one unit of work under the transport policy, so a closed policy cleans up exactly once.
+    ///
+    /// The depth counter is the re-entrancy floor: a nested call never clears metadata an outer
+    /// call still owns, and a panic unwinds through the same decrement so the depth cannot leak.
     fn native_operation<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        #[cfg(target_os = "linux")]
-        if self.native.is_some() {
-            self.native_depth += 1;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.check_management_available()?;
-                operation(self)
-            }));
-            self.native_depth -= 1;
-            let permission = self.check_native();
-            if self.native_depth == 0 && permission.is_err() {
+        self.native_depth += 1;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.check_management_available()?;
+            // A policy that is already closed refuses the work itself, at the outermost entry.
+            if self.native_depth == 1
+                && let Err(error) = self.transport_policy().check_alive()
+            {
                 self.clear_closed_native();
+                return Err(error);
             }
-            return match result {
-                Ok(result) => {
-                    permission?;
-                    result
-                }
-                Err(payload) => std::panic::resume_unwind(payload),
-            };
+            operation(self)
+        }));
+        self.native_depth -= 1;
+        let permission = self.check_native();
+        if self.native_depth == 0 && permission.is_err() {
+            self.clear_closed_native();
         }
-        self.check_management_available()?;
-        operation(self)
+        match result {
+            Ok(result) => {
+                permission?;
+                result
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
-    #[cfg(target_os = "linux")]
+    /// Re-checks that every bound UDP socket still belongs to the observing namespace.
+    ///
+    /// Only sockets opened under a permit are re-checked: an ordinary OS socket has no
+    /// declaration to compare with, and its namespace is the one it was bound in.
     fn check_native_sockets(&mut self) -> Result<()> {
         self.check_native()?;
         if let Some(permit) = &self.native {
@@ -872,7 +918,10 @@ impl Node {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    /// Drops every piece of transport metadata a closed policy can no longer own.
+    ///
+    /// Anti-replay tombstones stay: they are what stops a replayed frame from being accepted once
+    /// the Node is rebuilt, so retiring them would turn a shutdown into a replay window.
     fn clear_closed_native(&mut self) {
         // The last observed Installer clock preserves quarantine and replay retention.
         self.paths
@@ -918,15 +967,14 @@ impl Node {
         }
     }
 
+    /// Whether this Node's policy admits `address` as a transport for the already-trusted `peer`.
+    ///
+    /// The identity has to be in `Trust` before this is asked, so a policy answer can only narrow
+    /// an established membership; it never establishes one.
     fn peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Some(permit) = &self.native {
-            return permit
-                .core()
-                .check_peer(bee_core::native::Protocol::Udp, peer, address)
-                .is_ok();
-        }
-        self.scope.permits_address(address.ip())
+        self.transport_policy()
+            .check_peer(bee_core::native::Protocol::Udp, peer, address)
+            .is_ok()
     }
 
     #[cfg(all(
@@ -934,7 +982,6 @@ impl Node {
         any(feature = "connectivity", feature = "connectivity-dht")
     ))]
     fn discovered_peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
-        #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
             // The isolated DHT role admits discovered peers only through the declared endpoint
             // list; it never implies the dynamic `discovery_peers` capability.
@@ -1014,6 +1061,12 @@ impl Node {
         Ok((created, known))
     }
 
+    /// One outbound datagram, authorized and charged by the Node's transport policy.
+    ///
+    /// A permit-backed Node delegates to the native path, which re-checks its own declaration and
+    /// spends the permit's shared buckets. The direct path answers the same questions through
+    /// [`Self::transport_policy`], so `DirectPolicy`'s ceilings are enforced on the node that
+    /// actually runs it instead of only being declared.
     fn send_udp_checked(
         &mut self,
         index: usize,
@@ -1023,20 +1076,35 @@ impl Node {
     ) -> Result<usize> {
         #[cfg(target_os = "linux")]
         self.check_host_endpoint(address.ip())?;
-        self.check_native()?;
+        self.check_native_sockets()?;
         let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
-        let result = socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
-            #[cfg(target_os = "linux")]
-            if let Some(permit) = &self.native {
-                native::send_udp(permit, socket, peer, address, bytes)
+        let direct = self.native.is_none().then(|| {
+            // Data spends bytes; control and other frames spend one datagram attempt (bytes plus
+            // one control object), which is the same split the native path uses.
+            let policy = self.transport_policy();
+            if classify(bytes) == FrameKind::Data {
+                policy
+                    .check_peer(
+                        bee_core::native::Protocol::Udp,
+                        peer.ok_or(Error::Invalid("NATIVE_PEER_REQUIRED"))?,
+                        address,
+                    )
+                    .and_then(|()| policy.charge_bytes(bytes.len()))
             } else {
-                socket.send_to(bytes, address).map_err(Into::into)
+                match peer {
+                    Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address),
+                    None => policy.check_endpoint(bee_core::native::Protocol::Udp, address),
+                }
+                .and_then(|()| policy.charge_datagram(bytes.len()))
             }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = peer;
-                socket.send_to(bytes, address).map_err(Into::into)
-            }
+        });
+        if let Some(Err(error)) = direct {
+            self.check_native()?;
+            return Err(error);
+        }
+        let result = socket.try_core(tokio::io::Interest::WRITABLE, |socket| match &self.native {
+            Some(permit) => native::send_udp(permit, socket, peer, address, bytes),
+            None => socket.send_to(bytes, address).map_err(Into::into),
         });
         if result.is_err() {
             self.check_native()?;
@@ -1044,25 +1112,35 @@ impl Node {
         result
     }
 
+    /// One inbound datagram, accepted, authorized and charged by the transport policy.
+    ///
+    /// The receive itself has to happen before the policy can be asked about the source, so a
+    /// refusal drops the datagram exactly as the native path does. Only the direct path charges
+    /// here: the native path already spent its own bytes inside `native::recv_udp`.
     fn recv_udp_checked(&mut self, index: usize, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.check_native()?;
+        self.check_native_sockets()?;
         let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
-        let result = socket.try_core(tokio::io::Interest::READABLE, |socket| {
-            #[cfg(target_os = "linux")]
-            if let Some(permit) = &self.native {
-                native::recv_udp(permit, socket, buffer)
-            } else {
-                socket.recv_from(buffer).map_err(Into::into)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                socket.recv_from(buffer).map_err(Into::into)
-            }
+        let result = socket.try_core(tokio::io::Interest::READABLE, |socket| match &self.native {
+            Some(permit) => native::recv_udp(permit, socket, buffer),
+            None => socket.recv_from(buffer).map_err(Into::into),
         });
         if result.is_err() {
             self.check_native()?;
         }
-        result
+        let (n, remote) = result?;
+        if self.native.is_none() {
+            let local = self.sockets[index].local_addr()?;
+            let policy = self.transport_policy();
+            let outcome = policy
+                .check_accept(bee_core::native::Protocol::Udp, local, remote)
+                .and_then(|_| policy.check_endpoint(bee_core::native::Protocol::Udp, remote))
+                .and_then(|()| policy.charge_bytes(n));
+            if let Err(error) = outcome {
+                self.check_native()?;
+                return Err(error);
+            }
+        }
+        Ok((n, remote))
     }
 
     pub fn id(&self) -> NodeId {
@@ -1486,7 +1564,6 @@ impl Node {
                 } else {
                     TransportKind::Udp4
                 },
-                scope: self.scope,
                 observed_external_addr: None,
                 received_len: bytes.len() as u16,
             },
@@ -3719,17 +3796,9 @@ impl Node {
                     Ok(v) => v,
                     Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) => {
-                        #[cfg(target_os = "linux")]
-                        if self.native.is_some()
-                            && matches!(
-                                &error,
-                                Error::Invalid(
-                                    "NATIVE_RATE_LIMIT"
-                                        | "NATIVE_ACCEPT_DENIED"
-                                        | "NATIVE_ENDPOINT_DENIED"
-                                )
-                            )
-                        {
+                        // Both carriers refuse one datagram the same way, so neither can end
+                        // the daemon loop: an unfillable bucket is a drop, not a shutdown.
+                        if datagram_refused(&error) {
                             self.record_drop(error);
                             continue;
                         }
@@ -3946,12 +4015,13 @@ impl Node {
                     .core()
                     .check_endpoint(bee_core::native::Protocol::Udp, address)?;
             }
-        } else if !self.scope.permits_address(address.ip()) {
-            return Err(Error::Invalid("SCOPE_ENDPOINT_DENIED"));
-        }
-        #[cfg(not(target_os = "linux"))]
-        if !self.scope.permits_address(address.ip()) {
-            return Err(Error::Invalid("SCOPE_ENDPOINT_DENIED"));
+        } else if !bee_core::transport::is_unicast_target(address)
+            || self
+                .transport_policy()
+                .check_endpoint(bee_core::native::Protocol::Udp, address)
+                .is_err()
+        {
+            return Err(Error::Invalid("POLICY_ENDPOINT_DENIED"));
         }
         // A strict pending match is the only frame STUN may take. Everything else keeps its
         // existing Cookie, DATA and Control path, including unknown tuples.
@@ -6064,10 +6134,34 @@ impl Node {
         Ok(())
     }
 
+    /// The transport policy that currently answers for this Node.
+    ///
+    /// A permit, when one is attached, *is* the policy: it is the same capability the native
+    /// sockets are opened through, so consulting anything else would let a socket and its
+    /// authority disagree. Without one the Node runs the policy it was bound with.
+    pub(crate) fn transport_policy(&self) -> &dyn TransportPolicy {
+        match &self.native {
+            Some(permit) => permit,
+            None => &*self.native_policy,
+        }
+    }
+
+    /// The transport policy this Node runs under, as a stable short label.
+    ///
+    /// `direct` means the unicast-shape default; `file` means one verified permit declaration
+    /// narrows every transport decision. Diagnostics name the mode instead of restating a gate.
+    pub fn policy_name(&self) -> &'static str {
+        if self.native.is_some() {
+            "file"
+        } else {
+            "direct"
+        }
+    }
+
     /// Diagnostic output deliberately includes the security limitation.
     pub fn diagnose(&self) -> String {
         format!(
-            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={} controlled_public_relay_test_allowed={} public_deployment_allowed={}",
+            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={} policy={}",
             &self.id()[..4],
             self.neighbors.len(),
             self.sessions.len(),
@@ -6082,8 +6176,7 @@ impl Node {
             self.stats.last_drop,
             self.require_hop_auth,
             !self.require_hop_auth,
-            CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            PUBLIC_DEPLOYMENT_ALLOWED,
+            self.policy_name(),
         )
     }
 }

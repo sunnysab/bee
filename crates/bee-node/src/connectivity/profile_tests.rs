@@ -81,15 +81,14 @@ impl Fixture {
             authorities: vec![self.root.public()],
             sequence_file: dir.0.join("sequence"),
             bind_addresses: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
-            scope: NetScope::LoopbackLab,
             limits: Limits::default(),
             discovery: Config {
                 secret: dir.record(),
                 seeds: vec![[0x77; 32]],
                 bootstrap,
                 bootstrap_names: Vec::new(),
+                source_socket: None,
                 announce: false,
-                allow_unverified_announce: false,
             },
             seeds_file: dir.0.join("seeds"),
         }

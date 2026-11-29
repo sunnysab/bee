@@ -18,7 +18,7 @@ use super::helpers::{
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
     identity::{Identity, Trust, node_id},
-    transport::{NetScope, TransportKind},
+    transport::TransportKind,
 };
 use bee_node::{Limits, Node, ReadyTransport, Received, Resources, Stats, StunObservation};
 use bee_path::manager::{FlowKey, Manager, REASON_QUALITY, REASON_STICKY, ReadyPath};
@@ -247,14 +247,8 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     trust.add(public, false, true);
     trust.add(config.peer, false, true);
     let binds = role.binds();
-    let mut node = Node::bind_in_scope(
-        identity,
-        trust,
-        &binds,
-        NetScope::IsolatedLab,
-        Limits::default(),
-    )
-    .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
+    let mut node = Node::bind_with_limits(identity, trust, &binds, Limits::default())
+        .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
     let local_addrs = node
         .addresses()
         .map_err(|error| Outcome::Failed("LOCAL_ADDRESS", format!("local address: {error:?}")))?;
@@ -319,7 +313,7 @@ fn protocol(
         .map_err(|error| Outcome::Failed("PEER_ADD", format!("add_peer: {error:?}")))?;
     let mut stages = Stages::default();
 
-    // Stage 1: IPv4 NeighborAuth. Only A starts it; B only answers.
+    // IPv4 NeighborAuth first: only A starts it; B only answers.
     read_phase(Phase::Neighbor4, node, &mut stages, lines, started)?;
     if role == Role::A {
         node.begin_neighbor_on(peer, 0, hints.peer_external_v4, WALL, now_ms(started))
@@ -344,7 +338,7 @@ fn protocol(
         )
     })?;
 
-    // Stage 2: IPv6 NeighborAuth on the second socket, only after both sides saw the IPv4 hop.
+    // The IPv6 leg authenticates on the second socket, only after both sides saw the IPv4 hop.
     read_phase(Phase::Neighbor6, node, &mut stages, lines, started)?;
     if role == Role::A {
         node.begin_neighbor_on(peer, 1, role.peer_ula(), WALL, now_ms(started))
@@ -369,11 +363,11 @@ fn protocol(
         )
     })?;
 
-    // Stage 3: the single end-to-end Session, then the two paths on the current Hop epoch.
+    // The single end-to-end Session, then the two paths on the current Hop epoch.
     read_phase(Phase::Paths, node, &mut stages, lines, started)?;
     let transports = paths_stage(node, role, state, hop, measured, started)?;
 
-    // Stage 4: real application data over the two actual transports.
+    // Real application data over the two actual transports.
     read_phase(Phase::Data, node, &mut stages, lines, started)?;
     match role {
         Role::A => drive(node, state, peer, &transports, measured, started)?,
@@ -722,7 +716,7 @@ fn drive(
         }
     }
     // The Manager only ever sees the two authoritative views and the real echo samples.
-    let mut manager = Manager::new(network, NetScope::IsolatedLab)
+    let mut manager = Manager::new(network)
         .map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
     for (index, transport) in transports.iter().enumerate() {
         let now = now_ms(started);
@@ -1327,11 +1321,7 @@ impl Measured {
                 "only A selects transports and samples echo latency",
             )?,
         }
-        require(
-            !bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED && !bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
-            "PUBLIC_GATE",
-            "both public gates must stay closed",
-        )
+        Ok(())
     }
 }
 
@@ -1381,6 +1371,25 @@ impl State {
             let error = Some((
                 "DEADLINE_EXCEEDED",
                 format!("the run finished after {elapsed_ms}ms"),
+            ));
+            return Probe {
+                verdict: Verdict::Fail,
+                report: self.result(Verdict::Fail, error, elapsed_ms),
+            };
+        }
+        // A PASS also claims which scope it ran in: the bound addresses are exactly this role's
+        // fixed pair, in order, so the measurement cannot describe some other tuple.
+        if verdict == Verdict::Pass
+            && let Some(role) = self.role
+            && self.local_addrs != role.binds()
+        {
+            let error = Some((
+                "BOUND_SCOPE",
+                format!(
+                    "bound {:?} instead of the declared {:?}",
+                    self.local_addrs,
+                    role.binds()
+                ),
             ));
             return Probe {
                 verdict: Verdict::Fail,
@@ -1447,8 +1456,6 @@ impl State {
             "mesh_protocol_tested": measured.tested,
             "scope": "dual_nat_dual_active",
             "clock": "monotonic_ms_since_process_start",
-            "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
         })
     }
 }

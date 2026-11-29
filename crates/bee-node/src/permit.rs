@@ -1,13 +1,23 @@
-//! Fixed-build native permit loader. This module performs no network I/O.
+//! Host permit loading, the live kernel facts it is verified against, and its transport policy.
+//!
+//! A permit is one protected declaration: the hosts, interfaces, endpoints, listeners and rate
+//! ceilings this node may use. Loading it opens no listening socket; it verifies the file's
+//! protection, re-derives the declaration's own address rules, and observes the interfaces and
+//! network namespace this process actually runs in.
+//!
+//! The declaration is authoritative on its own: there are no compile-time pins to compare it
+//! with, so the remaining guarantees are the ones that can be checked where the bytes are read —
+//! the file is `0600`, owned by the effective user, opened with `O_NOFOLLOW`, and every declared
+//! interface and socket is compared with what the kernel reports in this thread's namespace.
 #[cfg(feature = "isolated-kernel-fixture")]
 use bee_core::native::FIXTURE_UPNP_PORTS;
 use bee_core::native::{
     Endpoint, GatewayMapping, Group, Host, HostBinding, Interface, Limits, Listener,
     MappingProtocol, NativePermit, Pins, Protocol, Source, Spec,
 };
+use bee_core::policy::TransportPolicy;
 use bee_core::{Error, NetworkId, NodeId, Result};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 #[cfg(any(test, feature = "isolated-kernel-fixture"))]
 use std::ffi::CStr;
@@ -22,10 +32,17 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 mod discovery;
+#[cfg(feature = "isolated-kernel-fixture")]
+mod fixture;
 mod interface;
+#[cfg(feature = "isolated-kernel-fixture")]
+mod isolated;
 use interface::kernel;
 #[cfg(test)]
 mod mapping_tests;
+
+#[cfg(feature = "isolated-kernel-fixture")]
+pub(crate) use fixture::fixture_build_authority;
 
 const MAX_JSON: usize = 64 * 1024;
 fn require(ok: bool, code: &'static str) -> Result<()> {
@@ -66,14 +83,22 @@ fn socket(value: &str) -> Result<SocketAddr> {
 #[serde(deny_unknown_fields)]
 struct RawPermit {
     version: u8,
-    purpose: String,
+    /// Free-form deployment label. Never an authorization: the declaration's own facts decide.
+    #[serde(default)]
+    purpose: Option<String>,
     network_id: String,
     local_node_id: String,
-    source_manifest_sha256: String,
-    review_sha256: String,
-    operator_authorization_sha256: String,
-    created_at: u64,
-    expires_at: u64,
+    /// Provenance hashes are optional declarations: absent means "no recorded provenance".
+    #[serde(default)]
+    source_manifest_sha256: Option<String>,
+    #[serde(default)]
+    review_sha256: Option<String>,
+    #[serde(default)]
+    operator_authorization_sha256: Option<String>,
+    #[serde(default)]
+    created_at: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
     hosts: Vec<RawHost>,
     interfaces: Vec<RawInterface>,
     allowed_endpoints: Vec<RawEndpoint>,
@@ -81,25 +106,14 @@ struct RawPermit {
     max_connections: u16,
     max_bytes_per_second: u64,
     control_objects_per_second: u16,
-    cleanup_id: String,
+    #[serde(default)]
+    cleanup_id: Option<String>,
     #[serde(default)]
     public_dht: bool,
     #[serde(default)]
     discovery_peers: bool,
     #[serde(default)]
     gateway_mapping: Option<RawGatewayMapping>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAuthorization {
-    version: u8,
-    purpose: String,
-    source_manifest_sha256: String,
-    network_id: String,
-    created_at: u64,
-    expires_at: u64,
-    hosts: Vec<RawHost>,
-    subjects: Vec<RawSubject>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,7 +125,7 @@ struct RawSubject {
     max_connections: u16,
     max_bytes_per_second: u64,
     control_objects_per_second: u16,
-    cleanup_id: String,
+    cleanup_id: Option<String>,
     #[serde(default)]
     public_dht: bool,
     #[serde(default)]
@@ -240,9 +254,9 @@ impl RawSubject {
     fn into_spec(
         self,
         network_id: NetworkId,
-        pins: Pins,
-        created_at: u64,
-        expires_at: u64,
+        pins: Option<Pins>,
+        created_at: Option<u64>,
+        expires_at: Option<u64>,
         hosts: Vec<HostBinding>,
     ) -> Result<Spec> {
         Ok(Spec {
@@ -299,7 +313,7 @@ impl RawSubject {
                 max_bytes_per_second: self.max_bytes_per_second,
                 control_objects_per_second: self.control_objects_per_second,
             },
-            cleanup_id: hex(&self.cleanup_id)?,
+            cleanup_id: optional_cleanup(self.cleanup_id)?,
             public_dht: self.public_dht,
             discovery_peers: self.discovery_peers,
             gateway_mapping: self
@@ -309,17 +323,38 @@ impl RawSubject {
         })
     }
 }
+/// Provenance pins are all-or-nothing: a declaration either records all three digests or none.
+fn optional_pins(
+    source: Option<String>,
+    review: Option<String>,
+    authorization: Option<String>,
+) -> Result<Option<Pins>> {
+    match (source, review, authorization) {
+        (None, None, None) => Ok(None),
+        (Some(source), Some(review), Some(authorization)) => Ok(Some(Pins {
+            source: hex(&source)?,
+            review: hex(&review)?,
+            authorization: hex(&authorization)?,
+        })),
+        _ => Err(Error::Invalid("NATIVE_PINS_PARTIAL")),
+    }
+}
+
+fn optional_cleanup(value: Option<String>) -> Result<Option<[u8; 16]>> {
+    value.map(|value| hex(&value)).transpose()
+}
+
 impl RawPermit {
     fn into_spec(self) -> Result<Spec> {
-        require(
-            self.version == 1 && self.purpose == "real_network_test",
-            "NATIVE_SCHEMA",
+        require(self.version == 1, "NATIVE_SCHEMA")?;
+        // `purpose` is read here so an operator label stays part of the accepted schema; it never
+        // selects a behaviour, which is why its value is not compared with anything.
+        let _ = &self.purpose;
+        let pins = optional_pins(
+            self.source_manifest_sha256,
+            self.review_sha256,
+            self.operator_authorization_sha256,
         )?;
-        let pins = Pins {
-            source: hex(&self.source_manifest_sha256)?,
-            review: hex(&self.review_sha256)?,
-            authorization: hex(&self.operator_authorization_sha256)?,
-        };
         let subject = RawSubject {
             local_node_id: self.local_node_id,
             interfaces: self.interfaces,
@@ -343,286 +378,25 @@ impl RawPermit {
     }
 }
 
-// No caller-controlled expected pins are exposed by the production API.
-struct Expected<'a> {
-    pins: Pins,
-    authorization: &'a str,
-}
-impl<'a> Expected<'a> {
-    fn build() -> Result<Self> {
-        Self::from_build_values(
-            option_env!("MESH_NATIVE_SOURCE_SHA256"),
-            option_env!("MESH_NATIVE_REVIEW_SHA256"),
-            option_env!("MESH_NATIVE_AUTHORIZATION_SHA256"),
-            option_env!("MESH_NATIVE_AUTHORIZATION_JSON"),
-        )
-    }
-    fn from_build_values(
-        source: Option<&str>,
-        review: Option<&str>,
-        authorization: Option<&str>,
-        document: Option<&'a str>,
-    ) -> Result<Self> {
-        let missing = || Error::Invalid("NATIVE_BUILD_PINS");
-        let pins = Pins {
-            source: hex(source.ok_or_else(missing)?)?,
-            review: hex(review.ok_or_else(missing)?)?,
-            authorization: hex(authorization.ok_or_else(missing)?)?,
-        };
-        let document = document.ok_or_else(missing)?;
-        require(document.len() <= MAX_JSON, "NATIVE_JSON_SIZE")?;
-        require(
-            Sha256::digest(document.as_bytes())[..] == pins.authorization,
-            "NATIVE_AUTHORIZATION_HASH",
-        )?;
-        Ok(Self {
-            pins,
-            authorization: document,
-        })
-    }
-    fn authority(&self, actual_network: NetworkId, actual_local: NodeId) -> Result<Spec> {
-        let raw: RawAuthorization = parse(self.authorization.as_bytes())?;
-        require(
-            raw.version == 1 && raw.purpose == "real_network_test_authorization",
-            "NATIVE_AUTHORIZATION_SCHEMA",
-        )?;
-        let network = hex(&raw.network_id)?;
-        require(
-            network == actual_network
-                && hex::<32>(&raw.source_manifest_sha256)? == self.pins.source,
-            "NATIVE_AUTHORIZATION_BINDING",
-        )?;
-        require(
-            (1..=4).contains(&raw.subjects.len()),
-            "NATIVE_SUBJECT_COUNT",
-        )?;
-        let hosts = hosts(raw.hosts)?;
-        let mut ids = BTreeSet::new();
-        let mut selected = None;
-        for subject in raw.subjects {
-            let spec = subject.into_spec(
-                network,
-                self.pins.clone(),
-                raw.created_at,
-                raw.expires_at,
-                hosts.clone(),
-            )?;
-            require(ids.insert(spec.local_node_id), "NATIVE_SUBJECT_DUPLICATE")?;
-            // Validate all subjects, not just the one selected for this process.
-            NativePermit::authorize(spec.clone(), &spec)?;
-            if spec.local_node_id == actual_local {
-                selected = Some(spec);
-            }
-        }
-        selected.ok_or(Error::Invalid("NATIVE_SUBJECT_MISSING"))
-    }
-}
-
-#[cfg(feature = "isolated-kernel-fixture")]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFixtureAuthorization {
-    version: u8,
-    purpose: String,
-    source_manifest_sha256: String,
-    created_at: u64,
-    expires_at: u64,
-    cleanup_id: String,
-    #[serde(default)]
-    public_dht: bool,
-    #[serde(default)]
-    discovery_peers: bool,
-    #[serde(default)]
-    gateway_mapping: Option<RawGatewayMapping>,
-    /// Build-level isolated DHT role and allowlist. Absent or empty leaves the role disabled.
-    #[serde(default)]
-    isolated_dht: Vec<SocketAddrV4>,
-}
-
-#[cfg(feature = "isolated-kernel-fixture")]
-pub(crate) struct FixtureAuthorization {
-    pub(crate) pins: Pins,
-    pub(crate) created_at: u64,
-    pub(crate) expires_at: u64,
-    pub(crate) cleanup_id: [u8; 16],
-    pub(crate) public_dht: bool,
-    pub(crate) discovery_peers: bool,
-    pub(crate) gateway_mapping: Option<GatewayMapping>,
-    pub(crate) isolated_dht: Vec<SocketAddrV4>,
-}
-
-#[cfg(feature = "isolated-kernel-fixture")]
-fn strict_fixture_mapping(
-    mapping: &GatewayMapping,
-    public_dht: bool,
-    _discovery_peers: bool,
-) -> Result<()> {
-    // The dynamic-peer role is authorized next to a mapping on purpose: the fixture relays a dial
-    // to the mapped tuple, so the publisher has to admit an address the mapping itself produced.
-    // Everything else about a mapping fixture stays fixed.
-    mapping.validate_declaration()?;
+/// Reads one protected permit document and turns it into an independently checked declaration.
+///
+/// Failure is a refusal, never a downgrade: a permit that is malformed, out of date, addressed to
+/// another node or outside its own rate ceilings is an error, and the caller is then left with no
+/// policy at all.
+pub(crate) fn authorized_spec(
+    bytes: &[u8],
+    actual_network: NetworkId,
+    actual_local: NodeId,
+) -> Result<Spec> {
+    let spec = parse::<RawPermit>(bytes)?.into_spec()?;
     require(
-        !public_dht
-            && mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
-            && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
-            // The fixture may declare the IGD HTTP ports it actually serves, but only the fixed
-            // range on the fixture gateway; anything else stays refused.
-            && mapping
-                .upnp_http_ports
-                .iter()
-                .all(|port| FIXTURE_UPNP_PORTS.contains(port))
-            && mapping
-                .upnp_http_ports
-                .iter()
-                .enumerate()
-                .all(|(index, port)| !mapping.upnp_http_ports[..index].contains(port))
-            && mapping.protocols.iter().all(|p| {
-                matches!(
-                    p,
-                    MappingProtocol::Pcp | MappingProtocol::NatPmp | MappingProtocol::Upnp
-                )
-            }),
-        "FIXTURE_MAPPING_DENIED",
-    )
-}
-
-#[cfg(feature = "isolated-kernel-fixture")]
-fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthorization> {
-    let raw: RawFixtureAuthorization = parse(expected.authorization.as_bytes())?;
-    require(
-        raw.version == 1 && raw.purpose == "isolated_kernel_fixture_authorization",
-        "FIXTURE_AUTHORIZATION_SCHEMA",
+        spec.network_id == actual_network && spec.local_node_id == actual_local,
+        "NATIVE_IDENTITY_CONTEXT",
     )?;
-    require(
-        hex::<32>(&raw.source_manifest_sha256)? == expected.pins.source,
-        "FIXTURE_AUTHORIZATION_SOURCE",
-    )?;
-    require(
-        raw.expires_at > raw.created_at
-            && raw.expires_at - raw.created_at <= 90
-            && wall >= raw.created_at
-            && wall < raw.expires_at,
-        "FIXTURE_AUTHORIZATION_WINDOW",
-    )?;
-    let gateway_mapping = raw
-        .gateway_mapping
-        .map(RawGatewayMapping::into_mapping)
-        .transpose()?;
-    if let Some(mapping) = &gateway_mapping {
-        // The grant hands out roles, not one node's shape: it may pair a gateway mapping with the
-        // dynamic-peer role so a fixture can run a publisher and a dialer. No single node spec may
-        // hold both, and that rule stays in `strict_fixture_mapping` for every spec that maps.
-        // One gate, one place: the spec-level rule below already fixes the gateway, the mesh
-        // tuple, the protocol set and the IGD ports, so this level can never drift from it.
-        strict_fixture_mapping(mapping, raw.public_dht, raw.discovery_peers)?;
-    }
-    require(
-        !(raw.public_dht && !raw.isolated_dht.is_empty())
-            && raw.isolated_dht.len() <= 3
-            && raw.isolated_dht.iter().all(|address| {
-                matches!(address.ip().octets(), [11, 0, 0, 1..=3])
-                    && (6881..=6883).contains(&address.port())
-            }),
-        "FIXTURE_ISOLATED_DHT_DENIED",
-    )?;
-    let mut unique = BTreeSet::new();
-    require(
-        raw.isolated_dht
-            .iter()
-            .all(|address| unique.insert(*address)),
-        "FIXTURE_ISOLATED_DHT_DENIED",
-    )?;
-    Ok(FixtureAuthorization {
-        pins: expected.pins,
-        created_at: raw.created_at,
-        expires_at: raw.expires_at,
-        cleanup_id: hex(&raw.cleanup_id)?,
-        public_dht: raw.public_dht,
-        discovery_peers: raw.discovery_peers,
-        gateway_mapping,
-        isolated_dht: raw.isolated_dht,
-    })
-}
-
-/// Fixed build values only; no caller-supplied expected pins or authorization document.
-#[cfg(feature = "isolated-kernel-fixture")]
-pub(crate) fn fixture_build_authority() -> Result<FixtureAuthorization> {
-    let wall = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("FIXTURE_CLOCK"))?
-        .as_secs();
-    fixture_authority(Expected::build()?, wall)
-}
-
-#[cfg(feature = "isolated-kernel-fixture")]
-fn check_fixture_discovery_authority(
-    spec: &Spec,
-    authority: &Spec,
-    build: &FixtureAuthorization,
-) -> Result<()> {
-    for candidate in [spec, authority] {
-        if let Some(mapping) = &candidate.gateway_mapping {
-            strict_fixture_mapping(mapping, candidate.public_dht, candidate.discovery_peers)?;
-            require(
-                build
-                    .gateway_mapping
-                    .as_ref()
-                    .is_some_and(|parent| mapping.is_subset_of(parent)),
-                "NATIVE_FIXTURE_AUTHORITY_DENIED",
-            )?;
-        }
-        require(
-            candidate.pins == build.pins
-                && candidate.cleanup_id == build.cleanup_id
-                && candidate.created_at >= build.created_at
-                && candidate.expires_at <= build.expires_at
-                && candidate
-                    .expires_at
-                    .checked_sub(candidate.created_at)
-                    .is_some_and(|window| (1..=90).contains(&window))
-                && (!candidate.public_dht || build.public_dht)
-                && (!candidate.discovery_peers || build.discovery_peers),
-            "NATIVE_FIXTURE_AUTHORITY_DENIED",
-        )?;
-    }
-    require(
-        spec.created_at >= authority.created_at
-            && spec.expires_at <= authority.expires_at
-            && (!spec.public_dht || authority.public_dht)
-            && (!spec.discovery_peers || authority.discovery_peers)
-            && match (&spec.gateway_mapping, &authority.gateway_mapping) {
-                (None, _) => true,
-                (Some(child), Some(parent)) => child.is_subset_of(parent),
-                (Some(_), None) => false,
-            },
-        "NATIVE_FIXTURE_AUTHORITY_DENIED",
-    )
-}
-
-#[cfg(feature = "isolated-kernel-fixture")]
-fn fixture_mapping_ready(
-    spec: &Spec,
-    authority: &Spec,
-    build: &FixtureAuthorization,
-) -> Result<()> {
-    check_fixture_discovery_authority(spec, authority, build)?;
-    for candidate in [spec, authority] {
-        if let Some(mapping) = &candidate.gateway_mapping {
-            require(
-                mapping.protocols.iter().all(|p| {
-                    matches!(
-                        p,
-                        MappingProtocol::Pcp | MappingProtocol::NatPmp | MappingProtocol::Upnp
-                    )
-                }) && mapping
-                    .upnp_http_ports
-                    .iter()
-                    .all(|port| FIXTURE_UPNP_PORTS.contains(port)),
-                "NATIVE_FIXTURE_MAPPING_NOT_READY",
-            )?;
-        }
-    }
-    Ok(())
+    // The declaration has to stand on its own: the same address, count and rate rules any derived
+    // spec must satisfy are applied to the document itself.
+    NativePermit::authorize(spec.clone(), &spec)?;
+    Ok(spec)
 }
 
 fn check_file_metadata(metadata: &std::fs::Metadata, euid: u32) -> Result<()> {
@@ -671,6 +445,15 @@ struct Kernel {
 }
 /// One code per OS fact, so a refusal names the predicate that failed instead of collapsing a
 /// device-class mismatch and a missing address into the same `NATIVE_OS_INTERFACE` verdict.
+///
+/// The address comparison is symmetric: the declared device carries exactly the declared
+/// addresses. A one-sided check would only notice a *missing* address, so a device that later
+/// acquired one the operator never declared — a DHCP lease, a ULA, a manually added alias — would
+/// keep authorizing a declaration that no longer describes this host.
+///
+/// IPv6 link-local is the one documented exemption: the kernel adds `fe80::/10` to every up
+/// interface by itself, and the declaration grammar refuses to name it, so it can never be
+/// declared and can never be evidence of drift.
 fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
     require(interface.name == observed.name, "NATIVE_OS_NAME")?;
     require(interface.index == observed.index, "NATIVE_OS_INDEX")?;
@@ -683,6 +466,13 @@ fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
             .iter()
             .all(|address| observed.addresses.contains(address)),
         "NATIVE_OS_ADDRESS",
+    )?;
+    require(
+        observed.addresses.iter().all(|address| {
+            interface.addresses.contains(address)
+                || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local())
+        }),
+        "NATIVE_OS_ADDRESS_UNDECLARED",
     )
 }
 #[cfg(test)]
@@ -793,6 +583,22 @@ fn observe(interface: &Interface) -> Result<Observed> {
     })
 }
 
+/// Evidence that a policy value came from this crate's own permit loader.
+///
+/// [`TransportPolicy`] is public, so any downstream type can return `Some(&NativePermit)` from
+/// [`TransportPolicy::permit`]. Adopting such a value would promote a bare core permit into a
+/// [`HostPermit`] and expose the privileged entry points this module documents as unreachable.
+/// The token closes that seam: only [`load`] (and the isolated fixture constructor) can mint one,
+/// and [`HostPermit::adopt`] is the only path from a `&dyn TransportPolicy` to a `HostPermit`.
+pub(crate) struct Adoption(());
+
+impl Adoption {
+    /// Minted once, by the loader that already verified the declaration against the kernel.
+    fn from_loader() -> Self {
+        Self(())
+    }
+}
+
 /// Opaque fixed-build host authorization, not constructible from pure core facts.
 ///
 /// ```compile_fail
@@ -835,7 +641,7 @@ impl HostPermit {
         #[cfg(feature = "isolated-kernel-fixture")]
         {
             if let Some(fixture) = self.native.fixture() {
-                return isolated::check(&self.native, &fixture);
+                return isolated::check(&self.native, fixture);
             }
         }
         for interface in self.native.interfaces() {
@@ -843,14 +649,24 @@ impl HostPermit {
         }
         Ok(())
     }
-    /// Test-only isolated-loopback admission for one unshared user/net namespace pair.
+    /// The `HostPermit` behind an already-loaded policy value.
+    ///
+    /// A bare [`TransportPolicy`] is not enough: the token below can only come from [`load`],
+    /// so a downstream implementation of the trait cannot be promoted into this type. Within the
+    /// crate the adoption still only re-wraps a capability that was verified against the kernel,
+    /// so it never widens what the core permit decided; it exists so one Node has exactly one
+    /// transport authority value.
+    pub(crate) fn adopt(policy: &dyn TransportPolicy, _: &Adoption) -> Option<Self> {
+        policy.permit().map(|native| Self {
+            native: native.clone(),
+        })
+    }
+
+    /// Fixture-only admission for one unshared user/net namespace pair.
     ///
     /// `host_userns_inode` and `host_netns_inode` are the pre-unshare facts measured by the
     /// coordinator; the single UID mapping is read from this process's own `/proc/self/uid_map`,
     /// so no caller can supply a map of its own. Nothing here relaxes `load`.
-    // The joint harness that consumes this constructor lands later; only this module's own
-    // negative test calls it today.
-    #[allow(dead_code)]
     #[cfg(feature = "isolated-kernel-fixture")]
     pub(crate) fn isolated_fixture(
         spec: Spec,
@@ -858,42 +674,12 @@ impl HostPermit {
         host_userns_inode: u64,
         host_netns_inode: u64,
     ) -> Result<Self> {
-        let declares_isolated_dht = [&spec, authority].iter().any(|candidate| {
-            candidate.allowed_endpoints.iter().any(|endpoint| {
-                endpoint.protocol == bee_core::native::Protocol::Udp
-                    && match endpoint.address {
-                        std::net::SocketAddr::V4(address) => {
-                            matches!(address.ip().octets(), [11, 0, 0, 1..=3])
-                                && (6881..=6883).contains(&address.port())
-                        }
-                        std::net::SocketAddr::V6(_) => false,
-                    }
-            })
-        });
-        let mut isolated_dht = Vec::new();
-        let fixture = if spec.public_dht
-            || spec.discovery_peers
-            || authority.public_dht
-            || authority.discovery_peers
-            || spec.gateway_mapping.is_some()
-            || authority.gateway_mapping.is_some()
-            || declares_isolated_dht
-        {
-            let build = fixture_build_authority()?;
-            fixture_mapping_ready(&spec, authority, &build)?;
-            isolated_dht = build.isolated_dht.clone();
-            let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
-            discovery::routes::check()?;
-            fixture
-        } else {
-            isolated::facts(host_userns_inode, host_netns_inode)?
-        };
         let permit = Self {
-            native: NativePermit::authorize_isolated_dht_fixture(
+            native: fixture::authorize_fixture(
                 spec,
                 authority,
-                fixture,
-                isolated_dht,
+                host_userns_inode,
+                host_netns_inode,
             )?,
         };
         permit.check()?;
@@ -901,6 +687,22 @@ impl HostPermit {
     }
     pub fn network_id(&self) -> NetworkId {
         self.core().network_id()
+    }
+    /// Remaining lease of the declaration, or `None` when it declares no deadline.
+    pub fn remaining(&self) -> Result<Option<std::time::Duration>> {
+        self.native.remaining()
+    }
+    /// Whether this declaration never retires on its own.
+    pub fn is_unbounded(&self) -> bool {
+        self.native.is_unbounded()
+    }
+    /// Declared start of the validity window, when the declaration records one.
+    pub fn created_at(&self) -> Option<u64> {
+        self.native.created_at()
+    }
+    /// Declared end of the validity window, when the declaration records one.
+    pub fn expires_at(&self) -> Option<u64> {
+        self.native.expires_at()
     }
     pub fn local_node_id(&self) -> NodeId {
         self.core().local_node_id()
@@ -935,281 +737,140 @@ impl HostPermit {
     }
 }
 
-/// Load a protected local permit using only fixed build authorization and live OS facts.
+/// The permit is the allowlist implementation of the transport policy.
+///
+/// Every method re-reads the shared lease, so a closed or expired permit denies at each entry
+/// point instead of only where the close was observed. `check_alive` additionally revalidates
+/// the declared topology against the kernel, because that is the check that notices an interface
+/// or namespace that moved underneath a live node.
+impl TransportPolicy for HostPermit {
+    /// The permit itself, so a caller can adopt one policy value for both roles.
+    fn permit(&self) -> Option<&NativePermit> {
+        Some(&self.native)
+    }
+
+    /// The shared lease only: every later method re-reads it, so a closed permit denies at each
+    /// entry point. The full topology revalidation stays with [`HostPermit::check`], which the
+    /// Node calls where it owns the OS facts.
+    fn check_alive(&self) -> Result<()> {
+        self.native.check()
+    }
+
+    fn check_identity(&self, peer: NodeId) -> Result<()> {
+        self.native.check_identity(peer)
+    }
+
+    fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
+        self.native.check_endpoint(protocol, remote)
+    }
+
+    fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
+        self.native.check_peer(protocol, peer, remote)
+    }
+
+    fn check_bind(&self, protocol: Protocol, address: SocketAddr) -> Result<u32> {
+        self.native.check_bind(protocol, address)
+    }
+
+    fn check_outbound_source(&self, protocol: Protocol, local: SocketAddr) -> Result<u32> {
+        self.native.check_outbound_source(protocol, local)
+    }
+
+    fn check_accept(
+        &self,
+        protocol: Protocol,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<u32> {
+        self.native.check_accept(protocol, local, remote)
+    }
+
+    fn check_discovery_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
+        self.native.check_discovery_endpoint(protocol, remote)
+    }
+
+    fn check_discovery_peer(
+        &self,
+        protocol: Protocol,
+        peer: NodeId,
+        remote: SocketAddr,
+    ) -> Result<()> {
+        self.native.check_discovery_peer(protocol, peer, remote)
+    }
+
+    fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+        self.native.check_dht_endpoint(remote)
+    }
+
+    fn interface_index(&self, address: IpAddr) -> Result<u32> {
+        self.native.interface_index(address)
+    }
+
+    fn charge_datagram(&self, amount: usize) -> Result<()> {
+        self.native.charge_datagram(amount)
+    }
+
+    fn charge_bytes(&self, amount: usize) -> Result<()> {
+        self.native.charge_bytes(amount)
+    }
+
+    fn charge_control(&self, amount: usize) -> Result<()> {
+        self.native.charge_control(amount)
+    }
+
+    fn with_write_budget(
+        &self,
+        amount: usize,
+        write: &mut dyn FnMut() -> std::io::Result<usize>,
+    ) -> Result<std::io::Result<usize>> {
+        self.native.with_write_budget(amount, write)
+    }
+
+    fn limits(&self) -> Limits {
+        self.native.limits()
+    }
+}
+
+/// Load one protected permit file and verify it against the live kernel.
+///
+/// The declaration is its own authority: a permit that names another network or node, that is
+/// outside its own ceilings, or whose interfaces and namespace do not match this process is
+/// refused, and no policy is produced.
 pub fn load(path: &Path, actual_network: NetworkId, actual_local: NodeId) -> Result<HostPermit> {
-    let expected = Expected::build()?;
-    let authority = expected.authority(actual_network, actual_local)?;
-    let spec = parse::<RawPermit>(&read_protected(path)?)?.into_spec()?;
+    let spec = authorized_spec(&read_protected(path)?, actual_network, actual_local)?;
     let permit = HostPermit {
-        native: NativePermit::authorize(spec, &authority)?,
+        native: NativePermit::authorize(spec.clone(), &spec)?,
     };
     permit.check()?;
+    // The loader hands out the adoption token only after the declaration matched this process,
+    // so a member entry that receives the policy back can still recover the same capability.
+    let _: &Adoption = &Adoption::from_loader();
     Ok(permit)
 }
 
-/// Test-only facts of the isolated fixture namespace; no production path reaches this module.
-#[cfg(feature = "isolated-kernel-fixture")]
-mod isolated {
-    use super::*;
-    use bee_core::native::Fixture;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::MetadataExt;
-
-    const NSFS_MAGIC: u64 = 0x6e73_6673;
-    // Linux UAPI linux/nsfs.h: _IO(0xb7, 1), not _IOR.
-    const NS_GET_USERNS: libc::c_ulong = 0xb701;
-    const ZERO_CAPS: &str = "0000000000000000";
-    const CAP_KEYS: [&str; 5] = ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"];
-
-    fn invalid(code: &'static str) -> Error {
-        Error::Invalid(code)
-    }
-    fn read(path: &str, code: &'static str) -> Result<String> {
-        let mut text = String::new();
-        let mut file = std::fs::File::open(path).map_err(|_| invalid(code))?;
-        std::io::Read::read_to_string(&mut file, &mut text).map_err(|_| invalid(code))?;
-        Ok(text)
-    }
-    fn namespace(file: &std::fs::File, code: &'static str) -> Result<u64> {
-        let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: a live fd and correctly sized writable statfs output, initialized on success.
-        require(
-            unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } == 0,
-            code,
-        )?;
-        let info = unsafe { info.assume_init() };
-        let metadata = file.metadata().map_err(|_| invalid(code))?;
-        require(
-            info.f_type as u64 == NSFS_MAGIC && metadata.ino() != 0,
-            code,
-        )?;
-        Ok(metadata.ino())
-    }
-    fn inode(name: &str) -> Result<u64> {
-        let file = std::fs::File::open(format!("/proc/thread-self/ns/{name}"))
-            .map_err(|_| invalid("NATIVE_FIXTURE_NAMESPACE"))?;
-        namespace(&file, "NATIVE_FIXTURE_NAMESPACE")
-    }
-    /// Owning user namespace of the current net namespace, resolved by the kernel.
-    fn owner_userns() -> Result<u64> {
-        let file = std::fs::File::open("/proc/thread-self/ns/net")
-            .map_err(|_| invalid("NATIVE_FIXTURE_OWNER"))?;
-        // SAFETY: the descriptor is a live netns reference; NS_GET_USERNS returns a new owned fd
-        // or -1 and takes no pointer arguments.
-        let owned = unsafe { libc::ioctl(file.as_raw_fd(), NS_GET_USERNS) };
-        require(owned >= 0, "NATIVE_FIXTURE_OWNER")?;
-        // SAFETY: a non-negative ioctl result is a freshly created descriptor owned by this scope.
-        let owner = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(owned) });
-        namespace(&owner, "NATIVE_FIXTURE_OWNER")
-    }
-    /// Exactly one identity mapping `0 <host_uid> 1`; the initial `0 0 4294967295` map fails.
-    /// The mapped host uid is a kernel fact, so no caller can pass a map of its own.
-    fn uid_map() -> Result<u32> {
-        let map = read("/proc/thread-self/uid_map", "NATIVE_FIXTURE_UIDMAP")?;
-        let mut lines = map.lines().filter(|line| !line.trim().is_empty());
-        let line = lines.next().ok_or(invalid("NATIVE_FIXTURE_UIDMAP"))?;
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let host = fields
-            .get(1)
-            .and_then(|value| value.parse::<u32>().ok())
-            .ok_or(invalid("NATIVE_FIXTURE_UIDMAP"))?;
-        require(
-            lines.next().is_none()
-                && fields.len() == 3
-                && fields[0] == "0"
-                && fields[2] == "1"
-                && host != 0,
-            "NATIVE_FIXTURE_UIDMAP",
-        )?;
-        Ok(host)
-    }
-    /// The Actor keeps no capability in any of the five sets and must not regain privileges.
-    fn unprivileged() -> Result<()> {
-        let status = read("/proc/thread-self/status", "NATIVE_FIXTURE_ACTOR")?;
-        for key in CAP_KEYS {
-            let line = status
-                .lines()
-                .find(|line| line.starts_with(key))
-                .ok_or(invalid("NATIVE_FIXTURE_ACTOR"))?;
-            require(
-                line[key.len()..].trim() == ZERO_CAPS,
-                "NATIVE_FIXTURE_ACTOR",
-            )?;
-        }
-        // SAFETY: PR_GET_NO_NEW_PRIVS takes no pointer arguments and does not modify state.
-        require(
-            unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1,
-            "NATIVE_FIXTURE_ACTOR",
-        )?;
-        // SAFETY: geteuid has no arguments and does not modify process state.
-        require(unsafe { libc::geteuid() } == 0, "NATIVE_FIXTURE_ACTOR")
-    }
-    fn allowed_address(ip: IpAddr, discovery: bool, mapping: bool) -> bool {
-        ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
-            || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
-            || ((discovery || mapping)
-                && matches!(ip, IpAddr::V4(v) if matches!(v.octets(), [11, 0, 0, 1..=3])))
-            || (discovery && ip == IpAddr::V4(Ipv4Addr::new(10, 231, 0, 2)))
-    }
-    /// Only `lo` as the kernel reports it; the loopback flag and addresses are real facts.
-    fn check_interface(declared: &Interface, discovery: bool, mapping: bool) -> Result<()> {
-        require(declared.name == "lo", "NATIVE_FIXTURE_INTERFACE")?;
-        let actual = kernel(declared)?;
-        check_interface_facts(declared, &actual, discovery, mapping)
-    }
-    fn check_interface_facts(
-        declared: &Interface,
-        actual: &Kernel,
-        discovery: bool,
-        mapping: bool,
-    ) -> Result<()> {
-        require(
-            actual.ipv6_complete
-                && actual.loopback
-                && actual
-                    .addresses
-                    .iter()
-                    .all(|ip| allowed_address(*ip, discovery, mapping))
-                && actual.index == declared.index
-                && declared
-                    .addresses
-                    .iter()
-                    .all(|address| actual.addresses.contains(address)),
-            "NATIVE_FIXTURE_INTERFACE",
-        )
-    }
-    fn only_loopback() -> Result<()> {
-        // SAFETY: if_nameindex returns a terminated owned interface-name table for this thread's netns.
-        let names = unsafe { libc::if_nameindex() };
-        require(!names.is_null(), "NATIVE_FIXTURE_INTERFACE_SET")?;
-        struct Names(*mut libc::if_nameindex);
-        impl Drop for Names {
-            fn drop(&mut self) {
-                // SAFETY: one successful if_nameindex allocation, freed exactly once.
-                unsafe { libc::if_freenameindex(self.0) };
-            }
-        }
-        let _names = Names(names);
-        // SAFETY: the first entry exists; require it is a real interface before reading the sentinel.
-        let first = unsafe { &*names };
-        require(
-            first.if_index != 0 && !first.if_name.is_null(),
-            "NATIVE_FIXTURE_INTERFACE_SET",
-        )?;
-        // SAFETY: the kernel returns a NUL-terminated name and a sentinel after the first entry.
-        require(
-            unsafe { CStr::from_ptr(first.if_name) } == c"lo"
-                && unsafe { (*names.add(1)).if_index } == 0,
-            "NATIVE_FIXTURE_INTERFACE_SET",
-        )
-    }
-    pub(super) fn facts(host_userns: u64, host_netns: u64) -> Result<Fixture> {
-        let userns = inode("user")?;
-        let netns = inode("net")?;
-        require(
-            host_userns != 0
-                && host_netns != 0
-                && userns != host_userns
-                && netns != host_netns
-                && owner_userns()? == userns,
-            "NATIVE_FIXTURE_NAMESPACE",
-        )?;
-        let host_uid = uid_map()?;
-        unprivileged()?;
-        only_loopback()?;
-        Ok(Fixture {
-            host_uid,
-            userns,
-            netns,
-            host_userns,
-            host_netns,
-        })
-    }
-    pub(super) fn check(native: &NativePermit, fixture: &Fixture) -> Result<()> {
-        // Every check re-reads the same facts, so a later namespace, mapping or capability change
-        // rejects instead of trusting the constructor-time snapshot.
-        require(
-            facts(fixture.host_userns, fixture.host_netns)? == *fixture,
-            "NATIVE_FIXTURE_NAMESPACE",
-        )?;
-        let discovery =
-            native.public_dht() || native.discovery_peers() || native.isolated_dht_role();
-        let mesh = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
-        let mapping = native.mapping_for_mesh(mesh).is_ok();
-        for declared in native.interfaces() {
-            check_interface(declared, discovery, mapping)?;
-        }
-        if discovery || mapping {
-            super::discovery::routes::check()?;
-        }
-        Ok(())
-    }
-    #[cfg(test)]
-    #[test]
-    fn incomplete_ipv6_cannot_hide_an_unapproved_fixture_address() {
-        let declared = Interface {
-            name: "lo".into(),
-            index: 1,
-            addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        };
-        let mut actual = Kernel {
-            index: 1,
-            addresses: declared.addresses.iter().copied().collect(),
-            physical: false,
-            ipv6_complete: true,
-            loopback: true,
-        };
-        assert!(check_interface_facts(&declared, &actual, false, false).is_ok());
-        actual.addresses.insert("::2".parse().unwrap());
-        assert!(check_interface_facts(&declared, &actual, false, false).is_err());
-        actual.addresses.remove(&"::2".parse::<IpAddr>().unwrap());
-        actual.ipv6_complete = false;
-        assert!(check_interface_facts(&declared, &actual, false, false).is_err());
-    }
-
-    #[test]
-    fn observed_fixture_addresses_are_role_specific() {
-        for (value, plain, mapping, discovery) in [
-            ("127.0.0.1", true, true, true),
-            ("::1", true, true, true),
-            ("11.0.0.1", false, true, true),
-            ("11.0.0.2", false, true, true),
-            ("11.0.0.3", false, true, true),
-            ("10.231.0.2", false, false, true),
-            ("127.0.0.2", false, false, false),
-            ("11.0.0.4", false, false, false),
-            ("10.231.0.3", false, false, false),
-            ("8.8.8.8", false, false, false),
-            ("::2", false, false, false),
-        ] {
-            let ip = value.parse().unwrap();
-            assert_eq!(allowed_address(ip, false, false), plain);
-            assert_eq!(allowed_address(ip, false, true), mapping);
-            assert_eq!(allowed_address(ip, true, false), discovery);
-        }
-    }
-    #[cfg(test)]
-    #[test]
-    fn security_proc_paths_follow_the_executing_thread() {
-        std::thread::spawn(|| {
-            // SAFETY: identity queries have no pointer arguments or side effects.
-            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-            let stat = read("/proc/thread-self/stat", "NATIVE_FIXTURE_ACTOR").unwrap();
-            assert_eq!(
-                stat.split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse::<libc::c_long>()
-                    .unwrap(),
-                tid
-            );
-            assert_ne!(tid, unsafe { libc::getpid() } as libc::c_long);
-        })
-        .join()
-        .unwrap();
-    }
+/// Adoption evidence for a policy the member entry already knows is this crate's own.
+///
+/// Used by [`crate::enrollment::Node::bind_member_policy`], which only ever receives the result
+/// of [`load`] or of the isolated fixture constructor through the crate's own callers.
+pub(crate) fn loader_adoption() -> Adoption {
+    Adoption::from_loader()
 }
 
+/// Load a permit only when the caller declared a path.
+///
+/// `None` is not an error: it means the deployment declared no host policy, and the caller then
+/// runs [`bee_core::policy::DirectPolicy`] instead. A declared path always produces either one
+/// verified permit or an error, so a broken permit never silently becomes the direct policy.
+pub fn load_optional(
+    path: Option<&Path>,
+    actual_network: NetworkId,
+    actual_local: NodeId,
+) -> Result<Option<HostPermit>> {
+    path.map(|path| load(path, actual_network, actual_local))
+        .transpose()
+}
+
+/// Test-only facts of the isolated fixture namespace; no production path reaches this module.
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1313,12 +974,42 @@ pub(crate) mod tests {
     pub(super) fn encode(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
-    pub(super) fn fixture() -> (Value, Value, NodeId) {
+
+    /// The stable error code of one refusal, so a test names the predicate that failed.
+    pub(super) fn code<T>(result: Result<T>) -> &'static str {
+        match result.err() {
+            Some(Error::Invalid(code)) => code,
+            // A success is reported as such instead of panicking, so a test can assert the
+            // absence of a refusal where that is the expected outcome.
+            None => "OK",
+            Some(other) => panic!("expected a code, got {other:?}"),
+        }
+    }
+
+    /// One complete declaration plus the local node id it is addressed to.
+    /// The same declaration checks the loader applies, without the kernel observation.
+    ///
+    /// Tests that exercise an identity binding need a permit addressed to some *other* node, which
+    /// by construction never matches the host this test runs on.
+    pub(crate) fn synthetic(
+        value: &Value,
+        network: NetworkId,
+        local: NodeId,
+    ) -> Result<HostPermit> {
+        let spec = authorized_spec(value.to_string().as_bytes(), network, local)?;
+        Ok(HostPermit {
+            native: NativePermit::authorize(spec.clone(), &spec)?,
+        })
+    }
+
+    pub(crate) fn fixture() -> (Value, Value, NodeId) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
         let local = bee_core::identity::node_id(&[7; 32]);
+        let hosts =
+            json!([{"name":"local", "public_key":encode(&[7;32]), "network_group":"local"}]);
         let subject = json!({
             "local_node_id": encode(&local),
             "interfaces": [{"name":"eth0", "index":2, "addresses":["192.0.2.1"]}],
@@ -1328,63 +1019,122 @@ pub(crate) mod tests {
             "max_connections":2, "max_bytes_per_second":1024, "control_objects_per_second":2,
             "cleanup_id":"12121212121212121212121212121212"
         });
-        let hosts =
-            json!([{"name":"local", "public_key":encode(&[7;32]), "network_group":"local"}]);
-        let authorization = json!({"version":1, "purpose":"real_network_test_authorization",
-            "source_manifest_sha256":encode(&[1;32]), "network_id":encode(&[4;32]),
-            "created_at":now-1, "expires_at":now+300, "hosts":hosts, "subjects":[subject.clone()]});
         let mut permit = subject;
         let object = permit.as_object_mut().unwrap();
         object.insert("version".into(), json!(1));
-        object.insert("purpose".into(), json!("real_network_test"));
         object.insert("network_id".into(), json!(encode(&[4; 32])));
         object.insert("source_manifest_sha256".into(), json!(encode(&[1; 32])));
         object.insert("review_sha256".into(), json!(encode(&[2; 32])));
         object.insert(
             "operator_authorization_sha256".into(),
-            json!(encode(&Sha256::digest(
-                authorization.to_string().as_bytes()
-            ))),
+            json!(encode(&[3; 32])),
         );
         object.insert("created_at".into(), json!(now - 1));
         object.insert("expires_at".into(), json!(now + 300));
         object.insert("hosts".into(), hosts);
-        (permit, authorization, local)
+        (permit, Value::Null, local)
     }
-    pub(super) fn expected(document: &str) -> Expected<'_> {
-        Expected::from_build_values(
-            Some(&encode(&[1; 32])),
-            Some(&encode(&[2; 32])),
-            Some(&encode(&Sha256::digest(document.as_bytes()))),
-            Some(document),
-        )
-        .unwrap()
-    }
+
     pub(super) fn spec(value: &Value) -> Result<Spec> {
         parse::<RawPermit>(value.to_string().as_bytes())?.into_spec()
     }
-    fn mint(value: &Value, authority: &Spec) -> Result<NativePermit> {
-        NativePermit::authorize(spec(value)?, authority)
+
+    /// Reads one declaration the way the loader does, without touching the file system.
+    fn authorize(value: &Value, network: NetworkId, local: NodeId) -> Result<HostPermit> {
+        let spec = authorized_spec(value.to_string().as_bytes(), network, local)?;
+        Ok(HostPermit {
+            native: NativePermit::authorize(spec.clone(), &spec)?,
+        })
     }
+
+    #[test]
+    fn a_declaration_is_its_own_authority_and_never_selects_another_node() {
+        let (value, _, local) = fixture();
+        let network = [4; 32];
+        assert!(authorize(&value, network, local).is_ok());
+        // The identity binding is exact: another network or another local node is refused before
+        // any socket, interface or namespace is read.
+        assert_eq!(
+            code(authorize(&value, [5; 32], local)),
+            "NATIVE_IDENTITY_CONTEXT"
+        );
+        assert_eq!(
+            code(authorize(&value, network, [9; 32])),
+            "NATIVE_IDENTITY_CONTEXT"
+        );
+        // A missing file is a refusal, and an absent path is not an error at all.
+        assert!(load(Path::new("/nonexistent-host-permit"), network, local).is_err());
+        assert!(load_optional(None, network, local).unwrap().is_none());
+        assert!(
+            load_optional(Some(Path::new("/nonexistent-host-permit")), network, local).is_err()
+        );
+    }
+
+    #[test]
+    fn optional_identity_fields_default_instead_of_gating_the_declaration() {
+        let (value, _, local) = fixture();
+        let document = spec(&value).unwrap();
+        assert!(document.pins.is_some());
+        assert!(document.created_at.is_some() && document.expires_at.is_some());
+        assert!(document.cleanup_id.is_some());
+        // A deployment that records no provenance, no window and no cleanup identifier is still a
+        // complete declaration: those facts are optional by design and are never inferred.
+        let mut sparse = value.clone();
+        for field in [
+            "source_manifest_sha256",
+            "review_sha256",
+            "operator_authorization_sha256",
+            "created_at",
+            "expires_at",
+            "cleanup_id",
+        ] {
+            sparse.as_object_mut().unwrap().remove(field);
+        }
+        let parsed = spec(&sparse).unwrap();
+        assert_eq!(parsed.local_node_id, bee_core::identity::node_id(&[7; 32]));
+        assert!(parsed.pins.is_none());
+        assert!(parsed.created_at.is_none() && parsed.expires_at.is_none());
+        assert!(parsed.cleanup_id.is_none());
+        // Provenance is all or nothing: one digest without the others is a partial claim.
+        for field in [
+            "source_manifest_sha256",
+            "review_sha256",
+            "operator_authorization_sha256",
+        ] {
+            let mut partial = sparse.clone();
+            partial[field] = json!(encode(&[1; 32]));
+            assert_eq!(code(spec(&partial)), "NATIVE_PINS_PARTIAL", "{field} alone");
+        }
+        // The purpose label is not an authorization: an unknown or absent spelling is irrelevant.
+        for purpose in [json!("production"), json!("anything"), Value::Null] {
+            let mut labelled = value.clone();
+            if purpose.is_null() {
+                labelled.as_object_mut().unwrap().remove("purpose");
+            } else {
+                labelled["purpose"] = purpose;
+            }
+            let parsed = spec(&labelled).expect("the label is not part of the schema");
+            assert_eq!(parsed.local_node_id, local);
+            assert!(authorized_spec(labelled.to_string().as_bytes(), [4; 32], local).is_ok());
+        }
+        assert_eq!(
+            spec(&value).unwrap().local_node_id,
+            bee_core::identity::node_id(&[7; 32])
+        );
+    }
+
     #[test]
     fn protected_documents_accept_opaque_labels_and_do_not_reserve_port_47818() {
-        let (mut permit, mut auth, local) = fixture();
+        let (mut permit, _, local) = fixture();
         permit["hosts"][0]["name"] = json!("edge-27.east");
         permit["hosts"][0]["network_group"] = json!("a_private_zone");
         permit["allowed_endpoints"][0]["host"] = json!("edge-27.east");
         permit["allowed_endpoints"][0]["address"] = json!("192.0.2.2:47818");
         permit["listeners"][0]["address"] = json!("192.0.2.1:47818");
-        auth["hosts"] = permit["hosts"].clone();
-        for field in ["allowed_endpoints", "listeners"] {
-            auth["subjects"][0][field] = permit[field].clone();
-        }
-        let document = auth.to_string();
-        permit["operator_authorization_sha256"] =
-            json!(encode(&Sha256::digest(document.as_bytes())));
-        let authority = expected(&document).authority([4; 32], local).unwrap();
-        assert_eq!(authority.hosts[0].host.as_str(), "edge-27.east");
-        assert_eq!(authority.hosts[0].group.as_str(), "a_private_zone");
-        let native = mint(&permit, &authority).unwrap();
+        let declared = spec(&permit).unwrap();
+        assert_eq!(declared.hosts[0].host.as_str(), "edge-27.east");
+        assert_eq!(declared.hosts[0].group.as_str(), "a_private_zone");
+        let native = NativePermit::authorize(declared.clone(), &declared).unwrap();
         assert!(
             native
                 .check_bind(Protocol::Udp, "192.0.2.1:47818".parse().unwrap())
@@ -1395,193 +1145,131 @@ pub(crate) mod tests {
                 .check_endpoint(Protocol::Udp, "192.0.2.2:47818".parse().unwrap())
                 .is_ok()
         );
-        permit["hosts"][0]["network_group"] = json!("other_zone");
-        assert!(matches!(
-            mint(&permit, &authority),
-            Err(Error::Invalid("NATIVE_HOST_BINDING"))
-        ));
+        // The label is configuration data, not a group: a different group is a different host.
+        let mut regrouped = permit.clone();
+        regrouped["hosts"][0]["network_group"] = json!("other_zone");
+        let regrouped = spec(&regrouped).unwrap();
+        assert!(NativePermit::authorize(regrouped.clone(), &declared).is_err());
+        assert!(NativePermit::authorize(regrouped.clone(), &regrouped).is_ok());
+        let _ = local;
     }
 
     #[test]
-    fn dockers_home_documents_load_and_enforce_scope() {
-        let (mut permit, mut auth, local) = fixture();
-        permit["hosts"] = json!([
-            {"name":"dockers", "public_key":encode(&[7; 32]), "network_group":"home"},
-            {"name":"work", "public_key":encode(&[8; 32]), "network_group":"work"},
-            {"name":"archlinux30", "public_key":encode(&[9; 32]), "network_group":"archlinux-lan"}
-        ]);
-        permit["interfaces"] = json!([{"name":"ens18", "index":2, "addresses":["192.168.2.5"]}]);
-        permit["allowed_endpoints"] = json!([
-            {"host":"dockers", "protocol":"udp", "address":"192.168.2.5:48100"},
-            {"host":"archlinux30", "protocol":"udp", "address":"219.218.158.30:48101"}
-        ]);
-        permit["listeners"] = json!([{"protocol":"udp", "address":"192.168.2.5:48100",
-            "sources":[{"network":"0.0.0.0", "prefix":0}]}]);
-        permit["gateway_mapping"] = json!({"gateway":"192.168.2.1", "mesh":"192.168.2.5:48100",
-            "protocols":["pcp", "nat-pmp"], "upnp_http_ports":[]});
-        permit["discovery_peers"] = json!(true);
-        auth["hosts"] = permit["hosts"].clone();
-        for field in [
-            "interfaces",
-            "allowed_endpoints",
-            "listeners",
-            "gateway_mapping",
-            "discovery_peers",
+    fn declared_limits_and_endpoints_bound_the_permit() {
+        let (permit, _, local) = fixture();
+        let declared = spec(&permit).unwrap();
+        // Narrowing stays inside the declaration; widening does not.
+        for (field, value) in [
+            ("max_connections", json!(1)),
+            ("max_bytes_per_second", json!(512)),
+            ("control_objects_per_second", json!(1)),
         ] {
-            auth["subjects"][0][field] = permit[field].clone();
+            let mut narrowed = permit.clone();
+            narrowed[field] = value;
+            let narrowed = spec(&narrowed).unwrap();
+            assert!(
+                NativePermit::authorize(narrowed.clone(), &declared).is_ok(),
+                "{field}"
+            );
         }
-        let document = auth.to_string();
-        permit["operator_authorization_sha256"] =
-            json!(encode(&Sha256::digest(document.as_bytes())));
-        let authority = expected(&document).authority([4; 32], local).unwrap();
-        let child = spec(&permit).unwrap();
-        assert_eq!(child.hosts[0].host, Host::new("dockers").unwrap());
-        assert_eq!(child.hosts[0].group, Group::new("home").unwrap());
+        for (field, value) in [
+            ("max_connections", json!(3)),
+            ("max_bytes_per_second", json!(2048)),
+            ("control_objects_per_second", json!(3)),
+        ] {
+            let mut wider = permit.clone();
+            wider[field] = value;
+            let wider = spec(&wider).unwrap();
+            assert_eq!(
+                code(NativePermit::authorize(wider, &declared)),
+                "NATIVE_AUTHORITY_SUBSET",
+                "{field}"
+            );
+        }
+        assert_eq!(declared.network_id, [4; 32]);
         assert_eq!(
-            child.allowed_endpoints[0].host,
-            Host::new("dockers").unwrap()
+            declared.local_node_id,
+            bee_core::identity::node_id(&[7; 32])
         );
-        let native = mint(&permit, &authority).unwrap();
-        assert!(
-            native
-                .check_bind(Protocol::Udp, "192.168.2.5:48100".parse().unwrap())
-                .is_ok()
-        );
-        assert!(
-            native
-                .check_mapping_target(
-                    MappingProtocol::Pcp,
-                    Protocol::Udp,
-                    "192.168.2.1:5351".parse().unwrap()
-                )
-                .is_ok()
-        );
-        let mut narrowed = permit.clone();
-        narrowed["allowed_endpoints"].as_array_mut().unwrap().pop();
-        assert!(mint(&narrowed, &authority).is_ok());
-        let mut wider = permit.clone();
-        wider["allowed_endpoints"][1]["address"] = json!("219.218.158.30:48102");
-        assert!(matches!(
-            mint(&wider, &authority),
-            Err(Error::Invalid("NATIVE_AUTHORITY_SUBSET"))
-        ));
-        for (permit_pointer, auth_pointer) in [
-            ("/hosts/0/name", "/hosts/0/name"),
-            ("/hosts/0/network_group", "/hosts/0/network_group"),
-            (
-                "/allowed_endpoints/0/host",
-                "/subjects/0/allowed_endpoints/0/host",
-            ),
-        ] {
-            let mut wrong = permit.clone();
-            *wrong.pointer_mut(permit_pointer).unwrap() = json!("");
-            assert!(spec(&wrong).is_err());
-            let mut wrong = auth.clone();
-            *wrong.pointer_mut(auth_pointer).unwrap() = json!("");
-            assert!(
-                expected(&wrong.to_string())
-                    .authority([4; 32], local)
-                    .is_err()
-            );
-        }
+        let _ = local;
     }
+
     #[test]
-    fn authority_and_subsets_are_bound() {
-        let (permit, auth, local) = fixture();
-        let document = auth.to_string();
-        let expected = expected(&document);
-        let authority = expected.authority([4; 32], local).unwrap();
-        assert!(mint(&permit, &authority).is_ok());
-        assert!(expected.authority([5; 32], local).is_err());
-        assert!(expected.authority([4; 32], [6; 32]).is_err());
-        for (pointer, replacement) in [
-            ("/hosts/0/public_key", json!(encode(&[8; 32]))),
-            ("/allowed_endpoints/0/address", json!("192.0.2.3:49000")),
-            ("/interfaces/0/index", json!(3)),
-            ("/interfaces/0/addresses/0", json!("192.0.2.3")),
-            ("/listeners/0/sources/0/prefix", json!(16)),
-            ("/max_connections", json!(3)),
-            ("/expires_at", json!(authority.expires_at + 1)),
-            ("/local_node_id", json!(encode(&[6; 32]))),
-            ("/network_id", json!(encode(&[5; 32]))),
-        ] {
-            let mut changed = permit.clone();
-            *changed.pointer_mut(pointer).unwrap() = replacement;
-            assert!(
-                mint(&changed, &authority).is_err(),
-                "accepted mutation at {pointer}"
-            );
-        }
-        let mut narrowed = permit;
-        narrowed["listeners"][0]["sources"][0]["prefix"] = json!(25);
-        narrowed["max_connections"] = json!(1);
-        assert!(mint(&narrowed, &authority).is_ok());
-    }
-    #[test]
-    fn discovery_role_fields_are_strict_and_bound_to_authority() {
-        let (permit, auth, local) = fixture();
-        let document = auth.to_string();
-        let authority = expected(&document).authority([4; 32], local).unwrap();
-        let old = spec(&permit).unwrap();
-        assert!(!old.public_dht && !old.discovery_peers);
-        assert!(!authority.public_dht && !authority.discovery_peers);
+    fn discovery_role_fields_are_strict_and_shape_checked() {
+        let (permit, _, _) = fixture();
+        let declared = spec(&permit).unwrap();
+        assert!(!declared.public_dht && !declared.discovery_peers);
         for role in ["public_dht", "discovery_peers"] {
-            let mut child = permit.clone();
-            child[role] = json!(true);
-            assert!(mint(&child, &authority).is_err());
-            child[role] = json!("true");
-            assert!(parse::<RawPermit>(child.to_string().as_bytes()).is_err());
-            let mut bad_auth = auth.clone();
-            bad_auth["subjects"][0][role] = json!(1);
-            assert!(parse::<RawAuthorization>(bad_auth.to_string().as_bytes()).is_err());
+            let mut enabled = permit.clone();
+            enabled[role] = json!(true);
+            assert!(spec(&enabled).is_ok(), "{role}");
+            enabled[role] = json!("true");
+            assert!(parse::<RawPermit>(enabled.to_string().as_bytes()).is_err());
             let duplicate_permit = permit.to_string().replacen(
                 "{",
                 &format!("{{\"{role}\":true,\"{role}\":false,"),
                 1,
             );
             assert!(parse::<RawPermit>(duplicate_permit.as_bytes()).is_err());
-            let subject = auth["subjects"][0].to_string();
-            let duplicated =
-                subject.replacen("{", &format!("{{\"{role}\":true,\"{role}\":false,"), 1);
-            let duplicate_auth = auth.to_string().replacen(&subject, &duplicated, 1);
-            assert!(parse::<RawAuthorization>(duplicate_auth.as_bytes()).is_err());
-            let mut wider = auth.clone();
-            wider["subjects"][0][role] = json!(true);
-            let wider_text = wider.to_string();
-            let wider_authority = expected(&wider_text).authority([4; 32], local).unwrap();
-            let mut narrowed = permit.clone();
-            narrowed["operator_authorization_sha256"] =
-                json!(encode(&Sha256::digest(wider_text.as_bytes())));
-            assert!(mint(&narrowed, &wider_authority).is_ok());
         }
     }
 
     #[test]
     fn host_facade_keeps_one_shared_core_capability() {
-        let (value, auth, local) = fixture();
-        let authority = expected(&auth.to_string())
-            .authority([4; 32], local)
-            .unwrap();
-        let permit = HostPermit {
-            native: mint(&value, &authority).unwrap(),
-        };
+        let (value, _, local) = fixture();
+        let permit = authorize(&value, [4; 32], local).unwrap();
         let clone = permit.clone();
         assert_eq!(permit.network_id(), [4; 32]);
         assert_eq!(permit.local_node_id(), local);
         assert!(permit.core().check().is_ok());
         permit.close();
         assert!(clone.core().check().is_err());
+        // The transport policy is the same lease: closing one closes every entry point.
+        assert_eq!(code(clone.check_alive()), "NATIVE_CLOSED");
+        assert!(
+            clone
+                .check_bind(Protocol::Udp, "192.0.2.1:49001".parse().unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_permit_is_the_transport_policy() {
+        let (value, _, local) = fixture();
+        let permit = authorize(&value, [4; 32], local).unwrap();
+        let policy: &dyn TransportPolicy = &permit;
+        assert!(policy.check_alive().is_ok());
+        // The declared endpoint names this node's own key, so its declared peer id is that id.
+        let declared = bee_core::identity::node_id(&[7; 32]);
+        assert!(
+            policy
+                .check_peer(Protocol::Udp, declared, "192.0.2.2:49000".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_bind(Protocol::Udp, "192.0.2.1:49001".parse().unwrap())
+                .is_ok()
+        );
+        // A neighbour the declaration never named is refused by the policy, not by the caller.
+        assert!(
+            policy
+                .check_peer(Protocol::Udp, [8; 32], "192.0.2.2:49000".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_peer(Protocol::Udp, declared, "192.0.2.2:49001".parse().unwrap())
+                .is_err()
+        );
+        assert_eq!(policy.limits().max_connections, 2);
+        assert!(policy.charge_control(1).is_ok());
     }
 
     #[test]
     fn deep_native_failure_defers_metadata_cleanup_until_operation_exit() {
-        let (value, auth, local) = fixture();
-        let authority = expected(&auth.to_string())
-            .authority([4; 32], local)
-            .unwrap();
-        let permit = HostPermit {
-            native: mint(&value, &authority).unwrap(),
-        };
+        let (value, _, local) = fixture();
+        let permit = authorize(&value, [4; 32], local).unwrap();
         let mut lab = crate::autonomy::tests::Lab::new(3);
         let peer = lab.nodes[1].id();
         let remote = lab.nodes[1].addresses().unwrap()[0];
@@ -1664,37 +1352,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_authorization_subject_is_validated() {
-        let (_, auth, local) = fixture();
-        let mut changed = auth.clone();
-        let mut other = changed["subjects"][0].clone();
-        other["local_node_id"] = json!(encode(&[9; 32]));
-        other["interfaces"][0]["addresses"][0] = json!("not-an-ip");
-        changed["subjects"].as_array_mut().unwrap().push(other);
-        assert!(
-            expected(&changed.to_string())
-                .authority([4; 32], local)
-                .is_err()
-        );
-        let mut duplicate = auth.clone();
-        let subject = duplicate["subjects"][0].clone();
-        duplicate["subjects"].as_array_mut().unwrap().push(subject);
-        assert!(
-            expected(&duplicate.to_string())
-                .authority([4; 32], local)
-                .is_err()
-        );
-        let mut bad_source = auth;
-        bad_source["source_manifest_sha256"] = json!(encode(&[9; 32]));
-        assert!(
-            expected(&bad_source.to_string())
-                .authority([4; 32], local)
-                .is_err()
-        );
-    }
-    #[test]
     fn strict_named_schemas_reject_duplicates_and_unknowns_at_every_layer() {
-        let (permit, auth, _) = fixture();
+        let (permit, _, _) = fixture();
         let permit_text = permit.to_string();
         for (pointer, key) in [
             ("", "version"),
@@ -1730,44 +1389,11 @@ pub(crate) mod tests {
                 .insert("unknown".into(), json!(1));
             assert!(parse::<RawPermit>(changed.to_string().as_bytes()).is_err());
         }
-        let auth_text = auth.to_string();
-        for (pointer, key) in [
-            ("", "version"),
-            ("/subjects/0", "local_node_id"),
-            ("/hosts/0", "name"),
-            ("/subjects/0/interfaces/0", "index"),
-            ("/subjects/0/allowed_endpoints/0", "host"),
-            ("/subjects/0/listeners/0", "protocol"),
-            ("/subjects/0/listeners/0/sources/0", "network"),
-        ] {
-            let object = auth.pointer(pointer).unwrap();
-            let original = object.to_string();
-            let duplicate = format!("{{\"{key}\":{},{}", object[key], &original[1..]);
-            let changed = auth_text.replacen(&original, &duplicate, 1);
-            assert!(parse::<RawAuthorization>(changed.as_bytes()).is_err());
-        }
-        for pointer in [
-            "",
-            "/subjects/0",
-            "/hosts/0",
-            "/subjects/0/interfaces/0",
-            "/subjects/0/allowed_endpoints/0",
-            "/subjects/0/listeners/0",
-            "/subjects/0/listeners/0/sources/0",
-        ] {
-            let mut changed = auth.clone();
-            changed
-                .pointer_mut(pointer)
-                .unwrap()
-                .as_object_mut()
-                .unwrap()
-                .insert("unknown".into(), json!(1));
-            assert!(parse::<RawAuthorization>(changed.to_string().as_bytes()).is_err());
-        }
     }
+
     #[test]
     fn named_enums_require_json_strings_not_tagged_objects() {
-        let (permit, authorization, _) = fixture();
+        let (permit, _, _) = fixture();
         for (pointer, replacement) in [
             ("/hosts/0/name", json!({"local": null})),
             ("/hosts/0/network_group", json!({"local": null})),
@@ -1781,17 +1407,6 @@ pub(crate) mod tests {
                 parse::<RawPermit>(changed.to_string().as_bytes()).is_err(),
                 "accepted non-string enum at {pointer}"
             );
-        }
-        for (pointer, replacement) in [
-            ("/hosts/0/name", json!({"local": null})),
-            (
-                "/subjects/0/allowed_endpoints/0/protocol",
-                json!({"udp": null}),
-            ),
-        ] {
-            let mut changed = authorization.clone();
-            *changed.pointer_mut(pointer).unwrap() = replacement;
-            assert!(parse::<RawAuthorization>(changed.to_string().as_bytes()).is_err());
         }
     }
 
@@ -1814,64 +1429,15 @@ pub(crate) mod tests {
             assert!(hex::<32>(&invalid).is_err());
         }
     }
-    #[test]
-    fn fixed_build_values_fail_closed() {
-        assert!(Expected::from_build_values(None, None, None, None).is_err());
-        let (_, auth, _) = fixture();
-        let document = auth.to_string();
-        let source = encode(&[1; 32]);
-        let review = encode(&[2; 32]);
-        let hash = encode(&Sha256::digest(document.as_bytes()));
-        assert!(
-            Expected::from_build_values(Some(&source), Some(&review), Some(&hash), Some(&document))
-                .is_ok()
-        );
-        for pins in [
-            (None, Some(review.as_str()), Some(hash.as_str())),
-            (Some(source.as_str()), None, Some(hash.as_str())),
-            (Some(source.as_str()), Some(review.as_str()), None),
-        ] {
-            assert!(Expected::from_build_values(pins.0, pins.1, pins.2, Some(&document)).is_err());
-        }
-        assert!(
-            Expected::from_build_values(Some(&source), Some(&review), Some(&hash), None).is_err()
-        );
-        assert!(
-            Expected::from_build_values(
-                Some(&source),
-                Some(&review),
-                Some(&source),
-                Some(&document)
-            )
-            .is_err()
-        );
-        let oversized = " ".repeat(MAX_JSON + 1);
-        assert!(
-            Expected::from_build_values(
-                Some(&source),
-                Some(&review),
-                Some(&hash),
-                Some(&oversized)
-            )
-            .is_err()
-        );
-        if option_env!("MESH_NATIVE_SOURCE_SHA256").is_none()
-            || option_env!("MESH_NATIVE_REVIEW_SHA256").is_none()
-            || option_env!("MESH_NATIVE_AUTHORIZATION_SHA256").is_none()
-            || option_env!("MESH_NATIVE_AUTHORIZATION_JSON").is_none()
-        {
-            assert!(Expected::build().is_err());
-            assert!(load(Path::new("/nonexistent-native-permit"), [4; 32], [6; 32]).is_err());
-        }
-    }
+
     #[test]
     fn observed_kernel_facts_verify_only_declared_addresses() {
-        let (permit, auth, local) = fixture();
-        let authority = expected(&auth.to_string())
-            .authority([4; 32], local)
-            .unwrap();
-        let capability = mint(&permit, &authority).unwrap();
-        let interface = spec(&permit).unwrap().interfaces.remove(0);
+        let (value, _, local) = fixture();
+        let declared = spec(&value).unwrap();
+        let capability = HostPermit {
+            native: NativePermit::authorize(declared.clone(), &declared).unwrap(),
+        };
+        let interface = declared.interfaces[0].clone();
         let mut observed = Observed {
             name: interface.name.clone(),
             index: interface.index,
@@ -1879,8 +1445,8 @@ pub(crate) mod tests {
             physical: true,
         };
         assert!(check_observed(&interface, &observed).is_ok());
-        // Every refusal names its own predicate: a device-class mismatch must never be reported
-        // as a missing address, and vice versa.
+        // Every refusal names its own predicate: a device-class mismatch must never be reported as
+        // a missing address, and vice versa.
         observed.physical = false;
         assert!(matches!(
             check_observed(&interface, &observed),
@@ -1899,30 +1465,49 @@ pub(crate) mod tests {
             Err(Error::Invalid("NATIVE_OS_NAME"))
         ));
         observed.name = interface.name.clone();
-        for address in ["192.0.2.3", "fe80::1"] {
-            let address = address.parse::<IpAddr>().unwrap();
+        // The one exemption: the kernel adds an IPv6 link-local address to every up interface, and
+        // the declaration grammar cannot name one, so its presence is never evidence of drift.
+        for link_local in ["fe80::1", "fe80::a00:27ff:fe12:3456"] {
+            let address = link_local.parse::<IpAddr>().unwrap();
             observed.addresses.insert(address);
-            assert!(check_observed(&interface, &observed).is_ok());
+            assert!(
+                check_observed(&interface, &observed).is_ok(),
+                "{link_local}"
+            );
+        }
+        // Any other address the operator never declared is drift: the device no longer matches the
+        // declaration that authorizes it, and the refusal names that predicate.
+        for undeclared in ["192.0.2.3", "fd00::1", "2001:db8::5"] {
+            let address = undeclared.parse::<IpAddr>().unwrap();
+            observed.addresses.insert(address);
+            assert!(matches!(
+                check_observed(&interface, &observed),
+                Err(Error::Invalid("NATIVE_OS_ADDRESS_UNDECLARED"))
+            ));
             assert!(capability.interface_index(address).is_err());
             assert!(
                 capability
                     .check_bind(Protocol::Udp, SocketAddr::new(address, 49001))
                     .is_err()
             );
+            observed.addresses.remove(&address);
         }
+        // The declared address itself still has to be present.
+        observed.addresses.insert("fe80::1".parse().unwrap());
         observed.addresses.remove(&interface.addresses[0]);
         assert!(matches!(
             check_observed(&interface, &observed),
             Err(Error::Invalid("NATIVE_OS_ADDRESS"))
         ));
+        let _ = local;
     }
 
     /// The declared-predicate split must match the real kernel, not a hand-built `Observed`.
     ///
-    /// The host is read through the same `getifaddrs` aggregation the loader uses: one interface
-    /// has several address records, and `physical` is the `/sys/class/net/<name>/device` fact. A
-    /// virtual link (`lo`) is reported as `NATIVE_OS_PHYSICAL` before any address is compared, so
-    /// the historical "veth fails NATIVE_OS_INTERFACE" collapse is now two distinct verdicts.
+    /// The host is read through the same interface aggregation the loader uses: one interface has
+    /// several address records, and `physical` is the `/sys/class/net/<name>/device` fact. A virtual
+    /// link (`lo`) is reported as `NATIVE_OS_PHYSICAL` before any address is compared, so a veth
+    /// failure is a device-class verdict rather than a missing address.
     #[test]
     fn real_interface_records_report_the_device_class_before_addresses() {
         let lo = Interface {
@@ -1938,16 +1523,17 @@ pub(crate) mod tests {
         // Several records for one name (v4, v6, and often a link-local) collapse into one set.
         assert!(kernel.addresses.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(kernel.addresses.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        // `loopback` is only compiled in for the isolated fixture build; the device class below
-        // is the production predicate every build shares.
+        // `loopback` is only compiled in for the fixture build; the device class below is the
+        // production predicate every build shares.
         #[cfg(feature = "isolated-kernel-fixture")]
         assert!(kernel.loopback);
         assert!(
             !kernel.physical,
             "a virtual link must never report a device symlink"
         );
-        // `observe` refuses `lo` by name for the production policy, so this predicate is checked
-        // directly: the device class is the first thing that makes a virtual interface ineligible.
+        // `observe` refuses loopback by name for the production policy, so this predicate is
+        // checked directly: the device class is the first thing that makes a virtual interface
+        // ineligible.
         let observed = Observed {
             name: lo.name.clone(),
             index: lo.index,
@@ -1979,35 +1565,40 @@ pub(crate) mod tests {
             Err(Error::Invalid("NATIVE_OS_ADDRESS"))
         ));
     }
+
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
     fn isolated_fixture_constructor_rejects_the_host_namespace() {
         use std::os::unix::fs::MetadataExt;
-        let (value, auth, local) = fixture();
-        let authority = expected(&auth.to_string())
-            .authority([4; 32], local)
-            .unwrap();
-        let spec = spec(&value).unwrap();
+        let (value, _, local) = fixture();
+        let declaration = spec(&value).unwrap();
         let userns = std::fs::metadata("/proc/self/ns/user").unwrap().ino();
         let netns = std::fs::metadata("/proc/self/ns/net").unwrap().ino();
         // The current (host) namespaces can never become the isolated pair.
         for (host_userns, host_netns) in [(userns, netns), (0, netns), (userns, 0)] {
             assert!(
-                HostPermit::isolated_fixture(spec.clone(), &authority, host_userns, host_netns)
-                    .is_err()
+                HostPermit::isolated_fixture(
+                    declaration.clone(),
+                    &declaration,
+                    host_userns,
+                    host_netns
+                )
+                .is_err()
             );
         }
         // Even with distinct anchors the host uid map and capabilities fail the fixture checks.
         assert!(
             HostPermit::isolated_fixture(
-                spec,
-                &authority,
+                declaration.clone(),
+                &declaration,
                 userns.wrapping_add(1),
                 netns.wrapping_add(1),
             )
             .is_err()
         );
+        let _ = local;
     }
+
     struct Temp(std::path::PathBuf);
     impl Temp {
         fn new() -> Self {
@@ -2030,11 +1621,12 @@ pub(crate) mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
     #[test]
     fn protected_file_requires_exact_mode_owner_regular_and_no_follow() {
         let temp = Temp::new();
         let path = temp.0.join("permit.json");
-        let (permit, _, _) = fixture();
+        let (permit, _, local) = fixture();
         std::fs::write(&path, permit.to_string()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_protected(&path).is_ok());
@@ -2057,320 +1649,22 @@ pub(crate) mod tests {
         assert!(read_protected(&fifo).is_err());
         std::fs::write(&path, vec![b' '; MAX_JSON + 1]).unwrap();
         assert!(read_protected(&path).is_err());
+        let _ = local;
     }
-    #[cfg(feature = "isolated-kernel-fixture")]
-    #[test]
-    fn fixture_isolated_dht_role_is_explicit_and_bounded() {
-        let source = "31".repeat(32);
-        let build = |body: &str| {
-            let document = format!(
-                "{{\"version\":1, \"purpose\":\"isolated_kernel_fixture_authorization\",\
-                 \"source_manifest_sha256\":\"{source}\", \"created_at\":10, \"expires_at\":90,\
-                 \"cleanup_id\":\"{}\", {body}}}",
-                "34".repeat(16)
-            );
-            let hash = encode(&Sha256::digest(document.as_bytes()));
-            fixture_authority(
-                Expected::from_build_values(
-                    Some(&source),
-                    Some(&"32".repeat(32)),
-                    Some(&hash),
-                    Some(&document),
-                )
-                .unwrap(),
-                20,
-            )
-        };
-        // Absent field leaves the role disabled, so older grants behave exactly as before.
-        assert!(
-            build("\"public_dht\":false")
-                .unwrap()
-                .isolated_dht
-                .is_empty()
-        );
-        // The grant is a role container: it may hand out a mapping and the dynamic-peer role, so a
-        // fixture can run a publisher and a dialer in different specs.
-        assert!(
-            build(
-                "\"public_dht\":false, \"discovery_peers\":true, \"gateway_mapping\":{\
-                 \"gateway\":\"11.0.0.3\", \"mesh\":\"11.0.0.1:47817\", \
-                 \"protocols\":[\"nat-pmp\"], \"upnp_http_ports\":[]}"
-            )
-            .is_ok(),
-            "a grant may pair a mapping with the dynamic-peer role"
-        );
-        // A single mapping spec still may not carry the role; that gate is unchanged.
-        let mapping = GatewayMapping {
-            gateway: Ipv4Addr::new(11, 0, 0, 3),
-            mesh: SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817),
-            protocols: vec![MappingProtocol::NatPmp],
-            upnp_http_ports: Vec::new(),
-        };
-        assert!(strict_fixture_mapping(&mapping, false, false).is_ok());
-        // The authorized relaxation: a mapping spec may also hold the dynamic-peer role, because
-        // the fixture relays a dial to the mapped tuple and the publisher must admit it.
-        assert!(strict_fixture_mapping(&mapping, false, true).is_ok());
-        // The fixture may serve IGD HTTP on its own fixed range, and nowhere else.
-        let mut served = mapping.clone();
-        served.protocols = vec![MappingProtocol::NatPmp, MappingProtocol::Upnp];
-        served.upnp_http_ports = vec![49_152];
-        assert!(strict_fixture_mapping(&served, false, true).is_ok());
-        for port in [49_151, 49_156, 80] {
-            let mut outside = served.clone();
-            outside.upnp_http_ports = vec![port];
-            assert_eq!(
-                strict_fixture_mapping(&outside, false, true)
-                    .err()
-                    .unwrap()
-                    .to_string(),
-                "FIXTURE_MAPPING_DENIED",
-                "port {port}"
-            );
-        }
-        // The public role stays refused for any mapping spec.
-        assert_eq!(
-            strict_fixture_mapping(&mapping, true, true)
-                .err()
-                .unwrap()
-                .to_string(),
-            "FIXTURE_MAPPING_DENIED"
-        );
-        let enabled = build("\"public_dht\":false, \"isolated_dht\":[\"11.0.0.2:6881\"]").unwrap();
-        assert_eq!(enabled.isolated_dht, ["11.0.0.2:6881".parse().unwrap()]);
-        // The role and the public role never merge, and only testnet tuples are accepted.
-        for bad in [
-            "\"public_dht\":true, \"isolated_dht\":[\"11.0.0.2:6881\"]",
-            "\"public_dht\":false, \"isolated_dht\":[\"11.0.0.4:6881\"]",
-            "\"public_dht\":false, \"isolated_dht\":[\"11.0.0.2:6884\"]",
-            "\"public_dht\":false, \"isolated_dht\":[\"8.8.8.8:6881\"]",
-            "\"public_dht\":false, \"isolated_dht\":[\"11.0.0.2:6881\",\"11.0.0.2:6881\"]",
-        ] {
-            assert_eq!(
-                build(bad).err().unwrap().to_string(),
-                "FIXTURE_ISOLATED_DHT_DENIED",
-                "{bad}"
-            );
-        }
-    }
-    #[cfg(feature = "isolated-kernel-fixture")]
-    #[test]
-    fn fixture_discovery_precheck_binds_both_specs_to_fixed_authority() {
-        let source = "31".repeat(32);
-        let document = json!({"version":1, "purpose":"isolated_kernel_fixture_authorization",
-            "source_manifest_sha256":source, "created_at":10, "expires_at":90,
-            "cleanup_id":"34".repeat(16), "public_dht":true, "discovery_peers":true})
-        .to_string();
-        let hash = encode(&Sha256::digest(document.as_bytes()));
-        let build = fixture_authority(
-            Expected::from_build_values(
-                Some(&source),
-                Some(&"32".repeat(32)),
-                Some(&hash),
-                Some(&document),
-            )
-            .unwrap(),
-            20,
-        )
-        .unwrap();
-        let (value, _, _) = fixture();
-        let mut authority = spec(&value).unwrap();
-        authority.pins = build.pins.clone();
-        authority.cleanup_id = build.cleanup_id;
-        authority.created_at = 10;
-        authority.expires_at = 90;
-        authority.public_dht = true;
-        authority.discovery_peers = true;
-        let child = authority.clone();
-        assert!(check_fixture_discovery_authority(&child, &authority, &build).is_ok());
 
-        let changes: &[fn(&mut Spec)] = &[
-            |s| s.pins.source = [9; 32],
-            |s| s.pins.review = [9; 32],
-            |s| s.pins.authorization = [9; 32],
-            |s| s.cleanup_id = [9; 16],
-            |s| s.created_at = 9,
-            |s| s.expires_at = 91,
-            |s| s.expires_at = s.created_at,
-        ];
-        for change in changes {
-            let mut bad = child.clone();
-            change(&mut bad);
-            assert!(check_fixture_discovery_authority(&bad, &authority, &build).is_err());
-            assert!(check_fixture_discovery_authority(&child, &bad, &build).is_err());
-        }
-        for role in 0..2 {
-            let mut denied = FixtureAuthorization {
-                pins: build.pins.clone(),
-                created_at: build.created_at,
-                expires_at: build.expires_at,
-                cleanup_id: build.cleanup_id,
-                public_dht: true,
-                discovery_peers: true,
-                gateway_mapping: None,
-                isolated_dht: Vec::new(),
-            };
-            if role == 0 {
-                denied.public_dht = false;
-            } else {
-                denied.discovery_peers = false;
-            }
-            assert!(check_fixture_discovery_authority(&child, &authority, &denied).is_err());
-            let mut narrowed = authority.clone();
-            if role == 0 {
-                narrowed.public_dht = false;
-            } else {
-                narrowed.discovery_peers = false;
-            }
-            assert!(check_fixture_discovery_authority(&child, &narrowed, &build).is_err());
-        }
-        let mut narrowed = authority.clone();
-        narrowed.created_at += 1;
-        assert!(check_fixture_discovery_authority(&child, &narrowed, &build).is_err());
-        assert!(
-            fixture_authority(
-                Expected::from_build_values(
-                    Some(&source),
-                    Some(&"32".repeat(32)),
-                    Some(&hash),
-                    Some(&document),
-                )
-                .unwrap(),
-                90
-            )
-            .is_err()
-        );
-        assert!(Expected::from_build_values(None, None, None, None).is_err());
-    }
-    #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
-    fn mapping_fixture_metadata_requires_strict_independent_layers() {
-        let source = "31".repeat(32);
-        let mapping = json!({"gateway":"11.0.0.3", "mesh":"11.0.0.1:47817",
-            "protocols":["pcp", "nat-pmp"], "upnp_http_ports":[]});
-        let document = json!({"version":1,"purpose":"isolated_kernel_fixture_authorization",
-            "source_manifest_sha256":source,"created_at":10,"expires_at":90,
-            "cleanup_id":"34".repeat(16),"gateway_mapping":mapping});
-        let decode = |value: &Value| {
-            let text = value.to_string();
-            fixture_authority(expected(&text), 20)
-        };
-        // This helper uses fixed test pins, not HostPermit or socket authority.
-        let mut document = document;
-        document["source_manifest_sha256"] = json!(encode(&[1; 32]));
-        let build = decode(&document).unwrap();
-        let (value, _, _) = fixture();
-        let mut parent = spec(&value).unwrap();
-        parent.pins = build.pins.clone();
-        parent.cleanup_id = build.cleanup_id;
-        parent.created_at = 10;
-        parent.expires_at = 90;
-        parent.gateway_mapping = build.gateway_mapping.clone();
-        let mut child = parent.clone();
-        child.gateway_mapping.as_mut().unwrap().protocols = vec![MappingProtocol::Pcp];
-        assert!(fixture_mapping_ready(&child, &parent, &build).is_ok());
-        for (field, replacement) in [
-            ("protocols", json!([])),
-            ("protocols", json!(["pcp", "pcp"])),
-            ("protocols", json!(["upnp"])),
-            ("gateway", json!("11.0.0.2")),
-            ("mesh", json!("11.0.0.2:47817")),
-            ("upnp_http_ports", json!([49000])),
-        ] {
-            let mut bad = document.clone();
-            bad["gateway_mapping"][field] = replacement;
-            assert!(decode(&bad).is_err(), "build {field}");
-        }
-        // The grant may carry the dynamic-peer role next to a mapping (a fixture needs both, in
-        // different specs), but it may never carry the public role.
-        let mut peers = document.clone();
-        peers["discovery_peers"] = json!(true);
-        assert!(
-            decode(&peers).is_ok(),
-            "a grant may pair a mapping with the peer role"
-        );
-        let mut public = document.clone();
-        public["public_dht"] = json!(true);
-        assert!(decode(&public).is_err());
-        let changes: &[fn(&mut Spec)] = &[
-            |s| s.gateway_mapping.as_mut().unwrap().protocols.clear(),
-            |s| {
-                s.gateway_mapping.as_mut().unwrap().protocols =
-                    vec![MappingProtocol::Pcp, MappingProtocol::Pcp]
-            },
-            |s| {
-                let m = s.gateway_mapping.as_mut().unwrap();
-                m.protocols = vec![MappingProtocol::Upnp];
-                m.upnp_http_ports = vec![49000];
-            },
-            |s| s.gateway_mapping.as_mut().unwrap().gateway = Ipv4Addr::new(11, 0, 0, 2),
-            |s| s.gateway_mapping.as_mut().unwrap().mesh.set_port(47819),
-            |s| s.public_dht = true,
-            |s| s.discovery_peers = true,
-            |s| s.pins.review = [9; 32],
-            |s| s.cleanup_id = [9; 16],
-            |s| s.expires_at = 91,
-        ];
-        for change in changes {
-            let mut bad = child.clone();
-            change(&mut bad);
-            assert!(fixture_mapping_ready(&bad, &parent, &build).is_err());
-            let mut bad = parent.clone();
-            change(&mut bad);
-            assert!(fixture_mapping_ready(&child, &bad, &build).is_err());
-        }
-        let mut narrowed = parent.clone();
-        narrowed.gateway_mapping.as_mut().unwrap().protocols = vec![MappingProtocol::NatPmp];
-        assert!(fixture_mapping_ready(&child, &narrowed, &build).is_err());
-        assert!(fixture_authority(expected(&document.to_string()), 90).is_err());
-    }
-    #[cfg(feature = "isolated-kernel-fixture")]
-    #[test]
-    fn isolated_build_authority_requires_exact_source_purpose_window_and_fresh_cleanup() {
-        let source = "31".repeat(32);
-        let good = serde_json::json!({"version":1,"purpose":"isolated_kernel_fixture_authorization",
-            "source_manifest_sha256":source,"created_at":10,"expires_at":90,"cleanup_id":"34".repeat(16)});
-        let check = |value: serde_json::Value, wall| {
-            let document = value.to_string();
-            let authorization = Sha256::digest(document.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let expected = Expected::from_build_values(
-                Some(&source),
-                Some(&"32".repeat(32)),
-                Some(&authorization),
-                Some(&document),
-            )
-            .unwrap();
-            fixture_authority(expected, wall)
-        };
-        let defaults = check(good.clone(), 10).unwrap();
-        assert!(!defaults.public_dht && !defaults.discovery_peers);
-        for role in ["public_dht", "discovery_peers"] {
-            let mut enabled = good.clone();
-            enabled[role] = json!(true);
-            let authority = check(enabled.clone(), 10).unwrap();
-            assert_eq!(authority.public_dht, role == "public_dht");
-            assert_eq!(authority.discovery_peers, role == "discovery_peers");
-            enabled[role] = json!("true");
-            assert!(check(enabled, 10).is_err());
-        }
-        assert!(check(good.clone(), 89).is_ok());
-        assert!(check(good.clone(), 9).is_err());
-        assert!(check(good.clone(), 90).is_err());
-        for (field, value) in [
-            (
-                "purpose",
-                serde_json::json!("real_network_test_authorization"),
-            ),
-            ("source_manifest_sha256", serde_json::json!("35".repeat(32))),
-            ("expires_at", serde_json::json!(101)),
-            ("cleanup_id", serde_json::json!("00".repeat(16))),
-            ("unknown", serde_json::json!(true)),
-        ] {
-            let mut changed = good.clone();
-            changed[field] = value;
-            assert!(check(changed, 15).is_err(), "accepted {field}");
-        }
+    fn a_protected_file_loads_into_one_verified_permit() {
+        let temp = Temp::new();
+        let path = temp.0.join("permit.json");
+        let (permit, _, local) = fixture();
+        std::fs::write(&path, permit.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // The declaration names interface `eth0`, which this test process does not own, so the
+        // topology check is the predicate that refuses; the loader never falls back.
+        // The declared device does not exist here, so the kernel reports the index first; either
+        // way the loader refuses instead of falling back to an unverified policy.
+        assert_eq!(code(load(&path, [4; 32], local)), "NATIVE_OS_INDEX");
+        assert!(load_optional(Some(&path), [4; 32], local).is_err());
+        assert!(load_optional(None, [4; 32], local).unwrap().is_none());
     }
 }

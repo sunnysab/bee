@@ -14,7 +14,6 @@ use super::helpers::{
 use bee_core::{
     EpochId, NetworkId, NodeId,
     identity::{Identity, Trust, node_id},
-    transport::NetScope,
 };
 use bee_node::{Limits, Node, Resources, Stats};
 use bee_wire::DataHeader;
@@ -217,13 +216,8 @@ pub fn run() -> Probe {
     // Exactly the two members of this cell, and neither is a Relay: (public, relay, data).
     trust.add(public, false, true);
     trust.add(config.peer, false, true);
-    let mut node = match Node::bind_in_scope(
-        identity,
-        trust,
-        &[role.bind()],
-        NetScope::IsolatedLab,
-        Limits::default(),
-    ) {
+    let mut node = match Node::bind_with_limits(identity, trust, &[role.bind()], Limits::default())
+    {
         Ok(node) => node,
         Err(error) => {
             return state.report(
@@ -434,40 +428,38 @@ impl State {
         };
         let measured = &self.measured;
         json!({
-                "event": "result",
-                "scenario_id": "nat_peer",
-                "role": self.role.map(Role::name),
-                "status": verdict.name(),
-                "error_code": code,
-                "reason": reason,
-                "node_id": self.self_id.map(|id| hex(&id)),
-                "peer_node_id": self.peer_id.map(|id| hex(&id)),
-                "socket": self.socket,
-                "local_addr": self.local.map(|address| address.to_string()),
-                "observations": measured.observations.iter().map(Entry::json).collect::<Vec<_>>(),
-                "isolation": self.isolation.clone(),
-                "session_epoch": measured.session_epoch.map(|epoch| hex(&epoch)),
-                "neighbor_epoch": measured.neighbor_epoch.map(|epoch| hex(&epoch)),
-                "session_count": measured.session_count,
-                "neighbor_ready": measured.neighbor_ready,
-                "path_active": measured.path_active,
-                "mode": "HOP_AUTH",
-                "sent": measured.sent,
-                "received": measured.received,
-                "unique_sent_counters": measured.unique_sent_counters,
-                "counter_contiguous": measured.counter_contiguous,
-                "unique_received_sequences": measured.unique_received_sequences,
-                "payload_verified": measured.payload_verified,
-                "epoch_stable": measured.epoch_stable,
-                "elapsed_ms": elapsed_ms,
-                "scope": "single_nat_routed_peer",
-                "mesh_protocol_tested": measured.tested,
-                "latency_ms": Value::Null,
-                "throughput": Value::Null,
-                "stats": measured.stats.as_ref().map(|stats| stats_json(stats, StatsFields::RebindSummary)),
-                "resources": measured.resources.as_ref().map(|resources| resources_json(resources, ResourceFields::Rebind)),
-                "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-                "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
+            "event": "result",
+            "scenario_id": "nat_peer",
+            "role": self.role.map(Role::name),
+            "status": verdict.name(),
+            "error_code": code,
+            "reason": reason,
+            "node_id": self.self_id.map(|id| hex(&id)),
+            "peer_node_id": self.peer_id.map(|id| hex(&id)),
+            "socket": self.socket,
+            "local_addr": self.local.map(|address| address.to_string()),
+            "observations": measured.observations.iter().map(Entry::json).collect::<Vec<_>>(),
+            "isolation": self.isolation.clone(),
+            "session_epoch": measured.session_epoch.map(|epoch| hex(&epoch)),
+            "neighbor_epoch": measured.neighbor_epoch.map(|epoch| hex(&epoch)),
+            "session_count": measured.session_count,
+            "neighbor_ready": measured.neighbor_ready,
+            "path_active": measured.path_active,
+            "mode": "HOP_AUTH",
+            "sent": measured.sent,
+            "received": measured.received,
+            "unique_sent_counters": measured.unique_sent_counters,
+            "counter_contiguous": measured.counter_contiguous,
+            "unique_received_sequences": measured.unique_received_sequences,
+            "payload_verified": measured.payload_verified,
+            "epoch_stable": measured.epoch_stable,
+            "elapsed_ms": elapsed_ms,
+            "scope": "single_nat_routed_peer",
+            "mesh_protocol_tested": measured.tested,
+            "latency_ms": Value::Null,
+            "throughput": Value::Null,
+            "stats": measured.stats.as_ref().map(|stats| stats_json(stats, StatsFields::RebindSummary)),
+            "resources": measured.resources.as_ref().map(|resources| resources_json(resources, ResourceFields::Rebind)),
         })
     }
 }
@@ -1055,7 +1047,5 @@ mod tests {
         assert_eq!(report["observations"], json!([]));
         assert_eq!(report["isolation"], Value::Null);
         assert_eq!(report["scope"], json!("single_nat_routed_peer"));
-        assert_eq!(report["controlled_public_relay_test_allowed"], json!(false));
-        assert_eq!(report["public_deployment_allowed"], json!(false));
     }
 }

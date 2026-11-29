@@ -32,9 +32,11 @@ fn native_node_rejects_lab_attach_without_replacing_edge() {
         let crate::tcp::Carrier::Lab(frames) = carrier else {
             unreachable!("lab carrier must not change kind");
         };
+        // A permit-backed Node opens its streams through the permit itself; a hand-built carrier
+        // would bypass that declaration.
         assert!(matches!(
             node.attach_tcp(peer, 0, address, frames, WALL, 0),
-            Err(Error::Invalid("TCP_LAB_SCOPE_REQUIRED"))
+            Err(Error::Invalid("TCP_UNGOVERNED_CARRIER_DENIED"))
         ));
         assert!(node.tcp.is_empty());
         assert_eq!(node.neighbors.len(), neighbors);
@@ -86,6 +88,48 @@ fn one_failed_tcp_tuple_keeps_the_other_verified_udp_family_alive() {
 
 fn ids(nodes: &[Node]) -> Vec<NodeId> {
     nodes.iter().map(Node::id).collect()
+}
+
+#[test]
+fn the_direct_carrier_count_is_bounded_by_the_transport_policy_ceiling() {
+    // A direct Node advertises `DirectPolicy::max_connections`; the carrier table has to honour
+    // it, not only the neighbor-table cap. The policy is built with a one-connection ceiling.
+    let identity = bee_core::identity::Identity::generate().unwrap();
+    let peer = bee_core::identity::Identity::generate().unwrap();
+    let network = bee_core::identity::network_id(&identity.public());
+    let mut trust = Trust::new(network);
+    trust.add(identity.public(), true, true);
+    trust.add(peer.public(), true, true);
+    let limits = bee_core::policy::Limits {
+        max_connections: 1,
+        ..bee_core::policy::Limits::default()
+    };
+    let mut node = Node::bind_with_policy(
+        identity,
+        trust,
+        &[
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 2], 0)),
+        ],
+        crate::Limits::default(),
+        std::sync::Arc::new(bee_core::policy::DirectPolicy::new(limits).unwrap()),
+    )
+    .expect("direct policy bind");
+    let peer_id = peer.id();
+    // Two configured tuples, one per local socket, so each carrier has its own table key and the
+    // only remaining bound is the policy's connection ceiling.
+    let first = SocketAddr::from(([127, 0, 0, 3], 47817u16));
+    let second = SocketAddr::from(([127, 0, 0, 4], 47818u16));
+    node.add_peer(peer_id, vec![first, second]).unwrap();
+    let (left, _right) = stream::lab_pair(0).unwrap();
+    node.attach_tcp(peer_id, 0, first, left, WALL, 0)
+        .expect("the first carrier is inside the ceiling");
+    assert_eq!(node.tcp.len(), 1);
+    let (second_frames, _keep) = stream::lab_pair(0).unwrap();
+    assert!(matches!(
+        node.attach_tcp(peer_id, 1, second, second_frames, WALL, 0),
+        Err(Error::Invalid("TCP_RESOURCE_LIMITED"))
+    ));
 }
 
 /// Every datagram currently queued on the first local socket; the caller owns delivery.

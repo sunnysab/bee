@@ -670,7 +670,6 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
                     legacy_mode: None,
                 },
                 &["127.0.0.1:0".parse().unwrap()],
-                bee_core::transport::NetScope::LoopbackLab,
                 limits.clone(),
                 wall,
                 now,
@@ -746,7 +745,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         );
     }
     println!(
-        "MANAGEMENT_PARTITION_RESULT {{\"rounds\":10,\"restart_verified\":true,\"revocation_floor_verified\":true,\"replay_count\":100,\"bounded\":true,\"scope\":\"single_process_three_nodes_real_loopback_udp_kernel_drop\",\"public_deployment_allowed\":false,\"head\":{},\"commit\":\"{}\",\"digest\":\"{}\"}}",
+        "MANAGEMENT_PARTITION_RESULT {{\"rounds\":10,\"restart_verified\":true,\"revocation_floor_verified\":true,\"replay_count\":100,\"bounded\":true,\"scope\":\"single_process_three_nodes_real_loopback_udp_kernel_drop\",\"head\":{},\"commit\":\"{}\",\"digest\":\"{}\"}}",
         head,
         hex(&fingerprints[head as usize - 1]),
         hex(&digests[0])

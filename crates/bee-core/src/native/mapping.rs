@@ -1,8 +1,11 @@
 //! Gateway mapping declarations and pure metadata checks; no socket authority.
+#[cfg(feature = "isolated-kernel-fixture")]
+use super::fixture::discovery_ip;
 use super::*;
 use std::net::Ipv4Addr;
 
 /// The only IGD HTTP ports an isolated fixture may serve.
+#[cfg(feature = "isolated-kernel-fixture")]
 pub const FIXTURE_UPNP_PORTS: std::ops::RangeInclusive<u16> = 49_152..=49_155;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,8 +29,11 @@ impl GatewayMapping {
         let protocols: BTreeSet<_> = self.protocols.iter().copied().collect();
         let ports: BTreeSet<_> = self.upnp_http_ports.iter().copied().collect();
         let first = self.gateway.octets()[0];
+        // The gateway answers on the same link as the Mesh address, so it is a concrete
+        // on-link unicast address: never loopback, a wildcard, a group or a special-use block.
         require(
             usable_ip(IpAddr::V4(self.gateway))
+                && !self.gateway.is_loopback()
                 && first != 0
                 && first < 224
                 && self.gateway != *self.mesh.ip()
@@ -180,13 +186,13 @@ mod tests {
         Spec {
             network_id: [1; 32],
             local_node_id: node_id(&[2; 32]),
-            pins: Pins {
+            pins: Some(Pins {
                 source: [3; 32],
                 review: [4; 32],
                 authorization: [5; 32],
-            },
-            created_at: now,
-            expires_at: now + 100,
+            }),
+            created_at: Some(now),
+            expires_at: Some(now + 100),
             hosts: vec![
                 HostBinding {
                     host: LOCAL,
@@ -222,7 +228,7 @@ mod tests {
                 max_bytes_per_second: 10,
                 control_objects_per_second: 2,
             },
-            cleanup_id: [8; 16],
+            cleanup_id: Some([8; 16]),
             public_dht: false,
             discovery_peers: false,
             gateway_mapping: Some(GatewayMapping {
@@ -337,12 +343,14 @@ mod tests {
             .protocols
             .push(MappingProtocol::Pcp);
         assert!(mint(&child, &bad_parent).is_err());
-        for change in [0, 1, 2] {
+        for change in [0, 1, 2, 3] {
             let mut bad = parent.clone();
             match change {
-                0 => bad.pins.source[0] ^= 1,
-                1 => bad.cleanup_id[0] ^= 1,
-                _ => bad.expires_at += 1,
+                0 => bad.pins.as_mut().unwrap().source[0] ^= 1,
+                1 => bad.cleanup_id.as_mut().unwrap()[0] ^= 1,
+                2 => bad.expires_at = Some(bad.expires_at.unwrap() + 1),
+                // Dropping a bounded authority never becomes unbounded authority.
+                _ => bad.expires_at = None,
             }
             assert!(mint(&bad, &parent).is_err());
         }
@@ -440,9 +448,10 @@ mod tests {
     #[test]
     fn expired_metadata_queries_fail() {
         let mut s = spec();
-        s.created_at -= 100;
-        s.expires_at = s.created_at + 1;
-        let wall = Duration::from_secs(s.created_at);
+        let created_at = s.created_at.unwrap() - 100;
+        s.created_at = Some(created_at);
+        s.expires_at = Some(created_at + 1);
+        let wall = Duration::from_secs(created_at);
         let tick = Instant::now() - Duration::from_secs(2);
         let p = NativePermit::authorize_at(s.clone(), &s, wall, tick).unwrap();
         assert!(p.mapping_for_mesh(s.gateway_mapping.unwrap().mesh).is_err());
@@ -460,7 +469,7 @@ mod tests {
     #[test]
     fn isolated_roles_validate_independently_and_keep_targets_separate() {
         let mut s = spec();
-        s.expires_at = s.created_at + 80;
+        s.expires_at = Some(s.created_at.unwrap() + 80);
         s.hosts[1].group = LOCAL_GROUP;
         s.hosts.push(HostBinding {
             host: LAN_A,
@@ -492,7 +501,7 @@ mod tests {
             NativePermit::authorize_isolated_fixture(child.clone(), parent, facts)
         };
         assert!(matches!(
-            Topology::isolated_for(&s, false),
+            super::fixture::isolated_for(&s, false),
             Topology::IsolatedMapping { discovery: false }
         ));
         // The same bindings are legal under the normal topology as well; only the isolated
@@ -528,7 +537,7 @@ mod tests {
         both.public_dht = true;
         both.discovery_peers = true;
         assert!(matches!(
-            Topology::isolated_for(&both, false),
+            super::fixture::isolated_for(&both, false),
             Topology::IsolatedMapping { discovery: true }
         ));
         let p = mint(&both, &both).unwrap();
@@ -559,7 +568,7 @@ mod tests {
         let mut no_mapping = both.clone();
         no_mapping.gateway_mapping = None;
         assert!(matches!(
-            Topology::isolated_for(&no_mapping, false),
+            super::fixture::isolated_for(&no_mapping, false),
             Topology::IsolatedDiscovery
         ));
         assert!(mint(&no_mapping, &both).is_ok());
@@ -567,7 +576,7 @@ mod tests {
         no_mapping.public_dht = false;
         no_mapping.discovery_peers = false;
         assert!(matches!(
-            Topology::isolated_for(&no_mapping, false),
+            super::fixture::isolated_for(&no_mapping, false),
             Topology::Isolated
         ));
         assert!(mint(&no_mapping, &both).is_err());

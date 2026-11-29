@@ -1,12 +1,11 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
-use crate::{
-    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, NetScope, TransportAccess, enrollment, identity,
-};
+use crate::{MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, enrollment, identity};
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
+    policy::{DirectPolicy, TransportPolicy},
 };
 use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -258,21 +257,30 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
     }
     #[cfg(feature = "connectivity-dht")]
     if let Some(dht) = connectivity.optional("dht") {
+        // `source_socket` is accepted here as well: the backend parser owns its semantics, and a
+        // pre-flight that rejected a documented field would name the wrong failure.
         dht.keys(&[
             "secret_file",
             "seeds_file",
             "bootstrap",
             "announce",
             "allow_unverified_announce",
+            "source_socket",
         ])?;
         dht_seeds_path(&dht)?;
-        for item in dht.child("bootstrap").array(1..=4)? {
+        for item in dht
+            .child("bootstrap")
+            .array(1..=crate::connectivity::dht::MAX_BOOTSTRAP)?
+        {
             item.parse::<std::net::SocketAddrV4>()?;
         }
         for key in ["announce", "allow_unverified_announce"] {
             if let Some(flag) = dht.optional(key) {
                 flag.flag()?;
             }
+        }
+        if let Some(socket) = dht.optional("source_socket") {
+            socket.number()?;
         }
     }
     Ok(())
@@ -296,14 +304,105 @@ fn preflight_stun(connectivity: &Field<'_>, binds: &[SocketAddr]) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn entry_scope(native: bool, value: &str) -> Result<Option<NetScope>> {
-    match (value, native) {
-        ("loopback", false) => Ok(Some(NetScope::LoopbackLab)),
-        ("isolated", false) => Ok(Some(NetScope::IsolatedLab)),
-        ("native", true) => Ok(None),
-        (_, true) => Err(Error::Invalid("SERVICE_NATIVE_SCOPE_REQUIRED")),
-        _ => Err(Error::Invalid("SERVICE_REAL_NETWORK_PERMIT_REQUIRED")),
+/// What a legacy `scope` string still constrains, if anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScopeHint {
+    /// `"loopback"` keeps every bind and bootstrap address on loopback.
+    Loopback,
+}
+
+/// Reads the legacy `scope` field, if the deployment still carries one.
+///
+/// The field never selects a transport and never disables per-hop authentication: it is kept so an
+/// existing configuration keeps its `"loopback"` address constraint, and every other known spelling
+/// states only the deployment's own name for its topology. An unknown spelling is still refused,
+/// because silently ignoring a typo in a security-adjacent field hides it.
+pub(super) fn legacy_scope_label(value: &str) -> Result<Option<ScopeHint>> {
+    match value.trim() {
+        "" => Ok(None),
+        "loopback" => Ok(Some(ScopeHint::Loopback)),
+        "isolated" | "native" => Ok(None),
+        _ => Err(Error::Invalid("BAD_MEMBER_SCOPE")),
     }
+}
+
+/// The transport ceilings implied by one declared connection bound.
+///
+/// The declaration tunes one number per bucket; the byte and control rates stay at their local
+/// default so a larger connection allowance can never become a larger send rate as well.
+fn policy_limits(max_connections: u16) -> Result<bee_core::policy::Limits> {
+    let limits = bee_core::policy::Limits {
+        max_connections,
+        ..bee_core::policy::Limits::default()
+    };
+    limits.validate()?;
+    Ok(limits)
+}
+
+/// The admission ceilings one `member.json` may declare, overriding the local defaults.
+///
+/// Only the fields a deployment actually tunes need to appear; everything else keeps its default,
+/// and the declaration is then put through the same validator the runtime uses, so a shorter
+/// declaration can never widen a ceiling it omitted.
+///
+/// `neighbors` and `max_connections` are distinct bounds: the first sizes the neighbor table and
+/// the TCP carrier cap, the second is the transport policy's connection ceiling. The spellings
+/// `max_sessions` and `max_paths` stay aliases of `sessions` and `paths`.
+const LIMIT_FIELDS: [&str; 15] = [
+    "neighbors",
+    "handshakes",
+    "sessions",
+    "pending",
+    "responses",
+    "inbox",
+    "paths",
+    "labels",
+    "rebind_candidates",
+    "ip_entries",
+    "prefix_entries",
+    "max_connections",
+    "max_sessions",
+    "max_paths",
+    "max_memory_bytes",
+];
+
+pub(super) fn limits_config(value: Option<&Value>, base: &crate::Limits) -> Result<crate::Limits> {
+    let Some(value) = value else {
+        return Ok(base.clone());
+    };
+    let field = Field {
+        value,
+        path: "$.limits".into(),
+    };
+    field.keys(&LIMIT_FIELDS)?;
+    let mut limits = base.clone();
+    for key in LIMIT_FIELDS {
+        let Some(item) = field.optional(key) else {
+            continue;
+        };
+        let count = usize::try_from(item.number()?).map_err(|_| item.invalid())?;
+        match key {
+            "neighbors" => limits.neighbors = count,
+            "max_connections" => {
+                limits.max_connections = count.try_into().map_err(|_| item.invalid())?
+            }
+            "handshakes" => limits.handshakes = count,
+            "sessions" | "max_sessions" => limits.sessions = count,
+            "pending" => limits.pending = count,
+            "responses" => limits.responses = count,
+            "inbox" => limits.inbox = count,
+            "paths" | "max_paths" => limits.paths = count,
+            "labels" => limits.labels = count,
+            "rebind_candidates" => limits.rebind_candidates = count,
+            "ip_entries" => limits.ip_entries = count,
+            "prefix_entries" => limits.prefix_entries = count,
+            "max_memory_bytes" => limits.memory_bytes = count,
+            _ => return Err(item.invalid()),
+        }
+    }
+    // The same validator the runtime applies decides whether the declaration is admissible.
+    limits.validate(0, 0)?;
+    Ok(limits)
 }
 
 pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
@@ -362,7 +461,7 @@ pub(super) fn parse_aggregate(
         latency_us: [micros(&latency[0])?, micros(&latency[1])?],
     };
     // The scheduler owns model validation, including the Session replay budget.
-    Manager::new([0; 32], NetScope::LoopbackLab)?.configure_aggregate(aggregate)?;
+    Manager::new([0; 32])?.configure_aggregate(aggregate)?;
     Ok(Some(aggregate))
 }
 
@@ -427,7 +526,11 @@ pub(super) struct Config {
     pub identity: Identity,
     pub enrollment: enrollment::Config,
     pub binds: Vec<SocketAddr>,
-    pub access: TransportAccess,
+    pub limits: crate::Limits,
+    pub access: std::sync::Arc<dyn TransportPolicy>,
+    /// Proof that `access` came from this crate's own permit loader, so the member entry may
+    /// recover the `HostPermit` it was built from.
+    pub adoption: Option<crate::permit::Adoption>,
     pub directory: PathBuf,
     pub initialize: bool,
     pub initial: u64,
@@ -444,6 +547,11 @@ pub(super) struct Config {
     pub signer: Option<Identity>,
     pub bootstraps: Vec<(Ticket, Vec<SocketAddr>)>,
     pub business: Option<(u32, u64)>,
+    /// The guest control-plane listener, when the deployment declares one.
+    ///
+    /// A permit-less member may only name a loopback tuple: that listener is not authenticated
+    /// until `guest_initial` succeeds, so an off-host address can only come from a permit that
+    /// declares it (`Host::bind_native`). The runtime re-checks the same rule before binding.
     pub guest_bind: Option<SocketAddr>,
 }
 
@@ -466,6 +574,7 @@ impl Config {
             "state_dir",
             "bind",
             "scope",
+            "limits",
             "bootstraps",
             "business_pid",
             "business_inode",
@@ -561,7 +670,17 @@ impl Config {
             .iter()
             .map(Field::parse::<SocketAddr>)
             .collect::<Result<Vec<_>>>()?;
-        let scope = entry_scope(native, cfg.child("scope").text()?)?;
+        // The legacy `scope` field is a backward-compatible label only. It never turns HopAuth
+        // off and never selects a transport: `"loopback"` still has to describe a loopback bind,
+        // and any other spelling is accepted and ignored.
+        let loopback_only = match cfg.optional("scope") {
+            None => false,
+            Some(field) => matches!(
+                legacy_scope_label(field.text()?)?,
+                Some(ScopeHint::Loopback)
+            ),
+        };
+        let limits = limits_config(value.get("limits"), &crate::Limits::default())?;
         let initialize = cfg.child("initialize").flag()?;
         let directory = cfg.child("state_dir").absolute_path()?;
         let initial = runtime::wall()?;
@@ -617,12 +736,21 @@ impl Config {
         }
         ticket.verify(network, &roots, initial)?;
         for (field, address) in bind_fields.iter().zip(&binds) {
-            if let Some(permit) = &permit {
-                permit
-                    .core()
-                    .check_bind(bee_core::native::Protocol::Udp, *address)?;
-            } else if scope.is_some_and(|scope| !scope.permits_address(address.ip())) {
-                return Err(field.error("PUBLIC_TEST_GATE_CLOSED"));
+            match &permit {
+                Some(permit) => {
+                    permit
+                        .core()
+                        .check_bind(bee_core::native::Protocol::Udp, *address)?;
+                }
+                None => {
+                    // Port 0 lets the OS choose; only the address shape is a precondition.
+                    if !bee_core::transport::is_unicast_ip(address.ip()) {
+                        return Err(field.error("BAD_BIND_ADDRESSES"));
+                    }
+                    if loopback_only && !address.ip().is_loopback() {
+                        return Err(field.error("BAD_BIND_ADDRESSES"));
+                    }
+                }
             }
         }
         preflight_stun(&cfg.child("connectivity"), &binds)?;
@@ -649,13 +777,10 @@ impl Config {
                 if address.port() != 0 && binds.contains(&address) {
                     return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
                 }
-                if scope.is_some_and(|scope| {
-                    !scope.permits_address(address.ip())
-                        || address.port() == 0
-                        || address.ip().is_unspecified()
-                        || address.ip().is_multicast()
-                        || (lab_endpoints.contains(&address) && !bootstrap_ids.contains(&peer))
-                }) {
+                if !bee_core::transport::is_unicast_target(address)
+                    || (loopback_only && !address.ip().is_loopback())
+                    || (lab_endpoints.contains(&address) && !bootstrap_ids.contains(&peer))
+                {
                     return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
                 }
                 endpoints.push(address);
@@ -667,7 +792,7 @@ impl Config {
             if !bootstrap_ids.insert(peer) {
                 return Err(ticket_file.error("BOOTSTRAP_ALREADY_CONFIGURED"));
             }
-            if scope.is_some() {
+            if loopback_only {
                 lab_endpoints.extend(endpoints.iter().copied());
             }
             bootstraps.push((ticket, endpoints));
@@ -700,15 +825,24 @@ impl Config {
                         .core()
                         .check_bind(bee_core::native::Protocol::Tcp, address)?;
                 } else if !address.ip().is_loopback() {
-                    return Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"));
+                    // Without a permit nothing declares an off-host guest address, so the
+                    // unauthenticated control plane stays on loopback.
+                    return Err(field.error("BAD_GUEST_BIND"));
                 }
                 Ok(address)
             })
             .transpose()?;
-        let access = match (permit, scope) {
-            (Some(permit), _) => TransportAccess::Native(permit),
-            (None, Some(scope)) => TransportAccess::Lab(scope),
-            (None, None) => return Err(cfg.child("scope").invalid()),
+        // A permit is both the policy and the handle native sockets are opened through; without
+        // one the member runs the production direct policy over whatever the host allows.
+        let (access, adoption): (std::sync::Arc<dyn TransportPolicy>, _) = match &permit {
+            Some(permit) => (
+                std::sync::Arc::new(permit.clone()),
+                Some(crate::permit::loader_adoption()),
+            ),
+            None => (
+                std::sync::Arc::new(DirectPolicy::new(policy_limits(limits.max_connections)?)?),
+                None,
+            ),
         };
         Ok(Self {
             identity,
@@ -719,7 +853,9 @@ impl Config {
                 legacy_mode,
             },
             binds,
+            limits,
             access,
+            adoption,
             directory,
             initialize,
             initial,
@@ -770,6 +906,46 @@ mod tests {
             assert!(!error.contains("hidden") && !error.contains("another value"));
         }
         assert!(parse_json(br#"{"nested":[{"key":true},{"key":false}]}"#).is_ok());
+    }
+
+    #[test]
+    fn limit_fields_keep_their_own_meaning_and_bounds() {
+        let base = crate::Limits::default();
+        // Both spellings are real controls with independent ceilings.
+        let declared = limits_config(
+            Some(&serde_json::json!({"neighbors": 8, "max_connections": 4096})),
+            &base,
+        )
+        .unwrap();
+        assert_eq!(declared.neighbors, 8);
+        assert_eq!(declared.max_connections, 4096);
+        // The transport policy built for a permit-less member receives that same ceiling.
+        assert_eq!(
+            policy_limits(declared.max_connections)
+                .unwrap()
+                .max_connections,
+            4096
+        );
+        // A declaration that names only the connection bound leaves the neighbor table alone.
+        let connections =
+            limits_config(Some(&serde_json::json!({"max_connections": 1})), &base).unwrap();
+        assert_eq!(connections.neighbors, base.neighbors);
+        assert_eq!(connections.max_connections, 1);
+        // Each field is refused above its own ceiling, in the one validator that owns both.
+        for invalid in [
+            serde_json::json!({ "neighbors": 65 }),
+            serde_json::json!({ "neighbors": 0 }),
+            serde_json::json!({ "max_connections": 4097 }),
+            serde_json::json!({ "max_connections": 0 }),
+        ] {
+            assert!(
+                matches!(
+                    limits_config(Some(&invalid), &base),
+                    Err(Error::Invalid("BAD_RESOURCE_LIMITS"))
+                ),
+                "{invalid}"
+            );
+        }
     }
 
     // 只校验 DHT 路径形状：不建 Node、不联网、不建 TUN，也不读取任何真实文件。

@@ -24,7 +24,6 @@ use super::helpers::{
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
     identity::{Identity, Trust, node_id},
-    transport::NetScope,
 };
 use bee_node::{Limits, Node, ReadyTransport, Resources, Stats};
 use bee_wire::DataHeader;
@@ -350,14 +349,8 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
         state.peers.insert(*other, node_id(key));
     }
     let binds = role.binds();
-    let mut node = Node::bind_in_scope(
-        identity,
-        trust,
-        &binds,
-        NetScope::IsolatedLab,
-        Limits::default(),
-    )
-    .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
+    let mut node = Node::bind_with_limits(identity, trust, &binds, Limits::default())
+        .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
     let local_addrs = node
         .addresses()
         .map_err(|error| Outcome::Failed("LOCAL_ADDRESS", format!("local address: {error:?}")))?;
@@ -2184,8 +2177,6 @@ impl State {
             "rebind": rebind,
             "latency_ms": Value::Null,
             "throughput": Value::Null,
-            "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
         })
     }
 }
@@ -3744,8 +3735,6 @@ mod tests {
         assert_eq!(report["stats"], Value::Null);
         assert_eq!(report["isolation"], Value::Null);
         assert_eq!(report["scope"], json!("triple_nat_hidden_actor"));
-        assert_eq!(report["controlled_public_relay_test_allowed"], json!(false));
-        assert_eq!(report["public_deployment_allowed"], json!(false));
         // The zeroed result must not look like a completed run.
         assert_ne!(block.verdict, Verdict::Pass);
         assert_eq!(report["direct"]["attempted"], json!(false));

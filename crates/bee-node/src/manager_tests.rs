@@ -11,7 +11,7 @@
 
 use crate::Node;
 use crate::experiment::{ipv4, ipv6, path, pump, session, setup_hop};
-use bee_core::transport::{NetScope, TransportKind};
+use bee_core::transport::TransportKind;
 use bee_core::{EpochId, Error, NetworkId, NodeId, PathId};
 use bee_path::manager::{
     COOLDOWN_MS, FlowKey, Manager, REASON_QUALITY, REASON_STICKY, ReadyPath, Selected,
@@ -134,7 +134,7 @@ fn deliver(lab: &mut Lab, packet: &[u8], now: u64, selected_kind: TransportKind)
 #[test]
 fn dual_stack_ready_paths_share_one_session_across_one_hundred_selections() {
     let mut lab = lab();
-    let mut manager = Manager::new(lab.network, NetScope::LoopbackLab).unwrap();
+    let mut manager = Manager::new(lab.network).unwrap();
     let (flow4, flow6) = (business_v4(), business_v6());
     let packet4 = ipv4(b"pathmanager dual stack flow four");
     let packet6 = ipv6(b"pathmanager dual stack flow six!");
@@ -224,7 +224,7 @@ fn dual_stack_ready_paths_share_one_session_across_one_hundred_selections() {
 #[test]
 fn unreachable_is_explicit_and_never_resets_epoch_or_counter() {
     let mut lab = lab();
-    let mut manager = Manager::new(lab.network, NetScope::LoopbackLab).unwrap();
+    let mut manager = Manager::new(lab.network).unwrap();
     let flow = business_v4();
     let packet = ipv4(b"pathmanager bounded outage");
     let now = 0;

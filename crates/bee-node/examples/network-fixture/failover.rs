@@ -24,7 +24,7 @@ use bee_core::{
     identity::{Identity, Trust, node_id},
     transport::TransportKind,
 };
-use bee_node::{Limits, NetScope, Node, ReadyTransport, Resources, Stats};
+use bee_node::{Limits, Node, ReadyTransport, Resources, Stats};
 use bee_path::manager::{COOLDOWN_MS, FlowKey, Manager, ReadyPath, Selected};
 use bee_wire::DataHeader;
 use serde_json::{Value, json};
@@ -373,14 +373,8 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
         trust.add(*key, other.relay(), other.data());
     }
     trust.add(public, role.relay(), role.data());
-    let mut node = Node::bind_in_scope(
-        identity,
-        trust,
-        &[role.binds()],
-        NetScope::IsolatedLab,
-        Limits::default(),
-    )
-    .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
+    let mut node = Node::bind_with_limits(identity, trust, &[role.binds()], Limits::default())
+        .map_err(|error| Outcome::Failed("BIND", format!("bind: {error:?}")))?;
     let local = node
         .addresses()
         .map_err(|error| Outcome::Failed("LOCAL_ADDRESS", format!("local address: {error:?}")))?;
@@ -1002,7 +996,7 @@ impl<'a> Serve<'a> {
             "NO_NETWORK",
             "the controlled NetworkId is missing".into(),
         ))?;
-        let mut manager = Manager::new(network, NetScope::IsolatedLab)
+        let mut manager = Manager::new(network)
             .map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
         let p1 = self.measured.view(Route::P1).ok_or(Outcome::Failed(
             "NO_PATH_VIEW",
@@ -2635,9 +2629,7 @@ impl State {
             "deadline_ms": DEADLINE_MS,
             "stats": stats,
             "resources": resources,
-            "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
-            "mesh_protocol_tested": measured.tested,
+                                    "mesh_protocol_tested": measured.tested,
         });
         report
             .as_object_mut()
@@ -3785,11 +3777,6 @@ mod tests {
         );
         assert_eq!(report.report["status"], json!("BLOCKED"));
         assert_eq!(report.report["scenario_id"], json!("nat_failover"));
-        assert_eq!(
-            report.report["controlled_public_relay_test_allowed"],
-            json!(false)
-        );
-        assert_eq!(report.report["public_deployment_allowed"], json!(false));
         assert_eq!(report.report["mesh_protocol_tested"], json!(false));
         assert_eq!(report.report["sent"], json!(0));
         assert_eq!(report.exit_code(), 2);

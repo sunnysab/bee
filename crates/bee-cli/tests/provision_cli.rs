@@ -106,7 +106,6 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
                 legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            bee_node::NetScope::LoopbackLab,
             bee_node::Limits::default(),
             now,
             0,
@@ -124,7 +123,6 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
             legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
-        bee_node::NetScope::LoopbackLab,
         bee_node::Limits::default(),
         now,
         0,
@@ -563,6 +561,9 @@ fn profile_arguments<'a>(options: &'a [String], output: &'a Path) -> Vec<&'a OsS
 
 const PROFILE_BIND: &str = "172.29.0.1:47817";
 const PROFILE_ENDPOINT: &str = "172.29.0.2:47818";
+/// A public unicast pair: `network-profile` and `join` accept it exactly like a private one.
+const PUBLIC_BIND: &str = "203.0.113.7:47817";
+const PUBLIC_ENDPOINT: &str = "198.51.100.9:6881";
 
 #[test]
 fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
@@ -606,7 +607,6 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let created = success(argv(&profile_arguments(&options, &profile)));
     assert_eq!(created["event"], "network_profile_created");
     assert_eq!(created["alias"], json!("bee"));
-    assert_eq!(created["scope"], json!("isolated"));
     assert_eq!(created["network"], json!(hex(&network)));
     assert_eq!(
         created["authorities"],
@@ -615,7 +615,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     assert_eq!(created["bootstrap_endpoints"], json!([PROFILE_ENDPOINT]));
     assert_eq!(created["path"], json!(profile.to_string_lossy()));
     assert!(created["next"].as_str().unwrap().contains("join"));
-    // 输出里没有任何私钥材料：只是标识、地址与路径。键集合固定为这九项。
+    // 输出里没有任何私钥材料：只是标识、地址与路径。键集合固定为这八项。
     let mut keys: Vec<_> = created.as_object().unwrap().keys().cloned().collect();
     keys.sort();
     assert_eq!(
@@ -628,8 +628,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
             "event",
             "network",
             "next",
-            "path",
-            "scope"
+            "path"
         ]
     );
     let bytes = fs::read(&profile).unwrap();
@@ -652,8 +651,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
             "bind",
             "bootstrap",
             "bootstrap_endpoints",
-            "network",
-            "scope"
+            "network"
         ]
     );
     assert_eq!(document["network"], json!(hex(&network)));
@@ -692,7 +690,8 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let member: Value =
         serde_json::from_slice(&fs::read(seed.join("member.json")).unwrap()).unwrap();
     assert_eq!(member["bind"], json!([PROFILE_BIND]));
-    assert_eq!(member["scope"], "isolated");
+    // 成员配置不再写 `scope`：部署范围不是成员可以声明的属性。
+    assert!(member.get("scope").is_none());
     assert_eq!(
         member["bootstraps"],
         json!([{
@@ -710,18 +709,179 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         json!(seed.join("state").to_string_lossy())
     );
     assert_eq!(member["initialize"], true);
-    assert_eq!(member.as_object().unwrap().len(), 9);
+    assert_eq!(member.as_object().unwrap().len(), 8);
+}
+
+/// 公网单播地址与 loopback / 私网地址走同一条路径：`network-profile` 只拒绝通配、组播、广播
+/// 和端口 0，`join` 随后接受同一份文档。
+#[test]
+fn a_network_profile_and_join_accept_public_unicast_addresses() {
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
+    let authority = success(cli("identity-create", &dir.join("authority")));
+    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    let bootstrap_ticket = dir.join("bootstrap.ticket");
+    let network = network_id(&authority["public"]);
+    let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
+    let seed = directory(dir, "device");
+    let device = success(cli("identity-create", &seed.join("identity")));
+    write(
+        &bootstrap_ticket,
+        &Ticket::sign(
+            bee_core::membership::TicketClaims {
+                network,
+                subject: array32(bootstrap["public"].as_str().unwrap()),
+                revision: 1,
+                not_before: wall().saturating_sub(1),
+                expires: u64::MAX,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &signer,
+        )
+        .unwrap()
+        .encode()
+        .unwrap(),
+    );
+    let profile = dir.join("network.json");
+    let mut options = profile_options(
+        &dir.join("authority"),
+        &bootstrap,
+        &bootstrap_ticket,
+        PUBLIC_BIND,
+        Some(PUBLIC_ENDPOINT),
+    );
+    options.extend(["--dht-bootstrap".into(), PUBLIC_ENDPOINT.into()]);
+    let created = success(argv(&profile_arguments(&options, &profile)));
+    assert_eq!(created["event"], "network_profile_created");
+    assert_eq!(created["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
+    assert!(created.get("scope").is_none());
+    let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    assert_eq!(document["bind"], json!([PUBLIC_BIND]));
+    assert_eq!(document["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
+    assert_eq!(document["dht_bootstrap"], json!([PUBLIC_ENDPOINT]));
+    assert!(document.get("scope").is_none());
+
+    // 声明了私有 DHT bootstrap 时，`join` 要求发现材料已就位；这里先建立它。
+    let ready = success(argv(&[
+        OsStr::new("discovery"),
+        profile.as_os_str(),
+        seed.as_os_str(),
+    ]));
+    assert_eq!(ready["event"], "discovery_ready");
+    assert_eq!(ready["bootstrap"], json!([PUBLIC_ENDPOINT]));
+    assert_eq!(ready["announce"], json!(false));
+
+    let member_ticket = dir.join("device.ticket");
+    let mut issue = issue_options(&dir.join("authority"), &hex(&network), &device);
+    issue.extend(["--out".into(), member_ticket.to_string_lossy().into_owned()]);
+    success(argv(&argument_list(&issue)));
+    let joined = success(argv(&[
+        OsStr::new("join"),
+        OsStr::new("--ticket"),
+        member_ticket.as_os_str(),
+        OsStr::new("--network"),
+        profile.as_os_str(),
+        seed.as_os_str(),
+    ]));
+    assert_eq!(joined["event"], "joined");
+    assert_eq!(joined["bootstraps"], json!([PUBLIC_ENDPOINT]));
+    let member: Value =
+        serde_json::from_slice(&fs::read(seed.join("member.json")).unwrap()).unwrap();
+    assert_eq!(member["bind"], json!([PUBLIC_BIND]));
+    assert!(member.get("scope").is_none());
+    assert_eq!(
+        member["bootstraps"],
+        json!([{
+            "ticket_file": bootstrap_ticket.to_string_lossy(),
+            "endpoints": [PUBLIC_ENDPOINT],
+        }])
+    );
+}
+
+/// `--endpoint` 与 `join` 读回的 `bootstrap_endpoints` 是同一个字段：字面地址与可解析的
+/// `HOST:PORT` 走同一条有界解析规则，解不出来的名字仍然是无效 profile。
+#[test]
+fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
+    let authority = success(cli("identity-create", &dir.join("authority")));
+    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    let bootstrap_ticket = dir.join("bootstrap.ticket");
+    let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
+    write(
+        &bootstrap_ticket,
+        &Ticket::sign(
+            bee_core::membership::TicketClaims {
+                network: network_id(&authority["public"]),
+                subject: array32(bootstrap["public"].as_str().unwrap()),
+                revision: 1,
+                not_before: wall().saturating_sub(1),
+                expires: u64::MAX,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &signer,
+        )
+        .unwrap()
+        .encode()
+        .unwrap(),
+    );
+    let hostname = "localhost:47818";
+    let profile = dir.join("network.json");
+    let options = profile_options(
+        &dir.join("authority"),
+        &bootstrap,
+        &bootstrap_ticket,
+        PROFILE_BIND,
+        Some(hostname),
+    );
+    let created = success(argv(&profile_arguments(&options, &profile)));
+    assert_eq!(created["event"], "network_profile_created");
+    // 写出的文档保持操作员给出的写法，不替他们改成解析结果。
+    assert_eq!(created["bootstrap_endpoints"], json!([hostname]));
+    let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    assert_eq!(document["bootstrap_endpoints"], json!([hostname]));
+
+    // 一个解不出来的名字与一个根本不是地址的词都不是可用的 profile，且不留文件。
+    for endpoint in ["definitely-not-a-host.invalid:47818", "not-an-address"] {
+        let options = profile_options(
+            &dir.join("authority"),
+            &bootstrap,
+            &bootstrap_ticket,
+            PROFILE_BIND,
+            Some(endpoint),
+        );
+        let output = argv(&profile_arguments(&options, &dir.join("refused.json")));
+        assert_eq!(output.status.code(), Some(1), "{endpoint}");
+        assert_eq!(
+            stderr(&output),
+            "PROVISION_FAILED: NETWORK_PROFILE_INVALID",
+            "{endpoint}"
+        );
+        assert!(!dir.join("refused.json").exists());
+    }
 }
 
 #[test]
-fn a_generated_network_profile_refuses_public_addresses_and_missing_options() {
+fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
     success(cli("identity-create", &dir.join("authority")));
     let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let profile = dir.join("network.json");
-    for bind in ["8.8.8.8:47817", "0.0.0.0:47817", "172.29.0.1:0"] {
+    // 通配、组播、广播和端口 0 名不到任何一个对端，因此不进入 profile；公网单播不在这个列表里。
+    for bind in [
+        "0.0.0.0:47817",
+        "[::]:47817",
+        "239.1.1.1:47817",
+        "255.255.255.255:47817",
+        "172.29.0.1:0",
+        "not-an-address",
+    ] {
         let options = profile_options(
             &dir.join("authority"),
             &bootstrap,

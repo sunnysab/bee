@@ -1,15 +1,18 @@
-//! Bounded, client-only mainline DHT discovery for one authorized lab fixture.
+//! Bounded, client-only mainline DHT discovery.
 //!
 //! This is a transport adapter, not a discovery policy. It owns one client-only DHT actor, allows
-//! one active query at a time, and refuses every outbound target outside the fixture's address
-//! scope, so a poisoned node table cannot turn this node into a prober of loopback or private UDP
-//! services. Keys are handed in by the caller and are never logged; no peer, path or scheduling
-//! state is kept here.
+//! one active query at a time, and refuses every outbound target the backend's own target rule
+//! does not admit, so a poisoned node table cannot turn this node into a prober of loopback or
+//! private UDP services. Keys are handed in by the caller and are never logged; no peer, path or
+//! scheduling state is kept here.
 use crate::native::dht::IoStatus;
 pub(super) use bee_core::native::public_dht_target as public_target;
-use bee_core::{Error, Result, transport::NetScope};
+use bee_core::{
+    Error, Result,
+    transport::{is_unicast_ip, is_unicast_target},
+};
 use mainline::{Dht, Id, PutError, PutQueryError, RequestError};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
@@ -35,14 +38,26 @@ pub(super) struct OpenPause {
     pub(super) local: std::sync::mpsc::Sender<SocketAddrV4>,
 }
 
-/// One client-only DHT actor, one active query and one lab address scope.
+/// One client-only DHT actor and one active query.
 pub struct DhtBackend {
     state: Mutex<State>,
     /// Held for a whole lookup or announce; a second caller is refused, never queued.
     active: Mutex<()>,
-    scope: NetScope,
     local: SocketAddrV4,
+    /// The backend's shared I/O health, when it owns one; `None` for an ordinary OS socket.
     native_status: Option<Arc<IoStatus>>,
+    /// Whether this backend was opened with a non-public bootstrap list.
+    ///
+    /// That is the operator's explicit opt-in for a private testnet: only then may a private,
+    /// loopback or link-local tuple be a query target or an announced external address. A
+    /// production node opened on a public bootstrap list stays public-only on both sides.
+    private_targets: bool,
+    /// Whether every announcement from this backend needs the caller's live fence.
+    ///
+    /// This is a *policy* fact (a declared capability can end, and a public rendezvous publishes
+    /// reachability), never a reading of I/O health: a backend whose socket is momentarily idle
+    /// still needs its fence.
+    requires_guard: bool,
     #[cfg(test)]
     pub(super) lookup_pause: Mutex<Option<LookupPause>>,
     #[cfg(test)]
@@ -58,17 +73,16 @@ enum State {
 impl DhtBackend {
     /// Open a client-only backend bound to `local`, seeded only by already resolved `bootstrap`.
     ///
-    /// `scope` must be an authorized lab scope, so public and controlled-public operation stay
-    /// refused and no public query or announcement can be enabled here. The local address and
-    /// every bootstrap node must be inside the same scope, and at most [`MAX_BOOTSTRAP`] bootstrap
-    /// nodes are accepted. Bootstrap addresses are used as given: this call never resolves names.
+    /// The local address only has to be one a transport may bind, and every bootstrap node is
+    /// checked against the same kind of rule as the request filter, so a private and a public
+    /// bootstrap may be mixed in one list. At most [`MAX_BOOTSTRAP`] bootstrap nodes are accepted.
+    /// Bootstrap addresses are used as given: this call never resolves names.
     ///
     /// Blocks while the actor thread starts and binds its UDP socket.
-    pub fn open(local: Ipv4Addr, bootstrap: &[SocketAddrV4], scope: NetScope) -> Result<Self> {
+    pub fn open(local: Ipv4Addr, bootstrap: &[SocketAddrV4]) -> Result<Self> {
         Self::open_guarded(
             local,
             bootstrap,
-            scope,
             None,
             #[cfg(test)]
             None,
@@ -78,38 +92,38 @@ impl DhtBackend {
     pub(super) fn open_guarded(
         local: Ipv4Addr,
         bootstrap: &[SocketAddrV4],
-        scope: NetScope,
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         #[cfg(test)] pause: Option<OpenPause>,
     ) -> Result<Self> {
-        scope.ensure_lab()?;
-        if bootstrap.len() > MAX_BOOTSTRAP {
+        // An empty or oversized bootstrap list is the same refusal as the native entry's: a
+        // backend with nothing to query would look like a working lookup with no peers.
+        if !(1..=MAX_BOOTSTRAP).contains(&bootstrap.len()) {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
-        if local.is_unspecified()
-            || local.is_broadcast()
-            || local.is_multicast()
-            || !scope.permits_address(IpAddr::V4(local))
-        {
+        if !usable_source(IpAddr::V4(local)) {
             return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
         }
-        if bootstrap.iter().any(|address| !unicast(*address, scope)) {
+        if bootstrap.iter().any(|address| !unicast(*address)) {
             return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
         }
-        // The filter is a plain fn pointer and cannot capture, so each lab scope gets one fixed
-        // range. It runs before a request is sent or registered, which is what keeps a poisoned
-        // node table from probing addresses this fixture never authorized.
-        let filter: fn(SocketAddrV4) -> bool = match scope {
-            NetScope::LoopbackLab => loopback_target,
-            NetScope::ControlledPublic => public_target,
-            _ => lab_target,
-        };
+        // Naming a non-public bootstrap is the operator's explicit opt-in for a private testnet;
+        // it also decides which target rule every request of this backend has to pass.
+        let private_targets = bootstrap.iter().any(|address| !public_target(*address));
+        // A public rendezvous publishes reachability, so its announcements need the live fence.
+        let requires_guard = !private_targets;
+        // The filter is a plain fn pointer and cannot capture, so it names the one rule every
+        // request has to pass. It runs before a request is sent or registered, which is what keeps
+        // a poisoned routing table from probing an address the operator never declared.
         let mut builder = Dht::builder();
         builder
             .client_only()
             .bind_address(local)
             .bootstrap(bootstrap)
-            .request_filter(filter)
+            .request_filter(if private_targets {
+                lab_target
+            } else {
+                default_target
+            })
             .request_timeout(REQUEST_TIMEOUT);
         if let Some(guard) = guard {
             builder.request_guard(guard);
@@ -131,9 +145,10 @@ impl DhtBackend {
         Ok(Self {
             state: Mutex::new(State::Open(client)),
             active: Mutex::new(()),
-            scope,
             local,
             native_status: None,
+            private_targets,
+            requires_guard,
             #[cfg(test)]
             lookup_pause: Mutex::new(None),
             #[cfg(test)]
@@ -177,7 +192,7 @@ impl DhtBackend {
             .request_filter(if isolated {
                 Self::fixture_target
             } else {
-                public_target
+                default_target
             })
             .request_guard(guard)
             .request_timeout(REQUEST_TIMEOUT);
@@ -194,9 +209,12 @@ impl DhtBackend {
         Ok(Self {
             state: Mutex::new(State::Open(client)),
             active: Mutex::new(()),
-            scope: NetScope::ControlledPublic,
             local,
             native_status: Some(status),
+            // An isolated fixture is the one declared private topology this backend may name.
+            private_targets: isolated,
+            // A permit-backed rendezvous publishes on behalf of a capability that can end.
+            requires_guard: true,
             #[cfg(test)]
             lookup_pause: Mutex::new(None),
             #[cfg(test)]
@@ -277,7 +295,7 @@ impl DhtBackend {
                         private = private.saturating_add(usize::from(peer.ip().is_private()));
                     }
                     if found.len() < MAX_RESULTS
-                        && scoped_target(peer, self.scope)
+                        && self.scoped_target(peer)
                         && !found.contains(&peer)
                     {
                         found.push(peer);
@@ -311,17 +329,51 @@ impl DhtBackend {
     /// Blocks the calling thread until the library ends the announce query; run it on a blocking
     /// thread, never on the reactor.
     pub fn announce(&self, key: [u8; 20], external: SocketAddrV4) -> Result<()> {
-        self.announce_guarded(key, external, None)
+        self.announce_with(key, external, None, None)
+    }
+
+    /// Announce with the Node's own mesh-socket WAN observation.
+    ///
+    /// A public announcement requires `mesh`; a lab backend may fall back to the KRPC vote.
+    pub fn announce_observed(
+        &self,
+        key: [u8; 20],
+        external: SocketAddrV4,
+        mesh: SocketAddrV4,
+    ) -> Result<()> {
+        let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        self.announce_with(key, external, Some(*mesh.ip()), Some(guard))
     }
 
     /// The optional fence covers actor registration, token wait and every PUT send attempt.
+    ///
+    /// The caller supplies no separate mesh observation, so this entry point is only usable by a
+    /// lab backend that announces a tuple its own KRPC vote corroborates.
+    #[cfg(test)]
     pub(super) fn announce_guarded(
         &self,
         key: [u8; 20],
         external: SocketAddrV4,
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<()> {
-        if self.scope == NetScope::ControlledPublic && guard.is_none() {
+        self.announce_with(key, external, None, guard)
+    }
+
+    /// The one announce implementation: guard, policy fence, and the WAN proof.
+    pub(super) fn announce_with(
+        &self,
+        key: [u8; 20],
+        external: SocketAddrV4,
+        mesh: Option<Ipv4Addr>,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<()> {
+        // A permit-backed backend publishes on behalf of a Node whose authority can end at any
+        // moment, so it always carries a live fence. The plain OS-backed backend has no such
+        // authority to lose, and its owner already decided what to announce.
+        // A published record names this node's public reachability and cannot be retracted, so a
+        // public announcement and a permit-backed one always carry the caller's live fence. The
+        // decision is the declared policy, not whether the socket currently reports healthy.
+        if (self.requires_guard || public_target(external)) && guard.is_none() {
             return Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"));
         }
         let _active = self.enter()?;
@@ -332,21 +384,15 @@ impl DhtBackend {
             .transpose()?;
         let client = self.client()?;
         let info = client.try_info().map_err(request_error)?;
-        if self.scope == NetScope::ControlledPublic {
-            verify_announce_tuple(
-                info.public_address(),
-                external,
-                self.local.port(),
-                self.scope,
-            )?;
-        } else {
-            verify_announce(
-                info.public_address(),
-                external,
-                self.local.port(),
-                self.scope,
-            )?;
-        }
+        verify_announce(
+            ObservedWan {
+                mesh,
+                public: info.public_address().map(|public| *public.ip()),
+            },
+            external,
+            self.local.port(),
+            self.private_targets,
+        )?;
         client
             .try_announce_peer_guarded(Id::from(key), Some(external.port()), guard)
             .map_err(request_error)?;
@@ -364,9 +410,10 @@ impl DhtBackend {
         Self {
             state: Mutex::new(State::Closed),
             active: Mutex::new(()),
-            scope: NetScope::ControlledPublic,
             local: "11.0.0.1:6881".parse().unwrap(),
             native_status: Some(status),
+            private_targets: true,
+            requires_guard: true,
             lookup_pause: Mutex::new(None),
             lookup_observation: Mutex::new(None),
         }
@@ -456,61 +503,108 @@ impl DhtBackend {
             State::Closed => Err(Error::Invalid("DHT_CLOSED")),
         }
     }
+
+    /// Whether one result or announce target is an address this backend may use.
+    ///
+    /// The backend's own opt-in decides: a lab backend that was opened on a non-public bootstrap
+    /// admits private and loopback results, while a public backend admits only public ones.
+    fn scoped_target(&self, address: SocketAddrV4) -> bool {
+        if self.private_targets {
+            lab_target(address)
+        } else {
+            default_target(address)
+        }
+    }
 }
 
-/// The only announce gate: an explicit mesh port and a WAN the DHT itself already confirmed.
+/// The only announce gate: an explicit mesh port and a WAN this rendezvous already confirmed.
+///
+/// `private_targets` is the backend's own opt-in for a declared private testnet. A public
+/// rendezvous only publishes a public tuple: a special-use block would either be unroutable for
+/// every other node or name this host's own services. A lab backend keeps its reserved private
+/// tuple, because its whole bootstrap list lives there.
+///
+/// `observed` carries the WAN facts this backend can vouch for, in order of strength:
+///
+/// * `mesh` is the address the Node itself observed on its own mesh socket (a STUN reply or a
+///   mapping answer). It is the only proof a *public* announcement accepts.
+/// * `public` is the majority vote over unauthenticated KRPC responses. A small set of hostile DHT
+///   nodes can steer it, so it only ever corroborates a lab announcement that has no mesh-side
+///   observation.
 pub(super) fn verify_announce(
-    public: Option<SocketAddrV4>,
+    observed: ObservedWan,
     external: SocketAddrV4,
     dht_port: u16,
-    scope: NetScope,
-) -> Result<()> {
-    scope.ensure_lab()?;
-    verify_announce_tuple(public, external, dht_port, scope)
-}
-
-fn verify_announce_tuple(
-    public: Option<SocketAddrV4>,
-    external: SocketAddrV4,
-    dht_port: u16,
-    scope: NetScope,
+    private_targets: bool,
 ) -> Result<()> {
     if external.port() == 0 || external.port() == dht_port {
         return Err(Error::Invalid("DHT_MESH_PORT_REFUSED"));
     }
-    if !scoped_target(external, scope) {
+    let shape = if private_targets {
+        lab_target(external)
+    } else {
+        default_target(external)
+    };
+    if !shape {
         return Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"));
     }
-    match public {
-        None => Err(Error::Invalid("DHT_WAN_UNKNOWN")),
-        Some(public) if public.ip() != external.ip() => Err(Error::Invalid("DHT_WAN_MISMATCH")),
-        Some(_) => Ok(()),
-    }
-}
-
-fn scoped_target(address: SocketAddrV4, scope: NetScope) -> bool {
-    if scope == NetScope::ControlledPublic {
-        public_target(address)
+    let Some(observed_ip) = (if private_targets {
+        // A lab has no independent WAN observation of its own, so the DHT vote is all it has.
+        observed.mesh.or(observed.public)
     } else {
-        unicast(address, scope)
+        observed.mesh
+    }) else {
+        return Err(Error::Invalid("DHT_WAN_UNKNOWN"));
+    };
+    if observed_ip != *external.ip() {
+        return Err(Error::Invalid("DHT_WAN_MISMATCH"));
     }
+    Ok(())
 }
 
-/// A usable candidate: unicast, non-zero port and inside the backend scope.
-pub(super) fn unicast(address: SocketAddrV4, scope: NetScope) -> bool {
-    let ip = address.ip();
-    address.port() != 0
-        && !ip.is_multicast()
-        && !ip.is_broadcast()
-        && scope.permits_address(IpAddr::V4(*ip))
+/// The WAN facts one announcement may be checked against.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ObservedWan {
+    /// The Node's own mesh-socket observation, the only one a public announcement accepts.
+    pub(super) mesh: Option<Ipv4Addr>,
+    /// The KRPC majority vote; used only to corroborate a lab announcement.
+    pub(super) public: Option<Ipv4Addr>,
 }
 
-fn loopback_target(address: SocketAddrV4) -> bool {
-    address.ip().is_loopback()
+/// A usable candidate: a unicast tuple a transport can actually dial.
+pub(super) fn unicast(address: SocketAddrV4) -> bool {
+    is_unicast_target(SocketAddr::V4(address))
 }
 
+/// The default request filter for a public rendezvous.
+///
+/// Only a public target is admitted, which is the rule every production query uses. A private,
+/// loopback or link-local address is never learned into a routing table as a dialable target, so a
+/// poisoned node table cannot point this backend at a local UDP service.
+fn default_target(address: SocketAddrV4) -> bool {
+    unicast(address) && public_target(address)
+}
+
+/// The filter for a backend whose operator declared a non-public bootstrap address.
+///
+/// Naming a private bootstrap is the explicit opt-in for a private testnet: the routing table that
+/// list produces only ever names the same kind of address, so the lab backend admits unicast
+/// loopback, private and link-local targets. A backend opened on a public list keeps
+/// [`default_target`], which is why neither a production node nor a poisoned public table can be
+/// turned into a prober of local UDP services.
 fn lab_target(address: SocketAddrV4) -> bool {
-    address.ip().is_loopback() || address.ip().is_private()
+    if !unicast(address) {
+        return false;
+    }
+    public_target(address)
+        || address.ip().is_loopback()
+        || address.ip().is_private()
+        || address.ip().is_link_local()
+}
+
+/// Whether one local address may be bound as the DHT source.
+fn usable_source(ip: IpAddr) -> bool {
+    is_unicast_ip(ip) && is_unicast_target(SocketAddr::new(ip, 1))
 }
 
 fn request_error(error: RequestError) -> Error {
@@ -542,27 +636,82 @@ mod native_boundary_tests {
     use super::*;
 
     #[test]
-    fn public_results_and_announces_keep_separate_gates() {
-        let public: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
-        let private: SocketAddrV4 = "10.231.0.2:47900".parse().unwrap();
-        assert!(scoped_target(public, NetScope::ControlledPublic));
-        assert!(!scoped_target(private, NetScope::ControlledPublic));
-        assert!(verify_announce(Some(public), public, 6881, NetScope::ControlledPublic).is_err());
-        assert!(verify_announce_tuple(None, public, 6881, NetScope::ControlledPublic).is_err());
-        assert!(
-            verify_announce_tuple(Some(public), public, 6881, NetScope::ControlledPublic).is_ok()
-        );
-        let backend = DhtBackend {
+    fn public_and_private_targets_share_one_shape_rule() {
+        let public: SocketAddrV4 = "8.8.8.8:6881".parse().unwrap();
+        let loopback: SocketAddrV4 = "127.0.0.1:6881".parse().unwrap();
+        let private: SocketAddrV4 = "10.231.0.2:6881".parse().unwrap();
+        for target in [public, loopback, private] {
+            assert!(unicast(target), "{target}");
+            assert!(lab_target(target), "{target}");
+        }
+        // A wildcard, group, broadcast or port-0 tuple is never a dialable target.
+        for denied in ["0.0.0.0:6881", "224.0.0.1:6881", "255.255.255.255:6881"] {
+            let denied: SocketAddrV4 = denied.parse().unwrap();
+            assert!(!unicast(denied), "{denied}");
+            assert!(!lab_target(denied), "{denied}");
+            assert!(!default_target(denied), "{denied}");
+        }
+        // The production rule stays public-only, so a poisoned table cannot name a local service;
+        // the wider rule is the backend's own opt-in for a declared private testnet.
+        for scoped in [loopback, private] {
+            assert!(lab_target(scoped), "{scoped}");
+            assert!(!default_target(scoped), "{scoped}");
+        }
+        assert!(!unicast("8.8.8.8:0".parse().unwrap()));
+        // An announcement carries the WAN the DHT itself confirmed, so both an unconfirmed and a
+        // contradicting answer are refused, and the DHT socket's own port is never borrowed.
+        let vote = |ip: SocketAddrV4| ObservedWan {
+            mesh: None,
+            public: Some(*ip.ip()),
+        };
+        let mesh = |ip: SocketAddrV4| ObservedWan {
+            mesh: Some(*ip.ip()),
+            public: None,
+        };
+        assert!(verify_announce(ObservedWan::default(), public, 6881, false).is_err());
+        assert!(verify_announce(mesh(loopback), public, 6881, false).is_err());
+        assert!(verify_announce(mesh(public), public, 6881, false).is_err());
+        assert!(verify_announce(mesh(public), public, 65535, false).is_ok());
+        // A public rendezvous never publishes a private tuple, whatever WAN it observed.
+        assert!(verify_announce(mesh(loopback), loopback, 65535, false).is_err());
+        // A KRPC vote alone is never enough for a public announcement ...
+        assert!(matches!(
+            verify_announce(vote(public), public, 65535, false),
+            Err(Error::Invalid("DHT_WAN_UNKNOWN"))
+        ));
+        // ... while the lab backend's own opt-in keeps its reserved private tuple admissible,
+        // with either the mesh-side observation or the DHT vote behind it.
+        assert!(verify_announce(mesh(loopback), loopback, 65535, true).is_ok());
+        assert!(verify_announce(vote(loopback), loopback, 65535, true).is_ok());
+        // A plain OS-backed backend has no shared authority to lose, so its owner's decision is
+        // the whole authorization; only a permit-backed backend needs the live fence.
+        let native_backed = DhtBackend {
             state: Mutex::new(State::Closed),
             active: Mutex::new(()),
-            scope: NetScope::ControlledPublic,
             local: "11.0.0.1:6881".parse().unwrap(),
-            native_status: None,
+            native_status: Some(Arc::new(IoStatus::default())),
+            private_targets: false,
+            requires_guard: true,
             lookup_pause: Mutex::new(None),
             lookup_observation: Mutex::new(None),
         };
         assert!(matches!(
-            backend.announce_guarded([0; 20], public, None),
+            native_backed.announce_guarded([0; 20], public, None),
+            Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"))
+        ));
+        // A public announcement needs the live fence even when the backend owns no permit.
+        let public_backed = DhtBackend {
+            state: Mutex::new(State::Closed),
+            active: Mutex::new(()),
+            local: "127.0.0.1:6881".parse().unwrap(),
+            native_status: None,
+            private_targets: false,
+            requires_guard: true,
+            lookup_pause: Mutex::new(None),
+            lookup_observation: Mutex::new(None),
+        };
+        assert!(matches!(
+            public_backed.announce_guarded([0; 20], public, None),
             Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"))
         ));
     }

@@ -73,7 +73,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             "untrusted_peer_count": peer_count, "full_dht_traversal": false,
             "mesh_join_tested": false, "shutdown_confirmed": true,
             "elapsed_ms": started.elapsed().as_millis(),
-            "public_deployment_allowed": false, "controlled_public_relay_test_allowed": false,
         })
     );
     if !responded {

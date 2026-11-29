@@ -1,4 +1,8 @@
-//! Controlled, allowlisted Mesh protocol core; not a public relay or a full VPN.
+//! Mesh protocol core: bounded transport, path and control state shared by every Bee role.
+//!
+//! The core owns declarations and local accounting only. It never opens a socket, attests an
+//! OS fact or decides membership: [`policy::TransportPolicy`] answers whether one transport
+//! operation is admissible, and the caller that already holds the descriptor performs it.
 pub mod control;
 pub mod cookie;
 pub mod discovery;
@@ -11,6 +15,7 @@ pub mod management;
 pub mod membership;
 pub mod native;
 pub mod packetizer;
+pub mod policy;
 mod replay;
 pub mod service;
 pub mod session;

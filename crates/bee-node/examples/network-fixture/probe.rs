@@ -8,10 +8,7 @@
 //! The guard below only refuses an obviously wrong context (initial user namespace, missing or
 //! mismatching owned-child netns inodes). Network isolation itself is proven by the harness
 //! preflight and its owned child chain; these values are not an OS sandbox.
-use bee_core::{
-    identity::{Identity, Trust, network_id},
-    transport::NetScope,
-};
+use bee_core::identity::{Identity, Trust, network_id};
 use bee_node::{Limits, Node, Resources, Stats};
 use serde_json::{Value, json};
 use std::{
@@ -108,9 +105,7 @@ fn blocked(reason: &'static str) -> Probe {
             "state": Value::Null,
             "stats": Value::Null,
             "isolation": Value::Null,
-            "controlled_public_relay_test_allowed": false,
-            "public_deployment_allowed": false,
-            "mesh_protocol_tested": false,
+                        "mesh_protocol_tested": false,
             "reason": reason,
         }),
     }
@@ -132,13 +127,7 @@ fn measure(isolation: Isolation, started: Instant) -> Probe {
     // Self-only temporary Trust: no Peer credential and no relay/data role is granted.
     trust.add(identity.public(), false, false);
     let binds = [SocketAddr::new(IpAddr::V4(CLIENT_IP), 0)];
-    let mut node = match Node::bind_in_scope(
-        identity,
-        trust,
-        &binds,
-        NetScope::IsolatedLab,
-        Limits::default(),
-    ) {
+    let mut node = match Node::bind_with_limits(identity, trust, &binds, Limits::default()) {
         Ok(node) => node,
         Err(error) => return fail(isolation, None, now_ms(started), format!("bind: {error:?}")),
     };
@@ -546,8 +535,6 @@ impl Measurement {
             "state": self.state,
             "stats": self.counts.json(),
             "isolation": self.isolation.map(Isolation::json),
-            "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
-            "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
             "mesh_protocol_tested": false,
             "reason": reason,
         })
@@ -798,8 +785,6 @@ mod tests {
         let report = blocked("UID_MAP_INITIAL").report;
         assert_eq!(report["status"], json!("BLOCKED"));
         assert_eq!(report["observations"], json!([]));
-        assert_eq!(report["controlled_public_relay_test_allowed"], json!(false));
-        assert_eq!(report["public_deployment_allowed"], json!(false));
         assert_eq!(report["mesh_protocol_tested"], json!(false));
     }
 }

@@ -699,7 +699,6 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
             legacy_mode: None,
         },
         &[address],
-        bee_core::transport::NetScope::LoopbackLab,
         limits,
         WALL + 7,
         7500,

@@ -282,7 +282,7 @@ fn actual_process_restart_preserves_identity_sequences_and_receiver_revocation_f
         json!({"status":"PASS","scope":"two real processes over loopback UDP; not NAT/relay/physical-host acceptance",
         "fault":"SIGKILL_sender_then_reexec_same_identity_and_journal","rounds":rounds,"real_clock":true,
         "receiver_pid_before":receiver_ready["pid"],"receiver_pid_after":ready["pid"],"revocation_survived_receiver_restart":true,
-        "old_ticket_network_join_rejected":true,"public_deployment_allowed":false,"controlled_public_relay_test_allowed":false})
+        "old_ticket_network_join_rejected":true,})
     );
     // Every owned child is killed/reaped before Temp removes any identity/journal files.
 }
@@ -583,7 +583,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
         json!({"status":"PASS","real_clock":true,"real_processes":4,"separate_network_namespaces":4,
         "kernel_nat":true,"nat_packets":{"a":nat_a,"b":nat_b},"direct_blocked_packets":direct,"rounds":rounds,
         "manual_overlay_trust_routes_paths_labels":false,"physical_hosts_tested":false,"address_family":"ipv4",
-        "public_deployment_allowed":false,"controlled_public_relay_test_allowed":false})
+        })
     );
 }
 fn failed_role(first: &Value, r1: &[u8; 32]) -> &'static str {

@@ -2,7 +2,7 @@
 //! 外加一个只发布已获准候选端点的发布器。
 //!
 //! 只给 `scripts/dht-process-check.py` 在自建的 user+netns 里使用：所有 socket 绑定
-//! 127.0.0.1，DHT backend 以 `NetScope::LoopbackLab` 过滤目标，只接受 loopback 目标，
+//! 127.0.0.1，DHT backend 只接受本私有 testnet 的 loopback 目标，
 //! 不读写 loopback 之外的网络地址；secret 内容和派生 key 字节从不打印。
 //!
 //! 它不是生产 DHT 服务器，也不是公网发布器。这里的一次发布只说明本进程的私有 testnet
@@ -24,7 +24,7 @@ fn main() {
 #[cfg(feature = "connectivity-dht")]
 mod lab {
     //! 私有 testnet 应答方与发布器的实现，只在启用 DHT backend 时编译。
-    use bee_core::transport::NetScope;
+
     use bee_node::connectivity::{DiscoverySecret, dht::DhtBackend};
     use serde_json::{Map, Value, json};
     use std::{
@@ -178,7 +178,7 @@ mod lab {
     }
 
     fn open(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
-        DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap, NetScope::LoopbackLab).map_err(error_code)
+        DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap).map_err(error_code)
     }
 
     /// 先等 1 秒，再做一次 lookup 让 actor 确认自己的地址，随后逐端口公告。

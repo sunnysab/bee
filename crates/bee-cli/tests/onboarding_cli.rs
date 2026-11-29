@@ -217,7 +217,6 @@ fn join_writes_one_protected_member_configuration() {
         json!(lab.device.join("member.json").to_string_lossy())
     );
     assert_eq!(value["bootstraps"], json!([BOOTSTRAP]));
-    assert_eq!(value["public_deployment_allowed"], json!(false));
     assert_eq!(
         value["first_start"],
         "run bee.service once to create state; later starts restore only"
@@ -232,10 +231,11 @@ fn join_writes_one_protected_member_configuration() {
             .is_symlink()
     );
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert_eq!(config.as_object().unwrap().len(), 9);
+    assert_eq!(config.as_object().unwrap().len(), 8);
     assert_eq!(config["initialize"], json!(true));
     assert_eq!(config["control_socket"], json!("/run/bee/member.sock"));
-    assert_eq!(config["scope"], json!("loopback"));
+    // 成员配置不再携带 `scope`：地址合法性由传输策略判断，不由部署范围标签判断。
+    assert!(config.get("scope").is_none());
     assert_eq!(config["roots"], json!([hex(&lab.authority.public())]));
     assert_eq!(config["bind"], json!([BIND]));
     assert_eq!(
@@ -419,9 +419,8 @@ fn discovery_creates_one_private_secret_and_seed_list_and_never_replaces_them() 
     assert_eq!(value["secret_file"], json!(secret_file.to_string_lossy()));
     assert_eq!(value["seeds_file"], json!(seeds_file.to_string_lossy()));
     assert_eq!(value["bootstrap"], json!([DHT_BOOTSTRAP]));
-    assert_eq!(value["public_dht"], json!(false));
     assert_eq!(value["announce"], json!(false));
-    assert_eq!(value.as_object().unwrap().len(), 7);
+    assert_eq!(value.as_object().unwrap().len(), 6);
 
     // 两份材料都是 0600 普通文件，不是符号链接；输出里没有任何密钥字节。
     let secret = fs::read(&secret_file).unwrap();
@@ -460,9 +459,10 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
     let config: Value =
         serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
     let dht = &config["connectivity"]["dht"];
-    assert_eq!(config.as_object().unwrap().len(), 10);
+    assert_eq!(config.as_object().unwrap().len(), 9);
     assert_eq!(dht["announce"], json!(false));
-    assert_eq!(dht["allow_unverified_announce"], json!(false));
+    // 已退役的 `allow_unverified_announce` 不再写出：公告路径自己比对 DHT 已确认的 WAN。
+    assert!(dht.get("allow_unverified_announce").is_none(), "{dht:?}");
     assert_eq!(
         dht["secret_file"],
         json!(lab.device.join("discovery.secret").to_string_lossy())
@@ -485,6 +485,78 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
     );
 }
 
+/// `--announce` 与 profile 的 `"announce": true` 都只影响 `dht.announce`，不改其它字段。
+#[cfg(feature = "connectivity-dht")]
+#[test]
+fn the_announce_opt_in_reaches_the_member_dht_configuration() {
+    for (flag, profile_announce, expected) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let lab = Lab::new(&format!("announce-{flag}-{profile_announce}"));
+        let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
+        if profile_announce {
+            let mut value: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+            value["announce"] = json!(true);
+            rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+        }
+        success(lab.discovery(&profile));
+        let extra: Vec<&OsStr> = if flag {
+            vec![OsStr::new("--announce")]
+        } else {
+            vec![]
+        };
+        success(lab.join(&profile, &extra));
+        let config: Value =
+            serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+        let dht = &config["connectivity"]["dht"];
+        assert_eq!(
+            dht["announce"],
+            json!(expected),
+            "{flag}/{profile_announce}"
+        );
+        // 公告开关只写 `announce`：兼容用的退役键不再出现。
+        assert!(
+            dht.get("allow_unverified_announce").is_none(),
+            "{flag}/{profile_announce}: {dht:?}"
+        );
+        // 公告开关只碰这一个字段：其它接线原样不变。
+        assert_eq!(config["bind"], json!([BIND]), "{flag}/{profile_announce}");
+        assert!(config.get("scope").is_none());
+        assert_eq!(config.as_object().unwrap().len(), 9);
+    }
+}
+
+/// `discovery` 自己的输出也只是报告公告意愿，从不改写任何材料。
+#[cfg(feature = "connectivity")]
+#[test]
+fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
+    let lab = Lab::new("discovery-announce");
+    let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
+    let quiet = success(lab.discovery(&profile));
+    assert_eq!(quiet["announce"], json!(false));
+    let secret = fs::read(lab.device.join("discovery.secret")).unwrap();
+    let seeds = fs::read(lab.device.join("discovery.seeds")).unwrap();
+    // 已建立的材料不会被第二次调用改写，无论开关如何。
+    let error = rejected(lab.discovery(&profile));
+    assert!(error.ends_with("DISCOVERY_SECRET_EXISTS"), "{error}");
+    assert_eq!(
+        secret,
+        fs::read(lab.device.join("discovery.secret")).unwrap()
+    );
+    assert_eq!(seeds, fs::read(lab.device.join("discovery.seeds")).unwrap());
+    // `--announce` 是合法形状，只是材料已存在所以仍然拒绝。
+    let error = rejected(cli(&[
+        OsStr::new("discovery"),
+        OsStr::new("--announce"),
+        profile.as_os_str(),
+        lab.device.as_os_str(),
+    ]));
+    assert!(error.ends_with("DISCOVERY_SECRET_EXISTS"), "{error}");
+}
+
 #[test]
 fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configuration() {
     let lab = Lab::new("no-dht");
@@ -492,7 +564,7 @@ fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configurati
     let config: Value =
         serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
     assert!(config.get("connectivity").is_none());
-    assert_eq!(config.as_object().unwrap().len(), 9);
+    assert_eq!(config.as_object().unwrap().len(), 8);
 }
 
 #[test]

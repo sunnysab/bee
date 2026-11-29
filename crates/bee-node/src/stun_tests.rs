@@ -379,19 +379,15 @@ fn a_bad_mapped_address_never_becomes_an_observation() {
     let mut node = fixture(&["127.0.0.1:0"]);
     let (server, _sink) = sink("127.0.0.1:0");
     let transaction = node.begin_stun(0, server, 0).unwrap();
-    for external in [
-        "[::1]:1234",
-        "0.0.0.0:1234",
-        "224.0.0.1:1234",
-        "8.8.8.8:1234",
-    ] {
+    // A mapped address is an observation, not a destination: a unicast address of the wrong
+    // family, a wildcard and a group are all refused, because none of them can describe an
+    // external endpoint this host could be reached at.
+    for external in ["[::1]:1234", "0.0.0.0:1234", "224.0.0.1:1234"] {
         let mut response = wire_stun::binding_success(&transaction, external.parse().unwrap());
+        let result = node.datagram_at(0, server, &mut response, WALL, 0, true);
         assert!(
-            matches!(
-                node.datagram_at(0, server, &mut response, WALL, 0, true),
-                Err(Error::Invalid("BAD_STUN_MAPPED_ADDRESS"))
-            ),
-            "{external}"
+            matches!(result, Err(Error::Invalid("BAD_STUN_MAPPED_ADDRESS"))),
+            "{external}: {result:?}"
         );
         assert_eq!(node.resources().stun_pending, 1, "{external}");
         assert_eq!(node.resources().stun_observations, 0, "{external}");
@@ -655,10 +651,11 @@ fn refused_send_publishes_no_pending_and_keeps_the_previous_observation() {
 }
 
 #[test]
-fn server_scope_and_address_shape_are_checked_before_any_state() {
+fn a_stun_server_needs_a_unicast_shape_and_its_own_family() {
     let mut node = fixture(&["127.0.0.1:0"]);
+    // A wildcard, group or port-0 server is never a target; a concrete unicast address of the
+    // other family is refused by the family rule, which is what keeps one socket from naming it.
     for server in [
-        "192.0.2.1:3478",
         "0.0.0.0:3478",
         "224.0.0.1:3478",
         "127.0.0.1:0",
