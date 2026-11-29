@@ -49,6 +49,7 @@ use std::{
 pub const FEATURE: u64 = 1 << 16;
 pub(crate) const MEMORY_BOUND: usize = 32 * 1024 * 1024;
 const QUEUE: usize = 64;
+const EXPIRY_LOOKAHEAD_MS: u64 = 250;
 
 /// Shared read-only check of the Service state: directory safety plus the required file pair.
 ///
@@ -145,6 +146,21 @@ struct Candidate {
     registry: bee_core::service::registry::Registry,
     exposures: exposure::Table,
 }
+impl Candidate {
+    fn tick(&mut self, wall: u64, now: u64) {
+        self.policy.tick(wall, now);
+        self.guests.tick(wall, now);
+        self.registry.tick(wall, now);
+        self.exposures.tick(wall, now);
+    }
+
+    fn matches_snapshot(&self, plane: &Plane) -> bool {
+        self.policy.snapshot() == plane.policy.snapshot()
+            && self.guests.snapshot() == plane.guests.snapshot()
+            && self.registry.snapshot() == plane.registry.snapshot()
+            && self.exposures.snapshot() == plane.exposures.snapshot()
+    }
+}
 
 pub(crate) struct Plane {
     owner: NodeId,
@@ -156,6 +172,8 @@ pub(crate) struct Plane {
     local_instances: std::collections::BTreeMap<([u8; 16], [u8; 16]), (u16, u64)>,
     store: persistence::Persistence,
     pending: Option<Candidate>,
+    // Wall/monotonic bounds through which a tick cannot change the current durable facts.
+    checked_expiry_through: Option<(u64, u64)>,
     incoming: VecDeque<(NodeId, Record, Option<Ticket>)>,
     deferred: VecDeque<([u8; 32], Vec<NodeId>, Option<NodeId>)>,
     sequence: Range<u64>,
@@ -308,6 +326,7 @@ impl Plane {
             local_instances: Default::default(),
             store,
             pending: None,
+            checked_expiry_through: None,
             incoming: VecDeque::new(),
             deferred: VecDeque::new(),
             sequence,
@@ -359,6 +378,7 @@ impl Plane {
         exposures: exposure::Table,
     ) -> Result<()> {
         self.store.ensure_healthy()?;
+        self.checked_expiry_through = None;
         let mut rows: Vec<_> = policy
             .snapshot()
             .into_iter()
@@ -458,27 +478,48 @@ impl Plane {
         if self.store.unavailable()? {
             return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
         }
-        let mut next = self.policy.clone();
-        next.tick(wall, now);
-        let mut guests = self.guests.clone();
-        guests.tick(wall, now);
-        let mut registry = self.registry.clone();
-        registry.tick(wall, now);
-        let mut exposures = self.exposures.clone();
-        exposures.tick(wall, now);
-        if next.snapshot() != self.policy.snapshot()
-            || guests.snapshot() != self.guests.snapshot()
-            || registry.snapshot() != self.registry.snapshot()
-            || exposures.snapshot() != self.exposures.snapshot()
+        if !self
+            .checked_expiry_through
+            .is_some_and(|(w, n)| wall <= w && now <= n)
         {
-            self.persist_components(next, guests, registry, exposures)?;
-        } else {
-            self.policy = next;
-            self.guests = guests;
-            self.registry = registry;
-            self.exposures = exposures;
+            // Core expiring/pruning is one-way: if ticking a clone slightly ahead does not
+            // change its snapshot, no earlier tick at this wall time will either. Never apply
+            // the probe to the live state or delay an actual expiry when it fails.
+            let through = now.saturating_add(EXPIRY_LOOKAHEAD_MS);
+            let mut probe = self.candidate();
+            probe.tick(wall, through);
+            if probe.matches_snapshot(self) {
+                self.checked_expiry_through = Some((wall, through));
+            } else {
+                let mut next = self.candidate();
+                next.tick(wall, now);
+                if !next.matches_snapshot(self) {
+                    self.persist_components(
+                        next.policy,
+                        next.guests,
+                        next.registry,
+                        next.exposures,
+                    )?;
+                    return self.store.ensure_healthy();
+                }
+                self.checked_expiry_through = Some((wall, now));
+            }
         }
+        // Even without a durable change the live clocks must observe wall/monotonic floors.
+        self.policy.tick(wall, now);
+        self.guests.tick(wall, now);
+        self.registry.tick(wall, now);
+        self.exposures.tick(wall, now);
         self.store.ensure_healthy()
+    }
+
+    fn candidate(&self) -> Candidate {
+        Candidate {
+            policy: self.policy.clone(),
+            guests: self.guests.clone(),
+            registry: self.registry.clone(),
+            exposures: self.exposures.clone(),
+        }
     }
     fn accept(
         &mut self,
@@ -1205,15 +1246,14 @@ impl Node {
                     continue;
                 }
                 let current = !f.row.expired
-                    && (r.claims.kind == Kind::GuestConsent
-                        || self
-                            .enrollment
-                            .as_ref()
-                            .expect("enabled requires enrollment")
-                            .members
-                            .get(&node_id(&r.origin), wall, now)
-                            .is_ok_and(|m| m.revision == r.claims.issuer_revision)
-                            && r.check_time(wall).is_ok());
+                    && self
+                        .enrollment
+                        .as_ref()
+                        .expect("enabled requires enrollment")
+                        .members
+                        .get(&node_id(&r.origin), wall, now)
+                        .is_ok_and(|m| m.revision == r.claims.issuer_revision)
+                    && r.check_time(wall).is_ok();
                 let current = current
                     && (r.claims.kind != Kind::ServiceInstance
                         || p.registry.instance_frontier_contains(r.id()?));

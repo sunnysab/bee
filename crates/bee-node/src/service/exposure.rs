@@ -350,49 +350,35 @@ impl Node {
             }
             tuple
         };
-        let member = self.service_proxy_plan(lease.service, lease.listen.is_ipv6(), wall, now)?;
+        let (mut member, targets) =
+            self.service_proxy_plan_with_targets(lease.service, lease.listen.is_ipv6(), wall, now)?;
         let e = self.enrollment.as_ref().expect("checked enrollment");
         let p = self.service_plane.as_mut().expect("checked service");
-        let candidates = p.registry.candidates(&lease.service, &e.members, wall, now);
-        let mut backends = Vec::new();
-        for candidate in candidates {
+        member.backends.retain(|address| {
+            let Some(&target) = targets.get(&address.ip()) else {
+                return false;
+            };
             let key = Key {
                 resource_kind: 1,
                 resource: lease.service,
                 subject_kind: 1,
-                subject: candidate.target,
+                subject: target,
                 action: 3,
                 direction: 4,
             };
-            if !matches!(
+            matches!(
                 p.policy.authorize(key, &e.members, wall, now),
                 Decision::Absent | Decision::Allow(_)
-            ) {
-                continue;
-            }
-            let pair = super::bridge::node_ips(candidate.target);
-            let address = SocketAddr::new(
-                if lease.listen.is_ipv6() {
-                    pair.1
-                } else {
-                    pair.0
-                },
-                candidate.port,
-            );
-            if member.backends.contains(&address) {
-                backends.push(address);
-            }
-        }
-        backends.sort();
-        backends.dedup();
-        if backends.is_empty() {
+            )
+        });
+        if member.backends.is_empty() {
             return Err(Error::Invalid("EXPOSURE_NO_BACKEND"));
         }
         Ok(Plan {
             object: record.id()?,
             expires: record.claims.expires,
             lease,
-            backends,
+            backends: member.backends,
             deadline,
         })
     }
@@ -505,6 +491,221 @@ mod tests {
         let mut restored = Table::restore(net, table.snapshot(), &m, WALL, 0).unwrap();
         assert!(restored.resolve(l.id, &m, WALL, 0).is_err());
     }
+    #[test]
+    fn exposure_uses_managed_proxy_backends_without_bypassing_receive_policy() {
+        use bee_core::management::{
+            Action, AddMember, ClaimKind, GrantCapability, Op, PERMANENT, PoolKind, PutAclRule,
+            ReserveAddress, SetIpPool,
+        };
+        use bee_core::service::{
+            policy::Effect,
+            registry::{Delegate, service_id},
+        };
+        use std::time::Instant;
+
+        let mut lab = crate::autonomy::tests::Lab::with_limits(
+            1,
+            true,
+            crate::Limits {
+                memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
+                ..Default::default()
+            },
+        );
+        let node = &mut lab.nodes[0];
+        let (wall, now) = (1002, 2000);
+        let network = node.trust.network;
+        let target = node.id();
+        let public = node.identity.public();
+        let namespace = [9; 16];
+        let service = service_id(network, &public, &namespace);
+        let realm = [1; 16];
+        let mut state = management::State::new(network, lab.root.public(), 1).unwrap();
+        let mut apply = |action| {
+            let op = Op::signed(
+                &lab.root,
+                management::Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: state.head().0 + 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, &lab.root, wall).unwrap();
+            state.accept(commit).unwrap();
+        };
+        apply(Action::AddMember(AddMember {
+            node: target,
+            expires: PERMANENT,
+            relay: true,
+            data: true,
+        }));
+        apply(Action::GrantCapability(GrantCapability {
+            subject: principal_id(&public),
+            mask: MANAGE_ACL | PUBLISH_SERVICES,
+            scope: Scope::Resource(service),
+            not_before: wall,
+            expires: PERMANENT,
+        }));
+        apply(Action::PutAclRule(PutAclRule {
+            rule: [1; 16],
+            subject: target,
+            resource: service,
+            effect: management::Effect::Allow,
+            valid_until: PERMANENT,
+        }));
+        let families = [
+            (1, "10.42.0.0", 24, "10.42.0.9:8080", "127.0.0.1:47822"),
+            (2, "fd43::", 64, "[fd43::9]:8080", "[::1]:47822"),
+        ];
+        for (tag, subnet, prefix_len, backend, _) in families {
+            apply(Action::SetIpPool(SetIpPool {
+                pool: [tag; 16],
+                realm,
+                address: subnet.parse().unwrap(),
+                prefix_len,
+                kind: PoolKind::Member,
+                lease_secs: 3600,
+            }));
+            apply(Action::ReserveAddress(ReserveAddress {
+                claim: [tag; 32],
+                realm,
+                pool: [tag; 16],
+                node: target,
+                address: backend.parse::<SocketAddr>().unwrap().ip(),
+                kind: ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }));
+        }
+        let mut addresses = bee_core::ipam::State::new(network, target, realm).unwrap();
+        addresses.tick(&state, wall, 0).unwrap();
+        addresses.tick(&state, wall, now).unwrap();
+        node.management_view = Some(crate::ManagementView {
+            state: Arc::new(state),
+            ready: Arc::new(AtomicBool::new(true)),
+            version: Arc::new(AtomicU64::new(1)),
+            addresses: Arc::new(addresses),
+            routes_required: true,
+            routes_version: 1,
+            transport_version: 1,
+            wall,
+            now,
+            observed: Instant::now(),
+        });
+        node.enable_service_plane(&lab.dir.join("exposure-ipam"), true, wall, now)
+            .unwrap();
+        let rt = crate::runtime::handle();
+        let definition = rt
+            .block_on(node.publish_service_definition(
+                Definition {
+                    service,
+                    namespace,
+                    virtual_port: 8443,
+                    delegates: vec![Delegate {
+                        node: target,
+                        port: 8080,
+                    }],
+                },
+                wall + 600,
+                wall,
+                now,
+            ))
+            .unwrap();
+        rt.block_on(node.publish_service_instance(
+            Instance {
+                service,
+                id: [1; 16],
+                definition,
+                target,
+                target_port: 8080,
+                weight: 1,
+            },
+            wall,
+            now,
+        ))
+        .unwrap();
+        let policy_head = rt
+            .block_on(node.publish_policy(
+                Event {
+                    key: Key {
+                        resource_kind: 1,
+                        resource: service,
+                        subject_kind: 5,
+                        subject: [0; 32],
+                        action: 1,
+                        direction: 4,
+                    },
+                    effect: Effect::Allow,
+                    parents: vec![],
+                },
+                PERMANENT,
+                wall,
+                now,
+            ))
+            .unwrap();
+        for (tag, _, _, backend, listen) in families {
+            let l = Lease {
+                service,
+                listen: listen.parse().unwrap(),
+                policy_head,
+                ..lease(tag)
+            };
+            let backend = backend.parse::<SocketAddr>().unwrap();
+            let object = rt
+                .block_on(node.publish_exposure_lease(l.clone(), wall + 20, wall, now))
+                .unwrap();
+            assert_eq!(
+                node.service_proxy_plan(service, backend.is_ipv6(), wall, now)
+                    .unwrap()
+                    .backends,
+                [backend]
+            );
+            let plan = node.exposure_plan(l.id, wall, now).unwrap();
+            assert_eq!(plan.object, object);
+            assert_eq!(plan.backends, [backend]);
+        }
+
+        node.management_view.as_mut().unwrap().routes_version = 0;
+        assert!(matches!(
+            node.exposure_plan(lease(1).id, wall, now),
+            Err(Error::Invalid("EXPOSURE_NO_BACKEND"))
+        ));
+        node.management_view.as_mut().unwrap().routes_version = 1;
+        rt.block_on(node.publish_policy(
+            Event {
+                key: Key {
+                    resource_kind: 1,
+                    resource: service,
+                    subject_kind: 1,
+                    subject: target,
+                    action: 3,
+                    direction: 4,
+                },
+                effect: Effect::Deny,
+                parents: vec![],
+            },
+            PERMANENT,
+            wall,
+            now,
+        ))
+        .unwrap();
+        assert_eq!(
+            node.service_proxy_plan(service, false, wall, now)
+                .unwrap()
+                .backends,
+            ["10.42.0.9:8080".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(matches!(
+            node.exposure_plan(lease(1).id, wall, now),
+            Err(Error::Invalid("EXPOSURE_NO_BACKEND"))
+        ));
+    }
+
     #[test]
     fn capacity_signature_network_and_revision_checks_precede_publication() {
         let (net, m, a, _) = fixture();

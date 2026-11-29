@@ -6,7 +6,10 @@
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     membership::{TICKET_LEN, Ticket},
-    service::{Kind, Record},
+    service::{
+        Kind, Record,
+        policy::{Effect, Event},
+    },
 };
 use bee_wire::control::{SERVICE_OBJECT_MAX, SERVICE_OBJECT_MIN};
 use sha2::{Digest, Sha256};
@@ -390,21 +393,29 @@ impl Store {
         Ok(keyed.into_iter().map(|(_, row)| row).collect())
     }
 
-    /// Immutable facts are never dropped and observed flags never return to false.
+    /// Accepted negative facts never disappear, and observed flags on retained rows are
+    /// sticky. Policy saturation may replace a key's Allows with a signed denial in the
+    /// same generation; a reopened Policy must not fall back to any of those Allows.
     fn check_retention(previous: &[Row], rows: &[Row]) -> Result<()> {
+        let dropped = || Error::Invalid("SERVICE_STATE_FACT_DROPPED");
         let mut next = BTreeMap::new();
         for row in rows {
             next.insert(row.record.id()?, row);
         }
+        let mut suppressed = BTreeSet::new();
         for old in previous {
-            let id = old.record.id()?;
-            let immutable = matches!(
-                old.record.claims.kind,
-                Kind::Policy | Kind::GuestGrant | Kind::Revocation
-            );
-            match next.get(&id) {
-                None if immutable => return Err(Error::Invalid("SERVICE_STATE_FACT_DROPPED")),
-                None => {}
+            match next.get(&old.record.id()?) {
+                None => match old.record.claims.kind {
+                    Kind::Policy => {
+                        let event = Event::decode_body(&old.record.body).map_err(|_| dropped())?;
+                        if event.effect != Effect::Allow {
+                            return Err(dropped());
+                        }
+                        suppressed.insert(event.key);
+                    }
+                    Kind::GuestGrant | Kind::Revocation => return Err(dropped()),
+                    _ => {}
+                },
                 Some(new) => {
                     if old.expired && !new.expired {
                         return Err(Error::Invalid("SERVICE_STATE_EXPIRED_CLEARED"));
@@ -413,6 +424,26 @@ impl Store {
                         return Err(Error::Invalid("SERVICE_STATE_HISTORICAL_CLEARED"));
                     }
                 }
+            }
+        }
+        if !suppressed.is_empty() {
+            let mut replaced = BTreeSet::new();
+            for row in rows
+                .iter()
+                .filter(|row| row.record.claims.kind == Kind::Policy)
+            {
+                let event = Event::decode_body(&row.record.body).map_err(|_| dropped())?;
+                if suppressed.contains(&event.key) {
+                    if event.effect == Effect::Allow {
+                        return Err(dropped());
+                    }
+                    replaced.insert(event.key);
+                }
+            }
+            // Every suppressed key still carries a denial; the candidate has already
+            // passed record signature and ticket checks.
+            if suppressed != replaced {
+                return Err(dropped());
             }
         }
         Ok(())
@@ -759,6 +790,110 @@ mod tests {
             Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE_STICKY"))
         ));
         assert!(store.ensure_healthy().is_ok());
+    }
+
+    #[test]
+    fn suppressed_policy_allows_require_a_signed_denial_for_the_exact_key() {
+        use bee_core::service::policy::Key;
+
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let key = Key {
+            resource_kind: 1,
+            resource: [1; 16],
+            subject_kind: 2,
+            subject: [2; 32],
+            action: 1,
+            direction: 2,
+        };
+        let fact = |sequence, key, effect| {
+            let mut row = row(&root, &subject, Kind::Policy);
+            row.record = Record::signed(
+                &subject,
+                Claims {
+                    sequence,
+                    ..row.record.claims
+                },
+                Event {
+                    key,
+                    effect,
+                    parents: vec![],
+                }
+                .encode_body()
+                .unwrap(),
+            )
+            .unwrap();
+            row
+        };
+        let allow = fact(1, key, Effect::Allow);
+        let other_allow = fact(2, key, Effect::Allow);
+        let other_key = Key {
+            subject: [3; 32],
+            ..key
+        };
+        let already_denied_allow = fact(3, other_key, Effect::Allow);
+        let existing_deny = fact(4, other_key, Effect::Deny);
+        let revoke = fact(5, key, Effect::Revoke);
+        let wrong_key = fact(6, other_key, Effect::Revoke);
+        let previous = [
+            allow,
+            other_allow.clone(),
+            already_denied_allow,
+            existing_deny.clone(),
+        ];
+        store.commit(&previous, false).unwrap();
+        let generation = store.generation().unwrap();
+        for candidate in [
+            vec![existing_deny.clone()], // missing denial for one suppressed key
+            vec![existing_deny.clone(), wrong_key.clone()],
+            vec![existing_deny.clone(), other_allow, revoke.clone()], // only a partial drop
+            vec![wrong_key.clone(), revoke.clone()], // cannot drop a negative, even with a replacement
+            vec![existing_deny.clone(), row(&root, &subject, Kind::Policy)], // malformed body
+        ] {
+            assert!(matches!(
+                store.commit(&candidate, false),
+                Err(Error::Invalid("SERVICE_STATE_FACT_DROPPED"))
+            ));
+            assert_eq!(store.generation().unwrap(), generation);
+        }
+        let mut bad_signature = revoke.clone();
+        bad_signature.record.signature[0] ^= 1;
+        assert!(
+            store
+                .commit(&[existing_deny.clone(), bad_signature], false)
+                .is_err()
+        );
+        assert_eq!(store.generation().unwrap(), generation);
+
+        // Durability must enforce the same transition, even with valid slot checksums
+        // and valid signatures for every row in the newer slot.
+        let original = std::fs::read(temp.path()).unwrap();
+        let mut invalid = original.clone();
+        let sorted = store
+            .sorted_rows(&[existing_deny.clone(), wrong_key])
+            .unwrap();
+        let inactive = PREFIX + (1 - store.active) * SLOT;
+        invalid[inactive..inactive + SLOT]
+            .copy_from_slice(&encode_slot(&store.prefix, generation + 1, &sorted, false).unwrap());
+        drop(store);
+        std::fs::write(temp.path(), invalid).unwrap();
+        assert!(matches!(
+            open(&temp, &root, false),
+            Err(Error::Invalid("SERVICE_STATE_CORRUPT"))
+        ));
+        std::fs::write(temp.path(), original).unwrap();
+
+        let mut store = open(&temp, &root, false).unwrap();
+        // One suppressed key carries a new negative, the other keeps a valid existing one.
+        let candidate = store.sorted_rows(&[existing_deny, revoke]).unwrap();
+        store.commit(&candidate, false).unwrap();
+        drop(store);
+        let store = open(&temp, &root, false).unwrap();
+        assert_eq!(store.generation().unwrap(), generation + 1);
+        assert_eq!(store.rows().unwrap(), candidate);
+        assert!(!store.unavailable().unwrap());
     }
 
     #[test]

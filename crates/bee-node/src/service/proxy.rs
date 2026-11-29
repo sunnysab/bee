@@ -1,6 +1,9 @@
 //! Converts current signed discovery and local ACL into a narrow, expiring TCP forwarding plan.
 use super::*;
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub listen: SocketAddr,
@@ -69,6 +72,18 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Plan> {
+        self.service_proxy_plan_with_targets(service, ipv6, wall, now)
+            .map(|(plan, _)| plan)
+    }
+
+    /// Keeps the node identity behind every authorized backend for further policy checks.
+    pub(super) fn service_proxy_plan_with_targets(
+        &mut self,
+        service: [u8; 16],
+        ipv6: bool,
+        wall: u64,
+        now: u64,
+    ) -> Result<(Plan, BTreeMap<IpAddr, NodeId>)> {
         self.check_member_lease(self.id(), now, true)?;
         let key = Key {
             resource_kind: 1,
@@ -100,7 +115,7 @@ impl Node {
         } else {
             bee_core::service::registry::vip4(&service).into()
         };
-        let mut members = std::collections::BTreeMap::new();
+        let mut targets = BTreeMap::new();
         let mut backends = Vec::new();
         for candidate in p.registry.candidates(&service, &e.members, wall, now) {
             let receive = Key {
@@ -135,7 +150,7 @@ impl Node {
                 if ipv6 { pair.1 } else { pair.0 }
             };
             if address == vip
-                || members
+                || targets
                     .insert(address, candidate.target)
                     .is_some_and(|old| old != candidate.target)
             {
@@ -145,15 +160,18 @@ impl Node {
         }
         backends.sort();
         backends.dedup();
-        for peer in members.values() {
+        for peer in targets.values() {
             if *peer != self.id() {
                 self.connect_mesh(*peer)?;
             }
         }
-        Ok(Plan {
-            listen: SocketAddr::new(vip, definition.virtual_port),
-            backends,
-            policy_head,
-        })
+        Ok((
+            Plan {
+                listen: SocketAddr::new(vip, definition.virtual_port),
+                backends,
+                policy_head,
+            },
+            targets,
+        ))
     }
 }

@@ -35,6 +35,50 @@ pub(super) fn enabled() -> Lab {
     lab.pump(1000, 2000);
     lab
 }
+fn saturation_record(
+    node: &Node,
+    kind: Kind,
+    sequence: u64,
+    expires: u64,
+    body: Vec<u8>,
+) -> Record {
+    let ticket = &node.enrollment.as_ref().unwrap().own;
+    Record::signed(
+        &node.identity,
+        Claims {
+            kind,
+            network: ticket.claims.network,
+            issuer_revision: ticket.claims.revision,
+            sequence,
+            issued: WALL + 2,
+            not_before: WALL + 2,
+            expires,
+        },
+        body,
+    )
+    .unwrap()
+}
+
+fn reopen_service(node: &mut Node, dir: &Path, wall: u64, now: u64) {
+    crate::runtime::handle()
+        .block_on(node.shutdown_service())
+        .unwrap();
+    drop(node.service_plane.take());
+    let e = node.enrollment.as_ref().unwrap();
+    node.service_plane = Some(
+        Plane::open(
+            dir,
+            &e.members,
+            node.id(),
+            e.roots.clone(),
+            false,
+            wall,
+            now,
+        )
+        .unwrap(),
+    );
+}
+
 #[test]
 fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
     let mut lab = enabled();
@@ -86,6 +130,63 @@ fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
         node.service_policy(key(), WALL + 2, 2000).unwrap(),
         Decision::Allow(id)
     );
+}
+
+#[test]
+fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
+    let mut lab = enabled();
+    let node = &mut lab.nodes[0];
+    let wall = WALL + 2;
+    let id = crate::runtime::handle()
+        .block_on(node.publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            wall + 1,
+            wall,
+            2000,
+        ))
+        .unwrap();
+
+    assert_eq!(
+        node.service_policy(key(), wall, 2100).unwrap(),
+        Decision::Allow(id)
+    );
+    let through = node.service_plane.as_ref().unwrap().checked_expiry_through;
+    assert!(through.is_some_and(|(_, deadline)| deadline >= 2200));
+    assert_eq!(
+        node.service_policy(key(), wall, 2200).unwrap(),
+        Decision::Allow(id)
+    );
+    assert_eq!(
+        node.service_plane.as_ref().unwrap().checked_expiry_through,
+        through
+    );
+    // Lookahead crosses expiry here, but no speculative expiry is published.
+    assert_eq!(
+        node.service_policy(key(), wall, 2900).unwrap(),
+        Decision::Allow(id)
+    );
+
+    node.service_plane.as_ref().unwrap().store.pause_for_test();
+    // The monotonic deadline is observed despite the unchanged wall clock.
+    let result = node.service_policy(key(), wall, 3000);
+    node.service_plane
+        .as_ref()
+        .unwrap()
+        .store
+        .release_for_test();
+    assert!(matches!(result, Err(Error::Invalid("SERVICE_COMMIT_BUSY"))));
+    crate::runtime::handle()
+        .block_on(node.flush_service())
+        .unwrap();
+    assert_eq!(
+        node.service_policy(key(), wall, 2200).unwrap(),
+        Decision::Expired
+    );
+    assert!(node.service_plane.as_ref().unwrap().store.rows().unwrap()[0].expired);
 }
 
 #[test]
@@ -322,6 +423,139 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
         Decision::Allow(next)
     );
 }
+#[test]
+fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_allow() {
+    use bee_core::service::policy::{MAX_EVENTS, MAX_KEY_EVENTS};
+
+    let mut lab = configured(1);
+    let dir = lab.dir.join("service-policy-saturation");
+    let node = &mut lab.nodes[0];
+    let (wall, now) = (WALL + 2, 2000);
+    node.enable_service_plane(&dir, true, wall, now).unwrap();
+    let specific = Key {
+        subject_kind: 2,
+        subject: [9; 32],
+        ..key()
+    };
+    let event = |key, sequence, effect, parents, expires| {
+        saturation_record(
+            node,
+            Kind::Policy,
+            sequence,
+            expires,
+            Event {
+                key,
+                effect,
+                parents,
+            }
+            .encode_body()
+            .unwrap(),
+        )
+    };
+    let allow = event(specific, 1, Effect::Allow, vec![], u64::MAX);
+    let allow_id = allow.id().unwrap();
+    let group = event(key(), 2, Effect::Allow, vec![], u64::MAX);
+    let group_id = group.id().unwrap();
+    let members = &node.enrollment.as_ref().unwrap().members;
+    let mut policy = policy::State::new(node.trust.network).unwrap();
+    for r in [allow.clone(), group] {
+        assert_eq!(
+            policy.accept(r, members, wall, now).unwrap(),
+            Apply::Inserted
+        );
+    }
+    // Seed the global limit through typed admission in one disk generation to keep this
+    // test bounded. The overflow follows the normal service admission and commit path.
+    for i in 0..MAX_EVENTS - 2 {
+        let filler = Key {
+            resource: [1 + (i / MAX_KEY_EVENTS) as u8; 16],
+            ..key()
+        };
+        let r = event(filler, i as u64 + 3, Effect::Deny, vec![], u64::MAX);
+        assert_eq!(
+            policy.accept(r, members, wall, now).unwrap(),
+            Apply::Inserted
+        );
+    }
+    let revoke = event(
+        specific,
+        MAX_EVENTS as u64 + 1,
+        Effect::Revoke,
+        vec![allow_id],
+        wall + 1,
+    );
+    let revoke_id = revoke.id().unwrap();
+    node.service_plane
+        .as_mut()
+        .unwrap()
+        .persist(policy)
+        .unwrap();
+    let rt = crate::runtime::handle();
+    rt.block_on(node.flush_service()).unwrap();
+    assert_eq!(
+        node.service_policy(specific, wall, now).unwrap(),
+        Decision::Allow(allow_id)
+    );
+
+    assert!(matches!(
+        node.receive_service_record(node.id(), &revoke.encode().unwrap(), None, wall, now),
+        Err(Error::Invalid("POLICY_UNAVAILABLE"))
+    ));
+    rt.block_on(node.flush_service()).unwrap();
+    assert_eq!(
+        node.service_policy(specific, wall, now).unwrap(),
+        Decision::Denied
+    );
+    reopen_service(node, &dir, wall, now);
+    let plane = node.service_plane.as_ref().unwrap();
+    let rows = plane.store.rows().unwrap();
+    assert_eq!(rows.len(), MAX_EVENTS);
+    assert!(!rows.iter().any(|row| row.record == allow));
+    assert!(rows.iter().any(|row| row.record == revoke));
+    assert_eq!(
+        node.policy_frontier(specific, wall, now).unwrap(),
+        vec![revoke_id]
+    );
+    assert_eq!(
+        node.service_policy(specific, wall, now).unwrap(),
+        Decision::Denied
+    );
+    assert_eq!(
+        node.service_policy(key(), wall, now).unwrap(),
+        Decision::Allow(group_id)
+    );
+
+    // Persist observed expiry, then restart with a rolled-back clock. A negative still
+    // denies and the discarded Allow cannot regain a slot at saturation.
+    rt.block_on(node.service_write(wall + 1, now + 1000, |_| Ok(())))
+        .unwrap();
+    reopen_service(node, &dir, wall, now);
+    assert!(
+        node.service_plane
+            .as_ref()
+            .unwrap()
+            .store
+            .rows()
+            .unwrap()
+            .iter()
+            .any(|row| row.record == revoke && row.expired)
+    );
+    assert!(matches!(
+        node.receive_service_record(node.id(), &allow.encode().unwrap(), None, wall, now),
+        Err(Error::Invalid("POLICY_UNAVAILABLE"))
+    ));
+    rt.block_on(node.flush_service()).unwrap();
+    assert_eq!(
+        node.service_policy(specific, wall, now).unwrap(),
+        Decision::Denied
+    );
+    assert_eq!(
+        node.service_policy(key(), wall, now).unwrap(),
+        Decision::Allow(group_id)
+    );
+    assert!(!node.service_resources().unwrap().unavailable);
+}
+
 #[test]
 fn state_pairing_requires_explicit_initialization_without_reset() {
     let mut lab = configured(1);
@@ -989,6 +1223,184 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
             Decision::Allow(merged)
         );
     }
+}
+
+#[test]
+fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_restart() {
+    use bee_core::service::registry::{
+        self, Definition, Delegate, Instance, MAX_TOMBSTONES, service_id,
+    };
+
+    let mut lab = enabled();
+    let dir = lab.dir.join("service-1");
+    let node = &mut lab.nodes[1];
+    let (wall, now) = (WALL + 2, 2000);
+    let (network, target) = (node.trust.network, node.id());
+    let mut registry = registry::Registry::new(network).unwrap();
+    let members = &node.enrollment.as_ref().unwrap().members;
+    let definition = |namespace| Definition {
+        service: service_id(network, &node.identity.public(), &namespace),
+        namespace,
+        virtual_port: 443,
+        delegates: vec![
+            Delegate {
+                node: target,
+                port: 8080,
+            },
+            Delegate {
+                node: target,
+                port: 8081,
+            },
+        ],
+    };
+    let filler = definition([0x41; 16]).encode_body().unwrap();
+    let sign_revoke = |sequence, target_kind, target| {
+        saturation_record(
+            node,
+            Kind::Revocation,
+            sequence,
+            u64::MAX,
+            Revocation {
+                target_kind,
+                target,
+            }
+            .encode_body()
+            .unwrap(),
+        )
+    };
+    // Admit signed, sequentially superseded definitions so there are enough historical
+    // tombstones to hit the real limit without thousands of individual disk commits.
+    for i in 0..MAX_TOMBSTONES {
+        let seq = 2 * i as u64 + 1;
+        let r = saturation_record(
+            node,
+            Kind::ServiceDefinition,
+            seq,
+            wall + 600,
+            filler.clone(),
+        );
+        let id = r.id().unwrap();
+        assert_eq!(
+            registry.accept(r, members, wall, now).unwrap(),
+            registry::Apply::Inserted
+        );
+        assert_eq!(
+            registry
+                .accept(sign_revoke(seq + 1, 6, id), members, wall, now)
+                .unwrap(),
+            registry::Apply::Revocation
+        );
+    }
+    assert_eq!(registry.tombstone_count(), MAX_TOMBSTONES);
+    let sequence = 2 * MAX_TOMBSTONES as u64 + 1;
+    let d = definition([0x42; 16]);
+    let service = d.service;
+    let record = saturation_record(
+        node,
+        Kind::ServiceDefinition,
+        sequence,
+        wall + 600,
+        d.encode_body().unwrap(),
+    );
+    let definition = record.id().unwrap();
+    assert_eq!(
+        registry.accept(record, members, wall, now).unwrap(),
+        registry::Apply::Inserted
+    );
+    let instance = |id, target_port, seq| {
+        saturation_record(
+            node,
+            Kind::ServiceInstance,
+            seq,
+            wall + 30,
+            Instance {
+                service,
+                id: [id; 16],
+                definition,
+                target,
+                target_port,
+                weight: 1,
+            }
+            .encode_body()
+            .unwrap(),
+        )
+    };
+    let stale = instance(1, 8080, sequence + 1);
+    let revoked = instance(1, 8080, sequence + 2);
+    let revoked_id = revoked.id().unwrap();
+    let sibling = instance(2, 8081, sequence + 3);
+    for r in [revoked.clone(), sibling] {
+        assert_eq!(
+            registry.accept(r, members, wall, now).unwrap(),
+            registry::Apply::Inserted
+        );
+    }
+    let revoke = sign_revoke(sequence + 4, 5, revoked_id);
+    let plane = node.service_plane.as_mut().unwrap();
+    plane
+        .persist_components(
+            plane.policy.clone(),
+            plane.guests.clone(),
+            registry,
+            plane.exposures.clone(),
+        )
+        .unwrap();
+    let rt = crate::runtime::handle();
+    rt.block_on(node.flush_service()).unwrap();
+    assert_eq!(
+        node.service_candidates(service, wall, now).unwrap().len(),
+        2
+    );
+
+    assert!(matches!(
+        node.receive_service_record(target, &revoke.encode().unwrap(), None, wall, now),
+        Err(Error::Invalid("REGISTRY_UNAVAILABLE"))
+    ));
+    rt.block_on(node.flush_service()).unwrap();
+    reopen_service(node, &dir, wall, now);
+    let plane = node.service_plane.as_ref().unwrap();
+    assert!(
+        plane
+            .store
+            .rows()
+            .unwrap()
+            .iter()
+            .any(|row| row.record == revoke)
+    );
+    assert_eq!(plane.registry.tombstone_count(), MAX_TOMBSTONES);
+    assert!(plane.registry.is_revoked(5, &revoked_id));
+    assert_eq!(
+        plane.registry.endpoint_services(target, 8080),
+        vec![service]
+    );
+    let candidates = node.service_candidates(service, wall, now).unwrap();
+    assert_eq!(
+        candidates.iter().map(|c| c.port).collect::<Vec<_>>(),
+        vec![8081]
+    );
+    assert!(matches!(
+        node.receive_service_record(target, &revoked.encode().unwrap(), None, wall, now),
+        Err(Error::Invalid("REVOKED"))
+    ));
+
+    rt.block_on(node.service_write(wall + 30, now + 30_000, |_| Ok(())))
+        .unwrap();
+    reopen_service(node, &dir, wall, now);
+    let registry = &node.service_plane.as_ref().unwrap().registry;
+    assert!(registry.is_revoked(5, &revoked_id));
+    assert!(registry.instance_frontier_contains(revoked_id));
+    assert!(registry.endpoint_services(target, 8080).is_empty());
+    assert_eq!(registry.endpoint_restrictions(target, 8080), vec![service]);
+    assert!(matches!(
+        node.receive_service_record(target, &stale.encode().unwrap(), None, wall, now),
+        Err(Error::Invalid("STALE_SEQUENCE"))
+    ));
+    assert!(
+        node.service_candidates(service, wall, now)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!node.service_resources().unwrap().unavailable);
 }
 
 #[test]

@@ -87,6 +87,11 @@ impl Member {
             return Ok(());
         }
         self.reading = true;
+        // Reconcile synchronously: the namespace worker is joined, so a binding is never marked
+        // configured before its routes exist, and retirement cannot race a replacement. The
+        // runtime can wait here on mapping changes (each ip/ss command has a 500 ms deadline).
+        // Moving this off the runtime requires an explicit pending state that keeps delivery
+        // and proxy renewal paused until reconciliation completes and authorization is refreshed.
         let bindings = self.host.bindings();
         let keys: BTreeSet<_> = bindings.iter().map(|b| (b.grant, b.index)).collect();
         let retired: Vec<_> = self

@@ -715,13 +715,21 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
-            if flow.protocol == 6
-                && !node
-                    .service_tcp_allowed(received.peer, flow.destination_port, wall, now)
-                    .unwrap_or(false)
-            {
-                self.stats.dropped += 1;
-                continue;
+            if flow.protocol == 6 {
+                let error =
+                    match node.service_tcp_allowed(received.peer, flow.destination_port, wall, now)
+                    {
+                        Ok(true) => None,
+                        Ok(false) => Some(Error::Invalid("SERVICE_ACL_DENIED")),
+                        Err(error) => Some(error),
+                    };
+                if let Some(error) = error {
+                    // The packet still fails closed. Preserve e.g. SERVICE_COMMIT_BUSY in the
+                    // drop counters rather than treating an unavailable ACL as a policy denial.
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                    continue;
+                }
             }
             if self.tun.write_packet(&received.packet).is_ok() {
                 self.stats.writes += 1;
@@ -771,6 +779,69 @@ mod tests {
         payload[2..4].copy_from_slice(&destination.to_be_bytes());
         payload[4..6].copy_from_slice(&8u16.to_be_bytes());
         payload
+    }
+
+    #[test]
+    fn receive_tcp_fails_closed_and_counts_a_busy_service_store_separately() {
+        let mut lab = crate::autonomy::tests::Lab::with_limits(
+            2,
+            true,
+            crate::Limits {
+                memory_bytes: crate::Limits::default().memory_bytes + super::super::MEMORY_BOUND,
+                ..Default::default()
+            },
+        );
+        lab.pump(0, 2000);
+        let peer = lab.nodes[1].id();
+        let node = &mut lab.nodes[0];
+        let (wall, now) = (1002, 2000);
+        node.enable_service_plane(&lab.dir.join("bridge-service"), true, wall, now)
+            .unwrap();
+        let (IpAddr::V6(source), IpAddr::V6(destination)) =
+            (node_ips(peer).1, node_ips(node.id()).1)
+        else {
+            unreachable!();
+        };
+        let mut tcp = [0; 20];
+        tcp[..2].copy_from_slice(&1234u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[12] = 5 << 4;
+        let mut packet = member_packet(false, 6, &tcp);
+        packet[8..24].copy_from_slice(&source.octets());
+        packet[24..40].copy_from_slice(&destination.octets());
+        let received = || crate::Received {
+            socket: 0,
+            ingress: peer,
+            peer,
+            epoch: [0; 16],
+            packet: packet.clone(),
+        };
+        let (tun, _wire) = Tun::test_pair().unwrap();
+        let mut bridge = Bridge::new(tun);
+        assert!(node.service_tcp_allowed(peer, 443, wall, now).unwrap());
+
+        let store = &mut node.service_plane.as_mut().unwrap().store;
+        store.pause_for_test();
+        store.reserve(1).unwrap();
+        node.inbox.push_back(received());
+        let result = bridge.pump(node, wall, now);
+        node.service_plane
+            .as_ref()
+            .unwrap()
+            .store
+            .release_for_test();
+        result.unwrap();
+        assert_eq!(bridge.stats.writes, 0);
+        assert_eq!(bridge.stats.dropped, 1);
+        assert_eq!(node.stats.drop_reasons.get("SERVICE_COMMIT_BUSY"), Some(&1));
+        assert!(!node.stats.drop_reasons.contains_key("SERVICE_ACL_DENIED"));
+
+        crate::runtime::handle()
+            .block_on(node.flush_service())
+            .unwrap();
+        node.inbox.push_back(received());
+        bridge.pump(node, wall, now).unwrap();
+        assert_eq!(bridge.stats.writes, 1);
     }
 
     #[tokio::test]
