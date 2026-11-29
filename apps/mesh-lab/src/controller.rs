@@ -68,7 +68,7 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
-    /// Startup policy only; registered target paths are never silently repurposed.
+    /// Change local selection policy without withdrawing registered targets or paths.
     pub fn set_path_mode(&mut self, mode: ScheduleMode) -> Result<()> {
         self.native_operation(|node| {
             node.check_native()?;
@@ -77,9 +77,6 @@ impl Node {
                 .as_mut()
                 .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
                 .controller;
-            if state.manager.mode() != mode && !state.targets.is_empty() {
-                return Err(Error::Invalid("SCHEDULER_BUSY"));
-            }
             state.manager.set_mode(mode)
         })
     }
@@ -98,9 +95,6 @@ impl Node {
                 .as_mut()
                 .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
                 .controller;
-            if !state.targets.is_empty() {
-                return Err(Error::Invalid("SCHEDULER_BUSY"));
-            }
             state.manager.configure_aggregate(config)
         })
     }
@@ -350,14 +344,16 @@ impl Node {
             .controller
             .manager
             .select_packet(peer, flow, epoch, packet.len(), now)?;
-        let ipv6 = matches!(
-            selected.kind,
-            mesh_core::transport::TransportKind::Udp6 | mesh_core::transport::TransportKind::Tcp6
-        );
-        let endpoint = self
-            .endpoint(selected.next_hop, now, Some(ipv6))
-            .and_then(|address| self.udp_endpoint(selected.next_hop, address))
-            .ok();
+        let ipv6 = self.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .paths
+            .iter()
+            .find(|managed| managed.id == selected.path)
+            .and_then(|managed| managed.family)
+            .unwrap_or_else(|| {
+                self.ready_endpoint(selected.next_hop, now, Some(false))
+                    .is_err()
+            });
+        let endpoint = self.ready_endpoint(selected.next_hop, now, Some(ipv6)).ok();
         let result = self.send_packet(selected.path, packet, ttl, Some(ipv6), now);
         if let Err(error) = result {
             self.check_native()?;
@@ -919,6 +915,26 @@ mod tests {
         }
         assert_eq!(lab.nodes[0].session_count(), 1);
         assert_eq!(lab.nodes[0].mesh_controller_resources().unwrap().flows, 16);
+        let node = &mut lab.nodes[0];
+        let bindings = node.mesh_flow_bindings();
+        node.set_path_mode(ScheduleMode::Failover).unwrap();
+        let (local, _) = crate::service::bridge::node_ips(source);
+        let (remote, _) = crate::service::bridge::node_ips(peer);
+        node.configure_aggregate(AggregateConfig {
+            flow: FlowKey {
+                source: local,
+                destination: remote,
+                source_port: 50_000,
+                destination_port: 443,
+                protocol: 6,
+            },
+            capacity_bps: [1_000_000; 2],
+            latency_us: [0; 2],
+        })
+        .unwrap();
+        node.set_path_mode(ScheduleMode::Aggregate).unwrap();
+        assert_eq!(node.mesh_flow_bindings(), bindings);
+        assert_eq!(node.mesh_path_views(6_000).len(), 2);
     }
 
     #[test]
@@ -936,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn local_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
+    fn control_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
         let mut lab = Lab::dual(2);
         lab.nodes[0]
             .set_path_mode(ScheduleMode::FlowBalance)
@@ -952,10 +968,11 @@ mod tests {
         assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
         let bindings = lab.nodes[0].mesh_flow_bindings();
         let output = std::mem::replace(&mut lab.nodes[0].output, crate::Bucket::new(0, 0));
-        assert!(matches!(
-            lab.nodes[0].send_mesh(peer, flow, &packet, 8, 5000),
-            Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
-        ));
+        lab.nodes[0]
+            .send_mesh(peer, flow, &packet, 8, 5000)
+            .unwrap();
+        lab.pump(5000, 5000);
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
         assert_eq!(lab.nodes[0].mesh_flow_bindings(), bindings);
         assert_eq!(
             lab.nodes[0]
@@ -1531,7 +1548,7 @@ mod tests {
     #[test]
     fn random_boundary_failures_cancel_only_the_new_install() {
         use crate::install_fault::{self, Stage};
-        use mesh_core::control::{Envelope, Payload, Request};
+        use mesh_core::control::{Envelope, Payload};
         use std::{cell::RefCell, rc::Rc};
 
         for stage in [Stage::PathRandom, Stage::RequestRandom] {
@@ -1689,33 +1706,11 @@ mod tests {
             assert!(node.is_active(managed[0], 10000));
             assert_eq!(node.session_epoch(peer), Some(epoch));
             if let Some(path) = failed {
-                // Reclaim only retired metadata, then roll wall time back: cancellation must
-                // retain the source replay floor even for this unsigned REQUEST boundary.
+                // Remote signed REQUEST replay floors are tested in the Installer.
+                // A local unsigned proposal has no issuance time to compare to a floor.
                 let reaped = node.paths.reap_retired(WALL + 1445, 1445, &BTreeSet::new());
                 assert!(reaped.contains(&path));
-                node.paths.observe_time(WALL + 5, 1445);
-                let links = node.links(10000);
-                let epochs = node.epochs();
-                let access = mesh_path::Access {
-                    trust: &node.trust,
-                    neighbors: &links,
-                    epochs: &epochs,
-                };
-                let request = Request {
-                    path,
-                    generation: 1,
-                    epoch,
-                    source,
-                    target: peer,
-                    hops: vec![source, peer],
-                    lease: 60,
-                    policy_hint: 0,
-                    frame_budget: 1200,
-                };
-                assert!(matches!(
-                    node.paths.check_start(&request, &access),
-                    Err(Error::Invalid("STALE_PATH_REQUEST"))
-                ));
+                assert_eq!(node.paths.phase(path), None);
             }
         }
     }
@@ -1823,7 +1818,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!((packet.socket, packet.address), (0, peer_address));
-        let carrier = &mut node.tcp.get_mut(&(0, peer_address)).unwrap().1;
+        let carrier = &mut node.tcp.get_mut(&(0, peer_address)).unwrap().carrier;
         // Preserve existing entries; one real no-ACK control fills the original bounded carrier.
         for _ in carrier.queued_frames()..crate::stream::MAX_QUEUE {
             carrier.enqueue(&packet.bytes).unwrap();

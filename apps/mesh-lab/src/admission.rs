@@ -39,9 +39,6 @@ pub struct Limits {
     /// Conservative bound on retained protocol state plus bounded temporary work;
     /// not a process RSS limit or a bound on the caller's other allocations.
     pub memory_bytes: usize,
-    pub global: Rate,
-    pub source: Rate,
-    pub prefix: Rate,
     pub signatures: Rate,
     pub retries: Rate,
     pub source_retries: Rate,
@@ -67,18 +64,6 @@ impl Default for Limits {
             ip_entries: 1024,
             prefix_entries: 256,
             memory_bytes: 128 << 20,
-            global: Rate {
-                burst: 4096,
-                per_second: 4096,
-            },
-            source: Rate {
-                burst: 256,
-                per_second: 256,
-            },
-            prefix: Rate {
-                burst: 1024,
-                per_second: 1024,
-            },
             signatures: Rate {
                 burst: 256,
                 per_second: 256,
@@ -132,9 +117,6 @@ impl Limits {
             }
         }
         for rate in [
-            self.global,
-            self.source,
-            self.prefix,
             self.signatures,
             self.retries,
             self.source_retries,
@@ -181,20 +163,16 @@ impl Limits {
     }
 }
 
-struct Source {
-    packets: Bucket,
-    retries: Bucket,
+struct RetrySource {
+    bucket: Bucket,
     expires: u64,
     retention_ms: u64,
 }
-impl Source {
-    fn new(rate: Rate, retry: Rate, now: u64) -> Self {
-        let retention_ms = 60_000
-            .max((rate.burst * 1000).div_ceil(rate.per_second))
-            .max((retry.burst * 1000).div_ceil(retry.per_second));
+impl RetrySource {
+    fn new(rate: Rate, now: u64) -> Self {
+        let retention_ms = (rate.burst * 1000).div_ceil(rate.per_second).max(1_000);
         Self {
-            packets: rate.bucket(),
-            retries: retry.bucket(),
+            bucket: rate.bucket(),
             expires: now.saturating_add(retention_ms),
             retention_ms,
         }
@@ -202,17 +180,15 @@ impl Source {
 }
 
 pub(crate) struct Admission {
-    packets: Bucket,
     signatures: Bucket,
     retries: Bucket,
     noise: Bucket,
-    sources: BTreeMap<IpAddr, Source>,
-    prefixes: BTreeMap<IpAddr, Source>,
+    sources: BTreeMap<IpAddr, RetrySource>,
+    prefixes: BTreeMap<IpAddr, RetrySource>,
 }
 impl Admission {
     pub(crate) fn new(limits: &Limits) -> Self {
         Self {
-            packets: limits.global.bucket(),
             signatures: limits.signatures.bucket(),
             retries: limits.retries.bucket(),
             noise: limits.noise.bucket(),
@@ -224,9 +200,11 @@ impl Admission {
         self.sources.retain(|_, source| source.expires > now);
         self.prefixes.retain(|_, source| source.expires > now);
     }
-    pub(crate) fn packet(&mut self, ip: IpAddr, now: u64, limits: &Limits) -> Result<()> {
-        if !self.packets.take(1, now) {
-            return Err(Error::Invalid("GLOBAL_RATE_LIMITED"));
+    /// Budget only an actual unverified response, never ordinary ingress. A global
+    /// credit is required even to add a source or prefix to the retry tables.
+    pub(crate) fn retry(&mut self, ip: IpAddr, now: u64, limits: &Limits) -> Result<()> {
+        if !self.retries.take(1, now) {
+            return Err(Error::Invalid("RETRY_RATE_LIMITED"));
         }
         let ip = ip.to_canonical();
         let prefix = prefix(ip);
@@ -234,22 +212,21 @@ impl Admission {
             || (!self.prefixes.contains_key(&prefix)
                 && self.prefixes.len() >= limits.prefix_entries)
         {
-            return Err(Error::Invalid("SOURCE_TABLE_RESOURCE_LIMITED"));
+            return Err(Error::Invalid("RETRY_RATE_LIMITED"));
         }
         let source = self
             .sources
             .entry(ip)
-            .or_insert_with(|| Source::new(limits.source, limits.source_retries, now));
+            .or_insert_with(|| RetrySource::new(limits.source_retries, now));
         let network = self
             .prefixes
             .entry(prefix)
-            .or_insert_with(|| Source::new(limits.prefix, limits.prefix_retries, now));
-        // No live eviction or fixed-window reset: idle expiry cannot restore credits
-        // earlier than both buckets could have fully refilled.
-        source.expires = now.saturating_add(source.retention_ms);
-        network.expires = now.saturating_add(network.retention_ms);
-        if !source.packets.take(1, now) || !network.packets.take(1, now) {
-            return Err(Error::Invalid("SOURCE_OR_PREFIX_RATE_LIMITED"));
+            .or_insert_with(|| RetrySource::new(limits.prefix_retries, now));
+        for budget in [source, network] {
+            if !budget.bucket.take(1, now) {
+                return Err(Error::Invalid("RETRY_RATE_LIMITED"));
+            }
+            budget.expires = budget.expires.max(now.saturating_add(budget.retention_ms));
         }
         Ok(())
     }
@@ -259,22 +236,6 @@ impl Admission {
         } else {
             Err(Error::Invalid("GLOBAL_SIGNATURE_RATE_LIMITED"))
         }
-    }
-    pub(crate) fn retry(&mut self, ip: IpAddr, now: u64) -> Result<()> {
-        let ip = ip.to_canonical();
-        if !self.retries.take(1, now)
-            || !self
-                .sources
-                .get_mut(&ip)
-                .is_some_and(|s| s.retries.take(1, now))
-            || !self
-                .prefixes
-                .get_mut(&prefix(ip))
-                .is_some_and(|s| s.retries.take(1, now))
-        {
-            return Err(Error::Invalid("RETRY_RATE_LIMITED"));
-        }
-        Ok(())
     }
     pub(crate) fn handshake(&mut self, now: u64) -> Result<()> {
         if self.noise.take(1, now) {
@@ -312,118 +273,49 @@ mod tests {
         }
     }
     #[test]
-    fn ip_port_churn_and_ipv6_prefixes_do_not_bypass_rates() {
+    fn only_retry_responses_allocate_bounded_per_source_state() {
         let limits = Limits {
-            source: rate(1),
-            prefix: rate(2),
-            global: rate(100),
-            ..Limits::default()
-        };
-        let mut gate = Admission::new(&limits);
-        let ip = "192.0.2.1".parse().unwrap();
-        gate.packet(ip, 0, &limits).unwrap();
-        assert!(gate.packet(ip, 0, &limits).is_err()); // no port in this key
-        assert!(
-            gate.packet("::ffff:192.0.2.1".parse().unwrap(), 0, &limits)
-                .is_err()
-        );
-        gate.packet("192.0.2.2".parse().unwrap(), 0, &limits)
-            .unwrap();
-        assert!(
-            gate.packet("192.0.2.3".parse().unwrap(), 0, &limits)
-                .is_err()
-        );
-        gate.packet("192.0.3.3".parse().unwrap(), 0, &limits)
-            .unwrap();
-        gate.packet("2001:db8:1:2::1".parse().unwrap(), 0, &limits)
-            .unwrap();
-        gate.packet("2001:db8:1:2::2".parse().unwrap(), 0, &limits)
-            .unwrap();
-        assert!(
-            gate.packet("2001:db8:1:2::3".parse().unwrap(), 0, &limits)
-                .is_err()
-        );
-        gate.packet("2001:db8:1:3::3".parse().unwrap(), 0, &limits)
-            .unwrap();
-        gate.packet(ip, 1000, &limits).unwrap();
-    }
-    #[test]
-    fn retry_signature_noise_and_global_work_have_independent_caps() {
-        let limits = Limits {
+            ip_entries: 2,
+            prefix_entries: 1,
             source_retries: rate(1),
             prefix_retries: rate(2),
-            retries: rate(3),
+            retries: rate(8),
             signatures: rate(1),
             noise: rate(1),
-            global: rate(4),
             ..Limits::default()
         };
         let mut gate = Admission::new(&limits);
-        for ip in ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.3.1"] {
-            gate.packet(ip.parse().unwrap(), 0, &limits).unwrap();
-        }
-        assert!(
-            gate.packet("192.0.4.1".parse().unwrap(), 0, &limits)
-                .is_err()
-        );
-        gate.retry("192.0.2.1".parse().unwrap(), 0).unwrap();
-        gate.retry("192.0.2.2".parse().unwrap(), 0).unwrap();
-        // Each failed hierarchical attempt may consume parent credit, never create more.
-        assert!(gate.retry("192.0.2.3".parse().unwrap(), 0).is_err());
-        assert!(gate.retry("192.0.3.1".parse().unwrap(), 0).is_err());
         gate.signature(0).unwrap();
         assert!(gate.signature(0).is_err());
         gate.handshake(0).unwrap();
         assert!(gate.handshake(0).is_err());
-        gate.signature(1000).unwrap();
-        gate.handshake(1000).unwrap();
-        let mut gate = Admission::new(&limits);
-        gate.packet("192.0.2.1".parse().unwrap(), 0, &limits)
-            .unwrap();
-        gate.retry("192.0.2.1".parse().unwrap(), 0).unwrap();
-        assert!(gate.retry("192.0.2.1".parse().unwrap(), 0).is_err());
-    }
-    #[test]
-    fn full_source_tables_fail_closed_and_expire_without_live_eviction() {
-        let limits = Limits {
-            ip_entries: 1,
-            prefix_entries: 1,
-            ..Limits::default()
-        };
-        let mut gate = Admission::new(&limits);
-        gate.packet("192.0.2.1".parse().unwrap(), 0, &limits)
-            .unwrap();
-        assert!(
-            gate.packet("192.0.2.2".parse().unwrap(), 0, &limits)
-                .is_err()
-        );
-        assert_eq!(gate.entries(), (1, 1));
-        gate.packet("192.0.2.1".parse().unwrap(), 59_999, &limits)
-            .unwrap();
-        gate.prune(60_000);
-        assert_eq!(gate.entries(), (1, 1));
-        gate.prune(119_999);
         assert_eq!(gate.entries(), (0, 0));
-        gate.packet("2001:db8::1".parse().unwrap(), 119_999, &limits)
+        let mut retry = |ip: &str| gate.retry(ip.parse().unwrap(), 0, &limits);
+        retry("192.0.2.1").unwrap();
+        assert!(retry("::ffff:192.0.2.1").is_err());
+        retry("192.0.2.2").unwrap();
+        assert!(retry("192.0.3.1").is_err());
+        assert_eq!(gate.entries(), (2, 1));
+        gate.prune(999);
+        assert_eq!(gate.entries(), (2, 1));
+        gate.prune(1_000);
+        assert_eq!(gate.entries(), (0, 0));
+        gate.retry("2001:db8::1".parse().unwrap(), 1_000, &limits)
             .unwrap();
     }
-}
 
-#[cfg(test)]
-mod idle_tests {
-    use super::*;
     #[test]
-    fn slow_bucket_does_not_gain_a_new_burst_at_idle_gc() {
+    fn slow_retry_bucket_does_not_gain_a_new_burst_at_idle_gc() {
         let limits = Limits {
-            source: Rate {
+            source_retries: Rate {
                 burst: 1000,
                 per_second: 1,
             },
             ..Limits::default()
         };
         let mut gate = Admission::new(&limits);
-        let ip = "192.0.2.1".parse().unwrap();
-        gate.packet(ip, 0, &limits).unwrap();
+        gate.retry("192.0.2.1".parse().unwrap(), 0, &limits)
+            .unwrap();
         gate.prune(60_000);
         assert_eq!(gate.entries().0, 1);
         gate.prune(1_000_000);

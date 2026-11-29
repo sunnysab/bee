@@ -329,13 +329,6 @@ pub(crate) fn discovery_udp4(
     role && local.is_ipv4() && remote.is_ipv4() && transport == Some(TransportKind::Udp4)
 }
 
-fn charge_control(permit: &HostPermit, bytes: &[u8]) -> Result<()> {
-    if classify(bytes) != FrameKind::Data {
-        permit.core().charge_control(1)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn send_udp(
     permit: &HostPermit,
     socket: &UdpSocket,
@@ -405,7 +398,6 @@ pub(crate) fn recv_udp(
     } else {
         permit.core().check_endpoint(Protocol::Udp, remote)?;
     }
-    charge_control(permit, &buffer[..n])?;
     Ok((n, remote))
 }
 

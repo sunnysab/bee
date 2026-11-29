@@ -36,10 +36,7 @@ impl GatewayMapping {
                 && protocols.len() == self.protocols.len()
                 && self.upnp_http_ports.len() <= 4
                 && ports.len() == self.upnp_http_ports.len()
-                && self
-                    .upnp_http_ports
-                    .iter()
-                    .all(|port| *port != 0 && *port != 47818)
+                && self.upnp_http_ports.iter().all(|port| *port != 0)
                 && (protocols.contains(&MappingProtocol::Upnp) == !ports.is_empty()),
             "NATIVE_MAPPING_INVALID",
         )
@@ -167,6 +164,12 @@ impl NativePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const LOCAL: Host = Host::from_static("local");
+    const WORK: Host = Host::from_static("work");
+    #[cfg(feature = "isolated-kernel-fixture")]
+    const LAN_A: Host = Host::from_static("lan-a");
+    const LOCAL_GROUP: Group = Group::from_static("local");
+    const WORK_GROUP: Group = Group::from_static("work");
 
     fn spec() -> Spec {
         let now = SystemTime::now()
@@ -186,14 +189,14 @@ mod tests {
             expires_at: now + 100,
             hosts: vec![
                 HostBinding {
-                    host: Host::Local,
+                    host: LOCAL,
                     public_key: [2; 32],
-                    group: Group::Local,
+                    group: LOCAL_GROUP,
                 },
                 HostBinding {
-                    host: Host::Work,
+                    host: WORK,
                     public_key: [6; 32],
-                    group: Group::Work,
+                    group: WORK_GROUP,
                 },
             ],
             interfaces: vec![Interface {
@@ -202,7 +205,7 @@ mod tests {
                 addresses: vec![mesh.ip()],
             }],
             allowed_endpoints: vec![Endpoint {
-                host: Host::Local,
+                host: LOCAL,
                 protocol: Protocol::Udp,
                 address: mesh,
             }],
@@ -244,7 +247,7 @@ mod tests {
         assert!(mint(&valid, &valid).is_ok());
         let changes: &[fn(&mut Spec)] = &[
             |s| s.allowed_endpoints.clear(),
-            |s| s.allowed_endpoints[0].host = Host::Work,
+            |s| s.allowed_endpoints[0].host = WORK,
             |s| s.allowed_endpoints[0].protocol = Protocol::Tcp,
             |s| s.listeners.clear(),
             |s| s.listeners[0].protocol = Protocol::Tcp,
@@ -264,7 +267,6 @@ mod tests {
             },
             |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![],
             |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![0],
-            |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![47818],
             |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![1, 1],
             |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![1, 2, 3, 4, 5],
             |s| {
@@ -281,6 +283,10 @@ mod tests {
             assert!(mint(&bad, &bad).is_err());
             assert!(mint(&valid, &bad).is_err());
         }
+        // The historical personal port is an ordinary service port; only 0 stays reserved.
+        let mut assigned = valid.clone();
+        assigned.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![47818];
+        assert!(mint(&assigned, &assigned).is_ok());
     }
 
     #[test]
@@ -391,12 +397,9 @@ mod tests {
             p.check_outbound_source(Protocol::Udp, "100.64.1.2:49000".parse().unwrap())
                 .is_err()
         );
-        let (wall, tick) = {
-            let state = p.state().unwrap();
-            (state.last_wall, state.last_tick)
-        };
-        p.charge_at(10, false, wall, tick).unwrap();
-        p.charge_at(2, true, wall, tick).unwrap();
+        let tick = p.state().unwrap().last_tick;
+        p.charge_at(10, false, tick).unwrap();
+        p.charge_at(2, true, tick).unwrap();
         assert!(p.mapping_for_mesh(mapping.mesh).is_ok());
         assert!(check(
             MappingProtocol::Pcp,
@@ -458,11 +461,11 @@ mod tests {
     fn isolated_roles_validate_independently_and_keep_targets_separate() {
         let mut s = spec();
         s.expires_at = s.created_at + 80;
-        s.hosts[1].group = Group::Local;
+        s.hosts[1].group = LOCAL_GROUP;
         s.hosts.push(HostBinding {
-            host: Host::Archlinux30,
+            host: LAN_A,
             public_key: [7; 32],
-            group: Group::Local,
+            group: LOCAL_GROUP,
         });
         s.interfaces[0].name = "lo".into();
         s.interfaces[0].index = 1;
@@ -492,7 +495,14 @@ mod tests {
             Topology::isolated_for(&s, false),
             Topology::IsolatedMapping { discovery: false }
         ));
-        assert!(NativePermit::authorize(s.clone(), &s).is_err());
+        // The same bindings are legal under the normal topology as well; only the isolated
+        // constructor selects the fixture mapping targets and reserved ports.
+        assert!(
+            NativePermit::authorize(s.clone(), &s)
+                .unwrap()
+                .fixture()
+                .is_none()
+        );
         let p = mint(&s, &s).unwrap();
         assert!(
             p.check_mapping_target(

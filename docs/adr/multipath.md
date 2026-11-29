@@ -9,7 +9,7 @@
 约束：
 
 - `ReadyPath` 是本地 DTO，不是认证来源。所有发送仍须重验 Installer、Label/租期、成员/ACL、当前 Hop/Session epoch 与真实 socket/remote。
-- Node 全局字节桶 4 MiB burst / 4 MiB/s；每 Peer 两族共享 1 MiB burst / 1 MiB/s；默认 Label 额度 1024 包 burst / 1024 包/s。共享预算可能先于 Underlay 限制吞吐，不得据此宣称两条独立链路没有收益，也不得据此放宽生产或原生授权额度。
+- 普通 DATA 不再经过 Node／Peer 字节桶或 Label 速率桶，也不按外层 IP 限包。保留有界队列、帧、重组与状态表，Cookie/验签/控制工作仍有独立预算，原生许可与 Guest 签名能力仍受约束。早期使用旧桶的测速不能和此处实现直接对照。
 - Session 使用共享原子 Counter，整包分片一次预留连续范围；加密或发送失败产生的 Counter 空洞合法且不可复用。接收端为共享 4096-bit Replay Window，`&mut` 串行执行验证与提交，高速快路径可使慢路径的合法包落到窗口外。
 - 重组按 `(peer, epoch, fragment_id)` 隔离，上限 32 组 / 256 KiB，全源各 4 组 / 64 KiB，5 s 超时。多路径不绕过这些边界。
 - 原生成员循环固定 sleep(1 ms)，是周期性唤醒扫描而非无 sleep 的紧密自旋；其 CPU 成本须实测，不能仅凭静态阅读判定。
@@ -43,7 +43,7 @@
 
 同一包部分分片已发出后失败也不隐式复制或回滚 Counter；上层看到错误，队列与丢弃计数保留该事实。
 
-READY 质量接口为 `rtt_us: Option<u32>`、`loss_ppm: Option<u32>`，样本数与来源由路径指标快照记录。failover 对无 RTT 的路径使用保守的 100 ms 本地估价（不是测量值），同等未知路径按既有策略顺序稳定选择；loss 未知不伪造，报告为 null。flow_balance 的初始均分不依赖假 0 RTT。模式更改不得悄悄搬动已有流：Manager 仅在没有活流时允许切换，Node 入口还要求尚未注册 target，因此 member 的 path_mode 是启动配置，省略即 failover，显式 flow_balance 才启用。aggregate 只在受控环境下启用，条件不满足时拒绝该配置，不退回未验证的组合。
+READY 质量接口为 `rtt_us: Option<u32>`、`loss_ppm: Option<u32>`，样本数与来源由路径指标快照记录。failover 对无 RTT 的路径使用保守的 100 ms 本地估价（不是测量值），同等未知路径按既有策略顺序稳定选择；loss 未知不伪造，报告为 null。flow_balance 的初始均分不依赖假 0 RTT。`path_mode` 的成员配置默认 failover；SDK 可在注册 target 后切换策略。切换保留普通流与 READY 路径，不清空目标。更新 aggregate 模型只退休旧模型所拥有的绑定、排队时间和 Session latch。aggregate 只在受控环境下启用，条件不满足时拒绝该配置，不退回未验证的组合。
 
 ### 2. Counter、乱序与接收资源
 
@@ -79,7 +79,7 @@ release 是原有优雅 Draining：先前已排队的帧保留 FIFO，禁止再�
 
 因此在既有 GC 条件上追加显式本地 I/O 引用：`Installer::reap_retired(wall, now, retained_paths)` 跳过仍被 TCP 发送队列引用的 PathID，其它 Path 照原门槛独立回收。Node 在 GC 前从真实队列收集有界引用，不靠额外 tombstone 表；指标与 Installer 元数据同时保留和删除，每 source/全局 Path 配额继续计入被保留项。队列排空或连接销毁后正常回收。该条件只延后本地元数据回收，不修改 Label Draining/Quarantine、Counter、HopAuth 或控制重放水位规则。
 
-接收计数表示通过现有 Label/Hop 校验的 DATA 帧，不是 E2E 解密成功或业务交付；两者与实际 socket 收到的流量分别对照。未通过源限速或 Hop/Label 验证的包不为其新建指标项。
+接收计数表示通过现有 Label/Hop 校验的 DATA 帧，不是 E2E 解密成功或业务交付；两者与实际 socket 收到的流量分别对照。未通过承载、成员／管理授权、租约或 Hop/Label 验证的包不会新建路径接收指标。
 
 `Node::record_path_probe(path, rtt_us, now)` 只接受本地宿主对已 ACTIVE、真实 READY Path 的确认观测：Some 为应用探测 RTT，None 为宿主确认的探测超时；不接受远端自报 RTT，也不因此授予探测发送权限。RTT 用首样本加 1/8 EWMA，loss 是探测结果比例而非 DATA 缺号；未观测为 None/null。不新增线上探测格式，默认不开启主动探测。Member status 最多展示 64 项并给出总数与上限，完整有界快照由 SDK 获取。
 

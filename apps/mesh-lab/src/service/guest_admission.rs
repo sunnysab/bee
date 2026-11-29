@@ -1,6 +1,6 @@
 //! Dedicated Guest initial admission; no ordinary Trust, membership or Gossip projection.
 use super::*;
-use mesh_core::control::Payload;
+use mesh_core::control::SessionMode;
 use mesh_core::service::{
     channel::{GuestVerifier, VerifiedGuestContext},
     grant::{Consent, Grant},
@@ -14,13 +14,12 @@ pub enum Initial {
 }
 pub struct Accepted {
     pub context: VerifiedGuestContext,
-    pub admission: mesh_wire::guest::Admission,
-    pub envelope: mesh_core::control::Envelope,
-    pub local_service: Option<[u8; 16]>,
+    pub(super) initial: guest_control::VerifiedInitial,
 }
 
 fn scope(
-    plane: &mut Plane,
+    registry: &mut mesh_core::service::registry::Registry,
+    policy: &mut policy::State,
     members: &Members,
     own: NodeId,
     context: &VerifiedGuestContext,
@@ -32,8 +31,7 @@ fn scope(
         return Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"));
     }
     if cap.direction == 2
-        && !plane
-            .registry
+        && !registry
             .candidates(&cap.resource, members, wall, now)
             .iter()
             .any(|candidate| candidate.target == own && candidate.port == cap.port)
@@ -53,7 +51,7 @@ fn scope(
         direction: cap.direction,
     };
     if !matches!(
-        plane.policy.authorize(receive, members, wall, now),
+        policy.authorize(receive, members, wall, now),
         Decision::Absent | Decision::Allow(_)
     ) {
         return Err(Error::Invalid("GUEST_RECEIVE_DENIED"));
@@ -88,7 +86,15 @@ impl Node {
             wall,
             now,
         )?;
-        scope(p, &e.members, own, &context, wall, now)?;
+        scope(
+            &mut p.registry,
+            &mut p.policy,
+            &e.members,
+            own,
+            &context,
+            wall,
+            now,
+        )?;
         // A managed Member binds the verified IPAM pair here; an unmanaged Node is a no-op.
         self.bind_guest_address_context(&mut context, wall, now)?;
         Ok(context)
@@ -106,7 +112,6 @@ impl Node {
         if self.service_plane.is_none() {
             return Err(Error::Invalid("SERVICE_NOT_ENABLED"));
         }
-        self.admission.packet(peer.ip(), now, &self.limits)?;
         self.stats.unverified_input_bytes = self
             .stats
             .unverified_input_bytes
@@ -118,21 +123,21 @@ impl Node {
         {
             return Err(Error::Invalid("GUEST_INITIAL_CONTEXT"));
         }
-        let (payload, admission) = mesh_wire::guest::decode_signal(parsed.payload)?;
-        let Payload::Signal {
+        let mesh_wire::guest::Initial {
             id,
             cookie,
-            mode: mesh_core::control::SessionMode::NeighborAuth,
+            mode,
+            grant,
             ..
-        } = payload
-        else {
+        } = mesh_wire::guest::peek_initial(parsed.payload, guest_control::FRAME_MAX)?;
+        if id == [0; 16] || mode != SessionMode::NeighborAuth {
             return Err(Error::Invalid("GUEST_INITIAL_MODE"));
-        };
+        }
         if !self
             .cookies
             .verify(self.trust.network, peer, id, &cookie, wall)
         {
-            self.admission.retry(peer.ip(), now)?;
+            self.admission.retry(peer.ip(), now, &self.limits)?;
             let retry = self
                 .cookies
                 .retry(self.trust.network, peer, id, wall)?
@@ -145,40 +150,71 @@ impl Node {
             self.stats.unverified_response_bytes += retry.len() as u64;
             return Ok(Initial::Retry(retry));
         }
-        self.admission.handshake(now)?;
-        // Covers the outer/Grant/Consent/FSM checks and at most the newly verified store rows.
-        for _ in 0..12 {
-            self.admission.signature(now)?;
-        }
-        let record = Record::decode(&admission.grant)?;
-        if record.claims.kind != Kind::GuestGrant || record.id()? != admission.grant_id {
+        let record = Record::decode(grant)?;
+        if record.claims.kind != Kind::GuestGrant {
             return Err(Error::Invalid("GUEST_GRANT_BINDING"));
         }
         let descriptor = Grant::decode_body(&record.body, self.trust.network)?;
-        let (envelope, decoded) = guest_control::decode(
+        let initial = guest_control::verify_initial(
             frame,
             self.trust.network,
             descriptor.guest_public,
             self.id(),
             wall,
+            || self.guest_signature(now),
         )?;
-        if decoded.as_ref() != Some(&admission) {
-            return Err(Error::Invalid("GUEST_ADMISSION_BINDING"));
-        }
+        let (context, _) = self.authorize_guest_initial(initial.admission(), wall, now, false)?;
+        self.admission.handshake(now)?;
+        self.stats.cookies_validated += 1;
+        Ok(Initial::Accepted(Box::new(Accepted { context, initial })))
+    }
+
+    pub(super) fn guest_signature(&mut self, now: u64) -> Result<()> {
+        self.admission.signature(now)?;
+        self.stats.signature_checks += 1;
+        Ok(())
+    }
+
+    // Re-apply the staged records against the *current* policy before publication.
+    // The host calls this with publish=true only after the Noise static-key proof.
+    pub(super) fn authorize_guest_initial(
+        &mut self,
+        admission: &mesh_wire::guest::Admission,
+        wall: u64,
+        now: u64,
+        publish: bool,
+    ) -> Result<(VerifiedGuestContext, Option<[u8; 16]>)> {
+        self.check_member_lease(self.id(), now, true)?;
         let own = self.id();
-        let e = self.enrollment.as_ref().expect("checked enrollment");
-        let p = self.service_plane.as_mut().expect("checked service");
+        let e = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+        let p = self
+            .service_plane
+            .as_mut()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
+        let mut charge = || {
+            self.admission.signature(now)?;
+            self.stats.signature_checks += 1;
+            Ok(())
+        };
         let mut guests = p.guests.clone();
-        if guests.accept(record, &e.members, wall, now)? == Apply::CapacityDenied {
-            p.persist_all(p.policy.clone(), guests)?;
+        let mut policy = p.policy.clone();
+        let record = Record::decode(&admission.grant)?;
+        if record.claims.kind != Kind::GuestGrant || record.id()? != admission.grant_id {
+            return Err(Error::Invalid("GUEST_GRANT_BINDING"));
+        }
+        if guests.accept_if(record, &e.members, wall, now, &mut charge)? == Apply::CapacityDenied {
             return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
         }
+        let index = usize::from(admission.cap_index);
         let cap = guests.capability(
             admission.grant_id,
-            usize::from(admission.cap_index),
+            index,
             &e.members,
-            &mut p.policy,
+            &mut policy,
             wall,
             now,
         )?;
@@ -190,37 +226,38 @@ impl Node {
                     return Err(Error::Invalid("NOT_GUEST_CONSENT"));
                 }
                 let consent = Consent::decode_body(&record.body)?;
-                if guests.accept(record, &e.members, wall, now)? == Apply::CapacityDenied {
-                    p.persist_all(p.policy.clone(), guests)?;
+                if guests.accept_if(record, &e.members, wall, now, charge)? == Apply::CapacityDenied
+                {
                     return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
                 }
                 Some(consent.local_service)
             }
             _ => return Err(Error::Invalid("GUEST_CONSENT_PLACEMENT")),
         };
-        let mut policy = p.policy.clone();
         let mut context = GuestVerifier::new(&mut guests, &e.members, &mut policy).authorize(
             admission.grant_id,
-            usize::from(admission.cap_index),
+            index,
             local,
             wall,
             now,
         )?;
-        scope(p, &e.members, own, &context, wall, now)?;
-        if policy.snapshot() != p.policy.snapshot() || guests.snapshot() != p.guests.snapshot() {
-            p.persist_all(policy, guests)?;
+        scope(
+            &mut p.registry,
+            &mut policy,
+            &e.members,
+            own,
+            &context,
+            wall,
+            now,
+        )?;
+        if publish {
+            if policy.snapshot() != p.policy.snapshot() || guests.snapshot() != p.guests.snapshot()
+            {
+                p.persist_all(policy, guests)?;
+            }
+            p.store.ensure_healthy()?;
+            self.bind_guest_address_context(&mut context, wall, now)?;
         }
-        p.store.ensure_healthy()?;
-        // This direct admission path must bind the same addresses as the public helper, before
-        // any accepted context can reach a leaf mapping.
-        self.bind_guest_address_context(&mut context, wall, now)?;
-
-        self.stats.cookies_validated += 1;
-        Ok(Initial::Accepted(Box::new(Accepted {
-            context,
-            admission,
-            envelope,
-            local_service: local,
-        })))
+        Ok((context, local))
     }
 }

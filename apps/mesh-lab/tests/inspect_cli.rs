@@ -15,12 +15,10 @@ use std::{
 };
 
 /// 创建自有的 0700 目录并解析临时目录符号链接：控制客户端只接受规范化父目录。
-fn owned_directory(label: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "bee-inspect-cli-{label}-{}-{:x}",
-        std::process::id(),
-        u64::from_be_bytes(mesh_core::random().unwrap())
-    ));
+fn owned_directory() -> PathBuf {
+    // Keep room for the socket basename even when TMPDIR is a nested worktree.
+    let nonce = u64::from_be_bytes(mesh_core::random().unwrap());
+    let path = std::env::temp_dir().join(format!("bee-{nonce:016x}"));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     path.canonicalize().unwrap()
 }
@@ -202,8 +200,8 @@ struct FakeControl {
 }
 
 impl FakeControl {
-    fn new(label: &str) -> Self {
-        let directory = owned_directory(label);
+    fn new() -> Self {
+        let directory = owned_directory();
         let socket = directory.join("control.sock");
         Self { directory, socket }
     }
@@ -286,7 +284,7 @@ fn single_json(output: &Output) -> Value {
 
 #[test]
 fn stats_json_is_one_stable_document() {
-    let control = FakeControl::new("stats");
+    let control = FakeControl::new();
     let server = control.serve(vec![
         line(&status(5_000)),
         line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
@@ -375,7 +373,7 @@ fn stats_json_is_one_stable_document() {
 
 #[test]
 fn show_prints_one_block_per_peer_without_secrets() {
-    let control = FakeControl::new("show");
+    let control = FakeControl::new();
     let server = control.serve(vec![
         line(&status(5_000)),
         line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
@@ -420,7 +418,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
 
 #[test]
 fn both_commands_report_a_missing_socket_as_a_local_failure() {
-    let control = FakeControl::new("missing");
+    let control = FakeControl::new();
     let absent = control.socket();
 
     let shown = show(absent);
@@ -440,7 +438,7 @@ fn both_commands_report_a_missing_socket_as_a_local_failure() {
 
 #[test]
 fn a_rejected_command_exits_three_with_a_single_delivered_result() {
-    let control = FakeControl::new("rejected");
+    let control = FakeControl::new();
     let server = control.serve(vec![line(&json!({
         "event": "command_error",
         "reason": "MANAGEMENT_NOT_ENABLED",
@@ -477,7 +475,7 @@ fn a_rejected_command_exits_three_with_a_single_delivered_result() {
 
 #[test]
 fn mismatched_counter_names_fail_instead_of_truncating() {
-    let control = FakeControl::new("mismatch");
+    let control = FakeControl::new();
     let server = control.serve(vec![
         line(&status(5_000)),
         line(&statistics(
@@ -498,7 +496,7 @@ fn mismatched_counter_names_fail_instead_of_truncating() {
 
 #[test]
 fn statistics_unavailable_still_delivers_the_status_part() {
-    let control = FakeControl::new("unavailable");
+    let control = FakeControl::new();
     let server = control.serve(vec![
         line(&status(5_000)),
         line(&json!({
@@ -527,7 +525,7 @@ fn statistics_unavailable_still_delivers_the_status_part() {
 
 #[test]
 fn socket_option_may_precede_the_command() {
-    let control = FakeControl::new("order");
+    let control = FakeControl::new();
     let server = control.serve(vec![line(&json!({
         "event": "command_error",
         "reason": "MANAGEMENT_NOT_ENABLED",

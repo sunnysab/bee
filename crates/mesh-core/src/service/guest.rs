@@ -13,7 +13,7 @@ use crate::{
     membership::{Members, Ticket},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -95,6 +95,44 @@ impl State {
     pub fn snapshot(&self) -> Vec<Snapshot> {
         self.facts.values().map(|e| e.fact.clone()).collect()
     }
+    /// Grants whose persisted expiry or revoke rows are irreversible. Admission denials that
+    /// depend on current policy, membership or Consent are deliberately not retirement proofs.
+    pub fn retired_grants(&self) -> BTreeSet<Id> {
+        let mut revoked_grants = BTreeSet::new();
+        let mut revoked_guests = BTreeSet::new();
+        for e in self
+            .facts
+            .values()
+            .filter(|e| e.fact.record.claims.kind == Kind::Revocation)
+        {
+            if let Ok(revoke) = Revocation::decode_body(&e.fact.record.body) {
+                match revoke.target_kind {
+                    1 => {
+                        revoked_grants.insert(revoke.target);
+                    }
+                    2 => {
+                        revoked_guests.insert(revoke.target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (id, e) in self
+            .facts
+            .iter()
+            .filter(|(_, e)| e.fact.record.claims.kind == Kind::GuestGrant)
+        {
+            if e.fact.expired
+                || (!revoked_guests.is_empty()
+                    && Grant::decode_body(&e.fact.record.body, self.network)
+                        .is_ok_and(|g| revoked_guests.contains(&g.guest_id)))
+            {
+                revoked_grants.insert(*id);
+            }
+        }
+        revoked_grants
+    }
+
     pub fn unavailable(&self) -> bool {
         self.unavailable
     }
@@ -167,7 +205,7 @@ impl State {
         if !Self::current(&e.fact.record, m, self.wall, self.clock) {
             return Err(Error::Invalid("GRANT_ISSUER_NOT_CURRENT"));
         }
-        if m.ticket(&node_id(&g.guest_public)).is_some() {
+        if m.has_history(&node_id(&g.guest_public)) {
             return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
         }
         if self.revoked(1, id) || self.revoked(2, g.guest_id) {
@@ -185,8 +223,20 @@ impl State {
     }
     /// Admits signed facts only. A stored Grant does not prove the guest holds its private key.
     pub fn accept(&mut self, r: Record, m: &Members, wall: u64, now: u64) -> Result<Apply> {
+        self.accept_if(r, m, wall, now, || Ok(()))
+    }
+
+    /// Account for one signature check immediately before the cryptographic work.
+    pub fn accept_if(
+        &mut self,
+        r: Record,
+        m: &Members,
+        wall: u64,
+        now: u64,
+        before_verify: impl FnOnce() -> Result<()>,
+    ) -> Result<Apply> {
         self.tick(wall, now);
-        r.verify_signature(self.network)?;
+        r.verify_signature_if(self.network, before_verify)?;
         r.check_time(self.wall)?;
         let ticket = if r.claims.kind == Kind::GuestConsent {
             None
@@ -203,7 +253,7 @@ impl State {
         match r.claims.kind {
             Kind::GuestGrant => {
                 let g = Grant::decode_body(&r.body, self.network)?;
-                if m.ticket(&node_id(&g.guest_public)).is_some() {
+                if m.has_history(&node_id(&g.guest_public)) {
                     return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
                 }
             }
@@ -298,7 +348,8 @@ impl State {
             _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
         };
         if replaced.is_none() && count >= cap {
-            self.unavailable = true;
+            // Each fact class owns its capacity; positive pressure cannot consume
+            // revocation slots or withdraw existing unrelated authorization.
             return Ok(Apply::CapacityDenied);
         }
         let deadline = self.clock.saturating_add(
@@ -410,7 +461,7 @@ impl State {
             node_id(&descriptor.guest_public),
             principal_id(&member.subject),
             cap.resource,
-            expires,
+            (expires, record.claims.expires),
             ipam::guest_proof(self.network, id, index)?,
         )
     }
@@ -913,8 +964,75 @@ mod tests {
         ));
     }
     #[test]
-    fn unavailable_state_treats_even_an_unsaved_exposure_as_retired() {
-        let (owner, _, m, _, mut s, _) = lab();
+    fn reaped_member_ticket_still_blocks_guest_key_history() {
+        let root = Identity::fixture([0x71; 32], [0x72; 32], [0x73; 32]);
+        let owner = Identity::fixture([0x42; 32], [1; 32], [2; 32]);
+        let guest = Identity::fixture([0x43; 32], [3; 32], [4; 32]);
+        let mut m = Members::new(NET, vec![root.public()]).unwrap();
+        let owner_ticket = Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject: owner.public(),
+                revision: 7,
+                not_before: WALL - 1,
+                expires: u64::MAX,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &root,
+        )
+        .unwrap();
+        m.apply(owner_ticket, WALL, 0).unwrap();
+        let guest_ticket = Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject: guest.public(),
+                revision: 1,
+                not_before: WALL - 1,
+                expires: WALL + 3599,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &root,
+        )
+        .unwrap();
+        m.apply(guest_ticket, WALL, 0).unwrap();
+        let guest_id = node_id(&guest.public());
+        let revoked = Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject: guest.public(),
+                revision: 2,
+                not_before: WALL - 1,
+                expires: WALL + 3599,
+                relay: false,
+                data: false,
+                revoked: true,
+            },
+            &root,
+        )
+        .unwrap();
+        m.apply(revoked, WALL, 0).unwrap();
+        assert_eq!(m.expire(WALL, 0), vec![guest_id]);
+        assert_eq!(
+            m.reap_retired(WALL + 3600, 3600 * 1000, |_| true),
+            vec![guest_id]
+        );
+        assert!(m.ticket(&guest_id).is_none());
+        assert!(m.has_history(&guest_id));
+
+        let mut state = State::new(NET).unwrap();
+        assert!(matches!(
+            state.accept(fixture("grant"), &m, WALL, 3_600_000),
+            Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"))
+        ));
+    }
+
+    #[test]
+    fn revocation_capacity_preserves_committed_denials_without_bricking_unrelated_grants() {
+        let (owner, _, m, mut p, mut s, id) = lab();
         for n in 1..=MAX_REVOKES {
             let mut target = [0; 32];
             target[..8].copy_from_slice(&(n as u64).to_be_bytes());
@@ -929,7 +1047,53 @@ mod tests {
                 .unwrap(),
             Apply::CapacityDenied
         );
-        assert!(s.exposure_retired(exposure));
-        assert!(s.unavailable());
+        assert!(s.exposure_retired({
+            let mut known = [0; 16];
+            known[..8].copy_from_slice(&1u64.to_be_bytes());
+            known
+        }));
+        assert!(!s.exposure_retired(exposure));
+        assert!(!s.unavailable());
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_ok());
+        let mut restored = State::restore(NET, s.snapshot(), true, &m, WALL, 0).unwrap();
+        assert!(restored.unavailable());
+        assert!(restored.exposure_retired(exposure));
+        assert!(restored.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+    }
+
+    #[test]
+    fn positive_grant_capacity_preserves_a_separate_revocation_budget() {
+        let (owner, _, m, mut p, mut s, id) = lab();
+        let record = fixture("grant");
+        let mut grant = Grant::decode_body(&record.body, NET).unwrap();
+        for n in 1..=MAX_GRANTS {
+            grant.guest_public[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            grant.guest_id = super::super::grant::guest_id(NET, &grant.guest_public);
+            let r = Record::signed(
+                &owner,
+                Claims {
+                    sequence: 100 + n as u64,
+                    ..record.claims.clone()
+                },
+                grant.encode_body(NET).unwrap(),
+            )
+            .unwrap();
+            let expected = if n == MAX_GRANTS {
+                Apply::CapacityDenied
+            } else {
+                Apply::Inserted
+            };
+            assert_eq!(s.accept(r, &m, WALL, 0).unwrap(), expected);
+        }
+        assert!(!s.unavailable());
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_ok());
+        assert_eq!(
+            s.accept(revoke(&owner, 1_000, 1, id), &m, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+        assert!(matches!(
+            s.capability(id, 0, &m, &mut p, WALL, 0),
+            Err(Error::Invalid("GRANT_REVOKED"))
+        ));
     }
 }

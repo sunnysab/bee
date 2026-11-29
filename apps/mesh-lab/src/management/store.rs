@@ -3,8 +3,10 @@
 //!
 //! The store never authorizes. It persists a state the core already validated and
 //! re-verifies both slots with [`State::decode_store`] on open, so a damaged or torn
-//! slot can never fall back to an older allow view. The caller owns a trusted parent
-//! directory and runs this file work on a bounded background worker.
+//! slot can never fall back to an older allow view. A failure before the first slot byte
+//! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
+//! a locked reopen. The caller owns a trusted parent directory and runs this file work on
+//! a bounded background worker.
 use mesh_core::{Error, NetworkId, NodeId, Result, management::State};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,13 +26,35 @@ const MAX_IMAGE: usize = SLOT - HEADER - HASH;
 const LENGTH: usize = PREFIX + 2 * SLOT;
 const DOMAIN: &[u8] = b"mesh-management-store-v1\0";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Healthy,
+    /// A write may have reached the inactive slot but its outcome is not known. Reads and
+    /// writes fail until a locked reopen can validate both slots again.
+    RecoveryRequired,
+    /// No successor generation can be represented. The last committed state is intact, but
+    /// this instance must not continue authorizing changes it cannot persist.
+    GenerationExhausted,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Seek,
+    WriteBefore,
+    WritePartial(usize),
+    Sync,
+}
+
 pub struct Store {
     file: File,
     prefix: [u8; PREFIX],
     generation: u64,
     active: usize,
     state: State,
-    poisoned: bool,
+    health: Health,
+    #[cfg(test)]
+    fault: Option<Fault>,
 }
 
 fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; HASH] {
@@ -172,12 +196,23 @@ impl Store {
             return Err(Error::Invalid("MANAGEMENT_STATE_CONTEXT"));
         }
         let mut buffer = vec![0; SLOT];
-        let first = read_slot(&mut file, &prefix, network, root, epoch, 0, &mut buffer)?;
-        let second = read_slot(&mut file, &prefix, network, root, epoch, 1, &mut buffer)?;
-        let (active, newer, older) = if first.0 > second.0 {
-            (0, first, second)
-        } else {
-            (1, second, first)
+        let first = read_slot(&mut file, &prefix, network, root, epoch, 0, &mut buffer);
+        let second = read_slot(&mut file, &prefix, network, root, epoch, 1, &mut buffer);
+        let (active, newer, older) = match (first, second) {
+            (Ok(first), Ok(second)) => {
+                if first.0 > second.0 {
+                    (0, first, second)
+                } else {
+                    (1, second, first)
+                }
+            }
+            // A lost slot may be the torn target of an interrupted commit. Falling back
+            // to the surviving slot could resurrect a revocation or an unspent allowance,
+            // so only a complete pair is unambiguous.
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+            }
+            (Err(_), Err(_)) => return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT")),
         };
         if older.0.checked_add(1) != Some(newer.0) {
             return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
@@ -186,28 +221,38 @@ impl Store {
             .1
             .ensure_successor(&older.1)
             .map_err(|_| Error::Invalid("MANAGEMENT_STATE_CORRUPT"))?;
+        // A prior failed sync may have left a complete image visible in the page cache.
+        // Establish its durability while still holding the exclusive lock before publishing it.
+        file.sync_all()
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))?;
         Ok(Self {
             file,
             prefix,
             generation: newer.0,
             active,
             state: newer.1,
-            poisoned: false,
+            health: Health::Healthy,
+            #[cfg(test)]
+            fault: None,
         })
     }
 
     pub fn ensure_healthy(&self) -> Result<()> {
-        if self.poisoned {
-            return Err(Error::Invalid("MANAGEMENT_STATE_POISONED"));
+        match self.health {
+            Health::Healthy => Ok(()),
+            Health::RecoveryRequired => Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED")),
+            Health::GenerationExhausted => {
+                Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
+            }
         }
-        Ok(())
     }
 
     pub fn is_healthy(&self) -> bool {
-        !self.poisoned
+        self.health == Health::Healthy
     }
 
-    /// A poisoned store never hands out the last state that still looks authorized.
+    /// A store that is uncertain about its last write never hands out a possibly stale
+    /// state that still looks authorized.
     pub fn state(&self) -> Result<&State> {
         self.ensure_healthy()?;
         Ok(&self.state)
@@ -217,30 +262,86 @@ impl Store {
         self.generation
     }
 
-    /// Validates the whole candidate first. Generation exhaustion and any write/sync
-    /// failure poison the store and never publish the candidate or the old slot.
+    /// Writes one complete slot. A seek or first-byte failure changed nothing and stays
+    /// retryable. A short write or failed sync leaves the active slot uncertain: this
+    /// instance fails closed until a locked reopen can validate a complete pair.
+    fn persist(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if self.fault == Some(Fault::Seek) {
+            self.fault = None;
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        if let Err(error) = self.file.seek(SeekFrom::Start(offset)) {
+            return Err(error.into());
+        }
+        #[cfg(test)]
+        if self.fault == Some(Fault::WriteBefore) {
+            self.fault = None;
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+        #[cfg(test)]
+        let fault = self.fault.take();
+        let mut written = 0;
+        while written < bytes.len() {
+            #[cfg(test)]
+            if let Some(Fault::WritePartial(prefix)) = fault {
+                let prefix = prefix.min(bytes.len());
+                if prefix == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+                }
+                let _ = self.file.write_all(&bytes[..prefix]);
+                self.health = Health::RecoveryRequired;
+                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+            }
+            match self.file.write(&bytes[written..]) {
+                Ok(0) if written == 0 => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+                }
+                Ok(0) => {
+                    self.health = Health::RecoveryRequired;
+                    return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if written == 0 => return Err(error.into()),
+                Err(_) => {
+                    self.health = Health::RecoveryRequired;
+                    return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                }
+            }
+        }
+        #[cfg(test)]
+        if fault == Some(Fault::Sync) {
+            self.health = Health::RecoveryRequired;
+            return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+        }
+        if self.file.sync_all().is_err() {
+            self.health = Health::RecoveryRequired;
+            return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+        }
+        Ok(())
+    }
+
+    /// Validates the whole candidate first. Generation exhaustion is a distinct terminal
+    /// condition. Only an ambiguous write/sync outcome requires recovery; a pre-write
+    /// failure remains retryable and never publishes the candidate.
     pub fn commit(&mut self, candidate: State) -> Result<()> {
         self.ensure_healthy()?;
         candidate.ensure_successor(&self.state)?;
         let generation = match self.generation.checked_add(1) {
             Some(generation) => generation,
             None => {
-                self.poisoned = true;
+                self.health = Health::GenerationExhausted;
                 return Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"));
             }
         };
         let image = candidate.encode_store()?;
         let bytes = encode_slot(&self.prefix, generation, &image)?;
-        self.poisoned = true;
         let inactive = 1 - self.active;
-        self.file
-            .seek(SeekFrom::Start((PREFIX + inactive * SLOT) as u64))?;
-        self.file.write_all(&bytes)?;
-        self.file.sync_all()?;
+        self.persist((PREFIX + inactive * SLOT) as u64, &bytes)?;
         self.state = candidate;
         self.generation = generation;
         self.active = inactive;
-        self.poisoned = false;
         Ok(())
     }
 }

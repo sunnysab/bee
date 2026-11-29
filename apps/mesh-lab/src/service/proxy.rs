@@ -27,7 +27,7 @@ impl Node {
             .as_mut()
             .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
-        for service in p.registry.endpoint_services(own, port) {
+        for service in p.registry.endpoint_restrictions(own, port) {
             if self.management_view.as_ref().is_some_and(|view| {
                 !view.ready.load(std::sync::atomic::Ordering::Acquire)
                     || view.state.acl(&peer, &service, wall) != mesh_core::management::Access::Allow

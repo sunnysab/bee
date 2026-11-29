@@ -2,12 +2,11 @@
 //!
 //! Verify the original signed envelope bytes in core, never a reconstructed payload.
 use crate::control::{self, ControlError, Payload};
-use crate::envelope::{BODY_MIN, HEADER_LEN};
+use crate::envelope::{CONTROL_OVERHEAD, UDP_PAYLOAD_MAX};
 
 pub const GUEST_GRANT_TLV: u16 = 0x8007;
 pub const GUEST_BINDING_TLV: u16 = 0x8009;
 
-const PAYLOAD_MAX: usize = 1472 - HEADER_LEN - BODY_MIN;
 const NOISE_LEN: usize = 32;
 const EXT_OFFSET: usize = 35 + NOISE_LEN;
 const CONSENT_LEN: usize = 281;
@@ -45,7 +44,29 @@ fn binding_check(binding: &[u8]) -> Result<(), ControlError> {
 
 /// Encodes only step 1 with a nonzero 32-byte initial Noise XX message and no ticket.
 /// Record kinds, signatures, IDs, directions and consent scope are checked by core.
+/// This UDP-compatible wrapper limits the whole signed CONTROL frame to `UDP_MAX`.
 pub fn encode_signal(payload: &Payload, admission: &Admission) -> Result<Vec<u8>, ControlError> {
+    encode_signal_payload(payload, admission, UDP_PAYLOAD_MAX)
+}
+
+/// Encodes when the whole signed CONTROL frame, including envelope overhead, fits `frame_max`.
+pub fn encode_signal_with_limit(
+    payload: &Payload,
+    admission: &Admission,
+    frame_max: usize,
+) -> Result<Vec<u8>, ControlError> {
+    encode_signal_payload(
+        payload,
+        admission,
+        frame_max.saturating_sub(CONTROL_OVERHEAD),
+    )
+}
+
+fn encode_signal_payload(
+    payload: &Payload,
+    admission: &Admission,
+    payload_max: usize,
+) -> Result<Vec<u8>, ControlError> {
     match payload {
         Payload::Signal {
             step: 1,
@@ -70,11 +91,14 @@ pub fn encode_signal(payload: &Payload, admission: &Admission) -> Result<Vec<u8>
     }
     let consent = admission.consent.as_deref().unwrap_or_default();
     let extension_len = 5 + 4 + admission.grant.len() + 4 + 35 + consent.len();
-    if extension_len > control::MAX_EXTENSION_BYTES || EXT_OFFSET + 2 + extension_len > PAYLOAD_MAX
+    if extension_len > control::MAX_EXTENSION_BYTES || EXT_OFFSET + 2 + extension_len > payload_max
     {
         return Err(ControlError::TooLong);
     }
     let mut bytes = payload.encode()?;
+    if bytes.len() > payload_max {
+        return Err(ControlError::TooLong);
+    }
     bytes[EXT_OFFSET..EXT_OFFSET + 2].copy_from_slice(&(extension_len as u16).to_be_bytes());
     bytes.extend(GUEST_GRANT_TLV.to_be_bytes());
     bytes.extend((admission.grant.len() as u16).to_be_bytes());
@@ -90,8 +114,58 @@ pub fn encode_signal(payload: &Payload, admission: &Admission) -> Result<Vec<u8>
 
 /// Parses Guest adjuncts without changing the ordinary member codec or verifying trust.
 /// Unknown noncritical extensions retain the ordinary decoder's ignore semantics.
+/// This UDP-compatible wrapper limits the whole signed CONTROL frame to `UDP_MAX`.
 pub fn decode_signal(bytes: &[u8]) -> Result<(Payload, Admission), ControlError> {
-    if bytes.len() > PAYLOAD_MAX {
+    decode_signal_payload(bytes, UDP_PAYLOAD_MAX)
+}
+
+/// Decodes only when the whole signed CONTROL frame, including envelope overhead, fits `frame_max`.
+pub fn decode_signal_with_limit(
+    bytes: &[u8],
+    frame_max: usize,
+) -> Result<(Payload, Admission), ControlError> {
+    decode_signal_payload(bytes, frame_max.saturating_sub(CONTROL_OVERHEAD))
+}
+
+fn decode_signal_payload(
+    bytes: &[u8],
+    payload_max: usize,
+) -> Result<(Payload, Admission), ControlError> {
+    let signal = scan_signal(bytes, payload_max)?;
+    let binding = signal.binding;
+    Ok((
+        Payload::Signal {
+            mode: signal.mode,
+            id: signal.id,
+            step: 1,
+            cookie: signal.cookie,
+            noise: bytes[35..EXT_OFFSET].to_vec(),
+            ticket: None,
+        },
+        Admission {
+            grant: signal.grant.to_vec(),
+            grant_id: binding[..32].try_into().expect("checked binding length"),
+            cap_index: binding[32],
+            consent: (binding.len() > 35).then(|| binding[35..].to_vec()),
+        },
+    ))
+}
+
+/// Read the initial Cookie and Grant bytes without allocating or interpreting any record.
+pub fn peek_initial(bytes: &[u8], frame_max: usize) -> Result<Initial<'_>, ControlError> {
+    scan_signal(bytes, frame_max.saturating_sub(CONTROL_OVERHEAD))
+}
+
+pub struct Initial<'a> {
+    pub id: [u8; 16],
+    pub cookie: [u8; 16],
+    pub mode: control::SessionMode,
+    pub grant: &'a [u8],
+    binding: &'a [u8],
+}
+
+fn scan_signal(bytes: &[u8], payload_max: usize) -> Result<Initial<'_>, ControlError> {
+    if bytes.len() > payload_max {
         return Err(ControlError::TooLong);
     }
     if bytes.len() < 35 {
@@ -120,7 +194,7 @@ pub fn decode_signal(bytes: &[u8]) -> Result<(Payload, Admission), ControlError>
         return Err(ControlError::TrailingBytes);
     }
 
-    let mut ordinary = bytes[..EXT_OFFSET + 2].to_vec();
+    let mut mode = None;
     let mut rest = &bytes[EXT_OFFSET + 2..];
     let mut last = None;
     let mut count = 0;
@@ -156,30 +230,43 @@ pub fn decode_signal(bytes: &[u8]) -> Result<(Payload, Admission), ControlError>
             control::MEMBERSHIP_TICKET_TLV => {
                 return Err(ControlError::Extensions("member ticket on guest signal"));
             }
-            _ => ordinary.extend_from_slice(&rest[..4 + len]),
+            control::SESSION_MODE_TLV => {
+                let [value] = value else {
+                    return Err(ControlError::Extensions("session mode length"));
+                };
+                mode = Some(control::SessionMode::try_from(*value)?);
+            }
+            _ if ty & 0x8000 != 0 => {
+                return Err(ControlError::Extensions("unknown critical tlv"));
+            }
+            _ => {}
         }
         rest = &rest[4 + len..];
     }
     let grant = grant.ok_or(ControlError::Extensions("missing guest grant"))?;
     let binding = binding.ok_or(ControlError::Extensions("missing guest binding"))?;
-    let remaining_len = ordinary.len() - EXT_OFFSET - 2;
-    ordinary[EXT_OFFSET..EXT_OFFSET + 2].copy_from_slice(&(remaining_len as u16).to_be_bytes());
-    let payload = Payload::decode(0x01, &ordinary)?;
-    Ok((
-        payload,
-        Admission {
-            grant: grant.to_vec(),
-            grant_id: binding[..32].try_into().expect("checked binding length"),
-            cap_index: binding[32],
-            consent: (binding.len() > 35).then(|| binding[35..].to_vec()),
-        },
-    ))
+    let mode = mode.ok_or(ControlError::Extensions("missing session mode"))?;
+    Ok(Initial {
+        id: bytes[..16].try_into().expect("checked signal length"),
+        cookie: bytes[17..33].try_into().expect("checked signal length"),
+        mode,
+        grant,
+        binding,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use control::SessionMode;
+
+    fn encode_reliable(payload: &Payload, admission: &Admission) -> Result<Vec<u8>, ControlError> {
+        encode_signal_with_limit(payload, admission, crate::DATA_FRAME_MAX)
+    }
+
+    fn decode_reliable(bytes: &[u8]) -> Result<(Payload, Admission), ControlError> {
+        decode_signal_with_limit(bytes, crate::DATA_FRAME_MAX)
+    }
 
     fn record(len: usize) -> Vec<u8> {
         let mut bytes = vec![0; len];
@@ -227,10 +314,10 @@ mod tests {
             for cookie in [[0; 16], [4; 16]] {
                 let payload = signal(mode, cookie);
                 let admission = admission();
-                let bytes = encode_signal(&payload, &admission).unwrap();
-                assert_eq!(bytes.len() + HEADER_LEN + BODY_MIN, 1252);
+                let bytes = encode_reliable(&payload, &admission).unwrap();
+                assert_eq!(bytes.len() + CONTROL_OVERHEAD, 1252);
                 assert_eq!(u16::from_be_bytes([bytes[67], bytes[68]]), 972);
-                assert_eq!(decode_signal(&bytes).unwrap(), (payload, admission));
+                assert_eq!(decode_reliable(&bytes).unwrap(), (payload, admission));
                 assert_eq!(
                     Payload::decode(1, &bytes),
                     Err(ControlError::Extensions("unknown critical tlv"))
@@ -247,9 +334,9 @@ mod tests {
         admission.cap_index = 0;
         for len in [176, 800] {
             admission.grant = record(len);
-            let bytes = encode_signal(&payload, &admission).unwrap();
+            let bytes = encode_reliable(&payload, &admission).unwrap();
             assert_eq!(
-                decode_signal(&bytes).unwrap(),
+                decode_reliable(&bytes).unwrap(),
                 (payload.clone(), admission.clone())
             );
         }
@@ -266,7 +353,7 @@ mod tests {
         expected.extend([0, 5, 0x80, 2, 0, 1, 2]);
         assert_eq!(payload.encode().unwrap(), expected);
         assert_eq!(Payload::decode(1, &expected).unwrap(), payload);
-        assert!(decode_signal(&expected).is_err());
+        assert!(decode_reliable(&expected).is_err());
         for step in [2, 3] {
             let payload = Payload::Signal {
                 mode: SessionMode::EndToEnd,
@@ -278,7 +365,7 @@ mod tests {
             };
             let bytes = payload.encode().unwrap();
             assert_eq!(Payload::decode(1, &bytes).unwrap(), payload);
-            assert!(encode_signal(&payload, &admission()).is_err());
+            assert!(encode_reliable(&payload, &admission()).is_err());
         }
     }
 
@@ -289,69 +376,69 @@ mod tests {
         for len in [0, 175, 801] {
             let mut bad = good.clone();
             bad.grant = vec![0; len];
-            assert!(encode_signal(&payload, &bad).is_err());
+            assert!(encode_reliable(&payload, &bad).is_err());
         }
         for len in [0, 280, 282] {
             let mut bad = good.clone();
             bad.consent = Some(vec![0; len]);
-            assert!(encode_signal(&payload, &bad).is_err());
+            assert!(encode_reliable(&payload, &bad).is_err());
         }
         let mut bad = good.clone();
         bad.grant[0] = 0;
-        assert!(encode_signal(&payload, &bad).is_err());
+        assert!(encode_reliable(&payload, &bad).is_err());
         let mut bad = good.clone();
         bad.consent.as_mut().unwrap()[0] = 0;
-        assert!(encode_signal(&payload, &bad).is_err());
+        assert!(encode_reliable(&payload, &bad).is_err());
         let mut bad = good.clone();
         bad.grant_id = [0; 32];
-        assert!(encode_signal(&payload, &bad).is_err());
+        assert!(encode_reliable(&payload, &bad).is_err());
         let mut bad = good.clone();
         bad.cap_index = 4;
-        assert!(encode_signal(&payload, &bad).is_err());
+        assert!(encode_reliable(&payload, &bad).is_err());
         let mut bad = good.clone();
         bad.grant = record(800);
-        assert!(encode_signal(&payload, &bad).is_err());
+        assert!(encode_reliable(&payload, &bad).is_err());
         let mut boundary = good.clone();
         boundary.grant = record(695);
-        let bytes = encode_signal(&payload, &boundary).unwrap();
+        let bytes = encode_reliable(&payload, &boundary).unwrap();
         assert_eq!(bytes.len() - EXT_OFFSET - 2, control::MAX_EXTENSION_BYTES);
-        assert_eq!(decode_signal(&bytes).unwrap().1, boundary);
+        assert_eq!(decode_reliable(&bytes).unwrap().1, boundary);
         boundary.grant = record(696);
-        assert!(encode_signal(&payload, &boundary).is_err());
+        assert!(encode_reliable(&payload, &boundary).is_err());
         for len in [0, 31, 33, 252] {
             let mut bad = payload.clone();
             if let Payload::Signal { noise, .. } = &mut bad {
                 *noise = vec![1; len];
             }
-            assert!(encode_signal(&bad, &good).is_err());
+            assert!(encode_reliable(&bad, &good).is_err());
         }
         let mut bad = payload.clone();
         if let Payload::Signal { noise, .. } = &mut bad {
             noise.fill(0);
         }
-        assert!(encode_signal(&bad, &good).is_err());
+        assert!(encode_reliable(&bad, &good).is_err());
         if let Payload::Signal { noise, ticket, .. } = &mut bad {
             noise.fill(1);
             *ticket = Some(vec![0; control::MEMBERSHIP_TICKET_LEN]);
         }
-        assert!(encode_signal(&bad, &good).is_err());
+        assert!(encode_reliable(&bad, &good).is_err());
         let other = Payload::Ack {
             id: [1; 16],
             stage: 1,
         };
-        assert!(encode_signal(&other, &good).is_err());
-        assert!(decode_signal(&other.encode().unwrap()).is_err());
+        assert!(encode_reliable(&other, &good).is_err());
+        assert!(decode_reliable(&other.encode().unwrap()).is_err());
     }
 
     #[test]
     fn rejects_truncation_tail_noise_and_value_mutations() {
-        let bytes = encode_signal(&signal(SessionMode::EndToEnd, [0; 16]), &admission()).unwrap();
+        let bytes = encode_reliable(&signal(SessionMode::EndToEnd, [0; 16]), &admission()).unwrap();
         for n in 0..bytes.len() {
-            assert!(decode_signal(&bytes[..n]).is_err(), "prefix {n}");
+            assert!(decode_reliable(&bytes[..n]).is_err(), "prefix {n}");
         }
         let mut bad = bytes.clone();
         bad.push(0);
-        assert_eq!(decode_signal(&bad), Err(ControlError::TrailingBytes));
+        assert_eq!(decode_reliable(&bad), Err(ControlError::TrailingBytes));
         // Grant begins at 78; binding begins after its 643 bytes and next header.
         let binding = 78 + 643 + 4;
         for (index, value) in [
@@ -365,24 +452,24 @@ mod tests {
         ] {
             let mut bad = bytes.clone();
             bad[index] = value;
-            assert!(decode_signal(&bad).is_err(), "mutation {index}");
+            assert!(decode_reliable(&bad).is_err(), "mutation {index}");
         }
         let mut bad = bytes.clone();
         bad[35..67].fill(0);
-        assert!(decode_signal(&bad).is_err());
+        assert!(decode_reliable(&bad).is_err());
         let mut bad = bytes.clone();
         bad[binding..binding + 32].fill(0);
-        assert!(decode_signal(&bad).is_err());
+        assert!(decode_reliable(&bad).is_err());
         let mut bad = bytes.clone();
         bad[67..69].copy_from_slice(&1025u16.to_be_bytes());
-        assert!(decode_signal(&bad).is_err());
-        assert!(decode_signal(&vec![0; PAYLOAD_MAX + 1]).is_err());
+        assert!(decode_reliable(&bad).is_err());
+        assert!(decode_reliable(&vec![0; crate::DATA_FRAME_MAX - CONTROL_OVERHEAD + 1]).is_err());
     }
 
     #[test]
     fn whole_extension_order_count_pair_mode_and_critical_rules() {
         let bytes =
-            encode_signal(&signal(SessionMode::NeighborAuth, [0; 16]), &admission()).unwrap();
+            encode_reliable(&signal(SessionMode::NeighborAuth, [0; 16]), &admission()).unwrap();
         let mode = &bytes[69..74];
         let grant = &bytes[74..721];
         let binding = &bytes[721..];
@@ -405,25 +492,79 @@ mod tests {
             [mode, grant, binding, &[0]].concat(),
             [mode, grant, binding, &[0x80, 10, 0, 1]].concat(),
         ] {
-            assert!(decode_signal(&extensions(&bytes, &ext)).is_err());
+            assert!(decode_reliable(&extensions(&bytes, &ext)).is_err());
         }
         // Use the smaller no-consent fixture to test the count independently of size.
         let mut admission = admission();
         admission.consent = None;
         admission.grant = record(176);
-        let bytes = encode_signal(&signal(SessionMode::EndToEnd, [0; 16]), &admission).unwrap();
+        let bytes = encode_reliable(&signal(SessionMode::EndToEnd, [0; 16]), &admission).unwrap();
         for count in [29, 30] {
             let mut ext = Vec::new();
             for ty in 1..=count {
                 ext.extend(tlv(ty, &[]));
             }
             ext.extend_from_slice(&bytes[69..]);
-            let result = decode_signal(&extensions(&bytes, &ext));
+            let result = decode_reliable(&extensions(&bytes, &ext));
             if count == 29 {
                 assert!(result.is_ok());
             } else {
                 assert_eq!(result, Err(ControlError::Extensions("too many tlvs")));
             }
         }
+    }
+
+    #[test]
+    fn udp_wrappers_use_the_udp_whole_frame_limit() {
+        let payload = signal(SessionMode::EndToEnd, [0; 16]);
+        let mut small = admission();
+        small.consent = None;
+        small.grant = record(176);
+
+        let bytes = encode_signal(&payload, &small).unwrap();
+        assert!(bytes.len() + CONTROL_OVERHEAD <= crate::envelope::UDP_MAX);
+        assert_eq!(decode_signal(&bytes).unwrap(), (payload.clone(), small));
+
+        let full = encode_reliable(&payload, &admission()).unwrap();
+        assert!(full.len() + CONTROL_OVERHEAD > crate::envelope::UDP_MAX);
+        assert_eq!(
+            encode_signal(&payload, &admission()),
+            Err(ControlError::TooLong)
+        );
+        assert_eq!(decode_signal(&full), Err(ControlError::TooLong));
+    }
+
+    #[test]
+    fn whole_frame_limit_is_exact_for_encode_and_decode() {
+        let payload = signal(SessionMode::NeighborAuth, [0; 16]);
+        let admission = admission();
+        let bytes = encode_reliable(&payload, &admission).unwrap();
+        let frame_len = bytes.len() + CONTROL_OVERHEAD;
+        assert!(frame_len < crate::DATA_FRAME_MAX);
+
+        assert_eq!(
+            encode_signal_with_limit(&payload, &admission, frame_len).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            decode_signal_with_limit(&bytes, frame_len).unwrap(),
+            (payload.clone(), admission.clone())
+        );
+        assert_eq!(
+            encode_signal_with_limit(&payload, &admission, frame_len - 1),
+            Err(ControlError::TooLong)
+        );
+        assert_eq!(
+            decode_signal_with_limit(&bytes, frame_len - 1),
+            Err(ControlError::TooLong)
+        );
+        assert_eq!(
+            encode_signal_with_limit(&payload, &admission, CONTROL_OVERHEAD - 1),
+            Err(ControlError::TooLong)
+        );
+        assert_eq!(
+            decode_signal_with_limit(&bytes, CONTROL_OVERHEAD - 1),
+            Err(ControlError::TooLong)
+        );
     }
 }

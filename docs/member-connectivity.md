@@ -18,6 +18,8 @@
 
 双方获知候选后各自主动出向，能适应部分要求先出站的状态防火墙。对端只能经已授权中继到达时，双方用[成员间 UDP 打洞协调](#成员间-udp-打洞协调)中的 Punch 消息在有界轮次内互探对方的签名公告 tuple。反射、STUN、映射、DHT 和 Punch 都不授予成员权限、READY 或路由，也不证明公网可达。直连失效时控制器回退中继，条件恢复后重新选择可用直连。对称 NAT、运营商过滤等环境不保证能直连。
 
+TCP 回退不会在挂接新流时清空健康的 UDP 验证。同一成员可以同时保有 UDP 与已通过 Cookie／Noise 的 TCP；发送按当前可用承载选择，同一逻辑地址上的 TCP 关闭或替换只清理该流的验证和队列，仍可回退到已验证 UDP。不把 UDP 上的探测响应或 Noise 消息当作 TCP 的证明。默认 UDP 优先的**拨号策略**不因载体能共存而改变。
+
 ## 手工 bootstrap
 
 沿用[成员配置](member-daemon.md)与[身份与成员票据](node-provisioning.md)。home 是双方的 bootstrap；若还要承担中继，必须持有票据允许的中继角色。节点间业务仍受成员资格、ACL 和租约约束。
@@ -28,10 +30,10 @@
 
 ## 成员间 UDP 打洞协调
 
-普通成员需要直连、且当前存在到对端的已授权控制路由或可用 relay seed 时，用 `0x15` Punch 在一个有界轮次内协调双方互相探测各自签名公告中的 UDP tuple。协调与探测沿用现有签名信封、成员与租约检查、原生网络 scope 和共享 IO 账本；打洞只把 tuple 交给 Cookie／Noise／READY 认证，不创建 Session、Label、路由或 READY，也不改变控制器选择 next-hop 的权限。
+普通成员需要直连、且当前存在到对端的已授权控制路由或可用 relay seed 时，用 `0x15` Punch 在一个有界轮次内协调双方互相探测各自签名公告中的 UDP tuple。协调与探测沿用现有签名信封、成员与租约检查、原生许可和有界控制工作预算；打洞只把 tuple 交给 Cookie／Noise／READY 认证，不创建 Session、Label、路由或 READY，也不改变控制器选择 next-hop 的权限。
 
 - 只在现有 Node owner poll 中推进，复用同一个 Mesh UDP socket 及其代次，不新增后台接收任务、第二个数据 socket 或 permit。仅在默认 HopAuth、非 TCP-only、双方均有 data 角色、本端有可发布的签名 UDP 公告，且存在到对端的控制路由或可用 relay seed 时开始；对端是本端显式 bootstrap seed 时不发起。
-- 额度来自 `Directory`：最多 128 个 peer、每 peer 4 个候选、每 tuple 每轮 3 次、每 peer 每轮 12 次、peer 冷却 2 秒、全局 8 次／秒；轮次窗口 24 秒，退避依次 2／4／8／16／30 秒。公告 sequence 与 expires 只更新新鲜度，候选重排或续期不清空尝试历史，也不补发额度。
+- 额度来自 `Directory`：最多 128 个 peer、每 peer 4 个候选、每 tuple 每轮 3 次、每 peer 每轮 12 次、peer 冷却 2 秒、全局 8 次／秒；轮次窗口 24 秒，退避依次 2／4／8／16／30 秒。公告 sequence 与 expires 只更新新鲜度，候选重排或续期不清空尝试历史，也不补发额度。候选按本地 socket 索引与代次、远端地址组成的 `CandidatePairKey` 区分；增删只影响对应候选，不重建不受影响的轮次、事务、重放记录或期限。
 - 每轮最多主动发 3 次请求、3 次确认，最多记录 4 个待探测 tuple，每个 tuple 每轮最多计 3 次尝试；最多对 4 个不同 tuple 计回执，每 tuple 最多 3 次。事务 `id` 在轮次创建时随机生成，到期后不复活。接收远端请求不预支探测额度，也不会因此新建可探测轮次。轮次到期后保留最多 30 秒墓碑，记住旧远端 `(id, generation)`；相同标识的远端请求与迟到确认按 `PUNCH_EXPIRED` 拒绝。不同标识的新 phase 0 可以在本端退避期间建立新的有界待定事务，以免阻断对端协调，但不能复活旧本地 id、立即发送直接探测或补发 Directory 额度。只有本端后续获得公平尝试额度才主动探测；重复请求不延长期限、不重置响应预算。该次事务尚未建立且未满 128 个 peer 时，远端 phase 0 只创建一个等待本端公平尝试的待定条目，直接收到 phase 2／3 则按 `PUNCH_UNSOLICITED` 拒绝；打洞不复用既有 `Probe`／`ProbeAck` 的预设端点探测，也不写入它们的挑战状态。
 
 阶段（`phase`）：
@@ -44,9 +46,9 @@
 | 3 | probe_ack | 从探测的实际来源 tuple 直接回执，携带 1 个候选；不得大于对应探测 |
 
 - relay 只转发原签名字节，并要求本节点具备仍有效的 relay 角色、管理端 relay 允许、存在到 recipient 的控制路由且下一跳不是入站来源，否则拒绝。
-- 阶段 0／1 经已认证控制路径接收，验签、成员、租约与重放检查属于 CONTROL 准入；打洞另核 `expires` 窗口、成员 data 角色、`announcement` 不高于本端记录的该成员公告 sequence，以及每个候选都出现在该公告的有效 hint 与本地允许的 UDP scope 内。阶段 2／3 在验签前先用未认证的 25B 控制头、网络、该次事务 `(id, generation)` 和已发探测 tuple 做廉价拒绝；通过后先扣共享全局验签额度，完成 `Envelope` 验签后才扣被声明成员的输入／验签额度，再检查 `ControlReplay`。未通过任何一项的包不进入轮次状态，重复或重放包不改状态，也不会返回通用 ACK。
-- 直接探测不能开轮次：phase 2 只在该次事务已收到同一对端请求 `(id, generation)` 后处理；phase 3 只在本端确实探测过该 tuple 时接受。收到 phase 3 才把 tuple 标为 `proved`，并将实际成功的 socket 一并交给邻接认证；任一端验证候选后都可发起，双方同时发起时由邻接认证处理竞争。若本地已有完成的 HopAuth，且该精确 `(socket, address)` 的验证仍有效，只记录命中和原有计数，不重复启动 NeighborAuth；验证过期、新 tuple 或缺少 HopAuth 时仍走原链路。探测命中不等于认证成功，路径安装仍由握手、Label 和 Controller 完成。
-- 撤权、成员租约或原生网络许可失效、socket 代次／本地地址／公告地址集合变化都会清空本代轮次；这些变化不产生新的 IO 或序号。
+- 阶段 0／1 经已认证控制路径接收，验签、成员、租约与重放检查属于 CONTROL 准入；打洞另核 `expires` 窗口、成员 data 角色、`announcement` 不高于本端记录的该成员公告 sequence，以及每个候选都出现在该公告的有效 hint 与本地允许的 UDP scope 内。阶段 2／3 在验签前先用未认证的 25B 控制头、网络、该次事务 `(id, generation)` 和已发探测 tuple 做廉价拒绝；通过后先扣共享全局验签额度，`Envelope` 验签与 `ControlReplay` 都通过后才扣已验证成员的控制工作额度。未通过任何一项的包不进入轮次状态，重复或重放包不改状态，也不会返回通用 ACK。
+- 直接探测不能开轮次：phase 2 只在该次事务已收到同一对端请求 `(id, generation)` 后处理；phase 3 只在本端确实探测过该 tuple 时接受。经认证且非重放的 phase 2 可为该候选对排队一个去重的反向 phase 2 检查，优先于普通重复探测；仍须满足当前轮次、候选、发送及应答放大预算。收到 phase 3 才把候选对标为 `proved`，并将实际成功的 socket 一并交给邻接认证；本地 NeighborAuth 初始化失败可以重试，不抹去 phase 3 的证明。任一端验证候选后都可发起，双方同时发起时由邻接认证处理竞争。若本地已有完成的 HopAuth，且该精确 `(socket, address)` 的验证仍有效，只记录命中和原有计数，不重复启动 NeighborAuth；验证过期、新 tuple 或缺少 HopAuth 时仍走原链路。探测命中不等于认证成功，路径安装仍由握手、Label 和 Controller 完成。
+- 成员撤权或租约失效只撤回该成员的候选与轮次；候选地址更新只撤回不再有效的候选对。socket 更换、绑定上下文失效或本节点丧失权限才使整代事务失效。候选集合更新本身不补发尝试额度。
 - 显式配置的 bootstrap 地址独立于 home 的签名端点公告保留；空公告不会使其丢失。已有签名候选保持顺序与优先级，配置地址仅补入 4 条候选上限内的空位。公告自然失效后允许按原配置重试，但保留的高序列墓碑仍拒绝低序列更新，不清除尝试历史，也不延长旧公告或扩大原生网络 scope。
 
 ### Punch 包格式
@@ -94,9 +96,9 @@ id[16] || generation:u64 || announcement:u64 || expires:u64
 }
 ```
 
-- **STUN**：最多八个不同的 `(socket, server)`；`socket` 是现有 Mesh UDP socket 的索引，`server` 为 literal socket 地址。每 20 秒按该额度从该 socket 请求一次，匹配与过期检查不变；不创建第二个数据 socket。
+- **STUN**：最多八个不同的 `(socket, server)`；`socket` 是现有 Mesh UDP socket 的索引，`server` 为 literal socket 地址。大约每 20 秒启动一个新事务。同一个 `(socket, generation, server, transaction_id)` 的重传保持请求字节不变；本地定时从 500 ms 起倍增，正常轮询下可在 0、500、1500、3500 ms 各发送一次，最多四次尝试且总窗口为 5 秒。每次发出请求都占用控制输出额度及全局 STUN 请求桶（burst 8、8 次/秒）。响应、取消、过期或 socket 替换停止重传；不创建第二个数据 socket。
 - **Mapping**：需要 `connectivity-mapping` feature。必须明确指定实际 IPv4、网关和接口；仅映射本 Node 已绑定的 Mesh UDP socket，不提供任意端口字段，并受 scope、管理端策略、原生映射 Factory 与清理检查约束。配置不代表映射成功。
-- **DHT**：需要 `connectivity-dht` feature。`secret_file` 必须是已存在的受保护 MDS1 文件的绝对路径，参与成员必须使用同一网络的发现秘密；入口不会自行创建或替换。`bootstrap` 是 1～4 个 IPv4 literal socket 地址，不解析 DNS。查询地址只与当前已受信任的其它成员配对，不能从 DHT 学到成员权限。两个公告开关缺省为 false，实际公告仍受映射、策略和双重 opt-in 限制。可选 `seeds_file` 给出受保护 MST1 文件的绝对路径：声明后只允许该文件列出的票据（最多 4 张）充当 DHT 种子，未声明时沿用“当前全部受信成员”的旧行为；种子票据与 `bootstraps[].ticket_file` 同为操作者钉住的输入，会被准入为受信成员并用作配对候选；它们不授予直接路径或公告权，实际地址仍需认证。
+- **DHT**：需要 `connectivity-dht` feature。`secret_file` 必须是已存在的受保护 MDS1 文件的绝对路径，参与成员必须使用同一网络的发现秘密；入口不会自行创建或替换。`bootstrap` 是 1～4 个 IPv4 literal socket 地址，不解析 DNS。查询地址只与当前已受信任的其它成员配对，不能从 DHT 学到成员权限。两个公告开关缺省为 false，实际公告仍受映射、策略和双重 opt-in 限制。可选 `seeds_file` 给出受保护 MST1 文件的绝对路径：声明后只允许该文件列出的票据（最多 4 张）充当 DHT 种子，未声明时沿用“当前全部受信成员”的旧行为；种子票据与 `bootstraps[].ticket_file` 同为操作者钉住的输入，会被准入为受信成员并用作配对候选；它们不授予直接路径或公告权，实际地址仍需认证。发现尝试表最多 64 项，IPv4 /24 前缀表最多 16 项；闲置记录保留四个查询周期（4 分钟）后回收，仍在进行或带有效认证证据的尝试不驱逐。本地临时忙而没有开始拨号不消耗一次尝试。
 
 开启所需编译能力：
 

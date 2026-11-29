@@ -75,11 +75,11 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 
 | 项目 | 值 |
 |---|---|
-| DATA 整帧 | stream 65535B；UDP 运行时 1200B |
+| DATA 整帧 | ≤ 1472B，UDP 受路径签名预算和实际 MTU 限制 |
 | DATA 路径预算 | 默认 1200B；签名 Path 显式验证后最大 1472B（IPv6 underlay MTU1500 为 1452B） |
 | TUN MTU | 1280B，不降到 1156B |
 | 分片 | 12B 头；每组至多 64 片；单节点 32 组/256KiB；单源 4 组/64KiB；期限 5s |
-| CONTROL 帧 | 25B 头；UDP 至多 1200B；stream 至多 65535B |
+| CONTROL 帧 | 25B 头；成员 UDP 至多 1200B；成员 TCP 至多 65535B；Guest TCP 至多 1472B |
 | CONTROL 有效期 | 发送默认 60s；接收签发后至多 300s；未来签发至多容忍 300s |
 | MessageID 去重 | 至多 4096 个未过期条目，满时拒绝 |
 | HopLimit | 默认 8，范围 1..8 |
@@ -87,11 +87,13 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 | Label 生命周期 | Draining 120s，Quarantine 120s，之后可复用 |
 | 重放窗口 | 端点 4096 位；Hop 入口每个 Label 独立窗口 |
 | Cookie | 42B MCK1；10s 时间片；密钥 60s 轮换，漏两个周期重建 |
-| 默认准入上限 | 1024 个 IP、256 个前缀；IPv4 /24、IPv6 /64 |
+| Cookie Retry | 最多 1024 个来源、256 个前缀（IPv4 /24、IPv6 /64）；默认全局 64 次/秒，每 IP 4 次/秒，每前缀 16 次/秒；回复不超过入站 3 倍 |
 | Punch 轮次与额度 | 见[成员连通性](member-connectivity.md#成员间-udp-打洞协调) |
+| Node 默认状态容量 | 64 邻接、32 个半开握手（每 Peer 4 个）、128 Session、256 待发送控制事务、512 缓存应答、256 业务接收队列项 |
+| Node 默认保守内存预算 | 128 MiB 协议状态与临时工作，不是进程 RSS 上限 |
 | Guest 资源 | 见[Guest 运行时](guest-runtime.md) |
 
-运行时另有本地配置的字节率、包率、签名验证率、握手/路径/Session/重传/队列与内存上限，均为硬上限；超出即拒绝或丢弃。
+运行时限制签名验证、握手工作和控制输出，以及路径、Session、重传、队列与内存占用；这些工作预算不限制已经认证的普通 DATA 吞吐。外层 IP 不再有通用包率桶。Guest 持久额度和当前原生许可仍然有效。
 
 ## 7. 安全前置条件
 

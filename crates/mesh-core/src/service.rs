@@ -202,6 +202,14 @@ impl Record {
     /// This proves key possession for these bytes only: no FullMember status, no
     /// Guest grant, no ACL, and no body semantics.
     pub fn verify_signature(&self, network: NetworkId) -> Result<()> {
+        self.verify_signature_if(network, || Ok(()))
+    }
+
+    pub(crate) fn verify_signature_if(
+        &self,
+        network: NetworkId,
+        before_verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.validate()?;
         if self.claims.network != network {
             return Err(Error::Invalid("BAD_NETWORK"));
@@ -210,6 +218,7 @@ impl Record {
             VerifyingKey::from_bytes(&self.origin).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
         let signature =
             Signature::from_slice(&self.signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+        before_verify()?;
         key.verify_strict(&self.input(), &signature)
             .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
     }

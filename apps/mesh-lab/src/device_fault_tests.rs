@@ -447,7 +447,6 @@ fn a03_cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
         .unwrap();
     assert!(node.resources().reassembly_groups > 0);
     assert!(node.resources().reassembly_reserved_bytes > 0);
-    assert!(!node.label_rates.is_empty());
     let (queued, _) = node.sockets[0].peek_from(&mut peek).unwrap();
     assert!(queued > 0);
     assert_eq!(classify(&peek[..queued]), FrameKind::Data);
@@ -459,7 +458,6 @@ fn a03_cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
     let record = synthetic(node, &publics, |node, state| {
         assert!(before["inbox"].as_u64().unwrap() > 0);
         assert!(before["reassembly_groups"].as_u64().unwrap() > 0);
-        assert!(before["label_limiters"].as_u64().unwrap() > 0);
         let frame = positive(node, &state, paths[0], 0);
         let remote = node
             .endpoint(node.paths.route(paths[0], 0).unwrap().next, 0, None)

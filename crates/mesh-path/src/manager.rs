@@ -16,7 +16,8 @@ use std::{collections::BTreeMap, net::IpAddr};
 /// Bound on distinct PathIDs across the path and cooldown tables together; both
 /// fail closed rather than evicting a live cooldown.
 pub const MAX_READY_PATHS: usize = 256;
-/// Bound on sticky flow decisions; expired decisions are pruned before insertion.
+/// Bound on sticky flow decisions; the least-recently-used ordinary flow is evicted
+/// deterministically to admit a new one.
 pub const MAX_FLOWS: usize = 1024;
 /// Idle lifetime of a cached flow binding; active selections extend it.
 pub const FLOW_LEASE_MS: u64 = 60_000;
@@ -26,14 +27,6 @@ pub const COOLDOWN_MS: u64 = 200;
 pub const HYSTERESIS_US: u32 = 5_000;
 /// Largest skew between local virtual start times that aggregate scheduling will admit.
 pub const AGGREGATE_LEAD_US: u64 = 20_000;
-/// Smallest inner IP packet an aggregate decision may be made for.
-pub const AGGREGATE_MIN_IP_BYTES: usize = 40;
-/// Largest inner IP packet; one DATA frame must still fit the path frame budget.
-pub const AGGREGATE_MAX_IP_BYTES: usize = 1156;
-/// Lower bound of each family's frozen local capacity estimate.
-pub const AGGREGATE_MIN_CAPACITY_BPS: u64 = 64_000;
-/// Upper bound of each family's frozen local capacity estimate.
-pub const AGGREGATE_MAX_CAPACITY_BPS: u64 = 4_000_000;
 /// Upper bound of the configured one-way latency model.
 pub const AGGREGATE_MAX_LATENCY_US: u32 = 1_000_000;
 /// Conservative Session replay budget for a controlled aggregate experiment.
@@ -259,7 +252,8 @@ impl Manager {
         self.mode
     }
 
-    /// Mode changes never move live flows; only an empty flow table may change policy.
+    /// Mode changes retarget new selections while preserving ordinary sticky flows;
+    /// leaving `Aggregate` retires its owner binding, virtual timing, and session latch.
     pub fn set_mode(&mut self, mode: ScheduleMode) -> Result<()> {
         self.check_native()?;
         if self.mode == mode {
@@ -268,12 +262,13 @@ impl Manager {
         if mode == ScheduleMode::Aggregate && self.aggregate.is_none() {
             return Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"));
         }
-        if !self.flows.is_empty() {
-            return Err(Error::Invalid("SCHEDULER_BUSY"));
+        if self.mode == ScheduleMode::Aggregate
+            && let Some(config) = self.aggregate
+        {
+            self.flows.remove(&config.flow);
         }
-        // A mode change never carries virtual aggregate timing across.
         self.aggregate_finish.clear();
-        self.aggregate_session = None;
+        self.retire_aggregate();
         self.mode = mode;
         Ok(())
     }
@@ -282,16 +277,11 @@ impl Manager {
     /// model: it grants no I/O permission and does not enable aggregate mode.
     pub fn configure_aggregate(&mut self, config: AggregateConfig) -> Result<()> {
         self.check_native()?;
-        if !self.flows.is_empty() {
-            return Err(Error::Invalid("SCHEDULER_BUSY"));
-        }
+        // Reject a bad model before touching any live timing, latch or binding.
         if config.flow.protocol != 6
             || config.flow.source_port == 0
             || config.flow.destination_port == 0
-            || config
-                .capacity_bps
-                .iter()
-                .any(|bps| !(AGGREGATE_MIN_CAPACITY_BPS..=AGGREGATE_MAX_CAPACITY_BPS).contains(bps))
+            || config.capacity_bps.contains(&0)
             || config
                 .latency_us
                 .iter()
@@ -299,7 +289,8 @@ impl Manager {
         {
             return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
         }
-        // Conservative replay budget over the whole shared Session, not just this flow.
+        // Capacity is unclamped, so replay safety is the binding constraint: the
+        // conservative estimate over the whole shared Session must stay inside budget.
         let sum_bps =
             u128::from(config.capacity_bps[0]).saturating_add(u128::from(config.capacity_bps[1]));
         let frame_bits = 84u128 * 8;
@@ -309,7 +300,10 @@ impl Manager {
         if budget >= AGGREGATE_REPLAY_BUDGET {
             return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
         }
-        // Configuration changes never carry virtual timing into the new model.
+        // Validation passed: drop the old model's binding, virtual timing and latch.
+        if let Some(old) = self.aggregate {
+            self.flows.remove(&old.flow);
+        }
         self.aggregate_finish.clear();
         self.aggregate_session = None;
         self.aggregate = Some(config);
@@ -381,9 +375,11 @@ impl Manager {
             return false;
         }
         let removed = self.paths.remove(&path).is_some();
+        self.priorities.remove(&path);
         self.weights.remove(&path);
         self.aggregate_finish.remove(&path);
         self.flows.retain(|_, binding| binding.path != path);
+        self.retire_aggregate();
         // An unknown ID adds no state; a known one keeps or refreshes its own deadline, so
         // no cooldown is ever skipped for capacity.
         if !removed && !self.cooling.contains_key(&path) {
@@ -404,8 +400,10 @@ impl Manager {
             return false;
         }
         self.flows.retain(|_, binding| binding.path != path);
+        self.priorities.remove(&path);
         self.weights.remove(&path);
         self.aggregate_finish.remove(&path);
+        self.retire_aggregate();
         self.paths.remove(&path).is_some()
     }
 
@@ -422,10 +420,20 @@ impl Manager {
         if self.is_aggregate_flow(flow) {
             return Err(Error::Invalid("AGGREGATE_PACKET_SIZE_REQUIRED"));
         }
-        self.reap(now);
-        if self.mode == ScheduleMode::Aggregate && self.aggregate_session == Some((peer, epoch)) {
+        if self.aggregate_session == Some((peer, epoch))
+            && self.aggregate.is_some_and(|config| {
+                self.flows.get(&config.flow).is_some_and(|binding| {
+                    binding.until > now
+                        && self
+                            .paths
+                            .get(&binding.path)
+                            .is_some_and(|view| self.usable(view, binding.peer, binding.epoch, now))
+                })
+            })
+        {
             return Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"));
         }
+        self.reap(now);
         if self.mode == ScheduleMode::FlowBalance {
             // A live flow keeps its path without a table-wide weighted scan.
             if let Some(binding) = self.sticky(flow, peer, epoch, now) {
@@ -474,13 +482,36 @@ impl Manager {
         if !self.is_aggregate_flow(flow) {
             return self.select(peer, flow, epoch, now);
         }
-        self.reap(now);
-        if !(AGGREGATE_MIN_IP_BYTES..=AGGREGATE_MAX_IP_BYTES).contains(&ip_bytes) {
+        if ip_bytes == 0 {
             return Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"));
         }
         let config = self
             .aggregate
             .ok_or(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))?;
+        // Exclusivity is checked before any pacing advance or binding is written, so a
+        // rejected aggregate packet leaves both the shared Session and virtual time alone.
+        if self.aggregate_session.is_some_and(|session| {
+            session != (peer, epoch)
+                && self.flows.get(&flow).is_some_and(|binding| {
+                    binding.until > now
+                        && self
+                            .paths
+                            .get(&binding.path)
+                            .is_some_and(|view| self.usable(view, binding.peer, binding.epoch, now))
+                })
+        }) || self.flows.iter().any(|(key, binding)| {
+            binding.peer == peer
+                && binding.epoch == epoch
+                && *key != flow
+                && binding.until > now
+                && self
+                    .paths
+                    .get(&binding.path)
+                    .is_some_and(|view| self.usable(view, binding.peer, binding.epoch, now))
+        }) {
+            return Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"));
+        }
+        self.reap(now);
         let now_us = u128::from(now).saturating_mul(1_000);
         let lead_us = now_us.saturating_add(u128::from(AGGREGATE_LEAD_US));
         let mut any_candidate = false;
@@ -558,14 +589,29 @@ impl Manager {
         now: u64,
         reason: &'static str,
     ) -> Result<Selected> {
-        if !self.flows.contains_key(&flow) && self.flows.len() >= MAX_FLOWS {
-            return Err(Error::Invalid("FLOW_RESOURCE_LIMITED"));
-        }
         let view = self
             .paths
             .get(&path)
             .copied()
             .ok_or(Error::Invalid("NO_VALIDATED_PATH"))?;
+        if !self.flows.contains_key(&flow) && self.flows.len() >= MAX_FLOWS {
+            // Bounded table: evict the least recently used ordinary flow deterministically;
+            // the aggregate owner is pinned so a live latch never loses its binding.
+            let owner = self
+                .aggregate_session
+                .and(self.aggregate.map(|config| config.flow));
+            let victim = self
+                .flows
+                .iter()
+                .filter(|(key, _)| Some(**key) != owner)
+                .min_by_key(|(key, binding)| (binding.until, **key))
+                .map(|(key, _)| *key);
+            let Some(victim) = victim else {
+                return Err(Error::Invalid("FLOW_RESOURCE_LIMITED"));
+            };
+            self.flows.remove(&victim);
+            self.retire_aggregate();
+        }
         // Keep the moment of the last move, so the next quality switch waits a cooldown.
         let since = self
             .flows
@@ -657,22 +703,36 @@ impl Manager {
         for binding in self.flows.values() {
             *loads.entry(binding.path).or_default() += 1;
         }
-        self.paths
+        let mut candidates: Vec<&ReadyPath> = self
+            .paths
             .values()
             .filter(|view| self.usable(view, peer, epoch, now))
+            .collect();
+        // Local priority is authoritative: only the best class competes at all.
+        let Some(priority) = candidates.iter().map(|view| self.priority(view.path)).min() else {
+            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+        };
+        candidates.retain(|view| self.priority(view.path) == priority);
+        // Inside that class, costs within the hysteresis margin are treated as equal, so a
+        // noisy sample cannot outrank load; weighted load decides, then (cost, path).
+        let cheapest = candidates
+            .iter()
+            .map(|view| cost(view))
+            .min()
+            .expect("non-empty class");
+        let margin = u64::from(HYSTERESIS_US);
+        candidates
+            .into_iter()
+            .filter(|view| cost(view) <= cheapest.saturating_add(margin))
             .min_by(|a, b| {
                 let a_weight = u128::from(self.weight(a.path));
                 let b_weight = u128::from(self.weight(b.path));
                 let a_load = u128::from(loads.get(&a.path).copied().unwrap_or(0));
                 let b_load = u128::from(loads.get(&b.path).copied().unwrap_or(0));
                 // Compare load/weight by integer cross multiplication; no float rounding.
-                (a_load * b_weight).cmp(&(b_load * a_weight)).then_with(|| {
-                    (self.priority(a.path), cost(a), a.path).cmp(&(
-                        self.priority(b.path),
-                        cost(b),
-                        b.path,
-                    ))
-                })
+                (a_load * b_weight)
+                    .cmp(&(b_load * a_weight))
+                    .then_with(|| (cost(a), a.path).cmp(&(cost(b), b.path)))
             })
             .map(|view| view.path)
             .ok_or(Error::Invalid("NO_VALIDATED_PATH"))
@@ -690,6 +750,20 @@ impl Manager {
             && !self.cooling.contains_key(&view.path)
     }
 
+    /// Keep the aggregate latch exactly as long as its own binding. Called wherever a
+    /// binding can disappear (reap, invalidate, withdraw, LRU eviction) so virtual timing
+    /// and the Session latch never outlive the flow that owns them.
+    fn retire_aggregate(&mut self) {
+        if self
+            .aggregate
+            .is_some_and(|config| self.flows.contains_key(&config.flow))
+        {
+            return;
+        }
+        self.aggregate_finish.clear();
+        self.aggregate_session = None;
+    }
+
     fn reap(&mut self, now: u64) {
         self.paths.retain(|_, view| view.expires_at > now);
         self.priorities
@@ -704,6 +778,7 @@ impl Manager {
                 && !cooling.contains_key(&binding.path)
                 && paths.contains_key(&binding.path)
         });
+        self.retire_aggregate();
     }
 }
 
@@ -825,14 +900,14 @@ mod tests {
             expires_at: wall + 60,
             hosts: vec![
                 HostBinding {
-                    host: Host::Local,
+                    host: Host::from_static("local"),
                     public_key: [42; 32],
-                    group: Group::Local,
+                    group: Group::from_static("local"),
                 },
                 HostBinding {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     public_key: [43; 32],
-                    group: Group::Work,
+                    group: Group::from_static("peer"),
                 },
             ],
             interfaces: vec![Interface {
@@ -841,7 +916,7 @@ mod tests {
                 addresses: vec!["192.0.2.1".parse().unwrap()],
             }],
             allowed_endpoints: vec![Endpoint {
-                host: Host::Work,
+                host: Host::from_static("peer"),
                 protocol: Protocol::Udp,
                 address: "192.0.2.2:47817".parse().unwrap(),
             }],
@@ -1291,7 +1366,7 @@ mod tests {
     }
 
     #[test]
-    fn path_and_flow_tables_reject_growth_and_reap_expired_entries() {
+    fn flow_table_evicts_the_least_recently_used_flow_and_reaps_expired_entries() {
         let mut m = manager();
         for n in 0..MAX_READY_PATHS as u64 {
             m.ready(view(n, TransportKind::Udp4, 1_000), 0).unwrap();
@@ -1308,11 +1383,14 @@ mod tests {
             m.select(PEER, flow(n), EPOCH, 0).unwrap();
         }
         assert_eq!(m.flow_count(), MAX_FLOWS);
-        assert!(matches!(
-            m.select(PEER, flow(MAX_FLOWS as u16), EPOCH, 0),
-            Err(Error::Invalid("FLOW_RESOURCE_LIMITED"))
-        ));
-        // Expired leases and bindings are reaped, so both tables recover on their own.
+        // The bounded flow table evicts instead of failing closed. Every lease here has the
+        // same deadline, so the deterministic (until, FlowKey) order drops the lowest key.
+        m.select(PEER, flow(MAX_FLOWS as u16), EPOCH, 0).unwrap();
+        assert_eq!(m.flow_count(), MAX_FLOWS);
+        assert_eq!(m.bound_path(flow(0)), None);
+        assert!(m.bound_path(flow(1)).is_some());
+        assert!(m.bound_path(flow(MAX_FLOWS as u16)).is_some());
+        // Expired leases and bindings are reaped, so the table recovers on its own.
         m.tick(2_000_000);
         assert_eq!((m.path_count(), m.flow_count()), (0, 0));
         m.ready(
@@ -1423,6 +1501,126 @@ mod tests {
     }
 
     #[test]
+    fn flow_balance_applies_priority_then_cost_class_then_weighted_load() {
+        // Local priority wins over a much cheaper measured cost and over load.
+        let mut m = balanced();
+        m.ready(view(1, TransportKind::Udp4, 1_000), 0).unwrap();
+        m.ready(view(2, TransportKind::Udp6, 50_000), 0).unwrap();
+        m.prioritize(path_id(1), 5).unwrap();
+        m.prioritize(path_id(2), 0).unwrap();
+        for port in 0..8u16 {
+            assert_eq!(
+                m.select(PEER, flow6(port), EPOCH, 0).unwrap().path,
+                path_id(2),
+                "the better priority class must carry every new flow"
+            );
+        }
+        // Same priority, costs inside the hysteresis margin: they are one cost class, so
+        // the weighted load splits instead of every flow piling onto the sample winner.
+        let mut close = balanced();
+        close
+            .ready(view(1, TransportKind::Udp4, 10_000), 0)
+            .unwrap();
+        close
+            .ready(view(2, TransportKind::Udp6, 12_000), 0)
+            .unwrap();
+        let mut v4 = 0;
+        let mut v6 = 0;
+        for port in 0..10u16 {
+            if close.select(PEER, flow6(port), EPOCH, 0).unwrap().path == path_id(1) {
+                v4 += 1;
+            } else {
+                v6 += 1;
+            }
+        }
+        assert_eq!((v4, v6), (5, 5));
+        // Costs further apart than the margin: only the cheaper class competes.
+        let mut far = balanced();
+        far.ready(view(1, TransportKind::Udp4, 10_000), 0).unwrap();
+        far.ready(view(2, TransportKind::Udp6, 20_000), 0).unwrap();
+        far.set_weight(path_id(2), 64).unwrap();
+        for port in 0..8u16 {
+            assert_eq!(
+                far.select(PEER, flow6(port), EPOCH, 0).unwrap().path,
+                path_id(1)
+            );
+        }
+    }
+
+    #[test]
+    fn flow_balance_ignores_a_cooling_or_lower_priority_path_and_drops_its_priority() {
+        let mut m = balanced();
+        ready_pair(&mut m, 1_000);
+        m.prioritize(path_id(1), 0).unwrap();
+        m.prioritize(path_id(2), 9).unwrap();
+        assert_eq!(m.select(PEER, flow6(1), EPOCH, 0).unwrap().path, path_id(1));
+        // Cooling removes the path and its priority rank together, so re-entry is neutral.
+        assert!(m.invalidate(path_id(1), 10));
+        assert!(!m.priorities.contains_key(&path_id(1)));
+        m.ready(view(1, TransportKind::Udp4, 1_000), 10).unwrap();
+        assert_eq!(
+            m.select(PEER, flow6(2), EPOCH, 10 + COOLDOWN_MS)
+                .unwrap()
+                .path,
+            path_id(1),
+            "the stale rank must not outlive its path"
+        );
+        // withdraw drops the rank as well.
+        assert!(m.withdraw(path_id(2)));
+        assert!(!m.priorities.contains_key(&path_id(2)));
+    }
+
+    #[test]
+    fn flow_table_eviction_is_least_recently_used_and_never_drops_the_aggregate_owner() {
+        let mut m = manager();
+        ready_pair(&mut m, 1_000);
+        for n in 0..MAX_FLOWS as u16 {
+            m.select(PEER, flow(n), EPOCH, 0).unwrap();
+        }
+        // Refresh the highest key last: its lease is the newest, so it must survive even
+        // though the deterministic tie-break would otherwise pick it by key.
+        m.select(PEER, flow(MAX_FLOWS as u16 - 1), EPOCH, 1)
+            .unwrap();
+        m.select(PEER, flow(MAX_FLOWS as u16), EPOCH, 1).unwrap();
+        assert_eq!(m.flow_count(), MAX_FLOWS);
+        assert_eq!(m.bound_path(flow(MAX_FLOWS as u16 - 1)), Some(path_id(1)));
+        assert_eq!(m.bound_path(flow(MAX_FLOWS as u16)), Some(path_id(1)));
+        // The oldest untouched lease, flow(0), is the victim.
+        assert_eq!(m.bound_path(flow(0)), None);
+        // The aggregate owner is pinned: its old lease is not evicted by new ordinary flows
+        // from another Session, which share the same table budget.
+        let other = [9; 32];
+        let mut agg = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+        ready_pair(&mut agg, 1_000);
+        agg.ready(
+            ReadyPath {
+                peer: other,
+                next_hop: other,
+                ..view(3, TransportKind::Udp4, 1_000)
+            },
+            0,
+        )
+        .unwrap();
+        agg.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
+            .unwrap();
+        for n in 0..(MAX_FLOWS as u16 - 1) {
+            agg.select(other, flow(n), EPOCH, 0).unwrap();
+        }
+        // 1023 ordinary flows plus the pinned owner fill the table exactly, and one more
+        // ordinary flow evicts the oldest ordinary binding rather than the owner.
+        assert_eq!(agg.flow_count(), MAX_FLOWS);
+        agg.select(other, flow(MAX_FLOWS as u16 - 1), EPOCH, 0)
+            .unwrap();
+        assert_eq!(agg.flow_count(), MAX_FLOWS);
+        assert_eq!(agg.bound_path(flow(0)), None);
+        assert_eq!(agg.bound_path(flow(1)), Some(path_id(3)));
+        assert_eq!(agg.bound_path(agg_flow()), Some(path_id(1)));
+        assert_eq!(agg.aggregate_session, Some((PEER, EPOCH)));
+        // The owner still paces on its retained binding.
+        assert!(agg.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).is_ok());
+    }
+
+    #[test]
     fn live_flow_ignores_quality_priority_and_weight_updates() {
         let mut m = balanced();
         ready_pair(&mut m, 10_000);
@@ -1530,15 +1728,68 @@ mod tests {
         assert_eq!(m.mode().as_str(), "flow_balance");
         let key = flow6(7);
         let chosen = m.select(PEER, key, EPOCH, 0).unwrap().path;
-        assert!(matches!(
-            m.set_mode(ScheduleMode::Failover),
-            Err(Error::Invalid("SCHEDULER_BUSY"))
-        ));
+        // A live flow table no longer blocks a policy change; ordinary sticky flows stay.
+        m.set_mode(ScheduleMode::Failover).unwrap();
+        assert_eq!(m.mode(), ScheduleMode::Failover);
+        assert_eq!(m.flow_bindings(), vec![(key, chosen)]);
         m.set_mode(ScheduleMode::FlowBalance).unwrap();
         assert_eq!(m.flow_bindings(), vec![(key, chosen)]);
         m.set_weight(path_id(1), 1).unwrap();
         m.set_weight(path_id(2), 64).unwrap();
         assert_eq!(m.select(PEER, key, EPOCH, 1).unwrap().path, chosen);
+    }
+
+    #[test]
+    fn aggregate_configuration_keeps_ordinary_flows_but_drops_its_old_binding() {
+        let mut m = manager();
+        ready_pair(&mut m, 1_000);
+        // An ordinary flow in another Session; it must survive every aggregate change.
+        let other_peer = [9; 32];
+        m.ready(
+            ReadyPath {
+                peer: other_peer,
+                next_hop: other_peer,
+                ..view(3, TransportKind::Udp4, 1_000)
+            },
+            0,
+        )
+        .unwrap();
+        let ordinary = flow6(11);
+        m.select(other_peer, ordinary, EPOCH, 0).unwrap();
+        let first = aggregate_config([1_000_000, 1_000_000], [0, 0]);
+        m.configure_aggregate(first).unwrap();
+        m.set_mode(ScheduleMode::Aggregate).unwrap();
+        m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
+        assert!(m.bound_path(agg_flow()).is_some());
+        assert_eq!(m.aggregate_queue(0).len(), 1);
+        assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
+        // A second controlled flow cannot reuse the latched Session.
+        assert!(matches!(
+            m.select_packet(PEER, flow6(20_002), EPOCH, 1_000, 0),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
+        // A new accepted model clears the old binding, virtual timing and Session latch,
+        // while the ordinary sticky flow is untouched.
+        let second = AggregateConfig {
+            flow: flow6(20_001),
+            ..first
+        };
+        m.configure_aggregate(second).unwrap();
+        assert_eq!(m.bound_path(agg_flow()), None);
+        assert!(m.aggregate_queue(0).is_empty());
+        assert_eq!(m.aggregate_session, None);
+        assert_eq!(m.bound_path(ordinary), Some(path_id(3)));
+        assert_eq!(m.flow_count(), 1);
+        assert_eq!(m.aggregate_config(), Some(second));
+        assert!(m.is_aggregate_flow(flow6(20_001)));
+        assert!(!m.is_aggregate_flow(agg_flow()));
+        // The replacement flow latches the same Session only after a fresh selection.
+        assert!(
+            m.select_packet(PEER, flow6(20_001), EPOCH, 1_000, 0)
+                .is_ok()
+        );
+        assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
+        assert_eq!(m.flow_count(), 2);
     }
 
     fn agg_flow() -> FlowKey {
@@ -1607,6 +1858,12 @@ mod tests {
         let mut m = manager();
         let base = aggregate_config([1_000_000, 1_000_000], [10_000, 10_000]);
         m.configure_aggregate(base).unwrap();
+        // Capacity has no local ceiling any more; above the old 4 Mbit/s bound only the
+        // conservative Session replay estimate can still reject a model.
+        let fast = aggregate_config([6_000_000, 6_000_000], [0, 0]);
+        m.configure_aggregate(fast).unwrap();
+        assert_eq!(m.aggregate_config(), Some(fast));
+        m.configure_aggregate(base).unwrap();
         let bad = [
             AggregateConfig {
                 flow: FlowKey {
@@ -1629,9 +1886,10 @@ mod tests {
                 },
                 ..base
             },
-            aggregate_config([63_999, 1_000_000], [0, 0]),
-            aggregate_config([4_000_001, 1_000_000], [0, 0]),
             aggregate_config([1_000_000, 1_000_000], [1_000_001, 0]),
+            // Zero capacity would divide by zero in the service estimate.
+            aggregate_config([0, 1_000_000], [0, 0]),
+            aggregate_config([1_000_000, 0], [0, 0]),
             // At 8 Mbit/s the conservative replay estimate exceeds the frozen budget.
             aggregate_config([4_000_000, 4_000_000], [0, 1_000_000]),
         ];
@@ -1808,27 +2066,84 @@ mod tests {
         ready_pair(&mut m, 0);
         m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
         let timing = m.aggregate_queue(0);
+        // A live aggregate flow owns the Session: no ordinary packet may join it, and
+        // the rejection happens before any binding or virtual timing changes.
         assert!(matches!(
             m.select_packet(PEER, flow(3000), EPOCH, 40, 0),
             Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
         ));
+        assert!(matches!(
+            m.select(PEER, flow(3000), EPOCH, 0),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
         assert_eq!(m.aggregate_queue(0), timing);
         assert_eq!(m.flow_count(), 1);
+        // Losing every path drops the owner binding, so the latch and timing retire with it.
         for path in [path_id(1), path_id(2)] {
             m.invalidate(path, 0);
         }
-        assert!(matches!(
-            m.select(PEER, flow(3001), EPOCH, 1),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
-        ));
-        assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
-        m.tick(70_000);
-        assert!(matches!(
-            m.select(PEER, flow(3001), EPOCH, 70_000),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
-        ));
-        m.set_mode(ScheduleMode::Failover).unwrap();
+        assert_eq!(m.flow_count(), 0);
         assert_eq!(m.aggregate_session, None);
+        assert!(m.aggregate_queue(0).is_empty());
+        m.ready(
+            ReadyPath {
+                validated_at: 0,
+                ..view(1, TransportKind::Udp4, 1_000)
+            },
+            200,
+        )
+        .unwrap();
+        // The Session is free again once the aggregate binding is gone.
+        assert_eq!(
+            m.select(PEER, flow(3001), EPOCH, 200).unwrap().path,
+            path_id(1)
+        );
+    }
+
+    #[test]
+    fn aggregate_is_refused_while_ordinary_flows_hold_the_session() {
+        let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+        ready_pair(&mut m, 0);
+        assert_eq!(
+            m.select(PEER, flow(4000), EPOCH, 0).unwrap().path,
+            path_id(1)
+        );
+        // Symmetric exclusivity: an existing live non-aggregate binding for this Session
+        // blocks aggregation before any pacing state is written.
+        assert!(matches!(
+            m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
+        assert!(m.aggregate_queue(0).is_empty());
+        assert_eq!(m.aggregate_session, None);
+        // A different Session is still free to aggregate: exclusivity is per peer epoch.
+        let other_peer = [9; 32];
+        m.ready(
+            ReadyPath {
+                peer: other_peer,
+                next_hop: other_peer,
+                ..view(3, TransportKind::Udp4, 1_000)
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            m.select_packet(other_peer, agg_flow(), EPOCH, 1_000, 0)
+                .unwrap()
+                .peer,
+            other_peer
+        );
+        assert_eq!(m.aggregate_session, Some((other_peer, EPOCH)));
+        // The original Session still cannot aggregate while its ordinary flow is live.
+        assert!(matches!(
+            m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
+        // Once the ordinary flow leaves its lease, that Session may aggregate again.
+        m.tick(FLOW_LEASE_MS + 1);
+        assert_eq!(m.flow_count(), 0);
+        assert!(m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).is_ok());
+        assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
     }
 
     #[test]
@@ -1845,14 +2160,77 @@ mod tests {
         let selected = m.select_packet(PEER, other, EPOCH, 1_000, 0).unwrap();
         assert!(selected.reason == REASON_QUALITY || selected.reason == REASON_STICKY);
         assert!(m.aggregate_queue(0).is_empty());
+        // Ordinary packets are not size-capped here; the transport budget is the authority.
         assert!(m.select_packet(PEER, other, EPOCH, 100_000, 0).is_ok());
-        // Controlled packets outside the single-frame bound are refused, never fragmented.
-        for bytes in [0, 39, 1_157, 65_535] {
+        // Only a zero-length packet is refused outright; every positive size is modelled
+        // and either paced in or reported as backpressure, never silently dropped.
+        for bytes in [1, 39, 40, 1_154, 1_156, 1_157, 65_535] {
+            let mut sized = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+            ready_pair(&mut sized, 10_000);
+            match sized.select_packet(PEER, agg_flow(), EPOCH, bytes, 0) {
+                Ok(selected) => assert_eq!(selected.reason, REASON_AGGREGATE),
+                Err(Error::Io(ref io)) => {
+                    assert_eq!(io.kind(), std::io::ErrorKind::WouldBlock);
+                }
+                Err(other) => panic!("unexpected aggregate error for {bytes}B: {other:?}"),
+            }
+            assert_eq!(sized.aggregate_session, Some((PEER, EPOCH)));
+        }
+        let mut sized = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+        ready_pair(&mut sized, 10_000);
+        for bytes in [0, 0] {
             assert!(matches!(
-                m.select_packet(PEER, agg_flow(), EPOCH, bytes, 0),
+                sized.select_packet(PEER, agg_flow(), EPOCH, bytes, 0),
                 Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"))
             ));
         }
-        assert!(m.aggregate_queue(0).is_empty());
+        assert!(sized.aggregate_queue(0).is_empty());
+        assert_eq!(sized.aggregate_session, None);
+    }
+
+    #[test]
+    fn leaving_aggregate_mode_retires_owner_and_latch_while_preserving_other_sessions() {
+        for next_mode in [ScheduleMode::Failover, ScheduleMode::FlowBalance] {
+            let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+            ready_pair(&mut m, 10_000);
+            let other_peer = [9; 32];
+            let other_epoch = [9; 16];
+            let other_path = [99; 16];
+            m.ready(
+                ReadyPath {
+                    path: other_path,
+                    peer: other_peer,
+                    epoch: other_epoch,
+                    network: NET,
+                    transport: 99,
+                    kind: TransportKind::Udp4,
+                    next_hop: other_peer,
+                    validated_at: 0,
+                    expires_at: 10_000,
+                    rtt_us: Some(5_000),
+                    loss_ppm: Some(0),
+                },
+                0,
+            )
+            .unwrap();
+            let sticky_other = flow(8888);
+            let selected_other = m.select(other_peer, sticky_other, other_epoch, 0).unwrap();
+            assert_eq!(selected_other.path, other_path);
+
+            assert!(m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).is_ok());
+            assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
+
+            m.set_mode(next_mode).unwrap();
+            assert_eq!(m.aggregate_session, None);
+            assert!(m.aggregate_queue(0).is_empty());
+
+            // Both the former aggregate flow and sibling flows on the session must select cleanly.
+            assert!(m.select(PEER, agg_flow(), EPOCH, 1).is_ok());
+            assert!(m.select(PEER, flow(1234), EPOCH, 1).is_ok());
+            // Unrelated ordinary sticky bindings remain intact across the mode transition.
+            let kept = m.select(other_peer, sticky_other, other_epoch, 1).unwrap();
+            assert_eq!(kept.path, other_path);
+            assert_eq!(kept.reason, REASON_STICKY);
+        }
     }
 }

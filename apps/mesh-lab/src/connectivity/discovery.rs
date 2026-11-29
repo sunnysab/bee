@@ -92,11 +92,16 @@ pub(super) fn close_trace(_label: &str, _took: Duration) {
 const HINT_ATTEMPTS: u8 = 3;
 /// A timed-out NeighborAuth delays only the exact discovery pair, without renewing its budget.
 const FAILURE_BACKOFF_MS: u64 = 5_000;
-/// Total attempt records kept for the whole Node; a full table refuses, it never evicts.
+/// Total attempt records kept for the whole Node; a full table refuses a new pair and never
+/// evicts a live one.
 pub(super) const MAX_CONTAINER: usize = 64;
 /// At most 4 attempts per /24, from at most 16 remembered prefixes.
 pub(super) const PREFIX_LIMIT: u64 = 4;
 pub(super) const MAX_PREFIXES: usize = 16;
+/// A stale pair keeps its spent credit for four lookup periods before a sweep may reuse the slot.
+pub(super) const ATTEMPT_RETENTION_MS: u64 = LOOKUP_PERIOD_MS * 4;
+/// A prefix slot follows its last admitted attempt for the same bounded window.
+pub(super) const PREFIX_RETENTION_MS: u64 = ATTEMPT_RETENTION_MS;
 /// At most 8 auth attempts per second across every seed, separate from the DATA buckets.
 const ATTEMPTS_BURST: u64 = 8;
 /// A trusted seed is dialed at most once per two seconds.
@@ -568,6 +573,40 @@ pub(super) struct Attempt {
     /// Current generation and exact authenticated first-hop socket/epoch; the address is the key.
     pub(super) authenticated: Option<(u64, usize, mesh_core::EpochId, u64)>,
     pub(super) failure: Option<(u64, u64)>,
+    /// Latest monotonic observation of this pair; only a stale, inactive record is swept.
+    pub(super) last: u64,
+}
+impl Attempt {
+    /// A live dial, an unexpired authentication or a pending backoff is never swept for age.
+    fn active(&self, now: u64) -> bool {
+        self.inflight.is_some()
+            || self
+                .authenticated
+                .is_some_and(|(_, _, _, until)| until > now)
+            || self.failure.is_some_and(|(_, until)| until > now)
+    }
+
+    fn touch(&mut self, now: u64) {
+        self.last = self.last.max(now);
+    }
+}
+
+/// One remembered /24: its token bucket plus the last monotonic use of the slot itself.
+pub(super) struct Prefix {
+    pub(super) bucket: Bucket,
+    pub(super) last: u64,
+}
+impl Prefix {
+    pub(super) fn new(now: u64) -> Self {
+        Self {
+            bucket: Bucket::new(PREFIX_LIMIT, PREFIX_LIMIT),
+            last: now,
+        }
+    }
+
+    fn touch(&mut self, now: u64) {
+        self.last = self.last.max(now);
+    }
 }
 
 /// Per-poll admission of published addresses; a Node-side table only, never a Peer or Path one.
@@ -575,11 +614,13 @@ pub(super) struct Admission {
     pub(super) seen: u64,
     pub(super) received_at: u64,
     pub(super) attempts: BTreeMap<(NodeId, SocketAddrV4), Attempt>,
-    pub(super) prefixes: BTreeMap<[u8; 3], Bucket>,
+    pub(super) prefixes: BTreeMap<[u8; 3], Prefix>,
     seeds: BTreeMap<NodeId, u64>,
     budget: Bucket,
     /// Where the next poll starts inside one batch, so the tail is not starved by the budget.
     cursor: usize,
+    /// Monotonic floor: a regressed Node clock can neither expire nor refresh a record.
+    clock: u64,
 }
 impl Admission {
     pub(super) fn new() -> Self {
@@ -591,20 +632,83 @@ impl Admission {
             seeds: BTreeMap::new(),
             budget: Bucket::new(ATTEMPTS_BURST, ATTEMPTS_BURST),
             cursor: 0,
+            clock: 0,
         }
     }
 
+    fn observe(&mut self, now: u64) -> u64 {
+        self.clock = self.clock.max(now);
+        self.clock
+    }
+
+    /// Drop only records that are both old and inactive, so live dials and their slots survive.
+    ///
+    /// Work is bounded by the two hard capacities. A prefix is removed only after no retained
+    /// attempt still names it, and a regressed clock never shortens a record's lifetime.
+    pub(super) fn sweep(&mut self, now: u64) {
+        let now = self.observe(now);
+        self.attempts.retain(|_, attempt| {
+            attempt.active(now) || now.saturating_sub(attempt.last) < ATTEMPT_RETENTION_MS
+        });
+        let named: BTreeSet<[u8; 3]> = self
+            .attempts
+            .keys()
+            .map(|(_, address)| prefix_of(*address))
+            .collect();
+        self.prefixes.retain(|prefix, entry| {
+            named.contains(prefix) || now.saturating_sub(entry.last) < PREFIX_RETENTION_MS
+        });
+    }
+
     /// Associate only an actually started discovery dial with its existing bounded pair.
-    fn started(&mut self, peer: NodeId, address: SocketAddrV4, id: PathId, generation: u64) {
+    pub(super) fn started(
+        &mut self,
+        peer: NodeId,
+        address: SocketAddrV4,
+        id: PathId,
+        generation: u64,
+    ) {
         if let Some(entry) = self.attempts.get_mut(&(peer, address)) {
             entry.inflight = Some((id, generation));
             entry.inflight_socket = None;
             entry.authenticated = None;
+            entry.failure = None;
+        }
+    }
+
+    /// A transient local refusal started no dial, so its reserved attempt is returned.
+    ///
+    /// The empty record and its now-unused prefix are dropped, which immediately frees one slot of
+    /// each hard capacity. A live or authenticated pair is never refunded.
+    pub(super) fn refund(&mut self, peer: NodeId, address: SocketAddrV4, now: u64) {
+        let now = self.observe(now);
+        let key = (peer, address);
+        let empty = match self.attempts.get_mut(&key) {
+            Some(entry)
+                if entry.inflight.is_none() && entry.authenticated.is_none() && entry.count > 0 =>
+            {
+                entry.count -= 1;
+                entry.touch(now);
+                entry.count == 0 && !entry.active(now)
+            }
+            _ => false,
+        };
+        if !empty {
+            return;
+        }
+        self.attempts.remove(&key);
+        let prefix = prefix_of(address);
+        let orphan = !self
+            .attempts
+            .keys()
+            .any(|(_, other)| prefix_of(*other) == prefix);
+        if orphan {
+            self.prefixes.remove(&prefix);
         }
     }
 
     /// Feedback never creates a pair, and old IDs and generations cannot affect a newer dial.
-    fn finished(
+    pub(super) fn finished(
         &mut self,
         peer: NodeId,
         address: SocketAddrV4,
@@ -613,6 +717,7 @@ impl Admission {
         timed_out: bool,
         now: u64,
     ) {
+        let now = self.observe(now);
         let Some(entry) = self.attempts.get_mut(&(peer, address)) else {
             return;
         };
@@ -622,6 +727,7 @@ impl Admission {
         entry.inflight = None;
         entry.inflight_socket = None;
         entry.failure = timed_out.then_some((generation, now.saturating_add(FAILURE_BACKOFF_MS)));
+        entry.touch(now);
     }
 
     /// Whether every pair is permanently refused, not merely cooling down or rate limited.
@@ -659,10 +765,13 @@ impl Admission {
         generation: u64,
         now: u64,
     ) -> DialAttempts {
+        let now = self.observe(now);
+        self.sweep(now);
         if snapshot.generation != generation {
             return Vec::new();
         }
-        // The first local observation starts the short TTL; a replay never extends it.
+        // The first local observation starts the short TTL; a replay never extends it. A regressed
+        // clock cannot move that origin backwards and shorten the window.
         if self.seen != snapshot.sequence {
             self.seen = snapshot.sequence;
             self.received_at = now;
@@ -722,18 +831,26 @@ impl Admission {
                 if !self.prefixes.contains_key(&prefix) && self.prefixes.len() >= MAX_PREFIXES {
                     continue;
                 }
-                if !self
-                    .prefixes
-                    .entry(prefix)
-                    .or_insert_with(|| Bucket::new(PREFIX_LIMIT, PREFIX_LIMIT))
-                    .take(1, now)
-                {
-                    continue;
-                }
+                // Take the global rate token before creating a prefix, so a refused budget does
+                // not leave an empty slot behind.
                 if !self.budget.take(1, now) {
                     continue;
                 }
-                self.attempts.entry(key).or_default().count += 1;
+                let admitted = self
+                    .prefixes
+                    .entry(prefix)
+                    .or_insert_with(|| Prefix::new(now))
+                    .bucket
+                    .take(1, now);
+                if !admitted {
+                    continue;
+                }
+                if let Some(entry) = self.prefixes.get_mut(&prefix) {
+                    entry.touch(now);
+                }
+                let entry = self.attempts.entry(key).or_default();
+                entry.count += 1;
+                entry.touch(now);
                 self.seeds.insert(*seed, now);
                 used.insert(*seed);
                 picked.push(key);
@@ -2973,6 +3090,9 @@ impl Node {
                                     }
                                     Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
                                     | Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE")) => {
+                                        // No new dial started, so the reserved admission attempt is
+                                        // returned instead of spending one of the three tries.
+                                        discovery.admission.refund(seed, address, now);
                                     }
                                     Err(error) => {
                                         // A published pair the Node really refused, counted once
@@ -3066,6 +3186,7 @@ impl Node {
         attempt.inflight = None;
         attempt.inflight_socket = None;
         attempt.failure = None;
+        attempt.touch(now);
         if authenticated {
             attempt.authenticated =
                 validated_until.map(|until| (generation, endpoint.0, epoch, until));
@@ -4339,6 +4460,27 @@ mod wait_tests {
                 2 => (1, alternate6, crate::TransportKind::Udp6),
                 _ => (0, SocketAddr::V4(b_addr), crate::TransportKind::Tcp4),
             };
+            if case == 3 {
+                // Model an already authenticated alternate TCP seat. Merely labeling the
+                // dispatch as TCP must not borrow the proof of the same logical UDP tuple.
+                assert!(
+                    nodes[0]
+                        .datagram_at_from(
+                            socket,
+                            address,
+                            &mut ready,
+                            WALL,
+                            0,
+                            (true, Some(transport))
+                        )
+                        .is_err()
+                );
+                let (left, _right) = crate::stream::lab_pair(0)?;
+                let mut edge = crate::tcp::Edge::new(b_id, crate::tcp::Carrier::Lab(left));
+                edge.until = 60_000;
+                edge.ready = true;
+                nodes[0].tcp.insert((socket, address), edge);
+            }
             let duplicate = ready.clone();
             nodes[0].datagram_at_from(
                 socket,
@@ -4349,10 +4491,12 @@ mod wait_tests {
                 (true, Some(transport)),
             )?;
             assert!(nodes[0].is_active(path, 0));
-            assert_eq!(
-                nodes[0].path_transport(path, false, 0)?.remote_addr,
-                SocketAddr::V4(b_addr)
-            );
+            if case != 3 {
+                assert_eq!(
+                    nodes[0].path_transport(path, false, 0)?.remote_addr,
+                    SocketAddr::V4(b_addr)
+                );
+            }
             assert_eq!(
                 nodes[0].statistics_snapshot(WALL, 0).counters
                     [Counter::CandidateToPathSuccess as usize],

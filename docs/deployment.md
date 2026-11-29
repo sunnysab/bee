@@ -11,7 +11,7 @@
 - `/usr/bin/ip` 存在且可执行。宿主助手固定从该绝对路径打开 `ip`，不通过 `PATH` 或符号链接查找。
 - `/usr`、`/usr/bin`、`/usr/lib`、`/usr/lib/systemd`、`/usr/lib/systemd/system`、`/usr/local`、`/usr/local/bin`、`/etc`、`/var`、`/var/lib` 都是 root 所有的目录，且组与其他用户不可写。安装脚本逐个检查这些路径。
 - 构建主机需要 Rust 1.99 或更新版本。目标主机只需要二进制和脚本，不需要 Rust 工具链。
-- 安装脚本用 `systemd-sysusers` 创建专用服务账户 `bee`：不可登录、主组为 `bee`、无额外组、主目录 `/var/lib/bee`。不要预先手工建同名组，否则脚本会拒绝。
+- 安装脚本用 `systemd-sysusers` 创建专用服务账户 `bee`：不可登录、非特权 UID 和主组、无额外组、主目录 `/var/lib/bee`。既有账户可使用任意有效主组名。
 - 两台的 wall clock 需要同步在约 1 秒内，否则会话证书校验会失败。要求见[运行、持久状态与恢复](operations.md)的时钟一节。
 
 ## 2. 构建与安装
@@ -57,8 +57,8 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
 - 二进制必须是可执行的普通文件；`bee.service`、`bee-host.socket`、`bee-host@.service` 必须是 root 所有的普通文件。
 - 宿主侧目录与 `/usr/bin/ip` 必须满足第 1 节的条件。
 - 目标已存在同名文件时，要求类型、属主、权限都相符（`mesh-lab` 为 `0:0:755`，单元为 `0:0:644`）且字节完全相同（`cmp`），否则拒绝，不做覆盖。
-- 没有 `bee` 账户但已存在 `bee` 组时拒绝。已存在的 `bee` 账户必须 UID 与 GID 非 0、主组为 `bee`、除主组外没有其它组、主目录为 `/var/lib/bee`、登录 shell 为 `nologin`。
-- 持久目录 `/var/lib/bee`：不存在时以 `bee:bee` 0700 建立；已存在时必须是 `bee:bee` 的 0700 普通目录。
+- 已存在的 `bee` 账户必须 UID 与主 GID 非 0、除主组外没有其它组、主目录为 `/var/lib/bee`、登录 shell 为 `nologin`。主组按 NSS 中的数字 GID 识别。
+- 持久目录 `/var/lib/bee`：不存在时以 `bee` 及其主组的身份、权限 0700 建立；已存在时必须是 `bee` 及其主组所有的 0700 普通目录。
 
 发布方式是先在目标目录内用 `mktemp` 建临时文件，再用 `ln -T` 原子发布到目标名；发布失败直接报错，不会把别的进程写进去的文件当成本次安装结果。缺失的 `/usr/local/libexec`、`/usr/local/libexec/bee`、`/etc/bee` 由脚本以 root 建立。
 
@@ -70,7 +70,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
 | `/usr/lib/systemd/system/bee.service`、`bee-host.socket`、`bee-host@.service` | 三个单元（root:root 0644） |
 | `/usr/local/bin/bee` | 包装脚本，内容固定为 `#!/bin/sh` 加一行 `exec /usr/local/libexec/bee/mesh-lab "$@"`（root:root 0755） |
 | `/etc/bee` | 宿主配置目录，由脚本建立 |
-| `/var/lib/bee` | 运行账户的持久目录，`bee:bee` 0700 |
+| `/var/lib/bee` | 运行账户的持久目录，属主 `bee`、组为其主组、权限 0700 |
 
 安装结束时脚本明确报告：只安装，未启动、未启用服务，也没有入网。它不读也不改身份、成员配置和持久状态。重复执行安装是幂等的：内容一致的文件不会被重写。装完先执行 `sudo systemctl daemon-reload`。
 
@@ -150,9 +150,9 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
 6. 分发。每台拿到：自己的票据、自己的网络配置、对端的票据副本（配置里的 `bootstrap.ticket_file` 指向它）。三类文件都以 `bee` 所有、权限 0600 放到该台主机上：
 
    ```bash
-   sudo install -o bee -g bee -m 0600 /root/bee-release/tickets/node-a.ticket /var/lib/bee/device.ticket
-   sudo install -o bee -g bee -m 0600 /root/bee-release/tickets/node-b.ticket /var/lib/bee/peer.ticket
-   sudo install -o bee -g bee -m 0600 /root/bee-release/profiles/node-a.json /var/lib/bee/network.json
+   sudo install -o bee -g "$(id -g bee)" -m 0600 /root/bee-release/tickets/node-a.ticket /var/lib/bee/device.ticket
+   sudo install -o bee -g "$(id -g bee)" -m 0600 /root/bee-release/tickets/node-b.ticket /var/lib/bee/peer.ticket
+   sudo install -o bee -g "$(id -g bee)" -m 0600 /root/bee-release/profiles/node-a.json /var/lib/bee/network.json
    ```
 
    `bootstrap.ticket_file` 记录的是该台主机上的绝对路径。生成 profile 时就写目标机路径（`/var/lib/bee/peer.ticket`），而不是签发机的 `/root/bee-release/...`；生成出来的文档里保存的字符串就是该台机器上 `join` 去读的路径。
@@ -175,10 +175,10 @@ sudo bee host-config /etc/bee/host.json
 ```
 
 - 缺省 `member_config` 为 `/var/lib/bee/member.json`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
-- 前缀要写成规范形式：小写、不含主机位、完全压缩，且落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内。例如 `172.29.1.0/16` 因带主机位报 `HOST_PREFIX_HOST_BITS`，`8.8.8.0/24` 报 `HOST_PREFIX_SCOPE`，重复前缀报 `HOST_PREFIX_OVERLAP`。
+- 前缀按 IP 与前缀长度解析，不要求固定的 IPv6 大小写或压缩写法；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内。例如 `172.29.1.0/16` 因带主机位报 `HOST_PREFIX_HOST_BITS`，`8.8.8.0/24` 报 `HOST_PREFIX_SCOPE`，重复前缀报 `HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso`，宿主入口因而保持默认关闭的读侧分段卸载。要打开它必须由管理员手写配置。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘；输出文件的父目录必须由 root 所有、不是符号链接、组与其他用户不可写。已存在时返回 `HOST_CONFIG_EXISTS`，不覆盖、不留半份文件。
-- 账户缺失为 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或 gid 为 0、主组名不是 `bee` 为 `HOST_CONFIG_ACCOUNT_INVALID`。
+- 账户缺失为 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或主 gid 为 0 时返回 `HOST_CONFIG_ACCOUNT_INVALID`。
 - 输出是一行 `host_config_created`，含实际写入的 `runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes` 和 `tun_gso: false`。
 
 字段定义见[常驻成员的宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。生成的文档要求 root 所有、权限恰好 0600、普通文件、不超过 64 KiB；路径必须是绝对路径，且不含 `.`、`..`、空组件或结尾斜杠；每一级父目录必须 root 所有、不是符号链接、组与其他用户不可写。其中 `runtime_uid`／`runtime_gid` 必须等于本机 `bee` 账户和主组，root 助手按这两个值核对已接受连接的对端凭据，不符返回 `HOST_IPC_PEER_CREDENTIALS`；`member_config` 只做规范绝对路径校验，不会被打开，实际加载的成员配置由 `bee.service` 的 `ExecStart` 决定，把它写成 `/var/lib/bee/member.json`。
@@ -222,7 +222,7 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 | `bootstrap_endpoints`（可选） | 1–2 项字面地址或域名；逐项解析后合并去重，最终必须恰好 1–2 个落在 `scope` 内的地址 |
 | `dht_bootstrap`（可选） | 1–4 个 IPv4 字面 `地址:端口`，端口非 0 且落在 `scope` 内；域名与 IPv6 一律拒绝 |
 
-网络配置本身还要满足受保护文件检查：root 或当前 euid 所有、权限恰好 0600、普通文件、不跟随符号链接、不超过 8 KiB，否则 `UNSAFE_NETWORK_PROFILE_FILE`。权限由操作系统判定，所以文件被 root 生成后必须 `chown bee:bee` 并保持 0600；root 所有的 0600 文件 `bee` 账户读不到。票据文件则必须由当前 euid 所有。
+网络配置本身还要满足受保护文件检查：root 或当前 euid 所有、权限恰好 0600、普通文件、不跟随符号链接、不超过 8 KiB，否则 `UNSAFE_NETWORK_PROFILE_FILE`。权限由操作系统判定，所以文件被 root 生成后必须 `chown bee:` 并保持 0600；root 所有的 0600 文件 `bee` 账户读不到。票据文件则必须由当前 euid 所有。
 
 常见错误码：
 
@@ -252,17 +252,17 @@ sudo systemctl enable --now bee.service
 - 标记位置不是普通文件（目录、符号链接、设备）时报 `UNSAFE_FIRST_START_MARKER`；`service` 目录被放宽权限报 `UNSAFE_SERVICE_DIRECTORY`。建立或校验标记失败统一回到 `HOST_SERVICE_RESTORE_REQUIRED`，不另开入口。
 - 恢复语义下缺成员序号日志、授权 floor 或成对的服务事实文件时，按[运行、持久状态与恢复](operations.md)列出的稳定错误码拒绝启动，不能用 `initialize: true` 补齐。
 - `RuntimeDirectory=bee`（模式 0700，`RuntimeDirectoryPreserve=no`）由 systemd 管理，控制 socket 固定为 `/run/bee/member.sock`。`StateDirectory=bee` 对应 `/var/lib/bee`。
-- 成员入口启动时先校验自己确实已被降权：非 root 的 uid／euid／gid／egid、`NoNewPrivs` 为 1、五个能力集全为空、uid 映射为初始命名空间，否则以 `HOST_CHILD_PRIVILEGED`、`HOST_CHILD_NO_NEW_PRIVS`、`HOST_CHILD_CAPABILITIES`、`HOST_CHILD_UID_MAP` 等码拒绝。`bee.service` 的 `User=`、`Group=`、`NoNewPrivileges=`、`CapabilityBoundingSet=` 正好满足这些条件，所以该入口只适合由单元启动，不要当作前台命令使用。
+- 成员入口启动时先校验自己确实已被降权：非 root 的 uid／euid／gid／egid、`NoNewPrivs` 为 1、五个能力集全为空，否则以 `HOST_CHILD_PRIVILEGED`、`HOST_CHILD_NO_NEW_PRIVS`、`HOST_CHILD_CAPABILITIES` 等码拒绝。`bee.service` 用 `User=` 及账户的主 GID，配合 `NoNewPrivileges=`、`CapabilityBoundingSet=` 满足这些条件；运行于用户命名空间并不自动拒绝，所以该入口只适合由单元启动，不要当作前台命令使用。
 - 失败重启受限频：`Restart=on-failure`、`RestartSec=2s`，`StartLimitIntervalSec=60s` 与 `StartLimitBurst=3` 生效后单元进入 failed 并停止重试。排查原因后执行 `sudo systemctl reset-failed bee.service`，再 `systemctl start bee.service`。
 - 停止时 `bee.service` 收 SIGTERM 走正常收尾，`TimeoutStopSec=30s`；宿主助手 `bee-host@.service` 的 `TimeoutStopSec=35s`，并用 `Before=bee.service` 在同一停机事务中先给成员机会完成路由和 TUN 收尾。
 - 宿主助手由 `bee-host.socket` 激活：`Accept=yes`、`MaxConnections=1`、`RemoveOnStop=yes`。已接受的连接不能重放，成员重连时由 socket 单元拉起新的 `bee-host@` 实例；`bee.service` 通过 `Requires=`、`After=` 依赖该 socket。
 
 ### 6.1 首启失败后的重试
 
-如果 `/var/lib/bee/state` 整个目录被删除，服务入口返回 `HOST_SERVICE_RESTORE_REQUIRED`：首启标记的父目录不存在，标记建不出来，入口也不会替操作方创建它。正确做法是保留或重建 `state` 目录本身，权限 `bee:bee 0700`，然后再启动：
+如果 `/var/lib/bee/state` 整个目录被删除，服务入口返回 `HOST_SERVICE_RESTORE_REQUIRED`：首启标记的父目录不存在，标记建不出来，入口也不会替操作方创建它。正确做法是保留或重建 `state` 目录本身，属主 `bee` 及其主组，权限 0700，然后再启动：
 
 ```bash
-sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
+sudo install -d -o bee -g "$(id -g bee)" -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
 ```
 
@@ -274,7 +274,7 @@ sudo systemctl start bee.service
 sudo systemctl stop bee.service bee-host.socket
 pgrep -a -f '/usr/local/libexec/bee/mesh-lab' || true
 sudo rm -rf /var/lib/bee/state
-sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
+sudo install -d -o bee -g "$(id -g bee)" -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
 ```
 
@@ -398,7 +398,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 - 安装不启动、`bee` 包装脚本，以及脚本对来源、权限、已有同名文件冲突的拒绝。
 - 首装按本文 §3 执行：`bee identity-create` 建 Authority 与设备身份，`ticket-issue` 签票，`network-profile` 生成钉住对端公钥的 profile，`join` 写出成员配置，`host-config` 生成宿主配置。身份与票据由本轮临时 Authority 经真实 CLI 签发，不是 `mesh-lab fixture`。
 - `bee-host@.service` 以 `DevicePolicy=closed` + `DeviceAllow=/dev/net/tun rw` + `CapabilityBoundingSet=cap_net_admin` 运行；`bee.service` 的成员进程 `CapEff=0`、`NoNewPrivs=1`、`Seccomp=2`，且 `/dev/net/tun` 对其不可见。
-- `RuntimeDirectory=/run/bee` 在启动时以 `bee:bee 0700` 建立、`/run/bee/member.sock` 为 `0600`，停止后被移除；助手 socket 为 `root:bee 0660`；连续失败三次后 `start-limit-hit` 生效。
+- `RuntimeDirectory=/run/bee` 在启动时以 `bee` 及其主组、权限 0700 建立；`/run/bee/member.sock` 为 `0600`，停止后被移除；助手 socket 的属主为 `bee`、权限 0600，存放在 root 管理的目录中；连续失败三次后 `start-limit-hit` 生效。
 - TUN 设备能创建并完成 fd 交接（成员日志出现 `ready` 事件并含 `node_ipv4`/`node_ipv6`）。
 - `stop` 后 `start` 恢复同一身份；强制终止活动助手实例后成员自动重启、重新 `ready`、TUN 地址不变。
 - **认证路径与业务往返已通过**：两端 unit 均 `active`、互指 `target_registered`，TUN 双栈地址与 `/32`、`/128` 路由就位。已证明的条目：A→B 的 64 KiB TCP 逐字节一致；A→B 与 B→A 的 IPv4 UDP 逐字节回显一致；A→B 的 IPv6 UDP 逐字节回显一致。

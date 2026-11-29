@@ -608,11 +608,15 @@ fn permit(ids: &[Identity; 3], protocol: MappingProtocol, limits: Limits) -> Res
         expires_at: build.expires_at,
         hosts: ids
             .iter()
-            .zip([Host::Local, Host::Work, Host::Archlinux30])
+            .zip([
+                Host::new("local").unwrap(),
+                Host::new("work").unwrap(),
+                Host::new("archlinux30").unwrap(),
+            ])
             .map(|(id, host)| HostBinding {
                 host,
                 public_key: id.public(),
-                group: Group::Local,
+                group: Group::new("local").unwrap(),
             })
             .collect(),
         interfaces: vec![Interface {
@@ -621,7 +625,7 @@ fn permit(ids: &[Identity; 3], protocol: MappingProtocol, limits: Limits) -> Res
             addresses: vec![(*MESH.ip()).into()],
         }],
         allowed_endpoints: vec![Endpoint {
-            host: Host::Local,
+            host: Host::new("local").unwrap(),
             protocol: Protocol::Udp,
             address: MESH.into(),
         }],

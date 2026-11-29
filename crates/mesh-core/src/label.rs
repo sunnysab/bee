@@ -10,6 +10,13 @@ use std::sync::Arc;
 
 pub const DRAIN_SECS: u64 = 120;
 pub const QUARANTINE_SECS: u64 = 120;
+const MS_PER_SEC: u64 = 1_000;
+const DRAIN_MS: u64 = DRAIN_SECS * MS_PER_SEC;
+const QUARANTINE_MS: u64 = QUARANTINE_SECS * MS_PER_SEC;
+
+fn millis(seconds: u64) -> u64 {
+    seconds.saturating_mul(MS_PER_SEC)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -41,9 +48,10 @@ pub struct Binding {
     pub mode: IngressMode,
     pub action: Action,
     pub state: State,
-    /// Monotonic seconds supplied by the node, never remote wall clock.
+    /// Seconds-view compatibility projection, rounded up for whole-second callers.
     pub lease_until: u64,
-    transition_at: u64,
+    lease_until_ms: u64,
+    transition_at_ms: u64,
 }
 
 impl Binding {
@@ -56,6 +64,29 @@ impl Binding {
         mode: IngressMode,
         lease_until: u64,
     ) -> Self {
+        let mut binding = Self::pending_ms(
+            network,
+            path,
+            generation,
+            ingress,
+            action,
+            mode,
+            millis(lease_until),
+        );
+        binding.lease_until = lease_until;
+        binding
+    }
+
+    /// Use the node's monotonic milliseconds, never remote wall clock.
+    pub fn pending_ms(
+        network: NetworkId,
+        path: PathId,
+        generation: u32,
+        ingress: NodeId,
+        action: Action,
+        mode: IngressMode,
+        lease_until_ms: u64,
+    ) -> Self {
         Self {
             network,
             path,
@@ -64,9 +95,19 @@ impl Binding {
             mode,
             action,
             state: State::Pending,
-            lease_until,
-            transition_at: lease_until,
+            lease_until: lease_until_ms.div_ceil(MS_PER_SEC),
+            lease_until_ms,
+            transition_at_ms: lease_until_ms,
         }
+    }
+
+    pub fn lease_until_ms(&self) -> u64 {
+        self.lease_until_ms
+    }
+
+    fn set_lease_ms(&mut self, until: u64) {
+        self.lease_until = until.div_ceil(MS_PER_SEC);
+        self.lease_until_ms = until;
     }
 }
 
@@ -125,6 +166,16 @@ impl Labels {
             .ok_or(Error::Invalid("INVALID_LABEL"))
     }
     pub fn activate(&mut self, label: u16, path: PathId, generation: u32, now: u64) -> Result<()> {
+        self.activate_ms(label, path, generation, millis(now))
+    }
+
+    pub fn activate_ms(
+        &mut self,
+        label: u16,
+        path: PathId,
+        generation: u32,
+        now: u64,
+    ) -> Result<()> {
         let b = self
             .slots
             .get_mut(label as usize)
@@ -134,7 +185,7 @@ impl Labels {
             return Err(Error::Invalid("HOP_AUTH_NOT_INSTALLED"));
         }
         let b = &mut b.binding;
-        if b.path != path || b.generation != generation || b.lease_until <= now {
+        if b.path != path || b.generation != generation || b.lease_until_ms <= now {
             return Err(Error::Invalid("STALE_OR_EXPIRED"));
         }
         if !matches!(b.state, State::Pending | State::Active) {
@@ -144,19 +195,27 @@ impl Labels {
         Ok(())
     }
     pub fn refresh(&mut self, label: u16, until: u64, now: u64) -> Result<()> {
+        self.refresh_ms(label, millis(until), millis(now))
+    }
+
+    pub fn refresh_ms(&mut self, label: u16, until: u64, now: u64) -> Result<()> {
         let b = self
             .slots
             .get_mut(label as usize)
             .and_then(Option::as_mut)
             .map(|slot| &mut slot.binding)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
-        if b.state != State::Active || b.lease_until <= now || until <= now {
+        if b.state != State::Active || b.lease_until_ms <= now || until <= now {
             return Err(Error::Invalid("EXPIRED"));
         }
-        b.lease_until = until;
+        b.set_lease_ms(until);
         Ok(())
     }
     pub fn release(&mut self, label: u16, now: u64) -> Result<()> {
+        self.release_ms(label, millis(now))
+    }
+
+    pub fn release_ms(&mut self, label: u16, now: u64) -> Result<()> {
         let b = self
             .slots
             .get_mut(label as usize)
@@ -165,31 +224,39 @@ impl Labels {
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         if matches!(b.state, State::Pending | State::Active) {
             b.state = State::Draining;
-            b.transition_at = now.saturating_add(DRAIN_SECS);
+            b.transition_at_ms = now.saturating_add(DRAIN_MS);
         }
         Ok(())
     }
     /// Invalidating authorization stops DATA immediately, without freeing its slot.
     pub fn revoke(&mut self, label: u16, now: u64) -> Result<()> {
-        self.release(label, now)?;
+        self.revoke_ms(label, millis(now))
+    }
+
+    pub fn revoke_ms(&mut self, label: u16, now: u64) -> Result<()> {
+        self.release_ms(label, now)?;
         let slot = self.slots[label as usize].as_mut().expect("checked");
-        slot.binding.lease_until = now;
+        slot.binding.set_lease_ms(now);
         slot.auth = None;
         Ok(())
     }
     pub fn reap(&mut self, now: u64) {
+        self.reap_ms(millis(now));
+    }
+
+    pub fn reap_ms(&mut self, now: u64) {
         for slot in &mut self.slots[1..] {
             if let Some(entry) = slot {
                 let b = &mut entry.binding;
-                if matches!(b.state, State::Pending | State::Active) && now >= b.lease_until {
+                if matches!(b.state, State::Pending | State::Active) && now >= b.lease_until_ms {
                     b.state = State::Draining;
-                    b.transition_at = b.lease_until.saturating_add(DRAIN_SECS);
+                    b.transition_at_ms = b.lease_until_ms.saturating_add(DRAIN_MS);
                 }
-                if b.state == State::Draining && now >= b.transition_at {
+                if b.state == State::Draining && now >= b.transition_at_ms {
                     b.state = State::Quarantine;
-                    b.transition_at = b.transition_at.saturating_add(QUARANTINE_SECS);
+                    b.transition_at_ms = b.transition_at_ms.saturating_add(QUARANTINE_MS);
                 }
-                if b.state == State::Quarantine && now >= b.transition_at {
+                if b.state == State::Quarantine && now >= b.transition_at_ms {
                     *slot = None;
                 }
             }
@@ -232,6 +299,16 @@ impl Labels {
     /// Checks one fixed Hop key and local binding, without replay commit or frame mutation.
     /// Runtime still checks current membership/Epoch and budgets before creating a candidate.
     pub fn preview_candidate(
+        &self,
+        network: NetworkId,
+        frame: &[u8],
+        now: u64,
+        policy: &RelayPolicy,
+    ) -> Result<CandidateIngress> {
+        self.preview_candidate_ms(network, frame, millis(now), policy)
+    }
+
+    pub fn preview_candidate_ms(
         &self,
         network: NetworkId,
         frame: &[u8],
@@ -282,6 +359,16 @@ impl Labels {
         now: u64,
         policy: &RelayPolicy,
     ) -> Result<Action> {
+        self.receive_ms(ingress, frame, millis(now), policy)
+    }
+
+    pub fn receive_ms(
+        &mut self,
+        ingress: Ingress,
+        frame: &mut [u8],
+        now: u64,
+        policy: &RelayPolicy,
+    ) -> Result<Action> {
         let (ttl, label) = hop_fields(frame)?;
         let slot = self
             .slots
@@ -315,7 +402,7 @@ impl Binding {
         if !matches!(self.state, State::Active | State::Draining) {
             return Err(Error::Invalid("LABEL_NOT_ACTIVE"));
         }
-        if self.lease_until <= now {
+        if self.lease_until_ms <= now {
             return Err(Error::Invalid("LEASE_EXPIRED"));
         }
         if let Action::Forward { next, .. } = self.action {
@@ -372,6 +459,41 @@ mod tests {
             IngressMode::TrustedLab,
             60,
         )
+    }
+    #[test]
+    fn millisecond_lease_and_transitions_keep_the_fractional_second() {
+        let mut labels = Labels::default();
+        let b = binding();
+        let label = labels
+            .allocate(Binding::pending_ms(
+                b.network,
+                b.path,
+                b.generation,
+                b.ingress,
+                b.action,
+                b.mode,
+                5_999,
+            ))
+            .unwrap();
+        assert_eq!(labels.get(label).unwrap().lease_until_ms(), 5_999);
+        assert_eq!(labels.get(label).unwrap().lease_until, 6);
+        labels
+            .activate_ms(label, b.path, b.generation, 5_500)
+            .unwrap();
+        labels.refresh_ms(label, 8_999, 5_998).unwrap();
+        assert!(labels.refresh_ms(label, 9_999, 8_999).is_err());
+        labels.reap_ms(8_998);
+        assert_eq!(labels.get(label).unwrap().state, State::Active);
+        labels.reap_ms(8_999);
+        assert_eq!(labels.get(label).unwrap().state, State::Draining);
+        labels.reap_ms(DRAIN_MS + 8_998);
+        assert_eq!(labels.get(label).unwrap().state, State::Draining);
+        labels.reap_ms(DRAIN_MS + 8_999);
+        assert_eq!(labels.get(label).unwrap().state, State::Quarantine);
+        labels.reap_ms(DRAIN_MS + QUARANTINE_MS + 8_998);
+        assert!(labels.get(label).is_ok());
+        labels.reap_ms(DRAIN_MS + QUARANTINE_MS + 8_999);
+        assert!(labels.get(label).is_err());
     }
     #[test]
     fn diagnostics_preserve_label_identity_and_lifecycle() {

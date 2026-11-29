@@ -3,7 +3,14 @@
 //!
 //! What this module is: exact body codecs, deterministic ServiceID/VIP derivation, and
 //! bounded accepted-fact state with per-key sequence floors, same-sequence conflicts,
-//! revocations and snapshot/restore of public facts.
+//! revocations, an endpoint restriction index and snapshot/restore of public facts.
+//!
+//! Capacity is always per item and never a global latch: an offered object that does not
+//! fit is rejected with a per-item `*_CAPACITY` error or denied with `Apply::CapacityDenied`,
+//! and every retained fact, sequence floor and revocation tombstone stays in place. The
+//! only `unavailable` state is restored from a snapshot that persistence already marked
+//! unavailable (corruption fail closed); no capacity path reaches it. Expired endpoint
+//! witnesses are pruned explicitly, while instance floors and tombstones never are.
 //!
 //! What this module is not: it does not probe backends, pick by health or load, bind
 //! VIPs, touch TCP, Gossip, the filesystem, ACLs or service store durability. A candidate
@@ -14,7 +21,7 @@ use super::{Kind, Record};
 use crate::identity::node_id;
 use crate::membership::{Members, Ticket};
 use crate::{Error, NetworkId, NodeId, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const SERVICE_ID_DOMAIN: &[u8] = b"mesh-service-id-v1\0";
@@ -308,6 +315,8 @@ pub struct Fact {
 
 /// Complete public snapshot of Registry facts. Rows come from a protected local store,
 /// never from a network interface; they authorize no member, session, path or VIP.
+/// `unavailable` is the persistence fail-closed flag: it is reproduced by `restore` and is
+/// never set by acceptance, capacity, expiry or pruning.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub unavailable: bool,
@@ -317,6 +326,9 @@ pub struct Snapshot {
 }
 
 /// Result of accepting one record. `Conflict` keeps both same-sequence proofs.
+/// `CapacityDenied` is scoped to the offered object: a full tombstone table denies that
+/// revocation and a full endpoint-witness index denies that Instance. Both leave every
+/// retained fact selectable and neither closes the Registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Apply {
     Inserted,
@@ -343,28 +355,47 @@ struct Tombstone {
     ticket: Ticket,
 }
 
+/// One endpoint restriction witness: one retained fact for a (target, port, service)
+/// tuple plus its monotonic deadline. The retained fact has the longest signed expiry seen
+/// for the tuple (smallest object ID on a tie), so a witness is pruned only after every
+/// retained claim for that tuple has also passed its signed expiry. `tick` prunes expired
+/// witnesses explicitly; this index holds no sequence floor and no tombstone, so pruning
+/// it can never reopen an old object.
 #[derive(Clone)]
 struct EndpointBinding {
     fact: Stored<Instance>,
     deadline: u64,
-    expired: bool,
+}
+
+impl EndpointBinding {
+    fn live(&self, wall: u64, now: u64) -> bool {
+        wall < self.fact.record.claims.expires && now < self.deadline
+    }
 }
 
 type InstanceKey = ([u8; 16], NodeId, [u8; 16]);
 type TombstoneKey = (u8, [u8; 32]);
+type BindingKey = (NodeId, u16, [u8; 16]);
 
 /// Pure, bounded Registry state. Nothing is evicted to make room for a new key; expired
-/// and revoked facts keep their sequence floors and tombstones. Capacity errors fail
-/// closed and leave the existing state untouched.
+/// and revoked facts keep their sequence floors and tombstones. Capacity denies only the
+/// offered item: a full Definition/Instance table returns a `*_CAPACITY` error, a full
+/// endpoint-witness index or tombstone table returns `Apply::CapacityDenied`, and all of
+/// them leave the existing state untouched. The only global `unavailable` flag comes from
+/// restoring a snapshot persistence marked unavailable.
 #[derive(Clone)]
 pub struct Registry {
+    /// Fail-closed flag restored from persistence. Capacity, expiry and pruning never set
+    /// it, so a saturated table cannot close selection for unrelated services.
     unavailable: bool,
     network: NetworkId,
     clock: u64,
     definitions: BTreeMap<[u8; 16], Slot<Definition>>,
     instances: BTreeMap<InstanceKey, Slot<Instance>>,
     revoked: BTreeMap<TombstoneKey, Tombstone>,
-    bindings: BTreeMap<(NodeId, u16, [u8; 16]), EndpointBinding>,
+    /// Scoped fail-closed denials for known targets when `revoked` reaches `MAX_TOMBSTONES`.
+    denied_targets: BTreeSet<TombstoneKey>,
+    bindings: BTreeMap<BindingKey, EndpointBinding>,
 }
 
 impl Registry {
@@ -379,22 +410,56 @@ impl Registry {
             definitions: BTreeMap::new(),
             instances: BTreeMap::new(),
             revoked: BTreeMap::new(),
+            denied_targets: BTreeSet::new(),
             bindings: BTreeMap::new(),
         })
     }
 
+    /// True only when `restore` loaded a snapshot persistence marked unavailable. No
+    /// capacity, expiry or pruning path can set it.
     pub fn unavailable(&self) -> bool {
         self.unavailable
     }
 
-    /// Retained service bindings for an endpoint, including expired/revoked facts.
-    /// This is a restriction index, never a live candidate or permission verdict.
+    /// Live retained service bindings for an endpoint, including revoked but unexpired
+    /// facts. Expired witnesses are pruned by `tick`; this is a restriction index, never a
+    /// live candidate or permission verdict.
     pub fn endpoint_services(&self, target: NodeId, port: u16) -> Vec<[u8; 16]> {
         self.bindings
             .keys()
             .filter(|(node, bound_port, _)| *node == target && *bound_port == port)
             .map(|(_, _, service)| *service)
             .collect()
+    }
+
+    /// Access-control view: a retained instance floor still marks its endpoint as a
+    /// service port after its discovery witness expires. The exact definition the
+    /// target signed against also keeps its delegated ports scoped to that service;
+    /// an unacknowledged definition alone cannot restrict another member's ports.
+    pub fn endpoint_restrictions(&self, target: NodeId, port: u16) -> Vec<[u8; 16]> {
+        let mut services: BTreeSet<_> = self.endpoint_services(target, port).into_iter().collect();
+        services.extend(
+            self.instances
+                .values()
+                .flat_map(|slot| &slot.facts)
+                .filter_map(|fact| {
+                    let instance = &fact.body;
+                    if instance.target != target {
+                        return None;
+                    }
+                    let delegated = self.definitions.get(&instance.service).is_some_and(|slot| {
+                        slot.facts.iter().any(|definition| {
+                            definition.id == instance.definition
+                                && definition
+                                    .body
+                                    .delegates
+                                    .contains(&Delegate { node: target, port })
+                        })
+                    });
+                    (instance.target_port == port || delegated).then_some(instance.service)
+                }),
+        );
+        services.into_iter().collect()
     }
 
     /// Highest-sequence retained objects, not historical endpoint restrictions or a health verdict.
@@ -417,11 +482,14 @@ impl Registry {
     }
 
     pub fn is_revoked(&self, target_kind: u8, target: &[u8; 32]) -> bool {
-        self.revoked.contains_key(&(target_kind, *target))
+        let key = (target_kind, *target);
+        self.revoked.contains_key(&key) || self.denied_targets.contains(&key)
     }
 
-    /// Advances the monotonic floor and records observed expiry. A later wall/monotonic
-    /// rollback cannot clear the `expired` flag.
+    /// Advances the monotonic floor, records observed expiry, and explicitly prunes
+    /// expired endpoint witnesses. Sequence floors and revocation tombstones are never
+    /// pruned. A later wall/monotonic rollback cannot clear an `expired` flag or revive a
+    /// pruned witness.
     pub fn tick(&mut self, wall: u64, now: u64) {
         self.clock = self.clock.max(now);
         for slot in self.definitions.values_mut() {
@@ -430,10 +498,18 @@ impl Registry {
         for slot in self.instances.values_mut() {
             slot.tick(wall, self.clock);
         }
-        for binding in self.bindings.values_mut() {
-            binding.expired |=
-                wall >= binding.fact.record.claims.expires || self.clock >= binding.deadline;
-        }
+        let clock = self.clock;
+        self.prune_expired_bindings(wall, clock);
+    }
+
+    /// Pruning is explicit and narrow: only endpoint witnesses that passed their signed
+    /// expiry or monotonic deadline are dropped. `definitions`, `instances` (sequence
+    /// floors) and `revoked` (tombstones) are untouched. Returns the number of witnesses
+    /// dropped.
+    fn prune_expired_bindings(&mut self, wall: u64, now: u64) -> usize {
+        let before = self.bindings.len();
+        self.bindings.retain(|_, witness| witness.live(wall, now));
+        before - self.bindings.len()
     }
 
     fn current(
@@ -492,7 +568,10 @@ impl Registry {
     /// Accepts one signed Definition, Instance or Registry Revocation. Signature, network,
     /// current member revision, ticket window and object time are always required; body
     /// semantics and authority are checked per kind. Unknown revocation targets return
-    /// `UNKNOWN_TARGET` before any tombstone or capacity slot is consumed.
+    /// `UNKNOWN_TARGET` before any tombstone or capacity slot is consumed. A full positive
+    /// table rejects that object with `*_CAPACITY`; a full endpoint-witness index or
+    /// tombstone table returns `CapacityDenied` for that object only. None of them closes
+    /// the Registry.
     pub fn accept(
         &mut self,
         record: Record,
@@ -651,11 +730,13 @@ impl Registry {
         }
 
         let key = (revocation.target_kind, target);
-        if self.revoked.contains_key(&key) {
+        if self.is_revoked(revocation.target_kind, &target) {
             return Ok(Apply::Duplicate);
         }
         if self.revoked.len() >= MAX_TOMBSTONES {
-            self.unavailable = true;
+            // Scoped denial: the verified revocation cannot occupy a global tombstone slot,
+            // so fail closed for this existing target while leaving unrelated entries untouched.
+            self.denied_targets.insert(key);
             return Ok(Apply::CapacityDenied);
         }
         self.revoked.insert(key, Tombstone { record, ticket });
@@ -693,6 +774,13 @@ impl Registry {
             if fact.record.claims.sequence < slot.floor {
                 return Err(Error::Invalid("STALE_SEQUENCE"));
             }
+            if fact.record.claims.sequence == slot.floor
+                && slot.facts.iter().any(|known| known.id == fact.id)
+            {
+                // Idempotent replay: never extend a deadline and never recreate a witness
+                // that expiry or pruning already removed.
+                return Ok(Apply::Duplicate);
+            }
         } else {
             if self.instances.len() >= MAX_INSTANCES {
                 return Err(Error::Invalid("INSTANCE_CAPACITY"));
@@ -708,23 +796,39 @@ impl Registry {
             }
         }
         let binding = (fact.body.target, fact.body.target_port, fact.body.service);
-        if !self.bindings.contains_key(&binding) && self.bindings.len() >= MAX_ENDPOINT_BINDINGS {
-            self.unavailable = true;
-            return Ok(Apply::CapacityDenied);
+        // Acceptance always has `wall < expires`, so this only skips snapshot rows that are
+        // already expired: restore must never rebuild a dead witness. Revoked but
+        // unexpired witnesses are retained as restrictions.
+        if !expired && wall < fact.record.claims.expires {
+            if !self.bindings.contains_key(&binding) && self.bindings.len() >= MAX_ENDPOINT_BINDINGS
+            {
+                // Scoped denial: a new endpoint witness does not fit, so this Instance is
+                // denied while every retained binding, floor and tombstone stays usable.
+                return Ok(Apply::CapacityDenied);
+            }
+            let witness = EndpointBinding {
+                deadline: deadline(&fact.record, wall, now),
+                fact: fact.clone(),
+            };
+            self.bindings
+                .entry(binding)
+                .and_modify(|known| {
+                    // Keep the longest-lived fact for this tuple so a shorter-lived older
+                    // fact cannot be pruned while a live claim for the tuple remains.
+                    let candidate = (
+                        witness.fact.record.claims.expires,
+                        std::cmp::Reverse(witness.fact.id),
+                    );
+                    let current = (
+                        known.fact.record.claims.expires,
+                        std::cmp::Reverse(known.fact.id),
+                    );
+                    if candidate > current {
+                        *known = witness.clone();
+                    }
+                })
+                .or_insert(witness);
         }
-        let witness = EndpointBinding {
-            deadline: deadline(&fact.record, wall, now),
-            expired: expired || wall >= fact.record.claims.expires,
-            fact: fact.clone(),
-        };
-        self.bindings
-            .entry(binding)
-            .and_modify(|known| {
-                if fact.id < known.fact.id {
-                    *known = witness.clone();
-                }
-            })
-            .or_insert(witness);
         self.instances
             .entry(key)
             .or_insert_with(Slot::new)
@@ -831,6 +935,9 @@ impl Registry {
         };
         for slot in self.definitions.values() {
             for fact in &slot.facts {
+                if self.denied_targets.contains(&(6, fact.id)) {
+                    continue;
+                }
                 snapshot.definitions.push(Fact {
                     record: fact.record.clone(),
                     ticket: fact.ticket.clone(),
@@ -840,6 +947,9 @@ impl Registry {
         }
         for slot in self.instances.values() {
             for fact in &slot.facts {
+                if self.denied_targets.contains(&(5, fact.id)) {
+                    continue;
+                }
                 snapshot.instances.push(Fact {
                     record: fact.record.clone(),
                     ticket: fact.ticket.clone(),
@@ -853,11 +963,14 @@ impl Registry {
             .flat_map(|slot| slot.facts.iter().map(|fact| fact.id))
             .collect();
         for witness in self.bindings.values() {
-            if !current.contains(&witness.fact.id) {
+            // Only live witnesses are retained, so a witness-only row is never expired.
+            if !current.contains(&witness.fact.id)
+                && !self.denied_targets.contains(&(5, witness.fact.id))
+            {
                 snapshot.instances.push(Fact {
                     record: witness.fact.record.clone(),
                     ticket: witness.fact.ticket.clone(),
-                    expired: witness.expired,
+                    expired: false,
                 });
             }
         }
@@ -895,6 +1008,13 @@ impl Registry {
     /// selection. Positive facts do not grant Members/Noise/Path, and negative tombstones
     /// grant no authority. Revocation targets need not still exist (a newer object may
     /// have replaced them); their historical proof and negative fact are retained.
+    ///
+    /// Instance sequence floors, conflict proofs and tombstones are rebuilt even when the
+    /// row is expired, but an expired instance never recreates an EndpointBinding witness:
+    /// dead restrictions are not resurrected by persistence. A snapshot that needs more
+    /// live witnesses than the index can hold is a corruption and is rejected whole. The
+    /// only whole-Registry `unavailable` latch is the persistence flag carried in the
+    /// snapshot, and it stays closed.
     pub fn restore(
         network: NetworkId,
         members: &Members,
@@ -949,6 +1069,9 @@ impl Registry {
 
         let mut instances = snapshot.instances;
         instances.sort_by_key(|fact| (fact.record.claims.sequence, fact.record.origin));
+        // A protected snapshot cannot need more live witnesses than one process could
+        // retain. If it does, `put_instance` denies the excess and the whole snapshot is
+        // rejected rather than silently dropping restrictions.
         for fact in instances {
             let Fact {
                 record,

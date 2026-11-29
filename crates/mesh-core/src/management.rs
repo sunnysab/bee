@@ -41,7 +41,7 @@ pub const MAX_ACTION: usize = 256;
 pub const MAX_COMMITS: usize = 4096;
 pub const MAX_AUTHORS: usize = 128;
 pub const MAX_CAPABILITIES: usize = 512;
-pub const MAX_MEMBERS: usize = 256;
+pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_RULES: usize = 1024;
 pub const MAX_POOLS: usize = 16;
 pub const MAX_CLAIMS: usize = 1024;

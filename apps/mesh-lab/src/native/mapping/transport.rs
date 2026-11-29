@@ -2414,9 +2414,9 @@ mod tests {
             created_at: now - 1,
             expires_at: now + 60,
             hosts: vec![HostBinding {
-                host: Host::Local,
+                host: Host::new("local").unwrap(),
                 public_key: [7; 32],
-                group: Group::Local,
+                group: Group::new("local").unwrap(),
             }],
             interfaces: vec![Interface {
                 name: "eth0".into(),
@@ -2424,7 +2424,7 @@ mod tests {
                 addresses: vec![address.ip()],
             }],
             allowed_endpoints: vec![Endpoint {
-                host: Host::Local,
+                host: Host::new("local").unwrap(),
                 protocol: Transport::Udp,
                 address,
             }],
@@ -3259,7 +3259,7 @@ mod tests {
         for (name, value) in [
             ("NewProtocol", "TCP"),
             ("NewInternalClient", "11.0.0.2"),
-            ("NewInternalPort", "47818"),
+            ("NewInternalPort", "47816"),
             ("NewExternalPort", "0"),
             // The controlled profile accepts exactly the 60s lease it accounts for.
             ("NewLeaseDuration", "0"),

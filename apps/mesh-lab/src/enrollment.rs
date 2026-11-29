@@ -2,7 +2,7 @@
 use crate::{Limits, Node, TransportAccess, journal::Journal, permit::HostPermit};
 use mesh_core::{
     Error, NodeId, Result,
-    control::{ControlSender, Envelope, Payload, UDP_MAX},
+    control::{ControlSender, Envelope, Payload},
     identity::Identity,
     membership::{Members, Ticket},
     session::Mode,
@@ -464,22 +464,52 @@ impl Node {
                 self.hop_preferred.clear();
             }
         }
+        // Full tickets may be compacted only after the durable authorization floor already
+        // proves the same subject/revision history. A poisoned or lagging floor keeps the
+        // full ticket, so a restart can never observe less history than this process did.
+        let (members, authorization) = {
+            let state = self.enrollment.as_mut().expect("enabled");
+            (&mut state.members, &state.authorization)
+        };
+        members.reap_retired(wall, now, |ticket| {
+            let id = mesh_core::identity::node_id(&ticket.claims.subject);
+            authorization.entry(&id).ok().flatten().is_some_and(|row| {
+                row.member
+                    && match row.ticket.claims.revision.cmp(&ticket.claims.revision) {
+                        // A newer durable revision already rejects this stale ticket.
+                        std::cmp::Ordering::Greater => true,
+                        // The identical ticket is compact only when the floor records its loss.
+                        std::cmp::Ordering::Equal => {
+                            row.ticket == *ticket && (row.denied || row.ticket.claims.revoked)
+                        }
+                        std::cmp::Ordering::Less => false,
+                    }
+            })
+        });
         Ok(())
     }
 
     /// Called only after Cookie and signature-rate admission, before allocating the Noise state.
+    /// `limit` is the actual carrier ceiling from the datagram owner.
     pub(crate) fn decode_member_envelope(
         &mut self,
         bytes: &[u8],
+        limit: usize,
         wall: u64,
         now: u64,
     ) -> Result<(Envelope, bool)> {
         let Some(state) = self.enrollment.as_ref() else {
-            return Ok((Envelope::decode(bytes, &self.trust, wall)?, false));
+            return Ok((
+                Envelope::decode_with_limit(bytes, &self.trust, wall, limit)?,
+                false,
+            ));
         };
-        let frame = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+        let frame = mesh_wire::envelope::SignedFrame::decode(bytes, limit)?;
         if frame.header.message_type != 1 {
-            return Ok((Envelope::decode(bytes, &self.trust, wall)?, false));
+            return Ok((
+                Envelope::decode_with_limit(bytes, &self.trust, wall, limit)?,
+                false,
+            ));
         }
         let payload = Payload::decode(frame.header.message_type, frame.payload)?;
         let Payload::Signal {
@@ -489,7 +519,10 @@ impl Node {
             ..
         } = payload
         else {
-            return Ok((Envelope::decode(bytes, &self.trust, wall)?, false));
+            return Ok((
+                Envelope::decode_with_limit(bytes, &self.trust, wall, limit)?,
+                false,
+            ));
         };
         let ticket = Ticket::decode(&encoded)?;
         ticket.verify(self.trust.network, &state.roots, wall)?;
@@ -510,7 +543,7 @@ impl Node {
             ticket.claims.relay,
             ticket.claims.data,
         );
-        let envelope = Envelope::decode(bytes, &staged, wall)?;
+        let envelope = Envelope::decode_with_limit(bytes, &staged, wall, limit)?;
         let prior = self.trust.members.contains_key(&id);
         let changed = self.admit_member_ticket(ticket, wall, now)?;
         self.enrollment
@@ -525,7 +558,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_core::control::Payload;
+    use mesh_core::control::{Payload, UDP_MAX};
     use mesh_core::membership::TicketClaims;
     const WALL: u64 = 1000;
     struct Temp(PathBuf);

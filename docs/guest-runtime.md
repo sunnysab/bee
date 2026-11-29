@@ -100,8 +100,8 @@ Member→Guest 必须同时具备成员 ACL、Grant 与 Guest 本地显式映射
 - 仅在专属非持久 `bee-guest0` 安装本端 /32 与 /128、精确对端路由，preferred source 为本端 leaf，MSS 1096。不新增 default 路由，不修改宿主接口或防火墙。
 - 只登记成功添加的地址与路由用于逆向删除，冲突失败项不删除。每条 `ip` 子进程上限 500ms，原命令与错误写入角色 stderr。
 - 至多 32 个 pending/active 载体、64 个活动 TCP tuple；单 cap 另受签名连接份额限制。承载发送队列 64 帧，明文待交付队列 32 包。
-- Cookie/CONTROL 沿用原分层额度；Guest DATA 有独立的全进程 4096 帧/秒额度，不消耗普通未认证来源预算。IP 字节的速率与总量按 cap 保守拆分。
-- Guest 字节账本在发送载体或交付 TUN 前持久预留，计入双向 IP 字节与 TCP 控制开销；以 64KiB 块预留，重启烧掉未用 credit，不能靠重连清零。I/O poison 关闭 Guest，不让普通成员继续使用受损授权。
+- Cookie 响应和 Noise 准入有独立工作预算；CONTROL 按实际验签工作计费，未通过认证的帧不扣已验证 peer 的控制额度。Guest DATA 不受外层 IP 或全进程包率限制；签名的 IP 字节速率与总量仍按 cap 拆分。
+- Guest 字节账本在发送载体或交付 TUN 前持久预留，计入双向 IP 字节与 TCP 控制开销；以 64 KiB 块预留，重启烧掉未用 credit，不能靠重连清零。`M6B2` 从完整的旧账本迁移并保留已用额度。不可逆过期或撤销后可持久回收账户，保留 GrantID 墓碑防止重新接纳；部分写入或同步结果不明时不回退旧槽。
 - 关闭顺序：撤销本实例 Label，停止 Proxy，在已验证的 owned namespace 内精确销毁本 cap 地址对与 service port 的内核 TCP socket，再退役地址与路由。不匹配宿主、其它 cap 或 NodeIP backend。退出关闭非持久 TUN；结束后还需独立检查 PID、namespace、listener、工作目录与宿主路由，不能只看退出码。
 
 ## 自检

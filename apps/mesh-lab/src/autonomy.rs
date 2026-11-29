@@ -295,7 +295,8 @@ impl Node {
             s.own_node = None;
             s.queue.retain(|f| f.key != Key::Node(own));
             s.request_refresh();
-            for (_, carrier) in self.tcp.values_mut() {
+            for edge in self.tcp.values_mut() {
+                let carrier = &mut edge.carrier;
                 carrier.discard_local_publications(None);
             }
         }
@@ -1142,7 +1143,7 @@ impl Node {
                 let (message_id, stage, error) = match &result {
                     Ok(packet) => (
                         Some(packet.bytes[9..25].try_into().expect("signed header")),
-                        if self.tcp.contains_key(&(packet.socket, packet.address)) {
+                        if packet.tcp {
                             "tcp_enqueued"
                         } else {
                             "udp_sent"
@@ -1229,20 +1230,8 @@ impl Node {
             let Some(hop) = self.hop_keys.get(&(peer, epoch)) else {
                 continue;
             };
-            for ((socket, address), until) in &self.neighbors[&peer].validated {
-                if *until <= now || (self.tcp_only && !self.tcp.contains_key(&(*socket, *address)))
-                {
-                    continue;
-                }
-                let transport = match (
-                    self.tcp.contains_key(&(*socket, *address)),
-                    address.is_ipv6(),
-                ) {
-                    (false, false) => TransportKind::Udp4,
-                    (false, true) => TransportKind::Udp6,
-                    (true, false) => TransportKind::Tcp4,
-                    (true, true) => TransportKind::Tcp6,
-                };
+            for (endpoint, _) in self.ready_transports(peer, now) {
+                let transport = endpoint.kind();
                 if actual.len() < MAX_LOCAL_LINKS {
                     actual.insert((peer, transport), (view.boot, hop.hash));
                 }
@@ -2254,8 +2243,10 @@ pub(crate) mod tests {
         }));
 
         // The fixture marks a live address with no matching socket family. No packet is sent.
-        node.neighbors.get_mut(&destination).unwrap().endpoints =
-            BTreeMap::from([("[::1]:1".parse().unwrap(), now + 1000)]);
+        let neighbor = node.neighbors.get_mut(&destination).unwrap();
+        let address = "[::1]:1".parse().unwrap();
+        neighbor.validated = BTreeMap::from([((0, address), now + 1000)]);
+        neighbor.endpoints = BTreeMap::from([(address, now + 1000)]);
         node.publish_record(body, wall, now).unwrap();
         let before = node.stats.udp_sent_frames;
         let fresh = node.current_local_publication(now).unwrap();
@@ -2267,7 +2258,7 @@ pub(crate) mod tests {
         let failed = events.next().unwrap();
         assert_eq!(failed.neighbor, destination);
         assert_eq!(failed.stage, "send_failed");
-        assert_eq!(failed.error, Some("NO_SOCKET_FAMILY"));
+        assert_eq!(failed.error, Some("SOCKET_FAMILY_MISMATCH"));
         assert_eq!(failed.message_id, None);
         assert_eq!(events.count(), 0);
     }
@@ -3096,9 +3087,9 @@ pub(crate) mod native_tests {
             created_at: wall,
             expires_at: wall + 900,
             hosts: vec![HostBinding {
-                host: Host::Local,
+                host: Host::new("local").unwrap(),
                 public_key: [2; 32],
-                group: Group::Local,
+                group: Group::new("local").unwrap(),
             }],
             interfaces: vec![Interface {
                 name: "eth0".into(),
@@ -3106,7 +3097,7 @@ pub(crate) mod native_tests {
                 addresses: vec!["192.0.2.1".parse().unwrap()],
             }],
             allowed_endpoints: vec![Endpoint {
-                host: Host::Local,
+                host: Host::new("local").unwrap(),
                 protocol: Protocol::Udp,
                 address: "192.0.2.1:4000".parse().unwrap(),
             }],

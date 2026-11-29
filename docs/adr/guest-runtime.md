@@ -16,7 +16,7 @@ leaf 的 Label 从现有进程唯一 Labels 分配器取得，既有 drain/quara
 
 ## 持久 bytes 预算
 
-独立本地额度账本以 `M6B1` 为文件头，绑定 NetworkID 与 Member 属主，独立于既定 MSF1 文件，也不重新解释其中的标志。固定 1024 个 `(GrantObjectID, cap_index)` 槽，保留 signed limit 及已持久预留上界。单次 charge 至多 64KiB（实际 IP 包/有界批次更小），不循环处理任意 u64 大请求；每次使用前按最多 64KiB 块预留并 sync 后才给 RAM credit；重开不恢复未用 credit，浪费额度而不返还。给定 Grant/cap 的 limit 不能改变，重连共用同一账户；签名新 Grant 才产生新账户。已退役账户不回收；账本满载或 I/O 出错时新 Guest 连接被拒绝，普通成员网络不受影响。
+独立额度账本 `M6B2` 绑定 NetworkID 与 Member 属主，与 MSF1 分离。两槽均完整的旧 `M6B1` 经独占锁、临时文件同步及原子换名迁移，保留旧预留。最多 1024 个 `(GrantObjectID, cap_index)` 账户，保存签名 limit 和已持久预留上界；单次 charge 与单块新预留均不超过 64 KiB。只有预留同步后才允许使用 RAM credit，重开不恢复未用 credit。已持久证明不可逆过期或撤销的 Grant 可原子移除其账户，并写入禁止重新接纳该 GrantID 的墓碑；至多 4096 个墓碑，不按 LRU 驱逐。账本不保证无限历史容量。写入前失败可重试，部分写入或同步失败要求独占重开并验证两槽，不会退回旧槽。
 
 文件 prefix 为 magic4/network32/owner32；两个固定 slot 各含 generation8/count2/1024 行(GrantID32,Index1,Limit8,Reserved8)/SHA25632，unused 全零。checksum 域为 ASCII `mesh-guest-budget-v1\0` 并绑定 prefix+slot 内容。0600/no-follow/同 UID/排他锁、两个 slot 均校验；不从坏的新 slot 回退到旧 slot，同 generation 不同内容、floor/limit/账户删减均拒绝。初始化必须显式且全新；普通缺文件不按旧身份重置。无私钥或业务正文入账。
 
@@ -62,7 +62,7 @@ Guest 使用每条 cap 的 Member leaf 虚拟地址和已签 TargetPort 访问�
 
 新 Guest 接纳预收十二个验签单位，覆盖外层、Grant/Consent、私有 FSM 的重复绑定校验及最多新持久行的 Record/Ticket 校验。已通过受保护 store 打开或成功提交验证的旧行，在同一进程后续提交中仅当完整 Record 与 Ticket 都逐字段相等时复用签名结论；行类型/flags、重复 ID、永久保留/单调 flags 与原子双 slot 写入仍检查。更改任何 Record/Ticket 必须完整验签；每次重新打开仍完整验证两个 slot，不能把 RAM 缓存当作磁盘损坏的替代证据。行格式保持不变。
 
-已完成 Noise 的 Guest DATA 进入私有 HopAuth/Replay/E2E/leaf Guard 和签名 rate/bytes 账目前，先受独立全进程 4096 帧/秒（burst4096）限额；超出只丢 DATA 等待内核 TCP 重传，不能藉此耗尽普通未认证源 IP 的控制面预算。Guest CONTROL、首次 Cookie/Noise 仍走原有源/前缀/全局/验签准入；这不是放松未知 DATA、普通 Member 或 Guest 权限。
+已完成 Noise 的 Guest DATA 走私有 HopAuth/Replay/E2E/leaf Guard 与签名 rate/bytes 账本，不经外层 IP 或全局 DATA 帧率桶。Guest 的 Cookie 响应和首次 Noise 有有界准入；签名按实际验证尝试计数，失败不扣该 peer 的已验证控制额度。完整 Neighbor Noise 证明前只暂存状态，不发布 Grant／Consent 或发起地址预留。
 
 ## 双向 FIN 后的最后 ACK
 

@@ -871,7 +871,7 @@ mod tests {
         };
         assert!(!p.upnp_begin(
             upnp_token(&p, 7, 1),
-            view(47818, None),
+            view(47816, None),
             description,
             binding,
             now

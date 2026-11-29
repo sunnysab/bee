@@ -361,7 +361,7 @@ pub(super) fn parse_aggregate(
         capacity_bps: [capacity[0].number()?, capacity[1].number()?],
         latency_us: [micros(&latency[0])?, micros(&latency[1])?],
     };
-    // 复用调度器的数值范围和重放预算检查，不建立会话、路径或传输。
+    // The scheduler owns model validation, including the Session replay budget.
     Manager::new([0; 32], NetScope::LoopbackLab)?.configure_aggregate(aggregate)?;
     Ok(Some(aggregate))
 }
@@ -693,13 +693,13 @@ impl Config {
             .map(|field| {
                 let address = field.parse::<SocketAddr>()?;
                 if let Some(permit) = &permit {
-                    if matches!(address.port(), 0 | 47818) {
-                        return Err(Error::Invalid("SERVICE_GUEST_RESERVED_PORT"));
+                    if address.port() == 0 {
+                        return Err(Error::Invalid("SERVICE_GUEST_PORT_ZERO"));
                     }
                     permit
                         .core()
                         .check_bind(mesh_core::native::Protocol::Tcp, address)?;
-                } else if !address.ip().is_loopback() || address.port() == 47818 {
+                } else if !address.ip().is_loopback() {
                     return Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"));
                 }
                 Ok(address)

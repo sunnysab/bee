@@ -519,14 +519,15 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         if fault == 5 {
             *bytes.last_mut().unwrap() ^= 1;
             let node = &mut sites.lab.nodes[victim];
-            let before = (
-                node.neighbors[&peer].input.tokens,
-                node.neighbors[&peer].signatures.tokens,
-            );
+            let before = node.neighbors[&peer].signatures.tokens;
             let checks = node.stats.signature_checks;
             assert!(
                 node.punch_datagram(
-                    crate::Endpoint { socket: 0, address },
+                    crate::Endpoint {
+                        tcp: false,
+                        socket: 0,
+                        address
+                    },
                     &bytes,
                     WALL + 7,
                     7500
@@ -535,13 +536,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
                 .is_err()
             );
             assert_eq!(node.stats.signature_checks, checks + 1);
-            assert_eq!(
-                (
-                    node.neighbors[&peer].input.tokens,
-                    node.neighbors[&peer].signatures.tokens
-                ),
-                before
-            );
+            assert_eq!(node.neighbors[&peer].signatures.tokens, before);
         }
         // An unknown source tuple is not admitted even with the right transaction and signer.
         let socket = if fault == 7 {
@@ -633,6 +628,13 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
     let node = &mut sites.lab.nodes[1];
     let before = node.punch_status(7500);
     assert!(!before.is_empty());
+    let old_punch_generation = node
+        .enrollment
+        .as_ref()
+        .unwrap()
+        .autonomy
+        .punch
+        .generation();
     let detached = node.sockets.pop().unwrap();
     assert!(
         node.punch_status(7500)
@@ -653,6 +655,16 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
     assert_ne!(node.sockets[0].generation(), old_generation);
     node.sync_punches(7500);
     assert!(node.punch_status(7500).is_empty());
+    assert!(
+        node.enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .punch
+            .generation()
+            > old_punch_generation,
+        "a socket replacement is an explicit invalidating restart"
+    );
     assert_eq!(node.autonomy_resources().unwrap().punch_peers, 0);
     assert!(node.bootstrap_observations(7500).is_empty());
 }

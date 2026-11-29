@@ -180,13 +180,15 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 | `duration_seconds` | 无 | 1–900 秒 | 非 daemon 入口必填；daemon 配置出现即拒绝 |
 | `guest_bind` | 不启用 | socket 地址 | 仅带业务命名空间的入口生效；宿主入口禁止 |
 | `exposure_enabled` | `false` | 布尔 | 仅对 `expose` 命令生效 |
-| `tcp` | 不启用 | `{listen, dial}` | 仅 `*-native` 入口可用；`listen` 与 `dial` 各 ≤4 项，地址不能是未指定地址、组播、端口 0 或 47818；`dial` 需 `peer`（64 位十六进制 NodeID）与同族 `source`／`endpoint`，`peer` 与 `source` 不得重复，`source` 不得等于任何 `listen` |
+| `tcp` | 不启用 | `{listen, dial}` | 仅 `*-native` 入口可用；`listen` 与 `dial` 各 ≤4 项，地址不能是未指定地址、组播、端口 0；`dial` 需 `peer`（64 位十六进制 NodeID）与同族 `source`／`endpoint`，`peer` 与 `source` 不得重复，`source` 不得等于任何 `listen` |
 | `connectivity` | 不启用 | `{stun, mapping, dht}` | 见[成员连通性](member-connectivity.md)；`mapping`／`dht` 需对应 feature，缺失时明确拒绝；`stun` ≤8 项，`socket` 是既有 Mesh UDP socket 索引；`dht.secret_file` 须为已存在的绝对路径 |
 | `path_mode` | `failover` | `failover`、`flow_balance`、`aggregate` | 只影响调度，不授予权限 |
 | `aggregate` | 无 | 4 个 flow 字段加 `capacity_bps`／`latency_us` | 仅 `path_mode: "aggregate"` 时必填，其他模式出现即拒绝。flow 字段为 `source`、`destination`、`source_port`、`destination_port`，`protocol` 固定 TCP；`capacity_bps` 与 `latency_us` 都是两项数组，依次为 IPv4、IPv6；`capacity_bps` 单位为位／秒，`latency_us` 为单位微秒的单向模型（非 RTT） |
 | `management` | 不启用 | `{state_file, root, epoch, realm, signer_file}` | `state_file`、`root`、`epoch`、`realm` 必填；路径为绝对路径，`root` 64 位、`realm` 32 位十六进制。受管网络还需治理授权、ACL 与地址分配 |
 | `legacy_management_mode` | 无 | `managed`、`unmanaged` | 只用于旧 MSQ1 成员，见[运行、持久状态与恢复](operations.md) |
 | `statistics` | `{mode: "builtin"}` | `{mode: "off"\|"builtin"}` 或 `{mode: "otel", endpoint}` | `otel` 需 `otel` feature；端点仅支持 `http://`，不得带用户信息、查询参数或片段 |
+
+原生许可中的 `hosts[].name` 与 `network_group` 为受保护配置声明的不透明标签：1–32 个 ASCII 字母、数字、点、连字符或下划线，不是系统主机名、系统组或内置身份白名单，也不会授予权限。端口不按约定数字全局保留，仍按非零、实际配置、许可和绑定冲突检查。TCP 与 UDP 可同时保持验证；具体的回退及 STUN/Punch 限制见[成员连通性](member-connectivity.md)。宿主 TUN 入口与本节隔离实验入口不同；宿主降权校验不限制初始 user namespace，仍要求非特权 UID/GID、无能力集以及受保护 IPC，见[部署说明](deployment.md)。
 
 ### 3.3 入口与组合
 

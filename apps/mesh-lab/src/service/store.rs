@@ -8,6 +8,7 @@ use mesh_core::{
     membership::{TICKET_LEN, Ticket},
     service::{Kind, Record},
 };
+use mesh_wire::control::{SERVICE_OBJECT_MAX, SERVICE_OBJECT_MIN};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,7 +20,7 @@ use std::{
 
 const PREFIX: usize = 68;
 const CAPACITY: usize = 4096;
-const RECORD_MAX: usize = 800;
+const RECORD_MAX: usize = SERVICE_OBJECT_MAX;
 const ROW: usize = 2 + RECORD_MAX + TICKET_LEN + 1;
 const SLOT: usize = 8 + 2 + 1 + CAPACITY * ROW + 32;
 const LENGTH: usize = PREFIX + 2 * SLOT;
@@ -108,7 +109,7 @@ fn check_row(row: &Row, network: NetworkId, authorities: &[[u8; 32]]) -> Result<
 fn encode_row(row: &Row) -> Result<[u8; ROW]> {
     let record = row.record.encode()?;
     let length = record.len();
-    if !(176..=RECORD_MAX).contains(&length) {
+    if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&length) {
         return Err(Error::Invalid("SERVICE_STATE_RECORD_LENGTH"));
     }
     let mut bytes = [0; ROW];
@@ -131,7 +132,7 @@ fn decode_row(
         return Err(corrupt());
     }
     let length = u16::from_be_bytes(bytes[..2].try_into().expect("fixed row")) as usize;
-    if !(176..=RECORD_MAX).contains(&length) {
+    if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&length) {
         return Err(corrupt());
     }
     if bytes[2 + length..2 + RECORD_MAX]
@@ -804,11 +805,11 @@ mod tests {
             .unwrap();
         drop(store);
         let original = std::fs::read(temp.path()).unwrap();
-        // The single row has a 176-byte record, so its 800-byte field has padding.
+        // The single row has a minimum-length record, so its field has padding.
         let row_start = PREFIX + SLOT + 11;
         let length =
             u16::from_be_bytes(original[row_start..row_start + 2].try_into().unwrap()) as usize;
-        assert_eq!(length, 176);
+        assert_eq!(length, SERVICE_OBJECT_MIN);
         let padding = row_start + 2 + length;
         assert_eq!(original[padding], 0);
         for (index, value) in [

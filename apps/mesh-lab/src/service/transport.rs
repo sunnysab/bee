@@ -6,6 +6,7 @@ use super::output::emit_best_effort;
 use super::runtime::{decode, keys, text};
 use crate::{Bucket, Node, permit::HostPermit, stream};
 use mesh_core::{Error, NodeId, Result, control::Payload, native::Protocol};
+use mesh_wire::envelope::STREAM_MAX;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, net::SocketAddr};
 use tokio::task::{JoinError, JoinHandle};
@@ -34,10 +35,7 @@ fn address(value: &Value) -> Result<SocketAddr> {
         .ok_or_else(invalid)?
         .parse()
         .map_err(|_| invalid())?;
-    if address.ip().is_unspecified()
-        || address.ip().is_multicast()
-        || matches!(address.port(), 0 | 47818)
-    {
+    if address.ip().is_unspecified() || address.ip().is_multicast() || address.port() == 0 {
         return Err(invalid());
     }
     Ok(address)
@@ -128,7 +126,13 @@ fn protected(node: &Node, peer: NodeId, now: u64) -> bool {
             })
 }
 fn occupied(node: &Node, peer: NodeId) -> bool {
-    node.tcp.values().any(|(owner, _)| *owner == peer)
+    node.tcp.values().any(|edge| edge.peer == peer)
+}
+
+fn tcp_ready(node: &Node, peer: NodeId, now: u64) -> bool {
+    node.tcp
+        .values()
+        .any(|edge| edge.peer == peer && edge.ready && edge.until > now)
 }
 
 fn replaceable(node: &Node, peer: NodeId, now: u64) -> bool {
@@ -178,7 +182,7 @@ fn mapping(
     Err(invalid())
 }
 
-// Installation retires the previous UDP half-open; only the dialer starts a fresh SIGNAL1.
+// Only the TCP dialer starts this stream's fresh SIGNAL1. UDP continues independently.
 fn attach_candidate(
     node: &mut Node,
     peer: NodeId,
@@ -190,9 +194,17 @@ fn attach_candidate(
 ) -> Result<()> {
     install(node)?;
     if outbound
-        && let Err(error) = node.begin_neighbor_on(peer, mapping.socket, mapping.logical, wall, now)
+        && let Err(error) =
+            node.begin_tcp_neighbor(peer, mapping.socket, mapping.logical, wall, now)
     {
-        node.mark_down(peer, wall, now);
+        node.retire_tcp(
+            peer,
+            crate::Endpoint {
+                socket: mapping.socket,
+                address: mapping.logical,
+                tcp: true,
+            },
+        );
         return Err(error);
     }
     Ok(())
@@ -311,17 +323,30 @@ impl Transport {
             .authenticating
             .iter()
             .filter_map(|(peer, expires)| {
-                (protected(node, *peer, now) || now >= *expires || !occupied(node, *peer))
+                (tcp_ready(node, *peer, now) || now >= *expires || !occupied(node, *peer))
                     .then_some(*peer)
             })
             .collect();
         for peer in expired {
             self.authenticating.remove(&peer);
-            if protected(node, peer, now) {
+            if tcp_ready(node, peer, now) {
                 continue;
             }
             // Absolute, local handshake timeout; arbitrary CONTROL traffic cannot renew it.
-            node.mark_down(peer, wall, now);
+            let failed: Vec<_> = node
+                .tcp
+                .iter()
+                .filter_map(|(&(socket, address), edge)| {
+                    (edge.peer == peer && !edge.ready).then_some(crate::Endpoint {
+                        socket,
+                        address,
+                        tcp: true,
+                    })
+                })
+                .collect();
+            for endpoint in failed {
+                node.retire_tcp(peer, endpoint);
+            }
             self.attempts.entry(peer).or_default().retry(now);
         }
         self.attempts
@@ -586,7 +611,19 @@ impl Transport {
             }
             // No Replay, Cookie, signature or watermark operation occurs before this original gate.
             for frame in &mut frames {
-                let _ = node.datagram_at(mapping.socket, mapping.logical, frame, wall, now, true);
+                let endpoint = crate::Endpoint {
+                    socket: mapping.socket,
+                    address: mapping.logical,
+                    tcp: true,
+                };
+                let _ = node.datagram_at_from(
+                    mapping.socket,
+                    mapping.logical,
+                    frame,
+                    wall,
+                    now,
+                    (true, Some(endpoint.kind())),
+                );
             }
         }
         Ok(())
@@ -650,7 +687,7 @@ fn mapping_udp(node: &Node, peer: NodeId, local: SocketAddr, now: u64) -> Result
 }
 
 fn hint(node: &Node, frame: &[u8]) -> Result<NodeId> {
-    let parsed = mesh_wire::envelope::SignedFrame::decode(frame, stream::MAX_FRAME)?;
+    let parsed = mesh_wire::envelope::SignedFrame::decode(frame, STREAM_MAX)?;
     if parsed.network != &node.trust.network
         || parsed.recipient != &node.id()
         || !matches!(
@@ -683,11 +720,10 @@ mod tests {
         assert!(Config::parse(Some(&valid), true).is_ok());
         assert!(Config::parse(Some(&valid), false).is_err());
         assert!(Config::parse(Some(&Value::Null), true).is_err());
-        for listen in [
-            json!(["0.0.0.0:49001"]),
-            json!(["192.0.2.1:0"]),
-            json!(["192.0.2.1:47818"]),
-        ] {
+        assert!(
+            Config::parse(Some(&json!({"listen":["192.0.2.1:47818"],"dial":[]})), true).is_ok()
+        );
+        for listen in [json!(["0.0.0.0:49001"]), json!(["192.0.2.1:0"])] {
             assert!(Config::parse(Some(&json!({"listen":listen,"dial":[]})), true).is_err());
         }
         let duplicate = json!({"listen":["192.0.2.1:49001","192.0.2.1:49001"],"dial":[]});
@@ -850,6 +886,9 @@ mod tests {
             .map(|node| node.stats.cookie_retries_sent)
             .sum();
         let old_udp = nodes[0].begin_neighbor(ids[1], WALL, 0).unwrap();
+        for node in &mut nodes {
+            node.tcp_only = true;
+        }
         // Drop the real Loopback UDP probe as the lab fault adapter, before TCP installation.
         nodes[1].sockets[0].recv_from(&mut [0; 2048]).unwrap();
         let udp_before: Vec<_> = nodes
@@ -886,8 +925,7 @@ mod tests {
             "completed dial must send SIGNAL1 without an external begin_neighbor"
         );
         assert_eq!(hint(&nodes[1], &initial[0]).unwrap(), ids[0]);
-        let signed =
-            mesh_wire::envelope::SignedFrame::decode(&initial[0], stream::MAX_FRAME).unwrap();
+        let signed = mesh_wire::envelope::SignedFrame::decode(&initial[0], STREAM_MAX).unwrap();
         let Payload::Signal { id, step: 1, .. } =
             Payload::decode(signed.header.message_type, signed.payload).unwrap()
         else {
@@ -904,7 +942,14 @@ mod tests {
         );
         for mut frame in initial {
             nodes[1]
-                .datagram_at(b.socket, b.logical, &mut frame, WALL, WINDOW, true)
+                .datagram_at_from(
+                    b.socket,
+                    b.logical,
+                    &mut frame,
+                    WALL,
+                    WINDOW,
+                    (true, Some(mesh_core::transport::TransportKind::Tcp6)),
+                )
                 .unwrap();
         }
         for _ in 0..60 {
@@ -963,7 +1008,10 @@ mod tests {
             Err(Error::Invalid("SESSION_RESOURCE_LIMITED"))
         ));
         assert!(!occupied(&nodes[0], peer));
-        assert!(!protected(&nodes[0], peer, 0));
+        assert!(
+            protected(&nodes[0], peer, 0),
+            "the failed TCP start must not withdraw UDP"
+        );
     }
     #[test]
     fn healthy_links_and_ready_paths_are_not_replaceable_by_origin_hints() {
@@ -986,6 +1034,7 @@ mod tests {
         }
         assert_eq!(nodes[0].paths.phase(ready), Some(mesh_path::Phase::Active));
         let neighbor = nodes[0].neighbors.get_mut(&peer).unwrap();
+        neighbor.validated.clear();
         neighbor.endpoints.values_mut().for_each(|until| *until = 0);
         assert!(nodes[0].links(0).is_empty());
         // A still-READY path is an independent veto until local path maintenance retires it.
@@ -1060,7 +1109,16 @@ mod tests {
             transport.detect(node, crate::experiment::WALL, WINDOW);
             assert!(!occupied(node, peer));
             assert!(transport.authenticating.is_empty());
-            assert!(!transport.attempts[&peer].ready(WINDOW));
+            assert!(
+                transport
+                    .attempts
+                    .get(&peer)
+                    .is_none_or(|a| !a.ready(WINDOW))
+            );
+            assert!(
+                protected(node, peer, WINDOW),
+                "only the unverified TCP candidate expires"
+            );
         });
     }
     #[test]
@@ -1073,7 +1131,8 @@ mod tests {
             .attach_tcp(peer, 0, logical, client, crate::experiment::WALL, 0)
             .unwrap();
         assert!(occupied(&nodes[0], peer));
-        assert!(!protected(&nodes[0], peer, 0));
+        assert!(protected(&nodes[0], peer, 0));
+        assert!(!tcp_ready(&nodes[0], peer, 0));
         nodes[0].mark_down(peer, crate::experiment::WALL, WINDOW);
         assert!(!occupied(&nodes[0], peer));
     }

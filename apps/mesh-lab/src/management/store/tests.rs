@@ -237,46 +237,68 @@ fn compacted_checkpoint_is_persisted_and_reopens() {
 }
 
 #[test]
-fn either_slot_damage_truncation_or_generation_gap_is_fatal() {
+fn one_lost_slot_requires_recovery_and_two_lost_slots_are_corrupt() {
     let temp = Temp::new();
     let root = Identity::generate().unwrap();
     drop(open(&temp, &root, true).unwrap());
     let original = std::fs::read(temp.path()).unwrap();
     assert_eq!(original.len(), LENGTH);
-    // One byte in the older slot, the newer slot image and the newer digest.
+    // One byte in the older slot, the newer slot image and the newer digest. A single
+    // rejected slot may be the torn target of an interrupted commit, so no complete
+    // pair means recovery is required instead of an older-state fallback.
     for index in [PREFIX, PREFIX + SLOT + HEADER, LENGTH - 1] {
         let mut bad = original.clone();
         bad[index] ^= 1;
         std::fs::write(temp.path(), bad).unwrap();
         assert!(
-            open(&temp, &root, false).is_err(),
-            "damage at {index} must not fall back to a slot"
+            matches!(
+                open(&temp, &root, false),
+                Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+            ),
+            "damage at {index} must require recovery, not fall back to a slot"
         );
     }
+    let mut both = original.clone();
+    both[PREFIX + SLOT - 1] ^= 1;
+    both[LENGTH - 1] ^= 1;
+    std::fs::write(temp.path(), both).unwrap();
+    assert!(matches!(
+        open(&temp, &root, false),
+        Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
+    ));
     let start = PREFIX + SLOT;
     let image_len = u32::from_be_bytes(original[start + 8..start + HEADER].try_into().unwrap());
     assert!(
         HEADER + (image_len as usize) < SLOT - HASH,
         "slot must have padding"
     );
-    // Resealed non-zero padding is still corruption, not spare space.
+    // Resealed non-zero padding is still corruption in that slot, not spare space.
     let mut bad = original.clone();
     bad[start + HEADER + image_len as usize] = 1;
     reseal(&mut bad, 1);
     std::fs::write(temp.path(), bad).unwrap();
-    assert!(open(&temp, &root, false).is_err());
+    assert!(matches!(
+        open(&temp, &root, false),
+        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+    ));
     // Resealed but non-adjacent generations are rejected, never treated as fresh.
     let mut bad = original.clone();
     bad[PREFIX..PREFIX + 8].copy_from_slice(&2u64.to_be_bytes());
     reseal(&mut bad, 0);
     std::fs::write(temp.path(), bad).unwrap();
-    assert!(open(&temp, &root, false).is_err());
+    assert!(matches!(
+        open(&temp, &root, false),
+        Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
+    ));
     for length in [0, LENGTH - 1, LENGTH + 1] {
         let mut bad = original.clone();
         bad.resize(length, 0);
         std::fs::write(temp.path(), bad).unwrap();
         assert!(
-            open(&temp, &root, false).is_err(),
+            matches!(
+                open(&temp, &root, false),
+                Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
+            ),
             "file length {length} must be rejected"
         );
     }
@@ -369,7 +391,7 @@ fn context_binding_initialization_lock_and_permission_policy() {
 }
 
 #[test]
-fn generation_exhaustion_poisons_without_publishing() {
+fn generation_exhaustion_is_distinct_without_publishing() {
     let temp = Temp::new();
     let root = Identity::generate().unwrap();
     let mut store = open(&temp, &root, true).unwrap();
@@ -391,19 +413,153 @@ fn generation_exhaustion_poisons_without_publishing() {
     assert!(!store.is_healthy());
     assert!(matches!(
         store.state(),
-        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
     ));
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
     ));
     drop(store);
     let store = open(&temp, &root, false).unwrap();
     assert_eq!(store.state().unwrap().head().0, 0);
 }
 
+fn second_candidate(store: &Store, root: &Identity) -> State {
+    propose(
+        store.state().unwrap(),
+        root,
+        root,
+        2,
+        [0; 32],
+        vec![],
+        add_member([10; 32]),
+    )
+    .unwrap()
+}
+
 #[test]
-fn write_failure_poisons_and_never_publishes_the_candidate() {
+fn pre_write_failure_is_retryable_and_never_publishes() {
+    let temp = Temp::new();
+    let root = Identity::generate().unwrap();
+    let mut store = open(&temp, &root, true).unwrap();
+    let first = propose(
+        store.state().unwrap(),
+        &root,
+        &root,
+        1,
+        [0; 32],
+        vec![],
+        add_member([9; 32]),
+    )
+    .unwrap();
+    store.commit(first).unwrap();
+    let head = store.state().unwrap().head();
+    let generation = store.generation();
+    let candidate = second_candidate(&store, &root);
+    let next_head = candidate.head();
+    for fault in [Fault::Seek, Fault::WriteBefore, Fault::WritePartial(0)] {
+        store.fault = Some(fault);
+        assert!(matches!(store.commit(candidate.clone()), Err(Error::Io(_))));
+        assert!(store.is_healthy());
+        assert_eq!(store.generation(), generation);
+        assert_eq!(store.state().unwrap().head(), head);
+    }
+    // The same candidate can be retried after the non-mutating failure is cleared.
+    store.commit(candidate).unwrap();
+    assert_eq!(store.generation(), generation + 1);
+    assert_eq!(store.state().unwrap().head(), next_head);
+    drop(store);
+    let store = open(&temp, &root, false).unwrap();
+    assert_eq!(store.state().unwrap().head(), next_head);
+}
+
+#[test]
+fn partial_write_requires_recovery_and_never_revives_old_authority() {
+    let temp = Temp::new();
+    let root = Identity::generate().unwrap();
+    let mut store = open(&temp, &root, true).unwrap();
+    let granted = propose(
+        store.state().unwrap(),
+        &root,
+        &root,
+        1,
+        [0; 32],
+        vec![],
+        Action::GrantCapability(GrantCapability {
+            subject: principal_id(&root.public()),
+            mask: MANAGE_MEMBERS,
+            scope: Scope::Network,
+            not_before: WALL,
+            expires: PERMANENT,
+        }),
+    )
+    .unwrap();
+    let grant = last_op(&granted);
+    store.commit(granted.clone()).unwrap();
+    let revoked = propose(
+        &granted,
+        &root,
+        &root,
+        2,
+        [0; 32],
+        vec![grant],
+        Action::RevokeCapability(RevokeCapability { grant }),
+    )
+    .unwrap();
+    // A short write leaves a torn target slot. The older slot is still complete, but
+    // resuming it would resurrect the capability that this candidate revoked.
+    store.fault = Some(Fault::WritePartial(HEADER + 16));
+    assert!(matches!(
+        store.commit(revoked),
+        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+    ));
+    assert!(!store.is_healthy());
+    assert!(matches!(
+        store.state(),
+        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+    ));
+    drop(store);
+    assert!(matches!(
+        open(&temp, &root, false),
+        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+    ));
+}
+
+#[test]
+fn failed_sync_after_a_complete_slot_reopens_the_durable_newest_state() {
+    let temp = Temp::new();
+    let root = Identity::generate().unwrap();
+    let mut store = open(&temp, &root, true).unwrap();
+    let first = propose(
+        store.state().unwrap(),
+        &root,
+        &root,
+        1,
+        [0; 32],
+        vec![],
+        add_member([9; 32]),
+    )
+    .unwrap();
+    store.commit(first).unwrap();
+    let candidate = second_candidate(&store, &root);
+    let head = candidate.head();
+    store.fault = Some(Fault::Sync);
+    assert!(matches!(
+        store.commit(candidate),
+        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+    ));
+    assert!(matches!(
+        store.ensure_healthy(),
+        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+    ));
+    drop(store);
+    // The complete pair is unambiguous, so a locked reopen resumes the newer state.
+    let store = open(&temp, &root, false).unwrap();
+    assert_eq!(store.state().unwrap().head(), head);
+}
+
+#[test]
+fn read_only_descriptor_failure_is_retryable_and_never_publishes() {
     let temp = Temp::new();
     let root = Identity::generate().unwrap();
     let member = [9; 32];
@@ -420,27 +576,15 @@ fn write_failure_poisons_and_never_publishes_the_candidate() {
     .unwrap();
     store.commit(first).unwrap();
     let head = store.state().unwrap().head();
-    // Replace only this owned test descriptor with a read-only one: write_all fails.
+    let generation = store.generation();
+    // Replace only this owned test descriptor with a read-only one: the first write
+    // fails before any byte reaches the inactive slot.
     store.file = File::open(temp.path()).unwrap();
-    let second = propose(
-        store.state().unwrap(),
-        &root,
-        &root,
-        2,
-        [0; 32],
-        vec![],
-        add_member([10; 32]),
-    )
-    .unwrap();
+    let second = second_candidate(&store, &root);
     assert!(store.commit(second).is_err());
-    assert!(matches!(
-        store.state(),
-        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
-    ));
-    assert!(matches!(
-        store.ensure_healthy(),
-        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
-    ));
+    assert!(store.is_healthy());
+    assert_eq!(store.generation(), generation);
+    assert_eq!(store.state().unwrap().head(), head);
     drop(store);
     let store = open(&temp, &root, false).unwrap();
     assert_eq!(store.state().unwrap().head(), head);
@@ -448,7 +592,7 @@ fn write_failure_poisons_and_never_publishes_the_candidate() {
 }
 
 #[test]
-fn invalid_candidate_neither_poisons_nor_advances_generation() {
+fn invalid_candidate_neither_changes_health_nor_advances_generation() {
     let temp = Temp::new();
     let root = Identity::generate().unwrap();
     let mut store = open(&temp, &root, true).unwrap();

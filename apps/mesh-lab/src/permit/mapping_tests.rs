@@ -74,7 +74,6 @@ fn mapping_json_is_strict_in_permit_and_every_subject() {
         ("protocols", json!(true)),
         ("upnp_http_ports", json!([])),
         ("upnp_http_ports", json!([0])),
-        ("upnp_http_ports", json!([47818])),
         ("upnp_http_ports", json!([49000, 49000])),
         ("upnp_http_ports", json!([1, 2, 3, 4, 5])),
         ("upnp_http_ports", json!(["49000"])),

@@ -16,6 +16,59 @@ const MAX_DEFERRED: usize = 8;
 const EGRESS_RETRY_MS: u64 = 100;
 // Local send evidence per (origin, next hop). A newer version of the same pair replaces the old.
 const MAX_SUBMISSIONS: usize = 32;
+// Local work is count-bounded; each entry is revalidated before any packet leaves.
+const MAX_REVERSE_CHECKS: usize = MAX_PEERS;
+const MAX_AUTH_RETRIES: usize = MAX_PEERS;
+
+/// The exact local/remote pair a Punch candidate is bound to. The local socket generation is part
+/// of the identity so a reused socket index can never inherit an old candidate's retry credit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidatePairKey {
+    local_socket: usize,
+    generation: u64,
+    remote_address: SocketAddr,
+}
+
+impl CandidatePairKey {
+    fn endpoint(self) -> Endpoint {
+        Endpoint {
+            tcp: false,
+            socket: self.local_socket,
+            address: self.remote_address,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalBinding {
+    generation: u64,
+    address: SocketAddr,
+}
+
+/// One deferred reverse check. It is only a local hint: every field is re-derived before sending.
+#[derive(Clone, Copy)]
+struct ReverseCheck {
+    peer: NodeId,
+    pair: CandidatePairKey,
+    transaction: [u8; 16],
+    deadline: u64,
+}
+
+/// A phase-3 proof is final; NeighborAuth setup is separate and may be retried independently.
+#[derive(Clone, Copy)]
+struct AuthRetry {
+    peer: NodeId,
+    pair: CandidatePairKey,
+    transaction: [u8; 16],
+    due: u64,
+    deadline: u64,
+}
+
+fn pair_is_live(bindings: &BTreeMap<usize, LocalBinding>, pair: &CandidatePairKey) -> bool {
+    bindings
+        .get(&pair.local_socket)
+        .is_some_and(|binding| binding.generation == pair.generation)
+}
 
 #[derive(Clone)]
 struct Round {
@@ -25,12 +78,12 @@ struct Round {
     deadline: u64,
     requests: u8,
     acknowledged: bool,
-    last_probe: Option<(Endpoint, u64)>,
+    last_probe: Option<(CandidatePairKey, u64)>,
     remote_final: bool,
     replies: u8,
-    sent: BTreeSet<Endpoint>,
-    proved: BTreeSet<Endpoint>,
-    responses: BTreeMap<Endpoint, u8>,
+    sent: BTreeSet<CandidatePairKey>,
+    proved: BTreeSet<CandidatePairKey>,
+    responses: BTreeMap<CandidatePairKey, u8>,
     tx: u32,
     rx: u32,
 }
@@ -38,6 +91,17 @@ struct Round {
 impl Round {
     fn both_ready(&self) -> bool {
         self.acknowledged && self.remote.is_some()
+    }
+
+    /// Retire only candidate state whose local socket generation disappeared. Round identity,
+    /// counters and deadlines stay untouched for every unaffected pair.
+    fn retire_candidates(&mut self, live: impl Fn(&CandidatePairKey) -> bool) {
+        self.sent.retain(&live);
+        self.proved.retain(&live);
+        self.responses.retain(|pair, _| live(pair));
+        if self.last_probe.is_some_and(|(pair, _)| !live(&pair)) {
+            self.last_probe = None;
+        }
     }
 }
 
@@ -105,14 +169,16 @@ struct Deferred {
 
 pub(super) struct Punches {
     generation: u64,
-    bindings: Vec<(u64, SocketAddr)>,
-    advertised: Vec<SocketAddr>,
+    bindings: BTreeMap<usize, LocalBinding>,
+    context_live: bool,
     rounds: BTreeMap<NodeId, Round>,
     announcement_rejections: VecDeque<PunchAnnouncementRejection>,
     direct_probe_events: VecDeque<DirectProbeEvent>,
     relay_punch_events: VecDeque<RelayPunchEvent>,
     deferred: VecDeque<Deferred>,
     submissions: VecDeque<Submission>,
+    reverse_checks: VecDeque<ReverseCheck>,
+    auth_retries: VecDeque<AuthRetry>,
     anchor: Option<Anchor>,
     #[cfg(test)]
     pub(super) immediate_last_probe: bool,
@@ -127,6 +193,9 @@ impl Punches {
         // A borrowed reference never outlives the submitted frame's own window.
         self.submissions
             .retain(|sent| sent.expires > wall && sent.deadline > now);
+        self.reverse_checks.retain(|check| check.deadline > now);
+        self.auth_retries
+            .retain(|retry| retry.due < retry.deadline && retry.deadline > now);
     }
     pub(super) fn waiting_punch_target(
         &self,
@@ -152,8 +221,84 @@ impl Punches {
                 .position(|peer| *peer == held.recipient)
         })
     }
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(super) fn peer_count(&self) -> usize {
         self.rounds.len()
+    }
+    fn pair_live(&self, pair: &CandidatePairKey) -> bool {
+        pair_is_live(&self.bindings, pair)
+    }
+    /// One authenticated, non-replayed phase 2 may ask for one reverse check on exactly the tuple
+    /// that reached us. A retransmission, an already-sent pair or an already-proved pair adds none.
+    fn defer_reverse_check(&mut self, peer: NodeId, pair: CandidatePairKey, now: u64) {
+        if !self.pair_live(&pair) {
+            return;
+        }
+        let Some(round) = self.rounds.get(&peer) else {
+            return;
+        };
+        let transaction = round.id;
+        if round.deadline <= now
+            || round.sent.contains(&pair)
+            || round.proved.contains(&pair)
+            || round.sent.len() >= 4
+        {
+            return;
+        }
+        if self.reverse_checks.iter().any(|check| {
+            check.peer == peer && check.pair == pair && check.transaction == transaction
+        }) {
+            return;
+        }
+        if self.reverse_checks.len() >= MAX_REVERSE_CHECKS {
+            self.reverse_checks.pop_front();
+        }
+        self.reverse_checks.push_back(ReverseCheck {
+            peer,
+            pair,
+            transaction,
+            deadline: round.deadline,
+        });
+    }
+    /// Proof is already committed when this runs; a later tick may retry only the setup.
+    fn defer_auth_retry(
+        &mut self,
+        peer: NodeId,
+        pair: CandidatePairKey,
+        transaction: [u8; 16],
+        now: u64,
+    ) {
+        if !self.pair_live(&pair) {
+            return;
+        }
+        let Some(round) = self.rounds.get(&peer) else {
+            return;
+        };
+        if round.id != transaction || round.deadline <= now || !round.proved.contains(&pair) {
+            return;
+        }
+        if self.auth_retries.iter().any(|retry| {
+            retry.peer == peer && retry.pair == pair && retry.transaction == transaction
+        }) {
+            return;
+        }
+        if self.auth_retries.len() >= MAX_AUTH_RETRIES {
+            self.auth_retries.pop_front();
+        }
+        let due = now.saturating_add(EGRESS_RETRY_MS);
+        if due < round.deadline {
+            self.auth_retries.push_back(AuthRetry {
+                peer,
+                pair,
+                transaction,
+                due,
+                deadline: round.deadline,
+            });
+        }
     }
     pub(super) fn remove(&mut self, peer: NodeId, own: NodeId) {
         if peer == own {
@@ -163,6 +308,8 @@ impl Punches {
             self.relay_punch_events.clear();
             self.deferred.clear();
             self.submissions.clear();
+            self.reverse_checks.clear();
+            self.auth_retries.clear();
             self.anchor = None;
         } else {
             self.rounds.remove(&peer);
@@ -174,6 +321,8 @@ impl Punches {
             });
             self.submissions
                 .retain(|sent| sent.origin != peer && sent.next != peer);
+            self.reverse_checks.retain(|check| check.peer != peer);
+            self.auth_retries.retain(|retry| retry.peer != peer);
         }
     }
 }
@@ -181,14 +330,16 @@ impl Default for Punches {
     fn default() -> Self {
         Self {
             generation: 1,
-            bindings: Vec::new(),
-            advertised: Vec::new(),
+            bindings: BTreeMap::new(),
+            context_live: true,
             rounds: BTreeMap::new(),
             announcement_rejections: VecDeque::new(),
             direct_probe_events: VecDeque::new(),
             relay_punch_events: VecDeque::new(),
             deferred: VecDeque::new(),
             submissions: VecDeque::new(),
+            reverse_checks: VecDeque::new(),
+            auth_retries: VecDeque::new(),
             anchor: None,
             #[cfg(test)]
             immediate_last_probe: false,
@@ -254,6 +405,15 @@ pub struct PunchCandidateStatus {
 }
 
 impl Node {
+    fn punch_pair(&self, endpoint: Endpoint) -> Option<CandidatePairKey> {
+        let socket = self.sockets.get(endpoint.socket)?;
+        Some(CandidatePairKey {
+            local_socket: endpoint.socket,
+            generation: socket.generation(),
+            remote_address: endpoint.address,
+        })
+    }
+
     pub(super) fn punch_relay(&self, peer: NodeId, now: u64) -> Option<NodeId> {
         let e = self.enrollment.as_ref()?;
         self.routes
@@ -340,23 +500,19 @@ impl Node {
         let bindings = self
             .sockets
             .iter()
-            .filter_map(|s| s.local_addr().ok().map(|a| (s.generation(), a)))
-            .collect::<Vec<_>>();
-        let mut advertised: Vec<_> = self
-            .bootstrap_observations(now)
-            .into_iter()
-            .map(|o| o.external_addr)
-            .collect();
-        advertised.extend(
-            self.stun_observations(now)
-                .into_iter()
-                .map(|o| o.external_addr),
-        );
-        if let Some(m) = self.local_mapping_fingerprint(now) {
-            advertised.push(SocketAddr::V4(m.external));
-        }
-        advertised.sort();
-        advertised.dedup();
+            .enumerate()
+            .filter_map(|(index, socket)| {
+                socket.local_addr().ok().map(|address| {
+                    (
+                        index,
+                        LocalBinding {
+                            generation: socket.generation(),
+                            address,
+                        },
+                    )
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
         let denied =
             self.check_native().is_err() || self.check_member_lease(self.id(), now, false).is_err();
         let invalid: BTreeSet<_> = self
@@ -372,21 +528,77 @@ impl Node {
                     .collect()
             })
             .unwrap_or_default();
+        let remote: BTreeMap<_, BTreeSet<_>> = self
+            .enrollment
+            .iter()
+            .flat_map(|e| {
+                let autonomy = &e.autonomy;
+                autonomy.punch.rounds.keys().filter_map(|peer| {
+                    autonomy.directory.current(peer, now).map(|(_, hints)| {
+                        (
+                            *peer,
+                            hints
+                                .iter()
+                                .filter(|hint| {
+                                    matches!(
+                                        hint.transport,
+                                        TransportKind::Udp4 | TransportKind::Udp6
+                                    ) && self.autonomy_udp_permitted(*peer, hint.address)
+                                })
+                                .map(|hint| hint.address)
+                                .collect(),
+                        )
+                    })
+                })
+            })
+            .collect();
+        let live = |peer: &NodeId, pair: &CandidatePairKey| {
+            pair_is_live(&bindings, pair)
+                && remote
+                    .get(peer)
+                    .is_some_and(|addrs| addrs.contains(&pair.remote_address))
+        };
         let Some(e) = self.enrollment.as_mut() else {
             return;
         };
         let p = &mut e.autonomy.punch;
-        if denied || p.bindings != bindings || p.advertised != advertised {
+        // Only a socket identity replacement (or a lost authorization context) is invalidating.
+        // Adding or withdrawing one local binding changes only that binding's candidate state.
+        let prior_generations: BTreeSet<_> = p
+            .bindings
+            .values()
+            .map(|binding| binding.generation)
+            .collect();
+        let replaced = p.bindings.iter().any(|(index, old)| {
+            bindings.get(index).is_some_and(|new| {
+                new.generation != old.generation && !prior_generations.contains(&new.generation)
+            })
+        });
+        let moved = p.bindings.iter().any(|(index, old)| {
+            bindings
+                .get(index)
+                .is_some_and(|new| new.generation == old.generation && new.address != old.address)
+        });
+        let invalidating = (denied && p.context_live)
+            || replaced
+            || moved
+            || (!p.bindings.is_empty() && bindings.is_empty());
+        p.context_live = !denied;
+        if invalidating {
             p.rounds.clear();
             p.deferred.clear();
             p.submissions.clear();
+            p.reverse_checks.clear();
+            p.auth_retries.clear();
             p.anchor = None;
             p.generation = p
                 .generation
                 .checked_add(1)
                 .expect("punch generation exhausted");
-            p.bindings = bindings;
-            p.advertised = advertised;
+        } else {
+            for (peer, round) in &mut p.rounds {
+                round.retire_candidates(|pair| live(peer, pair));
+            }
         }
         // Keep expired rounds as tombstones until Directory's local backoff grants another attempt.
         p.rounds
@@ -400,10 +612,18 @@ impl Node {
         });
         p.submissions
             .retain(|sent| now < sent.deadline && !invalid.contains(&sent.origin));
+        p.reverse_checks.retain(|check| {
+            now < check.deadline && !invalid.contains(&check.peer) && live(&check.peer, &check.pair)
+        });
+        p.auth_retries.retain(|retry| {
+            now < retry.deadline && !invalid.contains(&retry.peer) && live(&retry.peer, &retry.pair)
+        });
+        p.bindings = bindings;
         for r in p.rounds.values_mut().filter(|r| r.deadline <= now) {
             r.sent.clear();
             r.proved.clear();
             r.responses.clear();
+            r.last_probe = None;
         }
     }
 
@@ -481,11 +701,14 @@ impl Node {
             (r.id, request)
         };
         let endpoint = self.udp_endpoint(peer, address);
+        let pair = endpoint
+            .as_ref()
+            .ok()
+            .and_then(|endpoint| self.punch_pair(*endpoint));
         let r = &self.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         // Coordinate only a repeat already charged by Directory. The new request replaces the
         // ordinary final request, and can release the other side without counting received retries.
-        let last =
-            request && r.requests == 3 && endpoint.as_ref().is_ok_and(|ep| r.sent.contains(ep));
+        let last = request && r.requests == 3 && pair.is_some_and(|pair| r.sent.contains(&pair));
         let synchronize = last && r.both_ready();
         let wait = last && (!r.both_ready() || !r.remote_final);
         if request {
@@ -499,8 +722,11 @@ impl Node {
             }
         }
         let endpoint = endpoint?;
+        let pair = self
+            .punch_pair(endpoint)
+            .ok_or(Error::Invalid("NO_SOCKET"))?;
         let r = &self.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
-        if !r.sent.contains(&endpoint) && r.sent.len() >= 4 {
+        if !r.sent.contains(&pair) && r.sent.len() >= 4 {
             return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
         }
         #[cfg(test)]
@@ -522,7 +748,7 @@ impl Node {
                 .get_mut(&peer)
                 .unwrap()
                 .last_probe = Some((
-                endpoint,
+                pair,
                 if synchronize {
                     now.saturating_add(REPEAT_SYNC_WAIT_MS)
                 } else {
@@ -543,6 +769,22 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        let pair = self
+            .punch_pair(endpoint)
+            .ok_or(Error::Invalid("NO_SOCKET"))?;
+        {
+            let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
+            if !p.pair_live(&pair) {
+                return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+            }
+            let round = p
+                .rounds
+                .get(&peer)
+                .ok_or(Error::Invalid("PUNCH_CANCELLED"))?;
+            if !round.sent.contains(&pair) && round.sent.len() >= 4 {
+                return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
+            }
+        }
         self.reserve_discovery_tuple(peer, endpoint.address)?;
         let payload = self.punch_payload(peer, 2, id, wall, now, 1)?;
         let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(endpoint))?;
@@ -556,12 +798,198 @@ impl Node {
             .get_mut(&peer)
             .unwrap()
             .sent
-            .insert(endpoint);
+            .insert(pair);
         self.punch_count(peer, true);
         Ok(())
     }
 
+    /// Reverse checks run before ordinary last probes: they are the only probes allowed to use the
+    /// tuple that just proved inbound reachability, and still respect every existing local budget.
+    fn flush_reverse_checks(&mut self, wall: u64, now: u64) {
+        let due = {
+            let Some(e) = self.enrollment.as_mut() else {
+                return;
+            };
+            let p = &mut e.autonomy.punch;
+            if p.reverse_checks.is_empty() {
+                return;
+            }
+            let mut due = Vec::new();
+            for _ in 0..p.reverse_checks.len() {
+                let check = p.reverse_checks.pop_front().expect("initial queue length");
+                if check.deadline <= now || !p.pair_live(&check.pair) {
+                    continue;
+                }
+                let Some(round) = p.rounds.get(&check.peer) else {
+                    continue;
+                };
+                if round.id != check.transaction
+                    || round.deadline <= now
+                    || round.sent.contains(&check.pair)
+                    || round.proved.contains(&check.pair)
+                    || round.sent.len() >= 4
+                {
+                    continue;
+                }
+                if !round.both_ready() {
+                    p.reverse_checks.push_back(check);
+                    continue;
+                }
+                due.push(check);
+            }
+            due
+        };
+        for check in due {
+            if !self.punch_pair_permitted(check.peer, check.pair, wall, now) {
+                continue;
+            }
+            if self
+                .send_punch_probe(
+                    check.peer,
+                    check.pair.endpoint(),
+                    check.transaction,
+                    wall,
+                    now,
+                )
+                .is_err()
+            {
+                self.stats.control_errors += 1;
+            }
+        }
+    }
+
+    fn flush_auth_retries(&mut self, wall: u64, now: u64) {
+        let due = {
+            let Some(e) = self.enrollment.as_mut() else {
+                return;
+            };
+            let p = &mut e.autonomy.punch;
+            if p.auth_retries.is_empty() {
+                return;
+            }
+            let mut due = Vec::new();
+            for _ in 0..p.auth_retries.len() {
+                let retry = p.auth_retries.pop_front().expect("initial queue length");
+                if retry.deadline <= now || !p.pair_live(&retry.pair) {
+                    continue;
+                }
+                if retry.due > now {
+                    p.auth_retries.push_back(retry);
+                    continue;
+                }
+                let Some(round) = p.rounds.get(&retry.peer) else {
+                    continue;
+                };
+                if round.id != retry.transaction
+                    || round.deadline <= now
+                    || !round.proved.contains(&retry.pair)
+                {
+                    continue;
+                }
+                due.push(retry);
+            }
+            due
+        };
+        for retry in due {
+            if !self.punch_pair_permitted(retry.peer, retry.pair, wall, now) {
+                continue;
+            }
+            // A live tuple plus a completed epoch makes authentication redundant. A half-open
+            // attempt is also not duplicated; only the retryable setup itself is repeated.
+            let authenticated = self.neighbor_epoch(retry.peer).is_some()
+                && self
+                    .neighbors
+                    .get(&retry.peer)
+                    .and_then(|neighbor| {
+                        neighbor
+                            .validated
+                            .get(&(retry.pair.local_socket, retry.pair.remote_address))
+                    })
+                    .is_some_and(|until| *until > now);
+            let busy = self.handshakes.values().any(|handshake| {
+                handshake.peer == retry.peer && handshake.mode == Mode::NeighborAuth
+            });
+            if authenticated {
+                continue;
+            }
+            let started = (!busy).then(|| {
+                self.reserve_discovery_tuple(retry.peer, retry.pair.remote_address)
+                    .and_then(|_| {
+                        self.begin_handshake_at_active(
+                            retry.peer,
+                            Mode::NeighborAuth,
+                            wall,
+                            now,
+                            Some(retry.pair.remote_address),
+                            Some(retry.pair.local_socket),
+                        )
+                    })
+            });
+            if started.as_ref().is_some_and(Result::is_ok) {
+                continue;
+            }
+            if started.is_some() {
+                self.stats.control_errors += 1;
+            }
+            let due = now.saturating_add(EGRESS_RETRY_MS);
+            if due >= retry.deadline {
+                continue;
+            }
+            if let Some(e) = self.enrollment.as_mut() {
+                let retries = &mut e.autonomy.punch.auth_retries;
+                if retries.len() >= MAX_AUTH_RETRIES {
+                    retries.pop_front();
+                }
+                retries.push_back(AuthRetry { due, ..retry });
+            }
+        }
+    }
+
+    /// Every remote candidate fact is re-derived from the current signed directory and bindings.
+    fn punch_pair_permitted(
+        &self,
+        peer: NodeId,
+        pair: CandidatePairKey,
+        wall: u64,
+        now: u64,
+    ) -> bool {
+        if !self.require_hop_auth
+            || self.tcp_only
+            || self.punch_relay(peer, now).is_none()
+            || self.check_member_lease(peer, now, false).is_err()
+            || self.check_member_lease(self.id(), now, false).is_err()
+            || ![peer, self.id()]
+                .iter()
+                .all(|member| self.trust.member(member).is_ok_and(|m| m.data))
+            || self.check_discovery_management(peer, wall, now).is_err()
+            || !self.autonomy_udp_permitted(peer, pair.remote_address)
+            || self.punch_pair(pair.endpoint()) != Some(pair)
+        {
+            return false;
+        }
+        let Some(state) = self.enrollment.as_ref().map(|e| &e.autonomy) else {
+            return false;
+        };
+        if !state.punch.pair_live(&pair) {
+            return false;
+        }
+        state
+            .directory
+            .current(&peer, now)
+            .is_some_and(|(_, hints)| {
+                hints.iter().any(|hint| {
+                    hint.address == pair.remote_address
+                        && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
+                })
+            })
+            && self.sockets[pair.local_socket]
+                .local_addr()
+                .is_ok_and(|local| local.is_ipv6() == pair.remote_address.is_ipv6())
+    }
+
     pub(super) fn flush_last_probes(&mut self, wall: u64, now: u64) {
+        self.flush_reverse_checks(wall, now);
+        self.flush_auth_retries(wall, now);
         let Some(e) = self.enrollment.as_mut() else {
             return;
         };
@@ -571,7 +999,7 @@ impl Node {
             .rounds
             .iter_mut()
             .filter_map(|(&peer, r)| {
-                let (ep, repeat_until) = r.last_probe?;
+                let (pair, repeat_until) = r.last_probe?;
                 if r.deadline <= now || !r.proved.is_empty() {
                     r.last_probe = None;
                     return None;
@@ -580,10 +1008,10 @@ impl Node {
                     return None;
                 }
                 r.last_probe = None;
-                Some((peer, ep, r.id))
+                Some((peer, pair, r.id))
             })
             .collect();
-        for (peer, ep, id) in due {
+        for (peer, pair, id) in due {
             if !self.require_hop_auth
                 || self.tcp_only
                 || self.punch_relay(peer, now).is_none()
@@ -593,7 +1021,7 @@ impl Node {
                     .iter()
                     .all(|p| self.trust.member(p).is_ok_and(|m| m.data))
                 || self.check_discovery_management(peer, wall, now).is_err()
-                || !self.autonomy_udp_permitted(peer, ep.address)
+                || !self.autonomy_udp_permitted(peer, pair.remote_address)
                 || !self
                     .enrollment
                     .as_ref()
@@ -601,12 +1029,17 @@ impl Node {
                     .autonomy
                     .directory
                     .current(&peer, now)
-                    .is_some_and(|(_, hints)| hints.iter().any(|h| h.address == ep.address))
-                || self.udp_endpoint(peer, ep.address).ok() != Some(ep)
+                    .is_some_and(|(_, hints)| {
+                        hints.iter().any(|h| h.address == pair.remote_address)
+                    })
+                || self.udp_endpoint(peer, pair.remote_address).ok() != Some(pair.endpoint())
             {
                 continue;
             }
-            if self.send_punch_probe(peer, ep, id, wall, now).is_err() {
+            if self
+                .send_punch_probe(peer, pair.endpoint(), id, wall, now)
+                .is_err()
+            {
                 self.stats.control_errors += 1;
             }
         }
@@ -928,6 +1361,7 @@ impl Node {
         let bytes = Envelope::forward(raw)?;
         let target = self.udp_endpoint(expected, self.endpoint(expected, now, None)?)?;
         let packet = Datagram {
+            tcp: false,
             next: expected,
             address: target.address,
             socket: target.socket,
@@ -1178,6 +1612,7 @@ impl Node {
         };
         let frame = mesh_wire::envelope::SignedFrame::decode(bytes, mesh_core::control::UDP_MAX)?;
         let peer = mesh_core::identity::node_id(frame.origin_public);
+        let pair = self.punch_pair(endpoint);
         let p = &self
             .enrollment
             .as_ref()
@@ -1204,17 +1639,27 @@ impl Node {
             };
             return Err(Error::Invalid("PUNCH_UNSOLICITED"));
         }
-        if *phase == 3 && (r.id != *id || !r.sent.contains(&endpoint)) {
+        if *phase == 3 && (r.id != *id || pair.is_none_or(|pair| !r.sent.contains(&pair))) {
             *stage = "transaction";
             return Err(Error::Invalid("PUNCH_UNSOLICITED"));
         }
         *stage = "binding";
-        if !p.bindings.contains(&(
-            self.sockets[endpoint.socket].generation(),
-            self.sockets[endpoint.socket].local_addr()?,
-        )) {
+        let binding_ok = pair.is_some_and(|pair| {
+            self.sockets.get(pair.local_socket).is_some_and(|socket| {
+                socket.generation() == pair.generation
+                    && socket.local_addr().is_ok_and(|address| {
+                        p.bindings.get(&pair.local_socket)
+                            == Some(&LocalBinding {
+                                generation: pair.generation,
+                                address,
+                            })
+                    })
+            })
+        });
+        if !binding_ok {
             return Err(Error::Invalid("PUNCH_UNSOLICITED"));
         }
+        let pair = pair.expect("binding checked");
         *stage = "authorization";
         self.check_member_lease(peer, now, false)?;
         self.check_member_lease(self.id(), now, false)?;
@@ -1238,7 +1683,7 @@ impl Node {
             return Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"));
         }
         *stage = "resource";
-        if !r.sent.contains(&endpoint) && r.sent.len() >= 4 {
+        if !r.sent.contains(&pair) && r.sent.len() >= 4 {
             return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
         }
         // One peer's unvalidated probe cannot consume unbounded public-key work.
@@ -1246,34 +1691,48 @@ impl Node {
         self.stats.signature_checks += 1;
         *stage = "envelope";
         let envelope = Envelope::decode(bytes, &self.trust, wall)?;
-        *stage = "neighbor_budget";
-        if let Some(n) = self.neighbors.get_mut(&envelope.origin)
-            && (!n.input.take(bytes.len(), now) || !n.signatures.take(1, now))
-        {
-            return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
-        }
         *stage = "replay";
         if !self.replay.check(&envelope, bytes, wall)? {
             return Ok(());
         }
+        *stage = "neighbor_budget";
+        if let Some(n) = self.neighbors.get_mut(&envelope.origin)
+            && !n.signatures.take(1, now)
+        {
+            self.replay.forget(&envelope);
+            return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
+        }
+        if let Some(permit) = &self.native
+            && let Err(error) = permit.core().charge_control(1)
+        {
+            self.replay.forget(&envelope);
+            return Err(error);
+        }
         self.punch_count(peer, false);
         *stage = if *phase == 2 { "probe" } else { "response" };
         if *phase == 2 {
-            let r = self
-                .enrollment
-                .as_mut()
-                .unwrap()
-                .autonomy
-                .punch
-                .rounds
-                .get_mut(&peer)
-                .unwrap();
-            if (!r.responses.contains_key(&endpoint) && r.responses.len() >= 4)
-                || r.responses.get(&endpoint).copied().unwrap_or(0) >= 3
             {
-                return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
+                let r = self
+                    .enrollment
+                    .as_mut()
+                    .unwrap()
+                    .autonomy
+                    .punch
+                    .rounds
+                    .get_mut(&peer)
+                    .unwrap();
+                if (!r.responses.contains_key(&pair) && r.responses.len() >= 4)
+                    || r.responses.get(&pair).copied().unwrap_or(0) >= 3
+                {
+                    return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
+                }
+                *r.responses.entry(pair).or_default() += 1;
             }
-            *r.responses.entry(endpoint).or_default() += 1;
+            // The inbound tuple is authenticated and not a replay. Ask for at most one reverse
+            // phase-2 check on that exact pair; a later tick still revalidates every budget.
+            if let Some(e) = self.enrollment.as_mut() {
+                e.autonomy.punch.defer_reverse_check(peer, pair, now);
+            }
             // The response has one candidate, as does the request: no reflection amplification.
             let ack = self.punch_payload(peer, 3, *id, wall, now, 1)?;
             self.reserve_discovery_tuple(peer, endpoint.address)?;
@@ -1284,6 +1743,7 @@ impl Node {
             self.transmit(&packet, now)?;
             self.punch_count(peer, true);
         } else {
+            // The signed proof is final. It is committed before any retryable authentication setup.
             self.enrollment
                 .as_mut()
                 .unwrap()
@@ -1293,30 +1753,39 @@ impl Node {
                 .get_mut(&peer)
                 .unwrap()
                 .proved
-                .insert(endpoint);
+                .insert(pair);
             // Either side can get the only proof. Resolve crossed attempts in NeighborAuth.
             // Only a completed epoch plus this exact live tuple makes authentication redundant.
-            if !(self.neighbor_epoch(peer).is_some()
+            let redundant = self.neighbor_epoch(peer).is_some()
                 && self
                     .neighbors
                     .get(&peer)
-                    .and_then(|n| n.validated.get(&(endpoint.socket, endpoint.address)))
-                    .is_some_and(|until| *until > now))
-                && !self
-                    .handshakes
-                    .values()
-                    .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth)
-            {
-                self.reserve_discovery_tuple(peer, endpoint.address)?;
-                // The original chain remains the only authentication and installation authority.
-                self.begin_handshake_at_active(
-                    peer,
-                    Mode::NeighborAuth,
-                    wall,
-                    now,
-                    Some(endpoint.address),
-                    Some(endpoint.socket),
-                )?;
+                    .and_then(|n| n.validated.get(&(pair.local_socket, pair.remote_address)))
+                    .is_some_and(|until| *until > now);
+            let busy = self
+                .handshakes
+                .values()
+                .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth);
+            if !redundant && !busy {
+                let started = self
+                    .reserve_discovery_tuple(peer, pair.remote_address)
+                    .and_then(|_| {
+                        // The original chain remains the only authentication and installation
+                        // authority. A failure here never rolls back the proof above.
+                        self.begin_handshake_at_active(
+                            peer,
+                            Mode::NeighborAuth,
+                            wall,
+                            now,
+                            Some(pair.remote_address),
+                            Some(pair.local_socket),
+                        )
+                    });
+                if started.is_err()
+                    && let Some(e) = self.enrollment.as_mut()
+                {
+                    e.autonomy.punch.defer_auth_retry(peer, pair, *id, now);
+                }
             }
         }
         Ok(())
@@ -1607,14 +2076,15 @@ impl Node {
                     candidates: r
                         .sent
                         .iter()
-                        .filter_map(|endpoint| {
+                        .filter_map(|pair| {
                             self.sockets
-                                .get(endpoint.socket)
-                                .map(|socket| PunchCandidateStatus {
-                                    address: endpoint.address,
-                                    socket: endpoint.socket,
-                                    generation: socket.generation(),
-                                    proved: r.proved.contains(endpoint),
+                                .get(pair.local_socket)
+                                .filter(|socket| socket.generation() == pair.generation)
+                                .map(|_| PunchCandidateStatus {
+                                    address: pair.remote_address,
+                                    socket: pair.local_socket,
+                                    generation: pair.generation,
+                                    proved: r.proved.contains(pair),
                                 })
                         })
                         .collect(),
@@ -2252,6 +2722,7 @@ mod tests {
             deliver_record(sender, home);
         }
         let endpoint = Endpoint {
+            tcp: false,
             socket: 0,
             address: sender.sockets[0].local_addr().unwrap(),
         };
@@ -2275,6 +2746,7 @@ mod tests {
                 wall,
                 now,
                 Some(Endpoint {
+                    tcp: false,
                     socket: 0,
                     address: receiver.sockets[0].local_addr().unwrap(),
                 }),
@@ -2655,6 +3127,7 @@ mod tests {
             assert!(matches!(
                 node.punch_datagram(
                     Endpoint {
+                        tcp: false,
                         socket: 0,
                         address: "127.0.0.2:9".parse().unwrap(),
                     },
@@ -2666,6 +3139,7 @@ mod tests {
             ));
             assert_eq!(node.direct_probe_events().count(), 0);
             let endpoint = Endpoint {
+                tcp: false,
                 socket: 0,
                 address: offered,
             };
@@ -2716,6 +3190,7 @@ mod tests {
         assert!(matches!(
             node.punch_direct(
                 Endpoint {
+                    tcp: false,
                     socket: 0,
                     address: "127.0.0.2:9".parse().unwrap(),
                 },
@@ -2780,6 +3255,16 @@ mod tests {
             .sockets
             .push(crate::runtime::Io::new(socket));
         sites.lab.nodes[victim].sync_punches(now);
+        // Adding a local binding now preserves unrelated rounds. This test starts from a clean
+        // rendezvous so its signed-candidate rejection is the only thing under test.
+        sites.lab.nodes[victim]
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .autonomy
+            .punch
+            .rounds
+            .remove(&peer);
         sites.lab.nodes[victim]
             .enrollment
             .as_mut()
@@ -2867,6 +3352,7 @@ mod tests {
             .each_ref()
             .map(|raw| Envelope::decode(raw, &node.trust, wall).unwrap());
         let arrival = Endpoint {
+            tcp: false,
             socket: 0,
             address: node.endpoint(home, now, None).unwrap(),
         };
@@ -2980,6 +3466,7 @@ mod tests {
         assert!(matches!(
             node.punch_direct(
                 Endpoint {
+                    tcp: false,
                     socket: 0,
                     address: excluded,
                 },
@@ -3034,15 +3521,21 @@ mod tests {
         }));
     }
 
-    fn deliver_probe_ack(sites: &mut Sites, victim: usize, socket: usize) -> Endpoint {
+    fn probe_ack_frame(
+        sites: &mut Sites,
+        victim: usize,
+        socket: usize,
+    ) -> (Endpoint, CandidatePairKey, Vec<u8>, Payload) {
         let sender = 3 - victim;
         let peer = sites.lab.nodes[sender].id();
         let node = &sites.lab.nodes[victim];
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         let endpoint = Endpoint {
+            tcp: false,
             socket,
-            address: round.sent.iter().next().unwrap().address,
+            address: round.sent.iter().next().unwrap().remote_address,
         };
+        let pair = node.punch_pair(endpoint).expect("local socket");
         let (announcement, _) = node
             .enrollment
             .as_ref()
@@ -3080,11 +3573,18 @@ mod tests {
             .get_mut(&peer)
             .unwrap()
             .sent
-            .insert(endpoint);
+            .insert(pair);
+        (endpoint, pair, bytes, payload)
+    }
+
+    fn deliver_probe_ack(sites: &mut Sites, victim: usize, socket: usize) -> Endpoint {
+        let peer = sites.lab.nodes[3 - victim].id();
+        let (endpoint, pair, bytes, payload) = probe_ack_frame(sites, victim, socket);
+        let node = &mut sites.lab.nodes[victim];
         node.punch_direct(endpoint, &bytes, &payload, 1007, 7500, &mut "round")
             .unwrap();
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
-        assert!(round.proved.contains(&endpoint));
+        assert!(round.proved.contains(&pair));
         assert_eq!(node.neighbor_epoch(peer), None);
         endpoint
     }
@@ -3204,15 +3704,16 @@ mod tests {
             .map(|hint| (hint.address, hint.priority))
             .collect();
         // Only a tuple this round charged and the peer still announces passes the phase-3 guards.
-        let endpoint = round_sent
+        let pair = round_sent
             .iter()
             .copied()
             .find(|sent| {
                 announced
                     .iter()
-                    .any(|(address, _)| *address == sent.address)
+                    .any(|(address, _)| *address == sent.remote_address)
             })
             .expect("the probed tuple is announced");
+        let endpoint = pair.endpoint();
         let priority = announced
             .iter()
             .find(|(address, _)| *address == endpoint.address)
@@ -3306,7 +3807,7 @@ mod tests {
             .get_mut(&peer)
             .expect("captured round")
             .sent
-            .insert(endpoint);
+            .insert(pair);
         let sent = (
             node.stats.udp_sent_frames,
             node.stats.tcp_sent_frames,
@@ -3319,10 +3820,7 @@ mod tests {
         node.punch_direct(endpoint, &frames[0], &payload, wall, now, &mut "round")
             .unwrap();
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
-        assert!(
-            round.proved.contains(&endpoint),
-            "the ACK is still recorded"
-        );
+        assert!(round.proved.contains(&pair), "the ACK is still recorded");
         assert_eq!(round.rx, received + 1);
         let restarted = node
             .handshakes
@@ -3516,5 +4014,282 @@ mod tests {
                 .is_none()
         );
         assert!(!node.hop_preferred.contains_key(&peer));
+    }
+
+    #[test]
+    fn candidate_set_diff_retains_unaffected_round_and_generation() {
+        let mut sites = Sites::new();
+        sites.pump(0, 7500);
+        let victim = if sites.lab.nodes[1].id() < sites.lab.nodes[2].id() {
+            1
+        } else {
+            2
+        };
+        let peer = sites.lab.nodes[3 - victim].id();
+        let node = &mut sites.lab.nodes[victim];
+        let now = 7500;
+        node.sync_punches(now);
+        let (generation, id, deadline, tx, rx, pair) = {
+            let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
+            let round = &p.rounds[&peer];
+            (
+                p.generation,
+                round.id,
+                round.deadline,
+                round.tx,
+                round.rx,
+                *round
+                    .sent
+                    .iter()
+                    .next()
+                    .expect("the fixture charged one candidate"),
+            )
+        };
+        let unchanged = |node: &crate::Node| {
+            let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
+            let round = &p.rounds[&peer];
+            assert_eq!(p.generation, generation);
+            assert_eq!(
+                (round.id, round.deadline, round.tx, round.rx),
+                (id, deadline, tx, rx)
+            );
+        };
+
+        // A candidate on a newly added binding is independent of the existing pair.
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        node.sockets.push(crate::runtime::Io::new(socket));
+        let extra_endpoint = Endpoint {
+            tcp: false,
+            socket: 1,
+            address: pair.remote_address,
+        };
+        let extra = node.punch_pair(extra_endpoint).unwrap();
+        {
+            let round = node
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .get_mut(&peer)
+                .unwrap();
+            round.sent.insert(extra);
+            round.proved.insert(extra);
+            round.responses.insert(extra, 1);
+        }
+        node.sync_punches(now + 2);
+        unchanged(node);
+        {
+            let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+            assert!(round.sent.contains(&pair));
+            assert!(round.sent.contains(&extra));
+            assert!(round.proved.contains(&extra));
+            assert!(round.responses.contains_key(&extra));
+        }
+
+        // Withdrawing that binding retires only its candidate, never the round or its counters.
+        node.sockets.pop();
+        node.sync_punches(now + 3);
+        unchanged(node);
+        {
+            let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+            assert!(round.sent.contains(&pair));
+            assert!(!round.sent.contains(&extra));
+            assert!(!round.proved.contains(&extra));
+            assert!(!round.responses.contains_key(&extra));
+        }
+        node.enrollment
+            .as_mut()
+            .unwrap()
+            .autonomy
+            .directory
+            .remove(&peer);
+        node.sync_punches(now + 4);
+        unchanged(node);
+        assert!(
+            node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer]
+                .sent
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn authenticated_phase_two_enqueues_one_deduplicated_reverse_check() {
+        let mut sites = Sites::new();
+        sites.pump(0, 7500);
+        let victim = if sites.lab.nodes[1].id() < sites.lab.nodes[2].id() {
+            1
+        } else {
+            2
+        };
+        let sender = 3 - victim;
+        let peer = sites.lab.nodes[sender].id();
+        let local = sites.lab.nodes[victim].id();
+        let (wall, now) = (1007, 7500);
+        let (id, generation, announcement, entries, endpoint) = {
+            let node = &sites.lab.nodes[sender];
+            let state = &node.enrollment.as_ref().unwrap().autonomy;
+            let transaction = state.punch.rounds[&local].id;
+            let (announcement, entries) = node.punch_entries(wall, now).unwrap();
+            let Candidate {
+                family, port, ip, ..
+            } = entries[0];
+            let address = crate::socket_address(family, port, ip).unwrap();
+            (
+                transaction,
+                state.punch.generation,
+                announcement,
+                entries,
+                Endpoint {
+                    tcp: false,
+                    socket: 0,
+                    address,
+                },
+            )
+        };
+        let payload = Payload::Punch {
+            id,
+            generation,
+            announcement,
+            expires: wall + 20,
+            phase: 2,
+            entries,
+        };
+        // Two independently signed frames with the same semantic payload simulate retransmission
+        // past replay de-duplication; only the first may enqueue the reverse check.
+        let frames: [Vec<u8>; 2] = std::array::from_fn(|_| {
+            ControlSender::default()
+                .encode(
+                    &sites.lab.nodes[sender].identity,
+                    sites.lab.nodes[victim].trust.network,
+                    local,
+                    &payload,
+                    wall,
+                )
+                .unwrap()
+        });
+        let node = &mut sites.lab.nodes[victim];
+        let pair = node.punch_pair(endpoint).unwrap();
+        {
+            let round = node
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .get_mut(&peer)
+                .unwrap();
+            round.sent.clear();
+            round.proved.clear();
+            round.responses.clear();
+            round.last_probe = None;
+            round.remote = Some((id, generation));
+            round.acknowledged = true;
+        }
+        assert!(matches!(
+            node.punch_datagram(endpoint, &frames[0], wall, now),
+            Some(Ok(()))
+        ));
+        {
+            let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
+            assert_eq!(p.reverse_checks.len(), 1);
+            let check = p.reverse_checks.front().unwrap();
+            assert_eq!(
+                (check.peer, check.pair, check.transaction),
+                (peer, pair, p.rounds[&peer].id)
+            );
+            assert!(p.rounds[&peer].sent.is_empty());
+        }
+        assert!(matches!(
+            node.punch_datagram(endpoint, &frames[1], wall, now),
+            Some(Ok(()))
+        ));
+        assert_eq!(
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .reverse_checks
+                .len(),
+            1
+        );
+        let before = {
+            let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+            round.tx
+        };
+        // Reverse checks are flushed before ordinary last probes and stay inside the round budget.
+        node.flush_last_probes(wall, now + 1);
+        {
+            let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
+            assert!(p.reverse_checks.is_empty());
+            let round = &p.rounds[&peer];
+            assert_eq!(round.sent.len(), 1);
+            assert!(round.sent.contains(&pair));
+            assert_eq!(round.tx, before + 1);
+        }
+        node.flush_last_probes(wall, now + 2);
+        assert_eq!(
+            node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer].tx,
+            before + 1,
+            "one reverse check is never replenished"
+        );
+    }
+
+    #[test]
+    fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
+        let mut sites = Sites::new();
+        sites.pump(0, 7500);
+        let victim = if sites.lab.nodes[1].id() < sites.lab.nodes[2].id() {
+            1
+        } else {
+            2
+        };
+        let peer = sites.lab.nodes[3 - victim].id();
+        let (endpoint, pair, bytes, payload) = probe_ack_frame(&mut sites, victim, 0);
+        let node = &mut sites.lab.nodes[victim];
+        node.enrollment
+            .as_mut()
+            .unwrap()
+            .autonomy
+            .punch
+            .rounds
+            .get_mut(&peer)
+            .unwrap()
+            .last_probe = None;
+        let limit = node.limits.handshakes;
+        node.limits.handshakes = 0;
+        let tx = node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer].tx;
+        node.punch_direct(endpoint, &bytes, &payload, 1007, 7500, &mut "round")
+            .expect("proof must commit even when NeighborAuth setup is temporarily refused");
+        {
+            let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
+            let round = &p.rounds[&peer];
+            assert!(round.proved.contains(&pair));
+            assert_eq!(round.tx, tx);
+            assert_eq!(p.auth_retries.len(), 1);
+            assert_eq!(p.auth_retries.front().unwrap().pair, pair);
+        }
+        assert!(node.handshakes.is_empty());
+        node.limits.handshakes = limit;
+        node.flush_last_probes(1007, 7500 + EGRESS_RETRY_MS);
+        assert!(
+            node.handshakes
+                .values()
+                .any(|handshake| handshake.peer == peer && handshake.mode == Mode::NeighborAuth),
+            "the separated setup is retried on a later tick"
+        );
+        assert!(
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .auth_retries
+                .is_empty()
+        );
     }
 }

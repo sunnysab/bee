@@ -5,13 +5,13 @@ use super::{
     DiscoverySecret,
     dht::DhtBackend,
     discovery::{
-        Admission, Attempt, Config, HINT_TTL_MS, MAX_CONTAINER, MAX_POLL_HINTS, MAX_POLL_SEEDS,
-        MAX_PREFIXES, PREFIX_LIMIT, Snapshot, batch_valid, managed_policy_allows, own_tuple,
-        policy_allows,
+        ATTEMPT_RETENTION_MS, Admission, Attempt, Config, HINT_TTL_MS, MAX_CONTAINER,
+        MAX_POLL_HINTS, MAX_POLL_SEEDS, MAX_PREFIXES, PREFIX_RETENTION_MS, Prefix, Snapshot,
+        batch_valid, managed_policy_allows, own_tuple, policy_allows,
     },
 };
 use crate::{
-    Bucket, Node, REBIND_MAX_ENDPOINTS,
+    Node, REBIND_MAX_ENDPOINTS,
     experiment::{WALL, ipv4, path, pump, session},
 };
 use mainline::Testnet;
@@ -474,9 +474,7 @@ fn a_full_container_and_a_full_prefix_table_refuse_new_entries_only() {
     // The prefix table is the only remaining bound for this half of the case.
     admission.attempts.clear();
     for index in 0..MAX_PREFIXES as u8 {
-        admission
-            .prefixes
-            .insert([11, index, 0], Bucket::new(PREFIX_LIMIT, PREFIX_LIMIT));
+        admission.prefixes.insert([11, index, 0], Prefix::new(0));
     }
     // A prefix the table never saw is refused instead of evicting a live bucket.
     let fresh = snapshot(2, 4, &["12.0.0.1:1"]);
@@ -484,6 +482,228 @@ fn a_full_container_and_a_full_prefix_table_refuse_new_entries_only() {
     // A remembered prefix is still usable.
     let known = snapshot(3, 4, &["11.5.0.1:1"]);
     assert_eq!(admission.poll(&known, &seeds, 4, 2_000).len(), 1);
+}
+
+#[test]
+fn stale_attempts_and_prefixes_are_swept_but_active_pairs_survive() {
+    let seed = [0x51u8; 32];
+    let mut admission = Admission::new();
+    let stale: SocketAddrV4 = "10.10.0.1:4000".parse().expect("v4");
+    let inflight: SocketAddrV4 = "10.11.0.1:4000".parse().expect("v4");
+    let authenticated: SocketAddrV4 = "10.12.0.1:4000".parse().expect("v4");
+    let backoff: SocketAddrV4 = "10.13.0.1:4000".parse().expect("v4");
+    let idle_prefix = [10, 14, 0];
+    admission.attempts.insert(
+        (seed, stale),
+        Attempt {
+            count: 3,
+            ..Attempt::default()
+        },
+    );
+    admission.attempts.insert(
+        (seed, inflight),
+        Attempt {
+            count: 1,
+            inflight: Some(([1; 16], 1)),
+            ..Attempt::default()
+        },
+    );
+    admission.attempts.insert(
+        (seed, authenticated),
+        Attempt {
+            count: 1,
+            authenticated: Some((1, 0, [2; 16], ATTEMPT_RETENTION_MS + 20_000)),
+            ..Attempt::default()
+        },
+    );
+    admission.attempts.insert(
+        (seed, backoff),
+        Attempt {
+            count: 1,
+            failure: Some((1, ATTEMPT_RETENTION_MS + 1_000)),
+            ..Attempt::default()
+        },
+    );
+    for address in [stale, inflight, authenticated, backoff] {
+        let octets = address.ip().octets();
+        admission
+            .prefixes
+            .insert([octets[0], octets[1], octets[2]], Prefix::new(0));
+    }
+    admission.prefixes.insert(idle_prefix, Prefix::new(0));
+
+    let now = ATTEMPT_RETENTION_MS.max(PREFIX_RETENTION_MS) + 1;
+    admission.sweep(now);
+    assert!(!admission.attempts.contains_key(&(seed, stale)));
+    assert!(!admission.prefixes.contains_key(&[10, 10, 0]));
+    assert!(!admission.prefixes.contains_key(&idle_prefix));
+    // A live dial, an unexpired authentication and a pending backoff are not age-swept, and a
+    // prefix with a retained attempt is kept even when its own last-use stamp is old.
+    for address in [inflight, authenticated, backoff] {
+        let octets = address.ip().octets();
+        assert!(admission.attempts.contains_key(&(seed, address)));
+        assert!(
+            admission
+                .prefixes
+                .contains_key(&[octets[0], octets[1], octets[2]])
+        );
+    }
+    assert_eq!(admission.attempts.len(), 3);
+    assert_eq!(admission.prefixes.len(), 3);
+
+    // Once each protected pair really ends, the same bounded sweep releases it.
+    admission
+        .attempts
+        .get_mut(&(seed, inflight))
+        .unwrap()
+        .inflight = None;
+    admission
+        .attempts
+        .get_mut(&(seed, authenticated))
+        .unwrap()
+        .authenticated = Some((1, 0, [2; 16], ATTEMPT_RETENTION_MS + 2));
+    admission
+        .attempts
+        .get_mut(&(seed, backoff))
+        .unwrap()
+        .failure = Some((1, ATTEMPT_RETENTION_MS + 2));
+    admission.sweep(ATTEMPT_RETENTION_MS + 3);
+    assert!(admission.attempts.is_empty());
+    assert!(admission.prefixes.is_empty());
+}
+
+#[test]
+fn a_regressed_clock_cannot_shorten_or_refresh_a_record() {
+    let first_seed = [0x52u8; 32];
+    let second_seed = [0x53u8; 32];
+    let address: SocketAddrV4 = "10.20.0.1:4000".parse().expect("v4");
+    let batch = snapshot(1, 1, &["10.20.0.1:4000"]);
+    let mut admission = Admission::new();
+    assert_eq!(admission.poll(&batch, &[first_seed], 1, 50_000).len(), 1);
+    let id = [7u8; 16];
+    admission.started(first_seed, address, id, 1);
+    // A regressed feedback sample must not pull the retention stamp back to 1_000.
+    admission.finished(first_seed, address, id, 1, false, 1_000);
+    assert_eq!(admission.attempts[&(first_seed, address)].last, 50_000);
+    admission.sweep(50_000 + ATTEMPT_RETENTION_MS - 1);
+    assert!(admission.attempts.contains_key(&(first_seed, address)));
+    admission.sweep(50_000 + ATTEMPT_RETENTION_MS);
+    assert!(!admission.attempts.contains_key(&(first_seed, address)));
+
+    // A new sequence first seen through a regressed clock keeps the high observation as the TTL
+    // origin, so the batch expires on the monotonic budget rather than on the lower sample.
+    let mut ticks = Admission::new();
+    assert_eq!(ticks.poll(&batch, &[first_seed], 1, 50_000).len(), 1);
+    let replayed = snapshot(2, 1, &["10.20.0.1:4000"]);
+    assert_eq!(ticks.poll(&replayed, &[second_seed], 1, 1_000).len(), 1);
+    assert_eq!(ticks.received_at, 50_000);
+    let continued = snapshot(3, 1, &["10.20.0.1:4000"]);
+    assert_eq!(ticks.poll(&continued, &[second_seed], 1, 79_999).len(), 1);
+    assert!(ticks.poll(&continued, &[second_seed], 1, 80_000).is_empty());
+}
+
+#[test]
+fn a_transient_local_refusal_refunds_its_reserved_attempt_and_slot() {
+    let seed = [0x54u8; 32];
+    let address: SocketAddrV4 = "10.30.0.1:4000".parse().expect("v4");
+    let prefix = [10, 30, 0];
+    let mut admission = Admission::new();
+    let batch = snapshot(1, 1, &["10.30.0.1:4000"]);
+    assert_eq!(admission.poll(&batch, &[seed], 1, 0), vec![(seed, address)]);
+    assert_eq!(admission.attempts[&(seed, address)].count, 1);
+    assert!(admission.prefixes.contains_key(&prefix));
+
+    // `started` only associates the dial; it never spends a second attempt. A live dial is not
+    // refunded even when a local refusal is reported for the same pair.
+    let id = [9u8; 16];
+    admission.started(seed, address, id, 1);
+    admission.refund(seed, address, 0);
+    let live = admission.attempts[&(seed, address)];
+    assert_eq!(live.count, 1);
+    assert_eq!(live.inflight, Some((id, 1)));
+    admission.finished(seed, address, id, 1, false, 0);
+
+    // The next reservation was refused before any dial started, so both bounded records go away.
+    admission.refund(seed, address, 0);
+    assert!(admission.attempts.is_empty());
+    assert!(admission.prefixes.is_empty());
+    // The ordinary seed cooldown remains, then the same pair gets a genuinely fresh attempt.
+    assert!(
+        admission
+            .poll(&snapshot(2, 1, &["10.30.0.1:4000"]), &[seed], 1, 1_999)
+            .is_empty()
+    );
+    assert_eq!(
+        admission
+            .poll(&snapshot(3, 1, &["10.30.0.1:4000"]), &[seed], 1, 2_000)
+            .len(),
+        1
+    );
+    assert_eq!(admission.attempts[&(seed, address)].count, 1);
+}
+
+#[test]
+fn stale_tables_sweep_back_to_their_hard_capacity_and_live_records_hold_the_cap() {
+    let seed = [0x55u8; 32];
+    let mut admission = Admission::new();
+    let mut addresses = Vec::new();
+    for index in 0..MAX_CONTAINER {
+        let address: SocketAddrV4 = format!(
+            "10.{}.1.{}:1",
+            40 + (index % MAX_PREFIXES) as u8,
+            index / MAX_PREFIXES + 1
+        )
+        .parse()
+        .expect("v4");
+        addresses.push(address);
+        let attempt = if index == 0 {
+            Attempt {
+                count: 1,
+                inflight: Some(([3; 16], 8)),
+                ..Attempt::default()
+            }
+        } else {
+            Attempt {
+                count: 1,
+                ..Attempt::default()
+            }
+        };
+        admission.attempts.insert((seed, address), attempt);
+    }
+    for address in &addresses {
+        let octets = address.ip().octets();
+        admission
+            .prefixes
+            .insert([octets[0], octets[1], octets[2]], Prefix::new(0));
+    }
+    assert_eq!(admission.attempts.len(), MAX_CONTAINER);
+    assert_eq!(admission.prefixes.len(), MAX_PREFIXES);
+
+    // Before retention both tables are genuinely full: the new prefix and pair are refused and no
+    // bound is exceeded by the refusal path.
+    let fresh = snapshot(1, 8, &["10.99.0.1:1"]);
+    assert!(
+        admission
+            .poll(&fresh, &[seed], 8, ATTEMPT_RETENTION_MS - 1)
+            .is_empty()
+    );
+    assert_eq!(admission.attempts.len(), MAX_CONTAINER);
+    assert_eq!(admission.prefixes.len(), MAX_PREFIXES);
+
+    // The next poll sweeps first: only the 63 stale records and their now-unused prefixes go, the
+    // live record keeps its slot, and the freed capacity admits exactly one new pair.
+    let recovered = snapshot(2, 8, &["10.99.0.1:1"]);
+    assert_eq!(
+        admission
+            .poll(&recovered, &[seed], 8, ATTEMPT_RETENTION_MS + 1)
+            .len(),
+        1
+    );
+    assert_eq!(admission.attempts.len(), 2);
+    assert_eq!(admission.prefixes.len(), 2);
+    assert!(admission.attempts.contains_key(&(seed, addresses[0])));
+    assert!(admission.attempts.len() <= MAX_CONTAINER);
+    assert!(admission.prefixes.len() <= MAX_PREFIXES);
 }
 
 #[test]

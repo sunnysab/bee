@@ -1,16 +1,18 @@
 //! Signed Guest-only CONTROL over a bounded reliable carrier, never member admission.
 use crate::{
     Error, NetworkId, NodeId, PathId, Result,
-    control::Envelope,
+    control::{Envelope, FUTURE_ISSUE_SKEW_SECS},
     identity::{Identity, node_id},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use mesh_wire::{
+    DATA_FRAME_MAX,
     control::Payload,
-    envelope::{BODY_MIN, HEADER_LEN, SignedFrame},
+    envelope::{CONTROL_OVERHEAD, HEADER_LEN, SignedFrame},
     guest::Admission,
 };
-pub const FRAME_MAX: usize = 1472;
+/// Whole signed frame limit for the Guest reliable carrier.
+pub const FRAME_MAX: usize = DATA_FRAME_MAX;
 fn allowed(payload: &Payload) -> bool {
     match payload {
         Payload::Signal { ticket: None, .. }
@@ -26,7 +28,9 @@ fn allowed(payload: &Payload) -> bool {
         | Payload::Error { .. } => true,
         Payload::Refresh { lease: 5, .. } => true,
         Payload::Request(request) => {
-            request.hops.len() == 2 && request.policy_hint == 0 && request.frame_budget == 1472
+            request.hops.len() == 2
+                && request.policy_hint == 0
+                && request.frame_budget == DATA_FRAME_MAX as u16
         }
         Payload::Offer {
             ingress: mesh_wire::control::IngressMode::HopAuth { .. },
@@ -61,7 +65,7 @@ pub fn encode(
     }
     let body = match (payload, admission) {
         (Payload::Signal { step: 1, .. }, Some(admission)) => {
-            mesh_wire::guest::encode_signal(payload, admission)?
+            mesh_wire::guest::encode_signal_with_limit(payload, admission, FRAME_MAX)?
         }
         (Payload::Signal { step: 1, .. }, None) => {
             return Err(Error::Invalid("GUEST_ADMISSION_REQUIRED"));
@@ -69,14 +73,14 @@ pub fn encode(
         (_, None) => payload.encode()?,
         _ => return Err(Error::Invalid("GUEST_ADMISSION_PLACEMENT")),
     };
-    let len = BODY_MIN + body.len();
-    if HEADER_LEN + len > FRAME_MAX {
+    let len = CONTROL_OVERHEAD + body.len();
+    if len > FRAME_MAX {
         return Err(Error::Invalid("GUEST_CONTROL_TOO_LARGE"));
     }
     let header = mesh_wire::envelope::Header {
         message_type: payload.code(),
         hop_limit: 1,
-        body_len: len as u16,
+        body_len: (len - HEADER_LEN) as u16,
         message_id: message,
     }
     .encode()?;
@@ -95,6 +99,44 @@ pub fn encode(
     out.extend(identity.sign(&input));
     Ok(out)
 }
+pub struct VerifiedInitial {
+    pub(crate) network: NetworkId,
+    pub(crate) envelope: Envelope,
+    pub(crate) admission: Admission,
+    pub(crate) frame: Vec<u8>,
+}
+
+impl VerifiedInitial {
+    pub fn admission(&self) -> &Admission {
+        &self.admission
+    }
+}
+
+/// Verify the signed initial once, binding it to the bytes the link will replay-check.
+pub fn verify_initial(
+    frame: &[u8],
+    network: NetworkId,
+    expected_public: [u8; 32],
+    recipient: NodeId,
+    wall: u64,
+    before_verify: impl FnOnce() -> Result<()>,
+) -> Result<VerifiedInitial> {
+    let (envelope, admission) = decode_if(
+        frame,
+        network,
+        expected_public,
+        recipient,
+        wall,
+        before_verify,
+    )?;
+    Ok(VerifiedInitial {
+        network,
+        envelope,
+        admission: admission.ok_or(Error::Invalid("GUEST_ADMISSION_REQUIRED"))?,
+        frame: frame.to_vec(),
+    })
+}
+
 /// `expected_public` comes from verified Grant or a fixed-root Member proof, never a peer hint.
 /// The host applies Cookie, source/prefix/signature budgets before this expensive operation.
 pub fn decode(
@@ -103,6 +145,18 @@ pub fn decode(
     expected_public: [u8; 32],
     recipient: NodeId,
     wall: u64,
+) -> Result<(Envelope, Option<Admission>)> {
+    decode_if(frame, network, expected_public, recipient, wall, || Ok(()))
+}
+
+/// Charge work immediately before checking a structurally eligible signature.
+pub fn decode_if(
+    frame: &[u8],
+    network: NetworkId,
+    expected_public: [u8; 32],
+    recipient: NodeId,
+    wall: u64,
+    before_verify: impl FnOnce() -> Result<()>,
 ) -> Result<(Envelope, Option<Admission>)> {
     let parsed = SignedFrame::decode(frame, FRAME_MAX)?;
     if *parsed.network != network
@@ -116,22 +170,24 @@ pub fn decode(
     }
     if parsed.sequence == 0
         || parsed.expires <= wall
-        || parsed.issued > wall.saturating_add(300)
+        || parsed.issued > wall.saturating_add(FUTURE_ISSUE_SKEW_SECS)
         || parsed.expires <= parsed.issued
         || parsed.expires - parsed.issued > 300
     {
         return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
     }
-    VerifyingKey::from_bytes(&expected_public)
-        .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?
-        .verify_strict(
-            &parsed.signature_input(),
-            &Signature::from_bytes(parsed.signature),
-        )
-        .map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+    let key =
+        VerifyingKey::from_bytes(&expected_public).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+    before_verify()?;
+    key.verify_strict(
+        &parsed.signature_input(),
+        &Signature::from_bytes(parsed.signature),
+    )
+    .map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
     let (payload, admission) =
         if parsed.header.message_type == 1 && parsed.payload.get(16) == Some(&1) {
-            let (payload, admission) = mesh_wire::guest::decode_signal(parsed.payload)?;
+            let (payload, admission) =
+                mesh_wire::guest::decode_signal_with_limit(parsed.payload, FRAME_MAX)?;
             (payload, Some(admission))
         } else {
             (
@@ -197,6 +253,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wire.len(), 1252);
+        assert_eq!(FRAME_MAX, mesh_wire::DATA_FRAME_MAX);
+        assert!(wire.len() > mesh_wire::envelope::UDP_MAX);
+        assert!(wire.len() <= DATA_FRAME_MAX);
+        let mut oversized = wire.clone();
+        oversized.resize(DATA_FRAME_MAX + 1, 0);
+        assert!(decode(&oversized, network, guest.public(), member.id(), 100).is_err());
         let (envelope, decoded) = decode(&wire, network, guest.public(), member.id(), 100).unwrap();
         assert_eq!(decoded, Some(admission));
         assert_eq!(envelope.payload, signal);

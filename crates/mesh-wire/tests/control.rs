@@ -11,7 +11,7 @@ fn request() -> Request {
         hops: vec![[3; 32], [5; 32], [4; 32]],
         lease: 60,
         policy_hint: 0,
-        frame_budget: 1200,
+        frame_budget: mesh_wire::DATA_FRAME_MIN as u16,
     }
 }
 
@@ -153,8 +153,17 @@ fn samples() -> Vec<Payload> {
 #[test]
 fn management_is_bounded_unicast_without_automatic_ack_or_extensions() {
     use mesh_wire::control::{MANAGEMENT_MESSAGE_MAX, MANAGEMENT_PAYLOAD_MAX};
-    use mesh_wire::envelope::{BODY_MIN, HEADER_LEN, Header, SignedFrame, UDP_MAX};
+    use mesh_wire::envelope::{
+        BODY_MIN, CONTROL_OVERHEAD, HEADER_LEN, Header, STREAM_PAYLOAD_MAX, SignedFrame, UDP_MAX,
+        UDP_PAYLOAD_MAX,
+    };
 
+    assert_eq!(CONTROL_OVERHEAD, HEADER_LEN + BODY_MIN);
+    assert_eq!(UDP_PAYLOAD_MAX, UDP_MAX - CONTROL_OVERHEAD);
+    assert_eq!(UDP_PAYLOAD_MAX, 989);
+    assert_eq!(STREAM_PAYLOAD_MAX, 65_324);
+    assert_eq!(MANAGEMENT_PAYLOAD_MAX, UDP_PAYLOAD_MAX);
+    assert_eq!(MANAGEMENT_MESSAGE_MAX, MANAGEMENT_PAYLOAD_MAX - 4);
     let payload = Payload::Management {
         message: vec![7; MANAGEMENT_MESSAGE_MAX],
     };
@@ -668,6 +677,14 @@ fn candidate_bounds() {
     let bytes = sixteen.encode().unwrap();
     assert_eq!(Payload::decode(0x03, &bytes), Ok(sixteen));
 
+    // IDs are unique and nonzero, but they need not be sorted.
+    let unsorted = Payload::Candidate {
+        batch: 1,
+        entries: vec![candidate(3), candidate(1), candidate(2)],
+    };
+    let bytes = unsorted.encode().unwrap();
+    assert_eq!(Payload::decode(0x03, &bytes), Ok(unsorted));
+
     for bad in [
         Payload::Candidate {
             batch: 1,
@@ -676,10 +693,6 @@ fn candidate_bounds() {
         Payload::Candidate {
             batch: 1,
             entries: (1..=17).map(candidate).collect(),
-        },
-        Payload::Candidate {
-            batch: 1,
-            entries: vec![candidate(2), candidate(1)],
         },
         Payload::Candidate {
             batch: 1,
@@ -1246,12 +1259,19 @@ fn capability_and_budget_tlvs_are_signed_payload_facts_not_fixed_fields() {
     assert_eq!(&bytes[66..], &[0, 9, 0x80, 4, 0, 5, 1, 0xff, 0xff, 5, 0xc0]);
     assert_eq!(Payload::decode(2, &bytes).unwrap(), ready);
     let mut r = request();
-    r.frame_budget = 1452;
+    r.frame_budget = mesh_wire::DATA_FRAME_MAX as u16;
     let p = Payload::Request(r.clone());
     let bytes = p.encode().unwrap();
-    assert_eq!(&bytes[bytes.len() - 8..], &[0, 6, 0x80, 5, 0, 2, 5, 0xac]);
+    let mut expected = vec![0, 6, 0x80, 5, 0, 2];
+    expected.extend((mesh_wire::DATA_FRAME_MAX as u16).to_be_bytes());
+    assert_eq!(&bytes[bytes.len() - expected.len()..], expected);
     assert_eq!(Payload::decode(6, &bytes).unwrap(), p);
-    for budget in [0, 1199, 1473, u16::MAX] {
+    for budget in [
+        0,
+        (mesh_wire::DATA_FRAME_MIN - 1) as u16,
+        (mesh_wire::DATA_FRAME_MAX + 1) as u16,
+        u16::MAX,
+    ] {
         r.frame_budget = budget;
         assert!(Payload::Request(r.clone()).encode().is_err());
         let mut bad = bytes.clone();
@@ -1295,7 +1315,7 @@ fn tlvs_reject_duplicate_wrong_placement_and_truncated_capability() {
     wrong.extend(tlv);
     assert!(Payload::decode(8, &wrong).is_err());
     let mut request = request();
-    request.frame_budget = 1452;
+    request.frame_budget = mesh_wire::DATA_FRAME_MAX as u16;
     let mut bytes = Payload::Request(request).encode().unwrap();
     let end = bytes.len();
     let tlv = bytes[end - 6..].to_vec();
@@ -1464,6 +1484,23 @@ fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
     assert!(
         Payload::ServiceObject {
             record: service_object(800),
+            historical_ticket: Some(ticket.clone())
+        }
+        .encode()
+        .is_err()
+    );
+    // A historical-ticket TLV costs a 4-byte record/extensions prefix and a
+    // 4-byte TLV header plus its 189-byte value: 792 bytes remain for the record.
+    let max_with_proof = Payload::ServiceObject {
+        record: service_object(SERVICE_OBJECT_MAX - 8),
+        historical_ticket: Some(ticket.clone()),
+    };
+    let bytes = max_with_proof.encode().unwrap();
+    assert_eq!(bytes.len(), SERVICE_PAYLOAD_MAX);
+    assert_eq!(Payload::decode(0x13, &bytes).unwrap(), max_with_proof);
+    assert!(
+        Payload::ServiceObject {
+            record: service_object(SERVICE_OBJECT_MAX - 7),
             historical_ticket: Some(ticket.clone())
         }
         .encode()

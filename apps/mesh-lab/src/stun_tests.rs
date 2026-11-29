@@ -768,3 +768,191 @@ fn unknown_tuples_keep_their_original_rejection_while_a_transaction_is_open() {
     );
     assert_observing_only(&node);
 }
+
+#[test]
+fn retransmissions_repeat_the_same_request_on_bounded_exponential_backoff() {
+    let mut node = fixture(&["127.0.0.1:0"]);
+    let local = node.addresses().unwrap()[0];
+    let (server, sink_socket) = sink("127.0.0.1:0");
+    let transaction = node.begin_stun(0, server, 0).unwrap();
+    let request = wire_stun::binding_request(&transaction);
+    let mut buffer = [0; wire_stun::REQUEST_LEN];
+    assert_eq!(
+        recv_ready(&sink_socket, &mut buffer),
+        (wire_stun::REQUEST_LEN, local)
+    );
+    assert_eq!(buffer, request);
+    assert_eq!(node.stats.stun_requests, 1);
+    // The first RTO is at least 500ms; the exact same bytes and transaction id follow it.
+    node.stun_tick(499).unwrap();
+    assert_eq!(node.stats.stun_requests, 1);
+    assert_eq!(
+        sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    for (now, expected) in [
+        (500u64, 2u64),
+        (1_499, 2),
+        (1_500, 3),
+        (3_499, 3),
+        (3_500, 4),
+    ] {
+        let sent_before = node.stats.stun_requests;
+        node.stun_tick(now).unwrap();
+        assert_eq!(node.stats.stun_requests, expected, "{now}");
+        if node.stats.stun_requests > sent_before {
+            assert_eq!(
+                recv_ready(&sink_socket, &mut buffer),
+                (wire_stun::REQUEST_LEN, local),
+                "{now}"
+            );
+            assert_eq!(buffer, request, "{now}");
+        } else {
+            assert_eq!(
+                sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
+                ErrorKind::WouldBlock,
+                "{now}"
+            );
+        }
+    }
+    // Four total attempts are the cap. The next RTO would be 8s, past the 5s TTL, so neither
+    // another pre-expiry tick nor the expiry itself may send a fifth request.
+    node.stun_tick(4_999).unwrap();
+    assert_eq!(node.stats.stun_requests, 4);
+    assert_eq!(node.resources().stun_pending, 1);
+    assert_eq!(
+        sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    node.stun_tick(5_000).unwrap();
+    assert_eq!(node.resources().stun_pending, 0);
+    assert_eq!(node.stats.stun_requests, 4);
+    assert_eq!(
+        sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_observing_only(&node);
+}
+
+#[test]
+fn retransmission_credit_is_charged_per_successful_attempt() {
+    let mut node = fixture(&["127.0.0.1:0"]);
+    let local = node.addresses().unwrap()[0];
+    let (server, sink_socket) = sink("127.0.0.1:0");
+    let transaction = node.begin_stun(0, server, 0).unwrap();
+    let request = wire_stun::binding_request(&transaction);
+    let mut buffer = [0; wire_stun::REQUEST_LEN];
+    assert_eq!(
+        recv_ready(&sink_socket, &mut buffer),
+        (wire_stun::REQUEST_LEN, local)
+    );
+    // Pinning the output bucket to this instant stops it refilling before the due retry.
+    node.output.tokens = 0;
+    node.output.remainder = 0;
+    node.output.last = 500;
+    node.stun_tick(500).unwrap();
+    assert_eq!(node.stats.stun_requests, 1);
+    assert_eq!(node.resources().stun_pending, 1);
+    assert_eq!(
+        sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    // The pending stayed due; exactly one 20-byte budget unit then buys one charged attempt.
+    node.output.tokens = wire_stun::REQUEST_LEN as u64;
+    node.output.remainder = 0;
+    node.output.last = 1_000;
+    node.stun_tick(1_000).unwrap();
+    assert_eq!(node.stats.stun_requests, 2);
+    assert_eq!(
+        recv_ready(&sink_socket, &mut buffer),
+        (wire_stun::REQUEST_LEN, local)
+    );
+    assert_eq!(buffer, request);
+    assert_eq!(node.output.tokens, 0);
+    let mapped: SocketAddr = "127.0.0.1:45500".parse().unwrap();
+    let mut response = wire_stun::binding_success(&transaction, mapped);
+    node.datagram_at(0, server, &mut response, WALL, 1_000, true)
+        .unwrap();
+    assert_eq!(
+        (
+            node.stats.stun_replies,
+            node.stats.stun_requests,
+            node.resources().stun_pending
+        ),
+        (1, 2, 0)
+    );
+    // A response removes the only pending, so later ticks cannot send even with fresh credit.
+    node.output.tokens = wire_stun::REQUEST_LEN as u64;
+    node.output.remainder = 0;
+    node.output.last = 2_000;
+    node.stun_tick(2_000).unwrap();
+    assert_eq!(node.stats.stun_requests, 2);
+    assert_eq!(
+        sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_observing_only(&node);
+}
+
+#[test]
+fn a_response_socket_replacement_or_cancel_stops_retransmission() {
+    let mut node = fixture(&["127.0.0.1:0"]);
+    let local = node.addresses().unwrap()[0];
+    let (server, sink_socket) = sink("127.0.0.1:0");
+    let transaction = node.begin_stun(0, server, 0).unwrap();
+    let mut buffer = [0; wire_stun::REQUEST_LEN];
+    assert_eq!(
+        recv_ready(&sink_socket, &mut buffer),
+        (wire_stun::REQUEST_LEN, local)
+    );
+    let mapped: SocketAddr = "127.0.0.1:45600".parse().unwrap();
+    let mut response = wire_stun::binding_success(&transaction, mapped);
+    node.datagram_at(0, server, &mut response, WALL, 0, true)
+        .unwrap();
+    assert_eq!((node.stats.stun_requests, node.stats.stun_replies), (1, 1));
+    node.stun_tick(500).unwrap();
+    assert_eq!(node.stats.stun_requests, 1);
+    assert_eq!(
+        sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    // The same local tuple under a new generation invalidates an unanswered pending before any
+    // retry, even though the replacement kept the exact old local address.
+    let (third, third_sink) = sink("127.0.0.1:0");
+    node.begin_stun(0, third, 500).unwrap();
+    assert_eq!(
+        recv_ready(&third_sink, &mut buffer),
+        (wire_stun::REQUEST_LEN, local)
+    );
+    let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    drop(std::mem::replace(
+        &mut node.sockets[0],
+        crate::runtime::Io::new(placeholder),
+    ));
+    let socket = UdpSocket::bind(local).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    node.sockets[0] = crate::runtime::Io::new(socket);
+    node.stun_tick(1_000).unwrap();
+    assert_eq!(node.stats.stun_requests, 2);
+    assert_eq!(node.resources().stun_pending, 0);
+    assert_eq!(
+        third_sink.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    // An explicit cancel removes a fresh pending without touching request or reply accounting.
+    let (second, second_sink) = sink("127.0.0.1:0");
+    node.begin_stun(0, second, 2_000).unwrap();
+    assert_eq!(
+        recv_ready(&second_sink, &mut buffer),
+        (wire_stun::REQUEST_LEN, local)
+    );
+    node.cancel_stun(0, second).unwrap();
+    assert_eq!(node.resources().stun_pending, 0);
+    node.stun_tick(2_500).unwrap();
+    assert_eq!((node.stats.stun_requests, node.stats.stun_replies), (3, 1));
+    assert_eq!(
+        second_sink.recv_from(&mut buffer).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_observing_only(&node);
+}

@@ -73,7 +73,8 @@ impl Node {
             endpoints.extend(neighbor.endpoints.keys().map(|address| address.ip()));
             endpoints.extend(neighbor.validated.keys().map(|(_, address)| address.ip()));
         }
-        for ((_, address), (_, carrier)) in &self.tcp {
+        for ((_, address), edge) in &self.tcp {
+            let carrier = &edge.carrier;
             endpoints.insert(address.ip());
             endpoints.insert(carrier.local_addr()?.ip());
             endpoints.insert(carrier.peer_addr()?.ip());

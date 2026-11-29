@@ -1117,7 +1117,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
             let expected = if case == Case::MissingIpam {
                 "IPAM_STATE_REQUIRED"
             } else {
-                "MANAGEMENT_STATE_CORRUPT"
+                "MANAGEMENT_STATE_RECOVERY_REQUIRED"
             };
             let outcome = load_at(
                 existing_context_published(&context, &old, context.old_node),
@@ -1153,7 +1153,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     job.check()?;
     let observed_error = match case {
         Case::MissingIpam => Some("IPAM_STATE_REQUIRED"),
-        Case::CorruptManagement => Some("MANAGEMENT_STATE_CORRUPT"),
+        Case::CorruptManagement => Some("MANAGEMENT_STATE_RECOVERY_REQUIRED"),
         _ => None,
     };
     event(
