@@ -14,9 +14,6 @@ pub(super) fn proxy(
     connections: u16,
     rate: u32,
 ) -> Result<tcp::Proxy> {
-    if listen.port() == 47818 || backend.port() == 47818 {
-        return Err(mesh_core::Error::Invalid("GUEST_RESERVED_PORT"));
-    }
     let limits = tcp::Limits {
         max_connections: usize::from(connections),
         bytes_per_second: u64::from(rate),

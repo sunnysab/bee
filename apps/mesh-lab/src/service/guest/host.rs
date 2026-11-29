@@ -218,13 +218,10 @@ impl Host {
         owner: NodeId,
         initialize: bool,
     ) -> Result<Self> {
-        if !bind.ip().is_loopback() || bind.port() == 47818 {
+        if !bind.ip().is_loopback() {
             return Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"));
         }
         let listener = TcpListener::bind(bind)?;
-        if listener.local_addr()?.port() == 47818 {
-            return Err(Error::Invalid("SERVICE_GUEST_RESERVED_PORT"));
-        }
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         Self::open(
@@ -246,8 +243,8 @@ impl Host {
         initialize: bool,
     ) -> Result<Self> {
         Self::native_context(node, permit)?;
-        if matches!(bind.port(), 0 | 47818) {
-            return Err(Error::Invalid("SERVICE_GUEST_RESERVED_PORT"));
+        if bind.port() == 0 {
+            return Err(Error::Invalid("SERVICE_GUEST_PORT_ZERO"));
         }
         let mut listener = crate::stream::native_listener(permit, bind)?;
         let address = listener.local_addr()?;
@@ -1029,12 +1026,7 @@ mod tests {
 
     #[test]
     fn ordinary_bind_rejects_native_addresses_before_opening_a_ledger() {
-        for address in [
-            "192.0.2.1:49001",
-            "0.0.0.0:49001",
-            "[::]:49001",
-            "127.0.0.1:47818",
-        ] {
+        for address in ["192.0.2.1:49001", "0.0.0.0:49001", "[::]:49001"] {
             assert!(matches!(
                 Host::bind(
                     address.parse().unwrap(),

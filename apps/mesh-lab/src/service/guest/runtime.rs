@@ -335,7 +335,7 @@ fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
         &["bundle", "endpoint", "source", "local_service", "backend"],
     )?;
     let source: SocketAddr = text(value, "source")?.parse().map_err(|_| bad())?;
-    if source.ip().is_unspecified() || matches!(source.port(), 0 | 47818) {
+    if source.ip().is_unspecified() || source.port() == 0 {
         return Err(Error::Invalid("GUEST_EXACT_NATIVE_SOURCE_REQUIRED"));
     }
     Ok(Some(source))
@@ -450,7 +450,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 let backend: SocketAddr = text(value, "backend")?.parse().map_err(|_| bad())?;
                 if !backend.ip().is_loopback()
                     || backend.port() != capability.port
-                    || matches!(backend.port(), 0 | 47818)
+                    || backend.port() == 0
                 {
                     return Err(Error::Invalid("GUEST_EXPLICIT_LOCAL_MAPPING_REQUIRED"));
                 }
@@ -490,9 +490,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
             }
             let endpoint: SocketAddr = text(value, "endpoint")?.parse().map_err(|_| bad())?;
-            if matches!(endpoint.port(), 0 | 47818)
-                || (permit_path.is_none() && !endpoint.ip().is_loopback())
-            {
+            if endpoint.port() == 0 || (permit_path.is_none() && !endpoint.ip().is_loopback()) {
                 return Err(Error::Invalid("SERVICE_GUEST_REAL_NETWORK_PERMIT_REQUIRED"));
             }
             #[cfg(target_os = "linux")]
@@ -800,13 +798,7 @@ mod cleanup_tests {
             cap_source(&value, true).unwrap(),
             Some("192.0.2.1:49002".parse().unwrap())
         );
-        for source in [
-            "192.0.2.1:0",
-            "192.0.2.1:47818",
-            "0.0.0.0:49002",
-            "[::]:49002",
-            "192.0.2.1",
-        ] {
+        for source in ["192.0.2.1:0", "0.0.0.0:49002", "[::]:49002", "192.0.2.1"] {
             value["source"] = json!(source);
             assert!(cap_source(&value, true).is_err(), "accepted {source}");
         }

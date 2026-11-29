@@ -763,12 +763,9 @@ fn verify_demotion() -> Result<()> {
     if uid != euid || gid != egid || parent <= 0 {
         return Err(Error::Invalid("HOST_CHILD_IDENTITY"));
     }
-    // An owned user namespace would make a name-space root look non-root here, so only the
-    // identity mapping of the initial namespace is accepted.
-    let mapping = std::fs::read_to_string("/proc/self/uid_map")?;
-    if mapping.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"] {
-        return Err(Error::Invalid("HOST_CHILD_UID_MAP"));
-    }
+    // A user namespace may wrap this process, so the mapping itself is not a requirement. The
+    // real/effective/saved identities, empty capability sets and `NoNewPrivs` below still prove
+    // the kernel state this entry depends on; the private channel proves the peer.
     let status = std::fs::read_to_string("/proc/self/status")?;
     let field = |name: &str| -> Option<&str> {
         status
@@ -1313,6 +1310,41 @@ fn addresses(map: &Map<String, Value>, key: &str) -> Result<BTreeSet<IpAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Linux unprivileged user namespaces and util-linux"]
+    fn a_demoted_child_can_run_in_a_mapped_user_namespace() {
+        const PARENT_NS: &str = "BEE_TEST_PARENT_USER_NAMESPACE";
+        let this_ns = std::fs::read_link("/proc/self/ns/user").unwrap();
+        if let Some(parent_ns) = std::env::var_os(PARENT_NS) {
+            assert_ne!(this_ns.as_os_str(), parent_ns);
+            verify_demotion().unwrap();
+            return;
+        }
+        let status = std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--keep-caps",
+                "--map-user=65534",
+                "--map-group=65534",
+                "--",
+                "setpriv",
+                "--bounding-set=-all",
+                "--inh-caps=-all",
+                "--ambient-caps=-all",
+                "--no-new-privs",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "service::host::tests::a_demoted_child_can_run_in_a_mapped_user_namespace",
+            ])
+            .env(PARENT_NS, this_ns)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     fn ips(values: &[&str]) -> BTreeSet<IpAddr> {
         values.iter().map(|value| value.parse().unwrap()).collect()

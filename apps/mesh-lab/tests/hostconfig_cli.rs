@@ -1,6 +1,7 @@
 //! 宿主配置生成器的非 root 路径：参数形状与绝对路径检查，不触碰服务账户或写入文件。
 //!
-//! 需要 root 的成功写入与账户解析不在这里跑：CI 既没有 root，也没有 `bee` 账户。
+//! 需要 root 的成功写入与账户解析不在这里跑：CI 既没有 root，也不保证存在 `bee` 账户或同名组；
+//! 生成器本身只取账户的主组数字 gid，不要求组名。
 #![cfg(target_os = "linux")]
 use std::{
     ffi::OsStr,
@@ -117,13 +118,17 @@ fn the_entry_needs_root_before_it_touches_the_service_account() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    assert_eq!(
-        rejected(cli(&[
-            OsStr::new("--prefix"),
-            OsStr::new("172.29.0.0/16"),
-            OsStr::new(&output),
-        ])),
-        "HOST_CONFIG_REQUIRES_ROOT"
-    );
-    assert!(!dir.join("host.json").exists());
+    // 语义等价的 CIDR 拼写也必须走到同一个 root 检查，而不是在参数阶段被字符串规则拒绝。
+    for prefix in ["172.29.0.0/16", "FD00::/8", "fd42:0006::/32", "10.0.0.0/08"] {
+        assert_eq!(
+            rejected(cli(&[
+                OsStr::new("--prefix"),
+                OsStr::new(prefix),
+                OsStr::new(output.as_str()),
+            ])),
+            "HOST_CONFIG_REQUIRES_ROOT",
+            "{prefix}"
+        );
+        assert!(!dir.join("host.json").exists(), "{prefix}");
+    }
 }

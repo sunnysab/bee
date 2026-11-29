@@ -151,15 +151,14 @@ check_destination() {
 nologin=$(command -v nologin)
 check_account() {
     IFS=: read -r _ _ uid gid _ home shell < <(getent passwd bee) || fail '无法查到 bee 服务账户。'
-    IFS=: read -r _ _ group_gid _ < <(getent group bee) || fail '无法查到 bee 服务组。'
-    [[ $uid != 0 && $gid != 0 && $gid == "$group_gid" && $(id -G bee) == "$gid" &&
+    [[ $uid != 0 && $gid != 0 && $(id -G bee) == "$gid" &&
         $home == "$state_dir" && $shell -ef $nologin ]] ||
-        fail "已有 bee 账户必须不可登录，主组为 bee，无额外组，主目录为 $state_dir。"
+        fail "已有 bee 账户必须不可登录，使用非 root 主组，无额外组，主目录为 $state_dir。"
 }
 
 check_state_dir() {
     [[ -d $state_dir && ! -L $state_dir && $(stat -c '%u:%g:%a' -- "$state_dir") == "$uid:$gid:700" ]] ||
-        fail "持久目录必须为 bee:bee 所有的 0700 普通目录：$state_dir"
+        fail "持久目录必须为 bee 服务账户及其主组所有的 0700 普通目录：$state_dir"
 }
 
 # 账户检查保持只读；真正的创建放到所有前置校验之后。
@@ -167,8 +166,6 @@ account_exists=0
 if getent passwd bee >/dev/null; then
     account_exists=1
     check_account
-elif getent group bee >/dev/null; then
-    fail '已存在 bee 组但没有同名服务账户；请先核对账户归属。'
 elif (( upgrade )); then
     fail '升级要求已存在 bee 服务账户；本脚本不创建、不修改账户。'
 fi
@@ -426,7 +423,7 @@ if (( upgrade )); then
     printf '命令：bee 已在 PATH 中（%s）。\n' "$wrapper"
     printf '回滚只回滚二进制，不恢复授权、序号或撤销状态。\n'
 else
-    printf '已安装 Bee，未启动或启用服务。\n服务账户：bee:bee（UID %s，GID %s）。\n' "$uid" "$gid"
+    printf '已安装 Bee，未启动或启用服务。\n服务账户：bee（UID %s，GID %s）。\n' "$uid" "$gid"
     printf '命令：bee 已在 PATH 中（%s），它执行 %s/mesh-lab。\n' "$wrapper" "$exec_dir"
     printf '请准备 /etc/bee/host.json、/var/lib/bee/member.json 和已有成员状态，再执行 systemctl daemon-reload 并启动 bee.service。\n'
 fi

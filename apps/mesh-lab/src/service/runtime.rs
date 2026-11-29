@@ -2306,11 +2306,6 @@ mod tests {
                 json!("private invalid address"),
                 "$.guest_bind",
             ),
-            (
-                "guest_bind",
-                json!("127.0.0.1:47818"),
-                "SERVICE_GUEST_LOOPBACK_BIND_REQUIRED",
-            ),
         ] {
             let mut invalid = config.clone();
             invalid[key] = value;

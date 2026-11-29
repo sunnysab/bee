@@ -23,7 +23,7 @@ const DEFAULT_PREFIXES: [&str; 2] = ["172.29.0.0/16", "fd42:6::/64"];
 const SERVICE_ACCOUNT: &str = "bee";
 /// 重复选项的上限，与宿主策略的 `MAX_PREFIXES` 一致。
 const MAX_PREFIXES: usize = 16;
-/// `getpwnam_r`/`getgrnam_r` 的缓冲区起点；不够时按 `ERANGE` 翻倍，直到上限。
+/// `getpwnam_r` 的缓冲区起点；不够时按 `ERANGE` 翻倍，直到上限。
 const NSS_BUFFER: usize = 4096;
 const NSS_BUFFER_MAX: usize = 64 * 1024;
 
@@ -71,19 +71,19 @@ struct Account {
 
 /// 用 libc 的 NSS 接口解析账户，不读 `/etc/passwd` 文本，也不解析 shadow。
 ///
-/// 解析不到（或查询本身失败）都按账户不存在报告：两种情况都意味着这台机器上没有可用的
-/// 服务账户，操作员要做的动作相同。
+/// 主组只取 `passwd` 条目里的数字 gid，不要求同名组存在或叫 `bee`：容器、目录服务和普通
+/// 发行版都可能给 `bee` 账户分配镜像里的其它主组。解析不到（或查询本身失败）都按账户不存在
+/// 报告：两种情况都意味着这台机器上没有可用的服务账户，操作员要做的动作相同。
 fn account(name: &str) -> Result<Account> {
     let name = CString::new(name).map_err(|_| Error::Invalid("HOST_CONFIG_ACCOUNT_INVALID"))?;
     let entry = passwd(&name).ok_or(Error::Invalid("HOST_CONFIG_ACCOUNT_MISSING"))?;
-    let (uid, gid) = (entry.0, entry.1);
+    ids(entry.0, entry.1)
+}
+
+/// 只有数字身份是策略；账户名和组名不参与判断。
+fn ids(uid: u32, gid: u32) -> Result<Account> {
     // 谁都不能拿 root 运行成员，`(uid_t) - 1` 也不是可用的身份。
     if uid == 0 || gid == 0 {
-        return Err(Error::Invalid("HOST_CONFIG_ACCOUNT_INVALID"));
-    }
-    // 主组必须真的叫 bee：只看数字会接受一个主组是别的名字的同号账户。
-    let primary_group = group(&name).ok_or(Error::Invalid("HOST_CONFIG_ACCOUNT_INVALID"))?;
-    if primary_group.1 != gid || primary_group.0 != name.to_bytes() {
         return Err(Error::Invalid("HOST_CONFIG_ACCOUNT_INVALID"));
     }
     Ok(Account { uid, gid })
@@ -112,41 +112,6 @@ fn passwd(name: &CStr) -> Option<(u32, u32)> {
             (0, Some(entry)) => return Some((entry.pw_uid, entry.pw_gid)),
             (0, None) => return None,
             // A short buffer is the only reason to retry; anything else cannot resolve the name.
-            (libc::ERANGE, _) => buffer *= 2,
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// `getgrnam_r` 的 `(加密后的组名字节, gid)`；没有这个组时返回 `None`。
-fn group(name: &CStr) -> Option<(Vec<u8>, u32)> {
-    let mut buffer = NSS_BUFFER;
-    while buffer <= NSS_BUFFER_MAX {
-        let mut bytes = vec![0u8; buffer];
-        // SAFETY: identical shape to `passwd` above; the returned pointers are read before the
-        // buffer they point into is dropped.
-        let (code, entry) = unsafe {
-            let mut entry: libc::group = std::mem::zeroed();
-            let mut found: *mut libc::group = std::ptr::null_mut();
-            let code = libc::getgrnam_r(
-                name.as_ptr(),
-                &mut entry,
-                bytes.as_mut_ptr().cast::<libc::c_char>(),
-                bytes.len(),
-                &mut found,
-            );
-            let entry = (!found.is_null()).then_some((entry.gr_name, entry.gr_gid));
-            (code, entry)
-        };
-        match (code, entry) {
-            (0, Some((text, gid))) => {
-                return (!text.is_null()).then(|| {
-                    // SAFETY: a non-null `gr_name` points into the buffer that is still live here.
-                    (unsafe { CStr::from_ptr(text) }.to_bytes().to_vec(), gid)
-                });
-            }
-            (0, None) => return None,
             (libc::ERANGE, _) => buffer *= 2,
             _ => return None,
         }
@@ -342,6 +307,37 @@ mod tests {
                 "tun_name"
             ]
         );
+    }
+
+    #[test]
+    fn a_primary_numeric_gid_needs_no_matching_group_name() {
+        // The NSS account path only carries the passwd primary gid; rendering and policy must
+        // accept a numeric gid that has no group entry called `bee`.
+        let bytes = render(
+            1000,
+            4242,
+            Path::new(DEFAULT_MEMBER_CONFIG),
+            DEFAULT_TUN_NAME,
+            &default_prefixes(),
+        )
+        .expect("an arbitrary primary gid renders");
+        assert!(policy::Config::parse(&bytes).is_ok());
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["runtime_uid"], json!(1000));
+        assert_eq!(value["runtime_gid"], json!(4242));
+    }
+
+    #[test]
+    fn the_numeric_service_identity_is_never_root() {
+        assert_eq!(ids(1000, 4242).expect("an unprivileged pair").uid, 1000);
+        assert_eq!(ids(1000, 4242).expect("an unprivileged pair").gid, 4242);
+        for (uid, gid) in [(0, 4242), (1000, 0), (0, 0)] {
+            assert_eq!(
+                code(ids(uid, gid).map(|_| ())),
+                "HOST_CONFIG_ACCOUNT_INVALID",
+                "{uid}:{gid}"
+            );
+        }
     }
 
     #[test]

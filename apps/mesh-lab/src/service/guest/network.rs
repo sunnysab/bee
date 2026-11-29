@@ -287,13 +287,18 @@ mod tests {
                     &args[8..],
                     [if service { "sport" } else { "dport" }, "=", ":8443"]
                 );
-                assert!(
-                    !args
-                        .iter()
-                        .any(|arg| arg == "-a" || arg == "all" || arg == "47818")
-                );
+                assert!(!args.iter().any(|arg| arg == "-a" || arg == "all"));
             }
         }
+        // The former reserved port is now an ordinary target and is still filtered exactly.
+        let args = abort_arguments(
+            false,
+            "10.240.1.2".to_owned(),
+            "10.240.1.3".to_owned(),
+            47818,
+            false,
+        );
+        assert_eq!(&args[8..], ["dport", "=", ":47818"]);
     }
     #[test]
     fn socket_filter_uses_unambiguous_ss_address_grammar() {

@@ -69,7 +69,7 @@ const HOST_EXECUTABLE_NOT_FILE: &str = "HOST_EXECUTABLE_NOT_FILE";
 const HOST_EXECUTABLE_OWNER: &str = "HOST_EXECUTABLE_OWNER";
 const HOST_EXECUTABLE_MODE: &str = "HOST_EXECUTABLE_MODE";
 
-/// One canonical, administrator-approved private prefix from `allowed_prefixes`.
+/// One parsed, administrator-approved private prefix from `allowed_prefixes`.
 ///
 /// The address is stored with its host bits already cleared, so `contains` is a plain mask
 /// comparison and no caller can widen the administrator's choice by reusing this type.
@@ -79,35 +79,20 @@ pub(super) struct Prefix {
 }
 
 impl Prefix {
-    /// Strict textual form: lowercase, fully compressed (no `::`-vs-zero-run choice, no embedded
-    /// dotted quads, no leading zeros), no host bits, and wholly inside IPv4 RFC1918 or the IPv6
-    /// unique-local block. The address text must round-trip unchanged, so a canonical-looking but
-    /// differently spelled prefix (`fd42:0006::/32`, `10.064.0.0/16`) is refused instead of being
-    /// accepted as an equal prefix named another way.
+    /// Parse the address and length semantically. Any spelling accepted by the standard IP parser
+    /// is equal to every other spelling of the same address, so uppercase, expanded IPv6 and a
+    /// zero-padded prefix length are not separate policy decisions. Host bits, the prefix range
+    /// and the private scope are still checked on the parsed values.
     fn parse(value: &str) -> Result<Self> {
-        if !value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b':' | b'/')
-        }) {
-            return Err(Error::Invalid(HOST_PREFIX_FORMAT));
-        }
         let (text, length) = value
             .split_once('/')
             .ok_or(Error::Invalid(HOST_PREFIX_FORMAT))?;
-        if length.is_empty()
-            || !length.bytes().all(|byte| byte.is_ascii_digit())
-            || (length.len() > 1 && length.starts_with('0'))
-        {
-            return Err(Error::Invalid(HOST_PREFIX_FORMAT));
-        }
         let length: u8 = length
             .parse()
             .map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
         let domain: IpAddr = text
             .parse()
             .map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
-        if domain.to_string() != text {
-            return Err(Error::Invalid(HOST_PREFIX_FORMAT));
-        }
         let (address, maximum): (IpAddr, u8) = match domain {
             IpAddr::V4(address) => (IpAddr::V4(address), 32),
             IpAddr::V6(address) => (IpAddr::V6(address), 128),
@@ -145,7 +130,7 @@ impl Prefix {
         }
     }
 
-    /// Two canonical prefixes overlap exactly when one contains the other.
+    /// Two parsed prefixes overlap exactly when one contains the other.
     fn overlaps(&self, other: &Self) -> bool {
         match (self.address, other.address) {
             (IpAddr::V4(left), IpAddr::V4(right)) => {
@@ -746,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_are_canonical_private_and_disjoint() {
+    fn prefixes_are_parsed_private_and_disjoint() {
         for prefix in [
             "10.0.0.0/8",
             "172.16.0.0/12",
@@ -756,11 +741,14 @@ mod tests {
             "10.1.2.0/24",
             "10.0.0.1/32",
             "fd00::1/128",
+            // Different spellings of the same parsed prefix are the same policy decision.
+            "FD00::/8",
+            "fd42:0006::/32",
+            "fd42:6:0:0:0:0:0:0/32",
+            "fd00:0:0:0::/8",
+            "10.0.0.0/08",
+            "10.0.0.0/+8",
         ] {
-            // The accepted spelling is the one canonical form of that address, so it round-trips.
-            let (address, length) = prefix.split_once('/').expect("prefix form");
-            assert_eq!(address.parse::<IpAddr>().unwrap().to_string(), address);
-            assert!(length.parse::<u8>().is_ok(), "{prefix}");
             assert_eq!(code(Config::parse(&single(prefix))), "OK", "{prefix}");
         }
         for prefix in [
@@ -770,17 +758,11 @@ mod tests {
             "10.0.0.0/",
             "10.0.0.0/33",
             "0.0.0.0/0",
-            "10.0.0.0/08",
-            "10.0.0.0/+8",
             "010.0.0.0/8",
             "10.0.0.0/24/8",
             "fd00::/129",
-            "FD00::/8",
             "example/8",
-            // Canonical-looking but not the one spelling of that prefix.
-            "fd42:0006::/32",
-            "fd42:6:0:0:0:0:0:0/32",
-            "fd00:0:0:0::/8",
+            // The standard IPv4 parser rejects leading-zero octets, so these stay format errors.
             "10.064.0.0/16",
         ] {
             assert_eq!(
@@ -794,7 +776,7 @@ mod tests {
             "172.16.5.7/12",
             "fd00::1/64",
             "fd42::6/32",
-            // Canonically spelled, but the address does not sit on that boundary.
+            // The parsed address does not sit on that boundary.
             "10.0.0.1/8",
         ] {
             assert_eq!(
@@ -803,7 +785,7 @@ mod tests {
                 "{prefix}"
             );
         }
-        // Zero/default, public, and canonical supernets that cross out of a private block.
+        // Zero/default, public, and supernets that cross out of a private block.
         for prefix in [
             "0.0.0.0/1",
             "128.0.0.0/1",
@@ -831,7 +813,9 @@ mod tests {
         for pair in [
             ["10.0.0.0/8", "10.1.0.0/16"],
             ["10.0.0.0/8", "10.0.0.0/8"],
+            ["10.0.0.0/8", "10.0.0.0/08"],
             ["fd00::/8", "fd00:1::/32"],
+            ["fd00::/8", "FD00::/8"],
             ["fc00::/7", "fd00::/8"],
         ] {
             assert_eq!(
