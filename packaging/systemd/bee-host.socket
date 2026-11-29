@@ -4,8 +4,11 @@ Description=Bee host network helper socket
 [Socket]
 ListenSequentialPacket=/run/bee-host/helper.sock
 SocketUser=bee
+# The `bee` account's primary group, stated explicitly instead of inherited.
+SocketGroup=bee
 SocketMode=0600
-DirectoryMode=0755
+# The socket is 0600 for `bee`, so the directory that holds it is private too.
+DirectoryMode=0700
 Accept=yes
 MaxConnections=1
 RemoveOnStop=yes
