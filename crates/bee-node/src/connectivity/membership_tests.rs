@@ -859,25 +859,56 @@ fn guard_rechecks_generation_after_member_sample() {
 }
 
 #[test]
-fn refresh_withdraws_for_infinite_management_extension_but_not_narrowing() {
+fn refresh_applies_management_head_changes_and_withdraws_on_extension() {
     let now = Instant::now();
-    for (next_deadline, withdraw) in [(None, true), (Some(now + Duration::from_secs(5)), false)] {
+    let original = MemberFence {
+        revision: 1,
+        deadline: now + Duration::from_secs(30),
+        management_head: (1, [1; 32]),
+        management_deadline: Some(now + Duration::from_secs(10)),
+        wall: 1000,
+        sampled: now,
+    };
+    let new_head = (2, [2; 32]);
+    let shorter = Some(now + Duration::from_secs(5));
+    let replacement = MemberFence {
+        revision: 2,
+        deadline: now + Duration::from_secs(40),
+        management_deadline: None,
+        ..original
+    };
+    for (next, expected_ceiling, withdraw) in [
+        (
+            MemberFence {
+                management_head: new_head,
+                management_deadline: None,
+                ..original
+            },
+            None,
+            true,
+        ),
+        (
+            MemberFence {
+                management_head: new_head,
+                management_deadline: shorter,
+                ..original
+            },
+            shorter,
+            false,
+        ),
+        // A new ticket can extend its own term, but cannot lift a same-head management ceiling.
+        (replacement, original.management_deadline, true),
+    ] {
         let (mut discovery, _worker) = diagnostic_fixture();
-        let original = MemberFence {
-            revision: 1,
-            deadline: now + Duration::from_secs(30),
-            management_head: (1, [1; 32]),
-            management_deadline: Some(now + Duration::from_secs(10)),
-            wall: 1000,
-            sampled: now,
-        };
-        discovery.member = Some(Arc::new(Mutex::new(original)));
+        let member = Arc::new(Mutex::new(original));
+        discovery.member = Some(Arc::clone(&member));
         let generation = discovery.generation.load(Ordering::Acquire);
-        assert!(discovery.refresh_member(MemberFence {
-            management_head: (2, [2; 32]),
-            management_deadline: next_deadline,
-            ..original
-        }));
+        assert!(discovery.refresh_member(next));
+        let current = *lock(&member);
+        assert_eq!(current.management_head, next.management_head);
+        assert_eq!(current.management_deadline, expected_ceiling);
+        assert_eq!(current.deadline, next.deadline);
+        assert!(!current.current_at(expected_ceiling.unwrap_or(next.deadline)));
         assert_eq!(discovery.allowed.load(Ordering::Acquire), !withdraw);
         assert_eq!(
             discovery.generation.load(Ordering::Acquire),
@@ -919,6 +950,7 @@ fn refresh_management_renewal_with_same_ticket_withdraws_before_recovery() {
         discovery.generation.load(Ordering::Acquire)
     ));
     assert_eq!(lock(&member).deadline, original.deadline);
+    assert_eq!(lock(&member).management_head, renewed.management_head);
     assert_eq!(
         lock(&member).management_deadline,
         renewed.management_deadline
@@ -948,32 +980,6 @@ fn new_management_head_cannot_revive_expired_same_ticket() {
     }));
     assert_eq!(lock(&member).deadline, original.deadline);
     assert!(!discovery.allowed.load(Ordering::Acquire));
-}
-
-#[test]
-fn same_management_head_never_extends_its_ceiling_even_with_new_ticket() {
-    let (mut discovery, _worker) = diagnostic_fixture();
-    let now = Instant::now();
-    let original = MemberFence {
-        revision: 1,
-        deadline: now + Duration::from_secs(20),
-        management_head: (2, [2; 32]),
-        management_deadline: Some(now + Duration::from_secs(5)),
-        wall: 1000,
-        sampled: now,
-    };
-    let member = Arc::new(Mutex::new(original));
-    discovery.member = Some(Arc::clone(&member));
-    assert!(discovery.refresh_member(MemberFence {
-        revision: 2,
-        deadline: now + Duration::from_secs(40),
-        management_deadline: None,
-        ..original
-    }));
-    let current = *lock(&member);
-    assert_eq!(current.management_deadline, original.management_deadline);
-    assert_eq!(current.deadline, now + Duration::from_secs(40));
-    assert!(!current.current_at(now + Duration::from_secs(5)));
 }
 
 #[test]
@@ -1035,25 +1041,4 @@ fn worker_member_lock_poison_and_contention_withdraw() {
         assert!(!discovery.allowed.load(Ordering::Acquire));
         assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
     }
-}
-
-#[test]
-fn member_fence_same_ticket_never_extends_original_ceiling() {
-    let (mut discovery, _worker) = diagnostic_fixture();
-    let now = Instant::now();
-    let original = MemberFence {
-        revision: 1,
-        deadline: now + Duration::from_secs(10),
-        management_head: (1, [1; 32]),
-        management_deadline: None,
-        wall: 1000,
-        sampled: now,
-    };
-    let member = Arc::new(Mutex::new(original));
-    discovery.member = Some(Arc::clone(&member));
-    assert!(discovery.refresh_member(MemberFence {
-        deadline: now + Duration::from_secs(20),
-        ..original
-    }));
-    assert_eq!(lock(&member).deadline, original.deadline);
 }

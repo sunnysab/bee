@@ -1268,7 +1268,6 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     announced(&answer, local, external, lease);
     node.poll(WALL, 0).unwrap();
     let first = node.port_mapping_observation().unwrap();
-    let revision = node.port_mapping.as_ref().unwrap().observation_revision;
     let errors = node.stats.control_errors;
 
     answer.send_modify(|snapshot| {
@@ -1282,10 +1281,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
         first.validation_deadline_ms
     );
     assert_eq!(after_failure.observed_ms, first.observed_ms);
-    assert_eq!(
-        node.port_mapping.as_ref().unwrap().observation_revision,
-        revision
-    );
+    assert_eq!(after_failure.generation, first.generation);
     assert_eq!(node.stats.control_errors, errors + 2);
     assert_eq!(
         node.stats.drop_reasons.get("PORT_MAPPING_TIMEOUT"),
@@ -1309,11 +1305,10 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     assert!(answer.borrow().failure.is_none());
     node.poll(WALL, 600).unwrap();
     let renewed = node.port_mapping_observation().unwrap();
+    assert_eq!(renewed.observed_ms, 600);
     assert_eq!(renewed.validation_deadline_ms, 2_500);
-    assert_eq!(
-        node.port_mapping.as_ref().unwrap().observation_revision,
-        revision + 1
-    );
+    assert_eq!(renewed.generation, first.generation);
+    assert_eq!(renewed.external, first.external);
     assert_eq!(node.stats.control_errors, errors + 5);
     assert_eq!(
         node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
@@ -1560,7 +1555,7 @@ fn real_gateway_failure_preserves_relay_data(
     {
         assert!(
             Instant::now() < deadline,
-            "gateway failure was not reported: {:?}",
+            "{gateway}: expected {reason}, last drop: {:?}",
             nodes[0].stats.last_drop
         );
         assert!(!router.is_finished(), "gateway task ended before diagnosis");
@@ -1642,30 +1637,20 @@ fn real_gateway_failure_preserves_relay_data(
 }
 
 #[test]
-fn real_gateway_refusal_preserves_relay_data() {
-    real_gateway_failure_preserves_relay_data(
-        Ipv4Addr::new(127, 0, 0, 211),
-        Some(2),
-        "PORT_MAPPING_REFUSED",
-    );
-}
-
-#[test]
-fn real_gateway_unsupported_preserves_relay_data() {
-    real_gateway_failure_preserves_relay_data(
-        Ipv4Addr::new(127, 0, 0, 212),
-        Some(5),
-        "PORT_MAPPING_UNSUPPORTED",
-    );
-}
-
-#[test]
-fn silent_gateway_timeout_preserves_relay_data() {
-    real_gateway_failure_preserves_relay_data(
-        Ipv4Addr::new(127, 0, 0, 213),
-        None,
-        "PORT_MAPPING_TIMEOUT",
-    );
+fn real_gateway_failures_preserve_relay_data() {
+    // Use a distinct loopback gateway per case; the silent stub still observes probes.
+    let cases = [
+        (211, Some(2), "PORT_MAPPING_REFUSED"),
+        (212, Some(5), "PORT_MAPPING_UNSUPPORTED"),
+        (213, None, "PORT_MAPPING_TIMEOUT"),
+    ];
+    for (host, result_code, reason) in cases {
+        real_gateway_failure_preserves_relay_data(
+            Ipv4Addr::new(127, 0, 0, host),
+            result_code,
+            reason,
+        );
+    }
 }
 
 #[test]

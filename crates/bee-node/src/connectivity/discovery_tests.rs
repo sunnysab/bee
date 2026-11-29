@@ -122,43 +122,47 @@ fn the_managed_gate_denies_absent_off_and_unhealthy() {
     assert!(managed_policy_allows(Some((true, Some(DhtMode::Lookup)))));
 }
 
-#[test]
-fn full_prefix_budget_remains_closed_after_old_hint_ttl() {
+fn fill_past_hint_ttl_and_refuse(
+    capacity: usize,
+    address_at: impl Fn(usize) -> String,
+    refused_address: &str,
+) -> Admission {
     let seeds = [[9u8; 32]];
     let mut admission = Admission::new();
-    for index in 0..MAX_PREFIXES {
-        let address = format!("11.{index}.0.1:4000");
+    for index in 0..capacity {
+        let address = address_at(index);
         let batch = snapshot(index as u64 + 1, 1, &[&address]);
         assert_eq!(
             admission
                 .poll(&batch, &seeds, 1, index as u64 * 2_000)
                 .len(),
-            1
+            1,
+            "failed to fill slot {index} with {address}"
         );
     }
-    let fresh = snapshot(MAX_PREFIXES as u64 + 1, 1, &["12.0.0.1:4000"]);
-    let now = MAX_PREFIXES as u64 * 2_000 + HINT_TTL_MS + 1;
+    let fresh = snapshot(capacity as u64 + 1, 1, &[refused_address]);
+    let now = capacity as u64 * 2_000 + HINT_TTL_MS + 1;
     assert!(admission.poll(&fresh, &seeds, 1, now).is_empty());
+    admission
+}
+
+#[test]
+fn full_prefix_budget_remains_closed_after_old_hint_ttl() {
+    let admission = fill_past_hint_ttl_and_refuse(
+        MAX_PREFIXES,
+        |index| format!("11.{index}.0.1:4000"),
+        "12.0.0.1:4000",
+    );
     assert_eq!(admission.prefixes.len(), MAX_PREFIXES);
 }
 
 #[test]
 fn full_attempt_budget_remains_closed_after_old_hint_ttl() {
-    let seeds = [[9u8; 32]];
-    let mut admission = Admission::new();
-    for index in 0..MAX_CONTAINER {
-        let address = format!("11.{}.0.{}:4000", index % MAX_PREFIXES, index + 1);
-        let batch = snapshot(index as u64 + 1, 1, &[&address]);
-        assert_eq!(
-            admission
-                .poll(&batch, &seeds, 1, index as u64 * 2_000)
-                .len(),
-            1
-        );
-    }
-    let fresh = snapshot(MAX_CONTAINER as u64 + 1, 1, &["11.0.0.250:4000"]);
-    let now = MAX_CONTAINER as u64 * 2_000 + HINT_TTL_MS + 1;
-    assert!(admission.poll(&fresh, &seeds, 1, now).is_empty());
+    let admission = fill_past_hint_ttl_and_refuse(
+        MAX_CONTAINER,
+        |index| format!("11.{}.0.{}:4000", index % MAX_PREFIXES, index + 1),
+        "11.0.0.250:4000",
+    );
     assert_eq!(admission.attempts.len(), MAX_CONTAINER);
 }
 
@@ -800,6 +804,36 @@ fn a_cancelled_wait_keeps_the_owner_and_can_be_retried() -> Result<()> {
     Ok(())
 }
 
+fn poll_until(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if ready()? {
+            return Ok(true);
+        }
+        std::thread::sleep(
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Ok(false)
+}
+
+fn announce_fixture(bootstrap: &[SocketAddrV4], key: [u8; 20], mesh: SocketAddrV4) -> Result<()> {
+    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap, NetScope::LoopbackLab)?;
+    // A completed lookup can still lack a WAN vote. Retry only that readiness refusal;
+    // the backend must verify the mesh tuple before sending any announcement.
+    let announced = poll_until(Duration::from_secs(10), || {
+        announcer.lookup(key)?;
+        match announcer.announce(key, mesh) {
+            Ok(()) => Ok(true),
+            Err(Error::Invalid("DHT_WAN_UNKNOWN")) => Ok(false),
+            Err(error) => Err(error),
+        }
+    });
+    let closed = announcer.close();
+    assert!(announced?, "the fixture announcer never learned its WAN");
+    closed
+}
+
 #[test]
 fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<()> {
     let scratch = Scratch::new()?;
@@ -813,11 +847,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
 
     // The feature never announces; this fixture publishes B's real mesh tuple itself.
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)?;
-    std::thread::sleep(Duration::from_millis(1000));
-    let _wan = announcer.lookup(key)?;
-    announcer.announce(key, mesh)?;
-    announcer.close()?;
+    announce_fixture(&bootstrap, key, mesh)?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -838,16 +868,10 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     // A holds the seed identity only: the address has to arrive from the worker.
     assert!(nodes[0].neighbors.is_empty());
 
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let mut authenticated = false;
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
+    let authenticated = poll_until(Duration::from_secs(25), || {
         pump(&mut nodes, 0)?;
-        if nodes[0].neighbor_epoch(b_id).is_some() {
-            authenticated = true;
-            break;
-        }
-    }
+        Ok(nodes[0].neighbor_epoch(b_id).is_some())
+    })?;
     assert!(
         authenticated,
         "the worker lookup never authenticated the seed: {:?}",
@@ -1002,11 +1026,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
     let mut nodes = pair(a, b)?;
     let mesh = mesh_addr(&nodes[1])?;
 
-    let announcer = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)?;
-    std::thread::sleep(Duration::from_millis(1000));
-    let _wan = announcer.lookup(announced_key)?;
-    announcer.announce(announced_key, mesh)?;
-    announcer.close()?;
+    announce_fixture(&bootstrap, announced_key, mesh)?;
     // A second, never-announced key: the worker searches it and can only find nothing.
     let searched_key = protected_key(&searched, network)?;
     assert!(announced_key != searched_key);
@@ -1026,15 +1046,23 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
         },
         &handle,
     )?;
-    // The worker opened its actor; no address is ever published under this key.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
+    // An open socket is not evidence of a completed lookup. Wait until the Node consumes
+    // the worker's empty result, checking that polling never grants a neighbor or route.
+    let lookup_empty = poll_until(Duration::from_secs(10), || {
         pump(&mut nodes, 0)?;
-    }
+        assert!(nodes[0].neighbors.is_empty());
+        assert!(nodes[0].routes.is_empty());
+        Ok(nodes[0]
+            .stats
+            .drop_reasons
+            .contains_key("DISCOVERY_LOOKUP_EMPTY"))
+    })?;
+    assert!(
+        lookup_empty,
+        "the worker never reported an empty lookup for the foreign key: {:?}",
+        nodes[0].stats.last_drop
+    );
     assert!(nodes[0].discovery_local_addr().is_some());
-    assert!(nodes[0].neighbors.is_empty());
-    assert!(nodes[0].routes.is_empty());
     assert_eq!(nodes[0].trust.members.len(), 2);
     runtime.block_on(nodes[0].disable_discovery())?;
     Ok(())

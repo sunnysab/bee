@@ -48,41 +48,93 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(runtime)
 }
 
-/// One cycle; returns once the worker published its batch, which is the point where its own query
-/// has really run and the announcement of the same cycle follows.
 #[cfg(feature = "connectivity-mapping")]
-fn one_cycle(node: &mut Node) -> Result<()> {
-    let before = node
-        .discovery
-        .as_ref()
-        .and_then(Discovery::test_batches)
-        .unwrap_or(0);
-    node.discovery
-        .as_ref()
-        .ok_or(Error::Invalid("DISCOVERY_DISABLED"))?
-        .test_cycle();
-    let deadline = Instant::now() + Duration::from_secs(15);
+const CYCLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(feature = "connectivity-mapping")]
+fn poll_until(deadline: Instant, mut ready: impl FnMut() -> Result<bool>) -> Result<bool> {
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-        if node
-            .discovery
-            .as_ref()
-            .and_then(Discovery::test_batches)
-            .unwrap_or(0)
-            > before
-        {
-            return Ok(());
+        if ready()? {
+            return Ok(true);
         }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    Err(Error::Invalid("DISCOVERY_CYCLE_TIMEOUT"))
+    Ok(false)
 }
 
-/// One cycle plus the settle time its announcement needs on the same blocking thread.
+/// Unlike a lookup batch, the tracked completion is published after the announcement decision
+/// and any blocking PUT. In particular, absence checks must not race an in-flight PUT.
 #[cfg(feature = "connectivity-mapping")]
-fn cycle_and_settle(node: &mut Node) -> Result<()> {
-    one_cycle(node)?;
-    std::thread::sleep(Duration::from_millis(1_200));
-    Ok(())
+struct Cycle {
+    handle: super::TestCycleHandle,
+    before: u64,
+}
+
+#[cfg(feature = "connectivity-mapping")]
+impl Cycle {
+    fn start(node: &mut Node) -> Result<Self> {
+        let discovery = node
+            .discovery
+            .as_mut()
+            .ok_or(Error::Invalid("DISCOVERY_DISABLED"))?;
+        let before = super::lock(&discovery.results)
+            .as_ref()
+            .map_or(0, |batch| batch.sequence);
+        let handle = discovery.test_tracked_cycle()?;
+        Ok(Self { handle, before })
+    }
+
+    fn start_until(node: &mut Node, deadline: Instant) -> Result<Self> {
+        let mut cycle = None;
+        if !poll_until(deadline, || match Self::start(node) {
+            Ok(started) => {
+                cycle = Some(started);
+                Ok(true)
+            }
+            Err(Error::Invalid("DISCOVERY_QUEUE_FULL")) => Ok(false),
+            Err(error) => Err(error),
+        })? {
+            return Err(Error::Invalid("DISCOVERY_CYCLE_QUEUE_TIMEOUT"));
+        }
+        Ok(cycle.expect("queued tracked cycle"))
+    }
+
+    fn wait(
+        self,
+        node: &mut Node,
+        deadline: Instant,
+        mut drive_io: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let discovery = node.discovery.as_mut().expect("worker");
+        if !poll_until(deadline, || {
+            drive_io()?;
+            Ok(discovery.test_cancel_cycle(self.handle.clone()))
+        })? {
+            return Err(Error::Invalid("DISCOVERY_CYCLE_TIMEOUT"));
+        }
+        if !super::lock(&discovery.results)
+            .as_ref()
+            .is_some_and(|batch| {
+                batch.sequence > self.before
+                    && matches!(batch.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
+            })
+        {
+            return Err(Error::Invalid("DISCOVERY_CYCLE_NO_LOOKUP"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "connectivity-mapping")]
+fn cycle_until(node: &mut Node, deadline: Instant) -> Result<()> {
+    Cycle::start_until(node, deadline)?.wait(node, deadline, || Ok(()))
+}
+
+#[cfg(feature = "connectivity-mapping")]
+fn one_cycle(node: &mut Node) -> Result<()> {
+    cycle_until(node, Instant::now() + CYCLE_TIMEOUT)
 }
 
 #[cfg(feature = "connectivity-mapping")]
@@ -292,14 +344,11 @@ fn an_approved_tuple_is_announced_under_the_queried_key() -> Result<()> {
         .test_approve(own, None, 60_000)?;
 
     let searcher = dht_client(&bootstrap)?;
-    let mut announced = false;
-    for _ in 0..4 {
-        cycle_and_settle(&mut nodes[0])?;
-        if searcher.lookup(key)?.contains(&own) {
-            announced = true;
-            break;
-        }
-    }
+    let deadline = Instant::now() + CYCLE_TIMEOUT;
+    let announced = poll_until(deadline, || {
+        cycle_until(&mut nodes[0], deadline)?;
+        Ok(searcher.lookup(key)?.contains(&own))
+    })?;
     assert!(
         announced,
         "an approved tuple was never announced: {:?}",
@@ -341,50 +390,53 @@ fn no_forbidden_approval_is_ever_announced() -> Result<()> {
         runtime.handle(),
     )?;
 
+    let deadline = Instant::now() + Duration::from_secs(30);
     // A generation this worker never had and an already expired approval are each refused on their
     // own; both still run a full cycle, so the lookup side is exercised too.
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
         discovery.test_approve(own, Some(0), 60_000)?;
     }
-    cycle_and_settle(&mut nodes[0])?;
+    cycle_until(&mut nodes[0], deadline)?;
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
         discovery.test_approve(own, None, 0)?;
     }
-    cycle_and_settle(&mut nodes[0])?;
+    cycle_until(&mut nodes[0], deadline)?;
     // A WAN the DHT itself never observed is refused by the SDK check.
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
         discovery.test_approve(foreign, None, 60_000)?;
     }
-    cycle_and_settle(&mut nodes[0])?;
+    cycle_until(&mut nodes[0], deadline)?;
     // A revoked approval is gone before the next cycle reads it.
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
         discovery.test_approve(own, None, 60_000)?;
         discovery.test_revoke();
     }
-    cycle_and_settle(&mut nodes[0])?;
+    cycle_until(&mut nodes[0], deadline)?;
 
     // The lookup side still works: another fixture publishes a hint and the worker finds it.
     let announcer = dht_client(&bootstrap)?;
-    std::thread::sleep(Duration::from_millis(1_000));
-    announcer.lookup(key)?;
+    assert!(
+        poll_until(deadline, || {
+            announcer.lookup(key)?;
+            match announcer.test_wan_observed() {
+                Err(Error::Invalid("DHT_BUSY")) => Ok(false),
+                observed => observed,
+            }
+        })?,
+        "the hint announcer never observed its WAN address"
+    );
     announcer.announce(key, hint)?;
     announcer.close()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut authenticated = false;
-    while Instant::now() < deadline {
+    let authenticated = poll_until(deadline, || {
         // One cycle publishes the hint, the same cycle's announcement stays forbidden.
-        one_cycle(&mut nodes[0])?;
+        cycle_until(&mut nodes[0], deadline)?;
         pump(&mut nodes, 0)?;
-        if nodes[0].neighbor_epoch(b_id).is_some() {
-            authenticated = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        Ok(nodes[0].neighbor_epoch(b_id).is_some())
+    })?;
     assert!(
         authenticated,
         "the ordinary lookup stopped working: {:?}",
@@ -437,14 +489,11 @@ fn the_rotated_out_key_announces_from_the_same_cycle() -> Result<()> {
         .test_approve(own, None, 60_000)?;
 
     let searcher = dht_client(&bootstrap)?;
-    let mut announced = false;
-    for _ in 0..4 {
-        cycle_and_settle(&mut nodes[0])?;
-        if searcher.lookup(rotated_out)?.contains(&own) {
-            announced = true;
-            break;
-        }
-    }
+    let deadline = Instant::now() + CYCLE_TIMEOUT;
+    let announced = poll_until(deadline, || {
+        cycle_until(&mut nodes[0], deadline)?;
+        Ok(searcher.lookup(rotated_out)?.contains(&own))
+    })?;
     assert!(
         announced,
         "the rotated-out key was never announced under: {:?}",
@@ -473,28 +522,50 @@ fn an_expired_rotation_window_is_never_announced() -> Result<()> {
         announcing_config(&scratch, b_id, bootstrap.clone()),
         runtime.handle(),
     )?;
-    // The window closes before the odd cycle runs, so that cycle must fall back to the current key
-    // instead of publishing the rotated-out one.
-    nodes[0].rotate_discovery_secret(200)?;
-    std::thread::sleep(Duration::from_millis(1_500));
+    // Model a window already closed when the worker applies the rotation. The previous key
+    // exists, but even the first odd cycle must fall back to the current key.
+    nodes[0].rotate_discovery_secret(0)?;
+    let deadline = Instant::now() + CYCLE_TIMEOUT;
     nodes[0]
         .discovery
         .as_mut()
         .expect("worker")
         .test_approve(own, None, 60_000)?;
-    for _ in 0..3 {
-        cycle_and_settle(&mut nodes[0])?;
+    // Run both parities after the rotation is applied, without waiting for a wall-clock overlap.
+    for _ in 0..2 {
+        cycle_until(&mut nodes[0], deadline)?;
     }
+    // Wait for a real PUT before stopping the worker, which owns the secret's sidecar lock.
+    let sent = poll_until(deadline, || {
+        let counters = nodes[0].statistics_snapshot(crate::experiment::WALL, 0);
+        if counters.counters[crate::telemetry::Counter::DhtAnnounceSuccess as usize] > 0 {
+            return Ok(true);
+        }
+        cycle_until(&mut nodes[0], deadline)?;
+        Ok(false)
+    })?;
+    assert!(sent, "the approved worker never completed a PUT");
+    let cleanup = nodes[0].stop_discovery();
+    runtime.block_on(cleanup.wait())?;
+    let current = *DiscoverySecret::load(&scratch.record(), network)?
+        .current()?
+        .as_bytes();
+    assert!(
+        current != rotated_out,
+        "the worker did not rotate the discovery key"
+    );
 
     let searcher = dht_client(&bootstrap)?;
+    let announced = poll_until(deadline, || Ok(searcher.lookup(current)?.contains(&own)))?;
+    assert!(
+        announced,
+        "the current key never received the approved tuple"
+    );
     let seen = searcher.lookup(rotated_out)?;
     assert!(
         !seen.contains(&own),
         "an expired rotation window was still announced: {seen:?}"
     );
-
-    let cleanup = nodes[0].stop_discovery();
-    runtime.block_on(cleanup.wait())?;
     searcher.close()?;
     Ok(())
 }
@@ -515,6 +586,22 @@ fn candidate(external: SocketAddrV4, observed_ms: u64, deadline: u64) -> super::
 }
 
 #[cfg(feature = "connectivity-mapping")]
+fn refresh_worker_clock(discovery: &Discovery) -> Result<()> {
+    let previous = discovery.worker_clock().expect("initial sample");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // Don't send the wakeup in the same millisecond as the last sample.
+    assert!(poll_until(deadline, || Ok(
+        discovery.now_for_test() > previous
+    ))?);
+    assert!(discovery.control.try_send(super::Command::Revoke).is_ok());
+    assert!(
+        poll_until(deadline, || Ok(discovery.worker_clock() > Some(previous)))?,
+        "worker did not publish its clock sample"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "connectivity-mapping")]
 fn pause_next_lookup(node: &Node) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (entered, observed) = std::sync::mpsc::channel();
     let (release, gate) = std::sync::mpsc::channel();
@@ -524,17 +611,7 @@ fn pause_next_lookup(node: &Node) -> (std::sync::mpsc::Receiver<()>, std::sync::
         .cloned()
         .expect("opened backend");
     *super::lock(&backend.lookup_pause) = Some((entered, gate));
-    // Wake the idle production loop so the first converted window starts from a fresh sample.
-    let previous = discovery.clock.load(super::Ordering::Acquire);
-    assert!(discovery.control.try_send(super::Command::Revoke).is_ok());
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while discovery.clock.load(super::Ordering::Acquire) <= previous {
-        assert!(
-            Instant::now() < deadline,
-            "worker did not publish its clock sample"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    refresh_worker_clock(discovery).expect("worker clock refresh");
     (observed, release)
 }
 
@@ -554,7 +631,7 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             announcing_config(&scratch, b_id, bootstrap.clone()),
             runtime.handle(),
         )?;
-        cycle_and_settle(&mut nodes[0])?;
+        one_cycle(&mut nodes[0])?;
         let (entered, release) = pause_next_lookup(&nodes[0]);
         let fact = candidate(own, 0, 200);
         let mut window = None;
@@ -564,19 +641,18 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             .expect("worker")
             .approve(0, Some(fact.clone()), &mut window);
         let first = window.as_ref().expect("converted").expires;
-        let first_sample = nodes[0]
+        let (_, _, first_sample) = nodes[0]
             .discovery
             .as_ref()
             .expect("worker")
-            .worker_clock()
-            .expect("sample")
-            .saturating_add(200);
-        nodes[0].discovery.as_ref().expect("worker").test_cycle();
+            .approved
+            .expect("first window has a live permit");
+        let deadline = Instant::now() + CYCLE_TIMEOUT;
+        let cycle = Cycle::start_until(&mut nodes[0], deadline)?;
         entered
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("real lookup registered");
         for tick in 0..4 {
-            std::thread::sleep(Duration::from_millis(100));
             let discovery = nodes[0].discovery.as_mut().expect("worker");
             // Model advancing worker samples while Node time is frozen or advances slowly.
             discovery.clock.store(
@@ -586,6 +662,8 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             discovery.approve(if slow { tick } else { 0 }, Some(fact.clone()), &mut window);
             assert!(window.as_ref().expect("retained fact").expires <= first);
         }
+        // Keep the lookup parked until the original production deadline, not a guessed delay.
+        assert!(poll_until(deadline, || Ok(Instant::now() >= first))?);
         {
             let discovery = nodes[0].discovery.as_mut().expect("worker");
             discovery.revoke();
@@ -593,8 +671,8 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             assert!(window.as_ref().expect("fact survives withdrawal").expires <= first);
         }
         release.send(()).expect("lookup still parked");
-        std::thread::sleep(Duration::from_millis(1_200));
-        cycle_and_settle(&mut nodes[0])?;
+        cycle.wait(&mut nodes[0], deadline, || Ok(()))?;
+        cycle_until(&mut nodes[0], deadline)?;
         let searcher = dht_client(&bootstrap)?;
         assert!(
             !searcher.lookup(key)?.contains(&own),
@@ -650,10 +728,9 @@ impl ObservedRouter {
     }
 
     /// Forward bytes unchanged; only the real SDK server generates tokens and responses.
-    fn pump_for(&mut self, duration: Duration) -> Result<()> {
-        let until = Instant::now() + duration;
+    fn pump(&mut self) -> Result<()> {
         let mut bytes = [0; 4096];
-        while Instant::now() < until {
+        for _ in 0..64 {
             match self.socket.recv_from(&mut bytes) {
                 Ok((len, source)) => {
                     let target = if source == self.server {
@@ -671,33 +748,29 @@ impl ObservedRouter {
                     };
                     self.socket.send_to(&bytes[..len], target)?;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
             }
         }
         Ok(())
     }
 
+    // The ignored kernel fixture drives its runtime and the wire in short alternating slices.
+    #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
+    fn pump_for(&mut self, duration: Duration) -> Result<()> {
+        poll_until(Instant::now() + duration, || {
+            self.pump()?;
+            Ok(false)
+        })?;
+        Ok(())
+    }
+
+    fn cycle_until(&mut self, node: &mut Node, deadline: Instant) -> Result<()> {
+        Cycle::start_until(node, deadline)?.wait(node, deadline, || self.pump())
+    }
+
     fn cycle(&mut self, node: &mut Node) -> Result<()> {
-        let discovery = node.discovery.as_ref().expect("worker");
-        let before = discovery.test_batches().unwrap_or(0);
-        discovery.test_cycle();
-        let until = Instant::now() + Duration::from_secs(15);
-        while node
-            .discovery
-            .as_ref()
-            .and_then(Discovery::test_batches)
-            .unwrap_or(0)
-            <= before
-        {
-            if Instant::now() >= until {
-                return Err(Error::Invalid("DISCOVERY_CYCLE_TIMEOUT"));
-            }
-            self.pump_for(Duration::from_millis(10))?;
-        }
-        self.pump_for(Duration::from_millis(1_200))
+        self.cycle_until(node, Instant::now() + CYCLE_TIMEOUT)
     }
 }
 
@@ -727,14 +800,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         runtime.handle(),
     )?;
     router.cycle(node)?;
-    let discovery = node.discovery.as_ref().expect("worker");
-    let previous = discovery.worker_clock().expect("initial sample");
-    assert!(discovery.control.try_send(super::Command::Revoke).is_ok());
-    let until = Instant::now() + Duration::from_secs(3);
-    while discovery.worker_clock() == Some(previous) {
-        assert!(Instant::now() < until, "worker clock did not advance");
-        router.pump_for(Duration::from_millis(5))?;
-    }
+    refresh_worker_clock(node.discovery.as_ref().expect("worker"))?;
     let revision = answer.borrow().revision;
     let sequence = std::cell::Cell::new(0u64);
     let notification = |lease_ms| {
@@ -771,8 +837,10 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         Instant::now() < first,
         "the first finite window must be live"
     );
-    router.pump_for(Duration::from_millis(250))?;
-    assert!(Instant::now() >= first);
+    assert!(poll_until(Instant::now() + CYCLE_TIMEOUT, || {
+        router.pump()?;
+        Ok(Instant::now() >= first)
+    })?);
     node.discovery_tick(crate::experiment::WALL, 0)?;
     assert!(node.discovery.as_ref().expect("worker").approved.is_none());
 
@@ -782,7 +850,8 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         announcing_config(&scratch, b_id, bootstrap),
         runtime.handle(),
     )?;
-    router.cycle(node)?;
+    let deadline = Instant::now() + CYCLE_TIMEOUT;
+    router.cycle_until(node, deadline)?;
     let before = router.puts;
     let requests = router.requests;
     for _ in 0..2 {
@@ -797,7 +866,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
                 .expires
                 <= first
         );
-        router.cycle(node)?;
+        router.cycle_until(node, deadline)?;
     }
     let retained = node.port_mapping_observation().expect("unchanged mapping");
     assert_eq!(retained.generation, original.generation);
@@ -831,14 +900,12 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
             .expires
             > first
     );
-    let until = Instant::now() + Duration::from_secs(8);
-    while router.puts == before && Instant::now() < until {
-        router.cycle(node)?;
-    }
-    assert!(
-        router.puts > before,
-        "a genuinely new fact never produced a real PUT"
-    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let put = poll_until(deadline, || {
+        router.cycle_until(node, deadline)?;
+        Ok(router.puts > before)
+    })?;
+    assert!(put, "a genuinely new fact never produced a real PUT");
     runtime.block_on(node.disable_discovery())?;
     runtime.block_on(node.disable_port_mapping())?;
     Ok(())
@@ -884,13 +951,17 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
         .as_ref()
         .expect("window")
         .expires;
-    discovery.test_cycle();
+    let deadline = Instant::now() + CYCLE_TIMEOUT;
+    let cycle = Cycle::start_until(node, deadline)?;
     entered
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .expect("real lookup registered");
-    let sample = node.discovery.as_ref().expect("worker").worker_clock();
+    let discovery = node.discovery.as_ref().expect("worker");
+    let sample = discovery.worker_clock();
     // Hold a known sample behind real time once, then exercise ordinary dense host polling.
-    std::thread::sleep(Duration::from_millis(10));
+    assert!(poll_until(deadline, || Ok(
+        Some(discovery.now_for_test()) > sample
+    ))?);
     for _ in 0..128 {
         node.poll(crate::experiment::WALL, 0)?;
         let discovery = node.discovery.as_ref().expect("worker");
@@ -914,14 +985,14 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
         );
     }
     release.send(()).expect("lookup still parked");
-    for _ in 0..2 {
-        router.cycle(node)?;
-        if router.puts > 0 {
-            break;
-        }
-    }
+    cycle.wait(node, deadline, || router.pump())?;
+    let put = router.puts > 0
+        || poll_until(deadline, || {
+            router.cycle_until(node, deadline)?;
+            Ok(router.puts > 0)
+        })?;
     assert!(
-        router.puts > 0,
+        put,
         "stable production approval sent no PUT: {:?}",
         node.discovery.as_ref().expect("worker").test_status()
     );
@@ -970,9 +1041,10 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
     assert!(discovery.approved.is_some());
     let fence = discovery.permit_epoch.clone();
     let previous = fence.load(super::Ordering::Acquire);
-    discovery.test_cycle();
+    let deadline = Instant::now() + CYCLE_TIMEOUT;
+    let cycle = Cycle::start_until(node, deadline)?;
     entered
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .expect("real lookup registered");
     let puts = router.puts;
     assert_eq!(puts, 0, "the approved cycle must still be in flight");
@@ -1013,7 +1085,8 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
     assert!(node.discovery.as_ref().expect("worker").approved.is_none());
     assert!(node.discovery.as_ref().expect("worker").is_allowed());
     release.send(()).expect("lookup still parked");
-    router.cycle(node)?;
+    cycle.wait(node, deadline, || router.pump())?;
+    router.cycle_until(node, deadline)?;
     assert_eq!(
         router.puts, puts,
         "a suspended mapping dispatched a new PUT"
@@ -1040,7 +1113,7 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
             announcing_config(&scratch, b_id, bootstrap.clone()),
             runtime.handle(),
         )?;
-        cycle_and_settle(&mut nodes[0])?;
+        one_cycle(&mut nodes[0])?;
         let (entered, release) = pause_next_lookup(&nodes[0]);
         let mut window = None;
         nodes[0].discovery.as_mut().expect("worker").approve(
@@ -1048,9 +1121,10 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
             Some(candidate(own, 0, 60_000)),
             &mut window,
         );
-        nodes[0].discovery.as_ref().expect("worker").test_cycle();
+        let deadline = Instant::now() + CYCLE_TIMEOUT;
+        let cycle = Cycle::start_until(&mut nodes[0], deadline)?;
         entered
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("real lookup registered");
         {
             let discovery = nodes[0].discovery.as_mut().expect("worker");
@@ -1091,9 +1165,9 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
             drop(nodes[0].disable_port_mapping());
         }
         release.send(()).expect("lookup still parked");
-        // Drain all eight stale notifications, then exercise another actual cycle.
-        std::thread::sleep(Duration::from_millis(1_200));
-        cycle_and_settle(&mut nodes[0])?;
+        cycle.wait(&mut nodes[0], deadline, || Ok(()))?;
+        // The tracked command runs after all eight stale notifications in the FIFO queue.
+        cycle_until(&mut nodes[0], deadline)?;
         let searcher = dht_client(&bootstrap)?;
         assert!(
             !searcher.lookup(key)?.contains(&own),

@@ -459,61 +459,51 @@ fn rx_closed(error: &io::Error) -> bool {
 }
 
 #[test]
-fn mapping_fixture_limits_stay_within_core_bounds() {
-    let limits = fixture_limits();
-    assert!(limits.max_connections > 0 && limits.max_connections <= 8);
-    assert!(limits.max_bytes_per_second > 0 && limits.max_bytes_per_second <= 1_048_576);
-    assert!(limits.control_objects_per_second > 0 && limits.control_objects_per_second <= 32);
-}
-
-/// A first look at the narrower Spec and the exact handshake encoding: no permit, namespace or
-/// FD is involved here, so this is an ordinary unit test rather than an authorized case.
-#[test]
-fn native_rx_limits_stay_narrow_and_the_arm_line_is_exact() {
-    let limits = rx_limits();
-    assert_eq!(
-        (
+fn mapping_fixture_budget_contracts() {
+    let default = fixture_limits();
+    let narrow = rx_limits();
+    for (label, limits, expected, maximum) in [
+        ("default", &default, (8, 1_048_576, 32), (8, 1_048_576, 32)),
+        ("narrow", &narrow, (8, 16_384, 32), (64, 16_777_216, 32)),
+    ] {
+        let actual = (
             limits.max_connections,
             limits.max_bytes_per_second,
             limits.control_objects_per_second,
-        ),
-        (8, 16_384, 32)
-    );
-    assert!(limits.max_connections <= 64);
-    assert!(limits.max_bytes_per_second <= 16_777_216);
-    assert!(limits.control_objects_per_second <= 32);
-    assert!(RX_ATTACK_BYTES as u64 > limits.max_bytes_per_second);
-    assert_eq!(arm_line(49_152), "armed 49152\n");
-    assert_eq!(arm_line(65_535), "armed 65535\n");
-    assert!(ack_ready("1 0\n"));
-    assert!(!ack_ready("1 0"));
-    assert!(!ack_ready("0 1\n"));
-    assert!(!ack_ready("1 0\n\n"));
-}
+        );
+        assert_eq!(actual, expected, "{label} fixture budget");
+        assert!((1..=maximum.0).contains(&actual.0), "{label} connections");
+        assert!((1..=maximum.1).contains(&actual.1), "{label} bytes/s");
+        assert!((1..=maximum.2).contains(&actual.2), "{label} objects/s");
+    }
+    assert!(RX_ATTACK_BYTES as u64 > narrow.max_bytes_per_second);
 
-/// The default Native I/O profile needs a multi-packet burst, whose bytes exceed even a full
-/// bucket plus its maximum real-time refill. Two positive-control datagrams and the entire burst
-/// still fit the initial control bucket; this calculation performs no socket or Native I/O.
-#[test]
-fn native_default_rx_burst_exceeds_refill_without_exhausting_control() {
-    let limits = fixture_limits();
-    assert_eq!(
-        (
-            limits.max_connections,
-            limits.max_bytes_per_second,
-            limits.control_objects_per_second,
-        ),
-        (8, 1_048_576, 32)
-    );
+    // The default profile needs a burst exceeding a full bucket plus its maximum refill;
+    // the burst and two positive controls must still fit the initial control bucket.
     assert_eq!(DEFAULT_RX_PACKET_BYTES, 65_507);
     assert_eq!(DEFAULT_RX_MAX_PACKETS, 24);
     assert_eq!(DEFAULT_RX_BURST, Duration::from_millis(400));
-    assert!((DEFAULT_RX_PACKET_BYTES as u64) < limits.max_bytes_per_second);
+    assert!((DEFAULT_RX_PACKET_BYTES as u64) < default.max_bytes_per_second);
     let unit = 1_000_000_000u128;
     let burst = DEFAULT_RX_MAX_PACKETS as u128 * DEFAULT_RX_PACKET_BYTES as u128 * unit;
-    let ceiling = u128::from(limits.max_bytes_per_second);
+    let ceiling = u128::from(default.max_bytes_per_second);
     assert!(burst > ceiling * unit + ceiling * DEFAULT_RX_BURST.as_nanos());
-    assert!(DEFAULT_RX_MAX_PACKETS + 2 < usize::from(limits.control_objects_per_second));
+    assert!(DEFAULT_RX_MAX_PACKETS + 2 < usize::from(default.control_objects_per_second));
+}
+
+#[test]
+fn rx_supervisor_handshake_contract() {
+    for (port, line) in [(49_152, "armed 49152\n"), (65_535, "armed 65535\n")] {
+        assert_eq!(arm_line(port), line);
+    }
+    for (line, ready) in [
+        ("1 0\n", true),
+        ("1 0", false),
+        ("0 1\n", false),
+        ("1 0\n\n", false),
+    ] {
+        assert_eq!(ack_ready(line), ready, "ack {line:?}");
+    }
 }
 
 /// The deadline helper never polls work whose absolute deadline already passed.

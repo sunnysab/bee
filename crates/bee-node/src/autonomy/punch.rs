@@ -2184,7 +2184,7 @@ mod tests {
     fn verified_relay_request_outlives_one_rate_limited_egress_attempt() {
         use crate::native::socket_test;
         use std::os::fd::AsRawFd;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let mut lab = Lab::new(3);
         lab.pump(0, 5000);
@@ -2225,23 +2225,28 @@ mod tests {
                 let local = "192.0.2.1:49001".parse().unwrap();
                 let socket = socket_test::identity(home.sockets[0].as_raw_fd());
                 socket_test::with(vec![socket], local, |spy| {
-                    home.native
-                        .as_ref()
-                        .unwrap()
-                        .core()
-                        .charge_control(2)
-                        .unwrap();
+                    let permit = home.native.as_ref().unwrap().core();
+                    let rate = u64::from(permit.control_objects_per_second());
+                    permit.charge_control(rate as usize).unwrap();
+                    let refill_at =
+                        Instant::now() + Duration::from_nanos(1_000_000_000u64.div_ceil(rate));
                     assert!(
                         home.receive_punch(&envelope, origin, source, &raw, wall, now)
                             .is_ok(),
                         "a verified frame must not be discarded on temporary egress rate exhaustion"
                     );
                     assert_eq!(spy.borrow().io.sendto, 0);
+                    assert!(home.relay_punch_events().any(|event| {
+                        event.message_id == envelope.id && event.outcome == "egress_rate_queued"
+                    }));
                     let state = &mut home.enrollment.as_mut().unwrap().autonomy;
                     state.next_publish = 20_000;
                     state.next_entropy = 20_000;
-                    // The Native permit uses a real monotonic refill clock independent of Node time.
-                    std::thread::sleep(Duration::from_millis(550));
+                    // Native control credit refills on the real monotonic clock. Probing the
+                    // bucket would consume the credit, and an early tick could consume the retry.
+                    while let Some(remaining) = refill_at.checked_duration_since(Instant::now()) {
+                        std::thread::park_timeout(remaining);
+                    }
                     home.autonomy_tick(wall, now + 150).unwrap();
                     assert_eq!(spy.borrow().io.sendto, 1);
                     assert!(home.relay_punch_events().any(

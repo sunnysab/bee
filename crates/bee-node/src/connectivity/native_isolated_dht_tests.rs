@@ -443,71 +443,54 @@ fn fixture_reply(
 }
 
 #[test]
-fn store_read_parses_what_the_fixture_answers() {
-    let peer: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
-    let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
-    let reply = fixture_reply(&[0x5a; 20], b"zz", "get_peers", &[peer], ip, ip);
-    assert_eq!(parse_values_list(&reply), Some(vec![peer]));
-    let empty = fixture_reply(&[0x5a; 20], b"zz", "get_peers", &[], ip, ip);
-    assert_eq!(parse_values_list(&empty), None);
-}
-
-#[test]
-fn fixture_reply_decodes_as_the_client_reads_it() {
+fn fixture_reply_matches_the_store_reader_and_mainline_contract() {
     use mainline::{Message, MessageType, ResponseSpecific};
-    let peer: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
-    let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
-    // The client's transaction id is four bytes wide, so the fixture must answer in kind.
-    let reply = fixture_reply(&[0x5a; 20], b"abcd", "get_peers", &[peer], ip, ip);
-    let message = Message::from_bytes(&reply).expect("the client must decode this reply");
-    let MessageType::Response(ResponseSpecific::GetPeers(values)) = message.message_type else {
-        panic!(
-            "expected a get_peers response, got {:?}",
-            message.message_type
-        );
-    };
-    assert_eq!(values.values, vec![peer]);
-    assert_eq!(values.responder_id.as_bytes(), &[0x5a; 20]);
-}
 
-#[test]
-fn fixture_reply_uses_real_key_lengths() {
-    let peer: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
-    let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
-    let reply = fixture_reply(&[0x5a; 20], b"ab", "get_peers", &[peer], ip, ip);
-    let find = fixture_reply(&[0x5a; 20], b"cd", "find_node", &[], ip, peer);
-    let empty = fixture_reply(&[0x5a; 20], b"ef", "get_peers", &[], ip, ip);
-    assert!(
-        !reply.windows(7).any(|window| window == b"5:nodes"),
-        "a lookup answer with peers must not also carry a node list"
-    );
-    assert!(empty.windows(7).any(|window| window == b"5:nodes"));
-    assert!(
-        !empty.windows(7).any(|window| window == b"6:values"),
-        "an answer with no peers must not carry an empty value list"
-    );
-    assert!(
-        find.windows(9).any(|w| w == b"5:nodes26"),
-        "find_node must name a node so a client can bootstrap"
-    );
-    for key in [
-        b"1:r".as_slice(),
-        b"2:id",
-        b"5:token",
-        b"6:values",
-        b"2:ip",
-        b"1:t",
-        b"1:y",
-    ] {
-        assert!(
-            reply.windows(key.len()).any(|window| window == key),
-            "missing key {key:?}"
+    let id = [0x5a; 20];
+    let reader = "11.0.0.1:6883".parse().unwrap();
+    let peer = "11.0.0.1:47900".parse().unwrap();
+    // The direct store reader sends two-byte IDs; mainline expects four.
+    let cases = [
+        ("get_peers", &b"zz"[..], &[peer][..], reader),
+        ("get_peers", &b"abcd"[..], &[peer][..], reader),
+        ("get_peers", &b"ef"[..], &[][..], reader),
+        ("find_node", &b"cd"[..], &[][..], peer),
+    ];
+    for (kind, tid, values, advertised) in cases {
+        let reply = fixture_reply(&id, tid, kind, values, reader, advertised);
+        let has = |key: &[u8]| reply.windows(key.len()).any(|part| part == key);
+        let has_peers = !values.is_empty();
+        assert_eq!(
+            parse_values_list(&reply),
+            has_peers.then(|| values.to_vec()),
+            "{kind} {tid:?}"
         );
+        assert_eq!(has(b"6:values"), has_peers, "{kind} {tid:?}");
+        assert_eq!(has(b"5:nodes"), !has_peers, "{kind} {tid:?}");
+        assert_eq!(has(b"5:token"), kind == "get_peers");
+        if kind == "find_node" {
+            assert!(
+                has(b"5:nodes26"),
+                "find_node must name a node for bootstrap"
+            );
+        }
+        assert_eq!((reply.first(), reply.last()), (Some(&b'd'), Some(&b'e')));
+        for key in [b"1:r".as_slice(), b"2:id", b"2:ip", b"1:t", b"1:y"] {
+            assert!(has(key), "{kind} {tid:?}: missing key {key:?}");
+        }
+        if tid.len() == 4 {
+            let message = Message::from_bytes(&reply).expect("mainline must decode the reply");
+            let MessageType::Response(ResponseSpecific::GetPeers(answer)) = message.message_type
+            else {
+                panic!(
+                    "expected a get_peers response, got {:?}",
+                    message.message_type
+                );
+            };
+            assert_eq!(answer.values, values);
+            assert_eq!(answer.responder_id.as_bytes(), &id);
+        }
     }
-    assert_eq!(reply.first(), Some(&b'd'));
-    assert_eq!(reply.last(), Some(&b'e'));
-    // A letter `d` inside a key name is not a dictionary start, so the envelope is checked at the
-    // ends only; the bencode decoder in the next window is the real judge of the rest.
 }
 
 #[test]
