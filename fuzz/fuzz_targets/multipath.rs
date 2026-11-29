@@ -62,8 +62,9 @@ fuzz_target!(|data: &[u8]| {
     let ip_bytes = 1 + usize::from(word(data, 0) as u16);
     let mut capacity = [word(data, 16), word(data, 24)];
     let mut latency = [word(data, 32) as u32, word(data, 40) as u32];
-    // Common low-skew models exercise selection; arbitrary models exercise rejection.
-    if word(data, 48) & 1 == 0 {
+    // Exercise both branches even before libFuzzer grows the initial corpus.
+    let known_valid = data.first().copied().unwrap_or_default() & 1 == 0;
+    if known_valid {
         capacity = capacity.map(|bps| 1 + bps % 8_000_000);
         latency = latency.map(|us| us % 1_000);
     }
@@ -81,6 +82,7 @@ fuzz_target!(|data: &[u8]| {
     match manager.configure_aggregate(config) {
         Ok(()) => assert_eq!(manager.aggregate_config(), Some(config)),
         Err(Error::Invalid("BAD_AGGREGATE_CONFIG")) => {
+            assert!(!known_valid, "bounded low-skew fixture must be accepted");
             assert_eq!(manager.aggregate_config(), None);
             assert_eq!(manager.mode(), ScheduleMode::Failover);
             assert!(manager.aggregate_queue(now).is_empty());
@@ -156,6 +158,6 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(manager.path_count(), 0);
     assert!(matches!(
         manager.select(PEER, other, EPOCH, now + 10_001),
-        Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        Err(Error::Invalid("NO_VALIDATED_PATH"))
     ));
 });
