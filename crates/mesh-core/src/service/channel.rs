@@ -38,6 +38,13 @@ use crate::{
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+const SNAPSHOT_FRESHNESS_MS: u64 = 500;
+/// Inner IP budget carved from the 1472B DATA frame: 12B header, 16B AEAD tag and 16B HopTag.
+pub(super) const GUEST_INNER_MAX: usize =
+    mesh_wire::DATA_FRAME_MAX - mesh_wire::HEADER_LEN - mesh_wire::TAG_LEN - mesh_wire::HOP_TAG_LEN;
+/// A DATA frame before its per-hop tag is appended.
+const GUEST_FRAME_MAX: usize = mesh_wire::DATA_FRAME_MAX - mesh_wire::HOP_TAG_LEN;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
     network: NetworkId,
@@ -200,6 +207,7 @@ impl VerifiedGuestContext {
         if self.binding != binding {
             return Err(Error::Invalid("GUEST_CHANNEL_BINDING_MISMATCH"));
         }
+        // Actual authorization expiry is independent of the short snapshot freshness window.
         if now_ms < self.minted
             || now_ms >= self.deadline
             || wall < self.wall
@@ -208,11 +216,14 @@ impl VerifiedGuestContext {
             return Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"));
         }
         if let Some(management) = &self.management {
-            // A published configuration or a failed persist must never wait out the 500ms lease.
+            // Corrupt or unpublished authority is unavailable, not just a stale snapshot.
             management.current()?;
             if management.version() != self.version {
                 return Err(Error::Invalid("GUEST_CONTEXT_MANAGEMENT_STALE"));
             }
+        }
+        if now_ms >= self.minted.saturating_add(SNAPSHOT_FRESHNESS_MS) {
+            return Err(Error::Invalid("GUEST_CONTEXT_STALE"));
         }
         Ok(())
     }
@@ -258,7 +269,8 @@ impl<'a> GuestVerifier<'a> {
             .capability(grant, index, self.members, self.policy, wall, now_ms)?;
         let (record, descriptor, grant_deadline) = self.state.channel_descriptor(grant)?;
         let network = record.claims.network;
-        let mut deadline = now_ms.saturating_add(500).min(grant_deadline);
+        // The 500ms freshness window is checked separately; this is only actual authorization.
+        let mut deadline = grant_deadline;
         let mut expires = record.claims.expires;
         self.bound_record(&record, wall, now_ms, &mut deadline, &mut expires)?;
         let member = self.members.get(&cap.member, wall, now_ms)?;
@@ -509,7 +521,7 @@ impl GuestSession {
     ) -> Result<Vec<u8>> {
         ctx.check(self.binding, wall, now_ms)?;
         session::validate_ip(packet)?;
-        if packet.len() > 1200 - 44 {
+        if packet.len() > GUEST_INNER_MAX {
             return Err(Error::Invalid("GUEST_FRAME_TOO_LARGE"));
         }
         self.inner.encrypt(packet, label, 1, now_ms / 1000)
@@ -528,7 +540,7 @@ impl GuestSession {
 }
 fn check_frame(frame: &[u8]) -> Result<()> {
     let header = mesh_wire::DataHeader::decode(frame)?;
-    if frame[0] != mesh_wire::DATA_PREFIX || header.ttl != 1 || frame.len() > 1200 - 16 {
+    if frame[0] != mesh_wire::DATA_PREFIX || header.ttl != 1 || frame.len() > GUEST_FRAME_MAX {
         return Err(Error::Invalid("GUEST_NON_LEAF_FRAME"));
     }
     Ok(())
@@ -618,10 +630,12 @@ impl GuestIngress {
         now_ms: u64,
     ) -> Result<usize> {
         ctx.check(self.binding, wall, now_ms)?;
-        if !(44..=1200).contains(&wire.len()) {
+        if !(mesh_wire::MIN_LEN + mesh_wire::HOP_TAG_LEN..=mesh_wire::DATA_FRAME_MAX)
+            .contains(&wire.len())
+        {
             return Err(Error::Invalid("GUEST_FRAME_TOO_LARGE"));
         }
-        check_frame(&wire[..wire.len() - 16])?;
+        check_frame(&wire[..wire.len() - mesh_wire::HOP_TAG_LEN])?;
         self.inner.verify(wire)
     }
 }
@@ -854,12 +868,34 @@ mod tests {
         assert_eq!(receiver.decrypt(&frame, &ctx, WALL, 0).unwrap(), packet());
         assert!(receiver.decrypt(&frame, &ctx, WALL, 0).is_err());
         assert!(sender.encrypt(&[], 9, &ctx, WALL, 0).is_err());
-        let mut big = vec![0; 1157];
+        let mut big = vec![0; GUEST_INNER_MAX + 1];
         big[0] = 0x45;
-        big[2..4].copy_from_slice(&1157u16.to_be_bytes());
+        big[2..4].copy_from_slice(&(GUEST_INNER_MAX as u16 + 1).to_be_bytes());
         assert!(sender.encrypt(&big, 9, &ctx, WALL, 0).is_err());
+        let mut max = vec![0; GUEST_INNER_MAX];
+        max[0] = 0x45;
+        max[2..4].copy_from_slice(&(GUEST_INNER_MAX as u16).to_be_bytes());
+        let max_frame = sender.encrypt(&max, 9, &ctx, WALL, 0).unwrap();
+        assert_eq!(max_frame.len(), GUEST_FRAME_MAX);
+        let mut over = max_frame.clone();
+        over.push(0);
+        assert!(receiver.decrypt(&over, &ctx, WALL, 0).is_err());
+        let mut max_wire = max_frame.clone();
+        max_wire.extend(ni.tag([3; 16], 1, &max_frame, &ctx, WALL, 0).unwrap());
+        assert_eq!(max_wire.len(), mesh_wire::DATA_FRAME_MAX);
+        assert_eq!(
+            ingress.verify(&max_wire, &ctx, WALL, 0).unwrap(),
+            max_frame.len()
+        );
+        let mut over = max_wire.clone();
+        over.push(0);
+        assert!(ingress.verify(&over, &ctx, WALL, 0).is_err());
+        assert_eq!(receiver.decrypt(&max_frame, &ctx, WALL, 0).unwrap(), max);
         assert!(sender.encrypt(&packet(), 9, &ctx, WALL, 500).is_err());
-        assert!(ingress.verify(&wire, &ctx, WALL, 500).is_err());
+        assert!(matches!(
+            ctx.check(ctx.binding, WALL, 500),
+            Err(Error::Invalid("GUEST_CONTEXT_STALE"))
+        ));
         let fresh = lab.context(500).unwrap();
         assert!(sender.encrypt(&packet(), 9, &fresh, WALL, 500).is_ok());
     }
@@ -906,9 +942,23 @@ mod tests {
         let mut foreign = Lab::new([0x60; 32]);
         assert!(hs.write(&foreign.context(0).unwrap(), WALL, 0).is_err());
         assert!(hs.write(&ctx, WALL + 60, 0).is_err());
+        let stale = lab.context(1).unwrap();
+        assert_eq!(stale.deadline, 60_000);
+        assert!(matches!(
+            stale.check(stale.binding, WALL, 501),
+            Err(Error::Invalid("GUEST_CONTEXT_STALE"))
+        ));
+        assert!(matches!(
+            stale.check(stale.binding, WALL + 60, 501),
+            Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"))
+        ));
         let bounded = lab.context(59_900).unwrap();
         assert_eq!(bounded.deadline, 60_000);
-        assert!(bounded.check(bounded.binding, WALL, 60_000).is_err());
+        // Actual authorization expiry outranks the freshness window.
+        assert!(matches!(
+            bounded.check(bounded.binding, WALL, 60_000),
+            Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"))
+        ));
         assert!(lab.context(60_000).is_err());
         let mut lab = Lab::new(NET);
         let revoke = signed(

@@ -15,7 +15,15 @@
 //!
 //! Call `close` before dropping an engine (including on transport failure). There is
 //! deliberately no Drop cleanup: the process-wide Labels allocator is borrowed, not
-//! owned here. Errors revoke only this engine's incoming label, never another cap.
+//! owned here. Retirement revokes only this engine's incoming label, never another cap.
+//!
+//! A frame or packet that fails only its own bounded checks - malformed, bad MAC/AEAD,
+//! replay, oversize, leaf-filtered, or refused by a full local queue - is dropped by
+//! itself and never retires the engine, so kernel TCP keeps retransmitting. Only lost
+//! authorization, path or binding state, an explicit RELEASE/ABORT and `close` revoke
+//! the owned label. A stale authorization snapshot is neither: the operation fails
+//! with `GUEST_CONTEXT_STALE` or `GUEST_CONTEXT_MANAGEMENT_STALE`, keeps every
+//! resource and expects the host to remint (`Link::needs_reauth`).
 use super::{
     Kind, Record,
     channel::{
@@ -188,6 +196,12 @@ impl Link {
     ) -> Result<Self> {
         let mut link = Self::new(env, ctx, admission, Endpoint::Member, wall, now_ms)?;
         link.handle_control(env, ctx, first, wall, now_ms)?;
+        if link.exchange.is_none() {
+            // The first frame must authenticate into the responder handshake; a frame-local
+            // drop leaves no exchange to accept.
+            link.retire(env.labels, now_ms);
+            return Err(Error::Invalid("GUEST_LINK_ACCEPT_REFUSED"));
+        }
         Ok(link)
     }
 
@@ -262,16 +276,27 @@ impl Link {
         Ok(())
     }
 
+    /// Retires only when this operation lost authorization, a path or a binding. A stale
+    /// authorization snapshot is recoverable: the host remints and retries the same engine.
     fn finish<T>(&mut self, env: &mut Env<'_>, now: u64, result: Result<T>) -> Result<T> {
-        if result.is_err() {
+        if let Err(error) = &result
+            && !stale(error)
+            && !self.closed
+        {
             self.retire(env.labels, now);
         }
         result
     }
     fn retire(&mut self, labels: &mut Labels, now: u64) {
-        if let Some(path) = self.receive_path.take() {
-            // The label was allocated by this instance, not selected from a peer hint.
-            let _ = labels.revoke(path.label, now / 1000);
+        if let Some(path) = self.receive_path.take()
+            && labels.get(path.label).is_ok_and(|binding| {
+                binding.network == self.selection.network
+                    && binding.path == path.id
+                    && binding.generation == 1
+                    && binding.ingress == self.peer
+            })
+        {
+            let _ = labels.revoke_ms(path.label, now);
         }
         self.closed = true;
         self.exchange = None;
@@ -405,6 +430,9 @@ impl Link {
         self.finish(env, now_ms, result)
     }
 
+    /// A frame that fails decoding, signature/expiry or replay inspection is dropped before
+    /// dispatch and never retires the engine; a frame that passes them and then contradicts
+    /// current authorization, path or binding state still does.
     pub fn handle_control(
         &mut self,
         env: &mut Env<'_>,
@@ -413,16 +441,39 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<()> {
+        self.control_frame(env, ctx, frame, wall, now_ms)
+            .map(|_| ())
+    }
+
+    /// Internal form that also reports whether the frame was accepted or dropped locally.
+    fn control_frame(
+        &mut self,
+        env: &mut Env<'_>,
+        ctx: &VerifiedGuestContext,
+        frame: &[u8],
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<bool> {
         let result = (|| {
             self.check(env, ctx, wall, now_ms)?;
             let expected = match self.endpoint {
                 Endpoint::Guest => self.selection.member_public,
                 Endpoint::Member => self.selection.guest_public,
             };
-            let (envelope, admission) =
-                guest_control::decode(frame, self.selection.network, expected, self.local, wall)?;
-            if !self.replay.check(&envelope, frame, wall)? {
-                return Ok(());
+            let decoded =
+                guest_control::decode(frame, self.selection.network, expected, self.local, wall);
+            let Ok((envelope, admission)) = decoded else {
+                // A frame is not authenticated into any link state before dispatch, so
+                // its decoding refusal only drops the frame.
+                return Ok(false);
+            };
+            let fresh = match self.replay.check(&envelope, frame, wall) {
+                Ok(fresh) => fresh,
+                // Replay-table refusals are frame-local; retransmissions stay inert.
+                Err(_) => return Ok(false),
+            };
+            if !fresh {
+                return Ok(false);
             }
             if let Some(ref admission) = admission {
                 self.selection.admission(admission, wall)?;
@@ -430,7 +481,8 @@ impl Link {
                     return Err(Error::Invalid("GUEST_LINK_CHANGED_ADMISSION"));
                 }
             }
-            self.dispatch(env, ctx, envelope, admission.is_some(), wall, now_ms)
+            self.dispatch(env, ctx, envelope, admission.is_some(), wall, now_ms)?;
+            Ok(true)
         })();
         self.finish(env, now_ms, result)
     }
@@ -691,7 +743,7 @@ impl Link {
                     epoch: neighbor.epoch(),
                 };
                 let until = now.saturating_add(5_000);
-                let label = env.labels.allocate(Binding::pending(
+                let label = env.labels.allocate(Binding::pending_ms(
                     self.selection.network,
                     request.path,
                     1,
@@ -701,13 +753,13 @@ impl Link {
                         epoch: request.epoch,
                     },
                     mode,
-                    until / 1000,
+                    until,
                 ))?;
                 // Record ownership immediately so any subsequent failure can revoke it.
                 let ingress = match neighbor.ingress(label, request.path, 1, ctx, wall, now) {
                     Ok(ingress) => ingress,
                     Err(error) => {
-                        let _ = env.labels.revoke(label, now / 1000);
+                        let _ = env.labels.revoke_ms(label, now);
                         return Err(error);
                     }
                 };
@@ -786,7 +838,7 @@ impl Link {
                 if receive.id != path || receive.active || now >= receive.until {
                     return Err(Error::Invalid("GUEST_LINK_COMMIT_BINDING"));
                 }
-                env.labels.activate(receive.label, path, 1, now / 1000)?;
+                env.labels.activate_ms(receive.label, path, 1, now)?;
                 receive.active = true;
                 let request_id = receive.request;
                 self.emit(
@@ -842,8 +894,7 @@ impl Link {
                     return Err(Error::Invalid("GUEST_LINK_REFRESH_BINDING"));
                 }
                 let until = now.saturating_add(5_000);
-                env.labels
-                    .refresh(receive.label, until / 1000, now / 1000)?;
+                env.labels.refresh_ms(receive.label, until, now)?;
                 receive.until = until;
                 let request_id = receive.request;
                 self.emit(
@@ -916,7 +967,9 @@ impl Link {
         self.finish(env, now_ms, result)
     }
 
-    fn data_ready(&self, labels: &Labels, now: u64) -> bool {
+    /// A path is fully established once both Noise exchanges and both READY handshakes are
+    /// done and neither local Path deadline has passed.
+    fn established(&self, now: u64) -> bool {
         !self.closed
             && self.neighbor_ready
             && self.session_ready
@@ -924,28 +977,48 @@ impl Link {
                 .send_path
                 .as_ref()
                 .is_some_and(|p| p.stage == 2 && now < p.until)
-            && self.receive_path.as_ref().is_some_and(|p| {
-                p.active
-                    && now < p.until
-                    && labels.get(p.label).is_ok_and(|b| {
-                        b.state == State::Active
-                            && b.lease_until > now / 1000
-                            && b.path == p.id
-                            && b.generation == 1
-                            && b.network == self.selection.network
-                            && b.ingress == self.peer
-                            && b.action
-                                == (Action::Deliver {
-                                    peer: self.peer,
-                                    epoch: self.session.as_ref().expect("ready session").epoch(),
-                                })
-                            && b.mode
-                                == (IngressMode::HopAuth {
-                                    epoch: self.neighbor.as_ref().expect("ready neighbor").epoch(),
-                                })
-                    })
-            })
+            && self
+                .receive_path
+                .as_ref()
+                .is_some_and(|p| p.active && now < p.until)
     }
+
+    /// The process-wide Label still carries this engine's exact active Deliver binding.
+    fn label_bound(&self, labels: &Labels, now: u64) -> bool {
+        let (Some(session), Some(neighbor)) = (&self.session, &self.neighbor) else {
+            return false;
+        };
+        self.receive_path.as_ref().is_some_and(|p| {
+            labels.get(p.label).is_ok_and(|b| {
+                b.state == State::Active
+                    && b.lease_until_ms() > now
+                    && b.path == p.id
+                    && b.generation == 1
+                    && b.network == self.selection.network
+                    && b.ingress == self.peer
+                    && b.action
+                        == (Action::Deliver {
+                            peer: self.peer,
+                            epoch: session.epoch(),
+                        })
+                    && b.mode
+                        == (IngressMode::HopAuth {
+                            epoch: neighbor.epoch(),
+                        })
+            })
+        })
+    }
+
+    fn finish_data<T>(&mut self, env: &mut Env<'_>, now: u64, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result
+            && channel_lost(error)
+            && !stale(error)
+        {
+            self.retire(env.labels, now);
+        }
+        result
+    }
+
     pub fn ready(
         &mut self,
         env: &mut Env<'_>,
@@ -953,9 +1026,15 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<bool> {
-        let result = self
-            .check(env, ctx, wall, now_ms)
-            .map(|()| self.data_ready(env.labels, now_ms));
+        let result = self.check(env, ctx, wall, now_ms).and_then(|()| {
+            if !self.established(now_ms) {
+                Ok(false)
+            } else if self.label_bound(env.labels, now_ms) {
+                Ok(true)
+            } else {
+                Err(Error::Invalid("GUEST_LINK_BINDING_LOST"))
+            }
+        });
         self.finish(env, now_ms, result)
     }
 
@@ -974,6 +1053,8 @@ impl Link {
     }
 
     /// Queue one whole type-1 IP DATA frame. The host must durably charge before transport.
+    /// `Ok(false)` is a packet-local drop - filtered, malformed, oversized or a full queue -
+    /// that leaves the engine, its paths and its Label untouched.
     pub fn send_ip(
         &mut self,
         env: &mut Env<'_>,
@@ -982,33 +1063,51 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<bool> {
+        if !self.ready(env, ctx, wall, now_ms)?
+            || self.outgoing.len() >= OUT_MAX
+            || packet.len() > super::channel::GUEST_INNER_MAX
+        {
+            return Ok(false);
+        }
         let result = (|| {
-            self.check(env, ctx, wall, now_ms)?;
-            if !self.data_ready(env.labels, now_ms) || self.outgoing.len() >= OUT_MAX {
-                return Err(Error::Invalid("GUEST_LINK_DATA_NOT_READY"));
-            }
             if !packet_allowed(&mut self.guard, packet, self.endpoint, ctx, wall, now_ms)? {
                 return Ok(false);
             }
-            let path = self.send_path.as_ref().expect("ready path");
-            let mut frame = self
-                .session
-                .as_ref()
-                .expect("ready session")
-                .encrypt(packet, path.label, ctx, wall, now_ms)?;
-            let tag = self
-                .neighbor
-                .as_ref()
-                .expect("ready neighbor")
-                .tag(path.id, 1, &frame, ctx, wall, now_ms)?;
+            let (label, path) = {
+                let send = self.send_path.as_ref().expect("ready path");
+                (send.label, send.id)
+            };
+            let Some(mut frame) = frame_or_drop(
+                self.session
+                    .as_ref()
+                    .expect("ready session")
+                    .encrypt(packet, label, ctx, wall, now_ms),
+            )?
+            else {
+                return Ok(false);
+            };
+            let Some(tag) = frame_or_drop(
+                self.neighbor
+                    .as_ref()
+                    .expect("ready neighbor")
+                    .tag(path, 1, &frame, ctx, wall, now_ms),
+            )?
+            else {
+                return Ok(false);
+            };
             frame.extend(tag);
-            self.enqueue(frame)?;
+            if self.enqueue(frame).is_err() {
+                // Only frame size and the bounded local queue can refuse here.
+                return Ok(false);
+            }
             Ok(true)
         })();
-        self.finish(env, now_ms, result)
+        self.finish_data(env, now_ms, result)
     }
 
     /// Private GuestIngress checks MAC/replay before E2E decryption and leaf filtering.
+    /// A frame that is malformed, bad MAC/AEAD, replayed, oversized, filtered or refused by a
+    /// full receive queue is dropped locally and keeps the replay window and engine usable.
     /// Returned plaintext remains queued until the host durably charges its delivery.
     pub fn handle_data(
         &mut self,
@@ -1018,39 +1117,58 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<()> {
+        self.data_frame(env, ctx, frame, wall, now_ms).map(|_| ())
+    }
+
+    /// Internal form that also reports whether the frame was queued or dropped locally.
+    fn data_frame(
+        &mut self,
+        env: &mut Env<'_>,
+        ctx: &VerifiedGuestContext,
+        frame: &[u8],
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if !self.ready(env, ctx, wall, now_ms)? || self.received.len() >= IP_MAX {
+            return Ok(false);
+        }
         let result = (|| {
-            self.check(env, ctx, wall, now_ms)?;
-            if !self.data_ready(env.labels, now_ms) || self.received.len() >= IP_MAX {
-                return Err(Error::Invalid("GUEST_LINK_DATA_NOT_READY"));
-            }
             let receive = self.receive_path.as_mut().expect("ready receive path");
-            let header = mesh_wire::DataHeader::decode(frame)?;
-            if header.label != receive.label {
-                return Err(Error::Invalid("GUEST_LINK_DATA_LABEL"));
-            }
-            let len = receive.ingress.verify(frame, ctx, wall, now_ms)?;
-            let packet = self.session.as_mut().expect("ready session").decrypt(
-                &frame[..len],
-                ctx,
-                wall,
-                now_ms,
-            )?;
-            let peer = match self.endpoint {
-                Endpoint::Guest => Endpoint::Member,
-                Endpoint::Member => Endpoint::Guest,
+            let Some(header) =
+                frame_or_drop(mesh_wire::DataHeader::decode(frame).map_err(Error::from))?
+            else {
+                return Ok(false);
             };
+            if header.label != receive.label {
+                // A frame naming another Label cannot authenticate against this path.
+                return Ok(false);
+            }
+            let Some(len) = frame_or_drop(receive.ingress.verify(frame, ctx, wall, now_ms))? else {
+                return Ok(false);
+            };
+            let Some(packet) =
+                frame_or_drop(self.session.as_mut().expect("ready session").decrypt(
+                    &frame[..len],
+                    ctx,
+                    wall,
+                    now_ms,
+                ))?
+            else {
+                return Ok(false);
+            };
+            let peer = self.remote_endpoint();
             // Validate a bounded ordered shadow, never commit a packet the host might drop.
             let mut candidate = self.guard.clone();
             for queued in &self.received {
                 packet_allowed(&mut candidate, queued, peer, ctx, wall, now_ms)?;
             }
-            if packet_allowed(&mut candidate, &packet, peer, ctx, wall, now_ms)? {
-                self.received.push_back(packet);
+            if !packet_allowed(&mut candidate, &packet, peer, ctx, wall, now_ms)? {
+                return Ok(false);
             }
-
-            Ok(())
+            self.received.push_back(packet);
+            Ok(true)
         })();
-        self.finish(env, now_ms, result)
+        self.finish_data(env, now_ms, result)
     }
 
     /// Drains at most 64 signed CONTROL or complete IP DATA+HopTag frames.
@@ -1149,8 +1267,16 @@ impl Link {
         self.retire(env.labels, now_ms.max(self.last_ms));
         result
     }
+
+    /// True when `error` only asks the host to remint authorization. The session, both paths
+    /// and the incoming Label stay intact, so the caller must retry instead of reconnecting.
+    pub fn needs_reauth(error: &Error) -> bool {
+        stale(error)
+    }
 }
 // Packet refusal is not an authorization fallback: it emits and delivers no IP.
+// Only a context or binding failure leaves the packet path; every leaf filter refusal is a
+// drop of that one packet, so untrusted or stale bytes cannot destroy live authorization.
 fn packet_allowed(
     guard: &mut Guard,
     packet: &[u8],
@@ -1161,10 +1287,59 @@ fn packet_allowed(
 ) -> Result<bool> {
     match guard.check(packet, sender, ctx, wall, now) {
         Ok(_) => Ok(true),
-        Err(Error::Invalid(
-            "GUEST_LEAF_NEW_SYN_REQUIRED" | "GUEST_LEAF_QUOTA" | "GUEST_LEAF_FINISHED_FLOW",
-        )) => Ok(false),
-        Err(error) => Err(error),
+        Err(error) if context_failure(&error) || binding_failure(&error) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The host minted an authorization snapshot that went stale, or the published management
+/// configuration changed under it. The authoritative state was never disproved, so nothing
+/// is retired: remint and retry the same engine.
+fn stale(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Invalid("GUEST_CONTEXT_STALE" | "GUEST_CONTEXT_MANAGEMENT_STALE")
+    )
+}
+
+/// A verified context is an operation precondition, not a property of one frame or packet.
+fn context_failure(error: &Error) -> bool {
+    match error {
+        Error::Invalid("GUEST_CHANNEL_BINDING_MISMATCH" | "GUEST_MANAGEMENT_UNAVAILABLE") => true,
+        Error::Invalid(label) => label.starts_with("GUEST_CONTEXT_"),
+        _ => false,
+    }
+}
+
+/// Leaf state that can no longer describe any packet of this cap.
+fn binding_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Invalid(
+            "GUEST_LEAF_BINDING"
+                | "GUEST_LEAF_CAP"
+                | "GUEST_LEAF_ADDRESS_PENDING"
+                | "GUEST_LEAF_ADDRESS_COLLISION"
+        )
+    )
+}
+
+/// A DATA operation may retire the link only if a local channel invariant or its
+/// authorization failed, never because the packet's bytes failed validation.
+fn channel_lost(error: &Error) -> bool {
+    context_failure(error)
+        || binding_failure(error)
+        || matches!(
+            error,
+            Error::Invalid("REKEY_REQUIRED" | "BAD_HOP_CONTEXT" | "KEY_SIZE")
+        )
+}
+
+fn frame_or_drop<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if channel_lost(&error) => Err(error),
+        Err(_) => Ok(None),
     }
 }
 fn new_id() -> Result<PathId> {
@@ -1417,9 +1592,12 @@ mod tests {
         }
         let mut member =
             Link::accept(&mut me, &ctx, lab.admission.clone(), &retry, WALL, 0).unwrap();
-        member
-            .handle_control(&mut me, &ctx, &retry, WALL, 0)
-            .unwrap(); // Exact duplicate is inert.
+        assert!(
+            !member
+                .control_frame(&mut me, &ctx, &retry, WALL, 0)
+                .unwrap(),
+            "Exact duplicate is inert."
+        );
         pump(&mut guest, &mut ge, &mut member, &mut me, &ctx, 0);
         assert!(guest.ready(&mut ge, &ctx, WALL, 0).unwrap());
         assert!(member.ready(&mut me, &ctx, WALL, 0).unwrap());
@@ -1461,7 +1639,12 @@ mod tests {
                 .verify(&tampered, &ctx, wall, now)
                 .is_err()
         );
-        member.handle_data(&mut me, &ctx, &data, wall, now).unwrap();
+        assert!(
+            !member
+                .data_frame(&mut me, &ctx, &tampered, wall, now)
+                .unwrap()
+        );
+        assert!(member.data_frame(&mut me, &ctx, &data, wall, now).unwrap());
         assert_eq!(
             member.active_flows(&mut me, &ctx, wall, now).unwrap(),
             0,
@@ -1482,9 +1665,11 @@ mod tests {
             .drain_outgoing(&mut ge, &ctx, wall, now)
             .unwrap()
             .remove(0);
-        member
-            .handle_data(&mut me, &ctx, &retransmission, wall, now)
-            .unwrap();
+        assert!(
+            member
+                .data_frame(&mut me, &ctx, &retransmission, wall, now)
+                .unwrap()
+        );
         assert_eq!(
             member.take_received(&mut me, &ctx, wall, now).unwrap(),
             Some(packet.clone())
@@ -1503,18 +1688,27 @@ mod tests {
             .drain_outgoing(&mut me, &ctx, wall, now)
             .unwrap()
             .remove(0);
-        guest
-            .handle_data(&mut ge, &ctx, &response, wall, now)
-            .unwrap();
+        assert!(
+            guest
+                .data_frame(&mut ge, &ctx, &response, wall, now)
+                .unwrap()
+        );
         assert_eq!(
             guest.take_received(&mut ge, &ctx, wall, now).unwrap(),
             Some(reply)
         );
         let label = member.receive_path.as_ref().unwrap().label;
-        assert!(member.handle_data(&mut me, &ctx, &data, wall, now).is_err());
-        assert_eq!(me.labels.get(label).unwrap().lease_until, 6);
+        let lease = me.labels.get(label).unwrap().lease_until_ms();
+        assert_eq!(lease, 11_000, "refresh keeps millisecond precision");
+        assert!(!member.data_frame(&mut me, &ctx, &data, wall, now).unwrap());
+        assert!(!member.closed, "a replayed DATA frame is frame-local");
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
         guest.close(&mut ge, &ctx, wall, now).unwrap();
-        assert!(ge.labels.bindings().all(|(_, b)| b.lease_until == 6));
+        assert!(
+            ge.labels
+                .bindings()
+                .all(|(_, b)| b.lease_until_ms() == 6_000)
+        );
     }
     #[test]
     fn pending_path_offer_and_ready_waits_expire_at_the_existing_deadline() {
@@ -1561,5 +1755,425 @@ mod tests {
             assert!(link.session.is_none());
             assert!(link.neighbor.is_none());
         }
+    }
+    /// A real Noise/READY pair with one active Label on each side, minted at `now`.
+    fn ready_pair(
+        lab: &mut Lab,
+        now: u64,
+    ) -> (
+        VerifiedGuestContext,
+        ControlSender,
+        ControlSender,
+        Labels,
+        Labels,
+        Link,
+        Link,
+    ) {
+        let ctx = lab.context(now);
+        let wall = WALL + now / 1000;
+        let mut gs = ControlSender::default();
+        let mut ms = ControlSender::default();
+        let mut gl = Labels::default();
+        let mut ml = Labels::default();
+        let (guest, member) = {
+            let mut ge = Env {
+                identity: &lab.guest,
+                sender: &mut gs,
+                labels: &mut gl,
+            };
+            let mut me = Env {
+                identity: &lab.member,
+                sender: &mut ms,
+                labels: &mut ml,
+            };
+            let mut guest =
+                Link::initiate(&mut ge, &ctx, lab.admission.clone(), WALL, now).unwrap();
+            guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap();
+            guest
+                .apply_retry(&mut ge, &ctx, [9; 16], WALL, now)
+                .unwrap();
+            let retry = guest
+                .drain_outgoing(&mut ge, &ctx, wall, now)
+                .unwrap()
+                .remove(0);
+            let mut member =
+                Link::accept(&mut me, &ctx, lab.admission.clone(), &retry, WALL, now).unwrap();
+            pump(&mut guest, &mut ge, &mut member, &mut me, &ctx, now);
+            assert!(guest.ready(&mut ge, &ctx, wall, now).unwrap());
+            assert!(member.ready(&mut me, &ctx, wall, now).unwrap());
+            (guest, member)
+        };
+        (ctx, gs, ms, gl, ml, guest, member)
+    }
+    #[test]
+    fn data_frame_faults_drop_only_the_frame() {
+        let mut lab = Lab::new();
+        let (ctx, mut gs, mut ms, mut gl, mut ml, mut guest, mut member) = ready_pair(&mut lab, 0);
+        let (wall, now) = (WALL, 0);
+        let label = member.receive_path.as_ref().unwrap().label;
+        let lease = ml.get(label).unwrap().lease_until_ms();
+        assert_eq!(lease, 5_000);
+        let mut ge = Env {
+            identity: &lab.guest,
+            sender: &mut gs,
+            labels: &mut gl,
+        };
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+        let packet = syn(Mapping::new(&ctx).unwrap());
+        assert!(guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
+        let wire = guest
+            .drain_outgoing(&mut ge, &ctx, wall, now)
+            .unwrap()
+            .remove(0);
+
+        let mut bad_mac = wire.clone();
+        *bad_mac.last_mut().unwrap() ^= 1;
+        assert!(
+            !member
+                .data_frame(&mut me, &ctx, &bad_mac, wall, now)
+                .unwrap()
+        );
+        assert!(!member.data_frame(&mut me, &ctx, &[], wall, now).unwrap());
+        assert!(
+            !member
+                .data_frame(&mut me, &ctx, &wire[..wire.len() - 1], wall, now)
+                .unwrap()
+        );
+        let mut oversize = wire.clone();
+        oversize.resize(1201, 0);
+        assert!(
+            !member
+                .data_frame(&mut me, &ctx, &oversize, wall, now)
+                .unwrap()
+        );
+        let mut foreign = wire.clone();
+        foreign[2..4].copy_from_slice(&label.wrapping_add(1).to_be_bytes());
+        assert!(
+            !member
+                .data_frame(&mut me, &ctx, &foreign, wall, now)
+                .unwrap()
+        );
+        assert!(!member.closed, "frame-local faults never retire the engine");
+        assert!(member.receive_path.is_some());
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
+
+        // None of those touched the replay window: the retransmission is accepted once.
+        assert!(member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
+        assert!(!member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
+        assert!(!member.closed);
+        assert_eq!(
+            member.take_received(&mut me, &ctx, wall, now).unwrap(),
+            Some(packet)
+        );
+    }
+    #[test]
+    fn full_local_queues_drop_the_packet_without_retiring() {
+        let mut lab = Lab::new();
+        let (ctx, mut gs, mut ms, mut gl, mut ml, mut guest, mut member) = ready_pair(&mut lab, 0);
+        let (wall, now) = (WALL, 0);
+        let label = member.receive_path.as_ref().unwrap().label;
+        let mut ge = Env {
+            identity: &lab.guest,
+            sender: &mut gs,
+            labels: &mut gl,
+        };
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+        let packet = syn(Mapping::new(&ctx).unwrap());
+        assert!(guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
+        let wire = guest
+            .drain_outgoing(&mut ge, &ctx, wall, now)
+            .unwrap()
+            .remove(0);
+
+        for _ in 0..IP_MAX {
+            member.received.push_back(vec![0]);
+        }
+        assert!(!member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
+        assert!(!member.closed);
+        member.received.clear();
+        // A full receive queue consumed neither replay nor authorization.
+        assert!(member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
+        assert_eq!(member.received.len(), 1);
+        assert_eq!(me.labels.get(label).unwrap().state, State::Active);
+
+        let flows = guest.guard.active();
+        for _ in 0..OUT_MAX {
+            guest.outgoing.push_back(vec![0]);
+        }
+        assert!(!guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
+        assert_eq!(guest.outgoing.len(), OUT_MAX);
+        assert_eq!(guest.guard.active(), flows);
+        assert!(!guest.closed);
+        guest.outgoing.clear();
+        assert!(guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
+    }
+    #[test]
+    fn leaf_filtered_packets_drop_on_both_sides() {
+        let mut lab = Lab::new();
+        let (ctx, mut gs, mut ms, mut gl, mut ml, mut guest, mut member) = ready_pair(&mut lab, 0);
+        let (wall, now) = (WALL, 0);
+        let label = member.receive_path.as_ref().unwrap().label;
+        let lease = ml.get(label).unwrap().lease_until_ms();
+        assert_eq!(lease, 5_000);
+        let mut ge = Env {
+            identity: &lab.guest,
+            sender: &mut gs,
+            labels: &mut gl,
+        };
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+        let mut rogue = syn(Mapping::new(&ctx).unwrap());
+        rogue[16..20].copy_from_slice(&[10, 9, 8, 7]);
+        assert!(!guest.send_ip(&mut ge, &ctx, &rogue, wall, now).unwrap());
+        assert!(guest.outgoing.is_empty());
+        assert!(!guest.closed);
+
+        // Only a peer holding the session keys can produce this frame, yet the receiver
+        // still drops just the packet and keeps its authorized flows and Label.
+        let path = guest.send_path.as_ref().unwrap().id;
+        let frame = guest
+            .session
+            .as_ref()
+            .unwrap()
+            .encrypt(&rogue, label, &ctx, wall, now)
+            .unwrap();
+        let mut wire = frame.clone();
+        wire.extend(
+            guest
+                .neighbor
+                .as_ref()
+                .unwrap()
+                .tag(path, 1, &frame, &ctx, wall, now)
+                .unwrap(),
+        );
+        assert!(!member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
+        assert_eq!(
+            member.take_received(&mut me, &ctx, wall, now).unwrap(),
+            None
+        );
+        assert!(!member.closed);
+        assert_eq!(member.guard.active(), 0);
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
+    }
+    #[test]
+    fn control_decoding_and_replay_drops_are_local() {
+        let mut lab = Lab::new();
+        let (ctx, mut gs, mut ms, mut gl, mut ml, mut guest, mut member) = ready_pair(&mut lab, 0);
+        let (wall, now) = (WALL, 0);
+        let path = member.receive_path.as_ref().unwrap().id;
+        let label = member.receive_path.as_ref().unwrap().label;
+        let mut ge = Env {
+            identity: &lab.guest,
+            sender: &mut gs,
+            labels: &mut gl,
+        };
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+
+        assert!(
+            !member
+                .control_frame(&mut me, &ctx, &[0; 40], wall, now)
+                .unwrap()
+        );
+        guest
+            .emit(
+                &mut ge,
+                Payload::Refresh {
+                    path,
+                    generation: 1,
+                    lease: LEASE,
+                },
+                wall,
+            )
+            .unwrap();
+        let signed = guest
+            .drain_outgoing(&mut ge, &ctx, wall, now)
+            .unwrap()
+            .remove(0);
+        assert!(
+            member
+                .control_frame(&mut me, &ctx, &signed, wall, now)
+                .unwrap()
+        );
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), 5_000);
+        let mut bad_signature = signed.clone();
+        *bad_signature.last_mut().unwrap() ^= 1;
+        assert!(
+            !member
+                .control_frame(&mut me, &ctx, &bad_signature, wall, now)
+                .unwrap()
+        );
+        assert!(
+            !member
+                .control_frame(&mut me, &ctx, &signed, wall, now)
+                .unwrap()
+        );
+        assert!(!member.closed);
+        assert_eq!(me.labels.get(label).unwrap().state, State::Active);
+    }
+    #[test]
+    fn path_binding_mismatch_after_dispatch_still_retires() {
+        let mut lab = Lab::new();
+        let (ctx, mut gs, mut ms, mut gl, mut ml, mut guest, mut member) = ready_pair(&mut lab, 0);
+        let (wall, now) = (WALL, 0);
+        let label = member.receive_path.as_ref().unwrap().label;
+        let mut ge = Env {
+            identity: &lab.guest,
+            sender: &mut gs,
+            labels: &mut gl,
+        };
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+        guest
+            .emit(
+                &mut ge,
+                Payload::Commit {
+                    path: [9; 16],
+                    generation: 1,
+                },
+                wall,
+            )
+            .unwrap();
+        let frame = guest
+            .drain_outgoing(&mut ge, &ctx, wall, now)
+            .unwrap()
+            .remove(0);
+        assert!(matches!(
+            member.handle_control(&mut me, &ctx, &frame, wall, now),
+            Err(Error::Invalid("GUEST_LINK_COMMIT_BINDING"))
+        ));
+        assert!(member.closed);
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), 0);
+    }
+    #[test]
+    fn explicit_release_retires_and_revokes() {
+        let mut lab = Lab::new();
+        let (ctx, mut gs, mut ms, mut gl, mut ml, mut guest, mut member) = ready_pair(&mut lab, 0);
+        let (wall, now) = (WALL, 0);
+        let path = member.receive_path.as_ref().unwrap().id;
+        let label = member.receive_path.as_ref().unwrap().label;
+        let mut ge = Env {
+            identity: &lab.guest,
+            sender: &mut gs,
+            labels: &mut gl,
+        };
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+        guest
+            .emit(
+                &mut ge,
+                Payload::Release {
+                    path,
+                    generation: 1,
+                },
+                wall,
+            )
+            .unwrap();
+        let frame = guest
+            .drain_outgoing(&mut ge, &ctx, wall, now)
+            .unwrap()
+            .remove(0);
+        assert!(
+            member
+                .control_frame(&mut me, &ctx, &frame, wall, now)
+                .unwrap()
+        );
+        assert!(member.closed);
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), 0);
+    }
+    #[test]
+    fn active_binding_loss_retires_while_a_path_that_is_not_ready_drops() {
+        let mut lab = Lab::new();
+        let initial = lab.context(0);
+        let mut sender = ControlSender::default();
+        let mut labels = Labels::default();
+        let mut link = Link::new(
+            &Env {
+                identity: &lab.guest,
+                sender: &mut sender,
+                labels: &mut labels,
+            },
+            &initial,
+            lab.admission.clone(),
+            Endpoint::Guest,
+            WALL,
+            0,
+        )
+        .unwrap();
+        let packet = syn(Mapping::new(&initial).unwrap());
+        {
+            let mut env = Env {
+                identity: &lab.guest,
+                sender: &mut sender,
+                labels: &mut labels,
+            };
+            assert!(!link.send_ip(&mut env, &initial, &packet, WALL, 0).unwrap());
+        }
+        assert!(!link.closed, "a path that never became ready only drops");
+
+        let mut lab = Lab::new();
+        let (ctx, _gs, mut ms, _gl, mut ml, _guest, mut member) = ready_pair(&mut lab, 0);
+        let label = member.receive_path.as_ref().unwrap().label;
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+        me.labels.revoke_ms(label, 0).unwrap();
+        assert!(matches!(
+            member.ready(&mut me, &ctx, WALL, 0),
+            Err(Error::Invalid("GUEST_LINK_BINDING_LOST"))
+        ));
+        assert!(member.closed);
+    }
+    #[test]
+    fn stale_authorization_asks_for_remint_instead_of_retiring() {
+        let mut lab = Lab::new();
+        let (ctx, _gs, mut ms, _gl, mut ml, _guest, mut member) = ready_pair(&mut lab, 0);
+        let fresh = lab.context(500);
+        let label = member.receive_path.as_ref().unwrap().label;
+        let lease = ml.get(label).unwrap().lease_until_ms();
+        assert_eq!(lease, 5_000);
+        let mut me = Env {
+            identity: &lab.member,
+            sender: &mut ms,
+            labels: &mut ml,
+        };
+        let error = member.ready(&mut me, &ctx, WALL, 500).unwrap_err();
+        assert!(matches!(error, Error::Invalid("GUEST_CONTEXT_STALE")));
+        assert!(Link::needs_reauth(&error));
+        assert!(Link::needs_reauth(&Error::Invalid(
+            "GUEST_CONTEXT_MANAGEMENT_STALE"
+        )));
+        assert!(!member.closed);
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
+        assert!(member.ready(&mut me, &fresh, WALL, 500).unwrap());
+        // Real authorization loss is still fatal.
+        let error = member.ready(&mut me, &fresh, WALL + 3600, 501).unwrap_err();
+        assert!(matches!(error, Error::Invalid("GUEST_CONTEXT_EXPIRED")));
+        assert!(!Link::needs_reauth(&error));
+        assert!(member.closed);
+        assert!(member.receive_path.is_none());
+        assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), 501);
     }
 }
