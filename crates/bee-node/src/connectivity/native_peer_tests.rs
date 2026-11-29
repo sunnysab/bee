@@ -2,7 +2,10 @@
 use super::{Scratch, protected_key, protected_seeds};
 use crate::{
     Node,
-    connectivity::DiscoverySeeds,
+    connectivity::{
+        DiscoverySeeds,
+        test_support::{self, PermitAnchors, member_limits, poll_nodes, poll_until},
+    },
     permit::{HostPermit, fixture_build_authority},
 };
 use bee_core::{
@@ -13,10 +16,8 @@ use bee_core::{
         Action, AddMember, ClaimKind, Claims, DhtMode, Effect, Op, PERMANENT, PoolKind, PutAclRule,
         ReserveAddress, SetConnectivityPolicy, SetIpPool, node_resource,
     },
-    membership::{Ticket, TicketClaims},
-    native::{
-        Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Protocol, Source, Spec,
-    },
+    membership::Ticket,
+    native::{Host, Limits, Spec},
 };
 use mainline::{Dht, Id};
 use serde_json::json;
@@ -33,49 +34,14 @@ const WALL: u64 = crate::experiment::WALL;
 const DATA_VERSION: usize = HEADER + 122 + 64;
 const CONTROL_VERSION: usize = DATA_VERSION + 1;
 
-fn anchor(name: &str) -> Result<u64> {
-    let value = std::env::var(name)
-        .map_err(|_| Error::Invalid("NATIVE_TEST_ANCHOR"))?
-        .parse::<u64>()
-        .map_err(|_| Error::Invalid("NATIVE_TEST_ANCHOR"))?;
-    if value == 0 {
-        return Err(Error::Invalid("NATIVE_TEST_ANCHOR"));
-    }
-    Ok(value)
-}
-
 fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
     let build = fixture_build_authority()?;
     if !build.public_dht || !build.discovery_peers {
         return Err(Error::Invalid("NATIVE_TEST_PEER_ROLE"));
     }
-    // SAFETY: the static interface name is NUL terminated.
-    let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
-    if index == 0 {
-        return Err(Error::Invalid("NATIVE_TEST_LOOPBACK"));
-    }
-    let hosts: Vec<_> = ids
-        .iter()
-        .zip([
-            Host::new("local").unwrap(),
-            Host::new("work").unwrap(),
-            Host::new("archlinux30").unwrap(),
-        ])
-        .map(|(id, host)| HostBinding {
-            host,
-            public_key: id.public(),
-            group: Group::new("local").unwrap(),
-        })
-        .collect();
-    let sources: Vec<_> = ["11.0.0.1", "11.0.0.2", "11.0.0.3"]
-        .into_iter()
-        .map(|ip| Source {
-            network: ip.parse().unwrap(),
-            prefix: 32,
-        })
-        .collect();
-    let user = anchor("BEE_NATIVE_HOST_USERNS")?;
-    let net = anchor("BEE_NATIVE_HOST_NETNS")?;
+    let hosts = test_support::hosts(ids);
+    let sources = ["11.0.0.1", "11.0.0.2", "11.0.0.3"].map(|ip| ip.parse().unwrap());
+    let anchors = PermitAnchors::from_env("NATIVE_TEST_ANCHOR")?;
     let make = |which: usize| -> Result<HostPermit> {
         let ip: IpAddr = (if which == 0 { "11.0.0.1" } else { "11.0.0.2" })
             .parse()
@@ -100,26 +66,14 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             created_at: build.created_at,
             expires_at: build.expires_at,
             hosts: hosts.clone(),
-            interfaces: vec![Interface {
-                name: "lo".into(),
-                index,
-                addresses: vec![ip],
-            }],
+            interfaces: vec![test_support::loopback(ip, "NATIVE_TEST_LOOPBACK")?],
             allowed_endpoints: addresses
                 .iter()
-                .map(|address| Endpoint {
-                    host,
-                    protocol: Protocol::Udp,
-                    address: *address,
-                })
+                .map(|&address| test_support::endpoint(host, address))
                 .collect(),
             listeners: addresses
                 .iter()
-                .map(|address| Listener {
-                    protocol: Protocol::Udp,
-                    address: *address,
-                    sources: sources.clone(),
-                })
+                .map(|&address| test_support::listener(address, &sources))
                 .collect(),
             limits: Limits {
                 max_connections: 8,
@@ -131,33 +85,18 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             discovery_peers: true,
             gateway_mapping: None,
         };
-        HostPermit::isolated_fixture(spec.clone(), &spec, user, net)
+        anchors.authorize(&spec)
     };
     Ok([make(0)?, make(1)?])
 }
 
 fn actor(address: SocketAddrV4, bootstrap: &[SocketAddrV4], server: bool) -> Result<Dht> {
-    let mut builder = Dht::builder();
-    if server {
-        builder.server_mode();
-    } else {
-        builder.client_only();
-    }
-    builder
-        .bind_address(*address.ip())
-        .port(address.port())
-        .bootstrap(bootstrap);
-    builder
-        .build()
-        .map_err(|_| Error::Invalid("NATIVE_TEST_DHT_ACTOR"))
+    test_support::dht_actor(address, bootstrap, server, "NATIVE_TEST_DHT_ACTOR")
 }
 
 fn tick(nodes: &mut [Node], started: Instant) -> Result<(u64, u64)> {
-    let now = started.elapsed().as_millis() as u64;
-    let wall = WALL + now / 1000;
-    for node in nodes {
-        node.poll(wall, now)?;
-    }
+    let (wall, now) = test_support::logical_time(started, WALL);
+    poll_nodes(nodes, wall, now)?;
     Ok((wall, now))
 }
 
@@ -168,56 +107,25 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         .enable_all()
         .build()?;
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let [permit_a, permit_b] = permits(&ids)?;
     let [a, b, _reserved] = ids;
     let (a_id, b_id) = (a.id(), b.id());
     let authority = Identity::generate()?;
-    let ticket = |subject| {
-        Ticket::sign(
-            TicketClaims {
-                network,
-                subject,
-                revision: 1,
-                not_before: WALL,
-                expires: WALL + 3600,
-                relay: true,
-                data: true,
-                revoked: false,
-            },
-            &authority,
-        )
-    };
-    let (ticket_a, ticket_b) = (ticket(a.public())?, ticket(b.public())?);
+    let (ticket_a, ticket_b) = (
+        peer_ticket(network, a.public(), &authority)?,
+        peer_ticket(network, b.public(), &authority)?,
+    );
     let root_path = scratch.0.join("governance-key");
     let root_a = crate::identity::create(&root_path)?;
     let root_b = crate::identity::load(&root_path)?;
     let root_public = root_a.public();
     assert_eq!(root_public, root_b.public());
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-        ..Default::default()
-    };
     let started = Instant::now();
     let bind = |identity, ticket, address, permit, sequence| {
-        Node::bind_native_member(
-            identity,
-            crate::enrollment::Config {
-                ticket,
-                authorities: vec![authority.public()],
-                sequence_file: scratch.0.join(sequence),
-                legacy_mode: None,
-            },
-            &[address],
-            limits.clone(),
-            permit,
-            WALL,
-            0,
+        bind_peer(
+            &scratch, &authority, sequence, identity, ticket, address, permit,
         )
     };
     let mut nodes = vec![
@@ -341,38 +249,27 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         for node in &mut nodes {
             node.submit_config(op.clone(), WALL, 0)?;
         }
-        loop {
+        poll_until(deadline, "management commit deadline", || {
             // Commit dependencies at one setup clock before advancing either replica's time.
-            for node in &mut nodes {
-                node.poll(WALL, 0)?;
-            }
-            if nodes.iter().all(|node| {
+            poll_nodes(&mut nodes, WALL, 0)?;
+            let ready = nodes.iter().all(|node| {
                 node.management_ready()
                     && node
                         .management_state()
                         .is_some_and(|state| state.head().0 == index as u64 + 1)
-            }) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "management commit deadline");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+            });
+            Ok(ready.then_some(()))
+        })?;
     }
-    loop {
+    poll_until(deadline, "management address publication deadline", || {
         tick(&mut nodes, started)?;
-        if nodes.iter().all(|node| {
+        let ready = nodes.iter().all(|node| {
             node.management_view
                 .as_ref()
                 .is_some_and(|view| view.addresses.active().len() == 2)
-        }) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "management address publication deadline"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+        });
+        Ok(ready.then_some(()))
+    })?;
     assert_eq!(
         nodes[0].management_state().unwrap().head(),
         nodes[1].management_state().unwrap().head()
@@ -406,7 +303,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     )?;
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut batch = None;
-    loop {
+    poll_until(deadline, "worker or neighbor readiness deadline", || {
         tick(&mut nodes, started)?;
         if batch.is_none()
             && let Some((generation, snapshot)) = nodes[0]
@@ -421,18 +318,11 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             assert!(snapshot.hints.contains(&mesh_b));
             batch = Some(snapshot);
         }
-        if batch.is_some()
+        let ready = batch.is_some()
             && nodes[0].neighbor_epoch(b_id).is_some()
-            && nodes[0].neighbor_epoch(b_id) == nodes[1].neighbor_epoch(a_id)
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "worker or neighbor readiness deadline"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+            && nodes[0].neighbor_epoch(b_id) == nodes[1].neighbor_epoch(a_id);
+        Ok(ready.then_some(()))
+    })?;
     assert!(nodes[0].neighbors[&b_id].configured.is_empty());
     assert!(nodes[1].neighbors[&a_id].configured.is_empty());
     println!("worker batches=1 peer_hint=true neighbor_ready=true");
@@ -476,9 +366,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     println!("worker joined=true source_rebound=true mesh_held=true");
     drop(nodes);
     for actor in [&announcer, &server] {
-        actor
-            .shutdown_timeout(Duration::from_secs(2))
-            .map_err(|_| Error::Invalid("NATIVE_TEST_SHUTDOWN"))?;
+        test_support::dht_shutdown(actor, "NATIVE_TEST_SHUTDOWN")?;
     }
     drop(runtime);
     Ok(())
@@ -593,26 +481,8 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
     {
         return Err(Error::Invalid("NATIVE_TEST_PEER_ROLE"));
     }
-    // SAFETY: the static interface name is NUL terminated.
-    let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
-    if index == 0 {
-        return Err(Error::Invalid("NATIVE_TEST_LOOPBACK"));
-    }
-    let hosts: Vec<_> = ids
-        .iter()
-        .zip([
-            Host::new("local").unwrap(),
-            Host::new("work").unwrap(),
-            Host::new("archlinux30").unwrap(),
-        ])
-        .map(|(id, host)| HostBinding {
-            host,
-            public_key: id.public(),
-            group: Group::new("local").unwrap(),
-        })
-        .collect();
-    let user = anchor("BEE_NATIVE_HOST_USERNS")?;
-    let net = anchor("BEE_NATIVE_HOST_NETNS")?;
+    let hosts = test_support::hosts(ids);
+    let anchors = PermitAnchors::from_env("NATIVE_TEST_ANCHOR")?;
     let make = |which: usize| -> Result<HostPermit> {
         let (local, peer, local_port, peer_port, peer_host) = if which == 0 {
             (
@@ -631,6 +501,8 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
                 Host::new("local").unwrap(),
             )
         };
+        let local: IpAddr = local.parse().unwrap();
+        let peer: IpAddr = peer.parse().unwrap();
         let spec = Spec {
             network_id: network_id(&ids[0].public()),
             local_node_id: ids[which].id(),
@@ -638,24 +510,15 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             created_at: build.created_at,
             expires_at: build.expires_at,
             hosts: hosts.clone(),
-            interfaces: vec![Interface {
-                name: "lo".into(),
-                index,
-                addresses: vec![local.parse().unwrap()],
-            }],
-            allowed_endpoints: vec![Endpoint {
-                host: peer_host,
-                protocol: Protocol::Udp,
-                address: format!("{peer}:{peer_port}").parse().unwrap(),
-            }],
-            listeners: vec![Listener {
-                protocol: Protocol::Udp,
-                address: format!("{local}:{local_port}").parse().unwrap(),
-                sources: vec![Source {
-                    network: peer.parse().unwrap(),
-                    prefix: 32,
-                }],
-            }],
+            interfaces: vec![test_support::loopback(local, "NATIVE_TEST_LOOPBACK")?],
+            allowed_endpoints: vec![test_support::endpoint(
+                peer_host,
+                SocketAddr::new(peer, peer_port),
+            )],
+            listeners: vec![test_support::listener(
+                SocketAddr::new(local, local_port),
+                &[peer],
+            )],
             limits: Limits {
                 max_connections: 8,
                 max_bytes_per_second: 1_048_576,
@@ -666,7 +529,7 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             discovery_peers: true,
             gateway_mapping: None,
         };
-        HostPermit::isolated_fixture(spec.clone(), &spec, user, net)
+        anchors.authorize(&spec)
     };
     Ok([make(0)?, make(1)?])
 }
@@ -674,27 +537,7 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
 /// One signed Ticket for one peer of the fixture network; both peers share this authority and
 /// window, so a difference between them can only come from their own subject key.
 fn peer_ticket(network: NetworkId, subject: [u8; 32], authority: &Identity) -> Result<Ticket> {
-    Ticket::sign(
-        TicketClaims {
-            network,
-            subject,
-            revision: 1,
-            not_before: WALL,
-            expires: WALL + 3600,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        authority,
-    )
-}
-
-/// The fixed member memory bound both permitted peers bind with.
-fn member_limits() -> crate::Limits {
-    crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-        ..Default::default()
-    }
+    test_support::member_ticket(network, subject, authority, WALL, WALL + 3600)
 }
 
 /// The real Native member constructor of the fixture: one declared tuple, the fixed logical start
@@ -848,15 +691,11 @@ fn await_neighbor(
     deadline: &'static str,
 ) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(limit, deadline, || {
         rounds.poll(nodes, 0)?;
         let epoch = nodes[a].neighbor_epoch(nodes[b].id());
-        if epoch.is_some() && epoch == nodes[b].neighbor_epoch(nodes[a].id()) {
-            return Ok(());
-        }
-        assert!(Instant::now() < limit, "{deadline}");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+        Ok((epoch.is_some() && epoch == nodes[b].neighbor_epoch(nodes[a].id())).then_some(()))
+    })
 }
 
 /// Commits the signed operations on one replica at one setup clock and waits for each committed
@@ -871,20 +710,14 @@ fn commit_operations(
     let deadline = Instant::now() + Duration::from_secs(25);
     for (index, operation) in operations.iter().enumerate() {
         nodes[target].submit_config(operation.clone(), wall, now)?;
-        loop {
-            for node in nodes.iter_mut() {
-                node.poll(wall, now)?;
-            }
-            if nodes[target].management_ready()
+        poll_until(deadline, "management commit deadline", || {
+            poll_nodes(nodes, wall, now)?;
+            let ready = nodes[target].management_ready()
                 && nodes[target]
                     .management_state()
-                    .is_some_and(|state| state.head().0 == index as u64 + 1)
-            {
-                break;
-            }
-            assert!(Instant::now() < deadline, "management commit deadline");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+                    .is_some_and(|state| state.head().0 == index as u64 + 1);
+            Ok(ready.then_some(()))
+        })?;
     }
     Ok(())
 }
@@ -898,18 +731,14 @@ fn await_address_view(
     deadline: &'static str,
 ) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(25);
-    loop {
+    poll_until(limit, deadline, || {
         rounds.poll(nodes, 0)?;
-        if nodes[target].management_ready()
+        let ready = nodes[target].management_ready()
             && nodes[target]
                 .address_view()
-                .is_some_and(|view| view.entries.len() == 2)
-        {
-            return Ok(());
-        }
-        assert!(Instant::now() < limit, "{deadline}");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+                .is_some_and(|view| view.entries.len() == 2);
+        Ok(ready.then_some(()))
+    })
 }
 
 /// One fixed-size marked payload: 23 payload bytes, the 43-byte inner IPv4 packet the existing
@@ -1647,52 +1476,21 @@ fn session_ready_wire_versions_are_exact_and_resignable() -> Result<()> {
 #[ignore = "requires fixed build authorization and a parent-owned isolated namespace"]
 fn owned_native_peer_control_version_is_exact() -> Result<()> {
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let [permit_a, permit_b] = peer_permits(&ids)?;
     let [a, b, _reserved] = ids;
     let (a_id, b_id) = (a.id(), b.id());
     let authority = Identity::generate()?;
-    let ticket = |subject| {
-        Ticket::sign(
-            TicketClaims {
-                network,
-                subject,
-                revision: 1,
-                not_before: WALL,
-                expires: WALL + 3600,
-                relay: true,
-                data: true,
-                revoked: false,
-            },
-            &authority,
-        )
-    };
-    let (ticket_a, ticket_b) = (ticket(a.public())?, ticket(b.public())?);
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-        ..Default::default()
-    };
+    let (ticket_a, ticket_b) = (
+        peer_ticket(network, a.public(), &authority)?,
+        peer_ticket(network, b.public(), &authority)?,
+    );
     let a_mesh: SocketAddr = "11.0.0.1:47817".parse().unwrap();
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
     let bind = |identity, ticket, address, permit, sequence| {
-        Node::bind_native_member(
-            identity,
-            crate::enrollment::Config {
-                ticket,
-                authorities: vec![authority.public()],
-                sequence_file: scratch.0.join(sequence),
-                legacy_mode: None,
-            },
-            &[address],
-            limits.clone(),
-            permit,
-            WALL,
-            0,
+        bind_peer(
+            &scratch, &authority, sequence, identity, ticket, address, permit,
         )
     };
     let mut nodes = vec![
@@ -1707,18 +1505,11 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     nodes[1].add_peer(a_id, vec![a_mesh])?;
     nodes[0].begin_neighbor_at(b_id, b_mesh, WALL, 0)?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_until(deadline, "neighbor authentication deadline", || {
         crate::experiment::pump(&mut nodes, 0)?;
         let epoch = nodes[0].neighbor_epoch(b_id);
-        if epoch.is_some() && epoch == nodes[1].neighbor_epoch(a_id) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "neighbor authentication deadline"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+        Ok((epoch.is_some() && epoch == nodes[1].neighbor_epoch(a_id)).then_some(()))
+    })?;
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     nodes[1].enable_management(
         crate::management::Config {
@@ -2263,11 +2054,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
 #[ignore = "requires fixed build authorization and a parent-owned isolated namespace"]
 fn owned_native_peer_rate_ladder_exact() -> Result<()> {
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let [permit_a, permit_b] = peer_permits(&ids)?;
     let [a, b, _reserved] = ids;
@@ -2670,11 +2457,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     // The payload's own actor facts, before it asks the supervisor for anything.
     assert_payload_actor()?;
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let [permit_a, permit_b] = peer_permits(&ids)?;
     let [a, b, _reserved] = ids;

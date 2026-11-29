@@ -16,6 +16,7 @@
 use super::{Scratch, protected_key};
 use crate::{
     Node,
+    connectivity::test_support::{self, PermitAnchors},
     permit::{HostPermit, fixture_build_authority},
 };
 use bee_core::{
@@ -59,37 +60,16 @@ const HOLDER_BEHIND: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1)
 /// The relay's own socket towards the holder, inside the same declared DHT port set.
 const RELAY_DOWNSTREAM: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 6882);
 
-fn anchor(name: &str) -> Result<u64> {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .ok_or(Error::Invalid("NATIVE_DHT_FIXTURE_ANCHOR"))
-}
-
 fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
     let build = fixture_build_authority()?;
     let network = network_id(&ids[0].public());
-    let host = |host, key: [u8; 32]| HostBinding {
-        host,
-        public_key: key,
-        group: Group::new("local").unwrap(),
-    };
-    let endpoint = |host, address: SocketAddrV4| Endpoint {
-        host,
-        protocol: Protocol::Udp,
-        address: address.into(),
-    };
     let spec = Spec {
         network_id: network,
         local_node_id: ids[0].id(),
         pins: build.pins.clone(),
         created_at: build.created_at,
         expires_at: build.expires_at,
-        hosts: vec![
-            host(Host::new("local").unwrap(), ids[0].public()),
-            host(Host::new("work").unwrap(), ids[1].public()),
-            host(Host::new("archlinux30").unwrap(), ids[2].public()),
-        ],
+        hosts: test_support::hosts(ids),
         interfaces: vec![Interface {
             name: "lo".into(),
             index: 1,
@@ -100,35 +80,21 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             ],
         }],
         allowed_endpoints: vec![
-            endpoint(Host::new("archlinux30").unwrap(), BOOTSTRAP),
-            endpoint(Host::new("work").unwrap(), HOLDER),
-            endpoint(Host::new("local").unwrap(), SOURCE),
-            endpoint(Host::new("work").unwrap(), MESH),
+            test_support::endpoint(Host::new("archlinux30").unwrap(), BOOTSTRAP),
+            test_support::endpoint(Host::new("work").unwrap(), HOLDER),
+            test_support::endpoint(Host::new("local").unwrap(), SOURCE),
+            test_support::endpoint(Host::new("work").unwrap(), MESH),
         ],
         listeners: vec![
             // The node binds its Mesh socket, and the DHT source is bound on the same alias.
-            Listener {
-                protocol: Protocol::Udp,
-                address: MESH.into(),
-                sources: vec![Source {
-                    network: "11.0.0.1".parse().unwrap(),
-                    prefix: 32,
-                }],
-            },
-            Listener {
-                protocol: Protocol::Udp,
-                address: SOURCE.into(),
-                // Replies come back from both responders, so their aliases must be accepted here
-                // as well; the per-datagram DHT target check still restricts them to the two
-                // declared announce/get_peers endpoints.
-                sources: ["11.0.0.1", "11.0.0.2", "11.0.0.3"]
-                    .into_iter()
-                    .map(|network| Source {
-                        network: network.parse().unwrap(),
-                        prefix: 32,
-                    })
-                    .collect(),
-            },
+            test_support::listener(MESH, &[(*MESH.ip()).into()]),
+            // Replies come back from both responders, so their aliases must be accepted here
+            // as well; the per-datagram DHT target check still restricts them to the two
+            // declared announce/get_peers endpoints.
+            test_support::listener(
+                SOURCE,
+                &[*SOURCE.ip(), *HOLDER.ip(), *BOOTSTRAP.ip()].map(Into::into),
+            ),
         ],
         limits: Limits {
             max_connections: 8,
@@ -140,12 +106,7 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
         discovery_peers: false,
         gateway_mapping: None,
     };
-    HostPermit::isolated_fixture(
-        spec.clone(),
-        &spec,
-        anchor("BEE_NATIVE_HOST_USERNS")?,
-        anchor("BEE_NATIVE_HOST_NETNS")?,
-    )
+    PermitAnchors::from_env("NATIVE_DHT_FIXTURE_ANCHOR")?.authorize(&spec)
 }
 
 /// One fixture datagram, classified before any reply decision.
@@ -382,8 +343,10 @@ fn bencode_int(request: &[u8], marker: &[u8]) -> Option<u64> {
 /// Ask the fixture store for the key over one KRPC exchange and return the peers it serves. This
 /// reads what the fixture actually stored, so a client library's bootstrap details cannot hide it.
 fn store_read(store: SocketAddrV4, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(*store.ip(), 6_883))?;
-    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let socket = test_support::bind_udp(
+        SocketAddrV4::new(*store.ip(), 6_883),
+        Duration::from_secs(1),
+    )?;
     let mut request = Vec::new();
     request.extend_from_slice(b"d1:ad2:id20:");
     request.extend_from_slice(&[0x59; 20]);
@@ -732,27 +695,11 @@ impl Drop for Responder {
 }
 
 fn client(address: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
-    let mut builder = Dht::builder();
-    builder.client_only();
-    builder
-        .bind_address(*address.ip())
-        .port(address.port())
-        .bootstrap(bootstrap);
-    builder
-        .build()
-        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_ACTOR"))
+    test_support::dht_actor(address, bootstrap, false, "NATIVE_DHT_FIXTURE_ACTOR")
 }
 
 fn actor(address: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
-    let mut builder = Dht::builder();
-    builder.server_mode();
-    builder
-        .bind_address(*address.ip())
-        .port(address.port())
-        .bootstrap(bootstrap);
-    builder
-        .build()
-        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_ACTOR"))
+    test_support::dht_actor(address, bootstrap, true, "NATIVE_DHT_FIXTURE_ACTOR")
 }
 
 #[test]
@@ -824,10 +771,7 @@ fn seated(
             legacy_mode: None,
         },
         &[SocketAddr::V4(MESH)],
-        crate::Limits {
-            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-            ..Default::default()
-        },
+        test_support::member_limits(),
         permit,
         wall,
         0,
@@ -930,33 +874,14 @@ fn fixture(seed: bool) -> Result<()> {
         .enable_all()
         .build()?;
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let subject = ids[0].public();
     let permit = permit(&ids)?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_CLOCK"))?
-        .as_secs();
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network,
-            subject,
-            revision: 1,
-            not_before: wall - 1,
-            expires: wall + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let wall = test_support::unix_time("NATIVE_DHT_FIXTURE_CLOCK")?;
+    let ticket = test_support::member_ticket(network, subject, &authority, wall - 1, wall + 60)?;
 
     // The record lives on a node the bootstrap never names; only iteration can reach it. The node
     // only ever sees the relay's address, while the record itself stays in a real DHT actor one
@@ -1095,10 +1020,9 @@ fn fixture(seed: bool) -> Result<()> {
         // Only the responder: reaching the record proves one iterative hop.
         node.enable_discovery(config(vec![BOOTSTRAP], vec![]), runtime.handle())?;
         eprintln!("native_isolated_dht stage=lookup");
-        let mut found = false;
         let mut undeclared_hits = 0;
         let mut buffer = [0u8; 512];
-        while Instant::now() < deadline {
+        let found = test_support::poll_before(deadline, Duration::from_millis(5), || {
             node.poll(wall, started.elapsed().as_millis() as u64)?;
             while observer.recv_from(&mut buffer).is_ok() {
                 undeclared_hits += 1;
@@ -1119,13 +1043,12 @@ fn fixture(seed: bool) -> Result<()> {
                         && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
                 };
                 if satisfied {
-                    found = true;
-                    break;
+                    return Ok(Some(()));
                 }
             }
-            thread::sleep(Duration::from_millis(5));
-        }
-        if !found {
+            Ok(None)
+        })?;
+        if found.is_none() {
             let (hints, error) = node
                 .discovery
                 .as_ref()
@@ -1331,33 +1254,14 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
         .enable_all()
         .build()?;
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let subject = ids[0].public();
     let permit = permit(&ids)?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_CLOCK"))?
-        .as_secs();
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network,
-            subject,
-            revision: 1,
-            not_before: wall - 1,
-            expires: wall + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let wall = test_support::unix_time("NATIVE_DHT_FIXTURE_CLOCK")?;
+    let ticket = test_support::member_ticket(network, subject, &authority, wall - 1, wall + 60)?;
 
     // The bootstrap answers `ping` and `find_node` as usual and stays silent only for `get_peers`,
     // so the query under test really stays in flight and the bootstrap can still be reached.
@@ -1423,11 +1327,10 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
     // result was published yet. Only then may the supervisor signal, and only then does the timeout
     // case's outer deadline matter. Pings and `find_node` are not evidence for this, so only the
     // measured counter can arm.
-    let mut inflight = false;
     let mut responder_hits = 0;
     let mut get_peers_seen = 0;
     let mut sequence = 0;
-    while Instant::now() < limit {
+    let inflight = test_support::poll_before(limit, Duration::from_millis(5), || {
         if TERM.load(Ordering::Relaxed) {
             // A stop that lands before the fixture measured an answerable query is not evidence of
             // an in-flight lookup, so it fails instead of being reported as one.
@@ -1441,12 +1344,9 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
             .as_ref()
             .and_then(|worker| worker.test_snapshot())
             .map_or(0, |(_, snapshot)| snapshot.sequence);
-        if get_peers_seen > 0 && sequence == 0 {
-            inflight = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
+        Ok((get_peers_seen > 0 && sequence == 0).then_some(()))
+    })?
+    .is_some();
     if !inflight {
         // A prefix of its own: the strict summary line and the harness regex stay byte-identical.
         eprintln!(
@@ -1652,12 +1552,7 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
         discovery_peers: discovery,
         gateway_mapping: mapping,
     };
-    HostPermit::isolated_fixture(
-        spec.clone(),
-        &spec,
-        anchor("BEE_NATIVE_HOST_USERNS")?,
-        anchor("BEE_NATIVE_HOST_NETNS")?,
-    )
+    PermitAnchors::from_env("NATIVE_DHT_FIXTURE_ANCHOR")?.authorize(&spec)
 }
 
 /// Gate C stage 2: the announced endpoint comes from a real mapping observation and really reaches
@@ -2001,6 +1896,126 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     Ok(())
 }
 
+// The launcher checks the namespace's default-drop counter. Each completed case owes it
+// one datagram to a legal alias on a port no fixture rule allows.
+fn chain_drop_witness() -> Result<()> {
+    let target = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+    let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+    let _ = probe.send_to(b"probe", SocketAddr::V4(target));
+    Ok(())
+}
+
+fn force_approved_cycle(node: &Node, last_cycle: &mut Instant, interval_ms: u64) -> bool {
+    if let Some(worker) = node.discovery.as_ref()
+        && worker.test_approval().is_some()
+        && last_cycle.elapsed() >= Duration::from_millis(interval_ms)
+    {
+        worker.test_cycle();
+        *last_cycle = Instant::now();
+        return true;
+    }
+    false
+}
+
+fn chain_member_withdrawal(
+    runtime: &tokio::runtime::Runtime,
+    node: &mut Node,
+    started: Instant,
+    deadline: Instant,
+    announces: &AtomicUsize,
+    announces_before: usize,
+) -> (Result<()>, bool, usize) {
+    let withdrawn = super::native_mapping_tests::drive(runtime, node, started, deadline, |node| {
+        node.port_mapping_observation().is_none()
+    });
+    // Try to run another cycle if an approval survived. Keep driving to catch a later resurrection.
+    let mut cycle_at = Instant::now() - Duration::from_millis(500);
+    let _ = super::native_mapping_tests::drive(
+        runtime,
+        node,
+        started,
+        Instant::now() + Duration::from_secs(2),
+        |node| {
+            force_approved_cycle(node, &mut cycle_at, 150);
+            false
+        },
+    );
+    let announces_after = announces
+        .load(Ordering::Relaxed)
+        .saturating_sub(announces_before);
+    let gone = node.port_mapping_observation().is_none();
+    (withdrawn, gone, announces_after)
+}
+
+struct ChainCommits {
+    wall: u64,
+    started: Instant,
+    ticket_data_deadline: Option<Instant>,
+}
+
+impl ChainCommits {
+    fn submit_setup_op(
+        &self,
+        node: &mut Node,
+        index: usize,
+        op: impl FnOnce() -> Result<Op>,
+        commit_error: &'static str,
+    ) -> Result<()> {
+        if self
+            .ticket_data_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+        }
+        node.submit_config(op()?, self.wall, 0)?;
+        let commit = Instant::now() + Duration::from_secs(3);
+        let commit = self
+            .ticket_data_deadline
+            .map_or(commit, |deadline| deadline.min(commit));
+        self.wait(node, commit, commit_error, |node| {
+            node.management_ready()
+                && node
+                    .management_state()
+                    .is_some_and(|state| state.head().0 == index as u64 + 1)
+        })
+    }
+
+    fn wait_head(
+        &self,
+        node: &mut Node,
+        head: u64,
+        seconds: u64,
+        commit_error: &'static str,
+    ) -> Result<()> {
+        self.wait(
+            node,
+            Instant::now() + Duration::from_secs(seconds),
+            commit_error,
+            |node| {
+                node.management_state()
+                    .is_some_and(|state| state.head().0 == head)
+            },
+        )
+    }
+
+    fn wait(
+        &self,
+        node: &mut Node,
+        deadline: Instant,
+        commit_error: &'static str,
+        committed: impl Fn(&Node) -> bool,
+    ) -> Result<()> {
+        while !committed(node) {
+            if Instant::now() > deadline {
+                return Err(Error::Invalid(commit_error));
+            }
+            node.poll(self.wall, self.started.elapsed().as_millis() as u64)?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+}
+
 fn chain_body(mode: ChainMode) -> Result<()> {
     let degraded = mode == ChainMode::DhtUnreachable;
     let ticket_data = mode == ChainMode::TicketRevisionData;
@@ -2304,6 +2319,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut stranger_code = None;
     let probe_permit = permit.clone();
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
+    let commits = ChainCommits {
+        wall,
+        started,
+        ticket_data_deadline: ticket_data.then_some(deadline),
+    };
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -2318,27 +2338,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             0,
         )?;
         for (index, op) in ops.into_iter().enumerate() {
-            if ticket_data && Instant::now() >= deadline {
-                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
-            }
-            node.submit_config(op, wall, 0)?;
-            let commit = Instant::now() + Duration::from_secs(3);
-            let commit = if ticket_data {
-                std::cmp::min(deadline, commit)
-            } else {
-                commit
-            };
-            while !node.management_ready()
-                || node
-                    .management_state()
-                    .is_none_or(|state| state.head().0 != index as u64 + 1)
-            {
-                if Instant::now() > commit {
-                    return Err(Error::Invalid("NATIVE_CHAIN_COMMIT"));
-                }
-                node.poll(wall, started.elapsed().as_millis() as u64)?;
-                thread::sleep(Duration::from_millis(2));
-            }
+            commits.submit_setup_op(&mut node, index, || Ok(op), "NATIVE_CHAIN_COMMIT")?;
         }
         eprintln!("native_isolated_chain stage=config");
         // IPAM can withdraw connectivity without moving management, so both revision modes use the
@@ -2412,6 +2412,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             node.port_mapping_observation()
         };
         let observation = observation.ok_or(Error::Invalid("NATIVE_CHAIN_NO_MAPPING"))?;
+        let mapping_only_summary =
+            |external, generation| Some((external, 0, hits.load(Ordering::Relaxed), 0, generation));
         eprintln!("native_isolated_chain stage=observed");
         // The endpoint is taken from the observation, never chosen by the case.
         if observation.external != CHAIN_EXTERNAL || observation.local != MESH {
@@ -2476,18 +2478,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             if head_after != head_before + 1 {
                 return Err(Error::Invalid("NATIVE_CHAIN_POLICY_HEAD"));
             }
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
-            // The isolated post-check reads the namespace default drop, so send one datagram the
-            // fixture rules must refuse; without it the case would pass without that witness.
-            let refused_target = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(refused_target));
+            summary = mapping_only_summary(observation.external, observation.generation);
+            chain_drop_witness()?;
             eprintln!(
                 "native_isolated_chain_negative policy=mapping_denied observation_gone=true \
                  restart_refused={refused_by} head_before={head_before} \
@@ -2597,12 +2589,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 // The worker's first cycle starts before this Node can approve anything and the next
                 // one is sixty seconds away, so ask for extra cycles while an approval exists. The
                 // control channel is bounded, so a refused request is retried instead of trusted.
-                if let Some(worker) = node.discovery.as_ref()
-                    && worker.test_approval().is_some()
-                    && last_cycle.elapsed() >= Duration::from_millis(200)
-                {
-                    worker.test_cycle();
-                    last_cycle = Instant::now();
+                if force_approved_cycle(node, &mut last_cycle, 200) {
                     forced += 1;
                 }
                 let found = store_read(HOLDER, read_key)
@@ -2642,17 +2629,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 return Err(Error::Invalid("NATIVE_CHAIN_DEGRADED_STORED"));
             }
             let announced = announce_error.starts_with("DHT_PUT_");
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            chain_drop_witness()?;
             degraded_code = Some((code.to_string(), announced));
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         // Both proofs must hold: the store's own record (what a real announce_peer told it) and an
@@ -2915,16 +2894,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 // withdrawal, and only its accepted new ticket can authorize the later peer.
                 ticket_a = replacement;
             } else {
-                let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-                let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-                let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
-                summary = Some((
-                    old_observation.external,
-                    0,
-                    hits.load(Ordering::Relaxed),
-                    0,
-                    generation_before,
-                ));
+                chain_drop_witness()?;
+                summary = mapping_only_summary(old_observation.external, generation_before);
                 return Ok(());
             }
         }
@@ -2945,17 +2916,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             };
             eprintln!("native_isolated_chain stage=interface code={code} denied=true");
             drop(foreign);
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            chain_drop_witness()?;
             interface_record = Some(code.to_string());
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         if mode == ChainMode::ReplayRejected {
@@ -2995,17 +2958,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             if head_before != head_after {
                 return Err(Error::Invalid("NATIVE_CHAIN_REPLAY_MOVED_HEAD"));
             }
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            chain_drop_witness()?;
             replay_record = Some(code.to_string());
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         if mode == ChainMode::RevokeCapability {
@@ -3033,22 +2988,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 }),
             )?;
             let grant_id = grant.id()?;
-            let settle = |node: &mut Node, head: u64, code: &'static str| -> Result<()> {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while node
-                    .management_state()
-                    .is_none_or(|state| state.head().0 != head)
-                {
-                    if Instant::now() > deadline {
-                        return Err(Error::Invalid(code));
-                    }
-                    node.poll(wall, started.elapsed().as_millis() as u64)?;
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Ok(())
-            };
             node.submit_config(grant, wall, 0)?;
-            settle(&mut node, 10, "NATIVE_CHAIN_GRANT_NOT_COMMITTED")?;
+            commits.wait_head(&mut node, 10, 3, "NATIVE_CHAIN_GRANT_NOT_COMMITTED")?;
             // Positive control: the peer signs its own policy with the grant as the proof and as
             // its parent, and the committed plane really accepts it.
             let policy = Op::signed(
@@ -3069,7 +3010,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 }),
             )?;
             node.submit_config(policy, wall, 0)?;
-            settle(&mut node, 11, "NATIVE_CHAIN_PROOF_NOT_ACCEPTED")?;
+            commits.wait_head(&mut node, 11, 3, "NATIVE_CHAIN_PROOF_NOT_ACCEPTED")?;
             // Auxiliary view only: it must agree with the commits, but the product refusal below
             // is what this case counts.
             let held = node.management_state().and_then(|state| {
@@ -3097,7 +3038,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 Action::RevokeCapability(RevokeCapability { grant: grant_id }),
             )?;
             node.submit_config(revoke, wall, 0)?;
-            settle(&mut node, 12, "NATIVE_CHAIN_REVOKE_NOT_COMMITTED")?;
+            commits.wait_head(&mut node, 12, 3, "NATIVE_CHAIN_REVOKE_NOT_COMMITTED")?;
             let withdrawn = node.management_state().and_then(|state| {
                 state.capability_for(
                     principal_id(&ids_b[0].public()),
@@ -3145,18 +3086,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             if code != "MANAGEMENT_REVOKED_CAPABILITY" || head_before != head_after {
                 return Err(Error::Invalid("NATIVE_CHAIN_REVOKE_MISS"));
             }
-            // The launcher attributes rule counters to one out-of-set datagram; the case owes it.
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", probed);
+            chain_drop_witness()?;
             revoke_record = Some((code.to_string(), head_before, head_after));
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         if mode == ChainMode::MemberExpired {
@@ -3201,34 +3133,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 "native_isolated_chain stage=member-expiry-clock wall={observed_wall} \
                  expires={member_expires}"
             );
-            let withdrawn = super::native_mapping_tests::drive(
+            let (withdrawn, gone, announces_after) = chain_member_withdrawal(
                 &runtime,
                 &mut node,
                 started,
                 expiry_deadline,
-                |node| node.port_mapping_observation().is_none(),
+                &announces,
+                announces_before,
             );
-            let mut cycle_at = Instant::now() - Duration::from_millis(500);
-            let _ = super::native_mapping_tests::drive(
-                &runtime,
-                &mut node,
-                started,
-                Instant::now() + Duration::from_secs(2),
-                |node| {
-                    if let Some(worker) = node.discovery.as_ref()
-                        && worker.test_approval().is_some()
-                        && cycle_at.elapsed() >= Duration::from_millis(150)
-                    {
-                        worker.test_cycle();
-                        cycle_at = Instant::now();
-                    }
-                    false
-                },
-            );
-            let announces_after = announces
-                .load(Ordering::Relaxed)
-                .saturating_sub(announces_before);
-            let gone = node.port_mapping_observation().is_none();
             eprintln!(
                 "native_isolated_chain stage=member-expired withdrawn={} observation_gone={gone} \
                  new_announces={announces_after}",
@@ -3237,17 +3149,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             if withdrawn.is_err() || !gone || announces_after != 0 {
                 return Err(Error::Invalid("NATIVE_CHAIN_MEMBER_NOT_EXPIRED"));
             }
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            chain_drop_witness()?;
             expiry_member_record = Some((gone, announces_after));
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         if mode == ChainMode::MemberRemoved {
@@ -3266,49 +3170,19 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 Action::RemoveMember(RemoveMember { node: local }),
             )?;
             node.submit_config(removal, wall, 0)?;
-            let commit_deadline = Instant::now() + Duration::from_secs(5);
-            while node
-                .management_state()
-                .is_none_or(|state| state.head().0 != 10)
-            {
-                if Instant::now() > commit_deadline {
-                    return Err(Error::Invalid("NATIVE_CHAIN_REMOVE_NOT_COMMITTED"));
-                }
-                node.poll(wall, started.elapsed().as_millis() as u64)?;
-                thread::sleep(Duration::from_millis(2));
-            }
+            commits.wait_head(&mut node, 10, 5, "NATIVE_CHAIN_REMOVE_NOT_COMMITTED")?;
             // Before the commit the removal is still pending, so a mapping then is legal; the
             // fixture does not order the commit's poll, so only announces after head 10 are counted.
             let announces_before = announces.load(Ordering::Relaxed);
             // The published answer must be withdrawn, and one more cycle must not announce again.
-            let withdrawn = super::native_mapping_tests::drive(
+            let (withdrawn, gone, announces_after) = chain_member_withdrawal(
                 &runtime,
                 &mut node,
                 started,
                 Instant::now() + Duration::from_secs(10),
-                |node| node.port_mapping_observation().is_none(),
+                &announces,
+                announces_before,
             );
-            let mut cycle_at = Instant::now() - Duration::from_millis(500);
-            let _ = super::native_mapping_tests::drive(
-                &runtime,
-                &mut node,
-                started,
-                Instant::now() + Duration::from_secs(2),
-                |node| {
-                    if let Some(worker) = node.discovery.as_ref()
-                        && worker.test_approval().is_some()
-                        && cycle_at.elapsed() >= Duration::from_millis(150)
-                    {
-                        worker.test_cycle();
-                        cycle_at = Instant::now();
-                    }
-                    false
-                },
-            );
-            let announces_after = announces
-                .load(Ordering::Relaxed)
-                .saturating_sub(announces_before);
-            let gone = node.port_mapping_observation().is_none();
             eprintln!(
                 "native_isolated_chain stage=member-removed withdrawn={} observation_gone={gone} \
                  new_announces={announces_after}",
@@ -3317,17 +3191,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             if withdrawn.is_err() || !gone || announces_after != 0 {
                 return Err(Error::Invalid("NATIVE_CHAIN_MEMBER_STILL_ACTIVE"));
             }
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            chain_drop_witness()?;
             removal_record = Some((gone, announces_after));
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         if mode == ChainMode::Recovery {
@@ -3347,13 +3213,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 started,
                 Instant::now() + Duration::from_secs(10),
                 |node| {
-                    if let Some(worker) = node.discovery.as_ref()
-                        && worker.test_approval().is_some()
-                        && cycle_at.elapsed() >= Duration::from_millis(150)
-                    {
-                        worker.test_cycle();
-                        cycle_at = Instant::now();
-                    }
+                    force_approved_cycle(node, &mut cycle_at, 150);
                     node.discovery
                         .as_ref()
                         .and_then(|worker| worker.test_snapshot())
@@ -3375,13 +3235,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 started,
                 Instant::now() + Duration::from_secs(10),
                 |node| {
-                    if let Some(worker) = node.discovery.as_ref()
-                        && worker.test_approval().is_some()
-                        && heal_at.elapsed() >= Duration::from_millis(150)
-                    {
-                        worker.test_cycle();
-                        heal_at = Instant::now();
-                    }
+                    force_approved_cycle(node, &mut heal_at, 150);
                     node.discovery
                         .as_ref()
                         .and_then(|worker| worker.test_snapshot())
@@ -3401,17 +3255,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             if !ok {
                 return Err(Error::Invalid("NATIVE_CHAIN_RECOVERY_ROUND"));
             }
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            chain_drop_witness()?;
             recovery_record = Some((observation.external, hits.load(Ordering::Relaxed)));
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         if mode == ChainMode::GatewayChange {
@@ -3431,13 +3277,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 |node| {
                     // The worker's next scheduled cycle is a minute away, so ask for one whenever a
                     // fresh approval exists; the request is bounded and retried, never trusted.
-                    if let Some(worker) = node.discovery.as_ref()
-                        && worker.test_approval().is_some()
-                        && last_cycle.elapsed() >= Duration::from_millis(200)
-                    {
-                        worker.test_cycle();
-                        last_cycle = Instant::now();
-                    }
+                    force_approved_cycle(node, &mut last_cycle, 200);
                     node.port_mapping_observation()
                         .is_some_and(|observed| observed.external == CHAIN_EXTERNAL_B)
                         && stored.lock().unwrap().contains(&CHAIN_EXTERNAL_B)
@@ -3464,16 +3304,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 announces_after,
                 stored.lock().unwrap().contains(&CHAIN_EXTERNAL),
             ));
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            chain_drop_witness()?;
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         if mode == ChainMode::MappingExpiry {
@@ -3530,23 +3362,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             {
                 return Err(Error::Invalid("NATIVE_CHAIN_MAPPING_NOT_EXPIRED"));
             }
-            // The launcher attributes rule counters to one out-of-set datagram; the case owes it.
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            chain_drop_witness()?;
             expiry_record = Some((
                 observation_gone,
                 approval_gone,
                 stored.lock().unwrap().contains(&observation.external),
                 announces_after,
             ));
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
+            summary = mapping_only_summary(observation.external, observation.generation);
             return Ok(());
         }
         // Gate C peer half begins only after the complete revision stage in the new case.
@@ -3623,16 +3446,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .and_then(|worker| worker.test_snapshot())
                 .map(|(generation, _)| generation)
                 .unwrap_or(0);
-            summary = Some((
-                observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                observation.generation,
-            ));
-            let refused_target = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(refused_target));
+            summary = mapping_only_summary(observation.external, observation.generation);
+            chain_drop_witness()?;
             eprintln!(
                 "native_isolated_chain_negative policy=dht_denied announces_before={announces_before} \
                  announces_after={announces_after} requests_before={requests_before} \
@@ -3754,40 +3569,26 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             }),
         ];
         for (index, action) in actions_b.into_iter().enumerate() {
-            if ticket_data && Instant::now() >= deadline {
-                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
-            }
-            let op = Op::signed(
-                &crate::identity::load(&scratch.0.join("governance-key"))?,
-                Claims {
-                    network,
-                    epoch: 1,
-                    author_seq: index as u64 + 1,
-                    issued: wall,
-                    expires: PERMANENT,
-                    capability_proof: [0; 32],
-                    parents: vec![],
+            commits.submit_setup_op(
+                &mut node_b,
+                index,
+                || {
+                    Op::signed(
+                        &crate::identity::load(&scratch.0.join("governance-key"))?,
+                        Claims {
+                            network,
+                            epoch: 1,
+                            author_seq: index as u64 + 1,
+                            issued: wall,
+                            expires: PERMANENT,
+                            capability_proof: [0; 32],
+                            parents: vec![],
+                        },
+                        action,
+                    )
                 },
-                action,
+                "NATIVE_CHAIN_PEER_COMMIT",
             )?;
-            node_b.submit_config(op, wall, 0)?;
-            let commit = Instant::now() + Duration::from_secs(3);
-            let commit = if ticket_data {
-                std::cmp::min(deadline, commit)
-            } else {
-                commit
-            };
-            while !node_b.management_ready()
-                || node_b
-                    .management_state()
-                    .is_none_or(|state| state.head().0 != index as u64 + 1)
-            {
-                if Instant::now() > commit {
-                    return Err(Error::Invalid("NATIVE_CHAIN_PEER_COMMIT"));
-                }
-                node_b.poll(wall, started.elapsed().as_millis() as u64)?;
-                thread::sleep(Duration::from_millis(2));
-            }
         }
         if ticket_data {
             assert_eq!(ticket_a.claims.revision, 2);
@@ -4255,11 +4056,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         if !stored.lock().unwrap().contains(&observation.external) {
             return Err(Error::Invalid("NATIVE_CHAIN_STORE_MISMATCH"));
         }
-        // One datagram to a legal alias on a port no rule allows: the launcher requires the
-        // namespace to have dropped it, which is what makes the rule counters attributable.
-        let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-        let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-        let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+        chain_drop_witness()?;
         summary = Some((
             observation.external,
             forwarded,

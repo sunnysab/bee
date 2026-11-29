@@ -2,6 +2,7 @@
 use super::Scratch;
 use crate::{
     Node,
+    connectivity::test_support::{self, PermitAnchors},
     native::mapping::Factory,
     permit::{HostPermit, fixture_build_authority},
 };
@@ -12,11 +13,7 @@ use bee_core::{
         Action, AddMember, ClaimKind, Claims, DhtMode, Op, PERMANENT, PoolKind, ReserveAddress,
         SetConnectivityPolicy, SetIpPool,
     },
-    membership::{Ticket, TicketClaims},
-    native::{
-        Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, MappingProtocol, Protocol,
-        Source, Spec,
-    },
+    native::{Host, Limits, MappingProtocol, Spec},
 };
 use portmapper::{
     Client,
@@ -33,7 +30,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const MESH: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
@@ -41,17 +38,7 @@ const EXTERNAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 478
 const GATEWAY: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 5351);
 
 fn wall() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("MAPPING_FIXTURE_CLOCK"))?
-        .as_secs())
-}
-fn anchor(name: &str) -> Result<u64> {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v != 0)
-        .ok_or(Error::Invalid("MAPPING_FIXTURE_ANCHOR"))
+    test_support::unix_time("MAPPING_FIXTURE_CLOCK")
 }
 fn socket_cookie(socket: &UdpSocket) -> Result<u64> {
     let mut value = 0u64;
@@ -95,8 +82,7 @@ impl Gateway {
         external: SocketAddrV4,
         granted: u32,
     ) -> Result<Self> {
-        let socket = UdpSocket::bind(GATEWAY)?;
-        socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        let socket = test_support::bind_udp(GATEWAY, Duration::from_millis(20))?;
         let stop = Arc::new(AtomicBool::new(false));
         let facts = Arc::new(Mutex::new(WireFacts::default()));
         let (done, recorded) = (stop.clone(), facts.clone());
@@ -277,8 +263,7 @@ impl Forwarder {
         internal: SocketAddrV4,
         deadline: u64,
     ) -> Result<Self> {
-        let socket = UdpSocket::bind(external)?;
-        socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        let socket = test_support::bind_udp(external, Duration::from_millis(20))?;
         let stop = Arc::new(AtomicBool::new(false));
         let facts = Arc::new(Mutex::new(ForwardFacts::default()));
         let (done, recorded) = (Arc::clone(&stop), Arc::clone(&facts));
@@ -366,8 +351,7 @@ impl Drop for Forwarder {
 
 #[test]
 fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
-    let internal = UdpSocket::bind("127.0.0.1:0")?;
-    internal.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let internal = test_support::bind_udp("127.0.0.1:0", Duration::from_secs(2))?;
     let internal_addr = internal.local_addr()?;
     let probe = UdpSocket::bind("127.0.0.1:0")?;
     let external: SocketAddrV4 = probe.local_addr()?.to_string().parse().unwrap();
@@ -377,8 +361,7 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
         internal_addr.to_string().parse().unwrap(),
         wall()? + 30,
     )?;
-    let client = UdpSocket::bind("127.0.0.1:0")?;
-    client.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let client = test_support::bind_udp("127.0.0.1:0", Duration::from_secs(2))?;
     client.send_to(b"probe", SocketAddr::V4(external))?;
     let mut buffer = [0u8; 16];
     let (length, peer) = internal.recv_from(&mut buffer)?;
@@ -595,63 +578,25 @@ fn permit(ids: &[Identity; 3], protocol: MappingProtocol, limits: Limits) -> Res
     {
         return Err(Error::Invalid("MAPPING_FIXTURE_ROLE"));
     }
-    // SAFETY: the static interface name is NUL terminated.
-    let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
-    if index == 0 {
-        return Err(Error::Invalid("MAPPING_FIXTURE_INTERFACE"));
-    }
+    let interface = test_support::loopback((*MESH.ip()).into(), "MAPPING_FIXTURE_INTERFACE")?;
+    let sources = [*MESH.ip(), *EXTERNAL.ip(), *GATEWAY.ip()].map(Into::into);
     let spec = Spec {
         network_id: network_id(&ids[0].public()),
         local_node_id: ids[0].id(),
         pins: build.pins,
         created_at: build.created_at,
         expires_at: build.expires_at,
-        hosts: ids
-            .iter()
-            .zip([
-                Host::new("local").unwrap(),
-                Host::new("work").unwrap(),
-                Host::new("archlinux30").unwrap(),
-            ])
-            .map(|(id, host)| HostBinding {
-                host,
-                public_key: id.public(),
-                group: Group::new("local").unwrap(),
-            })
-            .collect(),
-        interfaces: vec![Interface {
-            name: "lo".into(),
-            index,
-            addresses: vec![(*MESH.ip()).into()],
-        }],
-        allowed_endpoints: vec![Endpoint {
-            host: Host::new("local").unwrap(),
-            protocol: Protocol::Udp,
-            address: MESH.into(),
-        }],
-        listeners: vec![Listener {
-            protocol: Protocol::Udp,
-            address: MESH.into(),
-            sources: [*MESH.ip(), *EXTERNAL.ip(), *GATEWAY.ip()]
-                .into_iter()
-                .map(|network| Source {
-                    network: network.into(),
-                    prefix: 32,
-                })
-                .collect(),
-        }],
+        hosts: test_support::hosts(ids),
+        interfaces: vec![interface],
+        allowed_endpoints: vec![test_support::endpoint(Host::new("local").unwrap(), MESH)],
+        listeners: vec![test_support::listener(MESH, &sources)],
         limits,
         cleanup_id: build.cleanup_id,
         public_dht: false,
         discovery_peers: false,
         gateway_mapping: Some(mapping),
     };
-    HostPermit::isolated_fixture(
-        spec.clone(),
-        &spec,
-        anchor("BEE_NATIVE_HOST_USERNS")?,
-        anchor("BEE_NATIVE_HOST_NETNS")?,
-    )
+    PermitAnchors::from_env("MAPPING_FIXTURE_ANCHOR")?.authorize(&spec)
 }
 
 pub(super) fn drive(
@@ -661,20 +606,16 @@ pub(super) fn drive(
     deadline: Instant,
     mut ready: impl FnMut(&Node) -> bool,
 ) -> Result<()> {
-    runtime.block_on(async {
-        loop {
+    runtime.block_on(test_support::poll_until_async(
+        deadline,
+        "MAPPING_FIXTURE_DEADLINE",
+        || {
             let now = u64::try_from(started.elapsed().as_millis())
                 .map_err(|_| Error::Invalid("MAPPING_FIXTURE_CLOCK"))?;
             node.poll(wall()?, now)?;
-            if ready(node) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::Invalid("MAPPING_FIXTURE_DEADLINE"));
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
+            Ok(ready(node).then_some(()))
+        },
+    ))
 }
 
 /// What the PCP/PMP fixture saw, in the shape the run assertions read.
@@ -711,29 +652,14 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         .enable_all()
         .build()?;
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let capability = permit(&ids, protocol, fixture_limits())?;
     let authority = Identity::generate()?;
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network,
-            subject: ids[0].public(),
-            revision: 1,
-            not_before: at,
-            expires: member_expires,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let ticket =
+        test_support::member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let node_id = ids[0].id();
@@ -802,10 +728,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             legacy_mode: None,
         },
         &[MESH.into()],
-        crate::Limits {
-            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-            ..Default::default()
-        },
+        test_support::member_limits(),
         capability.clone(),
         at,
         0,
@@ -1254,11 +1177,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         .enable_all()
         .build()?;
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
     let limits = if default_budget {
         fixture_limits()
@@ -1269,19 +1188,8 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     let authority = Identity::generate()?;
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network,
-            subject: ids[0].public(),
-            revision: 1,
-            not_before: at,
-            expires: member_expires,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let ticket =
+        test_support::member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let node_id = ids[0].id();
@@ -1350,10 +1258,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             legacy_mode: None,
         },
         &[MESH.into()],
-        crate::Limits {
-            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-            ..Default::default()
-        },
+        test_support::member_limits(),
         capability.clone(),
         at,
         0,
