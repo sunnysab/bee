@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Fixed, opt-in owned protocol availability lab; never a router implementation."""
 from pathlib import Path
-import fcntl
 import hashlib
 import importlib.util
 import json
 import os
-import select
 import signal
 import subprocess
 import sys
@@ -15,6 +13,10 @@ import time
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from owned_runtime import (OwnedProcess, namespace_target, owner_inode,  # noqa: E402
+                           process_identity, start_time, userns_inode)
 spec = importlib.util.spec_from_file_location('protocol_gateway', HERE / 'connectivity-gateway.py')
 gw = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = gw
@@ -122,7 +124,7 @@ def fd_targets(holders):
             or any(not integer(item.get('fd'), 3) for item in holders)
             or len({item['fd'] for item in holders}) != 3):
         raise ValueError('THREE_HELD_NAMESPACE_FDS_REQUIRED')
-    return {item['role']: f'/proc/{os.getpid()}/fd/{item["fd"]}' for item in holders}
+    return {item['role']: namespace_target(item['fd']) for item in holders}
 
 
 def setup_commands(holders):
@@ -175,18 +177,6 @@ def metadata(path):
             'size': len(data), 'mtime_ns': stat.st_mtime_ns}
 
 
-def start_time(pid):
-    # comm can contain spaces or parentheses; field 22 follows the final ')'.
-    return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
-
-
-def process_identity(process):
-    result = {'pid': process.pid, 'start_time': start_time(process.pid)}
-    result['namespaces'] = {kind: os.readlink(f'/proc/{process.pid}/ns/{kind}')
-                            for kind in ('user', 'mnt', 'net')}
-    return result
-
-
 def host_snapshot():
     snapshot = []
     for argv in HOST_PROBES:
@@ -203,7 +193,7 @@ def namespace_proof(descriptors):
         raise RuntimeError('EXACT_UID_0_TO_HOST_1000_REQUIRED')
     proof = {}
     for kind, fd in zip(('user', 'mnt', 'net'), descriptors):
-        host = os.readlink(f'/proc/self/fd/{fd}')
+        host = os.readlink(namespace_target(fd))
         current = os.readlink(f'/proc/self/ns/{kind}')
         if not host.startswith(kind + ':[') or host == current:
             raise RuntimeError('DISTINCT_OWNED_USER_MOUNT_NET_REQUIRED')
@@ -211,32 +201,26 @@ def namespace_proof(descriptors):
                        'host_inode': os.fstat(fd).st_ino}
         if kind != 'user':
             current_fd = os.open(f'/proc/self/ns/{kind}', os.O_RDONLY)
-            owner_fd = None
             try:
-                owner_fd = fcntl.ioctl(current_fd, 0xb701)  # NS_GET_USERNS
-                if os.fstat(owner_fd).st_ino != os.stat('/proc/self/ns/user').st_ino:
+                owner = owner_inode(current_fd)
+                if owner != userns_inode():
                     raise RuntimeError('NAMESPACE_NOT_OWNED_BY_CURRENT_USERNS')
-                proof[kind]['owner_user_inode'] = os.fstat(owner_fd).st_ino
+                proof[kind]['owner_user_inode'] = owner
             finally:
-                if owner_fd is not None:
-                    os.close(owner_fd)
                 os.close(current_fd)
     return proof
 
 
 def own_holder(fixture, parent, record):
     holder = f.start_netns(fixture, parent, HOLDER_SECONDS)
-    # Append before opening a descriptor, so partial acquisition is still reaped.
+    # Append before any validation, so partial acquisition is still reaped.
     record['holders'].append(holder)
     holder['role'] = ('client', 'router', 'witness')[len(record['holders']) - 1]
-    holder['start_time'] = start_time(holder['pid'])
-    holder['namespaces'] = {kind: os.readlink(f'/proc/{holder["pid"]}/ns/{kind}')
-                            for kind in ('user', 'mnt', 'net')}
-    holder['fd'] = os.open(f'/proc/{holder["pid"]}/ns/net', os.O_RDONLY)
-    if (os.fstat(holder['fd']).st_ino != holder['inode']
-            or f.netns_inode(holder['pid']) != holder['inode']
-            or start_time(holder['pid']) != holder['start_time']):
-        raise RuntimeError('HOLDER_IDENTITY_CHANGED')
+    try:
+        holder.validate()
+    except RuntimeError as error:
+        raise RuntimeError('HOLDER_IDENTITY_CHANGED') from error
+    holder['namespaces'] = process_identity(holder['process'])['namespaces']
     return holder
 
 
@@ -251,17 +235,19 @@ def ns_command(holder, argv, record, *, input_text=None):
         targets = fd_targets(record['holders'])
         checked += [owner for owner in record['holders'] if targets[owner['role']] == argv[-1]]
     for owner in checked:
-        if (owner['process'].poll() is not None
-                or start_time(owner['pid']) != owner['start_time']
-                or f.netns_inode(owner['pid']) != owner['inode']
-                or os.fstat(owner['fd']).st_ino != owner['inode']):
-            raise RuntimeError('OWNED_HOLDER_NOT_LIVE')
+        try:
+            owner.validate()
+        except RuntimeError as error:
+            raise RuntimeError('OWNED_HOLDER_NOT_LIVE') from error
     left = record['deadline'] - time.monotonic()
     if left <= 0:
         raise RuntimeError('CASE_DEADLINE_EXCEEDED')
     destination = argv[-1] if 'netns' in argv else None
-    argv = ['nsenter', f'--net=/proc/self/fd/{holder["fd"]}'] + argv
-    process = subprocess.Popen(argv, pass_fds=(holder['fd'],), stdin=subprocess.PIPE,
+    try:
+        argv, pass_fds = holder.command(argv)
+    except RuntimeError as error:
+        raise RuntimeError('OWNED_HOLDER_NOT_LIVE') from error
+    process = subprocess.Popen(argv, pass_fds=pass_fds, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     event = {'argv': argv, 'started_unix_ns': time.time_ns(),
              'owner_pid': holder['pid'], 'owner_start': holder['start_time'],
@@ -281,12 +267,8 @@ def ns_command(holder, argv, record, *, input_text=None):
         return stdout
     finally:
         if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
+            OwnedProcess.stop(process, terminate_timeout=1, kill_timeout=3)
+        OwnedProcess.close_pipes(process)
         event['exit'] = process.returncode
         event['finished_unix_ns'] = time.time_ns()
         event['reaped'] = process.poll() is not None
@@ -299,15 +281,19 @@ def snapshot(router, record):
 
 
 def spawn_node(fixture, holder, role, record):
-    if (start_time(holder['pid']) != holder['start_time']
-            or f.netns_inode(holder['pid']) != holder['inode']):
-        raise RuntimeError('NODE_HOLDER_IDENTITY_CHANGED')
-    process = fixture.spawn(
-        ['nsenter', f'--net=/proc/self/fd/{holder["fd"]}', 'env',
-         f'BEE_CONNECTIVITY_FIXTURE_NETNS=net:[{holder["inode"]}]',
-         str(gw.ARTIFACT), 'owned-protocol-node', role],
-        pass_fds=(holder['fd'],), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=False, bufsize=0)
+    try:
+        holder.validate()
+    except RuntimeError as error:
+        raise RuntimeError('NODE_HOLDER_IDENTITY_CHANGED') from error
+    try:
+        process = holder.spawn(
+            fixture,
+            ['env', f'BEE_CONNECTIVITY_FIXTURE_NETNS=net:[{holder["inode"]}]',
+             str(gw.ARTIFACT), 'owned-protocol-node', role],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=False, bufsize=0)
+    except RuntimeError as error:
+        raise RuntimeError('NODE_HOLDER_IDENTITY_CHANGED') from error
     receipt = {'pid': process.pid, 'start_time': None, 'namespaces': None,
                'identity_status': 'UNKNOWN'}
     record['processes'][role] = receipt
@@ -467,16 +453,44 @@ def capture_process(process, receipt):
     receipt['exit'] = process.poll()
     receipt['pid_gone'] = not Path(f'/proc/{process.pid}').exists()
     if process.stderr is not None:
-        if receipt['exit'] is None:
+        if getattr(process.stderr, 'closed', False):
+            receipt.setdefault('stderr', 'CLOSED')
+        elif receipt['exit'] is None:
             receipt['stderr'] = 'NOT_REAPED'
         else:
-            data = process.stderr.read() or b''
+            data = process.stderr.read(4096) or b''
             receipt['stderr'] = (data.decode(errors='replace') if isinstance(data, bytes) else data)[-4000:]
 
 
 def cleanup_case(record, nodes, resources, router, daemon, gate_attempted, directory):
-    def reap(fixture, key):
-        result = cleanup_action(record, key, lambda: f.cleanup(fixture, None))
+    def capture_node_receipts():
+        # Fixture registration is authoritative even if a signal preceded role registration.
+        for process in nodes.processes:
+            role = next((role for role, item in record['nodes'].items() if item is process),
+                        f'unregistered-node-{process.pid}')
+            receipt = record['processes'].setdefault(role, {'pid': process.pid, 'start_time': None,
+                                                           'identity_status': 'UNKNOWN'})
+            cleanup_action(record, 'NODE_RECEIPT', lambda: capture_process(process, receipt))
+            if receipt.get('exit') is None or receipt.get('pid_gone') is not True:
+                record['failures'].append(f'{role}:NODE_NOT_REAPED')
+
+    def capture_resource_receipts():
+        for process in resources.processes:
+            receipt = record.setdefault('resource_receipts', {}).setdefault(str(process.pid),
+                {'pid': process.pid, 'start_time': None, 'namespaces': None, 'identity_status': 'UNKNOWN'})
+            cleanup_action(record, 'RESOURCE_RECEIPT', lambda: capture_process(process, receipt))
+
+    def reap(fixture, key, capture):
+        captured = False
+
+        def after_reap():
+            nonlocal captured
+            captured = True
+            capture()
+
+        result = cleanup_action(record, key, lambda: f.cleanup(fixture, None, after_reap=after_reap))
+        if not captured:
+            capture()  # keep identity/exit receipts even when reaping was incomplete
         record[key] = result if isinstance(result, dict) else {'reaped': False, 'error': 'UNKNOWN_CLEANUP_RESULT'}
         if record[key].get('reaped') is not True or record[key].get('error'):
             record['failures'].append(key + ':NOT_REAPED')
@@ -490,7 +504,7 @@ def cleanup_case(record, nodes, resources, router, daemon, gate_attempted, direc
         failures = cleanup_action(record, 'NODE_STOP', lambda: stop_nodes(record))
         if failures:
             record['failures'].extend(failures)
-        reap(nodes, 'node_cleanup')
+        reap(nodes, 'node_cleanup', capture_node_receipts)
 
     def cleanup_leases():
         if router is not None:
@@ -523,12 +537,14 @@ def cleanup_case(record, nodes, resources, router, daemon, gate_attempted, direc
             record['daemon_exit'] = receipt.get('exit')
 
     def finish_holder(holder):
+        process = holder['process']
         try:
-            holder['exit'] = holder['process'].poll()
+            holder['exit'] = process.poll()
             holder['pid_gone'] = not Path(f'/proc/{holder["pid"]}').exists()
             if holder['exit'] is None or not holder['pid_gone']:
                 record['failures'].append('HOLDER_NOT_REAPED')
         finally:
+            OwnedProcess.close_pipes(process)
             holder.pop('process', None)
 
     def cleanup_fds():
@@ -536,27 +552,14 @@ def cleanup_case(record, nodes, resources, router, daemon, gate_attempted, direc
             if 'fd' in holder:
                 holder['fd_closed'] = None
                 def close(holder=holder):
-                    os.close(holder['fd'])
+                    holder.close()
                     holder['fd_closed'] = True
                 cleanup_action(record, 'HOLDER_FD_CLOSE', close)
             cleanup_action(record, 'HOLDER_RECEIPT', lambda holder=holder: finish_holder(holder))
-        # Fixture registration is authoritative even if a signal preceded role registration.
-        for process in nodes.processes:
-            role = next((role for role, item in record['nodes'].items() if item is process),
-                        f'unregistered-node-{process.pid}')
-            receipt = record['processes'].setdefault(role, {'pid': process.pid, 'start_time': None,
-                                                           'identity_status': 'UNKNOWN'})
-            cleanup_action(record, 'NODE_RECEIPT', lambda: capture_process(process, receipt))
-            if receipt.get('exit') is None or receipt.get('pid_gone') is not True:
-                record['failures'].append(f'{role}:NODE_NOT_REAPED')
-        for process in resources.processes:
-            receipt = record.setdefault('resource_receipts', {}).setdefault(str(process.pid),
-                {'pid': process.pid, 'start_time': None, 'namespaces': None, 'identity_status': 'UNKNOWN'})
-            cleanup_action(record, 'RESOURCE_RECEIPT', lambda: capture_process(process, receipt))
 
     record['deadline'] = max(record['deadline'], time.monotonic() + 15)
     actions = (cleanup_nodes, cleanup_leases, cleanup_gate, cleanup_daemon,
-               lambda: reap(resources, 'holder_cleanup'), cleanup_fds)
+               lambda: reap(resources, 'holder_cleanup', capture_resource_receipts), cleanup_fds)
     for label, action in zip(CLEANUP_ORDER, actions):
         record['cleanup_order'].append(label)
         cleanup_action(record, label, action)
@@ -611,10 +614,9 @@ def run_case(number, name, directory):
             raise RuntimeError('PINNED_STOCK_BINARY_REQUIRED')
         log = (directory / 'daemon.log').open('w')
         try:
-            daemon = resources.spawn(
-                ['nsenter', f'--net=/proc/self/fd/{router["fd"]}',
-                 str(gw.BASE / 'build/miniupnpd'), '-d', '-f', str(config)],
-                pass_fds=(router['fd'],), stdout=log, stderr=subprocess.STDOUT)
+            daemon = router.spawn(
+                resources, [str(gw.BASE / 'build/miniupnpd'), '-d', '-f', str(config)],
+                stdout=log, stderr=subprocess.STDOUT)
             record['processes']['daemon'] = {'pid': daemon.pid, 'start_time': None,
                                               'identity_status': 'UNKNOWN'}
             record['processes']['daemon'].update(process_identity(daemon))
@@ -767,7 +769,8 @@ def owned_main(descriptors):
         report['node_artifact'] = metadata(gw.ARTIFACT)
         report['harness'] = metadata(Path(__file__).resolve())
         report['source'] = [metadata(path) for path in (HERE / 'connectivity-gateway.py',
-                            HERE / 'mesh-fixture.py', HERE / 'connectivity-gateway/src/main.rs')]
+                            HERE / 'mesh-fixture.py', HERE / 'owned_runtime.py',
+                            HERE / 'connectivity-gateway/src/main.rs')]
         with tempfile.TemporaryDirectory(prefix='protocol-matrix-') as temporary:
             base = Path(temporary)
             def run(number, name):
@@ -1001,14 +1004,17 @@ def partial_self_checks():
     original_cleanup = cleanup_case
     for mode in ('exited', 'identity-error', 'identity-interrupt', 'bad-identity',
                  'cleanup-interrupt', 'cleanup-finalize'):
-        process = SimpleNamespace(pid=99999999, poll=lambda: 0, stderr=SimpleNamespace(read=lambda: b''))
+        process = SimpleNamespace(pid=99999999, poll=lambda: 0, stderr=SimpleNamespace(read=lambda _: b''))
         resources = SimpleNamespace(processes=[])
         nodes = SimpleNamespace(processes=[])
         def spawn(*_args, **_kwargs):
             nodes.processes.append(process)
             return process
         nodes.spawn = spawn
-        holder = {'pid': 99999998, 'start_time': 'start', 'inode': 501, 'fd': 31}
+        holder = type('Holder', (dict,), {
+            'validate': lambda self: None,
+            'spawn': lambda self, fixture, argv, **kwargs: fixture.spawn(argv, **kwargs),
+        })(pid=99999998, start_time='start', inode=501, fd=31)
         def identity(_process):
             if mode == 'exited':
                 raise ProcessLookupError('TEST_NODE_ALREADY_EXITED')
@@ -1020,12 +1026,13 @@ def partial_self_checks():
         def setup(_fixture, _parent, record):
             return spawn_node(nodes, holder, 'a', record)
         cleanup_calls = []
-        def cleanup(*_):
+        def cleanup(*_, after_reap):
             cleanup_calls.append(True)
             if len(cleanup_calls) == 1:
                 if mode == 'cleanup-interrupt':
                     raise KeyboardInterrupt
                 raise RuntimeError('TEST_CLEANUP_FAILURE')
+            after_reap()
             return {'reaped': True, 'error': None}
         def finalize(*args):
             original_cleanup(*args)
@@ -1149,7 +1156,7 @@ def self_check():
     calls = []
     with tempfile.TemporaryDirectory() as temporary, \
             patch.object(f, 'preflight', side_effect=RuntimeError('TEST_SETUP_FAILURE')), \
-            patch.object(f, 'cleanup', side_effect=lambda *_: calls.append('cleanup') or
+            patch.object(f, 'cleanup', side_effect=lambda *_, **_kwargs: calls.append('cleanup') or
                          {'reaped': True, 'error': None}):
         result = run_case(1, 'pcp-only', Path(temporary))
     assert result['cleanup_order'] == list(CLEANUP_ORDER) and calls == ['cleanup', 'cleanup']

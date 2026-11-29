@@ -64,7 +64,6 @@ creates no namespace, socket or run output; one throwaway temporary file proves 
 """
 import argparse
 import ctypes
-import fcntl
 import hashlib
 import importlib.util
 import ipaddress
@@ -82,7 +81,12 @@ import tempfile
 import time
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from owned_runtime import OwnedProcess, namespace_target, owner_inode, start_time, userns_inode
+
+ROOT = HERE.parents[1]
 TEST = 'connectivity::join_tests::perf::network::'
 OWNER = 'owned_network_owner'
 JOIN_CASE = 'hard-nat-no-rendezvous'
@@ -159,7 +163,6 @@ MAX_LOG = 2 * 1024 * 1024
 # Cases that run from the pinned stock daemon; the rest own a mapping target that never answers.
 STOCK_UNUSED_CASES = (REFUSED_CASE,)
 MAX_VETH_PAIRS = 5
-NS_GET_USERNS = 0xB701
 NORMAL_UID = 1000  # the documented normal host user of this experiment
 GATEWAY_PORT = 5351
 GATEWAY_READY_SECONDS = 5  # inside the existing per-case budget, never a new window
@@ -308,35 +311,11 @@ def restore_signals(saved):
         signal.signal(sig, handler)
 
 
-def userns_inode():
-    return os.stat('/proc/self/ns/user').st_ino
-
-
-def owner_inode(fd):
-    """Owning user namespace of one namespace descriptor, as the kernel reports it."""
-    owner = fcntl.ioctl(fd, NS_GET_USERNS)
-    try:
-        return os.fstat(owner).st_ino
-    finally:
-        os.close(owner)
-
-
-def namespace_target(value):
-    """A destination namespace is this process's held descriptor, never a PID or a start tick."""
-    require(type(value) is int and value >= 3, 'NAMESPACE_TARGET_NOT_HELD_FD')
-    return f'/proc/{os.getpid()}/fd/{value}'
-
-
 def owner_decision(current, candidate, owner, userns):
     require(all(type(item) is int for item in (current, candidate, owner, userns)),
             'NAMESPACE_INODE_NOT_INTEGER')
     require(candidate != current, 'NAMESPACE_ALIAS')
     require(owner == userns, 'NAMESPACE_FOREIGN_OWNER')
-
-
-def start_time(pid):
-    # comm may contain spaces or parentheses; the field after the final ')' is field 3.
-    return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
 
 
 def restart_environment(case, pid):
@@ -404,34 +383,14 @@ def isolation_facts(module, host=None):
 
 
 def hold(module, fixture, parent, role):
-    """Start one anonymous namespace child and keep its netns descriptor for the whole case."""
+    """Start one owned namespace and keep its descriptor for the whole case."""
     holder = module.start_netns(fixture, parent, HOLDER_LIFETIME)
     holder['role'] = role
-    holder['start_time'] = start_time(holder['pid'])
-    holder['fd'] = os.open(f'/proc/{holder["pid"]}/ns/net', os.O_RDONLY)
-    os.set_inheritable(holder['fd'], True)
-    owner_decision(module.netns_inode('self'), holder['inode'], owner_inode(holder['fd']),
-                   userns_inode())
-    require(os.fstat(holder['fd']).st_ino == holder['inode'], 'NAMESPACE_FD_CHANGED')
     return holder
 
 
-def live(module, holder):
-    """A held descriptor plus a stable start time is the only identity that survives PID reuse."""
-    require(holder['process'].poll() is None, 'NAMESPACE_HOLDER_EXITED')
-    require(start_time(holder['pid']) == holder['start_time'], 'NAMESPACE_PID_REUSED')
-    require(module.netns_inode(holder['pid']) == holder['inode'], 'NAMESPACE_INODE_CHANGED')
-    require(os.fstat(holder['fd']).st_ino == holder['inode'], 'NAMESPACE_FD_CHANGED')
-
-
 def ns_run(module, holder, argv, timeout=10):
-    live(module, holder)
-    command = ['nsenter', f'--net=/proc/self/fd/{holder["fd"]}'] + list(argv)
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout,
-                                pass_fds=(holder['fd'],), check=False)
-    except (OSError, subprocess.SubprocessError):
-        result = None
+    result = holder.run(argv, timeout=timeout)
     require(result is not None and result.returncode == 0,
             'OWNED_COMMAND_FAILED: ' + repr(argv) + ': '
             + ('' if result is None else result.stderr[-512:]))
@@ -452,12 +411,10 @@ def new_log_file(path):
 
 
 def spawn_logged(module, fixture, holder, argv, log_path):
-    live(module, holder)
     with new_log_file(log_path) as log:
         streams = daemon_stdio(log)
-        return fixture.spawn(['nsenter', f'--net=/proc/self/fd/{holder["fd"]}'] + list(argv),
-                             pass_fds=(holder['fd'],), stdin=subprocess.DEVNULL,
-                             stdout=streams['stdout'], stderr=streams['stderr'])
+        return holder.spawn(fixture, argv, stdin=subprocess.DEVNULL,
+                            stdout=streams['stdout'], stderr=streams['stderr'])
 
 
 def gateway_status(udp_table, alive, port=GATEWAY_PORT):
@@ -1317,13 +1274,7 @@ def case_budget(case):
 
 
 def stop(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=2)
+    require(OwnedProcess.stop(process, terminate_timeout=2, kill_timeout=2), 'PROCESS_NOT_REAPED')
 
 
 def interrupt(*_):
@@ -1339,7 +1290,7 @@ def build(module, fixture, holders, case, run, deadline, label=None):
         command(role, ['ip', 'link', 'set', 'lo', 'up'])
     for (role_a, if_a, cidr_a), (role_b, if_b, cidr_b) in links(case):
         # The destination is a held descriptor of this process, never the peer's PID.
-        destination = namespace_target(holders[role_b]['fd'])
+        destination = holders[role_b].target()
         command(role_a, ['ip', 'link', 'add', if_a, 'type', 'veth', 'peer', 'name', if_b])
         command(role_a, ['ip', 'link', 'set', if_b, 'netns', destination])
         ends = ((role_a, if_a, cidr_a), (role_b, if_b, cidr_b))
@@ -1446,8 +1397,8 @@ def restart_fault(args, process, module, holder, directory, deadline):
     if args.restart_fault == 'coordinator':
         # Fixed self-target, never an externally supplied PID; outer finally cleans the process group.
         os.kill(os.getpid(), signal.SIGKILL)
-    process.terminate()
-    process.wait(timeout=2)
+    OwnedProcess.signal(process, 'terminate')
+    require(OwnedProcess.wait(process, 2), 'RESTART_FAULT_PARENT_NOT_REAPED')
     limit = min(deadline, time.monotonic() + 5)
     while time.monotonic() < limit and Path(f'/proc/{child_pid}').exists():
         time.sleep(.05)
@@ -1501,7 +1452,7 @@ def run_case(args, case, binary):
                        'BEE_PERF_NETNS=' + str(holders['client']['inode']),
                        'BEE_PERF_USERNS=' + str(userns_inode()),
                        'BEE_PERF_INPUT=' + str(input_dir),
-                       'BEE_NETWORK_NS_WITNESS=' + namespace_target(holders['witness']['fd'])]
+                       'BEE_NETWORK_NS_WITNESS=' + holders['witness'].target()]
 
         environment.extend(restart_environment(case, os.getpid()))
         if args.restart_fault and case == 'sigterm-restart':
@@ -1535,7 +1486,7 @@ def run_case(args, case, binary):
         if case in RESTART_CASES:
             require(daemon is not None, 'RESTART_GATEWAY_MISSING')
             for holder in holders.values():
-                live(module, holder)
+                holder.validate()
                 require(holder['process'].pid == holder['pid'], 'RESTART_HOLDER_PID_MISMATCH')
             coordinator_pid = os.getpid()
             receipt = restart_process_receipt(
@@ -1631,14 +1582,10 @@ def run_case(args, case, binary):
             if not entry['namespaces_reaped'] or not entry.get('cleanup_reaped', False):
                 entry['status'] = 'FAILED'
         finally:
-            # A descriptor survives until every child of it is reaped, and is closed after that.
+            # A descriptor survives until every child of it is reaped; the holder closes it
+            # idempotently after fixture teardown, so no external os.close touches it.
             for holder in holders.values():
-                if holder.get('fd') is not None:
-                    try:
-                        os.close(holder['fd'])
-                    except OSError:
-                        pass
-                    holder['fd'] = None
+                holder.close()
             restore_signals(saved)
     try:
         record(directory / 'case.json', entry)

@@ -29,6 +29,10 @@ import sys
 import threading
 import time
 
+# Other drivers also load this entrypoint directly by file path.
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 from owned_runtime import NamespaceIdentityError, OwnedNamespace, OwnedProcess
 
 ADDR_A = '10.77.0.1'
@@ -132,9 +136,9 @@ def run(argv, timeout=CMD_TIMEOUT):
         return None
 
 
-def ns(holder, argv, timeout=CMD_TIMEOUT):
+def ns(pid, argv, timeout=CMD_TIMEOUT):
     try:
-        return OwnedNamespace.resolve(holder).run(argv, timeout=timeout)
+        return OwnedNamespace.resolve(pid).run(argv, timeout=timeout)
     except NamespaceIdentityError:
         return None
 
@@ -172,7 +176,7 @@ def netns_interfaces():
 
 def build_setup(peer_pid):
     """Commands kept as data so --self-test can scan them (0 is a dry plan token)."""
-    destination = '0' if peer_pid == 0 else OwnedNamespace.resolve(peer_pid).target()
+    destination = '0' if type(peer_pid) is int and peer_pid == 0 else OwnedNamespace.resolve(peer_pid).target()
     return [
         ('a', ['ip', 'link', 'add', IF_A, 'type', 'veth', 'peer', 'name', IF_B]),
         ('a', ['ip', 'link', 'set', IF_B, 'netns', destination]),
@@ -344,6 +348,11 @@ def setup(holder_a, holder_b):
     except NamespaceIdentityError as exc:
         raise Blocked(str(exc)) from exc
     for role, argv in plan:
+        if argv[1:3] == ['link', 'set'] and 'netns' in argv:
+            try:
+                holder_b.validate()
+            except NamespaceIdentityError as exc:
+                raise Blocked(str(exc)) from exc
         target = holder_a if role == 'a' else holder_b
         result = ns(target, argv)
         if result is None or result.returncode != 0:

@@ -3,7 +3,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import re
 import selectors
 import subprocess
 import time
@@ -197,7 +196,11 @@ class JsonLineReader:
                         selector.unregister(key.fileobj)
 
     def read(self, deadline):
-        value = json.loads(self.read_line(deadline))
+        line = self.read_line(deadline)
+        try:
+            value = json.loads(line)
+        except RecursionError as exc:
+            raise ValueError('JSON object too deeply nested') from exc
         if not isinstance(value, dict):
             raise ValueError('expected a JSON object')
         return value
@@ -240,6 +243,12 @@ class OwnedProcess:
         for name in names:
             stream = getattr(process, name, None)
             if stream is not None and not stream.closed:
+                if name == 'stdin':
+                    # Closing a buffered writer can flush; never wait for a full input pipe.
+                    try:
+                        os.set_blocking(stream.fileno(), False)
+                    except OSError:
+                        pass
                 try:
                     stream.close()
                 except OSError:

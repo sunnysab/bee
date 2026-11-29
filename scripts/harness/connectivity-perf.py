@@ -16,7 +16,12 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from owned_runtime import OwnedProcess
+
+ROOT = HERE.parents[1]
 TEST = 'connectivity::join_tests::perf::'
 MODES = ('OFF', 'ON')
 CASE_TIMEOUT = 25
@@ -258,19 +263,13 @@ def fixture_module():
     return module
 
 
-def log_process(fixture, directory, name, argv, **kwargs):
-    with new_file(directory / (name + '.log')) as log:
-        return fixture.spawn(argv, stdout=log, stderr=subprocess.STDOUT, **kwargs)
-
-
 def stop(process):
-    if needs_termination(process.poll()):
-        process.terminate()
-        try:
-            process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=2)
+    require(OwnedProcess.stop(process, terminate_timeout=2, kill_timeout=2), 'PROCESS_NOT_REAPED')
+
+
+def log_process(holder, fixture, directory, name, argv, **kwargs):
+    with new_file(directory / (name + '.log')) as log:
+        return holder.spawn(fixture, argv, stdout=log, stderr=subprocess.STDOUT, **kwargs)
 
 
 def owned_pair(args, directory):
@@ -305,7 +304,7 @@ def owned_pair(args, directory):
         f.setup(client, router)
 
         def command(target, argv):
-            answer = f.ns(target['pid'], argv)
+            answer = target.run(argv)
             require(answer is not None and answer.returncode == 0,
                     'OWNED_COMMAND_FAILED: ' + repr(argv) + ': ' + ('' if answer is None else answer.stderr[-512:]))
             return answer.stdout
@@ -332,7 +331,7 @@ def owned_pair(args, directory):
         # Only this newly owned client gets a fixed private default for the SDK gateway check.
         command(client, ['ip', 'route', 'add', 'default', 'via', f.ADDR_B, 'dev', f.IF_A])
         expected_default = [f'default via {f.ADDR_B} dev {f.IF_A}']
-        require(f.inspect(client['pid'])['default_routes'] == expected_default, 'OWNED_DEFAULT_ROUTE_MISMATCH')
+        require(f.inspect(client)['default_routes'] == expected_default, 'OWNED_DEFAULT_ROUTE_MISMATCH')
         command(client, ['ip', 'route', 'add', '239.255.255.250/32', 'dev', f.IF_A, 'src', f.ADDR_A])
         client_rules = directory / 'client.nft'
         write_text_new(client_rules, '''table inet perf_owned {
@@ -356,8 +355,8 @@ def owned_pair(args, directory):
             'uuid=01020304-0506-0708-090a-0b0c0d0e0f10\n'
             f'allow 1024-65535 {f.ADDR_A}/32 47881-47881\n'
             'deny 0-65535 0.0.0.0/0 0-65535\n')
-        daemon = log_process(fixture, directory, 'gateway',
-            ['nsenter', '-t', str(router['pid']), '-n', str(directory / 'miniupnpd'), '-d', '-f', str(cfg)])
+        daemon = log_process(router, fixture, directory, 'gateway',
+            [str(directory / 'miniupnpd'), '-d', '-f', str(cfg)])
         input_dir = directory / 'input'
         input_dir.mkdir(mode=0o700)
         environment = ['env', 'BEE_PERF_ALLOW=owned', f'BEE_PERF_NETNS={client["inode"]}',
@@ -366,13 +365,12 @@ def owned_pair(args, directory):
         executable = directory / 'mesh-lab-tests'
 
         def test_argv(case, mode=None):
-            return (['nsenter', '-t', str(client['pid']), '-n'] + environment
-                    + ([] if mode is None else [f'BEE_PERF_MODE={mode}'])
+            return (environment + ([] if mode is None else [f'BEE_PERF_MODE={mode}'])
                     + [str(executable), TEST + case, '--exact', '--ignored', '--nocapture', '--test-threads=1'])
 
         holder_argv = test_argv('owned_holder')
-        report['holder_argv'] = holder_argv
-        holder = log_process(fixture, directory, 'holder', holder_argv)
+        report['holder_argv'] = client.command(holder_argv)[0]
+        holder = log_process(client, fixture, directory, 'holder', holder_argv)
         deadline = time.monotonic() + 15
         while not (input_dir / 'ready.json').exists():
             require(holder.poll() is None and time.monotonic() < deadline, 'DHT_HOLDER_NOT_READY')
@@ -393,16 +391,16 @@ def owned_pair(args, directory):
         gateway_baseline = command(router, ['nft', 'list', 'table', 'inet', 'filter'])
         for mode in modes:
             require(holder.poll() is None and daemon.poll() is None, 'FIXTURE_PROCESS_EXITED')
-            require(f.inspect(client['pid'])['default_routes'] == expected_default, 'OWNED_DEFAULT_ROUTE_MISMATCH')
+            require(f.inspect(client)['default_routes'] == expected_default, 'OWNED_DEFAULT_ROUTE_MISMATCH')
             require(sockets() == baseline, 'PREVIOUS_MODE_SOCKET_LEAK')
             if mode == 'ON':
                 require(command(router, ['nft', 'list', 'table', 'inet', 'filter']) == gateway_baseline,
                         'OFF_CHANGED_GATEWAY_RULES')
             argv = test_argv('owned_unresponsive_mode' if args.unresponsive_discovery else 'owned_mode', mode)
-            entry = {'mode': mode, 'argv': argv, 'status': 'FAILED', 'result': None,
+            entry = {'mode': mode, 'argv': client.command(argv)[0], 'status': 'FAILED', 'result': None,
                      'data_progress': unobserved_progress('NO_MODE_REPORT')}
             report['modes'].append(entry)
-            process = log_process(fixture, directory, mode.lower(), argv)
+            process = log_process(client, fixture, directory, mode.lower(), argv)
             try:
                 process.wait(timeout=CASE_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -442,7 +440,7 @@ def owned_pair(args, directory):
                 if entry['data_progress']['status'] == 'NOT_OBSERVED':
                     entry['data_progress'] = unobserved_progress(entry['error'])
             require(sockets() == baseline, 'MODE_SOCKET_LEAK')
-            require(f.inspect(client['pid'])['default_routes'] == expected_default, 'OWNED_DEFAULT_ROUTE_MISMATCH')
+            require(f.inspect(client)['default_routes'] == expected_default, 'OWNED_DEFAULT_ROUTE_MISMATCH')
         report['gateway_rules_after_on'] = command(router, ['nft', 'list', 'table', 'inet', 'filter'])
         if len(report['modes']) == 2 and all(entry['status'] == 'RECORDED' for entry in report['modes']):
             off, on = (entry['result'] for entry in report['modes'])
@@ -713,7 +711,9 @@ def main():
                     ROOT / 'crates/bee-node/src/connectivity/join_tests.rs',
                     ROOT / 'crates/bee-node/src/connectivity/seed_tests.rs',
                     ROOT / 'Cargo.toml',
-                    ROOT / 'scripts/harness/mesh-fixture.py', Path(__file__).resolve())}}
+                    ROOT / 'scripts/harness/mesh-fixture.py',
+                    ROOT / 'scripts/harness/owned_runtime.py',
+                    Path(__file__).resolve())}}
     process = None
     try:
         with new_file(directory / 'runner.log') as log:

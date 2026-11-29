@@ -7,6 +7,7 @@
 #
 # Usage: sudo MAPPING=EIM FILTERING=EDF ./usernat-lab.sh up|down
 set -uo pipefail
+HARNESS=$(cd -- "$(dirname -- "$0")" && pwd) || exit 1
 [ "$(id -u)" -eq 0 ] || { echo "must be root" >&2; exit 1; }
 PFX=nl
 BR=${PFX}br0
@@ -113,7 +114,7 @@ done
 for s in $SIDES; do
   rn=${PFX}n${s,,}; pub=$(pub_ip "$s")
   systemd-run --unit=${PFX}$s-nat${SUFFIX} --collect --quiet --property=Type=simple \
-    ip netns exec "$rn" python3 /home/sunnysab/Code/bee/scripts/harness/usernat.py \
+    ip netns exec "$rn" python3 "$HARNESS/usernat.py" \
     --tun ${PFX}t$s --public "$pub" --clients "${s}A" \
     --mapping "$(side_mapping $s)" --filtering "$(side_filtering $s)" --alloc "$ALLOC" \
     $([ -n "$BLOCK_UDP" ] && echo "--block-udp") \
