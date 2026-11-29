@@ -47,9 +47,9 @@ impl Node {
         }
         // These count the existing controlled tuple-rebind probe procedure, not STUN health.
         self.telemetry
-            .set_counter(Counter::PunchStarted, self.stats.rebind_probes);
+            .set_counter(Counter::RebindProbeStarted, self.stats.rebind_probes);
         self.telemetry
-            .set_counter(Counter::PunchSucceeded, self.stats.rebind_commits);
+            .set_counter(Counter::RebindProbeSucceeded, self.stats.rebind_commits);
         // A mapping is active only while a publishable answer of this slot exists, and verified only
         // by an inbound authenticated path of that generation; an answer alone proves neither.
         #[cfg(feature = "connectivity-mapping")]
