@@ -410,7 +410,7 @@ impl State {
             node_id(&descriptor.guest_public),
             principal_id(&member.subject),
             cap.resource,
-            expires,
+            (expires, record.claims.expires),
             ipam::guest_proof(self.network, id, index)?,
         )
     }

@@ -188,7 +188,20 @@ fn cap(index: usize) -> OpId {
 
 /// The lease fact the Core Guest state mints after the full service and management checks.
 fn guest_lease(index: usize, node: NodeId, expires: u64) -> GuestLease {
-    GuestLease::from_verified(NET, node, allocator(), GUEST_RESOURCE, expires, cap(index)).unwrap()
+    bounded_lease(index, node, expires, expires)
+}
+
+/// A lease whose narrowed local fact retires before its immutable signed Grant expiry.
+fn bounded_lease(index: usize, node: NodeId, expires: u64, grant_expires: u64) -> GuestLease {
+    GuestLease::from_verified(
+        NET,
+        node,
+        allocator(),
+        GUEST_RESOURCE,
+        (expires, grant_expires),
+        cap(index),
+    )
+    .unwrap()
 }
 
 fn floor_proofs(state: &State) -> Vec<(OpId, u64)> {
@@ -444,6 +457,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
                 generation: 1,
                 id: node,
                 attempt: 0,
+                bound: 0,
             },
         );
     }
@@ -806,9 +820,26 @@ fn guest_lease_is_minted_locally_and_bounded() {
     let lease = guest_lease(0, guest().id(), NOW + 200);
     assert_eq!((lease.node(), lease.proof()), (guest().id(), cap(0)));
     assert_eq!(
-        (lease.allocator(), lease.resource(), lease.expires()),
-        (allocator(), GUEST_RESOURCE, NOW + 200)
+        (
+            lease.allocator(),
+            lease.resource(),
+            lease.expires(),
+            lease.grant_expires()
+        ),
+        (allocator(), GUEST_RESOURCE, NOW + 200, NOW + 200)
     );
+    // The narrowed local lease can never outlive its signed Grant.
+    assert!(matches!(
+        GuestLease::from_verified(
+            NET,
+            guest().id(),
+            allocator(),
+            GUEST_RESOURCE,
+            (NOW + 300, NOW + 200),
+            cap(0)
+        ),
+        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
+    ));
     let mut foreign = State::new([0x5b; 32], host().id(), REALM).unwrap();
     assert!(matches!(
         foreign.set_guest_leases(vec![lease]),
@@ -1111,7 +1142,13 @@ fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
 
     let image = state.encode_store().unwrap();
     assert_eq!(&image[..4], &b"M8I2"[..]);
-    assert_eq!(u16::from_be_bytes([image[4], image[5]]), 2);
+    assert_eq!(u16::from_be_bytes([image[4], image[5]]), STORE_SCHEMA);
+    let mut unknown = image.clone();
+    unknown[5] = 9;
+    assert!(matches!(
+        State::decode_store(&unknown, &lab.gov, host().id(), REALM, NOW, 0),
+        Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"))
+    ));
     let mut legacy = image.clone();
     legacy[..4].copy_from_slice(b"M8I1");
     assert!(matches!(
@@ -1160,6 +1197,294 @@ fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
         .unwrap();
     assert_eq!((other.authority_proof, other.generation), (cap(1), 2));
     restored.ensure_successor(&state).unwrap();
+}
+
+/// The same state encoded with the previous M8I2 schema, whose floors carry no bound.
+fn schema2_image(state: &State) -> Vec<u8> {
+    let mut records: Vec<&Slot> = state
+        .claims
+        .values()
+        .filter(|slot| slot.source == Source::Signed)
+        .collect();
+    records.sort_by_key(|slot| slot.id);
+    let mut out = Vec::new();
+    out.extend_from_slice(&STORE_MAGIC);
+    out.extend_from_slice(&LEGACY_STORE_SCHEMA.to_be_bytes());
+    out.extend_from_slice(&state.network);
+    out.extend_from_slice(&state.owner);
+    out.extend_from_slice(&state.realm);
+    out.extend_from_slice(&state.wall.to_be_bytes());
+    out.extend_from_slice(&state.clock.to_be_bytes());
+    out.extend_from_slice(&(state.floors.len() as u16).to_be_bytes());
+    for (key, floor) in &state.floors {
+        out.extend_from_slice(&key.node);
+        out.extend_from_slice(&key.pool);
+        out.push(key.family);
+        out.extend_from_slice(&key.proof);
+        out.extend_from_slice(&floor.generation.to_be_bytes());
+        out.extend_from_slice(&floor.id);
+        out.push(floor.attempt);
+    }
+    out.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    for slot in records {
+        out.extend_from_slice(&slot.claim.encode().unwrap());
+        out.push(slot.phase.code());
+        out.extend_from_slice(&slot.deadline.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn a_failed_proposal_publishes_no_placeholder_floor() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    // A /30 has exactly two usable addresses; two ACTIVE claims fill it.
+    for (identity, proof) in [(&host(), lab.host_cap), (&peer(), lab.peer_cap)] {
+        state
+            .propose(
+                identity,
+                &lab.gov,
+                allocation(POOL_SMALL, proof),
+                None,
+                NOW,
+                0,
+            )
+            .unwrap();
+    }
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.active().len(), 2);
+    let floors = state.floors.clone();
+    // Exhaustion of a key that never had a claim must not write generation 0 / id 0.
+    assert!(matches!(
+        state.propose(
+            &third(),
+            &lab.gov,
+            allocation(POOL_SMALL, lab.third_cap),
+            None,
+            NOW,
+            OBSERVE_MS
+        ),
+        Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
+    ));
+    assert_eq!(state.floors, floors);
+    assert!(
+        state
+            .floors
+            .values()
+            .all(|floor| floor.generation != 0 && floor.id != [0; 32])
+    );
+    // The image stays decodable; a zero-generation placeholder made this impossible.
+    let image = state.encode_store().unwrap();
+    let restored =
+        State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(restored.floors, floors);
+    assert_eq!(restored.active().len(), 2);
+}
+
+#[test]
+fn expired_guest_lease_reclaims_only_its_own_terminal_rows_and_floor() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    // Both local leases expire now; only cap 1's signed Grant outlives them.
+    let leases = [
+        bounded_lease(0, guest().id(), NOW + 200, NOW + 200),
+        bounded_lease(1, guest().id(), NOW + 200, NOW + 400),
+    ];
+    state.set_guest_leases(leases.to_vec()).unwrap();
+    for (index, pool) in [
+        (0, POOL_GUEST),
+        (0, POOL_GUEST6),
+        (1, POOL_GUEST),
+        (1, POOL_GUEST6),
+    ] {
+        state
+            .propose(
+                &host(),
+                &lab.gov,
+                allocation(pool, cap(index)),
+                Some(guest().id()),
+                NOW,
+                0,
+            )
+            .unwrap();
+    }
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.active().len(), 4);
+
+    // At cap 0's Grant bound only that cap is reclaimed; cap 1 keeps its floor because
+    // its signed Grant is still live even though its local lease is gone.
+    state.tick(&lab.gov, NOW + 200, OBSERVE_MS + 1).unwrap();
+    assert!(
+        state
+            .claims
+            .values()
+            .all(|slot| slot.claim.authority_proof == cap(1))
+    );
+    assert_eq!(state.floors.len(), 2);
+    let mut proofs = floor_proofs(&state);
+    proofs.dedup();
+    assert_eq!(proofs, vec![(cap(1), 1)]);
+    assert!(state.leases.is_empty());
+    assert!(matches!(
+        state.propose(
+            &host(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(0)),
+            Some(guest().id()),
+            NOW + 200,
+            OBSERVE_MS + 1
+        ),
+        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
+    ));
+
+    // The image round-trips without the reclaimed cap and keeps the surviving floor.
+    let image = state.encode_store().unwrap();
+    let restored = State::decode_store(
+        &image,
+        &lab.gov,
+        host().id(),
+        REALM,
+        NOW + 200,
+        OBSERVE_MS + 1,
+    )
+    .unwrap();
+    assert_eq!(restored.claims.len(), 2);
+    let mut proofs = floor_proofs(&restored);
+    proofs.dedup();
+    assert_eq!(proofs, vec![(cap(1), 1)]);
+
+    // A re-minted local lease under the same live Grant continues the same generation
+    // lineage: the floor was retained for exactly this reason.
+    state
+        .set_guest_leases(vec![bounded_lease(1, guest().id(), NOW + 350, NOW + 400)])
+        .unwrap();
+    let next = state
+        .propose(
+            &host(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(1)),
+            Some(guest().id()),
+            NOW + 200,
+            OBSERVE_MS + 1,
+        )
+        .unwrap();
+    assert_eq!((next.authority_proof, next.generation), (cap(1), 2));
+
+    // Only cap 1's immutable Grant bound reclaims the rest, including its lease fact.
+    state.tick(&lab.gov, NOW + 400, OBSERVE_MS + 2).unwrap();
+    assert!(state.claims.is_empty());
+    assert!(state.floors.is_empty());
+    assert!(state.leases.is_empty());
+    // An already expired lease is never installed again.
+    state
+        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
+        .unwrap();
+    assert!(state.leases.is_empty());
+}
+
+#[test]
+fn previous_store_schema_keeps_unbounded_guest_floors_forever() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    state
+        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
+        .unwrap();
+    for pool in [POOL_GUEST, POOL_GUEST6] {
+        state
+            .propose(
+                &host(),
+                &lab.gov,
+                allocation(pool, cap(0)),
+                Some(guest().id()),
+                NOW,
+                0,
+            )
+            .unwrap();
+    }
+    let previous = schema2_image(&state);
+    assert_eq!(&previous[..4], &STORE_MAGIC[..]);
+    assert_eq!(
+        u16::from_be_bytes([previous[4], previous[5]]),
+        LEGACY_STORE_SCHEMA
+    );
+
+    let mut restored = State::decode_store(
+        &previous,
+        &lab.gov,
+        host().id(),
+        REALM,
+        NOW + 5000,
+        OBSERVE_MS,
+    )
+    .unwrap();
+    // A floor restored from the previous schema has no bound, so no clock reclaims it.
+    assert!(restored.floors.values().all(|floor| floor.bound == 0));
+    assert_eq!(restored.claims.len(), 2);
+    restored.tick(&lab.gov, NOW + 50_000, OBSERVE_MS).unwrap();
+    assert_eq!(restored.claims.len(), 2);
+    assert_eq!(restored.floors.len(), 2);
+
+    // Rewriting keeps those floors unbounded instead of inventing a reclaim bound.
+    let image = restored.encode_store().unwrap();
+    assert_eq!(u16::from_be_bytes([image[4], image[5]]), STORE_SCHEMA);
+    let again = State::decode_store(
+        &image,
+        &lab.gov,
+        host().id(),
+        REALM,
+        NOW + 100_000,
+        OBSERVE_MS,
+    )
+    .unwrap();
+    assert_eq!(again.claims.len(), 2);
+    assert_eq!(again.floors.len(), 2);
+    assert!(again.floors.values().all(|floor| floor.bound == 0));
+}
+
+#[test]
+fn only_an_expired_bounded_floor_may_disappear_from_a_successor() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    state
+        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
+        .unwrap();
+    state
+        .propose(
+            &host(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(0)),
+            Some(guest().id()),
+            NOW,
+            0,
+        )
+        .unwrap();
+    let before = state.clone();
+
+    // Ahead of the signed-Grant bound, dropping the floor is still a regression.
+    let mut early = before.clone();
+    early.floors.clear();
+    assert!(matches!(
+        early.ensure_successor(&before),
+        Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))
+    ));
+
+    // Past it, the reclaim is a legal successor.
+    state.tick(&lab.gov, NOW + 200, OBSERVE_MS).unwrap();
+    assert!(state.floors.is_empty());
+    state.ensure_successor(&before).unwrap();
+
+    // A legacy unbounded floor may never disappear, whatever the clock says.
+    let mut legacy = before.clone();
+    for floor in legacy.floors.values_mut() {
+        floor.bound = 0;
+    }
+    legacy.wall = NOW + 100_000;
+    let mut dropped = legacy.clone();
+    dropped.floors.clear();
+    assert!(matches!(
+        dropped.ensure_successor(&legacy),
+        Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))
+    ));
 }
 
 #[test]

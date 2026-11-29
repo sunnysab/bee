@@ -39,7 +39,10 @@ const SCHEMA: u16 = 1;
 /// The local image has its own magic and schema, so an M8I1 key is never reinterpreted.
 const STORE_MAGIC: [u8; 4] = *b"M8I2";
 const LEGACY_STORE_MAGIC: [u8; 4] = *b"M8I1";
-const STORE_SCHEMA: u16 = 2;
+/// Current schema. A schema-2 image is still read so an upgrade never loses a floor,
+/// but only schema 3 can carry the signed-Grant bound of a proof-scoped Guest floor.
+const STORE_SCHEMA: u16 = 3;
+const LEGACY_STORE_SCHEMA: u16 = 2;
 const CLAIM_SIGN_DOMAIN: &[u8] = b"mesh-address-claim-v1\0";
 const CLAIM_ID_DOMAIN: &[u8] = b"mesh-address-claim-id-v1\0";
 const CANDIDATE_DOMAIN: &[u8] = b"mesh-address-candidate-v1\0";
@@ -48,12 +51,14 @@ const GUEST_PROOF_DOMAIN: &[u8] = b"mesh-guest-address-authority-v1\0";
 const MAX_CAP_INDEX: usize = 4;
 
 /// Retained complete resources plus their safety floors; no eviction, capacity fails closed.
+/// The only exception is an expired proof-scoped Guest row and its bounded floor.
 pub const MAX_CLAIMS: usize = 1024;
 /// Distinct ACTIVE ordinary-member owners, including both address families.
 pub const MAX_ACTIVE: usize = 128;
 /// Distinct ACTIVE Guest owners, not the number of dual-stack entries.
 pub const MAX_ACTIVE_GUEST: usize = 32;
-/// Locally verified Guest lease facts: one per cap of at most 32 distinct Guests.
+/// Locally verified Guest lease facts: one per cap of at most 32 distinct Guests. An
+/// expired lease is reclaimed instead of retained, so it never occupies this budget.
 pub const MAX_LEASES: usize = 128;
 /// Renumbering attempts per `(node, pool, family)`; exhaustion stops instead of looping.
 pub const MAX_ATTEMPTS: u8 = 16;
@@ -645,6 +650,10 @@ struct Floor {
     generation: u64,
     id: ClaimId,
     attempt: u8,
+    /// Immutable signed-Grant bound of a proof-scoped Guest floor: the `GuestLease`
+    /// expiry every claim of that cap stays at or below. `0` means no bound, so legacy
+    /// and ordinary floors are never reclaimed, exactly like the ADR's safety floors.
+    bound: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -682,7 +691,14 @@ pub struct GuestLease {
     node: NodeId,
     principal: management::PrincipalId,
     resource: management::ResourceId,
+    /// Locally narrowed finite lease: the minimum of the signed Grant, the allocator's
+    /// ticket, the GuestPolicy and any Consent. It bounds every claim of the cap and
+    /// may retire before the Grant itself does.
     expires: u64,
+    /// The immutable signed Grant expiry itself. It is the same for every lease of one
+    /// cap reference and never depends on a renewed member or policy, so only it can
+    /// prove that the whole cap, and its proof-scoped floor, are time-dead.
+    grant_expires: u64,
     proof: OpId,
 }
 
@@ -694,7 +710,14 @@ impl GuestLease {
             context.grant_id(),
             context.cap_index(),
         )?;
-        Self::from_verified(network, node, principal, resource, expires, proof)
+        Self::from_verified(
+            network,
+            node,
+            principal,
+            resource,
+            (expires, context.signed_grant_expiry()),
+            proof,
+        )
     }
 
     /// Crate-private: only the Core Guest state mints this, after the complete service and management
@@ -704,7 +727,7 @@ impl GuestLease {
         node: NodeId,
         principal: management::PrincipalId,
         resource: management::ResourceId,
-        expires: u64,
+        (expires, grant_expires): (u64, u64),
         proof: OpId,
     ) -> Result<Self> {
         if network == [0; 32]
@@ -714,6 +737,9 @@ impl GuestLease {
             || proof == [0; 32]
             || expires == 0
             || expires == u64::MAX
+            || grant_expires == 0
+            || grant_expires == u64::MAX
+            || expires > grant_expires
         {
             return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
         }
@@ -723,6 +749,7 @@ impl GuestLease {
             principal,
             resource,
             expires,
+            grant_expires,
             proof,
         })
     }
@@ -746,10 +773,16 @@ impl GuestLease {
     pub fn expires(&self) -> u64 {
         self.expires
     }
+
+    /// The immutable signed Grant expiry; the floor bound of this cap reference.
+    pub fn grant_expires(&self) -> u64 {
+        self.grant_expires
+    }
 }
 
 /// Pure, bounded IPAM for exactly one `(Network, Realm)`. Nothing is evicted to make
-/// room: capacity fails closed and terminal phases keep their generation floors.
+/// room: capacity fails closed and terminal phases keep their generation floors. Only a
+/// proof-scoped Guest floor past its immutable signed-Grant bound is reclaimed.
 #[derive(Clone)]
 pub struct State {
     network: NetworkId,
@@ -880,23 +913,25 @@ impl State {
     }
 
     /// Replaces the locally verified Guest leases; peers never supply these. A duplicate
-    /// cap reference or a lease of another network is rejected whole.
+    /// cap reference or a lease of another network is rejected whole. A lease past its
+    /// own finite expiry is reclaimed instead of installed: it can never authorize a
+    /// claim again and must not occupy the bounded lease budget.
     pub fn set_guest_leases(&mut self, leases: Vec<GuestLease>) -> Result<()> {
-        if leases.len() > MAX_LEASES {
-            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
-        }
         let mut replaced = BTreeMap::new();
         let mut nodes = BTreeSet::new();
         for lease in leases {
             if lease.network != self.network || lease.expires == 0 {
                 return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
             }
+            if lease.expires <= self.wall {
+                continue;
+            }
             nodes.insert(lease.node);
             if replaced.insert(lease.proof, lease).is_some() {
                 return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
             }
         }
-        if nodes.len() > MAX_ACTIVE_GUEST {
+        if replaced.len() > MAX_LEASES || nodes.len() > MAX_ACTIVE_GUEST {
             return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
         }
         if replaced != self.leases {
@@ -1014,12 +1049,28 @@ impl State {
         for id in withdrawn {
             self.set(id, Phase::Released, 0);
         }
+        // Only a cap-scoped Guest floor carries a reclaim bound: the immutable signed
+        // Grant expiry every claim of that proof stays at or below. A legacy floor
+        // without a bound stays unbounded and is therefore never reclaimed.
+        let lease_bound = if claim.kind == ClaimKind::Guest {
+            self.leases
+                .get(&claim.authority_proof)
+                .map_or(0, |lease| lease.grant_expires)
+        } else {
+            0
+        };
+        let bound = match floor {
+            Some(floor) if floor.bound == 0 => 0,
+            Some(floor) => floor.bound.max(lease_bound),
+            None => lease_bound,
+        };
         self.floors.insert(
             key,
             Floor {
                 generation: claim.generation,
                 id,
                 attempt: floor.map_or(0, |floor| floor.attempt),
+                bound,
             },
         );
         self.claims.insert(
@@ -1173,30 +1224,15 @@ impl State {
             family: family(&pool.address),
             proof,
         };
-        let floor = self.floors.get(&key).copied().unwrap_or(Floor {
-            generation: 0,
-            id: [0; 32],
-            attempt: 0,
-        });
+        // A missing floor stays missing: a synthetic zero-generation placeholder must
+        // never reach the image, because it is no claim a successor could honor.
+        let floor = self.floors.get(&key).copied();
+        let previous_attempt = floor.map_or(0, |floor| floor.attempt);
         let (address, attempt) = match self.current(&key) {
             Some(slot) if !slot.phase.terminal() && slot.phase != Phase::Renumbering => {
-                (slot.claim.address, floor.attempt)
+                (slot.claim.address, previous_attempt)
             }
-            _ => match self.candidate(&cidr, &key, floor.attempt) {
-                Ok(found) => found,
-                Err(error) => {
-                    // Exhaustion is recorded, so the record stops in `Unassigned` instead
-                    // of retrying on every tick.
-                    self.floors.insert(
-                        key,
-                        Floor {
-                            attempt: MAX_ATTEMPTS,
-                            ..floor
-                        },
-                    );
-                    return Err(error);
-                }
-            },
+            _ => self.candidate(&cidr, &key, previous_attempt)?,
         };
         let policy_epoch = self
             .policy_epoch(governance, allocation.pool)
@@ -1211,19 +1247,27 @@ impl State {
                 address,
                 kind,
                 policy_epoch,
-                generation: floor.generation.saturating_add(1),
+                generation: floor.map_or(1, |floor| floor.generation.saturating_add(1)),
                 valid_until: expires,
                 authority_proof: allocation.authority_proof,
             },
         )?;
-        self.floors.insert(key, Floor { attempt, ..floor });
-        self.accept(claim, governance, wall, now)?;
+        // Staged acceptance: the candidate floor is published only when the claim itself
+        // was accepted, so a failed proposal leaves no trace in the image.
+        let mut staged = self.clone();
+        staged.accept(claim, governance, wall, now)?;
+        if let Some(floor) = staged.floors.get_mut(&key) {
+            floor.attempt = floor.attempt.max(attempt);
+        }
+        *self = staged;
         Ok(claim)
     }
 
     /// Local image (M8I2): complete signed claims, phases, observation deadlines and the
-    /// proof-scoped safety floors. Private keys and unverified Guest leases are never
-    /// encoded, so a restored Guest row is not usable until its lease is verified again.
+    /// proof-scoped safety floors with their signed-Grant bound. Private keys and
+    /// unverified Guest leases are never encoded, so a restored Guest row is not usable
+    /// until its lease is verified again, while its bounded floor can still be reclaimed
+    /// once the Grant expiry has passed.
     pub fn encode_store(&self) -> Result<Vec<u8>> {
         let mut records: Vec<&Slot> = self
             .claims
@@ -1248,6 +1292,7 @@ impl State {
             out.extend_from_slice(&floor.generation.to_be_bytes());
             out.extend_from_slice(&floor.id);
             out.push(floor.attempt);
+            out.extend_from_slice(&floor.bound.to_be_bytes());
         }
         out.extend_from_slice(&(records.len() as u16).to_be_bytes());
         for slot in records {
@@ -1263,7 +1308,8 @@ impl State {
 
     /// Restores public rows and floors. Observation always restarts, terminal phases and
     /// replaced generations never revive, and every live row is re-authorized. A Guest row
-    /// stays without a lease until the caller re-verifies one locally.
+    /// stays without a lease until the caller re-verifies one locally; a floor restored
+    /// from the previous schema has no bound and is therefore never reclaimed.
     pub fn decode_store(
         bytes: &[u8],
         governance: &management::State,
@@ -1282,7 +1328,10 @@ impl State {
         if bytes[..4] != STORE_MAGIC {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE_MAGIC"));
         }
-        if u16::from_be_bytes(fixed(&bytes[4..6])) != STORE_SCHEMA {
+        // The previous schema is still read so an upgrade never loses a floor; its floors
+        // have no bound and are therefore preserved forever.
+        let schema = u16::from_be_bytes(fixed(&bytes[4..6]));
+        if schema != STORE_SCHEMA && schema != LEGACY_STORE_SCHEMA {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"));
         }
         let network: NetworkId = fixed(&bytes[6..38]);
@@ -1308,12 +1357,18 @@ impl State {
             let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             let id: ClaimId = fixed(take(bytes, &mut at, 32)?);
             let attempt = take(bytes, &mut at, 1)?[0];
+            let bound = if schema == STORE_SCHEMA {
+                u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?))
+            } else {
+                0
+            };
             if key.node == [0; 32]
                 || key.pool == [0; 16]
                 || !matches!(key.family, 4 | 6)
                 || generation == 0
                 || id == [0; 32]
                 || attempt > MAX_ATTEMPTS
+                || (key.proof == [0; 32] && bound != 0)
             {
                 return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
             }
@@ -1325,6 +1380,7 @@ impl State {
                         generation,
                         id,
                         attempt,
+                        bound,
                     },
                 )
                 .is_some()
@@ -1355,6 +1411,7 @@ impl State {
                 .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
             if claim.generation > floor.generation
                 || (claim.generation == floor.generation && floor.id != id)
+                || (floor.bound != 0 && claim.valid_until > floor.bound)
             {
                 return Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"));
             }
@@ -1415,13 +1472,25 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
         }
         for (key, floor) in &previous.floors {
-            let current = self
-                .floors
-                .get(key)
-                .ok_or(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))?;
+            let Some(current) = self.floors.get(key) else {
+                // The only legal disappearance is a proof-scoped floor whose immutable
+                // signed-Grant bound already passed, so every claim under it is time-dead.
+                // A floor without a bound is never reclaimed.
+                if floor.bound != 0 && floor.bound <= self.wall {
+                    continue;
+                }
+                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
+            };
             if current.generation < floor.generation
                 || current.attempt < floor.attempt
                 || (current.generation == floor.generation && current.id != floor.id)
+            {
+                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
+            }
+            // A bound can only appear where there already was one and may only grow; an
+            // unbounded legacy floor is never narrowed into a reclaimable one.
+            if (floor.bound == 0 && current.bound != 0)
+                || (floor.bound != 0 && (current.bound == 0 || current.bound < floor.bound))
             {
                 return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
             }
@@ -1442,6 +1511,8 @@ impl State {
     fn refresh(&mut self, governance: &management::State, wall: u64, now: u64) -> Result<()> {
         self.wall = self.wall.max(wall);
         self.clock = self.clock.max(self.clock_base.saturating_add(now));
+        self.settle(governance);
+        self.reclaim();
         if let Err(error) = self.materialize(governance) {
             // A confirmed reservation that cannot be retained must fence the whole old view.
             let ids: Vec<_> = self.claims.keys().copied().collect();
@@ -1450,7 +1521,6 @@ impl State {
             }
             return Err(error);
         }
-        self.settle(governance);
         self.observe();
         self.arbitrate();
         let mut reserved: BTreeMap<Key, Vec<ClaimId>> = BTreeMap::new();
@@ -1602,6 +1672,61 @@ impl State {
             return false;
         }
         source == Source::Static || self.authority(claim, governance, self.wall).is_ok()
+    }
+
+    /// Reclaims every expired local lease and, once a cap's immutable signed-Grant bound
+    /// has passed, its terminal Guest rows and proof-scoped floors. Every claim of that
+    /// cap stays at or below the Grant expiry, so a replay of a reclaimed generation
+    /// already fails on time and needs no floor. A floor without a bound (legacy or
+    /// ordinary) and any still-live row are kept.
+    fn reclaim(&mut self) {
+        let wall = self.wall;
+        // Expired leases never authorize a claim again and never occupy the budget. This
+        // changes no address view, so it does not bump `revision`.
+        self.leases.retain(|_, lease| lease.expires > wall);
+        let expired: BTreeSet<OpId> = self
+            .floors
+            .iter()
+            .filter(|(key, floor)| key.proof != [0; 32] && floor.bound != 0 && floor.bound <= wall)
+            .map(|(key, _)| key.proof)
+            .collect();
+        for proof in expired {
+            // A legacy proof-scoped floor (or a later bound) keeps its rows with it.
+            if self
+                .floors
+                .iter()
+                .any(|(key, floor)| key.proof == proof && (floor.bound == 0 || floor.bound > wall))
+            {
+                continue;
+            }
+            // A still-live row keeps its floor until `settle` retires it.
+            if self.claims.values().any(|slot| {
+                slot.claim.kind == ClaimKind::Guest
+                    && slot.claim.authority_proof == proof
+                    && !slot.phase.terminal()
+            }) {
+                continue;
+            }
+            let rows: Vec<ClaimId> = self
+                .claims
+                .iter()
+                .filter(|(_, slot)| {
+                    slot.claim.kind == ClaimKind::Guest && slot.claim.authority_proof == proof
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let mut changed = self.leases.remove(&proof).is_some();
+            for id in rows {
+                self.claims.remove(&id);
+                changed = true;
+            }
+            let before = self.floors.len();
+            self.floors.retain(|key, _| key.proof != proof);
+            changed |= self.floors.len() != before;
+            if changed {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
     }
 
     fn observe(&mut self) {

@@ -62,6 +62,7 @@ pub struct VerifiedGuestContext {
     wall: u64,
     deadline: u64,
     expires: u64,
+    grant_expires: u64,
     /// management limit at mint time; `None` is the unmanaged behaviour.
     management: Option<Management>,
     version: u64,
@@ -169,6 +170,10 @@ impl VerifiedGuestContext {
         validate_guest_addresses(ipv4, ipv6)?;
         self.addresses = Some((ipv4, ipv6));
         Ok(())
+    }
+
+    pub(crate) fn signed_grant_expiry(&self) -> u64 {
+        self.grant_expires
     }
 
     /// The already verified finite facts an IPAM lease needs, never the Guest PoP or session.
@@ -327,6 +332,7 @@ impl<'a> GuestVerifier<'a> {
             wall,
             deadline,
             expires,
+            grant_expires: record.claims.expires,
             management,
             version,
             addresses: None,
