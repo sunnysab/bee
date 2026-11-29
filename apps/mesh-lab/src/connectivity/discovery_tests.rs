@@ -649,7 +649,7 @@ fn stale_tables_sweep_back_to_their_hard_capacity_and_live_records_hold_the_cap(
     let mut addresses = Vec::new();
     for index in 0..MAX_CONTAINER {
         let address: SocketAddrV4 = format!(
-            "10.{}.{}.1:1",
+            "10.{}.1.{}:1",
             40 + (index % MAX_PREFIXES) as u8,
             index / MAX_PREFIXES + 1
         )
