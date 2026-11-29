@@ -12,7 +12,7 @@ use bee_core::{
     identity::{Identity, Trust, node_id},
     transport::NetScope,
 };
-use mesh_lab::{Limits, Node};
+use bee_node::{Limits, Node};
 use portmapper::{Client, Config, GatewayBinding, Protocol};
 use serde_json::{Value, json};
 use std::{

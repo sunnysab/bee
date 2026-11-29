@@ -19,6 +19,30 @@ import argparse, json, os, socket, struct, sys, time
 
 from punchlib import MAGIC, BINDING_REQUEST, BINDING_SUCCESS, measure
 
+MAX_PEER_FILE = 4096
+
+
+def load_peer_mapping(path):
+    """Read and validate the peer mapping exactly once.
+
+    A concurrent writer can leave a partial file; callers retry with a fresh
+    read rather than accepting a second, potentially different snapshot.
+    """
+    with open(path, 'rb') as f:
+        raw = f.read(MAX_PEER_FILE + 1)
+    if len(raw) > MAX_PEER_FILE:
+        raise ValueError('peer mapping too large')
+    try:
+        peer = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError('peer mapping too deeply nested') from exc
+    if not isinstance(peer, dict):
+        raise ValueError('peer mapping must be an object')
+    port = peer.get('port')
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError('peer mapping has no valid port')
+    return peer
+
 
 def stun_mapping(sock, stun_host, stun_port):
     tid = os.urandom(12)
@@ -74,18 +98,16 @@ def main():
         json.dump({'ip': ip, 'port': p}, f)
 
     t0 = time.time()
+    peer = None
     while time.time() - t0 < 30:
-        if os.path.exists(a.peer_file):
-            try:
-                peer = json.load(open(a.peer_file))
-                if peer.get('port'):
-                    break
-            except Exception:
-                pass
-        time.sleep(0.1)
-    else:
+        try:
+            peer = load_peer_mapping(a.peer_file)
+            break
+        except (OSError, ValueError):
+            peer = None
+            time.sleep(0.1)
+    if peer is None:
         print('  peer mapping never appeared', flush=True); return 2
-    peer = json.load(open(a.peer_file))
     target = (a.peer, peer['port'])
     print(f'  target={target}', flush=True)
 

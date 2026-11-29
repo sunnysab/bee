@@ -9,11 +9,41 @@ criterion: under ADM/EDM the peer's external port differs per destination, so th
 port STUN advertised is not the port its packets leave from. Classifying by port
 rejects genuinely working paths (this mistake produced a false "ADM/EIF fails").
 """
+import ipaddress
 import time
 
 MAGIC = 0x2112A442
 BINDING_REQUEST = 0x0001
 BINDING_SUCCESS = 0x0101
+SIDES = ('A', 'B')
+
+
+def challenge(side, nonce):
+    return f'{side}:{nonce}'.encode('ascii')
+
+
+def valid_mapping(peer):
+    if not isinstance(peer, dict):
+        return False
+    ip, port, nonce = (peer.get(name) for name in ('ip', 'port', 'nonce'))
+    if not isinstance(ip, str) or len(ip) > 15:
+        return False
+    try:
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return (type(port) is int and 1 <= port <= 65535 and isinstance(nonce, str)
+            and 0 < len(nonce) <= 128 and nonce.isascii())
+
+
+def verified_peer_packet(data, src, side, peer):
+    """Verify the challenge and the source address of the received UDP tuple."""
+    if side not in SIDES or not valid_mapping(peer):
+        return False
+    other = 'B' if side == 'A' else 'A'
+    return (isinstance(src, tuple) and len(src) == 2 and src[0] == peer['ip']
+            and type(src[1]) is int and 1 <= src[1] <= 65535
+            and peer.get('side', other) == other and data == challenge(other, peer['nonce']))
 
 
 def is_from_peer(data, src, peer_tag, peer_ip):
