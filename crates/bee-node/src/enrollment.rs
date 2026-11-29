@@ -489,27 +489,23 @@ impl Node {
         Ok(())
     }
 
-    /// Called only after Cookie and signature-rate admission, before allocating the Noise state.
+    /// Verify proof of possession without changing the durable floor, Trust, or live state.
+    /// The caller must admit the verified ticket only after ingress, replay and Noise admission.
     /// `limit` is the actual carrier ceiling from the datagram owner.
     pub(crate) fn decode_member_envelope(
-        &mut self,
+        &self,
         bytes: &[u8],
         limit: usize,
         wall: u64,
-        now: u64,
-    ) -> Result<(Envelope, bool)> {
+    ) -> Result<(Envelope, Option<Ticket>)> {
+        let decode =
+            || Envelope::decode_with_limit(bytes, &self.trust, wall, limit).map(|e| (e, None));
         let Some(state) = self.enrollment.as_ref() else {
-            return Ok((
-                Envelope::decode_with_limit(bytes, &self.trust, wall, limit)?,
-                false,
-            ));
+            return decode();
         };
         let frame = bee_wire::envelope::SignedFrame::decode(bytes, limit)?;
         if frame.header.message_type != 1 {
-            return Ok((
-                Envelope::decode_with_limit(bytes, &self.trust, wall, limit)?,
-                false,
-            ));
+            return decode();
         }
         let payload = Payload::decode(frame.header.message_type, frame.payload)?;
         let Payload::Signal {
@@ -519,10 +515,7 @@ impl Node {
             ..
         } = payload
         else {
-            return Ok((
-                Envelope::decode_with_limit(bytes, &self.trust, wall, limit)?,
-                false,
-            ));
+            return decode();
         };
         let ticket = Ticket::decode(&encoded)?;
         ticket.verify(self.trust.network, &state.roots, wall)?;
@@ -544,14 +537,7 @@ impl Node {
             ticket.claims.data,
         );
         let envelope = Envelope::decode_with_limit(bytes, &staged, wall, limit)?;
-        let prior = self.trust.members.contains_key(&id);
-        let changed = self.admit_member_ticket(ticket, wall, now)?;
-        self.enrollment
-            .as_ref()
-            .expect("present")
-            .members
-            .get(&id, wall, now)?;
-        Ok((envelope, changed && prior))
+        Ok((envelope, Some(ticket)))
     }
 }
 
@@ -827,6 +813,123 @@ mod tests {
         assert_eq!(nodes[1].member_count(), Some(1));
         assert_eq!(nodes[1].stats.noise_started, 0);
     }
+    #[derive(Clone, Copy)]
+    enum RejectedIntroduction {
+        Replay,
+        WrongOrigin,
+        NoiseQuota,
+    }
+
+    fn rejected_introduction_keeps_existing_member(case: RejectedIntroduction) {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        nodes[0].begin_session(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let [sender, receiver] = nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let peer = sender.id();
+        let address = sender.addresses().unwrap()[0];
+        let hop = receiver.neighbor_epoch(peer).unwrap();
+        let session = receiver.session_epoch(peer).unwrap();
+        let old_ticket = sender.enrollment.as_ref().unwrap().own.clone();
+        let mut claims = old_ticket.claims.clone();
+        claims.revision += 1;
+        claims.data = false;
+        let ticket = Ticket::sign(claims, &root).unwrap();
+        let (source, _other_socket) = if matches!(case, RejectedIntroduction::WrongOrigin) {
+            let other = Identity::generate().unwrap();
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let source = socket.local_addr().unwrap();
+            let other = grant(&root, other.public(), 1, WALL + 60);
+            receiver
+                .add_bootstrap(other, vec![source], WALL, 0)
+                .unwrap();
+            (source, Some(socket))
+        } else {
+            (address, None)
+        };
+        let auth = temp.0.join("r.auth");
+        let before = std::fs::read(&auth).unwrap();
+        let started = receiver.stats.noise_started;
+        let id = [0xa1; 16];
+        let network = receiver.trust.network;
+        let cookie = receiver
+            .cookies
+            .retry(network, source, id, WALL)
+            .unwrap()
+            .cookie;
+        let mut noise =
+            crate::Handshake::new_neighbor(&sender.identity, &sender.trust, r, true, id, WALL)
+                .unwrap();
+        let mut frame = sender
+            .signer
+            .encode(
+                &sender.identity,
+                network,
+                r,
+                &Payload::Signal {
+                    ticket: Some(ticket.encode().unwrap()),
+                    mode: Mode::NeighborAuth,
+                    id,
+                    step: 1,
+                    cookie,
+                    noise: noise.write().unwrap(),
+                },
+                WALL,
+            )
+            .unwrap();
+        match case {
+            RejectedIntroduction::Replay => {
+                let e = Envelope::decode(&frame, &receiver.trust, WALL).unwrap();
+                assert!(receiver.replay.check(&e, &frame, WALL).unwrap());
+                receiver
+                    .datagram(source, &mut frame, WALL, 0, true)
+                    .unwrap();
+            }
+            RejectedIntroduction::WrongOrigin => assert!(matches!(
+                receiver.datagram(source, &mut frame, WALL, 0, true),
+                Err(Error::Invalid("WRONG_DIRECT_ORIGIN"))
+            )),
+            RejectedIntroduction::NoiseQuota => {
+                while receiver.admission.handshake(0).is_ok() {}
+                assert!(matches!(
+                    receiver.datagram(source, &mut frame, WALL, 0, true),
+                    Err(Error::Invalid("NOISE_RATE_LIMITED"))
+                ));
+            }
+        }
+        assert_eq!(std::fs::read(auth).unwrap(), before);
+        assert_eq!(
+            receiver.enrollment.as_ref().unwrap().members.ticket(&peer),
+            Some(&old_ticket)
+        );
+        assert!(receiver.trust.member(&peer).unwrap().data);
+        assert!(receiver.live(0).contains(&peer));
+        assert_eq!(receiver.neighbor_epoch(peer), Some(hop));
+        assert_eq!(receiver.session_epoch(peer), Some(session));
+        assert_eq!(receiver.stats.noise_started, started);
+    }
+
+    #[test]
+    fn replayed_introduction_does_not_persist_or_retire_membership() {
+        rejected_introduction_keeps_existing_member(RejectedIntroduction::Replay);
+    }
+
+    #[test]
+    fn wrong_origin_introduction_does_not_persist_or_retire_membership() {
+        rejected_introduction_keeps_existing_member(RejectedIntroduction::WrongOrigin);
+    }
+
+    #[test]
+    fn noise_rate_limited_introduction_does_not_persist_or_retire_membership() {
+        rejected_introduction_keeps_existing_member(RejectedIntroduction::NoiseQuota);
+    }
+
     fn queued_data_is_rejected_after_lease_expiry(receiver: usize) {
         let root = Identity::generate().unwrap();
         let temp = Temp::new();

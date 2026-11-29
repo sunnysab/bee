@@ -261,6 +261,12 @@ impl Endpoint {
     }
 }
 
+struct ControlArrival {
+    endpoint: Endpoint,
+    udp_arrival: bool,
+    noise_precharged: bool,
+}
+
 #[derive(Clone)]
 struct Datagram {
     next: NodeId,
@@ -282,11 +288,28 @@ struct RebindProbe {
     next_at: u64,
     attempt: usize,
 }
+enum HandshakeProgress {
+    Noise(Box<Handshake>),
+    Reply(Box<NoiseReply>),
+}
+
+struct NoiseReply {
+    request: PathId,
+    request_noise: Vec<u8>,
+    payload: Payload,
+    keys: NoiseKeys,
+}
+
+enum NoiseKeys {
+    EndToEnd(Box<Session>),
+    Neighbor(NeighborSession),
+}
+
 struct HalfOpen {
     mode: Mode,
     neighbor: Option<NeighborSession>,
     peer: NodeId,
-    state: Option<Handshake>,
+    state: Option<HandshakeProgress>,
     expected_epoch: Option<EpochId>,
     initiator: bool,
     tcp: bool,
@@ -2590,7 +2613,7 @@ impl Node {
                 mode,
                 neighbor: None,
                 peer,
-                state: Some(state),
+                state: Some(HandshakeProgress::Noise(Box::new(state))),
                 expected_epoch: None,
                 initiator: true,
                 tcp: target.tcp,
@@ -3998,7 +4021,7 @@ impl Node {
                     Payload::Signal {
                         id, mode, step: 2, ..
                     } => {
-                        let waiting = self.handshakes.get(id).is_some_and(|h| {
+                        let waiting = self.handshakes.get(id).filter(|h| {
                             h.initiator
                                 && h.mode == *mode
                                 && h.tcp == arrival.tcp
@@ -4007,11 +4030,20 @@ impl Node {
                                 && h.expires > now
                                 && known == Some(h.peer)
                         });
-                        waiting && self.pending.values().any(|p| {
-                        if p.packet.address != address || p.packet.socket != socket_index || p.packet.tcp != arrival.tcp { return false; }
-                        let Ok(raw) = bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX) else { return false; };
-                        matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,step:1,..}) if pending_id == *id)
-                    })
+                        waiting.is_some_and(|h| match &h.state {
+                            // The original SIGNAL1 delivery record may be gone while the reply to
+                            // SIGNAL2 is blocked. Retry only the request processed on this tuple.
+                            Some(HandshakeProgress::Reply(reply)) => {
+                                reply.request == parsed.header.message_id
+                                    && h.socket == socket_index && h.address == Some(address)
+                            }
+                            Some(HandshakeProgress::Noise(_)) => self.pending.values().any(|p| {
+                                if p.packet.address != address || p.packet.socket != socket_index || p.packet.tcp != arrival.tcp { return false; }
+                                let Ok(raw) = bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX) else { return false; };
+                                matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,step:1,..}) if pending_id == *id)
+                            }),
+                            None => false,
+                        })
                     }
                     _ => false,
                 };
@@ -4302,10 +4334,12 @@ impl Node {
                 self.admission.signature(now)?;
                 self.stats.signature_checks += 1;
                 #[cfg(target_os = "linux")]
-                let (envelope, retired_membership) =
-                    self.decode_member_envelope(bytes, control_limit, wall, now)?;
+                let (envelope, member_ticket) =
+                    self.decode_member_envelope(bytes, control_limit, wall)?;
+                #[cfg(target_os = "linux")]
+                let introduces_member = member_ticket.is_some();
                 #[cfg(not(target_os = "linux"))]
-                let (envelope, retired_membership) = (
+                let (envelope, introduces_member) = (
                     Envelope::decode_with_limit(bytes, &self.trust, wall, control_limit)?,
                     false,
                 );
@@ -4322,14 +4356,12 @@ impl Node {
                 if matches!(envelope.payload, Payload::ServiceObject { .. }) && !service_enabled {
                     return Err(Error::Invalid("SERVICE_NOT_ENABLED"));
                 }
-                // The old validated tuple admitted this exact signed introduction before its
-                // new Authority revision retired the old context. Rebuild, never reuse, it.
-                if retired_membership && validated && known == Some(envelope.origin) {
-                    initial = true;
-                }
-                let peer = if initial {
+                let peer = if initial || introduces_member {
                     if known.is_some_and(|peer| peer != envelope.origin) {
                         return Err(Error::Invalid("WRONG_DIRECT_ORIGIN"));
+                    }
+                    if introduces_member && envelope.recipient != self.id() {
+                        return Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"));
                     }
                     envelope.origin
                 } else {
@@ -4346,7 +4378,7 @@ impl Node {
                 #[cfg(not(target_os = "linux"))]
                 let unconfigured_native = false;
                 #[cfg(target_os = "linux")]
-                if initial && unconfigured_native {
+                if initial && unconfigured_native && !introduces_member {
                     self.check_member_lease(peer, now, false)?;
                     if let Some(enrollment) = &self.enrollment {
                         enrollment.members.get(&self.id(), wall, now)?;
@@ -4452,6 +4484,36 @@ impl Node {
                     self.replay.forget(&envelope);
                     return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(ticket) = member_ticket {
+                    let admit = (|| {
+                        if unconfigured_native {
+                            self.enrollment.as_ref().expect("enrolled").members.get(
+                                &self.id(),
+                                wall,
+                                now,
+                            )?;
+                        }
+                        self.admission.handshake(now)?;
+                        let prior = self.trust.members.contains_key(&peer);
+                        let changed = self.admit_member_ticket(ticket, wall, now)?;
+                        self.enrollment
+                            .as_ref()
+                            .expect("enrolled")
+                            .members
+                            .get(&peer, wall, now)?;
+                        Ok(changed && prior)
+                    })();
+                    match admit {
+                        // The old tuple admitted this exact introduction. A new Authority
+                        // revision retires that context, so rebuild rather than reusing it.
+                        Ok(retired) => initial |= retired && validated,
+                        Err(error) => {
+                            self.replay.forget(&envelope);
+                            return Err(error);
+                        }
+                    }
+                }
                 let dynamic = initial && !self.neighbors.contains_key(&peer);
                 let previous_route = self.routes.get(&peer).copied();
                 let mut reserved_tuple = false;
@@ -4548,8 +4610,12 @@ impl Node {
                     }
                 }
                 let mut outputs = Vec::new();
-                // ACK transport receipt, not business success. Probe completion uses its challenge ACK.
+                // Other ACKs track transport receipt, not business success. For local Noise
+                // completion a failed reply must leave the peer free to retry this message.
+                let completion = envelope.recipient == self.id()
+                    && matches!(envelope.payload, Payload::Signal { step: 2 | 3, .. });
                 if !initial
+                    && !completion
                     && envelope.payload.needs_ack()
                     && !matches!(envelope.payload, Payload::Probe { .. })
                 {
@@ -4576,8 +4642,18 @@ impl Node {
                         }
                     }
                 }
-                let result =
-                    self.control_at(&envelope, peer, (arrival, udp_arrival), bytes, wall, now);
+                let result = self.control_admitted_at(
+                    &envelope,
+                    peer,
+                    ControlArrival {
+                        endpoint: arrival,
+                        udp_arrival,
+                        noise_precharged: introduces_member,
+                    },
+                    bytes,
+                    wall,
+                    now,
+                );
                 match result {
                     Ok(packets) => outputs.extend(packets),
                     Err(error) => {
@@ -4605,29 +4681,29 @@ impl Node {
                         return Err(error);
                     }
                 }
-                let mut initial_ack = None;
+                let mut deferred_ack = None;
                 let mut response_error = None;
                 if initial || solicited {
                     self.validate_transport(peer, arrival, now.saturating_add(60_000))?;
                     self.policy.live_neighbors.insert(peer);
-                    if initial {
-                        match self.sign_packet(
-                            peer,
-                            peer,
-                            &Payload::Ack {
-                                id: envelope.id,
-                                stage: 0,
-                            },
-                            wall,
-                            now,
-                            Some(arrival),
-                        ) {
-                            Ok(ack) => {
-                                outputs.push(ack.clone());
-                                initial_ack = Some(ack);
-                            }
-                            Err(error) => response_error = Some(error),
+                }
+                if initial || completion {
+                    match self.sign_packet(
+                        peer,
+                        peer,
+                        &Payload::Ack {
+                            id: envelope.id,
+                            stage: 0,
+                        },
+                        wall,
+                        now,
+                        Some(arrival),
+                    ) {
+                        Ok(ack) => {
+                            outputs.push(ack.clone());
+                            deferred_ack = Some(ack);
                         }
+                        Err(error) => response_error = Some(error),
                     }
                 }
                 if outputs.len() > MAX_OUTPUTS {
@@ -4643,11 +4719,11 @@ impl Node {
                         },
                     );
                 }
-                // Noise2 already succeeded: cache its exact bytes before a fallible ACK send.
+                // The Noise reply succeeded: cache its exact bytes before a fallible ACK send.
                 if let Some(error) = response_error {
                     return Err(error);
                 }
-                if let Some(ack) = initial_ack {
+                if let Some(ack) = deferred_ack {
                     self.transmit(&ack, now)?;
                 }
                 Ok(())
@@ -4668,16 +4744,43 @@ impl Node {
         let endpoint = self.udp_endpoint(ingress, address)?;
         self.control_at(e, ingress, (endpoint, false), raw, wall, now)
     }
+    #[cfg(test)]
     fn control_at(
         &mut self,
         e: &Envelope,
         ingress: NodeId,
-        arrival: (Endpoint, bool),
+        (endpoint, udp_arrival): (Endpoint, bool),
         raw: &[u8],
         wall: u64,
         now: u64,
     ) -> Result<Vec<Datagram>> {
-        let (endpoint, udp_arrival) = arrival;
+        self.control_admitted_at(
+            e,
+            ingress,
+            ControlArrival {
+                endpoint,
+                udp_arrival,
+                noise_precharged: false,
+            },
+            raw,
+            wall,
+            now,
+        )
+    }
+    fn control_admitted_at(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        arrival: ControlArrival,
+        raw: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<Vec<Datagram>> {
+        let ControlArrival {
+            endpoint,
+            udp_arrival,
+            noise_precharged,
+        } = arrival;
         let address = endpoint.address;
         match &e.payload {
             #[cfg(target_os = "linux")]
@@ -4698,12 +4801,9 @@ impl Node {
             Payload::Management { message } => {
                 if e.origin != ingress
                     || e.recipient != self.id()
-                    || !self.neighbors.get(&ingress).is_some_and(|neighbor| {
-                        neighbor
-                            .validated
-                            .get(&(endpoint.socket, endpoint.address))
-                            .is_some_and(|until| *until > now)
-                    })
+                    || !self
+                        .validated_until(ingress, endpoint)
+                        .is_some_and(|until| until > now)
                     || !self.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Invalid("MANAGEMENT_REQUIRES_DIRECT_NEIGHBOR"));
@@ -4927,7 +5027,14 @@ impl Node {
                 // handler freezes it into the Session. A legacy sender reports false.
                 let peer_bench =
                     matches!(&e.payload, Payload::SessionReady { .. }) && e.bench_supported(raw)?;
-                self.signal_at(e, wall, now, (Some(endpoint), udp_arrival), peer_bench)
+                self.signal_at(
+                    e,
+                    wall,
+                    now,
+                    (Some(endpoint), udp_arrival),
+                    peer_bench,
+                    noise_precharged,
+                )
             }
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
@@ -4995,7 +5102,7 @@ impl Node {
     #[cfg(test)]
     fn signal(&mut self, e: &Envelope, wall: u64, now: u64) -> Result<Vec<Datagram>> {
         // A direct call carries no received bytes, so no peer Bench capability exists.
-        self.signal_at(e, wall, now, (None, false), false)
+        self.signal_at(e, wall, now, (None, false), false, false)
     }
     /// `peer_bench` is the Bench capability the caller read out of the same
     /// SESSION_READY bytes whose signature was verified; every other payload passes `false`.
@@ -5006,6 +5113,7 @@ impl Node {
         now: u64,
         arrival: (Option<Endpoint>, bool),
         peer_bench: bool,
+        noise_precharged: bool,
     ) -> Result<Vec<Datagram>> {
         let (address, udp_arrival) = arrival;
         #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
@@ -5156,7 +5264,11 @@ impl Node {
                             Mode::EndToEnd => Handshake::new,
                             Mode::NeighborAuth => Handshake::new_neighbor,
                         };
-                        self.admission.handshake(now)?;
+                        // Ticket-bearing member introductions already took this quota before
+                        // persisting their Authority revision in the datagram admission path.
+                        if !noise_precharged {
+                            self.admission.handshake(now)?;
+                        }
                         self.stats.noise_started += 1;
                         let mut state =
                             constructor(&self.identity, &self.trust, e.origin, false, *id, wall)?;
@@ -5168,7 +5280,7 @@ impl Node {
                                 mode: *mode,
                                 neighbor: None,
                                 peer: e.origin,
-                                state: Some(state),
+                                state: Some(HandshakeProgress::Noise(Box::new(state))),
                                 expected_epoch: None,
                                 initiator: false,
                                 tcp: address.is_some_and(|target| target.tcp),
@@ -5205,51 +5317,67 @@ impl Node {
                         {
                             return Err(Error::Invalid("BAD_HANDSHAKE_ROLE_OR_MODE"));
                         }
-                        let mut h = self.handshakes.remove(id).expect("checked handshake");
-                        let mut state = h
-                            .state
-                            .take()
-                            .ok_or(Error::Invalid("HANDSHAKE_ALREADY_FINISHED"))?;
-                        state.read(noise, &self.trust, wall)?;
-                        let outgoing = if *step == 2 {
-                            Some(state.write()?)
-                        } else {
-                            None
-                        };
-                        let (epoch, hash) = match mode {
-                            Mode::EndToEnd => {
-                                let session = state.finish(now / 1000)?;
-                                let context = (session.epoch, session.hash);
-                                self.sessions.insert((e.origin, session.epoch), session);
-                                context
+                        match &h.state {
+                            Some(HandshakeProgress::Reply(reply))
+                                if reply.request == e.id && reply.request_noise == *noise =>
+                            {
+                                reply.payload.clone()
                             }
-                            Mode::NeighborAuth => {
-                                let session = state.finish_neighbor()?;
-                                let context = (session.send.epoch(), session.hash);
-                                h.neighbor = Some(session);
-                                context
+                            Some(HandshakeProgress::Noise(_)) => {
+                                let mut h = self.handshakes.remove(id).expect("checked handshake");
+                                let Some(HandshakeProgress::Noise(mut state)) = h.state.take()
+                                else {
+                                    unreachable!("checked Noise state");
+                                };
+                                state.read(noise, &self.trust, wall)?;
+                                let outgoing = if *step == 2 {
+                                    Some(state.write()?)
+                                } else {
+                                    None
+                                };
+                                let (keys, epoch, hash) = match mode {
+                                    Mode::EndToEnd => {
+                                        let session = state.finish(now / 1000)?;
+                                        let (epoch, hash) = (session.epoch, session.hash);
+                                        (NoiseKeys::EndToEnd(Box::new(session)), epoch, hash)
+                                    }
+                                    Mode::NeighborAuth => {
+                                        let session = state.finish_neighbor()?;
+                                        let (epoch, hash) = (session.send.epoch(), session.hash);
+                                        (NoiseKeys::Neighbor(session), epoch, hash)
+                                    }
+                                };
+                                let payload = match outgoing {
+                                    Some(noise) => Payload::Signal {
+                                        ticket: None,
+                                        mode: *mode,
+                                        id: *id,
+                                        step: 3,
+                                        cookie: [0; 16],
+                                        noise,
+                                    },
+                                    None => Payload::SessionReady {
+                                        id: *id,
+                                        epoch,
+                                        hash,
+                                        data_version: 1,
+                                        control_version: 1,
+                                        fragmentation: *mode == Mode::EndToEnd
+                                            && self.fragmentation_enabled,
+                                    },
+                                };
+                                // Noise has been consumed, but selection, signing and transmit
+                                // can still fail. Preserve the reply and its keys until sent.
+                                h.state = Some(HandshakeProgress::Reply(Box::new(NoiseReply {
+                                    request: e.id,
+                                    request_noise: noise.clone(),
+                                    payload: payload.clone(),
+                                    keys,
+                                })));
+                                self.handshakes.insert(*id, h);
+                                payload
                             }
-                        };
-                        h.expected_epoch = Some(epoch);
-                        self.handshakes.insert(*id, h);
-                        match outgoing {
-                            Some(noise) => Payload::Signal {
-                                ticket: None,
-                                mode: *mode,
-                                id: *id,
-                                step: 3,
-                                cookie: [0; 16],
-                                noise,
-                            },
-                            None => Payload::SessionReady {
-                                id: *id,
-                                epoch,
-                                hash,
-                                data_version: 1,
-                                control_version: 1,
-                                fragmentation: *mode == Mode::EndToEnd
-                                    && self.fragmentation_enabled,
-                            },
+                            _ => return Err(Error::Invalid("HANDSHAKE_ALREADY_FINISHED")),
                         }
                     }
                     _ => return Err(Error::Invalid("BAD_SIGNAL_STEP")),
@@ -5286,7 +5414,34 @@ impl Node {
                 } else {
                     self.sign_packet(next, e.origin, &response, wall, now, None)?
                 };
-                self.transmit(&packet, now)?;
+                if *step == 1 {
+                    self.transmit(&packet, now)?;
+                } else {
+                    if let Err(error) = self.transmit(&packet, now) {
+                        // Only a successful send arms delivery retransmits. A retry of the
+                        // inbound step can sign again, even if the return route has changed.
+                        let message: PathId =
+                            packet.bytes[9..25].try_into().expect("signed header");
+                        self.pending.remove(&message);
+                        return Err(error);
+                    }
+                    let h = self.handshakes.get_mut(id).expect("staged Noise reply");
+                    let Some(HandshakeProgress::Reply(reply)) = h.state.take() else {
+                        unreachable!("checked Noise reply");
+                    };
+                    h.expected_epoch = Some(match reply.keys {
+                        NoiseKeys::EndToEnd(session) => {
+                            let epoch = session.epoch;
+                            self.sessions.insert((e.origin, epoch), *session);
+                            epoch
+                        }
+                        NoiseKeys::Neighbor(session) => {
+                            let epoch = session.send.epoch();
+                            h.neighbor = Some(session);
+                            epoch
+                        }
+                    });
+                }
                 Ok(vec![packet])
             }
             Payload::SessionReady {
@@ -5956,6 +6111,192 @@ fn socket_address(family: u8, port: u16, ip: [u8; 16]) -> Result<SocketAddr> {
         return Err(Error::Invalid("BAD_CANDIDATE_PORT"));
     }
     Ok(SocketAddr::new(ip, port))
+}
+
+#[cfg(test)]
+mod node_flow_tests {
+    use super::*;
+    use crate::experiment::{WALL, setup_hop};
+
+    fn receive_signal(node: &Node, step: u8) -> (SocketAddr, Vec<u8>) {
+        let mut buf = [0; UDP_MAX];
+        while let Ok((n, address)) = node.sockets[0].recv_from(&mut buf) {
+            let envelope = Envelope::decode(&buf[..n], &node.trust, WALL).unwrap();
+            if matches!(envelope.payload, Payload::Signal { step: actual, .. } if actual == step) {
+                return (address, buf[..n].to_vec());
+            }
+        }
+        panic!("missing Noise step {step}");
+    }
+
+    #[test]
+    fn noise_completion_retries_after_signing_and_transmit_failures() {
+        let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+        let [a, b] = nodes.as_mut_slice() else {
+            unreachable!()
+        };
+        let id = a.begin_session(b.id(), WALL, 0).unwrap();
+        let (source, mut first) = receive_signal(b, 1);
+        b.datagram(source, &mut first, WALL, 0, true).unwrap();
+
+        for (node, step) in [(&mut *a, 2), (&mut *b, 3)] {
+            let (source, mut frame) = receive_signal(node, step);
+            let before = node.stats.udp_sent_frames;
+            let pending = node.pending.len();
+            let limit = std::mem::replace(&mut node.limits.pending, pending);
+            assert!(matches!(
+                node.datagram(source, &mut frame, WALL, 0, true),
+                Err(Error::Invalid("PENDING_RESOURCE_LIMITED"))
+            ));
+            node.limits.pending = limit;
+            let output = std::mem::replace(&mut node.output, Bucket::new(0, 0));
+            assert!(matches!(
+                node.datagram(source, &mut frame, WALL, 0, true),
+                Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+            ));
+            node.output = output;
+            assert_eq!(node.stats.udp_sent_frames, before, "no early ACK");
+            assert_eq!(node.pending.len(), pending, "no queued unsent reply");
+            assert!(node.handshakes[&id].expected_epoch.is_none());
+            assert!(node.sessions.is_empty());
+            node.datagram(source, &mut frame, WALL, 0, true).unwrap();
+            assert_eq!(node.pending.len(), pending + 1);
+            let epoch = node.handshakes[&id].expected_epoch.unwrap();
+            assert_eq!(node.sessions.len(), 1);
+            // Ordinary replay now resends the cached reply without re-completing Noise.
+            node.datagram(source, &mut frame, WALL, 0, true).unwrap();
+            assert_eq!(node.pending.len(), pending + 1);
+            assert_eq!(node.handshakes[&id].expected_epoch, Some(epoch));
+            assert_eq!(node.sessions.len(), 1);
+        }
+        experiment::pump(&mut nodes, 0).unwrap();
+        let epoch = nodes[0].session_epoch(nodes[1].id()).unwrap();
+        assert_eq!(nodes[1].session_epoch(nodes[0].id()), Some(epoch));
+        assert!(nodes.iter().all(|node| node.handshakes.is_empty()));
+    }
+
+    #[test]
+    fn solicited_noise_retry_survives_retirement_of_the_initial_delivery() {
+        let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+        let [a, b] = nodes.as_mut_slice() else {
+            unreachable!()
+        };
+        a.mark_down(b.id(), WALL, 0);
+        b.mark_down(a.id(), WALL, 0);
+        let id = a.begin_neighbor(b.id(), WALL, 0).unwrap();
+        let (source, mut first) = receive_signal(b, 1);
+        b.datagram(source, &mut first, WALL, 0, true).unwrap();
+        let mut cookie = [0; UDP_MAX];
+        let (n, source) = a.sockets[0].recv_from(&mut cookie).unwrap();
+        a.datagram(source, &mut cookie[..n], WALL, 0, true).unwrap();
+        let (source, mut first) = receive_signal(b, 1);
+        b.datagram(source, &mut first, WALL, 0, true).unwrap();
+        let (source, mut second) = receive_signal(a, 2);
+
+        let output = std::mem::replace(&mut a.output, Bucket::new(0, 0));
+        assert!(matches!(
+            a.datagram(source, &mut second, WALL, 0, true),
+            Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        ));
+        a.output = output;
+        assert!(!a.live(0).contains(&b.id()));
+        assert!(a.handshakes[&id].expected_epoch.is_none());
+        let first_id: PathId = first[9..25].try_into().unwrap();
+        assert!(a.pending.remove(&first_id).is_some());
+        a.datagram(source, &mut second, WALL, 0, true).unwrap();
+        assert!(a.live(0).contains(&b.id()));
+        experiment::pump(&mut nodes, 0).unwrap();
+        let epoch = nodes[0].neighbor_epoch(nodes[1].id()).unwrap();
+        assert_eq!(nodes[1].neighbor_epoch(nodes[0].id()), Some(epoch));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn management_accepts_a_validated_tcp_only_neighbor() {
+        use crate::management::sync::{Message, Packet};
+
+        const WALL: u64 = 1000;
+        let mut lab = crate::autonomy::tests::Lab::with_limits(
+            2,
+            true,
+            Limits {
+                memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+                ..Limits::default()
+            },
+        );
+        let [receiver, sender] = lab.nodes.as_mut_slice() else {
+            unreachable!()
+        };
+        let a = receiver.id();
+        let b = sender.id();
+        let a_addr = receiver.addresses().unwrap()[0];
+        let b_addr = sender.addresses().unwrap()[0];
+        let ticket = sender.enrollment.as_ref().unwrap().own.clone();
+        receiver
+            .add_bootstrap(ticket, vec![b_addr], WALL, 0)
+            .unwrap();
+        receiver
+            .enable_management(
+                crate::management::Config {
+                    state_file: lab.dir.join("tcp-management.state"),
+                    governance_public: lab.root.public(),
+                    epoch: 1,
+                    realm: [1; 16],
+                    initialize: true,
+                },
+                None,
+                WALL,
+                0,
+            )
+            .unwrap();
+        let (left, right) = stream::lab_pair(0).unwrap();
+        receiver.require_tcp();
+        sender.require_tcp();
+        receiver.attach_tcp(b, 0, b_addr, left, WALL, 0).unwrap();
+        sender.attach_tcp(a, 0, a_addr, right, WALL, 0).unwrap();
+        sender.begin_tcp_neighbor(a, 0, a_addr, WALL, 0).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !receiver.tcp[&(0, b_addr)].ready || !sender.tcp[&(0, a_addr)].ready {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "TCP NeighborAuth did not finish"
+            );
+            receiver.poll(WALL, 0).unwrap();
+            sender.poll(WALL, 0).unwrap();
+            std::thread::yield_now();
+        }
+        assert!(receiver.neighbors[&b].validated.is_empty());
+        assert!(receiver.neighbor_epoch(b).is_some());
+        let head = receiver.management_view.as_ref().unwrap().state.head();
+        let message = Packet {
+            network: sender.trust.network,
+            epoch: 1,
+            round: 1,
+            message: Message::Ack { head },
+        }
+        .encode()
+        .unwrap();
+        let mut frame = sender
+            .signer
+            .encode(
+                &sender.identity,
+                sender.trust.network,
+                a,
+                &Payload::Management { message },
+                WALL,
+            )
+            .unwrap();
+        receiver
+            .datagram_at_from(
+                0,
+                b_addr,
+                &mut frame,
+                WALL,
+                0,
+                (true, Some(TransportKind::Tcp4)),
+            )
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
