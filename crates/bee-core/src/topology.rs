@@ -369,15 +369,16 @@ impl Record {
             .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
     }
 
-    fn verify_parts(&self, members: &Members, wall: u64, now: u64) -> Result<Grant> {
+    fn verify_parts(&self, members: &Members, wall: u64, now: u64) -> Result<(Grant, Option<u64>)> {
         self.check_received(wall)?;
         let grant = self.grant(members, wall, now)?;
         self.check_grant(grant)?;
-        if let Body::Link { neighbor, .. } = &self.body {
-            // A link whose far end is not a current member can never enter the graph.
-            members.get(neighbor, wall, now)?;
-        }
-        Ok(grant)
+        // Capture the far end's current grant even if its Node record hasn't arrived yet.
+        let peer_revision = match &self.body {
+            Body::Link { neighbor, .. } => Some(members.get(neighbor, wall, now)?.revision),
+            Body::Node { .. } => None,
+        };
+        Ok((grant, peer_revision))
     }
 
     /// Boundary glue to lane A: the embedded ticket must be the member's current
@@ -531,12 +532,31 @@ struct LinkSlot {
     sequence: u64,
     fingerprint: [u8; 32],
     deadline: u64,
+    /// Membership revisions observed when the link was admitted.
+    origin_revision: u64,
+    peer_revision: u64,
     record: Option<Record>,
 }
 
 impl LinkSlot {
     fn live(&self, now: u64) -> bool {
         self.record.is_some() && self.deadline > now
+    }
+
+    fn matches_node(&self, outgoing: bool, boot: [u8; 16], revision: u64) -> bool {
+        let Some(Body::Link {
+            boot: local,
+            peer_boot,
+            ..
+        }) = self.record.as_ref().map(|record| &record.body)
+        else {
+            return false;
+        };
+        if outgoing {
+            (*local, self.origin_revision) == (boot, revision)
+        } else {
+            (*peer_boot, self.peer_revision) == (boot, revision)
+        }
     }
 }
 
@@ -650,13 +670,20 @@ impl Topology {
         if record.network != self.network {
             return Err(Error::Invalid("BAD_NETWORK"));
         }
-        let grant = record.verify_parts(members, wall, now)?;
-        self.admit(record, grant, wall, now)
+        let (grant, peer_revision) = record.verify_parts(members, wall, now)?;
+        self.admit_verified(record, grant, peer_revision, wall, now)
     }
 
     /// Post-verification state change, split out so quota and graph logic stay
     /// testable without authority fixtures. Callers must have verified `record`.
-    fn admit(&mut self, record: Record, grant: Grant, wall: u64, now: u64) -> Result<bool> {
+    fn admit_verified(
+        &mut self,
+        record: Record,
+        grant: Grant,
+        peer_revision: Option<u64>,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
         let fingerprint = fingerprint(&record)?;
         let deadline = record.deadline(wall, now)?;
         let sequence = record.sequence;
@@ -688,32 +715,15 @@ impl Topology {
             if self
                 .nodes
                 .get(&origin)
-                .is_some_and(|prior| prior.boot != boot || prior.revision != grant.revision)
+                .is_none_or(|prior| prior.boot != boot || prior.revision != grant.revision)
             {
-                let new_revision = self.nodes[&origin].revision != grant.revision;
+                // Keep out-of-order confirmations for this boot and grant, but
+                // retire stale payloads without removing their replay floors.
                 for ((owner, neighbor, _), slot) in &mut self.links {
-                    if *owner != origin && *neighbor != origin {
-                        continue;
-                    }
-                    // Reordering must not discard confirmations already bound to this new boot.
-                    let matching = slot
-                        .record
-                        .as_ref()
-                        .is_some_and(|record| match &record.body {
-                            Body::Link {
-                                boot: local,
-                                peer_boot,
-                                ..
-                            } => {
-                                if *owner == origin {
-                                    *local == boot
-                                } else {
-                                    *peer_boot == boot
-                                }
-                            }
-                            _ => false,
-                        });
-                    if new_revision || !matching {
+                    let outgoing = *owner == origin;
+                    if (outgoing || *neighbor == origin)
+                        && !slot.matches_node(outgoing, boot, grant.revision)
+                    {
                         slot.record = None;
                     }
                 }
@@ -733,7 +743,7 @@ impl Topology {
             );
             return Ok(true);
         }
-        let Some(key) = link else {
+        let (Some(key), Some(peer_revision)) = (link, peer_revision) else {
             return Err(Error::Invalid("BAD_RECORD_KIND"));
         };
         let existing = self
@@ -759,6 +769,8 @@ impl Topology {
                 sequence,
                 fingerprint,
                 deadline,
+                origin_revision: grant.revision,
+                peer_revision,
                 record: Some(record),
             },
         );
@@ -906,10 +918,22 @@ impl Topology {
             let (Some(node_a), Some(node_b)) = (nodes.get(&origin), nodes.get(&neighbor)) else {
                 continue;
             };
-            let reverse = self.links.get(&(neighbor, origin, transport));
+            let Some(reverse) = self.links.get(&(neighbor, origin, transport)) else {
+                continue;
+            };
+            let a_revision = self.nodes[&origin].revision;
+            let b_revision = self.nodes[&neighbor].revision;
+            if !reverse.live(now)
+                || slot.origin_revision != a_revision
+                || slot.peer_revision != b_revision
+                || reverse.origin_revision != b_revision
+                || reverse.peer_revision != a_revision
+            {
+                continue;
+            }
             let (Some(near), Some(far)) = (
                 up_parts(slot.record.as_ref()),
-                up_parts(reverse.and_then(|reverse| reverse.record.as_ref())),
+                up_parts(reverse.record.as_ref()),
             ) else {
                 continue;
             };
@@ -947,6 +971,14 @@ mod tests {
     const WALL: u64 = 1_000;
     /// Local monotonic milliseconds.
     const NOW: u64 = 50_000;
+
+    impl Topology {
+        /// Most fixtures use revision 1 for every neighbor.
+        fn admit(&mut self, record: Record, grant: Grant, wall: u64, now: u64) -> Result<bool> {
+            let peer_revision = matches!(&record.body, Body::Link { .. }).then_some(1);
+            self.admit_verified(record, grant, peer_revision, wall, now)
+        }
+    }
 
     /// Public keys are `[public; 32]` in fixtures so `NodeId` is derivable both ways.
     fn node_record(public: u8, sequence: u64, boot: u8, expires: u64) -> Record {
@@ -1573,6 +1605,40 @@ mod tests {
     }
 
     #[test]
+    fn graph_requires_both_link_directions_to_be_live_before_expire_runs() {
+        let (mut topology, a, b) = pair(WALL + 20);
+        let (low, high) = if node_id(&[a; 32]) < node_id(&[b; 32]) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        for (origin, neighbor, expires) in [(low, high, WALL + 20), (high, low, WALL + 5)] {
+            let record = link_record(
+                origin,
+                neighbor,
+                TransportKind::Udp4,
+                (origin, neighbor),
+                3,
+                true,
+                1,
+                1,
+                expires,
+            );
+            assert!(topology.admit(record, grant(origin, 1), WALL, NOW).unwrap());
+        }
+        assert_eq!(
+            topology
+                .graph(WALL, NOW + 4_999, all_authorized)
+                .links
+                .len(),
+            1
+        );
+        let graph = topology.graph(WALL, NOW + 5_000, all_authorized);
+        assert_eq!(graph.nodes.len(), 2);
+        assert!(graph.links.is_empty());
+    }
+
+    #[test]
     fn new_boot_new_ticket_and_revocation_remove_edges() {
         let (mut topology, a, b) = pair(1_020);
         for (origin, neighbor) in [(a, b), (b, a)] {
@@ -1646,6 +1712,115 @@ mod tests {
         assert!(topology.graph(WALL, NOW, current).links.is_empty());
     }
     #[test]
+    fn links_admitted_under_current_grants_survive_out_of_order_node_arrival() {
+        use crate::membership::{Ticket, TicketClaims};
+
+        let authority = Identity::generate().unwrap();
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let ticket = |subject: &Identity, revision| {
+            Ticket::sign(
+                TicketClaims {
+                    network: NET,
+                    subject: subject.public(),
+                    revision,
+                    not_before: WALL,
+                    expires: WALL + 60,
+                    relay: true,
+                    data: true,
+                    revoked: false,
+                },
+                &authority,
+            )
+            .unwrap()
+        };
+        let node = |subject: &Identity, boot, ticket: &Ticket, sequence| {
+            Record::sign(
+                Body::Node {
+                    noise_static: [3; 32],
+                    boot: [boot; 16],
+                    features: 0,
+                    relay: true,
+                    ticket: ticket.encode().unwrap().to_vec(),
+                    endpoints: Vec::new(),
+                },
+                subject,
+                NET,
+                sequence,
+                WALL,
+                WALL + 20,
+            )
+            .unwrap()
+        };
+        let links = |transport, b_boot| {
+            [(&a, &b, 1, b_boot), (&b, &a, b_boot, 1)].map(|(origin, neighbor, boot, peer_boot)| {
+                Record::sign(
+                    Body::Link {
+                        neighbor: neighbor.id(),
+                        boot: [boot; 16],
+                        peer_boot: [peer_boot; 16],
+                        proof: [4; 32],
+                        up: true,
+                        transport,
+                        cost: 1,
+                    },
+                    origin,
+                    NET,
+                    1,
+                    WALL,
+                    WALL + 20,
+                )
+                .unwrap()
+            })
+        };
+        for had_old_node in [false, true] {
+            let mut topology = Topology::new(NET).unwrap();
+            let mut members = Members::new(NET, vec![authority.public()]).unwrap();
+            let (a_ticket, old_ticket, new_ticket) = (ticket(&a, 1), ticket(&b, 1), ticket(&b, 2));
+            members.apply(a_ticket.clone(), WALL, NOW).unwrap();
+            members.apply(old_ticket.clone(), WALL, NOW).unwrap();
+            topology
+                .insert(node(&a, 1, &a_ticket, 1), &members, WALL, NOW)
+                .unwrap();
+            if had_old_node {
+                topology
+                    .insert(node(&b, 2, &old_ticket, 1), &members, WALL, NOW)
+                    .unwrap();
+            }
+            let stale = links(TransportKind::Udp4, 2);
+            for record in &stale {
+                assert!(
+                    topology
+                        .insert(record.clone(), &members, WALL, NOW)
+                        .unwrap()
+                );
+            }
+            members.apply(new_ticket.clone(), WALL, NOW).unwrap();
+            let wrong_boot = links(TransportKind::Tcp4, 9);
+            for record in links(TransportKind::Udp6, 2)
+                .into_iter()
+                .chain(wrong_boot.clone())
+            {
+                assert!(topology.insert(record, &members, WALL, NOW).unwrap());
+            }
+            assert!(topology.snapshot(&members, WALL, NOW).links.is_empty());
+
+            topology
+                .insert(node(&b, 2, &new_ticket, 2), &members, WALL, NOW)
+                .unwrap();
+            let graph = topology.snapshot(&members, WALL, NOW);
+            assert_eq!(graph.links.len(), 1);
+            assert_eq!(graph.links[0].transport, TransportKind::Udp6);
+            assert_eq!(topology.records(WALL, NOW).len(), 4);
+            assert_eq!(topology.resources(), (2, 6));
+            for record in stale.into_iter().chain(wrong_boot) {
+                assert!(!topology.insert(record, &members, WALL, NOW).unwrap());
+            }
+            assert_eq!(topology.records(WALL, NOW).len(), 4);
+        }
+    }
+
+    #[test]
     fn future_boot_links_arriving_before_the_node_survive_without_replaying_retired_payloads() {
         let (mut topology, a, b) = pair(1020);
         let old_a = link_record(a, b, TransportKind::Udp4, (a, b), 3, true, 1, 1, 1020);
@@ -1662,8 +1837,13 @@ mod tests {
         assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
         topology.admit(next_b, grant(b, 1), WALL, NOW).unwrap();
         assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+        // A same-revision refresh of the old boot doesn't discard pending links.
         topology
-            .admit(node_record(b, 2, 9, 1020), grant(b, 1), WALL, NOW)
+            .admit(node_record(b, 2, b, 1020), grant(b, 1), WALL, NOW)
+            .unwrap();
+        assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+        topology
+            .admit(node_record(b, 3, 9, 1020), grant(b, 1), WALL, NOW)
             .unwrap();
         assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
         assert!(matches!(
