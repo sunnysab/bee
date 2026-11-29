@@ -136,9 +136,7 @@ impl Counter {
             Self::DhtAnnounceSuccess => "dht_announce_success_total",
             Self::DhtBootstrapFailures => "dht_bootstrap_failures_total",
             Self::DiscoveryCandidatesRejected => "discovery_candidates_rejected_total",
-            Self::DiscoveryCandidatesAuthenticated => {
-                "discovery_candidates_authenticated_total"
-            }
+            Self::DiscoveryCandidatesAuthenticated => "discovery_candidates_authenticated_total",
             Self::CandidateToPathSuccess => "candidate_to_path_success_total",
             Self::DirectSuccess => "direct_success_total",
             Self::RelayFallback => "relay_fallback_total",

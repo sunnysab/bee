@@ -1352,13 +1352,13 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                 .tcp
                 .get(&(0, addresses[1]))
                 .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
-                .1;
+                .carrier;
             let tuple = (tcp.local_addr()?, tcp.peer_addr()?);
             let relay_tcp = &nodes[1]
                 .tcp
                 .get(&(0, addresses[2]))
                 .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
-                .1;
+                .carrier;
             let relay_tuple = (relay_tcp.local_addr()?, relay_tcp.peer_addr()?);
             let session_epoch = nodes[0].session_epoch(ids[2]);
             let hops = [
@@ -1490,7 +1490,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                     .tcp
                     .get(&(0, addresses[1]))
                     .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
-                    .1;
+                    .carrier;
                 (tcp.local_addr()?, tcp.peer_addr()?)
             };
             let relay_tuple_after = {
@@ -1498,7 +1498,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                     .tcp
                     .get(&(0, addresses[2]))
                     .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
-                    .1;
+                    .carrier;
                 (tcp.local_addr()?, tcp.peer_addr()?)
             };
             require(

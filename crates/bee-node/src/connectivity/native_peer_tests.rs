@@ -108,7 +108,7 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             allowed_endpoints: addresses
                 .iter()
                 .map(|address| Endpoint {
-                    host: host.clone(),
+                    host,
                     protocol: Protocol::Udp,
                     address: *address,
                 })

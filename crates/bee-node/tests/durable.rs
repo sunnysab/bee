@@ -98,10 +98,7 @@ impl Actor {
             .env("BEE_TEST_DURABLE_DIR", dir)
             .env("BEE_TEST_DURABLE_BIND", bind)
             .env("BEE_TEST_PRIVATE_CELL", "1")
-            .env(
-                "BEE_TEST_BOOTSTRAPS",
-                serde_json::to_string(seeds).unwrap(),
-            )
+            .env("BEE_TEST_BOOTSTRAPS", serde_json::to_string(seeds).unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

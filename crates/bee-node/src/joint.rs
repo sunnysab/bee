@@ -2224,7 +2224,14 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         let mut late = saved.0.bytes.clone();
         let denied = nodes[1]
             .native_operation(|node| {
-                node.datagram_at(0, family.socket(PORTS[source]), &mut late, wall, now, true)
+                node.datagram_at_from(
+                    0,
+                    family.socket(PORTS[source]),
+                    &mut late,
+                    wall,
+                    now,
+                    (true, None),
+                )
             })
             .err()
             .ok_or(invalid("LATE_CONTROL_ACCEPTED"))?;
