@@ -51,14 +51,14 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -145,35 +145,108 @@ fn reap(child: &mut Child, budget: Duration, what: &str) -> ExitStatus {
     }
 }
 
+/// Collects both pipes while the child is running. The same deadline covers process exit and pipe
+/// EOF, even if a descendant keeps a write end open after the child exits.
+fn capture_output(child: Child, budget: Duration) -> io::Result<Output> {
+    let mut child = Guarded::new(child);
+    let mut stdout = child.child().stdout.take().expect("piped stdout");
+    let mut stderr = child.child().stderr.take().expect("piped stderr");
+    let mut fds = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let mut pipes: [&mut dyn Read; 2] = [&mut stdout, &mut stderr];
+    let mut output = [Vec::new(), Vec::new()];
+    let mut buffer = [0; 8192];
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(status) = child.child().try_wait()?
+            && fds.iter().all(|fd| fd.fd < 0)
+        {
+            let [stdout, stderr] = output;
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Wake periodically to check child exit, even when the pipes are already closed.
+        let millis = left.as_millis().clamp(1, 10) as libc::c_int;
+        // SAFETY: `fds` is a live, writable array of pollfd entries for the two owned pipes.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        for ((fd, pipe), bytes) in fds.iter_mut().zip(&mut pipes).zip(&mut output) {
+            if fd.revents == 0 {
+                continue;
+            }
+            // Each pipe has only one reader. Read one chunk per ready pipe so that even a busy
+            // writer cannot starve the other stream or prevent us from checking the deadline.
+            match pipe.read(&mut buffer) {
+                Ok(0) => fd.fd = -1, // poll ignores this entry from now on
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 /// One owned command with a bounded deadline, no shell and no inherited stdin.
 fn run(mut command: Command, what: &str) -> String {
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|error| panic!("{what}: spawn failed: {error}"));
-    let status = reap(&mut child, COMMAND, what);
-    let mut stdout = String::new();
-    child
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_to_string(&mut stdout)
+    let output = capture_output(child, COMMAND).unwrap_or_else(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            panic!("{what}: deadline after {COMMAND:?}");
+        }
+        panic!("{what}: output collection failed: {error}");
+    });
+    let stdout = String::from_utf8(output.stdout)
         .unwrap_or_else(|error| panic!("{what}: unreadable stdout: {error}"));
-    let mut stderr = String::new();
-    child
-        .stderr
-        .as_mut()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap_or_default();
     assert!(
-        status.success(),
-        "{what}: exit={:?} stderr={stderr}",
-        status.code()
+        output.status.success(),
+        "{what}: exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
     );
     stdout
+}
+
+#[test]
+fn captures_both_pipes_without_waiting_for_child_exit() {
+    const BYTES: usize = 2 * 1024 * 1024;
+    // Both streams stay open while the child writes more than a pipe buffer to each, beginning
+    // with stderr. Waiting for exit or draining either stream to EOF in isolation would hang.
+    let child = Command::new("sh")
+        .args([
+            "-ec",
+            "head -c \"$1\" /dev/zero >&2; exec head -c \"$1\" /dev/zero",
+            "pipe-fill",
+            &BYTES.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = capture_output(child, Duration::from_secs(5)).unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), BYTES);
+    assert_eq!(output.stderr.len(), BYTES);
 }
 
 /// Runs `ip` in this namespace, or in one owned business namespace when `ns` is given.
@@ -551,7 +624,7 @@ impl Member {
     /// Exit code 3 is an explicit refusal carried by the delivered JSON; 0 is acceptance. The
     /// client itself is bounded, so a hung daemon cannot hold the test open.
     fn control_or(&self, command: Value) -> Value {
-        let mut child = match Command::new(env!("CARGO_BIN_EXE_bee"))
+        let child = match Command::new(env!("CARGO_BIN_EXE_bee"))
             .arg("control")
             .arg(&self.socket)
             .arg(command.to_string())
@@ -563,20 +636,7 @@ impl Member {
             Ok(child) => child,
             Err(error) => return json!({"spawn": error.to_string()}),
         };
-        let deadline = Instant::now() + COMMAND;
-        loop {
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return json!({"timeout": COMMAND.as_secs()});
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let output = child.wait_with_output();
-        match output {
+        match capture_output(child, COMMAND) {
             Ok(output) if matches!(output.status.code(), Some(0 | 3)) => {
                 serde_json::from_slice(&output.stdout).unwrap_or(json!({"unreadable": true}))
             }
@@ -584,6 +644,9 @@ impl Member {
                 "exit": output.status.code(),
                 "stderr": String::from_utf8_lossy(&output.stderr),
             }),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                json!({"timeout": COMMAND.as_secs()})
+            }
             Err(error) => json!({"io": error.to_string()}),
         }
     }
