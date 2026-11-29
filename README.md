@@ -1,6 +1,19 @@
 # Bee Mesh
 
-Bee 是一个用 Rust 实现的实验性 Mesh 网络。Linux 成员通过本机 TUN 接入，用本地生成的密钥和管理员签发的票据加入网络。节点优先使用已认证的 UDP 直连；直连不可用时，可以经获授权的私有中继转发。中继不能解密端到端业务数据。
+Bee 是一个用 Rust 实现的实验性 Mesh 网络。成员在本机 TUN 上收发 IP 流量，用本地生成的密钥和管理员签发的票据加入网络。节点优先建立已认证的 UDP 直连；直连不可用时，可以经获授权的私有中继转发。中继不能解密端到端业务数据。
+
+## 仓库结构
+
+| 路径 | 内容 |
+| --- | --- |
+| `src/` | 成员运行时、命令行入口、TUN 接入、Guest 服务与本地控制 |
+| `crates/mesh-wire/` | DATA 与 CONTROL 报文编解码 |
+| `crates/mesh-core/` | 身份、Cookie 准入、握手、会话、逐跳认证和标签转发 |
+| `crates/mesh-path/` | 路径安装、租约与路径选择 |
+| `examples/` | 网络 fixture、打洞探测和单路径基准程序 |
+| `tests/` | CLI 行为、持久状态、恢复与进程级集成测试 |
+| `scripts/harness/` | NAT、直连、中继、故障切换和观测工具 |
+| `docs/` | 接入、运维、协议和开发文档 |
 
 ## 适用范围与限制
 
@@ -10,7 +23,7 @@ Bee 是一个用 Rust 实现的实验性 Mesh 网络。Linux 成员通过本机 
 - 宿主 TUN 入口会修改本机接口和相关路由，需要 root 启动，随后把协议子进程降权运行。
 - 原生网络入口只在有效的许可文件与设备绑定下运行；Guest 的承载通道目前只接受 loopback TCP。
 
-## 最短试用
+## 快速开始
 
 需要 Linux 和 Rust 1.99 或更新版本。从仓库根目录执行：
 
@@ -20,7 +33,11 @@ target/debug/bee --help
 target/debug/bee direct
 ```
 
-`direct` 在本机 loopback 上运行，不创建 TUN 接口，也不修改路由。
+`direct` 在本机 loopback 上运行，不创建 TUN 接口，也不修改路由。提交前运行完整检查：
+
+```bash
+bash scripts/check.sh
+```
 
 装到真实主机：`sudo bash scripts/install-bee.sh <已核验的 bee 二进制>`。这条命令只安装、不启动服务；完整路径与前置检查见[从干净发布材料到两台 Linux 已启动](docs/deployment.md)。
 
@@ -39,6 +56,7 @@ target/debug/bee direct
 - [部署与运维](docs/deployment.md)：从干净发布材料到两台 Linux 已启动、安装与升级、首启重试、地址变更、观测与卸载。
 - [协议与兼容性](docs/protocol.md)：包格式、认证、路径与当前限制。
 - [开发与测试](docs/development.md)：代码结构、检查命令、隔离测试与多机验证要求。
+- [集成测试工具](scripts/harness/README.md)：在自有命名空间中运行 NAT、直连、中继和故障切换实验。
 
 ## 许可
 
