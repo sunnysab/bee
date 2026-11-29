@@ -6,7 +6,7 @@
 //! [`Labels`] stays the only gate between a path transaction and the DATA plane.
 //! `start`/`handle`/`tick`/`release` are idempotent per `path + generation` and
 //! never reallocate a live label.
-use bee_core::control::{Envelope, IngressMode, Payload, Request};
+use bee_core::control::{Envelope, FUTURE_ISSUE_SKEW_SECS, IngressMode, Payload, Request};
 use bee_core::identity::Trust;
 use bee_core::label::{Action, Binding, Labels};
 use bee_core::{EpochId, Error, NetworkId, NodeId, PathId, Result};
@@ -97,11 +97,20 @@ struct Path {
 
 const RETENTION_SECS: u64 = 1440;
 const MAX_REPLAY_SOURCES: usize = 256;
+// The maximum signed lifetime enforced by CONTROL decoding.
+const CONTROL_LIFETIME_SECS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReplayFloor {
     issued_until: u64,
-    valid_until: u64,
+    /// Keep source-specific protection for this long in monotonic seconds after GC.
+    retain_until: u64,
+}
+
+impl ReplayFloor {
+    fn valid_until(self) -> u64 {
+        self.issued_until.saturating_add(CONTROL_LIFETIME_SECS)
+    }
 }
 
 struct ChurnPolicy {
@@ -110,6 +119,8 @@ struct ChurnPolicy {
     mono: u64,
     clock_ready: bool,
     floors: BTreeMap<NodeId, ReplayFloor>,
+    /// Highest possible expiry covered by a pruned floor; never moves backwards.
+    replay_wall_floor: u64,
 }
 
 pub struct Installer {
@@ -145,6 +156,7 @@ impl Installer {
             mono: 0,
             clock_ready: false,
             floors: BTreeMap::new(),
+            replay_wall_floor: 0,
         });
         Ok(())
     }
@@ -213,10 +225,17 @@ impl Installer {
         let Some(policy) = &mut self.churn else {
             return Vec::new();
         };
-        // Prune replay floors whose maximum control-envelope lifetime has strictly passed.
-        policy
-            .floors
-            .retain(|_, floor| policy.wall < floor.valid_until);
+        // A floor's signed window usually predates path GC. Keep the per-source
+        // cutoff for a separate monotonic window, then fold it into a wall expiry
+        // watermark so even a later rollback cannot revive the covered requests.
+        policy.floors.retain(|_, floor| {
+            let valid_until = floor.valid_until();
+            if policy.mono < floor.retain_until || wall < valid_until {
+                return true;
+            }
+            policy.replay_wall_floor = policy.replay_wall_floor.max(valid_until);
+            false
+        });
         let mut removed = Vec::new();
         for (id, path) in &self.paths {
             if retained_paths.contains(id) || !matches!(path.phase, Phase::Dead | Phase::Draining) {
@@ -242,10 +261,10 @@ impl Installer {
             }
             let issued_until = issued
                 .max(wall_after.saturating_sub(RETENTION_SECS))
-                .saturating_add(300);
+                .saturating_add(FUTURE_ISSUE_SKEW_SECS);
             let floor = ReplayFloor {
                 issued_until,
-                valid_until: issued_until.saturating_add(300),
+                retain_until: policy.mono.saturating_add(RETENTION_SECS),
             };
             let source = path.hops[0];
             if !policy.floors.contains_key(&source) && policy.floors.len() >= MAX_REPLAY_SOURCES {
@@ -255,9 +274,8 @@ impl Installer {
                 .floors
                 .entry(source)
                 .and_modify(|existing| {
-                    if floor.issued_until > existing.issued_until {
-                        *existing = floor;
-                    }
+                    existing.issued_until = existing.issued_until.max(floor.issued_until);
+                    existing.retain_until = existing.retain_until.max(floor.retain_until);
                 })
                 .or_insert(floor);
             removed.push(*id);
@@ -618,10 +636,11 @@ impl Installer {
                 return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
             }
             if !self.paths.contains_key(&r.path)
-                && policy
-                    .floors
-                    .get(&r.source)
-                    .is_some_and(|floor| e.issued <= floor.issued_until)
+                && (e.expires <= policy.replay_wall_floor
+                    || policy
+                        .floors
+                        .get(&r.source)
+                        .is_some_and(|floor| e.issued <= floor.issued_until))
             {
                 return Err(Error::Invalid("STALE_PATH_REQUEST"));
             }
@@ -1595,7 +1614,7 @@ mod retention_tests {
             f.source,
             ReplayFloor {
                 issued_until: 100,
-                valid_until: 400,
+                retain_until: 1440,
             },
         );
         // A local source never consults its own replay floor; only remote requests do.
@@ -1735,31 +1754,69 @@ mod retention_tests {
     }
 
     #[test]
-    fn old_request_cannot_reallocate_after_gc_even_when_wall_moves_back() {
+    fn old_request_cannot_reallocate_after_repeated_gc_and_wall_rollback() {
         let f = Fixture::new();
         let old = f.envelope(f.request(1), 100);
         let mut i = retired(&f);
         i.labels.reap(1440);
         i.labels.reap(1440);
-        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
-        i.observe_time(100, 1441);
+        let retained = BTreeSet::new();
+        assert_eq!(i.reap_retired(1540, 1440, &retained), vec![[1; 16]]);
+        let floor = i.churn.as_ref().unwrap().floors[&f.source];
+        for (wall, mono) in [(1540, 1440), (1541, 1441), (10_000, 1442), (100, 1443)] {
+            assert!(i.reap_retired(wall, mono, &retained).is_empty());
+            assert_eq!(i.churn.as_ref().unwrap().floors[&f.source], floor);
+        }
         assert!(matches!(
-            i.handle(&old, f.source, 1441, &f.access()),
+            i.handle(&old, f.source, 1443, &f.access()),
             Err(Error::Invalid("STALE_PATH_REQUEST"))
         ));
         assert_eq!(i.path_count(), 0);
+        assert_eq!(i.labels.occupied(), 0);
         let unseen_future = f.envelope(f.request(1), 400);
-        i.observe_time(401, 1441);
+        i.observe_time(401, 1443);
         assert!(matches!(
-            i.handle(&unseen_future, f.source, 1441, &f.access()),
+            i.handle(&unseen_future, f.source, 1443, &f.access()),
             Err(Error::Invalid("STALE_PATH_REQUEST"))
         ));
         // Lower RPC sequence is not a global replay rule; a fresh request time is accepted.
-        i.observe_time(401, 1441);
         let mut fresh = f.envelope(f.request(2), 401);
         fresh.sequence = 1;
-        assert!(i.handle(&fresh, f.source, 1441, &f.access()).is_ok());
+        assert!(i.handle(&fresh, f.source, 1443, &f.access()).is_ok());
         assert_eq!(i.path_count(), 1);
+    }
+
+    #[test]
+    fn pruned_floor_still_blocks_old_requests_after_wall_rollback() {
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        i.labels.reap(RETENTION_SECS);
+        i.labels.reap(RETENTION_SECS);
+        let retained = BTreeSet::new();
+        assert_eq!(
+            i.reap_retired(1540, RETENTION_SECS, &retained),
+            vec![[1; 16]]
+        );
+        let floor = i.churn.as_ref().unwrap().floors[&f.source];
+        // Neither clock alone is enough to reclaim the replay source slot.
+        i.reap_retired(floor.valid_until(), floor.retain_until - 1, &retained);
+        i.reap_retired(floor.valid_until() - 1, floor.retain_until, &retained);
+        assert_eq!(i.churn.as_ref().unwrap().floors[&f.source], floor);
+        i.reap_retired(floor.valid_until(), floor.retain_until, &retained);
+        assert!(i.churn.as_ref().unwrap().floors.is_empty());
+
+        i.reap_retired(400, floor.retain_until + 1, &retained);
+        let old = f.envelope(f.request(1), floor.issued_until);
+        assert!(matches!(
+            i.handle(&old, f.source, floor.retain_until + 1, &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
+        assert_eq!(i.path_count(), 0);
+        let fresh = f.envelope(f.request(2), floor.issued_until + 1);
+        assert!(
+            i.handle(&fresh, f.source, floor.retain_until + 1, &f.access())
+                .is_ok()
+        );
     }
     #[test]
     fn source_draining_metadata_is_collectable_and_legacy_mode_is_unchanged() {
@@ -1880,12 +1937,14 @@ mod retention_tests {
                 [byte; 32],
                 ReplayFloor {
                     issued_until: 1,
-                    valid_until: 10_000,
+                    retain_until: 10_000,
                 },
             );
         }
         assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
         assert_eq!(i.path_count(), 1);
+        assert_eq!(i.churn.as_ref().unwrap().floors.len(), MAX_REPLAY_SOURCES);
+        assert_eq!(i.churn.as_ref().unwrap().replay_wall_floor, 0);
     }
 
     #[test]
@@ -1899,7 +1958,7 @@ mod retention_tests {
                 [byte; 32],
                 ReplayFloor {
                     issued_until: 1,
-                    valid_until: 100,
+                    retain_until: 100,
                 },
             );
         }
@@ -1909,7 +1968,7 @@ mod retention_tests {
         assert!(i.churn.as_ref().unwrap().floors.len() <= MAX_REPLAY_SOURCES);
         let floor = i.churn.as_ref().unwrap().floors[&f.source];
         assert_eq!(floor.issued_until, 400);
-        assert!(floor.valid_until > 400);
+        assert!(floor.retain_until > 1440);
     }
 
     #[test]
@@ -1926,7 +1985,7 @@ mod retention_tests {
                 key,
                 ReplayFloor {
                     issued_until: 1,
-                    valid_until: 100,
+                    retain_until: 100,
                 },
             );
         }
@@ -1945,7 +2004,7 @@ mod retention_tests {
                 key,
                 ReplayFloor {
                     issued_until: 100,
-                    valid_until: 10_000,
+                    retain_until: 10_000,
                 },
             );
         }
