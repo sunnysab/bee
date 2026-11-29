@@ -12,12 +12,10 @@ use std::{
 };
 
 /// 创建自有的 0700 目录并解析临时目录符号链接：控制客户端只接受规范化父目录。
-fn owned_directory(label: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "bee-daemon-cli-{label}-{}-{:x}",
-        std::process::id(),
-        u64::from_be_bytes(mesh_core::random().unwrap())
-    ));
+fn owned_directory() -> PathBuf {
+    // Keep room for the socket basename even when TMPDIR is a nested worktree.
+    let nonce = u64::from_be_bytes(mesh_core::random().unwrap());
+    let path = std::env::temp_dir().join(format!("bee-{nonce:016x}"));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     path.canonicalize().unwrap()
 }
@@ -39,7 +37,7 @@ struct FakeControl {
 
 impl FakeControl {
     fn new() -> Self {
-        let directory = owned_directory("control");
+        let directory = owned_directory();
         let socket = directory.join("control.sock");
         Self { directory, socket }
     }
@@ -159,7 +157,7 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
 
 #[test]
 fn daemon_and_legacy_configs_cannot_silently_use_each_others_lifecycle() {
-    let directory = owned_directory("configs");
+    let directory = owned_directory();
     for (index, mode, cfg) in [
         (
             0,
