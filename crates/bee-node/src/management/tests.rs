@@ -7,6 +7,10 @@ use bee_core::management::{
     Action, AddMember, Claims, Effect, OpId, PERMANENT, PutAclRule, RemoveAclRule, node_resource,
 };
 use std::time::Duration;
+
+// Keep the existing name in the partition/connectivity submodules.
+use pump_until as drive;
+
 const WALL: u64 = 1000;
 
 fn managed_lab(count: usize) -> Lab {
@@ -529,7 +533,7 @@ fn packet() -> Vec<u8> {
     bytes
 }
 #[track_caller]
-fn drive(
+fn pump_until(
     lab: &mut Lab,
     started: Instant,
     indices: &[usize],
@@ -646,6 +650,29 @@ fn drive(
         std::thread::sleep(Duration::from_millis(2));
     }
 }
+#[track_caller]
+fn submit_propagate_observe(
+    lab: &mut Lab,
+    started: Instant,
+    indices: &[usize],
+    now: u64,
+    operations: impl IntoIterator<Item = Op>,
+    head: u64,
+    mut observed: impl FnMut(&Lab) -> bool,
+) -> u64 {
+    for operation in operations {
+        lab.nodes[0]
+            .submit_config(operation, WALL + now / 1000, now)
+            .unwrap();
+    }
+    pump_until(lab, started, indices, |lab, _| {
+        indices.iter().all(|&i| {
+            let node = &lab.nodes[i];
+            node.management_ready() && node.management_state().unwrap().head().0 == head
+        }) && observed(lab)
+    })
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -718,18 +745,9 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         )
         .unwrap();
     }
-    for operation in operations {
-        lab.nodes[0]
-            .submit_config(operation, WALL + 1, 1500)
-            .unwrap();
-    }
     let started = Instant::now();
-    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
-        lab.nodes
-            .iter()
-            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 6)
-    });
-    let now = 1500 + started.elapsed().as_millis() as u64;
+    let now =
+        submit_propagate_observe(&mut lab, started, &[0, 1, 2], 1500, operations, 6, |_| true);
     let statistics = lab.nodes[0].statistics_snapshot(WALL + now / 1000, now);
     assert_eq!(
         statistics.counters[crate::telemetry::Counter::ConfigSubmitAccepted as usize],
@@ -744,23 +762,15 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .count
             > 0
     );
-    for lease in leases {
-        lab.nodes[0]
-            .submit_config(lease, WALL + now / 1000, now)
-            .unwrap();
-    }
-    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+    submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, leases, 8, |lab| {
         lab.nodes.iter().all(|node| {
-            node.management_ready()
-                && node.management_state().unwrap().head().0 == 8
-                && node
-                    .management_view
-                    .as_ref()
-                    .unwrap()
-                    .addresses
-                    .active()
-                    .len()
-                    == 2
+            node.management_view
+                .as_ref()
+                .unwrap()
+                .addresses
+                .active()
+                .len()
+                == 2
         })
     });
     let digest = lab.nodes[0].management_state().unwrap().digest().unwrap();
@@ -783,7 +793,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
                     .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2])
             })
     };
-    let mut now = drive(&mut lab, started, &[0, 1, 2], |lab, now| {
+    let mut now = pump_until(&mut lab, started, &[0, 1, 2], |lab, now| {
         direct(lab, now).is_some()
     });
     let path = direct(&lab, now).expect("a current direct managed path");
@@ -795,7 +805,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     let first_counter = bee_wire::DataHeader::decode(&first_frames[0])
         .unwrap()
         .counter;
-    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+    pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes[2]
             .receive_ip()
             .is_some_and(|received| received.peer == ids[1] && received.packet == bytes)
@@ -810,7 +820,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         lab.nodes[1]
             .send_packet(path, payload, 8, Some(false), now)
             .unwrap();
-        now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        now = pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
             lab.nodes[2]
                 .receive_ip()
                 .is_some_and(|received| received.peer == ids[1] && received.packet == *payload)
@@ -853,20 +863,14 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         )
     };
     let at = 1500 + started.elapsed().as_millis() as u64;
-    lab.nodes[0]
-        .submit_config(renumber, WALL + at / 1000, at)
-        .unwrap();
-    now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], at, [renumber], 9, |lab| {
         lab.nodes.iter().all(|node| {
-            node.management_ready()
-                && node.management_state().unwrap().head().0 == 9
-                && node
-                    .management_view
-                    .as_ref()
-                    .unwrap()
-                    .addresses
-                    .owner("10.0.0.3".parse().unwrap())
-                    == Some(ids[2])
+            node.management_view
+                .as_ref()
+                .unwrap()
+                .addresses
+                .owner("10.0.0.3".parse().unwrap())
+                == Some(ids[2])
         })
     });
     assert_eq!(lab.nodes[1].session_epoch(ids[2]), Some(epoch));
@@ -884,7 +888,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         bee_wire::DataHeader::decode(&frames[0]).unwrap().counter,
         first_counter + 3
     );
-    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+    pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes[2]
             .receive_ip()
             .is_some_and(|received| received.packet == bytes)
@@ -906,19 +910,12 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     lab.nodes[1]
         .send_packet(path, &bytes, 8, Some(false), now)
         .unwrap();
-    now = drive(&mut lab, started, &[1, 2], |lab, _| {
+    now = pump_until(&mut lab, started, &[1, 2], |lab, _| {
         lab.nodes[2]
             .receive_ip()
             .is_some_and(|received| received.packet == bytes)
     });
-    lab.nodes[0]
-        .submit_config(revoke, WALL + now / 1000, now)
-        .unwrap();
-    now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
-        lab.nodes
-            .iter()
-            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 10)
-    });
+    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [revoke], 10, |_| true);
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
@@ -955,14 +952,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             vec![],
         )
     };
-    lab.nodes[0]
-        .submit_config(term, WALL + now / 1000, now)
-        .unwrap();
-    now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
-        lab.nodes
-            .iter()
-            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 11)
-    });
+    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [term], 11, |_| true);
     for payload in [&bytes, &icmp] {
         assert!(matches!(
             lab.nodes[1].send_packet(path, payload, 8, Some(false), now + 11_000),
@@ -1075,15 +1065,8 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             1500,
         )
         .unwrap();
-    for operation in operations {
-        lab.nodes[0]
-            .submit_config(operation, WALL + 1, 1500)
-            .unwrap();
-    }
     let started = Instant::now();
-    let now = drive(&mut lab, started, &[0], |lab, _| {
-        lab.nodes[0].management_ready() && lab.nodes[0].management_state().unwrap().head().0 == 7
-    });
+    let now = submit_propagate_observe(&mut lab, started, &[0], 1500, operations, 7, |_| true);
     lab.nodes[0]
         .enable_service_plane(&lab.dir.join("guest-service"), true, WALL + now / 1000, now)
         .unwrap();
@@ -1155,7 +1138,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
         ));
     }
-    let now = drive(&mut lab, started, &[0], |lab, _| {
+    let now = pump_until(&mut lab, started, &[0], |lab, _| {
         lab.nodes[0].management_ready()
             && lab.nodes[0]
                 .management_plane
@@ -1222,20 +1205,17 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         .into_iter()
         .find(|claim| claim.authority_proof == proof)
         .unwrap();
-    lab.nodes[0].submit_config(disable, wall, now).unwrap();
-    let now = drive(&mut lab, started, &[0], |lab, _| {
-        lab.nodes[0].management_ready()
-            && lab.nodes[0].management_state().unwrap().head().0 == 8
-            && lab.nodes[0]
-                .management_plane
-                .as_ref()
-                .unwrap()
-                .addresses
-                .active()
-                .iter()
-                .filter(|entry| entry.kind == bee_core::management::ClaimKind::Guest)
-                .count()
-                == 2
+    let now = submit_propagate_observe(&mut lab, started, &[0], now, [disable], 8, |lab| {
+        lab.nodes[0]
+            .management_plane
+            .as_ref()
+            .unwrap()
+            .addresses
+            .active()
+            .iter()
+            .filter(|entry| entry.kind == bee_core::management::ClaimKind::Guest)
+            .count()
+            == 2
     });
     let wall = WALL + now / 1000;
     assert!(lab.nodes[0].guest_bundle(grant, 0, wall, now).is_err());

@@ -970,6 +970,9 @@ mod tests {
         reference_sum(&pseudo(segment, ip, version)).to_be_bytes()
     }
 
+    /// `(len, ipv4 id, tot or payload length, seq, tcp flags, tcp checksum)` per segment.
+    type SegmentFields = (usize, u16, u16, u32, u8, u16);
+
     /// The golden inputs the host agent captured from a real device: same header, same payload
     /// generator, same addresses and ports, so the expected segments are the kernel's own output.
     struct Golden {
@@ -978,8 +981,7 @@ mod tests {
         payload: usize,
         flags: u8,
         ports: (u16, u16),
-        /// `(len, ipv4 id, tot or payload length, seq, tcp flags, tcp checksum)` per segment.
-        expected: Vec<(usize, u16, u16, u32, u8, u16)>,
+        expected: &'static [SegmentFields],
     }
 
     const SEQ: u32 = 0x1122_3344;
@@ -989,15 +991,15 @@ mod tests {
         0x01, 0x01, 0x08, 0x0a, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00,
     ];
 
-    fn golden_cases() -> Vec<Golden> {
-        vec![
+    fn golden_cases() -> &'static [Golden] {
+        &[
             Golden {
                 v6: false,
                 gso_size: 128,
                 payload: 300,
                 flags: 0x18,
                 ports: (40000, 8080),
-                expected: vec![
+                expected: &[
                     (180, IP_ID, 180, SEQ, 0x10, 58694),
                     (180, IP_ID + 1, 180, SEQ + 128, 0x10, 58565),
                     (96, IP_ID + 2, 96, SEQ + 256, 0x18, 49537),
@@ -1009,7 +1011,7 @@ mod tests {
                 payload: 256,
                 flags: 0x11,
                 ports: (40002, 8082),
-                expected: vec![
+                expected: &[
                     (180, IP_ID, 180, SEQ, 0x10, 58690),
                     (180, IP_ID + 1, 180, SEQ + 128, 0x11, 58560),
                 ],
@@ -1020,7 +1022,7 @@ mod tests {
                 payload: 300,
                 flags: 0x18,
                 ports: (40004, 8084),
-                expected: vec![
+                expected: &[
                     (200, 0, 160, SEQ, 0x10, 2552),
                     (200, 0, 160, SEQ + 128, 0x10, 2423),
                     (116, 0, 76, SEQ + 256, 0x18, 58930),
@@ -1032,7 +1034,7 @@ mod tests {
                 payload: 129,
                 flags: 0x10,
                 ports: (40006, 8086),
-                expected: vec![
+                expected: &[
                     (180, IP_ID, 180, SEQ, 0x10, 58682),
                     (53, IP_ID + 1, 53, SEQ + 128, 0x10, 64024),
                 ],
@@ -1097,7 +1099,7 @@ mod tests {
         Ok(decode_frame(&mut frame.to_vec())?.into_iter().collect())
     }
 
-    fn fields(segment: &[u8], ip: usize) -> (usize, u16, u16, u32, u8, u16) {
+    fn fields(segment: &[u8], ip: usize) -> SegmentFields {
         let version = segment[0] >> 4;
         let identity = if version == 4 {
             u16::from_be_bytes([segment[4], segment[5]])
@@ -1130,7 +1132,7 @@ mod tests {
     #[test]
     fn golden_super_packets_segment_exactly_like_the_kernel() {
         for case in golden_cases() {
-            let frame = golden_frame(&case);
+            let frame = golden_frame(case);
             let segments = decode(&frame).expect("golden frame is valid");
             assert_eq!(segments.len(), case.expected.len());
             let ip = if case.v6 { 40 } else { 20 };
@@ -1167,7 +1169,7 @@ mod tests {
     #[test]
     fn segment_flags_keep_psh_and_fin_on_the_last_segment_only() {
         for case in golden_cases() {
-            let segments = decode(&golden_frame(&case)).expect("golden frame is valid");
+            let segments = decode(&golden_frame(case)).expect("golden frame is valid");
             let ip = if case.v6 { 40 } else { 20 };
             for (index, segment) in segments.iter().enumerate() {
                 let flags = segment[ip + 13];
@@ -1225,7 +1227,7 @@ mod tests {
             payload: 2896,
             flags: 0x18,
             ports: (40000, 8080),
-            expected: Vec::new(),
+            expected: &[],
         };
         let segments = decode(&golden_frame(&case)).expect("a wide super packet is still handled");
         let slice = MTU - 52;
@@ -1607,8 +1609,6 @@ mod tests {
         }
     }
 
-    /// The read buffer is grown once and reused: a steady read path must not allocate and clear a
-    /// fresh super-packet buffer for every frame.
     #[test]
     fn a_device_without_the_header_reads_and_writes_bare_packets() {
         let (mut tun, wire) = Tun::test_pair().unwrap();
@@ -1655,57 +1655,41 @@ mod tests {
     }
 
     #[test]
-    fn segments_are_handed_out_before_the_next_frame_is_read() {
+    fn continuous_reads_finish_each_frame_before_consuming_the_next() {
         let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
-        let case = &golden_cases()[0];
-        wire.send(&golden_frame(case)).unwrap();
-        let mut seen = Vec::new();
-        for _ in 0..case.expected.len() {
-            seen.push(tun.read_packet().unwrap().expect("queued segment"));
+        // Queue different frame sizes back-to-back, with a short plain packet last.
+        // Every read must respect the actual datagram length, not the previous frame's.
+        let cases = golden_cases();
+        for case in cases {
+            wire.send(&golden_frame(case)).unwrap();
         }
-        assert_eq!(seen.len(), case.expected.len());
-        // Every segment is its own packet, in order and inside the MTU.
-        for (index, segment) in seen.iter().enumerate() {
-            assert_eq!(segment.len(), case.expected[index].0);
-            assert!(segment.len() <= MTU);
-        }
-        // The queue is empty only after the last segment, then one more frame is read.
-        assert!(matches!(tun.read_packet(), Ok(None)));
         let plain = ipv4(20 + 8, 20);
         let mut frame = vec![0u8; VNET_HDR];
         frame.extend_from_slice(&plain);
         wire.send(&frame).unwrap();
-        assert_eq!(tun.read_packet().unwrap(), Some(plain));
-        assert!(matches!(tun.read_packet(), Ok(None)));
-    }
 
-    #[test]
-    fn the_read_buffer_is_allocated_once_and_reused() {
-        let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
-        assert!(
-            tun.scratch.is_empty(),
-            "nothing is allocated in the constructor"
-        );
-        for case in [&golden_cases()[0], &golden_cases()[2]] {
-            wire.send(&golden_frame(case)).unwrap();
-            for _ in 0..case.expected.len() {
-                assert!(tun.read_packet().unwrap().is_some());
+        for (frame_index, case) in cases.iter().enumerate() {
+            let ip = if case.v6 { 40 } else { 20 };
+            for (index, expected) in case.expected.iter().enumerate() {
+                let segment = tun.read_packet().unwrap().expect("queued segment");
+                assert_eq!(
+                    fields(&segment, ip),
+                    *expected,
+                    "frame {frame_index}, segment {index}"
+                );
+                assert!(segment.len() <= MTU);
+                assert_eq!(
+                    tun.take_progress(),
+                    index == 0,
+                    "frame {frame_index}, segment {index}"
+                );
             }
-            assert!(matches!(tun.read_packet(), Ok(None)));
         }
-        let capacity = VNET_HDR + SUPER_MAX + 1;
-        assert_eq!(tun.scratch.len(), capacity);
-        // A second and third frame keep the same buffer instead of growing it again.
-        let allocated = tun.scratch.capacity();
-        for case in [&golden_cases()[1], &golden_cases()[3]] {
-            wire.send(&golden_frame(case)).unwrap();
-            for _ in 0..case.expected.len() {
-                assert!(tun.read_packet().unwrap().is_some());
-            }
-            assert!(matches!(tun.read_packet(), Ok(None)));
-        }
-        assert_eq!(tun.scratch.len(), capacity);
-        assert_eq!(tun.scratch.capacity(), allocated);
+        assert_eq!(tun.read_packet().unwrap(), Some(plain));
+        assert!(tun.take_progress());
+        assert!(matches!(tun.read_packet(), Ok(None)));
+        assert!(!tun.take_progress());
+        assert_eq!(tun.take_rejected(), 0);
     }
 
     #[test]

@@ -1285,18 +1285,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_full_pending_queue_cannot_allocate_an_untracked_path() {
-        use bee_core::control::Payload;
+    fn install_lab(reverse: bool) -> (Lab, NodeId) {
         let mut lab = Lab::new(2);
         let peer = lab.nodes[1].id();
+        let source = lab.nodes[0].id();
         lab.nodes[0].connect_mesh(peer).unwrap();
+        if reverse {
+            lab.nodes[1].connect_mesh(source).unwrap();
+        }
         lab.pump(0, 5000);
-        let node = &mut lab.nodes[0];
-        let epoch = node.session_epoch(peer).expect("real end-to-end session");
-        assert!(!node.mesh_paths(peer, 5000).is_empty());
-        let prior_pending: BTreeSet<_> = node.pending.keys().copied().collect();
-        // Queue real signed controls without wire I/O; keep the original capacity unchanged.
+        (lab, peer)
+    }
+
+    fn tcp_install_lab() -> (Lab, NodeId, std::net::SocketAddr) {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1000);
+        let own = lab.nodes[0].id();
+        let peer = lab.nodes[1].id();
+        let own_address = lab.nodes[0].addresses().unwrap()[0];
+        let peer_address = lab.nodes[1].addresses().unwrap()[0];
+        let (left, right) = crate::stream::lab_pair(1000).unwrap();
+        lab.nodes[0]
+            .attach_tcp(peer, 0, peer_address, left, WALL + 1, 1000)
+            .unwrap();
+        lab.nodes[1]
+            .attach_tcp(own, 0, own_address, right, WALL + 1, 1000)
+            .unwrap();
+        lab.nodes[0].begin_neighbor(peer, WALL + 1, 1000).unwrap();
+        lab.pump(1000, 2000);
+        assert_eq!(
+            lab.nodes[0].neighbor_epoch(peer),
+            lab.nodes[1].neighbor_epoch(own)
+        );
+        assert!(lab.nodes[0].neighbor_epoch(peer).is_some());
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(2025, 5000);
+        assert!(lab.nodes[0].stats.tcp_sent_frames > 0);
+        (lab, peer, peer_address)
+    }
+
+    fn fill_pending(node: &mut Node, peer: NodeId) {
+        use bee_core::control::Payload;
+        // Queue real signed controls without wire I/O or changing the limit.
         for index in node.pending.len()..node.limits.pending {
             let mut id = [0; 16];
             id[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
@@ -1316,106 +1346,225 @@ mod tests {
             .unwrap();
         }
         assert_eq!(node.pending.len(), node.limits.pending);
-        let paths = node.resources().paths;
-        let labels = node.resources().labels;
-        let source_paths = node.source_paths.clone();
-        let sent = node.stats.udp_sent_frames;
-        let tcp_sent = node.stats.tcp_sent_frames;
-        let own = node.id();
-        node.trust.members.get_mut(&own).unwrap().data = false;
-        let denied = node.install(vec![own, peer], 60, WALL + 5, 5000);
-        assert!(
-            matches!(denied, Err(Error::Invalid("DATA_DENIED"))),
-            "{denied:?}"
-        );
-        node.trust.members.get_mut(&own).unwrap().data = true;
-        let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
-        assert!(
-            matches!(result, Err(Error::Invalid("PENDING_RESOURCE_LIMITED"))),
-            "{result:?}"
-        );
-        assert_eq!(
-            node.resources().paths,
-            paths,
-            "failed admission leaked an Installer entry"
-        );
-        assert_eq!(node.resources().labels, labels);
-        assert_eq!(node.source_paths, source_paths);
-        assert_eq!(node.pending.len(), node.limits.pending);
-        assert_eq!(node.stats.udp_sent_frames, sent);
-        assert_eq!(node.stats.tcp_sent_frames, tcp_sent);
-        assert_eq!(node.session_epoch(peer), Some(epoch));
-        node.pending.retain(|id, _| prior_pending.contains(id));
-        let path = node
-            .install(vec![node.id(), peer], 60, WALL + 5, 5000)
-            .unwrap();
-        lab.pump(5025, 6000);
-        assert!(lab.nodes[0].is_active(path, 6000));
-        assert_eq!(lab.nodes[0].session_epoch(peer), Some(epoch));
     }
 
-    #[test]
-    fn an_exhausted_output_bucket_rejects_install_before_allocating_or_signing() {
-        let mut lab = Lab::new(2);
-        let peer = lab.nodes[1].id();
-        lab.nodes[0].connect_mesh(peer).unwrap();
-        lab.pump(0, 5000);
-        let node = &mut lab.nodes[0];
-        let epoch = node.session_epoch(peer).expect("real end-to-end session");
-        assert!(!node.mesh_paths(peer, 5000).is_empty());
+    fn fill_tcp_carrier(node: &mut Node, peer: NodeId, address: std::net::SocketAddr) {
+        use bee_core::control::Payload;
+        let packet = node
+            .sign_packet(
+                peer,
+                peer,
+                &Payload::Ack {
+                    id: [1; 16],
+                    stage: 1,
+                },
+                WALL + 5,
+                5000,
+                None,
+            )
+            .unwrap();
+        assert_eq!((packet.socket, packet.address), (0, address));
+        let carrier = &mut node.tcp.get_mut(&(0, address)).unwrap().carrier;
+        // Preserve existing entries; one real no-ACK control fills the original bounded carrier.
+        for _ in carrier.queued_frames()..crate::stream::MAX_QUEUE {
+            carrier.enqueue(&packet.bytes).unwrap();
+        }
+        assert_eq!(carrier.queued_frames(), crate::stream::MAX_QUEUE);
+    }
+
+    fn exhaust_install_output(node: &mut Node) {
         assert!(node.output.take(0, 5000));
         let tokens = node.output.tokens;
         assert!(node.output.take(tokens as usize, 5000));
         assert_eq!(node.output.tokens, 0);
-        let before = node.resources();
-        assert_eq!(before.paths, 1);
-        assert!(before.paths < node.limits.paths);
-        let source_paths = node.source_paths.clone();
-        let pending: BTreeSet<_> = node.pending.keys().copied().collect();
-        let remaining = node.signer.remaining();
-        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
-        // Known byte-budget refusal, not a path-count limit or arbitrary I/O rollback.
-        let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
-        assert!(
-            matches!(result, Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))),
-            "{result:?}"
-        );
-        assert_eq!(
-            node.resources().paths,
-            before.paths,
-            "failed admission leaked an Installer entry"
-        );
-        assert_eq!(node.resources().labels, before.labels);
-        assert_eq!(node.source_paths, source_paths);
-        assert_eq!(
-            node.pending.keys().copied().collect::<BTreeSet<_>>(),
-            pending
-        );
-        assert_eq!(node.signer.remaining(), remaining);
-        assert_eq!(
-            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
-            sent
-        );
-        assert_eq!(node.resources().tcp_queued_frames, before.tcp_queued_frames);
-        assert_eq!(node.session_epoch(peer), Some(epoch));
-        // Refill through the original bucket clock; capacity, rate and Limits stay unchanged.
-        assert!(node.output.take(0, 6000));
-        assert!(node.output.tokens > 0);
-        let path = node
-            .install(vec![node.id(), peer], 60, WALL + 6, 6000)
-            .unwrap();
-        lab.pump(6000, 7000);
-        assert!(lab.nodes[0].is_active(path, 7000));
-        assert_eq!(lab.nodes[0].session_epoch(peer), Some(epoch));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InstallAdmission {
+        Pending,
+        Output,
+        TcpCarrier,
+    }
+
+    #[test]
+    fn install_admission_failures_do_not_allocate_sign_or_send() {
+        use InstallAdmission::*;
+        for stage in [Pending, Output, TcpCarrier] {
+            let (mut lab, peer, tcp_address) = if matches!(stage, TcpCarrier) {
+                let (lab, peer, address) = tcp_install_lab();
+                (lab, peer, Some(address))
+            } else {
+                let (lab, peer) = install_lab(false);
+                (lab, peer, None)
+            };
+            let node = &mut lab.nodes[0];
+            let source = node.id();
+            let epoch = node.session_epoch(peer).expect("real end-to-end session");
+            assert!(!node.mesh_paths(peer, 5000).is_empty(), "{stage:?}");
+            let prior_pending: BTreeSet<_> = node.pending.keys().copied().collect();
+            match stage {
+                Pending => fill_pending(node, peer),
+                Output => exhaust_install_output(node),
+                TcpCarrier => fill_tcp_carrier(node, peer, tcp_address.unwrap()),
+            }
+            let before = node.resources();
+            assert_eq!(before.paths, 1, "{stage:?}");
+            assert!(before.paths < node.limits.paths, "{stage:?}");
+            let source_paths = node.source_paths.clone();
+            let pending: BTreeSet<_> = node.pending.keys().copied().collect();
+            let remaining = node.signer.remaining();
+            let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
+            if matches!(stage, Pending) {
+                node.trust.members.get_mut(&source).unwrap().data = false;
+                let denied = node.install(vec![source, peer], 60, WALL + 5, 5000);
+                assert!(
+                    matches!(denied, Err(Error::Invalid("DATA_DENIED"))),
+                    "{stage:?} authorization before admission: {denied:?}"
+                );
+                node.trust.members.get_mut(&source).unwrap().data = true;
+            }
+            let result = node.install(vec![source, peer], 60, WALL + 5, 5000);
+            let expected = match stage {
+                Pending => matches!(result, Err(Error::Invalid("PENDING_RESOURCE_LIMITED"))),
+                Output => matches!(result, Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))),
+                TcpCarrier => {
+                    matches!(&result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock && error.to_string() == "STREAM_BACKPRESSURE")
+                }
+            };
+            assert!(expected, "{stage:?} admission: {result:?}");
+            let after = node.resources();
+            assert_eq!(
+                after.paths, before.paths,
+                "{stage:?}: leaked an Installer entry"
+            );
+            assert_eq!(after.labels, before.labels, "{stage:?}");
+            assert_eq!(node.source_paths, source_paths, "{stage:?}");
+            assert_eq!(
+                node.pending.keys().copied().collect::<BTreeSet<_>>(),
+                pending,
+                "{stage:?}"
+            );
+            assert_eq!(node.signer.remaining(), remaining, "{stage:?}");
+            assert_eq!(
+                (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
+                sent,
+                "{stage:?}"
+            );
+            assert_eq!(
+                after.tcp_queued_frames, before.tcp_queued_frames,
+                "{stage:?}"
+            );
+            assert_eq!(node.session_epoch(peer), Some(epoch), "{stage:?}");
+
+            let (now, pump_start, pump_end) = match stage {
+                Pending => {
+                    assert_eq!(node.pending.len(), node.limits.pending);
+                    node.pending.retain(|id, _| prior_pending.contains(id));
+                    (5000, 5025, 6000)
+                }
+                Output => {
+                    // Refill through the original clock without changing capacity or rate.
+                    assert!(node.output.take(0, 6000));
+                    assert!(node.output.tokens > 0);
+                    (6000, 6000, 7000)
+                }
+                TcpCarrier => {
+                    lab.pump(5025, 6000);
+                    assert_eq!(lab.nodes[0].resources().tcp_queued_frames, 0);
+                    (6000, 6025, 7000)
+                }
+            };
+            let fresh = lab.nodes[0]
+                .install(vec![source, peer], 60, WALL + now / 1000, now)
+                .unwrap_or_else(|error| panic!("{stage:?} fresh install: {error}"));
+            lab.pump(pump_start, pump_end);
+            assert!(
+                lab.nodes[0].is_active(fresh, pump_end),
+                "{stage:?} fresh install not active"
+            );
+            assert_eq!(lab.nodes[0].session_epoch(peer), Some(epoch), "{stage:?}");
+        }
+    }
+
+    fn pending_controls(node: &Node) -> BTreeMap<PathId, Vec<u8>> {
+        node.pending
+            .iter()
+            .map(|(id, p)| (*id, p.packet.bytes.clone()))
+            .collect()
+    }
+
+    fn new_install_controls<'a>(
+        node: &'a Node,
+        before: &'a BTreeMap<PathId, Vec<u8>>,
+        stage: &'a str,
+    ) -> impl Iterator<Item = bee_core::control::Payload> + 'a {
+        node.pending
+            .iter()
+            .filter(|(id, _)| !before.contains_key(*id))
+            .map(move |(id, pending)| {
+                let envelope = bee_core::control::Envelope::decode(
+                    &pending.packet.bytes,
+                    &node.trust,
+                    WALL + 5,
+                )
+                .unwrap_or_else(|error| panic!("{stage}: invalid signed pending control: {error}"));
+                assert_eq!(envelope.id, *id, "{stage}: pending control ID");
+                envelope.payload
+            })
+    }
+
+    struct InstallBaseline {
+        peer: NodeId,
+        epoch: EpochId,
+        managed: Vec<PathId>,
+        sources: BTreeSet<PathId>,
+    }
+
+    impl InstallBaseline {
+        fn capture(node: &Node, peer: NodeId, stage: &str) -> Self {
+            let managed = node.mesh_paths(peer, 5000);
+            assert_eq!(managed.len(), 1, "{stage}: existing managed path");
+            Self {
+                peer,
+                epoch: node
+                    .session_epoch(peer)
+                    .unwrap_or_else(|| panic!("{stage}: real end-to-end Noise session")),
+                managed,
+                sources: node.source_paths.clone(),
+            }
+        }
+
+        fn assert_after_retries(&self, lab: &mut Lab, reverse_paths: usize, stage: &str) {
+            // Run normal retries before making a fresh install; none may resurrect the failure.
+            lab.pump(5025, 9000);
+            let node = &lab.nodes[0];
+            assert_eq!(
+                node.paths.active_count(),
+                self.managed.len() + reverse_paths,
+                "{stage}: active paths after retries"
+            );
+            assert_eq!(node.mesh_paths(self.peer, 9000), self.managed, "{stage}");
+            assert_eq!(node.source_paths, self.sources, "{stage}");
+            assert_eq!(node.session_epoch(self.peer), Some(self.epoch), "{stage}");
+        }
+
+        fn assert_fresh_install(&self, lab: &mut Lab, stage: &str) {
+            let node = &mut lab.nodes[0];
+            let fresh = node
+                .install(vec![node.id(), self.peer], 60, WALL + 9, 9000)
+                .unwrap_or_else(|error| panic!("{stage}: fresh install: {error}"));
+            lab.pump(9025, 10000);
+            assert!(
+                lab.nodes[0].is_active(fresh, 10000),
+                "{stage}: fresh path not ACTIVE"
+            );
+        }
     }
 
     #[test]
     fn an_output_rejected_install_cannot_retransmit_into_an_unregistered_active_path() {
-        use bee_core::control::{Envelope, Payload};
-        let mut lab = Lab::new(2);
-        let peer = lab.nodes[1].id();
-        lab.nodes[0].connect_mesh(peer).unwrap();
-        lab.pump(0, 5000);
+        use bee_core::control::Payload;
+        let (mut lab, peer) = install_lab(false);
         let node = &mut lab.nodes[0];
         let epoch = node.session_epoch(peer).expect("real end-to-end session");
         assert!(!node.mesh_paths(peer, 5000).is_empty());
@@ -1423,27 +1572,18 @@ mod tests {
         assert_eq!(paths, 1);
         assert!(paths < node.limits.paths);
         let source_paths = node.source_paths.clone();
-        let pending: BTreeSet<_> = node.pending.keys().copied().collect();
-        assert!(node.output.take(0, 5000));
-        let tokens = node.output.tokens;
-        assert!(node.output.take(tokens as usize, 5000));
+        let pending = pending_controls(node);
+        exhaust_install_output(node);
         // This known byte-budget refusal is not a path-count limit or generic I/O rollback.
         let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
         assert!(matches!(
             result,
             Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
         ));
-        let requests: BTreeSet<_> = node
-            .pending
-            .iter()
-            .filter(|(id, _)| !pending.contains(*id))
-            .filter_map(|(_, pending)| {
-                let envelope = Envelope::decode(&pending.packet.bytes, &node.trust, WALL + 5)
-                    .expect("a real signed pending control");
-                match envelope.payload {
-                    Payload::Request(request) => Some(request.path),
-                    _ => None,
-                }
+        let requests: BTreeSet<_> = new_install_controls(node, &pending, "output admission")
+            .filter_map(|payload| match payload {
+                Payload::Request(request) => Some(request.path),
+                _ => None,
             })
             .collect();
         assert!(requests.len() <= 1);
@@ -1472,17 +1612,12 @@ mod tests {
 
     #[test]
     fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
-        use bee_core::control::{Envelope, Payload};
-        let mut lab = Lab::new(2);
-        let peer = lab.nodes[1].id();
-        lab.nodes[0].connect_mesh(peer).unwrap();
-        lab.pump(0, 5000);
+        use bee_core::control::Payload;
+        let (mut lab, peer) = install_lab(false);
         let node = &mut lab.nodes[0];
-        let epoch = node.session_epoch(peer).unwrap();
-        let managed = node.mesh_paths(peer, 5000);
-        assert_eq!(managed.len(), 1);
-        let sources = node.source_paths.clone();
-        let pending: BTreeSet<_> = node.pending.keys().copied().collect();
+        let stage = "UDP send after signing";
+        let baseline = InstallBaseline::capture(node, peer, stage);
+        let pending = pending_controls(node);
         let remaining = node.signer.remaining();
         // Shut down only this fixture's owned UDP write side: real kernel send fails after
         // signing, while local_addr, adjacency and budget preflight remain valid.
@@ -1509,66 +1644,38 @@ mod tests {
             "{result:?}"
         );
         assert!(node.signer.remaining() < remaining, "REQUEST was signed");
-        let new_requests: Vec<_> = node
-            .pending
-            .iter()
-            .filter(|(id, _)| !pending.contains(*id))
-            .filter_map(|(_, p)| {
-                let e = Envelope::decode(&p.packet.bytes, &node.trust, WALL + 5).unwrap();
-                match e.payload {
-                    Payload::Request(r) => Some(r.path),
-                    _ => None,
-                }
-            })
-            .collect();
         assert!(
-            new_requests.is_empty(),
-            "failed install still has a retryable REQUEST"
+            new_install_controls(node, &pending, stage)
+                .all(|payload| !matches!(payload, Payload::Request(_))),
+            "{stage}: failed install still has a retryable REQUEST"
         );
-        assert_eq!(node.source_paths, sources);
-        assert!(pending.iter().all(|id| node.pending.contains_key(id)));
+        assert_eq!(node.source_paths, baseline.sources);
+        assert!(pending.keys().all(|id| node.pending.contains_key(id)));
         // Replace only the failed fixture socket at the same loopback tuple, then run real retries.
         drop(node.sockets.remove(0));
         let socket = std::net::UdpSocket::bind(address).unwrap();
         socket.set_nonblocking(true).unwrap();
         node.sockets.insert(0, crate::runtime::Io::new(socket));
-        lab.pump(5025, 9000);
-        let node = &mut lab.nodes[0];
-        assert_eq!(node.paths.active_count(), managed.len());
-        assert_eq!(node.mesh_paths(peer, 9000), managed);
-        assert_eq!(node.source_paths, sources);
-        assert_eq!(node.session_epoch(peer), Some(epoch));
-        let fresh = node
-            .install(vec![node.id(), peer], 60, WALL + 9, 9000)
-            .unwrap();
-        lab.pump(9025, 10000);
-        assert!(lab.nodes[0].is_active(fresh, 10000));
+        baseline.assert_after_retries(&mut lab, 0, stage);
+        baseline.assert_fresh_install(&mut lab, stage);
     }
 
     #[test]
     fn random_boundary_failures_cancel_only_the_new_install() {
         use crate::install_fault::{self, Stage};
-        use bee_core::control::{Envelope, Payload};
+        use bee_core::control::Payload;
         use std::{cell::RefCell, rc::Rc};
 
         for stage in [Stage::PathRandom, Stage::RequestRandom] {
-            let mut lab = Lab::new(2);
-            let peer = lab.nodes[1].id();
-            let source = lab.nodes[0].id();
-            lab.nodes[0].connect_mesh(peer).unwrap();
-            lab.nodes[1].connect_mesh(source).unwrap();
-            lab.pump(0, 5000);
+            let (mut lab, peer) = install_lab(true);
             let node = &mut lab.nodes[0];
-            let epoch = node
-                .session_epoch(peer)
-                .expect("real end-to-end Noise session");
+            let source = node.id();
+            let name = format!("{stage:?}");
+            let baseline = InstallBaseline::capture(node, peer, &name);
             let hop_epoch = node
                 .neighbor_epoch(peer)
-                .expect("real NeighborAuth session");
-            let managed = node.mesh_paths(peer, 5000);
-            assert_eq!(managed.len(), 1);
-            let route = node.paths.route(managed[0], 5).unwrap();
-            let sources = node.source_paths.clone();
+                .unwrap_or_else(|| panic!("{stage:?}: real NeighborAuth session"));
+            let route = node.paths.route(baseline.managed[0], 5).unwrap();
             let paths = node.paths.path_count();
             let labels: Vec<_> = node
                 .paths
@@ -1580,11 +1687,7 @@ mod tests {
                 !labels.is_empty(),
                 "real reverse READY path owns an inbound Label"
             );
-            let pending: BTreeMap<_, _> = node
-                .pending
-                .iter()
-                .map(|(id, p)| (*id, p.packet.bytes.clone()))
-                .collect();
+            let pending = pending_controls(node);
             let controller = node.mesh_controller_resources().unwrap();
             let remaining = node.signer.remaining();
             let captured = Rc::new(RefCell::new(None));
@@ -1593,7 +1696,10 @@ mod tests {
             let result = install_fault::with(
                 stage,
                 move |node, path| {
-                    assert!(observed.borrow().is_none(), "one-shot checkpoint");
+                    assert!(
+                        observed.borrow().is_none(),
+                        "{stage:?}: one-shot checkpoint"
+                    );
                     assert_eq!(node.signer.remaining(), remaining);
                     match stage {
                         Stage::PathRandom => {
@@ -1602,7 +1708,7 @@ mod tests {
                         }
                         Stage::RequestRandom => {
                             let path = path.expect("Installer already allocated the real path");
-                            assert_eq!(node.paths.phase(path), Some(Phase::Pending));
+                            assert_eq!(node.paths.phase(path), Some(Phase::Pending), "{stage:?}");
                             assert_eq!(node.paths.path_count(), paths + 1);
                         }
                         Stage::RequestSigned => unreachable!(),
@@ -1614,58 +1720,56 @@ mod tests {
             );
             assert!(
                 matches!(result, Err(Error::Invalid("OS_RANDOM_FAILED"))),
-                "{result:?}"
+                "{stage:?}: {result:?}"
             );
-            let failed = captured.borrow().expect("requested checkpoint was reached");
-            assert_eq!(failed.is_some(), stage == Stage::RequestRandom);
+            let failed = captured
+                .borrow()
+                .unwrap_or_else(|| panic!("{stage:?}: requested checkpoint not reached"));
+            assert_eq!(failed.is_some(), stage == Stage::RequestRandom, "{stage:?}");
             if let Some(path) = failed {
-                assert_eq!(node.paths.phase(path), Some(Phase::Draining));
-                assert!(!node.is_active(path, 5000));
+                assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage:?}");
+                assert!(!node.is_active(path, 5000), "{stage:?}");
             }
             assert_eq!(
                 node.paths.path_count(),
-                paths + usize::from(failed.is_some())
+                paths + usize::from(failed.is_some()),
+                "{stage:?}"
             );
-            assert_eq!(node.source_paths, sources);
-            assert_eq!(node.paths.route(managed[0], 5).unwrap(), route);
+            assert_eq!(node.source_paths, baseline.sources, "{stage:?}");
+            assert_eq!(
+                node.paths.route(baseline.managed[0], 5).unwrap(),
+                route,
+                "{stage:?}"
+            );
             assert_eq!(
                 node.paths
                     .labels
                     .bindings()
                     .map(|(label, b)| (label, b.path, b.generation, b.state, b.lease_until))
                     .collect::<Vec<_>>(),
-                labels
+                labels,
+                "{stage:?}"
             );
             for (id, bytes) in &pending {
-                assert_eq!(&node.pending[id].packet.bytes, bytes);
+                assert_eq!(
+                    &node.pending[id].packet.bytes, bytes,
+                    "{stage:?}: prior pending control {id:?}"
+                );
             }
-            assert!(
-                node.pending
-                    .iter()
-                    .filter(|(id, _)| !pending.contains_key(*id))
-                    .all(|(_, p)| {
-                        let e = Envelope::decode(&p.packet.bytes, &node.trust, WALL + 5).unwrap();
-                        !matches!(e.payload, Payload::Request(_))
-                    }),
-                "failed REQUEST must not remain retryable"
-            );
             // Best-effort RELEASE may legitimately consume a sequence; it is never refunded.
             let after = node.signer.remaining();
             assert!(after <= remaining);
             if failed.is_some() {
                 assert!(
                     after < remaining,
-                    "the signed cancellation RELEASE must not be refunded"
+                    "{stage:?}: the signed cancellation RELEASE must not be refunded"
                 );
             }
-            for (id, p) in node
-                .pending
-                .iter()
-                .filter(|(id, _)| !pending.contains_key(*id))
-            {
-                let e = Envelope::decode(&p.packet.bytes, &node.trust, WALL + 5).unwrap();
-                assert_eq!(e.id, *id);
-                assert!(matches!(e.payload, Payload::Release { path, .. } if Some(path) == failed));
+            for payload in new_install_controls(node, &pending, &name) {
+                assert!(
+                    matches!(payload, Payload::Release { path, .. } if Some(path) == failed),
+                    "{stage:?}: only the failed path's RELEASE may remain retryable: {payload:?}"
+                );
             }
             let current = node.mesh_controller_resources().unwrap();
             assert_eq!(
@@ -1682,35 +1786,27 @@ mod tests {
                     controller.flows
                 )
             );
-            assert_eq!(node.session_epoch(peer), Some(epoch));
-            assert_eq!(node.neighbor_epoch(peer), Some(hop_epoch));
-            // Keep the existing retry rounds and deadlines; no failed REQUEST may become ACTIVE.
-            lab.pump(5025, 9000);
-            let node = &mut lab.nodes[0];
-            assert_eq!(node.paths.active_count(), managed.len() + 1);
-            assert_eq!(node.mesh_paths(peer, 9000), managed);
-            assert_eq!(node.source_paths, sources);
+            assert_eq!(node.session_epoch(peer), Some(baseline.epoch), "{stage:?}");
+            assert_eq!(node.neighbor_epoch(peer), Some(hop_epoch), "{stage:?}");
+            baseline.assert_after_retries(&mut lab, 1, &name);
+            let node = &lab.nodes[0];
             if let Some(path) = failed {
-                assert!(!node.is_active(path, 9000));
-                assert_eq!(node.paths.phase(path), Some(Phase::Draining));
+                assert!(!node.is_active(path, 9000), "{stage:?}");
+                assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage:?}");
             }
             assert!(node.signer.remaining() <= after);
-            assert_eq!(node.session_epoch(peer), Some(epoch));
-            assert_eq!(node.neighbor_epoch(peer), Some(hop_epoch));
-            let fresh = node
-                .install(vec![source, peer], 60, WALL + 9, 9000)
-                .unwrap();
-            lab.pump(9025, 10000);
+            assert_eq!(node.session_epoch(peer), Some(baseline.epoch), "{stage:?}");
+            assert_eq!(node.neighbor_epoch(peer), Some(hop_epoch), "{stage:?}");
+            baseline.assert_fresh_install(&mut lab, &name);
             let node = &mut lab.nodes[0];
-            assert!(node.is_active(fresh, 10000));
-            assert!(node.is_active(managed[0], 10000));
-            assert_eq!(node.session_epoch(peer), Some(epoch));
+            assert!(node.is_active(baseline.managed[0], 10000), "{stage:?}");
+            assert_eq!(node.session_epoch(peer), Some(baseline.epoch), "{stage:?}");
             if let Some(path) = failed {
                 // Remote signed REQUEST replay floors are tested in the Installer.
                 // A local unsigned proposal has no issuance time to compare to a floor.
                 let reaped = node.paths.reap_retired(WALL + 1445, 1445, &BTreeSet::new());
-                assert!(reaped.contains(&path));
-                assert_eq!(node.paths.phase(path), None);
+                assert!(reaped.contains(&path), "{stage:?}");
+                assert_eq!(node.paths.phase(path), None, "{stage:?}");
             }
         }
     }
@@ -1718,11 +1814,8 @@ mod tests {
     #[test]
     fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_other_paths() {
         use bee_core::control::{Envelope, Payload};
-        for ready in [false, true] {
-            let mut lab = Lab::new(2);
-            let peer = lab.nodes[1].id();
-            lab.nodes[0].connect_mesh(peer).unwrap();
-            lab.pump(0, 5000);
+        for (stage, ready) in [("late OFFER", false), ("late READY", true)] {
+            let (mut lab, peer) = install_lab(false);
             let previous = lab.nodes[0].mesh_paths(peer, 5000);
             let source = lab.nodes[0].id();
             let path = lab.nodes[0]
@@ -1746,13 +1839,15 @@ mod tests {
                     };
                     wanted.then(|| p.bytes.clone())
                 })
-                .expect("real signed response, held before source receipt");
+                .unwrap_or_else(|| {
+                    panic!("{stage}: real signed response, held before source receipt")
+                });
             let node = &mut lab.nodes[0];
-            assert_eq!(node.paths.phase(path), Some(Phase::Pending));
+            assert_eq!(node.paths.phase(path), Some(Phase::Pending), "{stage}");
             // Exercise the same cancellation primitive on a real in-flight transaction.
             // This is a late-frame component test, not a second OS-error experiment.
             node.abort_failed_install(path, WALL + 5, 5000);
-            assert_eq!(node.paths.phase(path), Some(Phase::Draining));
+            assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage}");
             let envelope = Envelope::decode(&bytes, &node.trust, WALL + 5).unwrap();
             let address = node.neighbors[&peer]
                 .configured
@@ -1760,109 +1855,22 @@ mod tests {
                 .next()
                 .copied()
                 .unwrap();
-            assert!(matches!(
-                node.control(&envelope, peer, address, &bytes, WALL + 5, 5000),
-                Err(Error::Invalid("PATH_DEAD"))
-            ));
+            assert!(
+                matches!(
+                    node.control(&envelope, peer, address, &bytes, WALL + 5, 5000),
+                    Err(Error::Invalid("PATH_DEAD"))
+                ),
+                "{stage}"
+            );
             for old in &previous {
-                assert!(node.is_active(*old, 5000));
+                assert!(node.is_active(*old, 5000), "{stage}");
             }
-            assert!(!node.is_active(path, 5000));
+            assert!(!node.is_active(path, 5000), "{stage}");
             let paths = node.paths.path_count();
             node.abort_failed_install(path, WALL + 5, 5000);
-            assert_eq!(node.paths.path_count(), paths);
-            assert_eq!(node.paths.phase(path), Some(Phase::Draining));
+            assert_eq!(node.paths.path_count(), paths, "{stage}");
+            assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage}");
         }
-    }
-
-    #[test]
-    fn a_full_tcp_carrier_rejects_install_before_allocating_or_signing() {
-        use bee_core::control::Payload;
-        let mut lab = Lab::new(2);
-        lab.pump(0, 1000);
-        let own = lab.nodes[0].id();
-        let peer = lab.nodes[1].id();
-        let own_address = lab.nodes[0].addresses().unwrap()[0];
-        let peer_address = lab.nodes[1].addresses().unwrap()[0];
-        let (left, right) = crate::stream::lab_pair(1000).unwrap();
-        lab.nodes[0]
-            .attach_tcp(peer, 0, peer_address, left, WALL + 1, 1000)
-            .unwrap();
-        lab.nodes[1]
-            .attach_tcp(own, 0, own_address, right, WALL + 1, 1000)
-            .unwrap();
-        lab.nodes[0].begin_neighbor(peer, WALL + 1, 1000).unwrap();
-        lab.pump(1000, 2000);
-        assert_eq!(
-            lab.nodes[0].neighbor_epoch(peer),
-            lab.nodes[1].neighbor_epoch(own)
-        );
-        assert!(lab.nodes[0].neighbor_epoch(peer).is_some());
-        lab.nodes[0].connect_mesh(peer).unwrap();
-        lab.pump(2025, 5000);
-        let node = &mut lab.nodes[0];
-        let epoch = node.session_epoch(peer).expect("real end-to-end session");
-        assert!(!node.mesh_paths(peer, 5000).is_empty());
-        assert!(node.stats.tcp_sent_frames > 0);
-        let packet = node
-            .sign_packet(
-                peer,
-                peer,
-                &Payload::Ack {
-                    id: [1; 16],
-                    stage: 1,
-                },
-                WALL + 5,
-                5000,
-                None,
-            )
-            .unwrap();
-        assert_eq!((packet.socket, packet.address), (0, peer_address));
-        let carrier = &mut node.tcp.get_mut(&(0, peer_address)).unwrap().carrier;
-        // Preserve existing entries; one real no-ACK control fills the original bounded carrier.
-        for _ in carrier.queued_frames()..crate::stream::MAX_QUEUE {
-            carrier.enqueue(&packet.bytes).unwrap();
-        }
-        assert_eq!(carrier.queued_frames(), crate::stream::MAX_QUEUE);
-        let before = node.resources();
-        assert_eq!(before.paths, 1);
-        assert!(before.paths < node.limits.paths);
-        let source_paths = node.source_paths.clone();
-        let pending: BTreeSet<_> = node.pending.keys().copied().collect();
-        let remaining = node.signer.remaining();
-        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
-        // A queue already known to be full, not a path-count limit or arbitrary I/O rollback.
-        let result = node.install(vec![own, peer], 60, WALL + 5, 5000);
-        assert!(
-            matches!(&result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock && error.to_string() == "STREAM_BACKPRESSURE"),
-            "{result:?}"
-        );
-        assert_eq!(
-            node.resources().paths,
-            before.paths,
-            "failed admission leaked an Installer entry"
-        );
-        assert_eq!(node.resources().labels, before.labels);
-        assert_eq!(node.source_paths, source_paths);
-        assert_eq!(
-            node.pending.keys().copied().collect::<BTreeSet<_>>(),
-            pending
-        );
-        assert_eq!(node.signer.remaining(), remaining);
-        assert_eq!(
-            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
-            sent
-        );
-        assert_eq!(node.resources().tcp_queued_frames, before.tcp_queued_frames);
-        assert_eq!(node.session_epoch(peer), Some(epoch));
-        lab.pump(5025, 6000);
-        assert_eq!(lab.nodes[0].resources().tcp_queued_frames, 0);
-        let path = lab.nodes[0]
-            .install(vec![own, peer], 60, WALL + 6, 6000)
-            .unwrap();
-        lab.pump(6025, 7000);
-        assert!(lab.nodes[0].is_active(path, 7000));
-        assert_eq!(lab.nodes[0].session_epoch(peer), Some(epoch));
     }
 
     #[test]

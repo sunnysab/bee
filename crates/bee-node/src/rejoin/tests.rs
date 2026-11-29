@@ -378,6 +378,7 @@ impl OldEntry {
 
 fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
     let mut entries = BTreeMap::new();
+    let mut files = Vec::new();
     // This fixed layout is deliberately not a recursive or general-purpose backup walker.
     for (relative, expected) in [
         (
@@ -411,24 +412,21 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
                 .collect::<BTreeSet<_>>()
         );
         let mut listing = Vec::new();
-        for name in names {
+        for name in &names {
             listing.extend_from_slice(name.as_encoded_bytes());
             listing.push(0);
         }
         entries.insert(PathBuf::from(relative), OldEntry::read(&path, &listing));
+        for name in names {
+            // The only subdirectory is fingerprinted by its own fixed listing.
+            if relative.is_empty() && name == "service" {
+                continue;
+            }
+            files.push(Path::new(relative).join(name));
+        }
     }
-    for relative in [
-        "identity",
-        "ticket",
-        "member.sequence",
-        "member.sequence.auth",
-        "member.sequence.m8-mode",
-        "m8.state",
-        "m8.state.ipam",
-        "service/m6.sequence",
-        "service/m6.state",
-    ] {
-        let path = directory.join(relative);
+    for relative in files {
+        let path = directory.join(&relative);
         let metadata = std::fs::symlink_metadata(&path).unwrap();
         assert!(metadata.is_file());
         assert_eq!(metadata.nlink(), 1);
@@ -436,7 +434,7 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
         assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
         assert_eq!(metadata.mode() & 0o7777, 0o600);
         entries.insert(
-            PathBuf::from(relative),
+            relative,
             OldEntry::read(&path, &std::fs::read(&path).unwrap()),
         );
     }
@@ -809,16 +807,9 @@ async fn published_bundle_reopens_management_and_service_without_governance_upda
     drop(node);
 }
 
-#[tokio::test]
-async fn uncertain_publication_can_reopen_complete_existing_only_state() {
-    let f = Fixture::new();
-    let (session, bundle) = f.attempt();
-    let owner = session.identity.id();
-    let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
-    let target = f.dir.join("uncertain");
-    let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
+fn publish_with_failed_final_sync(session: Session, bundle: &[u8], target: &Path) {
     assert!(matches!(
-        session.complete_with(&bundle, WALL, &target, |at, _| {
+        session.complete_with(bundle, WALL, target, |at, _| {
             if at == "published_sync" {
                 return Err(Error::Io(std::io::Error::from(
                     std::io::ErrorKind::PermissionDenied,
@@ -828,6 +819,17 @@ async fn uncertain_publication_can_reopen_complete_existing_only_state() {
         }),
         Err(Error::Invalid("REJOIN_PUBLISH_UNCERTAIN"))
     ));
+}
+
+#[tokio::test]
+async fn uncertain_publication_can_reopen_complete_existing_only_state() {
+    let f = Fixture::new();
+    let (session, bundle) = f.attempt();
+    let owner = session.identity.id();
+    let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
+    let target = f.dir.join("uncertain");
+    let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
+    publish_with_failed_final_sync(session, &bundle, &target);
     assert_eq!(
         crate::identity::load(&target.join("identity"))
             .unwrap()
@@ -867,17 +869,7 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
             let published = if publication == "complete" {
                 session.complete(&bundle, WALL, &target).unwrap()
             } else {
-                assert!(matches!(
-                    session.complete_with(&bundle, WALL, &target, |at, _| {
-                        if at == "published_sync" {
-                            return Err(Error::Io(std::io::Error::from(
-                                std::io::ErrorKind::PermissionDenied,
-                            )));
-                        }
-                        Ok(())
-                    }),
-                    Err(Error::Invalid("REJOIN_PUBLISH_UNCERTAIN"))
-                ));
+                publish_with_failed_final_sync(session, &bundle, &target);
                 existing_published(&f, &target, owner)
             };
             assert!(!published.management.initialize);

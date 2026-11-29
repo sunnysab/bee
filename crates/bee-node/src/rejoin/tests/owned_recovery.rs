@@ -117,15 +117,27 @@ impl Namespaces {
     }
 }
 
+// Serde normally treats a missing Option field as None. These wire fields must
+// be present even for a producer, which sends explicit JSON nulls.
+fn required_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
     role: Role,
     private: PathBuf,
+    #[serde(deserialize_with = "required_nullable")]
     case: Option<Case>,
     parent_ns: Namespaces,
     work_end_ns: u64,
     cleanup_end_ns: u64,
+    #[serde(deserialize_with = "required_nullable")]
     case_end_ns: Option<u64>,
 }
 impl Job {
@@ -329,31 +341,16 @@ fn job_location(path: &Path) -> io::Result<(PathBuf, Option<Case>)> {
     Ok((private, Some(case)))
 }
 
-fn decode_job(bytes: &[u8]) -> PhaseResult<Job> {
-    let value: Value = serde_json::from_slice(bytes)?;
-    let keys: BTreeSet<_> = value
-        .as_object()
-        .ok_or_else(invalid)?
-        .keys()
-        .map(String::as_str)
-        .collect();
-    if keys
-        != [
-            "role",
-            "private",
-            "case",
-            "parent_ns",
-            "work_end_ns",
-            "cleanup_end_ns",
-            "case_end_ns",
-        ]
-        .into_iter()
-        .collect()
-    {
+fn decode_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> PhaseResult<T> {
+    // Serde can also decode structs from positional arrays; the wire requires objects.
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
         return Err(invalid().into());
     }
-    // Parse the original bytes as well, so duplicate fields are not hidden by Value.
-    let job: Job = serde_json::from_slice(bytes)?;
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn decode_job(bytes: &[u8]) -> PhaseResult<Job> {
+    let job: Job = decode_object(bytes)?;
     job.validate_shape()?;
     Ok(job)
 }
@@ -465,30 +462,16 @@ fn event(
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
-    Advance,
-    Frozen,
+    // Empty struct variants enforce deny_unknown_fields, unlike unit variants.
+    Advance {},
+    Frozen {},
     Issue { case: Case },
     CaseDone { case: Case },
-    BundleReady,
-    Stop,
-}
-
-fn decode_command(bytes: &[u8]) -> PhaseResult<Command> {
-    let value: Value = serde_json::from_slice(bytes)?;
-    let object = value.as_object().ok_or_else(invalid)?;
-    let expected: &[&str] = match object.get("op").and_then(Value::as_str) {
-        Some("advance" | "frozen" | "bundle_ready" | "stop") => &["op"],
-        Some("issue" | "case_done") => &["case", "op"],
-        _ => return Err(invalid().into()),
-    };
-    let keys: BTreeSet<_> = object.keys().map(String::as_str).collect();
-    if keys != expected.iter().copied().collect() {
-        return Err(invalid().into());
-    }
-    Ok(serde_json::from_slice(bytes)?)
+    BundleReady {},
+    Stop {},
 }
 
 fn command(job: &Job) -> PhaseResult<Command> {
@@ -540,7 +523,7 @@ fn command(job: &Job) -> PhaseResult<Command> {
         }
     }
     job.check()?;
-    decode_command(&line)
+    decode_object(&line)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -818,7 +801,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         None,
         json!({"head": facts.s0_head, "service_count": 2}),
     )?;
-    if !matches!(command(job)?, Command::Advance) {
+    if !matches!(command(job)?, Command::Advance {}) {
         return Err(invalid().into());
     }
     assert_eq!(old_fingerprint(&f.dir.join("old")), s0);
@@ -859,7 +842,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         None,
         json!({"head": facts.s1_head}),
     )?;
-    if !matches!(command(job)?, Command::Frozen) {
+    if !matches!(command(job)?, Command::Frozen {}) {
         return Err(invalid().into());
     }
     assert_eq!(old_fingerprint(&f.dir.join("old")), frozen);
@@ -944,7 +927,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         assert_eq!(old_fingerprint(&f.dir.join("old")), frozen);
         event(job, clock, "case_accepted", Some(case), json!({}))?;
     }
-    if !matches!(command(job)?, Command::Stop) {
+    if !matches!(command(job)?, Command::Stop {}) {
         return Err(invalid().into());
     }
     assert_eq!(old_fingerprint(&f.dir.join("old")), frozen);
@@ -1186,7 +1169,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
         Some(case),
         json!({"request_sha256": request_hash, "new_node": new_id}),
     )?;
-    if !matches!(command(job)?, Command::BundleReady) {
+    if !matches!(command(job)?, Command::BundleReady {}) {
         return Err(invalid().into());
     }
     let root_issued = hash(&read_protected(&root_path, 17 * 1024 * 1024)?);
@@ -1317,23 +1300,50 @@ fn selfchecks() -> PhaseResult<()> {
         assert!(isolated_mapping(mapping, 0).is_err());
     }
     assert!(isolated_mapping(b"0 1000 1\n", 1000).is_err());
-    assert!(decode_command(br#"{"op":"advance"}"#).is_ok());
+    for (wire, expected) in [
+        (r#"{"op":"advance"}"#, Command::Advance {}),
+        (r#"{"op":"frozen"}"#, Command::Frozen {}),
+        (
+            r#"{"op":"issue","case":"mixed"}"#,
+            Command::Issue { case: Case::Mixed },
+        ),
+        (
+            r#"{"op":"case_done","case":"stale_s0"}"#,
+            Command::CaseDone {
+                case: Case::StaleS0,
+            },
+        ),
+        (r#"{"op":"bundle_ready"}"#, Command::BundleReady {}),
+        (r#"{"op":"stop"}"#, Command::Stop {}),
+    ] {
+        assert_eq!(decode_object::<Command>(wire.as_bytes())?, expected);
+    }
     for value in [
         r#"{"op":"advance","case":"mixed"}"#,
         r#"{"op":"issue","case":"unknown"}"#,
+        r#"{"op":"issue"}"#,
         r#"{"op":"bundle_ready","path":"other"}"#,
         r#"{"op":"stop","op":"advance"}"#,
+        r#"{"op":0}"#,
+        r#"["advance"]"#,
     ] {
-        assert!(decode_command(value.as_bytes()).is_err());
+        assert!(
+            decode_object::<Command>(value.as_bytes()).is_err(),
+            "{value}"
+        );
     }
     let job = json!({"role":"producer", "private":private, "case":null,
         "parent_ns":ns, "work_end_ns":100, "cleanup_end_ns":115, "case_end_ns":null});
-    let parsed: Job = decode_job(&serde_json::to_vec(&job)?)?;
-    parsed.validate_shape()?;
-    let mut missing = job.clone();
-    missing.as_object_mut().ok_or_else(invalid)?.remove("case");
-    assert!(decode_job(&serde_json::to_vec(&missing)?).is_err());
-    assert!(decode_job(br#"{"role":"producer","role":"producer"}"#).is_err());
+    let parse = |value: &Value| decode_job(&serde_json::to_vec(value)?);
+    parse(&job)?;
+    for key in ["case", "case_end_ns"] {
+        let mut missing = job.clone();
+        missing.as_object_mut().ok_or_else(invalid)?.remove(key);
+        assert!(parse(&missing).is_err(), "missing {key}");
+    }
+    let duplicate = format!(r#"{{"role":"producer",{}"#, &job.to_string()[1..]);
+    assert!(decode_job(duplicate.as_bytes()).is_err());
+    assert!(parse(&json!(["producer", private, null, ns, 100, 115, null])).is_err());
     for (key, value) in [
         ("role", json!("other")),
         ("case", json!("mixed")),
@@ -1343,22 +1353,15 @@ fn selfchecks() -> PhaseResult<()> {
     ] {
         let mut changed = job.clone();
         changed[key] = value;
-        assert!(match serde_json::from_value::<Job>(changed) {
-            Err(_) => true,
-            Ok(job) => job.validate_shape().is_err(),
-        });
+        assert!(parse(&changed).is_err(), "invalid {key}");
     }
     let mut case_job = job;
     case_job["role"] = json!("case");
     case_job["case"] = json!("stale_s0");
     case_job["case_end_ns"] = json!(99);
-    serde_json::from_value::<Job>(case_job.clone())?.validate_shape()?;
+    parse(&case_job)?;
     case_job["case_end_ns"] = json!(101);
-    assert!(
-        serde_json::from_value::<Job>(case_job)?
-            .validate_shape()
-            .is_err()
-    );
+    assert!(parse(&case_job).is_err());
     Ok(())
 }
 

@@ -1520,18 +1520,6 @@ mod tests {
     use crate::identity;
     use bee_core::membership::TicketClaims;
     use std::path::PathBuf;
-    #[test]
-    fn transport_names_are_lowercase_for_every_kind() {
-        use bee_core::transport::TransportKind;
-        for (kind, name) in [
-            (TransportKind::Udp4, "udp4"),
-            (TransportKind::Udp6, "udp6"),
-            (TransportKind::Tcp4, "tcp4"),
-            (TransportKind::Tcp6, "tcp6"),
-        ] {
-            assert_eq!(transport_name(kind), name);
-        }
-    }
 
     #[test]
     fn statistics_modes_are_explicit_and_feature_gated() {
@@ -1631,6 +1619,56 @@ mod tests {
         assert!(body(&json!({"body":"f"})).is_err());
         assert!(body(&json!({"body":"ab".repeat(626)})).is_err());
     }
+    // Re-sign the live UDP4 adjacency for the other transports to exercise the status
+    // JSON contract without setting up native carriers.
+    fn seed_status_links(lab: &mut crate::autonomy::tests::Lab, wall: u64, now: u64) {
+        use bee_core::{
+            topology::{Body, Record},
+            transport::TransportKind::*,
+        };
+        let [peer, local] = lab.nodes.as_mut_slice() else {
+            unreachable!("two-node status lab");
+        };
+        let enrollment = local.enrollment.as_mut().unwrap();
+        let topology = &mut enrollment.autonomy.topology;
+        for record in topology.records(wall, now) {
+            if !matches!(
+                record.body,
+                Body::Link {
+                    transport: Udp4,
+                    up: true,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let signer = if record.id() == peer.id() {
+                &peer.identity
+            } else {
+                &local.identity
+            };
+            for kind in [Udp6, Tcp4, Tcp6] {
+                let mut body = record.body.clone();
+                let Body::Link { transport, .. } = &mut body else {
+                    unreachable!("selected an up link");
+                };
+                *transport = kind;
+                let link = Record::sign(
+                    body,
+                    signer,
+                    record.network,
+                    record.sequence,
+                    wall,
+                    wall + 20,
+                )
+                .unwrap();
+                topology
+                    .insert(link, &enrollment.members, wall, now)
+                    .unwrap();
+            }
+        }
+    }
+
     #[test]
     fn status_diagnostics_report_only_real_neighbors_and_emit_nothing() {
         let mut lab = crate::autonomy::tests::Lab::new(2);
@@ -1649,6 +1687,7 @@ mod tests {
         assert_eq!(view["resources"]["hop_epochs"], json!(0));
         assert_eq!(view["resources"]["paths"], json!(0));
         lab.pump(0, 5000);
+        seed_status_links(&mut lab, 1005, 5000);
         let node = &lab.nodes[1];
         let sent = (
             node.stats.udp_sent_frames,
@@ -1661,6 +1700,15 @@ mod tests {
             node.session_count(),
         );
         let view = diagnostics(node, 5000).unwrap();
+        let topology = topology_view(node, 1005, 5000).unwrap();
+        let mut peers = [hex(&lab.nodes[0].id()), hex(&node.id())];
+        peers.sort();
+        assert_eq!(
+            topology["links"],
+            json!(["udp4", "udp6", "tcp4", "tcp6"].map(|transport| {
+                json!({"a": peers[0], "b": peers[1], "transport": transport})
+            }))
+        );
         assert_eq!(
             node.stats.udp_sent_frames, sent.0,
             "a status read must not send"

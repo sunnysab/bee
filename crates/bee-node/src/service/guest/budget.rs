@@ -786,54 +786,73 @@ mod tests {
         assert!(Ledger::open(&temp.0, NET, OWNER, false).is_err());
     }
 
-    #[test]
-    fn pre_write_failure_is_retryable_and_never_publishes() {
-        let temp = Temp::new();
-        let mut ledger = temp.open(true).unwrap();
-        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
-        let before = ledger.accounts.clone();
-        let generation = ledger.generation;
-        for fault in [Fault::Seek, Fault::WriteBefore, Fault::WritePartial(0)] {
-            ledger.fault = Some(fault);
-            assert!(matches!(
-                ledger.charge([8; 32], 0, CHUNK, 1),
-                Err(Error::Io(_))
-            ));
-            assert!(ledger.healthy());
-            assert_eq!(ledger.accounts, before);
-            assert_eq!(ledger.generation, generation);
+    #[derive(Debug, PartialEq)]
+    struct PublishedState {
+        active: usize,
+        generation: u64,
+        accounts: BTreeMap<Key, Account>,
+        retired: BTreeSet<[u8; 32]>,
+    }
+
+    impl PublishedState {
+        fn snapshot(ledger: &Ledger) -> Self {
+            Self {
+                active: ledger.active,
+                generation: ledger.generation,
+                accounts: ledger.accounts.clone(),
+                retired: ledger.retired.clone(),
+            }
         }
-        // The same reservation is accepted once the non-mutating failure clears.
-        ledger.charge([8; 32], 0, CHUNK, 1).unwrap();
-        assert!(ledger.healthy());
-        drop(ledger);
-        let ledger = temp.open(false).unwrap();
-        assert_eq!(ledger.accounts.len(), 2);
-        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
     }
 
     #[test]
-    fn read_only_descriptor_failure_is_retryable() {
-        let temp = Temp::new();
-        let mut ledger = temp.open(true).unwrap();
-        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
-        let before = ledger.accounts.clone();
-        let generation = ledger.generation;
-        // The first write fails before any byte reaches the inactive slot.
-        ledger.file.unlock().unwrap();
-        ledger.file = File::open(temp.path()).unwrap();
-        assert!(ledger.charge([8; 32], 0, CHUNK, 1).is_err());
-        assert!(ledger.healthy());
-        assert_eq!(ledger.accounts, before);
-        assert_eq!(ledger.generation, generation);
-        drop(ledger);
-        let ledger = temp.open(false).unwrap();
-        assert_eq!(ledger.accounts.len(), before.len());
-        assert_eq!(
-            ledger.accounts[&(GRANT, 0)].reserved,
-            before[&(GRANT, 0)].reserved
-        );
-        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
+    fn first_byte_failures_leave_reservation_retryable_and_unpublished() {
+        // None uses a real read-only descriptor instead of an injected persistence fault.
+        for (stage, fault) in [
+            ("seek", Some(Fault::Seek)),
+            ("before write", Some(Fault::WriteBefore)),
+            ("zero-byte partial write", Some(Fault::WritePartial(0))),
+            ("read-only descriptor", None),
+        ] {
+            let temp = Temp::new();
+            let mut ledger = temp.open(true).unwrap();
+            ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+            let before = PublishedState::snapshot(&ledger);
+            ledger.fault = fault;
+            if fault.is_none() {
+                // The first write fails before any byte reaches the inactive slot.
+                ledger.file.unlock().unwrap();
+                ledger.file = File::open(temp.path()).unwrap();
+            }
+            let reserve = |ledger: &mut Ledger| ledger.charge([8; 32], 0, CHUNK, 1);
+            let result = reserve(&mut ledger);
+            assert!(matches!(result, Err(Error::Io(_))), "{stage}: {result:?}");
+            assert!(ledger.healthy(), "{stage}");
+            assert_eq!(PublishedState::snapshot(&ledger), before, "{stage}");
+
+            if fault.is_some() {
+                // A one-shot failure allows the same reservation on the same ledger.
+                reserve(&mut ledger).unwrap_or_else(|error| panic!("{stage} retry: {error}"));
+                assert!(ledger.healthy(), "{stage} retry");
+            }
+            drop(ledger);
+            let mut ledger = temp
+                .open(false)
+                .unwrap_or_else(|error| panic!("{stage} reopen: {error}"));
+            if fault.is_some() {
+                assert_eq!(ledger.accounts.len(), 2, "{stage} reopen");
+                assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0, "{stage} reopen");
+            } else {
+                let mut expected = before;
+                expected.accounts.get_mut(&(GRANT, 0)).unwrap().credit = 0;
+                assert_eq!(
+                    PublishedState::snapshot(&ledger),
+                    expected,
+                    "{stage} reopen"
+                );
+                reserve(&mut ledger).unwrap_or_else(|error| panic!("{stage} retry: {error}"));
+            }
+        }
     }
 
     #[test]
@@ -1034,17 +1053,26 @@ mod tests {
         ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
         ledger.charge(GRANT, 1, CHUNK, 1).unwrap();
         ledger.charge(other, 0, CHUNK, 1).unwrap();
-        let generation = ledger.generation;
+        let before = PublishedState::snapshot(&ledger);
+        let generation = before.generation;
         // A non-mutating failure leaves the account, tombstone set and generation retryable.
         ledger.fault = Some(Fault::WriteBefore);
-        assert!(matches!(
-            ledger.reclaim(&BTreeSet::from([GRANT])),
-            Err(Error::Io(_))
-        ));
-        assert!(ledger.healthy());
-        assert_eq!(ledger.generation, generation);
-        assert!(!ledger.retired.contains(&[6; 32]));
-        assert!(ledger.accounts.contains_key(&(GRANT, 0)));
+        let result = ledger.reclaim(&BTreeSet::from([GRANT]));
+        assert!(
+            matches!(result, Err(Error::Io(_))),
+            "reclaim before write: {result:?}"
+        );
+        assert!(ledger.healthy(), "reclaim before write");
+        assert!(ledger.retired.is_empty(), "reclaim before write");
+        assert!(
+            ledger.accounts.contains_key(&(GRANT, 0)),
+            "reclaim before write"
+        );
+        assert_eq!(
+            PublishedState::snapshot(&ledger),
+            before,
+            "reclaim before write"
+        );
 
         ledger.reclaim(&BTreeSet::from([GRANT])).unwrap();
         assert_eq!(ledger.generation, generation + 1);
@@ -1100,82 +1128,91 @@ mod tests {
         assert_eq!(ledger.generation, 2);
     }
 
-    #[test]
-    fn partial_reservation_write_requires_recovery() {
-        let temp = Temp::new();
-        let mut ledger = temp.open(true).unwrap();
-        ledger.fault = Some(Fault::WritePartial(ACCOUNTS + 8));
-        assert!(matches!(
-            ledger.charge(GRANT, 0, CHUNK, CHUNK),
-            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
-        ));
-        assert!(!ledger.healthy());
-        drop(ledger);
-        assert!(matches!(
-            temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
-        ));
+    #[derive(Clone, Copy, Debug)]
+    enum Mutation {
+        Reserve,
+        Reclaim,
+    }
+
+    impl Mutation {
+        fn apply(self, ledger: &mut Ledger) -> Result<()> {
+            match self {
+                Self::Reserve => ledger.charge(GRANT, 0, CHUNK, CHUNK),
+                Self::Reclaim => ledger.reclaim(&BTreeSet::from([GRANT])),
+            }
+        }
     }
 
     #[test]
-    fn partial_reclamation_requires_recovery_and_cannot_readmit_the_grant() {
-        let temp = Temp::new();
-        let mut ledger = temp.open(true).unwrap();
-        ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
-        ledger.fault = Some(Fault::WritePartial(ACCOUNTS + 8));
-        assert!(matches!(
-            ledger.reclaim(&BTreeSet::from([GRANT])),
-            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
-        ));
-        assert!(!ledger.healthy());
-        drop(ledger);
-        assert!(matches!(
-            temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
-        ));
-    }
-
-    #[test]
-    fn failed_sync_after_reclamation_reopens_with_the_tombstone() {
-        let temp = Temp::new();
-        let mut ledger = temp.open(true).unwrap();
-        ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
-        let generation = ledger.generation;
-        ledger.fault = Some(Fault::Sync);
-        assert!(matches!(
-            ledger.reclaim(&BTreeSet::from([GRANT])),
-            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
-        ));
-        drop(ledger);
-        // The complete newer slot is unambiguous and keeps the durable tombstone.
-        let mut ledger = temp.open(false).unwrap();
-        assert_eq!(ledger.generation, generation + 1);
-        assert!(ledger.retired.contains(&GRANT));
-        assert!(!ledger.accounts.contains_key(&(GRANT, 0)));
-        assert!(matches!(
-            ledger.charge(GRANT, 0, CHUNK, 1),
-            Err(Error::Invalid("GUEST_BUDGET_RETIRED"))
-        ));
-    }
-
-    #[test]
-    fn failed_sync_after_reservation_reopens_without_ram_credit() {
-        let temp = Temp::new();
-        let mut ledger = temp.open(true).unwrap();
-        ledger.fault = Some(Fault::Sync);
-        assert!(matches!(
-            ledger.charge(GRANT, 0, CHUNK, CHUNK),
-            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
-        ));
-        drop(ledger);
-        let mut ledger = temp.open(false).unwrap();
-        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK);
-        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
-        // The unspent reservation is burned, never restored as reusable RAM credit.
-        assert!(matches!(
-            ledger.charge(GRANT, 0, CHUNK, 1),
-            Err(Error::Invalid("GUEST_BUDGET_EXHAUSTED"))
-        ));
+    fn ambiguous_persistence_fails_closed_until_locked_reopen() {
+        for mutation in [Mutation::Reserve, Mutation::Reclaim] {
+            for (fault, complete_slot) in [
+                (Fault::WritePartial(ACCOUNTS + 8), false),
+                (Fault::Sync, true),
+            ] {
+                let stage = format!("{mutation:?} at {fault:?}");
+                let temp = Temp::new();
+                let mut ledger = temp.open(true).unwrap();
+                if matches!(mutation, Mutation::Reclaim) {
+                    ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
+                }
+                let before = PublishedState::snapshot(&ledger);
+                ledger.fault = Some(fault);
+                let result = mutation.apply(&mut ledger);
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+                    ),
+                    "{stage}: {result:?}"
+                );
+                assert!(!ledger.healthy(), "{stage}");
+                assert_eq!(PublishedState::snapshot(&ledger), before, "{stage}");
+                // Even a charge that could have used the old RAM credit must fail closed.
+                for (operation, result) in [
+                    ("charge", ledger.charge(GRANT, 0, CHUNK, 1)),
+                    ("reclaim", ledger.reclaim(&BTreeSet::from([GRANT]))),
+                ] {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+                        ),
+                        "{stage} retry {operation}: {result:?}"
+                    );
+                }
+                drop(ledger);
+                let reopened = temp.open(false);
+                if !complete_slot {
+                    match reopened {
+                        Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED")) => {}
+                        Err(error) => panic!("{stage}: torn slot misclassified: {error}"),
+                        Ok(_) => panic!("{stage}: torn slot accepted"),
+                    }
+                    continue;
+                }
+                // A complete newer slot is unambiguous: recover disk state, never RAM credit.
+                let mut ledger = reopened.unwrap_or_else(|error| panic!("{stage} reopen: {error}"));
+                assert_eq!(ledger.generation, before.generation + 1, "{stage} reopen");
+                let expected = match mutation {
+                    Mutation::Reserve => {
+                        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK, "{stage}");
+                        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0, "{stage}");
+                        "GUEST_BUDGET_EXHAUSTED"
+                    }
+                    Mutation::Reclaim => {
+                        assert!(ledger.retired.contains(&GRANT), "{stage}");
+                        assert!(!ledger.accounts.contains_key(&(GRANT, 0)), "{stage}");
+                        "GUEST_BUDGET_RETIRED"
+                    }
+                };
+                let result = ledger.charge(GRANT, 0, CHUNK, 1);
+                assert!(
+                    matches!(result, Err(Error::Invalid(reason)) if reason == expected),
+                    "{stage} reopened charge: {result:?}"
+                );
+            }
+        }
     }
 
     #[test]

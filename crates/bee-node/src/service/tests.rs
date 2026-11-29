@@ -59,6 +59,52 @@ fn saturation_record(
     .unwrap()
 }
 
+#[track_caller]
+fn pump_until(
+    lab: &mut Lab,
+    start: u64,
+    end: u64,
+    waiting_for: &str,
+    mut observed: impl FnMut(&mut Lab, u64, u64) -> bool,
+) -> u64 {
+    // Use the lab's normal socket polling and disk completions at each simulated tick.
+    for now in (start..=end).step_by(25) {
+        lab.pump(now, now);
+        if observed(lab, WALL + now / 1000, now) {
+            return now;
+        }
+    }
+    panic!("timed out at {end}ms waiting for {waiting_for}");
+}
+
+#[track_caller]
+fn publish_definition_and_wait(
+    lab: &mut Lab,
+    definition: bee_core::service::registry::Definition,
+) -> ([u8; 32], u64) {
+    let service = definition.service;
+    let id = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(definition, WALL + 600, WALL + 2, 2000))
+        .unwrap();
+    let now = pump_until(
+        lab,
+        2000,
+        2500,
+        "service definition on every member",
+        |lab, wall, now| {
+            lab.nodes.iter_mut().all(|node| {
+                let plane = node.service_plane.as_mut().unwrap();
+                let members = &node.enrollment.as_ref().unwrap().members;
+                plane
+                    .registry
+                    .definition(&service, members, wall, now)
+                    .is_some_and(|(head, _)| head == id)
+            })
+        },
+    );
+    (id, now)
+}
+
 fn reopen_service(node: &mut Node, dir: &Path, wall: u64, now: u64) {
     crate::runtime::handle()
         .block_on(node.shutdown_service())
@@ -273,10 +319,16 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
             2000,
         ))
         .unwrap();
-    lab.pump(2000, 3000);
-    assert_eq!(
-        lab.nodes[1].service_policy(key(), WALL + 3, 3000).unwrap(),
-        Decision::Allow(allow)
+    let now = pump_until(
+        &mut lab,
+        2000,
+        3000,
+        "remote policy allow",
+        |lab, wall, now| {
+            lab.nodes[1]
+                .service_policy(key(), wall, now)
+                .is_ok_and(|decision| decision == Decision::Allow(allow))
+        },
     );
     let deny = crate::runtime::handle()
         .block_on(lab.nodes[1].publish_policy(
@@ -286,19 +338,26 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
                 parents: vec![allow],
             },
             u64::MAX,
-            WALL + 3,
-            3000,
+            WALL + now / 1000,
+            now,
         ))
         .unwrap();
-    lab.pump(3000, 4000);
+    let now = pump_until(
+        &mut lab,
+        now,
+        4000,
+        "revocation frontier on both members",
+        |lab, wall, now| {
+            lab.nodes.iter_mut().all(|node| {
+                node.policy_frontier(key(), wall, now)
+                    .is_ok_and(|frontier| frontier == [deny])
+            })
+        },
+    );
     for n in &mut lab.nodes {
         assert_eq!(
-            n.service_policy(key(), WALL + 4, 4000).unwrap(),
+            n.service_policy(key(), WALL + now / 1000, now).unwrap(),
             Decision::Denied
-        );
-        assert_eq!(
-            n.policy_frontier(key(), WALL + 4, 4000).unwrap(),
-            vec![deny]
         );
         assert!(n.service_resources().unwrap().sent > 0);
     }
@@ -372,22 +431,12 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
         .record
         .claims
         .sequence;
-    crate::runtime::handle()
-        .block_on(lab.nodes[0].shutdown_service())
-        .unwrap();
-    drop(lab.nodes[0].service_plane.take());
-    let e = lab.nodes[0].enrollment.as_ref().unwrap();
-    let reopened = Plane::open(
+    reopen_service(
+        &mut lab.nodes[0],
         &lab.dir.join("service-0"),
-        &e.members,
-        lab.nodes[0].id(),
-        e.roots.clone(),
-        false,
         WALL + 2,
         2000,
-    )
-    .unwrap();
-    lab.nodes[0].service_plane = Some(reopened);
+    );
     assert_eq!(
         lab.nodes[0].service_policy(key(), WALL + 2, 2000).unwrap(),
         Decision::Denied
@@ -914,22 +963,12 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
     for node in &mut lab.nodes {
         assert!(node.guest_capability(id, 0, WALL + 4, 4500).is_err());
     }
-    crate::runtime::handle()
-        .block_on(lab.nodes[1].shutdown_service())
-        .unwrap();
-    drop(lab.nodes[1].service_plane.take());
-    let e = lab.nodes[1].enrollment.as_ref().unwrap();
-    let fresh = Plane::open(
+    reopen_service(
+        &mut lab.nodes[1],
         &lab.dir.join("service-1"),
-        &e.members,
-        lab.nodes[1].id(),
-        e.roots.clone(),
-        false,
         WALL + 4,
         4500,
-    )
-    .unwrap();
-    lab.nodes[1].service_plane = Some(fresh);
+    );
     assert!(
         lab.nodes[1]
             .guest_capability(id, 0, WALL + 4, 4500)
@@ -1428,21 +1467,16 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
         },
     ];
     delegates.sort();
-    let definition = crate::runtime::handle()
-        .block_on(lab.nodes[0].publish_service_definition(
-            Definition {
-                service,
-                namespace,
-                virtual_port: 443,
-                delegates,
-            },
-            WALL + 600,
-            WALL + 2,
-            2000,
-        ))
-        .unwrap();
-    lab.pump(2000, 2500);
-    for (i, node) in lab.nodes.iter_mut().enumerate().take(3).skip(1) {
+    let (definition, now) = publish_definition_and_wait(
+        &mut lab,
+        Definition {
+            service,
+            namespace,
+            virtual_port: 443,
+            delegates,
+        },
+    );
+    for (i, node) in lab.nodes.iter_mut().enumerate().skip(1) {
         let target = node.id();
         crate::runtime::handle()
             .block_on(node.publish_service_instance(
@@ -1455,11 +1489,11 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
                     weight: 1,
                 },
                 WALL + 2,
-                2500,
+                now,
             ))
             .unwrap();
     }
-    lab.pump(2500, 5000);
+    lab.pump(now, 5000);
     for node in &mut lab.nodes {
         assert_eq!(
             node.service_candidates(service, WALL + 5, 5000)
@@ -1504,22 +1538,12 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
             2
         );
     }
-    crate::runtime::handle()
-        .block_on(lab.nodes[0].shutdown_service())
-        .unwrap();
-    drop(lab.nodes[0].service_plane.take());
-    let e = lab.nodes[0].enrollment.as_ref().unwrap();
-    let plane = Plane::open(
+    reopen_service(
+        &mut lab.nodes[0],
         &lab.dir.join("service-1"),
-        &e.members,
-        lab.nodes[0].id(),
-        e.roots.clone(),
-        false,
         WALL + 45,
         45_000,
-    )
-    .unwrap();
-    lab.nodes[0].service_plane = Some(plane);
+    );
     assert_eq!(
         lab.nodes[0]
             .service_candidates(service, WALL + 45, 45_000)
@@ -1545,23 +1569,18 @@ fn owner_withdrawal_stops_backend_auto_renew_instead_of_resurrecting_it() {
     let namespace = [0x63; 16];
     let service = service_id(network, &lab.nodes[0].identity.public(), &namespace);
     let target = lab.nodes[1].id();
-    let definition = crate::runtime::handle()
-        .block_on(lab.nodes[0].publish_service_definition(
-            Definition {
-                service,
-                namespace,
-                virtual_port: 443,
-                delegates: vec![Delegate {
-                    node: target,
-                    port: 8080,
-                }],
-            },
-            WALL + 600,
-            WALL + 2,
-            2000,
-        ))
-        .unwrap();
-    lab.pump(2000, 2500);
+    let (definition, now) = publish_definition_and_wait(
+        &mut lab,
+        Definition {
+            service,
+            namespace,
+            virtual_port: 443,
+            delegates: vec![Delegate {
+                node: target,
+                port: 8080,
+            }],
+        },
+    );
     let instance = crate::runtime::handle()
         .block_on(lab.nodes[1].publish_service_instance(
             Instance {
@@ -1573,10 +1592,10 @@ fn owner_withdrawal_stops_backend_auto_renew_instead_of_resurrecting_it() {
                 weight: 1,
             },
             WALL + 2,
-            2500,
+            now,
         ))
         .unwrap();
-    lab.pump(2500, 3500);
+    lab.pump(now, 3500);
     crate::runtime::handle()
         .block_on(lab.nodes[0].withdraw_service_object(5, instance, WALL + 3, 3500))
         .unwrap();
@@ -1609,23 +1628,18 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
         &namespace,
     );
     let target = lab.nodes[1].id();
-    let definition = crate::runtime::handle()
-        .block_on(lab.nodes[0].publish_service_definition(
-            Definition {
-                service,
-                namespace,
-                virtual_port: 443,
-                delegates: vec![Delegate {
-                    node: target,
-                    port: 8080,
-                }],
-            },
-            WALL + 600,
-            WALL + 2,
-            2000,
-        ))
-        .unwrap();
-    lab.pump(2000, 2500);
+    let (definition, now) = publish_definition_and_wait(
+        &mut lab,
+        Definition {
+            service,
+            namespace,
+            virtual_port: 443,
+            delegates: vec![Delegate {
+                node: target,
+                port: 8080,
+            }],
+        },
+    );
     crate::runtime::handle()
         .block_on(lab.nodes[1].publish_service_instance(
             Instance {
@@ -1637,10 +1651,10 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
                 weight: 1,
             },
             WALL + 2,
-            2500,
+            now,
         ))
         .unwrap();
-    lab.pump(2500, 3500);
+    lab.pump(now, 3500);
     let owner = lab.nodes[0].id();
     crate::runtime::handle()
         .block_on(lab.nodes[0].publish_service_definition(
@@ -1708,29 +1722,24 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         &lab.nodes[0].identity.public(),
         &namespace,
     );
-    let definition = crate::runtime::handle()
-        .block_on(lab.nodes[0].publish_service_definition(
-            Definition {
-                service,
-                namespace,
-                virtual_port: 8443,
-                delegates: vec![
-                    Delegate {
-                        node: target,
-                        port: 8080,
-                    },
-                    Delegate {
-                        node: target,
-                        port: 8081,
-                    },
-                ],
-            },
-            WALL + 600,
-            WALL + 2,
-            2000,
-        ))
-        .unwrap();
-    lab.pump(2000, 2500);
+    let (definition, now) = publish_definition_and_wait(
+        &mut lab,
+        Definition {
+            service,
+            namespace,
+            virtual_port: 8443,
+            delegates: vec![
+                Delegate {
+                    node: target,
+                    port: 8080,
+                },
+                Delegate {
+                    node: target,
+                    port: 8081,
+                },
+            ],
+        },
+    );
     crate::runtime::handle()
         .block_on(lab.nodes[2].publish_service_instance(
             Instance {
@@ -1742,10 +1751,10 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
                 weight: 1,
             },
             WALL + 2,
-            2500,
+            now,
         ))
         .unwrap();
-    lab.pump(2500, 3000);
+    lab.pump(now, 3000);
     assert!(
         lab.nodes[2]
             .service_tcp_allowed(source, 8080, WALL + 3, 3000)
@@ -1896,23 +1905,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             .unwrap()
     );
     let node = &mut lab.nodes[2];
-    crate::runtime::handle()
-        .block_on(node.shutdown_service())
-        .unwrap();
-    drop(node.service_plane.take());
-    let enrollment = node.enrollment.as_ref().unwrap();
-    node.service_plane = Some(
-        Plane::open(
-            &lab.dir.join("service-rx-2"),
-            &enrollment.members,
-            node.id(),
-            enrollment.roots.clone(),
-            false,
-            WALL + 41,
-            41_000,
-        )
-        .unwrap(),
-    );
+    reopen_service(node, &lab.dir.join("service-rx-2"), WALL + 41, 41_000);
     assert!(
         !node
             .service_tcp_allowed(source, 8080, WALL + 41, 41_000)
@@ -2073,23 +2066,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             .is_err()
     );
     let node = &mut lab.nodes[1];
-    crate::runtime::handle()
-        .block_on(node.shutdown_service())
-        .unwrap();
-    drop(node.service_plane.take());
-    let e = node.enrollment.as_ref().unwrap();
-    node.service_plane = Some(
-        Plane::open(
-            &lab.dir.join("service-exposure-1"),
-            &e.members,
-            node.id(),
-            e.roots.clone(),
-            false,
-            WALL + 5,
-            5000,
-        )
-        .unwrap(),
-    );
+    reopen_service(node, &lab.dir.join("service-exposure-1"), WALL + 5, 5000);
     assert!(node.exposure_plan(lease.id, WALL + 5, 5000).is_err());
     lease.id = [0x62; 16];
     crate::runtime::handle()
