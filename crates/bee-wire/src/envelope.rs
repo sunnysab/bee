@@ -19,7 +19,7 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn encode(&self) -> Result<[u8; HEADER_LEN], WireError> {
+    fn validate(&self) -> Result<(), WireError> {
         if !(1..=0x15).contains(&self.message_type)
             || !(1..=8).contains(&self.hop_limit)
             || (self.body_len as usize) < BODY_MIN
@@ -27,6 +27,11 @@ impl Header {
         {
             return Err(WireError::Invalid);
         }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<[u8; HEADER_LEN], WireError> {
+        self.validate()?;
         let mut bytes = [0; HEADER_LEN];
         bytes[..4].copy_from_slice(b"MCTL");
         bytes[4..7].copy_from_slice(&[1, self.message_type, self.hop_limit]);
@@ -67,7 +72,7 @@ impl<'a> SignedFrame<'a> {
             body_len: u16::from_be_bytes([frame[7], frame[8]]),
             message_id: frame[9..25].try_into().expect("checked header length"),
         };
-        header.encode()?;
+        header.validate()?;
         if frame.len() != HEADER_LEN + header.body_len as usize {
             return Err(WireError::Invalid);
         }

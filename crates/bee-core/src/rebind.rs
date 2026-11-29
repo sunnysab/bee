@@ -149,8 +149,8 @@ fn deadline_error(entry: &Entry, now: u64) -> Option<Error> {
 /// peer; entries are never silently evicted because that would forget the generation watermark.
 struct Seat {
     transport: TransportPathId,
-    /// High-water mark of committed transport generations on this socket. No per-generation table
-    /// exists: older and repeated generations are rejected by comparison alone.
+    /// Nonzero high-water mark of committed transport generations on this socket. `observe`
+    /// rejects zero, and `commit` only accepts an ACK matching the stored challenge.
     generation: u64,
     /// Hop epoch of the committed transport. Stored here so retiring an epoch still clears an
     /// Active selection after its pending candidate has been reaped.
@@ -572,21 +572,21 @@ impl Rebindings {
                 return Err(Error::Invalid("REBIND_SEAT_CAPACITY"));
             }
         }
-        let seat = self.seats.entry(key).or_insert(Seat {
-            transport: ack.transport,
-            generation: 0,
-            hop_epoch,
-            cooldown_until: 0,
-            active: false,
-            candidate,
-        });
-        let previous = seat.active.then_some(seat.transport);
-        seat.transport = ack.transport;
-        seat.generation = ack.generation;
-        seat.hop_epoch = hop_epoch;
-        seat.cooldown_until = now.saturating_add(cooldown);
-        seat.active = true;
-        seat.candidate = candidate;
+        let previous = self
+            .seats
+            .insert(
+                key,
+                Seat {
+                    transport: ack.transport,
+                    generation: ack.generation,
+                    hop_epoch,
+                    cooldown_until: now.saturating_add(cooldown),
+                    active: true,
+                    candidate,
+                },
+            )
+            .filter(|seat| seat.active)
+            .map(|seat| seat.transport);
         Ok(Committed {
             transport: ack.transport,
             previous,
@@ -594,30 +594,15 @@ impl Rebindings {
         })
     }
 
-    /// Drops candidates once either their candidate or challenge deadline has passed, and idle
-    /// socket records. A selection, its cooldown, its Hop epoch
-    /// and its generation watermark outlive the pending record, so the caller keeps serving the
-    /// Active transport and a replayed ACK stays dead. Selections are never evicted: they are
-    /// bounded by `max_seats()` and refuse new sockets instead of forgetting a watermark.
+    /// Drops candidates once either deadline has passed. Every seat has a committed generation
+    /// watermark, so expiry preserves seats (including inactive ones) and their cooldown and
+    /// Hop epoch. Only `forget_peer` can reclaim those records.
     pub fn expire(&mut self, now: u64) -> usize {
         let before = self.candidates.len();
         self.reap_unpermitted();
         self.candidates
             .retain(|_, entry| now < entry.usable_until());
-        let removed = before - self.candidates.len();
-        // Keep only the ancillary records that still carry state worth remembering.
-        let live: BTreeSet<PeerKey> = self
-            .candidates
-            .values()
-            .map(|entry| peer_key(&entry.candidate))
-            .collect();
-        self.seats.retain(|(network, peer, _), seat| {
-            seat.active
-                || seat.generation > 0
-                || seat.cooldown_until > now
-                || live.contains(&(*network, *peer))
-        });
-        removed
+        before - self.candidates.len()
     }
 
     /// Revocation or neighbour failure. The generation watermark of the live socket records
