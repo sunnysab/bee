@@ -1397,26 +1397,14 @@ impl Node {
                     .members
                     .get(peer, wall, now)
                     .is_ok_and(|claims| claims.data);
+            let waiting_for_initiator = self.id() > *peer
+                && now < state.autonomy.dial_after.get(peer).copied().unwrap_or(0)
+                && !state.autonomy.bootstrap.contains(peer);
+            // Filter before Directory charges an attempt. The lower ID dials first
+            // to avoid simultaneous Noise handshakes; bootstrap has no such wait.
             endpoint_only
                 || self.check_member_lease(*peer, now, false).is_err()
-                || (self.id() > *peer
-                    && now
-                        < self
-                            .enrollment
-                            .as_ref()
-                            .expect("enabled")
-                            .autonomy
-                            .dial_after
-                            .get(peer)
-                            .copied()
-                            .unwrap_or(0)
-                    && !self
-                        .enrollment
-                        .as_ref()
-                        .expect("enabled")
-                        .autonomy
-                        .bootstrap
-                        .contains(peer))
+                || waiting_for_initiator
         }));
         excluded.extend(
             self.handshakes
@@ -1459,29 +1447,6 @@ impl Node {
                     continue;
                 }
                 Ok(false) => {}
-            }
-            // Both ends may know the hints; deterministic initiator avoids simultaneous Noise races.
-            let bootstrap = self
-                .enrollment
-                .as_ref()
-                .expect("present")
-                .autonomy
-                .bootstrap
-                .contains(&peer);
-            if !bootstrap
-                && self.id() > peer
-                && now
-                    < self
-                        .enrollment
-                        .as_ref()
-                        .expect("enabled")
-                        .autonomy
-                        .dial_after
-                        .get(&peer)
-                        .copied()
-                        .unwrap_or(0)
-            {
-                continue;
             }
             #[cfg(all(target_os = "linux", feature = "connectivity"))]
             if !self.peer_address_permitted(peer, address) {
@@ -2338,6 +2303,31 @@ pub(crate) mod tests {
                 node.publish_record(body, wall, now).unwrap();
                 assert!(!node.wait_for_native_punch_offer(wall, now));
             },
+        );
+    }
+
+    #[test]
+    fn deferred_initiator_can_dial_at_deadline_without_spending_an_early_attempt() {
+        let mut identities = [Identity::generate().unwrap(), Identity::generate().unwrap()];
+        identities.sort_by_key(Identity::id);
+        let mut lab =
+            Lab::with_identities_and_bindings(identities, true, Limits::default(), |_| {
+                vec!["127.0.0.1:0".parse().unwrap()]
+            });
+        let peer = lab.nodes[0].id();
+        let node = &mut lab.nodes[1];
+        assert!(node.id() > peer);
+        let state = &mut node.enrollment.as_mut().unwrap().autonomy;
+        assert!(state.bootstrap.remove(&peer));
+        state.dial_after.insert(peer, 1_000);
+
+        node.discover_peers(WALL, 999).unwrap();
+        assert!(node.handshakes.is_empty());
+        node.discover_peers(WALL + 1, 1_000).unwrap();
+        assert!(
+            node.handshakes
+                .values()
+                .any(|h| h.peer == peer && h.initiator)
         );
     }
 

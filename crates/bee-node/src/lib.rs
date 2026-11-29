@@ -205,13 +205,21 @@ impl Bucket {
             remainder: 0,
         }
     }
-    fn can_take(&mut self, n: usize, now: u64) -> bool {
+    fn refilled(&self, now: u64) -> (u64, u64) {
         let credit = now
             .saturating_sub(self.last)
             .saturating_mul(self.rate)
             .saturating_add(self.remainder);
-        self.tokens = self.capacity.min(self.tokens.saturating_add(credit / 1000));
-        self.remainder = credit % 1000;
+        (
+            self.capacity.min(self.tokens.saturating_add(credit / 1000)),
+            credit % 1000,
+        )
+    }
+    fn has_credit(&self, n: usize, now: u64) -> bool {
+        n as u64 <= self.refilled(now).0
+    }
+    fn can_take(&mut self, n: usize, now: u64) -> bool {
+        (self.tokens, self.remainder) = self.refilled(now);
         self.last = self.last.max(now);
         n as u64 <= self.tokens
     }

@@ -831,23 +831,23 @@ impl Admission {
                 if !self.prefixes.contains_key(&prefix) && self.prefixes.len() >= MAX_PREFIXES {
                     continue;
                 }
-                // Take the global rate token before creating a prefix, so a refused budget does
-                // not leave an empty slot behind.
-                if !self.budget.take(1, now) {
+                // A saturated prefix must not spend global credit, and a saturated global
+                // bucket must not allocate a prefix slot or spend local credit.
+                if self
+                    .prefixes
+                    .get(&prefix)
+                    .is_some_and(|entry| !entry.bucket.has_credit(1, now))
+                    || !self.budget.has_credit(1, now)
+                {
                     continue;
                 }
-                let admitted = self
+                self.budget.take(1, now);
+                let entry = self
                     .prefixes
                     .entry(prefix)
-                    .or_insert_with(|| Prefix::new(now))
-                    .bucket
-                    .take(1, now);
-                if !admitted {
-                    continue;
-                }
-                if let Some(entry) = self.prefixes.get_mut(&prefix) {
-                    entry.touch(now);
-                }
+                    .or_insert_with(|| Prefix::new(now));
+                entry.bucket.take(1, now);
+                entry.touch(now);
                 let entry = self.attempts.entry(key).or_default();
                 entry.count += 1;
                 entry.touch(now);
@@ -3999,6 +3999,56 @@ mod wait_tests {
         assert!(worker.close());
         assert!(lock(&worker.backend).is_none());
         assert!(!worker.backend_fatal());
+    }
+
+    #[test]
+    fn exhausted_discovery_prefix_preserves_global_credit_for_another_prefix() {
+        let mut admission = Admission::new();
+        let mut batch = Snapshot {
+            sequence: 1,
+            generation: 1,
+            ..Snapshot::default()
+        };
+        for i in 1..=u8::try_from(PREFIX_LIMIT).unwrap() {
+            let seed = [i; 32];
+            let address = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, i), 4000);
+            batch.hints = vec![address];
+            assert_eq!(admission.poll(&batch, &[seed], 1, 0), vec![(seed, address)]);
+        }
+        let seed = [99; 32];
+        batch.hints = vec!["192.0.2.99:4000".parse().unwrap()];
+        for _ in 0..ATTEMPTS_BURST {
+            assert!(admission.poll(&batch, &[seed], 1, 1).is_empty());
+        }
+        assert_eq!(admission.attempts.len(), PREFIX_LIMIT as usize);
+        assert_eq!(admission.prefixes[&[192, 0, 2]].last, 0);
+
+        let other = "192.0.3.1:4000".parse().unwrap();
+        batch.hints.push(other);
+        assert_eq!(admission.poll(&batch, &[seed], 1, 1), vec![(seed, other)]);
+    }
+
+    #[test]
+    fn exhausted_global_discovery_budget_does_not_charge_or_create_prefixes() {
+        let mut admission = Admission::new();
+        assert!(admission.budget.take(ATTEMPTS_BURST as usize, 0));
+        let existing: SocketAddrV4 = "192.0.2.1:4000".parse().unwrap();
+        let other = "192.0.3.1:4000".parse().unwrap();
+        let prefix = prefix_of(existing);
+        admission.prefixes.insert(prefix, Prefix::new(0));
+        let batch = Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![existing, other],
+            ..Snapshot::default()
+        };
+        assert!(admission.poll(&batch, &[[7; 32]], 1, 1).is_empty());
+        assert!(admission.attempts.is_empty());
+        assert_eq!(admission.prefixes.len(), 1);
+        let entry = &admission.prefixes[&prefix];
+        assert_eq!(entry.last, 0);
+        assert_eq!(entry.bucket.last, 0);
+        assert!(entry.bucket.has_credit(PREFIX_LIMIT as usize, 1));
     }
 
     #[test]

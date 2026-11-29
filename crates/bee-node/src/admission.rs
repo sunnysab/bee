@@ -203,9 +203,6 @@ impl Admission {
     /// Budget only an actual unverified response, never ordinary ingress. A global
     /// credit is required even to add a source or prefix to the retry tables.
     pub(crate) fn retry(&mut self, ip: IpAddr, now: u64, limits: &Limits) -> Result<()> {
-        if !self.retries.take(1, now) {
-            return Err(Error::Invalid("RETRY_RATE_LIMITED"));
-        }
         let ip = ip.to_canonical();
         let prefix = prefix(ip);
         if (!self.sources.contains_key(&ip) && self.sources.len() >= limits.ip_entries)
@@ -214,6 +211,23 @@ impl Admission {
         {
             return Err(Error::Invalid("RETRY_RATE_LIMITED"));
         }
+        // Count locally before spending anything or allocating either table entry.
+        let source_has_credit = self
+            .sources
+            .get(&ip)
+            .map_or(limits.source_retries.burst > 0, |source| {
+                source.bucket.has_credit(1, now)
+            });
+        let prefix_has_credit = self
+            .prefixes
+            .get(&prefix)
+            .map_or(limits.prefix_retries.burst > 0, |network| {
+                network.bucket.has_credit(1, now)
+            });
+        if !source_has_credit || !prefix_has_credit || !self.retries.has_credit(1, now) {
+            return Err(Error::Invalid("RETRY_RATE_LIMITED"));
+        }
+        self.retries.take(1, now);
         let source = self
             .sources
             .entry(ip)
@@ -223,9 +237,7 @@ impl Admission {
             .entry(prefix)
             .or_insert_with(|| RetrySource::new(limits.prefix_retries, now));
         for budget in [source, network] {
-            if !budget.bucket.take(1, now) {
-                return Err(Error::Invalid("RETRY_RATE_LIMITED"));
-            }
+            budget.bucket.take(1, now);
             budget.expires = budget.expires.max(now.saturating_add(budget.retention_ms));
         }
         Ok(())
@@ -302,6 +314,66 @@ mod tests {
         assert_eq!(gate.entries(), (0, 0));
         gate.retry("2001:db8::1".parse().unwrap(), 1_000, &limits)
             .unwrap();
+    }
+
+    #[test]
+    fn retry_local_limits_do_not_spend_other_budgets_or_allocate_entries() {
+        let limits = Limits {
+            retries: rate(3),
+            source_retries: rate(1),
+            prefix_retries: rate(2),
+            ..Limits::default()
+        };
+        let mut gate = Admission::new(&limits);
+        let mut retry = |ip: &str| gate.retry(ip.parse().unwrap(), 0, &limits);
+        retry("192.0.2.1").unwrap();
+        assert!(retry("::ffff:192.0.2.1").is_err());
+        retry("192.0.2.2").unwrap();
+        assert!(retry("192.0.2.3").is_err());
+        retry("192.0.3.1").unwrap();
+        assert!(retry("192.0.4.1").is_err());
+        // Neither prefix exhaustion nor global exhaustion allocated the refused source.
+        assert_eq!(gate.entries(), (3, 2));
+    }
+
+    #[test]
+    fn retry_prefix_denial_does_not_charge_or_refresh_an_existing_source() {
+        let limits = Limits {
+            retries: rate(2),
+            source_retries: rate(2),
+            prefix_retries: rate(1),
+            ..Limits::default()
+        };
+        let mut gate = Admission::new(&limits);
+        let ip = "192.0.2.1".parse().unwrap();
+        gate.retry(ip, 0, &limits).unwrap();
+        assert!(gate.retry(ip, 1, &limits).is_err());
+        let source = &gate.sources[&ip];
+        assert!(source.bucket.has_credit(1, 1));
+        assert_eq!(source.bucket.last, 0);
+        assert_eq!(gate.retries.last, 0);
+        gate.prune(1_000);
+        assert_eq!(gate.entries(), (0, 0));
+    }
+
+    #[test]
+    fn retry_full_tables_preserve_global_credit_for_admissible_requests() {
+        for (ip_entries, prefix_entries, allowed) in [(1, 2, "192.0.2.1"), (2, 1, "192.0.2.2")] {
+            let limits = Limits {
+                ip_entries,
+                prefix_entries,
+                retries: rate(2),
+                source_retries: rate(2),
+                prefix_retries: rate(2),
+                ..Limits::default()
+            };
+            let mut gate = Admission::new(&limits);
+            let mut retry = |ip: &str| gate.retry(ip.parse().unwrap(), 0, &limits);
+            retry("192.0.2.1").unwrap();
+            assert!(retry("192.0.3.1").is_err());
+            retry(allowed).unwrap();
+            assert_eq!(gate.entries(), (ip_entries, 1));
+        }
     }
 
     #[test]
