@@ -24,15 +24,6 @@ proptest! {
         prop_assert_eq!(DataHeader::decode(&frame), Ok(header));
     }
 
-    /// encode_prefix is the exact inverse of decode for all accepted headers.
-    #[test]
-    fn encode_matches_decode(ttl in 1u8..=u8::MAX, label in 1u16..=u16::MAX, counter: u64) {
-        let header = DataHeader { ttl, label, counter };
-        let mut frame = header.encode_prefix().unwrap().to_vec();
-        frame.extend([0u8; 16]);
-        prop_assert_eq!(DataHeader::decode(&frame), Ok(header));
-    }
-
     /// Every length in [MIN_LEN, u16::MAX] is accepted with a well-formed header.
     #[test]
     fn accepted_length_range(len in MIN_LEN..=u16::MAX as usize) {

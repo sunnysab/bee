@@ -731,11 +731,20 @@ mod envelope_vectors {
 mod binding_signature_tests {
     use super::*;
 
-    #[test]
-    fn changing_signed_session_mode_invalidates_signature() {
+    fn assert_signed_mutation_rejected(payload: Payload, mutate: impl FnOnce(&mut [u8])) {
         let signer = Identity::generate().unwrap();
         let mut trust = Trust::new([1; 32]);
         trust.add(signer.public(), true, true);
+        let mut frame = ControlSender::default()
+            .encode(&signer, trust.network, [2; 32], &payload, 100)
+            .unwrap();
+        assert!(Envelope::decode(&frame, &trust, 100).is_ok());
+        mutate(&mut frame);
+        assert!(Envelope::decode(&frame, &trust, 100).is_err());
+    }
+
+    #[test]
+    fn changing_signed_session_mode_invalidates_signature() {
         let payload = Payload::Signal {
             ticket: None,
             mode: SessionMode::EndToEnd,
@@ -744,19 +753,14 @@ mod binding_signature_tests {
             cookie: [0; 16],
             noise: vec![1; 32],
         };
-        let mut frame = ControlSender::default()
-            .encode(&signer, trust.network, [2; 32], &payload, 100)
-            .unwrap();
-        assert!(Envelope::decode(&frame, &trust, 100).is_ok());
-        let mode = frame.len() - 65;
-        frame[mode] = SessionMode::NeighborAuth as u8;
-        assert!(Envelope::decode(&frame, &trust, 100).is_err());
+        assert_signed_mutation_rejected(payload, |frame| {
+            let mode = frame.len() - 65;
+            frame[mode] = SessionMode::NeighborAuth as u8;
+        });
     }
+
     #[test]
     fn changing_signed_offer_epoch_invalidates_signature() {
-        let signer = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
-        trust.add(signer.public(), true, true);
         let payload = Payload::Offer {
             ingress: IngressMode::HopAuth { epoch: [9; 16] },
             path: [3; 16],
@@ -768,13 +772,10 @@ mod binding_signature_tests {
             action: 1,
             lease: 60,
         };
-        let mut frame = ControlSender::default()
-            .encode(&signer, trust.network, [2; 32], &payload, 100)
-            .unwrap();
-        assert!(Envelope::decode(&frame, &trust, 100).is_ok());
-        let epoch = frame.len() - 64 - 16;
-        frame[epoch] ^= 1;
-        assert!(Envelope::decode(&frame, &trust, 100).is_err());
+        assert_signed_mutation_rejected(payload, |frame| {
+            let epoch = frame.len() - 64 - 16;
+            frame[epoch] ^= 1;
+        });
     }
 }
 

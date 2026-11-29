@@ -998,14 +998,16 @@ mod tests {
         let mut b = bytes.clone();
         b.push(0);
         assert!(Event::decode_body(&b).is_err());
+        let direction_offset = e.key.bytes().len() - 1;
+        let parent_count_offset = direction_offset + 2; // effect follows the key
         let mut b = bytes.clone();
-        b[53] = 17;
+        b[parent_count_offset] = (MAX_PARENTS + 1) as u8;
         assert!(Event::decode_body(&b).is_err());
         let mut b = bytes.clone();
-        b[86..118].fill(1);
+        b[bytes.len() - e.parents[0].len()..].copy_from_slice(&e.parents[0]);
         assert!(Event::decode_body(&b).is_err());
         let mut b = bytes;
-        b[51] = 0;
+        b[direction_offset] = 0;
         assert!(Event::decode_body(&b).is_err());
         assert!(Key::guest_epoch().validate().is_ok());
     }

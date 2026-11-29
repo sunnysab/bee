@@ -605,59 +605,33 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(Op::decode(&trailing).is_err());
-    let mut magic = bytes.clone();
-    magic[3] = b'2';
-    assert!(matches!(
-        Op::decode(&magic),
-        Err(Error::Invalid("MANAGEMENT_BAD_OP_MAGIC"))
-    ));
-    let mut schema = bytes.clone();
-    schema[5] = 2;
-    assert!(matches!(
-        Op::decode(&schema),
-        Err(Error::Invalid("MANAGEMENT_BAD_OP_SCHEMA"))
-    ));
-    let mut count = bytes.clone();
-    count[134] = 5;
-    assert!(Op::decode(&count).is_err());
-    let mut unsorted = bytes.clone();
-    unsorted[135..167].copy_from_slice(&[9; 32]);
-    assert!(matches!(
-        Op::decode(&unsorted),
-        Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"))
-    ));
-    let mut duplicate = bytes.clone();
-    duplicate[135..167].copy_from_slice(&[2; 32]);
-    assert!(Op::decode(&duplicate).is_err());
-    let mut zero_parent = bytes.clone();
-    zero_parent[135..167].fill(0);
-    assert!(Op::decode(&zero_parent).is_err());
     let action_at = 135 + 64 + 2;
-    let mut zero_epoch = bytes.clone();
-    zero_epoch[38..46].fill(0);
-    assert!(matches!(
-        Op::decode(&zero_epoch),
-        Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"))
-    ));
-    // Author sequences start at one.
-    let mut zero_seq = bytes.clone();
-    zero_seq[78..86].fill(0);
-    assert!(matches!(
-        Op::decode(&zero_seq),
-        Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR_SEQ"))
-    ));
-    let mut tag = bytes.clone();
-    tag[action_at] = 12;
-    assert!(matches!(
-        Op::decode(&tag),
-        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG"))
-    ));
-    let mut action_length = bytes.clone();
-    action_length[action_at - 1] = 0;
-    assert!(matches!(
-        Op::decode(&action_length),
-        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
-    ));
+    // Each mutation starts from the same valid encoding. Some cases only require rejection.
+    for (offset, replacement, expected) in [
+        (3, b"2".as_slice(), Some("MANAGEMENT_BAD_OP_MAGIC")),
+        (5, &[2], Some("MANAGEMENT_BAD_OP_SCHEMA")),
+        (134, &[5], None),
+        (135, &[9; 32], Some("MANAGEMENT_BAD_PARENTS")),
+        (135, &[2; 32], None),
+        (135, &[0; 32], None),
+        (38, &[0; 8], Some("MANAGEMENT_ZERO_EPOCH")),
+        // Author sequences start at one.
+        (78, &[0; 8], Some("MANAGEMENT_ZERO_AUTHOR_SEQ")),
+        (action_at, &[12], Some("MANAGEMENT_BAD_ACTION_TAG")),
+        (action_at - 1, &[0], Some("MANAGEMENT_BAD_ACTION_LENGTH")),
+    ] {
+        let mut malformed = bytes.clone();
+        malformed[offset..offset + replacement.len()].copy_from_slice(replacement);
+        let result = Op::decode(&malformed);
+        if let Some(expected) = expected {
+            assert!(
+                matches!(result, Err(Error::Invalid(code)) if code == expected),
+                "patch {replacement:?} at {offset}: expected {expected}, got {result:?}"
+            );
+        } else {
+            assert!(result.is_err(), "patch {replacement:?} at {offset}");
+        }
+    }
 
     // Booleans are only 0 or 1.
     let member = Action::AddMember(AddMember {
@@ -669,12 +643,6 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     .encode()
     .unwrap();
     assert_eq!(member.len(), 43);
-    let mut bad_flag = member.clone();
-    bad_flag[41] = 2;
-    assert!(matches!(
-        Action::decode(&bad_flag),
-        Err(Error::Invalid("MANAGEMENT_BAD_FLAG"))
-    ));
     // IPv4 lives in the low four bytes of the 16-byte address, family is 4 or 6.
     let pool = Action::SetIpPool(SetIpPool {
         pool: [0x61; 16],
@@ -687,18 +655,19 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     .encode()
     .unwrap();
     assert_eq!(pool.len(), 56);
-    let mut bad_family = pool.clone();
-    bad_family[33] = 5;
-    assert!(matches!(
-        Action::decode(&bad_family),
-        Err(Error::Invalid("MANAGEMENT_BAD_FAMILY"))
-    ));
-    let mut bad_v4 = pool.clone();
-    bad_v4[34] = 1;
-    assert!(matches!(
-        Action::decode(&bad_v4),
-        Err(Error::Invalid("MANAGEMENT_BAD_IPV4"))
-    ));
+    for (base, offset, value, expected) in [
+        (member, 41, 2, "MANAGEMENT_BAD_FLAG"),
+        (pool.clone(), 33, 5, "MANAGEMENT_BAD_FAMILY"),
+        (pool, 34, 1, "MANAGEMENT_BAD_IPV4"),
+    ] {
+        let mut malformed = base;
+        malformed[offset] = value;
+        let result = Action::decode(&malformed);
+        assert!(
+            matches!(result, Err(Error::Invalid(code)) if code == expected),
+            "byte {value} at {offset}: expected {expected}, got {result:?}"
+        );
+    }
     // A pool prefix holds no host bits; the same validation covers Rust values.
     let host_bits = Action::SetIpPool(SetIpPool {
         pool: [0x61; 16],

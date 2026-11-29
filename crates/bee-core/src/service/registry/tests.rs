@@ -244,6 +244,22 @@ fn pinned_definition_and_instance_vectors_round_trip() {
     assert_eq!(instance.target_port, definition.delegates[0].port);
 }
 
+fn assert_invalid_body_patches<T>(
+    good: &[u8],
+    decode: impl Fn(&[u8]) -> Result<T>,
+    cases: &[(usize, &[u8], &str)],
+) {
+    for &(offset, bytes, code) in cases {
+        let mut bad = good.to_vec();
+        bad[offset..offset + bytes.len()].copy_from_slice(bytes);
+        let result = decode(&bad);
+        assert!(
+            matches!(result, Err(Error::Invalid(msg)) if msg == code),
+            "patch at {offset} with {bytes:?}: expected {code}"
+        );
+    }
+}
+
 #[test]
 fn definition_body_rejects_length_count_order_ports_and_duplicates() {
     let lab = lab();
@@ -265,45 +281,31 @@ fn definition_body_rejects_length_count_order_ports_and_duplicates() {
     let mut trailing = good.clone();
     trailing.push(0);
     assert_invalid(Definition::decode_body(&trailing), "BAD_DEFINITION_LENGTH");
-    for count in [0u8, 9, 255] {
-        let mut bad = good.clone();
-        bad[34] = count;
-        assert_invalid(Definition::decode_body(&bad), "BAD_DEFINITION_LENGTH");
-    }
-    let mut zero = good.clone();
-    zero[32..34].fill(0);
-    assert_invalid(Definition::decode_body(&zero), "BAD_VIRTUAL_PORT");
-    let mut zero_port = good.clone();
-    zero_port[DEFINITION_PREFIX + 32..DEFINITION_PREFIX + 34].fill(0);
-    assert_invalid(Definition::decode_body(&zero_port), "BAD_DELEGATE_PORT");
-
-    // Strict tuple order over (NodeID, port); duplicates are not unique.
-    let swapped = make_definition(
-        &lab.owner,
-        [2; 16],
-        9,
-        &[delegate(&lab.b, 8081), delegate(&lab.a, 8080)],
-        1,
-        WALL + 100,
+    let first = DEFINITION_PREFIX;
+    let second = first + DELEGATE_LEN;
+    let left = array::<DELEGATE_LEN>(&good, first);
+    let right = array::<DELEGATE_LEN>(&good, second);
+    let swapped = [right, left].concat();
+    assert_invalid_body_patches(
+        &good,
+        Definition::decode_body,
+        &[
+            (34, &[0], "BAD_DEFINITION_LENGTH"),
+            (34, &[9], "BAD_DEFINITION_LENGTH"),
+            (34, &[255], "BAD_DEFINITION_LENGTH"),
+            (32, &[0; 2], "BAD_VIRTUAL_PORT"),
+            (first + 32, &[0; 2], "BAD_DELEGATE_PORT"),
+            // Tuples must be strictly ordered and unique.
+            (first, &swapped, "BAD_DELEGATE_ORDER"),
+            (second, &left, "BAD_DELEGATE_ORDER"),
+        ],
     );
-    let mut swapped = swapped.body;
-    let (first, second) = (DEFINITION_PREFIX, DEFINITION_PREFIX + DELEGATE_LEN);
-    let left: Vec<u8> = swapped[first..second].to_vec();
-    let right: Vec<u8> = swapped[second..].to_vec();
-    swapped[first..second].copy_from_slice(&right);
-    swapped[second..].copy_from_slice(&left);
-    assert_invalid(Definition::decode_body(&swapped), "BAD_DELEGATE_ORDER");
-    let mut duplicate = good.clone();
-    let first_delegate = duplicate[first..second].to_vec();
-    duplicate[second..DEFINITION_PREFIX + 2 * DELEGATE_LEN].copy_from_slice(&first_delegate);
-    assert_invalid(Definition::decode_body(&duplicate), "BAD_DELEGATE_ORDER");
 
-    let mut encoded = Definition::decode_body(&good).unwrap();
-    encoded.delegates.clear();
-    assert_invalid(encoded.encode_body(), "BAD_DEFINITION_COUNT");
     let mut encoded = Definition::decode_body(&good).unwrap();
     encoded.delegates.swap(0, 1);
     assert_invalid(encoded.encode_body(), "BAD_DELEGATE_ORDER");
+    encoded.delegates.clear();
+    assert_invalid(encoded.encode_body(), "BAD_DEFINITION_COUNT");
 }
 
 #[test]
@@ -317,24 +319,20 @@ fn instance_body_rejects_length_zero_ids_and_weight() {
     let mut trailing = good.clone();
     trailing.push(0);
     assert_invalid(Instance::decode_body(&trailing), "BAD_INSTANCE_LENGTH");
-    for (range, code) in [
-        (0..16, "ZERO_SERVICE_ID"),
-        (16..32, "ZERO_INSTANCE_ID"),
-        (32..64, "ZERO_DEFINITION_ID"),
-        (64..96, "ZERO_TARGET_NODE"),
-    ] {
-        let mut bad = good.clone();
-        bad[range].fill(0);
-        assert_invalid(Instance::decode_body(&bad), code);
-    }
-    let mut zero_port = good.clone();
-    zero_port[96..98].fill(0);
-    assert_invalid(Instance::decode_body(&zero_port), "BAD_TARGET_PORT");
-    for weight in [0u16, 2, u16::MAX] {
-        let mut bad = good.clone();
-        bad[98..100].copy_from_slice(&weight.to_be_bytes());
-        assert_invalid(Instance::decode_body(&bad), "BAD_INSTANCE_WEIGHT");
-    }
+    assert_invalid_body_patches(
+        &good,
+        Instance::decode_body,
+        &[
+            (0, &[0; 16], "ZERO_SERVICE_ID"),
+            (16, &[0; 16], "ZERO_INSTANCE_ID"),
+            (32, &[0; 32], "ZERO_DEFINITION_ID"),
+            (64, &[0; 32], "ZERO_TARGET_NODE"),
+            (96, &[0; 2], "BAD_TARGET_PORT"),
+            (98, &0u16.to_be_bytes(), "BAD_INSTANCE_WEIGHT"),
+            (98, &2u16.to_be_bytes(), "BAD_INSTANCE_WEIGHT"),
+            (98, &u16::MAX.to_be_bytes(), "BAD_INSTANCE_WEIGHT"),
+        ],
+    );
 }
 
 #[test]

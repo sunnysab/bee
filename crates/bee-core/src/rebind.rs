@@ -1559,7 +1559,7 @@ mod tests {
     }
 
     #[test]
-    fn one_hundred_and_twenty_eight_workers_commit_at_most_one_generation() {
+    fn one_socket_commits_at_most_one_of_one_hundred_and_twenty_eight_racers() {
         let c = challenge(1, 0x22);
         let mut rebindings = Rebindings::new(Config::default()).unwrap();
         let id = rebindings.observe(obs(c, 4_096), 0).unwrap().transport;
@@ -1580,7 +1580,8 @@ mod tests {
         });
         assert_eq!(accepted, 1);
         let guard = shared.lock().unwrap();
-        let current = guard.current([0x11; 32], [0x22; 32], 2).unwrap();
+        assert_eq!(guard.seat_count(), 1);
+        let current = guard.current(c.network, c.peer, c.socket).unwrap();
         assert_eq!(current.transport, id);
         assert!(current.active);
         assert_eq!(current.generation, c.generation);
@@ -1617,37 +1618,6 @@ mod tests {
             r.commit(&b, 1_000),
             Err(Error::Invalid("REBIND_STALE_GENERATION"))
         ));
-    }
-
-    #[test]
-    fn one_socket_commits_at_most_one_of_one_hundred_and_twenty_eight_racers() {
-        let c = challenge(1, 0x22);
-        let mut r = Rebindings::new(Config::default()).unwrap();
-        let id = r.observe(obs(c, 4_096), 0).unwrap().transport;
-        r.reserve_probe(id, 10, 0).unwrap();
-        let shared = Arc::new(Mutex::new(r));
-        let accepted = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..128)
-                .map(|_| {
-                    let shared = Arc::clone(&shared);
-                    scope.spawn(move || shared.lock().unwrap().commit(&c, 1).is_ok())
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().unwrap())
-                .filter(|accepted| *accepted)
-                .count()
-        });
-        assert_eq!(accepted, 1);
-        let guard = shared.lock().unwrap();
-        assert_eq!(guard.seat_count(), 1);
-        assert!(
-            guard
-                .current([0x11; 32], [0x22; 32], c.socket)
-                .unwrap()
-                .active
-        );
     }
 
     #[test]
