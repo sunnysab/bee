@@ -5,7 +5,7 @@
 //! fresh envelope (new message id) for every `New` effect.
 use bee_core::control::{Envelope, IngressMode, Payload, Request};
 use bee_core::identity::{Identity, Trust};
-use bee_core::label::{Ingress, RelayPolicy, State};
+use bee_core::label::{Action, Ingress, RelayPolicy, State};
 use bee_core::{EpochId, NodeId, PathId, Result};
 use bee_path::{Access, Effect, Installer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,16 +299,39 @@ fn retire_all_keeps_tombstones_and_rejects_late_activation_at_every_hop() {
 }
 
 #[test]
-fn two_hop_install() {
-    let mut sim = Sim::new(2);
-    sim.chain(&[0, 1]);
-    sim.run(&[0, 1], pid(1), 60, 0);
-    assert_install(&sim, pid(1));
-    let out = sim.inst[0].route(pid(1), 0).unwrap();
-    assert_eq!(
-        sim.inst[1].labels.get(out.label).unwrap().state,
-        State::Active
-    );
+fn multi_hop_install() {
+    for (chain, path, lease) in [(&[0, 1][..], pid(1), 60), (&[0, 1, 2, 3], pid(3), 120)] {
+        let mut sim = Sim::new(chain.len());
+        sim.chain(chain);
+        sim.run(chain, path, lease, 0);
+        assert_install(&sim, path);
+
+        let mut label = sim.inst[0].route(path, 0).unwrap().label;
+        for (i, inst) in sim.inst.iter().enumerate().skip(1) {
+            let binding = inst.labels.get(label).unwrap();
+            assert_eq!(binding.state, State::Active, "hop {i}");
+            assert_eq!(binding.path, path, "hop {i}");
+            assert_eq!(binding.ingress, sim.ids[i - 1], "hop {i}");
+            match (sim.ids.get(i + 1), binding.action) {
+                (
+                    Some(expected),
+                    Action::Forward {
+                        next,
+                        label: downstream,
+                        mode,
+                    },
+                ) => {
+                    assert_eq!(next, *expected, "hop {i}");
+                    assert_eq!(mode, IngressMode::TrustedLab, "hop {i}");
+                    label = downstream;
+                }
+                (None, Action::Deliver { peer, epoch }) => {
+                    assert_eq!((peer, epoch), (sim.ids[0], EPOCH), "hop {i}");
+                }
+                (_, action) => panic!("unexpected action at hop {i}: {action:?}"),
+            }
+        }
+    }
 }
 
 #[test]
@@ -328,14 +351,6 @@ fn three_hop_install_reaches_every_hop() {
         }
         other => panic!("relay must forward, got {other:?}"),
     }
-}
-
-#[test]
-fn four_hop_install_with_two_relays() {
-    let mut sim = Sim::new(4);
-    sim.chain(&[0, 1, 2, 3]);
-    sim.run(&[0, 1, 2, 3], pid(3), 120, 0);
-    assert_install(&sim, pid(3));
 }
 
 #[test]
