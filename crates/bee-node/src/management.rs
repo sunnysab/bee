@@ -193,6 +193,9 @@ impl Plane {
             Ordering::Release,
         );
         let mut restored: Option<ipam::State> = None;
+        // The files are not an atomic pair. An interruption can leave governance ahead
+        // of IPAM. Reauthorize both IPAM images against the newest durable governance,
+        // materializing its reservations and preserving IPAM floors before going ready.
         for (_, bytes) in address_store.images() {
             let next = ipam::State::decode_store(&bytes, &state, owner, config.realm, wall, now)?;
             if let Some(previous) = &restored {

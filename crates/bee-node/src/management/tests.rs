@@ -57,6 +57,243 @@ fn daemon_shutdown_waits_for_an_accepted_management_commit_and_releases_the_stor
 }
 
 #[test]
+fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
+    use bee_core::management::{
+        ALLOCATE_ADDRESSES, GrantCapability, RevokeCapability, Scope, principal_id,
+    };
+
+    let lab = managed_lab(1);
+    let root = Identity::generate().unwrap();
+    let identity = &lab.nodes[0].identity;
+    let owner = identity.id();
+    let network = [7; 32];
+    let realm = [1; 16];
+    let state_file = lab.dir.join("recovery.state");
+    let address_file = lab.dir.join("recovery.state.ipam");
+    let config = Config {
+        state_file: state_file.clone(),
+        governance_public: root.public(),
+        epoch: 1,
+        realm,
+        initialize: false,
+    };
+    let mut store =
+        store::Store::open(&state_file, network, owner, root.public(), 1, true).unwrap();
+    let mut state = store.state().unwrap().clone();
+    let grant = op(
+        &root,
+        3,
+        Action::GrantCapability(GrantCapability {
+            subject: principal_id(&identity.public()),
+            mask: ALLOCATE_ADDRESSES,
+            scope: Scope::Resource([41; 16]),
+            not_before: WALL,
+            expires: PERMANENT,
+        }),
+        vec![],
+    );
+    let proof = grant.id().unwrap();
+    for operation in [
+        op(&root, 1, member(owner), vec![]),
+        op(&root, 2, address_actions(&[]).remove(0), vec![]),
+        grant,
+    ] {
+        let commit = state.prepare(operation, &root, WALL).unwrap();
+        state.accept(commit).unwrap();
+    }
+    store.commit(state.clone()).unwrap();
+
+    let mut addresses = ipam::State::new(network, owner, realm).unwrap();
+    let mut address_store = ipam_store::Store::open(
+        &address_file,
+        ipam_store::Context {
+            network,
+            owner,
+            root: root.public(),
+            epoch: 1,
+            realm,
+        },
+        true,
+        &addresses.encode_store().unwrap(),
+    )
+    .unwrap();
+    let claim = addresses
+        .propose(
+            identity,
+            &state,
+            ipam::Allocation {
+                pool: [41; 16],
+                authority_proof: proof,
+            },
+            None,
+            WALL,
+            0,
+        )
+        .unwrap();
+    addresses.tick(&state, WALL, ipam::OBSERVE_MS).unwrap();
+    assert_eq!(addresses.entries()[0].phase, ipam::Phase::Active);
+    address_store
+        .commit(&addresses.encode_store().unwrap())
+        .unwrap();
+    drop(address_store);
+
+    // Model interruption after the governance sync but before IPAM writes a successor.
+    let operation = op(
+        &root,
+        4,
+        Action::RevokeCapability(RevokeCapability { grant: proof }),
+        vec![],
+    );
+    let commit = state.prepare(operation, &root, WALL).unwrap();
+    state.accept(commit).unwrap();
+    store.commit(state.clone()).unwrap();
+    drop(store);
+
+    let plane = Plane::open(
+        config,
+        network,
+        owner,
+        None,
+        WALL,
+        0,
+        Arc::new(crate::telemetry::Registry::new(false)),
+    )
+    .unwrap();
+    assert_eq!(plane.state.head(), state.head());
+    let restored = plane.addresses.entries();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, claim.id().unwrap());
+    assert_eq!(restored[0].phase, ipam::Phase::Released);
+    assert!(plane.ready.load(Ordering::Acquire));
+}
+
+#[test]
+fn large_snapshot_catchup_requires_recent_progress() {
+    let root = Identity::generate().unwrap();
+    let network = [7; 32];
+    let local = State::new(network, root.public(), 1).unwrap();
+    let mut advanced = local.clone();
+    for seq in 1..=12 {
+        let operation = op(&root, seq, member([seq as u8; 32]), vec![]);
+        let commit = advanced.prepare(operation, &root, WALL).unwrap();
+        advanced.accept(commit).unwrap();
+    }
+    let snapshot = advanced.compact(&root).unwrap();
+    let mut receiver = sync::Sync::new(network, 1).unwrap();
+    let mut sender = sync::Sync::new(network, 1).unwrap();
+    let source = [81; 32];
+    let target = [82; 32];
+    let other = [83; 32];
+    let hello = receiver.hello(&local).unwrap();
+    let offer = sender
+        .receive(target, &hello, &advanced, WALL, 0, true)
+        .unwrap();
+    let [(hint_target, hint), (offer_target, manifest)] = offer.outbound.as_slice() else {
+        panic!("catch-up offer must include a preceding progress hint");
+    };
+    assert_eq!((*hint_target, *offer_target), (target, target));
+    assert!(matches!(
+        Packet::decode(hint).unwrap().message,
+        Message::Hello { base, digest, .. } if base == advanced.base() && digest == [0; 32]
+    ));
+    let manifest_message = Packet::decode(manifest).unwrap().message;
+    assert_eq!(
+        manifest_message,
+        Message::SnapshotManifest {
+            id: bee_core::management::snapshot_id(&snapshot),
+            length: snapshot.len() as u32,
+        }
+    );
+    assert!(snapshot.len() > 2 * bee_wire::control::MANAGEMENT_MESSAGE_MAX);
+
+    let mut receive = |peer, bytes: &[u8], now| {
+        receiver
+            .receive(peer, bytes, &local, WALL, now, true)
+            .unwrap()
+    };
+    assert!(receive(source, manifest, 0).outbound.is_empty());
+    assert!(receive(source, hint, 0).outbound.is_empty());
+    assert!(receive(other, manifest, 0).outbound.is_empty());
+    assert!(receive(source, manifest, 20_000).outbound.is_empty());
+
+    // A small unsolicited probe cannot block a qualified peer's transfer.
+    let probe = Packet {
+        network,
+        epoch: 1,
+        round: 1,
+        message: Message::SnapshotManifest {
+            id: [11; 32],
+            length: 154,
+        },
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(receive(other, &probe, 20_000).outbound.len(), 1);
+    assert!(receive(source, hint, 20_001).outbound.is_empty());
+    let requests = receive(source, manifest, 20_001).outbound;
+    assert!(requests.len() > 1);
+    let mut candidate = None;
+    for (peer, fetch) in requests {
+        assert_eq!(peer, source);
+        let reply = sender
+            .receive(target, &fetch, &advanced, WALL, 20_002, true)
+            .unwrap();
+        for (peer, chunk) in reply.outbound {
+            assert_eq!(peer, target);
+            candidate = candidate.or(receive(source, &chunk, 20_002).candidate);
+        }
+    }
+    assert_eq!(candidate.expect("signed catch-up").head(), advanced.head());
+    assert_eq!(receiver.resources(), (0, 0));
+}
+
+#[test]
+fn snapshot_fetch_uses_the_replacement_checkpoint_at_the_same_base() {
+    let root = Identity::generate().unwrap();
+    let network = [7; 32];
+    let initial = State::new(network, root.public(), 1).unwrap();
+    let mut state = initial.clone();
+    let operation = op(&root, 1, member([42; 32]), vec![]);
+    let commit = state.prepare(operation, &root, WALL).unwrap();
+    state.accept(commit).unwrap();
+    let first = state.compact(&root).unwrap();
+
+    // Build another valid signed fixture with the same base and length but different
+    // material (head wall time). Caching by base and length would reuse the first ID.
+    let mut second = first.clone();
+    second[90..98].copy_from_slice(&(WALL + 1).to_be_bytes());
+    let signature_at = second.len() - 64;
+    let mut input = b"mesh-config-snapshot-v1\0".to_vec();
+    input.extend_from_slice(&second[..signature_at]);
+    second[signature_at..].copy_from_slice(&root.sign(&input));
+    let mut replacement = initial;
+    replacement.install_snapshot(&second).unwrap();
+    assert_eq!(state.base(), replacement.base());
+    assert_eq!(state.head(), replacement.head());
+
+    let mut sync = sync::Sync::new(network, 1).unwrap();
+    let mut fetch = |snapshot: &[u8], state: &State| {
+        let request = Packet {
+            network,
+            epoch: 1,
+            round: 1,
+            message: Message::SnapshotFetch {
+                id: bee_core::management::snapshot_id(snapshot),
+                index: 0,
+            },
+        }
+        .encode()
+        .unwrap();
+        sync.receive([1; 32], &request, state, WALL, 0, true)
+            .unwrap()
+            .outbound
+    };
+    assert_eq!(fetch(&first, &state).len(), 1);
+    assert!(fetch(&first, &replacement).is_empty());
+    assert_eq!(fetch(&second, &replacement).len(), 1);
+}
+
+#[test]
 fn service_first_management_is_rejected_before_persisting_the_mode() {
     let limits = crate::Limits {
         memory_bytes: crate::Limits::default().memory_bytes

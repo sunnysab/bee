@@ -2,8 +2,8 @@
 //!
 //! Nothing here writes a file, sends a datagram or sleeps: every clock value is passed in
 //! by the host. The host persists a returned candidate before publishing it and only then
-//! calls [`Sync::committed`]. A Peer's self-reported progress is a hint for one bounded
-//! diff, never proof that this node holds the same content.
+//! calls [`Sync::committed`]. A peer's self-reported progress guides bounded requests but
+//! is never proof that this node holds the same content.
 
 use bee_core::ipam::CLAIM_LEN;
 use bee_core::management::{
@@ -23,12 +23,20 @@ const MAX_RECORDS: usize = 8;
 const MAX_CHUNK: usize = MAX_MESSAGE - HEADER - 32 - 4 - 2;
 const CHECKPOINT_LEN: usize = 4 + 2 + 32 + 8 + 8 + 32 + 32 + 64;
 const SNAPSHOT_STALL: u64 = 10_000;
+// Require useful progress even if an occasional chunk keeps the idle timer alive.
+// Four chunks/s leaves room in the host's 8 messages/s for Hello and retries.
+const SNAPSHOT_RATE_WINDOW: u64 = 20_000;
+const SNAPSHOT_MIN_CHUNKS: usize = 80;
+const SNAPSHOT_COOLDOWN: u64 = 30_000;
 const MAX_OUTBOUND: usize = 64;
 const MAX_WAITING: usize = 64;
 const MAX_WAITING_BYTES: usize = 64 * 1024;
 const MAX_PER_PEER: usize = 8;
 const WAITING_TTL: u64 = 60_000;
 const HELLO_INTERVAL: u64 = 1_000;
+const SNAPSHOT_HINT_TTL: u64 = 5 * HELLO_INTERVAL;
+const MAX_SNAPSHOT_HINTS: usize = 64;
+const MAX_SNAPSHOT_PROBE_CHUNKS: usize = 2;
 const MAX_SNAPSHOT_INFLIGHT: usize = 8;
 const CHUNK_TIMEOUT: u64 = 2_000;
 // The host sub-budget is 8 control messages/s; large bounded snapshots need a longer deadline.
@@ -386,14 +394,29 @@ struct Waiting {
     commit: Commit,
 }
 
+struct SnapshotHint {
+    base: (u64, CommitId),
+    at: u64,
+}
+
+struct CheckpointId {
+    length: usize,
+    signature: [u8; 64],
+    id: [u8; 32],
+}
+
 struct Transfer {
     peer: NodeId,
+    // None is a tiny, replaceable probe, not a reservation for a catch-up transfer.
+    base: Option<(u64, CommitId)>,
     id: [u8; 32],
     length: usize,
     chunks: Vec<Option<Vec<u8>>>,
     sent: Vec<(u32, u64)>,
+    received: usize,
     started: u64,
     progressed: u64,
+    rate_window: (u64, usize),
 }
 
 /// One bounded anti-entropy engine per (Network, Epoch) node.
@@ -405,6 +428,9 @@ pub struct Sync {
     last_hello: Option<u64>,
     waiting: BTreeMap<u64, Waiting>,
     waiting_bytes: usize,
+    snapshot_hints: BTreeMap<NodeId, SnapshotHint>,
+    snapshot_cooldowns: BTreeMap<NodeId, u64>,
+    checkpoint_id: Option<CheckpointId>,
     transfer: Option<Transfer>,
 }
 
@@ -424,6 +450,9 @@ impl Sync {
             last_hello: None,
             waiting: BTreeMap::new(),
             waiting_bytes: 0,
+            snapshot_hints: BTreeMap::new(),
+            snapshot_cooldowns: BTreeMap::new(),
+            checkpoint_id: None,
             transfer: None,
         })
     }
@@ -465,9 +494,15 @@ impl Sync {
         if packet.epoch != self.epoch {
             return Err(Error::Invalid("MANAGEMENT_BAD_EPOCH"));
         }
+        self.expire_transfer(state, now);
         match packet.message {
             Message::Hello { base, head, digest } => {
                 let local = state.head();
+                if base.0 > head.0 || (base.0 == head.0 && base != head) {
+                    self.snapshot_hints.remove(&peer);
+                    return Ok(Effects::default());
+                }
+                self.remember_snapshot_hint(peer, base, now);
                 if head.0 > local.0 {
                     // A compacted Peer cannot serve our next record; wait for its manifest.
                     if base.0 > local.0 {
@@ -545,18 +580,43 @@ impl Sync {
             }
             Message::SnapshotManifest { id, length } => {
                 let length = length as usize;
-                if !can_commit || self.transfer.is_some() || !(154..=MAX_SNAPSHOT).contains(&length)
+                if !can_commit
+                    || state.is_unavailable()
+                    || self
+                        .snapshot_cooldowns
+                        .get(&peer)
+                        .is_some_and(|until| now < *until)
+                {
+                    return Ok(Effects::default());
+                }
+                let base = match self.snapshot_hints.get(&peer) {
+                    Some(hint)
+                        if now.saturating_sub(hint.at) < SNAPSHOT_HINT_TTL
+                            && hint.base.0 > state.head().0 =>
+                    {
+                        Some(hint.base)
+                    }
+                    // A tiny complete offer can be verified in one request batch. The
+                    // probe is replaceable and cannot block a peer with a recent ahead base.
+                    None if length <= MAX_SNAPSHOT_PROBE_CHUNKS * MAX_CHUNK => None,
+                    _ => return Ok(Effects::default()),
+                };
+                if let Some(active) = &self.transfer
+                    && (active.base.is_some() || base.is_none())
                 {
                     return Ok(Effects::default());
                 }
                 self.transfer = Some(Transfer {
                     peer,
+                    base,
                     id,
                     length,
                     chunks: vec![None; length.div_ceil(MAX_CHUNK)],
                     sent: Vec::new(),
+                    received: 0,
                     started: now,
                     progressed: now,
+                    rate_window: (now, 0),
                 });
                 self.request_snapshot(now)
             }
@@ -565,13 +625,10 @@ impl Sync {
                 let Some(bytes) = state.checkpoint_bytes() else {
                     return Ok(Effects::default());
                 };
-                if snapshot_id(bytes) != id {
-                    return Ok(Effects::default());
-                }
                 let Some(start) = (index as usize).checked_mul(MAX_CHUNK) else {
                     return Ok(Effects::default());
                 };
-                if start >= bytes.len() {
+                if start >= bytes.len() || self.checkpoint_id(bytes) != id {
                     return Ok(Effects::default());
                 }
                 let end = (start + MAX_CHUNK).min(bytes.len());
@@ -608,6 +665,7 @@ impl Sync {
                         return Ok(Effects::default());
                     }
                     transfer.chunks[index] = Some(bytes);
+                    transfer.received += 1;
                     transfer.progressed = now;
                     transfer.sent.retain(|(sent, _)| *sent as usize != index);
                 }
@@ -648,29 +706,34 @@ impl Sync {
             self.last_hello = Some(now);
             self.hello_due = false;
         }
-        if !can_commit {
-            return Ok(effects);
-        }
-        // Reconcile against the durable head before TTL cleanup can discard fork evidence.
-        if let Some(candidate) = self.retire_published(state)? {
-            effects.candidate = Some(candidate);
-            return Ok(effects);
-        }
-        self.expire_waiting(now);
-        if self.transfer.is_some() {
-            self.expire_chunks(now);
-            effects.candidate = self.finish(state, now)?.candidate;
-            if self.transfer.is_some() && effects.candidate.is_none() {
-                let requests = self.request_snapshot(now)?;
-                let room = MAX_OUTBOUND.saturating_sub(effects.outbound.len());
-                // shortcut: a request dropped by the outbound cap is retried after its
-                // in-flight timestamp times out 2s later.
-                effects
-                    .outbound
-                    .extend(requests.outbound.into_iter().take(room));
+        self.expire_transfer(state, now);
+        if can_commit {
+            // Reconcile against the durable head before TTL cleanup can discard fork evidence.
+            if let Some(candidate) = self.retire_published(state)? {
+                effects.candidate = Some(candidate);
+                return Ok(effects);
+            }
+            self.expire_waiting(now);
+            if let Some(candidate) = self.finish(state, now)?.candidate {
+                effects.candidate = Some(candidate);
+                return Ok(effects);
             }
         }
-        if effects.candidate.is_none() {
+        // Disk work delays verification/publication, not the bounded fetch window.
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| transfer.received < transfer.chunks.len())
+        {
+            self.expire_chunks(now);
+            let requests = self.request_snapshot(now)?;
+            let room = MAX_OUTBOUND.saturating_sub(effects.outbound.len());
+            // A request dropped by the outbound cap is retried after the in-flight timeout.
+            effects
+                .outbound
+                .extend(requests.outbound.into_iter().take(room));
+        }
+        if can_commit {
             effects.candidate = self.drain(state)?;
         }
         Ok(effects)
@@ -769,13 +832,22 @@ impl Sync {
             let Some(bytes) = state.checkpoint_bytes() else {
                 return Ok(Effects::default());
             };
-            return self.send(
-                peer,
-                Message::SnapshotManifest {
-                    id: snapshot_id(bytes),
-                    length: bytes.len() as u32,
-                },
-            );
+            // Send the progress hint before the offer, including when answering the
+            // first Hello after reconnect. A lost or reordered offer is retried by Hello.
+            let hello = self.message(Message::Hello {
+                base,
+                head: local,
+                digest: [0; 32], // The periodic Hello carries the full digest.
+            })?;
+            let id = self.checkpoint_id(bytes);
+            let manifest = self.message(Message::SnapshotManifest {
+                id,
+                length: bytes.len() as u32,
+            })?;
+            return Ok(Effects {
+                outbound: vec![(peer, hello), (peer, manifest)],
+                ..Default::default()
+            });
         }
         if local.0 <= base.0 {
             return Ok(Effects::default());
@@ -791,6 +863,27 @@ impl Sync {
                 count,
             },
         )
+    }
+
+    fn checkpoint_id(&mut self, bytes: &[u8]) -> [u8; 32] {
+        // State exposes only verified signed checkpoint bytes. The trailer binds the
+        // full image even if compaction changes it without changing base or head.
+        let signature = bytes[bytes.len() - 64..]
+            .try_into()
+            .expect("signature trailer");
+        if let Some(cached) = &self.checkpoint_id
+            && cached.length == bytes.len()
+            && cached.signature == signature
+        {
+            return cached.id;
+        }
+        let id = snapshot_id(bytes);
+        self.checkpoint_id = Some(CheckpointId {
+            length: bytes.len(),
+            signature,
+            id,
+        });
+        id
     }
 
     fn retire_published(&mut self, state: &State) -> Result<Option<State>> {
@@ -844,22 +937,69 @@ impl Sync {
         Ok((accepted > 0).then_some(candidate))
     }
 
-    fn finish(&mut self, state: &State, now: u64) -> Result<Effects> {
-        let expired = match self.transfer.as_ref() {
-            Some(transfer) => {
-                now.saturating_sub(transfer.started) > SNAPSHOT_DEADLINE
-                    || now.saturating_sub(transfer.progressed) >= SNAPSHOT_STALL
-            }
-            None => return Ok(Effects::default()),
-        };
-        if expired {
-            self.transfer = None;
-            return Ok(Effects::default());
+    fn remember_snapshot_hint(&mut self, peer: NodeId, base: (u64, CommitId), now: u64) {
+        if self.snapshot_hints.len() >= MAX_SNAPSHOT_HINTS
+            && !self.snapshot_hints.contains_key(&peer)
+            && let Some(oldest) = self
+                .snapshot_hints
+                .iter()
+                .min_by_key(|(_, hint)| hint.at)
+                .map(|(peer, _)| *peer)
+        {
+            self.snapshot_hints.remove(&oldest);
         }
+        self.snapshot_hints
+            .insert(peer, SnapshotHint { base, at: now });
+    }
+
+    fn snapshot_failed(&mut self, peer: NodeId, now: u64) {
+        self.snapshot_hints.remove(&peer);
+        // Hello messages cannot clear a failed source's cooldown. Bound the history
+        // separately from hints so unrelated Hello traffic cannot evict these entries.
+        self.snapshot_cooldowns.retain(|_, until| *until > now);
+        if self.snapshot_cooldowns.len() >= MAX_SNAPSHOT_HINTS
+            && let Some(oldest) = self
+                .snapshot_cooldowns
+                .iter()
+                .min_by_key(|(_, until)| *until)
+                .map(|(peer, _)| *peer)
+        {
+            self.snapshot_cooldowns.remove(&oldest);
+        }
+        self.snapshot_cooldowns
+            .insert(peer, now.saturating_add(SNAPSHOT_COOLDOWN));
+    }
+
+    fn expire_transfer(&mut self, state: &State, now: u64) {
+        let Some(transfer) = &mut self.transfer else {
+            return;
+        };
+        if state.is_unavailable() || transfer.base.is_some_and(|base| base.0 <= state.head().0) {
+            self.transfer = None;
+            return;
+        }
+        let mut stalled = now.saturating_sub(transfer.started) > SNAPSHOT_DEADLINE;
+        if transfer.received < transfer.chunks.len() {
+            stalled |= now.saturating_sub(transfer.progressed) >= SNAPSHOT_STALL;
+            let (window_at, window_start) = transfer.rate_window;
+            if now.saturating_sub(window_at) >= SNAPSHOT_RATE_WINDOW {
+                let minimum = SNAPSHOT_MIN_CHUNKS.min(transfer.chunks.len() - window_start);
+                stalled |= transfer.received - window_start < minimum;
+                transfer.rate_window = (now, transfer.received);
+            }
+        }
+        if stalled {
+            let peer = transfer.peer;
+            self.transfer = None;
+            self.snapshot_failed(peer, now);
+        }
+    }
+
+    fn finish(&mut self, state: &State, now: u64) -> Result<Effects> {
         let Some(transfer) = self.transfer.as_ref() else {
             return Ok(Effects::default());
         };
-        if transfer.chunks.iter().any(Option::is_none) {
+        if transfer.received < transfer.chunks.len() {
             return Ok(Effects::default());
         }
         // A directly delivered final chunk can reach this path without a tick. Reconcile the
@@ -878,10 +1018,15 @@ impl Sync {
             bytes.extend_from_slice(chunk);
         }
         if bytes.len() != transfer.length || snapshot_id(&bytes) != transfer.id {
+            self.snapshot_failed(transfer.peer, now);
             return Ok(Effects::default());
         }
         let mut candidate = state.clone();
-        if candidate.install_snapshot(&bytes).is_err() {
+        if candidate.install_snapshot(&bytes).is_err()
+            || candidate.head().0 <= state.head().0
+            || transfer.base.is_some_and(|base| base != candidate.base())
+        {
+            self.snapshot_failed(transfer.peer, now);
             return Ok(Effects::default());
         }
         Ok(Effects {
@@ -964,6 +1109,74 @@ impl Sync {
             message,
         }
         .encode()
+    }
+}
+
+#[cfg(test)]
+mod snapshot_admission_tests {
+    use super::*;
+    use bee_core::identity::Identity;
+
+    #[test]
+    fn sustained_snapshot_progress_is_required_and_cooldown_allows_failover() {
+        let network = [1; 32];
+        let root = Identity::generate().unwrap();
+        let state = State::new(network, root.public(), 1).unwrap();
+        let slow = [2; 32];
+        let other = [3; 32];
+        let encode = |message| {
+            Packet {
+                network,
+                epoch: 1,
+                round: 1,
+                message,
+            }
+            .encode()
+            .unwrap()
+        };
+        let hello = encode(Message::Hello {
+            base: (1, [4; 32]),
+            head: (1, [4; 32]),
+            digest: [0; 32],
+        });
+        let manifest = encode(Message::SnapshotManifest {
+            id: [5; 32],
+            length: MAX_SNAPSHOT as u32,
+        });
+        let mut sync = Sync::new(network, 1).unwrap();
+        let receive = |sync: &mut Sync, peer, packet: &[u8], now| {
+            sync.receive(peer, packet, &state, 0, now, true).unwrap()
+        };
+        receive(&mut sync, slow, &hello, 0);
+        assert!(!receive(&mut sync, slow, &manifest, 0).outbound.is_empty());
+
+        let mark_progress = |sync: &mut Sync, count, at| {
+            let transfer = sync.transfer.as_mut().unwrap();
+            for _ in 0..count {
+                transfer.chunks[transfer.received] = Some(vec![0; MAX_CHUNK]);
+                transfer.received += 1;
+            }
+            transfer.progressed = at;
+        };
+        let window = SNAPSHOT_RATE_WINDOW;
+        mark_progress(&mut sync, SNAPSHOT_MIN_CHUNKS, window - 1);
+        let busy = sync.tick(&[], &state, window, false).unwrap();
+        assert!(busy.candidate.is_none());
+        assert_eq!(busy.outbound.len(), MAX_SNAPSHOT_INFLIGHT);
+        assert!(sync.transfer.is_some());
+
+        // Recent progress satisfies the idle timer but not the second window's rate.
+        let now = 2 * window;
+        mark_progress(&mut sync, 1, now - 1);
+        receive(&mut sync, slow, &hello, now);
+        assert!(sync.transfer.is_none());
+        assert_eq!(sync.resources(), (0, 0));
+        assert!(receive(&mut sync, slow, &manifest, now).outbound.is_empty());
+
+        receive(&mut sync, other, &hello, now);
+        let requests = receive(&mut sync, other, &manifest, now).outbound;
+        assert_eq!(requests.len(), MAX_SNAPSHOT_INFLIGHT);
+        assert!(requests.iter().all(|(peer, _)| *peer == other));
     }
 }
 

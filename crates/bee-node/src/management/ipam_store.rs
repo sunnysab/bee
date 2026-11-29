@@ -214,6 +214,12 @@ impl Store {
             return Err(Error::Invalid("IPAM_CORRUPT"));
         }
         let generation = newer.0;
+        if !initialize {
+            // A failed sync may leave a complete slot visible in the page cache. Make
+            // the verified pair durable under the lock before exposing either image.
+            file.sync_all()
+                .map_err(|_| Error::Invalid("IPAM_RECOVERY_REQUIRED"))?;
+        }
         Ok(Self {
             file,
             prefix,
