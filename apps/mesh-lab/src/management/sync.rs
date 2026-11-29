@@ -5,21 +5,24 @@
 //! calls [`Sync::committed`]. A Peer's self-reported progress is a hint for one bounded
 //! diff, never proof that this node holds the same content.
 
+use mesh_core::ipam::CLAIM_LEN;
 use mesh_core::management::{
     Commit, CommitId, MAX_COMMIT, MAX_OP, MAX_SNAPSHOT, Op, State, snapshot_id,
 };
 use mesh_core::{Error, NetworkId, NodeId, Result};
+use mesh_wire::control::MANAGEMENT_MESSAGE_MAX;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// type | schema | network | epoch | round.
 const HEADER: usize = 51;
 const SCHEMA: u16 = 1;
-/// Frozen 0x14 payload ceiling.
-const MAX_MESSAGE: usize = 985;
+/// Frozen 0x14 payload ceiling, shared with the CONTROL codec.
+const MAX_MESSAGE: usize = MANAGEMENT_MESSAGE_MAX;
 const MAX_RECORDS: usize = 8;
-const MAX_CHUNK: usize = 896;
-const CHECKPOINT_LEN: usize = 182;
-const CLAIM_LEN: usize = 272;
+/// SnapshotChunk payload: common header + snapshot id/index/length fields.
+const MAX_CHUNK: usize = MAX_MESSAGE - HEADER - 32 - 4 - 2;
+const CHECKPOINT_LEN: usize = 4 + 2 + 32 + 8 + 8 + 32 + 32 + 64;
+const SNAPSHOT_STALL: u64 = 10_000;
 const MAX_OUTBOUND: usize = 64;
 const MAX_WAITING: usize = 64;
 const MAX_WAITING_BYTES: usize = 64 * 1024;
@@ -842,17 +845,32 @@ impl Sync {
     }
 
     fn finish(&mut self, state: &State, now: u64) -> Result<Effects> {
-        let Some(transfer) = self.transfer.as_ref() else {
-            return Ok(Effects::default());
+        let expired = match self.transfer.as_ref() {
+            Some(transfer) => {
+                now.saturating_sub(transfer.started) > SNAPSHOT_DEADLINE
+                    || now.saturating_sub(transfer.progressed) >= SNAPSHOT_STALL
+            }
+            None => return Ok(Effects::default()),
         };
-        if now.saturating_sub(transfer.started) > SNAPSHOT_DEADLINE
-            || now.saturating_sub(transfer.progressed) >= 10_000
-        {
+        if expired {
             self.transfer = None;
             return Ok(Effects::default());
         }
+        let Some(transfer) = self.transfer.as_ref() else {
+            return Ok(Effects::default());
+        };
         if transfer.chunks.iter().any(Option::is_none) {
             return Ok(Effects::default());
+        }
+        // A directly delivered final chunk can reach this path without a tick. Reconcile the
+        // buffered root-fork evidence against the durable head before a snapshot candidate may
+        // replace it, otherwise a later tick would no longer see the conflict.
+        if let Some(candidate) = self.retire_published(state)? {
+            self.transfer = None;
+            return Ok(Effects {
+                candidate: Some(candidate),
+                ..Default::default()
+            });
         }
         let transfer = self.transfer.take().expect("checked transfer");
         let mut bytes = Vec::with_capacity(transfer.length);

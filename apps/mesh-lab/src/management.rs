@@ -1283,21 +1283,26 @@ impl Node {
             .and_then(|()| plane.resources(&self.identity, &peers, wall, now));
         self.publish_management_view(&plane, wall, now);
         for _ in 0..4 {
+            let Some(&(peer, _)) = plane.outgoing.front() else {
+                break;
+            };
+            if self.check_member_lease(peer, now, false).is_err()
+                || self.endpoint(peer, now, None).is_err()
+            {
+                plane.outgoing.pop_front();
+                continue;
+            }
             if !plane.output.take(1, now) {
                 break;
             }
-            let Some((peer, message)) = plane.outgoing.pop_front() else {
-                break;
-            };
-            if self.check_member_lease(peer, now, false).is_ok()
-                && let Err(error) = self.send_new(
-                    peer,
-                    peer,
-                    &mesh_core::control::Payload::Management { message },
-                    wall,
-                    now,
-                )
-            {
+            let (_, message) = plane.outgoing.pop_front().expect("checked");
+            if let Err(error) = self.send_new(
+                peer,
+                peer,
+                &mesh_core::control::Payload::Management { message },
+                wall,
+                now,
+            ) {
                 self.stats.control_errors += 1;
                 self.record_drop(error);
             }

@@ -83,7 +83,7 @@ impl Selection {
             return Err(Error::Invalid("GUEST_LINK_ADMISSION_BINDING"));
         }
         let record = Record::decode(&admission.grant)?;
-        record.verify_signature(self.network)?;
+        // The context commits the ID of the verified signed record (signature included).
         record.check_time(wall)?;
         let grant = Grant::decode_body(&record.body, self.network)?;
         if record.claims.kind != Kind::GuestGrant
@@ -98,7 +98,6 @@ impl Selection {
             (None, None, 2) => Ok(()),
             (Some(bytes), Some(id), 3) => {
                 let record = Record::decode(bytes)?;
-                record.verify_signature(self.network)?;
                 record.check_time(wall)?;
                 let consent = Consent::decode_body(&record.body)?;
                 if record.claims.kind != Kind::GuestConsent
@@ -203,6 +202,44 @@ impl Link {
             return Err(Error::Invalid("GUEST_LINK_ACCEPT_REFUSED"));
         }
         Ok(link)
+    }
+
+    /// Start from the exact outer signature already checked by the host's initial gate.
+    pub fn accept_verified(
+        env: &mut Env<'_>,
+        ctx: &VerifiedGuestContext,
+        first: guest_control::VerifiedInitial,
+        wall: u64,
+        now: u64,
+    ) -> Result<Self> {
+        let mut link = Self::new(env, ctx, first.admission, Endpoint::Member, wall, now)?;
+        if first.network != link.selection.network
+            || first.envelope.expires <= wall
+            || first.envelope.issued > wall.saturating_add(crate::control::FUTURE_ISSUE_SKEW_SECS)
+            || !matches!(
+                first.envelope.payload,
+                Payload::Signal {
+                    mode: SessionMode::NeighborAuth,
+                    step: 1,
+                    ..
+                }
+            )
+            || first.envelope.origin != link.peer
+            || first.envelope.recipient != link.local
+            || !link.replay.check(&first.envelope, &first.frame, wall)?
+        {
+            return Err(Error::Invalid("GUEST_LINK_ACCEPT_REFUSED"));
+        }
+        link.dispatch(env, ctx, first.envelope, true, wall, now)?;
+        if link.exchange.is_none() {
+            return Err(Error::Invalid("GUEST_LINK_ACCEPT_REFUSED"));
+        }
+        Ok(link)
+    }
+
+    /// Noise static-key proof has completed, independently of path or DATA readiness.
+    pub fn neighbor_authenticated(&self) -> bool {
+        self.neighbor.is_some() && !self.closed
     }
 
     fn new(
@@ -454,14 +491,34 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<bool> {
+        self.handle_control_if(env, ctx, frame, wall, now_ms, || Ok(()), || Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_control_if(
+        &mut self,
+        env: &mut Env<'_>,
+        ctx: &VerifiedGuestContext,
+        frame: &[u8],
+        wall: u64,
+        now_ms: u64,
+        before_verify: impl FnOnce() -> Result<()>,
+        after_verify: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         let result = (|| {
             self.check(env, ctx, wall, now_ms)?;
             let expected = match self.endpoint {
                 Endpoint::Guest => self.selection.member_public,
                 Endpoint::Member => self.selection.guest_public,
             };
-            let decoded =
-                guest_control::decode(frame, self.selection.network, expected, self.local, wall);
+            let decoded = guest_control::decode_if(
+                frame,
+                self.selection.network,
+                expected,
+                self.local,
+                wall,
+                before_verify,
+            );
             let Ok((envelope, admission)) = decoded else {
                 // A frame is not authenticated into any link state before dispatch, so
                 // its decoding refusal only drops the frame.
@@ -480,6 +537,10 @@ impl Link {
                 if *admission != self.admission {
                     return Err(Error::Invalid("GUEST_LINK_CHANGED_ADMISSION"));
                 }
+            }
+            if after_verify().is_err() {
+                self.replay.forget(&envelope);
+                return Ok(false);
             }
             self.dispatch(env, ctx, envelope, admission.is_some(), wall, now_ms)?;
             Ok(true)
@@ -694,7 +755,7 @@ impl Link {
                 hops: vec![self.local, self.peer],
                 lease: LEASE,
                 policy_hint: 0,
-                frame_budget: 1472,
+                frame_budget: mesh_wire::DATA_FRAME_MAX as u16,
             }),
             wall,
         )?;

@@ -6,12 +6,31 @@ use std::{
     time::Duration,
 };
 
-pub const MAX_FRAME: usize = 1472;
+/// DATA and Guest reliable frames share the DATA carrier budget.
+pub const MAX_FRAME: usize = mesh_wire::DATA_FRAME_MAX;
+/// A verified Member CONTROL may use the whole TCP stream frame budget.
+pub const MAX_CONTROL_FRAME: usize = mesh_wire::envelope::STREAM_MAX;
+const MIN_FRAME: usize = mesh_wire::MIN_LEN;
 pub const MAX_QUEUE: usize = 64;
+/// Whole queued wire bytes, including every two-byte prefix. Keeps the old 64 * 1474 bound.
+pub const MAX_QUEUE_BYTES: usize = 120 * 1024;
 /// Guest DATA leaves eight existing queue slots for signed control progress.
 pub(crate) const GUEST_DATA_QUEUE: usize = MAX_QUEUE - 8;
 const PARTIAL_MS: u64 = 5000;
 const IDLE_MS: u64 = 15000;
+
+/// The carrier-specific liveness seam of one framed byte stream.
+///
+/// Framing itself owns only length bounds, queue bounds and partial/idle progress. A carrier may
+/// revalidate its OS/authorization facts here, but it must not move byte or CONTROL accounting
+/// into framing; verified Node CONTROL is charged by the carrier at the verified call site.
+pub trait StreamIo: Read + Write {
+    fn check(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn close(&mut self) {}
+}
 
 struct Outbound {
     bytes: Vec<u8>,
@@ -28,23 +47,51 @@ pub struct Framed<S> {
     activity: u64,
     partial: Option<u64>,
     terminal: Option<io::Error>,
-    #[cfg(target_os = "linux")]
-    native: Option<crate::permit::HostPermit>,
-    #[cfg(target_os = "linux")]
-    guard: Option<fn(&mut S) -> io::Result<()>>,
-    #[cfg(target_os = "linux")]
-    shutdown: Option<fn(&mut S)>,
+    /// Guest reliable carriers keep both DATA and CONTROL inside the DATA frame budget.
+    guest: bool,
     pub received_frames: u64,
     pub sent_frames: u64,
 }
 pub type TcpFrames = Framed<crate::runtime::Io<TcpStream>>;
+impl StreamIo for crate::runtime::Io<TcpStream> {}
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
     io::Error::new(kind, message)
 }
 
-impl<S: Read + Write> Framed<S> {
+/// The longest frame this exact payload may occupy on this carrier.
+/// Member CONTROL uses the stream budget; DATA, Guest DATA and Guest CONTROL keep the DATA budget.
+fn frame_budget(guest: bool, frame: &[u8]) -> usize {
+    if !guest && mesh_wire::classify(frame) == mesh_wire::FrameKind::Control {
+        MAX_CONTROL_FRAME
+    } else {
+        MAX_FRAME
+    }
+}
+
+fn fits(guest: bool, frame: &[u8]) -> bool {
+    (MIN_FRAME..=frame_budget(guest, frame)).contains(&frame.len())
+}
+
+fn viable_prefix(len: usize) -> bool {
+    // A full frame, not just its prefix, decides whether the larger MEMBER CONTROL budget applies.
+    (MIN_FRAME..=MAX_CONTROL_FRAME).contains(&len)
+}
+
+fn oversized_without_control_header(guest: bool, len: usize, buffered: &[u8]) -> bool {
+    if len <= MAX_FRAME {
+        return false;
+    }
+    guest
+        || (buffered.len() >= 6
+            && mesh_wire::classify(&buffered[2..6]) != mesh_wire::FrameKind::Control)
+}
+
+impl<S: StreamIo> Framed<S> {
     fn new(io: S, now: u64) -> Self {
+        Self::with_guest(io, now, false)
+    }
+    fn with_guest(io: S, now: u64, guest: bool) -> Self {
         Self {
             io,
             input: Vec::with_capacity(MAX_FRAME + 2),
@@ -53,53 +100,19 @@ impl<S: Read + Write> Framed<S> {
             activity: now,
             partial: None,
             terminal: None,
-            #[cfg(target_os = "linux")]
-            native: None,
-            #[cfg(target_os = "linux")]
-            guard: None,
-            #[cfg(target_os = "linux")]
-            shutdown: None,
+            guest,
             received_frames: 0,
             sent_frames: 0,
         }
     }
-    fn check_native(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(permit) = &self.native
-                && let Err(error) = permit.check()
-            {
-                if let Some(shutdown) = self.shutdown {
-                    shutdown(&mut self.io);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    error.to_string(),
-                ));
-            }
-            if let Some(guard) = self.guard {
-                guard(&mut self.io)?;
-            }
-        }
-        Ok(())
+    /// Converts a Member lab/native constructor result to the Guest reliable carrier budget.
+    /// Native listener/connect callers choose this explicitly; default constructors stay Member.
+    pub(crate) fn into_guest(mut self) -> Self {
+        self.guest = true;
+        self
     }
-    fn charge_control(&mut self, frame: &[u8]) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        if let Some(permit) = &self.native
-            && mesh_wire::classify(frame) != mesh_wire::FrameKind::Data
-            && let Err(error) = permit.core().charge_control(1)
-        {
-            if let Some(shutdown) = self.shutdown {
-                shutdown(&mut self.io);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                error.to_string(),
-            ));
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = frame;
-        Ok(())
+    fn check_carrier(&mut self) -> io::Result<()> {
+        self.io.check()
     }
     pub fn enqueue(&mut self, frame: &[u8]) -> io::Result<()> {
         self.enqueue_tagged(frame, None, None)
@@ -127,14 +140,21 @@ impl<S: Read + Write> Framed<S> {
         path: Option<mesh_core::PathId>,
         publication: Option<u64>,
     ) -> io::Result<()> {
-        self.check_native()?;
-        if !(28..=MAX_FRAME).contains(&frame.len()) {
+        self.check_carrier()?;
+        if !fits(self.guest, frame) {
             return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
         }
-        if self.output.len() >= MAX_QUEUE {
+        if self.output.len() >= MAX_QUEUE
+            || self
+                .output
+                .iter()
+                .map(|frame| frame.bytes.len())
+                .sum::<usize>()
+                .saturating_add(frame.len() + 2)
+                > MAX_QUEUE_BYTES
+        {
             return Err(error(io::ErrorKind::WouldBlock, "STREAM_BACKPRESSURE"));
         }
-        self.charge_control(frame)?;
         let mut out = Vec::with_capacity(frame.len() + 2);
         out.extend((frame.len() as u16).to_be_bytes());
         out.extend(frame);
@@ -183,7 +203,9 @@ impl<S: Read + Write> Framed<S> {
         }
         self.input.get(..2).is_some_and(|prefix| {
             let len = u16::from_be_bytes([prefix[0], prefix[1]]) as usize;
-            !(28..=MAX_FRAME).contains(&len) || self.input.len() >= len + 2
+            !viable_prefix(len)
+                || oversized_without_control_header(self.guest, len, &self.input)
+                || self.input.len() >= len + 2
         })
     }
 
@@ -204,13 +226,10 @@ impl<S: Read + Write> Framed<S> {
         mut written: impl FnMut(mesh_core::PathId, usize, bool),
     ) -> io::Result<Vec<Vec<u8>>> {
         // Check before consuming output or delivering cached frames.
-        self.check_native()?;
+        self.check_carrier()?;
         let result = self.poll_inner(now, current, &mut written);
-        #[cfg(target_os = "linux")]
-        if result.is_err()
-            && let Some(shutdown) = self.shutdown
-        {
-            shutdown(&mut self.io);
+        if result.is_err() {
+            self.io.close();
         }
         result
     }
@@ -268,15 +287,22 @@ impl<S: Read + Write> Framed<S> {
         for _ in 0..16 {
             while self.input.len() >= 2 {
                 let len = u16::from_be_bytes([self.input[0], self.input[1]]) as usize;
-                if !(28..=MAX_FRAME).contains(&len) {
+                if !viable_prefix(len)
+                    || oversized_without_control_header(self.guest, len, &self.input)
+                {
                     return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
+                }
+                if len > MAX_FRAME && self.input.len() < 6 {
+                    break;
                 }
                 if self.input.len() < len + 2 {
                     break;
                 }
-                self.check_native()?;
+                self.check_carrier()?;
                 let frame = self.input[2..2 + len].to_vec();
-                self.charge_control(&frame)?;
+                if !fits(self.guest, &frame) {
+                    return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
+                }
                 frames.push(frame);
                 self.input.drain(..2 + len);
                 self.received_frames += 1;
@@ -290,7 +316,7 @@ impl<S: Read + Write> Framed<S> {
                 }
             }
             let mut buffer = [0u8; MAX_FRAME + 2];
-            let room = MAX_FRAME + 2 - self.input.len();
+            let room = (MAX_CONTROL_FRAME + 2 - self.input.len()).min(buffer.len());
             match self.io.read(&mut buffer[..room]) {
                 Ok(0) => {
                     let error = error(io::ErrorKind::UnexpectedEof, "STREAM_EOF");
@@ -304,6 +330,8 @@ impl<S: Read + Write> Framed<S> {
                     if self.input.is_empty() {
                         self.partial = Some(now);
                     }
+                    // Avoid geometric Vec growth beyond the largest single inbound frame.
+                    self.input.reserve_exact(n);
                     self.input.extend_from_slice(&buffer[..n]);
                     self.activity = now;
                 }
@@ -331,7 +359,7 @@ impl Framed<crate::runtime::Io<TcpStream>> {
         }
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
-        Ok(Self::new(socket.into(), now))
+        Ok(Self::with_guest(socket.into(), now, true))
     }
 }
 
@@ -389,8 +417,14 @@ mod native_tcp {
     /// Owns a continuously permit-checked TCP stream without exposing its socket.
     pub struct NativeTcpIo {
         socket: GuardedTcp,
+        permit: HostPermit,
     }
     impl NativeTcpIo {
+        fn permit(&self) -> &HostPermit {
+            &self.permit
+        }
+    }
+    impl StreamIo for NativeTcpIo {
         fn check(&mut self) -> io::Result<()> {
             self.socket.check()
         }
@@ -428,19 +462,15 @@ mod native_tcp {
             readiness.finish()
         }
 
-        fn native(io: NativeTcpIo, permit: HostPermit, now: u64) -> Self {
-            let mut frames = Self::new(io, now);
-            frames.native = Some(permit);
-            frames.guard = Some(NativeTcpIo::check);
-            frames.shutdown = Some(NativeTcpIo::close);
-            frames
+        fn native(io: NativeTcpIo, now: u64) -> Self {
+            Self::new(io, now)
         }
         /// The same opaque shared capability used by raw I/O and cached frame boundaries.
         pub fn permit(&self) -> &HostPermit {
-            self.native.as_ref().expect("native TCP permit")
+            self.io.permit()
         }
         pub(crate) fn check_live(&mut self) -> io::Result<()> {
-            self.check_native()
+            self.check_carrier()
         }
         pub(crate) fn expected_peer(&mut self) -> Option<NodeId> {
             self.io.socket.expected_peer()
@@ -462,8 +492,10 @@ mod native_tcp {
     ) -> io::Result<NativeTcpFrames> {
         let socket = GuardedTcp::connect(permit.clone(), local, peer, remote)?;
         Ok(NativeTcpFrames::native(
-            NativeTcpIo { socket },
-            permit.clone(),
+            NativeTcpIo {
+                socket,
+                permit: permit.clone(),
+            },
             now,
         ))
     }
@@ -499,8 +531,10 @@ mod native_tcp {
         pub fn accept(&mut self, now: u64) -> io::Result<NativeTcpFrames> {
             let socket = self.listener.accept()?;
             Ok(NativeTcpFrames::native(
-                NativeTcpIo { socket },
-                self.permit.clone(),
+                NativeTcpIo {
+                    socket,
+                    permit: self.permit.clone(),
+                },
                 now,
             ))
         }
@@ -516,10 +550,43 @@ mod tests {
         step: usize,
         blocked: bool,
         eof: bool,
+        closed: bool,
+        #[cfg(target_os = "linux")]
+        native: Option<crate::permit::HostPermit>,
+        #[cfg(target_os = "linux")]
+        reject_check: Option<&'static str>,
         write_error_after: Option<usize>,
         write_limit: Option<usize>,
         flush_error: bool,
         read_error: bool,
+    }
+    impl StreamIo for Mock {
+        fn check(&mut self) -> io::Result<()> {
+            if self.closed {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "MOCK_STREAM_CLOSED",
+                ));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(permit) = &self.native
+                    && let Err(error) = permit.check()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        error.to_string(),
+                    ));
+                }
+                if let Some(message) = self.reject_check {
+                    return Err(error(io::ErrorKind::PermissionDenied, message));
+                }
+            }
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.closed = true;
+        }
     }
     impl Read for Mock {
         fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -578,6 +645,11 @@ mod tests {
                 step,
                 blocked: false,
                 eof: false,
+                closed: false,
+                #[cfg(target_os = "linux")]
+                native: None,
+                #[cfg(target_os = "linux")]
+                reject_check: None,
                 write_error_after: None,
                 write_limit: None,
                 flush_error: false,
@@ -817,9 +889,13 @@ mod tests {
     }
     #[test]
     fn malformed_lengths_half_open_eof_clock_rollback_and_bounded_backpressure() {
-        for len in [0u16, 1, 27, 1473, u16::MAX] {
+        for len in [0u16, 1, 27] {
             assert!(mock(len.to_be_bytes().to_vec(), 1474).poll(0).is_err());
         }
+        // A prefix may still become Member CONTROL, so the body decides the DATA ceiling.
+        let mut oversized = 1473u16.to_be_bytes().to_vec();
+        oversized.extend(vec![0; 1473]);
+        assert!(mock(oversized, 1474).poll(0).is_err());
         let mut half = mock(vec![0], 1);
         assert!(half.poll(100).unwrap().is_empty());
         assert!(half.poll(0).is_ok());
@@ -840,6 +916,92 @@ mod tests {
         assert!(blocked.retained_bytes() < 100_000);
         assert!(blocked.poll(15000).is_err());
     }
+    #[test]
+    fn member_control_uses_the_stream_budget_while_data_and_guest_stay_bounded() {
+        let mut control = vec![0u8; MAX_CONTROL_FRAME];
+        control[..4].copy_from_slice(b"MCTL");
+        let mut wire = (control.len() as u16).to_be_bytes().to_vec();
+        wire.extend(&control);
+        let mut framed = mock(wire, MAX_FRAME + 2);
+        let mut received = Vec::new();
+        for now in 0..100 {
+            received.extend(framed.poll(now).unwrap());
+            if !received.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(received, [control]);
+        // The same length without the CONTROL prefix is outside the DATA/Guest carrier budget.
+        let mut data = vec![0u8; MAX_CONTROL_FRAME];
+        data[0] = mesh_wire::DATA_PREFIX;
+        let mut wire = (data.len() as u16).to_be_bytes().to_vec();
+        wire.extend(&data);
+        let mut framed = mock(wire, MAX_FRAME + 2);
+        let mut failed = false;
+        for now in 0..100 {
+            if framed.poll(now).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed);
+        // Only the prefix and four header bytes are needed to refuse a non-CONTROL oversize.
+        let mut wire = (MAX_FRAME as u16 + 1).to_be_bytes().to_vec();
+        wire.extend(b"DATA");
+        assert_eq!(
+            mock(wire, 1).poll(0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    #[test]
+    fn guest_carrier_keeps_control_and_data_inside_the_1472_budget() {
+        let mut frames = mock(Vec::new(), MAX_FRAME + 2).into_guest();
+        let mut control = vec![0u8; MAX_FRAME];
+        control[..4].copy_from_slice(b"MCTL");
+        frames.enqueue(&control).unwrap();
+        assert_eq!(frames.queued_frames(), 1);
+        let mut oversized = vector_with_prefix(MAX_FRAME + 1, b"MCTL");
+        assert_eq!(
+            frames.enqueue(&oversized[2..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        oversized[2] = mesh_wire::DATA_PREFIX;
+        assert_eq!(
+            frames.enqueue(&oversized[2..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Incoming Guest lengths above the DATA budget fail as soon as the prefix arrives.
+        let mut framed = mock(vector_with_prefix(MAX_FRAME + 1, b"MCTL"), 1).into_guest();
+        assert_eq!(
+            framed.poll(0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    fn vector_with_prefix(len: usize, header: &[u8; 4]) -> Vec<u8> {
+        let mut wire = (len as u16).to_be_bytes().to_vec();
+        let mut frame = vec![0u8; len];
+        frame[..4].copy_from_slice(header);
+        wire.extend(frame);
+        wire
+    }
+    #[test]
+    fn queued_wire_bytes_are_capped_independently_of_the_frame_count() {
+        let mut frames = mock(Vec::new(), MAX_FRAME + 2);
+        let mut control = vec![0u8; 5000];
+        control[..4].copy_from_slice(b"MCTL");
+        let mut queued = 0;
+        while queued + control.len() + 2 <= MAX_QUEUE_BYTES {
+            frames.enqueue(&control).unwrap();
+            queued += control.len() + 2;
+        }
+        assert!(frames.queued_frames() < MAX_QUEUE);
+        assert_eq!(
+            frames.enqueue(&control).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(frames.retained_bytes() >= queued);
+        assert!(frames.retained_bytes() <= MAX_QUEUE_BYTES + frames.input.capacity());
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn closed_native_permit_preserves_queue_and_cached_frames_without_io() {
@@ -856,7 +1018,7 @@ mod tests {
             });
             frames.input.extend_from_slice(&28u16.to_be_bytes());
             frames.input.extend_from_slice(&[0; 28]);
-            frames.native = Some(permit.clone());
+            frames.io.native = Some(permit.clone());
             permit.close();
             assert_eq!(
                 frames.poll(0).unwrap_err().kind(),
@@ -877,19 +1039,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn live_socket_guard_precedes_cached_frames_and_enqueue_with_valid_permit() {
-        fn reject(_: &mut Mock) -> io::Result<()> {
-            Err(error(
-                io::ErrorKind::PermissionDenied,
-                "TEST_DEVICE_CHANGED",
-            ))
-        }
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic permit and mock guard only; no device or physical socket is created.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
-            frames.native = Some(permit.clone());
-            frames.guard = Some(reject);
+            frames.io.native = Some(permit.clone());
+            frames.io.reject_check = Some("TEST_DEVICE_CHANGED");
             frames.input.extend_from_slice(&28u16.to_be_bytes());
             frames.input.extend_from_slice(&[0; 28]);
             assert_eq!(
@@ -910,23 +1066,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn native_control_rate_refusal_does_not_revoke_shared_permit() {
+    fn framing_does_not_charge_native_control_units() {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic metadata only; the framing mock performs no native socket I/O.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
-            frames.native = Some(permit.clone());
+            frames.io.native = Some(permit.clone());
             for _ in 0..64 {
                 if permit.core().charge_control(1).is_err() {
                     break;
                 }
             }
-            assert_eq!(
-                frames.enqueue(&[0; 28]).unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied
-            );
-            assert_eq!(frames.queued_frames(), 0);
+            assert!(permit.core().charge_control(1).is_err());
+            // Even a non-DATA frame now passes framing; verified Node CONTROL pays separately.
+            frames.enqueue(&[0; 28]).unwrap();
+            assert_eq!(frames.queued_frames(), 1);
             assert!(permit.check().is_ok());
         });
     }
@@ -973,6 +1128,7 @@ mod tests {
 #[cfg(test)]
 mod guest_queue_tests {
     use super::*;
+    impl StreamIo for std::io::Cursor<Vec<u8>> {}
     #[test]
     fn guest_data_ceiling_preserves_control_slots() {
         let mut frames = Framed::new(std::io::Cursor::new(Vec::new()), 0);

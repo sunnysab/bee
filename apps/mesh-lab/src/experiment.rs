@@ -1207,7 +1207,11 @@ mod retiring_epoch_tests {
                 .unwrap_or(0)
                 > 0
         );
-        pump(&mut nodes, 12000).unwrap();
-        assert!(!nodes[0].is_active(route, 12000));
+        // A rejected refresh leaves the original lease in place; it neither renews
+        // nor prematurely retires the established path.
+        let expires = deadline * 1_000;
+        assert!(nodes[0].is_active(route, expires - 1));
+        pump(&mut nodes, expires).unwrap();
+        assert!(!nodes[0].is_active(route, expires));
     }
 }

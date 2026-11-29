@@ -1,15 +1,18 @@
 //! 成员测速的有界状态；发送、身份验证和路径权限由 Node 调用方执行。
 use crate::{IngressMode, Node, ReadyTransport, TransportKind};
 use mesh_core::{EpochId, Error, NodeId, Result};
-use mesh_wire::bench::{BenchMessage, Receive};
+use mesh_wire::bench::{BenchMessage, MAX_CHUNK, Receive};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Instant};
 
 const MAX_CHANNELS: usize = 4;
 const MAX_RECEIVERS: usize = 16;
-const MAX_BYTES: u32 = 1024 * 1024;
-const MAX_PACKETS: u32 = 1024;
+const MAX_PACKETS: u16 = 1024;
 const CHUNK_BYTES: usize = 1024;
+// The forward load is exactly one bounded run: every Chunk fits the wire codec and the
+// advertised byte budget is derived from the same packet/chunk pair the sender uses.
+const _: () = assert!(CHUNK_BYTES <= MAX_CHUNK);
+const MAX_BYTES: u32 = CHUNK_BYTES as u32 * MAX_PACKETS as u32;
 const RECEIVE_MS: u16 = 2_000;
 const RUN_MS: u64 = 25_000;
 const CHANNEL_MS: u64 = 5_000;
@@ -147,8 +150,6 @@ struct Receiver {
     run: u32,
     start: u64,
     deadline: u64,
-    bytes_limit: u32,
-    packets: u32,
     receive: Receive,
 }
 
@@ -326,7 +327,9 @@ impl State {
                         | (TransportKind::Tcp4, "tcp4")
                         | (TransportKind::Tcp6, "tcp6")
                 )
-                || paths[..index].iter().any(|(_, _, prior)| prior == wire_run)
+                || paths[..index]
+                    .iter()
+                    .any(|(prior, _, prior_run)| prior.path == path.path || prior_run == wire_run)
             {
                 return Err("BENCH_BAD_CHANNEL");
             }
@@ -443,7 +446,7 @@ impl State {
                 Phase::Chunk => {
                     channel.chunks += 1;
                     channel.bytes += CHUNK_BYTES as u32;
-                    if channel.chunks == MAX_PACKETS {
+                    if channel.chunks == u32::from(MAX_PACKETS) {
                         channel.load_finished = Some(now);
                         channel.phase = Phase::End;
                     }
@@ -514,15 +517,14 @@ impl State {
                 {
                     return None;
                 }
-                let receive = Receive::new(run).ok()?;
+                let receive =
+                    Receive::with_budget(run, budget_ms, budget_bytes, MAX_PACKETS).ok()?;
                 self.receivers.push(Receiver {
                     peer,
                     epoch,
                     run,
                     start: now,
                     deadline: now.saturating_add(u64::from(budget_ms)),
-                    bytes_limit: budget_bytes,
-                    packets: 0,
                     receive,
                 });
                 None
@@ -531,15 +533,7 @@ impl State {
                 let receiver = self.receivers.iter_mut().find(|receiver| {
                     receiver.peer == peer && receiver.epoch == epoch && receiver.run == run
                 })?;
-                if receiver.packets >= MAX_PACKETS
-                    || receiver.receive.bytes().saturating_add(data.len() as u32)
-                        > receiver.bytes_limit
-                {
-                    return None;
-                }
-                if receiver.receive.observe(seq, data.len()).ok()? {
-                    receiver.packets += 1;
-                }
+                receiver.receive.observe(seq, data.len()).ok()?;
                 None
             }
             BenchMessage::End { run, .. } => {
@@ -566,6 +560,7 @@ impl State {
                 if channel.phase != Phase::Wait
                     || received_bytes > channel.bytes
                     || u32::from(received_packets) > channel.chunks
+                    || elapsed_ms > RECEIVE_MS
                 {
                     return None;
                 }

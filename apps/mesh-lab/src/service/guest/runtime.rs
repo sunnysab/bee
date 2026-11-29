@@ -47,6 +47,9 @@ fn poll_caps<T>(
 fn bad() -> Error {
     Error::Invalid("BAD_GUEST_CONFIG_OR_COMMAND")
 }
+/// A stale snapshot is recoverable only while a remint still lands soon: past this window the
+/// authority itself is unreachable and the cap reports its original error instead of spinning.
+const REAUTHORIZE_GRACE_MS: u64 = 2_000;
 struct Cap {
     proof: Proof,
     link: Link,
@@ -57,6 +60,8 @@ struct Cap {
     mapping: Mapping,
     handshake: [u8; 16],
     retry: u8,
+    /// Monotonic start of the bounded reauthorization retry; never a carrier failure.
+    reauth_since: Option<u64>,
     ready: bool,
     started: u64,
     backend: Option<SocketAddr>,
@@ -111,19 +116,56 @@ impl Cap {
     fn drain(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         self.check_carrier()?;
         for frame in self.link.drain_outgoing(env, &self.ctx, wall, now)? {
-            self.io
-                .as_mut()
-                .ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?
-                .enqueue(&frame)?;
+            let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
+            if mesh_wire::classify(&frame) == mesh_wire::FrameKind::Control {
+                io.charge_control()?;
+            }
+            io.enqueue(&frame)?;
         }
+        Ok(())
+    }
+    /// Remint from current authority. Only a context that still yields this cap's installed leaf
+    /// pair becomes authoritative, and a refused remint keeps the previous snapshot so final
+    /// cleanup can still retire the Labels that snapshot authorized.
+    fn reauthorize(&mut self, wall: u64, now: u64) -> Result<()> {
+        let ctx = self.proof.context(wall, now)?;
+        if Mapping::new(&ctx)? != self.mapping {
+            return Err(Error::Invalid("GUEST_MAPPING_CHANGED"));
+        }
+        self.ctx = ctx;
         Ok(())
     }
     fn refresh(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         self.check_carrier()?;
-        self.ctx = self.proof.context(wall, now)?;
+        self.reauthorize(wall, now)?;
         self.link.tick(env, &self.ctx, wall, now)?;
         self.ready = self.link.ready(env, &self.ctx, wall, now)?;
         Ok(())
+    }
+    /// Runs one operation that needs current authority. `Ok(())` also covers a round paused by a
+    /// stale snapshot: the cap keeps its session, both paths and every Label, and the next round
+    /// remints instead of reconnecting a healthy carrier.
+    fn retriable(
+        &mut self,
+        now: u64,
+        operation: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        match operation(self) {
+            Ok(()) => {
+                self.reauth_since = None;
+                Ok(())
+            }
+            Err(error) if Link::needs_reauth(&error) => {
+                self.ready = false;
+                let pending = *self.reauth_since.get_or_insert(now);
+                if now.saturating_sub(pending) < REAUTHORIZE_GRACE_MS {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
     fn deliver(
         &mut self,
@@ -147,6 +189,15 @@ impl Cap {
         Ok(true)
     }
     fn poll(&mut self, env: &mut Env<'_>, tun: &mut Tun, wall: u64, now: u64) -> Result<()> {
+        self.retriable(now, |cap| cap.poll_authorized(env, tun, wall, now))
+    }
+    fn poll_authorized(
+        &mut self,
+        env: &mut Env<'_>,
+        tun: &mut Tun,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
         self.refresh(env, wall, now)?;
         if !self.ready && now.saturating_sub(self.started) >= 10000 {
             return Err(Error::Invalid("GUEST_HANDSHAKE_DEADLINE"));
@@ -176,9 +227,18 @@ impl Cap {
                     self.link
                         .apply_retry(env, &self.ctx, retry.cookie, wall, now)?;
                 }
-                mesh_wire::FrameKind::Control => self
-                    .link
-                    .handle_control(env, &self.ctx, &frame, wall, now)?,
+                mesh_wire::FrameKind::Control => {
+                    let io = self.io.as_ref().expect("carrier checked");
+                    self.link.handle_control_if(
+                        env,
+                        &self.ctx,
+                        &frame,
+                        wall,
+                        now,
+                        || Ok(()),
+                        || io.charge_control(),
+                    )?;
+                }
                 mesh_wire::FrameKind::Data => {
                     self.link.handle_data(env, &self.ctx, &frame, wall, now)?
                 }
@@ -452,6 +512,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             endpoint,
                             connect_now,
                         )?;
+                        frames = frames.into_guest();
                         let local = frames.local_addr()?;
                         let remote = frames.peer_addr()?;
                         return Ok((
@@ -500,6 +561,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             let now = start.elapsed().as_millis() as u64;
             let current_wall = wall()?;
             let ctx = proof.context(current_wall, now)?;
+            // These leaf addresses and routes were installed before the connect; the link may only
+            // bind that same pair, so reauthorization can never widen what was already set up.
+            if Mapping::new(&ctx)? != mapping {
+                return Err(Error::Invalid("GUEST_MAPPING_CHANGED"));
+            }
             let link = Link::initiate(
                 &mut env(&identity, &mut sender, &mut labels),
                 &ctx,
@@ -517,6 +583,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 mapping,
                 handshake: [0; 16],
                 retry: 0,
+                reauth_since: None,
                 ready: false,
                 started: now,
                 backend,
@@ -543,10 +610,9 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 };
                 cap.handshake = handshake;
                 for frame in frames {
-                    cap.io
-                        .as_mut()
-                        .ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?
-                        .enqueue(&frame)?;
+                    let io = cap.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
+                    io.charge_control()?;
+                    io.enqueue(&frame)?;
                 }
                 Ok(())
             })();
@@ -610,7 +676,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         cap.backpressure_drops = cap.backpressure_drops.saturating_add(1);
                         continue;
                     }
-                    let result = (|| -> Result<()> {
+                    let result = cap.retriable(now, |cap| {
                         cap.refresh(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                         cap.link.send_ip(
                             &mut env(&identity, &mut sender, &mut labels),
@@ -620,7 +686,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             now,
                         )?;
                         cap.drain(&mut env(&identity, &mut sender, &mut labels), wall, now)
-                    })();
+                    });
                     if let Err(error) = result {
                         emit(
                             json!({"event":"guest_packet_rejected","index":cap.proof.index,"reason":error.to_string()}),
@@ -743,6 +809,27 @@ mod cleanup_tests {
         ] {
             value["source"] = json!(source);
             assert!(cap_source(&value, true).is_err(), "accepted {source}");
+        }
+    }
+    #[test]
+    fn only_a_stale_snapshot_asks_for_a_remint() {
+        assert!(Link::needs_reauth(&Error::Invalid("GUEST_CONTEXT_STALE")));
+        assert!(Link::needs_reauth(&Error::Invalid(
+            "GUEST_CONTEXT_MANAGEMENT_STALE"
+        )));
+        // Every real refusal keeps retiring the carrier: no retry can restore lost authority.
+        for reason in [
+            "GUEST_CONTEXT_EXPIRED",
+            "GUEST_CHANNEL_BINDING_MISMATCH",
+            "GUEST_MAPPING_CHANGED",
+            "GUEST_LEAF_CAP",
+            "GUEST_NATIVE_CONTEXT_MISMATCH",
+            "GUEST_CAP_CLOSED",
+        ] {
+            assert!(
+                !Link::needs_reauth(&Error::Invalid(reason)),
+                "retried {reason}"
+            );
         }
     }
     #[test]

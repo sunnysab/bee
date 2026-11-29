@@ -1910,8 +1910,9 @@ impl Node {
         }
         self.trust.member(&self.id())?;
         self.trust.member(&next)?;
+        let control_limit = self.control_carrier_limit(endpoint);
         let publication = if classify(bytes) == FrameKind::Control {
-            let frame = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+            let frame = mesh_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
             if frame.network != &self.trust.network {
                 return Err(Error::Invalid("NETWORK_DENIED"));
             }
@@ -1961,6 +1962,9 @@ impl Node {
         if let Some((owner, stream)) = self.tcp.get_mut(&(endpoint.socket, address)) {
             if *owner != next {
                 return Err(Error::Invalid("TCP_PEER_MISMATCH"));
+            }
+            if classify(bytes) == FrameKind::Control {
+                stream.charge_control()?;
             }
             if let Some(path) = path {
                 stream.enqueue_path(path, bytes)?;
@@ -2051,20 +2055,28 @@ impl Node {
                 Some(request.path),
             )?;
         }
+        let limit = self.control_carrier_limit(target);
         let bytes = if announce_bench {
-            self.signer.encode_session_ready_with_bench(
+            self.signer.encode_session_ready_with_bench_with_limit(
                 &self.identity,
                 self.trust.network,
                 recipient,
                 payload,
                 wall,
+                limit,
             )?
         } else {
-            self.signer
-                .encode(&self.identity, self.trust.network, recipient, payload, wall)?
+            self.signer.encode_with_limit(
+                &self.identity,
+                self.trust.network,
+                recipient,
+                payload,
+                wall,
+                limit,
+            )?
         };
         let id = bytes[9..25].try_into().expect("encoded header");
-        let signed = mesh_wire::envelope::SignedFrame::decode(&bytes, UDP_MAX)?;
+        let signed = mesh_wire::envelope::SignedFrame::decode(&bytes, limit)?;
         self.paths
             .observe_sent(payload, signed.issued, signed.expires);
         if matches!(payload, Payload::Commit { .. } | Payload::Refresh { .. }) {
@@ -2484,7 +2496,7 @@ impl Node {
             return;
         }
         self.pending.retain(|_,p| {
-            let Ok(frame)=mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes,UDP_MAX) else{return true;};
+            let Ok(frame)=mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, mesh_wire::envelope::STREAM_MAX) else{return true;};
             !matches!(Payload::decode(frame.header.message_type,frame.payload),Ok(Payload::Signal{id,step:1,..}) if ids.contains(&id))
         });
     }
@@ -2546,6 +2558,14 @@ impl Node {
         }
         neighbor.mtus.insert(endpoint, mtu);
         Ok(())
+    }
+
+    fn control_carrier_limit(&self, endpoint: Endpoint) -> usize {
+        if self.tcp.contains_key(&(endpoint.socket, endpoint.address)) {
+            mesh_wire::envelope::STREAM_MAX
+        } else {
+            UDP_MAX
+        }
     }
 
     fn egress_budget(&self, peer: NodeId, endpoint: Endpoint) -> Result<usize> {
@@ -2731,7 +2751,7 @@ impl Node {
     fn abort_failed_install(&mut self, path: PathId, wall: u64, now: u64) {
         let public = self.identity.public();
         self.pending.retain(|_, pending| {
-            let Ok(frame) = mesh_wire::envelope::SignedFrame::decode(&pending.packet.bytes, UDP_MAX)
+            let Ok(frame) = mesh_wire::envelope::SignedFrame::decode(&pending.packet.bytes, mesh_wire::envelope::STREAM_MAX)
             else {
                 return true;
             };
@@ -3252,7 +3272,10 @@ impl Node {
         self.responses.retain(|(origin, _), _| *origin != peer);
         let paths = &self.paths;
         self.pending.retain(|_, p| {
-            let Ok(f) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else {
+            let Ok(f) = mesh_wire::envelope::SignedFrame::decode(
+                &p.packet.bytes,
+                mesh_wire::envelope::STREAM_MAX,
+            ) else {
                 return false;
             };
             f.recipient != &peer
@@ -3310,7 +3333,10 @@ impl Node {
             if local_revoked || packet.next == peer {
                 return false;
             }
-            let Ok(frame) = mesh_wire::envelope::SignedFrame::decode(&packet.bytes, UDP_MAX) else {
+            let Ok(frame) = mesh_wire::envelope::SignedFrame::decode(
+                &packet.bytes,
+                mesh_wire::envelope::STREAM_MAX,
+            ) else {
                 return false;
             };
             if mesh_core::identity::node_id(frame.origin_public) == peer || frame.recipient == &peer
@@ -3667,6 +3693,12 @@ impl Node {
         let udp_arrival = matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;
         let kind = classify(bytes);
+        let control_limit = if matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
+        {
+            mesh_wire::envelope::STREAM_MAX
+        } else {
+            UDP_MAX
+        };
         let arrival = Endpoint {
             address,
             socket: socket_index,
@@ -3690,7 +3722,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         let member_introduction = self.enrollment.is_some()
             && validated
-            && mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX).is_ok_and(|frame| {
+            && mesh_wire::envelope::SignedFrame::decode(bytes, control_limit).is_ok_and(|frame| {
                 frame.network == &self.trust.network
                     && frame.recipient == &self.id()
                     && frame.header.message_type == 1
@@ -3720,7 +3752,7 @@ impl Node {
                 1200
             }
         } else {
-            UDP_MAX
+            control_limit
         };
         if bytes.len() > limit {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
@@ -3796,7 +3828,7 @@ impl Node {
             if kind != FrameKind::Control {
                 return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
             }
-            let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+            let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
             if parsed.network != &self.trust.network || parsed.recipient != &self.id() {
                 return Err(Error::Invalid("UNVERIFIED_CONTROL_DENIED"));
             }
@@ -3827,7 +3859,7 @@ impl Node {
                         });
                         waiting && self.pending.values().any(|p| {
                         if p.packet.address != address || p.packet.socket != socket_index { return false; }
-                        let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else { return false; };
+                        let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, mesh_wire::envelope::STREAM_MAX) else { return false; };
                         matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,step:1,..}) if pending_id == *id)
                     })
                     }
@@ -4060,7 +4092,7 @@ impl Node {
                 Ok(())
             }
             FrameKind::Control => {
-                let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+                let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
                 if parsed.network != &self.trust.network {
                     return Err(Error::Invalid("NETWORK_DENIED"));
                 }
@@ -4119,18 +4151,15 @@ impl Node {
                     }
                 }
                 self.admission.signature(now)?;
-                if let Some(neighbor) = self.neighbors.get_mut(&peer)
-                    && !neighbor.signatures.take(1, now)
-                {
-                    return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
-                }
                 self.stats.signature_checks += 1;
                 #[cfg(target_os = "linux")]
                 let (envelope, retired_membership) =
-                    self.decode_member_envelope(bytes, wall, now)?;
+                    self.decode_member_envelope(bytes, control_limit, wall, now)?;
                 #[cfg(not(target_os = "linux"))]
-                let (envelope, retired_membership) =
-                    (Envelope::decode(bytes, &self.trust, wall)?, false);
+                let (envelope, retired_membership) = (
+                    Envelope::decode_with_limit(bytes, &self.trust, wall, control_limit)?,
+                    false,
+                );
                 // Registering the codec must not activate service handling or transit by itself.
                 #[cfg(target_os = "linux")]
                 let service_enabled = self.service_plane.is_some();
@@ -4240,6 +4269,19 @@ impl Node {
                     return Ok(());
                 }
                 if let Err(error) = self.control_budget(&envelope) {
+                    self.replay.forget(&envelope);
+                    return Err(error);
+                }
+                if let Some(neighbor) = self.neighbors.get_mut(&peer)
+                    && !neighbor.signatures.take(1, now)
+                {
+                    self.replay.forget(&envelope);
+                    return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(permit) = &self.native
+                    && let Err(error) = permit.core().charge_control(1)
+                {
                     self.replay.forget(&envelope);
                     return Err(error);
                 }
@@ -4382,7 +4424,7 @@ impl Node {
                         if initial && let Payload::Signal { id, .. } = envelope.payload {
                             self.handshakes.remove(&id);
                             self.pending.retain(|_, p| {
-                                let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else { return true; };
+                                let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, mesh_wire::envelope::STREAM_MAX) else { return true; };
                                 !matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,..}) if pending_id == id)
                             });
                         }
@@ -5242,7 +5284,7 @@ impl Node {
                     .and_then(|n| n.validated.get(&(p.packet.socket, p.packet.address)))
                     .is_some_and(|t| *t > now)
                 // A locally initiated NeighborAuth request must survive loss before Cookie proof.
-                || mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX)
+                || mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, mesh_wire::envelope::STREAM_MAX)
                     .is_ok_and(|frame| {
                         if frame.origin_public != &self.identity.public()
                             || frame.recipient != &p.packet.next
@@ -5583,7 +5625,7 @@ impl Node {
         }
         let (old_id, pending) = self.pending.iter().find(|(_, p)| {
             if p.packet.address != address || p.packet.socket != endpoint.socket { return false; }
-            mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX).is_ok_and(|e|
+            mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, mesh_wire::envelope::STREAM_MAX).is_ok_and(|e|
                 matches!(Payload::decode(e.header.message_type, e.payload), Ok(Payload::Signal {id,step:1,..}) if id == retry.handshake))
         }).ok_or(Error::Invalid("COOKIE_RETRY_WRONG_SOURCE"))?;
         let old_id = *old_id;
@@ -5593,7 +5635,10 @@ impl Node {
             return Err(Error::Invalid("COOKIE_RETRY_NOT_DIRECT"));
         }
         // Locally generated bytes need framing, not another Ed25519 verification.
-        let parsed = mesh_wire::envelope::SignedFrame::decode(&pending.packet.bytes, UDP_MAX)?;
+        let parsed = mesh_wire::envelope::SignedFrame::decode(
+            &pending.packet.bytes,
+            mesh_wire::envelope::STREAM_MAX,
+        )?;
         let mut payload = Payload::decode(1, parsed.payload)?;
         let Payload::Signal { cookie, .. } = &mut payload else {
             return Err(Error::Invalid("BAD_COOKIE_RETRY"));

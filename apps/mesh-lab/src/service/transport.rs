@@ -6,6 +6,7 @@ use super::output::emit_best_effort;
 use super::runtime::{decode, keys, text};
 use crate::{Bucket, Node, permit::HostPermit, stream};
 use mesh_core::{Error, NodeId, Result, control::Payload, native::Protocol};
+use mesh_wire::DATA_FRAME_MAX;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, net::SocketAddr};
 use tokio::task::{JoinError, JoinHandle};
@@ -647,7 +648,7 @@ fn mapping_udp(node: &Node, peer: NodeId, local: SocketAddr, now: u64) -> Result
 }
 
 fn hint(node: &Node, frame: &[u8]) -> Result<NodeId> {
-    let parsed = mesh_wire::envelope::SignedFrame::decode(frame, stream::MAX_FRAME)?;
+    let parsed = mesh_wire::envelope::SignedFrame::decode(frame, DATA_FRAME_MAX)?;
     if parsed.network != &node.trust.network
         || parsed.recipient != &node.id()
         || !matches!(
@@ -882,8 +883,7 @@ mod tests {
             "completed dial must send SIGNAL1 without an external begin_neighbor"
         );
         assert_eq!(hint(&nodes[1], &initial[0]).unwrap(), ids[0]);
-        let signed =
-            mesh_wire::envelope::SignedFrame::decode(&initial[0], stream::MAX_FRAME).unwrap();
+        let signed = mesh_wire::envelope::SignedFrame::decode(&initial[0], DATA_FRAME_MAX).unwrap();
         let Payload::Signal { id, step: 1, .. } =
             Payload::decode(signed.header.message_type, signed.payload).unwrap()
         else {

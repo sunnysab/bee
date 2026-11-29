@@ -3,11 +3,9 @@ use super::budget::Ledger;
 use crate::{Bucket, Node, service::guest_admission::Initial, stream::Framed, tcp::Carrier};
 use mesh_core::{
     Error, NetworkId, NodeId, Result,
-    control::{Payload, SessionMode},
     service::{
         channel::VerifiedGuestContext,
         grant::Capability,
-        guest_control,
         leaf::Mapping,
         link::{Env, Link},
     },
@@ -86,16 +84,26 @@ impl Active {
             .link
             .drain_outgoing(&mut env(node), &self.context, wall, now)?
         {
+            if classify(&frame) == FrameKind::Control {
+                io.charge_control()?;
+            }
             io.enqueue(&frame)?;
         }
         Ok(())
     }
 }
+struct Staged {
+    link: Link,
+    context: VerifiedGuestContext,
+    admission: mesh_wire::guest::Admission,
+}
+
 struct Client {
     io: Carrier,
     peer: SocketAddr,
     accepted: u64,
     active: Option<Active>,
+    staged: Option<Staged>,
     pending_initial: Option<Vec<u8>>,
 }
 struct Rate {
@@ -164,31 +172,40 @@ fn paired_addresses(
     }
 }
 
-fn control_budget(node: &mut Node, frame: &[u8], now: u64) -> Result<()> {
-    // One signature unit precedes even the bounded unsigned envelope shape parse.
-    node.admission.signature(now)?;
-    let parsed = mesh_wire::envelope::SignedFrame::decode(frame, guest_control::FRAME_MAX)?;
-    if parsed.header.message_type == 1 {
-        for _ in 1..8 {
+fn guest_control(
+    node: &mut Node,
+    link: &mut Link,
+    context: &VerifiedGuestContext,
+    frame: &[u8],
+    wall: u64,
+    now: u64,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let permit = node.native.clone();
+    let mut env = Env {
+        identity: &node.identity,
+        sender: &mut node.signer,
+        labels: &mut node.paths.labels,
+    };
+    link.handle_control_if(
+        &mut env,
+        context,
+        frame,
+        wall,
+        now,
+        || {
             node.admission.signature(now)?;
-        }
-        if parsed.payload.get(16) == Some(&1) {
-            let (payload, _) = mesh_wire::guest::decode_signal_with_limit(
-                parsed.payload,
-                guest_control::FRAME_MAX,
-            )?;
-            if matches!(
-                payload,
-                Payload::Signal {
-                    mode: SessionMode::EndToEnd,
-                    step: 1,
-                    ..
-                }
-            ) {
-                node.admission.handshake(now)?;
+            node.stats.signature_checks += 1;
+            Ok(())
+        },
+        || {
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &permit {
+                permit.core().charge_control(1)?;
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
@@ -365,62 +382,84 @@ impl Host {
             Initial::Retry(frame) => client.io.enqueue(&frame)?,
             Initial::Accepted(accepted) => {
                 let context = accepted.context;
-                let binding = Binding {
-                    grant: context.grant_id(),
-                    index: context.cap_index(),
-                    guest: context.guest_id(),
-                    cap: context.capability(),
-                    mapping: Mapping::new(&context)?,
-                    connections: context.connection_share(),
-                    rate: context.rate_share(),
-                };
-                // Only an authenticated initial can replace an existing tuple.
-                let mut index = 0;
-                while index < self.clients.len() {
-                    let duplicate = self.clients[index].active.as_ref().is_some_and(|a| {
-                        a.binding.grant == binding.grant
-                            && a.binding.index == binding.index
-                            && a.binding.guest == binding.guest
-                    });
-                    if duplicate {
-                        let mut old = self.clients.remove(index);
-                        self.retire(&mut old, node, wall, now);
-                    } else {
-                        index += 1;
-                    }
+                let admission = accepted.initial.admission().clone();
+                let mut link =
+                    Link::accept_verified(&mut env(node), &context, accepted.initial, wall, now)?;
+                for reply in link.drain_outgoing(&mut env(node), &context, wall, now)? {
+                    client.io.charge_control()?;
+                    client.io.enqueue(&reply)?;
                 }
-                if self
-                    .clients
-                    .iter()
-                    .filter_map(|c| c.active.as_ref())
-                    .any(|a| collision(a.binding.mapping, binding.mapping))
-                {
-                    return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
-                }
-                let link = Link::accept(
-                    &mut env(node),
-                    &context,
-                    accepted.admission,
-                    frame,
-                    wall,
-                    now,
-                )?;
-                client.active = Some(Active {
+                client.staged = Some(Staged {
                     link,
                     context,
-                    local_service: accepted.local_service,
-                    binding,
-                    flows: 0,
-                    ready: false,
-                    started: now,
+                    admission,
                 });
-                let active = client.active.as_mut().expect("accepted link");
-                // Reserve the reconnect-stable rate account even before the first IP packet.
-                self.rate(active, 0, now)?;
-                active.update(node, wall, now)?;
-                active.drain(node, &mut client.io, wall, now)?;
             }
         }
+        Ok(())
+    }
+
+    fn activate(
+        &mut self,
+        client: &mut Client,
+        node: &mut Node,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let Some(staged) = client
+            .staged
+            .as_ref()
+            .filter(|s| s.link.neighbor_authenticated())
+        else {
+            return Ok(());
+        };
+        let (context, local_service) =
+            node.authorize_guest_initial(&staged.admission, wall, now, true)?;
+        let binding = Binding {
+            grant: context.grant_id(),
+            index: context.cap_index(),
+            guest: context.guest_id(),
+            cap: context.capability(),
+            mapping: Mapping::new(&context)?,
+            connections: context.connection_share(),
+            rate: context.rate_share(),
+        };
+        let same_cap = |a: &Active| {
+            a.binding.grant == binding.grant
+                && a.binding.index == binding.index
+                && a.binding.guest == binding.guest
+        };
+        if self
+            .clients
+            .iter()
+            .filter_map(|c| c.active.as_ref())
+            .any(|a| !same_cap(a) && collision(a.binding.mapping, binding.mapping))
+        {
+            return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
+        }
+        let mut i = 0;
+        while i < self.clients.len() {
+            if self.clients[i].active.as_ref().is_some_and(same_cap) {
+                let mut old = self.clients.remove(i);
+                self.retire(&mut old, node, wall, now);
+            } else {
+                i += 1;
+            }
+        }
+        let staged = client.staged.take().expect("authenticated");
+        let mut active = Active {
+            link: staged.link,
+            context,
+            local_service,
+            binding,
+            flows: 0,
+            ready: false,
+            started: now,
+        };
+        self.rate(&active, 0, now)?;
+        active.update(node, wall, now)?;
+        active.drain(node, &mut client.io, wall, now)?;
+        client.active = Some(active);
         Ok(())
     }
 
@@ -433,14 +472,32 @@ impl Host {
         now: u64,
     ) -> Result<()> {
         let Some(active) = &mut client.active else {
+            if let Some(staged) = &mut client.staged {
+                if classify(frame) != FrameKind::Control {
+                    return Ok(());
+                }
+                match guest_control(node, &mut staged.link, &staged.context, frame, wall, now) {
+                    Err(error) if Link::needs_reauth(&error) => {
+                        let (fresh, _) =
+                            node.authorize_guest_initial(&staged.admission, wall, now, false)?;
+                        staged.context = fresh;
+                        return guest_control(
+                            node,
+                            &mut staged.link,
+                            &staged.context,
+                            frame,
+                            wall,
+                            now,
+                        );
+                    }
+                    result => return result,
+                }
+            }
             return self.initial(client, node, frame, wall, now);
         };
         match classify(frame) {
             FrameKind::Control => {
-                control_budget(node, frame, now)?;
-                active
-                    .link
-                    .handle_control(&mut env(node), &active.context, frame, wall, now)?;
+                guest_control(node, &mut active.link, &active.context, frame, wall, now)?;
             }
             FrameKind::Data => {
                 active
@@ -525,7 +582,7 @@ impl Host {
             }
             #[cfg(target_os = "linux")]
             Listener::Native(listener) => {
-                let mut frames = listener.accept(now)?;
+                let mut frames = listener.accept(now)?.into_guest();
                 let local = frames.local_addr()?;
                 let remote = frames.peer_addr()?;
                 Ok((
@@ -557,6 +614,7 @@ impl Host {
                     peer,
                     accepted: now,
                     active: None,
+                    staged: None,
                     pending_initial: None,
                 }),
                 Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
@@ -639,6 +697,16 @@ impl Host {
         now: u64,
     ) -> Result<()> {
         self.check_client(client)?;
+        if client.staged.is_some() && now.saturating_sub(client.accepted) >= DEADLINE {
+            return Err(Error::Invalid("GUEST_INITIAL_DEADLINE"));
+        }
+        match self.activate(client, node, wall, now) {
+            Ok(()) => {}
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY" | "MANAGEMENT_GUEST_ADDRESS_PENDING")) => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
         if let Some(active) = &mut client.active {
             active.refresh(node, wall, now)?;
             if !active.ready && now.saturating_sub(active.started) >= DEADLINE {
@@ -876,6 +944,7 @@ mod tests {
                 peer,
                 accepted: 2000,
                 active: None,
+                staged: None,
                 pending_initial: None,
             });
         }

@@ -2740,19 +2740,83 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     };
     for record in [&first, &second] {
         let bytes = frame(record, retry.cookie);
-        assert!(matches!(
-            lab.nodes[1].guest_initial(peer, &bytes, wall, now),
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
-        ));
-        crate::runtime::handle()
-            .block_on(lab.nodes[1].flush_service())
-            .unwrap();
+        let before = lab.nodes[1]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .guests
+            .snapshot();
+        let signatures = lab.nodes[1].stats.signature_checks;
         let Initial::Accepted(accepted) =
             lab.nodes[1].guest_initial(peer, &bytes, wall, now).unwrap()
         else {
-            panic!("Validated Cookie should admit metadata")
+            panic!("validated Cookie should stage metadata")
         };
         assert_eq!(accepted.context.consent_id(), Some(record.id().unwrap()));
+        assert_eq!(lab.nodes[1].stats.signature_checks - signatures, 3);
+        assert_eq!(
+            lab.nodes[1]
+                .service_plane
+                .as_ref()
+                .unwrap()
+                .guests
+                .snapshot(),
+            before
+        );
+        // A correctly signed S3 with a broken Noise transcript cannot publish this staged
+        // Consent. Only the successful carrier path passes the Noise proof to activation.
+        let admission = accepted.initial.admission().clone();
+        let member_node = &mut lab.nodes[1];
+        let mut env = mesh_core::service::link::Env {
+            identity: &member_node.identity,
+            sender: &mut member_node.signer,
+            labels: &mut member_node.paths.labels,
+        };
+        let mut link = mesh_core::service::link::Link::accept_verified(
+            &mut env,
+            &accepted.context,
+            accepted.initial,
+            wall,
+            now,
+        )
+        .unwrap();
+        let failure = mesh_core::service::guest_control::encode(
+            &guest,
+            net,
+            member,
+            &Payload::Signal {
+                mode: SessionMode::NeighborAuth,
+                id: [0xa2; 16],
+                step: 3,
+                cookie: [0; 16],
+                noise: vec![7; 96],
+                ticket: None,
+            },
+            None,
+            wall,
+            ([0x88; 16], 500),
+        )
+        .unwrap();
+        assert!(
+            link.handle_control(&mut env, &accepted.context, &failure, wall, now)
+                .is_err()
+        );
+        assert!(!link.neighbor_authenticated());
+        assert_eq!(
+            member_node
+                .service_plane
+                .as_ref()
+                .unwrap()
+                .guests
+                .snapshot(),
+            before
+        );
+        // Independently exercise the commit/restart boundary. The real TCP carrier test
+        // drives activation after the successful Noise exchange.
+        let _ = member_node.authorize_guest_initial(&admission, wall, now, true);
+        crate::runtime::handle()
+            .block_on(lab.nodes[1].flush_service())
+            .unwrap();
     }
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),

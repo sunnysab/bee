@@ -185,8 +185,20 @@ impl State {
     }
     /// Admits signed facts only. A stored Grant does not prove the guest holds its private key.
     pub fn accept(&mut self, r: Record, m: &Members, wall: u64, now: u64) -> Result<Apply> {
+        self.accept_if(r, m, wall, now, || Ok(()))
+    }
+
+    /// Account for one signature check immediately before the cryptographic work.
+    pub fn accept_if(
+        &mut self,
+        r: Record,
+        m: &Members,
+        wall: u64,
+        now: u64,
+        before_verify: impl FnOnce() -> Result<()>,
+    ) -> Result<Apply> {
         self.tick(wall, now);
-        r.verify_signature(self.network)?;
+        r.verify_signature_if(self.network, before_verify)?;
         r.check_time(self.wall)?;
         let ticket = if r.claims.kind == Kind::GuestConsent {
             None

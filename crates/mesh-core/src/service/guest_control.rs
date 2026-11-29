@@ -99,6 +99,44 @@ pub fn encode(
     out.extend(identity.sign(&input));
     Ok(out)
 }
+pub struct VerifiedInitial {
+    pub(crate) network: NetworkId,
+    pub(crate) envelope: Envelope,
+    pub(crate) admission: Admission,
+    pub(crate) frame: Vec<u8>,
+}
+
+impl VerifiedInitial {
+    pub fn admission(&self) -> &Admission {
+        &self.admission
+    }
+}
+
+/// Verify the signed initial once, binding it to the bytes the link will replay-check.
+pub fn verify_initial(
+    frame: &[u8],
+    network: NetworkId,
+    expected_public: [u8; 32],
+    recipient: NodeId,
+    wall: u64,
+    before_verify: impl FnOnce() -> Result<()>,
+) -> Result<VerifiedInitial> {
+    let (envelope, admission) = decode_if(
+        frame,
+        network,
+        expected_public,
+        recipient,
+        wall,
+        before_verify,
+    )?;
+    Ok(VerifiedInitial {
+        network,
+        envelope,
+        admission: admission.ok_or(Error::Invalid("GUEST_ADMISSION_REQUIRED"))?,
+        frame: frame.to_vec(),
+    })
+}
+
 /// `expected_public` comes from verified Grant or a fixed-root Member proof, never a peer hint.
 /// The host applies Cookie, source/prefix/signature budgets before this expensive operation.
 pub fn decode(
@@ -107,6 +145,18 @@ pub fn decode(
     expected_public: [u8; 32],
     recipient: NodeId,
     wall: u64,
+) -> Result<(Envelope, Option<Admission>)> {
+    decode_if(frame, network, expected_public, recipient, wall, || Ok(()))
+}
+
+/// Charge work immediately before checking a structurally eligible signature.
+pub fn decode_if(
+    frame: &[u8],
+    network: NetworkId,
+    expected_public: [u8; 32],
+    recipient: NodeId,
+    wall: u64,
+    before_verify: impl FnOnce() -> Result<()>,
 ) -> Result<(Envelope, Option<Admission>)> {
     let parsed = SignedFrame::decode(frame, FRAME_MAX)?;
     if *parsed.network != network
@@ -126,13 +176,14 @@ pub fn decode(
     {
         return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
     }
-    VerifyingKey::from_bytes(&expected_public)
-        .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?
-        .verify_strict(
-            &parsed.signature_input(),
-            &Signature::from_bytes(parsed.signature),
-        )
-        .map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+    let key =
+        VerifyingKey::from_bytes(&expected_public).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+    before_verify()?;
+    key.verify_strict(
+        &parsed.signature_input(),
+        &Signature::from_bytes(parsed.signature),
+    )
+    .map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
     let (payload, admission) =
         if parsed.header.message_type == 1 && parsed.payload.get(16) == Some(&1) {
             let (payload, admission) =

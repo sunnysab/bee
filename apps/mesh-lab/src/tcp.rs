@@ -37,6 +37,18 @@ impl Carrier {
             Self::Native { frames, .. } => frames.enqueue(frame),
         }
     }
+    /// Charges one verified Member CONTROL unit to this carrier, never to plain framing.
+    ///
+    /// Outbound Guest/TCP call sites charge through the carrier after verification; incoming
+    /// control is already charged once by the Node's verified native path. Lab is a no-op.
+    #[allow(dead_code)] // Outbound call sites land outside this file; framing never charges.
+    pub(crate) fn charge_control(&self) -> Result<()> {
+        match self {
+            Self::Lab(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => charge_control(frames.permit()),
+        }
+    }
     pub(crate) fn enqueue_path(&mut self, path: mesh_core::PathId, frame: &[u8]) -> io::Result<()> {
         match self {
             Self::Lab(frames) => frames.enqueue_path(path, frame),
@@ -157,6 +169,11 @@ impl Carrier {
         }
         result.map_err(Into::into)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn charge_control(permit: &crate::permit::HostPermit) -> Result<()> {
+    permit.core().charge_control(1)
 }
 
 #[cfg(target_os = "linux")]
@@ -362,6 +379,37 @@ impl Node {
 #[cfg(all(test, target_os = "linux"))]
 mod native_tests {
     use super::*;
+
+    #[test]
+    fn verified_control_charge_is_one_shared_unit_per_carrier_frame() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic metadata only; no native socket, frame or handshake is exercised here.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap();
+            let mut charged = 0;
+            while charge_control(permit).is_ok() {
+                charged += 1;
+            }
+            assert!(
+                charged > 0,
+                "the synthetic permit has a finite control budget"
+            );
+            assert!(charge_control(permit).is_err());
+            assert!(
+                permit.check().is_ok(),
+                "budget exhaustion is not a revocation"
+            );
+        });
+    }
+
+    #[test]
+    fn lab_carrier_never_charges_native_control() {
+        let (frames, _other) = crate::stream::lab_pair(0).unwrap();
+        let carrier = Carrier::Lab(frames);
+        for _ in 0..128 {
+            assert!(carrier.charge_control().is_ok());
+        }
+    }
 
     #[test]
     fn native_context_and_tuple_checks_do_not_fall_back_to_lab() {

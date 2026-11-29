@@ -210,6 +210,11 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn entry(&self, node: &NodeId) -> Result<Option<&Entry>> {
+        self.ensure_healthy()?;
+        Ok(self.entries.get(node))
+    }
+
     pub(crate) fn entries(&self) -> Result<impl Iterator<Item = &Entry>> {
         self.ensure_healthy()?;
         Ok(self.entries.values())

@@ -131,6 +131,40 @@ fn decode_signal_payload(
     bytes: &[u8],
     payload_max: usize,
 ) -> Result<(Payload, Admission), ControlError> {
+    let signal = scan_signal(bytes, payload_max)?;
+    let binding = signal.binding;
+    Ok((
+        Payload::Signal {
+            mode: signal.mode,
+            id: signal.id,
+            step: 1,
+            cookie: signal.cookie,
+            noise: bytes[35..EXT_OFFSET].to_vec(),
+            ticket: None,
+        },
+        Admission {
+            grant: signal.grant.to_vec(),
+            grant_id: binding[..32].try_into().expect("checked binding length"),
+            cap_index: binding[32],
+            consent: (binding.len() > 35).then(|| binding[35..].to_vec()),
+        },
+    ))
+}
+
+/// Read the initial Cookie and Grant bytes without allocating or interpreting any record.
+pub fn peek_initial(bytes: &[u8], frame_max: usize) -> Result<Initial<'_>, ControlError> {
+    scan_signal(bytes, frame_max.saturating_sub(CONTROL_OVERHEAD))
+}
+
+pub struct Initial<'a> {
+    pub id: [u8; 16],
+    pub cookie: [u8; 16],
+    pub mode: control::SessionMode,
+    pub grant: &'a [u8],
+    binding: &'a [u8],
+}
+
+fn scan_signal(bytes: &[u8], payload_max: usize) -> Result<Initial<'_>, ControlError> {
     if bytes.len() > payload_max {
         return Err(ControlError::TooLong);
     }
@@ -160,7 +194,7 @@ fn decode_signal_payload(
         return Err(ControlError::TrailingBytes);
     }
 
-    let mut ordinary = bytes[..EXT_OFFSET + 2].to_vec();
+    let mut mode = None;
     let mut rest = &bytes[EXT_OFFSET + 2..];
     let mut last = None;
     let mut count = 0;
@@ -196,24 +230,29 @@ fn decode_signal_payload(
             control::MEMBERSHIP_TICKET_TLV => {
                 return Err(ControlError::Extensions("member ticket on guest signal"));
             }
-            _ => ordinary.extend_from_slice(&rest[..4 + len]),
+            control::SESSION_MODE_TLV => {
+                let [value] = value else {
+                    return Err(ControlError::Extensions("session mode length"));
+                };
+                mode = Some(control::SessionMode::try_from(*value)?);
+            }
+            _ if ty & 0x8000 != 0 => {
+                return Err(ControlError::Extensions("unknown critical tlv"));
+            }
+            _ => {}
         }
         rest = &rest[4 + len..];
     }
     let grant = grant.ok_or(ControlError::Extensions("missing guest grant"))?;
     let binding = binding.ok_or(ControlError::Extensions("missing guest binding"))?;
-    let remaining_len = ordinary.len() - EXT_OFFSET - 2;
-    ordinary[EXT_OFFSET..EXT_OFFSET + 2].copy_from_slice(&(remaining_len as u16).to_be_bytes());
-    let payload = Payload::decode(0x01, &ordinary)?;
-    Ok((
-        payload,
-        Admission {
-            grant: grant.to_vec(),
-            grant_id: binding[..32].try_into().expect("checked binding length"),
-            cap_index: binding[32],
-            consent: (binding.len() > 35).then(|| binding[35..].to_vec()),
-        },
-    ))
+    let mode = mode.ok_or(ControlError::Extensions("missing session mode"))?;
+    Ok(Initial {
+        id: bytes[..16].try_into().expect("checked signal length"),
+        cookie: bytes[17..33].try_into().expect("checked signal length"),
+        mode,
+        grant,
+        binding,
+    })
 }
 
 #[cfg(test)]
