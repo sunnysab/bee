@@ -5400,8 +5400,9 @@ impl Node {
         if self.rebind_tick(now).is_err() {
             self.stats.control_errors += 1;
         }
-        let locals = self.local_addrs();
-        self.stun.sweep(now, &locals);
+        if let Err(error) = self.stun_tick_active(now) {
+            self.record_drop(error);
+        }
         let idle: Vec<_> = self
             .neighbors
             .iter()

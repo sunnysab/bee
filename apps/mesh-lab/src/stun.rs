@@ -103,13 +103,19 @@ impl Node {
 /// Both tables are bounded; a full table refuses instead of evicting a live entry.
 const MAX_PENDING: usize = 8;
 const MAX_OBSERVATIONS: usize = 8;
-/// One transaction is never retransmitted, so its only job is to bound the wait.
+/// One transaction lives for 5s, whether its first send or a retransmission is in flight.
 const TRANSACTION_TTL_MS: u64 = 5_000;
 const OBSERVATION_TTL_MS: u64 = 30_000;
 /// Binding requests per second, with the same burst.
 const REQUESTS: u64 = 8;
-/// Bounded attempts only avoid reusing an outstanding transaction id.
+/// The first retransmission waits at least 500ms, then the RTO doubles.
+const INITIAL_RTO_MS: u64 = 500;
+/// A retransmission may never be scheduled past the transaction's own deadline.
+const MAX_RTO_MS: u64 = TRANSACTION_TTL_MS;
+/// Initial request plus three retransmissions; the next doubled RTO would outlive the TTL.
 const TRANSACTION_ATTEMPTS: usize = 4;
+/// Bounded id attempts only avoid reusing an outstanding transaction id.
+const TRANSACTION_ID_ATTEMPTS: usize = 4;
 
 /// Local observation exported by mesh-lab. It is not a member credential, a Neighbor, a
 /// PathState or a substitute for a Core Candidate.
@@ -125,27 +131,50 @@ pub struct StunObservation {
 }
 
 struct Transaction {
-    generation: u64,
-    id: [u8; wire_stun::TRANSACTION_LEN],
     local_addr: SocketAddr,
     started_at: u64,
+    attempts: usize,
+    retransmit_at: u64,
     expires_at: u64,
 }
+impl Transaction {
+    /// The initial send is attempt one, so the next RTO is the first power of two above 500ms.
+    fn schedule_retransmission(&mut self, now: u64) {
+        if self.attempts >= TRANSACTION_ATTEMPTS {
+            self.retransmit_at = self.expires_at;
+            return;
+        }
+        let mut delay = INITIAL_RTO_MS;
+        for _ in 1..self.attempts {
+            delay = delay.saturating_mul(2);
+        }
+        self.retransmit_at = now
+            .saturating_add(delay.min(MAX_RTO_MS))
+            .min(self.expires_at);
+    }
+}
 
-/// One outstanding transaction matched by its real `(socket, local, server, transaction)` tuple.
-struct Matched {
-    generation: u64,
+/// One outstanding transaction is keyed by the actual socket generation, server and transaction
+/// id; a stale or replaced context can never be mistaken for this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PendingKey {
     socket: u32,
-    local_addr: SocketAddr,
+    generation: u64,
     server: SocketAddr,
     transaction: [u8; wire_stun::TRANSACTION_LEN],
+}
+
+/// One outstanding transaction matched by its real `(socket, generation, local, server, txid)`.
+struct Matched {
+    key: PendingKey,
+    local_addr: SocketAddr,
 }
 
 pub(crate) struct Collector {
     /// Monotonic watermark: a regressing clock never moves a deadline or an observation earlier.
     now: u64,
     requests: Bucket,
-    pending: BTreeMap<(u32, SocketAddr), Transaction>,
+    pending: BTreeMap<PendingKey, Transaction>,
     observations: BTreeMap<(u32, SocketAddr), StunObservation>,
 }
 impl Collector {
@@ -171,8 +200,8 @@ impl Collector {
         let live = |socket: u32, generation: u64, local: &SocketAddr| {
             locals.get(socket as usize).copied().flatten() == Some((generation, *local))
         };
-        self.pending.retain(|(socket, _), pending| {
-            pending.expires_at > now && live(*socket, pending.generation, &pending.local_addr)
+        self.pending.retain(|key, pending| {
+            pending.expires_at > now && live(key.socket, key.generation, &pending.local_addr)
         });
         self.observations.retain(|(socket, _), observation| {
             observation.expires_at > now
@@ -184,7 +213,7 @@ impl Collector {
         (self.pending.len(), self.observations.len())
     }
 
-    /// Only a live pending of this exact `(socket, local, server)` may claim an incoming frame.
+    /// A response may stop retransmission only for the one live tuple that owns it.
     fn matched(
         &self,
         socket: u32,
@@ -193,19 +222,17 @@ impl Collector {
         server: SocketAddr,
         now: u64,
     ) -> Option<Matched> {
-        let pending = self.pending.get(&(socket, server))?;
-        if pending.generation != generation
-            || pending.local_addr != local
-            || pending.expires_at <= now.max(self.now)
-        {
-            return None;
-        }
-        Some(Matched {
-            generation,
-            socket,
-            local_addr: local,
-            server,
-            transaction: pending.id,
+        let now = now.max(self.now);
+        self.pending.iter().find_map(|(key, pending)| {
+            (key.socket == socket
+                && key.generation == generation
+                && key.server == server
+                && pending.local_addr == local
+                && pending.expires_at > now)
+                .then_some(Matched {
+                    key: *key,
+                    local_addr: local,
+                })
         })
     }
 
@@ -221,22 +248,17 @@ impl Collector {
     ) -> Result<()> {
         if let Some(permit) = native {
             permit.check_bind(mesh_core::native::Protocol::Udp, matched.local_addr)?;
-            permit.check_endpoint(mesh_core::native::Protocol::Udp, matched.server)?;
+            permit.check_endpoint(mesh_core::native::Protocol::Udp, matched.key.server)?;
         }
         let now = self.clock(now);
-        let key = (matched.socket, matched.server);
-        let Some(pending) = self.pending.get(&key) else {
+        let Some(pending) = self.pending.get(&matched.key) else {
             return Err(Error::Invalid("STUN_UNSOLICITED_RESPONSE"));
         };
-        if pending.generation != matched.generation
-            || pending.id != matched.transaction
-            || pending.local_addr != matched.local_addr
-            || pending.expires_at <= now
-        {
+        if pending.local_addr != matched.local_addr || pending.expires_at <= now {
             return Err(Error::Invalid("STUN_UNSOLICITED_RESPONSE"));
         }
         let success = wire_stun::binding_response(bytes)?;
-        if success.transaction != pending.id {
+        if success.transaction != matched.key.transaction {
             return Err(Error::Invalid("STUN_TRANSACTION_MISMATCH"));
         }
         let external = success.address;
@@ -250,18 +272,19 @@ impl Collector {
         }
         // Capacity is checked before the pending is spent: a full table refuses instead of
         // dropping a legitimate observation or evicting a live one.
+        let key = (matched.key.socket, matched.key.server);
         if !self.observations.contains_key(&key) && self.observations.len() >= MAX_OBSERVATIONS {
             return Err(Error::Invalid("STUN_RESOURCE_LIMITED"));
         }
         let observed_at = now.max(pending.started_at);
-        self.pending.remove(&key);
+        self.pending.remove(&matched.key);
         self.observations.insert(
             key,
             StunObservation {
-                generation: matched.generation,
-                socket: matched.socket,
+                generation: matched.key.generation,
+                socket: matched.key.socket,
                 local_addr: matched.local_addr,
-                server: matched.server,
+                server: matched.key.server,
                 external_addr: external,
                 observed_at,
                 expires_at: observed_at.saturating_add(OBSERVATION_TTL_MS),
@@ -273,8 +296,9 @@ impl Collector {
 
 impl Node {
     /// Sends one Binding request from an already-bound socket. Only a successful 20-byte send
-    /// publishes a transaction; a failure keeps no state, and nothing is retried or scanned.
-    /// `now` is monotonic milliseconds; a regressing clock never shortens an existing deadline.
+    /// publishes a transaction; a failure keeps no state. A later `stun_tick` repeats that exact
+    /// request and transaction id until a response, expiry, cancellation or socket replacement
+    /// ends it. `now` is monotonic milliseconds; a regressing clock never shortens a deadline.
     pub fn begin_stun(
         &mut self,
         socket: usize,
@@ -328,7 +352,12 @@ impl Node {
         let locals = self.local_addrs();
         self.stun.sweep(now, &locals);
         let key = (socket as u32, server);
-        if self.stun.pending.contains_key(&key) {
+        if self
+            .stun
+            .pending
+            .keys()
+            .any(|pending| pending.socket == key.0 && pending.server == key.1)
+        {
             return Err(Error::Invalid("STUN_TRANSACTION_BUSY"));
         }
         // Refuse a probe that could never be recorded: capacity is re-checked under `&mut self`
@@ -344,14 +373,24 @@ impl Node {
             return Err(Error::Invalid("STUN_RATE_LIMITED"));
         }
         let mut transaction: [u8; wire_stun::TRANSACTION_LEN] = random()?;
-        for _ in 1..TRANSACTION_ATTEMPTS {
-            if !self.stun.pending.values().any(|p| p.id == transaction) {
+        for _ in 1..TRANSACTION_ID_ATTEMPTS {
+            if !self
+                .stun
+                .pending
+                .keys()
+                .any(|pending| pending.transaction == transaction)
+            {
                 break;
             }
             transaction = random()?;
         }
         // A colliding id never shadows the outstanding transaction it would duplicate.
-        if self.stun.pending.values().any(|p| p.id == transaction) {
+        if self
+            .stun
+            .pending
+            .keys()
+            .any(|pending| pending.transaction == transaction)
+        {
             return Err(Error::Invalid("STUN_TRANSACTION_ID_COLLISION"));
         }
         // The existing 20-byte output budget is charged, never the business DATA or Cookie
@@ -364,18 +403,98 @@ impl Node {
         if sent != request.len() {
             return Err(Error::Invalid("PARTIAL_DATAGRAM"));
         }
+        let mut pending = Transaction {
+            local_addr: local,
+            started_at: now,
+            attempts: 1,
+            retransmit_at: 0,
+            expires_at: now.saturating_add(TRANSACTION_TTL_MS),
+        };
+        pending.schedule_retransmission(now);
         self.stun.pending.insert(
-            key,
-            Transaction {
+            PendingKey {
+                socket: key.0,
                 generation: self.sockets[socket].generation(),
-                id: transaction,
-                local_addr: local,
-                started_at: now,
-                expires_at: now.saturating_add(TRANSACTION_TTL_MS),
+                server: key.1,
+                transaction,
             },
+            pending,
         );
         self.stats.stun_requests += 1;
         Ok(transaction)
+    }
+
+    /// Cancels one outstanding transaction without touching its observation, so a later response
+    /// is unsolicited and no retransmission is sent. `NO_SOCKET` keeps the same index checks as
+    /// `begin_stun` without proving that the socket ever had a transaction.
+    pub fn cancel_stun(&mut self, socket: usize, server: SocketAddr) -> Result<()> {
+        self.sockets
+            .get(socket)
+            .ok_or(Error::Invalid("NO_SOCKET"))?;
+        self.stun
+            .pending
+            .retain(|key, _| key.socket != socket as u32 || key.server != server);
+        Ok(())
+    }
+
+    /// Drives one bounded retransmission pass. Every successful send charges the same output and
+    /// request buckets as the initial request; an unsuccessful send still consumes its scheduled
+    /// attempt, so a broken socket cannot spin this forever.
+    pub fn stun_tick(&mut self, now: u64) -> Result<()> {
+        self.native_operation(|node| node.stun_tick_active(now))
+    }
+
+    pub(crate) fn stun_tick_active(&mut self, now: u64) -> Result<()> {
+        self.check_native()?;
+        let locals = self.local_addrs();
+        self.stun.sweep(now, &locals);
+        if self.tcp_only {
+            self.stun.pending.clear();
+            return Ok(());
+        }
+        let now = self.stun.clock(now);
+        let due: Vec<PendingKey> = self
+            .stun
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending.attempts < TRANSACTION_ATTEMPTS
+                    && pending.retransmit_at <= now
+                    && pending.retransmit_at < pending.expires_at
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        let mut first_error = None;
+        for key in due {
+            // Rate and output credit are spent before the send, exactly like the initial request.
+            // If either is exhausted the pending stays due and a later tick is the retry.
+            if !self.stun.requests.can_take(1, now)
+                || !self.output.can_take(wire_stun::REQUEST_LEN, now)
+            {
+                continue;
+            }
+            self.stun.requests.take(1, now);
+            self.output.take(wire_stun::REQUEST_LEN, now);
+            let request = wire_stun::binding_request(&key.transaction);
+            let sent = self.send_udp_checked(key.socket as usize, None, key.server, &request);
+            if let Some(pending) = self.stun.pending.get_mut(&key) {
+                pending.attempts += 1;
+                pending.schedule_retransmission(now);
+            }
+            match sent {
+                Ok(sent) if sent == request.len() => self.stats.stun_requests += 1,
+                Ok(_) => {
+                    first_error.get_or_insert(Error::Invalid("PARTIAL_DATAGRAM"));
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Live observations only; each entry is filtered by the socket's current local address.
@@ -408,7 +527,12 @@ impl Node {
     ) -> Option<Result<()>> {
         // Cheapest gate first: only a reply from a server this socket is waiting on may cost a
         // `local_addr` read or reach the strict parser.
-        if !self.stun.pending.contains_key(&(socket as u32, source)) {
+        if !self
+            .stun
+            .pending
+            .keys()
+            .any(|pending| pending.socket == socket as u32 && pending.server == source)
+        {
             return None;
         }
         let local = self.sockets.get(socket)?.local_addr().ok()?;
@@ -419,7 +543,9 @@ impl Node {
             source,
             now,
         )?;
-        if classify_with_stun(bytes, Some(&matched.transaction)) != FrameKind::Stun {
+        if bytes.get(8..20) != Some(matched.key.transaction.as_slice())
+            || classify_with_stun(bytes, Some(&matched.key.transaction)) != FrameKind::Stun
+        {
             return None;
         }
         let scope = self.scope;
