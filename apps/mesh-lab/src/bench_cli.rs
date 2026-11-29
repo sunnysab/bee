@@ -6,8 +6,11 @@
 //!
 //! 没取得 p50、p95 或接收吞吐的通道按不完整交付：输出不写 0 或推算值，命令以非零退出码
 //! 结束。两项速率必须分开读：`offered_mbps` 是固定前向测试投送到发送路径的负载速率，
-//! `receive` 是本端实际收到的唯一负载；两者都只计 Chunk 负载，且达到有限负载不等于峰值。
-//! `reply` 是本端在回程上观察到的入站末跳，不是对端的首跳。
+//! `receive` 是对端实际收到的唯一负载；两者都只计 Chunk 负载，都按首块到末块计时，
+//! 达到有限负载不等于峰值，更不是链路容量。`sent` 是本端实际发出的字节与块数，
+//! `lost_chunks` 是两者之差，同时包含真丢包与收端窗口关闭后才到、因此未计入的块。
+//! `completed` 给出这一轮停下来的原因。`reply` 是本端在回程上观察到的入站末跳，
+//! 不是对端的首跳。
 use mesh_core::Error;
 use serde_json::{Value, json};
 use std::{
@@ -326,17 +329,49 @@ struct Channel {
     next_hop: String,
     route: &'static str,
     status: &'static str,
+    /// 这一轮停下来的原因；只有已完成测量的通道才有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(rename = "rtt_ms", skip_serializing_if = "Option::is_none")]
     rtt: Option<Rtt>,
-    /// 固定前向测试投送到发送路径的负载速率；缺省时不说明前向投送多少。
+    /// 实际交给发送路径的负载与首块到末块窗口；没有可用窗口时不写 `window_ms`。
+    sent: Sent,
+    /// 投送到发送路径的负载速率，按首块到末块计时；缺省时不说明前向投送多少。
     #[serde(skip_serializing_if = "Option::is_none")]
     offered_mbps: Option<f64>,
+    /// 发送块数与对端去重后收到块数之差，含收端损失。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost_chunks: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     receive: Option<Receive>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply: Option<Reply>,
+}
+
+/// 本端实际发出的唯一 Chunk 负载。`chunks` 是交给发送路径的次数，
+/// 不等于对端收到的次数，也不等于传输层实际发出的帧数。
+#[derive(serde::Serialize)]
+struct Sent {
+    bytes: u64,
+    chunks: u64,
+    /// 首个到末个 Chunk 之间的毫秒数；不足一毫秒时缺省。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_ms: Option<u64>,
+}
+
+impl Sent {
+    fn parse(value: &Value) -> Result<Self, Failure> {
+        Ok(Self {
+            bytes: count(value.get("bytes"))?,
+            chunks: count(value.get("chunks"))?,
+            window_ms: match value.get("window_ms") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(count(value.get("window_ms"))?),
+            },
+        })
+    }
 }
 
 impl Channel {
@@ -347,9 +382,32 @@ impl Channel {
             next_hop: node_id(value, "next_hop")?,
             route: choice(value, "route", &["direct", "relay"])?,
             status: choice(value, "status", &["ok", "failed"])?,
+            completed: match value.get("completed") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(choice(
+                    value,
+                    "completed",
+                    &[
+                        "summary",
+                        "no_summary",
+                        "channel_timeout",
+                        "run_timeout",
+                        "send_error",
+                    ],
+                )?),
+            },
             error: optional_text(value, "error")?,
             rtt: optional(value, "rtt_ms")?.map(Rtt::parse).transpose()?,
+            sent: value
+                .get("sent")
+                .map(Sent::parse)
+                .transpose()?
+                .ok_or_else(bad)?,
             offered_mbps: optional_sample(value, "offered_mbps")?,
+            lost_chunks: match value.get("lost_chunks") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(count(Some(value))?),
+            },
             receive: optional(value, "receive")?
                 .map(Receive::parse)
                 .transpose()?,
@@ -557,8 +615,9 @@ unique Chunk payload only"
     )?;
     writeln!(
         out,
-        "  scope: one fixed forward round of at most 1 MiB and 8 frames per 10ms; the load \
-reached is bounded, not a peak and not link capacity"
+        "  scope: one fixed forward round of at most 1 MiB in 1024 chunks, sent in \
+batches of 16 to 64 without a fixed interval; both rates cover first block to last \
+block, so a short window is not a steady state and neither number is link capacity"
     )?;
     writeln!(out)?;
     writeln!(
@@ -577,6 +636,10 @@ reached is bounded, not a peak and not link capacity"
             Some(error) => writeln!(out, "  status: {} error={error}", channel.status)?,
             None => writeln!(out, "  status: {}", channel.status)?,
         }
+        match &channel.completed {
+            Some(completed) => writeln!(out, "  completed: {completed}")?,
+            None => writeln!(out, "  completed: still running")?,
+        }
         match &channel.rtt {
             Some(rtt) => writeln!(
                 out,
@@ -589,10 +652,32 @@ reached is bounded, not a peak and not link capacity"
             )?,
             None => writeln!(out, "  rtt: unavailable")?,
         }
+        match channel.sent.window_ms {
+            Some(window) => writeln!(
+                out,
+                "  sent: {} chunks, {} unique payload bytes, first to last block {}ms",
+                channel.sent.chunks, channel.sent.bytes, window,
+            )?,
+            None => writeln!(
+                out,
+                "  sent: {} chunks, {} unique payload bytes, first to last block under 1ms \
+or unmeasured",
+                channel.sent.chunks, channel.sent.bytes,
+            )?,
+        }
+        match channel.lost_chunks {
+            Some(lost) => writeln!(
+                out,
+                "  lost: {lost} chunks not counted by the peer (loss or arrived after its \
+receive window closed)",
+            )?,
+            None => writeln!(out, "  lost: unknown until the peer reports")?,
+        }
         match channel.offered_mbps {
             Some(offered) => writeln!(
                 out,
-                "  offered: {offered:.3} Mbps of Chunk payload handed to the send path"
+                "  offered: {offered:.3} Mbps of Chunk payload handed to the send path, \
+over the first to last block"
             )?,
             None => writeln!(out, "  offered: unspecified")?,
         }
@@ -643,12 +728,12 @@ struct ReceiveUnits {
 
 const UNITS: Units = Units {
     rtt_ms: "milliseconds",
-    offered_mbps: "payload_megabits_per_second_handed_to_the_send_path",
+    offered_mbps: "payload_megabits_per_second_handed_to_the_send_path_between_first_and_last_block",
     receive: ReceiveUnits {
         bytes: "unique_payload_bytes_excluding_bee_and_transport_headers",
         packets: "unique_payload_chunks",
-        elapsed_ms: "milliseconds",
-        mbps: "payload_megabits_per_second_actually_received",
+        elapsed_ms: "milliseconds_between_first_and_last_received_block",
+        mbps: "payload_megabits_per_second_actually_received_between_first_and_last_block",
     },
 };
 
@@ -711,14 +796,23 @@ What the report means:
                  requests in this round
   bytes / mbps   unique Chunk payload only, excluding Bench, DATA, HopAuth and
                  transport retransmits; not wire bytes and not a peak
-  offered_mbps   Chunk payload handed to the send path in the forward test; every
-                 sequence is sent once at the application layer
-  receive        the same payload as actually received, deduplicated by sequence,
-                 under one fixed forward load (1 MiB total, at most 8 frames per
-                 10 ms); a reached bounded load is not a peak
+  sent           Chunk payload this member actually handed to the send path, with
+                 the first-to-last-block window; every sequence is sent once
+  offered_mbps   that same payload as a rate over the first-to-last-block window
+  receive        the same payload as counted by the peer, deduplicated by sequence,
+                 timed on the peer from its first to its last received block
+  lost_chunks    sent chunks minus counted chunks; includes real loss and chunks
+                 that arrived after the peer closed its receive window
+  completed      why the channel stopped: summary, no_summary, channel_timeout,
+                 run_timeout or send_error; no_summary means the peer never
+                 answered and no receive number is reported
   reply          the return direction's inbound last hop observed by this member;
                  it is not the peer's first hop
   reply.varied   the same round saw more than one return inbound last hop
+
+Both rates cover one short window (at most 1 MiB in up to 1024 blocks). Treat them
+as repeatable numbers for this pair and path, not as a steady-state ceiling and not
+as link capacity; a run that finishes in under a millisecond reports no rate.
 
 Options:
   --channel NAME         Measure only one transport: udp4, udp6, tcp4 or tcp6
