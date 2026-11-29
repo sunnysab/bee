@@ -1,10 +1,11 @@
 //! Deterministic signed CONTROL encoding, bounded freshness and replay handling.
 use crate::identity::{Identity, Trust};
 use crate::{Error, NodeId, PathId, Result, random};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use mesh_wire::control::{Candidate, IngressMode, MAX_HOPS, Payload, Request, SessionMode};
-pub use mesh_wire::envelope::{BODY_MIN, HEADER_LEN as HEADER, UDP_MAX};
+pub use mesh_wire::envelope::{BODY_MIN, HEADER_LEN as HEADER, STREAM_MAX, UDP_MAX};
+use mesh_wire::envelope::{CONTROL_OVERHEAD, SignedFrame};
 pub const MAX_CACHE: usize = 4096;
 
 #[derive(Clone, Debug)]
@@ -84,8 +85,29 @@ impl ControlSender {
         payload: &Payload,
         now: u64,
     ) -> Result<Vec<u8>> {
-        let (id, sequence) = self.next_id()?;
-        encode(identity, network, recipient, payload, now, id, sequence)
+        self.encode_with_limit(identity, network, recipient, payload, now, UDP_MAX)
+    }
+
+    pub fn encode_with_limit(
+        &mut self,
+        identity: &Identity,
+        network: [u8; 32],
+        recipient: NodeId,
+        payload: &Payload,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let slot = self.next_id()?;
+        let p = payload.encode()?;
+        encode_body(
+            identity,
+            network,
+            recipient,
+            (payload.code(), &p),
+            now,
+            slot,
+            limit,
+        )
     }
 
     /// `SESSION_READY` whose signature also covers the Bench capability TLV.
@@ -98,19 +120,33 @@ impl ControlSender {
         payload: &Payload,
         now: u64,
     ) -> Result<Vec<u8>> {
+        self.encode_session_ready_with_bench_with_limit(
+            identity, network, recipient, payload, now, UDP_MAX,
+        )
+    }
+
+    pub fn encode_session_ready_with_bench_with_limit(
+        &mut self,
+        identity: &Identity,
+        network: [u8; 32],
+        recipient: NodeId,
+        payload: &Payload,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
         if !matches!(payload, Payload::SessionReady { .. }) {
             return Err(Error::Invalid("BENCH_READY_REQUIRED"));
         }
         let p = payload.encode_session_ready_with_bench()?;
-        let (id, sequence) = self.next_id()?;
+        let slot = self.next_id()?;
         encode_body(
             identity,
             network,
             recipient,
-            payload.code(),
-            &p,
+            (payload.code(), &p),
             now,
-            (id, sequence),
+            slot,
+            limit,
         )
     }
 
@@ -128,6 +164,7 @@ impl ControlSender {
         Ok((id, sequence))
     }
 }
+#[cfg(test)]
 fn encode(
     identity: &Identity,
     network: [u8; 32],
@@ -142,10 +179,10 @@ fn encode(
         identity,
         network,
         recipient,
-        payload.code(),
-        &p,
+        (payload.code(), &p),
         now,
         (id, sequence),
+        UDP_MAX,
     )
 }
 
@@ -154,20 +191,20 @@ fn encode_body(
     identity: &Identity,
     network: [u8; 32],
     recipient: NodeId,
-    code: u8,
-    p: &[u8],
+    (code, p): (u8, &[u8]),
     now: u64,
     slot: (PathId, u64),
+    limit: usize,
 ) -> Result<Vec<u8>> {
     let (id, sequence) = slot;
     let announce = matches!(code, 13 | 14 | 16);
     if announce != (recipient == [0; 32]) {
         return Err(Error::Invalid("BAD_CONTROL_RECIPIENT"));
     }
-    let body_len = BODY_MIN + p.len();
-    if HEADER + body_len > UDP_MAX {
+    if CONTROL_OVERHEAD + p.len() > limit.min(STREAM_MAX) {
         return Err(Error::Invalid("CONTROL_TOO_LARGE"));
     }
+    let body_len = BODY_MIN + p.len();
     let mut out = b"MCTL".to_vec();
     out.extend([1, code, 8]);
     out.extend((body_len as u16).to_be_bytes());
@@ -205,10 +242,15 @@ impl Envelope {
     /// verified envelope, otherwise `BENCH_READY_MISMATCH` is returned.
     /// Legacy senders and non-`SESSION_READY` messages report `false`.
     pub fn bench_supported(&self, frame: &[u8]) -> Result<bool> {
+        self.bench_supported_with_limit(frame, UDP_MAX)
+    }
+
+    /// Reparse the same verified bytes with the same carrier limit as `decode_with_limit`.
+    pub fn bench_supported_with_limit(&self, frame: &[u8], limit: usize) -> Result<bool> {
         if !matches!(self.payload, Payload::SessionReady { .. }) {
             return Ok(false);
         }
-        let parsed = mesh_wire::envelope::SignedFrame::decode(frame, UDP_MAX)
+        let parsed = SignedFrame::decode(frame, limit)
             .map_err(|_| Error::Invalid("BENCH_READY_MISMATCH"))?;
         if parsed.header.message_id != self.id
             || parsed.header.message_type != 0x02
@@ -225,7 +267,11 @@ impl Envelope {
     }
 
     pub fn decode(frame: &[u8], trust: &Trust, now: u64) -> Result<Self> {
-        let parsed = mesh_wire::envelope::SignedFrame::decode(frame, UDP_MAX)?;
+        Self::decode_with_limit(frame, trust, now, UDP_MAX)
+    }
+
+    pub fn decode_with_limit(frame: &[u8], trust: &Trust, now: u64, limit: usize) -> Result<Self> {
+        let parsed = SignedFrame::decode(frame, limit)?;
         if *parsed.network != trust.network {
             return Err(Error::Invalid("NETWORK_DENIED"));
         }
@@ -255,7 +301,7 @@ impl Envelope {
         })
     }
     pub fn forward(frame: &[u8]) -> Result<Vec<u8>> {
-        mesh_wire::envelope::SignedFrame::decode(frame, mesh_wire::envelope::STREAM_MAX)?;
+        SignedFrame::decode(frame, STREAM_MAX)?;
         if frame[6] <= 1 {
             return Err(Error::Invalid("CONTROL_TTL"));
         }
@@ -265,24 +311,61 @@ impl Envelope {
     }
 }
 
-/// Live entries are never evicted to make space for new requests: fail closed at the bound.
+// First eight fingerprints per origin use the reserved pool. Any additional
+// fingerprint uses the shared pool, even when most origins are idle.
+const REPLAY_ORIGINS: usize = 256;
+const RESERVED_PER_ORIGIN: usize = 8;
+const SHARED_REPLAY_SLOTS: usize = MAX_CACHE - REPLAY_ORIGINS * RESERVED_PER_ORIGIN;
+type ReplayKey = (NodeId, PathId);
+
+/// Expiry is ordered and based on a nondecreasing local wall-time floor.
+/// No unexpired fingerprint is ever evicted under pressure.
 #[derive(Default)]
 pub struct ControlReplay {
-    cache: BTreeMap<(NodeId, PathId), ([u8; 32], u64)>,
+    cache: BTreeMap<ReplayKey, ([u8; 32], u64)>,
+    expiry: BTreeSet<(u64, ReplayKey)>,
+    origins: BTreeMap<NodeId, usize>,
+    shared: usize,
+    wall_floor: u64,
 }
 impl ControlReplay {
+    fn remove(&mut self, key: ReplayKey) {
+        if let Some((_, expires)) = self.cache.remove(&key) {
+            self.expiry.remove(&(expires, key));
+            let count = self.origins.get_mut(&key.0).expect("live replay origin");
+            if *count > RESERVED_PER_ORIGIN {
+                self.shared -= 1;
+            }
+            *count -= 1;
+            if *count == 0 {
+                self.origins.remove(&key.0);
+            }
+        }
+    }
+
     /// A rejected semantic action must not poison a later correctly routed retry.
     pub fn forget(&mut self, e: &Envelope) {
-        self.cache.remove(&(e.origin, e.id));
+        self.remove((e.origin, e.id));
     }
     pub fn check(&mut self, e: &Envelope, frame: &[u8], now: u64) -> Result<bool> {
         if frame.len() < HEADER {
             return Err(Error::Invalid("BAD_LENGTH"));
         }
-        self.cache.retain(|_, (_, expires)| *expires > now);
-        let mut canonical = frame.to_vec();
-        canonical[6] = 0;
-        let digest = *blake3::hash(&canonical).as_bytes();
+        self.wall_floor = self.wall_floor.max(now);
+        while let Some(&(expires, key)) = self.expiry.first() {
+            if expires > self.wall_floor {
+                break;
+            }
+            self.remove(key);
+        }
+        if e.expires <= self.wall_floor {
+            return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(&frame[..6]);
+        hash.update(&[0]); // Hop limit is mutable in flight.
+        hash.update(&frame[7..]);
+        let digest = *hash.finalize().as_bytes();
         let key = (e.origin, e.id);
         if let Some((old, _)) = self.cache.get(&key) {
             return if *old == digest {
@@ -291,10 +374,17 @@ impl ControlReplay {
                 Err(Error::Invalid("MESSAGE_ID_COLLISION"))
             };
         }
-        if self.cache.len() >= MAX_CACHE {
+        let count = self.origins.get(&e.origin).copied().unwrap_or(0);
+        let uses_shared = count >= RESERVED_PER_ORIGIN;
+        if (count == 0 && self.origins.len() >= REPLAY_ORIGINS)
+            || (uses_shared && self.shared >= SHARED_REPLAY_SLOTS)
+        {
             return Err(Error::Invalid("RESOURCE_LIMITED"));
         }
         self.cache.insert(key, (digest, e.expires));
+        self.expiry.insert((e.expires, key));
+        self.origins.insert(e.origin, count + 1);
+        self.shared += usize::from(uses_shared);
         Ok(true)
     }
 }
@@ -392,6 +482,150 @@ mod tests {
             payload
         );
     }
+    #[test]
+    fn carriers_enforce_whole_frame_budgets_in_both_directions() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), true, true);
+        let mut sender = ControlSender::default();
+        for size in [UDP_MAX, UDP_MAX + 1, STREAM_MAX] {
+            let payload = Payload::Signal {
+                ticket: None,
+                mode: SessionMode::EndToEnd,
+                id: [1; 16],
+                step: 1,
+                cookie: [0; 16],
+                noise: vec![0; size - CONTROL_OVERHEAD - 42],
+            };
+            assert!(
+                sender
+                    .encode_with_limit(&identity, trust.network, [2; 32], &payload, 100, size - 1)
+                    .is_err()
+            );
+            let frame = sender
+                .encode_with_limit(&identity, trust.network, [2; 32], &payload, 100, size)
+                .unwrap();
+            assert_eq!(frame.len(), size);
+            assert_eq!(
+                Envelope::decode(&frame, &trust, 100).is_ok(),
+                size == UDP_MAX
+            );
+            assert!(Envelope::decode_with_limit(&frame, &trust, 100, size - 1).is_err());
+            let forwarded = Envelope::forward(&frame).unwrap();
+            assert_eq!(
+                Envelope::decode_with_limit(&forwarded, &trust, 100, STREAM_MAX)
+                    .unwrap()
+                    .payload,
+                payload
+            );
+            assert_eq!(&frame[7..], &forwarded[7..]);
+        }
+        assert!(
+            encode_body(
+                &identity,
+                trust.network,
+                [2; 32],
+                (1, &vec![0; STREAM_MAX - CONTROL_OVERHEAD + 1]),
+                100,
+                ([1; 16], 1),
+                usize::MAX,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bench_reparse_uses_the_carrier_limit_and_signed_bytes() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), true, true);
+        let payload = Payload::SessionReady {
+            id: [1; 16],
+            epoch: [2; 16],
+            hash: [3; 32],
+            data_version: 1,
+            control_version: 1,
+            fragmentation: false,
+        };
+        let mut sender = ControlSender::default();
+        let frame = sender
+            .encode_session_ready_with_bench_with_limit(
+                &identity,
+                trust.network,
+                [2; 32],
+                &payload,
+                100,
+                STREAM_MAX,
+            )
+            .unwrap();
+        let mut p = payload.encode_session_ready_with_bench().unwrap();
+        let ext_len = u16::from_be_bytes([p[66], p[67]]) as usize;
+        let extra_len = UDP_MAX + 1 - CONTROL_OVERHEAD - p.len() - 4;
+        p[66..68].copy_from_slice(&((ext_len + 4 + extra_len) as u16).to_be_bytes());
+        p.extend(0x1000u16.to_be_bytes());
+        p.extend((extra_len as u16).to_be_bytes());
+        p.resize(UDP_MAX + 1 - CONTROL_OVERHEAD, 0);
+        let large = encode_body(
+            &identity,
+            trust.network,
+            [2; 32],
+            (payload.code(), &p),
+            100,
+            ([4; 16], 2),
+            STREAM_MAX,
+        )
+        .unwrap();
+        let e = Envelope::decode_with_limit(&large, &trust, 100, STREAM_MAX).unwrap();
+        assert!(e.bench_supported(&large).is_err());
+        assert!(e.bench_supported_with_limit(&large, STREAM_MAX).unwrap());
+        assert!(e.bench_supported_with_limit(&frame, STREAM_MAX).is_err());
+    }
+
+    #[test]
+    fn replay_pressure_preserves_other_origins_reservations_and_expiry_floor() {
+        let mut replay = ControlReplay::default();
+        let mut e = Envelope {
+            id: [0; 16],
+            origin: [1; 32],
+            recipient: [3; 32],
+            sequence: 1,
+            issued: 100,
+            expires: 160,
+            hop_limit: 8,
+            payload: Payload::Ack {
+                id: [4; 16],
+                stage: 0,
+            },
+        };
+        let frame = [0; HEADER];
+        for n in 0..RESERVED_PER_ORIGIN + SHARED_REPLAY_SLOTS {
+            e.id = (n as u128).to_be_bytes();
+            assert!(replay.check(&e, &frame, 100).unwrap());
+        }
+        let mut fresh = e.clone();
+        fresh.id = [0xff; 16];
+        assert!(matches!(
+            replay.check(&fresh, &frame, 100),
+            Err(Error::Invalid("RESOURCE_LIMITED"))
+        ));
+        assert!(!replay.check(&e, &frame, 100).unwrap());
+        replay.forget(&e);
+        assert!(replay.check(&fresh, &frame, 101).unwrap());
+        for n in 1..REPLAY_ORIGINS {
+            e.origin[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            for id in 0..RESERVED_PER_ORIGIN {
+                e.id = (id as u128).to_be_bytes();
+                assert!(replay.check(&e, &frame, 100).unwrap());
+            }
+        }
+        assert_eq!(replay.cache.len(), MAX_CACHE);
+        assert!(replay.check(&e, &frame, 160).is_err());
+        assert!(replay.cache.is_empty());
+        assert!(replay.check(&e, &frame, 159).is_err());
+        e.expires = 161;
+        assert!(replay.check(&e, &frame, 159).unwrap());
+    }
+
     #[test]
     fn udp_limit_is_checked_by_signed_envelope_before_length_encoding() {
         let identity = Identity::generate().unwrap();
