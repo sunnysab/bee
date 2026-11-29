@@ -12,8 +12,13 @@ use bee_core::{
 };
 use mainline::Dht;
 use std::{
-    net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
+    time::{Duration, Instant},
+};
+#[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+use std::{
+    net::{ToSocketAddrs, UdpSocket},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(super) struct PermitAnchors {
@@ -125,6 +130,7 @@ pub(super) fn listener(address: impl Into<SocketAddr>, sources: &[IpAddr]) -> Li
 }
 
 /// Keep the bind tuple explicit: this does not grant authority or select an interface/source.
+#[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 pub(super) fn bind_udp(address: impl ToSocketAddrs, timeout: Duration) -> Result<UdpSocket> {
     let socket = UdpSocket::bind(address)?;
     socket.set_read_timeout(Some(timeout))?;
@@ -155,6 +161,7 @@ pub(super) fn dht_shutdown(dht: &Dht, error: &'static str) -> Result<()> {
         .map_err(|_| Error::Invalid(error))
 }
 
+#[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 pub(super) fn unix_time(error: &'static str) -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
