@@ -15,7 +15,7 @@
 //! |---|---|---|---|
 //! | 1 | Ping | 14 | Pong |
 //! | 2 | Pong | 14 | none |
-//! | 3 | Chunk | 15..=1152 | none |
+//! | 3 | Chunk | 15..=1156 | none |
 //! | 4 | Begin | 16 | none |
 //! | 5 | End | 18 | Summary |
 //! | 6 | Summary | 18 | none |
@@ -25,7 +25,7 @@
 //! `Summary::elapsed_ms` is the receiver's, and only that one may be turned into
 //! a receive rate. `Summary::elapsed_ms == 0` means the receiver measured no
 //! valid duration: report no rate instead of dividing by zero.
-use crate::WireError;
+use crate::{DATA_FRAME_MIN, HOP_TAG_LEN, TAG_LEN, WireError};
 use std::collections::BTreeSet;
 
 pub const MAGIC: [u8; 4] = [0xbe, b'N', b'C', b'H'];
@@ -34,13 +34,8 @@ pub const HEADER_LEN: usize = 6;
 /// `run | seq` prefix in bytes; the rest of a Chunk is payload.
 const CHUNK_PREFIX: usize = 8;
 /// Largest plaintext that still fits a 1200-byte DATA frame including AEAD and HopTag.
-pub const MAX_PLAINTEXT: usize = 1152;
+pub const MAX_PLAINTEXT: usize = DATA_FRAME_MIN - crate::HEADER_LEN - TAG_LEN - HOP_TAG_LEN;
 pub const MAX_CHUNK: usize = MAX_PLAINTEXT - HEADER_LEN - CHUNK_PREFIX;
-/// Distinct Chunk sequences retained per run before further ones are refused.
-/// A `Summary` reports at most this many packets, so the count fits a `u16`.
-pub const MAX_SEQUENCES: usize = 4096;
-/// Longest receive duration a `Summary` may claim, in milliseconds.
-pub const MAX_ELAPSED_MS: u16 = 30_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BenchMessage {
@@ -145,10 +140,7 @@ impl BenchMessage {
                 elapsed_ms,
                 ..
             } => {
-                if *elapsed_ms > MAX_ELAPSED_MS
-                    || usize::from(*received_packets) > MAX_SEQUENCES
-                    || usize::from(*received_packets) > *received_bytes as usize
-                {
+                if u32::from(*received_packets) > *received_bytes {
                     return Err(WireError::Invalid);
                 }
                 out.extend(received_bytes.to_be_bytes());
@@ -253,11 +245,8 @@ impl BenchMessage {
             BenchMessage::Summary {
                 received_bytes,
                 received_packets,
-                elapsed_ms,
                 ..
-            } if *elapsed_ms > MAX_ELAPSED_MS
-                || usize::from(*received_packets) > MAX_SEQUENCES
-                || usize::from(*received_packets) > *received_bytes as usize
+            } if u32::from(*received_packets) > *received_bytes
         );
         if run == 0 || empty_budget || bad_summary {
             return Err(WireError::Invalid);
@@ -289,17 +278,34 @@ fn be32(bytes: &[u8]) -> u32 {
 #[derive(Debug)]
 pub struct Receive {
     run: u32,
+    budget_ms: u16,
+    budget_bytes: u32,
+    max_packets: u16,
     sequences: BTreeSet<u32>,
     bytes: u32,
 }
 
 impl Receive {
+    /// Compatibility constructor using the limits of the Summary fields.
     pub fn new(run: u32) -> Result<Self, WireError> {
-        if run == 0 {
+        Self::with_budget(run, u16::MAX, u32::MAX, u16::MAX)
+    }
+
+    /// Account within one admitted run. The caller enforces its monotonic deadline.
+    pub fn with_budget(
+        run: u32,
+        budget_ms: u16,
+        budget_bytes: u32,
+        max_packets: u16,
+    ) -> Result<Self, WireError> {
+        if run == 0 || budget_ms == 0 || budget_bytes == 0 || max_packets == 0 {
             return Err(WireError::Invalid);
         }
         Ok(Self {
             run,
+            budget_ms,
+            budget_bytes,
+            max_packets,
             sequences: BTreeSet::new(),
             bytes: 0,
         })
@@ -314,14 +320,18 @@ impl Receive {
         if data_len == 0 || data_len > MAX_CHUNK {
             return Err(WireError::Invalid);
         }
-        if !self.sequences.contains(&seq) && self.sequences.len() >= MAX_SEQUENCES {
-            return Err(WireError::Invalid);
-        }
-        if !self.sequences.insert(seq) {
+        if self.sequences.contains(&seq) {
             return Ok(false);
         }
-        let len = u32::try_from(data_len).map_err(|_| WireError::TooLong)?;
-        self.bytes = self.bytes.checked_add(len).ok_or(WireError::Invalid)?;
+        let bytes = self
+            .bytes
+            .checked_add(data_len as u32)
+            .ok_or(WireError::Invalid)?;
+        if self.packets() >= self.max_packets || bytes > self.budget_bytes {
+            return Err(WireError::Invalid);
+        }
+        self.sequences.insert(seq);
+        self.bytes = bytes;
         Ok(true)
     }
 
@@ -329,7 +339,7 @@ impl Receive {
         self.bytes
     }
 
-    /// Distinct sequences seen; `MAX_SEQUENCES` bounds this to a `u16`.
+    /// Distinct sequences seen, bounded by the run's packet budget.
     pub fn packets(&self) -> u16 {
         self.sequences.len() as u16
     }
@@ -338,7 +348,7 @@ impl Receive {
     /// monotonic duration of the receive window; pass `0` when no valid duration
     /// exists and report no rate rather than a zero-second one.
     pub fn summary(&self, elapsed_ms: u16) -> Result<BenchMessage, WireError> {
-        if elapsed_ms > MAX_ELAPSED_MS {
+        if elapsed_ms > self.budget_ms {
             return Err(WireError::Invalid);
         }
         Ok(BenchMessage::Summary {
@@ -347,5 +357,111 @@ impl Receive {
             received_packets: self.packets(),
             elapsed_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_accepts_full_run_ranges_and_rejects_inconsistent_totals() {
+        for elapsed_ms in [0, 30_001, u16::MAX] {
+            let summary = BenchMessage::Summary {
+                run: 1,
+                received_bytes: u32::from(u16::MAX),
+                received_packets: u16::MAX,
+                elapsed_ms,
+            };
+            let mut wire = summary.encode().unwrap();
+            assert_eq!(BenchMessage::decode(&wire).unwrap(), summary);
+            wire[10..14].fill(0);
+            assert!(BenchMessage::decode(&wire).is_err());
+        }
+        let begin = BenchMessage::Begin {
+            run: 1,
+            budget_ms: u16::MAX,
+            budget_bytes: u32::MAX,
+        };
+        let mut wire = begin.encode().unwrap();
+        assert_eq!(BenchMessage::decode(&wire).unwrap(), begin);
+        wire[10..12].fill(0);
+        assert!(BenchMessage::decode(&wire).is_err());
+        assert!(
+            BenchMessage::Summary {
+                run: 1,
+                received_bytes: 9,
+                received_packets: 10,
+                elapsed_ms: 1
+            }
+            .encode()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn largest_chunk_fits_data_floor_with_both_tags() {
+        assert_eq!(MAX_PLAINTEXT, 1156);
+        let mut chunk = BenchMessage::Chunk {
+            run: 1,
+            seq: u32::MAX,
+            data: vec![0; MAX_CHUNK],
+        };
+        let mut wire = chunk.encode().unwrap();
+        assert_eq!(
+            wire.len() + crate::HEADER_LEN + TAG_LEN + HOP_TAG_LEN,
+            DATA_FRAME_MIN
+        );
+        assert_eq!(BenchMessage::decode(&wire).unwrap(), chunk);
+        wire.push(0);
+        assert!(matches!(
+            BenchMessage::decode(&wire),
+            Err(WireError::TooLong)
+        ));
+        if let BenchMessage::Chunk { data, .. } = &mut chunk {
+            data.push(0);
+        }
+        assert!(chunk.encode().is_err());
+    }
+
+    #[test]
+    fn run_budget_rejection_is_atomic_and_duplicates_are_free_at_capacity() {
+        for (run, ms, bytes, packets) in [(0, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1), (1, 1, 1, 0)] {
+            assert!(Receive::with_budget(run, ms, bytes, packets).is_err());
+        }
+        let mut receive = Receive::with_budget(1, 31_000, 5, 2).unwrap();
+        assert!(receive.observe(u32::MAX, 2).unwrap());
+        assert!(receive.observe(0, 4).is_err());
+        assert_eq!((receive.bytes(), receive.packets()), (2, 1));
+        assert!(receive.observe(0, 3).unwrap());
+        assert!(!receive.observe(0, MAX_CHUNK).unwrap());
+        assert!(receive.observe(1, 1).is_err());
+        assert_eq!((receive.bytes(), receive.packets()), (5, 2));
+        assert!(receive.summary(31_001).is_err());
+        assert_eq!(
+            receive.summary(31_000).unwrap(),
+            BenchMessage::Summary {
+                run: 1,
+                received_bytes: 5,
+                received_packets: 2,
+                elapsed_ms: 31_000,
+            }
+        );
+        let mut receive = Receive::with_budget(1, 1, 100, 1).unwrap();
+        assert!(receive.observe(1, 1).unwrap());
+        assert!(receive.observe(2, 1).is_err());
+        assert_eq!((receive.bytes(), receive.packets()), (1, 1));
+    }
+
+    #[test]
+    fn compatibility_receiver_is_not_limited_to_4096_sequences() {
+        let mut receive = Receive::new(1).unwrap();
+        for seq in (0..u32::from(u16::MAX)).rev() {
+            assert!(receive.observe(seq, 1).unwrap());
+        }
+        assert!(receive.observe(u32::MAX, 1).is_err());
+        assert!(!receive.observe(0, 1).unwrap());
+        assert_eq!(receive.packets(), u16::MAX);
+        assert!(receive.summary(u16::MAX).unwrap().encode().is_ok());
     }
 }
