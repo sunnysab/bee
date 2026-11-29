@@ -10,7 +10,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const TICKET_LEN: usize = 189;
-pub const MAX_MEMBERS: usize = 128;
+pub const MAX_MEMBERS: usize = 256;
+pub const MAX_MEMBER_SLOTS: usize = 2 * MAX_MEMBERS;
 /// Bytes covered by the signature: magic..flags, signature excluded.
 const PREFIX_LEN: usize = 125;
 const MAGIC: &[u8; 4] = b"MTK1";
@@ -173,9 +174,20 @@ struct Entry {
     reported: bool,
     /// Restored authority facts cannot grant membership before fresh subject proof.
     pending: bool,
+    /// Wall and monotonic time at which this entry was first observed invalid.
+    observed: Option<(u64, u64)>,
 }
 
 impl Entry {
+    fn new(ticket: Ticket, deadline: u64, pending: bool, wall: u64, now: u64) -> Self {
+        Self {
+            observed: ticket.claims.revoked.then_some((wall, now)),
+            ticket,
+            deadline,
+            reported: false,
+            pending,
+        }
+    }
     fn within_lease(&self, wall: u64, now: u64) -> bool {
         let claims = &self.ticket.claims;
         !claims.revoked && now < self.deadline && wall >= claims.not_before && wall < claims.expires
@@ -183,17 +195,40 @@ impl Entry {
     fn live(&self, wall: u64, now: u64) -> bool {
         !self.reported && !self.pending && self.within_lease(wall, now)
     }
+    fn retention_start(&self, wall: u64, now: u64) -> (u64, u64) {
+        self.observed
+            .unwrap_or_else(|| (self.ticket.claims.expires.min(wall), self.deadline.min(now)))
+    }
+}
+
+/// Compact anti-replay history kept after a full retained ticket is reaped.
+/// It still proves stale revisions, equal-revision conflicts, revocation/denial and member history.
+#[derive(Clone)]
+struct Retired {
+    revision: u64,
+    digest: [u8; 32],
+}
+
+fn ticket_digest(ticket: &Ticket) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"mesh-membership-retired-ticket-v1\0");
+    hash.update(&ticket.prefix());
+    hash.update(&ticket.signature);
+    *hash.finalize().as_bytes()
 }
 
 /// Bounded member table: at most `MAX_MEMBERS` live members plus at most
-/// `MAX_MEMBERS` retained (revoked/expired) anti-replay slots. Nothing is ever evicted
-/// to make room, so an old ticket cannot be replayed into a freed slot; an exhausted
-/// table fails closed.
+/// `MAX_MEMBER_SLOTS` retained (revoked/expired) slots. Nothing is evicted to make room
+/// for a new subject; an exhausted table fails closed. Once a retained slot has been
+/// invalid for a full maximum ticket lifetime it may be compacted into bounded
+/// `retired` history, which still rejects stale/conflicting/revoked replays.
 #[derive(Clone)]
 pub struct Members {
     network: NetworkId,
     authorities: Vec<[u8; 32]>,
     entries: BTreeMap<NodeId, Entry>,
+    /// Compact tickets reaped from `entries`; still bound every historical authority decision.
+    retired: BTreeMap<NodeId, Retired>,
     /// Monotonic clock floor: a clock rollback cannot extend any deadline. In ms.
     clock: u64,
 }
@@ -219,6 +254,7 @@ impl Members {
             network,
             authorities,
             entries: BTreeMap::new(),
+            retired: BTreeMap::new(),
             clock: 0,
         })
     }
@@ -230,6 +266,7 @@ impl Members {
         let now = now.max(self.clock);
         let deadline = now.saturating_add((ticket.claims.expires - wall).saturating_mul(1000));
         let id = node_id(&ticket.claims.subject);
+        let digest = ticket_digest(&ticket);
         let existing = self
             .entries
             .get(&id)
@@ -241,10 +278,9 @@ impl Members {
                     if !identical {
                         return Err(Error::Invalid("REVISION_CONFLICT"));
                     }
-                    let activate = self
-                        .entries
-                        .get(&id)
-                        .is_some_and(|entry| entry.pending && !entry.reported);
+                    let activate = self.entries.get(&id).is_some_and(|entry| {
+                        entry.pending && !entry.reported && entry.within_lease(wall, now)
+                    });
                     if activate
                         && self.entries.values().filter(|e| e.live(wall, now)).count()
                             >= MAX_MEMBERS
@@ -268,22 +304,47 @@ impl Members {
                     }
                     // Only a strictly newer Authority-signed state may supersede revocation.
                     self.clock = now;
-                    self.entries.insert(
-                        id,
-                        Entry {
-                            ticket,
-                            deadline,
-                            reported: false,
-                            pending: false,
-                        },
-                    );
+                    self.retired.remove(&id);
+                    self.entries
+                        .insert(id, Entry::new(ticket, deadline, false, wall, now));
+                    Ok(true)
+                }
+            };
+        }
+        if let Some(retired) = self.retired.get(&id) {
+            let revision = retired.revision;
+            let retired_digest = retired.digest;
+            return match ticket.claims.revision.cmp(&revision) {
+                Ordering::Less => Err(Error::Invalid("STALE_REVISION")),
+                Ordering::Equal => {
+                    if digest != retired_digest {
+                        return Err(Error::Invalid("REVISION_CONFLICT"));
+                    }
+                    // A reaped ticket is already known invalid; replay never revives it.
+                    self.clock = now;
+                    Ok(false)
+                }
+                Ordering::Greater => {
+                    if !ticket.claims.revoked
+                        && self.entries.values().filter(|e| e.live(wall, now)).count()
+                            >= MAX_MEMBERS
+                    {
+                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                    }
+                    if self.entries.len() >= MAX_MEMBER_SLOTS {
+                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                    }
+                    self.clock = now;
+                    self.retired.remove(&id);
+                    self.entries
+                        .insert(id, Entry::new(ticket, deadline, false, wall, now));
                     Ok(true)
                 }
             };
         }
         // Two bounded budgets: live members, and all slots including retained
-        // revocation/expiry high-water marks.
-        if self.entries.len() >= 2 * MAX_MEMBERS {
+        // revocation/expiry high-water marks. Compact retired history is separate and bounded.
+        if self.entries.len() >= MAX_MEMBER_SLOTS {
             return Err(Error::Invalid("MEMBERSHIP_FULL"));
         }
         if !ticket.claims.revoked
@@ -297,15 +358,8 @@ impl Members {
             return Err(Error::Invalid("MEMBERSHIP_FULL"));
         }
         self.clock = now;
-        self.entries.insert(
-            id,
-            Entry {
-                ticket,
-                deadline,
-                reported: false,
-                pending: false,
-            },
-        );
+        self.entries
+            .insert(id, Entry::new(ticket, deadline, false, wall, now));
         Ok(true)
     }
 
@@ -321,10 +375,12 @@ impl Members {
     ) -> Result<()> {
         ticket.verify(self.network, &self.authorities, ticket.claims.not_before)?;
         let id = node_id(&ticket.claims.subject);
-        if self.entries.contains_key(&id) {
+        // Clamp the monotonic clock before every count and the restored deadline anchor.
+        let now = now.max(self.clock);
+        if self.entries.contains_key(&id) || self.retired.contains_key(&id) {
             return Err(Error::Invalid("DUPLICATE_AUTHORIZATION_FLOOR"));
         }
-        if self.entries.len() >= 2 * MAX_MEMBERS {
+        if self.entries.len() >= MAX_MEMBER_SLOTS {
             return Err(Error::Invalid("MEMBERSHIP_FULL"));
         }
         let blocked = denied
@@ -337,22 +393,18 @@ impl Members {
         {
             return Err(Error::Invalid("MEMBERSHIP_FULL"));
         }
-        let now = now.max(self.clock);
         self.clock = now;
         let deadline = if blocked {
             now
         } else {
             now.saturating_add((ticket.claims.expires - wall).saturating_mul(1000))
         };
-        self.entries.insert(
-            id,
-            Entry {
-                ticket,
-                deadline,
-                reported: blocked,
-                pending: !proven && !blocked,
-            },
-        );
+        let mut entry = Entry::new(ticket, deadline, !proven && !blocked, wall, now);
+        entry.reported = blocked;
+        if blocked {
+            entry.observed = Some((wall, now));
+        }
+        self.entries.insert(id, entry);
         Ok(())
     }
 
@@ -396,6 +448,12 @@ impl Members {
         self.entries.get(id).map(|entry| &entry.ticket)
     }
 
+    /// True while this members table still proves any authority history for `id`, including
+    /// reaped tickets. Positive admission must still use `get`.
+    pub fn has_history(&self, id: &NodeId) -> bool {
+        self.entries.contains_key(id) || self.retired.contains_key(id)
+    }
+
     /// Local Trust view of currently valid members only; `now` is monotonic ms.
     pub fn trust(&self, wall: u64, now: u64) -> Trust {
         let now = now.max(self.clock);
@@ -420,14 +478,69 @@ impl Members {
                 continue;
             }
             entry.reported = true;
+            if entry.observed.is_none() {
+                entry.observed = Some((
+                    entry.ticket.claims.expires.min(wall),
+                    entry.deadline.min(now),
+                ));
+            }
             lost.push(*id);
         }
         lost
     }
 
-    /// Occupied slots, live plus retained anti-replay ones (at most `2 * MAX_MEMBERS`).
+    /// Replaces retained full tickets with compact anti-replay history after one maximum ticket
+    /// lifetime on both clocks. `committed` must prove that the durable, committed authority
+    /// history already represents this ticket's stale revision, equal-revision conflict,
+    /// denial/revocation and member history; returning false leaves the full ticket retained.
+    /// The compact local proof keeps direct `apply` and Guest lookups fail-closed after GC.
+    pub fn reap_retired(
+        &mut self,
+        wall: u64,
+        now: u64,
+        mut committed: impl FnMut(&Ticket) -> bool,
+    ) -> Vec<NodeId> {
+        let now = now.max(self.clock);
+        self.clock = now;
+        let mut reaped = Vec::new();
+        for (id, entry) in &self.entries {
+            // Pending/restored floors are never collected while still inside their lease.
+            if entry.within_lease(wall, now) {
+                continue;
+            }
+            let (observed_wall, observed_now) = entry.retention_start(wall, now);
+            if wall < observed_wall.saturating_add(TICKET_TTL_MAX)
+                || now < observed_now.saturating_add(TICKET_TTL_MAX.saturating_mul(1000))
+            {
+                continue;
+            }
+            if !committed(&entry.ticket) {
+                continue;
+            }
+            if !self.retired.contains_key(id) && self.retired.len() >= MAX_MEMBER_SLOTS {
+                continue;
+            }
+            reaped.push(*id);
+        }
+        for id in &reaped {
+            let entry = self.entries.remove(id).expect("candidate entry");
+            let retired = Retired {
+                revision: entry.ticket.claims.revision,
+                digest: ticket_digest(&entry.ticket),
+            };
+            self.retired.insert(*id, retired);
+        }
+        reaped
+    }
+
+    /// Occupied slots, live plus retained anti-replay ones (at most `MAX_MEMBER_SLOTS`).
     pub fn resources(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Compact retired history count, outside the slot budget but independently bounded.
+    pub fn retired_resources(&self) -> usize {
+        self.retired.len()
     }
 }
 
@@ -454,6 +567,14 @@ mod tests {
         }
     }
 
+    fn subject(index: usize, generation: u8) -> [u8; 32] {
+        let mut subject = [0u8; 32];
+        subject[..8].copy_from_slice(&(index as u64).to_be_bytes());
+        subject[8] = generation;
+        subject[31] = 0xa5;
+        subject
+    }
+
     fn table() -> Members {
         let root = authority(1);
         Members::new(NET, vec![root.public()]).unwrap()
@@ -463,20 +584,25 @@ mod tests {
     fn reauthorizing_a_retained_subject_cannot_exceed_the_live_member_cap() {
         let root = authority(1);
         let mut m = table();
-        let mut t = claims([250; 32], 1);
+        let retained = subject(usize::MAX - 1, 1);
+        let mut t = claims(retained, 1);
         t.revoked = true;
         t.relay = false;
         t.data = false;
         m.apply(Ticket::sign(t, &root).unwrap(), 1000, 0).unwrap();
-        for id in 1..=128u8 {
-            m.apply(Ticket::sign(claims([id; 32], 1), &root).unwrap(), 1000, 0)
-                .unwrap();
+        for index in 0..MAX_MEMBERS {
+            m.apply(
+                Ticket::sign(claims(subject(index, 1), 1), &root).unwrap(),
+                1000,
+                0,
+            )
+            .unwrap();
         }
         assert!(matches!(
-            m.apply(Ticket::sign(claims([250; 32], 2), &root).unwrap(), 1000, 0),
+            m.apply(Ticket::sign(claims(retained, 2), &root).unwrap(), 1000, 0),
             Err(Error::Invalid("MEMBERSHIP_FULL"))
         ));
-        assert!(m.ticket(&node_id(&[250; 32])).unwrap().claims.revoked);
+        assert!(m.ticket(&node_id(&retained)).unwrap().claims.revoked);
     }
     #[test]
     fn restored_pending_floors_need_proof_without_extending_the_restored_deadline() {
@@ -862,21 +988,15 @@ mod tests {
     }
 
     #[test]
-    fn members_are_capped_at_128_live_and_128_retained_slots() {
+    fn members_are_capped_at_256_live_and_512_retained_slots() {
         let root = authority(1);
         let mut members = table();
-        let subject = |index: u8, generation: u8| {
-            let mut subject = [0u8; 32];
-            subject[0] = index;
-            subject[1] = generation;
-            subject
-        };
-        for index in 0..MAX_MEMBERS as u8 {
+        for index in 0..MAX_MEMBERS {
             let ticket = Ticket::sign(claims(subject(index, 1), 1), &root).unwrap();
             assert!(members.apply(ticket, 1000, 0).unwrap());
         }
         assert_eq!(members.resources(), MAX_MEMBERS);
-        let extra = Ticket::sign(claims(subject(200, 1), 1), &root).unwrap();
+        let extra = Ticket::sign(claims(subject(MAX_MEMBERS, 1), 1), &root).unwrap();
         assert!(matches!(
             members.apply(extra, 1000, 0),
             Err(Error::Invalid("MEMBERSHIP_FULL"))
@@ -890,16 +1010,158 @@ mod tests {
         // All live members expire (60_000 ms), so retained slots bound the next
         // generation.
         assert_eq!(members.expire(1000, 60_000).len(), MAX_MEMBERS);
-        for index in 0..MAX_MEMBERS as u8 {
+        for index in 0..MAX_MEMBERS {
             let ticket = Ticket::sign(claims(subject(index, 2), 1), &root).unwrap();
             assert!(members.apply(ticket, 1000, 60_000).unwrap());
         }
-        assert_eq!(members.resources(), 2 * MAX_MEMBERS);
-        let overflow = Ticket::sign(claims(subject(250, 2), 1), &root).unwrap();
+        assert_eq!(members.resources(), MAX_MEMBER_SLOTS);
+        let overflow = Ticket::sign(claims(subject(MAX_MEMBERS, 2), 1), &root).unwrap();
         assert!(matches!(
             members.apply(overflow, 1000, 60_000),
             Err(Error::Invalid("MEMBERSHIP_FULL"))
         ));
+    }
+
+    #[test]
+    fn membership_and_management_share_the_member_budget() {
+        assert_eq!(MAX_MEMBERS, 256);
+        assert_eq!(MAX_MEMBER_SLOTS, 512);
+        assert_eq!(MAX_MEMBERS, crate::management::MAX_MEMBERS);
+        assert_eq!(MAX_MEMBER_SLOTS, crate::management::MAX_MEMBER_SLOTS);
+    }
+
+    #[test]
+    fn reaped_tickets_keep_stale_conflict_denial_and_member_history_without_their_slot() {
+        let root = authority(1);
+        let mut members = table();
+        let id = node_id(&[9; 32]);
+        let ticket = Ticket::sign(claims([9; 32], 1), &root).unwrap();
+        members.apply(ticket.clone(), 1000, 0).unwrap();
+        assert_eq!(members.expire(1000, 60_000), vec![id]);
+        let wall = 1000 + TICKET_TTL_MAX;
+        let now = 60_000 + TICKET_TTL_MAX * 1000;
+        assert!(members.reap_retired(wall - 1, now, |_| true).is_empty());
+        assert!(members.reap_retired(wall, now, |_| false).is_empty());
+        assert_eq!(members.resources(), 1);
+        assert_eq!(members.reap_retired(wall, now, |_| true), vec![id]);
+        assert_eq!(members.resources(), 0);
+        assert_eq!(members.retired_resources(), 1);
+        assert!(members.ticket(&id).is_none());
+        assert!(members.has_history(&id));
+
+        // A wall-clock rollback and same bytes still cannot revive the reaped grant.
+        assert!(!members.apply(ticket.clone(), 1000, now).unwrap());
+        assert!(members.get(&id, 1000, now).is_err());
+        let mut conflicting = claims([9; 32], 1);
+        conflicting.expires = 1070;
+        assert!(matches!(
+            members.apply(Ticket::sign(conflicting, &root).unwrap(), 1000, now),
+            Err(Error::Invalid("REVISION_CONFLICT"))
+        ));
+        // A strictly newer grant remains an explicit reauthorization.
+        let next = Ticket::sign(claims([9; 32], 2), &root).unwrap();
+        assert!(members.apply(next, 1000, now).unwrap());
+        assert_eq!(members.resources(), 1);
+        assert_eq!(members.retired_resources(), 0);
+        assert!(members.ticket(&id).is_some());
+    }
+
+    #[test]
+    fn revoked_permanent_and_finite_tickets_reap_after_one_full_ticket_lifetime() {
+        let root = authority(1);
+        let mut members = table();
+        let id = node_id(&[9; 32]);
+        let mut revoked = claims([9; 32], 2);
+        revoked.revoked = true;
+        revoked.relay = false;
+        revoked.data = false;
+        let revoked = Ticket::sign(revoked, &root).unwrap();
+        members.apply(revoked.clone(), 1000, 0).unwrap();
+        assert_eq!(members.expire(1000, 0), vec![id]);
+        let wall = 1000 + TICKET_TTL_MAX;
+        let now = TICKET_TTL_MAX * 1000;
+        assert_eq!(members.reap_retired(wall, now, |_| true), vec![id]);
+        assert!(!members.apply(revoked.clone(), 1000, now).unwrap());
+        assert!(members.has_history(&id));
+        let stale = Ticket::sign(claims([9; 32], 1), &root).unwrap();
+        assert!(matches!(
+            members.apply(stale, 1000, now),
+            Err(Error::Invalid("STALE_REVISION"))
+        ));
+
+        let mut permanent = claims([10; 32], 1);
+        permanent.expires = u64::MAX;
+        let permanent = Ticket::sign(permanent, &root).unwrap();
+        let permanent_id = node_id(&[10; 32]);
+        members.apply(permanent, 1000, 10_000).unwrap();
+        members.expire(1000, 10_001);
+        assert!(members.reap_retired(wall, now, |_| true).is_empty());
+        assert!(
+            members
+                .reap_retired(
+                    u64::MAX - TICKET_TTL_MAX,
+                    now + TICKET_TTL_MAX * 1000,
+                    |_| true,
+                )
+                .is_empty()
+        );
+        assert!(members.has_history(&permanent_id));
+    }
+
+    #[test]
+    fn restore_floor_clamps_the_clock_before_live_count_and_deadline_anchor() {
+        let root = authority(1);
+        let mut members = table();
+        for index in 0..MAX_MEMBERS {
+            let ticket = Ticket::sign(claims(subject(index, 1), 1), &root).unwrap();
+            members.apply(ticket, 1000, 0).unwrap();
+        }
+        assert_eq!(members.expire(1000, 60_000).len(), MAX_MEMBERS);
+        // The raw now is behind the table clock; the clamped clock has already expired
+        // every old member, so the restored proven floor fits.
+        let fresh = Ticket::sign(claims(subject(MAX_MEMBERS, 3), 1), &root).unwrap();
+        members
+            .restore_floor(fresh.clone(), true, false, 1000, 0)
+            .unwrap();
+        let id = node_id(&subject(MAX_MEMBERS, 3));
+        assert!(members.get(&id, 1000, 60_000).is_ok());
+        assert!(matches!(
+            members.restore_floor(fresh, true, false, 1000, 0),
+            Err(Error::Invalid("DUPLICATE_AUTHORIZATION_FLOOR"))
+        ));
+    }
+
+    #[test]
+    fn equal_ticket_promotes_a_pending_floor_only_inside_its_lease() {
+        let root = authority(1);
+        let ticket = Ticket::sign(claims([9; 32], 3), &root).unwrap();
+        let id = node_id(&[9; 32]);
+        let mut expired = table();
+        expired
+            .restore_floor(ticket.clone(), false, false, 1000, 0)
+            .unwrap();
+        // Wall time is still valid, but the monotonic lease is over.
+        assert!(!expired.apply(ticket.clone(), 1000, 60_000).unwrap());
+        assert!(expired.get(&id, 1000, 60_000).is_err());
+        assert!(expired.ticket(&id).is_some());
+        // A pending floor is never collected while still inside its lease, even after a
+        // long wall-clock jump.
+        assert!(
+            expired
+                .reap_retired(1000 + 2 * TICKET_TTL_MAX, 59_999, |_| true)
+                .is_empty()
+        );
+        let wall = 1060 + TICKET_TTL_MAX;
+        let now = 60_000 + TICKET_TTL_MAX * 1000;
+        assert!(expired.reap_retired(wall, now - 1, |_| true).is_empty());
+        assert_eq!(expired.reap_retired(wall, now, |_| true), vec![id]);
+        assert!(expired.has_history(&id));
+
+        let mut live = table();
+        live.restore_floor(ticket.clone(), false, false, 1000, 0)
+            .unwrap();
+        assert!(live.apply(ticket, 1000, 59_999).unwrap());
+        assert!(live.get(&id, 1000, 59_999).is_ok());
     }
 }
 

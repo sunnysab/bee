@@ -591,7 +591,6 @@ pub struct Topology {
     network: NetworkId,
     nodes: BTreeMap<NodeId, NodeSlot>,
     links: BTreeMap<LinkKey, LinkSlot>,
-    link_slots: BTreeMap<NodeId, usize>,
 }
 
 impl Topology {
@@ -600,8 +599,17 @@ impl Topology {
             network,
             nodes: BTreeMap::new(),
             links: BTreeMap::new(),
-            link_slots: BTreeMap::new(),
         })
+    }
+
+    /// Per-origin quota is derived from the live records themselves, so expiry,
+    /// boot replacement and revocation free it without a second counter to drift.
+    fn live_links_for(&self, origin: NodeId, now: u64) -> usize {
+        self.links
+            .range((origin, [0; 32], TransportKind::Udp4)..)
+            .take_while(|((owner, _, _), _)| *owner == origin)
+            .filter(|(_, slot)| slot.live(now))
+            .count()
     }
 
     /// Retained instance identity, not proof of current liveness or adjacency.
@@ -736,15 +744,14 @@ impl Topology {
             Decision::Skip => return Ok(false),
             Decision::Replace => {}
         }
-        if existing.is_none() {
-            if self.links.len() >= MAX_LINKS {
-                return Err(Error::Invalid("LINK_QUOTA"));
-            }
-            let used = self.link_slots.get(&origin).copied().unwrap_or(0);
-            if used >= MAX_LINKS_PER_ORIGIN {
-                return Err(Error::Invalid("LINK_ORIGIN_QUOTA"));
-            }
-            self.link_slots.insert(origin, used + 1);
+        if existing.is_none() && self.links.len() >= MAX_LINKS {
+            return Err(Error::Invalid("LINK_QUOTA"));
+        }
+        // Replacing a still-live key does not grow the origin's live set; replacing
+        // a retired key does, because its replay floor no longer occupies a slot.
+        let replacing_live = self.links.get(&key).is_some_and(|slot| slot.live(now));
+        if !replacing_live && self.live_links_for(origin, now) >= MAX_LINKS_PER_ORIGIN {
+            return Err(Error::Invalid("LINK_ORIGIN_QUOTA"));
         }
         self.links.insert(
             key,
@@ -1464,6 +1471,19 @@ mod tests {
             ),
             Err(Error::Invalid("LINK_QUOTA"))
         ));
+
+        // Retired link payloads free origin quota but still hold global slots and floors.
+        topology.expire(WALL, NOW + 20_000);
+        assert_eq!(topology.resources().1, MAX_LINKS);
+        assert!(matches!(
+            topology.admit(
+                link_record(1, 201, TransportKind::Udp4, (1, 201), 3, true, 1, 2, 1_020),
+                grant(1, 1),
+                WALL,
+                NOW + 20_000
+            ),
+            Err(Error::Invalid("LINK_QUOTA"))
+        ));
     }
 
     #[test]
@@ -1656,5 +1676,233 @@ mod tests {
         ));
         assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
         assert_eq!(topology.resources(), (2, 2));
+    }
+
+    #[test]
+    fn expiry_frees_origin_quota_without_dropping_replay_floors() {
+        let mut topology = Topology::new(NET).unwrap();
+        assert!(
+            topology
+                .admit(node_record(1, 1, 1, 1_020), grant(1, 1), WALL, NOW)
+                .unwrap()
+        );
+        let first = link_record(1, 2, TransportKind::Udp4, (1, 2), 3, true, 1, 1, 1_020);
+        for neighbor in 2..=(MAX_LINKS_PER_ORIGIN as u8 + 1) {
+            assert!(
+                topology
+                    .admit(
+                        link_record(
+                            1,
+                            neighbor,
+                            TransportKind::Udp4,
+                            (1, neighbor),
+                            3,
+                            true,
+                            1,
+                            1,
+                            1_020
+                        ),
+                        grant(1, 1),
+                        WALL,
+                        NOW
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            topology.admit(
+                link_record(1, 99, TransportKind::Udp4, (1, 99), 3, true, 1, 1, 1_020),
+                grant(1, 1),
+                WALL,
+                NOW
+            ),
+            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+        ));
+
+        let expired_now = NOW + 20_000;
+        topology.expire(WALL, expired_now);
+        assert_eq!(topology.resources().1, MAX_LINKS_PER_ORIGIN);
+
+        // The retired bytes and their sequence floor survive even after expiry.
+        assert!(
+            !topology
+                .admit(first.clone(), grant(1, 1), WALL, expired_now)
+                .unwrap()
+        );
+        assert!(matches!(
+            topology.admit(
+                link_record(1, 2, TransportKind::Udp4, (1, 2), 9, true, 1, 1, 1_020),
+                grant(1, 1),
+                WALL,
+                expired_now
+            ),
+            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+        ));
+
+        // Expiry freed the origin quota, so fresh keys now fit.
+        assert!(
+            topology
+                .admit(
+                    link_record(1, 99, TransportKind::Udp4, (1, 99), 3, true, 1, 1, 1_021),
+                    grant(1, 1),
+                    WALL,
+                    expired_now
+                )
+                .unwrap()
+        );
+        // Replacing a retired key uses the same freed slot, not an extra one.
+        assert!(
+            topology
+                .admit(
+                    link_record(1, 2, TransportKind::Udp4, (1, 2), 9, true, 1, 2, 1_021),
+                    grant(1, 1),
+                    WALL,
+                    expired_now
+                )
+                .unwrap()
+        );
+        for neighbor in 30..=(MAX_LINKS_PER_ORIGIN as u8 + 27) {
+            assert!(
+                topology
+                    .admit(
+                        link_record(
+                            1,
+                            neighbor,
+                            TransportKind::Udp4,
+                            (1, neighbor),
+                            3,
+                            true,
+                            1,
+                            1,
+                            1_021
+                        ),
+                        grant(1, 1),
+                        WALL,
+                        expired_now
+                    )
+                    .unwrap()
+            );
+        }
+        // Sixteen fresh links are live; the next new key is over quota, and the
+        // retired floors remain retained rather than being evicted.
+        assert!(matches!(
+            topology.admit(
+                link_record(1, 44, TransportKind::Udp4, (1, 44), 3, true, 1, 1, 1_021),
+                grant(1, 1),
+                WALL,
+                expired_now
+            ),
+            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+        ));
+        assert_eq!(
+            topology.resources().1,
+            MAX_LINKS_PER_ORIGIN + 1 + (MAX_LINKS_PER_ORIGIN - 2)
+        );
+    }
+
+    #[test]
+    fn boot_change_and_removal_free_origin_quota_without_losing_floors() {
+        let mut topology = Topology::new(NET).unwrap();
+        assert!(
+            topology
+                .admit(node_record(1, 1, 1, 1_020), grant(1, 1), WALL, NOW)
+                .unwrap()
+        );
+        for neighbor in 2..=(MAX_LINKS_PER_ORIGIN as u8 + 1) {
+            assert!(
+                topology
+                    .admit(
+                        link_record(
+                            1,
+                            neighbor,
+                            TransportKind::Udp4,
+                            (1, neighbor),
+                            3,
+                            true,
+                            1,
+                            1,
+                            1_020
+                        ),
+                        grant(1, 1),
+                        WALL,
+                        NOW
+                    )
+                    .unwrap()
+            );
+        }
+
+        // A new boot retires the old links, and their quotas are immediately reusable.
+        assert!(
+            topology
+                .admit(node_record(1, 2, 9, 1_020), grant(1, 1), WALL, NOW)
+                .unwrap()
+        );
+        for neighbor in 30..=(MAX_LINKS_PER_ORIGIN as u8 + 29) {
+            assert!(
+                topology
+                    .admit(
+                        link_record(
+                            1,
+                            neighbor,
+                            TransportKind::Udp4,
+                            (9, neighbor),
+                            4,
+                            true,
+                            1,
+                            1,
+                            1_020
+                        ),
+                        grant(1, 1),
+                        WALL,
+                        NOW
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            topology.admit(
+                link_record(1, 99, TransportKind::Udp4, (9, 99), 4, true, 1, 1, 1_020),
+                grant(1, 1),
+                WALL,
+                NOW
+            ),
+            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+        ));
+
+        // Revocation retires the live links too, freeing quota while keeping floors.
+        let retained = topology.resources().1;
+        topology.remove_member(node_id(&[1; 32]));
+        assert_eq!(topology.resources().1, retained);
+        for neighbor in 100..=(MAX_LINKS_PER_ORIGIN as u8 + 99) {
+            assert!(
+                topology
+                    .admit(
+                        link_record(
+                            1,
+                            neighbor,
+                            TransportKind::Udp4,
+                            (9, neighbor),
+                            4,
+                            true,
+                            1,
+                            1,
+                            1_020
+                        ),
+                        grant(1, 1),
+                        WALL,
+                        NOW
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            topology.admit(
+                link_record(1, 116, TransportKind::Udp4, (9, 116), 4, true, 1, 1, 1_020),
+                grant(1, 1),
+                WALL,
+                NOW
+            ),
+            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+        ));
     }
 }

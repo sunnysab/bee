@@ -167,7 +167,7 @@ impl State {
         if !Self::current(&e.fact.record, m, self.wall, self.clock) {
             return Err(Error::Invalid("GRANT_ISSUER_NOT_CURRENT"));
         }
-        if m.ticket(&node_id(&g.guest_public)).is_some() {
+        if m.has_history(&node_id(&g.guest_public)) {
             return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
         }
         if self.revoked(1, id) || self.revoked(2, g.guest_id) {
@@ -203,7 +203,7 @@ impl State {
         match r.claims.kind {
             Kind::GuestGrant => {
                 let g = Grant::decode_body(&r.body, self.network)?;
-                if m.ticket(&node_id(&g.guest_public)).is_some() {
+                if m.has_history(&node_id(&g.guest_public)) {
                     return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
                 }
             }
@@ -912,6 +912,73 @@ mod tests {
             Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"))
         ));
     }
+    #[test]
+    fn reaped_member_ticket_still_blocks_guest_key_history() {
+        let root = Identity::fixture([0x71; 32], [0x72; 32], [0x73; 32]);
+        let owner = Identity::fixture([0x42; 32], [1; 32], [2; 32]);
+        let guest = Identity::fixture([0x43; 32], [3; 32], [4; 32]);
+        let mut m = Members::new(NET, vec![root.public()]).unwrap();
+        let owner_ticket = Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject: owner.public(),
+                revision: 7,
+                not_before: WALL - 1,
+                expires: u64::MAX,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &root,
+        )
+        .unwrap();
+        m.apply(owner_ticket, WALL, 0).unwrap();
+        let guest_ticket = Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject: guest.public(),
+                revision: 1,
+                not_before: WALL - 1,
+                expires: WALL + 3599,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &root,
+        )
+        .unwrap();
+        m.apply(guest_ticket, WALL, 0).unwrap();
+        let guest_id = node_id(&guest.public());
+        let revoked = Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject: guest.public(),
+                revision: 2,
+                not_before: WALL - 1,
+                expires: WALL + 3599,
+                relay: false,
+                data: false,
+                revoked: true,
+            },
+            &root,
+        )
+        .unwrap();
+        m.apply(revoked, WALL, 0).unwrap();
+        assert_eq!(m.expire(WALL, 0), vec![guest_id]);
+        assert_eq!(
+            m.reap_retired(WALL + 3600, 3600 * 1000, |_| true),
+            vec![guest_id]
+        );
+        assert!(m.ticket(&guest_id).is_none());
+        assert!(m.has_history(&guest_id));
+
+        let mut state = State::new(NET).unwrap();
+        assert!(matches!(
+            state.accept(fixture("grant"), &m, WALL, 3_600_000),
+            Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"))
+        ));
+    }
+
     #[test]
     fn unavailable_state_treats_even_an_unsaved_exposure_as_retired() {
         let (owner, _, m, _, mut s, _) = lab();

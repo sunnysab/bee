@@ -1,5 +1,6 @@
 //! Deterministic signed CONTROL encoding, bounded freshness and replay handling.
 use crate::identity::{Identity, Trust};
+use crate::membership::MAX_MEMBERS;
 use crate::{Error, NodeId, PathId, Result, random};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -313,9 +314,8 @@ impl Envelope {
 
 // First eight fingerprints per origin use the reserved pool. Any additional
 // fingerprint uses the shared pool, even when most origins are idle.
-const REPLAY_ORIGINS: usize = 256;
 const RESERVED_PER_ORIGIN: usize = 8;
-const SHARED_REPLAY_SLOTS: usize = MAX_CACHE - REPLAY_ORIGINS * RESERVED_PER_ORIGIN;
+const SHARED_REPLAY_SLOTS: usize = MAX_CACHE - MAX_MEMBERS * RESERVED_PER_ORIGIN;
 type ReplayKey = (NodeId, PathId);
 
 /// Expiry is ordered and based on a nondecreasing local wall-time floor.
@@ -376,7 +376,7 @@ impl ControlReplay {
         }
         let count = self.origins.get(&e.origin).copied().unwrap_or(0);
         let uses_shared = count >= RESERVED_PER_ORIGIN;
-        if (count == 0 && self.origins.len() >= REPLAY_ORIGINS)
+        if (count == 0 && self.origins.len() >= MAX_MEMBERS)
             || (uses_shared && self.shared >= SHARED_REPLAY_SLOTS)
         {
             return Err(Error::Invalid("RESOURCE_LIMITED"));
@@ -611,7 +611,7 @@ mod tests {
         assert!(!replay.check(&e, &frame, 100).unwrap());
         replay.forget(&e);
         assert!(replay.check(&fresh, &frame, 101).unwrap());
-        for n in 1..REPLAY_ORIGINS {
+        for n in 1..MAX_MEMBERS {
             e.origin[..8].copy_from_slice(&(n as u64).to_be_bytes());
             for id in 0..RESERVED_PER_ORIGIN {
                 e.id = (id as u128).to_be_bytes();
