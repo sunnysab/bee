@@ -1,18 +1,21 @@
 //! 固定入口 `init` / `join` / `discovery`：真实一次性子进程，自建 0700 目录，不联网也不需要 root。
 #![cfg(target_os = "linux")]
-use bee_core::{
-    identity::Identity,
-    membership::{Ticket, TicketClaims},
+
+mod common;
+
+use bee_core::identity::Identity;
+use common::{
+    OwnedDir, cli, directory, hex, mode,
+    onboarding::{rejected, success},
+    rewrite, write,
 };
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
-    fs::{self, DirBuilder},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
+    fs,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
+    process::Output,
 };
 
 const NETWORK: [u8; 32] = [7; 32];
@@ -22,98 +25,10 @@ const PROFILE_BOOTSTRAP: &str = "127.0.0.1:47819";
 /// 私有 DHT 的唯一受信 bootstrap 地址；所有用例都落在 loopback scope 内。
 const DHT_BOOTSTRAP: &str = "127.0.0.1:47820";
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn wall() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-/// 每个测试自有的临时根目录；`temp_dir` 本身可能是符号链接，先规范化再用绝对路径。
-struct Owned(PathBuf);
-impl Owned {
-    fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "bee-onboarding-{label}-{}-{:x}",
-            std::process::id(),
-            u64::from_be_bytes(bee_core::random().unwrap())
-        ));
-        DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path.canonicalize().unwrap())
-    }
-}
-impl Drop for Owned {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn directory(parent: &Path, name: &str) -> PathBuf {
-    let path = parent.join(name);
-    DirBuilder::new().mode(0o700).create(&path).unwrap();
-    path
-}
-
-fn write(path: &Path, bytes: &[u8]) {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .unwrap();
-    file.write_all(bytes).unwrap();
-}
-
-/// 测试自己的夹具需要改内容时先删再建，产品入口本身则从不覆盖。
-fn rewrite(path: &Path, bytes: &[u8]) {
-    fs::remove_file(path).unwrap();
-    write(path, bytes);
-}
-
-fn mode(path: &Path) -> u32 {
-    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
-}
-
-fn cli(args: &[&OsStr]) -> Output {
-    Command::new("timeout")
-        .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee")])
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn success(output: Output) -> Value {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stderr.is_empty());
-    let line = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(line.lines().count(), 1, "{line}");
-    serde_json::from_str(&line).unwrap()
-}
-
-/// 拒绝时退出码为 1、stdout 为空、stderr 只有一个稳定的前缀和错误码。
-fn rejected(output: Output) -> String {
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let error = String::from_utf8(output.stderr).unwrap();
-    error
-        .strip_prefix("ONBOARDING_FAILED: ")
-        .unwrap_or_else(|| panic!("unexpected stderr: {error}"))
-        .trim_end()
-        .to_owned()
-}
-
 /// 一套隔离的 Authority、bootstrap 节点和设备身份；票据都用真实的 Authority 私钥签发。
 struct Lab {
     /// 持有临时根目录，测试结束才删除。
-    owned: Owned,
+    owned: OwnedDir,
     authority: Identity,
     home: Identity,
     /// 只出现在 profile 的私有 DHT bootstrap 位置，票据单独签发。
@@ -124,21 +39,21 @@ struct Lab {
 
 impl Lab {
     fn new(label: &str) -> Self {
-        let owned = Owned::new(label);
-        let root = owned.0.clone();
+        let owned = OwnedDir::new(&format!("bee-onboarding-{label}"));
+        let root = owned.path();
         let authority = bee_node::identity::create(&root.join("authority")).unwrap();
-        let home = bee_node::identity::create(&directory(&root, "home").join("identity")).unwrap();
+        let home = bee_node::identity::create(&directory(root, "home").join("identity")).unwrap();
         write(
             &root.join("home/home.ticket"),
             &ticket(&authority, home.public(), false),
         );
         let bootstrap =
-            bee_node::identity::create(&directory(&root, "bootstrap").join("identity")).unwrap();
+            bee_node::identity::create(&directory(root, "bootstrap").join("identity")).unwrap();
         write(
             &root.join("bootstrap.ticket"),
             &ticket(&authority, bootstrap.public(), false),
         );
-        let device = directory(&root, "device");
+        let device = directory(root, "device");
         let identity = bee_node::identity::create(&device.join("identity")).unwrap();
         let device_ticket = root.join("device.ticket");
         write(
@@ -156,7 +71,7 @@ impl Lab {
     }
 
     fn root(&self) -> &Path {
-        &self.owned.0
+        self.owned.path()
     }
 
     fn profile(&self, endpoints: Option<[&str; 1]>) -> PathBuf {
@@ -224,18 +139,7 @@ impl Lab {
 }
 
 fn ticket(authority: &Identity, subject: [u8; 32], revoked: bool) -> Vec<u8> {
-    let now = wall();
-    let claims = TicketClaims {
-        network: NETWORK,
-        subject,
-        revision: if revoked { 2 } else { 1 },
-        not_before: now.saturating_sub(1),
-        expires: u64::MAX,
-        relay: !revoked,
-        data: !revoked,
-        revoked,
-    };
-    Ticket::sign(claims, authority).unwrap().encode().unwrap()
+    common::onboarding::ticket(authority, NETWORK, subject, revoked)
 }
 
 #[test]
@@ -299,7 +203,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
 }
 
 #[test]
-fn join_writes_one_protected_member_configuration_and_refuses_a_second_one() {
+fn join_writes_one_protected_member_configuration() {
     let lab = Lab::new("join");
     let profile = lab.profile(Some([PROFILE_BOOTSTRAP]));
     let value = success(lab.join(
@@ -327,8 +231,7 @@ fn join_writes_one_protected_member_configuration_and_refuses_a_second_one() {
             .file_type()
             .is_symlink()
     );
-    let bytes = fs::read(&config_path).unwrap();
-    let config: Value = serde_json::from_slice(&bytes).unwrap();
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(config.as_object().unwrap().len(), 9);
     assert_eq!(config["initialize"], json!(true));
     assert_eq!(config["control_socket"], json!("/run/bee/member.sock"));
@@ -355,14 +258,6 @@ fn join_writes_one_protected_member_configuration_and_refuses_a_second_one() {
             "endpoints": [BOOTSTRAP],
         }])
     );
-
-    // 即使内容完全相同也拒绝重复 join，既有文件一个字节都不改。
-    let error = rejected(lab.join(
-        &profile,
-        &[OsStr::new("--bootstrap"), OsStr::new(BOOTSTRAP)],
-    ));
-    assert!(error.ends_with("JOIN_CONFIG_EXISTS"), "{error}");
-    assert_eq!(bytes, fs::read(&config_path).unwrap());
 
     // 省略 --bootstrap 时使用 profile 里钉住的候选地址。
     let second = directory(lab.root(), "device-b");

@@ -1,27 +1,19 @@
 //! `show`/`stats` 的输出契约：只用假的本地控制服务，不需要 daemon、网络、root 或 TUN。
 #![cfg(target_os = "linux")]
+
+mod common;
+
+use common::{OwnedDir, bee_command, cli, set_mode};
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-        net::UnixListener,
-    },
+    os::unix::net::UnixListener,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-
-/// 创建自有的 0700 目录并解析临时目录符号链接：控制客户端只接受规范化父目录。
-fn owned_directory() -> PathBuf {
-    // Keep room for the socket basename even when TMPDIR is a nested worktree.
-    let nonce = u64::from_be_bytes(bee_core::random().unwrap());
-    let path = std::env::temp_dir().join(format!("bee-{nonce:016x}"));
-    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-    path.canonicalize().unwrap()
-}
 
 /// 64 个十六进制字符的节点标识，与真实身份同宽。
 fn node(byte: u8) -> String {
@@ -195,15 +187,19 @@ fn line(value: &Value) -> String {
 
 /// 测试自有的本地控制 socket：按顺序回放给定的行，无需 daemon 或 TUN。
 struct FakeControl {
-    directory: PathBuf,
+    _directory: OwnedDir,
     socket: PathBuf,
 }
 
 impl FakeControl {
     fn new() -> Self {
-        let directory = owned_directory();
-        let socket = directory.join("control.sock");
-        Self { directory, socket }
+        // Keep room for the socket basename even when TMPDIR is a nested worktree.
+        let directory = OwnedDir::new("bee");
+        let socket = directory.path().join("control.sock");
+        Self {
+            _directory: directory,
+            socket,
+        }
     }
 
     fn socket(&self) -> &Path {
@@ -214,7 +210,7 @@ impl FakeControl {
     fn serve(&self, replies: Vec<String>) -> JoinHandle<Vec<String>> {
         let _ = fs::remove_file(&self.socket);
         let listener = UnixListener::bind(&self.socket).unwrap();
-        fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mode(&self.socket, 0o600);
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -247,14 +243,8 @@ impl FakeControl {
     }
 }
 
-impl Drop for FakeControl {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
-    }
-}
-
 fn show(socket: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_bee"))
+    bee_command()
         .arg("show")
         .arg("--socket")
         .arg(socket)
@@ -263,7 +253,7 @@ fn show(socket: &Path) -> Output {
 }
 
 fn stats(socket: &Path, json: bool) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bee"));
+    let mut command = bee_command();
     command.arg("stats");
     if json {
         command.arg("--json");
@@ -530,7 +520,7 @@ fn socket_option_may_precede_the_command() {
         "event": "command_error",
         "reason": "MANAGEMENT_NOT_ENABLED",
     }))]);
-    let output = Command::new(env!("CARGO_BIN_EXE_bee"))
+    let output = bee_command()
         .arg("--socket")
         .arg(control.socket())
         .arg("show")
@@ -551,10 +541,7 @@ fn show_and_stats_arguments_do_not_capture_other_subcommands() {
         &["member-rejoin", "show"][..],
         &["fixture", "show", "2"][..],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_bee"))
-            .args(args)
-            .output()
-            .unwrap();
+        let output = cli(args);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(!stderr.contains("SHOW_STATS_BAD_ARGUMENTS"), "{args:?}");
         // 这些入口自己拒绝相对路径，退出码 1 而不是参数错误 2。

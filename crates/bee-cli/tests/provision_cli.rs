@@ -1,16 +1,12 @@
 //! Offline device provisioning through real one-shot CLI processes and the original verifier.
 #![cfg(target_os = "linux")]
+
+mod common;
+
 use bee_core::membership::{TICKET_LEN, Ticket};
+use common::{OwnedDir, bee_command, cli as argv, directory, hex, mode, set_mode, wall, write};
 use serde_json::{Value, json};
-use std::{
-    ffi::OsStr,
-    fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
-    path::{Path, PathBuf},
-    process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::Path, process::Output};
 
 /// 参数错误与已存在都只走这一个前缀；调用方再核对具体错误码。
 fn stderr(output: &Output) -> String {
@@ -19,38 +15,8 @@ fn stderr(output: &Output) -> String {
         .to_owned()
 }
 
-struct Owned(PathBuf);
-impl Owned {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "bee-provision-{}-{:x}",
-            std::process::id(),
-            u64::from_be_bytes(bee_core::random().unwrap())
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Owned {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-fn cli(mode: &str, path: &Path) -> Output {
-    Command::new("timeout")
-        .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
-        .arg(path)
-        .output()
-        .unwrap()
-}
-
-/// 同一个可执行文件，参数由调用方给全：形式 B 与 `network-profile` 都用它。
-fn argv(arguments: &[&OsStr]) -> Output {
-    Command::new("timeout")
-        .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee")])
-        .args(arguments)
-        .output()
-        .unwrap()
+fn cli(command: &str, path: &Path) -> Output {
+    argv(&[OsStr::new(command), path.as_os_str()])
 }
 fn success(output: Output) -> Value {
     assert!(
@@ -66,20 +32,8 @@ fn rejected(output: Output) {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("PROVISION_FAILED: "));
 }
-fn write(path: &Path, bytes: &[u8]) {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .unwrap();
-    file.write_all(bytes).unwrap();
-}
 fn config(dir: &Path, public: &Value) -> Value {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = wall();
     json!({"authority_file":dir.join("authority"),"output_file":dir.join("member.ticket"),
         "network":"07".repeat(32),"subject_public":public["public"],"revision":1,
         "not_before":now.saturating_sub(1),"expires":u64::MAX,"relay":false,"data":true,"revoked":false})
@@ -90,13 +44,10 @@ fn array32(text: &str) -> [u8; 32] {
 
 #[test]
 fn devices_keep_their_own_identities_and_original_verification_accepts_the_issued_ticket() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     for name in ["device-a", "device-b"] {
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir.join(name))
-            .unwrap();
+        directory(dir, name);
     }
     let authority = success(cli("identity-create", &dir.join("authority")));
     let a = success(cli("identity-create", &dir.join("device-a/identity")));
@@ -115,7 +66,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
             assert_eq!(shown[key], created[key]);
         }
         assert_eq!(before, fs::read(&path).unwrap());
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(mode(&path) & 0o077, 0);
     }
     let cfg = config(dir, &a);
     write(&dir.join("issue.json"), &serde_json::to_vec(&cfg).unwrap());
@@ -127,10 +78,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     let bytes = fs::read(dir.join("member.ticket")).unwrap();
     assert_eq!(bytes.len(), TICKET_LEN);
     let ticket = Ticket::decode(&bytes).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = wall();
     let root = array32(authority["public"].as_str().unwrap());
     ticket.verify([7; 32], &[root], now).unwrap();
     assert!(ticket.verify([8; 32], &[root], now).is_err());
@@ -186,22 +134,15 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     drop(member);
     assert_eq!(ticket.claims.expires, u64::MAX);
     assert!(!ticket.claims.relay);
-    assert_eq!(
-        fs::metadata(dir.join("member.ticket"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o077,
-        0
-    );
+    assert_eq!(mode(&dir.join("member.ticket")) & 0o077, 0);
     rejected(cli("ticket-issue", &dir.join("issue.json")));
     assert_eq!(bytes, fs::read(dir.join("member.ticket")).unwrap());
 }
 
 #[test]
 fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     let public = success(cli("identity-create", &dir.join("authority")));
     let original = fs::read(dir.join("authority")).unwrap();
     let base = config(dir, &public);
@@ -250,24 +191,24 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
 
 #[test]
 fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     let public = success(cli("identity-create", &dir.join("authority")));
     let original = fs::read(dir.join("authority")).unwrap();
     rejected(cli("identity-create", &dir.join("authority")));
     symlink(dir.join("authority"), dir.join("identity-link")).unwrap();
     rejected(cli("identity-show", &dir.join("identity-link")));
     rejected(cli("identity-create", &dir.join("identity-link")));
-    fs::set_permissions(dir.join("authority"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(dir.join("authority"), 0o644);
     rejected(cli("identity-show", &dir.join("authority")));
-    fs::set_permissions(dir.join("authority"), fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(dir.join("authority"), 0o600);
     let cfg = config(dir, &public);
     write(&dir.join("issue.json"), &serde_json::to_vec(&cfg).unwrap());
     symlink(dir.join("issue.json"), dir.join("config-link")).unwrap();
     rejected(cli("ticket-issue", &dir.join("config-link")));
-    fs::set_permissions(dir.join("issue.json"), fs::Permissions::from_mode(0o644)).unwrap();
+    set_mode(dir.join("issue.json"), 0o644);
     rejected(cli("ticket-issue", &dir.join("issue.json")));
-    fs::set_permissions(dir.join("issue.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    set_mode(dir.join("issue.json"), 0o600);
     symlink(dir.join("authority"), dir.join("member.ticket")).unwrap();
     rejected(cli("ticket-issue", &dir.join("issue.json")));
     assert_eq!(original, fs::read(dir.join("authority")).unwrap());
@@ -278,15 +219,15 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
             .is_symlink()
     );
     fs::remove_file(dir.join("member.ticket")).unwrap();
-    fs::create_dir(dir.join("member.ticket")).unwrap();
+    directory(dir, "member.ticket");
     rejected(cli("ticket-issue", &dir.join("issue.json")));
     assert!(dir.join("member.ticket").is_dir());
 }
 
 #[test]
 fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     let public = success(cli("identity-create", &dir.join("authority")));
     for revoked in [false, true] {
         let mut cfg = config(dir, &public);
@@ -300,10 +241,7 @@ fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
         write(&path, &serde_json::to_vec(&cfg).unwrap());
         success(cli("ticket-issue", &path));
         let ticket = Ticket::decode(&fs::read(target).unwrap()).unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = wall();
         let mut members = bee_core::membership::Members::new(
             [7; 32],
             vec![array32(public["public"].as_str().unwrap())],
@@ -337,21 +275,14 @@ fn argument_list(values: &[String]) -> Vec<&OsStr> {
     arguments
 }
 
-fn wall() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
 fn network_id(public: &Value) -> [u8; 32] {
     bee_core::identity::network_id(&array32(public.as_str().unwrap()))
 }
 
 #[test]
 fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     let authority = success(cli("identity-create", &dir.join("authority")));
     let device = success(cli("identity-create", &dir.join("device")));
     let network = "07".repeat(32);
@@ -372,10 +303,7 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
     assert_eq!(issued.as_object().unwrap().len(), 9);
     let bytes = fs::read(&target).unwrap();
     assert_eq!(bytes.len(), TICKET_LEN);
-    assert_eq!(
-        fs::metadata(&target).unwrap().permissions().mode() & 0o077,
-        0
-    );
+    assert_eq!(mode(&target) & 0o077, 0);
     let now = wall();
     let root = array32(authority["public"].as_str().unwrap());
     let ticket = Ticket::decode(&bytes).unwrap();
@@ -401,8 +329,8 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
 
 #[test]
 fn the_option_form_honours_every_default_and_switch() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     success(cli("identity-create", &dir.join("authority")));
     let device = success(cli("identity-create", &dir.join("device")));
     let authority = dir.join("authority");
@@ -504,110 +432,101 @@ fn the_option_form_honours_every_default_and_switch() {
 
 #[test]
 fn the_option_form_refuses_bad_shapes_and_bounds() {
-    let owned = Owned::new();
-    let dir = &owned.0;
-    success(cli("identity-create", &dir.join("authority")));
-    let device = success(cli("identity-create", &dir.join("device")));
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     let authority = dir.join("authority");
+    success(cli("identity-create", &authority));
+    let device = success(cli("identity-create", &dir.join("device")));
     let network = "07".repeat(32);
-    let target = dir.join("member.ticket").to_string_lossy().into_owned();
+    let target = dir.join("member.ticket");
+    let second = dir.join("second.ticket");
+    let out = target.to_str().unwrap();
     let base = issue_options(&authority, &network, &device);
-    let mut cases: Vec<Vec<String>> = Vec::new();
-    // 缺一个必填项。
-    cases.push(base.clone());
-    // 输出之后还有多余的位置参数。
-    let mut extra = base.clone();
-    extra.extend(["--out".into(), target.clone(), "extra".into()]);
-    cases.push(extra);
-    // 同一个选项重复。
-    let mut repeated = base.clone();
-    repeated.extend([
-        "--out".into(),
-        target.clone(),
-        "--out".into(),
-        dir.join("second.ticket").to_string_lossy().into_owned(),
-    ]);
-    cases.push(repeated);
-    // 未知选项。
-    let mut unknown = base.clone();
-    unknown.extend([
-        "--out".into(),
-        target.clone(),
-        "--unknown".into(),
-        "value".into(),
-    ]);
-    cases.push(unknown);
-    // 选项顺序错：`--authority` 必须在最前。
-    cases.push(vec![
-        "--network".into(),
-        network.clone(),
-        "--authority".into(),
-        authority.to_string_lossy().into_owned(),
-        "--subject".into(),
-        device["public"].as_str().unwrap().into(),
-        "--out".into(),
-        target.clone(),
-    ]);
-    // `--valid-seconds` 只接受 1 到 3600。
-    for value in ["0", "3601", "-1", "abc"] {
-        let mut case = base.clone();
-        case.extend(["--out".into(), target.clone()]);
-        case.extend(["--valid-seconds".into(), value.into()]);
-        cases.push(case);
+    let append = |prefix: &[String], tail: &[&str]| {
+        prefix
+            .iter()
+            .cloned()
+            .chain(tail.iter().map(|&arg| arg.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let complete = append(&base, &["--out", out]);
+    let after_out = |tail: &[&str]| append(&complete, tail);
+    let malformed = [
+        ("missing --out", base.clone()),
+        ("extra positional argument", after_out(&["extra"])),
+        (
+            "duplicate --out",
+            after_out(&["--out", second.to_str().unwrap()]),
+        ),
+        ("unknown option", after_out(&["--unknown", "value"])),
+        (
+            "--network before --authority",
+            [
+                "--network",
+                &network,
+                "--authority",
+                authority.to_str().unwrap(),
+                "--subject",
+                device["public"].as_str().unwrap(),
+                "--out",
+                out,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        ),
+        ("validity zero", after_out(&["--valid-seconds", "0"])),
+        (
+            "validity above 3600",
+            after_out(&["--valid-seconds", "3601"]),
+        ),
+        ("negative validity", after_out(&["--valid-seconds", "-1"])),
+        (
+            "non-numeric validity",
+            after_out(&["--valid-seconds", "abc"]),
+        ),
+        ("duplicate --relay", after_out(&["--relay", "--relay"])),
+        (
+            "--relay before --out",
+            append(&base, &["--relay", "--out", out]),
+        ),
+        ("missing revision value", after_out(&["--revision"])),
+        ("missing validity value", after_out(&["--valid-seconds"])),
+        ("--alias is profile-only", after_out(&["--alias", "name"])),
+    ];
+    let bad_paths = [
+        (
+            "relative authority path",
+            append(
+                &issue_options(Path::new("authority"), &network, &device),
+                &["--out", out],
+            ),
+        ),
+        (
+            "relative output path",
+            append(&base, &["--out", "relative.ticket"]),
+        ),
+    ];
+    for ((name, args), error) in malformed
+        .into_iter()
+        .map(|row| (row, "PROVISION_FAILED: BAD_PROVISION_ARGUMENTS"))
+        .chain(
+            bad_paths
+                .into_iter()
+                .map(|row| (row, "PROVISION_FAILED: BAD_PROVISION_CONFIG")),
+        )
+    {
+        let output = bee_command()
+            .current_dir(dir)
+            .args(argument_list(&args))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name}: {output:?}");
+        assert_eq!(stderr(&output), error, "{name}: {args:?}");
+        for path in [&target, &second, &dir.join("relative.ticket")] {
+            assert!(!path.exists(), "{name}: published {}", path.display());
+        }
     }
-    // 裸开关重复不会静默合并成一次。
-    let mut twice = base.clone();
-    twice.extend([
-        "--out".into(),
-        target.clone(),
-        "--relay".into(),
-        "--relay".into(),
-    ]);
-    cases.push(twice);
-    // 开关与可选值出现在 `--out` 之前也算顺序错：四个必填项必须在前。
-    let mut early = base.clone();
-    early.extend(["--relay".into(), "--out".into(), target.clone()]);
-    cases.push(early);
-    // 缺少值的可选选项属于参数错误，不会被当下一个选项的值。
-    for flag in ["--revision", "--valid-seconds"] {
-        let mut case = base.clone();
-        case.extend(["--out".into(), target.clone(), flag.into()]);
-        cases.push(case);
-    }
-    // `--alias` 不属于这个命令，同样是未知选项。
-    let mut alias = base.clone();
-    alias.extend([
-        "--out".into(),
-        target.clone(),
-        "--alias".into(),
-        "name".into(),
-    ]);
-    cases.push(alias);
-    for (index, case) in cases.into_iter().enumerate() {
-        let output = argv(&argument_list(&case));
-        assert_eq!(output.status.code(), Some(1), "case {index}: {case:?}");
-        assert!(output.stdout.is_empty(), "case {index}");
-        assert_eq!(
-            stderr(&output),
-            "PROVISION_FAILED: BAD_PROVISION_ARGUMENTS",
-            "case {index}: {case:?}"
-        );
-        assert!(!dir.join("member.ticket").exists(), "case {index}");
-        assert!(!dir.join("second.ticket").exists(), "case {index}");
-    }
-    // 非绝对路径沿用既有错误码。
-    for (flag, value) in [("--authority", "authority"), ("--out", "relative.ticket")] {
-        let mut relative = base.clone();
-        relative.extend(["--out".into(), target.clone()]);
-        let index = relative.iter().position(|item| item == flag).unwrap();
-        relative[index + 1] = value.into();
-        assert_eq!(
-            stderr(&argv(&argument_list(&relative))),
-            "PROVISION_FAILED: BAD_PROVISION_CONFIG",
-            "{flag}"
-        );
-    }
-    assert!(!dir.join("relative.ticket").exists());
 }
 
 /// `network-profile` 的固定选项：签名身份、钉住的 bootstrap 与自己的监听地址。
@@ -647,15 +566,14 @@ const PROFILE_ENDPOINT: &str = "172.29.0.2:47818";
 
 #[test]
 fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     let authority = success(cli("identity-create", &dir.join("authority")));
     let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let network = network_id(&authority["public"]);
     let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
-    let seed = dir.join("device");
-    fs::DirBuilder::new().mode(0o700).create(&seed).unwrap();
+    let seed = directory(dir, "device");
     let device = success(cli("identity-create", &seed.join("identity")));
     // bootstrap 票据必须真实可验：`join` 会用它证明钉住的身份仍由 Authority 授权。
     write(
@@ -715,10 +633,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         ]
     );
     let bytes = fs::read(&profile).unwrap();
-    assert_eq!(
-        fs::metadata(&profile).unwrap().permissions().mode() & 0o077,
-        0
-    );
+    assert_eq!(mode(&profile) & 0o077, 0);
     assert!(
         !fs::symlink_metadata(&profile)
             .unwrap()
@@ -800,8 +715,8 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
 
 #[test]
 fn a_generated_network_profile_refuses_public_addresses_and_missing_options() {
-    let owned = Owned::new();
-    let dir = &owned.0;
+    let owned = OwnedDir::new("bee-provision");
+    let dir = owned.path();
     success(cli("identity-create", &dir.join("authority")));
     let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
@@ -868,8 +783,4 @@ fn a_generated_network_profile_refuses_public_addresses_and_missing_options() {
         );
         assert!(!profile.exists());
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
