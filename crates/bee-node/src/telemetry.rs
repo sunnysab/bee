@@ -4,8 +4,9 @@
 //! Every label is one of six closed enums, so no Node, Path, Session, Op, token, Cookie,
 //! Ticket, address, DiscoveryKey or secret ever becomes a metric label and cardinality is fixed
 //! by construction.
-//! Recording is a local collection switch only: turning it off stops writes in this module and
-//! never touches the Node/Path safety budgets or the accounting `Node::Stats` already keeps.
+//! Recording is a local collection switch only: each write operation checks it once. An operation
+//! that already saw collection enabled may finish after it is turned off. The switch never touches
+//! the Node/Path safety budgets or the accounting `Node::Stats` already keeps.
 //! It also never resets accumulated history, so re-enabling continues from the old totals.
 use bee_core::transport::TransportKind;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -584,9 +585,9 @@ impl Registry {
         self.collection_state.load(Ordering::Acquire)
     }
 
-    /// Local collection switch only: false silences this module and leaves every Node/Path
-    /// budget, `Node::Stats` field and already accumulated total untouched. At revision exhaustion
-    /// collection is permanently disabled instead of reusing a previous fingerprint.
+    /// Local collection switch only: false prevents new recording operations and leaves every
+    /// Node/Path budget, `Node::Stats` field and already accumulated total untouched. At revision
+    /// exhaustion collection is permanently disabled instead of reusing a previous fingerprint.
     pub fn set_enabled(&self, enabled: bool) {
         const TERMINAL: u64 = u64::MAX - 1;
         let mut state = self.collection_state();
@@ -617,6 +618,11 @@ impl Registry {
         if !self.enabled() {
             return;
         }
+        self.add_counter(counter, value);
+    }
+
+    // Callers have already checked the collection switch for this operation.
+    fn add_counter(&self, counter: Counter, value: u64) {
         saturating_add(&self.counters[counter as usize], value);
     }
 
@@ -649,8 +655,8 @@ impl Registry {
         let class = DropReason::classify(reason);
         saturating_add(&self.drops[class as usize], count);
         match class {
-            DropReason::HopAuth => self.add(Counter::HopAuthFailures, count),
-            DropReason::Replay => self.add(Counter::ReplayRejects, count),
+            DropReason::HopAuth => self.add_counter(Counter::HopAuthFailures, count),
+            DropReason::Replay => self.add_counter(Counter::ReplayRejects, count),
             _ => {}
         }
     }
@@ -694,10 +700,10 @@ impl Registry {
         }
         let bytes = bytes as u64;
         let totals = &self.transports[slot(kind)];
-        self.add(Counter::BytesSent, bytes);
+        self.add_counter(Counter::BytesSent, bytes);
         saturating_add(&totals.tx_bytes, bytes);
         if complete {
-            self.add(Counter::PacketsSent, 1);
+            self.add_counter(Counter::PacketsSent, 1);
             saturating_add(&totals.tx_packets, 1);
         }
     }
@@ -709,8 +715,8 @@ impl Registry {
         }
         let bytes = bytes as u64;
         let totals = &self.transports[slot(kind)];
-        self.add(Counter::PacketsReceived, 1);
-        self.add(Counter::BytesReceived, bytes);
+        self.add_counter(Counter::PacketsReceived, 1);
+        self.add_counter(Counter::BytesReceived, bytes);
         saturating_add(&totals.rx_packets, 1);
         saturating_add(&totals.rx_bytes, bytes);
     }
@@ -720,8 +726,8 @@ impl Registry {
         if !self.enabled() {
             return;
         }
-        self.add(Counter::TcpEnqueued, 1);
-        self.add(Counter::TcpEnqueuedBytes, bytes as u64);
+        self.add_counter(Counter::TcpEnqueued, 1);
+        self.add_counter(Counter::TcpEnqueuedBytes, bytes as u64);
     }
 
     /// End-to-end delivery, once the receiving Node accepted the frame.
@@ -729,8 +735,8 @@ impl Registry {
         if !self.enabled() {
             return;
         }
-        self.add(Counter::DeliveredPackets, 1);
-        self.add(Counter::DeliveredBytes, bytes as u64);
+        self.add_counter(Counter::DeliveredPackets, 1);
+        self.add_counter(Counter::DeliveredBytes, bytes as u64);
     }
 
     pub fn set_claims(&self, counts: [u64; 8]) {
@@ -777,7 +783,7 @@ fn bucket(value_us: u64) -> usize {
         .unwrap_or(BOUNDS_US.len())
 }
 
-/// A plain atomic add wraps in release and panics in a debug build, which is not a counter.
+/// `AtomicU64::fetch_add` wraps on overflow in every build; telemetry counters must saturate.
 fn saturating_add(atom: &AtomicU64, value: u64) {
     let mut current = atom.load(Ordering::Relaxed);
     loop {

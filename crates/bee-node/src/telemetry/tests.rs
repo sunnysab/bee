@@ -116,7 +116,10 @@ fn disabling_stops_writes_without_resetting_history() {
     assert_eq!(quiet.counters[Counter::TcpEnqueued as usize], 1);
     assert_eq!(quiet.counters[Counter::TcpEnqueuedBytes as usize], 10);
     assert_eq!(quiet.counters[Counter::BytesSent as usize], 0);
+    assert_eq!(quiet.counters[Counter::PacketsReceived as usize], 0);
+    assert_eq!(quiet.counters[Counter::BytesReceived as usize], 0);
     assert_eq!(quiet.counters[Counter::DeliveredPackets as usize], 0);
+    assert_eq!(quiet.counters[Counter::DeliveredBytes as usize], 0);
     assert_eq!(quiet.counters[Counter::HopAuthFailures as usize], 0);
     assert_eq!(quiet.counters[Counter::ReplayRejects as usize], 0);
     assert_eq!(quiet.gauges[Gauge::Neighbors as usize], 2);
