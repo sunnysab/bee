@@ -15,14 +15,14 @@ Bee 是一个用 Rust 实现的实验性 Mesh 网络。Linux 成员通过本机 
 需要 Linux 和 Rust 1.99 或更新版本。从仓库根目录执行：
 
 ```bash
-cargo build -p mesh-lab --locked
-target/debug/mesh-lab --help
-target/debug/mesh-lab direct
+cargo build -p bee --locked
+target/debug/bee --help
+target/debug/bee direct
 ```
 
 `direct` 在本机 loopback 上运行，不创建 TUN 接口，也不修改路由。
 
-装到真实主机：`sudo bash scripts/install-bee.sh <已核验的 mesh-lab 二进制>`。这条命令只安装、不启动服务；完整路径与前置检查见[从干净发布材料到两台 Linux 已启动](docs/deployment.md)。
+装到真实主机：`sudo bash scripts/install-bee.sh <已核验的 bee 二进制>`。这条命令只安装、不启动服务；完整路径与前置检查见[从干净发布材料到两台 Linux 已启动](docs/deployment.md)。
 
 ## 接入多台机器
 

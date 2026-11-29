@@ -5,7 +5,7 @@
 netns 的 127.0.0.1 underlay。这不是物理双机，也不证明公网可用。
 
 两条 provisioning 路径各跑一遍数据面：
-  fixture：`mesh-lab fixture` 的 Authority 签票，身份与票据都来自 fixture。
+  fixture：`bee fixture` 的 Authority 签票，身份与票据都来自 fixture。
   onboarding：`identity-create` 建 Authority → 管理员 profile → `init` 建两台设备身份 →
              `ticket-issue` 逐台签票 → `join` 写成员配置。
 """
@@ -310,7 +310,7 @@ def fixture_plane():
         require((directory / 'state').is_dir(), 'JOIN_STATE_MISSING')
         configs.append(config)
     CASES['join_from_admin_profile'] = {
-        'authority': 'fixture (private key stays inside mesh-lab, authority_private_exported=false)',
+        'authority': 'fixture (private key stays inside bee, authority_private_exported=false)',
         'bind': [configs[0]['bind'], configs[1]['bind']],
         'bootstraps': [configs[0]['bootstraps'][0]['endpoints'],
                        configs[1]['bootstraps'][0]['endpoints']],

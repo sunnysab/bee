@@ -56,7 +56,7 @@ MCTL消息0x12 `AUTONOMY_RECORD`承载单个公共对象（u16长度+object+原�
 
 ### 本地序号journal格式与租约接口
 
-Linux宿主组件`apps/mesh-lab/src/journal.rs`使用固定164B文件：`MSQ1[4] | NetworkID[32] | NodeID[32] | Slot[48] | Slot[48]`。每slot为`Generation:u64 | NextReserved:u64 | SHA256[32]`，校验域`mesh-sequence-journal-v1\0`覆盖固定前缀和两个整数。双slot都必须有效且世代相邻；任一撕裂/校验错误都失败关闭，不悄悄选择旧slot回退。初始化两个有效哨兵(1,1)/(0,1)，每次写非当前slot并sync_all后才返回独占范围，文件不增长。
+Linux宿主组件`src/journal.rs`使用固定164B文件：`MSQ1[4] | NetworkID[32] | NodeID[32] | Slot[48] | Slot[48]`。每slot为`Generation:u64 | NextReserved:u64 | SHA256[32]`，校验域`mesh-sequence-journal-v1\0`覆盖固定前缀和两个整数。双slot都必须有效且世代相邻；任一撕裂/校验错误都失败关闭，不悄悄选择旧slot回退。初始化两个有效哨兵(1,1)/(0,1)，每次写非当前slot并sync_all后才返回独占范围，文件不增长。
 
 宿主须提供可信自有目录，file以0600创建、O_NOFOLLOW、检查owner/权限、非阻塞独占文件锁，首次创建还sync父目录；不存储/导出私钥。无可靠文件锁、I/O失败、零/过大预留、溢出、错网/错Node均拒绝；故障后该实例poison，不自动重置。恶意磁盘回滚和管理员篡改不在此本地文件完整性承诺内。
 

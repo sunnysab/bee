@@ -2,7 +2,7 @@
 
 本文给出最短路径：从干净检出构建，把同一份发布材料装到两台 Linux 主机，生成对称的身份与票据，写出两份配置，启动 `bee.service`，并说明已实测与未验收的范围。文中的 A、B 只是称呼，两台地位相同：各自持有自己的身份、票据和一份钉住对方的网络配置，材料可以并行生成，命令可以并行执行。不存在必须先装好其中一台、再装另一台的步骤。
 
-`bee` 是安装脚本发布的包装脚本 `/usr/local/bin/bee`，它执行 `/usr/local/libexec/bee/mesh-lab`；下文两者可互换。文中命令在已把 `/usr/local/bin` 放进 `PATH` 的环境里写 `bee`，否则用绝对路径。
+`bee` 是安装脚本发布的包装脚本 `/usr/local/bin/bee`，它执行 `/usr/local/libexec/bee/bee`；下文两者可互换。文中命令在已把 `/usr/local/bin` 放进 `PATH` 的环境里写 `bee`，否则用绝对路径。
 
 ## 1. 前提
 
@@ -19,7 +19,7 @@
 ### 2.1 构建
 
 ```bash
-cargo build -p mesh-lab --locked
+cargo build -p bee --locked
 ```
 
 需要私有发现材料时改用 `--features connectivity-dht`，装到主机上的二进制必须与 `discovery`／`join` 使用同一个 feature 集合。
@@ -31,7 +31,7 @@ cargo build -p mesh-lab --locked
 ```bash
 sudo install -d -o root -g root -m 0700 /root/bee-release
 sudo cp -a scripts packaging /root/bee-release/
-sudo install -o root -g root -m 0755 target/debug/mesh-lab /root/bee-release/mesh-lab
+sudo install -o root -g root -m 0755 target/debug/bee /root/bee-release/bee
 sudo chown -R root:root /root/bee-release/scripts /root/bee-release/packaging
 ```
 
@@ -46,7 +46,7 @@ sudo chown -R root:root /root/bee-release/scripts /root/bee-release/packaging
 ### 2.4 安装（只安装）
 
 ```bash
-sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
+sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 ```
 
 安装脚本不接受环境变量形式的接缝，只认真实路径；`scripts/uninstall-bee.sh` 的 `BEE_*` 变量只用于隔离验证，安装脚本不读。
@@ -56,7 +56,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
 - 脚本自身、二进制、它的各级父目录、`packaging/systemd` 及其各级父目录都必须由 root 所有、不是符号链接、组与其他用户不可写。
 - 二进制必须是可执行的普通文件；`bee.service`、`bee-host.socket`、`bee-host@.service` 必须是 root 所有的普通文件。
 - 宿主侧目录与 `/usr/bin/ip` 必须满足第 1 节的条件。
-- 目标已存在同名文件时，要求类型、属主、权限都相符（`mesh-lab` 为 `0:0:755`，单元为 `0:0:644`）且字节完全相同（`cmp`），否则拒绝，不做覆盖。
+- 目标已存在同名文件时，要求类型、属主、权限都相符（`bee` 为 `0:0:755`，单元为 `0:0:644`）且字节完全相同（`cmp`），否则拒绝，不做覆盖。
 - 已存在的 `bee` 账户必须 UID 与主 GID 非 0、除主组外没有其它组、主目录为 `/var/lib/bee`、登录 shell 为 `nologin`。主组按 NSS 中的数字 GID 识别。
 - 持久目录 `/var/lib/bee`：不存在时以 `bee` 及其主组的身份、权限 0700 建立；已存在时必须是 `bee` 及其主组所有的 0700 普通目录。
 
@@ -66,9 +66,9 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
 
 | 路径 | 内容 |
 | --- | --- |
-| `/usr/local/libexec/bee/mesh-lab` | 成员二进制（root:root 0755） |
+| `/usr/local/libexec/bee/bee` | 成员二进制（root:root 0755） |
 | `/usr/lib/systemd/system/bee.service`、`bee-host.socket`、`bee-host@.service` | 三个单元（root:root 0644） |
-| `/usr/local/bin/bee` | 包装脚本，内容固定为 `#!/bin/sh` 加一行 `exec /usr/local/libexec/bee/mesh-lab "$@"`（root:root 0755） |
+| `/usr/local/bin/bee` | 包装脚本，内容固定为 `#!/bin/sh` 加一行 `exec /usr/local/libexec/bee/bee "$@"`（root:root 0755） |
 | `/etc/bee` | 宿主配置目录，由脚本建立 |
 | `/var/lib/bee` | 运行账户的持久目录，属主 `bee`、组为其主组、权限 0700 |
 
@@ -272,7 +272,7 @@ sudo systemctl start bee.service
 
 ```bash
 sudo systemctl stop bee.service bee-host.socket
-pgrep -a -f '/usr/local/libexec/bee/mesh-lab' || true
+pgrep -a -f '/usr/local/libexec/bee/bee' || true
 sudo rm -rf /var/lib/bee/state
 sudo install -d -o bee -g "$(id -g bee)" -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
@@ -287,12 +287,12 @@ sudo systemctl start bee.service
 升级只替换二进制与三个单元（必要时还包括 `/usr/local/bin/bee` 包装脚本），不碰账户、`/etc/bee` 和 `/var/lib/bee`：
 
 ```bash
-sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab --upgrade
+sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee --upgrade
 ```
 
 - 前置：`bee.service` 与 `bee-host.socket` 都不得处于运行状态，否则脚本列出仍在运行的单元并拒绝。先 `sudo systemctl stop bee.service bee-host.socket`。
 - 前置：`/var/lib/bee` 必须已存在，并已存在 `bee` 账户；本脚本不创建账户或持久目录。
-- 备份：旧二进制备份为 `/usr/local/libexec/bee/mesh-lab.previous`，三个旧单元备份为同目录的 `<unit>.previous`。备份用 `ln -T` 独占创建，任一 `.previous` 已存在就拒绝整个升级，不会覆盖更早的可回滚版本。旧文件内容与本次发布一致时不建备份。
+- 备份：旧二进制备份为 `/usr/local/libexec/bee/bee.previous`，三个旧单元备份为同目录的 `<unit>.previous`。备份用 `ln -T` 独占创建，任一 `.previous` 已存在就拒绝整个升级，不会覆盖更早的可回滚版本。旧文件内容与本次发布一致时不建备份。
 - 替换：新文件先在目标目录内暂存，再用 `mv -T`（`rename(2)`）原子替换，失败时目标仍是旧内容。替换后执行 `systemctl daemon-reload`；`daemon-reload` 失败时脚本报错并给出回滚文件位置，不假装成功。
 - 升级不启动服务，结束时打印新旧二进制的版本首行与备份路径。包装脚本没有 `.previous` 备份；它只在内容与固定内容不一致时被替换。
 
@@ -300,7 +300,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab --
 
 ```bash
 sudo systemctl stop bee.service bee-host.socket
-sudo install -o root -g root -m 0755 /usr/local/libexec/bee/mesh-lab.previous /usr/local/libexec/bee/mesh-lab
+sudo install -o root -g root -m 0755 /usr/local/libexec/bee/bee.previous /usr/local/libexec/bee/bee
 sudo systemctl daemon-reload
 sudo systemctl start bee.service
 ```
@@ -351,10 +351,10 @@ sudo -u bee bee stats --json
 
 ## 10. 私人发现材料（可选）
 
-只有在成员配置需要 `connectivity.dht` 时才做这一步。先构建带发现后端的二进制；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/mesh-lab` 也必须用同一组 feature 构建：
+只有在成员配置需要 `connectivity.dht` 时才做这一步。先构建带发现后端的二进制；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/bee` 也必须用同一组 feature 构建：
 
 ```bash
-cargo build -p mesh-lab --locked --features connectivity-dht
+cargo build -p bee --locked --features connectivity-dht
 ```
 
 再用同一份管理员网络配置建立材料：
@@ -378,7 +378,7 @@ sudo -u bee bee discovery /var/lib/bee/network.json /var/lib/bee
 sudo bash /root/bee-release/scripts/uninstall-bee.sh
 ```
 
-- 脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，连带删除三个单元的 `*.previous`、`/usr/local/libexec/bee/mesh-lab` 与 `mesh-lab.previous`，以及 `/usr/local/bin/bee`；`/usr/local/libexec/bee` 变空时删除该目录，最后 `systemctl daemon-reload`。
+- 脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，连带删除三个单元的 `*.previous`、`/usr/local/libexec/bee/bee` 与 `bee.previous`，以及 `/usr/local/bin/bee`；`/usr/local/libexec/bee` 变空时删除该目录，最后 `systemctl daemon-reload`。
 - 保留 `/var/lib/bee` 下全部内容（身份、`member.json`、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`）和 `/etc/bee` 下的全部文件（含 `host.json`）。重新安装后可直接沿用。
 - 每一步都幂等：单元未安装、文件已不存在都算成功。未检出运行中的 systemd 时改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不删除任何文件。
 - 默认保留 `bee` 账户与组。只有显式加 `--remove-account` 才删除，且 `/var/lib/bee` 非空、`/etc/bee` 下有文件或 `/run/bee`、`/run/bee-host` 仍存在时拒绝并列出理由。
@@ -396,7 +396,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 全部结果。
 
 - 安装不启动、`bee` 包装脚本，以及脚本对来源、权限、已有同名文件冲突的拒绝。
-- 首装按本文 §3 执行：`bee identity-create` 建 Authority 与设备身份，`ticket-issue` 签票，`network-profile` 生成钉住对端公钥的 profile，`join` 写出成员配置，`host-config` 生成宿主配置。身份与票据由本轮临时 Authority 经真实 CLI 签发，不是 `mesh-lab fixture`。
+- 首装按本文 §3 执行：`bee identity-create` 建 Authority 与设备身份，`ticket-issue` 签票，`network-profile` 生成钉住对端公钥的 profile，`join` 写出成员配置，`host-config` 生成宿主配置。身份与票据由本轮临时 Authority 经真实 CLI 签发，不是 `bee fixture`。
 - `bee-host@.service` 以 `DevicePolicy=closed` + `DeviceAllow=/dev/net/tun rw` + `CapabilityBoundingSet=cap_net_admin` 运行；`bee.service` 的成员进程 `CapEff=0`、`NoNewPrivs=1`、`Seccomp=2`，且 `/dev/net/tun` 对其不可见。
 - `RuntimeDirectory=/run/bee` 在启动时以 `bee` 及其主组、权限 0700 建立；`/run/bee/member.sock` 为 `0600`，停止后被移除；助手 socket 的属主为 `bee`、权限 0600，存放在 root 管理的目录中；连续失败三次后 `start-limit-hit` 生效。
 - TUN 设备能创建并完成 fd 交接（成员日志出现 `ready` 事件并含 `node_ipv4`/`node_ipv6`）。
@@ -417,7 +417,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 - 第二次运行使用同一源码提交重建的二进制，版本行相同但产物摘要不同（同提交、不同构建产物）；该轮安装的账户、状态、单元与临时规则均按本轮归属清理，两端回到试点前基线。
 - 停启同身份：`stop` 后 `start` 恢复同一身份，TUN 地址不变，首次启动标记仍在。
 - 卸载保留状态：执行卸载脚本后单元与 `bee` 命令被移除、`bee` 账户保留，而记录里列出的那几个持久文件（`state/service/m6.state`、`state/member.sequence`、`identity`）的 inode 与大小前后一致。这里核对的是「文件没有被重建、替换或删除」，**不是**逐字节比对。
-- **二进制升级与回滚**：两端都是在本文流程下装好并正常运行的主机；按 §7 先停 `bee.service` 与 `bee-host.socket`（升级脚本会拒绝在服务运行中升级），再用 `install-bee.sh --upgrade` 并 `daemon-reload`：二进制被替换，旧二进制落到 `mesh-lab.previous`；三个单元与包装脚本的哈希与本次发布一致，所以没有生成单元级 `.previous`（脚本只对内容不同的单元建备份，包装脚本本来就没有 `.previous`）。脚本不启动服务，也不碰账户与 `/var/lib/bee`。启动后两端 `ready`、同一 node 标识、同一 TUN 地址，外层仍只绑隧道接口，业务逐字节一致。随后按 §7 手工回滚：停服务、把 `.previous` 装回、`daemon-reload`、启动；`--version` 回到升级前的提交，两端再次 `ready`，身份与 TUN 地址不变，业务同样逐字节一致。
+- **二进制升级与回滚**：两端都是在本文流程下装好并正常运行的主机；按 §7 先停 `bee.service` 与 `bee-host.socket`（升级脚本会拒绝在服务运行中升级），再用 `install-bee.sh --upgrade` 并 `daemon-reload`：二进制被替换，旧二进制落到 `bee.previous`；三个单元与包装脚本的哈希与本次发布一致，所以没有生成单元级 `.previous`（脚本只对内容不同的单元建备份，包装脚本本来就没有 `.previous`）。脚本不启动服务，也不碰账户与 `/var/lib/bee`。启动后两端 `ready`、同一 node 标识、同一 TUN 地址，外层仍只绑隧道接口，业务逐字节一致。随后按 §7 手工回滚：停服务、把 `.previous` 装回、`daemon-reload`、启动；`--version` 回到升级前的提交，两端再次 `ready`，身份与 TUN 地址不变，业务同样逐字节一致。
 - **升级不重建状态**：升级前、升级后、回滚后三次取同一组哈希与 inode，`identity`、`member.json`、`device.ticket`、`peer.ticket`、`network.json`、`state/service/m6.state`、`state/service/.first-start` 的哈希与 inode 都不变；`state/member.sequence` 与 `state/service/m6.sequence` 内容变、inode 与大小不变。单独的 stop/start 循环对照显示只有这两个序号文件会变，所以升级期间的变化与普通重启同源，是序号日志的合法追加，不是升级改写了状态。
 
 ### 12.2 未验收
@@ -470,7 +470,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 这两条都只在本机自有的 user／network namespace 里跑真实进程，需要显式参数才执行，不是默认的
 `cargo test` 内容；它们不访问公网、不读真实设备，也不改宿主网络。两者都是测试侧验收手段，不是
 产品的一项能力；需要的工具（`python3`、`unshare`、`ip`、`nsenter`、`nft` 或 `iptables`，以及构建好的
-`mesh-lab`）由调用方准备。
+`bee`）由调用方准备。
 
 - **Relay 兜底**：`scripts/relay-fallback-check.py` 起三个真实 `member-daemon` 和真实 TUN，用
   OUTPUT 链精确丢弃两端之间的外层 UDP，依次跑丢弃、放通、再丢弃、再放通四个阶段。中继阶段业务
@@ -478,7 +478,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
   业务 flow 的下一跳明确指向本阶段目标（中继阶段是那个中继，直连阶段是对端本身），两端仍用
   `scheduler.paths[].next_hop` 互证路径，再叠加中继转发增量与应用层逐字节回显。只回包的一侧
   允许暂时没有 flow 条目，不参与这一条判定。
-- **私有 DHT 发现**：`scripts/dht-process-check.py` 加 `apps/mesh-lab/examples/dht-private-lab.rs`
+- **私有 DHT 发现**：`scripts/dht-process-check.py` 加 `examples/dht-private-lab.rs`
   起两个真实 `member-daemon`，静态配置里的 `bootstraps` 为空，两端只通过一个只绑 loopback、
   按 `LoopbackLab` 过滤目标的私有 Mainline testnet 找到彼此。先跑两条负例（合规 key 下没有记录；
   记录在但不在合规 key 下，且此时查询确实发生过、有记录可复核），再跑正例：只经这条发现路径
@@ -519,7 +519,7 @@ bash -n scripts/install-bee.sh
 bash scripts/uninstall-bee-check.sh
 ```
 
-`bash scripts/uninstall-bee-check.sh` 需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。最后一行两条隔离验收需要构建好的 `mesh-lab`，DHT 那条还需要用 `--features connectivity-dht` 构建 `dht-private-lab` 示例作为 router，并要求本机允许创建自有 user／network namespace。
+`bash scripts/uninstall-bee-check.sh` 需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。最后一行两条隔离验收需要构建好的 `bee`，DHT 那条还需要用 `--features connectivity-dht` 构建 `dht-private-lab` 示例作为 router，并要求本机允许创建自有 user／network namespace。
 
 | 命令 | 能证明 | 不能证明 |
 | --- | --- | --- |
@@ -528,6 +528,6 @@ bash scripts/uninstall-bee-check.sh
 | `cargo test --workspace --locked` | 默认 feature 下的单元、属性、固定向量与 CLI 回归，与 `scripts/check.sh` 跑的是同一组检查和测试 | systemd 接线、跨机互通、NAT 行为；它不执行需要显式授权、命名空间或物理网络的用例 |
 | `bash -n scripts/install-bee.sh` | 安装脚本可被 bash 解析 | 脚本的安装语义；它不执行任何命令 |
 | `bash scripts/uninstall-bee-check.sh` | 卸载脚本在临时根里的删除范围、幂等、拒绝条件与状态保留，成功输出 `PASS_UNINSTALL_KEEPS_STATE` | 安装脚本本身；真实宿主上的单元与账户操作 |
-| `python3 -B scripts/relay-fallback-check.py --binary <mesh-lab> --deadline <秒>`、`python3 -B scripts/dht-process-check.py --binary <mesh-lab> --router <dht-private-lab> --output <目录> --run` | 自有 user／network namespace 内三个或两个真实 `member-daemon` 的中继回退链与私有 DHT 发现链；两者都要显式参数，不加参数时拒绝而不执行任何实验 | 公网可达、真实 NAT、跨机路径、systemd 承载；DHT 那条用的是仅绑 loopback 的 router fixture，不是生产 DHT 服务器 |
+| `python3 -B scripts/relay-fallback-check.py --binary <bee> --deadline <秒>`、`python3 -B scripts/dht-process-check.py --binary <bee> --router <dht-private-lab> --output <目录> --run` | 自有 user／network namespace 内三个或两个真实 `member-daemon` 的中继回退链与私有 DHT 发现链；两者都要显式参数，不加参数时拒绝而不执行任何实验 | 公网可达、真实 NAT、跨机路径、systemd 承载；DHT 那条用的是仅绑 loopback 的 router fixture，不是生产 DHT 服务器 |
 
 需要真实命名空间、TUN 和业务路径的检查见[常驻成员与本地控制](member-daemon.md)的验证一节和[开发与测试](development.md)。

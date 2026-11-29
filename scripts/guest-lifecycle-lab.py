@@ -575,8 +575,8 @@ def self_test():
     require(negative_result(b'', unreachable) is None
             and negative_result(b'', unreachable, retired=True) == 'retired_route_absent',
             'ONLY_AUTHORITATIVELY_RETIRED_ROUTE_IS_EXPECTED')
-    require(base.requires_graceful_exit(['/tmp/mesh-lab', 'guest', 'cfg'])
-            and base.requires_graceful_exit(['/tmp/mesh-lab', 'member', 'cfg'])
+    require(base.requires_graceful_exit(['/tmp/bee', 'guest', 'cfg'])
+            and base.requires_graceful_exit(['/tmp/bee', 'member', 'cfg'])
             and not base.requires_graceful_exit(['python3', '-B', 'backend.py']),
             'ROLE_EXIT_FAILURE_CANNOT_PASS_CLEANUP')
     print('SELF_TEST PASS; network NOT_EXECUTED; acceptance NOT_COMPLETE')

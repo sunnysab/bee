@@ -827,7 +827,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
             'discovery_initiators': discoverers,
             'counter_totals': totals,
             'configured_note': 'responder 侧 neighbor.configured 的地址来自入站认证 tuple，'
-                               '由 apps/mesh-lab/src/lib.rs 的 dynamic add_peer 分支写入，'
+                               '由 src/lib.rs 的 dynamic add_peer 分支写入，'
                                '不是静态配置；两侧 member.json 的 bootstraps=[] 已单独断言。',
             'assertions': {
                 'hop_epoch_installed': True,
@@ -907,7 +907,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True,
-                        help='mesh-lab binary under test')
+                        help='bee binary under test')
     parser.add_argument('--router', type=Path, required=True,
                         help='local DHT router fixture: prints router_ready and accepts publish')
     parser.add_argument('--output', type=Path, required=True)

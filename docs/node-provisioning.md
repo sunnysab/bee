@@ -8,18 +8,18 @@
 
 ```bash
 set -euo pipefail
-cargo build -p mesh-lab --locked
-target/debug/mesh-lab --help
+cargo build -p bee --locked
+target/debug/bee --help
 ```
 
-以下用 `mesh-lab` 代表该可执行文件。每台机器自行选择可信、当前用户拥有的绝对目录，权限设为 0700；目录及其父目录不能由其他用户任意替换。命令不自动创建父目录，文件路径必须是绝对路径，创建命令拒绝覆盖现有文件。
+以下用 `bee` 代表该可执行文件。每台机器自行选择可信、当前用户拥有的绝对目录，权限设为 0700；目录及其父目录不能由其他用户任意替换。命令不自动创建父目录，文件路径必须是绝对路径，创建命令拒绝覆盖现有文件。
 
 ## 1. 管理员准备 Authority
 
 首次创网时，管理员在自己的机器上创建并保留 Authority 身份：
 
 ```bash
-mesh-lab identity-create /absolute/admin/authority.identity
+bee identity-create /absolute/admin/authority.identity
 ```
 
 输出 JSON 含 `event`、`public`、`node`、`network`。创网时可选用其中派生的 `network` 作为 NetworkID，并记录 `public` 作为受信任 Authority。加入既有网络时使用该网络已经确认的 NetworkID 和 Authority 集合，不因换一个签发者就更换网络。
@@ -27,7 +27,7 @@ mesh-lab identity-create /absolute/admin/authority.identity
 Authority 私钥保留在原 0600 身份文件里。以后查看其公开信息：
 
 ```bash
-mesh-lab identity-show /absolute/admin/authority.identity
+bee identity-show /absolute/admin/authority.identity
 ```
 
 ## 2. 设备自己生成身份
@@ -35,8 +35,8 @@ mesh-lab identity-show /absolute/admin/authority.identity
 每台设备在自己的机器上执行：
 
 ```bash
-mesh-lab identity-create /absolute/device/identity
-mesh-lab identity-show /absolute/device/identity
+bee identity-create /absolute/device/identity
+bee identity-show /absolute/device/identity
 ```
 
 只把输出中的 `public` 提交给管理员，并核对接收公钥属于预期设备。输出中的 `node` 是该公钥派生的 NodeID。这里的 `network` 是这个公钥作为创网根时的派生值，**不表示设备已经加入那个网络**；本次加入的网络由管理员签发的票据确定。
@@ -65,7 +65,7 @@ mesh-lab identity-show /absolute/device/identity
 所有字段都必填，未知字段、重复字段、错误类型和大写十六进制均拒绝。`relay`、`data` 分别控制中继与业务资格；成员资格不自动赋予管理员或服务访问权限。
 
 ```bash
-mesh-lab ticket-issue /absolute/admin/issue.json
+bee ticket-issue /absolute/admin/issue.json
 ```
 
 成功输出 `ticket_issued` 和公开授权摘要，189 字节票据写入 `output_file`，stdout 不输出票据正文。将票据文件交给对应设备，并通过可信渠道核对 NetworkID 和 Authority 公钥。不要传送 Authority 或设备私钥。
@@ -77,7 +77,7 @@ mesh-lab ticket-issue /absolute/admin/issue.json
 同一份签票逻辑还有一个参数形式，不需要落一份 JSON 配置：
 
 ```bash
-mesh-lab ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
+bee ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
   [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]
 ```
 
@@ -86,7 +86,7 @@ mesh-lab ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
 - `--valid-seconds N` 的取值是 1–3600，`expires` 取签票时的 wall clock 加 N 秒。不给该项时签发长期票，`expires` 为 `u64::MAX`。
 - `--relay` 授予中继资格；`--no-data` 不授予业务承载资格（`data` 为 false）；`--revoked` 把票据标记为撤销。
 - `--revoked` 不能与默认的 `data` 同用：带资格又声明撤销的票据会命中 core 规则 `REVOKED_WITH_RIGHTS`。撤销票据要同时给 `--no-data`，也不要加 `--relay`，并配一个比已签发版本更高的 `--revision`。生成文件不会自动把撤销传播给其他节点。
-- 旧的 JSON 形式 `mesh-lab ticket-issue <config>` 行为完全不变，两种形式共用同一段构造、签名、自校验与不覆盖发布代码。
+- 旧的 JSON 形式 `bee ticket-issue <config>` 行为完全不变，两种形式共用同一段构造、签名、自校验与不覆盖发布代码。
 - 输出同样只有 `ticket_issued` 与公开授权摘要，票据正文 189 字节写入 `--out`，不打印到 stdout。
 
 ## 4. 生成网络配置
@@ -94,7 +94,7 @@ mesh-lab ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
 设备在 `join` 之前需要一份管理员维护的网络配置。`network-profile` 从 Authority 身份直接生成这份文档，不需要手写 JSON：
 
 ```bash
-mesh-lab network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
+bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
   --bind ADDR --endpoint HOST:PORT [--endpoint HOST:PORT] \
   [--dht-bootstrap IP:PORT]... [--alias NAME] <output>
 ```
@@ -115,7 +115,7 @@ mesh-lab network-profile --authority FILE --bootstrap-public HEX --bootstrap-tic
 以普通宿主 TUN 运行成员时，宿主助手读 `/etc/bee/host.json`。这份文档由 `host-config` 生成，操作员不需要手填 UID/GID：
 
 ```bash
-sudo mesh-lab host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... <output>
+sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... <output>
 ```
 
 - 必须由 root 执行，否则返回 `HOST_CONFIG_REQUIRES_ROOT`。

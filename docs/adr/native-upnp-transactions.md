@@ -104,7 +104,7 @@ Add 之后必须成对存在：有记录就必有对应尝试事实，缺任一�
 
 `GetExternalIPAddress`/`GetGenericPortMappingEntry` 不建账本记录，也不得改写记录的 `token.operation`：`Visible`、`MappingFence` 比较用的 token 永远是 Add 那个。
 
-账本转移（`apps/mesh-lab/src/native/mapping.rs::Policy`）：
+账本转移（`src/native/mapping.rs::Policy`）：
 
 | 入口 | 语义 |
 | --- | --- |
@@ -282,9 +282,9 @@ HTTP 用 TCP，按 UDP 路径的同等强度：
 | SOAP 发送时传 scope，发现 GET 传 `None` | `vendor/igd-next/src/aio/tokio.rs` |
 | `Mapping.http_scope`、60s/10s 常量、`MissingHttpScope`/`NoConfirmedAnchor`、不迁移策略、`mapping_scope()` | `vendor/portmapper/src/upnp.rs`、`vendor/portmapper/src/mapping.rs` |
 | `binding_changed` 清 `retry_external`、`on_mapping_result` 的代次恢复 | `vendor/portmapper/src/lib.rs` |
-| `upnp_*` 账本转移、`UPNP_LEASE_SECS = 60` | `apps/mesh-lab/src/native/mapping.rs` |
-| `http_scopes`/`HttpAttempt`、逐 action 校验、预算与 deadline 适配器、`StreamIdentity` | `apps/mesh-lab/src/native/mapping/transport.rs` |
-| `namespace_cookie`、`socket_cookie`、`check_socket_namespace_fd` | `apps/mesh-lab/src/native.rs` |
-| Observation 与发布门槛（不改） | `apps/mesh-lab/src/connectivity/mapping.rs` |
+| `upnp_*` 账本转移、`UPNP_LEASE_SECS = 60` | `src/native/mapping.rs` |
+| `http_scopes`/`HttpAttempt`、逐 action 校验、预算与 deadline 适配器、`StreamIdentity` | `src/native/mapping/transport.rs` |
+| `namespace_cookie`、`socket_cookie`、`check_socket_namespace_fd` | `src/native.rs` |
+| Observation 与发布门槛（不改） | `src/connectivity/mapping.rs` |
 
 `crates/mesh-core/src/native.rs` 与 `crates/mesh-core/src/native/mapping.rs` 不改。

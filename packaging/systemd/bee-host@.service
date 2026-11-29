@@ -8,7 +8,7 @@ Type=exec
 # 成员通过内核对端凭据识别 root 监听者；套接字路径必须与 bee-host.socket 一致。
 User=root
 Group=root
-ExecStart=/usr/local/libexec/bee/mesh-lab __host-helper /etc/bee/host.json /run/bee-host/helper.sock
+ExecStart=/usr/local/libexec/bee/bee __host-helper /etc/bee/host.json /run/bee-host/helper.sock
 StandardInput=null
 UMask=0077
 NoNewPrivileges=yes

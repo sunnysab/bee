@@ -12,22 +12,22 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 
 ```bash
 set -euo pipefail
-cargo build -p mesh-lab --locked
-target/debug/mesh-lab member-daemon /absolute/device/member.json
+cargo build -p bee --locked
+target/debug/bee member-daemon /absolute/device/member.json
 ```
 
 它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，正常情况下看到 `ready` 即进入业务循环。stdout 只是日志与观测通道：读端关闭、管道断开或写满都不会让 `member-daemon` 退出，也不影响转发、命令执行和收尾；这类行直接丢弃，不重试，也不会延长或阻塞业务循环（既有的一次有界日志 writer 仍然存在）。`ready` 行本身也可能在这种情况下丢失，所以不要把 stdout 当作就绪或存活依据，判断进程状态与停止服务始终用控制 socket。查询和停止从另一个终端进行：
 
 ```bash
-target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"status"}'
-target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"statistics"}'
-target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"config_status"}'
-target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"stop"}'
+target/debug/bee control /absolute/device/control/member.sock '{"op":"status"}'
+target/debug/bee control /absolute/device/control/member.sock '{"op":"statistics"}'
+target/debug/bee control /absolute/device/control/member.sock '{"op":"config_status"}'
+target/debug/bee control /absolute/device/control/member.sock '{"op":"stop"}'
 ```
 
 `config_status` 要求该成员已启用治理管理面。签名治理、Service、Guest 与 Exposure 命令沿用同一分派和授权检查；控制通道不会把本地同用户身份转换成远端成员权限。一次调用只提交一条 JSON，结果中的 `command_error` 表示命令执行被拒绝，对应的退出码是 3，见[退出码](#退出码)。
 
-带原生网络许可的入口为 `mesh-lab member-daemon-native CONFIG PERMIT`，配置 `scope` 必须为 `native`。它只消费既有明确指定的许可，不延长许可；许可到期或关闭后清理并非零退出。没有长期原生网络许可，也没有解除公网限制。
+带原生网络许可的入口为 `bee member-daemon-native CONFIG PERMIT`，配置 `scope` 必须为 `native`。它只消费既有明确指定的许可，不延长许可；许可到期或关闭后清理并非零退出。没有长期原生网络许可，也没有解除公网限制。
 
 ## 控制权限与结果
 
@@ -85,11 +85,11 @@ RTT 是往返时间。每轮最多发送 1 MiB，分批连续发送，批次之�
 
 ```bash
 set -euo pipefail
-cargo build -p mesh-lab --locked
+cargo build -p bee --locked
 # 无原生网络许可：成员配置 scope 为 isolated 或 loopback
-sudo target/debug/mesh-lab member-host /absolute/device/host.json
+sudo target/debug/bee member-host /absolute/device/host.json
 # 有原生网络许可：成员配置 scope 必须为 native
-sudo target/debug/mesh-lab member-host-native /absolute/device/host.json /absolute/device/permit
+sudo target/debug/bee member-host-native /absolute/device/host.json /absolute/device/permit
 ```
 
 成员配置沿用常驻入口的字段，不放业务命名空间字段，`scope` 与是否带许可必须对应：无许可只接受 `isolated`／`loopback`，带许可只接受 `native`。最小示例：
@@ -147,8 +147,8 @@ MTU 保持 1280。IPv4 仅接受无选项、未分片的基础头；IPv6 仅接�
 
 ```bash
 set -euo pipefail
-cargo build -p mesh-lab --locked
-python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
+cargo build -p bee --locked
+python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 ```
 
 脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例，还包括 stdout 无读端时 daemon 不退出、仍能应答 `status` 并正常 `stop`。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行原生网络实验，不修改宿主网络，不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与原生网络许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
@@ -159,7 +159,7 @@ python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
 set -euo pipefail
 python3 -B scripts/member-host-check.py --self-test
 sudo python3 -B scripts/member-host-check.py --run \
-  --binary target/debug/mesh-lab --binary-sha256 "$(sha256sum target/debug/mesh-lab | cut -d' ' -f1)"
+  --binary target/debug/bee --binary-sha256 "$(sha256sum target/debug/bee | cut -d' ' -f1)"
 ```
 
 不带 `--run` 时脚本不执行任何动作，`--self-test` 只跑钩子断言。`--run` 要求初始 user namespace 的 root 身份，校验二进制摘要后在自有命名空间内验证宿主配置拒绝、TUN 独占创建、协议子进程降权、双栈 TCP／UDP 与 ping、`stop`／SIGINT／SIGTERM 收尾及 SIGKILL 后的 TUN 回收，并保留残留 socket 作为异常结果。环境禁止非特权 ICMP 时，ping 用例记为 `blocked` 而不调整 sysctl，整轮状态为 PARTIAL。PASS 只表示自有命名空间内的权限与清理结果，不表示宿主或原生网络验收。

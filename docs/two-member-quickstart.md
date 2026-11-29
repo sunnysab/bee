@@ -6,7 +6,7 @@
 
 ## 1. 隔离双节点脚本
 
-`scripts/member-daemon-check.py` 会在本机创建自己的 user/network namespace，用 `mesh-lab fixture` 生成两份票据并验证真实内核 TCP、双栈 UDP 和 ping，停止后核对 TUN 回收。它不执行原生网络实验，也不修改宿主网络，但确实会创建并回收隔离资源。
+`scripts/member-daemon-check.py` 会在本机创建自己的 user/network namespace，用 `bee fixture` 生成两份票据并验证真实内核 TCP、双栈 UDP 和 ping，停止后核对 TUN 回收。它不执行原生网络实验，也不修改宿主网络，但确实会创建并回收隔离资源。
 
 前提：Linux、Rust 与 Cargo 1.99 或更新、可访问的 `/dev/net/tun`、可用的 user namespace，以及 `unshare`、`nsenter`、`ip`、`ping`、Python 3。
 
@@ -14,8 +14,8 @@
 set -euo pipefail
 mkdir -p .tmp
 export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp"
-cargo build -p mesh-lab --locked
-python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
+cargo build -p bee --locked
+python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 ```
 
 - 必须显式带 `--run`，否则脚本只报错退出，不执行任何动作。
@@ -89,7 +89,7 @@ B 镜像同一份内容：换成自己的 `identity_file`、`ticket_file`、`sta
 
 ```bash
 set -euo pipefail
-target/debug/mesh-lab member-daemon /absolute/node-a/member.json
+target/debug/bee member-daemon /absolute/node-a/member.json
 ```
 
 stdout 是行式 JSON 事件日志，不读 stdin。判活与状态以控制 socket 为准；日志不是存活信号，也不能代替状态查询。
@@ -101,7 +101,7 @@ stdout 是行式 JSON 事件日志，不读 stdin。判活与状态以控制 soc
 ```bash
 set -euo pipefail
 SOCKET=/absolute/node-a/control/member.sock
-target/debug/mesh-lab control "$SOCKET" '{"op":"status"}'
+target/debug/bee control "$SOCKET" '{"op":"status"}'
 ```
 
 - `diagnostics.reachable[].active_paths` 大于 0 表示该对端有可用路径；`diagnostics.neighbors` 给出 bootstrap 配置端点、仍有效的端点、Hop epoch 与有效 tuple 数。
@@ -144,7 +144,7 @@ nsenter --net="$A_NS" -- ping -4 -n -c 2 -W 3 "$B_V4"
 ```bash
 set -euo pipefail
 SOCKET=/absolute/node-a/control/member.sock
-target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
+target/debug/bee control "$SOCKET" '{"op":"stop"}'
 ```
 
 清理完成后才回复 `stopped`，随后 socket 被进程删除，`bee0` 随 TUN 句柄关闭由内核回收。`stop`、SIGINT、SIGTERM 等价；SIGKILL 会留下 socket，只有确认原进程已退出、且该路径确属本实例时才由操作方删除。结果不确定与超时语义见[控制权限与结果](member-daemon.md#控制权限与结果)。
@@ -216,7 +216,7 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 
 ## 4. 边界
 
-- `mesh-lab fixture` 的参数是目录与数量，只生成本机隔离验证材料：目录须为尚不存在的绝对路径，数量 2–4，Authority 现场生成且私钥不导出，`public_deployment_allowed` 固定为 `false`。它不能替代 `identity-create`／`ticket-issue`，生成的票据、地址、端口不能抄进长期配置。
+- `bee fixture` 的参数是目录与数量，只生成本机隔离验证材料：目录须为尚不存在的绝对路径，数量 2–4，Authority 现场生成且私钥不导出，`public_deployment_allowed` 固定为 `false`。它不能替代 `identity-create`／`ticket-issue`，生成的票据、地址、端口不能抄进长期配置。
 - 本文所有地址、路由和端口只落在业务命名空间与协调器自己的 network namespace 内；宿主路由、防火墙、DNS、sysctl、既有连接一律不动。需要普通宿主 TUN 时属于 `member-host` 入口，不在本文范围。
 - 不在本文验收范围：跨物理网络、非回环 scope、真实 NAT 与打洞、原生网络许可与映射、受管治理写入（AddMember／ACL／租约）、不同 uid 的实际连接拒绝、容量耗尽行为。
 - 实测状态：第 1 节脚本的覆盖范围仅限于它自己创建并回收的 user/network namespace，成功时只打印 `PASS_OWNED_DAEMON`，不代表真实主机或真实 PID 1 下的结果。隔离双实例与两台物理主机的实测边界见[部署到一台 Linux 主机](deployment.md#12-已实测与未验收)。

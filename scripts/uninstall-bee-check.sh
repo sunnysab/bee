@@ -55,21 +55,21 @@ chmod 0600 -- "$state_dir/member.sequence" "$state_dir/.auth" \
 
 make_binary() {
     mkdir -p -- "$exec_dir"
-    printf '#!/bin/sh\nexit 0\n' > "$exec_dir/mesh-lab"
-    chmod 0755 -- "$exec_dir/mesh-lab"
+    printf '#!/bin/sh\nexit 0\n' > "$exec_dir/bee"
+    chmod 0755 -- "$exec_dir/bee"
 }
 make_binary
 
 # 安装脚本发布的包装脚本内容固定，卸载只按类型、属主与权限处理它。
 make_wrapper() {
-    printf '#!/bin/sh\nexec /usr/local/libexec/bee/mesh-lab "$@"\n' > "$bin_dir/bee"
+    printf '#!/bin/sh\nexec /usr/local/libexec/bee/bee "$@"\n' > "$bin_dir/bee"
     chmod 0755 -- "$bin_dir/bee"
 }
 make_wrapper
 
 make_previous() {
-    printf 'old\n' > "$exec_dir/mesh-lab.previous"
-    chmod 0755 -- "$exec_dir/mesh-lab.previous"
+    printf 'old\n' > "$exec_dir/bee.previous"
+    chmod 0755 -- "$exec_dir/bee.previous"
     local unit
     for unit in bee.service bee-host.socket bee-host@.service; do
         printf '[Unit]\nDescription=old %s\n' "$unit" > "$unit_dir/$unit.previous"
@@ -116,7 +116,7 @@ cat -- "$root/out.first"
 for unit in bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit ]] || fail "单元未删除：$unit_dir/$unit"
 done
-[[ ! -e $exec_dir/mesh-lab ]] || fail "mesh-lab 未删除：$exec_dir/mesh-lab"
+[[ ! -e $exec_dir/bee ]] || fail "bee 未删除：$exec_dir/bee"
 [[ ! -e $bin_dir/bee ]] || fail "包装脚本未删除：$bin_dir/bee"
 [[ -f $unit_dir/unrelated.service ]] || fail '无关单元被删除：unrelated.service'
 [[ ! -d $exec_dir ]] || fail "空执行目录未删除：$exec_dir"
@@ -136,12 +136,12 @@ grep -Fxq 'daemon-reload' "$log" || fail '未调用 daemon-reload。'
 # 5. 幂等
 run_uninstall second || { cat -- "$root/out.second" >&2; fail '第二次卸载返回非零。'; }
 
-# 6. mesh-lab 为符号链接时拒绝，且链接保留
+# 6. bee 为符号链接时拒绝，且链接保留
 mkdir -p -- "$exec_dir"
-ln -s -- /etc/passwd "$exec_dir/mesh-lab"
-expect_failure 'mesh-lab 是符号链接'
-[[ -L $exec_dir/mesh-lab ]] || fail '拒绝后符号链接被删除。'
-rm -f -- "$exec_dir/mesh-lab"
+ln -s -- /etc/passwd "$exec_dir/bee"
+expect_failure 'bee 是符号链接'
+[[ -L $exec_dir/bee ]] || fail '拒绝后符号链接被删除。'
+rm -f -- "$exec_dir/bee"
 
 # 7. 单元权限不符时拒绝，且文件保留
 make_binary
@@ -154,7 +154,7 @@ chmod 0666 -- "$unit_dir/bee.service"
 expect_failure 'bee.service 权限为 0666'
 [[ -f $unit_dir/bee.service ]] || fail '拒绝后单元文件被删除。'
 [[ -f $unit_dir/bee-host.socket ]] || fail '拒绝后提前删除了其他单元。'
-[[ -x $exec_dir/mesh-lab && ! -L $exec_dir/mesh-lab ]] || fail '拒绝后提前删除了 mesh-lab。'
+[[ -x $exec_dir/bee && ! -L $exec_dir/bee ]] || fail '拒绝后提前删除了 bee。'
 [[ -x $bin_dir/bee && ! -L $bin_dir/bee ]] || fail '拒绝后提前删除了包装脚本。'
 chmod 0644 -- "$unit_dir/bee.service"
 
@@ -162,7 +162,7 @@ chmod 0644 -- "$unit_dir/bee.service"
 chmod 0777 -- "$bin_dir/bee"
 expect_failure '包装脚本权限为 0777'
 [[ -f $bin_dir/bee ]] || fail '拒绝后包装脚本被删除。'
-[[ -x $exec_dir/mesh-lab ]] || fail '拒绝包装脚本时提前删除了 mesh-lab。'
+[[ -x $exec_dir/bee ]] || fail '拒绝包装脚本时提前删除了 bee。'
 rm -f -- "$bin_dir/bee"
 ln -s -- /etc/passwd "$bin_dir/bee"
 expect_failure '包装脚本是符号链接'
@@ -170,7 +170,7 @@ expect_failure '包装脚本是符号链接'
 rm -f -- "$bin_dir/bee"
 [[ $(snapshot) == "$before" ]] || fail '拒绝包装脚本时改动了持久状态或配置。'
 
-# 9. 升级备份（mesh-lab.previous 与三个单元 .previous）随运行设施一并移除
+# 9. 升级备份（bee.previous 与三个单元 .previous）随运行设施一并移除
 make_binary
 make_wrapper
 make_previous
@@ -179,7 +179,7 @@ printf '#!/bin/sh\nexit 0\n' > "$bin_dir/unrelated"
 chmod 0755 -- "$bin_dir/unrelated"
 run_uninstall previous || { cat -- "$root/out.previous" >&2; fail '删除升级备份时卸载返回非零。'; }
 cat -- "$root/out.previous"
-[[ ! -e $exec_dir/mesh-lab.previous ]] || fail "升级备份未删除：$exec_dir/mesh-lab.previous"
+[[ ! -e $exec_dir/bee.previous ]] || fail "升级备份未删除：$exec_dir/bee.previous"
 [[ ! -e $bin_dir/bee ]] || fail "包装脚本未删除：$bin_dir/bee"
 for unit in bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit.previous ]] || fail "升级备份未删除：$unit_dir/$unit.previous"
@@ -188,23 +188,23 @@ done
 [[ -f $bin_dir/unrelated ]] || fail '无关文件被删除：unrelated'
 [[ $(snapshot) == "$before" ]] || fail '删除升级备份时改动了持久状态或配置。'
 
-# 10. mesh-lab.previous 权限不符时拒绝，且不删除备份
+# 10. bee.previous 权限不符时拒绝，且不删除备份
 make_binary
 make_wrapper
 make_previous
-chmod 0644 -- "$exec_dir/mesh-lab.previous"
-expect_failure 'mesh-lab.previous 权限为 0644'
-[[ -f $exec_dir/mesh-lab.previous ]] || fail '拒绝后备份被删除。'
-[[ -x $exec_dir/mesh-lab ]] || fail '拒绝后 mesh-lab 被删除。'
-chmod 0755 -- "$exec_dir/mesh-lab.previous"
+chmod 0644 -- "$exec_dir/bee.previous"
+expect_failure 'bee.previous 权限为 0644'
+[[ -f $exec_dir/bee.previous ]] || fail '拒绝后备份被删除。'
+[[ -x $exec_dir/bee ]] || fail '拒绝后 bee 被删除。'
+chmod 0755 -- "$exec_dir/bee.previous"
 
 # 11. 单元 .previous 权限不符时拒绝
 chmod 0600 -- "$unit_dir/bee-host.socket.previous"
 expect_failure '单元 bee-host.socket.previous 权限为 0600'
 [[ -f $unit_dir/bee-host.socket.previous ]] || fail '拒绝后单元备份被删除。'
-[[ -x $exec_dir/mesh-lab ]] || fail '拒绝单元备份时删除了 mesh-lab。'
+[[ -x $exec_dir/bee ]] || fail '拒绝单元备份时删除了 bee。'
 chmod 0644 -- "$unit_dir/bee-host.socket.previous"
-rm -f -- "$unit_dir"/*.previous "$exec_dir"/mesh-lab.previous
+rm -f -- "$unit_dir"/*.previous "$exec_dir"/bee.previous
 
 # 12. systemd 不可用时（容器）直接移除单元而不失败
 for unit in bee.service bee-host.socket bee-host@.service; do
@@ -221,7 +221,7 @@ cat -- "$root/out.nosystemd"
 for unit in bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit ]] || fail "systemd 不可用时单元未删除：$unit_dir/$unit"
 done
-[[ ! -e $exec_dir/mesh-lab ]] || fail 'systemd 不可用时 mesh-lab 未删除。'
+[[ ! -e $exec_dir/bee ]] || fail 'systemd 不可用时 bee 未删除。'
 [[ ! -e $bin_dir/bee ]] || fail 'systemd 不可用时包装脚本未删除。'
 [[ $(snapshot) == "$before" ]] || fail 'systemd 不可用路径改动了持久状态或配置。'
 
@@ -254,8 +254,8 @@ for unit in bee.service bee-host.socket bee-host@.service; do
     [[ -f $unit_dir/$unit ]] || fail "systemctl 失败后单元被删除：$unit_dir/$unit"
     [[ -f $unit_dir/$unit.previous ]] || fail "systemctl 失败后单元备份被删除：$unit_dir/$unit.previous"
 done
-[[ -x $exec_dir/mesh-lab ]] || fail 'systemctl 失败后 mesh-lab 被删除。'
-[[ -x $exec_dir/mesh-lab.previous ]] || fail 'systemctl 失败后 mesh-lab.previous 被删除。'
+[[ -x $exec_dir/bee ]] || fail 'systemctl 失败后 bee 被删除。'
+[[ -x $exec_dir/bee.previous ]] || fail 'systemctl 失败后 bee.previous 被删除。'
 [[ -f $bin_dir/bee ]] || fail 'systemctl 失败后包装脚本被删除。'
 [[ $(snapshot) == "$before" ]] || fail 'systemctl 失败时改动了持久状态或配置。'
 

@@ -65,7 +65,7 @@ sudo systemctl start bee.service
 
 ```bash
 sudo systemctl stop bee.service bee-host.socket
-pgrep -a -f '/usr/local/libexec/bee/mesh-lab' || true
+pgrep -a -f '/usr/local/libexec/bee/bee' || true
 sudo rm -rf /var/lib/bee/state
 sudo install -d -o bee -g "$(id -g bee)" -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
@@ -122,7 +122,7 @@ sudo systemctl restart bee.service
 
 1. 停止写入：非常驻的 `member`／`guest` 优先通过 stdin 发送 `{"op":"stop"}` 并等待 `stopped`；daemon 使用[本地控制 socket](member-daemon.md)停止。无响应时按第 7 节理解残留，不要在进程仍存活时改文件。
 2. 保留原字节：整目录复制到新位置并记录 SHA-256；原件不修改、不删除。
-3. 在副本上核验：使用单独配置，明确设置 `initialize=false`；恢复核验不得使用初始化模式。状态文件或配对缺失时停止并标记 BLOCKED，不能初始化补齐。再把 `state_dir` 指向副本，用 `mesh-lab member <config>` 前台启动。管理面的 `state_file` 还受绑定文件中的绝对路径约束，换路径会报 `MANAGEMENT_BINDING_CONFLICT`，需在隔离主机保持同一绝对路径才可核验。启动仍会写文件、创建网络资源，只能在隔离环境的副本上做，不对原目录执行。
+3. 在副本上核验：使用单独配置，明确设置 `initialize=false`；恢复核验不得使用初始化模式。状态文件或配对缺失时停止并标记 BLOCKED，不能初始化补齐。再把 `state_dir` 指向副本，用 `bee member <config>` 前台启动。管理面的 `state_file` 还受绑定文件中的绝对路径约束，换路径会报 `MANAGEMENT_BINDING_CONFLICT`，需在隔离主机保持同一绝对路径才可核验。启动仍会写文件、创建网络资源，只能在隔离环境的副本上做，不对原目录执行。
 4. 判断结果：能 `ready` 且 `status` 正常，只证明副本满足本地加载条件，**不证明它是最新状态，也不证明可以安全重新加入原网络**。整份旧快照可能内部一致，但丢失后来的撤销和序号预留；未经权威端及其他可信状态核对，不得把它作为可上线的回退点。报 `*_CORRUPT`、generation 不连续或跨槽回滚，则连本地加载条件也不成立。
 5. 当前没有旧身份损坏状态修复实现：不存在重建损坏槽、回退到旧槽或重算校验的受支持流程。这种情况把状态标记为 BLOCKED，保留全部原字节与哈希作为证据，不要手改字节、不要清空目录、不要删文件来解除 floor 或腾容量。
 6. 无法证明原状态可安全继续使用时，由治理方先处理旧身份的撤销与残留，再为新身份显式签发新授权并配置所需权限。新身份对应新的 Subject，不能假定继承旧身份的 revision、ACL、地址或事实；更高 revision 只用于同一 Subject 的票据更新。更换身份不是修复损坏数据，也不保证原事实延续。
@@ -137,17 +137,17 @@ sudo systemctl restart bee.service
 sudo bash scripts/uninstall-bee.sh
 ```
 
-脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，删除三个单元的 `*.previous` 升级备份、`/usr/local/libexec/bee/mesh-lab` 与 `mesh-lab.previous`、`/usr/local/bin/bee` 包装脚本，并在 `/usr/local/libexec/bee` 变空时删除该目录，最后执行 `systemctl daemon-reload`。每一步都幂等：单元未安装、文件已不存在都算成功，`systemctl disable` 报单元不存在也按成功处理。未检出运行中的 systemd 时（例如容器里报 `System has not been booted with systemd`）改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不会删除任何文件。
+脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，删除三个单元的 `*.previous` 升级备份、`/usr/local/libexec/bee/bee` 与 `bee.previous`、`/usr/local/bin/bee` 包装脚本，并在 `/usr/local/libexec/bee` 变空时删除该目录，最后执行 `systemctl daemon-reload`。每一步都幂等：单元未安装、文件已不存在都算成功，`systemctl disable` 报单元不存在也按成功处理。未检出运行中的 systemd 时（例如容器里报 `System has not been booted with systemd`）改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不会删除任何文件。
 
 保留的路径：`/var/lib/bee` 下全部内容（身份、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`），以及 `/etc/bee` 下的全部文件（含 `host.json`、`member.json`）。脚本没有删除状态的选项，也不接受 `--force`。
 
-单元路径存在但不是 root 所有的 0644 普通文件（例如符号链接、权限不符）时，脚本报出该路径并拒绝执行；`mesh-lab`、`mesh-lab.previous` 与 `/usr/local/bin/bee` 同理，必须是 root 所有的 0755 普通文件才会删除。脚本不做猜测性 `rm`。
+单元路径存在但不是 root 所有的 0644 普通文件（例如符号链接、权限不符）时，脚本报出该路径并拒绝执行；`bee`、`bee.previous` 与 `/usr/local/bin/bee` 同理，必须是 root 所有的 0755 普通文件才会删除。脚本不做猜测性 `rm`。
 
 默认保留 `bee` 账户与组。显式加 `--remove-account` 才删除，且下列任一项仍存在时拒绝并列出理由：`/var/lib/bee` 非空、`/etc/bee` 下有文件、`/run/bee` 或 `/run/bee-host` 存在。删除用 `userdel`/`groupdel`。注意 `bee-host.socket` 的 `RemoveOnStop=yes` 只移除 socket 本身，`/run/bee-host` 目录会留下；它也会挡住 `--remove-account`，需要操作方确认目录已空后自行删除。
 
 重新安装时 `scripts/install-bee.sh` 会沿用这些状态文件；要重建身份必须自行处理 `/var/lib/bee`，卸载脚本不提供该路径。
 
-`scripts/uninstall-bee-check.sh` 在 `mktemp -d` 临时根里验证上述语义（不接触宿主单元、状态或账户）：三个单元、`mesh-lab`、包装脚本与升级备份被删除、无关单元与无关文件保留、六个状态文件与两个配置文件字节不变、执行目录被删除、替身 `systemctl` 收到 `disable --now bee.service`、`disable --now bee-host.socket`、`daemon-reload`、重复执行成功、符号链接与宽权限的单元、包装脚本或备份被拒绝、`systemctl` 其他失败时报错且不删文件。成功输出 `PASS_UNINSTALL_KEEPS_STATE`。脚本通过 `BEE_UNIT_DIR`、`BEE_EXEC_DIR`、`BEE_BIN_DIR`、`BEE_STATE_DIR`、`BEE_CONFIG_DIR`、`BEE_RUN_DIRS`、`BEE_SYSTEMCTL` 把路径指向临时根，这些变量只用于隔离验证，安装脚本不读取。
+`scripts/uninstall-bee-check.sh` 在 `mktemp -d` 临时根里验证上述语义（不接触宿主单元、状态或账户）：三个单元、`bee`、包装脚本与升级备份被删除、无关单元与无关文件保留、六个状态文件与两个配置文件字节不变、执行目录被删除、替身 `systemctl` 收到 `disable --now bee.service`、`disable --now bee-host.socket`、`daemon-reload`、重复执行成功、符号链接与宽权限的单元、包装脚本或备份被拒绝、`systemctl` 其他失败时报错且不删文件。成功输出 `PASS_UNINSTALL_KEEPS_STATE`。脚本通过 `BEE_UNIT_DIR`、`BEE_EXEC_DIR`、`BEE_BIN_DIR`、`BEE_STATE_DIR`、`BEE_CONFIG_DIR`、`BEE_RUN_DIRS`、`BEE_SYSTEMCTL` 把路径指向临时根，这些变量只用于隔离验证，安装脚本不读取。
 
 ```bash
 sudo bash scripts/uninstall-bee-check.sh

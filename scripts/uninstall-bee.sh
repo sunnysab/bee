@@ -1,5 +1,5 @@
 #!/bin/bash
-# 只用于删除 Bee 的运行设施：三个 systemd 单元、执行目录里的 mesh-lab 与升级备份、
+# 只用于删除 Bee 的运行设施：三个 systemd 单元、执行目录里的 bee 与升级备份、
 # /usr/local/bin/bee 包装脚本。
 # 不删除身份、配置或持久状态，也不删除 bee 账户（除非显式 --remove-account）。
 # 不下载任何东西；必须以 root 执行。
@@ -55,8 +55,8 @@ for unit in "${unit_names[@]}"; do
     unit_paths+=("$unit_dir/$unit")
     unit_previous_paths+=("$unit_dir/$unit.previous")
 done
-binary=$exec_dir/mesh-lab
-previous_binary=$exec_dir/mesh-lab.previous
+binary=$exec_dir/bee
+previous_binary=$exec_dir/bee.previous
 wrapper=$bin_dir/bee
 
 # 只移除安装脚本写入的文件。类型、属主或权限不符时拒绝并报出路径，不做猜测性删除。

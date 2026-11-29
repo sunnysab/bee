@@ -55,7 +55,7 @@
 
 ### 实现位置
 
-只调整 `apps/mesh-lab/src/service/bridge.rs` 的私有解析、接收侧分派与派生地址取舍。派生地址在 `derived_addresses`，冲突投影为 `Bridge::address_conflicts`，状态命令接线在 `service::runtime`。宿主等待确认的单调收缩是 `shrink_to_requested`，隔离与视图滤除是 `note_conflicts`/`note_reassignments`/`without_quarantine`/`release_quarantine`。TCP、IP 与 ICMP 解析体在私有 `service/bridge/flow.rs`，供 `Bridge` 与 `ip_bridge` fuzz 目标编译同一份源码；公开 `tcp_flow` 保留签名并转调私有实现。该 fuzz 目标不执行 I/O、身份加载或授权判定。
+只调整 `src/service/bridge.rs` 的私有解析、接收侧分派与派生地址取舍。派生地址在 `derived_addresses`，冲突投影为 `Bridge::address_conflicts`，状态命令接线在 `service::runtime`。宿主等待确认的单调收缩是 `shrink_to_requested`，隔离与视图滤除是 `note_conflicts`/`note_reassignments`/`without_quarantine`/`release_quarantine`。TCP、IP 与 ICMP 解析体在私有 `service/bridge/flow.rs`，供 `Bridge` 与 `ip_bridge` fuzz 目标编译同一份源码；公开 `tcp_flow` 保留签名并转调私有实现。该 fuzz 目标不执行 I/O、身份加载或授权判定。
 
 主机 TUN 的独占创建、地址/路由所有权与权限分离是独立接入项，不通过删除 owned namespace 检查来完成；namespace 内的业务通过不等同于普通主机环境下的可用性。
 

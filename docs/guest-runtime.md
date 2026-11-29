@@ -1,6 +1,6 @@
 # 受限 Guest 运行时
 
-同一 `mesh-lab` 二进制提供 Member GuestHost 与独立 Guest 角色。Guest 不创建普通 Member Node，不加入普通 Trust、Gossip、路由或管理接口；业务是内核 TCP，经私有双 Noise、SessionReady 与 deliver-only Label 承载在原 IP DATA/HopAuth 上。协议规则见[协议与兼容性](protocol.md)，授权模型见[服务与 Guest](adr/service-and-guest.md)和 [Guest 运行时](adr/guest-runtime.md)。
+同一 `bee` 二进制提供 Member GuestHost 与独立 Guest 角色。Guest 不创建普通 Member Node，不加入普通 Trust、Gossip、路由或管理接口；业务是内核 TCP，经私有双 Noise、SessionReady 与 deliver-only Label 承载在原 IP DATA/HopAuth 上。协议规则见[协议与兼容性](protocol.md)，授权模型见[服务与 Guest](adr/service-and-guest.md)和 [Guest 运行时](adr/guest-runtime.md)。
 
 ## 限制
 
@@ -31,7 +31,7 @@
 ### 1. 生成身份
 
 ```text
-mesh-lab guest-key NETWORK_ID /absolute/private/guest.id
+bee guest-key NETWORK_ID /absolute/private/guest.id
 ```
 
 仅输出公钥与派生 GuestID，不输出私钥；已有文件不自动覆盖。
@@ -43,7 +43,7 @@ mesh-lab guest-key NETWORK_ID /absolute/private/guest.id
 ### 3. 启动
 
 ```text
-mesh-lab guest CONFIG
+bee guest CONFIG
 ```
 
 CONFIG 字段：

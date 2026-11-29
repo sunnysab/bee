@@ -19,9 +19,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # Only files that can change compiled output; docs and evidence are not build inputs.
-INPUTS = ('Cargo.toml', 'Cargo.lock', 'apps/mesh-lab/Cargo.toml',
-          'apps/mesh-lab/build.rs')
-INPUT_DIRS = ('apps/mesh-lab/src', 'apps/mesh-lab/examples', 'crates')
+INPUTS = ('Cargo.toml', 'Cargo.lock', 'Cargo.toml',
+          'build.rs')
+INPUT_DIRS = ('src', 'examples', 'crates')
 
 
 def fail(code):
@@ -71,14 +71,14 @@ def build(target, features, pins):
         'RUSTFLAGS': '', 'CARGO_ENCODED_RUSTFLAGS': '',
     })
     (target / 'tmp').mkdir(parents=True, exist_ok=True)
-    argv = ['cargo', 'build', '--release', '-p', 'mesh-lab', '--offline',
+    argv = ['cargo', 'build', '--release', '-p', 'bee', '--offline',
             '--locked']
     if features:
         argv += ['--features', features]
     env.update(pins)
     log = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True)
     require(log.returncode == 0, 'BUILD_FAILED')
-    binary = target / 'release/mesh-lab'
+    binary = target / 'release/bee'
     require(binary.exists(), 'NO_BINARY')
     return binary
 
@@ -105,7 +105,7 @@ def record(args):
     first = build(target, args.features, pins)
     first_sha = sha(first)
     # Drop only our own crate; every dependency artifact and its paths stay identical.
-    subprocess.run(['cargo', 'clean', '-p', 'mesh-lab'], cwd=ROOT,
+    subprocess.run(['cargo', 'clean', '-p', 'bee'], cwd=ROOT,
                    capture_output=True, check=True,
                    env={**os.environ, 'CARGO_TARGET_DIR': str(target)})
     second = build(target, args.features, pins)
@@ -125,7 +125,7 @@ def record(args):
             ['git', 'status', '--porcelain', '--untracked-files=no'], cwd=ROOT,
             capture_output=True, text=True, check=True).stdout.strip(),
         'features': args.features,
-        'cargo_argv': ['cargo', 'build', '--release', '-p', 'mesh-lab',
+        'cargo_argv': ['cargo', 'build', '--release', '-p', 'bee',
                        '--offline', '--locked'] +
                       (['--features', args.features] if args.features else []),
         'toolchain': versions,

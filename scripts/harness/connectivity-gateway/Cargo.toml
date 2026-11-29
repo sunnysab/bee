@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "connectivity-node-gateway-probe"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+bee = { path = "../../..", features = ["connectivity-mapping"] }
+mesh-core = { path = "../../../crates/mesh-core" }
+portmapper = { path = "../../../vendor/portmapper" }
+tokio = { version = "=1.54.1", features = ["rt", "macros", "time"] }
+serde_json = "1"

@@ -2,7 +2,7 @@
 # 只以 root 执行已核验的安装包。保留 scripts/ 和 packaging/systemd/ 布局，
 # 将整套材料放在 root 独占的目录下，例如 /root/bee-release；不要用 sudo 运行普通用户的工作树。
 # 需要 systemd 的 /usr/lib/systemd/system 布局和不可由其他用户或组写入的 /usr/local。
-# 默认只安装、不启动。--upgrade 只替换 mesh-lab、三个单元与 /usr/local/bin/bee，
+# 默认只安装、不启动。--upgrade 只替换 bee、三个单元与 /usr/local/bin/bee，
 # 旧二进制和旧单元备份为 *.previous；不创建、不改动 bee 账户、/etc/bee 与 /var/lib/bee。
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -17,7 +17,7 @@ fail() {
     exit 1
 }
 
-usage="用法：$0 <已核验的 mesh-lab 二进制> [--upgrade]"
+usage="用法：$0 <已核验的 bee 二进制> [--upgrade]"
 upgrade=0
 binary_arg=
 while (( $# )); do
@@ -54,7 +54,7 @@ unit_dir=/usr/lib/systemd/system
 exec_dir=/usr/local/libexec/bee
 bin_dir=/usr/local/bin
 wrapper=$bin_dir/bee
-previous_binary=$exec_dir/mesh-lab.previous
+previous_binary=$exec_dir/bee.previous
 config_dir=/etc/bee
 state_dir=/var/lib/bee
 
@@ -259,14 +259,14 @@ verify_first=${verify_out%%$'\n'*}
 printf '已核验二进制可在本机执行：%s\n' "${verify_first:-无输出}"
 
 # 在任何写入之前检查全部目标，避免建过账户、备份之后才发现不能覆盖。
-check_destination "$binary" "$exec_dir/mesh-lab" 755
+check_destination "$binary" "$exec_dir/bee" 755
 for unit in "${unit_names[@]}"; do
     check_destination "$units/$unit" "$unit_dir/$unit" 644
 done
 
 # 包装脚本内容固定，不带额外行。重装时通常已一致，先直接比较而不落临时文件；
 # 内容不同时只有 --upgrade 允许替换。
-wrapper_content=$'#!/bin/sh\nexec /usr/local/libexec/bee/mesh-lab "$@"\n'
+wrapper_content=$'#!/bin/sh\nexec /usr/local/libexec/bee/bee "$@"\n'
 wrapper_pending=0
 if ! check_installed_file "$wrapper" 755; then
     wrapper_pending=1
@@ -370,13 +370,13 @@ for path in "${install_dirs[@]}"; do
 done
 
 if (( upgrade )); then
-    backup_file "$exec_dir/mesh-lab" "$previous_binary" 755 "$binary"
+    backup_file "$exec_dir/bee" "$previous_binary" 755 "$binary"
     for unit in "${unit_names[@]}"; do
         backup_file "$unit_dir/$unit" "$unit_dir/$unit.previous" 644 "$units/$unit"
     done
 fi
 
-install_file "$binary" "$exec_dir/mesh-lab" 755
+install_file "$binary" "$exec_dir/bee" 755
 for unit in "${unit_names[@]}"; do
     install_file "$units/$unit" "$unit_dir/$unit" 644
 done
@@ -410,20 +410,20 @@ if (( upgrade )); then
         printf '%s' "${out:-无输出}"
     }
 
-    printf '已升级 Bee：已替换 mesh-lab、三个单元与 %s，已执行 systemctl daemon-reload，未启动服务。\n' "$wrapper"
+    printf '已升级 Bee：已替换 bee、三个单元与 %s，已执行 systemctl daemon-reload，未启动服务。\n' "$wrapper"
     printf '未改动 bee 账户、%s 与 %s。\n' "$config_dir" "$state_dir"
     if [[ -e $previous_binary ]]; then
         printf '旧二进制路径：%s\n' "$previous_binary"
         printf '旧二进制版本（首行）：%s\n' "$(version_first_line "$previous_binary")"
     else
-        printf '旧二进制路径：未生成备份（mesh-lab 内容未变或升级前未安装）\n'
+        printf '旧二进制路径：未生成备份（bee 内容未变或升级前未安装）\n'
     fi
-    printf '新二进制：%s\n' "$exec_dir/mesh-lab"
-    printf '新二进制版本（首行）：%s\n' "$(version_first_line "$exec_dir/mesh-lab")"
+    printf '新二进制：%s\n' "$exec_dir/bee"
+    printf '新二进制版本（首行）：%s\n' "$(version_first_line "$exec_dir/bee")"
     printf '命令：bee 已在 PATH 中（%s）。\n' "$wrapper"
     printf '回滚只回滚二进制，不恢复授权、序号或撤销状态。\n'
 else
     printf '已安装 Bee，未启动或启用服务。\n服务账户：bee（UID %s，GID %s）。\n' "$uid" "$gid"
-    printf '命令：bee 已在 PATH 中（%s），它执行 %s/mesh-lab。\n' "$wrapper" "$exec_dir"
+    printf '命令：bee 已在 PATH 中（%s），它执行 %s/bee。\n' "$wrapper" "$exec_dir"
     printf '请准备 /etc/bee/host.json、/var/lib/bee/member.json 和已有成员状态，再执行 systemctl daemon-reload 并启动 bee.service。\n'
 fi

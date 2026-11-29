@@ -51,7 +51,7 @@ IPv6 underlay1280、预算1200：inner1280必须2片；underlay1500的全链预�
 |---|---|---|
 | 分片编码与打包 | wire/fragment.rs、core/packetizer.rs：常量、FragmentHeader、MTU预算和纯Packetizer | 字节向量、1280/1500/mixed、最大长度与片数 |
 | 认证重组 | core/fragment.rs：认证token、有界全局Reassembler | 乱序/重复/冲突/恶意/超时/配额/Epoch清理 |
-| TUN 句柄 | apps/mesh-lab/src/tun.rs：Linux非阻塞TUN句柄与IP校验 | 初始1280、IFF_TUN/NO_PI、畸形/超长不崩溃 |
+| TUN 句柄 | src/tun.rs：Linux非阻塞TUN句柄与IP校验 | 初始1280、IFF_TUN/NO_PI、畸形/超长不崩溃 |
 | 集成 | Session/控制扩展/Path/Node注册、harness | 单一核心状态机写者，不改冻结契约 |
 
 ## 备选与后果

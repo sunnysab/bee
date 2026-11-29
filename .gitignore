@@ -16,10 +16,5 @@ __pycache__/
 /docs/audit/
 /docs/research/
 /research/
-/mesh-lab/baseline/
-/mesh-lab/bin/
-/mesh-lab/data/
-/mesh-lab/e1-real/
-/mesh-lab/EXPERIMENT-SUMMARY-*.md
 /fuzz/artifacts/
 /fuzz/corpus/

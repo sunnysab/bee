@@ -714,7 +714,7 @@ def inner(binary, deadline, outer_netns_fd):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=Path, help='mesh-lab 可执行文件')
+    parser.add_argument('--binary', type=Path, help='bee 可执行文件')
     parser.add_argument('--deadline', type=int, default=None,
                         help=f'整体限时秒数，60..{HOLD_DEADLINE}（常用 {DEADLINE}）')
     parser.add_argument('--outer-netns-fd', type=int, default=None, help=argparse.SUPPRESS)

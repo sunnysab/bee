@@ -13,9 +13,9 @@ jobs:
           set -euo pipefail
           python3 -B scripts/recovery-drill.py --selfcheck
           python3 -B scripts/rejoin-recovery.py --selfcheck
-          python3 -B mesh-lab/harness/native-mapping.py --selfcheck
+          python3 -B scripts/harness/native-mapping.py --selfcheck
           for fixture in nat relay hidden; do
-            python3 -B "mesh-lab/harness/mesh-$fixture-fixture.py" --self-test
+            python3 -B "scripts/harness/mesh-$fixture-fixture.py" --self-test
           done
       - name: Test owned mapping shutdown without network I/O
         run: cargo test --manifest-path vendor/portmapper/Cargo.toml --lib --locked owned_shutdown_tests

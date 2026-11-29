@@ -1,0 +1,564 @@
+//! `show`/`stats` 的输出契约：只用假的本地控制服务，不需要 daemon、网络、root 或 TUN。
+#![cfg(target_os = "linux")]
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        fs::{DirBuilderExt, PermissionsExt},
+        net::UnixListener,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+/// 创建自有的 0700 目录并解析临时目录符号链接：控制客户端只接受规范化父目录。
+fn owned_directory() -> PathBuf {
+    // Keep room for the socket basename even when TMPDIR is a nested worktree.
+    let nonce = u64::from_be_bytes(mesh_core::random().unwrap());
+    let path = std::env::temp_dir().join(format!("bee-{nonce:016x}"));
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    path.canonicalize().unwrap()
+}
+
+/// 64 个十六进制字符的节点标识，与真实身份同宽。
+fn node(byte: u8) -> String {
+    format!("{byte:02x}").repeat(32)
+}
+
+/// 32 个十六进制字符的路径标识，与真实路径同宽。
+fn path_id(byte: u8) -> String {
+    format!("{byte:02x}").repeat(16)
+}
+
+/// 四个传输槽按 udp4/udp6/tcp4/tcp6 排列。
+fn transports(sent: u64) -> Value {
+    json!([
+        {"tx_frames": sent, "tx_bytes": sent * 100, "rx_frames": sent, "rx_bytes": sent * 90},
+        {"tx_frames": 0, "tx_bytes": 0, "rx_frames": 0, "rx_bytes": 0},
+        {"tx_frames": 0, "tx_bytes": 0, "rx_frames": 0, "rx_bytes": 0},
+        {"tx_frames": 0, "tx_bytes": 0, "rx_frames": 0, "rx_bytes": 0},
+    ])
+}
+
+fn metrics(tx_frames: u64, via_relay: bool, rtt_us: Option<u64>) -> Value {
+    // 先算成局部变量：json! 里不写 if 表达式，也不重复使用同一个值。
+    let (probe_sent, probe_received) = if rtt_us.is_some() { (2, 2) } else { (1, 0) };
+    let per_transport = transports(u64::from(tx_frames > 0));
+    json!({
+        "generation": 1,
+        "udp_sent_frames": tx_frames,
+        "udp_sent_bytes": tx_frames * 100,
+        "tcp_enqueued_frames": 0,
+        "tcp_enqueued_bytes": 0,
+        "tcp_written_bytes": 0,
+        "tcp_sent_frames": 0,
+        "rx_verified_frames": tx_frames,
+        "rx_verified_bytes": tx_frames * 90,
+        "probe_sent": probe_sent,
+        "probe_received": probe_received,
+        "queued_frames": 0,
+        "queued_bytes": 0,
+        "transports": per_transport,
+        "rtt_us": rtt_us,
+        "loss_ppm": rtt_us.map(|_| 0),
+        "via_relay": via_relay,
+        "first_tx_ms": 10,
+        "last_tx_ms": 20,
+        "last_rx_ms": 21,
+    })
+}
+
+/// 一份 `status` 响应：一个直连对端、一个经下一跳中继的对端。
+fn status(monotonic: u64) -> Value {
+    let direct_peer = node(0xa1);
+    let relay_peer = node(0xb2);
+    let next_hop = node(0xc3);
+    let direct_path = path_id(0x10);
+    let relay_path = path_id(0x20);
+    json!({
+        "event": "status",
+        "members": 3,
+        "bridge": {
+            "reads": 4, "writes": 5, "dropped": 0, "sent": 6, "queued_packets": 0,
+            "queued_retained_bytes": 0, "queue_peak_bytes": 0, "paced": 0,
+            "address_conflicts": 0,
+        },
+        "mesh": {
+            "sent_data": 7, "delivered": 8, "wire_sent_data": 9, "dropped": 0,
+            "drop_reasons": {}, "udp_sent_frames": 1, "tcp_sent_frames": 0,
+            "tcp_sent_frames_semantics": "legacy_enqueued_frames",
+            "tcp_received_frames": 0, "control_errors": 0,
+            "stun_requests": 0, "stun_replies": 0, "stun_rejected": 0,
+        },
+        "capability": {"native": true, "closed": false},
+        "scheduler": {
+            "mode": "mesh",
+            "paths_total": 2,
+            "flows_total": 1,
+            "paths": [
+                {
+                    // 直连的下一跳就是本对端本身。
+                    "path": direct_path, "peer": direct_peer, "epoch": path_id(0x30),
+                    "next_hop": direct_peer, "kind": "Udp4", "label": 1, "generation": 1,
+                    "socket": 0, "local": "127.0.0.1:40000",
+                    "remote": "127.0.0.1:40001", "expires_at_ms": monotonic + 12_000,
+                },
+                {
+                    "path": relay_path, "peer": relay_peer, "epoch": path_id(0x31),
+                    "next_hop": next_hop, "kind": "Udp4", "label": 2, "generation": 1,
+                    "socket": 0, "local": "127.0.0.1:40000",
+                    "remote": "127.0.0.1:40002", "expires_at_ms": monotonic + 30_000,
+                },
+            ],
+        },
+        "path_metrics": [
+            {"path": direct_path, "metrics": metrics(3, false, Some(1_500))},
+            {"path": relay_path, "metrics": metrics(2, true, None)},
+        ],
+        "path_metrics_total": 2,
+        "path_metrics_report_limit": 64,
+        "path_quality_source": "host_confirmed_application_probe",
+        "diagnostics": {
+            "bind": ["127.0.0.1:40000"],
+            "bootstrap_observations": [],
+            "tcp_carriers": 0,
+            "reachable": [
+                {"peer": direct_peer, "active_paths": 1},
+                {"peer": relay_peer, "active_paths": 1},
+            ],
+            "neighbors": [
+                {
+                    "peer": direct_peer,
+                    "configured": ["127.0.0.1:40001"],
+                    "live_endpoints": ["127.0.0.1:40001"],
+                    "hop_epoch_installed": true,
+                    "live_validated_tuples": 1,
+                },
+            ],
+            "resources": {},
+        },
+        "connectivity": {},
+        "topology": {"nodes": [], "links": [], "routes": []},
+    })
+}
+
+/// 一份 `statistics` 响应；`names` 与 `counters` 的长度由调用方决定，用来构造不一致。
+fn statistics(monotonic: u64, event_time: u64, names: &[&str], counters: usize) -> Value {
+    json!({
+        "event": "statistics",
+        "mode": "basic",
+        "snapshot": {
+            "enabled": true,
+            "event_time": event_time,
+            "monotonic_ms": monotonic,
+            "counters": (0..counters as u64).collect::<Vec<_>>(),
+            "gauges": [1, 2],
+            "drops": [0, 0, 3],
+            "mapping_failures": [0, 0, 0, 0, 0],
+            "lookup_results": [0, 0, 0, 0],
+            "claims": [0, 0, 0, 0, 0, 0, 0, 0],
+            "histograms": [],
+            "transports": [
+                {"tx_packets": 1, "tx_bytes": 100, "rx_packets": 1, "rx_bytes": 90},
+                {"tx_packets": 0, "tx_bytes": 0, "rx_packets": 0, "rx_bytes": 0},
+                {"tx_packets": 0, "tx_bytes": 0, "rx_packets": 0, "rx_bytes": 0},
+                {"tx_packets": 0, "tx_bytes": 0, "rx_packets": 0, "rx_bytes": 0},
+            ],
+        },
+        "counter_names": names,
+        "gauge_names": ["mesh_neighbors", "mesh_routes"],
+        "drop_reasons": ["malformed", "unauthorized", "capacity"],
+        "mapping_failure_reasons": ["scope", "policy", "binding", "backend", "other"],
+        "lookup_size_buckets": ["empty", "1_8", "9_32", "33_64"],
+        "claim_states": ["empty", "pending", "ready", "revoked"],
+        "histogram_names": ["mesh_path_rtt_micros"],
+        "histogram_bounds_us": [1000],
+        "transport_order": ["udp4", "udp6", "tcp4", "tcp6"],
+        "public_deployment_allowed": false,
+    })
+}
+
+const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
+
+const COUNTERS: [&str; 3] = [
+    "mesh_packets_sent_total",
+    "mesh_bytes_sent_total",
+    "mesh_packets_received_total",
+];
+
+fn line(value: &Value) -> String {
+    format!("{value}\n")
+}
+
+/// 测试自有的本地控制 socket：按顺序回放给定的行，无需 daemon 或 TUN。
+struct FakeControl {
+    directory: PathBuf,
+    socket: PathBuf,
+}
+
+impl FakeControl {
+    fn new() -> Self {
+        let directory = owned_directory();
+        let socket = directory.join("control.sock");
+        Self { directory, socket }
+    }
+
+    fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// 依次接受连接并各回一行；返回收到的请求行，便于确认协议没有变。
+    fn serve(&self, replies: Vec<String>) -> JoinHandle<Vec<String>> {
+        let _ = fs::remove_file(&self.socket);
+        let listener = UnixListener::bind(&self.socket).unwrap();
+        fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut requests = Vec::new();
+            for reply in replies {
+                loop {
+                    if Instant::now() >= deadline {
+                        return requests;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(10)))
+                                .unwrap();
+                            let mut request = String::new();
+                            BufReader::new(&stream).read_line(&mut request).unwrap();
+                            stream.write_all(reply.as_bytes()).unwrap();
+                            requests.push(request);
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return requests,
+                    }
+                }
+            }
+            requests
+        })
+    }
+}
+
+impl Drop for FakeControl {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn show(socket: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_bee"))
+        .arg("show")
+        .arg("--socket")
+        .arg(socket)
+        .output()
+        .unwrap()
+}
+
+fn stats(socket: &Path, json: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bee"));
+    command.arg("stats");
+    if json {
+        command.arg("--json");
+    }
+    command.arg("--socket").arg(socket).output().unwrap()
+}
+
+/// `stats --json` 的 stdout 必须正好是一行可解析 JSON。
+fn single_json(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(stdout.ends_with('\n'), "{stdout}");
+    // 恰好一行：成功时 stdout 里没有别的人类文本。
+    assert_eq!(stdout.matches('\n').count(), 1, "{stdout}");
+    serde_json::from_str(stdout).unwrap_or_else(|error| panic!("{error}: {stdout}"))
+}
+
+#[test]
+fn stats_json_is_one_stable_document() {
+    let control = FakeControl::new();
+    let server = control.serve(vec![
+        line(&status(5_000)),
+        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+    ]);
+    let document = single_json(&stats(control.socket(), true));
+    assert_eq!(document["schema"], "bee.stats.v1");
+    assert_eq!(document["reset_on"], "process_restart");
+    assert_eq!(document["scope"], "process_lifetime");
+    // 单位表用相对字段名，值与文档里的 `expires_in_ms` 一致。
+    let units = document["units"].as_object().expect("units object");
+    assert_eq!(units.len(), 5);
+    assert_eq!(
+        document["units"]["expires_in_ms"],
+        "milliseconds_relative_to_monotonic_ms"
+    );
+    assert!(
+        document["units"].get("expires_at_ms").is_none(),
+        "{units:?}"
+    );
+    // 时间来自 daemon 的快照，不是本地时钟。
+    assert_eq!(document["event_time"].as_u64(), Some(1_700_000_000));
+    assert_eq!(document["monotonic_ms"].as_u64(), Some(5_000));
+    // 计数与名称一一对应，长度等于假服务给出的名称数。
+    let counters = document["counters"].as_array().expect("counters array");
+    assert_eq!(counters.len(), COUNTERS.len());
+    for (index, (counter, name)) in counters.iter().zip(COUNTERS).enumerate() {
+        // 名称来自 counter_names，值来自同下标的 counters 槽。
+        assert_eq!(counter["name"], name);
+        assert_eq!(counter["value"].as_u64(), Some(index as u64));
+    }
+    let paths = document["paths"].as_array().expect("paths array");
+    assert_eq!(paths.len(), 2);
+    // `direct` 只由 next_hop 与 peer 是否相同决定。
+    let direct = paths[0]["direct"].as_bool().unwrap();
+    assert_eq!(direct, paths[0]["next_hop"] == paths[0]["peer"]);
+    assert!(direct);
+    assert_eq!(paths[0]["kind"], "udp4");
+    // 剩余租期用 daemon 自己的单调刻度相减：17_000 - 5_000。
+    assert_eq!(paths[0]["expires_in_ms"].as_i64(), Some(12_000));
+    assert_eq!(paths[0]["rtt_us"].as_u64(), Some(1_500));
+    assert_eq!(paths[0]["observed"], "direct");
+    assert_eq!(
+        paths[0]["transports"]["udp4"]["tx_frames"].as_u64(),
+        Some(1)
+    );
+    assert!(!paths[1]["direct"].as_bool().unwrap());
+    assert_eq!(paths[1]["observed"], "relay");
+    // 没有探针样本时是 null，不是 0。
+    assert!(paths[1]["rtt_us"].is_null(), "{paths:?}");
+    for transport in TRANSPORTS {
+        assert!(
+            paths[0]["transports"].get(transport).is_some(),
+            "{transport} missing"
+        );
+        assert!(
+            document["transports"].get(transport).is_some(),
+            "{transport} missing in totals"
+        );
+    }
+    // 四个传输槽都在，键名与顺序来自固定的结构体声明。
+    let totals = document["transports"]
+        .as_object()
+        .expect("transports object");
+    assert_eq!(totals.len(), TRANSPORTS.len());
+    let members = document["members_detail"].as_array().expect("members");
+    assert_eq!(members.len(), 2);
+    assert!(matches!(
+        members[0]["route"].as_str(),
+        Some("direct" | "relay" | "none")
+    ));
+    assert_eq!(members[0]["route"], "direct");
+    assert!(members[0]["hop_epoch_installed"].as_bool().unwrap());
+    assert_eq!(members[0]["validated_tuples"].as_u64(), Some(1));
+    assert_eq!(members[1]["route"], "relay");
+    // 第二个对端不是本端邻居：邻居事实整体省略，不补成 false/0。
+    assert!(
+        members[1].get("hop_epoch_installed").is_none(),
+        "{members:?}"
+    );
+    assert!(members[1].get("validated_tuples").is_none(), "{members:?}");
+    assert_eq!(document["scheduler"]["direct_paths"].as_u64(), Some(1));
+    assert_eq!(document["scheduler"]["relay_paths"].as_u64(), Some(1));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn show_prints_one_block_per_peer_without_secrets() {
+    let control = FakeControl::new();
+    let server = control.serve(vec![
+        line(&status(5_000)),
+        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+    ]);
+    let output = show(control.socket());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(text.contains("interface: bee"), "{text}");
+    // 每个对端一个块：假服务只给了两个 reachable 成员。
+    assert_eq!(text.matches("\npeer: ").count(), 2, "{text}");
+    let direct_block = format!("peer: {}\n", node(0xa1));
+    let relay_block = format!("peer: {}\n", node(0xb2));
+    assert!(text.contains(&direct_block), "{text}");
+    assert!(text.contains(&relay_block), "{text}");
+    assert!(text.contains("  route: direct\n"), "{text}");
+    assert!(
+        text.contains(&format!("  route: relay via {}\n", node(0xc3))),
+        "{text}"
+    );
+    assert!(text.contains("  configured: 127.0.0.1:40001\n"), "{text}");
+    assert!(
+        text.contains("  live endpoints: 127.0.0.1:40001\n"),
+        "{text}"
+    );
+    assert!(text.contains("  hop epoch: yes\n"), "{text}");
+    assert!(text.contains(" expires in 12s"), "{text}");
+    assert!(
+        text.contains("  traffic: rx_frames=3 rx_bytes=270"),
+        "{text}"
+    );
+    assert!(text.contains("  observed: direct\n"), "{text}");
+    assert!(text.contains("  observed: relay\n"), "{text}");
+    // 没有探针样本时写 unknown，绝不给假值。
+    assert!(text.contains("rtt_us=unknown loss_ppm=unknown"), "{text}");
+    // 输出只有可观测字段，不含票据、cookie 或身份文件路径。
+    assert!(!text.contains("ticket"), "{text}");
+    assert!(!text.contains("identity_file"), "{text}");
+    assert!(!text.contains("session_key"), "{text}");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn both_commands_report_a_missing_socket_as_a_local_failure() {
+    let control = FakeControl::new();
+    let absent = control.socket();
+
+    let shown = show(absent);
+    assert_eq!(shown.status.code(), Some(1), "{shown:?}");
+    assert!(shown.stdout.is_empty(), "{shown:?}");
+    let stderr = String::from_utf8_lossy(&shown.stderr).into_owned();
+    assert!(stderr.starts_with("SHOW_FAILED: "), "{stderr}");
+    assert!(stderr.contains("SHOW_CONTROL_FAILED"), "{stderr}");
+
+    let counted = stats(absent, true);
+    assert_eq!(counted.status.code(), Some(1), "{counted:?}");
+    assert!(counted.stdout.is_empty(), "{counted:?}");
+    let stderr = String::from_utf8_lossy(&counted.stderr).into_owned();
+    assert!(stderr.starts_with("STATS_FAILED: "), "{stderr}");
+    assert!(stderr.contains("STATS_CONTROL_FAILED"), "{stderr}");
+}
+
+#[test]
+fn a_rejected_command_exits_three_with_a_single_delivered_result() {
+    let control = FakeControl::new();
+    let server = control.serve(vec![line(&json!({
+        "event": "command_error",
+        "reason": "MANAGEMENT_NOT_ENABLED",
+    }))]);
+    let shown = show(control.socket());
+    assert_eq!(shown.status.code(), Some(3), "{shown:?}");
+    // 稳定错误与控制的拒绝 JSON 只能出现在一边。
+    assert_ne!(
+        shown.stdout.is_empty(),
+        shown.stderr.is_empty(),
+        "{shown:?}"
+    );
+    let text = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&shown.stderr).into_owned();
+    assert!(
+        text.contains("SHOW_CONTROL_REJECTED") || stderr.contains("SHOW_CONTROL_REJECTED"),
+        "{shown:?}"
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+
+    let server = control.serve(vec![line(&json!({
+        "event": "command_error",
+        "reason": "MANAGEMENT_NOT_ENABLED",
+    }))]);
+    let counted = stats(control.socket(), true);
+    assert_eq!(counted.status.code(), Some(3), "{counted:?}");
+    assert_ne!(
+        counted.stdout.is_empty(),
+        counted.stderr.is_empty(),
+        "{counted:?}"
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn mismatched_counter_names_fail_instead_of_truncating() {
+    let control = FakeControl::new();
+    let server = control.serve(vec![
+        line(&status(5_000)),
+        line(&statistics(
+            5_100,
+            1_700_000_000,
+            &COUNTERS[..2],
+            COUNTERS.len(),
+        )),
+    ]);
+    let output = stats(control.socket(), true);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    // 不一致在写出之前就拒绝，stdout 不会留下半份文档。
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("STATS_SCHEMA_MISMATCH"), "{stderr}");
+    server.join().unwrap();
+}
+
+#[test]
+fn statistics_unavailable_still_delivers_the_status_part() {
+    let control = FakeControl::new();
+    let server = control.serve(vec![
+        line(&status(5_000)),
+        line(&json!({
+            "event": "command_error",
+            "reason": "MANAGEMENT_NOT_ENABLED",
+        })),
+    ]);
+    let output = stats(control.socket(), true);
+    // 退出码 5：stdout 仍是完整可解析的 `bee.stats.v1`，只是 `statistics` 部分不可得。
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("STATS_STATISTICS_UNAVAILABLE"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(stdout.matches('\n').count(), 1, "{stdout}");
+    let document: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["schema"], "bee.stats.v1");
+    assert_eq!(document["members"].as_u64(), Some(3));
+    // 原因原样来自 owner 的拒绝回执，不换成我们的本地码。
+    assert_eq!(
+        document["statistics_error"]["reason"],
+        "MANAGEMENT_NOT_ENABLED"
+    );
+    assert!(document.get("counters").is_none(), "{document}");
+    server.join().unwrap();
+}
+
+#[test]
+fn socket_option_may_precede_the_command() {
+    let control = FakeControl::new();
+    let server = control.serve(vec![line(&json!({
+        "event": "command_error",
+        "reason": "MANAGEMENT_NOT_ENABLED",
+    }))]);
+    let output = Command::new(env!("CARGO_BIN_EXE_bee"))
+        .arg("--socket")
+        .arg(control.socket())
+        .arg("show")
+        .output()
+        .unwrap();
+    // 位置不影响解析：被拒绝仍然是 3，不会退化成参数错误 2。
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    server.join().unwrap();
+}
+
+/// 只有第一个参数是 `show`／`stats`／`--socket` 时才是这两个命令；别的子命令带着同名参数
+/// 仍然走自己的入口，不会被提前判成 `SHOW_STATS_BAD_ARGUMENTS`。
+#[test]
+fn show_and_stats_arguments_do_not_capture_other_subcommands() {
+    for args in [
+        &["identity-create", "show"][..],
+        &["identity-show", "stats"][..],
+        &["member-rejoin", "show"][..],
+        &["fixture", "show", "2"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bee"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!stderr.contains("SHOW_STATS_BAD_ARGUMENTS"), "{args:?}");
+        // 这些入口自己拒绝相对路径，退出码 1 而不是参数错误 2。
+        assert_eq!(output.status.code(), Some(1), "{args:?} {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}

@@ -1203,7 +1203,7 @@ def self_test():
             role_fixture.mkdir(parents=True)
             role_output = parent / (role + '-output')
             role_output.mkdir()
-            args = ['/tmp/mesh-lab', 'member', 'config'] if role == 'member' else ['python3', '-B', 'backend.py']
+            args = ['/tmp/bee', 'member', 'config'] if role == 'member' else ['python3', '-B', 'backend.py']
             role_report = {'status': 'PASS_TEST', 'cleanup': []}
             cleanup([ExitFake(args)], role_fixture, role_work, role_output, role_report)
             require(role_report['status'] == ('FAIL_CLEANUP' if role == 'member' else 'PASS_TEST'),

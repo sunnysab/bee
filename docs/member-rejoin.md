@@ -4,7 +4,7 @@
 
 ## 环境与前提
 
-使用 Linux 和当前 workspace 构建的 `mesh-lab`，无需新依赖。治理方必须持有当前健康的管理状态和治理签名权限；其状态未整体回滚、没有分叉属于操作方必须确认的外部前提。网络、治理公钥、epoch、realm 和 Authority 集合来自可信外部配置。
+使用 Linux 和当前 workspace 构建的 `bee`，无需新依赖。治理方必须持有当前健康的管理状态和治理签名权限；其状态未整体回滚、没有分叉属于操作方必须确认的外部前提。网络、治理公钥、epoch、realm 和 Authority 集合来自可信外部配置。
 
 先隔离旧实例。治理撤销不能保证离线节点立即拒绝永久旧票据；需要推动受影响节点持久接受撤销。重新入网成功不能作为旧身份已全网退役的证明。
 
@@ -23,8 +23,8 @@
 
 ```bash
 set -euo pipefail
-mesh-lab member-rejoin begin.json
-mesh-lab member-rejoin-issue issue.json
+bee member-rejoin begin.json
+bee member-rejoin-issue issue.json
 ```
 
 `begin.json` 有 `anchors` 与 `target` 两个字段。`anchors` 的字段为 `network`、`governance_public`、`epoch`、`realm`、`old_node`、`authorities`。32 字节值使用含 32 个整数的 JSON 数组，realm 使用 16 个整数；authorities 是公钥数组，最多四个，不接受零公钥或重复公钥。target 为可信父目录下的全新目录。配置及输入文件必须为调用方所有的普通文件，权限不开放给组或其他用户，不接受符号链接。

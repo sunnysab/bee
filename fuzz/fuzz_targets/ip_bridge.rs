@@ -1,6 +1,6 @@
 #![no_main]
 //! The production member parser only: no TUN, network I/O, identity or authorization fixture.
-#[path = "../../apps/mesh-lab/src/service/bridge/flow.rs"]
+#[path = "../../src/service/bridge/flow.rs"]
 mod flow;
 
 use libfuzzer_sys::fuzz_target;

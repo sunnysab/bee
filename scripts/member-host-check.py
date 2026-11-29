@@ -1442,7 +1442,7 @@ def main(argv=None):
                         help='Run mock assertions; no root, namespace or network action')
     parser.add_argument('--run', action='store_true',
                         help='Run the owned namespace check (root, explicit opt-in)')
-    parser.add_argument('--binary', type=Path, help='mesh-lab release binary')
+    parser.add_argument('--binary', type=Path, help='bee release binary')
     parser.add_argument('--binary-sha256', help='required sha256 of that binary')
     parser.add_argument('--inner', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--outer-netns-fd', type=int, help=argparse.SUPPRESS)
