@@ -1202,16 +1202,17 @@ fn tombstone_capacity_denies_only_the_offered_revocation() {
     let r = instance(&lab.a, service, [1; 16], &definition, 8080, 3000, WALL + 30);
     let id = r.id().unwrap();
     assert_eq!(
-        registry.accept(r, &lab.members, WALL, 0).unwrap(),
+        registry.accept(r.clone(), &lab.members, WALL, 0).unwrap(),
         Apply::Inserted
     );
     assert_eq!(
         registry.candidates(&service, &lab.members, WALL, 0).len(),
         1
     );
+    let overflow = revocation(&lab.a, 5, id, 3001);
     assert_eq!(
         registry
-            .accept(revocation(&lab.a, 5, id, 3001), &lab.members, WALL, 0)
+            .accept(overflow.clone(), &lab.members, WALL, 0)
             .unwrap(),
         Apply::CapacityDenied
     );
@@ -1223,16 +1224,83 @@ fn tombstone_capacity_denies_only_the_offered_revocation() {
             .is_empty()
     );
 
-    // The fail-closed denial and all retained state survive restore without resurrecting `id`.
-    let snapshot = registry.snapshot();
+    // The node's Store sorts by ObjectID, so overflow is determined by anchors, not
+    // by which revocation happened to be the last row.
+    let mut snapshot = registry.snapshot();
     assert!(!snapshot.unavailable);
-    let mut restored = Registry::restore(NET, &lab.members, snapshot, WALL, 0).unwrap();
+    assert_eq!(snapshot.revocations.len(), MAX_TOMBSTONES + 1);
+    for rows in [&mut snapshot.instances, &mut snapshot.revocations] {
+        rows.sort_by_cached_key(|fact| fact.record.id().unwrap());
+    }
+    let mut restored = Registry::restore(NET, &lab.members, snapshot.clone(), WALL, 0).unwrap();
     assert!(!restored.unavailable());
     assert_eq!(restored.tombstone_count(), MAX_TOMBSTONES);
+    assert!(restored.is_revoked(5, &id));
+    assert!(restored.denied_targets.contains_key(&(5, id)));
+    assert!(restored.instance_frontier_contains(id));
+    assert_eq!(restored.endpoint_services(lab.a.id(), 8080), vec![service]);
+    assert_eq!(
+        restored.endpoint_restrictions(lab.a.id(), 8080),
+        vec![service]
+    );
     assert!(
         restored
             .candidates(&service, &lab.members, WALL, 0)
             .is_empty()
+    );
+    assert_eq!(
+        restored
+            .accept(overflow.clone(), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Duplicate
+    );
+    assert_invalid(restored.accept(r, &lab.members, WALL, 0), "REVOKED");
+    let stale = instance(&lab.a, service, [1; 16], &definition, 8080, 2999, WALL + 30);
+    assert_invalid(
+        restored.accept(stale, &lab.members, WALL, 0),
+        "STALE_SEQUENCE",
+    );
+
+    // The Store requires every signed revocation to survive later writes. There is no
+    // spare historical slot for this denial if a refresh displaces its only anchor.
+    let update = instance(&lab.a, service, [1; 16], &definition, 8080, 3002, WALL + 30);
+    let before = restored.snapshot();
+    assert_invalid(
+        restored.accept(update, &lab.members, WALL, 0),
+        "REVOCATION_ANCHOR_CAPACITY",
+    );
+    assert_eq!(restored.snapshot(), before);
+    restored.tick(WALL + 31, 31_000);
+    assert!(restored.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert_eq!(
+        restored.endpoint_restrictions(lab.a.id(), 8080),
+        vec![service]
+    );
+    let after = restored.snapshot();
+    assert_eq!(after.revocations, before.revocations);
+    // Restore under a rolled-back wall clock keeps the expired floor, not a live witness.
+    let restored = Registry::restore(NET, &lab.members, after, WALL, 0).unwrap();
+    assert!(restored.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert!(restored.is_revoked(5, &id));
+
+    // An overflow row needs a real, authorized anchor. Signed but unanchored rows
+    // cannot exceed the historical budget and a bystander's signature is not enough.
+    let mut unauthorized = snapshot.clone();
+    let row = unauthorized
+        .revocations
+        .iter_mut()
+        .find(|fact| fact.record == overflow)
+        .unwrap();
+    row.record = revocation(&lab.c, 5, id, 3001);
+    row.ticket = ticket(&lab.root, &lab.c, 1, true);
+    assert_invalid(
+        Registry::restore(NET, &lab.members, unauthorized, WALL, 0),
+        "UNAUTHORIZED_REVOCATION",
+    );
+    snapshot.instances.clear();
+    assert_invalid(
+        Registry::restore(NET, &lab.members, snapshot, WALL, 0),
+        "REGISTRY_RESTORE_CAPACITY",
     );
 }
 
@@ -1676,14 +1744,18 @@ fn saturated_tombstones_still_fail_closed_for_revoked_live_target() {
     let ns_a = [1u8; 16];
     let ns_b = [2u8; 16];
     let ns_fill = [3u8; 16];
-    let def_a = make_definition(
-        &lab.owner,
-        ns_a,
-        9001,
-        &[delegate(&lab.a, 8001)],
-        1,
-        WALL + 60,
-    );
+    let mut alternatives = [9001, 9004, 9005].map(|port| {
+        make_definition(
+            &lab.owner,
+            ns_a,
+            port,
+            &[delegate(&lab.a, 8001)],
+            1,
+            WALL + 60,
+        )
+    });
+    alternatives.sort_by_cached_key(|record| record.id().unwrap());
+    let [conflict_a, conflict_b, def_a] = alternatives;
     let def_b = make_definition(
         &lab.owner,
         ns_b,
@@ -1768,6 +1840,95 @@ fn saturated_tombstones_still_fail_closed_for_revoked_live_target() {
     );
     assert_eq!(
         registry.candidates(&service_b, &lab.members, WALL, 0).len(),
+        1
+    );
+
+    let last_fill = instance(
+        &lab.c,
+        fill_service,
+        [9; 16],
+        &def_fill,
+        8003,
+        MAX_TOMBSTONES as u64,
+        WALL + 30,
+    )
+    .id()
+    .unwrap();
+    assert!(registry.denied_targets.contains_key(&(5, inst_a_id)));
+    assert!(registry.anchored_tombstones.contains(&(5, last_fill)));
+
+    let mut reordered = registry.snapshot();
+    reordered
+        .revocations
+        .sort_by_cached_key(|fact| fact.record.id().unwrap());
+    let from_store = Registry::restore(NET, &lab.members, reordered.clone(), WALL, 0).unwrap();
+    assert_eq!(
+        from_store.anchored_tombstones,
+        BTreeSet::from([(5, inst_a_id.min(last_fill))])
+    );
+    reordered.revocations.reverse();
+    let reversed = Registry::restore(NET, &lab.members, reordered, WALL, 0).unwrap();
+    assert_eq!(from_store.revoked, reversed.revoked);
+    assert_eq!(from_store.denied_targets, reversed.denied_targets);
+
+    // Refreshing A promotes its now-historical denial and moves the remaining regular
+    // anchor into overflow. The immutable revocation rows stay exactly the same.
+    let before = registry.snapshot();
+    let refreshed = instance(&lab.a, service_a, [1; 16], &def_a, 8001, 2, WALL + 30);
+    assert_eq!(
+        registry.accept(refreshed, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
+    assert!(registry.revoked.contains_key(&(5, inst_a_id)));
+    assert!(registry.denied_targets.contains_key(&(5, last_fill)));
+    assert_eq!(registry.snapshot().revocations, before.revocations);
+    assert_eq!(
+        registry.candidates(&service_a, &lab.members, WALL, 0).len(),
+        1
+    );
+
+    // A definition revocation also runs in overflow, without closing other services.
+    let def_a_id = def_a.id().unwrap();
+    let revoke_def = revocation(&lab.owner, 6, def_a_id, 10_000);
+    assert_eq!(
+        registry.accept(revoke_def, &lab.members, WALL, 0).unwrap(),
+        Apply::CapacityDenied
+    );
+    let next_def = make_definition(
+        &lab.owner,
+        ns_a,
+        9001,
+        &[delegate(&lab.a, 8001)],
+        2,
+        WALL + 60,
+    );
+    let mut restored = Registry::restore(NET, &lab.members, registry.snapshot(), WALL, 0).unwrap();
+    assert!(restored.denied_targets.contains_key(&(6, def_a_id)));
+    assert_eq!(
+        restored.accept(conflict_a, &lab.members, WALL, 0).unwrap(),
+        Apply::Conflict
+    );
+    // The third proof would displace the revoked definition (largest ObjectID).
+    assert_invalid(
+        restored.accept(conflict_b, &lab.members, WALL, 0),
+        "REVOCATION_ANCHOR_CAPACITY",
+    );
+    assert_invalid(
+        restored.accept(next_def, &lab.members, WALL, 0),
+        "REVOCATION_ANCHOR_CAPACITY",
+    );
+    assert!(
+        restored
+            .definition(&service_a, &lab.members, WALL, 0)
+            .is_none()
+    );
+    assert!(
+        restored
+            .candidates(&service_a, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    assert_eq!(
+        restored.candidates(&service_b, &lab.members, WALL, 0).len(),
         1
     );
 }

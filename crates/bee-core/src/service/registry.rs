@@ -5,12 +5,11 @@
 //! bounded accepted-fact state with per-key sequence floors, same-sequence conflicts,
 //! revocations, an endpoint restriction index and snapshot/restore of public facts.
 //!
-//! Capacity is always per item and never a global latch: an offered object that does not
-//! fit is rejected with a per-item `*_CAPACITY` error or denied with `Apply::CapacityDenied`,
-//! and every retained fact, sequence floor and revocation tombstone stays in place. The
-//! only `unavailable` state is restored from a snapshot that persistence already marked
-//! unavailable (corruption fail closed); no capacity path reaches it. Expired endpoint
-//! witnesses are pruned explicitly, while instance floors and tombstones never are.
+//! Capacity is per item and never a global latch. A revocation at tombstone capacity
+//! still denies a known target: its signed frontier fact anchors the overflow denial.
+//! An update cannot displace so many anchors that the unanchored tombstone budget is
+//! exceeded. The only `unavailable` state comes from persistence (corruption fail closed).
+//! Expired endpoint witnesses are pruned explicitly; floors and tombstones never are.
 //!
 //! What this module is not: it does not probe backends, pick by health or load, bind
 //! VIPs, touch TCP, Gossip, the filesystem, ACLs or service store durability. A candidate
@@ -36,6 +35,8 @@ pub const MAX_INSTANCES: usize = 256;
 pub const MAX_SERVICE_INSTANCES: usize = 16;
 pub const MAX_TOMBSTONES: usize = 1024;
 pub const MAX_ENDPOINT_BINDINGS: usize = 512;
+// At most two frontier proofs per Definition/Instance key can anchor extra revocations.
+const MAX_REVOCATION_ROWS: usize = MAX_TOMBSTONES + 2 * (MAX_DEFINITIONS + MAX_INSTANCES);
 
 fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
     bytes[start..start + N].try_into().expect("width checked")
@@ -266,6 +267,21 @@ impl<B: Clone> Slot<B> {
         self.facts.len() > 1
     }
 
+    /// Facts that would stop being frontier proofs if `fact` were inserted.
+    fn displaced_by(&self, fact: &Stored<B>) -> &[Stored<B>] {
+        if fact.record.claims.sequence > self.floor {
+            &self.facts
+        } else if fact.record.claims.sequence == self.floor
+            && let [first, second] = self.facts.as_slice()
+            && fact.id < second.id
+            && fact.id != first.id
+        {
+            &self.facts[1..]
+        } else {
+            &[]
+        }
+    }
+
     fn insert(&mut self, fact: Stored<B>, wall: u64, now: u64, expired: bool) -> Result<Apply> {
         let sequence = fact.record.claims.sequence;
         match sequence.cmp(&self.floor) {
@@ -326,9 +342,8 @@ pub struct Snapshot {
 }
 
 /// Result of accepting one record. `Conflict` keeps both same-sequence proofs.
-/// `CapacityDenied` is scoped to the offered object: a full tombstone table denies that
-/// revocation and a full endpoint-witness index denies that Instance. Both leave every
-/// retained fact selectable and neither closes the Registry.
+/// `CapacityDenied` is scoped to the offered object. A full witness index rejects the
+/// Instance; a full tombstone table still denies the known revocation target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Apply {
     Inserted,
@@ -347,12 +362,6 @@ pub struct Candidate {
     pub port: u16,
     /// The Definition's virtual port; the caller owns listener/VIP binding.
     pub virtual_port: u16,
-}
-
-#[derive(Clone)]
-struct Tombstone {
-    record: Record,
-    ticket: Ticket,
 }
 
 /// One endpoint restriction witness: one retained fact for a (target, port, service)
@@ -377,12 +386,10 @@ type InstanceKey = ([u8; 16], NodeId, [u8; 16]);
 type TombstoneKey = (u8, [u8; 32]);
 type BindingKey = (NodeId, u16, [u8; 16]);
 
-/// Pure, bounded Registry state. Nothing is evicted to make room for a new key; expired
-/// and revoked facts keep their sequence floors and tombstones. Capacity denies only the
-/// offered item: a full Definition/Instance table returns a `*_CAPACITY` error, a full
-/// endpoint-witness index or tombstone table returns `Apply::CapacityDenied`, and all of
-/// them leave the existing state untouched. The only global `unavailable` flag comes from
-/// restoring a snapshot persistence marked unavailable.
+/// Pure, bounded Registry state. Expiry does not remove sequence floors or tombstones.
+/// If the tombstone table is full, retained frontier proofs can anchor additional
+/// revocations; those denials never close the whole Registry. The only global
+/// `unavailable` flag comes from restoring a snapshot persistence marked unavailable.
 #[derive(Clone)]
 pub struct Registry {
     /// Fail-closed flag restored from persistence. Capacity, expiry and pruning never set
@@ -392,9 +399,12 @@ pub struct Registry {
     clock: u64,
     definitions: BTreeMap<[u8; 16], Slot<Definition>>,
     instances: BTreeMap<InstanceKey, Slot<Instance>>,
-    revoked: BTreeMap<TombstoneKey, Tombstone>,
-    /// Scoped fail-closed denials for known targets when `revoked` reaches `MAX_TOMBSTONES`.
-    denied_targets: BTreeSet<TombstoneKey>,
+    revoked: BTreeMap<TombstoneKey, Fact>,
+    /// Only retained frontier proofs can anchor overflow (historical witnesses expire).
+    denied_targets: BTreeMap<TombstoneKey, Fact>,
+    /// Anchored regular tombstones can swap with displaced overflow anchors. All other
+    /// regular tombstones are historical and must keep their ordinary slots.
+    anchored_tombstones: BTreeSet<TombstoneKey>,
     bindings: BTreeMap<BindingKey, EndpointBinding>,
 }
 
@@ -410,7 +420,8 @@ impl Registry {
             definitions: BTreeMap::new(),
             instances: BTreeMap::new(),
             revoked: BTreeMap::new(),
-            denied_targets: BTreeSet::new(),
+            denied_targets: BTreeMap::new(),
+            anchored_tombstones: BTreeSet::new(),
             bindings: BTreeMap::new(),
         })
     }
@@ -477,13 +488,14 @@ impl Registry {
         self.instances.len()
     }
 
+    /// Occupancy of the ordinary tombstone budget, excluding anchored overflow.
     pub fn tombstone_count(&self) -> usize {
         self.revoked.len()
     }
 
     pub fn is_revoked(&self, target_kind: u8, target: &[u8; 32]) -> bool {
         let key = (target_kind, *target);
-        self.revoked.contains_key(&key) || self.denied_targets.contains(&key)
+        self.revoked.contains_key(&key) || self.denied_targets.contains_key(&key)
     }
 
     /// Advances the monotonic floor, records observed expiry, and explicitly prunes
@@ -570,8 +582,9 @@ impl Registry {
     /// semantics and authority are checked per kind. Unknown revocation targets return
     /// `UNKNOWN_TARGET` before any tombstone or capacity slot is consumed. A full positive
     /// table rejects that object with `*_CAPACITY`; a full endpoint-witness index or
-    /// tombstone table returns `CapacityDenied` for that object only. None of them closes
-    /// the Registry.
+    /// tombstone table returns `CapacityDenied` for that object only. An update that
+    /// would strand too many anchored revocations returns `REVOCATION_ANCHOR_CAPACITY`.
+    /// None of them closes the Registry.
     pub fn accept(
         &mut self,
         record: Record,
@@ -690,57 +703,103 @@ impl Registry {
             return Err(Error::Invalid("NOT_REGISTRY_REVOCATION"));
         }
         let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
-        let target = revocation.target;
-
-        match revocation.target_kind {
-            5 => {
-                let mut publisher = None;
-                let mut service = None;
-                for slot in self.instances.values() {
-                    for fact in &slot.facts {
-                        if fact.id == target {
-                            publisher = Some(fact.record.origin);
-                            service = Some(fact.body.service);
-                        }
-                    }
-                }
-                let publisher = publisher.ok_or(Error::Invalid("UNKNOWN_TARGET"))?;
-                let owner = service
-                    .and_then(|service| self.definitions.get(&service))
-                    .map(|slot| slot.facts[0].record.origin);
-                if record.origin != publisher && owner != Some(record.origin) {
-                    return Err(Error::Invalid("UNAUTHORIZED_REVOCATION"));
-                }
-            }
-            6 => {
-                let mut owner = None;
-                for slot in self.definitions.values() {
-                    for fact in &slot.facts {
-                        if fact.id == target {
-                            owner = Some(fact.record.origin);
-                        }
-                    }
-                }
-                let owner = owner.ok_or(Error::Invalid("UNKNOWN_TARGET"))?;
-                if record.origin != owner {
-                    return Err(Error::Invalid("UNAUTHORIZED_REVOCATION"));
-                }
-            }
-            _ => return Err(Error::Invalid("NOT_REGISTRY_REVOCATION")),
+        let key = (revocation.target_kind, revocation.target);
+        match self.revocation_authorized(key, &record.origin) {
+            None => return Err(Error::Invalid("UNKNOWN_TARGET")),
+            Some(false) => return Err(Error::Invalid("UNAUTHORIZED_REVOCATION")),
+            Some(true) => {}
         }
-
-        let key = (revocation.target_kind, target);
-        if self.is_revoked(revocation.target_kind, &target) {
+        if self.is_revoked(key.0, &key.1) {
             return Ok(Apply::Duplicate);
         }
-        if self.revoked.len() >= MAX_TOMBSTONES {
-            // Scoped denial: the verified revocation cannot occupy a global tombstone slot,
-            // so fail closed for this existing target while leaving unrelated entries untouched.
-            self.denied_targets.insert(key);
-            return Ok(Apply::CapacityDenied);
+        Ok(self.insert_anchored_revocation(
+            key,
+            Fact {
+                record,
+                ticket,
+                expired: false,
+            },
+        ))
+    }
+
+    fn insert_anchored_revocation(&mut self, key: TombstoneKey, fact: Fact) -> Apply {
+        if self.revoked.len() < MAX_TOMBSTONES {
+            self.revoked.insert(key, fact);
+            self.anchored_tombstones.insert(key);
+            Apply::Revocation
+        } else {
+            self.denied_targets.insert(key, fact);
+            Apply::CapacityDenied
         }
-        self.revoked.insert(key, Tombstone { record, ticket });
-        Ok(Apply::Revocation)
+    }
+
+    /// `None` means this target has no frontier proof. A historical endpoint witness
+    /// does not anchor a revocation because the witness is pruned at expiry.
+    fn revocation_authorized(
+        &self,
+        (kind, target): TombstoneKey,
+        origin: &[u8; 32],
+    ) -> Option<bool> {
+        match kind {
+            5 => {
+                let fact = self
+                    .instances
+                    .values()
+                    .flat_map(|slot| &slot.facts)
+                    .find(|fact| fact.id == target)?;
+                let owner = self.definitions.get(&fact.body.service);
+                Some(
+                    origin == &fact.record.origin
+                        || owner.is_some_and(|slot| origin == &slot.facts[0].record.origin),
+                )
+            }
+            6 => self
+                .definitions
+                .values()
+                .flat_map(|slot| &slot.facts)
+                .find(|fact| fact.id == target)
+                .map(|fact| origin == &fact.record.origin),
+            _ => None,
+        }
+    }
+
+    fn displaced_anchors<B: Clone>(
+        &self,
+        kind: u8,
+        slot: &Slot<B>,
+        fact: &Stored<B>,
+    ) -> Result<Vec<TombstoneKey>> {
+        let displaced: Vec<_> = slot
+            .displaced_by(fact)
+            .iter()
+            .filter(|old| self.is_revoked(kind, &old.id))
+            .map(|old| (kind, old.id))
+            .collect();
+        if !self.denied_targets.is_empty() && displaced.len() > self.anchored_tombstones.len() {
+            // The Store requires every signed revocation to stay. Reject this update
+            // instead of dropping a denial or pinning an expired endpoint witness.
+            return Err(Error::Invalid("REVOCATION_ANCHOR_CAPACITY"));
+        }
+        Ok(displaced)
+    }
+
+    fn retire_anchors(&mut self, displaced: Vec<TombstoneKey>) {
+        for key in &displaced {
+            self.anchored_tombstones.remove(key);
+        }
+        for key in displaced {
+            if let Some(fact) = self.denied_targets.remove(&key) {
+                // Give the now-historical denial a regular slot and move a still-anchored
+                // tombstone into overflow. Neither signed row changes or leaves the Store.
+                let spare = self
+                    .anchored_tombstones
+                    .pop_first()
+                    .expect("checked budget");
+                let anchored = self.revoked.remove(&spare).expect("regular anchor");
+                self.denied_targets.insert(spare, anchored);
+                self.revoked.insert(key, fact);
+            }
+        }
     }
 
     fn put_definition(
@@ -750,8 +809,16 @@ impl Registry {
         now: u64,
         expired: bool,
     ) -> Result<Apply> {
-        if let Some(slot) = self.definitions.get_mut(&fact.body.service) {
-            return slot.insert(fact, wall, now, expired);
+        let service = fact.body.service;
+        if let Some(slot) = self.definitions.get(&service) {
+            let displaced = self.displaced_anchors(6, slot, &fact)?;
+            let apply = self
+                .definitions
+                .get_mut(&service)
+                .expect("existing slot")
+                .insert(fact, wall, now, expired)?;
+            self.retire_anchors(displaced);
+            return Ok(apply);
         }
         if self.definitions.len() >= MAX_DEFINITIONS {
             return Err(Error::Invalid("DEFINITION_CAPACITY"));
@@ -770,7 +837,7 @@ impl Registry {
         now: u64,
         expired: bool,
     ) -> Result<Apply> {
-        if let Some(slot) = self.instances.get(&key) {
+        let displaced = if let Some(slot) = self.instances.get(&key) {
             if fact.record.claims.sequence < slot.floor {
                 return Err(Error::Invalid("STALE_SEQUENCE"));
             }
@@ -781,6 +848,7 @@ impl Registry {
                 // that expiry or pruning already removed.
                 return Ok(Apply::Duplicate);
             }
+            self.displaced_anchors(5, slot, &fact)?
         } else {
             if self.instances.len() >= MAX_INSTANCES {
                 return Err(Error::Invalid("INSTANCE_CAPACITY"));
@@ -794,7 +862,8 @@ impl Registry {
             {
                 return Err(Error::Invalid("SERVICE_INSTANCE_CAPACITY"));
             }
-        }
+            Vec::new()
+        };
         let binding = (fact.body.target, fact.body.target_port, fact.body.service);
         // Acceptance always has `wall < expires`, so this only skips snapshot rows that are
         // already expired: restore must never rebuild a dead witness. Revoked but
@@ -829,10 +898,13 @@ impl Registry {
                 })
                 .or_insert(witness);
         }
-        self.instances
+        let apply = self
+            .instances
             .entry(key)
             .or_insert_with(Slot::new)
-            .insert(fact, wall, now, expired)
+            .insert(fact, wall, now, expired)?;
+        self.retire_anchors(displaced);
+        Ok(apply)
     }
 
     /// A live, conflict-free signed definition; this is discovery, not connection permission.
@@ -935,9 +1007,6 @@ impl Registry {
         };
         for slot in self.definitions.values() {
             for fact in &slot.facts {
-                if self.denied_targets.contains(&(6, fact.id)) {
-                    continue;
-                }
                 snapshot.definitions.push(Fact {
                     record: fact.record.clone(),
                     ticket: fact.ticket.clone(),
@@ -947,9 +1016,6 @@ impl Registry {
         }
         for slot in self.instances.values() {
             for fact in &slot.facts {
-                if self.denied_targets.contains(&(5, fact.id)) {
-                    continue;
-                }
                 snapshot.instances.push(Fact {
                     record: fact.record.clone(),
                     ticket: fact.ticket.clone(),
@@ -964,9 +1030,7 @@ impl Registry {
             .collect();
         for witness in self.bindings.values() {
             // Only live witnesses are retained, so a witness-only row is never expired.
-            if !current.contains(&witness.fact.id)
-                && !self.denied_targets.contains(&(5, witness.fact.id))
-            {
+            if !current.contains(&witness.fact.id) {
                 snapshot.instances.push(Fact {
                     record: witness.fact.record.clone(),
                     ticket: witness.fact.ticket.clone(),
@@ -974,12 +1038,14 @@ impl Registry {
                 });
             }
         }
-        for tombstone in self.revoked.values() {
-            snapshot.revocations.push(Fact {
-                record: tombstone.record.clone(),
-                ticket: tombstone.ticket.clone(),
-                expired: false,
-            });
+        if self.denied_targets.is_empty() {
+            snapshot.revocations.extend(self.revoked.values().cloned());
+        } else {
+            let mut revocations: Vec<_> = self.revoked.iter().chain(&self.denied_targets).collect();
+            revocations.sort_unstable_by_key(|(key, _)| *key);
+            snapshot
+                .revocations
+                .extend(revocations.into_iter().map(|(_, fact)| fact.clone()));
         }
         snapshot
     }
@@ -1006,8 +1072,9 @@ impl Registry {
     /// the fixed Authority roots through `Members::verify_historical_ticket`; current
     /// membership is deliberately NOT restored and is re-evaluated by acceptance and
     /// selection. Positive facts do not grant Members/Noise/Path, and negative tombstones
-    /// grant no authority. Revocation targets need not still exist (a newer object may
-    /// have replaced them); their historical proof and negative fact are retained.
+    /// grant no authority. Up to `MAX_TOMBSTONES` revocations may lack a frontier target
+    /// (a newer object may have replaced it). Extra revocations require a retained,
+    /// authorized target. No row order or expiry bit distinguishes the two budgets.
     ///
     /// Instance sequence floors, conflict proofs and tombstones are rebuilt even when the
     /// row is expired, but an expired instance never recreates an EndpointBinding witness:
@@ -1027,7 +1094,7 @@ impl Registry {
         registry.unavailable = snapshot.unavailable;
         if snapshot.definitions.len() > 2 * MAX_DEFINITIONS
             || snapshot.instances.len() > 2 * MAX_INSTANCES + MAX_ENDPOINT_BINDINGS
-            || snapshot.revocations.len() > MAX_TOMBSTONES
+            || snapshot.revocations.len() > MAX_REVOCATION_ROWS
         {
             return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
         }
@@ -1101,9 +1168,19 @@ impl Registry {
             }
         }
 
+        let frontier_proofs = registry
+            .definitions
+            .values()
+            .map(|slot| slot.facts.len())
+            .chain(registry.instances.values().map(|slot| slot.facts.len()))
+            .sum::<usize>();
+        if snapshot.revocations.len() > MAX_TOMBSTONES + frontier_proofs {
+            return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
+        }
+        let mut anchored = BTreeMap::new();
         for fact in snapshot.revocations {
-            let Fact { record, ticket, .. } = fact;
-            Self::restore_proof(network, members, &record, &ticket)?;
+            let Fact { record, ticket, .. } = &fact;
+            Self::restore_proof(network, members, record, ticket)?;
             if record.claims.kind != Kind::Revocation {
                 return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
             }
@@ -1112,10 +1189,26 @@ impl Registry {
                 return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
             }
             let key = (revocation.target_kind, revocation.target);
-            if registry.revoked.contains_key(&key) {
+            if registry.revoked.contains_key(&key) || anchored.contains_key(&key) {
                 return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
             }
-            registry.revoked.insert(key, Tombstone { record, ticket });
+            match registry.revocation_authorized(key, &record.origin) {
+                None => {
+                    if registry.revoked.len() == MAX_TOMBSTONES {
+                        return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
+                    }
+                    registry.revoked.insert(key, fact);
+                }
+                Some(false) => return Err(Error::Invalid("UNAUTHORIZED_REVOCATION")),
+                Some(true) => {
+                    anchored.insert(key, fact);
+                }
+            }
+        }
+        // Fill the regular table with unanchored rows first; assign the remaining
+        // slots by target key regardless of the Store's ObjectID sort order.
+        for (key, fact) in anchored {
+            registry.insert_anchored_revocation(key, fact);
         }
         Ok(registry)
     }
