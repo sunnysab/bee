@@ -635,7 +635,6 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
     report = {
         'scope': 'local owned kernel TCP component, not physical/native acceptance',
         'status': 'FAIL',
-        'public_deployment_allowed': False,
         'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
         'base_driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'cases': {},

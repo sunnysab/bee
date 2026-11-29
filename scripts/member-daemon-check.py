@@ -422,8 +422,7 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
             control(0, {'op': 'config_status'}, 'config_status')
             clean_exit(a, 0, 'stop')
             cases['managed_config_status_and_shutdown'] = True
-            print(json.dumps({'status': 'PASS_OWNED_DAEMON', 'cases': cases,
-                              'public_deployment_allowed': False}), flush=True)
+            print(json.dumps({'status': 'PASS_OWNED_DAEMON', 'cases': cases}), flush=True)
         except Exception:
             for logfile in work.glob("member-*.stderr.log"):
                 detail = logfile.read_text()[:2048]

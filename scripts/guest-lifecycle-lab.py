@@ -136,7 +136,7 @@ def scenario(ctx):
     public, actors = ctx['public'], ctx['actors']
     cases = report['cases']
     report.update(component='guest', acceptance='NOT_COMPLETE', native=False,
-                  public_deployment_allowed=False, unsupported_cases=UNSUPPORTED)
+                  unsupported_cases=UNSUPPORTED)
     script = str(Path(__file__).resolve())
     member = public['members'][1]
     state = work / 'state-1' / 'service' / 'm6.state'
@@ -615,15 +615,14 @@ def main():
         return 0
     if not args.execute:
         print(json.dumps({'status': 'NOT_EXECUTED', 'acceptance': 'NOT_COMPLETE',
-                          'native': False, 'public_deployment_allowed': False,
-                          'unsupported_cases': UNSUPPORTED}))
+                          'native': False, 'unsupported_cases': UNSUPPORTED}))
         return 0
     if not args.binary or not args.output or not args.binary.is_absolute() or not args.output.is_absolute():
         parser.error('--execute requires absolute binary and NEW absolute output')
     result = base.execute(args.binary, args.output, scenario=scenario, configure_member=guest.configure)
     path = args.output / 'result.json'
     report = json.loads(path.read_text())
-    report.update(acceptance='NOT_COMPLETE', native=False, public_deployment_allowed=False,
+    report.update(acceptance='NOT_COMPLETE', native=False,
                   guest_identities_retired=report['work_directory_removed'],
                   unsupported_cases=UNSUPPORTED,
                   driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())

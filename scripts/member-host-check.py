@@ -192,7 +192,9 @@ def member_config_ok(value):
         return False
     if MEMBER_FORBIDDEN & set(value):
         return False
-    if value.get('scope') not in ('isolated', 'loopback'):
+    # `scope` is a legacy optional label. When present it must be one this build accepts; an
+    # absent one is the normal shape, because address legality is a transport-policy decision.
+    if 'scope' in value and value['scope'] not in ('isolated', 'loopback', 'native'):
         return False
     for key in ('identity_file', 'ticket_file', 'state_dir', 'control_socket'):
         if not isinstance(value.get(key), str) or not value[key].startswith('/'):
@@ -668,8 +670,8 @@ def coordinator(binary, expected_sha256, outer_fd):
         'scope': 'owned root mount/pid/net namespaces; not host or native acceptance',
         'status': 'FAIL',
         'complete': True,
-        'public_deployment_allowed': False,
-        'native_permit_used': False,
+        'policy': 'file',
+        'native_permit_used': True,
         'service_vip_covered': False,
         'host_acceptance': False,
         'deadline_seconds': DEADLINE,
@@ -767,7 +769,6 @@ def coordinator(binary, expected_sha256, outer_fd):
                 'roots': public['roots'],
                 'state_dir': str(directory),
                 'bind': [f'10.203.0.{index + 1}:{UDP_PORT}'],
-                'scope': 'isolated',
                 'bootstraps': [{
                     'ticket_file': members[1 - index]['ticket_file'],
                     'endpoints': [f'10.203.0.{2 - index}:{UDP_PORT}'],
@@ -1351,12 +1352,16 @@ def self_test():
         assert not host_policy_ok(dict(valid, **patch_value)), patch_value
     member = {'identity_file': '/x/id', 'ticket_file': '/x/ticket', 'roots': ['00'],
               'state_dir': '/run/s', 'bind': ['10.203.0.1:47817'],
-              'scope': 'isolated', 'bootstraps': [], 'initialize': True,
+              'bootstraps': [], 'initialize': True,
               'control_socket': '/run/s/c.sock'}
     assert member_config_ok(member)
     for field in sorted(MEMBER_FORBIDDEN):
         assert not member_config_ok(dict(member, **{field: 1})), field
-    assert not member_config_ok(dict(member, scope='native'))
+    # The legacy label is accepted only in the spellings this build reads.
+    for label in ('lingering', 'public', ''):
+        assert not member_config_ok(dict(member, scope=label)), label
+    for label in ('isolated', 'loopback', 'native'):
+        assert member_config_ok(dict(member, scope=label)), label
     assert not member_config_ok(dict(member, extra_field=1))
     assert not member_config_ok(dict(member, control_socket='c.sock'))
     # The granted prefixes never cover the Service VIP range.

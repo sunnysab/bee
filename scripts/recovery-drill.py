@@ -808,7 +808,8 @@ def case_child(job_path):
                            'tun_absent_while_keeper_live': True, 'keeper_exit': 0})
         else:
             ready = member.wait('ready')
-            require(ready['public_deployment_allowed'] is False, 'PUBLIC_FLAG_UNEXPECTED')
+            # A run without a policy file must report the production direct policy.
+            require(ready['policy'] == 'direct', 'TRANSPORT_POLICY_UNEXPECTED')
             status = head_status(member, job['head']['head'])
             require(status == job['head'], 'RESTORED_HEAD_OR_DIGEST_MISMATCH')
             result.update({'ready': True, 'head': status,
@@ -864,7 +865,6 @@ def execute(args):
     runner = Runner(private, end, cleanup_end)
     report = {
         'status': 'BLOCKED', 'scope': 'owned offline local loading and rejection drill; not repair',
-        'public_deployment_allowed': False, 'public_relay_allowed': False,
         'native_acceptance': False, 'physical_acceptance': False,
         'production_acceptance': False, 'safe_rejoin_proven': False,
         'credentials_backed_up': False, 'exhaustive_resource_audit': False,
@@ -909,7 +909,7 @@ def execute(args):
         make_directory(private / 'cases')
         heads = {}
         member, keeper, info = start_member(runner, args.binary, private, plan, True, 'initial')
-        require(member.wait('ready')['public_deployment_allowed'] is False, 'PUBLIC_FLAG_UNEXPECTED')
+        require(member.wait('ready')['policy'] == 'direct', 'TRANSPORT_POLICY_UNEXPECTED')
         for head, command in enumerate(plan['configure'], start=1):
             member.command(command, 'config_queued')
             # A queued receipt is not a commit; dependent proposals need the prior durable view.

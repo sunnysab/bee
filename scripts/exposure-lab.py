@@ -677,7 +677,6 @@ def run(ctx):
     report['external_client_scope'] = (
         'host-netns ordinary TCP; opaque samples and backend-authenticated mTLS'
     )
-    report['public_deployment_allowed'] = False
 
 
 def self_test():

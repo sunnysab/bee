@@ -712,7 +712,6 @@ def execute(args):
     report = {
         'status': 'BLOCKED', 'scope': 'B owned loopback recovery and fresh-identity rejoin',
         'experiment_executed': False, 'safe_rejoin_proven': False,
-        'public_deployment_allowed': False, 'public_relay_allowed': False,
         'native_acceptance': False, 'tun_tested': False, 'data_delivery_tested': False,
         'physical_acceptance': False, 'production_acceptance': False,
         'exhaustive_resource_audit': False, 'cases': {},
@@ -921,7 +920,7 @@ def execute(args):
     # Detailed metadata and every libtest/raw line remain under the protected run.
     print(json.dumps({'status': report['status'], 'result': str(private.parent / 'result.json'),
                       'experiment_executed': report['experiment_executed'],
-                      'safe_rejoin_proven': False, 'public_deployment_allowed': False}))
+                      'safe_rejoin_proven': False}))
     deadline(cleanup)
     signal.setitimer(signal.ITIMER_REAL, 0)
     return 0 if report['status'] == 'SCOPED_REJOIN_RECOVERY_PASS' else 1
@@ -1202,8 +1201,7 @@ def selfcheck():
     tests.extend(A.reliability_selfchecks())
     print(json.dumps({'status': 'OFFLINE_SELFCHECK_PASS', 'tests': tests,
                       'experiment_executed': False, 'safe_rejoin_proven': False,
-                      'public_deployment_allowed': False, 'native_acceptance': False,
-                      'tun_tested': False}))
+                      'native_acceptance': False, 'tun_tested': False}))
     return 0
 
 

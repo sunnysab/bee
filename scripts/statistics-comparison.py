@@ -62,7 +62,7 @@ def main():
             results.append(result)
             print(json.dumps(result), flush=True)
         assert requests and all(item['content_type'] == 'application/x-protobuf' for item in requests)
-        report = {'scope': 'single_host_loopback_not_physical_network', 'rounds_per_mode': 1, 'same_feature_enabled_binary': True, 'collector_is_outside_measured_rust_process': True, 'results': results, 'collector_requests': requests, 'public_deployment_allowed': False}
+        report = {'scope': 'single_host_loopback_not_physical_network', 'rounds_per_mode': 1, 'same_feature_enabled_binary': True, 'collector_is_outside_measured_rust_process': True, 'results': results, 'collector_requests': requests}
         (args.output / 'comparison.json').write_text(json.dumps(report, indent=2) + '\n')
     finally:
         server.shutdown()

@@ -634,7 +634,6 @@ def execute(binary, output):
         'namespace': namespace,
         'counter_scope': 'source Node + peer + epoch, across all Path labels',
         'base_status_semantics': 'legacy hook label only; Exposure remains disabled',
-        'public_deployment_allowed': False,
         'physical_network_claimed': False,
         'aggregate_claimed': False,
         'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),

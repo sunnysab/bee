@@ -135,8 +135,7 @@ def peer(config_path, anchor):
 def inner(binary, digest, anchor):
     report = {'scope': 'owner-authorized original host netns beehost0 Node-IP only',
               'status': 'FAIL', 'complete': False, 'host_acceptance': False,
-              'native_permit_used': False, 'public_deployment_allowed': False,
-              'controlled_public_relay_test_allowed': False, 'service_vip_covered': False,
+              'native_permit_used': False, 'service_vip_covered': False,
               'deadline_seconds': DEADLINE, 'binary_sha256': digest,
               'script_sha256': h.file_sha256(HERE), 'cases': {}, 'cleanup': []}
     actors, extras = [], []

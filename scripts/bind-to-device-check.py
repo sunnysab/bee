@@ -335,8 +335,7 @@ def parent(args):
               'host_before': before, 'host_after': after,
               'host_unchanged': unchanged, 'host_comparison': comparison,
               'cleanup_confirmed': cleanup,
-              'coordinator_pid': process.pid, 'public_deployment_allowed': False,
-              'sdk_executed': False}
+              'coordinator_pid': process.pid, 'sdk_executed': False}
     with out.open('x') as stream:
         stream.write(json.dumps(result, indent=2) + '\n')
     emit({key: result[key] for key in ['status', 'returncode', 'host_unchanged',

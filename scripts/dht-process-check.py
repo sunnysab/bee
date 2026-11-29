@@ -546,7 +546,6 @@ def inner(binary, router, out_dir, outer_netns_fd):
         'scope': 'owned user+network namespace with one loopback underlay for two '
                  'member-daemon processes; the DHT router is a local fixture; not a physical '
                  'dual-host deployment and not the public internet',
-        'public_deployment_allowed': False,
         'namespace': {
             'uid_map': Path('/proc/self/uid_map').read_text().split(),
             'netns_inode': current_inode,

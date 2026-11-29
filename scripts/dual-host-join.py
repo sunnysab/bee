@@ -426,7 +426,7 @@ def dataplane(plane, label, public):
         'node_ipv4': [plane.addresses(0)[0], plane.addresses(1)[0]],
         'node_ipv6': [plane.addresses(0)[1], plane.addresses(1)[1]],
         'tun': [plane.readies[0]['tun'], plane.readies[1]['tun']],
-        'public_deployment_allowed': plane.readies[0]['public_deployment_allowed'],
+        'policy': [plane.readies[0].get('policy'), plane.readies[1].get('policy')],
         'state_files': {str(index): [
             name for name in ('member.sequence', 'member.sequence.auth', 'service/m6.state')
             if (Path(plane.configs[index]['state_dir']) / name).is_file()]
@@ -651,7 +651,7 @@ def inner(binary, out_dir, outer_netns_fd):
     WORK = Path(tempfile.mkdtemp(prefix='bee-dh-', dir=os.environ['TMPDIR']))
     os.chmod(WORK, 0o700)
     report = {'scope': 'owned user+network namespace, loopback underlay；不是物理双机',
-              'work_dir': str(WORK), 'public_deployment_allowed': False, 'cases': CASES}
+              'work_dir': str(WORK), 'cases': CASES}
     status = 'FAIL'
     try:
         plane, public = fixture_plane()
