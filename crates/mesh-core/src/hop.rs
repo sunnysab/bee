@@ -3,6 +3,7 @@ use crate::replay::Replay;
 use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
+use mesh_wire::{HOP_TAG_LEN, MIN_LEN};
 use sha2::Sha256;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -85,7 +86,7 @@ impl HopKey {
 
     fn frame_mac(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<HmacSha256> {
         mesh_wire::DataHeader::decode(frame)?;
-        if frame.len() > u16::MAX as usize - 16 || path == [0; 16] || generation == 0 {
+        if frame.len() > u16::MAX as usize - HOP_TAG_LEN || path == [0; 16] || generation == 0 {
             return Err(Error::Invalid("BAD_HOP_CONTEXT"));
         }
         Ok(mac(
@@ -102,17 +103,17 @@ impl HopKey {
     }
 
     /// Authenticates the entire DATA frame, excluding the HopTag itself.
-    pub fn tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; 16]> {
+    pub fn tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
         let bytes = self
             .frame_mac(path, generation, frame)?
             .finalize()
             .into_bytes();
-        Ok(bytes[..16].try_into().expect("fixed size"))
+        Ok(bytes[..HOP_TAG_LEN].try_into().expect("fixed size"))
     }
 
     /// Uses the MAC implementation's constant-time, left-truncated verification.
     pub fn verify(&self, path: PathId, generation: u32, frame: &[u8], tag: &[u8]) -> Result<()> {
-        if tag.len() != 16 {
+        if tag.len() != HOP_TAG_LEN {
             return Err(Error::Invalid("BAD_HOP_TAG_LENGTH"));
         }
         self.frame_mac(path, generation, frame)?
@@ -168,11 +169,11 @@ impl IngressAuth {
     /// The caller must separately prove source reachability before normal DATA acceptance.
     pub fn preview(&self, wire: &[u8]) -> Result<usize> {
         // 12B header + 16B E2E tag + 16B HopTag is the smallest HOP_AUTH frame.
-        if !(44..=u16::MAX as usize).contains(&wire.len()) {
+        if !((MIN_LEN + HOP_TAG_LEN)..=u16::MAX as usize).contains(&wire.len()) {
             return Err(Error::Invalid("BAD_HOP_FRAME_LENGTH"));
         }
-        // The trailing 16B HopTag belongs to this hop; everything before it is the DataFrame.
-        let (frame, tag) = wire.split_at(wire.len() - 16);
+        // The trailing HopTag belongs to this hop; everything before it is the DataFrame.
+        let (frame, tag) = wire.split_at(wire.len() - HOP_TAG_LEN);
         // Decode rejects a wrong DATA prefix and TTL=0; the Label must be this binding's.
         let header = mesh_wire::DataHeader::decode(frame)?;
         if header.label != self.label {

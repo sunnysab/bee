@@ -3,10 +3,13 @@
 //! Only the message-specific Payload of the v0.2 addendum (§3–§5) is handled
 //! here: no `MCTL` envelope, no signature, no cookie and no runtime state. Every
 //! payload ends with `ExtensionsLen:u16_be` followed by its TLV bytes, even when
-//! there are none. UDP's 989-byte payload budget is enforced by the Envelope
-//! assembler before it writes length fields; this codec supports stream payloads. This is not a frozen wire version.
+//! there are none. UDP's payload budget is enforced by the Envelope assembler
+//! before it writes length fields; this codec supports stream payloads. This is not a frozen wire version.
 
-pub const TCP_PAYLOAD_MAX: usize = 65_324;
+use crate::envelope::{STREAM_PAYLOAD_MAX, UDP_PAYLOAD_MAX};
+use crate::{DATA_FRAME_MAX, DATA_FRAME_MIN};
+
+pub const TCP_PAYLOAD_MAX: usize = STREAM_PAYLOAD_MAX;
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
 /// A relayed Punch request that commits the sender's last already charged repeat probe.
@@ -17,7 +20,11 @@ pub const MAX_EXTENSION_BYTES: usize = 1024;
 pub const REQUEST_ID_TLV: u16 = 0x8001;
 pub const SESSION_MODE_TLV: u16 = 0x8002;
 pub const INGRESS_BINDING_TLV: u16 = 0x8003;
-pub const FRAGMENT_CAPABILITY_TLV: u16 = 0x8004;
+pub const FRAGMENT_CAPABILITY: [u8; 5] = {
+    let budget = (DATA_FRAME_MAX as u16).to_be_bytes();
+    [1, 0xff, 0xff, budget[0], budget[1]]
+};
+const FRAGMENT_CAPABILITY_TLV: u16 = 0x8004;
 pub const FRAME_BUDGET_TLV: u16 = 0x8005;
 pub const AUTONOMY_RECORD_MAX: usize = 800;
 pub const MEMBERSHIP_TICKET_TLV: u16 = 0x8006;
@@ -25,10 +32,10 @@ pub const MEMBERSHIP_TICKET_LEN: usize = 189;
 /// service opaque signed objects; cryptographic and role checks belong to the receiver.
 pub const SERVICE_OBJECT_MIN: usize = 176;
 pub const SERVICE_OBJECT_MAX: usize = 800;
-pub const SERVICE_PAYLOAD_MAX: usize = 989;
+pub const SERVICE_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX;
 /// Management messages share the UDP CONTROL budget, including both length fields.
-pub const MANAGEMENT_MESSAGE_MAX: usize = 985;
-pub const MANAGEMENT_PAYLOAD_MAX: usize = 989;
+pub const MANAGEMENT_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX;
+pub const MANAGEMENT_MESSAGE_MAX: usize = MANAGEMENT_PAYLOAD_MAX - 4;
 pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
 /// Non-critical E2E `SESSION_READY` TLV announcing Bench capability; value is `[1]`.
 /// Old senders omit it, old receivers ignore it, and a relay forwards the signed
@@ -130,7 +137,7 @@ pub struct Request {
 
 impl Request {
     pub fn validate(&self) -> Result<(), ControlError> {
-        if !(1200..=1472).contains(&self.frame_budget) {
+        if !((DATA_FRAME_MIN as u16)..=(DATA_FRAME_MAX as u16)).contains(&self.frame_budget) {
             return Err(invalid("frame budget"));
         }
         path_nonzero(self.path)?;
@@ -437,8 +444,8 @@ impl Payload {
                 b.push(*control_version);
                 if *fragmentation {
                     tlv.extend(FRAGMENT_CAPABILITY_TLV.to_be_bytes());
-                    tlv.extend(5u16.to_be_bytes());
-                    tlv.extend([1, 0xff, 0xff, 0x05, 0xc0]);
+                    tlv.extend((FRAGMENT_CAPABILITY.len() as u16).to_be_bytes());
+                    tlv.extend(FRAGMENT_CAPABILITY);
                 }
             }
             Self::Candidate { batch, entries } => {
@@ -494,7 +501,7 @@ impl Payload {
                 b.extend(request.lease.to_be_bytes());
                 b.extend(request.policy_hint.to_be_bytes());
                 b.extend(request.generation.to_be_bytes());
-                if request.frame_budget != 1200 {
+                if request.frame_budget != DATA_FRAME_MIN as u16 {
                     tlv.extend(FRAME_BUDGET_TLV.to_be_bytes());
                     tlv.extend(2u16.to_be_bytes());
                     tlv.extend(request.frame_budget.to_be_bytes());
@@ -818,7 +825,7 @@ impl Payload {
                     hops,
                     lease,
                     policy_hint,
-                    frame_budget: 1200,
+                    frame_budget: DATA_FRAME_MIN as u16,
                 })
             }
             0x07 => {
@@ -981,8 +988,12 @@ impl Payload {
                 record,
                 historical_ticket,
             } => {
+                let ticket_len = historical_ticket
+                    .as_ref()
+                    .map_or(0, |_| 4 + MEMBERSHIP_TICKET_LEN);
                 if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&record.len())
                     || !record.starts_with(b"M6R1")
+                    || 4 + record.len() + ticket_len > SERVICE_PAYLOAD_MAX
                 {
                     return Err(invalid("service object length or magic"));
                 }
@@ -1038,8 +1049,8 @@ impl Payload {
                 }
                 for (i, entry) in entries.iter().enumerate() {
                     entry.check()?;
-                    if i > 0 && entries[i - 1].id >= entry.id {
-                        return Err(invalid("candidate ids must strictly increase"));
+                    if entries[..i].iter().any(|previous| previous.id == entry.id) {
+                        return Err(invalid("duplicate candidate id"));
                     }
                 }
             }
@@ -1346,7 +1357,7 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                 present = true;
             }
             (FRAGMENT_CAPABILITY_TLV, Payload::SessionReady { fragmentation, .. }) => {
-                if value != [1, 0xff, 0xff, 0x05, 0xc0] {
+                if value != FRAGMENT_CAPABILITY {
                     return Err(ControlError::Extensions("fragment capability"));
                 }
                 *fragmentation = true;

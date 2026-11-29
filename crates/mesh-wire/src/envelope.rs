@@ -5,6 +5,10 @@ pub const HEADER_LEN: usize = 25;
 pub const BODY_MIN: usize = 186;
 pub const UDP_MAX: usize = 1200;
 pub const STREAM_MAX: usize = u16::MAX as usize;
+/// Fixed CONTROL envelope bytes around the variable payload.
+pub const CONTROL_OVERHEAD: usize = HEADER_LEN + BODY_MIN;
+pub const UDP_PAYLOAD_MAX: usize = UDP_MAX - CONTROL_OVERHEAD;
+pub const STREAM_PAYLOAD_MAX: usize = STREAM_MAX - CONTROL_OVERHEAD;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -48,7 +52,7 @@ pub struct SignedFrame<'a> {
 impl<'a> SignedFrame<'a> {
     /// `limit` is a local transport policy, never a value read from the peer.
     pub fn decode(frame: &'a [u8], limit: usize) -> Result<Self, WireError> {
-        if frame.len() < HEADER_LEN + BODY_MIN {
+        if frame.len() < CONTROL_OVERHEAD {
             return Err(WireError::Short);
         }
         if frame.len() > limit.min(STREAM_MAX) {
@@ -162,6 +166,46 @@ mod tests {
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
         frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(0);
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_err());
+    }
+
+    #[test]
+    fn payload_budgets_match_whole_frame_limits() {
+        assert_eq!(CONTROL_OVERHEAD, 211);
+        assert_eq!(UDP_PAYLOAD_MAX, 989);
+        assert_eq!(STREAM_PAYLOAD_MAX, 65_324);
+        for payload in [UDP_PAYLOAD_MAX, UDP_PAYLOAD_MAX + 1, STREAM_PAYLOAD_MAX] {
+            let mut frame = Header {
+                message_type: 15,
+                hop_limit: 8,
+                body_len: (BODY_MIN + payload) as u16,
+                message_id: [1; 16],
+            }
+            .encode()
+            .unwrap()
+            .to_vec();
+            frame.resize(CONTROL_OVERHEAD + payload, 0);
+            frame[HEADER_LEN + 64] = 1;
+            frame[HEADER_LEN + 120..HEADER_LEN + 122]
+                .copy_from_slice(&(payload as u16).to_be_bytes());
+            assert_eq!(
+                SignedFrame::decode(&frame, UDP_MAX).is_ok(),
+                payload == UDP_PAYLOAD_MAX
+            );
+            assert_eq!(
+                SignedFrame::decode(&frame, STREAM_MAX)
+                    .unwrap()
+                    .payload
+                    .len(),
+                payload
+            );
+            if frame.len() == STREAM_MAX {
+                frame.push(0);
+                assert!(matches!(
+                    SignedFrame::decode(&frame, usize::MAX),
+                    Err(WireError::TooLong)
+                ));
+            }
+        }
     }
 
     #[test]

@@ -6,15 +6,12 @@ use crate::session::validate_ip;
 use crate::transport::TransportKind;
 use crate::{Error, Result};
 use mesh_wire::fragment::{self, FragmentHeader};
-use mesh_wire::{DATA_PREFIX as WHOLE_PREFIX, HEADER_LEN as DATA_HEADER_LEN, TAG_LEN};
+use mesh_wire::{
+    DATA_FRAME_MAX, DATA_FRAME_MIN, DATA_PREFIX as WHOLE_PREFIX, HEADER_LEN as DATA_HEADER_LEN,
+    HOP_TAG_LEN, TAG_LEN,
+};
 use std::net::SocketAddr;
 
-/// Per-hop HopTag appended by the relaying layer.
-const HOP_TAG_LEN: usize = 16;
-/// Unproven links and paths use this budget; it is the floor for every path.
-const MIN_BUDGET: usize = 1200;
-/// Local absolute DATA ceiling (IPv4 MTU 1500 basic UDP payload).
-const MAX_BUDGET: usize = 1472;
 const IPV4_UDP_OVERHEAD: usize = 28;
 const IPV6_UDP_OVERHEAD: usize = 48;
 
@@ -28,8 +25,8 @@ pub fn udp_budget(mtu: usize, ipv6: bool) -> Result<usize> {
     } else {
         IPV4_UDP_OVERHEAD
     };
-    let budget = mtu.saturating_sub(overhead).min(MAX_BUDGET);
-    if budget < MIN_BUDGET {
+    let budget = mtu.saturating_sub(overhead).min(DATA_FRAME_MAX);
+    if budget < DATA_FRAME_MIN {
         return Err(Error::Invalid("MTU_TOO_SMALL"));
     }
     Ok(budget)
@@ -56,12 +53,12 @@ pub fn frame_budget(
     }
     match (kind, mtu) {
         (TransportKind::Udp4 | TransportKind::Udp6, Some(mtu)) => udp_budget(mtu, ipv6),
-        (TransportKind::Udp4 | TransportKind::Udp6, None) => Ok(MIN_BUDGET),
+        (TransportKind::Udp4 | TransportKind::Udp6, None) => Ok(DATA_FRAME_MIN),
         // A declared link below the floor is refused instead of pretended usable.
-        (TransportKind::Tcp4 | TransportKind::Tcp6, Some(mtu)) if mtu < MIN_BUDGET => {
+        (TransportKind::Tcp4 | TransportKind::Tcp6, Some(mtu)) if mtu < DATA_FRAME_MIN => {
             Err(Error::Invalid("MTU_TOO_SMALL"))
         }
-        (TransportKind::Tcp4 | TransportKind::Tcp6, _) => Ok(MAX_BUDGET),
+        (TransportKind::Tcp4 | TransportKind::Tcp6, _) => Ok(DATA_FRAME_MAX),
     }
 }
 
@@ -80,17 +77,17 @@ pub fn packetize(
     if packet.len() > fragment::MAX_PACKET_LEN {
         return Err(Error::Invalid("IP_TOO_LONG"));
     }
-    if !(MIN_BUDGET..=MAX_BUDGET).contains(&frame_budget) {
+    if !(DATA_FRAME_MIN..=DATA_FRAME_MAX).contains(&frame_budget) {
         return Err(Error::Invalid("BAD_FRAME_BUDGET"));
     }
     let overhead = DATA_HEADER_LEN + TAG_LEN + if hop_auth { HOP_TAG_LEN } else { 0 };
     if packet.len() + overhead <= frame_budget {
         return Ok(vec![(WHOLE_PREFIX, packet.to_vec())]);
     }
-    // The 1200B floor keeps this at 1144 or more, so it can never be zero.
+    // The DATA frame floor keeps this at 1144 or more, so it can never be zero.
     let chunk_max = frame_budget - overhead - fragment::HEADER_LEN;
     let count = packet.len().div_ceil(chunk_max);
-    // Unreachable below the 1200B budget floor and the 65535B packet cap; a hard bound.
+    // Unreachable below the DATA frame floor and the 65535B packet cap; a hard bound.
     if count > fragment::MAX_FRAGMENTS {
         return Err(Error::Invalid("TOO_MANY_FRAGMENTS"));
     }

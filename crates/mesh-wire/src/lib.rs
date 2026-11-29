@@ -9,7 +9,13 @@ pub mod stun;
 
 pub const HEADER_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
+/// Per-hop HopAuth tag appended after the end-to-end DATA frame and its AEAD tag.
+pub const HOP_TAG_LEN: usize = 16;
 pub const MIN_LEN: usize = HEADER_LEN + TAG_LEN;
+/// Smallest DATA frame budget used by unproven links and paths.
+pub const DATA_FRAME_MIN: usize = 1200;
+/// Largest DATA frame budget accepted on a verified path.
+pub const DATA_FRAME_MAX: usize = 1472;
 pub const DATA_PREFIX: u8 = 0x11;
 
 #[derive(Debug, PartialEq, Eq)]
