@@ -545,7 +545,7 @@ fn invalid_and_overcommitted_memory_configuration_is_rejected() {
     );
     assert!(
         Limits {
-            global: Rate {
+            retries: Rate {
                 burst: 0,
                 per_second: 1
             },
@@ -893,7 +893,7 @@ fn valid_cookie_bad_signature_flood_has_bounded_work_and_no_state() {
         ),
         (0, 0)
     );
-    assert_eq!(node.admission.entries(), (1, 1));
+    assert_eq!(node.admission.entries(), (0, 0));
     empty(&node);
     no_reply(&socket);
 }

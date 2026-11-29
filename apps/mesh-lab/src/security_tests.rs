@@ -480,6 +480,60 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
 }
 
 #[test]
+fn shared_outer_ip_does_not_limit_established_data() {
+    let mut nodes = experiment::setup_hop(3, &[(0, 2), (1, 2)], false).unwrap();
+    let mut paths = Vec::new();
+    for source in 0..2 {
+        experiment::session(&mut nodes, source, 2, 0).unwrap();
+        paths.push(experiment::path(&mut nodes, &[source, 2], 0).unwrap());
+    }
+    let packet = experiment::ipv4(&[7; 1050]);
+    let retry_entries = nodes[2].admission.entries();
+    let sources = [
+        nodes[0].addresses().unwrap()[0],
+        nodes[1].addresses().unwrap()[0],
+    ];
+    assert_eq!(sources[0].ip(), sources[1].ip());
+    for n in 0..4600 {
+        let source = n % 2;
+        nodes[source]
+            .send_ip(paths[source], &packet, 8, None, 40)
+            .unwrap();
+        nodes[2].poll(WALL, 40).unwrap();
+        assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+    }
+    assert_eq!(nodes[2].admission.entries(), retry_entries);
+}
+
+#[test]
+fn rebind_bad_macs_do_not_allocate_or_starve_a_valid_candidate() {
+    let mut lab = lab(0).unwrap();
+    let mut frame = capture(&mut lab, 40).unwrap();
+    let moved = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = moved.local_addr().unwrap();
+    let relay = &mut lab.nodes[1];
+    let entries = relay.admission.entries();
+    let mut bad = forge(6, &frame);
+    for _ in 0..1500 {
+        assert!(matches!(
+            relay.datagram(address, &mut bad, WALL, 40, true),
+            Err(Error::Invalid("BAD_HOP_MAC"))
+        ));
+    }
+    assert_eq!(relay.admission.entries(), entries);
+    assert!(relay.label_rates.is_empty());
+    assert!(relay.rebind_tuples.is_empty());
+    assert!(matches!(
+        relay.datagram(address, &mut frame, WALL, 40, true),
+        Err(Error::Invalid("UNKNOWN_ENDPOINT"))
+    ));
+    assert_eq!(relay.rebind_tuples.len(), 1);
+    relay.rebind_gc(5040);
+    assert!(relay.rebind_tuples.is_empty());
+    assert!(relay.rebind_probes.is_empty());
+}
+
+#[test]
 fn revoked_source_queued_data_is_not_forwarded() {
     let mut lab = lab(0).unwrap();
     drain_inbox(&mut lab.nodes[2]);

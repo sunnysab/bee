@@ -21,7 +21,6 @@ const IP_LEN: usize = 20 + PAYLOAD_LEN;
 const HOP_AUTH_OVERHEAD: usize = 44;
 const DATA_FRAME_MAX: usize = IP_LEN + HOP_AUTH_OVERHEAD;
 const TTL: u8 = 8;
-use crate::{NODE_IO_BUDGET_BYTES as NODE_GLOBAL_BYTES, PEER_IO_BUDGET_BYTES as PEER_BYTES};
 const MARKER: [u8; 8] = *b"M7BASE01";
 const FILLER: u8 = 0x5a;
 
@@ -252,12 +251,12 @@ pub fn run(ipv6: bool) -> Result<Value> {
         ],
         "default_budgets": {
             "source": "mesh-lab default Limits and Node fixed buckets; unchanged",
-            "node_global_io_bytes": {"burst": NODE_GLOBAL_BYTES, "per_second": NODE_GLOBAL_BYTES},
-            "peer_io_bytes_shared_across_families": {"burst": PEER_BYTES, "per_second": PEER_BYTES},
+
+
             "label_packets": {"burst": limits.label.burst, "per_second": limits.label.per_second},
-            "admission_global_packets": {"burst": limits.global.burst, "per_second": limits.global.per_second},
-            "admission_source_packets": {"burst": limits.source.burst, "per_second": limits.source.per_second},
-            "admission_prefix_packets": {"burst": limits.prefix.burst, "per_second": limits.prefix.per_second},
+
+
+
             "inbox_packets": limits.inbox,
             "path_frame_budget_bytes": DATA_FRAME_MAX,
             "note": "shared local admission/label/output budgets may bind before any underlay limit; no bucket was widened",

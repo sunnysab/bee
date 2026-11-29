@@ -950,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn local_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
+    fn control_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
         let mut lab = Lab::dual(2);
         lab.nodes[0]
             .set_path_mode(ScheduleMode::FlowBalance)
@@ -966,10 +966,11 @@ mod tests {
         assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
         let bindings = lab.nodes[0].mesh_flow_bindings();
         let output = std::mem::replace(&mut lab.nodes[0].output, crate::Bucket::new(0, 0));
-        assert!(matches!(
-            lab.nodes[0].send_mesh(peer, flow, &packet, 8, 5000),
-            Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
-        ));
+        lab.nodes[0]
+            .send_mesh(peer, flow, &packet, 8, 5000)
+            .unwrap();
+        lab.pump(5000, 5000);
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
         assert_eq!(lab.nodes[0].mesh_flow_bindings(), bindings);
         assert_eq!(
             lab.nodes[0]

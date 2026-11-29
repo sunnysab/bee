@@ -519,10 +519,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         if fault == 5 {
             *bytes.last_mut().unwrap() ^= 1;
             let node = &mut sites.lab.nodes[victim];
-            let before = (
-                node.neighbors[&peer].input.tokens,
-                node.neighbors[&peer].signatures.tokens,
-            );
+            let before = node.neighbors[&peer].signatures.tokens;
             let checks = node.stats.signature_checks;
             assert!(
                 node.punch_datagram(
@@ -535,13 +532,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
                 .is_err()
             );
             assert_eq!(node.stats.signature_checks, checks + 1);
-            assert_eq!(
-                (
-                    node.neighbors[&peer].input.tokens,
-                    node.neighbors[&peer].signatures.tokens
-                ),
-                before
-            );
+            assert_eq!(node.neighbors[&peer].signatures.tokens, before);
         }
         // An unknown source tuple is not admitted even with the right transaction and signer.
         let socket = if fault == 7 {

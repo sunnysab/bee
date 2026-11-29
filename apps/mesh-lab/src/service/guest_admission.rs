@@ -106,7 +106,6 @@ impl Node {
         if self.service_plane.is_none() {
             return Err(Error::Invalid("SERVICE_NOT_ENABLED"));
         }
-        self.admission.packet(peer.ip(), now, &self.limits)?;
         self.stats.unverified_input_bytes = self
             .stats
             .unverified_input_bytes
@@ -133,7 +132,7 @@ impl Node {
             .cookies
             .verify(self.trust.network, peer, id, &cookie, wall)
         {
-            self.admission.retry(peer.ip(), now)?;
+            self.admission.retry(peer.ip(), now, &self.limits)?;
             let retry = self
                 .cookies
                 .retry(self.trust.network, peer, id, wall)?

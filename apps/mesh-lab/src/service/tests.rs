@@ -2211,7 +2211,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
             .iter()
             .any(|byte| *byte != 0)
     );
-    // Authenticated IP cannot consume the unrelated pre-authentication source-IP budget.
+    // Established DATA does not consume cookie response credits.
     for _ in 0..300 {
         link.send_ip(&mut env, &ctx, &syn, wall, now).unwrap();
         for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
@@ -2225,7 +2225,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     let limits = lab.nodes[1].limits.clone();
     lab.nodes[1]
         .admission
-        .packet("127.0.0.1".parse().unwrap(), now, &limits)
+        .retry("127.0.0.1".parse().unwrap(), now, &limits)
         .unwrap();
     // A blocked rate/queue/TUN cannot commit an incoming FIN or lose its retransmission.
     let mut member_fin = syn.clone();

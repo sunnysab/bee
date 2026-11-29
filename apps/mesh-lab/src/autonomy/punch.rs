@@ -1248,7 +1248,7 @@ impl Node {
         let envelope = Envelope::decode(bytes, &self.trust, wall)?;
         *stage = "neighbor_budget";
         if let Some(n) = self.neighbors.get_mut(&envelope.origin)
-            && (!n.input.take(bytes.len(), now) || !n.signatures.take(1, now))
+            && !n.signatures.take(1, now)
         {
             return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
         }

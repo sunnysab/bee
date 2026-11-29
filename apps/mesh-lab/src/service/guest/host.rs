@@ -114,7 +114,6 @@ pub(crate) struct Host {
     address: SocketAddr,
     clients: Vec<Client>,
     budget: Ledger,
-    data_input: Bucket,
     backpressure_drops: u64,
     rates: BTreeMap<Key, Rate>,
     received: VecDeque<(Key, Vec<u8>)>,
@@ -272,7 +271,6 @@ impl Host {
             address,
             clients: Vec::new(),
             budget,
-            data_input: Bucket::new(4096, 4096),
             backpressure_drops: 0,
             rates: BTreeMap::new(),
             received: VecDeque::new(),
@@ -439,16 +437,12 @@ impl Host {
         };
         match classify(frame) {
             FrameKind::Control => {
-                node.admission.packet(client.peer.ip(), now, &node.limits)?;
                 control_budget(node, frame, now)?;
                 active
                     .link
                     .handle_control(&mut env(node), &active.context, frame, wall, now)?;
             }
             FrameKind::Data => {
-                if !self.data_input.take(1, now) {
-                    return Ok(());
-                }
                 active
                     .link
                     .handle_data(&mut env(node), &active.context, frame, wall, now)?;

@@ -105,10 +105,9 @@ pub(crate) const MAX_BIND_ADDRESSES: usize = 2;
 pub(crate) const MAX_NEIGHBOR_ENDPOINTS: usize = 2;
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
-/// Shared Node byte-bucket burst and refill bytes per second.
-pub const NODE_IO_BUDGET_BYTES: u64 = 4 << 20;
-/// Shared Peer byte-bucket burst and refill bytes per second, across both families.
-pub const PEER_IO_BUDGET_BYTES: u64 = 1 << 20;
+// Output credits cover control-plane work only, never established DATA.
+const NODE_CONTROL_OUTPUT_BYTES: u64 = 4 << 20;
+const PEER_CONTROL_OUTPUT_BYTES: u64 = 1 << 20;
 /// Local challenge deadline; a candidate that is not confirmed inside it is dropped.
 const REBIND_CHALLENGE_TTL_MS: u64 = 5_000;
 /// Bound on destinations that are temporarily addressable for one charged probe.
@@ -230,7 +229,6 @@ struct Neighbor {
     endpoints: BTreeMap<SocketAddr, u64>,
     validated: BTreeMap<(usize, SocketAddr), u64>,
     dynamic: bool,
-    input: Bucket,
     output: Bucket,
     signatures: Bucket,
 }
@@ -530,7 +528,6 @@ pub struct Node {
     inbox: VecDeque<Received>,
     last_probe: u64,
     last_maintenance: Option<u64>,
-    input: Bucket,
     output: Bucket,
     policy: RelayPolicy,
     pub stats: Stats,
@@ -751,8 +748,8 @@ impl Node {
             inbox: VecDeque::new(),
             last_probe: 0,
             last_maintenance: None,
-            input: Bucket::new(NODE_IO_BUDGET_BYTES, NODE_IO_BUDGET_BYTES),
-            output: Bucket::new(NODE_IO_BUDGET_BYTES, NODE_IO_BUDGET_BYTES),
+
+            output: Bucket::new(NODE_CONTROL_OUTPUT_BYTES, NODE_CONTROL_OUTPUT_BYTES),
             policy: RelayPolicy {
                 allow_relay,
                 live_neighbors: BTreeSet::new(),
@@ -953,8 +950,8 @@ impl Node {
                     validated: BTreeMap::new(),
                     endpoints: BTreeMap::new(),
                     dynamic: true,
-                    input: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
-                    output: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
+
+                    output: Bucket::new(PEER_CONTROL_OUTPUT_BYTES, PEER_CONTROL_OUTPUT_BYTES),
                     signatures: Bucket::new(
                         self.limits.neighbor.burst,
                         self.limits.neighbor.per_second,
@@ -1070,8 +1067,8 @@ impl Node {
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
                 validated: BTreeMap::new(),
                 dynamic: false,
-                input: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
-                output: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
+
+                output: Bucket::new(PEER_CONTROL_OUTPUT_BYTES, PEER_CONTROL_OUTPUT_BYTES),
                 signatures: Bucket::new(
                     self.limits.neighbor.burst,
                     self.limits.neighbor.per_second,
@@ -1298,7 +1295,22 @@ impl Node {
         {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
-        // Only a known Label reaches the per-Label budget, then the read-only MAC precheck.
+        let ingress =
+            self.paths
+                .labels
+                .preview_candidate_ms(self.trust.network, bytes, now, &self.policy)?;
+        if ingress.peer != peer || label_epoch.is_some_and(|epoch| epoch != ingress.hop_epoch) {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
+        self.check_data_access(
+            ingress.path,
+            peer,
+            self.paths.labels.get(label)?.action,
+            now,
+        )?;
+        if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
         if !self.label_rates.contains_key(&label) && self.label_rates.len() >= self.limits.labels {
             return Err(Error::Invalid("LABEL_RATE_RESOURCE_LIMITED"));
         }
@@ -1311,31 +1323,13 @@ impl Node {
         {
             return Err(Error::Invalid("LABEL_RATE_LIMITED"));
         }
-        let ingress = self.paths.labels.preview_candidate(
-            self.trust.network,
-            bytes,
-            now / 1000,
-            &self.policy,
-        )?;
-        if ingress.peer != peer || label_epoch.is_some_and(|epoch| epoch != ingress.hop_epoch) {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
-        }
-        // A tuple that already belongs to another Peer is never re-claimed.
-        if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
-        }
-        if let Some(neighbor) = self.neighbors.get_mut(&peer)
-            && !neighbor.input.take(bytes.len(), now)
-        {
-            return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
-        }
         let socket = socket_index as u32;
         // Expired descriptors must be reaped before the lookup, otherwise the first packet of a
         // batch would still be credited to a candidate whose challenge deadline has already passed.
         self.rebind_gc(now);
-        let existing = self
-            .rebindings
-            .by_tuple(self.trust.network, peer, socket, local, address);
+        let existing =
+            self.rebindings
+                .by_tuple_at(self.trust.network, peer, socket, local, address, now);
         // Capacity is a pure precheck: a full table must not grow a candidate or an endpoint
         // placeholder, and a later insert cannot leave an orphan candidate behind.
         if existing.is_none() && !self.endpoint_capacity(peer, address) {
@@ -1446,7 +1440,8 @@ impl Node {
         self.rebind_credit_allows(transport, len, now)?;
         // Credit is available: charge the hierarchical retry budget, then the candidate's 3x
         // credit, and only then pay for the signature.
-        self.admission.retry(challenge.remote_addr.ip(), now)?;
+        self.admission
+            .retry(challenge.remote_addr.ip(), now, &self.limits)?;
         self.rebindings.reserve_probe(transport, len, now)?;
         // Reserved against the exact signed length, so the 3x bound is charged real wire bytes.
         let bytes = self.signer.encode(
@@ -1600,12 +1595,13 @@ impl Node {
             .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
         let pending = self
             .rebindings
-            .by_tuple(
+            .by_tuple_at(
                 self.trust.network,
                 known,
                 socket_index as u32,
                 local,
                 address,
+                now,
             )
             .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
         let expected = pending.challenge;
@@ -1649,12 +1645,13 @@ impl Node {
         else {
             return;
         };
-        let Some(pending) = self.rebindings.by_tuple(
+        let Some(pending) = self.rebindings.by_tuple_at(
             self.trust.network,
             ingress,
             endpoint.socket as u32,
             local,
             endpoint.address,
+            now,
         ) else {
             return;
         };
@@ -1945,9 +1942,11 @@ impl Node {
             .neighbors
             .get_mut(&next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        if !peer.endpoints.contains_key(&address)
-            || !peer.output.take(bytes.len(), now)
-            || !self.output.take(bytes.len(), now)
+        if !peer.endpoints.contains_key(&address) {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
+        if classify(bytes) != FrameKind::Data
+            && (!peer.output.take(bytes.len(), now) || !self.output.take(bytes.len(), now))
         {
             return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
         }
@@ -3667,6 +3666,7 @@ impl Node {
         let (require_hop_auth, transport) = context;
         let udp_arrival = matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;
+        let kind = classify(bytes);
         let arrival = Endpoint {
             address,
             socket: socket_index,
@@ -3713,7 +3713,7 @@ impl Node {
                 .unverified_input_bytes
                 .saturating_add(bytes.len() as u64);
         }
-        let limit = if classify(bytes) == FrameKind::Data {
+        let limit = if kind == FrameKind::Data {
             if let Some(peer) = known {
                 self.egress_budget(peer, arrival)?
             } else {
@@ -3757,31 +3757,43 @@ impl Node {
         if !self.scope.permits_address(address.ip()) {
             return Err(Error::Invalid("SCOPE_ENDPOINT_DENIED"));
         }
-        if !self.input.take(bytes.len(), now) {
-            return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
-        }
-        self.admission.packet(address.ip(), now, &self.limits)?;
         // A strict pending match is the only frame STUN may take. Everything else keeps its
         // existing Cookie, DATA and Control path, including unknown tuples.
         if let Some(result) = self.stun_at(socket_index, address, bytes, now) {
             return result;
         }
+        match kind {
+            FrameKind::Unknown | FrameKind::Stun => {
+                return Err(Error::Invalid(if known.is_none() {
+                    "UNKNOWN_ENDPOINT"
+                } else {
+                    "BAD_TYPE"
+                }));
+            }
+            FrameKind::Data => {
+                mesh_wire::hop_fields(bytes)?;
+            }
+            _ => {}
+        }
         #[cfg(target_os = "linux")]
-        if udp_arrival && let Some(result) = self.punch_datagram(arrival, bytes, wall, now) {
+        if udp_arrival
+            && kind == FrameKind::Control
+            && let Some(result) = self.punch_datagram(arrival, bytes, wall, now)
+        {
             return result;
         }
-        if classify(bytes) == FrameKind::Cookie {
+        if kind == FrameKind::Cookie {
             return self.cookie_retry(arrival, bytes, wall, now);
         }
         let mut initial = false;
         let mut solicited = false;
         let mut rebind = false;
         if cookie_admission {
-            if classify(bytes) == FrameKind::Data {
+            if kind == FrameKind::Data {
                 // The only entry that may create a bounded candidate; the frame still drops.
                 return self.rebind_observe(socket_index, address, bytes, wall, now);
             }
-            if classify(bytes) != FrameKind::Control {
+            if kind != FrameKind::Control {
                 return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
             }
             let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
@@ -3839,7 +3851,7 @@ impl Node {
                     }
                     self.rotate_cookies(now)?;
                     if cookie == [0; 16] {
-                        self.admission.retry(address.ip(), now)?;
+                        self.admission.retry(address.ip(), now, &self.limits)?;
                         let retry = self
                             .cookies
                             .retry(self.trust.network, address, id, wall)?
@@ -3892,16 +3904,10 @@ impl Node {
         }
         // Dynamic peers are committed only after signed membership/Noise processing below.
         let peer = known.unwrap_or_default();
-        if classify(bytes) != FrameKind::Data
-            && let Some(neighbor) = self.neighbors.get_mut(&peer)
-            && !neighbor.input.take(bytes.len(), now)
-        {
-            return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
-        }
         if !initial {
             self.trust.member(&peer)?;
         }
-        match classify(bytes) {
+        match kind {
             FrameKind::Data => {
                 if self.neighbors[&peer].endpoints[&address] <= now {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
@@ -3948,24 +3954,10 @@ impl Node {
                     peer,
                     require_hop_auth,
                 };
-                let rate = self.limits.label;
-                let rates = &mut self.label_rates;
-                let action =
-                    self.paths
-                        .labels
-                        .receive_if_ms(ingress, bytes, now, &self.policy, || {
-                            if !rates.contains_key(&label) && rates.len() >= self.limits.labels {
-                                return Err(Error::Invalid("LABEL_RATE_RESOURCE_LIMITED"));
-                            }
-                            if !rates
-                                .entry(label)
-                                .or_insert_with(|| Bucket::new(rate.burst, rate.per_second))
-                                .take(1, now)
-                            {
-                                return Err(Error::Invalid("LABEL_RATE_LIMITED"));
-                            }
-                            Ok(())
-                        })?;
+                let action = self
+                    .paths
+                    .labels
+                    .receive_ms(ingress, bytes, now, &self.policy)?;
                 let via_relay = match &action {
                     Action::Forward { .. } => true,
                     Action::Deliver { peer: origin, .. } => *origin != peer,
@@ -4625,12 +4617,13 @@ impl Node {
                         .get(endpoint.socket)
                         .ok_or(Error::Invalid("NO_SOCKET"))?
                         .local_addr()?;
-                    let pending = self.rebindings.by_tuple(
+                    let pending = self.rebindings.by_tuple_at(
                         self.trust.network,
                         ingress,
                         endpoint.socket as u32,
                         local,
                         address,
+                        now,
                     );
                     let Some(pending) = pending else {
                         self.stats.rebind_rejected += 1;
