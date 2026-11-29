@@ -21,7 +21,7 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 - EndToEnd Session 与 NeighborAuth 分离。双方 READY 确认前不发布可用的 Hop keys；邻接认证不自动授予 DATA、Relay 或管理员权限。
 - Session 原子预留 Counter 区间；AEAD/MAC 成功前不提交 Replay。换密钥走新握手、新 Epoch、新 Path/Label，不原地覆盖旧密钥或重置 Counter。
 - HopAuth 覆盖完整逐跳帧与 network/path/generation/epoch；中继修改 TTL/Label 后重算出站 HopTag，不解密端到端 payload。
-- Cookie 只提供受限可达性证明，不是成员资格。`bind_trusted_lab` 只用于显式 loopback 实验，不能作为公网降级路径。
+- Cookie 只提供受限可达性证明，不是成员资格。`bind_trusted_lab` 只用于显式 loopback 实验，不能作为公网降级路径：它要求每个监听地址都是回环地址，否则在 `Node::bind_policy` 里以 `TRUSTED_LAB_REQUIRES_LOOPBACK` 拒绝。
 
 ## 3. CONTROL 与消息类型
 
@@ -69,7 +69,7 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 - Guest 配置包含身份、独立 pin 的网络与根、业务 namespace 句柄和签名证明包，见[Guest 运行时](guest-runtime.md)。
 - 管理配置使用独立 `ConfigOp` 与治理 seal：完整操作固定 201B，action 至多 256B、操作至多 800B；seal 额外 118B、至多 918B；`0x14` payload 1..985B，整帧不超过 1200B；能力位 `1<<17`。未知版本、kind、flags、非规范排序、重复父、尾随字节、零标识和超限长度全部拒绝。见[管理配置编码](adr/management-config-encoding.md)。
 
-配置和签名字节只表达规则，不构成授权。执行仍需成员、ACL、租约与原生网络许可检查。
+配置和签名字节只表达规则，不构成授权。执行仍需成员、ACL、租约与传输策略检查。
 
 ## 6. 运行限制
 
@@ -89,22 +89,24 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 | Cookie | 42B MCK1；10s 时间片；密钥 60s 轮换，漏两个周期重建 |
 | Cookie Retry | 最多 1024 个来源、256 个前缀（IPv4 /24、IPv6 /64）；默认全局 64 次/秒，每 IP 4 次/秒，每前缀 16 次/秒；回复不超过入站 3 倍 |
 | Punch 轮次与额度 | 见[成员连通性](member-connectivity.md#成员间-udp-打洞协调) |
-| Node 默认状态容量 | 64 邻接、32 个半开握手（每 Peer 4 个）、128 Session、256 待发送控制事务、512 缓存应答、256 业务接收队列项 |
+| Node 默认状态容量 | 64 邻接、32 个半开握手（每 Peer 4 个）、128 Session、256 待发送控制事务、512 缓存应答、256 业务接收队列项、1024 路径／Label |
+| 传输策略上限 | `max_connections` ≤ 4096（默认 64）、`max_bytes_per_second` ≤ 1 GiB/s（默认 64 MiB/s）、`control_objects_per_second` ≤ 4096（默认 1024）；三者都是 `TransportPolicy` 的声明上限，无 permit 时取 `DirectPolicy` 默认值，要改就用 `--policy FILE` 写出 |
 | Node 默认保守内存预算 | 128 MiB 协议状态与临时工作，不是进程 RSS 上限 |
 | Guest 资源 | 见[Guest 运行时](guest-runtime.md) |
 
-运行时限制签名验证、握手工作和控制输出，以及路径、Session、重传、队列与内存占用；这些工作预算不限制已经认证的普通 DATA 吞吐。外层 IP 不再有通用包率桶。Guest 持久额度和当前原生许可仍然有效。
+运行时限制签名验证、握手工作和控制输出，以及路径、Session、重传、队列与内存占用；这些工作预算不限制已经认证的普通 DATA 吞吐。外层 IP 不再有通用包率桶。Guest 持久额度与传输策略上限仍然有效。
 
 ## 7. 安全前置条件
 
-- 默认监听器要求 HopAuth。`bind_trusted_lab` 仅允许 loopback 监听与目标，不接受 wildcard、公网或私网地址。
+- `Node::bind`／`bind_with_limits` 默认 `require_hop_auth = true`，所以默认监听器要求 HopAuth。`bind_trusted_lab` 是唯一关闭它的构造函数，且只接受 loopback 监听与目标，不接受 wildcard、公网或私网地址。
 - 未完成 Noise 身份校验、模式匹配与双方 READY 前，不发布 Hop keys、动态路由、Session 或可用于业务的 Label。
 - Cookie 只证明来源曾可收到挑战，不授予成员资格；资源耗尽时丢弃，不切换到 TrustedLab。
 - 收包顺序为已验证 source tuple、Label/ACL/租约、MAC 与 replay，之后才改 TTL/Label 并重算出站 HopTag。
 - 成员撤销或邻接失效时立即撤销包含该节点的本地路径，不等定时 tick；已释放事务不能靠重复包重新激活。
-- 仅在受控网络中使用。不要用于生产 VPN 或公网 Relay；本实现不提供公网部署或独立互操作保证。
+- 运输策略默认是 `DirectPolicy`：任何单播目标都可配置，只受共享速率上限约束；带 `--policy FILE` 时由那份受保护声明收窄。两种模式都不放宽上面任何一条认证前置。
+- 公网 Relay 可用，但中继者必须持有带 `relay` 的票据；中继只转发带逐跳认证的密文，不能解密端到端业务数据。
 - 两个独立网络之间不提供联邦互联或路由导入。
 
 ## 8. 验证边界
 
-固定向量、属性测试、loopback、自有命名空间与物理网络证据各自成立，不能互相替代。本实现的向量通过只说明格式回归，不是独立互通证明，也不构成部署许可。`public_deployment_allowed=false` 仍然有效。
+固定向量、属性测试、loopback、自有命名空间与物理网络证据各自成立，不能互相替代。本实现的向量通过只说明格式回归，不是与独立实现的互通证明；互通与部署结论要看对应环境下的实测。

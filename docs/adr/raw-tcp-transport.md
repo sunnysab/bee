@@ -22,7 +22,8 @@ Mesh 承载使用纯 TCP 加现有 Noise，不叠加 TLS。既有 SDK Node 不�
 
 - 纯 TCP 本身不提供机密性：只有原本由 Noise 加密的内容获得保密，签名控制面与部分元数据仍然可见，不能声称整条流已加密。
 - TCP 回退仍有队头阻塞和 TCP-over-TCP 的限制；软件层的 tcp_only 选项不等同于内核阻断 UDP。
-- 原生网络部署仍待专项授权，`public_deployment_allowed=false`。
+- 纯 TCP 承载与 UDP 一样受 `TransportPolicy` 约束：默认 `DirectPolicy` 只做单播形状检查并施加共享速率上限，`--policy FILE` 时由受保护声明收窄。
+- 直连（无 permit）的 TCP 承载表也受 `DirectPolicy::limits().max_connections` 约束：超过声明上限的连接以 `TCP_CARRIER_NOT_PERMITTED` 拒绝，tuple 形状不符合单播规则以 `TCP_CARRIER_TUPLE_INVALID` 拒绝。这两个码取代了已删除的 `TCP_LAB_SCOPE_REQUIRED`。
 
 ## 发送预算与断连处置
 

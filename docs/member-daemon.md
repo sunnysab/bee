@@ -14,6 +14,8 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 set -euo pipefail
 cargo build -p bee-cli --locked
 target/debug/bee member-daemon /absolute/device/member.json
+# 用一份受保护的主机策略文件收窄运输权限：
+target/debug/bee member-daemon --policy /absolute/device/host.policy.json /absolute/device/member.json
 ```
 
 它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，正常情况下看到 `ready` 即进入业务循环。stdout 只是日志与观测通道：读端关闭、管道断开或写满都不会让 `member-daemon` 退出，也不影响转发、命令执行和收尾；这类行直接丢弃，不重试，也不会延长或阻塞业务循环（既有的一次有界日志 writer 仍然存在）。`ready` 行本身也可能在这种情况下丢失，所以不要把 stdout 当作就绪或存活依据，判断进程状态与停止服务始终用控制 socket。查询和停止从另一个终端进行：
@@ -27,7 +29,7 @@ target/debug/bee control /absolute/device/control/member.sock '{"op":"stop"}'
 
 `config_status` 要求该成员已启用治理管理面。签名治理、Service、Guest 与 Exposure 命令沿用同一分派和授权检查；控制通道不会把本地同用户身份转换成远端成员权限。一次调用只提交一条 JSON，结果中的 `command_error` 表示命令执行被拒绝，对应的退出码是 3，见[退出码](#退出码)。
 
-带原生网络许可的入口为 `bee member-daemon-native CONFIG PERMIT`，配置 `scope` 必须为 `native`。它只消费既有明确指定的许可，不延长许可；许可到期或关闭后清理并非零退出。没有长期原生网络许可，也没有解除公网限制。
+`--policy FILE` 是给同一条入口的一份受保护主机策略文件（0600、当前 euid 所有、`O_NOFOLLOW` 打开，并核对声明的接口与 namespace）。不给 `--policy` 时使用生产默认的 `DirectPolicy`：任何单播目标都可配置，只受共享速率上限约束。`member-daemon-native` 是历史别名，接受同样的 `[--policy FILE] <config>`，也可以继续用旧的 `<config> <policy>` 位置写法。策略文件只能收窄、不能放宽 Cookie／Noise／READY 与逐跳认证；文件缺失是拒绝，不会静默回退到 `DirectPolicy`。`show`／`stats` 报告当前策略是 `direct` 还是 `file`，主机策略的能力状态是 `absent`／`open`／`closed`。
 
 ## 控制权限与结果
 
@@ -60,7 +62,7 @@ Socket 为 0600，服务端和客户端均检查实际 Unix peer uid；只允许
 
 SIGKILL 无法优雅清理，可能留下 socket。确认原进程已经退出并核对该路径确属本实例后，由操作方删除残留；程序拒绝猜测和自动删除。状态文件按[运行、持久状态与恢复](operations.md)处理，不删除或回退序号和授权 floor。
 
-另外的 `member`、`member-native` 入口仍使用 stdin、1～900 秒期限，并拒绝 `control_socket`。
+另外的 `member` 入口（`member-native` 是它的历史别名）仍使用 stdin、1～900 秒期限，并拒绝 `control_socket`。
 
 ## 通道测速
 
@@ -77,22 +79,20 @@ RTT 是往返时间。每轮最多发送 1 MiB，分批连续发送，批次之�
 
 ## 宿主 TUN 入口
 
-`member-host HOST_CONFIG` 建普通宿主 TUN，`member-host-native HOST_CONFIG PERMIT` 在既有原生网络许可下做同样的事。入口需要完整的两份配置：宿主配置（管理员持有，0600）和它指向的成员配置。
+`member-host [--policy FILE] HOST_CONFIG` 建普通宿主 TUN；`--policy` 语义与 `member-daemon` 相同，`member-host-native` 是同一入口的历史别名。入口需要完整的两份配置：宿主配置（管理员持有，0600）和它指向的成员配置。
 
-宿主进程必须以 root（euid 0）启动，因为独占创建 TUN、在宿主命名空间添加地址和宿主路由都需要该特权；随后它把实际协议子进程降权到配置指定的 `runtime_uid`／`runtime_gid`。非 root 启动在任何 TUN 创建前就被拒绝。
-
-两条启动命令：
+宿主进程必须以 root（euid 0）启动，因为独占创建 TUN、在宿主命名空间添加地址和宿主路由都需要该特权（设备侧还需要 `/dev/net/tun` 与 `CAP_NET_ADMIN`）；随后它把实际协议子进程降权到配置指定的 `runtime_uid`／`runtime_gid`。非 root 启动在任何 TUN 创建前就被拒绝。
 
 ```bash
 set -euo pipefail
 cargo build -p bee-cli --locked
-# 无原生网络许可：成员配置 scope 为 isolated 或 loopback
+# 生产默认策略（DirectPolicy），宿主配置与成员配置分开持有
 sudo target/debug/bee member-host /absolute/device/host.json
-# 有原生网络许可：成员配置 scope 必须为 native
-sudo target/debug/bee member-host-native /absolute/device/host.json /absolute/device/permit
+# 再收窄到一份受保护的主机策略文件
+sudo target/debug/bee member-host --policy /absolute/device/host.policy.json /absolute/device/host.json
 ```
 
-成员配置沿用常驻入口的字段，不放业务命名空间字段，`scope` 与是否带许可必须对应：无许可只接受 `isolated`／`loopback`，带许可只接受 `native`。最小示例：
+成员配置沿用常驻入口的字段，不放业务命名空间字段。最小示例：
 
 ```json
 {
@@ -101,7 +101,6 @@ sudo target/debug/bee member-host-native /absolute/device/host.json /absolute/de
   "roots": ["<64位小写十六进制Authority公钥>"],
   "state_dir": "/absolute/device/state",
   "bind": ["10.203.0.1:47817"],
-  "scope": "isolated",
   "bootstraps": [
     {
       "ticket_file": "/absolute/home/home.ticket",
@@ -113,7 +112,9 @@ sudo target/debug/bee member-host-native /absolute/device/host.json /absolute/de
 }
 ```
 
-`identity_file`、`ticket_file`、`state_dir`、`control_socket` 必须是绝对路径；`roots`、`bind` 非空，`bootstraps` 可为空数组；首次创建状态用 `initialize: true`，恢复用 `false`。成员配置不允许出现 `duration_seconds`、`business_pid`、`business_inode` 或 `guest_bind`，后者由入口自己创建和管理。使用原生网络许可时把 `scope` 改成 `"native"`，其余字段不变。
+`identity_file`、`ticket_file`、`state_dir`、`control_socket` 必须是绝对路径；`roots`、`bind` 非空，`bootstraps` 可为空数组；首次创建状态用 `initialize: true`，恢复用 `false`。成员配置不允许出现 `duration_seconds`、`business_pid`、`business_inode` 或 `guest_bind`，后者由入口自己创建和管理。不带 `--policy FILE` 时 `guest_bind` 必须是 loopback 地址（`BAD_GUEST_BIND` / `SERVICE_GUEST_LOOPBACK_REQUIRED`）；非 loopback 监听只能由 `--policy FILE` 显式批准。
+
+旧配置里的 `scope` 字段仍被接受，但只是向后兼容的标签：`"loopback"` 依然把每个 `bind` 与 bootstrap 地址约束在 loopback 上，`"isolated"`／`"native"` 被接受并忽略，其它拼写按 `BAD_MEMBER_SCOPE` 拒绝。它不选择运输、也不关闭 HopAuth。
 
 宿主配置与成员配置分离：
 
@@ -130,10 +131,10 @@ sudo target/debug/bee member-host-native /absolute/device/host.json /absolute/de
 - `member_config` 必须是绝对路径。
 - `runtime_uid`／`runtime_gid` 不能为 0；协议子进程降权到该 uid/gid，清空补充组、能力集，并置 `no_new_privs`。校验数字身份和 IPC 凭据，不要求特定组名或初始 user namespace。
 - `tun_name` 为 1～15 个 ASCII 字母、数字、`_` 或 `-`；已存在的普通接口或同名 TUN 一律拒绝，不会被改动。
-- `allowed_prefixes` 为 1～16 个互不重叠的前缀，接受等价 IP 拼写，但不得含主机位，且必须落在本实例批准的范围内；Service VIP 段不在批准范围。示例中的 `172.29.0.0/16` 与 `fd42:6::/32` 取自 `scripts/member-host-check.py` 的本地策略，实际使用要换成本次批准的段。
-- `tun_gso` 为可选布尔值。缺省时自动协商 TCP GSO，内核不支持所需能力时在交接设备前回退到普通 TUN；其他错误仍使启动失败。显式 `true` 强制启用，协商失败时启动失败；显式 `false` 使用普通 TUN。只接受 JSON 布尔值，`null`、字符串或数字按 `HOST_CONFIG_JSON` 拒绝。启用时 TUN 带 `IFF_VNET_HDR`，读侧按 10 字节 `virtio_net_hdr` 解析，IPv4／IPv6 TCP 超大包由 `tun-rs` 分段后逐包检查和转发。写侧逐包前置 10 字节全零头；UDP 内层 offload、ECN 与 TUN GRO 暂不启用。运行中遇到无效头或未知帧会丢弃，不会切换设备格式。
+- `allowed_prefixes` 为 1～16 个互不重叠的前缀，接受等价 IP 拼写，但不得含主机位，且必须落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内；`bee host-config` 的缺省值是成员 NodeIP 的两段派生空间 `172.29.0.0/16` 与 `fd42:6::/64`。
+- `tun_gso` 为可选布尔值，`bee host-config` 默认不写该字段。缺省时自动协商 TCP GSO，内核不支持所需能力时在交接设备前回退到普通 TUN；其他错误仍使启动失败。显式 `true` 强制启用，协商失败时启动失败；显式 `false` 使用普通 TUN。只接受 JSON 布尔值，`null`、字符串或数字按 `HOST_CONFIG_JSON` 拒绝。启用时 TUN 带 `IFF_VNET_HDR`，读侧按 10 字节 `virtio_net_hdr` 解析，IPv4／IPv6 TCP 超大包由 `tun-rs` 分段后逐包检查和转发。写侧逐包前置 10 字节全零头；UDP 内层 offload、ECN 与 TUN GRO 暂不启用。运行中遇到无效头或未知帧会丢弃，不会切换设备格式。
 
-启动按顺序校验宿主配置、成员配置、TUN 独占创建，任一失败都在创建 TUN 前返回 `HOST_CONFIG_JSON`、`HOST_CONFIG_MODE`、`HOST_MEMBER_CONFIG_PATH`、`HOST_RUNTIME_UID`、`HOST_TUN_NAME`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP` 或 `HOST_MEMBER_CONFIG_FORBIDDEN_FIELD` 等稳定标识；scope 与许可不匹配同样在启动阶段拒绝。TUN 的 MTU 固定 1280，只安装业务地址和对端的宿主路由，不设默认路由。`ready` 事件给出实际 TUN 名、绑定和节点地址，不含业务命名空间字段。该入口仍运行在前台，收尾由 `stop`、SIGINT、SIGTERM 触发。宿主进程被 SIGKILL 时，TUN 随降权协议子进程退出由内核回收，控制 socket 与其它残留路径需按上节核对后处理。
+启动按顺序校验宿主配置、成员配置、TUN 独占创建，任一失败都在创建 TUN 前返回 `HOST_CONFIG_JSON`、`HOST_CONFIG_MODE`、`HOST_MEMBER_CONFIG_PATH`、`HOST_RUNTIME_UID`、`HOST_TUN_NAME`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP` 或 `HOST_MEMBER_CONFIG_FORBIDDEN_FIELD` 等稳定标识。宿主上已有覆盖同一前缀的路由时以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝。TUN 的 MTU 固定 1280，只安装业务地址和对端的宿主路由，不设默认路由。`ready` 事件给出实际 TUN 名、绑定和节点地址，不含业务命名空间字段。该入口仍运行在前台，收尾由 `stop`、SIGINT、SIGTERM 触发。宿主进程被 SIGKILL 时，TUN 随降权协议子进程退出由内核回收，控制 socket 与其它残留路径需按上节核对后处理。
 
 ## IP 桥接范围
 
@@ -151,7 +152,7 @@ cargo build -p bee-cli --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 ```
 
-脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例，还包括 stdout 无读端时 daemon 不退出、仍能应答 `status` 并正常 `stop`。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行原生网络实验，不修改宿主网络，不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与原生网络许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
+脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例，还包括 stdout 无读端时 daemon 不退出、仍能应答 `status` 并正常 `stop`。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不修改宿主网络，也不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与主机策略文件的退役时机尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
 
 宿主 TUN 入口另有自有命名空间检查，只在该脚本创建并回收的 mount/pid/net namespace 内配置 veth、地址和 TUN，不修改宿主路由或防火墙。`--run` 需要 root 以及 `unshare`、`nsenter`、`setpriv`、`mount`、`ip`、`ping`；`--self-test` 只用 mock 和临时目录，不需要 root。
 
@@ -162,4 +163,4 @@ sudo python3 -B scripts/member-host-check.py --run \
   --binary target/debug/bee --binary-sha256 "$(sha256sum target/debug/bee | cut -d' ' -f1)"
 ```
 
-不带 `--run` 时脚本不执行任何动作，`--self-test` 只跑钩子断言。`--run` 要求初始 user namespace 的 root 身份，校验二进制摘要后在自有命名空间内验证宿主配置拒绝、TUN 独占创建、协议子进程降权、双栈 TCP／UDP 与 ping、`stop`／SIGINT／SIGTERM 收尾及 SIGKILL 后的 TUN 回收，并保留残留 socket 作为异常结果。环境禁止非特权 ICMP 时，ping 用例记为 `blocked` 而不调整 sysctl，整轮状态为 PARTIAL。PASS 只表示自有命名空间内的权限与清理结果，不表示宿主或原生网络验收。
+不带 `--run` 时脚本不执行任何动作，`--self-test` 只跑钩子断言。`--run` 要求初始 user namespace 的 root 身份，校验二进制摘要后在自有命名空间内验证宿主配置拒绝、TUN 独占创建、协议子进程降权、双栈 TCP／UDP 与 ping、`stop`／SIGINT／SIGTERM 收尾及 SIGKILL 后的 TUN 回收，并保留残留 socket 作为异常结果。环境禁止非特权 ICMP 时，ping 用例记为 `blocked` 而不调整 sysctl，整轮状态为 PARTIAL。PASS 只表示自有命名空间内的权限与清理结果，不表示真实宿主上的公网验收。

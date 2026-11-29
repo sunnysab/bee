@@ -1,12 +1,13 @@
 # 运行、持久状态与恢复
 
-本文列出成员运行时的约束：进程形态、时钟要求、持久文件与上限、备份与恢复、退出语义和容量耗尽行为。项目是受控网络实现，不构成生产运行手册。
+本文列出成员运行时的约束：进程形态、时钟要求、持久文件与上限、备份与恢复、退出语义和容量耗尽行为。这里的默认值和上限来自当前源码，改动运行时预算时同步更新本文。
 
 ## 1. 运行形态
 
-- 常驻入口为 `member-daemon CONFIG`、`member-daemon-native CONFIG PERMIT`，通过同用户 Unix socket 控制，SIGINT/SIGTERM 进入收尾；进程运行在前台，不安装 systemd 单元。配置与限制见[常驻成员](member-daemon.md)。需要普通宿主 TUN 时使用 `member-host`／`member-host-native`，它们以 root 启动并把协议子进程降权。
-- 非常驻的 `member`、`member-native`、`guest`、`fixture` 入口仍可用。`member`／`guest` 的运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。这些入口不安装 SIGTERM 处理器，见第 7 节。
-- 所有入口的 JSON 上下文、`ready` 事件与结束横幅都输出 `public_deployment_allowed=false`，公网 Relay 许可同样为 `false`。不要据此部署公网 Relay 或对外服务。
+- 常驻入口为 `member-daemon [--policy FILE] CONFIG`，通过同用户 Unix socket 控制，SIGINT/SIGTERM 进入收尾；进程运行在前台，不安装 systemd 单元。配置与限制见[常驻成员](member-daemon.md)。需要普通宿主 TUN 时使用 `member-host [--policy FILE] HOST_CONFIG`，它以 root 启动并把协议子进程降权。
+- `member-daemon-native`、`member-host-native`、`member-native`、`guest-native` 是同一条入口的历史别名：它们接受同一组参数并走同一段策略加载，`--policy FILE` 是唯一的区别来源。
+- 不带 `--policy` 时运输策略是 `DirectPolicy`：任何单播目标都可配置，只受第 6 节的共享速率上限约束。带 `--policy` 时改为那份受保护的主机策略文件，它只能收窄、不能放宽。`ready` 事件与 `show`／`stats` 里的 `"policy"` 取值是 `"direct"` 或 `"file"`。
+- 非常驻的 `member`、`guest`、`fixture` 入口仍可用。`member`／`guest` 的运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。这些入口不安装 SIGTERM 处理器，见第 7 节。
 - 本文不涉及查看或导出凭据、密钥文件内容，也不建议改动宿主网络配置。
 
 ## 2. 工作目录与编译缓存
@@ -104,15 +105,16 @@ sudo systemctl restart bee.service
 - 服务事实存储满 4096 行后拒绝新增（`SERVICE_STATE_FULL`）；Policy、GuestGrant、Revocation 属于不可变事实，不能被删除；`unavailable` 标志一旦置位不可回退。
 - 授权 floor 满 512 条后拒绝新节点（`AUTHORIZATION_STORE_FULL`），既有条目不会被驱逐；新 revision 的票据只更新自身条目。
 - Policy 平面（`crates/bee-core/src/service/policy.rs`）全局 1024 事件、每 key 128 事件、每条最多 16 个父事件。超限时置 `unavailable` 并返回 `CapacityDenied`，此后写入得到 `POLICY_UNAVAILABLE`；该标志在存储层同样粘滞（`SERVICE_STATE_UNAVAILABLE_STICKY`），没有回收接口。
-- 运行时并发项：`bind` 最多 2 项，`roots`、`bootstraps` 各不超过 4；proxy 与 exposure 各不超过 16；stdin 单行 JSON 不超过 64 KiB；命令体不超过 1250 个十六进制字符；状态报告只列 64 条路径、128 条流。
+- 运行时并发项：`bind` 最多 4 项，每个 bootstrap 的 `endpoints` 最多 4 个，`roots`、`bootstraps` 各不超过 4；DHT `bootstrap` 不超过 8 个路由器（`MAX_BOOTSTRAP = 8`）；`connectivity.stun` 不超过 8 项；proxy 与 exposure 各不超过 16；stdin 单行 JSON 不超过 64 KiB；命令体不超过 1250 个十六进制字符；状态报告只列 64 条路径、128 条流。
+- 运输策略上限：`max_connections` 默认 64、范围 1..=4096；`max_bytes_per_second` 默认 64 MiB/s、上限 1 GiB/s；`control_objects_per_second` 默认 1024、上限 4096。`max_connections` 与邻居表规模 `neighbors`（1..=64）是两个独立字段，不是别名：`max_connections` 只看 `DirectPolicy` 的连接上限，`neighbors` 只看邻居表。两者都在 `member.json` 的 `limits` 里可调，并在启动前校验，越界或为零即拒绝；字节与控制对象速率不是 `member.json` 的 `limits` 键，无 permit 时取 `DirectPolicy` 默认值，要自定义就用 `--policy FILE` 写出。
 - 容量耗尽时先停止继续消耗并保留状态；降低负载不能清除已经粘滞的 unavailable/poisoned 状态。需要新的治理域、身份或容量方案时必须走明确授权流程，不能删除状态文件或驱逐 live replay/dedup 条目来恢复服务，否则会解除反回滚保护。
 
 ## 7. 退出语义
 
-下列 stdin、运行期限和默认 SIGTERM 行为适用于非常驻的 `member`／`guest` 入口，不适用于 `member-daemon`／`member-daemon-native`，也不规定 SDK 宿主的信号或整体退出策略。
+下列 stdin、运行期限和默认 SIGTERM 行为适用于非常驻的 `member`／`guest` 入口，不适用于 `member-daemon`，也不规定 SDK 宿主的信号或整体退出策略。
 
-- 正常退出：stdin 关闭、发送 `{"op":"stop"}`，或 `duration_seconds` 到期。此时依次关闭 TCP 承载、释放原生网络许可、关闭 Guest、取消 exposure 代理、`shutdown_service`，最后输出 `stopped` 事件。
-- SIGTERM：非常驻的 `member`／`guest` 入口未安装信号处理器，默认直接终止，不执行上述异步收尾，因此不保证日志落盘、任务 join 或远端资源释放。`member-daemon`／`member-daemon-native` 已处理 SIGINT/SIGTERM 并进入收尾，边界见[常驻成员](member-daemon.md)。
+- 正常退出：stdin 关闭、发送 `{"op":"stop"}`，或 `duration_seconds` 到期。此时依次关闭 TCP 承载、释放主机策略文件、关闭 Guest、取消 exposure 代理、`shutdown_service`，最后输出 `stopped` 事件。
+- SIGTERM：非常驻的 `member`／`guest` 入口未安装信号处理器，默认直接终止，不执行上述异步收尾，因此不保证日志落盘、任务 join 或远端资源释放。`member-daemon` 已处理 SIGINT/SIGTERM 并进入收尾，边界见[常驻成员](member-daemon.md)。
 - SIGKILL：不可捕获，必然跳过全部收尾。
 - 正常退出按各模块执行本地停止与释放尝试；存储系统调用依赖内核返回，不承诺整体有硬退出上限。daemon 还显式等待管理 writer 关闭，不能把所有入口的 `stopped`、返回或 future 取消统一解释为所有 worker 已退出。也不保证远端网关已删除映射。SIGKILL、响应丢失或网关拒绝可能遗留租约，只有经授权的独立网关状态核验才能确认远端结果。
 - bound SDK 提供 `Client::shutdown_and_wait(&self) -> Result<(), BindingError>`，`shutdown` 方法保持不变。新方法持有主任务 owner 等待 join，再等待同一 tracker 中已登记的子任务 future 及未领取结果完成析构；空 handle 重入仍继续等待，历史 `Err` 不改写成 `Ok`。它没有硬退出期限，调用方必须持续驱动等待 future 和 runtime；unbound 返回 `NotBound`。返回不证明远端删除、外部 Client/Factory 或 Node 主 socket 已释放，也不等于逐个 child join。Node、正式运行入口和 Discovery 未使用该 API。

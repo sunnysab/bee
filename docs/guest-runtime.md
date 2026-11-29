@@ -4,7 +4,7 @@
 
 ## 限制
 
-- 普通 `guest` 入口只连接 loopback TCP。受控实网可使用 `guest-native <config> <permit>`，连接地址必须符合原生网络许可；它不开放公网部署，也不放宽 Guest 的资源和方向限制。
+- `guest` 连接的目标来自每个 cap 的 `endpoint`；带 `--policy FILE` 时（`guest-native` 是历史别名）连接地址还必须符合那份主机策略，不带时按单播形状与共享速率上限放行。两种模式都不放宽 Guest 的资源和方向限制。
 - 每个身份只允许一个当前 Grant，至多四个不重复 cap；每个 cap 的两个方向分别授权。
 - Guest 无普通成员权限：不参与准入、Trust、Gossip、路径与管理，不产生 Transit，其私有 crypto 投影不作为 Member 身份。
 - 不提供 Guest VIP 前端，也不授予任意三层路由。
@@ -22,7 +22,7 @@
 {"guest_bind": "127.0.0.1:47823"}
 ```
 
-未配置时不创建 Guest listener，传播 Grant 本身不会启用它。端点必须是 cap 指定且当前具有 DATA 权限的 Member。接纳顺序为 Cookie／来源与前缀预算、Noise 与验签预算、当前 Grant、ACL、epoch、Consent、Registry 校验，全部通过后才分配私有握手。
+未配置时不创建 Guest listener，传播 Grant 本身不会启用它。不带 `--policy FILE` 时 `guest_bind` 必须是 loopback 地址：公开或私网地址以 `BAD_GUEST_BIND`（配置预检）或 `SERVICE_GUEST_LOOPBACK_REQUIRED`（Host 装机时的同一检查）拒绝。要在一个非 loopback 地址上监听 Guest 控制面，必须显式提供 `--policy FILE`，由那份受保护声明批准该精确 tuple；这不是默认行为，也不从"主机策略存在"推断。端点必须是 cap 指定且当前具有 DATA 权限的 Member。接纳顺序为 Cookie／来源与前缀预算、Noise 与验签预算、当前 Grant、ACL、epoch、Consent、Registry 校验，全部通过后才分配私有握手。
 
 本地运维命令通过既有 Member stdin 提供：`guest_resource`（由 GuestID 与 LocalServiceID 派生公开资源 ID）、`guest_grant`（导入冻结 Grant body，由当前 FullMember 检查并签发）、`guest_bundle`（导出所选 Grant/index 的最小公开证明包，仅含必要 epoch／PolicyHead 因果祖先及其签发者、目标 Member 的公开 Ticket）、`guest_status`（查看绑定、成对地址、代理健康与受限错误摘要）。它们是受保护的本地入口，不是 Guest 管理接口；任何当前 FullMember 可按既有 `policy`／`revoke`／`withdraw` 路径收紧或撤销。
 
@@ -44,6 +44,7 @@ bee guest-key NETWORK_ID /absolute/private/guest.id
 
 ```text
 bee guest CONFIG
+bee guest --policy /absolute/private/host.policy.json CONFIG
 ```
 
 CONFIG 字段：
@@ -110,4 +111,4 @@ Member→Guest 必须同时具备成员 ACL、Grant 与 Guest 本地显式映射
 python3 -B scripts/guest-kernel-lab.py --self-test
 ```
 
-自检不执行网络。实际实验必须显式 `--execute`、使用绝对路径的二进制与全新输出目录，并在执行前完成角色、端口、来源、期限、资源与恢复通道登记。
+自检不执行网络。实际运行必须显式 `--execute`、使用绝对路径的二进制与全新输出目录，并在执行前完成角色、端口、来源、期限、资源与恢复通道登记。

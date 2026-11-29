@@ -1,6 +1,6 @@
 # 端口映射（本机网关映射）
 
-状态：现行契约参考。默认关闭，禁止公网部署（`PUBLIC_DEPLOYMENT_ALLOWED = false`）。
+状态：现行契约参考。默认关闭：只有成员配置声明 `connectivity.mapping` 才启用，`"gateway": "auto"` 或显式 IPv4 网关二选一；公网部署不再有编译期门闩。
 
 本文定本机侧网关映射的接口、状态与清理边界。观测类型与字段见[跨模块契约 §1](connectivity-contracts.md)，上游公告与发现见[公共 DHT 发现](public-dht-discovery.md)，Native UPnP 事务见[Native UPnP 事务](native-upnp-transactions.md)。
 
@@ -35,8 +35,9 @@
 
 ## 4 门闩与平台限制
 
-- 启用条件是 `compile feature ∩ 本地 opt-in ∩ 管理面 allow ∩ 实验授权` 的交集；默认关闭。
-- 禁止公共外网操作，但显式 fixture 授权的隔离网关必须可测（`LoopbackLab`/`IsolatedLab` 不等于“永远 disabled”；fixture 授权不覆盖公共地址或生产许可）。
+- 启用条件是 `compile feature ∩ 本地 opt-in ∩ 管理面 allow` 三者的交集；没有编译期"实验授权"这第四项。成员配置里声明了 `connectivity.mapping` 才会启用；没有声明时不发任何网关请求。
+- 生产入口不做地址形状的分类禁止：公网单播网关与私网网关一样可以映射，差别只在操作员是否在配置里声明了它。需要收窄时用 `--policy FILE`，它只能收紧、不能放开。
+- 生产网关设备发现走 `getifaddrs(3)` 匹配本机地址，再用 `/proc/thread-self/net/route` 证明网关是这条 socket 自己的下一跳；显式声明的 `Gateway::Explicit` 必须能被证明可达，否则以 `PORT_MAPPING_BAD_BINDING` 拒绝。旧实现从 `fib_trie` 里找设备名，而内核的 `fib_trie` 里没有设备名，因此那条路径永远不可能成功。
 - native 部署保持静态白名单（`NativePermit::check_peer`）；动态映射在 native 返回明确错误，不放宽 permit。
 - 单 IPv4 网关闭环：网关或出口不唯一、不一致时拒绝（`PORT_MAPPING_MULTI_WAN_UNSUPPORTED`），不跨 WAN 串用映射。多个 IPv4 socket 或无法确定唯一可信 WAN 时同样拒绝，不能自动检测相同本地 IP 下的网关变化。
 - 宿主不自建网关或接口监听：网络变化由 SDK 的 binding 事件在 §10 处理；宿主侧仍需显式 stop、等清理确认，再按新的可信 binding 重启。

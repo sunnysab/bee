@@ -207,10 +207,10 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 | 重组 | 单节点 32 组/256KiB；单源 4 组/64KiB；每组 ≤ 64 片；期限 5 秒 |
 | 条目上限 | Candidate ≤ 16 项；Path ≤ 8 节点；TLV ≤ 32 项/1024B |
 
-编码器在写长度前执行整帧上限检查。成员 TCP 的上限不放宽 UDP、DATA、Guest 或特定 CONTROL 消息的预算。建立业务路径后不再经过外层 IP 包率桶、全局/每 Peer DATA 字节桶或 Label 包率桶；队列、重组、表容量，以及签名 Guest 能力和原生许可约束仍然有效。
+编码器在写长度前执行整帧上限检查。成员 TCP 的上限不放宽 UDP、DATA、Guest 或特定 CONTROL 消息的预算。建立业务路径后不再经过外层 IP 包率桶、全局/每 Peer DATA 字节桶或 Label 包率桶；队列、重组、表容量，以及签名 Guest 能力与传输策略上限仍然有效。
 
 ## 设计参考与验证边界
 
 [RFC 8656 §3](https://www.rfc-editor.org/rfc/rfc8656.html#section-3) 的授权先行、[RFC 8489 §6](https://www.rfc-editor.org/rfc/rfc8489.html#section-6) 的 RTO，以及 [RFC 8838](https://www.rfc-editor.org/rfc/rfc8838.html)／[RFC 8445 §7.3](https://www.rfc-editor.org/rfc/rfc8445.html#section-7.3) 的增量候选与触发检查是设计参考；Mesh 承载、Punch 和权限模型不宣称实现 TURN 或 ICE，STUN 收集器也不宣称完整 RFC 8489 兼容。
 
-固定向量、属性测试与 loopback 测试只说明本实现的格式与状态机回归，不是独立互通证明，也不构成部署许可。Cookie 准入、HopAuth 与分片的回归结果不能外推为公网安全结论；公网 Relay 仍不允许部署。
+固定向量、属性测试与 loopback 测试只说明本实现的格式与状态机回归，不是与独立实现的互通证明。Cookie 准入、HopAuth 与分片的回归结果不能外推为任意公网环境下的安全或可达性结论；公网部署的实测范围见[部署到一台 Linux 主机](deployment.md#12-已实测与未验收)。

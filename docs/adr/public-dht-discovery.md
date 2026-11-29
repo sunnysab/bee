@@ -1,6 +1,6 @@
 # 公共 DHT 发现
 
-状态：现行契约参考。默认关闭，禁止公共部署（`PUBLIC_DEPLOYMENT_ALLOWED = false`），也禁止受控公网 relay 试验（`CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED = false`）。
+状态：现行契约参考。默认关闭，但可以启用：查询侧只需要成员配置；公告侧还要求本机拿到真实端口映射观测、`Announce` 管理策略与有效成员身份。两个历史门闩常量（`PUBLIC_DEPLOYMENT_ALLOWED`、`CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED`）已从代码与输出中删除。
 
 本文定发现侧的接口、状态、信任与清理边界；观测类型、后台交接、`DiscoverySecret` 文件布局与管理面策略动作见[跨模块契约](connectivity-contracts.md)，公告所用的映射期限见[端口映射](connectivity-portmapping.md)。
 
@@ -20,19 +20,20 @@ DHT 只提供不可信地址提示。
 
 公告必须在同一时刻满足：
 
-1. feature、实验 scope 等既有门闩已开；
-2. 本地 `announce` opt-in 与显式 `allow_unverified_announce`；
-3. 当前成员资格有效，managed 网络还要求管理面已提交视图健康且策略为 `Announce`；
-4. 实际 Mesh UDP socket 的映射新鲜未过期；
-5. DHT 出站 socket 的出口 IPv4 与映射外网 IPv4 吻合；
-6. 当前 generation 与 permit epoch 一致；
-7. 有效且 revision 匹配的 live binding。
+1. `connectivity-dht` 编译特性、成员配置里的本地 `announce` opt-in、以及管理面已提交视图的 `Announce` 策略三者同时成立；
+2. 当前成员资格有效，managed 网络还要求管理面已提交视图健康；
+3. 实际 Mesh UDP socket 的映射新鲜未过期；
+4. DHT 出站 socket 的出口 IPv4 与映射外网 IPv4 吻合；
+5. 当前 generation 与 permit epoch 一致；
+6. 有效且 revision 匹配的 live binding。
+
+公开公告还要求公告的 WAN 与外网观测与 Mesh 自己的 socket 上拿到的 WAN 一致。`verify_announce` 拿的是 `ObservedWan { vote, mesh }`：`vote` 是 mainline 对未认证 KRPC 响应做的多数票，`mesh` 才是本机 socket 上真实观测到的地址。没有 mesh 侧观测时，一个能在投票里取胜的节点集合不足以让公告通过；允许无守卫公告的历史口令 `allow_unverified_announce` 已退役，成员配置里仍接受该键只为向后兼容，它不再改变任何判定。
 
 公告使用 `Some(external_mesh_port)`，不能用 DHT socket 端口或 `implied_port`。`reachable` 不参与公告许可，`Unknown` 也可能公告；`Verified` 的口径见[端口映射](connectivity-portmapping.md) §3，不构成公网可达或 external tuple 已验证的证明。
 
 策略面只有 `dht_allow = Announce` 构成公告许可，`Lookup` 与 `Off` 都不足；不把“不等于 `Off`”当成可公告。lookup 与公告权限独立；`discoverable`（≠ relay/admin）是独立标记。
 
-门闩：`compile feature ∩ 本地 opt-in ∩ 管理面 allow ∩ 实验授权` 相交才启用。禁止对公共 DHT 的真实查询与公告，除另行授权；私有 DHT testnet 与隔离网关可在显式 fixture 授权下测试。
+门闩是 `compile feature ∩ 本地 opt-in ∩ 管理面 allow` 三者的交集：没有编译期"实验授权"，也没有第二个部署开关。查询侧只需要成员配置；公告侧在上面的公告资格之外还要求 Mesh 侧 WAN 观测。需要收窄运输权限时用 `--policy FILE`，它只能收紧、不能放开这里的任何一条。
 
 ## 3 撤销与稳定期限
 
@@ -96,9 +97,9 @@ MST1[4] || raw NetworkId[32] || host NodeId[32] || count[1] || count * MTK1[189]
 
 `load` 是同步启动期文件 IO，必须在 `Node::poll` 外调用；需要避免阻塞异步调用者时，调用方可用自己已有的 `Handle::spawn_blocking` 一次性加载，返回后再借用 Node 应用，不另建 runtime。
 
-`config` 沿用宿主原有 `discovery::Config`（包括独立 secret 路径、显式私有 DHT routers 及公告选项），入口只替换 `seeds`，不自动打开 `announce` 或 `allow_unverified_announce`；普通 lookup 构造明确将两者设为 `false`。不传任何 Mesh endpoint，不调用 `add_bootstrap`，也不启动 Bootstrap。
+`config` 沿用宿主原有 `discovery::Config`（包括独立 secret 路径、显式私有 DHT routers 及公告选项），入口只替换 `seeds`，不自动打开 `announce`；`allow_unverified_announce` 已是退役键，构造时既不读取也不写出，普通 lookup 仍把 `announce` 设为 `false`。不传任何 Mesh endpoint，不调用 `add_bootstrap`，也不启动 Bootstrap。
 
-应用时在 cloned `Members` 上完整预检全部票据，并在任何准入前复用纯 `validate_discovery_start` 校验宿主、实验 scope、IPv4、secret 路径、配置与管理面 lookup 资格，再逐张走原 `Node::admit_member_ticket`，最后调用 `enable_discovery`，只启动一次 worker。实际 secret 加载仍在 worker，seed 文件加载仍在 poll 外；严格 `Announce`、本地双开关、真实 mesh tuple/WAN/期限等动态公告门闩沿用 tick/worker 路径，不因 seed 加载变为默认许可。
+应用时在 cloned `Members` 上完整预检全部票据，并在任何准入前复用纯 `validate_discovery_start` 校验宿主、`connectivity-dht` 特性、IPv4、secret 路径、配置与管理面 lookup 资格，再逐张走原 `Node::admit_member_ticket`，最后调用 `enable_discovery`，只启动一次 worker。实际 secret 加载仍在 worker，seed 文件加载仍在 poll 外；严格 `Announce`、本地 opt-in、真实 mesh tuple/WAN/期限等动态公告门闩沿用 tick/worker 路径，不因 seed 加载变为默认许可。
 
 预检重验 roots/签名、有效期、revision/conflict、成员容量和本地 deny；自身须为当前成员，managed 网络还须经 `authorized_config` 的当前成员视图与原 discovery policy gate。不把诊断 `management_state` 当授权，不直接写 `trust.add`，不预建 Peer/Path/Session。任一预检失败不写成员、不启 DHT；若逐张持久化期间发生 IO 或授权存储容量故障，之前已合法授权的成员可能保留，但不会启动 DHT，也不会留下未授权种子。这不是跨票据磁盘事务，不回滚或重建原授权库。
 
@@ -110,5 +111,5 @@ MST1[4] || raw NetworkId[32] || host NodeId[32] || count[1] || count * MTK1[189]
 - 困难 NAT 双方无 rendezvous 时 DHT 无法保证连通，必须显式报错而非无限重试。
 - 上游默认 Adaptive 会在未被判定 firewalled 时自动成为服务端应答第三方请求；本地补丁提供 `client_only()`，接入必须测试未漏设该标志。
 - 库内 flume 通道无界；有效上限由适配层的在途查询数量与响应消费速率约束，完整峰值容量未作保证。
-- 公共查询与公告仅在显式门闩齐全时启用；`PUBLIC_DEPLOYMENT_ALLOWED = false` 不变。
+- 公共查询与公告在成员配置的显式 opt-in 下启用：查询只看 `connectivity.dht` 是否声明，公告还要有真实映射观测、`Announce` 策略与有效成员身份。
 - 公告频率、双 key 公告顺序与每 Network 配额不作为稳定契约；已定型的结构常量见跨模块契约 §2。

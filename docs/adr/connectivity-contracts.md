@@ -1,6 +1,6 @@
 # 连通性跨模块契约
 
-状态：现行契约参考。`PUBLIC_DEPLOYMENT_ALLOWED = false`、`CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED = false` 保持不变。
+状态：现行契约参考。两个历史部署许可常量已从代码中删除：公网 DHT、端口映射与中继本身都按成员配置与票据授权启用，不再有编译期门闩；早年的 `PUBLIC_DEPLOYMENT_ALLOWED`／`CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED` 只作历史名词出现在证据目录里。
 
 本文只定跨模块边界与稳定名称：谁能读谁、谁可以发布、失败后怎么退。映射生命周期见[端口映射](connectivity-portmapping.md)，发现与公告见[公共 DHT 发现](public-dht-discovery.md)，Native UPnP 事务见[Native UPnP 事务](native-upnp-transactions.md)；线上格式见[协议](../protocol.md)，准入流程见[成员连通性](../member-connectivity.md)。
 
@@ -61,7 +61,7 @@
 | 编码 | action tag **11**（现有 1–10 不变），body 34B = `node`(32) + `mapping_allow`(严格 0/1) + `dht_allow`(0=off, 1=lookup, 2=announce)；未知 tag 继续拒绝 |
 | 授权 | `MANAGE_PEERING`；沿用现有 Network scope 或精确 Resource(`node_resource(node)`) 校验；不加新 permission 位，不带 secret |
 | 表 | `connectivity_policies` ≤ `MAX_MEMBERS = 256`，每 Node 一条；managed 默认 deny |
-| 生效 | 成员当前有效 ∩ 策略 ∩ 本地 opt-in（取交）；非 managed 网络只用本地开关与实验许可 |
+| 生效 | 成员当前有效 ∩ 策略 ∩ 本地 opt-in（取交）；非 managed 网络只用本地 opt-in 与编译特性，没有额外的实验许可层 |
 | 边界 | announce 许可 ≠ relay/admin；不改 Control envelope，不实现 relay 或转发动作 |
 
 恢复面同步扩展：`prepare`/`accept`、rootseal 先持久后发布、checkpoint/压缩/反熵、容量不足 fail-closed、恢复时禁止把缺失策略当 allow。既有 snapshot 是通用 action facts，不另加平行配置文件；新动作不改 snapshot 封套魔数，不提供无法理解该动作的兼容旁路。
@@ -79,7 +79,7 @@
 
 ## 5 诊断
 
-复用 `src/telemetry.rs` 的闭合枚举；协议或租期不可知时输出“未知”，不伪造估计值。默认 off，启用条件是 compile feature ∩ 本地 opt-in ∩ 管理面已提交视图健康（仅 managed）∩ 实验许可的交集。标签取值与脱敏要求见[端口映射](connectivity-portmapping.md) §5；不新增 Peer/Path 总线。
+复用 `src/telemetry.rs` 的闭合枚举；协议或租期不可知时输出“未知”，不伪造估计值。默认 off，启用条件是 `compile feature ∩ 本地 opt-in ∩ 管理面已提交视图健康（仅 managed）` 的交集；没有第四项"实验许可"。标签取值与脱敏要求见[端口映射](connectivity-portmapping.md) §5；不新增 Peer/Path 总线。
 
 ## 6 稳定 ASCII 名
 
@@ -93,7 +93,7 @@
 Node::begin_discovered_neighbor(peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<PathId>
 ```
 
-仅 Linux、feature `connectivity`、显式 lab scope 提供。只有已信任身份可创建零 deadline 的临时尝试；该尝试先在 neighbor 表插入一个 `dynamic` 占位条目承载本次握手（未认证，受 `limits.neighbor` 与 `REBIND_MAX_ENDPOINTS` 上限约束，失败即回滚）。占位不是授权事实：不写 `configured`，不提前发布 route、validated tuple、Hop key、Session、ACL 或管理权限；成功仍由既有 READY 安装路径完成。
+仅 Linux、`connectivity` 编译特性、且目标端点通过当前 `TransportPolicy` 检查时提供（默认 `DirectPolicy` 只做单播形状检查，`--policy FILE` 时由那份声明收窄）。只有已信任身份可创建零 deadline 的临时尝试；该尝试先在 neighbor 表插入一个 `dynamic` 占位条目承载本次握手（未认证，受 `limits.neighbors` 与 `REBIND_MAX_ENDPOINTS` 上限约束，失败即回滚）。占位不是授权事实：不写 `configured`，不提前发布 route、validated tuple、Hop key、Session、ACL 或管理权限；成功仍由既有 READY 安装路径完成。
 
 ## 8 不改动的协议面
 

@@ -7,6 +7,7 @@
 ## 1. 前提
 
 - Linux 主机，systemd 作为 PID 1。
+- 公网部署需要：一个可达的公网 IPv4（或公网 IPv6），内核与上游防火墙放行成员 UDP 端口；要让对端不经中继直连时，该端口必须能从公网到达，或用下一节的网关映射自动开洞。只做被叫方时仍然需要能主动出向。
 - `/dev/net/tun` 可用。宿主助手单元只允许读写该设备（`DeviceAllow=/dev/net/tun rw`），能力集限定为 `CAP_NET_ADMIN`。
 - `/usr/bin/ip` 存在且可执行。宿主助手固定从该绝对路径打开 `ip`，不通过 `PATH` 或符号链接查找。
 - `/usr`、`/usr/bin`、`/usr/lib`、`/usr/lib/systemd`、`/usr/lib/systemd/system`、`/usr/local`、`/usr/local/bin`、`/etc`、`/var`、`/var/lib` 都是 root 所有的目录，且组与其他用户不可写。安装脚本逐个检查这些路径。
@@ -22,7 +23,7 @@
 cargo build -p bee-cli --locked
 ```
 
-需要私有发现材料时改用 `--features connectivity-dht`，装到主机上的二进制必须与 `discovery`／`join` 使用同一个 feature 集合。
+`bee` 的默认 feature 集合是 `connectivity`、`connectivity-dht` 与 `connectivity-mapping`，因此 `discovery`、DHT 发现与端口映射都在默认构建里。如果显式裁剪了默认 feature，就要保证装到主机上的二进制与 `discovery`／`join` 使用同一组 feature，否则成员配置里的 `connectivity` 会以 `CONNECTIVITY_DHT_FEATURE_DISABLED` 或 `CONNECTIVITY_MAPPING_FEATURE_DISABLED` 拒绝。
 
 ### 2.2 打包发布材料
 
@@ -143,7 +144,9 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
      /root/bee-release/profiles/node-a.json
    ```
 
-   `--bind` 是本机监听地址，`--endpoint` 是对端 bootstrap 地址，两者不互相推导；`--endpoint` 至少给一个、最多两个。生成的文档 `scope` 固定为 `isolated`，`network` 与 `authorities` 都从 Authority 公钥派生。`--bootstrap-ticket` 的字符串原样写进文档，因此要给目标机上的绝对路径（这里就是第 6 步分发的位置），签发机上不需要存在该文件。B 的 profile 用 A 的公钥、A 的票据路径、B 的地址，形状完全对称。
+   `--bind` 是本机监听地址，`--endpoint` 是对端 bootstrap 地址，两者不互相推导；`--endpoint` 至少给一个、最多四个，`--dht-bootstrap` 最多八个。生成的文档不带 `scope` 字段（旧文档里的标签仍被读取，但 `network-profile` 不再写它），`network` 与 `authorities` 都从 Authority 公钥派生。地址只按单播形状校验：公网、私网、共享地址空间与 loopback 都接受，通配、组播与端口 0 拒绝。`--bootstrap-ticket` 的字符串原样写进文档，因此要给目标机上的绝对路径（这里就是第 6 步分发的位置），签发机上不需要存在该文件。B 的 profile 用 A 的公钥、A 的票据路径、B 的地址，形状完全对称。
+
+   公网部署时把 `--bind` 写本机的公网地址、`--endpoint` 写对端的公网地址。要让 DHT 参与发现，再加 `--dht-bootstrap <公网 IPv4:6881>`；要让本机在公网公告自己的映射，先在 profile 里写 `"announce": true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
 
    生成前这份字节会先过一遍 `onboarding::Profile` 校验，失败返回 `NETWORK_PROFILE_INVALID` 并且不留文件；目标已存在则返回 `NETWORK_PROFILE_EXISTS`，从不覆盖。没有指定 `--alias` 时写 `bee`。
 
@@ -176,10 +179,10 @@ sudo bee host-config /etc/bee/host.json
 
 - 缺省 `member_config` 为 `/var/lib/bee/member.json`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
 - 前缀按 IP 与前缀长度解析，不要求固定的 IPv6 大小写或压缩写法；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内。例如 `172.29.1.0/16` 因带主机位报 `HOST_PREFIX_HOST_BITS`，`8.8.8.0/24` 报 `HOST_PREFIX_SCOPE`，重复前缀报 `HOST_PREFIX_OVERLAP`。
-- 不写 `tun_gso`，宿主入口因而保持默认关闭的读侧分段卸载。要打开它必须由管理员手写配置。
+- 不写 `tun_gso`，宿主入口因而走自动协商：内核支持读侧分段卸载时启用，不支持时回退到普通 TUN。要固定任一行为由管理员手写该字段。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘；输出文件的父目录必须由 root 所有、不是符号链接、组与其他用户不可写。已存在时返回 `HOST_CONFIG_EXISTS`，不覆盖、不留半份文件。
 - 账户缺失为 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或主 gid 为 0 时返回 `HOST_CONFIG_ACCOUNT_INVALID`。
-- 输出是一行 `host_config_created`，含实际写入的 `runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes` 和 `tun_gso: false`。
+- 输出是一行 `host_config_created`，含实际写入的 `runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes`，以及 `tun_gso: "auto"`（说明该字段没有写进文档）。
 
 字段定义见[常驻成员的宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。生成的文档要求 root 所有、权限恰好 0600、普通文件、不超过 64 KiB；路径必须是绝对路径，且不含 `.`、`..`、空组件或结尾斜杠；每一级父目录必须 root 所有、不是符号链接、组与其他用户不可写。其中 `runtime_uid`／`runtime_gid` 必须等于本机 `bee` 账户和主组，root 助手按这两个值核对已接受连接的对端凭据，不符返回 `HOST_IPC_PEER_CREDENTIALS`；`member_config` 只做规范绝对路径校验，不会被打开，实际加载的成员配置由 `bee.service` 的 `ExecStart` 决定，把它写成 `/var/lib/bee/member.json`。
 
@@ -189,7 +192,9 @@ sudo bee host-config /etc/bee/host.json
 
 `ExecStart` 固定把 `/var/lib/bee/member.json` 交给成员入口，因此成员配置里的 `control_socket` 必须写成 `/run/bee/member.sock`；写成其它路径时服务入口在建立任何状态之前就返回 `HOST_SERVICE_CONTROL_SOCKET_PATH`。
 
-服务入口按宿主入口的规则加载成员配置，所以禁止出现 `business_pid`、`business_inode`、`duration_seconds`、`guest_bind`（`HOST_MEMBER_CONFIG_FORBIDDEN_FIELD`）。服务不带原生网络许可，`scope` 只能是 `loopback` 或 `isolated`；写成 `native` 会在启动阶段以 `SERVICE_REAL_NETWORK_PERMIT_REQUIRED` 拒绝。`network-profile` 生成的就是 `isolated`。
+服务入口按宿主入口的规则加载成员配置，所以禁止出现 `business_pid`、`business_inode`、`duration_seconds`、`guest_bind`（`HOST_MEMBER_CONFIG_FORBIDDEN_FIELD`）。旧配置里的 `scope` 字段仍被读取：`"loopback"` 继续把监听与 bootstrap 地址约束在回环，`"isolated"`／`"native"` 被接受并忽略，未知拼写按 `BAD_MEMBER_SCOPE` 拒绝。它不关闭 HopAuth，也不选择运输；`bee join` 写出的成员配置不带该字段。
+
+公网成员的服务器端口、DHT 与端口映射都来自成员配置自己的字段；`bee.service` 本身不需要额外的许可文件。若要收窄运输权限，把 `ExecStart` 改成 `member-daemon [--policy FILE] <config>` 或 `member-host [--policy FILE] <host-config>`，并保证那份文件是运行账户所有、权限正好 0600 的普通文件；不给时使用生产默认的 `DirectPolicy`。
 
 ## 5. 首次入网
 
@@ -204,7 +209,8 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 
 - 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.json` 都写在这里，`state_dir` 指向新建的 `/var/lib/bee/state`。
 - `--bootstrap HOST:PORT` 和 `--bind ADDR` 可选，分别替换配置里的候选地址和监听地址；不给就用 profile 里的值。
-- profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件并通过验签，主体还必须是钉住的公钥且未撤销，否则 `UNSAFE_TICKET_FILE` 或 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`；文件不存在时 `join` 跳过这项校验，`discovery` 则视为不满足条件。
+- profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件并通过验签，主体还必须是钉住的公钥且未撤销，否则 `UNSAFE_TICKET_FILE` 或 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`；文件不存在时 `join` 跳过这项校验（profile 声明了 `dht_bootstrap` 时除外），`discovery` 则视为不满足条件。
+- `--announce` 与 profile 的 `"announce": true` 任一为真都会把 `connectivity.dht.announce` 写成 `true`；它只改公告开关，不改其它字段或检查。
 - 返回结果里 `first_start` 提示：先让 `bee.service` 启动一次来建立状态，之后的启动只做恢复。
 - 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建 `member.json`，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap 用 `--replace-config`，见第 8 节；要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
 
@@ -217,10 +223,11 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 | `authorities` | 1–4 个互不相同的 64 位小写十六进制 Authority 公钥；`network-profile` 只写签发者这一把 |
 | `bootstrap.public` | 64 位小写十六进制公钥，不能全零 |
 | `bootstrap.ticket_file` | 该 bootstrap 的票据文件，绝对路径 |
-| `bind` | 1–2 个字面 socket 地址；单播、非未指定、端口非 0，且落在 `scope` 内 |
-| `scope` | `loopback` 或 `isolated`；onboard 入口不接受 `native`，`network-profile` 固定生成 `isolated` |
-| `bootstrap_endpoints`（可选） | 1–2 项字面地址或域名；逐项解析后合并去重，最终必须恰好 1–2 个落在 `scope` 内的地址 |
-| `dht_bootstrap`（可选） | 1–4 个 IPv4 字面 `地址:端口`，端口非 0 且落在 `scope` 内；域名与 IPv6 一律拒绝 |
+| `bind` | 1–4 个字面 socket 地址；单播、非未指定、端口非 0 |
+| `scope`（可选，旧版） | `loopback`、`isolated`、`native`；`loopback` 仍把地址约束在回环，其它拼写接受并忽略，未知拼写按 `BAD_NETWORK_PROFILE_SCOPE` 拒绝；`network-profile` 不生成该字段 |
+| `announce`（可选） | 布尔；`true` 让 `join` 打开 DHT 公告，缺省关闭 |
+| `bootstrap_endpoints`（可选） | 1–4 项字面地址或域名；逐项解析后合并去重，最终必须恰好 1–4 个单播地址 |
+| `dht_bootstrap`（可选） | 1–8 个 IPv4 字面 `地址:端口`，端口非 0；公网与私网都接受，域名与 IPv6 一律拒绝 |
 
 网络配置本身还要满足受保护文件检查：root 或当前 euid 所有、权限恰好 0600、普通文件、不跟随符号链接、不超过 8 KiB，否则 `UNSAFE_NETWORK_PROFILE_FILE`。权限由操作系统判定，所以文件被 root 生成后必须 `chown bee:` 并保持 0600；root 所有的 0600 文件 `bee` 账户读不到。票据文件则必须由当前 euid 所有。
 
@@ -236,7 +243,7 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 | `INIT_IDENTITY_EXISTS` / `JOIN_CONFIG_EXISTS` | 身份或成员配置已存在 |
 | `JOIN_IDENTITY_REQUIRED` / `JOIN_TICKET_MISMATCH` | 缺身份；票据主体、网络或撤销状态与设备身份不符 |
 | `BAD_TICKET_NETWORK`、`UNKNOWN_AUTHORITY`、`TICKET_NOT_VALID_NOW`、`BAD_SIGNATURE` | 票据验签失败 |
-| `JOIN_BIND_ADDRESS` / `JOIN_BOOTSTRAP_ADDRESS` | 命令行地址不在 `scope` 内或无法解析；配置没写 `bootstrap_endpoints` 又没给 `--bootstrap` 也是后者 |
+| `JOIN_BIND_ADDRESS` / `JOIN_BOOTSTRAP_ADDRESS` | 命令行地址不是单播目标（或旧文档的 `scope: loopback` 不允许）或无法解析；配置没写 `bootstrap_endpoints` 又没给 `--bootstrap` 也是后者 |
 | `JOIN_BOOTSTRAP_IDENTITY_MISMATCH` | 票据文件存在，但主体不是配置钉住的公钥，或该票据已撤销、已过期，或钉住的就是本机 |
 | `JOIN_DISCOVERY_REQUIRED` / `CONNECTIVITY_FEATURE_DISABLED` | 配置声明了 `dht_bootstrap`，但缺发现材料，或当前构建没有 `connectivity-dht` |
 
@@ -255,7 +262,7 @@ sudo systemctl enable --now bee.service
 - 成员入口启动时先校验自己确实已被降权：非 root 的 uid／euid／gid／egid、`NoNewPrivs` 为 1、五个能力集全为空，否则以 `HOST_CHILD_PRIVILEGED`、`HOST_CHILD_NO_NEW_PRIVS`、`HOST_CHILD_CAPABILITIES` 等码拒绝。`bee.service` 用 `User=` 及账户的主 GID，配合 `NoNewPrivileges=`、`CapabilityBoundingSet=` 满足这些条件；运行于用户命名空间并不自动拒绝，所以该入口只适合由单元启动，不要当作前台命令使用。
 - 失败重启受限频：`Restart=on-failure`、`RestartSec=2s`，`StartLimitIntervalSec=60s` 与 `StartLimitBurst=3` 生效后单元进入 failed 并停止重试。排查原因后执行 `sudo systemctl reset-failed bee.service`，再 `systemctl start bee.service`。
 - 停止时 `bee.service` 收 SIGTERM 走正常收尾，`TimeoutStopSec=30s`；宿主助手 `bee-host@.service` 的 `TimeoutStopSec=35s`，并用 `Before=bee.service` 在同一停机事务中先给成员机会完成路由和 TUN 收尾。
-- 宿主助手由 `bee-host.socket` 激活：`Accept=yes`、`MaxConnections=1`、`RemoveOnStop=yes`。已接受的连接不能重放，成员重连时由 socket 单元拉起新的 `bee-host@` 实例；`bee.service` 通过 `Requires=`、`After=` 依赖该 socket。
+- 宿主助手由 `bee-host.socket` 激活：`ListenSequentialPacket=/run/bee-host/helper.sock`、`SocketUser=bee`／`SocketGroup=bee`、`SocketMode=0600`、`DirectoryMode=0700`、`Accept=yes`、`MaxConnections=1`、`RemoveOnStop=yes`。socket 文件对 `bee` 私有，因此承载它的 `/run/bee-host` 目录同样是 0700，不向其它用户开放列表权限。已接受的连接不能重放，成员重连时由 socket 单元拉起新的 `bee-host@` 实例；`bee.service` 通过 `Requires=`、`After=` 依赖该 socket。
 
 ### 6.1 首启失败后的重试
 
@@ -349,28 +356,25 @@ sudo -u bee bee stats --json
 3. 认证路径：`sudo -u bee bee show`，看对端的 `route:` 是否为 `direct`／`relay via`、`active_paths` 是否大于 0。`route: none` 说明没有已安装路径，业务不通。
 4. 应用往返：在同一业务网内做一次真实 TCP／UDP。路由在、路径已安装，都不等于业务已交付；只有端到端往返才算。
 
-## 10. 私人发现材料（可选）
+## 10. DHT 发现材料与公网公告（可选）
 
-只有在成员配置需要 `connectivity.dht` 时才做这一步。先构建带发现后端的二进制；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/bee` 也必须用同一组 feature 构建：
+只有当成员配置需要 `connectivity.dht` 时才做这一步。`bee` 的默认 feature 集合已包含 DHT 与端口映射；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/bee` 必须与它使用同一组 feature。
 
-```bash
-cargo build -p bee-cli --locked --features connectivity-dht
-```
-
-再用同一份管理员网络配置建立材料：
+先用同一份管理员网络配置建立材料。`--announce` 只表达公告意愿，材料内容不变：
 
 ```bash
 sudo -u bee bee discovery /var/lib/bee/network.json /var/lib/bee
+sudo -u bee bee discovery --announce /var/lib/bee/network.json /var/lib/bee   # 已存在则拒绝
 ```
 
 - 它建立两份文件：`discovery.secret`（该网络的发现密钥记录）和 `discovery.seeds`（只收录 profile 钉住的受信 bootstrap）。输出只给路径和网络，不打印密钥字节。
-- 只有在成员配置声明了 `connectivity.dht` 时才接线。`join` 在这种情况下要求两份材料已经存在（`JOIN_DISCOVERY_REQUIRED`），并写出 `secret_file`、`seeds_file`、来自 `dht_bootstrap` 的 `bootstrap`、`announce: false`、`allow_unverified_announce: false`。成员启动时只把 `seeds_file` 列出的票据当作 DHT 种子。
-- `announce` 恒为 false：成员只向 profile 钉住的受信 bootstrap 查询，配置里没有公开 DHT 入口，不访问公开 DHT。
+- 只有在成员配置声明了 `connectivity.dht` 时才接线。`join` 在这种情况下要求两份材料已经存在（`JOIN_DISCOVERY_REQUIRED`），并写出 `secret_file`、`seeds_file`、来自 `dht_bootstrap` 的 `bootstrap` 与 `announce`。成员启动时只把 `seeds_file` 列出的票据当作 DHT 种子。
+- `announce` 的取值来自 profile 的 `"announce"` 与 `--announce` 的并集，缺省 `false`。打开公告还不够：成员必须先在 `connectivity.mapping` 拿到本机真实的端口映射观测，公告路径再把该 tuple 与 DHT 自己确认的 WAN 元组比对；比对不上的答案不会发布。默认的 `DirectPolicy` 允许任意单播目标，因此公网 bootstrap 与私网 bootstrap 可在同一列表里混用。
 - 缺少对应 feature 时，`discovery` 直接返回 `CONNECTIVITY_FEATURE_DISABLED`；`join` 遇到 `dht_bootstrap` 声明也以同一码拒绝。
 - profile 没写 `dht_bootstrap` 时为 `DISCOVERY_PROFILE_REQUIRED`；缺身份为 `DISCOVERY_IDENTITY_REQUIRED`；票据文件缺失或与钉住的公钥不符为 `DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH`；材料已存在为 `DISCOVERY_SECRET_EXISTS`／`DISCOVERY_SEEDS_EXISTS`。
 - 两份文件分开建立：密钥成功而种子失败时不回滚。这一步只建立材料与配置接线，不证明向 bootstrap 的查询成功，也不证明两端可以互通。
 
-后端的运行期行为、`status` 里对应的观测字段和 feature 组合见[自动发现、直连与中继](member-connectivity.md)。
+要让成员真的在公网被找到，还需要在成员配置里打开端口映射，例如 `"mapping": {"gateway": "auto"}`。生产网关设备发现走 `getifaddrs(3)` 匹配 socket 自身地址，再用 `/proc/thread-self/net/route` 确认网关是这条 socket 自己的下一跳；显式写出的 `"gateway": "<ipv4>"` 必须能被同一条路由证明可达，否则以 `PORT_MAPPING_BAD_BINDING` 拒绝，而不是把映射发到别人拥有的网关上。映射失败不会阻止成员运行，只是它保留为中继可达的成员；看 `status.connectivity.mapping` 与 `mapping_samples` 判断本机观测。后端的运行期行为、`status` 里对应的观测字段与 feature 组合见[自动发现、直连与中继](member-connectivity.md)。
 
 ## 11. 卸载
 
@@ -420,10 +424,12 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 - **二进制升级与回滚**：两端都是在本文流程下装好并正常运行的主机；按 §7 先停 `bee.service` 与 `bee-host.socket`（升级脚本会拒绝在服务运行中升级），再用 `install-bee.sh --upgrade` 并 `daemon-reload`：二进制被替换，旧二进制落到 `bee.previous`；三个单元与包装脚本的哈希与本次发布一致，所以没有生成单元级 `.previous`（脚本只对内容不同的单元建备份，包装脚本本来就没有 `.previous`）。脚本不启动服务，也不碰账户与 `/var/lib/bee`。启动后两端 `ready`、同一 node 标识、同一 TUN 地址，外层仍只绑隧道接口，业务逐字节一致。随后按 §7 手工回滚：停服务、把 `.previous` 装回、`daemon-reload`、启动；`--version` 回到升级前的提交，两端再次 `ready`，身份与 TUN 地址不变，业务同样逐字节一致。
 - **升级不重建状态**：升级前、升级后、回滚后三次取同一组哈希与 inode，`identity`、`member.json`、`device.ticket`、`peer.ticket`、`network.json`、`state/service/m6.state`、`state/service/.first-start` 的哈希与 inode 都不变；`state/member.sequence` 与 `state/service/m6.sequence` 内容变、inode 与大小不变。单独的 stop/start 循环对照显示只有这两个序号文件会变，所以升级期间的变化与普通重启同源，是序号日志的合法追加，不是升级改写了状态。
 
-### 12.2 未验收
+### 12.2 尚未实测的部分
 
-- **常驻公网部署**：本文的单元与流程不在公网提供服务，也不提供中继；`public_deployment_allowed`
-  在所有输出中恒为 `false`，公共 DHT、公共 STUN、公共 Relay 均未启用。
+- **公网 DHT 公告与公网端口映射的端到端结果**：公告代码路径、映射客户端与观测投影都有隔离回归，
+  但「在真实运营商 NAT 后拿到映射、把该 tuple 公告出去、再由第三方节点经 DHT 找到并直连」
+  这一整条链没有留下端到端记录。目前可复核的只有：映射答案本身、DHT 查询链，以及两者各自的
+  隔离回归。这条缺口影响的是「公网直连是否成功」，不影响成员经中继可达。
 - **单元随版本变化的回滚与二次升级**：第 12.1.1 节升级前后的两个版本之间只有一源文件变化，
   `packaging/` 与 `scripts/` 逐字相同，所以三个单元的哈希在升级前后一致、没有生成单元级
   `.previous`。「单元本身随版本变化时的 `.previous` 备份与单元回滚」因此没有实测；
@@ -433,33 +439,33 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
   仍未验证。
 - **换址只测了一个顺序**：换址那一组只走了「对端先迁到新地址、本端后迁」的顺序，「本端单独迁、
   对端不动」没有做；对端迁址后的那个观察窗口里也只有一条 IPv4 UDP 回显，没有 TCP。
-- **不依赖隧道的裸网卡直连在 systemd 下**：裸网卡业务已经通过，但它走的是 `member-host-native`
-  前台入口，不是本文的 `bee.service`／`bee-host.socket`／`bee-host@.service`，见第 12.2.1 节。
+- **不依赖隧道的裸网卡直连在 systemd 下**：裸网卡业务已经通过，但它走的是 `member-host` 前台
+  入口，不是本文的 `bee.service`／`bee-host.socket`／`bee-host@.service`，见第 12.2.1 节。
 
-### 12.2.1 `member-host-native` 这条独立入口
+### 12.2.1 前台 `member-host` 入口的独立实测
 
-`member-host-native` 是另一条入口：它由前台 `sudo` 直接启动，**不经过** `bee.service`、
-`bee-host.socket`、`bee-host@.service`，因此它的任何结果都不计入本文的 systemd 交付验收。
-下面两段都只说明这条入口。
+`member-host` 由前台 `sudo` 直接启动，**不经过** `bee.service`、`bee-host.socket`、
+`bee-host@.service`，因此它的任何结果都不计入本文的 systemd 交付验收。下面两段都只说明这条入口。
+（记录里这条入口当时叫 `member-host-native`；现在它是 `member-host --policy FILE` 的历史别名，
+走同一段策略加载。）
 
-同交换机裸网卡（不依赖任何隧道）：两台主机各用现成的 `member-host-native` 与一份限时双端许可，
-外层 UDP 只绑物理网卡上的地址与端口。IPv4 TCP 64 KiB、IPv4 UDP、IPv6 UDP 三项由两端各自主动
-发起，六个方向全部逐字节一致；外层监听只在该物理网卡地址上，同一过滤条件下隧道接口与 Tailscale
-接口的抓包为 0 包，两端 `show` 的路径都是 `direct`，未经过 NAT 或中继。为了让默认放行的那一端
-不把这个临时监听暴露给同网其它地址，本轮在两端 IPv4 与 IPv6 的 INPUT 顶部按唯一注释增删了只
-匹配该接口、该对端与本试点端口的短期规则（外层规则另匹配对端的二层地址）：启动监听前先插入
-限制，规则带自动撤回期限，收尾后两侧 INPUT 与试点前逐字一致。这一步是宿主侧的临时放行，不是
-产品能力；默认策略、其它链与其它表都没有改。
+同交换机裸网卡（不依赖任何隧道）：两台主机各用前台入口与一份限时的主机策略文件，外层 UDP 只绑
+物理网卡上的地址与端口。IPv4 TCP 64 KiB、IPv4 UDP、IPv6 UDP 三项由两端各自主动发起，六个方向
+全部逐字节一致；外层监听只在该物理网卡地址上，同一过滤条件下隧道接口与 Tailscale 接口的抓包为
+0 包，两端 `show` 的路径都是 `direct`，未经过 NAT 或中继。为了让默认放行的那一端不把这个临时
+监听暴露给同网其它地址，本轮在两端 IPv4 与 IPv6 的 INPUT 顶部按唯一注释增删了只匹配该接口、
+该对端与本试点端口的短期规则（外层规则另匹配对端的二层地址）：启动监听前先插入限制，规则带
+自动撤回期限，收尾后两侧 INPUT 与试点前逐字一致。这一步是宿主侧的临时放行，不是产品能力；
+默认策略、其它链与其它表都没有改。
 
 跨区：同一入口在一条已建立的 UDP 会话上做到反向 IPv4 TCP 64 KiB 与反向 IPv6 UDP 逐字节一致，
 即由接收端先监听、对端主动新建连接与数据报。外层用的是单次端口保持的 NAT-PMP 映射；映射在租期
 到期前用映射方自己的撤销请求撤掉并拿到成功回执，没有建立第二个映射，也没有对照映射。放行只在
 接收端针对该 TUN、本次两个业务地址与测试端口临时添加，未写永久规则、未 reload。本段只测了两个
-协议的反向方向，没有测其他公网端口、其他节点。真实跨区 Relay 指的是跨区公网路径，仍无已批准的
-入口；由第三台主机在私有的既有 ULA 承载上转发的实测另见第 12.2.3 节，两者不是同一件事。
+协议的反向方向，没有测其他公网端口、其他节点。由第三台主机在私有的既有 ULA 承载上转发的实测
+另见第 12.2.3 节，与本段的端口映射不是同一件事。
 
-两段都不代表：常驻公网部署、公网可达、真实跨区 Relay、`bee.service` 下的 systemd 承载，或产品
-本身会替操作者改宿主防火墙。
+两段都不代表：`bee.service` 下的 systemd 承载，或产品本身会替操作者改宿主防火墙。
 
 早期还有一次发生在同一类入口上的 `throw` 路由冲突观测：某台试点机的 Tailscale 把 ULA
 镜像成策略路由 `throw`，助手据此 fail-closed。当前版本已改为不把明确的 `throw` 当作覆盖前缀，
@@ -478,20 +484,20 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
   业务 flow 的下一跳明确指向本阶段目标（中继阶段是那个中继，直连阶段是对端本身），两端仍用
   `scheduler.paths[].next_hop` 互证路径，再叠加中继转发增量与应用层逐字节回显。只回包的一侧
   允许暂时没有 flow 条目，不参与这一条判定。
-- **私有 DHT 发现**：`scripts/dht-process-check.py` 加 `examples/dht-private-lab.rs`
+- **私有 DHT 发现**：`scripts/dht-process-check.py` 加 `crates/bee-node/examples/dht-private-lab.rs`
   起两个真实 `member-daemon`，静态配置里的 `bootstraps` 为空，两端只通过一个只绑 loopback、
-  按 `LoopbackLab` 过滤目标的私有 Mainline testnet 找到彼此。先跑两条负例（合规 key 下没有记录；
+  只接受 loopback 目标的私有 Mainline testnet 找到彼此。先跑两条负例（合规 key 下没有记录；
   记录在但不在合规 key 下，且此时查询确实发生过、有记录可复核），再跑正例：只经这条发现路径
   装上邻居与路径、1024 字节内核 UDP 逐字节回显，公告计数保持为零。该 fixture 是测试替身，不是
-  生产 DHT 服务器，也不做公网公告；产品路径仍要求公告来自真实的端口映射观测，因此生产侧的发布
-  入口仍是缺口，公共 DHT 没有开启。
+  生产 DHT 服务器；生产公告走的是成员自己的 `connectivity.mapping` 观测，两者不要混用。
 
 ### 12.2.3 三台物理主机经既有 Tailscale ULA 的私有中继
 
 边界：三台彼此独立的物理主机，Bee 外层 UDP 各自绑在既有的 Tailscale ULA 地址（IPv6）与同一端口上，
-业务是内层 IPv4 TCP 与 UDP；第三个成员只做转发，不承载业务。这一组**不涉及**公网、NAT、原生网络许可、
-本文的 systemd 单元或跨区路径，因此既不是三台主机上的 systemd 中继，也不是真实跨区 Relay。它分两轮
-实跑，两轮结果合并才覆盖下列项目，任何一轮都没有覆盖全部方向，也不是整个宿主规则集前后逐字节相同。
+业务是内层 IPv4 TCP 与 UDP；第三个成员只做转发，不承载业务。这一组**不涉及**公网、NAT、主机策略
+文件、本文的 systemd 单元或跨区路径，因此既不是三台主机上的 systemd 中继，也不是真实跨区公网中继。
+它分两轮实跑，两轮结果合并才覆盖下列项目，任何一轮都没有覆盖全部方向，也不是整个宿主规则集前后
+逐字节相同。
 
 - 业务：A→B 与 B→A 两个方向的 IPv4 TCP 64 KiB 与 IPv4 UDP 64 B 都逐字节一致；每条发送侧业务 flow 的
   下一跳只有一个，即转发的那台成员，并且同一中继进程在收发前后的转发计数正增，可与下一跳互证。
@@ -507,26 +513,40 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 
 - 静态 `systemd-analyze verify` 只核对单元语法与已知指令，不证明运行期的沙箱、限频和运行目录行为。
 - 隔离 Docker 里用 `systemd-socket-activate` 跑通的是真实 TUN 数据面与服务收尾行为；隔离容器里用真实单元文件加替身二进制核对的是 `bee.service` → `bee-host.socket` → `bee-host@.service` 的接线。这两者是 12.1 之前的历史证据，本身不等于 PID 1 下的验收；第 12.1 节的结果另有独立来源（`systemd-nspawn` guest 内的真实 PID 1），不引用它们。
-- 本文不提供公网 Relay、对外服务或原生网络许可的部署路径；`public_deployment_allowed` 在所有输出中恒为 `false`。
+- 中继本身没有单独的产品入口：一台成员能否转发取决于票据的 `relay` 是否被授予，以及它自己的成员配置是否允许承载业务。要让某台主机作为公网中继，按本文流程把它装成普通成员，并在签票时加 `--relay`。
 
 ## 13. 从干净检出执行的验证命令
 
 ```bash
 cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-bash -n scripts/install-bee.sh
+cargo check --workspace --all-targets --all-features --locked
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy -p bee-cli --no-default-features --all-targets --locked -- -D warnings
+cargo check --manifest-path fuzz/Cargo.toml --locked
+for script in scripts/*.sh scripts/harness/*.sh; do bash -n "$script"; done
+cargo test -p bee-core -p bee-path -p bee-wire -p bee-cli --all-features --locked
+cargo test -p bee-node --locked
+cargo test -p bee-node --all-features --locked --test '*'
 bash scripts/uninstall-bee-check.sh
 ```
 
-`bash scripts/uninstall-bee-check.sh` 需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。最后一行两条隔离验收需要构建好的 `bee`，DHT 那条还需要用 `--features connectivity-dht` 构建 `dht-private-lab` 示例作为 router，并要求本机允许创建自有 user／network namespace。
+`bash scripts/uninstall-bee-check.sh` 需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。下面两条隔离验收需要构建好的 `bee`；DHT 那条还需要 `cargo build -p bee-node --locked --example dht-private-lab` 作为 router，并要求本机允许创建自有 user／network namespace。上面的命令就是 `scripts/check.sh` 逐条执行的同一组（顺序也相同，只多了最后一条需要 root 的卸载脚本），本地提交前跑 `bash scripts/check.sh` 即可。
+
+`bee-node` 的 **all-features 库**测试不在 `scripts/check.sh` 里：它的 fixture-namespace 用例需要自有的网络命名空间和一个活的公网 testnet，普通检出两者都没有。`.github/workflows/rust.yml` 在隔离的 loopback 命名空间里单独跑这组，并额外跑一条 `--no-default-features` 的编译/clippy 腿。
 
 | 命令 | 能证明 | 不能证明 |
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | 源码符合仓库的 rustfmt 配置 | 任何运行期行为 |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 默认 feature 集合下全部目标可编译且无 lint 警告 | 可选 feature 组合（CI 另行检查）；服务接线 |
-| `cargo test --workspace --locked` | 默认 feature 下的单元、属性、固定向量与 CLI 回归，与 `scripts/check.sh` 跑的是同一组检查和测试 | systemd 接线、跨机互通、NAT 行为；它不执行需要显式授权、命名空间或物理网络的用例 |
-| `bash -n scripts/install-bee.sh` | 安装脚本可被 bash 解析 | 脚本的安装语义；它不执行任何命令 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 默认 feature 集合（运营商实际安装的那套）下全部目标可编译且无 lint 警告 | 可选 feature 组合（下面几行与 CI 另行检查）；服务接线 |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | 全 feature 组合下全部目标无 lint 警告 | `--no-default-features` 分支 |
+| `cargo clippy -p bee-cli --no-default-features --all-targets --locked -- -D warnings` | `bee` 在不带任何可选 feature 时仍编译且无警告，`#[cfg(not(feature = ...))]` 分支因此也被覆盖 | 其它 crate 的同类分支 |
+| `cargo check --manifest-path fuzz/Cargo.toml --locked` | `fuzz/` 这个独立 workspace 能编译 | 任何 fuzz 运行 |
+| `for script in scripts/*.sh scripts/harness/*.sh; do bash -n "$script"; done` | 每个 shell 入口都能被 bash 解析 | 脚本的语义；它不执行任何命令 |
+| `cargo test -p bee-core -p bee-path -p bee-wire -p bee-cli --all-features --locked` | 协议与 CLI crate 在全部 feature 下的单元、属性、固定向量与 CLI 回归 | systemd 接线、跨机互通、NAT 行为 |
+| `cargo test -p bee-node --locked` | `bee-node` 在默认 feature 下的库与单元测试，是每个部署共享的那套配置 | 可选连通性后端；命名空间与物理网络用例 |
+| `cargo test -p bee-node --all-features --locked --test '*'` | `bee-node` 的集成测试在全部 feature 下连通性后端端到端可用 | all-features 库用例（需要命名空间与公网 testnet，CI 单独跑） |
 | `bash scripts/uninstall-bee-check.sh` | 卸载脚本在临时根里的删除范围、幂等、拒绝条件与状态保留，成功输出 `PASS_UNINSTALL_KEEPS_STATE` | 安装脚本本身；真实宿主上的单元与账户操作 |
 | `python3 -B scripts/relay-fallback-check.py --binary <bee> --deadline <秒>`、`python3 -B scripts/dht-process-check.py --binary <bee> --router <dht-private-lab> --output <目录> --run` | 自有 user／network namespace 内三个或两个真实 `member-daemon` 的中继回退链与私有 DHT 发现链；两者都要显式参数，不加参数时拒绝而不执行任何实验 | 公网可达、真实 NAT、跨机路径、systemd 承载；DHT 那条用的是仅绑 loopback 的 router fixture，不是生产 DHT 服务器 |
 

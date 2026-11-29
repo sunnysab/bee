@@ -14,13 +14,13 @@ DATA12B、MCTL25B、MCK142B、HopTag16B及HKDF/AEAD不变。本ADR不新增消�
 | Candidate | Network/Peer、interface/socket实例、UDP4/6、local/remote tuple及观测时间；observed_external_addr是我方映射观测，不是已验证Peer目的地 |
 | PathChallenge | 本地pending记录绑定network、peer、path/path_generation、label、hop_epoch、local socket/tuple、remote tuple、随机id/token及到期；generation是u64 transport CAS世代，不是u32 PATH generation |
 | PathState | Candidate/Challenged/Validated/Active/Rejected，仅描述transport；不得替代mesh-path的PATH_READY或Label生命周期 |
-| NetScope | LoopbackLab、IsolatedLab、ControlledPublic；ensure_lab拒绝ControlledPublic，不能通过配置枚举或环境变量自动解锁 |
+| 地址判定 | `is_unicast_ip`／`is_unicast_target` 只做形状检查（拒绝 unspecified、multicast、IPv4有限广播与端口 0）；`is_shared_address_space` 单独识别 `100.64.0.0/10`。可达性、授权与 allowlist 由 `TransportPolicy` 负责 |
 
 时间统一本地单调毫秒。库结构持有普通字段并通过`&mut`串行事务；多Worker调用方必须用同一锁覆盖检查/提交，不为每Worker复制窗口或候选表。Session/Counter/密钥仍由现有模块唯一拥有，候选/调度器不得复制密码状态。
 
 ## 监听范围门禁
 
-Node默认LoopbackLab，监听/Peer/入站来源均限制loopback。隔离NAT fixture使用显式bind_in_scope(IsolatedLab)，只准具体private/ULA/loopback地址，仍拒绝wildcard和global地址；ControlledPublic无条件返回PUBLIC_TEST_GATE_CLOSED。TrustedLab继续只允许loopback，不因IsolatedLab放宽。范围策略是地址约束，不是NAT/防火墙证明；隔离环境必须另由harness/ns证据确认，管理员不能把真实外部服务误标为Lab。
+`Node::bind`／`bind_with_limits` 默认 `require_hop_auth = true`，并按 `DirectPolicy` 检查：任何单播目标都可配置，只拒绝 unspecified、multicast、IPv4有限广播与端口 0，同时受共享速率上限约束。需要 allowlist 的部署用 `--policy FILE` 载入受保护的主机策略文件，它只能收窄。`bind_trusted_lab` 是关闭 HopAuth 的唯一入口，只允许 loopback 监听与目标。地址形状不是 NAT/防火墙证明；隔离环境必须另由 harness 的 namespace 证据确认。
 
 ## 重绑定边界
 

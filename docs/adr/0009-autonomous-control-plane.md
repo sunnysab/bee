@@ -23,7 +23,7 @@ MTK1[4] | NetworkID[32] | IssuerPublic[32] | SubjectPublic[32]
 
 NodeID=现有Ed25519域分离哈希，与NAT地址/端口分离。Endpoint Hint仅为有界待探测地址，不是活邻接；不得直接写Hop key、Session、validated或Label。自动拨号只用UDP；Hint不推断其他承载可用性，既有承载的认证机制不放宽。
 
-Hint 固定 22B：`Family:u8(4/6) | Transport:u8(1=UDP,2=TCP) | Port:u16 | Address[16] | Priority:u16`。IPv4 地址前 12B 必须为零；IPv6 mapped 别名不可绕过地址族或作用域限制。端口非零，拒绝 unspecified、multicast、broadcast 和本机自身 tuple；NetScope 限制为 loopback 或自有私网与 ULA，不启用 ControlledPublic。每个 Node 最多 4 个按 `(address, transport)` 去重的 Hint；更改 priority 不会获得新的探测额度。
+Hint 固定 22B：`Family:u8(4/6) | Transport:u8(1=UDP,2=TCP) | Port:u16 | Address[16] | Priority:u16`。IPv4 地址前 12B 必须为零；IPv6 mapped 别名不可绕过地址族或作用域限制。端口非零，拒绝 unspecified、multicast、broadcast 和本机自身 tuple；每个 Hint 还要通过当前 `TransportPolicy` 的地址与身份检查（默认 `DirectPolicy` 只做单播形状检查，`--policy FILE` 时由那份声明收窄）。每个 Node 最多 4 个按 `(address, transport)` 去重的 Hint；更改 priority 不会获得新的探测额度。
 
 候选最多128个peer×4，按signed Node Record sequence替换；重复不能续期/重置探测信用。全局最多8次自动尝试/秒、每peer至少2秒冷却、每Hint每版本最多3次，不因网络错误无限发包。所有成功都必须走现有Cookie→Neighbor Noise→双方READY/可达确认，随后才产生本地已验证Link声明。真实STUN/PROBE_ACK观测可以进入自己的Hint，不授予对方身份或可达性。候选更新不重置业务Session/Counter。
 
@@ -86,7 +86,7 @@ Controller是唯一运行时集成者：根据拓扑设置本地控制next-hop�
 
 本地邻接故障只使本地相邻段所用Path失效，不把“失去到B的直连”误作“撤销B身份”而杀死经R到B的备用。成员撤权仍使所有包含该身份的Path失效。默认mark_down行为不变。Hop Epoch更换必须退休绑定旧Hop Epoch的受管Path，不能让其阻挡新建。E2E换钥调度只读取原REKEY_SECS/PACKETS边界，reserve仍是唯一Counter裁决者，旧路径/Session不复制、Counter不归零。Controller/Manager/flow/临时规划预留1MiB，实际计数可查询。
 
-NAT下不同身份可以有相同私有IP:Port。接收已签Node Record时，不能因其中一个Hint等于本机tuple就丢弃该身份/Boot事实；原始签名对象保持不变，仅在写入本地Directory时过滤self alias与超出NetScope的Hint，不产生拨号信用或活邻接。这不放宽签名/Authority/版本/Graph双向Link门禁。
+NAT下不同身份可以有相同私有IP:Port。接收已签Node Record时，不能因其中一个Hint等于本机tuple就丢弃该身份/Boot事实；原始签名对象保持不变，仅在写入本地Directory时过滤self alias与当前策略不允许的Hint，不产生拨号信用或活邻接。这不放宽签名/Authority/版本/Graph双向Link门禁。
 
 拓扑异步收敛时，发起方可先看到已确认路径，而接收方尚无返回控制路由。消耗收到的E2E Noise状态之前必须先检查可认证响应的当前next-hop/tuple；无返回路由失败不留下半开事务。逐跳ACK只证明该跳收到，不证明E2E Noise已答复，因此Controller对发起后2秒仍未收到Noise2且尚未split的初始请求，丢弃该本地临时握手/pending S1并用新随机HandshakeID/新Noise transcript重新尝试；已split或在等双向READY的状态不重置，仍走原超时。签名/nonce规则不变，每目标2秒冷却、半开/会话硬配额继续生效。
 

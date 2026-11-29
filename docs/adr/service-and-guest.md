@@ -143,9 +143,14 @@ Guest→Member 的 E2E Noise endpoint 必须是实际服务目标 Member；Membe
 
 ### 8. 宿主能力许可
 
-保留 PUBLIC_DEPLOYMENT_ALLOWED=false，旧 ControlledPublic 默认硬关闭。真实网络使用需要显式宿主能力许可，不能只选 enum 即开启：受保护本地 permit 绑定 NetworkID、当前源码/审查 hash、允许机器的公开身份、实际物理接口/地址、Bootstrap/Edge endpoint、端口/来源、预算和不超过 900 秒的截止时间；构造 Node/Manager/拨号必须使用同一许可，公共 poll/send/connect 入口重验截止并关闭到期监听。网络输入不能生成或放宽此许可，默认不监听公网。
+网络作用域枚举与 `ControlledPublic` 已删除，改由 `TransportPolicy` 表达：默认 `DirectPolicy` 只做单播形状检查与共享速率上限，需要 allowlist 的部署提供 `--policy FILE`。受保护的主机策略文件绑定 NetworkID、本机公钥、实际接口/地址、允许的 endpoint 与来源、预算；`created_at`／`expires_at`／`cleanup_id`／provenance pins 都是可选项，声明了窗口就按该窗口 fail-closed，两者都不声明时该声明没有时间窗口。构造 Node 与拨号必须使用同一策略值，网络输入不能生成或放宽它。
 
-permit 是至多 64KiB 的 UTF-8 JSON，未知字段/重复键/NaN/错类型拒绝。必需字段：version=1、purpose=real_network_test、network_id、local_node_id、source_manifest_sha256、review_sha256、operator_authorization_sha256、created_at、expires_at（1..900 秒间隔）、hosts（最多 4 台授权机器的名称/公钥/网络组）、interfaces（精确物理网卡及地址）、allowed_endpoints（至多 512 个已知 tuple 或由授权观测确认的 NAT tuple）、listeners（精确协议/地址/端口/来源）、max_connections<=64、max_bytes_per_second<=16777216、control_objects_per_second<=32、cleanup_id。ID、hash 为固定小写 hex，时间与计数为精确整数而非 bool。只从 owned regular 0600/no-follow 本地文件加载；构造时核对源码/审查 hash、期限、本地身份与授权机器集合，before-bind/dial/send/poll 再次检查适用 tuple/接口和最短 deadline。新 NAT 映射只有已授权机器的实际观测与持钥认证能加入，不能因任意 Gossip Hint 向未知第三方试探。地址证明不足就不发包，不猜测扫描。
+permit 是至多 64KiB 的 UTF-8 JSON，未知字段/重复键/NaN/错类型拒绝。字段分两类：
+
+- **必需**：`version=1`、`network_id`、`local_node_id`、`hosts`（1..=64 台授权机器的名称/公钥/网络组）、`interfaces`（精确物理网卡及地址）、`allowed_endpoints`（至多 512 个已知 tuple 或由授权观测确认的 NAT tuple）、`listeners`（精确协议/地址/端口/来源）、`max_connections`（1..=4096）、`max_bytes_per_second`（1..=1 GiB/s）、`control_objects_per_second`（1..=4096）。
+- **可选**：`purpose`、`source_manifest_sha256`、`review_sha256`、`operator_authorization_sha256`、`created_at`、`expires_at`（可省略；两者都省略时声明没有时间窗口，只给 `expires_at` 时仍按该期限 fail-closed，两者都给时要求 `expires_at > created_at`，没有固定的时长上限）、`cleanup_id`、provenance pins。可选项只是元数据或收窄手段，缺省不放开任何必需检查。
+
+provenance pins 三件一组：只给其中一部分是 `NATIVE_PINS_PARTIAL`，不是"部分生效"。ID、hash 为固定小写 hex，时间与计数为精确整数而非 bool。只从 owned regular 0600/no-follow 本地文件加载；构造时核对已声明的源码/审查 hash、期限、本地身份与授权机器集合，before-bind/dial/send/poll 再次检查适用 tuple/接口和最短 deadline。新 NAT 映射只有已授权机器的实际观测与持钥认证能加入，不能因任意 Gossip Hint 向未知第三方试探。地址证明不足就不发包，不猜测扫描。
 
 许可只授权实际网络运行，不表示已达到生产可用状态。地址范围只是筛选，须用实际 socket 与路由状态判断，不能只凭 100.x 地址数值判 Tailnet（CGNAT 可能真实）。现有 Tailscale/WireGuard/GRE 只作管理，不为 Mesh 业务提供旁路。失败的候选有界冷却后走打洞/原生 TCP 回退/Relay，不要求初始直连；手动 SSH 下发 Peer 候选只计 OOB 组件，不计自治 Bootstrap。只向已授权机器及其真实映射地址发送，不扫网；来源限制、限速、期限和自动清理不可省。
 

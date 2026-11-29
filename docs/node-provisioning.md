@@ -100,13 +100,15 @@ bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
 ```
 
 - 必选选项 `--authority`、`--bootstrap-public`、`--bootstrap-ticket`、`--bind` 按此顺序；`--endpoint` 与 `--dht-bootstrap` 是紧随其后的重复选项，`--alias` 再次之，最后一个位置参数是输出路径。形状不符即 `BAD_PROVISION_ARGUMENTS`。
-- `--bind` 是本机监听地址，`--endpoint` 是本机要钉住的对端 bootstrap 地址。两者是不同机器的地址，不互相推导，也不从其一派生其二。profile 总要钉一个 bootstrap，所以 `--endpoint` 至少一个、最多两个，缺了就是参数错误，而不是生成一份指向自己的文档。
-- `--dht-bootstrap` 最多 4 项，只接受 IPv4 字面 `地址:端口`。给了才写进文档。
+- `--bind` 是本机监听地址，`--endpoint` 是本机要钉住的对端 bootstrap 地址。两者是不同机器的地址，不互相推导，也不从其一派生其二。profile 总要钉一个 bootstrap，所以 `--endpoint` 至少一个、最多四个，缺了就是参数错误，而不是生成一份指向自己的文档。
+- `--endpoint` 可以是字面 `地址:端口`，也可以是可解析的 `域名:端口`：`join` 稍后读回同一个字段时走的就是这条有界解析规则，`network-profile` 因此不拒绝一个它自己会写进文档、加载器又会接受的写法。解不出来的名字仍是 `NETWORK_PROFILE_INVALID`，且不留下文件。`--bind` 与 `--dht-bootstrap` 仍然只接受字面地址。
+- `--endpoint` 最多 4 项，`--dht-bootstrap` 最多 8 项；后者只接受 IPv4 字面 `地址:端口`。给了才写进文档。
+- 所有地址只按单播形状校验：公网、私网、共享地址空间与 loopback 都接受，通配、组播与端口 0 拒绝。
 - `--alias` 缺省为 `bee`。
-- network 由 Authority 公钥派生，不接受外部传入的 NetworkID；`authorities` 只写这一把签发公钥；`scope` 固定为 `isolated`。首装固定私网 bootstrap，不生成公网监听入口。
+- network 由 Authority 公钥派生，不接受外部传入的 NetworkID；`authorities` 只写这一把签发公钥。文档不带 `scope` 字段；需要自动打开 DHT 公告时，在生成的文档里加 `"announce": true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
 - 生成前先用 `onboarding::Profile` 校验将要写出的字节，失败返回 `NETWORK_PROFILE_INVALID`，磁盘上不留文件。
 - 输出文件绝不覆盖：目标已存在时返回 `NETWORK_PROFILE_EXISTS`。输出文件的父目录必须由 root 或当前 euid 所有、不是符号链接、组与其他用户不可写，否则 `UNSAFE_PROVISION_CONFIG_FILE`。
-- 成功输出 `network_profile_created`，含 `network`、`alias`、`authorities`、`bootstrap`、`bootstrap_endpoints`、`scope`、`path` 和下一步提示。
+- 成功输出 `network_profile_created`，含 `network`、`alias`、`authorities`、`bootstrap`、`bootstrap_endpoints`（有 `--dht-bootstrap` 时还有 `dht_bootstrap`）、`path` 和下一步提示。
 
 字段含义与 `join` 的读取规则见[部署到一台 Linux 主机](deployment.md#5-首次入网)。
 
@@ -122,9 +124,9 @@ sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]...
 - 从 NSS 解析 `bee` 账户的登录 uid 与主组 gid：查不到账户返回 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或主 gid 为 0 时返回 `HOST_CONFIG_ACCOUNT_INVALID`。
 - 缺省 `--member-config /var/lib/bee/member.json`、`--tun-name bee`、`--prefix 172.29.0.0/16` 与 `--prefix fd42:6::/64`（成员 NodeIP 的两段派生空间）。`--member-config` 必须是绝对路径；`--tun-name` 不超过 15 个字符；`--prefix` 可重复、最多 16 个，给了就整体替代缺省前缀。
 - 前缀按语义解析，接受等价 IPv6 拼写；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内，重复前缀也拒绝。越界分别对应 `HOST_PREFIX_FORMAT`、`HOST_PREFIX_HOST_BITS`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP`。
-- 不写 `tun_gso` 字段，宿主入口因而保持默认关闭的读侧分段卸载。
+- 不写 `tun_gso` 字段，宿主入口因而走自动协商（内核支持则启用读侧分段卸载，否则回退到普通 TUN）。要固定行为需管理员手写该字段。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘。输出已存在时返回 `HOST_CONFIG_EXISTS`；输出文件的父目录必须 root 所有、不是符号链接、组与其他用户不可写。
-- 成功输出 `host_config_created`，含 `path`、`member_config`、`runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes` 与 `tun_gso: false`。
+- 成功输出 `host_config_created`，含 `path`、`member_config`、`runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes` 与 `tun_gso: "auto"`（该字段没有写进文档）。
 
 ## 5. 接入 `bee` 服务
 
@@ -134,7 +136,7 @@ sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]...
 
 设备使用已有成员配置中的 `identity_file`、`ticket_file`、`roots` 和 `bootstraps`。运行入口和状态要求见[运行、持久状态与恢复](operations.md)，配置细节见[常驻成员](member-daemon.md)。票据只证明 Authority 授权，实际连接仍要完成 Cookie、Noise 和 READY。
 
-受管网络还必须由有权限的管理员通过管理端提交 AddMember，并按需配置 ACL 和地址池。这三个命令不会替代该治理提交，也不会自动建立主机 TUN 或路由。常驻运行业务 namespace 由协调器准备；需要普通宿主 TUN 时使用 `member-host`。
+受管网络还必须由有权限的管理员通过管理端提交 AddMember，并按需配置 ACL 和地址池。这几个命令不会替代该治理提交，也不会自动建立主机 TUN 或路由。常驻运行业务 namespace 由协调器准备；需要普通宿主 TUN 时使用 `member-host [--policy FILE] <host-config>`，公网发现与端口映射的开关写在成员配置的 `connectivity` 里，见[自动发现、直连与中继](member-connectivity.md)。
 
 ## 出错和重试
 
