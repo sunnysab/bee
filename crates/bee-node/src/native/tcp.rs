@@ -169,11 +169,18 @@ fn connect_wait(deadline: Instant, now: Instant) -> io::Result<libc::c_int> {
     Ok(left.min(Duration::from_millis(25)).as_millis() as libc::c_int)
 }
 
-/// Why a guarded stream failed revalidation. Only a peer that the kernel already reports as
-/// gone is an ordinary carrier outcome; guard, device or tuple failures revoke the capability.
+/// Why a guarded stream failed. Carrier errors end only this connection, regardless of
+/// their I/O error kind; guard, device or tuple failures revoke the shared capability.
 enum Failure {
     Carrier(io::Error),
     Revoked(io::Error),
+}
+fn connect_status(error: libc::c_int) -> Result<(), Failure> {
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(Failure::Carrier(io::Error::from_raw_os_error(error)))
+    }
 }
 /// A reset can surface as ENOTCONN from peer_addr while the local endpoint, device and permit
 /// stay valid, so only that errno is carrier-local here; a changed peer still revokes.
@@ -223,36 +230,35 @@ impl GuardedTcp {
             .map_err(denied)?;
         let lease = permit.core().acquire_connection().map_err(denied)?;
         let socket = Io::from(TcpStream::from(bind(&permit, local, true)?));
-        let result = (|| {
+        let check_local = || {
             check_bound(
                 &permit,
                 socket.as_raw_fd(),
-                socket.local_addr()?,
+                socket.local_addr().map_err(Failure::Revoked)?,
                 local,
                 true,
-            )?;
-            connect_wait(deadline, Instant::now())?;
+            )
+            .map_err(Failure::Revoked)
+        };
+        (|| {
+            check_local()?;
+            connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
             let address = Address::new(remote);
             let (pointer, length) = address.parts();
             // SAFETY: pointer refers to a live sockaddr; the socket is owned and nonblocking.
             if unsafe { libc::connect(socket.as_raw_fd(), pointer, length) } < 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::EINPROGRESS) {
-                    return Err(error);
+                    return Err(Failure::Carrier(error));
                 }
                 loop {
-                    check_bound(
-                        &permit,
-                        socket.as_raw_fd(),
-                        socket.local_addr()?,
-                        local,
-                        true,
-                    )?;
+                    check_local()?;
                     permit
                         .core()
                         .check_peer(Protocol::Tcp, peer, remote)
-                        .map_err(denied)?;
-                    let timeout = connect_wait(deadline, Instant::now())?;
+                        .map_err(|error| Failure::Revoked(denied(error)))?;
+                    let timeout =
+                        connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
                     let mut poll = libc::pollfd {
                         fd: socket.as_raw_fd(),
                         events: libc::POLLOUT,
@@ -265,33 +271,26 @@ impl GuardedTcp {
                         if error.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
-                        return Err(error);
+                        return Err(Failure::Carrier(error));
                     }
-                    connect_wait(deadline, Instant::now())?;
+                    connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
                     if ready == 0 {
                         continue;
                     }
-                    let error = option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)?;
-                    if error != 0 {
-                        return Err(io::Error::from_raw_os_error(error));
-                    }
+                    connect_status(
+                        option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)
+                            .map_err(Failure::Carrier)?,
+                    )?;
                     break;
                 }
             }
-            connect_wait(deadline, Instant::now())?;
-            let error = option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)?;
-            if error != 0 {
-                return Err(io::Error::from_raw_os_error(error));
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            // Ordinary connect failures release this socket/lease without revoking other users.
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                permit.close();
-            }
-            return Err(error);
-        }
+            connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
+            connect_status(
+                option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)
+                    .map_err(Failure::Carrier)?,
+            )
+        })()
+        .map_err(|failure| settle(&permit, failure))?;
         let mut stream = Self {
             socket: Some(socket),
             lease: Some(lease),
@@ -920,6 +919,29 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
             drop(existing);
+        });
+    }
+    #[test]
+    fn connect_permission_denied_only_revokes_for_guard_failure() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap();
+            let other = permit.clone();
+            // Inject the kernel's SO_ERROR directly; no socket or device privileges are needed.
+            let error = connect_status(libc::EACCES)
+                .map_err(|failure| settle(permit, failure))
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(other.check().is_ok());
+            let _lease = other.core().acquire_connection().unwrap();
+
+            let error = settle(
+                permit,
+                Failure::Revoked(denied(bee_core::Error::Invalid("NATIVE_SOCKET_LOCAL"))),
+            );
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(other.check().is_err());
         });
     }
     #[test]
