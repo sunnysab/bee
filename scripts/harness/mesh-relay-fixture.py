@@ -79,7 +79,7 @@ worker_client = MATRIX.worker_client
 
 SCENARIO = 'nat_relay'
 WITNESS_SCENARIO = 'relay_witness'
-ROLE_ENV = 'MESH_LAB_RELAY_ROLE'
+ROLE_ENV = 'BEE_LAB_RELAY_ROLE'
 ROLES = ('A', 'B', 'R')
 COUNTS = 8  # synthetic inner packets per direction
 RELAY_PORT = 47777
@@ -213,8 +213,8 @@ RELAY_SOURCE = (
     'signal.alarm(int(alarm))\n'
     'env = dict(os.environ)\n'
     f'env["{ROLE_ENV}"] = role\n'
-    'env["MESH_LAB_NODE_NETNS_INODE"] = child\n'
-    'env["MESH_LAB_PARENT_NETNS_INODE"] = parent\n'
+    'env["BEE_LAB_NODE_NETNS_INODE"] = child\n'
+    'env["BEE_LAB_PARENT_NETNS_INODE"] = parent\n'
     'os.execve(binary, [binary, "--json", "nat_relay"], env)\n'
 )
 
@@ -226,8 +226,8 @@ WITNESS_SOURCE = (
     'signal.signal(signal.SIGALRM, signal.SIG_DFL)\n'
     'signal.alarm(int(alarm))\n'
     'env = dict(os.environ)\n'
-    'env["MESH_LAB_NODE_NETNS_INODE"] = child\n'
-    'env["MESH_LAB_PARENT_NETNS_INODE"] = parent\n'
+    'env["BEE_LAB_NODE_NETNS_INODE"] = child\n'
+    'env["BEE_LAB_PARENT_NETNS_INODE"] = parent\n'
     'os.execve(sys.executable, [sys.executable, script, "--capture"], env)\n'
 )
 
@@ -1778,12 +1778,12 @@ def setup_checks(checks):
         checks.append('the Actor wrapper must run the fixed nat_relay mode')
     if ROLE_ENV not in RELAY_SOURCE:
         checks.append('the Actor wrapper must set the role environment fact')
-    if 'MESH_LAB_NODE_NETNS_INODE' not in RELAY_SOURCE \
-            or 'MESH_LAB_PARENT_NETNS_INODE' not in RELAY_SOURCE:
+    if 'BEE_LAB_NODE_NETNS_INODE' not in RELAY_SOURCE \
+            or 'BEE_LAB_PARENT_NETNS_INODE' not in RELAY_SOURCE:
         checks.append('the Actor wrapper must pass both netns inode facts')
     if '--capture' not in WITNESS_SOURCE or '[sys.executable, script, "--capture"]' not in WITNESS_SOURCE:
         checks.append('the witness wrapper must run the adjacent --capture script')
-    if 'MESH_LAB_NODE_NETNS_INODE' not in WITNESS_SOURCE:
+    if 'BEE_LAB_NODE_NETNS_INODE' not in WITNESS_SOURCE:
         checks.append('the witness wrapper must pass the owned inode fact')
     if RELAY_ALARM <= RELAY_DEADLINE_MS // 1000:
         checks.append('the Actor wrapper alarm must outlive the Actor deadline')
@@ -2264,7 +2264,7 @@ def io_checks(checks):
     if MATRIX.node_binary_path({'CARGO_TARGET_DIR': '/tmp/t'}) \
             != '/tmp/t/debug/examples/network-fixture':
         checks.append('an explicit CARGO_TARGET_DIR was not honoured')
-    if MATRIX.node_binary_path({'MESH_LAB_RELAY': '/bin/sh'}) != default:
+    if MATRIX.node_binary_path({'BEE_LAB_RELAY': '/bin/sh'}) != default:
         checks.append('the artifact path honoured an unrelated environment variable')
     missing = MATRIX.node_binary_check(os.path.join(REPO_ROOT, 'target', 'debug',
                                                    'absent-mesh-lab'))

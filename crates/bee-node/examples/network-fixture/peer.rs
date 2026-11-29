@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROLE_ENV: &str = "MESH_LAB_PAIR_ROLE";
+const ROLE_ENV: &str = "BEE_LAB_PAIR_ROLE";
 /// The owned client address of the NAT lab; the Node binds one ephemeral port on it.
 const A_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 /// The routed peer endpoint: B binds it, A only ever sends to it.

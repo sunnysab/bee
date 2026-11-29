@@ -29,9 +29,9 @@ EXEC = (
     'binary,role,child,parent=sys.argv[1:5]\n'
     'signal.alarm(22)\n'
     'env=dict(os.environ)\n'
-    'env["MESH_LAB_DUAL_ROLE"]=role\n'
-    'env["MESH_LAB_NODE_NETNS_INODE"]=child\n'
-    'env["MESH_LAB_PARENT_NETNS_INODE"]=parent\n'
+    'env["BEE_LAB_DUAL_ROLE"]=role\n'
+    'env["BEE_LAB_NODE_NETNS_INODE"]=child\n'
+    'env["BEE_LAB_PARENT_NETNS_INODE"]=parent\n'
     'os.execve(binary,[binary,"--json","nat_dual"],env)\n'
 )
 

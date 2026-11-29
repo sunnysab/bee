@@ -34,12 +34,12 @@ fn count(total: u32) -> BTreeSet<IpAddr> {
 #[test]
 #[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
 fn actual_owned_dual_stack_replacement_and_fencing() {
-    assert_eq!(std::env::var("MESH_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("MESH_OWNED_ROUTES_PID")
+    assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
+    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID")
         .unwrap()
         .parse()
         .unwrap();
-    let inode = std::env::var("MESH_OWNED_ROUTES_INODE")
+    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE")
         .unwrap()
         .parse()
         .unwrap();
@@ -327,12 +327,12 @@ fn a_failed_apply_changes_neither_the_state_nor_the_version() {
 #[test]
 #[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
 fn actual_owned_partial_route_withdrawal_keeps_the_other() {
-    assert_eq!(std::env::var("MESH_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("MESH_OWNED_ROUTES_PID")
+    assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
+    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID")
         .unwrap()
         .parse()
         .unwrap();
-    let inode = std::env::var("MESH_OWNED_ROUTES_INODE")
+    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE")
         .unwrap()
         .parse()
         .unwrap();

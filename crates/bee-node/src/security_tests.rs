@@ -3,7 +3,7 @@
 //! Every case drives the unmodified `Node` over real loopback UDP and then reads
 //! its own counters: nothing here relaxes a runtime check or asserts a weaker
 //! invariant than the runtime does. The single raw-IP case is `#[ignore]`d and
-//! refuses to run without an explicit `MESH_LAB_RAW_INJECTION=1` opt-in inside an
+//! refuses to run without an explicit `BEE_LAB_RAW_INJECTION=1` opt-in inside an
 //! isolated user/net namespace.
 #[path = "abuse_tests.rs"]
 mod abuse_tests;
@@ -763,9 +763,9 @@ fn raw_inject(source: SocketAddr, destination: SocketAddr, frame: &[u8]) -> Stri
 #[ignore = "requires isolated user/net namespace"]
 fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
     assert_eq!(
-        std::env::var("MESH_LAB_RAW_INJECTION").ok().as_deref(),
+        std::env::var("BEE_LAB_RAW_INJECTION").ok().as_deref(),
         Some("1"),
-        "opt-in required: set MESH_LAB_RAW_INJECTION=1 and run inside \
+        "opt-in required: set BEE_LAB_RAW_INJECTION=1 and run inside \
          `unshare --user --map-root-user --net` after `ip link set lo up`"
     );
     assert!(

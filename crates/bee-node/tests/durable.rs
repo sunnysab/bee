@@ -34,18 +34,18 @@ impl Actor {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env("MESH_DURABLE_CHILD", role)
-        .env("MESH_DURABLE_DIR", dir)
+        .env("BEE_TEST_DURABLE_CHILD", role)
+        .env("BEE_TEST_DURABLE_DIR", dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
         if let Some(addr) = bootstrap {
-            cmd.env("MESH_DURABLE_BOOTSTRAP", addr);
+            cmd.env("BEE_TEST_DURABLE_BOOTSTRAP", addr);
         }
         if role == "a"
             && let Ok(addr) = fs::read_to_string(dir.join("a.bind"))
         {
-            cmd.env("MESH_DURABLE_BIND", addr.trim());
+            cmd.env("BEE_TEST_DURABLE_BIND", addr.trim());
         }
         Self::launch(cmd)
     }
@@ -94,21 +94,21 @@ impl Actor {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env("MESH_DURABLE_CHILD", role)
-            .env("MESH_DURABLE_DIR", dir)
-            .env("MESH_DURABLE_BIND", bind)
-            .env("MESH_TEST_PRIVATE_CELL", "1")
+            .env("BEE_TEST_DURABLE_CHILD", role)
+            .env("BEE_TEST_DURABLE_DIR", dir)
+            .env("BEE_TEST_DURABLE_BIND", bind)
+            .env("BEE_TEST_PRIVATE_CELL", "1")
             .env(
-                "MESH_TEST_BOOTSTRAPS",
+                "BEE_TEST_BOOTSTRAPS",
                 serde_json::to_string(seeds).unwrap(),
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         #[cfg(debug_assertions)]
-        cmd.env("MESH_NAT_DIAGNOSTICS", "1");
+        cmd.env("BEE_TEST_NAT_DIAGNOSTICS", "1");
         if namespace.is_none() {
-            cmd.env("MESH_TEST_NETNS_PENDING", "1");
+            cmd.env("BEE_TEST_NETNS_PENDING", "1");
         }
         Self::launch(cmd)
     }
@@ -194,12 +194,12 @@ fn nat_diagnostics_require_opt_in_and_debug_assertions() {
         command
             .args(["--exact", "durable_process_actor", "--nocapture"])
             .env_clear()
-            .env("MESH_DURABLE_CHILD", "a")
-            .env("MESH_DURABLE_DIR", &temp.0)
+            .env("BEE_TEST_DURABLE_CHILD", "a")
+            .env("BEE_TEST_DURABLE_DIR", &temp.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if opt_in {
-            command.env("MESH_NAT_DIAGNOSTICS", "1");
+            command.env("BEE_TEST_NAT_DIAGNOSTICS", "1");
         }
         let mut child = command.spawn().unwrap();
         writeln!(child.stdin.take().unwrap(), "stop").unwrap();
@@ -444,7 +444,7 @@ fn nft_counter(value: &Value, name: &str) -> u64 {
 #[ignore = "requires an explicitly owned user/network namespace with ip/nft/nsenter"]
 fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_routes() {
     assert_eq!(
-        std::env::var("MESH_TEST_NAT_CELL").as_deref(),
+        std::env::var("BEE_TEST_NAT_CELL").as_deref(),
         Ok("1"),
         "run only in the owned namespace wrapper"
     );

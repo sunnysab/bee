@@ -615,10 +615,10 @@ fn isolation_verdict(
     }
     let node = node_env
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .ok_or("MESH_LAB_NODE_NETNS_INODE_MISSING")?;
+        .ok_or("BEE_LAB_NODE_NETNS_INODE_MISSING")?;
     let parent = parent_env
         .and_then(|value| value.trim().parse::<u64>().ok())
-        .ok_or("MESH_LAB_PARENT_NETNS_INODE_MISSING")?;
+        .ok_or("BEE_LAB_PARENT_NETNS_INODE_MISSING")?;
     if node == parent {
         return Err("NETNS_INODE_ENV_EQUAL");
     }
@@ -644,8 +644,8 @@ pub(super) fn guard_isolation() -> Result<Value, &'static str> {
 fn read_isolation() -> Result<Isolation, &'static str> {
     let uid_map =
         std::fs::read_to_string("/proc/self/uid_map").map_err(|_| "UID_MAP_UNREADABLE")?;
-    let node_env = std::env::var("MESH_LAB_NODE_NETNS_INODE").ok();
-    let parent_env = std::env::var("MESH_LAB_PARENT_NETNS_INODE").ok();
+    let node_env = std::env::var("BEE_LAB_NODE_NETNS_INODE").ok();
+    let parent_env = std::env::var("BEE_LAB_PARENT_NETNS_INODE").ok();
     let own_link = std::fs::read_link("/proc/self/ns/net")
         .ok()
         .map(|path| path.to_string_lossy().into_owned());
@@ -703,11 +703,11 @@ mod tests {
         );
         assert_eq!(
             isolation_verdict(nested, None, Some("6"), Some(link)),
-            Err("MESH_LAB_NODE_NETNS_INODE_MISSING")
+            Err("BEE_LAB_NODE_NETNS_INODE_MISSING")
         );
         assert_eq!(
             isolation_verdict(nested, Some("5"), None, Some(link)),
-            Err("MESH_LAB_PARENT_NETNS_INODE_MISSING")
+            Err("BEE_LAB_PARENT_NETNS_INODE_MISSING")
         );
         assert_eq!(
             isolation_verdict("0 0 4294967295\n", Some("5"), Some("6"), Some(link)),

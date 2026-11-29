@@ -26,7 +26,7 @@ public permissions stay false, and this is not a mesh-protocol test.
 Run it only inside R's own anonymous netns, joined from the harness that owns that
 namespace, with both inode facts taken from the holders it already proved:
 
-    MESH_LAB_NODE_NETNS_INODE=<R netns inode> MESH_LAB_PARENT_NETNS_INODE=<parent inode> \
+    BEE_LAB_NODE_NETNS_INODE=<R netns inode> BEE_LAB_PARENT_NETNS_INODE=<parent inode> \
       nsenter -t <R holder pid> -n \
       python3 scripts/harness/relay-witness.py --capture
 
@@ -94,8 +94,8 @@ MAX_ERRORS = 8
 MAX_ERROR_LEN = 120
 
 INITIAL_UID_MAP = [(0, 0, 4294967295)]
-ENV_CHILD = 'MESH_LAB_NODE_NETNS_INODE'
-ENV_PARENT = 'MESH_LAB_PARENT_NETNS_INODE'
+ENV_CHILD = 'BEE_LAB_NODE_NETNS_INODE'
+ENV_PARENT = 'BEE_LAB_PARENT_NETNS_INODE'
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}
 READY_KEYS = ('event', 'scenario_id', 'status')
 RESULT_KEYS = ('event', 'scenario_id', 'status', 'scope', 'records', 'matched_pairs',

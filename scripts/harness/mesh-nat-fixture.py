@@ -137,11 +137,11 @@ NODE_BINARY_MAX = 64 << 20  # generous ceiling; the debug binary is far smaller
 NODE_SOCKET = 0  # the one Node socket every observation must come from
 NODE_CHECKS = ('four_servers_observed', 'same_socket', 'same_local_addr',
                'zero_authorization_state', 'zero_business_output')
-NODE_ENV_CHILD = 'MESH_LAB_NODE_NETNS_INODE'
-NODE_ENV_PARENT = 'MESH_LAB_PARENT_NETNS_INODE'
+NODE_ENV_CHILD = 'BEE_LAB_NODE_NETNS_INODE'
+NODE_ENV_PARENT = 'BEE_LAB_PARENT_NETNS_INODE'
 NODE_DEADLINE_MS = 3000
 # Mesh pair (`nat_peer`): one Actor per role, both real Nodes, both inside this cell.
-PAIR_ROLE_ENV = 'MESH_LAB_PAIR_ROLE'
+PAIR_ROLE_ENV = 'BEE_LAB_PAIR_ROLE'
 PAIR_ROLES = ('A', 'B')
 PAIR_CLIENT_HOLDER = 'client'
 PAIR_OBSERVER_HOLDER = 'observer'
@@ -3380,7 +3380,7 @@ def node_checks(failures):
     explicit = node_binary_path({'CARGO_TARGET_DIR': '/tmp/one-target'})
     if explicit != '/tmp/one-target/debug/examples/network-fixture':
         failures.append(f'an explicit CARGO_TARGET_DIR was not honoured: {explicit!r}')
-    for ignored in ({'MESH_LAB_NODE': '/bin/sh'}, {'MESH_LAB_NODE_STUN': '--matrix'}):
+    for ignored in ({'BEE_LAB_NODE': '/bin/sh'}, {'BEE_LAB_NODE_STUN': '--matrix'}):
         if node_binary_path(ignored) != fixed_default:
             failures.append(f'the Node artifact path honoured {ignored!r}')
     missing = node_binary_check(os.path.join(REPO_ROOT, 'target', 'debug',

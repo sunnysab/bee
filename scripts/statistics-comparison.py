@@ -46,8 +46,8 @@ def main():
     try:
         for mode in ['off', 'builtin', 'otel']:
             env = os.environ.copy()
-            env['MESH_TEST_STATISTICS_MODE'] = mode
-            env['MESH_TEST_OTEL_ENDPOINT'] = f'http://127.0.0.1:{server.server_port}'
+            env['BEE_TEST_STATISTICS_MODE'] = mode
+            env['BEE_TEST_OTEL_ENDPOINT'] = f'http://127.0.0.1:{server.server_port}'
             command = [str(args.binary.resolve()), '--ignored', '--exact', 'telemetry::benchmark::three_mode_measurement', '--nocapture']
             completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20, check=False)
             (args.output / f'{mode}.stdout.log').write_text(completed.stdout)

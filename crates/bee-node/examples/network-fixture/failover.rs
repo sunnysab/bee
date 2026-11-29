@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROLE_ENV: &str = "MESH_LAB_FAILOVER_ROLE";
+const ROLE_ENV: &str = "BEE_LAB_FAILOVER_ROLE";
 const SCENARIO: &str = "nat_failover";
 /// The single owned address and pinned port of every role in its own namespace.
 const OWN_PORT: u16 = 47_777;

@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROLE_ENV: &str = "MESH_LAB_RELAY_ROLE";
+const ROLE_ENV: &str = "BEE_LAB_RELAY_ROLE";
 const SCENARIO: &str = "nat_relay";
 /// The owned client address of each endpoint; the Node binds one ephemeral port on it.
 const A_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);

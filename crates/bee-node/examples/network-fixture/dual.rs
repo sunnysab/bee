@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROLE_ENV: &str = "MESH_LAB_DUAL_ROLE";
+const ROLE_ENV: &str = "BEE_LAB_DUAL_ROLE";
 const SCENARIO: &str = "nat_dual";
 /// Hard wall for the whole process; the harness wrapper is wider than this.
 const DEADLINE_MS: u64 = 20_000;

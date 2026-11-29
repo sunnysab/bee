@@ -84,12 +84,12 @@ fn seal(state: &mut management::State, root: &Identity, sequence: &mut u64, acti
 #[test]
 #[ignore = "requires scripts/owned-netns-test.py inside an owned user/network namespace"]
 fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
-    assert_eq!(std::env::var("MESH_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("MESH_OWNED_ROUTES_PID")
+    assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
+    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID")
         .unwrap()
         .parse()
         .unwrap();
-    let inode = std::env::var("MESH_OWNED_ROUTES_INODE")
+    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE")
         .unwrap()
         .parse()
         .unwrap();

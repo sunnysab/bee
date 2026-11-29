@@ -128,7 +128,7 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
 
 // An entry point for owned subprocesses; its ordinary invocation only checks the public gates.
 pub(super) fn run() {
-    let Ok(role) = std::env::var("MESH_DURABLE_CHILD") else {
+    let Ok(role) = std::env::var("BEE_TEST_DURABLE_CHILD") else {
         const {
             assert!(
                 !bee_node::PUBLIC_DEPLOYMENT_ALLOWED
@@ -137,8 +137,8 @@ pub(super) fn run() {
         };
         return;
     };
-    let dir = PathBuf::from(std::env::var_os("MESH_DURABLE_DIR").unwrap());
-    if std::env::var_os("MESH_TEST_NETNS_PENDING").is_some() {
+    let dir = PathBuf::from(std::env::var_os("BEE_TEST_DURABLE_DIR").unwrap());
+    if std::env::var_os("BEE_TEST_NETNS_PENDING").is_some() {
         emit(json!({"event":"namespace","pid":std::process::id()}));
         let mut input = BufReader::new(std::io::stdin());
         assert_eq!(command_line(&mut input).unwrap().trim(), "network_ready");
@@ -158,11 +158,11 @@ pub(super) fn run() {
             sequence_file: dir.join(format!("{role}.sequence")),
             legacy_mode: None,
         },
-        &[std::env::var("MESH_DURABLE_BIND")
+        &[std::env::var("BEE_TEST_DURABLE_BIND")
             .unwrap_or_else(|_| "127.0.0.1:0".into())
             .parse()
             .unwrap()],
-        if std::env::var_os("MESH_TEST_PRIVATE_CELL").is_some() {
+        if std::env::var_os("BEE_TEST_PRIVATE_CELL").is_some() {
             NetScope::IsolatedLab
         } else {
             NetScope::LoopbackLab
@@ -172,7 +172,7 @@ pub(super) fn run() {
         0,
     )
     .unwrap();
-    if let Ok(config) = std::env::var("MESH_TEST_BOOTSTRAPS") {
+    if let Ok(config) = std::env::var("BEE_TEST_BOOTSTRAPS") {
         let seeds: Vec<(String, String)> = serde_json::from_str(&config).unwrap();
         for (seed, address) in seeds {
             n.add_bootstrap(
@@ -187,7 +187,7 @@ pub(super) fn run() {
         n.add_bootstrap(
             other,
             vec![
-                std::env::var("MESH_DURABLE_BOOTSTRAP")
+                std::env::var("BEE_TEST_DURABLE_BOOTSTRAP")
                     .unwrap()
                     .parse()
                     .unwrap(),
@@ -215,7 +215,7 @@ pub(super) fn run() {
         }
     });
     #[cfg(debug_assertions)]
-    let diagnostics = std::env::var("MESH_NAT_DIAGNOSTICS").as_deref() == Ok("1");
+    let diagnostics = std::env::var("BEE_TEST_NAT_DIAGNOSTICS").as_deref() == Ok("1");
     #[cfg(debug_assertions)]
     let mut next_trace = 0u64;
     let mut send = false;

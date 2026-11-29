@@ -1,7 +1,7 @@
 //! B2 abuse-budget phase 1: real raw-IP Cookie admission and bounded injector
 //! streaming.
 //!
-//! Both cases need CAP_NET_RAW plus `MESH_LAB_RAW_INJECTION=1` inside an isolated
+//! Both cases need CAP_NET_RAW plus `BEE_LAB_RAW_INJECTION=1` inside an isolated
 //! user/net namespace, and neither relaxes a runtime check: the listener's own
 //! counters, resources and sockets are the evidence. A plain `UdpSocket::send_to`
 //! is never accepted as raw injection.
@@ -52,9 +52,9 @@ const CHURN_PAYLOAD: &[u8] = b"mesh B2 abuse churn business frame";
 
 fn require_raw_opt_in() {
     assert_eq!(
-        std::env::var("MESH_LAB_RAW_INJECTION").ok().as_deref(),
+        std::env::var("BEE_LAB_RAW_INJECTION").ok().as_deref(),
         Some("1"),
-        "opt-in required: set MESH_LAB_RAW_INJECTION=1 and run inside \
+        "opt-in required: set BEE_LAB_RAW_INJECTION=1 and run inside \
          `unshare --user --map-root-user --net` after `ip link set lo up`"
     );
     assert!(

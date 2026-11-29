@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 #[test]
 #[ignore = "requires owned user/net namespace with loopback MTU 1280"]
 fn kernel_emsgsize_is_propagated_without_success_accounting() {
-    assert!(std::env::var_os("MESH_LAB_OWNED_NETNS_OPT_IN").is_some());
+    assert!(std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some());
     let map = std::fs::read_to_string("/proc/self/uid_map").unwrap();
     assert_ne!(
         map.split_whitespace().collect::<Vec<_>>(),

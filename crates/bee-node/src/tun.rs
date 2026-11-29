@@ -1895,7 +1895,7 @@ mod tests {
     }
 
     /// Real device: needs `CAP_NET_ADMIN` inside an owned netns, so it is never part of the default
-    /// run. `MESH_LAB_OWNED_NETNS_OPT_IN` is only an operator opt-in marker, not a proof of
+    /// run. `BEE_LAB_OWNED_NETNS_OPT_IN` is only an operator opt-in marker, not a proof of
     /// isolation; the harness owns the namespace preflight, link state, addresses and routes. Run
     /// it under an external timeout, because a missing `O_NONBLOCK` would otherwise hang the read.
     /// The data path is deliberately not exercised here: the device is left down and unrouted, so
@@ -1904,8 +1904,8 @@ mod tests {
     #[ignore = "creates a real TUN device; run only inside the owned lab netns"]
     fn real_device_is_created_non_blocking_and_destroyed_on_drop() {
         assert!(
-            std::env::var_os("MESH_LAB_OWNED_NETNS_OPT_IN").is_some(),
-            "set MESH_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
+            std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some(),
+            "set BEE_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
         );
         let mut tun = Tun::open("meshlab0").expect("owned netns with CAP_NET_ADMIN");
         assert_eq!(tun.name(), "meshlab0");
@@ -1921,8 +1921,8 @@ mod tests {
     #[ignore = "creates a real TUN device; run only inside the owned lab netns"]
     fn real_offload_device_negotiates_and_hands_over_the_exact_format() {
         assert!(
-            std::env::var_os("MESH_LAB_OWNED_NETNS_OPT_IN").is_some(),
-            "set MESH_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
+            std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some(),
+            "set BEE_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
         );
         let file = create_exclusive("meshlab1", true).expect("owned netns with CAP_NET_ADMIN");
         // The negotiation is observable on the descriptor, so the handover checks have real input.
@@ -2005,8 +2005,8 @@ mod tests {
     fn real_kernel_gso_super_packet_is_segmented_into_valid_packets() {
         use std::{net::TcpStream, thread, time::Duration};
         assert!(
-            std::env::var_os("MESH_LAB_OWNED_NETNS_OPT_IN").is_some(),
-            "set MESH_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
+            std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some(),
+            "set BEE_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
         );
         let uid_map = std::fs::read_to_string("/proc/self/uid_map").expect("read uid_map");
         assert_ne!(

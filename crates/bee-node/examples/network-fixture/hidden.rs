@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROLE_ENV: &str = "MESH_LAB_HIDDEN_ROLE";
+const ROLE_ENV: &str = "BEE_LAB_HIDDEN_ROLE";
 const SCENARIO: &str = "nat_hidden";
 /// The owned address of each role, on the port that role binds and keeps for the whole run.
 const A_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);

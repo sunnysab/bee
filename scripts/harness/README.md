@@ -39,6 +39,6 @@ Linux 上，`tun-forwarding` 由同一个协调进程启动：两个保活进程
 target/debug/examples/network-fixture tun-forwarding "$a_pid" "$a_inode" "$b_pid" "$b_inode"
 ```
 
-`MESH_NAT_DIAGNOSTICS=1` 只在启用了 Rust `debug_assertions` 的测试构建中让 durable 测试子进程输出周期快照；release 构建即使设置该变量也不会输出。
+`BEE_TEST_NAT_DIAGNOSTICS=1` 只在启用了 Rust `debug_assertions` 的测试构建中让 durable 测试子进程输出周期快照；release 构建即使设置该变量也不会输出。
 
 测试身份、许可、抓包和运行结果放在 `.artifacts/` 等本地忽略目录，不加入提交。

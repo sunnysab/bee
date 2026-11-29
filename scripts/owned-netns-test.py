@@ -36,8 +36,8 @@ def run_owned(binary: str, test: str) -> int:
         if keeper.stdout.readline() != b'ready\n':
             raise RuntimeError('OWNED_KEEPER_FAILED')
         inode = os.stat(f'/proc/{keeper.pid}/ns/net').st_ino
-        env = dict(os.environ, MESH_TEST_OWNED_KERNEL='1', MESH_OWNED_ROUTES_PID=str(keeper.pid),
-                   MESH_OWNED_ROUTES_INODE=str(inode))
+        env = dict(os.environ, BEE_TEST_OWNED_KERNEL='1', BEE_TEST_OWNED_ROUTES_PID=str(keeper.pid),
+                   BEE_TEST_OWNED_ROUTES_INODE=str(inode))
         return subprocess.run(
             [binary, test, '--exact', '--ignored', '--nocapture', '--test-threads=1'],
             env=env, timeout=85, check=False,

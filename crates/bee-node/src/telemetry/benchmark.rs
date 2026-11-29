@@ -23,7 +23,7 @@ fn cpu_seconds(usage: &libc::rusage) -> f64 {
 #[test]
 #[ignore = "explicit three-mode performance evidence only"]
 fn three_mode_measurement() {
-    let mode = std::env::var("MESH_TEST_STATISTICS_MODE").expect("explicit mode");
+    let mode = std::env::var("BEE_TEST_STATISTICS_MODE").expect("explicit mode");
     assert!(["off", "builtin", "otel"].contains(&mode.as_str()));
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     for node in &mut nodes {
@@ -39,7 +39,7 @@ fn three_mode_measurement() {
             exporters.push(
                 super::otel::Exporter::start(
                     node.statistics_registry(),
-                    &std::env::var("MESH_TEST_OTEL_ENDPOINT").expect("explicit collector"),
+                    &std::env::var("BEE_TEST_OTEL_ENDPOINT").expect("explicit collector"),
                 )
                 .unwrap(),
             );

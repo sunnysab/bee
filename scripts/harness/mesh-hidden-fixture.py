@@ -460,17 +460,17 @@ ACTOR_EXEC = (
     'binary,role,child,parent=sys.argv[1:5]\n'
     'signal.alarm(32)\n'
     'env=dict(os.environ)\n'
-    'env["MESH_LAB_HIDDEN_ROLE"]=role\n'
-    'env["MESH_LAB_NODE_NETNS_INODE"]=child\n'
-    'env["MESH_LAB_PARENT_NETNS_INODE"]=parent\n'
+    'env["BEE_LAB_HIDDEN_ROLE"]=role\n'
+    'env["BEE_LAB_NODE_NETNS_INODE"]=child\n'
+    'env["BEE_LAB_PARENT_NETNS_INODE"]=parent\n'
     'os.execve(binary,[binary,"--json","nat_hidden"],env)\n'
 )
 WITNESS_EXEC = (
     'import os,sys\n'
     'script,child,parent=sys.argv[1:4]\n'
     'env=dict(os.environ)\n'
-    'env["MESH_LAB_NODE_NETNS_INODE"]=child\n'
-    'env["MESH_LAB_PARENT_NETNS_INODE"]=parent\n'
+    'env["BEE_LAB_NODE_NETNS_INODE"]=child\n'
+    'env["BEE_LAB_PARENT_NETNS_INODE"]=parent\n'
     'os.execve(sys.executable,[sys.executable,script,"--capture"]+sys.argv[4:],env)\n'
 )
 
