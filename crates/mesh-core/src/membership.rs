@@ -207,6 +207,8 @@ impl Entry {
 struct Retired {
     revision: u64,
     digest: [u8; 32],
+    expires: u64,
+    seq: u64,
 }
 
 fn ticket_digest(ticket: &Ticket) -> [u8; 32] {
@@ -229,6 +231,7 @@ pub struct Members {
     entries: BTreeMap<NodeId, Entry>,
     /// Compact tickets reaped from `entries`; still bound every historical authority decision.
     retired: BTreeMap<NodeId, Retired>,
+    retired_seq: u64,
     /// Monotonic clock floor: a clock rollback cannot extend any deadline. In ms.
     clock: u64,
 }
@@ -255,6 +258,7 @@ impl Members {
             authorities,
             entries: BTreeMap::new(),
             retired: BTreeMap::new(),
+            retired_seq: 0,
             clock: 0,
         })
     }
@@ -503,6 +507,14 @@ impl Members {
         let now = now.max(self.clock);
         self.clock = now;
         let mut reaped = Vec::new();
+        let mut spare = MAX_MEMBER_SLOTS
+            .saturating_sub(self.retired.len())
+            .saturating_add(
+                self.retired
+                    .values()
+                    .filter(|retired| retired.expires != u64::MAX)
+                    .count(),
+            );
         for (id, entry) in &self.entries {
             // Pending/restored floors are never collected while still inside their lease.
             if entry.within_lease(wall, now) {
@@ -517,16 +529,32 @@ impl Members {
             if !committed(&entry.ticket) {
                 continue;
             }
-            if !self.retired.contains_key(id) && self.retired.len() >= MAX_MEMBER_SLOTS {
-                continue;
+            if !self.retired.contains_key(id) {
+                if spare == 0 {
+                    continue;
+                }
+                spare -= 1;
             }
             reaped.push(*id);
         }
         for id in &reaped {
             let entry = self.entries.remove(id).expect("candidate entry");
+            if !self.retired.contains_key(id) && self.retired.len() >= MAX_MEMBER_SLOTS {
+                let victim = self
+                    .retired
+                    .iter()
+                    .filter(|(_, retired)| retired.expires != u64::MAX)
+                    .min_by_key(|(_, retired)| retired.seq)
+                    .map(|(victim, _)| *victim)
+                    .expect("finite retired victim reserved");
+                self.retired.remove(&victim);
+            }
+            self.retired_seq = self.retired_seq.saturating_add(1);
             let retired = Retired {
                 revision: entry.ticket.claims.revision,
                 digest: ticket_digest(&entry.ticket),
+                expires: entry.ticket.claims.expires,
+                seq: self.retired_seq,
             };
             self.retired.insert(*id, retired);
         }
@@ -1189,5 +1217,42 @@ mod expiry_regression_tests {
         assert!(members.get(&subject.id(), 1000, 2).is_err());
         assert!(!members.apply(ticket, 1000, 2).unwrap());
         assert!(members.trust(1000, 2).member(&subject.id()).is_err());
+    }
+
+    #[test]
+    fn finite_membership_churn_past_both_tables_keeps_admitting_fresh_subjects() {
+        let root = Identity::generate().unwrap();
+        let mut members = Members::new([7; 32], vec![root.public()]).unwrap();
+        let wall0 = 1_000_000u64;
+        let mut wall = wall0;
+        let mut now = 0u64;
+        // Cycle more than entries (MAX_MEMBER_SLOTS) + retired (MAX_MEMBER_SLOTS) subjects.
+        for i in 0..(2 * MAX_MEMBER_SLOTS + 32) {
+            let mut subject = [0u8; 32];
+            subject[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            let ticket = Ticket::sign(
+                TicketClaims {
+                    network: [7; 32],
+                    subject,
+                    revision: 1,
+                    not_before: wall,
+                    expires: wall + 60,
+                    relay: true,
+                    data: true,
+                    revoked: false,
+                },
+                &root,
+            )
+            .unwrap();
+            assert!(members.apply(ticket, wall, now).unwrap());
+            wall += 60;
+            now += 60_000;
+            members.expire(wall, now);
+            members.reap_retired(wall + 3600, now + 3_600_000, |_| true);
+            wall += 3600;
+            now += 3_600_000;
+        }
+        assert_eq!(members.resources(), 0);
+        assert!(members.retired_resources() <= MAX_MEMBER_SLOTS);
     }
 }
