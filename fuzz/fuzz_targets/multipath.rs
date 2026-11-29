@@ -6,9 +6,7 @@ use mesh_core::{
     transport::{NetScope, PUBLIC_DEPLOYMENT_ALLOWED, TransportKind},
 };
 use mesh_path::manager::{
-    AGGREGATE_LEAD_US, AGGREGATE_MAX_CAPACITY_BPS, AGGREGATE_MAX_IP_BYTES,
-    AGGREGATE_MIN_CAPACITY_BPS, AGGREGATE_MIN_IP_BYTES, AggregateConfig, FlowKey, Manager,
-    ReadyPath, ScheduleMode,
+    AGGREGATE_LEAD_US, AggregateConfig, FlowKey, Manager, ReadyPath, ScheduleMode,
 };
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
@@ -61,26 +59,36 @@ fn ready(path: PathId, kind: TransportKind, now: u64) -> ReadyPath {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let ip_bytes = AGGREGATE_MIN_IP_BYTES
-        + (word(data, 0) as usize % (AGGREGATE_MAX_IP_BYTES - AGGREGATE_MIN_IP_BYTES + 1));
+    let ip_bytes = 1 + usize::from(word(data, 0) as u16);
+    let mut capacity = [word(data, 16), word(data, 24)];
+    let mut latency = [word(data, 32) as u32, word(data, 40) as u32];
+    // Common low-skew models exercise selection; arbitrary models exercise rejection.
+    if word(data, 48) & 1 == 0 {
+        capacity = capacity.map(|bps| 1 + bps % 8_000_000);
+        latency = latency.map(|us| us % 1_000);
+    }
     let now = word(data, 8).min(u64::MAX - 10_001);
-    let span = AGGREGATE_MAX_CAPACITY_BPS - AGGREGATE_MIN_CAPACITY_BPS + 1;
-    let capacity = [
-        AGGREGATE_MIN_CAPACITY_BPS + word(data, 16) % span,
-        AGGREGATE_MIN_CAPACITY_BPS + word(data, 24) % span,
-    ];
     let other = flow(40_001);
     let flow = flow(40_000);
 
     let mut manager = Manager::new(NET, NetScope::LoopbackLab).unwrap();
     assert_eq!(manager.mode(), ScheduleMode::Failover);
-    manager
-        .configure_aggregate(AggregateConfig {
-            flow,
-            capacity_bps: capacity,
-            latency_us: [0, 0],
-        })
-        .unwrap();
+    let config = AggregateConfig {
+        flow,
+        capacity_bps: capacity,
+        latency_us: latency,
+    };
+    match manager.configure_aggregate(config) {
+        Ok(()) => assert_eq!(manager.aggregate_config(), Some(config)),
+        Err(Error::Invalid("BAD_AGGREGATE_CONFIG")) => {
+            assert_eq!(manager.aggregate_config(), None);
+            assert_eq!(manager.mode(), ScheduleMode::Failover);
+            assert!(manager.aggregate_queue(now).is_empty());
+            assert!(manager.flow_bindings().is_empty());
+            return;
+        }
+        Err(error) => panic!("unexpected model validation error: {error:?}"),
+    }
     manager.set_mode(ScheduleMode::Aggregate).unwrap();
     manager
         .ready(ready(P4, TransportKind::Udp4, now), now)

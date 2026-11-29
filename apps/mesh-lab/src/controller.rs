@@ -68,7 +68,7 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
-    /// Startup policy only; registered target paths are never silently repurposed.
+    /// Change local selection policy without withdrawing registered targets or paths.
     pub fn set_path_mode(&mut self, mode: ScheduleMode) -> Result<()> {
         self.native_operation(|node| {
             node.check_native()?;
@@ -77,9 +77,6 @@ impl Node {
                 .as_mut()
                 .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
                 .controller;
-            if state.manager.mode() != mode && !state.targets.is_empty() {
-                return Err(Error::Invalid("SCHEDULER_BUSY"));
-            }
             state.manager.set_mode(mode)
         })
     }
@@ -98,9 +95,6 @@ impl Node {
                 .as_mut()
                 .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
                 .controller;
-            if !state.targets.is_empty() {
-                return Err(Error::Invalid("SCHEDULER_BUSY"));
-            }
             state.manager.configure_aggregate(config)
         })
     }
@@ -919,6 +913,26 @@ mod tests {
         }
         assert_eq!(lab.nodes[0].session_count(), 1);
         assert_eq!(lab.nodes[0].mesh_controller_resources().unwrap().flows, 16);
+        let node = &mut lab.nodes[0];
+        let bindings = node.mesh_flow_bindings();
+        node.set_path_mode(ScheduleMode::Failover).unwrap();
+        let (local, _) = crate::service::bridge::node_ips(source);
+        let (remote, _) = crate::service::bridge::node_ips(peer);
+        node.configure_aggregate(AggregateConfig {
+            flow: FlowKey {
+                source: local,
+                destination: remote,
+                source_port: 50_000,
+                destination_port: 443,
+                protocol: 6,
+            },
+            capacity_bps: [1_000_000; 2],
+            latency_us: [0; 2],
+        })
+        .unwrap();
+        node.set_path_mode(ScheduleMode::Aggregate).unwrap();
+        assert_eq!(node.mesh_flow_bindings(), bindings);
+        assert_eq!(node.mesh_path_views(6_000).len(), 2);
     }
 
     #[test]
@@ -1531,7 +1545,7 @@ mod tests {
     #[test]
     fn random_boundary_failures_cancel_only_the_new_install() {
         use crate::install_fault::{self, Stage};
-        use mesh_core::control::{Envelope, Payload, Request};
+        use mesh_core::control::{Envelope, Payload};
         use std::{cell::RefCell, rc::Rc};
 
         for stage in [Stage::PathRandom, Stage::RequestRandom] {
@@ -1689,33 +1703,11 @@ mod tests {
             assert!(node.is_active(managed[0], 10000));
             assert_eq!(node.session_epoch(peer), Some(epoch));
             if let Some(path) = failed {
-                // Reclaim only retired metadata, then roll wall time back: cancellation must
-                // retain the source replay floor even for this unsigned REQUEST boundary.
+                // Remote signed REQUEST replay floors are tested in the Installer.
+                // A local unsigned proposal has no issuance time to compare to a floor.
                 let reaped = node.paths.reap_retired(WALL + 1445, 1445, &BTreeSet::new());
                 assert!(reaped.contains(&path));
-                node.paths.observe_time(WALL + 5, 1445);
-                let links = node.links(10000);
-                let epochs = node.epochs();
-                let access = mesh_path::Access {
-                    trust: &node.trust,
-                    neighbors: &links,
-                    epochs: &epochs,
-                };
-                let request = Request {
-                    path,
-                    generation: 1,
-                    epoch,
-                    source,
-                    target: peer,
-                    hops: vec![source, peer],
-                    lease: 60,
-                    policy_hint: 0,
-                    frame_budget: 1200,
-                };
-                assert!(matches!(
-                    node.paths.check_start(&request, &access),
-                    Err(Error::Invalid("STALE_PATH_REQUEST"))
-                ));
+                assert_eq!(node.paths.phase(path), None);
             }
         }
     }

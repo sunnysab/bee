@@ -361,7 +361,7 @@ pub(super) fn parse_aggregate(
         capacity_bps: [capacity[0].number()?, capacity[1].number()?],
         latency_us: [micros(&latency[0])?, micros(&latency[1])?],
     };
-    // 复用调度器的数值范围和重放预算检查，不建立会话、路径或传输。
+    // The scheduler owns model validation, including the Session replay budget.
     Manager::new([0; 32], NetScope::LoopbackLab)?.configure_aggregate(aggregate)?;
     Ok(Some(aggregate))
 }
