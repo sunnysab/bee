@@ -47,7 +47,7 @@ const METRICS_PATH: &str = "/v1/metrics";
 const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
 const TRANSPORT_FIELDS: [&str; 4] = ["tx_packets", "tx_bytes", "rx_packets", "rx_bytes"];
 /// Claim states have no registry gauge of their own, so they share one fixed gauge.
-const CLAIM_METRIC: &str = "mesh_claim_states";
+const CLAIM_METRIC: &str = "claim_states";
 
 /// Owns the SDK meter provider and its single periodic reader thread.
 pub struct Exporter {
@@ -109,7 +109,7 @@ impl Exporter {
         }
         let drops = source.clone();
         meter
-            .u64_observable_counter("mesh_drop_total")
+            .u64_observable_counter("drop_total")
             .with_callback(move |observer| {
                 let snapshot = drops.snapshot();
                 for (index, reason) in DropReason::ALL.iter().enumerate() {
@@ -122,7 +122,7 @@ impl Exporter {
             .build();
         let mapping = source.clone();
         meter
-            .u64_observable_counter("mesh_port_mapping_failures_total")
+            .u64_observable_counter("port_mapping_failures_total")
             .with_callback(move |observer| {
                 let snapshot = mapping.snapshot();
                 for (index, reason) in MappingFailure::ALL.iter().enumerate() {
@@ -135,7 +135,7 @@ impl Exporter {
             .build();
         let lookups = source.clone();
         meter
-            .u64_observable_counter("mesh_dht_lookup_results_total")
+            .u64_observable_counter("dht_lookup_results_total")
             .with_callback(move |observer| {
                 let snapshot = lookups.snapshot();
                 for (index, size) in LookupSize::ALL.iter().enumerate() {
@@ -159,7 +159,7 @@ impl Exporter {
         for (field, name) in TRANSPORT_FIELDS.iter().enumerate() {
             let source = source.clone();
             meter
-                .u64_observable_counter(format!("mesh_transport_{name}_total"))
+                .u64_observable_counter(format!("transport_{name}_total"))
                 .with_callback(move |observer| {
                     let snapshot = source.snapshot();
                     for (index, transport) in TRANSPORTS.iter().enumerate() {

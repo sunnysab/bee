@@ -7,7 +7,7 @@ fn enum_indices_and_names_are_fixed() {
     let mut names = BTreeSet::new();
     for (index, counter) in Counter::ALL.into_iter().enumerate() {
         assert_eq!(counter as usize, index);
-        assert!(counter.name().starts_with("mesh_"));
+        assert!(counter.name().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
         assert!(
             names.insert(counter.name()),
             "reused name {}",
@@ -20,7 +20,7 @@ fn enum_indices_and_names_are_fixed() {
     names.clear();
     for (index, gauge) in Gauge::ALL.into_iter().enumerate() {
         assert_eq!(gauge as usize, index);
-        assert!(gauge.name().starts_with("mesh_"));
+        assert!(gauge.name().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
         assert!(names.insert(gauge.name()), "reused name {}", gauge.name());
     }
     assert_eq!(names.len(), Gauge::ALL.len());

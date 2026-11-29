@@ -1054,7 +1054,7 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
     phase.enter("announcement");
     let left = phase.left("b announce success");
     wait_until("b announce success", left.min(CYCLE), || {
-        cell.member("b").counters()["mesh_dht_announce_success_total"] >= 1
+        cell.member("b").counters()["dht_announce_success_total"] >= 1
     });
     let b_counters = cell.member("b").counters();
     // The reader's only input is its own protected seed list plus the private routers.
@@ -1087,11 +1087,11 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
     );
     let a_counters = cell.member("a").counters();
     assert!(
-        a_counters["mesh_dht_lookup_attempts_total"] >= 1,
+        a_counters["dht_lookup_attempts_total"] >= 1,
         "a never ran a lookup: {a_counters:?}"
     );
     assert!(
-        a_counters["mesh_discovery_candidates_authenticated_total"] >= 1,
+        a_counters["discovery_candidates_authenticated_total"] >= 1,
         "a: the discovered candidate never authenticated: {a_counters:?}"
     );
     // Real business bytes over the path this cell authenticated; the reverse direction is waited
@@ -1118,11 +1118,11 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
             "configured_bootstraps": [],
             "seeds_per_owner": true,
             "mapping_external": b_mesh.to_string(),
-            "announce_attempts": b_counters["mesh_dht_announce_attempts_total"],
-            "announce_success": b_counters["mesh_dht_announce_success_total"],
-            "lookup_attempts": a_counters["mesh_dht_lookup_attempts_total"],
+            "announce_attempts": b_counters["dht_announce_attempts_total"],
+            "announce_success": b_counters["dht_announce_success_total"],
+            "lookup_attempts": a_counters["dht_lookup_attempts_total"],
             "authenticated_candidates":
-                a_counters["mesh_discovery_candidates_authenticated_total"],
+                a_counters["discovery_candidates_authenticated_total"],
             "configured_neighbor_endpoints": [],
             "tcp_bytes": received,
             "tcp_payload_exact": exact,
@@ -1168,8 +1168,8 @@ fn a_cell_without_announcement_reaches_no_authenticated_path() {
     phase.enter("lookup");
     let left = phase.left("both ran a lookup");
     wait_until("both ran a lookup", left.min(CYCLE), || {
-        cell.member("a").counters()["mesh_dht_lookup_attempts_total"] >= 1
-            && cell.member("b").counters()["mesh_dht_lookup_attempts_total"] >= 1
+        cell.member("a").counters()["dht_lookup_attempts_total"] >= 1
+            && cell.member("b").counters()["dht_lookup_attempts_total"] >= 1
     });
     // Nothing is published, so a bounded window of real polling finds nothing to authenticate.
     phase.enter("quiet");
@@ -1193,11 +1193,11 @@ fn a_cell_without_announcement_reaches_no_authenticated_path() {
     for role in ["a", "b"] {
         let counters = cell.member(role).counters();
         assert_eq!(
-            counters["mesh_dht_announce_attempts_total"], 0,
+            counters["dht_announce_attempts_total"], 0,
             "{role}: an unannounced cell announced"
         );
         assert!(
-            counters["mesh_dht_lookup_attempts_total"] >= 1,
+            counters["dht_lookup_attempts_total"] >= 1,
             "{role}: the lookup side must stay alive in the negative cell"
         );
         assert_eq!(

@@ -169,12 +169,12 @@ fn statistics(monotonic: u64, event_time: u64, names: &[&str], counters: usize) 
             ],
         },
         "counter_names": names,
-        "gauge_names": ["mesh_neighbors", "mesh_routes"],
+        "gauge_names": ["neighbors", "routes"],
         "drop_reasons": ["malformed", "unauthorized", "capacity"],
         "mapping_failure_reasons": ["scope", "policy", "binding", "backend", "other"],
         "lookup_size_buckets": ["empty", "1_8", "9_32", "33_64"],
         "claim_states": ["empty", "pending", "ready", "revoked"],
-        "histogram_names": ["mesh_path_rtt_micros"],
+        "histogram_names": ["path_rtt_micros"],
         "histogram_bounds_us": [1000],
         "transport_order": ["udp4", "udp6", "tcp4", "tcp6"],
         "public_deployment_allowed": false,
@@ -184,9 +184,9 @@ fn statistics(monotonic: u64, event_time: u64, names: &[&str], counters: usize) 
 const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
 
 const COUNTERS: [&str; 3] = [
-    "mesh_packets_sent_total",
-    "mesh_bytes_sent_total",
-    "mesh_packets_received_total",
+    "packets_sent_total",
+    "bytes_sent_total",
+    "packets_received_total",
 ];
 
 fn line(value: &Value) -> String {

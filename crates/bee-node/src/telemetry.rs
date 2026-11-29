@@ -108,44 +108,44 @@ impl Counter {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::PacketsSent => "mesh_packets_sent_total",
-            Self::BytesSent => "mesh_bytes_sent_total",
-            Self::PacketsReceived => "mesh_packets_received_total",
-            Self::BytesReceived => "mesh_bytes_received_total",
-            Self::TcpEnqueued => "mesh_tcp_enqueued_total",
-            Self::TcpEnqueuedBytes => "mesh_tcp_enqueued_bytes_total",
-            Self::DeliveredPackets => "mesh_delivered_packets_total",
-            Self::DeliveredBytes => "mesh_delivered_bytes_total",
-            Self::ForwardedPackets => "mesh_forwarded_packets_total",
-            Self::PathQualityMoves => "mesh_path_quality_moves_total",
-            Self::ConfigSubmitAccepted => "mesh_config_submit_accepted_total",
-            Self::ConfigSubmitRejected => "mesh_config_submit_rejected_total",
-            Self::ConfigCommitted => "mesh_config_committed_total",
-            Self::IpConflicts => "mesh_ipam_conflicts_total",
-            Self::HopAuthFailures => "mesh_hop_auth_failures_total",
-            Self::ReplayRejects => "mesh_replay_rejects_total",
-            Self::PunchStarted => "mesh_rebind_probe_started_total",
-            Self::PunchSucceeded => "mesh_rebind_probe_succeeded_total",
-            Self::PortMappingAttempts => "mesh_port_mapping_attempts_total",
-            Self::PortMappingSuccess => "mesh_port_mapping_success_total",
-            Self::PortMappingRenewSuccess => "mesh_port_mapping_renew_success_total",
-            Self::PortMappingGatewayChanged => "mesh_port_mapping_gateway_changed_total",
-            Self::PortMappingConflicts => "mesh_port_mapping_conflicts_total",
-            Self::DhtLookupAttempts => "mesh_dht_lookup_attempts_total",
-            Self::DhtAnnounceAttempts => "mesh_dht_announce_attempts_total",
-            Self::DhtAnnounceSuccess => "mesh_dht_announce_success_total",
-            Self::DhtBootstrapFailures => "mesh_dht_bootstrap_failures_total",
-            Self::DiscoveryCandidatesRejected => "mesh_discovery_candidates_rejected_total",
+            Self::PacketsSent => "packets_sent_total",
+            Self::BytesSent => "bytes_sent_total",
+            Self::PacketsReceived => "packets_received_total",
+            Self::BytesReceived => "bytes_received_total",
+            Self::TcpEnqueued => "tcp_enqueued_total",
+            Self::TcpEnqueuedBytes => "tcp_enqueued_bytes_total",
+            Self::DeliveredPackets => "delivered_packets_total",
+            Self::DeliveredBytes => "delivered_bytes_total",
+            Self::ForwardedPackets => "forwarded_packets_total",
+            Self::PathQualityMoves => "path_quality_moves_total",
+            Self::ConfigSubmitAccepted => "config_submit_accepted_total",
+            Self::ConfigSubmitRejected => "config_submit_rejected_total",
+            Self::ConfigCommitted => "config_committed_total",
+            Self::IpConflicts => "ipam_conflicts_total",
+            Self::HopAuthFailures => "hop_auth_failures_total",
+            Self::ReplayRejects => "replay_rejects_total",
+            Self::PunchStarted => "rebind_probe_started_total",
+            Self::PunchSucceeded => "rebind_probe_succeeded_total",
+            Self::PortMappingAttempts => "port_mapping_attempts_total",
+            Self::PortMappingSuccess => "port_mapping_success_total",
+            Self::PortMappingRenewSuccess => "port_mapping_renew_success_total",
+            Self::PortMappingGatewayChanged => "port_mapping_gateway_changed_total",
+            Self::PortMappingConflicts => "port_mapping_conflicts_total",
+            Self::DhtLookupAttempts => "dht_lookup_attempts_total",
+            Self::DhtAnnounceAttempts => "dht_announce_attempts_total",
+            Self::DhtAnnounceSuccess => "dht_announce_success_total",
+            Self::DhtBootstrapFailures => "dht_bootstrap_failures_total",
+            Self::DiscoveryCandidatesRejected => "discovery_candidates_rejected_total",
             Self::DiscoveryCandidatesAuthenticated => {
-                "mesh_discovery_candidates_authenticated_total"
+                "discovery_candidates_authenticated_total"
             }
-            Self::CandidateToPathSuccess => "mesh_candidate_to_path_success_total",
-            Self::DirectSuccess => "mesh_direct_success_total",
-            Self::RelayFallback => "mesh_relay_fallback_total",
-            Self::PathSwitches => "mesh_path_switches_total",
-            Self::DialTimeouts => "mesh_dial_timeouts_total",
-            Self::PortMappingEnableAttempts => "mesh_port_mapping_enable_attempts_total",
-            Self::PortMappingEnableAccepted => "mesh_port_mapping_enable_accepted_total",
+            Self::CandidateToPathSuccess => "candidate_to_path_success_total",
+            Self::DirectSuccess => "direct_success_total",
+            Self::RelayFallback => "relay_fallback_total",
+            Self::PathSwitches => "path_switches_total",
+            Self::DialTimeouts => "dial_timeouts_total",
+            Self::PortMappingEnableAttempts => "port_mapping_enable_attempts_total",
+            Self::PortMappingEnableAccepted => "port_mapping_enable_accepted_total",
         }
     }
 }
@@ -187,18 +187,18 @@ impl Gauge {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Neighbors => "mesh_neighbors",
-            Self::Routes => "mesh_routes",
-            Self::Pending => "mesh_pending",
-            Self::Inbox => "mesh_inbox",
-            Self::TcpQueued => "mesh_tcp_queued",
-            Self::RetainedBytes => "mesh_retained_bytes",
-            Self::ReassemblyBytes => "mesh_reassembly_bytes",
-            Self::SyncPending => "mesh_sync_pending",
-            Self::SyncLagSeconds => "mesh_sync_lag_seconds",
-            Self::GuestLeases => "mesh_guest_leases",
-            Self::PortMappingActive => "mesh_port_mapping_active",
-            Self::PortMappingVerified => "mesh_port_mapping_verified",
+            Self::Neighbors => "neighbors",
+            Self::Routes => "routes",
+            Self::Pending => "pending",
+            Self::Inbox => "inbox",
+            Self::TcpQueued => "tcp_queued",
+            Self::RetainedBytes => "retained_bytes",
+            Self::ReassemblyBytes => "reassembly_bytes",
+            Self::SyncPending => "sync_pending",
+            Self::SyncLagSeconds => "sync_lag_seconds",
+            Self::GuestLeases => "guest_leases",
+            Self::PortMappingActive => "port_mapping_active",
+            Self::PortMappingVerified => "port_mapping_verified",
         }
     }
 }
@@ -416,8 +416,8 @@ impl HistogramKind {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::PathRttMicros => "mesh_path_rtt_micros",
-            Self::ManagementPersistMicros => "mesh_management_persist_micros",
+            Self::PathRttMicros => "path_rtt_micros",
+            Self::ManagementPersistMicros => "management_persist_micros",
         }
     }
 }
