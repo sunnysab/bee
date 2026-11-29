@@ -14,8 +14,9 @@ jobs:
           python3 -B scripts/recovery-drill.py --selfcheck
           python3 -B scripts/rejoin-recovery.py --selfcheck
           python3 -B scripts/harness/native-mapping.py --selfcheck
-          for fixture in nat relay hidden; do
-            python3 -B "scripts/harness/mesh-$fixture-fixture.py" --self-test
+          python3 -B scripts/harness/axis-selfcheck.py --help >/dev/null
+          for fixture in "" dual failover hidden nat relay; do
+            python3 -B "scripts/harness/mesh-${fixture:+$fixture-}fixture.py" --self-test
           done
       - name: Test owned mapping shutdown without network I/O
         run: cargo test --manifest-path vendor/portmapper/Cargo.toml --lib --locked owned_shutdown_tests
@@ -27,6 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: no-default-features
+            args: --no-default-features
           - name: connectivity
             args: --features connectivity
           - name: connectivity-dht
@@ -49,6 +52,9 @@ jobs:
       # Compile-only: no authorized network or ignored test is ever run here.
       - run: cargo check --workspace --all-targets --locked ${{ matrix.args }}
       - run: cargo clippy --workspace --all-targets --locked ${{ matrix.args }} -- -D warnings
+      # The `bee` binary is the one crate whose default feature set is a deployment choice, so
+      # it also gets an explicit no-default-features clippy pass with the same `-D warnings`.
+      - run: cargo clippy -p bee-cli --no-default-features --all-targets --locked -- -D warnings
   isolated-tests:
     runs-on: ubuntu-latest
     steps:
