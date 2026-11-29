@@ -648,6 +648,24 @@ pub(crate) fn injected_watch(
         });
     });
     let revision = reader.borrow().revision;
+    replace_mapping_watch(node, revision)
+}
+
+/// Inject only the backend inputs; the loopback slot, its client and peer sockets are real.
+fn injected_lab_watch(node: &mut Node) -> watch::Sender<MappingSnapshot> {
+    assert_eq!(node.scope, NetScope::LoopbackLab);
+    assert!(node.native.is_none());
+    let state = node.port_mapping.as_mut().expect("enabled slot");
+    assert!(state.client.is_some());
+    let revision = 1;
+    state.test_binding_state = Some(portmapper::BindingState {
+        revision,
+        valid: true,
+    });
+    replace_mapping_watch(node, revision)
+}
+
+fn replace_mapping_watch(node: &mut Node, revision: u64) -> watch::Sender<MappingSnapshot> {
     let (answer, watch) = watch::channel(MappingSnapshot {
         revision,
         mapping_scope: None,
@@ -771,8 +789,8 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
         nodes[0]
             .enable_port_mapping(binding(*local.ip()), runtime.handle())
             .unwrap();
-        let answer = injected_watch(&mut nodes[0], &runtime);
-        // The observation is injected; only the peer-to-Node transport below is real.
+        let answer = injected_lab_watch(&mut nodes[0]);
+        // The backend inputs are injected; the peer-to-Node transport below is real.
         announced(
             &answer,
             local,
@@ -802,23 +820,54 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
             nodes[1]
                 .attach_tcp(ids[0], 0, addresses[0], server, WALL, 0)
                 .unwrap();
-        }
-        let old_epoch = nodes[0].neighbor_epoch(ids[1]);
-        let tcp_before = nodes[0].stats.tcp_received_frames;
-        nodes[1].begin_neighbor(ids[0], WALL, 0).unwrap();
-        for _ in 0..100 {
-            pump(&mut nodes, 0).unwrap();
-            let epoch = nodes[0].neighbor_epoch(ids[1]);
-            if epoch.is_some() && epoch != old_epoch && epoch == nodes[1].neighbor_epoch(ids[0]) {
-                break;
+            let udp_epochs = [
+                nodes[0].neighbor_epoch(ids[1]),
+                nodes[1].neighbor_epoch(ids[0]),
+            ];
+            let tcp_before = nodes[0].stats.tcp_received_frames;
+            let tcp_ready = |nodes: &[Node]| {
+                (0..2).all(|i| {
+                    nodes[i]
+                        .tcp
+                        .get(&(0, addresses[1 - i]))
+                        .is_some_and(|edge| edge.peer == ids[1 - i] && edge.ready && edge.until > 0)
+                })
+            };
+            nodes[1]
+                .begin_tcp_neighbor(ids[0], 0, addresses[0], WALL, 0)
+                .unwrap();
+            for _ in 0..100 {
+                pump(&mut nodes, 0).unwrap();
+                // Authenticating a second carrier must not rotate the live UDP epochs.
+                assert_eq!(nodes[0].neighbor_epoch(ids[1]), udp_epochs[0]);
+                assert_eq!(nodes[1].neighbor_epoch(ids[0]), udp_epochs[1]);
+                assert_eq!(
+                    nodes[0].port_mapping_observation().unwrap().reachable,
+                    Reachability::Unknown,
+                    "TCP authentication is not UDP mapping proof"
+                );
+                if tcp_ready(&nodes) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let epoch = nodes[0].neighbor_epoch(ids[1]);
-        assert!(epoch.is_some() && epoch != old_epoch);
-        assert_eq!(epoch, nodes[1].neighbor_epoch(ids[0]));
-        if tcp {
+            assert!(tcp_ready(&nodes), "both TCP edges authenticated");
             assert!(nodes[0].stats.tcp_received_frames > tcp_before);
+        } else {
+            let old_epoch = nodes[0].neighbor_epoch(ids[1]);
+            nodes[1].begin_neighbor(ids[0], WALL, 0).unwrap();
+            for _ in 0..100 {
+                pump(&mut nodes, 0).unwrap();
+                let epoch = nodes[0].neighbor_epoch(ids[1]);
+                if epoch.is_some() && epoch != old_epoch && epoch == nodes[1].neighbor_epoch(ids[0])
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let epoch = nodes[0].neighbor_epoch(ids[1]);
+            assert!(epoch.is_some() && epoch != old_epoch);
+            assert_eq!(epoch, nodes[1].neighbor_epoch(ids[0]));
         }
         let after = nodes[0]
             .port_mapping_observation()
@@ -871,6 +920,45 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
         );
         runtime.block_on(nodes[0].disable_port_mapping()).unwrap();
     }
+}
+
+#[test]
+fn mapping_binding_revision_clears_inbound_proof() {
+    let runtime = test_runtime();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    let SocketAddr::V4(local) = node.addresses().unwrap()[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    node.enable_port_mapping(binding(*local.ip()), runtime.handle())
+        .unwrap();
+    let answer = injected_lab_watch(&mut node);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let lease = Some(Duration::from_secs(60));
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 0).unwrap();
+
+    let state = node.port_mapping.as_ref().unwrap();
+    let generation = state.generation;
+    assert!(state.mark_inbound_verified(generation));
+    assert_eq!(
+        node.port_mapping_observation().unwrap().reachable,
+        Reachability::Verified
+    );
+
+    let state = node.port_mapping.as_mut().unwrap();
+    let binding = state.test_binding_state.as_mut().unwrap();
+    binding.revision += 1;
+    answer.send_modify(|snapshot| snapshot.revision = binding.revision);
+    announced(&answer, local, external, lease);
+    assert!(node.port_mapping_observation().is_none());
+    node.poll(WALL, 100).unwrap();
+    assert!(node.port_mapping_observation().is_none());
+    node.poll(WALL, 200).unwrap();
+    let current = node.port_mapping_observation().expect("new generation");
+    assert_eq!(current.generation, generation + 1);
+    assert_eq!(current.external, external);
+    assert_eq!(current.reachable, Reachability::Unknown);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
 #[test]

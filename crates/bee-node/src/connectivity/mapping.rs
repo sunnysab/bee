@@ -134,6 +134,9 @@ pub(crate) struct PortMapping {
     seen_sdk_counts: MappingSdkCounts,
     seen_collection_state: u64,
     binding_revision: u64,
+    /// Synthetic binding state for loopback proof tests, independent of host policy routing.
+    #[cfg(test)]
+    test_binding_state: Option<portmapper::BindingState>,
     binding: GatewayBinding,
     socket: usize,
     local: SocketAddrV4,
@@ -142,7 +145,7 @@ pub(crate) struct PortMapping {
     published: bool,
     /// A deactivated slot never republishes, and its stopped client is never revived.
     disabled: bool,
-    /// Inbound proof of the current generation only; [`Self::advance`] clears it.
+    /// Inbound proof of the current generation only; cleared whenever it changes.
     verified: AtomicBool,
     /// Member term of the last durably confirmed allow, which bounds a suspended window.
     confirmed: Option<u64>,
@@ -379,9 +382,17 @@ impl PortMapping {
         );
     }
 
+    fn binding_state(&self, client: &Client) -> portmapper::BindingState {
+        #[cfg(test)]
+        if let Some(state) = self.test_binding_state {
+            return state;
+        }
+        client.binding_state()
+    }
+
     fn binding_current(&self) -> bool {
         self.client.as_ref().is_some_and(|client| {
-            let state = client.binding_state();
+            let state = self.binding_state(client);
             state.valid && state.revision == self.binding_revision && state.revision != u64::MAX
         })
     }
@@ -678,6 +689,8 @@ impl Node {
             seen_sdk_counts,
             seen_collection_state,
             binding_revision,
+            #[cfg(test)]
+            test_binding_state: None,
             binding,
             socket,
             local,
@@ -892,7 +905,7 @@ impl Node {
             state.wake_native_client();
         }
         let state = self.port_mapping.as_ref().expect("checked");
-        let kernel = state.client.as_ref().expect("owned client").binding_state();
+        let kernel = state.binding_state(state.client.as_ref().expect("owned client"));
         if kernel.revision != state.binding_revision {
             // The trusted egress behind this slot moved: the old binding revision cannot be reused.
             self.telemetry
@@ -902,6 +915,7 @@ impl Node {
             let state = self.port_mapping.as_mut().expect("checked");
             state.rebaseline_sdk_metrics();
             state.observation = None;
+            state.verified.store(false, Ordering::Release);
             let delta = kernel.revision.checked_sub(state.binding_revision);
             match delta.and_then(|delta| state.generation.checked_add(delta)) {
                 Some(generation) if kernel.revision != u64::MAX && generation != u64::MAX => {
