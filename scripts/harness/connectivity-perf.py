@@ -694,7 +694,7 @@ def main():
         return owned_pair(args, directory)
     head = checked(['git', '-C', str(ROOT), 'rev-parse', 'HEAD']).strip()
     source_diff = checked(['git', '-C', str(ROOT), 'diff', '--binary', 'HEAD', '--',
-                           'src/connectivity/join_tests.rs', 'src/connectivity/seed_tests.rs'])
+                           'crates/bee/src/connectivity/join_tests.rs', 'crates/bee/src/connectivity/seed_tests.rs'])
     before = topology()
     command = ['unshare', '--user', '--map-root-user', '--mount', '--net', '--', sys.executable,
                str(Path(__file__).resolve()), '--owned-pair', '--allow-owned-perf', '--output', str(directory / 'pair'),
@@ -708,10 +708,10 @@ def main():
                 'source_diff_sha256': hashlib.sha256(source_diff.encode()).hexdigest(),
                 'test_sha256': args.test_sha256, 'gateway_sha256': args.gateway_sha256, 'argv': command,
                 'source_sha256': {str(path.relative_to(ROOT)): digest(path) for path in (
-                    ROOT / 'src/connectivity/perf_tests.rs',
-                    ROOT / 'src/connectivity/discovery.rs',
-                    ROOT / 'src/connectivity/join_tests.rs',
-                    ROOT / 'src/connectivity/seed_tests.rs',
+                    ROOT / 'crates/bee/src/connectivity/perf_tests.rs',
+                    ROOT / 'crates/bee/src/connectivity/discovery.rs',
+                    ROOT / 'crates/bee/src/connectivity/join_tests.rs',
+                    ROOT / 'crates/bee/src/connectivity/seed_tests.rs',
                     ROOT / 'Cargo.toml',
                     ROOT / 'scripts/harness/mesh-fixture.py', Path(__file__).resolve())}}
     process = None

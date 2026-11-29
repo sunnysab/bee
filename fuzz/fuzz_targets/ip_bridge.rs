@@ -1,10 +1,10 @@
 #![no_main]
 //! The production member parser only: no TUN, network I/O, identity or authorization fixture.
-#[path = "../../src/service/bridge/flow.rs"]
+#[path = "../../crates/bee/src/service/bridge/flow.rs"]
 mod flow;
 
 use libfuzzer_sys::fuzz_target;
-use mesh_path::manager::FlowKey;
+use bee_path::manager::FlowKey;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 fn word(bytes: &[u8]) -> u16 {

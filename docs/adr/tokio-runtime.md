@@ -15,7 +15,7 @@
 - 只直接依赖 Tokio，关闭默认 features，仅启用 `rt`、`net`、`time`、`sync`、`macros`。`select!`/`join!` 用 `macros`，未使用 `AsyncReadExt` 故不启用 `io-util`；不启用 `full` 或 `rt-multi-thread`。
 - 异步宿主复用当前 `Handle`。同步 CLI/测试需要异步服务时，按需建立一个进程级、专用线程驱动的 `current_thread` fallback runtime，由 `Runtime::block_on` 持续驱动 I/O 与 timer；只靠 `Handle::block_on` 不能驱动 reactor。
 - 不创建每节点或每 Peer 的 runtime，不引入 async-io、smol、Compio 或 io_uring 运行时库。可选 OTel 的传递 features 仍由 Cargo feature 合并决定，默认构建的最小集合不等于所有 feature 组合的集合。
-- 核心 `mesh-wire`、`mesh-core`、`mesh-path` 不增加 Tokio 依赖。同步状态转换与宿主 I/O 的分工不因使用 async 而取消。
+- 核心 `bee-wire`、`bee-core`、`bee-path` 不增加 Tokio 依赖。同步状态转换与宿主 I/O 的分工不因使用 async 而取消。
 
 ### Packet Owner 与 I/O
 

@@ -106,6 +106,6 @@ DATA（12B）、Control envelope、Noise、Counter、Label、HopAuth、22 字节
 | 观测槽、期限、诊断 DTO | `src/connectivity/mapping.rs` |
 | 发现后台、`Snapshot`/`Admission`、`DiscoveryCleanup` | `src/connectivity/discovery.rs` |
 | `DiscoverySecret` 文件与轮换 | `src/connectivity/secret.rs` |
-| 管理面动作与恢复面 | `crates/mesh-core/src/management.rs`、`management/codec.rs`、`management/state.rs`、`management/state/checkpoint.rs` |
+| 管理面动作与恢复面 | `crates/bee-core/src/management.rs`、`management/codec.rs`、`management/state.rs`、`management/state/checkpoint.rs` |
 | 宿主策略消费与公告接线 | `src/management.rs`、`src/autonomy.rs` |
 | 固定标签枚举 | `src/telemetry.rs` |

@@ -1,0 +1,1336 @@
+//! Durable per-Grant/cap byte reservations; authorization remains the caller's job.
+//!
+//! The v2 ledger keeps the two-slot reservation transaction and adds a durable tombstone
+//! set for GrantIDs the caller has proven irrevocably expired or revoked. Reclamation is
+//! explicit, never LRU: an old account is released only after its tombstone is durable.
+use bee_core::{Error, Result};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+const PREFIX: usize = 68;
+const CAPACITY: usize = 1024;
+const ROW: usize = 49;
+const TOMBSTONES: usize = 4096;
+const TOMBSTONE: usize = 32;
+const HEADER: usize = 12;
+const V1_HEADER: usize = 10;
+const HASH: usize = 32;
+const ACCOUNTS: usize = HEADER;
+const TOMBS: usize = ACCOUNTS + CAPACITY * ROW;
+const SLOT: usize = TOMBS + TOMBSTONES * TOMBSTONE + HASH;
+const LENGTH: usize = PREFIX + 2 * SLOT;
+const CHUNK: u64 = 65_536;
+const DOMAIN: &[u8] = b"mesh-guest-budget-v2\0";
+const V1_DOMAIN: &[u8] = b"mesh-guest-budget-v1\0";
+const V1_SLOT: usize = V1_HEADER + CAPACITY * ROW + HASH;
+const V1_LENGTH: usize = PREFIX + 2 * V1_SLOT;
+type Key = ([u8; 32], u8);
+type Slot = (u64, BTreeMap<Key, Account>, BTreeSet<[u8; 32]>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Healthy,
+    /// A reservation or reclamation write may have reached the inactive slot. Reads and
+    /// writes fail until a locked reopen validates a complete slot pair.
+    RecoveryRequired,
+    /// No successor slot generation can be represented, so no further durable spend or
+    /// tombstone can be recorded by this instance.
+    GenerationExhausted,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Seek,
+    WriteBefore,
+    WritePartial(usize),
+    Sync,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Account {
+    limit: u64,
+    reserved: u64,
+    credit: u64,
+}
+
+pub(crate) struct Ledger {
+    file: File,
+    prefix: [u8; PREFIX],
+    generation: u64,
+    active: usize,
+    accounts: BTreeMap<Key, Account>,
+    retired: BTreeSet<[u8; 32]>,
+    health: Health,
+    #[cfg(test)]
+    fault: Option<Fault>,
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        // A forked child may retain the file description after the logical owner retires.
+        let _ = self.file.unlock();
+    }
+}
+
+fn checksum(domain: &[u8], prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+fn encode_prefix(magic: [u8; 4], network: [u8; 32], owner: [u8; 32]) -> [u8; PREFIX] {
+    let mut prefix = [0; PREFIX];
+    prefix[..4].copy_from_slice(&magic);
+    prefix[4..36].copy_from_slice(&network);
+    prefix[36..].copy_from_slice(&owner);
+    prefix
+}
+
+fn encode(
+    prefix: &[u8; PREFIX],
+    generation: u64,
+    accounts: &BTreeMap<Key, Account>,
+    retired: &BTreeSet<[u8; 32]>,
+) -> Vec<u8> {
+    debug_assert!(accounts.len() <= CAPACITY);
+    debug_assert!(retired.len() <= TOMBSTONES);
+    let mut bytes = vec![0; SLOT];
+    bytes[..8].copy_from_slice(&generation.to_be_bytes());
+    bytes[8..10].copy_from_slice(&(accounts.len() as u16).to_be_bytes());
+    bytes[10..12].copy_from_slice(&(retired.len() as u16).to_be_bytes());
+    for (i, ((grant, cap), account)) in accounts.iter().enumerate() {
+        let start = ACCOUNTS + i * ROW;
+        bytes[start..start + 32].copy_from_slice(grant);
+        bytes[start + 32] = *cap;
+        bytes[start + 33..start + 41].copy_from_slice(&account.limit.to_be_bytes());
+        bytes[start + 41..start + ROW].copy_from_slice(&account.reserved.to_be_bytes());
+    }
+    for (i, grant) in retired.iter().enumerate() {
+        let start = TOMBS + i * TOMBSTONE;
+        bytes[start..start + TOMBSTONE].copy_from_slice(grant);
+    }
+    let hash = checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]);
+    bytes[SLOT - HASH..].copy_from_slice(&hash);
+    bytes
+}
+
+fn parse_accounts(bytes: &[u8], start: usize, count: usize) -> Result<BTreeMap<Key, Account>> {
+    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    let mut accounts = BTreeMap::new();
+    let mut previous = None;
+    for row in bytes[start..start + count * ROW].as_chunks::<ROW>().0 {
+        let grant: [u8; 32] = row[..32].try_into().expect("fixed row");
+        let key = (grant, row[32]);
+        let limit = u64::from_be_bytes(row[33..41].try_into().expect("fixed row"));
+        let reserved = u64::from_be_bytes(row[41..49].try_into().expect("fixed row"));
+        if grant == [0; 32]
+            || key.1 > 3
+            || limit == 0
+            || reserved == 0
+            || reserved > limit
+            || previous.is_some_and(|previous| previous >= key)
+        {
+            return Err(corrupt());
+        }
+        previous = Some(key);
+        accounts.insert(
+            key,
+            Account {
+                limit,
+                reserved,
+                credit: 0,
+            },
+        );
+    }
+    Ok(accounts)
+}
+
+fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
+    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    if bytes.len() != SLOT
+        || checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..]
+    {
+        return Err(corrupt());
+    }
+    let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
+    let account_count = u16::from_be_bytes(bytes[8..10].try_into().expect("fixed slot")) as usize;
+    let tombstone_count =
+        u16::from_be_bytes(bytes[10..12].try_into().expect("fixed slot")) as usize;
+    if account_count > CAPACITY || tombstone_count > TOMBSTONES {
+        return Err(corrupt());
+    }
+    if bytes[ACCOUNTS + account_count * ROW..TOMBS]
+        .iter()
+        .any(|byte| *byte != 0)
+        || bytes[TOMBS + tombstone_count * TOMBSTONE..SLOT - HASH]
+            .iter()
+            .any(|byte| *byte != 0)
+    {
+        return Err(corrupt());
+    }
+    let accounts = parse_accounts(bytes, ACCOUNTS, account_count)?;
+    let mut retired = BTreeSet::new();
+    let mut previous = None;
+    for row in bytes[TOMBS..TOMBS + tombstone_count * TOMBSTONE]
+        .as_chunks::<TOMBSTONE>()
+        .0
+    {
+        let grant = *row;
+        if grant == [0; 32] || previous.is_some_and(|previous| previous >= grant) {
+            return Err(corrupt());
+        }
+        previous = Some(grant);
+        retired.insert(grant);
+    }
+    if accounts.keys().any(|(grant, _)| retired.contains(grant)) {
+        return Err(corrupt());
+    }
+    Ok((generation, accounts, retired))
+}
+
+/// v1 has no tombstones; it is read only to seed a complete v2 file.
+fn decode_v1(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<Key, Account>)> {
+    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    if bytes.len() != V1_SLOT
+        || checksum(V1_DOMAIN, prefix, &bytes[..V1_SLOT - HASH]) != bytes[V1_SLOT - HASH..]
+    {
+        return Err(corrupt());
+    }
+    let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
+    let count = u16::from_be_bytes(bytes[8..10].try_into().expect("fixed slot")) as usize;
+    if count > CAPACITY {
+        return Err(corrupt());
+    }
+    let end = V1_HEADER + count * ROW;
+    if bytes[end..V1_SLOT - HASH].iter().any(|byte| *byte != 0) {
+        return Err(corrupt());
+    }
+    Ok((generation, parse_accounts(bytes, V1_HEADER, count)?))
+}
+
+fn validate_succession(
+    older_generation: u64,
+    older_accounts: &BTreeMap<Key, Account>,
+    older_retired: &BTreeSet<[u8; 32]>,
+    newer_generation: u64,
+    newer_accounts: &BTreeMap<Key, Account>,
+    newer_retired: &BTreeSet<[u8; 32]>,
+) -> Result<()> {
+    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    if newer_generation == older_generation {
+        if newer_generation != 0
+            || older_accounts != newer_accounts
+            || !newer_accounts.is_empty()
+            || !older_retired.is_empty()
+            || !newer_retired.is_empty()
+        {
+            return Err(corrupt());
+        }
+        return Ok(());
+    }
+    if older_generation.checked_add(1) != Some(newer_generation) {
+        return Err(corrupt());
+    }
+    for (key, old) in older_accounts {
+        match newer_accounts.get(key) {
+            Some(new) if new.limit == old.limit && new.reserved >= old.reserved => {}
+            // An account may disappear only when the newer slot durably tombstones its
+            // whole GrantID. Dropping it for capacity alone would permit reacceptance.
+            _ if newer_retired.contains(&key.0) => {}
+            _ => return Err(corrupt()),
+        }
+    }
+    for grant in older_retired {
+        if !newer_retired.contains(grant) {
+            return Err(corrupt());
+        }
+    }
+    Ok(())
+}
+
+impl Ledger {
+    fn file_options() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+    }
+
+    fn parent(path: &Path) -> &Path {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+
+    /// The parent directory must already be trusted. Missing ledgers never reset implicitly.
+    /// A complete v1 pair is migrated through a locked temporary file and atomic rename.
+    pub(crate) fn open(
+        path: &Path,
+        network: [u8; 32],
+        owner: [u8; 32],
+        initialize: bool,
+    ) -> Result<Self> {
+        if network == [0; 32] || owner == [0; 32] {
+            return Err(Error::Invalid("BAD_GUEST_BUDGET_CONTEXT"));
+        }
+        let file = match Self::file_options().create_new(initialize).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Invalid("GUEST_BUDGET_REQUIRED"));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::Invalid("GUEST_BUDGET_EXISTS"));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid only returns the current effective uid.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.permissions().mode() & 0o7777 != 0o600
+        {
+            return Err(Error::Invalid("UNSAFE_GUEST_BUDGET"));
+        }
+        let prefix = encode_prefix(*b"M6B2", network, owner);
+        file.try_lock()
+            .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
+        // Another opener may have held the old inode across the v1 rename. A lock on
+        // an unlinked inode must never authorize another migration of stale credit.
+        let current = std::fs::symlink_metadata(path)?;
+        if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+            return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+        }
+        let mut ledger = Self {
+            file,
+            prefix,
+            generation: 0,
+            active: 0,
+            accounts: BTreeMap::new(),
+            retired: BTreeSet::new(),
+            health: Health::Healthy,
+            #[cfg(test)]
+            fault: None,
+        };
+        if initialize {
+            let empty = encode(&prefix, 0, &BTreeMap::new(), &BTreeSet::new());
+            ledger.file.write_all(&prefix)?;
+            ledger.file.write_all(&empty)?;
+            ledger.file.write_all(&empty)?;
+            ledger.file.sync_all()?;
+            File::open(Self::parent(path))?.sync_all()?;
+        }
+        let length = ledger.file.metadata()?.len();
+        if length == V1_LENGTH as u64 {
+            let v1_prefix = encode_prefix(*b"M6B1", network, owner);
+            let mut bytes = vec![0; V1_LENGTH];
+            ledger.file.seek(SeekFrom::Start(0))?;
+            ledger.file.read_exact(&mut bytes)?;
+            if bytes[..PREFIX] != v1_prefix {
+                return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
+            }
+            let first = decode_v1(&v1_prefix, &bytes[PREFIX..PREFIX + V1_SLOT]);
+            let second = decode_v1(&v1_prefix, &bytes[PREFIX + V1_SLOT..]);
+            let (first, second) = match (first, second) {
+                (Ok(first), Ok(second)) => (first, second),
+                (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+                    return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+                }
+                (Err(_), Err(_)) => return Err(Error::Invalid("GUEST_BUDGET_CORRUPT")),
+            };
+            let (active, generation, accounts) = if first.0 > second.0 {
+                (0, first.0, first.1.clone())
+            } else {
+                (1, second.0, second.1.clone())
+            };
+            let (older_generation, older_accounts) = if active == 0 {
+                (second.0, &second.1)
+            } else {
+                (first.0, &first.1)
+            };
+            let no_retired = BTreeSet::new();
+            validate_succession(
+                older_generation,
+                older_accounts,
+                &no_retired,
+                generation,
+                &accounts,
+                &no_retired,
+            )?;
+            let file = Self::migrate_v1(path, &prefix, &first, &second)?;
+            return Ok(Self {
+                file,
+                prefix,
+                generation,
+                active,
+                accounts,
+                retired: BTreeSet::new(),
+                health: Health::Healthy,
+                #[cfg(test)]
+                fault: None,
+            });
+        }
+        if length != LENGTH as u64 {
+            return Err(Error::Invalid("GUEST_BUDGET_CORRUPT"));
+        }
+        let mut bytes = vec![0; LENGTH];
+        ledger.file.seek(SeekFrom::Start(0))?;
+        ledger.file.read_exact(&mut bytes)?;
+        if bytes[..PREFIX] != prefix {
+            return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
+        }
+        let first = decode(&prefix, &bytes[PREFIX..PREFIX + SLOT]);
+        let second = decode(&prefix, &bytes[PREFIX + SLOT..]);
+        let (first, second) = match (first, second) {
+            (Ok(first), Ok(second)) => (first, second),
+            // A single valid slot may be paired with the torn target of an interrupted
+            // reservation or reclamation. Resuming it could restore spent credit or
+            // hide a durable tombstone, so only a complete pair is unambiguous.
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+                return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+            }
+            (Err(_), Err(_)) => return Err(Error::Invalid("GUEST_BUDGET_CORRUPT")),
+        };
+        let (active, newer, older) = if first.0 > second.0 {
+            (0, first, second)
+        } else {
+            (1, second, first)
+        };
+        validate_succession(older.0, &older.1, &older.2, newer.0, &newer.1, &newer.2)?;
+        ledger
+            .file
+            .sync_all()
+            .map_err(|_| Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))?;
+        File::open(Self::parent(path))?.sync_all()?;
+        ledger.generation = newer.0;
+        ledger.active = active;
+        ledger.accounts = newer.1;
+        ledger.retired = newer.2;
+        Ok(ledger)
+    }
+
+    fn migrate_v1(
+        path: &Path,
+        prefix: &[u8; PREFIX],
+        first: &(u64, BTreeMap<Key, Account>),
+        second: &(u64, BTreeMap<Key, Account>),
+    ) -> Result<File> {
+        let none = BTreeSet::new();
+        let first = encode(prefix, first.0, &first.1, &none);
+        let second = encode(prefix, second.0, &second.1, &none);
+        let mut temporary = path.as_os_str().to_os_string();
+        temporary.push(".m6b2");
+        let temporary = PathBuf::from(temporary);
+        match std::fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = Self::file_options().create_new(true).open(&temporary)?;
+        let result = (|| -> Result<()> {
+            file.write_all(prefix)?;
+            file.write_all(&first)?;
+            file.write_all(&second)?;
+            file.sync_all()?;
+            file.try_lock()
+                .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
+            std::fs::rename(&temporary, path)?;
+            File::open(Self::parent(path))?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+        match self.health {
+            Health::Healthy => Ok(()),
+            Health::RecoveryRequired => Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED")),
+            Health::GenerationExhausted => Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED")),
+        }
+    }
+
+    #[cfg(test)]
+    fn healthy(&self) -> bool {
+        self.health == Health::Healthy
+    }
+
+    /// A seek or first-byte failure changed nothing and stays retryable. A short write or
+    /// failed sync is ambiguous, so this instance fails closed until a locked reopen.
+    fn persist(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if self.fault == Some(Fault::Seek) {
+            self.fault = None;
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        if let Err(error) = self.file.seek(SeekFrom::Start(offset)) {
+            return Err(error.into());
+        }
+        #[cfg(test)]
+        if self.fault == Some(Fault::WriteBefore) {
+            self.fault = None;
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+        #[cfg(test)]
+        let fault = self.fault.take();
+        let mut written = 0;
+        while written < bytes.len() {
+            #[cfg(test)]
+            if let Some(Fault::WritePartial(prefix)) = fault {
+                let prefix = prefix.min(bytes.len());
+                if prefix == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+                }
+                let _ = self.file.write_all(&bytes[..prefix]);
+                self.health = Health::RecoveryRequired;
+                return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+            }
+            match self.file.write(&bytes[written..]) {
+                Ok(0) if written == 0 => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+                }
+                Ok(0) => {
+                    self.health = Health::RecoveryRequired;
+                    return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if written == 0 => return Err(error.into()),
+                Err(_) => {
+                    self.health = Health::RecoveryRequired;
+                    return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+                }
+            }
+        }
+        #[cfg(test)]
+        if fault == Some(Fault::Sync) {
+            self.health = Health::RecoveryRequired;
+            return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+        }
+        if self.file.sync_all().is_err() {
+            self.health = Health::RecoveryRequired;
+            return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn charge(
+        &mut self,
+        grant: [u8; 32],
+        cap_index: u8,
+        limit: u64,
+        amount: u64,
+    ) -> Result<()> {
+        self.ensure_healthy()?;
+        if grant == [0; 32]
+            || cap_index > 3
+            || limit == 0
+            || amount == 0
+            || amount > limit
+            || amount > CHUNK
+        {
+            return Err(Error::Invalid("BAD_GUEST_BUDGET_CHARGE"));
+        }
+        if self.retired.contains(&grant) {
+            return Err(Error::Invalid("GUEST_BUDGET_RETIRED"));
+        }
+        let key = (grant, cap_index);
+        let account = self.accounts.get(&key).cloned().unwrap_or(Account {
+            limit,
+            reserved: 0,
+            credit: 0,
+        });
+        if account.limit != limit {
+            return Err(Error::Invalid("GUEST_BUDGET_LIMIT_MISMATCH"));
+        }
+        if !self.accounts.contains_key(&key) && self.accounts.len() == CAPACITY {
+            return Err(Error::Invalid("GUEST_BUDGET_FULL"));
+        }
+        let available = (limit - account.reserved)
+            .checked_add(account.credit)
+            .ok_or(Error::Invalid("GUEST_BUDGET_OVERFLOW"))?;
+        if amount > available {
+            return Err(Error::Invalid("GUEST_BUDGET_EXHAUSTED"));
+        }
+        let mut account = account;
+        if account.credit < amount {
+            let generation = match self.generation.checked_add(1) {
+                Some(generation) => generation,
+                None => {
+                    self.health = Health::GenerationExhausted;
+                    return Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"));
+                }
+            };
+            let reserve = CHUNK.min(limit - account.reserved);
+            account.reserved = account
+                .reserved
+                .checked_add(reserve)
+                .ok_or(Error::Invalid("GUEST_BUDGET_OVERFLOW"))?;
+            account.credit = account
+                .credit
+                .checked_add(reserve)
+                .ok_or(Error::Invalid("GUEST_BUDGET_OVERFLOW"))?;
+            let mut next = self.accounts.clone();
+            next.insert(key, account.clone());
+            let bytes = encode(&self.prefix, generation, &next, &self.retired);
+            let inactive = 1 - self.active;
+            self.persist((PREFIX + inactive * SLOT) as u64, &bytes)?;
+            self.accounts = next;
+            self.generation = generation;
+            self.active = inactive;
+        }
+        account.credit -= amount;
+        self.accounts.insert(key, account);
+        Ok(())
+    }
+
+    /// The caller supplies retirement facts from its committed service view only.
+    /// Persist the tombstones and account removals as a single slot transaction.
+    pub(crate) fn reclaim(&mut self, grants: &BTreeSet<[u8; 32]>) -> Result<()> {
+        self.ensure_healthy()?;
+        let mut accounts = self.accounts.clone();
+        let mut retired = self.retired.clone();
+        accounts.retain(|(id, _), _| {
+            if grants.contains(id) {
+                retired.insert(*id);
+                false
+            } else {
+                true
+            }
+        });
+        if retired == self.retired {
+            return Ok(());
+        }
+        if retired.len() > TOMBSTONES {
+            return Err(Error::Invalid("GUEST_BUDGET_TOMBSTONES_FULL"));
+        }
+        let generation = match self.generation.checked_add(1) {
+            Some(generation) => generation,
+            None => {
+                self.health = Health::GenerationExhausted;
+                return Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"));
+            }
+        };
+        let bytes = encode(&self.prefix, generation, &accounts, &retired);
+        let inactive = 1 - self.active;
+        self.persist((PREFIX + inactive * SLOT) as u64, &bytes)?;
+        self.accounts = accounts;
+        self.retired = retired;
+        self.generation = generation;
+        self.active = inactive;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::symlink, path::PathBuf};
+
+    const NET: [u8; 32] = [7; 32];
+    const OWNER: [u8; 32] = [3; 32];
+    const GRANT: [u8; 32] = [9; 32];
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let id = u64::from_be_bytes(bee_core::random().unwrap());
+            let path = std::env::temp_dir()
+                .join(format!("bee-guest-budget-{}-{id:x}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> PathBuf {
+            self.0.join("budget")
+        }
+        fn open(&self, initialize: bool) -> Result<Ledger> {
+            Ledger::open(&self.path(), NET, OWNER, initialize)
+        }
+        fn replace(&self, bytes: &[u8]) {
+            let path = self.path();
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn reseal(bytes: &mut [u8], slot: usize) {
+        let prefix = bytes[..PREFIX].try_into().unwrap();
+        let start = PREFIX + slot * SLOT;
+        let hash = checksum(DOMAIN, &prefix, &bytes[start..start + SLOT - HASH]);
+        bytes[start + SLOT - HASH..start + SLOT].copy_from_slice(&hash);
+    }
+
+    fn v1_slot(
+        prefix: &[u8; PREFIX],
+        generation: u64,
+        accounts: &BTreeMap<Key, Account>,
+    ) -> Vec<u8> {
+        let mut bytes = vec![0; V1_SLOT];
+        bytes[..8].copy_from_slice(&generation.to_be_bytes());
+        bytes[8..10].copy_from_slice(&(accounts.len() as u16).to_be_bytes());
+        for (i, ((grant, cap), account)) in accounts.iter().enumerate() {
+            let start = V1_HEADER + i * ROW;
+            bytes[start..start + 32].copy_from_slice(grant);
+            bytes[start + 32] = *cap;
+            bytes[start + 33..start + 41].copy_from_slice(&account.limit.to_be_bytes());
+            bytes[start + 41..start + ROW].copy_from_slice(&account.reserved.to_be_bytes());
+        }
+        let hash = checksum(V1_DOMAIN, prefix, &bytes[..V1_SLOT - HASH]);
+        bytes[V1_SLOT - HASH..].copy_from_slice(&hash);
+        bytes
+    }
+
+    fn v1_bytes(
+        first_generation: u64,
+        first_accounts: &BTreeMap<Key, Account>,
+        second_generation: u64,
+        second_accounts: &BTreeMap<Key, Account>,
+    ) -> Vec<u8> {
+        let prefix = encode_prefix(*b"M6B1", NET, OWNER);
+        let mut bytes = prefix.to_vec();
+        bytes.extend(v1_slot(&prefix, first_generation, first_accounts));
+        bytes.extend(v1_slot(&prefix, second_generation, second_accounts));
+        bytes
+    }
+
+    #[test]
+    fn reservations_credit_and_crash_burn() {
+        assert_eq!(LENGTH, 362_652);
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1280).unwrap();
+        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK);
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, CHUNK - 1280);
+        let generation = ledger.generation;
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1280).unwrap();
+        assert_eq!(ledger.generation, generation);
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, CHUNK - 2560);
+        drop(ledger);
+        let mut ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
+        ledger.charge(GRANT, 0, 2 * CHUNK, CHUNK).unwrap();
+        assert!(ledger.charge(GRANT, 0, 2 * CHUNK, 1).is_err());
+        drop(ledger);
+        assert!(
+            temp.open(false)
+                .unwrap()
+                .charge(GRANT, 0, 2 * CHUNK, 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validation_independent_accounts_and_large_charge() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        for (grant, cap, limit, amount) in [
+            ([0; 32], 0, 1, 1),
+            (GRANT, 4, 1, 1),
+            (GRANT, 0, 0, 1),
+            (GRANT, 0, 1, 0),
+            (GRANT, 0, 1, 2),
+        ] {
+            assert!(ledger.charge(grant, cap, limit, amount).is_err());
+        }
+        assert!(ledger.accounts.is_empty());
+        assert!(ledger.charge(GRANT, 0, CHUNK + 17, CHUNK + 17).is_err());
+        ledger.charge(GRANT, 0, CHUNK + 17, CHUNK).unwrap();
+        ledger.charge(GRANT, 0, CHUNK + 17, 17).unwrap();
+        assert_eq!(ledger.generation, 2);
+        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK + 17);
+        assert!(ledger.charge(GRANT, 0, CHUNK + 18, 1).is_err());
+        ledger.charge(GRANT, 1, 1, 1).unwrap();
+        ledger.charge([8; 32], 0, u64::MAX, 1).unwrap();
+        assert_eq!(ledger.accounts.len(), 3);
+        drop(ledger);
+        assert_eq!(temp.open(false).unwrap().accounts.len(), 3);
+    }
+
+    #[test]
+    fn explicit_initialization_context_permissions_and_lock() {
+        let temp = Temp::new();
+        assert!(temp.open(false).is_err());
+        assert!(Ledger::open(&temp.path(), [0; 32], OWNER, true).is_err());
+        assert!(Ledger::open(&temp.path(), NET, [0; 32], true).is_err());
+        let ledger = temp.open(true).unwrap();
+        assert!(temp.open(true).is_err());
+        assert!(temp.open(false).is_err());
+        drop(ledger);
+        assert!(Ledger::open(&temp.path(), [8; 32], OWNER, false).is_err());
+        assert!(Ledger::open(&temp.path(), NET, [8; 32], false).is_err());
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(temp.open(false).is_err());
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp.0.join("link");
+        symlink(temp.path(), &link).unwrap();
+        assert!(Ledger::open(&link, NET, OWNER, false).is_err());
+        assert!(Ledger::open(&temp.0, NET, OWNER, false).is_err());
+    }
+
+    #[test]
+    fn pre_write_failure_is_retryable_and_never_publishes() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        let before = ledger.accounts.clone();
+        let generation = ledger.generation;
+        for fault in [Fault::Seek, Fault::WriteBefore, Fault::WritePartial(0)] {
+            ledger.fault = Some(fault);
+            assert!(matches!(
+                ledger.charge([8; 32], 0, CHUNK, 1),
+                Err(Error::Io(_))
+            ));
+            assert!(ledger.healthy());
+            assert_eq!(ledger.accounts, before);
+            assert_eq!(ledger.generation, generation);
+        }
+        // The same reservation is accepted once the non-mutating failure clears.
+        ledger.charge([8; 32], 0, CHUNK, 1).unwrap();
+        assert!(ledger.healthy());
+        drop(ledger);
+        let ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.accounts.len(), 2);
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
+    }
+
+    #[test]
+    fn read_only_descriptor_failure_is_retryable() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        let before = ledger.accounts.clone();
+        let generation = ledger.generation;
+        // The first write fails before any byte reaches the inactive slot.
+        ledger.file.unlock().unwrap();
+        ledger.file = File::open(temp.path()).unwrap();
+        assert!(ledger.charge([8; 32], 0, CHUNK, 1).is_err());
+        assert!(ledger.healthy());
+        assert_eq!(ledger.accounts, before);
+        assert_eq!(ledger.generation, generation);
+        drop(ledger);
+        let ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.accounts.len(), before.len());
+        assert_eq!(
+            ledger.accounts[&(GRANT, 0)].reserved,
+            before[&(GRANT, 0)].reserved
+        );
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
+    }
+
+    #[test]
+    fn both_slots_are_required_and_one_lost_slot_needs_recovery() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        drop(ledger);
+        let original = std::fs::read(temp.path()).unwrap();
+        for slot in 0..2 {
+            let mut bytes = original.clone();
+            bytes[PREFIX + slot * SLOT + SLOT - 1] ^= 1;
+            temp.replace(&bytes);
+            assert!(matches!(
+                temp.open(false),
+                Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+            ));
+        }
+        let mut both = original.clone();
+        both[PREFIX + SLOT - 1] ^= 1;
+        both[LENGTH - 1] ^= 1;
+        temp.replace(&both);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_CORRUPT"))
+        ));
+        temp.replace(&original[..LENGTH - 1]);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_CORRUPT"))
+        ));
+        let mut oversized = original;
+        oversized.push(0);
+        temp.replace(&oversized);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_CORRUPT"))
+        ));
+    }
+
+    #[test]
+    fn resealed_malformed_rows_are_rejected() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
+        let active = ledger.active;
+        drop(ledger);
+        let original = std::fs::read(temp.path()).unwrap();
+        let start = PREFIX + active * SLOT;
+        for (offset, value) in [(8, 255), (10, 1), (ACCOUNTS + 32, 4), (ACCOUNTS + ROW, 1)] {
+            let mut bytes = original.clone();
+            bytes[start + offset] = value;
+            reseal(&mut bytes, active);
+            temp.replace(&bytes);
+            assert!(temp.open(false).is_err());
+        }
+        for range in [
+            ACCOUNTS..ACCOUNTS + 32,
+            ACCOUNTS + 33..ACCOUNTS + 41,
+            ACCOUNTS + 41..ACCOUNTS + ROW,
+        ] {
+            let mut bytes = original.clone();
+            bytes[start + range.start..start + range.end].fill(0);
+            reseal(&mut bytes, active);
+            temp.replace(&bytes);
+            assert!(temp.open(false).is_err());
+        }
+        let mut bytes = original;
+        bytes[start + ACCOUNTS + 41..start + ACCOUNTS + ROW]
+            .copy_from_slice(&(CHUNK + 1).to_be_bytes());
+        reseal(&mut bytes, active);
+        temp.replace(&bytes);
+        assert!(temp.open(false).is_err());
+    }
+
+    #[test]
+    fn resealed_rollback_deletion_limit_change_and_generation_are_rejected() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, CHUNK).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        let active = ledger.active;
+        drop(ledger);
+        let original = std::fs::read(temp.path()).unwrap();
+        let start = PREFIX + active * SLOT;
+        for (offset, value) in [
+            (ACCOUNTS + 33, 3 * CHUNK),
+            (ACCOUNTS + 41, CHUNK - 1),
+            (0, 1),
+            (0, 4),
+        ] {
+            let mut bytes = original.clone();
+            bytes[start + offset..start + offset + 8].copy_from_slice(&value.to_be_bytes());
+            reseal(&mut bytes, active);
+            temp.replace(&bytes);
+            assert!(temp.open(false).is_err());
+        }
+        let mut bytes = original;
+        bytes[start + 8..start + SLOT - HASH].fill(0);
+        reseal(&mut bytes, active);
+        temp.replace(&bytes);
+        assert!(temp.open(false).is_err());
+    }
+
+    #[test]
+    fn duplicate_rows_and_unequal_initial_generations_are_rejected() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
+        let active = ledger.active;
+        drop(ledger);
+        let original = std::fs::read(temp.path()).unwrap();
+        let start = PREFIX + active * SLOT;
+        let mut bytes = original.clone();
+        bytes[start + 8..start + 10].copy_from_slice(&2u16.to_be_bytes());
+        let row = bytes[start + ACCOUNTS..start + ACCOUNTS + ROW].to_vec();
+        bytes[start + ACCOUNTS + ROW..start + ACCOUNTS + 2 * ROW].copy_from_slice(&row);
+        reseal(&mut bytes, active);
+        temp.replace(&bytes);
+        assert!(temp.open(false).is_err());
+        let mut bytes = original;
+        bytes[start..start + 8].fill(0);
+        reseal(&mut bytes, active);
+        temp.replace(&bytes);
+        assert!(temp.open(false).is_err());
+    }
+
+    #[test]
+    fn final_reservation_near_u64_limit_does_not_overflow() {
+        let temp = Temp::new();
+        let ledger = temp.open(true).unwrap();
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            (GRANT, 0),
+            Account {
+                limit: u64::MAX,
+                reserved: u64::MAX - 7,
+                credit: 0,
+            },
+        );
+        let mut bytes = ledger.prefix.to_vec();
+        bytes.extend(encode(
+            &ledger.prefix,
+            0,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ));
+        bytes.extend(encode(&ledger.prefix, 1, &accounts, &BTreeSet::new()));
+        drop(ledger);
+        temp.replace(&bytes);
+        let mut ledger = temp.open(false).unwrap();
+        ledger.charge(GRANT, 0, u64::MAX, 7).unwrap();
+        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, u64::MAX);
+        assert!(ledger.charge(GRANT, 0, u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn complete_v1_ledger_migrates_to_v2_and_preserves_reservations() {
+        let temp = Temp::new();
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            (GRANT, 0),
+            Account {
+                limit: 2 * CHUNK,
+                reserved: CHUNK,
+                credit: 0,
+            },
+        );
+        accounts.insert(
+            (GRANT, 1),
+            Account {
+                limit: CHUNK,
+                reserved: 1,
+                credit: 0,
+            },
+        );
+        temp.replace(&v1_bytes(0, &BTreeMap::new(), 1, &accounts));
+        let mut ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.generation, 1);
+        assert_eq!(ledger.accounts, accounts);
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
+        assert!(ledger.retired.is_empty());
+        assert_eq!(std::fs::metadata(temp.path()).unwrap().len(), LENGTH as u64);
+        assert!(!temp.0.join("budget.m6b2").exists());
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        drop(ledger);
+        let ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, 2 * CHUNK);
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
+    }
+
+    #[test]
+    fn reclamation_is_explicit_durable_and_never_evicts_for_capacity() {
+        let temp = Temp::new();
+        let other = [8; 32];
+        let fresh = [7; 32];
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        ledger.charge(GRANT, 1, CHUNK, 1).unwrap();
+        ledger.charge(other, 0, CHUNK, 1).unwrap();
+        let generation = ledger.generation;
+        // A non-mutating failure leaves the account, tombstone set and generation retryable.
+        ledger.fault = Some(Fault::WriteBefore);
+        assert!(matches!(
+            ledger.reclaim(&BTreeSet::from([GRANT])),
+            Err(Error::Io(_))
+        ));
+        assert!(ledger.healthy());
+        assert_eq!(ledger.generation, generation);
+        assert!(!ledger.retired.contains(&[6; 32]));
+        assert!(ledger.accounts.contains_key(&(GRANT, 0)));
+
+        ledger.reclaim(&BTreeSet::from([GRANT])).unwrap();
+        assert_eq!(ledger.generation, generation + 1);
+        assert!(!ledger.accounts.keys().any(|(grant, _)| *grant == GRANT));
+        assert!(ledger.retired.contains(&GRANT));
+        // Repeating an already durable retirement is a no-op, not another generation burn.
+        ledger.reclaim(&BTreeSet::from([GRANT])).unwrap();
+        assert_eq!(ledger.generation, generation + 1);
+        for cap in [0, 1] {
+            assert!(matches!(
+                ledger.charge(GRANT, cap, CHUNK, 1),
+                Err(Error::Invalid("GUEST_BUDGET_RETIRED"))
+            ));
+        }
+        // Capacity released by that explicit retirement can admit a different Grant.
+        ledger.charge(fresh, 0, CHUNK, 1).unwrap();
+        drop(ledger);
+        let mut ledger = temp.open(false).unwrap();
+        assert!(ledger.retired.contains(&GRANT));
+        assert!(ledger.accounts.contains_key(&(fresh, 0)));
+        assert!(ledger.accounts.contains_key(&(other, 0)));
+        assert!(matches!(
+            ledger.charge(GRANT, 0, CHUNK, 1),
+            Err(Error::Invalid("GUEST_BUDGET_RETIRED"))
+        ));
+    }
+
+    #[test]
+    fn tombstone_capacity_fails_closed_without_eviction() {
+        let temp = Temp::new();
+        let ledger = temp.open(true).unwrap();
+        let prefix = ledger.prefix;
+        let mut retired = BTreeSet::new();
+        for index in 0..TOMBSTONES {
+            let mut grant = [0; 32];
+            grant[..8].copy_from_slice(&((index as u64) + 1).to_be_bytes());
+            retired.insert(grant);
+        }
+        let mut bytes = prefix.to_vec();
+        bytes.extend(encode(&prefix, 0, &BTreeMap::new(), &BTreeSet::new()));
+        bytes.extend(encode(&prefix, 1, &BTreeMap::new(), &retired));
+        drop(ledger);
+        temp.replace(&bytes);
+        let mut ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.retired.len(), TOMBSTONES);
+        ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
+        assert!(matches!(
+            ledger.reclaim(&BTreeSet::from([GRANT])),
+            Err(Error::Invalid("GUEST_BUDGET_TOMBSTONES_FULL"))
+        ));
+        assert!(!ledger.retired.contains(&GRANT));
+        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK);
+        assert_eq!(ledger.generation, 2);
+    }
+
+    #[test]
+    fn partial_reservation_write_requires_recovery() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.fault = Some(Fault::WritePartial(ACCOUNTS + 8));
+        assert!(matches!(
+            ledger.charge(GRANT, 0, CHUNK, CHUNK),
+            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+        ));
+        assert!(!ledger.healthy());
+        drop(ledger);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+        ));
+    }
+
+    #[test]
+    fn partial_reclamation_requires_recovery_and_cannot_readmit_the_grant() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
+        ledger.fault = Some(Fault::WritePartial(ACCOUNTS + 8));
+        assert!(matches!(
+            ledger.reclaim(&BTreeSet::from([GRANT])),
+            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+        ));
+        assert!(!ledger.healthy());
+        drop(ledger);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+        ));
+    }
+
+    #[test]
+    fn failed_sync_after_reclamation_reopens_with_the_tombstone() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
+        let generation = ledger.generation;
+        ledger.fault = Some(Fault::Sync);
+        assert!(matches!(
+            ledger.reclaim(&BTreeSet::from([GRANT])),
+            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+        ));
+        drop(ledger);
+        // The complete newer slot is unambiguous and keeps the durable tombstone.
+        let mut ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.generation, generation + 1);
+        assert!(ledger.retired.contains(&GRANT));
+        assert!(!ledger.accounts.contains_key(&(GRANT, 0)));
+        assert!(matches!(
+            ledger.charge(GRANT, 0, CHUNK, 1),
+            Err(Error::Invalid("GUEST_BUDGET_RETIRED"))
+        ));
+    }
+
+    #[test]
+    fn failed_sync_after_reservation_reopens_without_ram_credit() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.fault = Some(Fault::Sync);
+        assert!(matches!(
+            ledger.charge(GRANT, 0, CHUNK, CHUNK),
+            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+        ));
+        drop(ledger);
+        let mut ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK);
+        assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
+        // The unspent reservation is burned, never restored as reusable RAM credit.
+        assert!(matches!(
+            ledger.charge(GRANT, 0, CHUNK, 1),
+            Err(Error::Invalid("GUEST_BUDGET_EXHAUSTED"))
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parent_drop_releases_a_lock_while_a_forked_child_still_has_the_descriptor() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        const CHILD_ENV: &str = "BEE_GUEST_LEDGER_FORK_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Keep the deliberate pre-exec pause from inheriting unrelated parallel tests' locks.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "service::guest::budget::tests::parent_drop_releases_a_lock_while_a_forked_child_still_has_the_descriptor",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct Child(libc::pid_t);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                // SAFETY: this unreaped PID is the direct child created below, never a reused PID.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    let mut status = 0;
+                    while libc::waitpid(self.0, &mut status, 0) < 0 {
+                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+        ));
+        let mut pipe = [-1; 2];
+        // SAFETY: pipe is writable storage for exactly two descriptors.
+        assert_eq!(
+            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: pipe2 created these descriptors and each is immediately owned exactly once.
+        let reader = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+        // SAFETY: the child calls only async-signal-safe libc operations and never runs Rust drops.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: the one-byte buffer is live, and the inherited descriptor is open. The child
+            // deliberately retains the ledger FD until its direct parent kills and reaps it.
+            unsafe {
+                let ready = [1u8];
+                libc::close(reader.as_raw_fd());
+                if libc::write(writer.as_raw_fd(), ready.as_ptr().cast(), 1) != 1 {
+                    libc::_exit(123);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let child = Child(pid);
+        drop(writer);
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll and the byte read below use initialized storage of their stated lengths.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
+        let mut ready = 0u8;
+        assert_eq!(
+            unsafe { libc::read(reader.as_raw_fd(), (&mut ready as *mut u8).cast(), 1) },
+            1
+        );
+        assert_eq!(ready, 1);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+        ));
+        drop(ledger);
+        let reopened = temp
+            .open(false)
+            .expect("the parent retired the only logical ledger owner");
+        assert_eq!(reopened.accounts[&(GRANT, 0)].reserved, CHUNK);
+        assert_eq!(reopened.accounts[&(GRANT, 0)].credit, 0);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+        ));
+        drop(reopened);
+        drop(child);
+    }
+
+    #[test]
+    fn full_ledger_retains_accounts_and_generation_exhaustion_is_distinct() {
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        let mut accounts = BTreeMap::new();
+        for index in 1..=CAPACITY {
+            let mut grant = [0; 32];
+            grant[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            accounts.insert(
+                (grant, 0),
+                Account {
+                    limit: 2,
+                    reserved: 1,
+                    credit: 0,
+                },
+            );
+        }
+        let mut bytes = ledger.prefix.to_vec();
+        bytes.extend(encode(
+            &ledger.prefix,
+            0,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        ));
+        bytes.extend(encode(&ledger.prefix, 1, &accounts, &BTreeSet::new()));
+        drop(ledger);
+        temp.replace(&bytes);
+        ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.accounts.len(), CAPACITY);
+        assert!(ledger.charge(GRANT, 0, 2, 1).is_err());
+        let key = *ledger.accounts.keys().next().unwrap();
+        ledger.charge(key.0, key.1, 2, 1).unwrap();
+        drop(ledger);
+        let mut ledger = temp.open(false).unwrap();
+        assert_eq!(ledger.accounts.len(), CAPACITY);
+        let key = *ledger.accounts.keys().nth(1).unwrap();
+        ledger.generation = u64::MAX;
+        assert!(matches!(
+            ledger.charge(key.0, key.1, 2, 1),
+            Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"))
+        ));
+        assert!(!ledger.healthy());
+        assert!(matches!(
+            ledger.charge(key.0, key.1, 2, 1),
+            Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"))
+        ));
+    }
+}

@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # Only files that can change compiled output; docs and evidence are not build inputs.
 INPUTS = ('Cargo.toml', 'Cargo.lock', 'Cargo.toml',
-          'build.rs')
+          'crates/bee/build.rs')
 INPUT_DIRS = ('src', 'examples', 'crates')
 
 

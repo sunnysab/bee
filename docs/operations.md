@@ -17,8 +17,8 @@
 
 ## 3. 时钟与证书窗口
 
-- 每次握手重新生成证书（`crates/mesh-core/src/session.rs`）：`not_before = 当前 wall clock − 1` 秒，`not_after = 当前 wall clock + 7200` 秒。
-- 接收侧（`crates/mesh-core/src/identity.rs::verify_certificate`）在 `begin > now` 或 `end <= now` 时拒绝，错误为 `CERT_EXPIRED_OR_STATIC_MISMATCH`。
+- 每次握手重新生成证书（`crates/bee-core/src/session.rs`）：`not_before = 当前 wall clock − 1` 秒，`not_after = 当前 wall clock + 7200` 秒。
+- 接收侧（`crates/bee-core/src/identity.rs::verify_certificate`）在 `begin > now` 或 `end <= now` 时拒绝，错误为 `CERT_EXPIRED_OR_STATIC_MISMATCH`。
 - 因此两端 wall clock 需要在约 1 秒内一致；对端时钟快 2 秒以上即可导致握手失败。上线前先确认时间同步，不要在节点运行期间手工改表。
 - 票据与 Policy 同样按 wall clock 过期：`authorization` 的 `expire(wall)` 会把过期条目标记为 `denied`，该标记不可清除，只能由更高 revision 的新票据恢复。时钟大幅前跳等价于一次性作废当前授权。
 
@@ -103,7 +103,7 @@ sudo systemctl restart bee.service
 - 治理状态镜像超过 8,388,564 字节拒绝提交（`MANAGEMENT_STATE_IMAGE_TOO_LARGE`）；generation 用尽后存储被标记为 poisoned，不再发布候选状态。
 - 服务事实存储满 4096 行后拒绝新增（`SERVICE_STATE_FULL`）；Policy、GuestGrant、Revocation 属于不可变事实，不能被删除；`unavailable` 标志一旦置位不可回退。
 - 授权 floor 满 512 条后拒绝新节点（`AUTHORIZATION_STORE_FULL`），既有条目不会被驱逐；新 revision 的票据只更新自身条目。
-- Policy 平面（`crates/mesh-core/src/service/policy.rs`）全局 1024 事件、每 key 128 事件、每条最多 16 个父事件。超限时置 `unavailable` 并返回 `CapacityDenied`，此后写入得到 `POLICY_UNAVAILABLE`；该标志在存储层同样粘滞（`SERVICE_STATE_UNAVAILABLE_STICKY`），没有回收接口。
+- Policy 平面（`crates/bee-core/src/service/policy.rs`）全局 1024 事件、每 key 128 事件、每条最多 16 个父事件。超限时置 `unavailable` 并返回 `CapacityDenied`，此后写入得到 `POLICY_UNAVAILABLE`；该标志在存储层同样粘滞（`SERVICE_STATE_UNAVAILABLE_STICKY`），没有回收接口。
 - 运行时并发项：`bind` 最多 2 项，`roots`、`bootstraps` 各不超过 4；proxy 与 exposure 各不超过 16；stdin 单行 JSON 不超过 64 KiB；命令体不超过 1250 个十六进制字符；状态报告只列 64 条路径、128 条流。
 - 容量耗尽时先停止继续消耗并保留状态；降低负载不能清除已经粘滞的 unavailable/poisoned 状态。需要新的治理域、身份或容量方案时必须走明确授权流程，不能删除状态文件或驱逐 live replay/dedup 条目来恢复服务，否则会解除反回滚保护。
 

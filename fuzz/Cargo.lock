@@ -129,9 +129,9 @@ dependencies = [
  "hmac",
  "libc",
  "mainline",
- "mesh-core",
- "mesh-path",
- "mesh-wire",
+ "bee-core",
+ "bee-path",
+ "bee-wire",
  "mimalloc",
  "serde",
  "serde_json",
@@ -1466,7 +1466,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-core"
+name = "bee-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -1475,7 +1475,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
- "mesh-wire",
+ "bee-wire",
  "sha2 0.11.1",
  "snow",
  "thiserror 2.0.21",
@@ -1483,27 +1483,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-path"
+name = "bee-path"
 version = "0.1.0"
 dependencies = [
- "mesh-core",
+ "bee-core",
 ]
 
 [[package]]
-name = "mesh-wire"
+name = "bee-wire"
 version = "0.1.0"
 
 [[package]]
-name = "mesh-wire-fuzz"
+name = "bee-fuzz"
 version = "0.0.0"
 dependencies = [
  "bee",
  "igd-next",
  "libfuzzer-sys",
  "mainline",
- "mesh-core",
- "mesh-path",
- "mesh-wire",
+ "bee-core",
+ "bee-path",
+ "bee-wire",
  "portmapper",
 ]
 

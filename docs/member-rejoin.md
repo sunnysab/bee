@@ -11,7 +11,7 @@
 ## SDK 流程
 
 1. 用可信锚构建 `mesh_lab::rejoin::Context`，调用 `Session::begin`，取 `request()` 的公开 MRQ1 申请。会话不支持 Clone、Serialize 或磁盘恢复，不提前导出私钥。
-2. Authority 根据申请中的新公钥签发有限的新 `mesh_core::membership::Ticket`，继续遵守 3600 秒上限。管理员核对申请后调用 `rejoin::issue`，明确指定现有治理状态、owner 和治理 Identity。不能把普通成员申请当作管理员授权。
+2. Authority 根据申请中的新公钥签发有限的新 `bee_core::membership::Ticket`，继续遵守 3600 秒上限。管理员核对申请后调用 `rejoin::issue`，明确指定现有治理状态、owner 和治理 Identity。不能把普通成员申请当作管理员授权。
 3. 在原活会话内调用 `session.complete(bundle, wall, new_directory)`。目标父目录必须可信且由调用方拥有，目标叶目录必须不存在。成功返回 `Published`：identity/ticket 路径、state_dir、network、owner、Authority 和 `initialize=false` 的管理配置。
 4. 用这些新文件正常 existing-only 启动，先管理、后 Service。地址、ACL、服务和 Guest 权限都按新 NodeID 重新申请。返回值不包含私钥或已运行的 Node。
 

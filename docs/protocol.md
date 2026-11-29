@@ -13,7 +13,7 @@
 
 Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag。完整包固定开销分别为 28B 和 44B；分片另有受 AEAD 保护的分片元数据，不能计作 DATA Header 的扩展。Nonce 中 Counter 使用小端，与 Header 的大端编码不同。
 
-实现位置：[mesh-wire](../crates/mesh-wire/src/lib.rs)、[Session](../crates/mesh-core/src/session.rs)、[HopAuth](../crates/mesh-core/src/hop.rs)。
+实现位置：[bee-wire](../crates/bee-wire/src/lib.rs)、[Session](../crates/bee-core/src/session.rs)、[HopAuth](../crates/bee-core/src/hop.rs)。
 
 ## 2. 身份、握手与包认证
 

@@ -1,5 +1,5 @@
 [package]
-name = "mesh-wire-fuzz"
+name = "bee-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,10 +9,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-mesh-wire = { path = "../crates/mesh-wire" }
-mesh-core = { path = "../crates/mesh-core" }
-mesh-path = { path = "../crates/mesh-path" }
-bee = { path = "..", features = ["connectivity-dht"] }
+bee-wire = { path = "../crates/bee-wire" }
+bee-core = { path = "../crates/bee-core" }
+bee-path = { path = "../crates/bee-path" }
+bee = { path = "../crates/bee", features = ["connectivity-dht"] }
 mainline = { path = "../vendor/mainline", default-features = false, features = ["async"] }
 portmapper = { path = "../vendor/portmapper" }
 igd-next = { path = "../vendor/igd-next", default-features = false, features = ["aio_tokio"] }

@@ -6,10 +6,10 @@ Bee 是一个用 Rust 实现的实验性 Mesh 网络。成员在本机 TUN 上�
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/` | 成员运行时、命令行入口、TUN 接入、Guest 服务与本地控制 |
-| `crates/mesh-wire/` | DATA 与 CONTROL 报文编解码 |
-| `crates/mesh-core/` | 身份、Cookie 准入、握手、会话、逐跳认证和标签转发 |
-| `crates/mesh-path/` | 路径安装、租约与路径选择 |
+| `crates/bee/` | 成员运行时、命令行入口、TUN 接入、Guest 服务与本地控制 |
+| `crates/bee-wire/` | DATA 与 CONTROL 报文编解码 |
+| `crates/bee-core/` | 身份、Cookie 准入、握手、会话、逐跳认证和标签转发 |
+| `crates/bee-path/` | 路径安装、租约与路径选择 |
 | `examples/` | 网络 fixture、打洞探测和单路径基准程序 |
 | `tests/` | CLI 行为、持久状态、恢复与进程级集成测试 |
 | `scripts/harness/` | NAT、直连、中继、故障切换和观测工具 |

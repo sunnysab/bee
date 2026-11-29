@@ -186,16 +186,16 @@ RELAY_RESULT_ENDPOINT = ('session_epoch', 'session_count', 'path_active', 'sent'
 EXIT = dict(MATRIX.EXIT)  # PASS 0, FAIL 1, BLOCKED 2, NOT_TESTED 3
 SOURCE_FILES = ('mesh-fixture.py', 'mesh-nat-fixture.py', 'usernat.py',
                 'axis-selfcheck.py', 'stun-server.py', 'relay-witness.py',
-                'mesh-relay-fixture.py', 'examples/network-fixture/main.rs',
-                'examples/network-fixture/relay.rs')
+                'mesh-relay-fixture.py', 'crates/bee/examples/network-fixture/main.rs',
+                'crates/bee/examples/network-fixture/relay.rs')
 SOURCE_PATHS = {'mesh-fixture.py': FIXTURE_PATH, 'mesh-nat-fixture.py': NAT_PATH,
                 'usernat.py': USERNAT_PATH, 'axis-selfcheck.py': AXIS_PATH,
                 'stun-server.py': STUN_PATH, 'relay-witness.py': WITNESS_PATH,
                 'mesh-relay-fixture.py': DRIVER_PATH,
-                'examples/network-fixture/main.rs':
-                    os.path.join(REPO_ROOT, 'examples/network-fixture/main.rs'),
-                'examples/network-fixture/relay.rs':
-                    os.path.join(REPO_ROOT, 'examples/network-fixture/relay.rs')}
+                'crates/bee/examples/network-fixture/main.rs':
+                    os.path.join(REPO_ROOT, 'crates/bee/examples/network-fixture/main.rs'),
+                'crates/bee/examples/network-fixture/relay.rs':
+                    os.path.join(REPO_ROOT, 'crates/bee/examples/network-fixture/relay.rs')}
 REPORT_KEYS = ('status', 'mode', 'scenario_id', 'scope', 'preflight', 'source_sha256',
                'binary', 'witness_script', 'namespaces', 'setup', 'env', 'witness',
                'actors', 'cross', 'witness_verdict', 'witness_cross', 'budget',

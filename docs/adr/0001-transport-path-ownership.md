@@ -5,7 +5,7 @@ DATA12B、MCTL25B、MCK142B、HopTag16B及HKDF/AEAD不变。本ADR不新增消�
 
 ## 公共契约和所有权
 
-公共类型位于`mesh_core::transport`，都是本地Rust DTO，不是线格式：
+公共类型位于`bee_core::transport`，都是本地Rust DTO，不是线格式：
 
 | 类型 | 契约与所有权 |
 |---|---|
@@ -32,11 +32,11 @@ Node默认LoopbackLab，监听/Peer/入站来源均限制loopback。隔离NAT fi
 - ACK必须从候选remote tuple到达实际指定local socket，签名Origin/Recipient和token/id/path/candidate一致，Epoch和generation未变；单一事务最多提交一个候选，提交后旧generation回复无效。旧tuple继续工作直到切换，超时保留旧Active，提交后有冷却限制，不能收到旧包就覆盖新Active。
 - 切换只改变Neighbor的已验证传输选择，不新建业务Session、不重置Counter、不改Path/Label/密文，不把旧key写成新key。目标socket必须是原收包socket，不能仅选同地址族第一个socket冒充绑定。
 
-重绑定纯状态机位于`mesh_core::rebind`，不负责验签或发包；Node是唯一集成/发布者。外层需要提供已认证上下文及随机数；任何界面问题在集成前回报，不自行追加线上字段。
+重绑定纯状态机位于`bee_core::rebind`，不负责验签或发包；Node是唯一集成/发布者。外层需要提供已认证上下文及随机数；任何界面问题在集成前回报，不自行追加线上字段。
 
 ## PathManager 边界
 
-`mesh_path::manager`只维护已READY路径的只读视图、质量、5-tuple流粘滞、有界Flow缓存与冷却/失效选择。候选/STUN观测不能直接产生可发送路径。视图包括PathID、目标Peer、业务Epoch、TransportPathId、地址族、next_hop及本地验证/到期时间、RTT/loss。
+`bee_path::manager`只维护已READY路径的只读视图、质量、5-tuple流粘滞、有界Flow缓存与冷却/失效选择。候选/STUN观测不能直接产生可发送路径。视图包括PathID、目标Peer、业务Epoch、TransportPathId、地址族、next_hop及本地验证/到期时间、RTT/loss。
 
 入口只接受已校验的 FlowKey。调用方只在 Installer 仍为 ACTIVE 且 Epoch 一致时发送；PathManager 不分配 Counter 或 Label，也不复制 Session。
 

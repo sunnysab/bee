@@ -137,13 +137,13 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "bee"
 version = "0.1.0"
 dependencies = [
+ "bee-core",
+ "bee-path",
+ "bee-wire",
  "hmac",
  "igd-next",
  "libc",
  "mainline",
- "mesh-core",
- "mesh-path",
- "mesh-wire",
  "mimalloc",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -155,6 +155,37 @@ dependencies = [
  "tokio",
  "tun-rs",
  "zeroize",
+]
+
+[[package]]
+name = "bee-core"
+version = "0.1.0"
+dependencies = [
+ "bee-wire",
+ "blake3",
+ "chacha20poly1305 0.11.0",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hmac",
+ "sha2 0.11.1",
+ "snow",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "bee-path"
+version = "0.1.0"
+dependencies = [
+ "bee-core",
+]
+
+[[package]]
+name = "bee-wire"
+version = "0.1.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
@@ -1529,37 +1560,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "mesh-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "chacha20poly1305 0.11.0",
- "ed25519-dalek",
- "getrandom 0.4.3",
- "hkdf",
- "hmac",
- "mesh-wire",
- "sha2 0.11.1",
- "snow",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
-name = "mesh-path"
-version = "0.1.0"
-dependencies = [
- "mesh-core",
-]
-
-[[package]]
-name = "mesh-wire"
-version = "0.1.0"
-dependencies = [
- "proptest",
 ]
 
 [[package]]

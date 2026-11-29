@@ -169,7 +169,7 @@ TLV 集合最多 32 项、1024B，Type 严格升序；未知非关键项可忽�
 
 ## HopAuth
 
-`mesh_core::hop` 实现 HKDF-SHA256 方向密钥、HopKeyEpochID 与覆盖完整 DATA 帧的 16B HMAC-SHA256 HopTag；验证使用恒定时间截断比较，密钥与派生临时输入使用清零容器。
+`bee_core::hop` 实现 HKDF-SHA256 方向密钥、HopKeyEpochID 与覆盖完整 DATA 帧的 16B HMAC-SHA256 HopTag；验证使用恒定时间截断比较，密钥与派生临时输入使用清零容器。
 
 - 入口只接受已被上层选为 HopAuth 的完整帧：检查 44..65535B、版本/TTL/Label，然后校验覆盖整帧的 HopTag 和该 Label 的 2048 位 Replay 窗口。只有认证及运行时授权均成功才提交窗口；失败不改窗口，也不转发。
 - 返回不含 HopTag 的 DataFrame 长度，端点只把该前缀交给 E2E AEAD。
@@ -179,7 +179,7 @@ TLV 集合最多 32 项、1024B，Type 严格升序；未知非关键项可忽�
 
 ## 无状态 Cookie
 
-`mesh_wire::cookie::Retry` 精确编码 42B MCK1，拒绝尾随、截断与错误版本；`mesh_core::cookie::CookieKeys` 将 Cookie 绑定 NetworkID、真实源地址与端口、HandshakeID 和 10 秒时间片，接受当前与上一时间片及对应密钥，并提供显式轮换。密钥独立由 CSPRNG 生成，60 秒轮换。
+`bee_wire::cookie::Retry` 精确编码 42B MCK1，拒绝尾随、截断与错误版本；`bee_core::cookie::CookieKeys` 将 Cookie 绑定 NetworkID、真实源地址与端口、HandshakeID 和 10 秒时间片，接受当前与上一时间片及对应密钥，并提供显式轮换。密钥独立由 CSPRNG 生成，60 秒轮换。
 
 Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 Session、Label、路由或 Relay 权限。未验证来源只允许直接 SIGNAL1：零 Cookie 时单包回复 42B MCK1，不验签、不创建 Noise 状态；非零 Cookie 先验证，再进入成员验签与 Noise。只在拟发未验证响应时才使用有界的源 IP／前缀 Retry 表；回复须不超过已收字节的 3 倍。Guest 在 Cookie 验证前只查看有界的借用视图，验签按实际尝试计数；完整 Noise 静态密钥证明之前不发布 Grant／Consent 或发起 Guest IPAM 注册。
 

@@ -1,7 +1,7 @@
 #![no_main]
 //! member public object parsing, Authority checks and signed topology admission.
 use libfuzzer_sys::fuzz_target;
-use mesh_core::{
+use bee_core::{
     membership::{Members, Ticket},
     topology::{Record, Topology},
 };

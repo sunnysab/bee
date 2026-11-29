@@ -1,0 +1,1052 @@
+//! Noise authentication and per-Epoch end-to-end DATA state.
+use crate::control::FUTURE_ISSUE_SKEW_SECS;
+use crate::fragment::AuthenticatedFragment;
+use crate::identity::{Identity, NOISE, Trust};
+use crate::replay::Replay;
+use crate::{
+    EpochId, Error, NetworkId, NodeId, PathId, Result,
+    hop::{self, HopKey},
+    random,
+};
+use bee_wire::bench::BenchMessage;
+use bee_wire::{DataHeader, HEADER_LEN};
+use chacha20poly1305::{
+    ChaCha20Poly1305, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use zeroize::Zeroizing;
+
+pub const REKEY_PACKETS: u64 = 1 << 32;
+pub const REKEY_SECS: u64 = 3600;
+pub const WINDOW: u64 = 4096;
+
+pub use bee_wire::control::SessionMode as Mode;
+
+pub fn prologue(
+    network: NetworkId,
+    initiator: NodeId,
+    responder: NodeId,
+    handshake: PathId,
+    mode: Mode,
+) -> Vec<u8> {
+    let mut out = b"mesh-noise-v1\0".to_vec();
+    out.extend(network);
+    out.extend(initiator);
+    out.extend(responder);
+    out.extend(handshake);
+    out.extend([1, 1, mode as u8]);
+    out
+}
+pub fn epoch_context(hash: &[u8]) -> EpochId {
+    let mut h = blake3::Hasher::new();
+    h.update(b"mesh-epoch-ctx-v1\0");
+    h.update(hash);
+    h.finalize().as_bytes()[..16]
+        .try_into()
+        .expect("fixed size")
+}
+fn aad(network: NetworkId, i: NodeId, r: NodeId, direction: u8, epoch: EpochId) -> Vec<u8> {
+    let mut out = b"mesh-data-v1\0".to_vec();
+    out.push(0x11);
+    out.extend(network);
+    out.extend(i);
+    out.extend(r);
+    out.push(direction);
+    out.extend(epoch);
+    out
+}
+fn nonce(counter: u64) -> Nonce {
+    let mut n = [0; 12];
+    n[4..].copy_from_slice(&counter.to_le_bytes());
+    n.into()
+}
+
+pub struct Handshake {
+    noise: snow::HandshakeState,
+    certificate: Vec<u8>,
+    network: NetworkId,
+    initiator: NodeId,
+    responder: NodeId,
+    peer_verified: bool,
+    mode: Mode,
+    contribution: Option<Zeroizing<[u8; 32]>>,
+    peer_contribution: Option<Zeroizing<[u8; 32]>>,
+}
+impl Handshake {
+    pub fn new(
+        local: &Identity,
+        trust: &Trust,
+        peer: NodeId,
+        is_initiator: bool,
+        handshake: PathId,
+        now: u64,
+    ) -> Result<Self> {
+        Self::build(
+            local,
+            trust,
+            peer,
+            is_initiator,
+            handshake,
+            Mode::EndToEnd,
+            now,
+        )
+    }
+
+    pub fn new_neighbor(
+        local: &Identity,
+        trust: &Trust,
+        peer: NodeId,
+        is_initiator: bool,
+        handshake: PathId,
+        now: u64,
+    ) -> Result<Self> {
+        Self::build(
+            local,
+            trust,
+            peer,
+            is_initiator,
+            handshake,
+            Mode::NeighborAuth,
+            now,
+        )
+    }
+
+    fn build(
+        local: &Identity,
+        trust: &Trust,
+        peer: NodeId,
+        is_initiator: bool,
+        handshake: PathId,
+        mode: Mode,
+        now: u64,
+    ) -> Result<Self> {
+        let remote = trust.member(&peer)?;
+        let own = trust.member(&local.id())?;
+        if local.id() == peer || handshake == [0; 16] {
+            return Err(Error::Invalid("BAD_HANDSHAKE_CONTEXT"));
+        }
+        if mode == Mode::EndToEnd && (!remote.data || !own.data) {
+            return Err(Error::Invalid("DATA_DENIED"));
+        }
+        let (i, r) = if is_initiator {
+            (local.id(), peer)
+        } else {
+            (peer, local.id())
+        };
+        let context = prologue(trust.network, i, r, handshake, mode);
+        let builder = snow::Builder::new(NOISE.parse()?)
+            .local_private_key(local.private())?
+            .prologue(&context)?;
+        let noise = if is_initiator {
+            builder.build_initiator()?
+        } else {
+            builder.build_responder()?
+        };
+        Ok(Self {
+            noise,
+            certificate: local.certificate(
+                trust.network,
+                now.saturating_sub(FUTURE_ISSUE_SKEW_SECS),
+                now.saturating_add(7200),
+            ),
+            network: trust.network,
+            initiator: i,
+            responder: r,
+            peer_verified: false,
+            mode,
+            contribution: if mode == Mode::NeighborAuth {
+                Some(Zeroizing::new(random()?))
+            } else {
+                None
+            },
+            peer_contribution: None,
+        })
+    }
+    pub fn write(&mut self) -> Result<Vec<u8>> {
+        let first = self.noise.is_initiator() && self.noise.get_remote_static().is_none();
+        let mut payload = Zeroizing::new(Vec::new());
+        if !first {
+            payload.extend([1, self.mode as u8]);
+            payload.extend((self.certificate.len() as u16).to_be_bytes());
+            payload.extend(&self.certificate);
+            match &self.contribution {
+                Some(value) => {
+                    payload.push(32);
+                    payload.extend(&value[..]);
+                }
+                None => payload.push(0),
+            }
+        }
+        let mut out = vec![0; 512];
+        let n = self.noise.write_message(&payload, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    pub fn read(&mut self, message: &[u8], trust: &Trust, now: u64) -> Result<()> {
+        if message.len() > 512 || trust.network != self.network {
+            return Err(Error::Invalid("BAD_SIGNAL"));
+        }
+        let mut payload = Zeroizing::new([0; 256]);
+        let n = self.noise.read_message(message, &mut payload[..])?;
+        if let Some(remote) = self.noise.get_remote_static() {
+            let expected = if self.noise.is_initiator() {
+                self.responder
+            } else {
+                self.initiator
+            };
+            let contribution_len = if self.mode == Mode::NeighborAuth {
+                32
+            } else {
+                0
+            };
+            let certificate_len = crate::identity::CERT_LEN;
+            if n != 5 + certificate_len + contribution_len
+                || payload[0] != 1
+                || payload[1] != self.mode as u8
+                || u16::from_be_bytes([payload[2], payload[3]]) as usize != certificate_len
+                || payload[4 + certificate_len] as usize != contribution_len
+            {
+                return Err(Error::Invalid("BAD_NOISE_PAYLOAD"));
+            }
+            trust.verify_certificate(&payload[4..4 + certificate_len], expected, remote, now)?;
+            if self.mode == Mode::EndToEnd && !trust.member(&expected)?.data {
+                return Err(Error::Invalid("DATA_DENIED"));
+            }
+            if contribution_len != 0 {
+                self.peer_contribution = Some(Zeroizing::new(
+                    payload[5 + certificate_len..n]
+                        .try_into()
+                        .expect("checked contribution length"),
+                ));
+            }
+            self.peer_verified = true;
+        } else if n != 0 {
+            return Err(Error::Invalid("MSG1_PAYLOAD_FORBIDDEN"));
+        }
+        Ok(())
+    }
+
+    fn authenticated(&self, mode: Mode) -> Result<[u8; 32]> {
+        if !self.noise.is_handshake_finished() || !self.peer_verified || self.mode != mode {
+            return Err(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"));
+        }
+        self.noise
+            .get_handshake_hash()
+            .try_into()
+            .map_err(|_| Error::Invalid("HANDSHAKE_HASH_LENGTH"))
+    }
+
+    pub fn finish_neighbor(self) -> Result<NeighborSession> {
+        let hash = self.authenticated(Mode::NeighborAuth)?;
+        let own = self
+            .contribution
+            .as_ref()
+            .ok_or(Error::Invalid("HOP_CONTRIBUTION_MISSING"))?;
+        let peer = self
+            .peer_contribution
+            .as_ref()
+            .ok_or(Error::Invalid("HOP_CONTRIBUTION_MISSING"))?;
+        let initiator = self.noise.is_initiator();
+        let (ci, cr) = if initiator { (own, peer) } else { (peer, own) };
+        let (forward, reverse) =
+            hop::derive(self.network, self.initiator, self.responder, &hash, ci, cr)?;
+        let (send, receive) = if initiator {
+            (forward, reverse)
+        } else {
+            (reverse, forward)
+        };
+        Ok(NeighborSession {
+            hash,
+            send: Arc::new(send),
+            receive: Arc::new(receive),
+        })
+    }
+
+    pub fn finish(mut self, now_monotonic: u64) -> Result<Session> {
+        let hash = self.authenticated(Mode::EndToEnd)?;
+        let epoch = epoch_context(&hash);
+        // Standard Noise Split is required because snow transport doesn't expose custom AAD.
+        let (i_key, r_key) = self.noise.dangerously_get_raw_split();
+        let i_key = Zeroizing::new(i_key);
+        let r_key = Zeroizing::new(r_key);
+        let direction = u8::from(!self.noise.is_initiator());
+        let (send, recv) = if direction == 0 {
+            (i_key, r_key)
+        } else {
+            (r_key, i_key)
+        };
+        Ok(Session {
+            epoch,
+            hash,
+            send,
+            recv,
+            send_aad: aad(
+                self.network,
+                self.initiator,
+                self.responder,
+                direction,
+                epoch,
+            ),
+            recv_aad: aad(
+                self.network,
+                self.initiator,
+                self.responder,
+                1 - direction,
+                epoch,
+            ),
+            counter: AtomicU64::new(0),
+            replay: Replay::default(),
+            born: now_monotonic,
+            fragmentation: None,
+            bench: None,
+        })
+    }
+}
+
+/// Neighbor keys are deliberately not an end-to-end DATA Session.
+pub struct NeighborSession {
+    pub hash: [u8; 32],
+    pub send: Arc<HopKey>,
+    pub receive: Arc<HopKey>,
+}
+
+pub struct Session {
+    pub epoch: EpochId,
+    pub hash: [u8; 32],
+    send: Zeroizing<[u8; 32]>,
+    recv: Zeroizing<[u8; 32]>,
+    send_aad: Vec<u8>,
+    recv_aad: Vec<u8>,
+    counter: AtomicU64,
+    replay: Replay,
+    born: u64,
+    fragmentation: Option<bool>,
+    bench: Option<bool>,
+}
+/// Only the Session can produce a fragment authenticated under its E2E key.
+/// `decrypt_data` keeps this shape so existing callers compile unchanged.
+pub enum Decrypted {
+    Packet(Vec<u8>),
+    Fragment(AuthenticatedFragment),
+}
+
+/// Authenticated end-to-end payload. Only this crate can build a fragment or a
+/// Bench message, and a Bench plaintext is never an inner IP packet.
+pub enum E2ePayload {
+    Packet(Vec<u8>),
+    Fragment(AuthenticatedFragment),
+    Bench(BenchMessage),
+}
+
+impl Session {
+    /// A signed, hash/Epoch-checked E2E READY freezes this capability once.
+    pub fn negotiate_fragmentation(&mut self, enabled: bool) -> Result<()> {
+        if self.fragmentation.is_some_and(|old| old != enabled) {
+            return Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"));
+        }
+        self.fragmentation = Some(enabled);
+        Ok(())
+    }
+
+    /// The same READY that freezes fragmentation also freezes Bench support.
+    pub fn negotiate_bench(&mut self, enabled: bool) -> Result<()> {
+        if self.bench.is_some_and(|old| old != enabled) {
+            return Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"));
+        }
+        self.bench = Some(enabled);
+        Ok(())
+    }
+
+    pub fn bench_enabled(&self) -> bool {
+        self.bench == Some(true)
+    }
+
+    /// Read-only scheduling hint; `reserve` remains the authoritative nonce/age boundary.
+    pub fn needs_rekey(&self, now: u64) -> bool {
+        now.saturating_sub(self.born) >= REKEY_SECS
+            || self.counter.load(Ordering::Relaxed) >= REKEY_PACKETS
+    }
+
+    fn reserve(&self, count: u64, now: u64) -> Result<u64> {
+        if now.saturating_sub(self.born) >= REKEY_SECS {
+            return Err(Error::Invalid("REKEY_REQUIRED"));
+        }
+        self.counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(count).filter(|end| *end <= REKEY_PACKETS)
+            })
+            .map_err(|_| Error::Invalid("REKEY_REQUIRED"))
+    }
+
+    fn seal(
+        &self,
+        payload: &[u8],
+        prefix: u8,
+        counter: u64,
+        label: u16,
+        ttl: u8,
+    ) -> Result<Vec<u8>> {
+        let header = DataHeader {
+            ttl,
+            label,
+            counter,
+        }
+        .encode_with_prefix(prefix)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.send[..])
+            .map_err(|_| Error::Invalid("KEY_SIZE"))?;
+        let mut aad = self.send_aad.clone();
+        aad[b"mesh-data-v1\0".len()] = prefix;
+        let body = cipher
+            .encrypt(
+                &nonce(counter),
+                Payload {
+                    msg: payload,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))?;
+        if body.len() + HEADER_LEN > 65535 {
+            return Err(Error::Invalid("MTU_TOO_SMALL"));
+        }
+        let mut out = header.to_vec();
+        out.extend(body);
+        Ok(out)
+    }
+
+    /// All paths borrow the same Session; there are no per-Path nonce counters.
+    pub fn encrypt(&self, packet: &[u8], label: u16, ttl: u8, now: u64) -> Result<Vec<u8>> {
+        validate_ip(packet)?;
+        self.seal(
+            packet,
+            bee_wire::DATA_PREFIX,
+            self.reserve(1, now)?,
+            label,
+            ttl,
+        )
+    }
+
+    /// Packetize before reserving one atomic, non-reusable Counter range for the whole IP packet.
+    pub fn encrypt_packet(
+        &self,
+        packet: &[u8],
+        label: u16,
+        ttl: u8,
+        frame_budget: usize,
+        hop_auth: bool,
+        now: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
+        if plan.len() > 1 && self.fragmentation != Some(true) {
+            return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
+        }
+        let first = self.reserve(plan.len() as u64, now)?;
+        plan.iter_mut()
+            .enumerate()
+            .map(|(index, (prefix, payload))| {
+                if *prefix == bee_wire::fragment::DATA_PREFIX {
+                    payload[..8].copy_from_slice(&first.to_be_bytes());
+                }
+                self.seal(payload, *prefix, first + index as u64, label, ttl)
+            })
+            .collect()
+    }
+
+    /// Bench frames reuse the same `0x11` frame, Counter range and AEAD as IP.
+    /// Never fragmented: one message, one frame, so TTL/Label/HopTag behaviour is unchanged.
+    pub fn encrypt_bench(
+        &self,
+        message: &BenchMessage,
+        label: u16,
+        ttl: u8,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        if !self.bench_enabled() {
+            return Err(Error::Invalid("BENCH_NOT_NEGOTIATED"));
+        }
+        let plaintext = message.encode()?;
+        self.seal(
+            &plaintext,
+            bee_wire::DATA_PREFIX,
+            self.reserve(1, now)?,
+            label,
+            ttl,
+        )
+    }
+
+    /// &mut serializes replay check + authenticate + commit across every receiving Path.
+    /// A Bench plaintext is not an IP packet and is refused here.
+    pub fn decrypt_data(&mut self, frame: &[u8]) -> Result<Decrypted> {
+        match self.decrypt_e2e(frame)? {
+            E2ePayload::Packet(packet) => Ok(Decrypted::Packet(packet)),
+            E2ePayload::Fragment(fragment) => Ok(Decrypted::Fragment(fragment)),
+            E2ePayload::Bench(_) => Err(Error::Invalid("BENCH_NOT_A_PACKET")),
+        }
+    }
+
+    /// Authenticated payload classification: `0x12` is a fragment, a Bench magic
+    /// is a Bench message, anything else must be a whole inner IP packet.
+    ///
+    /// A Bench plaintext only decodes after `negotiate_bench(true)`; without it the
+    /// frame is refused with `BENCH_UNSUPPORTED`. Either way it never reaches a
+    /// TUN device. A caller that dispatches Bench must use this method.
+    pub fn decrypt_e2e(&mut self, frame: &[u8]) -> Result<E2ePayload> {
+        let header = DataHeader::decode(frame)?;
+        let fragment = frame[0] == bee_wire::fragment::DATA_PREFIX;
+        if fragment && self.fragmentation != Some(true) {
+            return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
+        }
+        if !self.replay.allows(header.counter) {
+            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+        }
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.recv[..])
+            .map_err(|_| Error::Invalid("KEY_SIZE"))?;
+        let mut aad = self.recv_aad.clone();
+        aad[b"mesh-data-v1\0".len()] = frame[0];
+        let plaintext = cipher
+            .decrypt(
+                &nonce(header.counter),
+                Payload {
+                    msg: &frame[HEADER_LEN..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| Error::Invalid("AEAD_INVALID"))?;
+        self.replay.commit(header.counter);
+        if fragment {
+            return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(
+                &plaintext,
+            )?));
+        }
+        // A Bench first byte cannot be a legal inner packet, so this test has no
+        // false positive; refusing it here names the missing capability.
+        if bee_wire::bench::is_bench(&plaintext) {
+            if !self.bench_enabled() {
+                return Err(Error::Invalid("BENCH_UNSUPPORTED"));
+            }
+            return Ok(E2ePayload::Bench(BenchMessage::decode(&plaintext)?));
+        }
+        validate_ip(&plaintext)?;
+        Ok(E2ePayload::Packet(plaintext))
+    }
+
+    pub fn decrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
+        match self.decrypt_data(frame)? {
+            Decrypted::Packet(packet) => Ok(packet),
+            Decrypted::Fragment(_) => Err(Error::Invalid("REASSEMBLY_REQUIRED")),
+        }
+    }
+}
+
+/// DATA carries complete, small IPv4/IPv6 packets, not arbitrary or empty bytes.
+pub fn validate_ip(packet: &[u8]) -> Result<()> {
+    match packet.first().map(|b| b >> 4) {
+        Some(4) if packet.len() >= 20 => {
+            let ihl = (packet[0] & 15) as usize * 4;
+            if ihl >= 20
+                && ihl <= packet.len()
+                && u16::from_be_bytes([packet[2], packet[3]]) as usize == packet.len()
+            {
+                return Ok(());
+            }
+        }
+        Some(6)
+            if packet.len() >= 40
+                && 40 + u16::from_be_bytes([packet[4], packet[5]]) as usize == packet.len() =>
+        {
+            return Ok(());
+        }
+        _ => {}
+    }
+    Err(Error::Invalid("BAD_INNER_IP"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub fn pair() -> (Session, Session) {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(a.public(), true, true);
+        trust.add(b.public(), true, true);
+        let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
+        let mut r = Handshake::new(&b, &trust, a.id(), false, [7; 16], 1000).unwrap();
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        i.read(&r.write().unwrap(), &trust, 1000).unwrap();
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        (i.finish(0).unwrap(), r.finish(0).unwrap())
+    }
+    pub fn ip() -> Vec<u8> {
+        let mut p = vec![0; 24];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&24u16.to_be_bytes());
+        p
+    }
+    #[test]
+    fn shared_counter_aead_and_replay() {
+        let (a, mut b) = pair();
+        assert_eq!(a.epoch, b.epoch);
+        assert_ne!(a.send[..], a.recv[..]);
+        let p = ip();
+        let first = a.encrypt(&p, 100, 8, 0).unwrap();
+        let second = a.encrypt(&p, 200, 8, 0).unwrap();
+        assert_eq!(DataHeader::decode(&first).unwrap().counter, 0);
+        assert_eq!(DataHeader::decode(&second).unwrap().counter, 1);
+        let mut relayed = first.clone();
+        relayed[1] = 7;
+        relayed[3] = 42;
+        for byte in [4, 11, 12, first.len() - 1] {
+            let mut bad = first.clone();
+            bad[byte] ^= 0x80;
+            assert!(b.decrypt(&bad).is_err());
+        }
+        assert_eq!(b.decrypt(&second).unwrap(), p);
+        assert_eq!(b.decrypt(&relayed).unwrap(), p);
+        assert!(b.decrypt(&first).is_err());
+        let mut a = a;
+        assert_eq!(a.decrypt(&b.encrypt(&p, 1, 1, 0).unwrap()).unwrap(), p);
+        a.counter.store(REKEY_PACKETS, Ordering::Relaxed);
+        assert!(a.encrypt(&p, 1, 1, 0).is_err());
+        assert!(b.encrypt(&p, 1, 1, 3600).is_err());
+    }
+    #[test]
+    fn concurrent_paths_share_counter() {
+        let (a, _) = pair();
+        let packets = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..=32)
+                .map(|label| {
+                    let session = &a;
+                    scope.spawn(move || session.encrypt(&ip(), label, 8, 0).unwrap())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let counters: std::collections::BTreeSet<_> = packets
+            .iter()
+            .map(|p| DataHeader::decode(p).unwrap().counter)
+            .collect();
+        assert_eq!(counters, (0..32).collect());
+    }
+    #[test]
+    fn concurrent_receive_accepts_exactly_one_copy() {
+        let (a, b) = pair();
+        let frame = a.encrypt(&ip(), 100, 8, 0).unwrap();
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(b));
+        let accepted = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..32)
+                .map(|_| {
+                    let receiver = std::sync::Arc::clone(&receiver);
+                    let frame = &frame;
+                    scope.spawn(move || receiver.lock().unwrap().decrypt(frame).is_ok())
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|accepted| *accepted)
+                .count()
+        });
+        assert_eq!(accepted, 1);
+    }
+
+    #[test]
+    fn replay_boundary_and_new_epoch() {
+        let mut w = Replay::default();
+        w.commit(0);
+        w.commit(4095);
+        assert!(!w.allows(0));
+        assert!(w.allows(1));
+        w.commit(4096);
+        assert!(!w.allows(0));
+        assert!(w.allows(1));
+        w.commit(1);
+        assert!(!w.allows(1));
+        w.commit(u64::MAX);
+        assert!(!w.allows(4096));
+        assert!(w.allows(u64::MAX - 1));
+        let (a, mut b) = pair();
+        let (new_a, mut new_b) = pair();
+        assert_ne!(a.epoch, new_a.epoch);
+        let old = a.encrypt(&ip(), 1, 1, 0).unwrap();
+        assert!(new_b.decrypt(&old).is_err());
+        assert!(b.decrypt(&old).is_ok());
+    }
+    #[test]
+    fn noise_handshake_accepts_the_control_clock_skew_boundary() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(a.public(), true, true);
+        trust.add(b.public(), true, true);
+        for offset in [FUTURE_ISSUE_SKEW_SECS, FUTURE_ISSUE_SKEW_SECS + 1] {
+            let now = 1000;
+            let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], now).unwrap();
+            let mut r = Handshake::new(&b, &trust, a.id(), false, [7; 16], now + offset).unwrap();
+            r.read(&i.write().unwrap(), &trust, now + offset).unwrap();
+            let step = r.write().unwrap();
+            assert_eq!(
+                i.read(&step, &trust, now).is_ok(),
+                offset == FUTURE_ISSUE_SKEW_SECS
+            );
+            if offset == FUTURE_ISSUE_SKEW_SECS {
+                r.read(&i.write().unwrap(), &trust, now + offset).unwrap();
+                assert_eq!(i.finish(0).unwrap().epoch, r.finish(0).unwrap().epoch);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_crypto_vector() {
+        fn bytes(s: &str) -> [u8; 32] {
+            let mut out = [0; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            out
+        }
+        fn hex(s: &[u8]) -> String {
+            s.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        // RFC 7748 static keys; deterministic ephemeral keys are test-only.
+        let a = Identity::fixture(
+            [11; 32],
+            bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"),
+            bytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"),
+        );
+        let b = Identity::fixture(
+            [22; 32],
+            bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"),
+            bytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"),
+        );
+        let mut t = Trust::new([1; 32]);
+        t.add(a.public(), true, true);
+        t.add(b.public(), true, true);
+        let context = prologue(t.network, a.id(), b.id(), [7; 16], Mode::EndToEnd);
+        let mut i = Handshake::new(&a, &t, b.id(), true, [7; 16], 1000).unwrap();
+        i.noise = snow::Builder::new(NOISE.parse().unwrap())
+            .local_private_key(a.private())
+            .unwrap()
+            .prologue(&context)
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(&[3; 32])
+            .build_initiator()
+            .unwrap();
+        let mut r = Handshake::new(&b, &t, a.id(), false, [7; 16], 1000).unwrap();
+        r.noise = snow::Builder::new(NOISE.parse().unwrap())
+            .local_private_key(b.private())
+            .unwrap()
+            .prologue(&context)
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(&[4; 32])
+            .build_responder()
+            .unwrap();
+        let one = i.write().unwrap();
+        r.read(&one, &t, 1000).unwrap();
+        i.read(&r.write().unwrap(), &t, 1000).unwrap();
+        r.read(&i.write().unwrap(), &t, 1000).unwrap();
+        assert_eq!(i.noise.get_handshake_hash(), r.noise.get_handshake_hash());
+        assert_eq!(
+            hex(i.noise.get_handshake_hash()),
+            "74d170ad1b162af5ba0866ba09e0d16c9b9a0a3b5c42c96168d7344b606b8fb7"
+        );
+        let i = i.finish(0).unwrap();
+        let mut r = r.finish(0).unwrap();
+        assert_eq!(hex(&i.epoch), "8ec7d95479311d37348ce0c9b58ab3e9");
+        assert_eq!(
+            hex(&one),
+            "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22"
+        );
+        assert_eq!(
+            hex(&i.send_aad),
+            "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b008ec7d95479311d37348ce0c9b58ab3e9"
+        );
+        let encrypted = i.encrypt(&ip(), 100, 8, 0).unwrap();
+        assert_eq!(
+            hex(&encrypted),
+            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f7778e61201a96cb193b18141479a55958dfa"
+        );
+        assert_ne!(&i.epoch[..], &i.send[..16]);
+        assert_eq!(r.decrypt(&encrypted).unwrap(), ip());
+    }
+    #[test]
+    fn malformed_ip() {
+        assert!(validate_ip(&[]).is_err());
+        let mut p = ip();
+        p[2] = 1;
+        assert!(validate_ip(&p).is_err());
+        let mut p = vec![0; 40];
+        p[0] = 0x60;
+        assert!(validate_ip(&p).is_ok());
+        p[5] = 1;
+        assert!(validate_ip(&p).is_err());
+    }
+    #[test]
+    fn wrong_role_or_network_fails() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(a.public(), false, true);
+        trust.add(b.public(), false, true);
+        let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
+        let mut other = trust.clone();
+        other.network = [2; 32];
+        let mut r = Handshake::new(&b, &other, a.id(), false, [7; 16], 1000).unwrap();
+        r.read(&i.write().unwrap(), &other, 1000).unwrap();
+        assert!(i.read(&r.write().unwrap(), &trust, 1000).is_err());
+        let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
+        let mut wrong_role = Handshake::new(&b, &trust, a.id(), true, [7; 16], 1000).unwrap();
+        assert!(wrong_role.read(&i.write().unwrap(), &trust, 1000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    fn pair(mode: Mode) -> (Trust, Handshake, Handshake) {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        // Neighbor authentication must not implicitly grant application DATA permission.
+        let data = mode == Mode::EndToEnd;
+        trust.add(a.public(), true, data);
+        trust.add(b.public(), true, data);
+        let i = Handshake::build(&a, &trust, b.id(), true, [7; 16], mode, 1000).unwrap();
+        let r = Handshake::build(&b, &trust, a.id(), false, [7; 16], mode, 1000).unwrap();
+        (trust, i, r)
+    }
+
+    #[test]
+    fn neighbor_contributions_are_encrypted_and_direction_keys_match() {
+        let (trust, mut i, mut r) = pair(Mode::NeighborAuth);
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        let second = r.write().unwrap();
+        assert!(
+            !second
+                .windows(32)
+                .any(|w| w == &r.contribution.as_ref().unwrap()[..])
+        );
+        i.read(&second, &trust, 1000).unwrap();
+        let third = i.write().unwrap();
+        assert!(
+            !third
+                .windows(32)
+                .any(|w| w == &i.contribution.as_ref().unwrap()[..])
+        );
+        r.read(&third, &trust, 1000).unwrap();
+        let a = i.finish_neighbor().unwrap();
+        let b = r.finish_neighbor().unwrap();
+        assert_eq!(a.hash, b.hash);
+        assert_eq!(a.send.epoch(), b.receive.epoch());
+        let mut frame = vec![0; 28];
+        frame[..12].copy_from_slice(
+            &bee_wire::DataHeader {
+                ttl: 8,
+                label: 42,
+                counter: 0,
+            }
+            .encode_prefix()
+            .unwrap(),
+        );
+        let tag = a.send.tag([9; 16], 1, &frame).unwrap();
+        b.receive.verify([9; 16], 1, &frame, &tag).unwrap();
+        assert!(a.receive.verify([9; 16], 1, &frame, &tag).is_err());
+        let tag = b.send.tag([9; 16], 1, &frame).unwrap();
+        a.receive.verify([9; 16], 1, &frame, &tag).unwrap();
+    }
+
+    #[test]
+    fn session_modes_cannot_be_interchanged() {
+        let (trust, mut i, mut r) = pair(Mode::NeighborAuth);
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        i.read(&r.write().unwrap(), &trust, 1000).unwrap();
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        assert!(i.finish(0).is_err());
+        assert!(r.finish(0).is_err());
+        let (trust, mut i, mut r) = pair(Mode::EndToEnd);
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        i.read(&r.write().unwrap(), &trust, 1000).unwrap();
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        assert!(i.finish_neighbor().is_err());
+        assert!(r.finish_neighbor().is_err());
+    }
+
+    #[test]
+    fn encrypted_payload_version_lengths_and_mode_are_strict() {
+        for mode in [Mode::EndToEnd, Mode::NeighborAuth] {
+            for mutation in 0..5 {
+                let (trust, mut i, mut r) = pair(mode);
+                r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+                let mut payload = vec![1, mode as u8, 0, 176];
+                payload.extend(&r.certificate);
+                match &r.contribution {
+                    Some(c) => {
+                        payload.push(32);
+                        payload.extend(&c[..]);
+                    }
+                    None => payload.push(0),
+                }
+                match mutation {
+                    0 => payload[0] = 2,
+                    1 => payload[1] = 3 - mode as u8,
+                    2 => payload[3] = 175,
+                    3 => payload[180] ^= 32,
+                    _ => payload.push(0),
+                }
+                let mut noise = vec![0; 512];
+                let len = r.noise.write_message(&payload, &mut noise).unwrap();
+                assert!(i.read(&noise[..len], &trust, 1000).is_err());
+                assert!(i.finish(0).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn prologue_binds_handshake_id_and_mode() {
+        let network = [1; 32];
+        let a = [2; 32];
+        let b = [3; 32];
+        let context = prologue(network, a, b, [4; 16], Mode::EndToEnd);
+        let mut expected = b"mesh-noise-v1\0".to_vec();
+        expected.extend(network);
+        expected.extend(a);
+        expected.extend(b);
+        expected.extend([4; 16]);
+        expected.extend([1, 1, 1]);
+        assert_eq!(context, expected);
+        assert_ne!(context, prologue(network, a, b, [5; 16], Mode::EndToEnd));
+        assert_ne!(
+            context,
+            prologue(network, a, b, [4; 16], Mode::NeighborAuth)
+        );
+    }
+}
+
+#[cfg(test)]
+mod fragmentation_tests {
+    use super::*;
+    use crate::fragment::Reassembler;
+
+    fn ipv6(len: usize) -> Vec<u8> {
+        let mut packet = vec![0xa5; len];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        packet
+    }
+    fn capable_pair() -> (Session, Session) {
+        let (mut a, mut b) = tests::pair();
+        a.negotiate_fragmentation(true).unwrap();
+        b.negotiate_fragmentation(true).unwrap();
+        (a, b)
+    }
+    #[test]
+    fn independent_tags_counters_type_binding_and_out_of_order_reassembly() {
+        let (a, mut b) = capable_pair();
+        let packet = ipv6(1280);
+        let frames = a.encrypt_packet(&packet, 100, 8, 1200, true, 0).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames.iter().map(|f| f.len() + 16).collect::<Vec<_>>(),
+            [1200, 192]
+        );
+        assert_eq!(&frames[0][..12], &[0x12, 8, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(DataHeader::decode(&frames[1]).unwrap().counter, 1);
+        let mut assembler = Reassembler::default();
+        for index in [1, 0] {
+            let mut forged = frames[index].clone();
+            forged[0] = 0x11;
+            assert!(b.decrypt_data(&forged).is_err());
+            forged = frames[index].clone();
+            *forged.last_mut().unwrap() ^= 1;
+            assert!(b.decrypt_data(&forged).is_err());
+            assert_eq!(
+                assembler.resources(),
+                if index == 1 { (0, 0) } else { (1, 1280) }
+            );
+            let Decrypted::Fragment(fragment) = b.decrypt_data(&frames[index]).unwrap() else {
+                panic!("expected fragment")
+            };
+            let result = assembler.insert([1; 32], b.epoch, fragment, 0).unwrap();
+            assert_eq!(
+                result,
+                if index == 0 {
+                    Some(packet.clone())
+                } else {
+                    None
+                }
+            );
+            assert!(b.decrypt_data(&frames[index]).is_err());
+        }
+        assert_eq!(assembler.resources(), (0, 0));
+        let frame = a.encrypt_packet(&packet, 100, 8, 1452, true, 0).unwrap();
+        assert_eq!(frame.len(), 1);
+        assert_eq!(frame[0][0], 0x11);
+        assert_eq!(DataHeader::decode(&frame[0]).unwrap().counter, 2);
+        assert_eq!(b.decrypt(&frame[0]).unwrap(), packet);
+    }
+    #[test]
+    fn capabilities_rekey_and_failed_reservation_do_not_reset_or_reuse_counter() {
+        let (mut a, _) = tests::pair();
+        assert!(a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, 0).is_err());
+        assert_eq!(a.counter.load(Ordering::Relaxed), 0);
+        a.negotiate_fragmentation(true).unwrap();
+        assert!(a.negotiate_fragmentation(false).is_err());
+        a.counter.store(REKEY_PACKETS - 1, Ordering::Relaxed);
+        assert!(a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, 0).is_err());
+        assert_eq!(a.counter.load(Ordering::Relaxed), REKEY_PACKETS - 1);
+        let last = a.encrypt(&tests::ip(), 1, 8, 0).unwrap();
+        assert_eq!(
+            DataHeader::decode(&last).unwrap().counter,
+            REKEY_PACKETS - 1
+        );
+        assert!(a.encrypt(&tests::ip(), 1, 8, 0).is_err());
+        assert!(
+            a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, REKEY_SECS)
+                .is_err()
+        );
+    }
+    #[test]
+    fn simultaneous_paths_reserve_disjoint_whole_packet_counter_ranges() {
+        let (a, _) = capable_pair();
+        let counters = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..=16)
+                .map(|label| {
+                    let a = &a;
+                    scope.spawn(move || {
+                        a.encrypt_packet(&ipv6(1280), label, 8, 1200, true, 0)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .map(|frame| DataHeader::decode(&frame).unwrap().counter)
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        assert_eq!(counters, (0..32).collect());
+    }
+    #[test]
+    fn rekey_query_is_read_only_and_matches_the_existing_age_and_counter_boundaries() {
+        let (a, _) = tests::pair();
+        assert!(!a.needs_rekey(0));
+        assert!(a.needs_rekey(REKEY_SECS));
+        a.counter.store(REKEY_PACKETS - 1, Ordering::Relaxed);
+        assert!(!a.needs_rekey(0));
+        assert_eq!(a.counter.load(Ordering::Relaxed), REKEY_PACKETS - 1);
+        a.counter.store(REKEY_PACKETS, Ordering::Relaxed);
+        assert!(a.needs_rekey(0));
+        assert!(matches!(
+            a.encrypt(&tests::ip(), 1, 8, 0),
+            Err(Error::Invalid("REKEY_REQUIRED"))
+        ));
+    }
+}

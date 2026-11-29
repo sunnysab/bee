@@ -4,7 +4,7 @@
 
 ## 问题
 
-`mesh_path::manager::Manager` 已有 READY 视图、流粘性、迟滞、冷却和撤销，`select` 保持 failover 语义。`controller.rs` 对每个 Path 用 `path_transport(false).or_else(true)`，相同 hops 不安装第二条 Path，所以“支持双栈”不等于自动建立并使用双 ACTIVE Path。调度扩展只能在原模块内进行，不另建平行的 PathScheduler。
+`bee_path::manager::Manager` 已有 READY 视图、流粘性、迟滞、冷却和撤销，`select` 保持 failover 语义。`controller.rs` 对每个 Path 用 `path_transport(false).or_else(true)`，相同 hops 不安装第二条 Path，所以“支持双栈”不等于自动建立并使用双 ACTIVE Path。调度扩展只能在原模块内进行，不另建平行的 PathScheduler。
 
 约束：
 

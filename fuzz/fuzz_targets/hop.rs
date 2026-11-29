@@ -1,8 +1,8 @@
 #![no_main]
 //! Fixed public test keys exercise ingress parsing and authentication-before-commit.
 use libfuzzer_sys::fuzz_target;
-use mesh_core::hop::{HopKey, IngressAuth, derive};
-use mesh_wire::DataHeader;
+use bee_core::hop::{HopKey, IngressAuth, derive};
+use bee_wire::DataHeader;
 use std::sync::{Arc, LazyLock};
 
 const PATH: [u8; 16] = [0x33; 16];
@@ -40,7 +40,7 @@ fuzz_target!(|data: &[u8]| {
     .unwrap()
     .to_vec();
     if data.first().is_some_and(|byte| byte & 1 != 0) {
-        frame[0] = mesh_wire::fragment::DATA_PREFIX;
+        frame[0] = bee_wire::fragment::DATA_PREFIX;
     }
     frame.extend(&data[..data.len().min(4096)]);
     frame.extend([0; 16]);

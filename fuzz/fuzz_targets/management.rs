@@ -1,7 +1,7 @@
 #![no_main]
 //! management parsers and recovery images; fixtures contain public keys and invalid zero signatures.
 use libfuzzer_sys::fuzz_target;
-use mesh_core::{
+use bee_core::{
     identity::node_id,
     ipam,
     management::{self, Action, AddMember, ClaimKind, Claims, Commit, Op, PERMANENT},

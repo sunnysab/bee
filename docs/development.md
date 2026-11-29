@@ -4,10 +4,10 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| [crates/mesh-wire](../crates/mesh-wire) | 报文分流、编解码和格式校验 |
-| [crates/mesh-core](../crates/mesh-core) | 身份、握手、会话、逐跳认证、标签转发和管理状态 |
-| [crates/mesh-path](../crates/mesh-path) | 路径安装、租约和路径选择，不直接操作 socket |
-| [src](../src) | 成员和访客命令、Tokio 运行时、网络传输和 Linux TUN |
+| [crates/bee-wire](../crates/bee-wire) | 报文分流、编解码和格式校验 |
+| [crates/bee-core](../crates/bee-core) | 身份、握手、会话、逐跳认证、标签转发和管理状态 |
+| [crates/bee-path](../crates/bee-path) | 路径安装、租约和路径选择，不直接操作 socket |
+| [crates/bee](../crates/bee) | 成员和访客命令、Tokio 运行时、网络传输和 Linux TUN |
 
 改线上格式前先读[协议与兼容性](protocol.md)和[协议编码与认证域](protocol-encoding.md)。改运行时或运维行为时，同时核对[运行、持久状态与恢复](operations.md)中的状态、权限和关闭语义。既有 wire 字节、签名域、文件格式和旧状态兼容不能顺手改动：这些改动会让已部署节点无法互通或无法加载既有状态。
 

@@ -1,0 +1,2012 @@
+//! Signed multi-hop PATH installation (`REQUEST/OFFER/COMMIT/READY`) and local label leases.
+//!
+//! This crate is pure state: it consumes CONTROL envelopes that the runtime has
+//! already cryptographically verified and returns [`Effect`]s for it to sign
+//! (`New`) or forward (`Forward`). It never touches keys, sockets or DATA crypto;
+//! [`Labels`] stays the only gate between a path transaction and the DATA plane.
+//! `start`/`handle`/`tick`/`release` are idempotent per `path + generation` and
+//! never reallocate a live label.
+use bee_core::control::{Envelope, IngressMode, Payload, Request};
+use bee_core::identity::Trust;
+use bee_core::label::{Action, Binding, Labels};
+use bee_core::{EpochId, Error, NetworkId, NodeId, PathId, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Install and wait-for-READY budget in local monotonic seconds.
+pub const INSTALL_TIMEOUT: u64 = 10;
+pub mod routing;
+/// Refresh interval cap; short leases refresh every `lease / 3`.
+pub const REFRESH_CAP: u16 = 20;
+/// Bound on live-plus-tombstone path entries per node.
+pub const MAX_PATHS: usize = 1024;
+/// Bound on outstanding source requests awaiting a correlated READY.
+pub const MAX_PENDING: usize = 32;
+
+pub const REASON_TIMEOUT: u16 = 4;
+pub const REASON_EXPIRED: u16 = 4;
+pub const REASON_REVOKED: u16 = 3;
+
+/// What the runtime must do with one control action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Sign with the local identity addressed to `recipient` and send to `next`.
+    New {
+        next: NodeId,
+        recipient: NodeId,
+        payload: Payload,
+    },
+    /// Decrement the incoming frame's hop_limit and send the unchanged signed frame to `next`.
+    Forward { next: NodeId },
+}
+
+/// Local view the runtime must supply on every state transition.
+pub struct Access<'a> {
+    pub trust: &'a Trust,
+    pub neighbors: &'a BTreeMap<NodeId, IngressMode>,
+    pub epochs: &'a BTreeSet<(NodeId, EpochId)>,
+}
+
+/// A source's usable outbound binding: label belongs to the first hop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outbound {
+    pub next: NodeId,
+    pub label: u16,
+    pub peer: NodeId,
+    pub epoch: EpochId,
+    pub mode: IngressMode,
+    pub generation: u32,
+    pub frame_budget: u16,
+    /// Actual source lease deadline in the Installer's monotonic second domain.
+    pub lease_deadline_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Pending,
+    Active,
+    Draining,
+    Dead,
+}
+
+struct Path {
+    generation: u32,
+    hops: Vec<NodeId>,
+    index: usize,
+    epoch: EpochId,
+    lease: u16,
+    policy_hint: u16,
+    frame_budget: u16,
+    /// Source: label the first hop asked for. Otherwise: this node's inbound label.
+    label: Option<u16>,
+    /// Intermediate: label the next hop asked for.
+    next_label: u16,
+    input_mode: Option<IngressMode>,
+    next_mode: Option<IngressMode>,
+    phase: Phase,
+    install_at: u64,
+    /// Source only: monotonic instant the active outbound lease ends.
+    deadline: u64,
+    /// Source only: next periodic REFRESH instant.
+    refresh_at: u64,
+    /// Source only: signed request id -> (sent instant, requested lease).
+    pending: BTreeMap<PathId, (u64, u16)>,
+    retired: Option<(u64, u64)>,
+    request_issued: Option<u64>,
+    signature_until: u64,
+}
+
+const RETENTION_SECS: u64 = 1440;
+const MAX_REPLAY_SOURCES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayFloor {
+    issued_until: u64,
+    valid_until: u64,
+}
+
+struct ChurnPolicy {
+    source_limit: usize,
+    wall: u64,
+    mono: u64,
+    clock_ready: bool,
+    floors: BTreeMap<NodeId, ReplayFloor>,
+}
+
+pub struct Installer {
+    local: NodeId,
+    network: NetworkId,
+    pub labels: Labels,
+    paths: BTreeMap<PathId, Path>,
+    churn: Option<ChurnPolicy>,
+}
+
+impl Installer {
+    pub fn new(local: NodeId, network: NetworkId) -> Self {
+        Self {
+            local,
+            network,
+            labels: Labels::default(),
+            paths: BTreeMap::new(),
+            churn: None,
+        }
+    }
+
+    /// Opt-in extended retirement policy; existing tombstones and wire/state transitions remain unchanged.
+    pub fn enable_churn_policy(&mut self, source_limit: usize) -> Result<()> {
+        if !self.paths.is_empty()
+            || self.churn.is_some()
+            || !(1..=MAX_PATHS / 2).contains(&source_limit)
+        {
+            return Err(Error::Invalid("BAD_PATH_CHURN_POLICY"));
+        }
+        self.churn = Some(ChurnPolicy {
+            source_limit,
+            wall: 0,
+            mono: 0,
+            clock_ready: false,
+            floors: BTreeMap::new(),
+        });
+        Ok(())
+    }
+
+    /// Trusted host clocks: wall seconds and the Installer's existing monotonic seconds.
+    pub fn observe_time(&mut self, wall: u64, now_secs: u64) {
+        if let Some(policy) = &mut self.churn {
+            policy.wall = wall;
+            policy.mono = policy.mono.max(now_secs);
+            policy.clock_ready = true;
+            let retired = self.retirement(now_secs);
+            for path in self.paths.values_mut() {
+                if matches!(path.phase, Phase::Dead | Phase::Draining) {
+                    path.retired = path.retired.or(retired);
+                }
+            }
+        }
+    }
+
+    pub fn observe_sent(&mut self, payload: &Payload, issued: u64, expires: u64) {
+        if payload
+            .path()
+            .and_then(|(id, _)| self.paths.get(&id))
+            .is_some_and(|path| path.retired.is_none())
+        {
+            self.remember_control(payload, issued, expires);
+        }
+    }
+
+    fn remember_control(&mut self, payload: &Payload, issued: u64, expires: u64) {
+        if self.churn.is_none() {
+            return;
+        }
+        if let Some((id, generation)) = payload.path()
+            && let Some(path) = self.paths.get_mut(&id)
+            && path.generation == generation
+        {
+            path.signature_until = path.signature_until.max(expires);
+            if matches!(payload, Payload::Request(_)) {
+                path.request_issued =
+                    Some(path.request_issued.map_or(issued, |old| old.max(issued)));
+            }
+        }
+    }
+
+    fn retirement(&self, now: u64) -> Option<(u64, u64)> {
+        self.churn
+            .as_ref()
+            .filter(|policy| policy.clock_ready)
+            .map(|policy| {
+                (
+                    now.max(policy.mono).saturating_add(RETENTION_SECS),
+                    policy.wall.saturating_add(RETENTION_SECS),
+                )
+            })
+    }
+
+    /// Reclaims metadata only after clocks, signed windows, Labels and host I/O references retire.
+    pub fn reap_retired(
+        &mut self,
+        wall: u64,
+        now_secs: u64,
+        retained_paths: &BTreeSet<PathId>,
+    ) -> Vec<PathId> {
+        self.observe_time(wall, now_secs);
+        let Some(policy) = &mut self.churn else {
+            return Vec::new();
+        };
+        // Prune replay floors whose maximum control-envelope lifetime has strictly passed.
+        policy
+            .floors
+            .retain(|_, floor| policy.wall < floor.valid_until);
+        let mut removed = Vec::new();
+        for (id, path) in &self.paths {
+            if retained_paths.contains(id) || !matches!(path.phase, Phase::Dead | Phase::Draining) {
+                continue;
+            }
+            let Some((mono_after, wall_after)) = path.retired else {
+                continue;
+            };
+            let Some(issued) = path.request_issued else {
+                continue;
+            };
+            if policy.mono < mono_after || wall < wall_after || wall < path.signature_until {
+                continue;
+            }
+            if path.index > 0
+                && path.label.is_some_and(|label| {
+                    self.labels
+                        .get(label)
+                        .is_ok_and(|binding| binding.path == *id)
+                })
+            {
+                continue;
+            }
+            let issued_until = issued
+                .max(wall_after.saturating_sub(RETENTION_SECS))
+                .saturating_add(300);
+            let floor = ReplayFloor {
+                issued_until,
+                valid_until: issued_until.saturating_add(300),
+            };
+            let source = path.hops[0];
+            if !policy.floors.contains_key(&source) && policy.floors.len() >= MAX_REPLAY_SOURCES {
+                continue;
+            }
+            policy
+                .floors
+                .entry(source)
+                .and_modify(|existing| {
+                    if floor.issued_until > existing.issued_until {
+                        *existing = floor;
+                    }
+                })
+                .or_insert(floor);
+            removed.push(*id);
+        }
+        for id in &removed {
+            self.paths.remove(id);
+        }
+        removed
+    }
+
+    /// Checks source admission without allocating; `start` repeats these checks before mutation.
+    pub fn check_start(&self, r: &Request, access: &Access) -> Result<()> {
+        r.validate()?;
+        self.access_ok(access)?;
+        if r.source != self.local {
+            return Err(Error::Invalid("NOT_SOURCE"));
+        }
+        let index = self.index_of(&r.hops)?;
+        if index != 0 {
+            return Err(Error::Invalid("NOT_SOURCE"));
+        }
+        self.validate_chain(r, 0, access)?;
+        if let Some(policy) = &self.churn
+            && !policy.clock_ready
+        {
+            return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
+        }
+        if let Some(p) = self.paths.get(&r.path) {
+            if p.generation == r.generation
+                && p.hops == r.hops
+                && p.epoch == r.epoch
+                && p.lease == r.lease
+                && p.policy_hint == r.policy_hint
+                && p.frame_budget == r.frame_budget
+            {
+                return Ok(());
+            }
+            return Err(Error::Invalid("IMMUTABLE_PATH"));
+        }
+        self.reserve_slot(r.source)
+    }
+
+    /// Source-side request. Installs the transaction and returns the REQUEST to sign.
+    pub fn start(&mut self, r: Request, now: u64, access: &Access) -> Result<Vec<Effect>> {
+        self.check_start(&r, access)?;
+        if self.paths.contains_key(&r.path) {
+            return Ok(Vec::new());
+        }
+        self.paths.insert(
+            r.path,
+            Path {
+                generation: r.generation,
+                hops: r.hops.clone(),
+                index: 0,
+                epoch: r.epoch,
+                lease: r.lease,
+                policy_hint: r.policy_hint,
+                frame_budget: r.frame_budget,
+                label: None,
+                next_label: 0,
+                input_mode: None,
+                next_mode: None,
+                phase: Phase::Pending,
+                install_at: now,
+                deadline: 0,
+                refresh_at: 0,
+                pending: BTreeMap::new(),
+                retired: None,
+                request_issued: self.churn.as_ref().map(|policy| policy.wall),
+                signature_until: 0,
+            },
+        );
+        Ok(vec![Effect::New {
+            next: r.hops[1],
+            recipient: r.target,
+            payload: Payload::Request(r),
+        }])
+    }
+
+    /// Process one already-verified CONTROL envelope received from `ingress`.
+    pub fn handle(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        now: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
+        self.access_ok(access)?;
+        let was_retired = e
+            .payload
+            .path()
+            .and_then(|(id, _)| self.paths.get(&id))
+            .is_some_and(|path| path.retired.is_some());
+        let effects = match &e.payload {
+            Payload::Request(r) => self.on_request(r, e, ingress, now, access),
+            Payload::Offer { .. } => self.on_offer(e, ingress, now, access),
+            Payload::Commit { .. } => self.on_commit(e, ingress, now, access),
+            Payload::Ready { .. } => self.on_ready(e, ingress, now, access),
+            Payload::Refresh { .. } => self.on_refresh(e, ingress, now, access),
+            // Teardown keeps its own origin/ingress checks; it must work after ACL loss.
+            Payload::Release { .. } => self.on_release(e, ingress, now),
+            Payload::Abort { .. } => self.on_abort(e, ingress, now),
+            _ => Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE")),
+        }?;
+        if !was_retired {
+            self.remember_control(&e.payload, e.issued, e.expires);
+        }
+        Ok(effects)
+    }
+
+    /// Record the id the runtime assigned to a source-signed COMMIT/REFRESH so a
+    /// READY can be correlated. `deadline` is later derived from this sent instant,
+    /// never from READY receipt.
+    pub fn sent(&mut self, payload: &Payload, id: PathId, now: u64) -> Result<()> {
+        let (path, generation, lease) = match payload {
+            Payload::Commit { path, generation } => (*path, *generation, None),
+            Payload::Refresh {
+                path,
+                generation,
+                lease,
+            } => (*path, *generation, Some(*lease)),
+            _ => return Err(Error::Invalid("NOT_SOURCE_REQUEST")),
+        };
+        let p = self.paths.get_mut(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        if p.index != 0
+            || p.generation != generation
+            || matches!(p.phase, Phase::Dead | Phase::Draining)
+        {
+            return Err(Error::Invalid("NOT_SOURCE_REQUEST"));
+        }
+        let lease = lease.unwrap_or(p.lease);
+        // First call wins: a repeat of the same id must not move the sent instant,
+        // which READY turns into the lease deadline. An uncorrelated request only
+        // holds a slot for one install window.
+        p.pending
+            .retain(|_, (sent_at, _)| now < sent_at.saturating_add(INSTALL_TIMEOUT));
+        if !p.pending.contains_key(&id)
+            && p.pending.len() >= MAX_PENDING
+            && let Some(oldest) = p
+                .pending
+                .iter()
+                .min_by_key(|(req_id, (sent_at, _))| (*sent_at, **req_id))
+                .map(|(req_id, _)| *req_id)
+        {
+            p.pending.remove(&oldest);
+        }
+        p.pending.entry(id).or_insert((now, lease));
+        Ok(())
+    }
+
+    /// Outbound binding for DATA. Only an active, unexpired source path is usable.
+    pub fn route(&self, path: PathId, now: u64) -> Result<Outbound> {
+        let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        if p.index != 0 {
+            return Err(Error::Invalid("NOT_SOURCE"));
+        }
+        if p.phase != Phase::Active || p.deadline <= now {
+            return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+        }
+        let label = p.label.ok_or(Error::Invalid("NO_LABEL"))?;
+        Ok(Outbound {
+            next: p.hops[1],
+            label,
+            peer: p.hops[p.hops.len() - 1],
+            epoch: p.epoch,
+            mode: p.next_mode.ok_or(Error::Invalid("NO_EGRESS_MODE"))?,
+            generation: p.generation,
+            lease_deadline_secs: p.deadline,
+            frame_budget: p.frame_budget,
+        })
+    }
+
+    /// Source-initiated graceful teardown; downstream labels drain, never revoke.
+    /// `_now` is part of the runtime contract but a source owns no inbound label.
+    pub fn release(&mut self, path: PathId, now: u64) -> Result<Vec<Effect>> {
+        let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        if p.index != 0 {
+            return Err(Error::Invalid("NOT_SOURCE"));
+        }
+        match p.phase {
+            Phase::Dead => return Err(Error::Invalid("PATH_DEAD")),
+            Phase::Draining => return Ok(Vec::new()),
+            _ => {}
+        }
+        let hops = p.hops.clone();
+        let generation = p.generation;
+        let retired = self.retirement(now);
+        let p = self.paths.get_mut(&path).expect("checked");
+        p.phase = Phase::Draining;
+        p.retired = p.retired.or(retired);
+        p.deadline = 0;
+        p.refresh_at = 0;
+        p.pending.clear();
+        Ok(vec![Effect::New {
+            next: hops[1],
+            recipient: hops[hops.len() - 1],
+            payload: Payload::Release { path, generation },
+        }])
+    }
+
+    /// Periodic driver: lease/install timeouts, authorization and neighbor loss,
+    /// and source REFRESH generation. Returns ABORT effects for revoked paths.
+    pub fn tick(&mut self, now: u64, access: &Access) -> Vec<Effect> {
+        self.labels.reap(now);
+        if access.trust.network != self.network {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        let ids: Vec<PathId> = self.paths.keys().copied().collect();
+        for id in ids {
+            let Some(p) = self.paths.get(&id) else {
+                continue;
+            };
+            if p.phase == Phase::Dead {
+                continue;
+            }
+            let (index, n, hops, generation, phase, label, lease, epoch) = (
+                p.index,
+                p.hops.len(),
+                p.hops.clone(),
+                p.generation,
+                p.phase,
+                p.label,
+                p.lease,
+                p.epoch,
+            );
+            if !self.authorized(&hops, index, epoch, access) {
+                effects.extend(self.abort_path(id, now, REASON_REVOKED));
+                continue;
+            }
+            match phase {
+                Phase::Pending => {
+                    let install_at = self.paths[&id].install_at;
+                    if now >= install_at.saturating_add(INSTALL_TIMEOUT) {
+                        effects.extend(self.abort_path(id, now, REASON_TIMEOUT));
+                    }
+                }
+                Phase::Active if index > 0 => {
+                    let expired = match label {
+                        Some(l) => self
+                            .labels
+                            .get(l)
+                            .map(|b| b.lease_until <= now)
+                            .unwrap_or(true),
+                        None => true,
+                    };
+                    if expired {
+                        effects.extend(self.abort_path(id, now, REASON_EXPIRED));
+                    }
+                }
+                Phase::Active => {
+                    let (deadline, refresh_at) = {
+                        let p = self.paths.get_mut(&id).expect("checked");
+                        // Pruning an uncorrelated pending entry must never abort a path
+                        // whose active deadline is still in the future.
+                        p.pending.retain(|_, (sent_at, _)| {
+                            now < sent_at.saturating_add(INSTALL_TIMEOUT)
+                        });
+                        (p.deadline, p.refresh_at)
+                    };
+                    if deadline <= now {
+                        effects.extend(self.abort_path(id, now, REASON_EXPIRED));
+                    } else if now >= refresh_at {
+                        effects.push(Effect::New {
+                            next: hops[1],
+                            recipient: hops[n - 1],
+                            payload: Payload::Refresh {
+                                path: id,
+                                generation,
+                                lease,
+                            },
+                        });
+                        let p = self.paths.get_mut(&id).expect("checked");
+                        p.refresh_at = now.saturating_add(interval(lease));
+                    }
+                }
+                Phase::Draining | Phase::Dead => {}
+            }
+        }
+        effects
+    }
+
+    /// A transport loss only invalidates paths using that peer as this node's adjacent hop.
+    pub fn invalidate_neighbor(&mut self, peer: NodeId, now: u64) -> Vec<Effect> {
+        let affected: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, p)| {
+                p.phase != Phase::Dead
+                    && (p.index.checked_sub(1).and_then(|i| p.hops.get(i)) == Some(&peer)
+                        || p.hops.get(p.index + 1) == Some(&peer))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut effects = Vec::new();
+        for id in affected {
+            effects.extend(self.abort_path(id, now, REASON_REVOKED));
+        }
+        effects
+    }
+
+    /// Event-driven invalidation must precede the next queued DATA batch.
+    pub fn invalidate(&mut self, peer: NodeId, now: u64) -> Vec<Effect> {
+        let affected: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, p)| p.hops.contains(&peer) && p.phase != Phase::Dead)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut effects = Vec::new();
+        for path in affected {
+            effects.extend(self.abort_path(path, now, REASON_REVOKED));
+        }
+        effects
+    }
+
+    /// Retire every local path without emitting network effects; retain replay tombstones.
+    pub fn retire_all(&mut self, now: u64) {
+        let ids: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, path)| path.phase != Phase::Dead)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.kill(id, now);
+        }
+    }
+
+    /// Paths in the ACTIVE phase; pending and draining paths do not count.
+    pub fn active_count(&self) -> usize {
+        self.paths
+            .values()
+            .filter(|p| p.phase == Phase::Active)
+            .count()
+    }
+
+    fn on_request(
+        &mut self,
+        r: &Request,
+        e: &Envelope,
+        ingress: NodeId,
+        now: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
+        // Cheap public-API defense: envelopes may arrive fabricated in tests.
+        r.validate()?;
+        if e.origin != r.source || e.recipient != r.target {
+            return Err(Error::Invalid("BAD_REQUEST_ORIGIN"));
+        }
+        let index = self.index_of(&r.hops)?;
+        if index == 0 {
+            return Err(Error::Invalid("SOURCE_REFLECTED"));
+        }
+        self.validate_chain(r, index, access)?;
+        if let Some(policy) = &self.churn {
+            if !policy.clock_ready {
+                return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
+            }
+            if !self.paths.contains_key(&r.path)
+                && policy
+                    .floors
+                    .get(&r.source)
+                    .is_some_and(|floor| e.issued <= floor.issued_until)
+            {
+                return Err(Error::Invalid("STALE_PATH_REQUEST"));
+            }
+        }
+        if ingress != r.hops[index - 1] {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        if let Some(p) = self.paths.get(&r.path) {
+            if p.generation != r.generation
+                || p.hops != r.hops
+                || p.epoch != r.epoch
+                || p.lease != r.lease
+                || p.policy_hint != r.policy_hint
+                || p.frame_budget != r.frame_budget
+            {
+                return Err(Error::Invalid("IMMUTABLE_PATH"));
+            }
+            return match p.phase {
+                Phase::Dead | Phase::Draining => Err(Error::Invalid("PATH_DEAD")),
+                _ if index + 1 == r.hops.len() => Ok(vec![self.offer(r.path)?]),
+                _ => Ok(vec![Effect::Forward {
+                    next: r.hops[index + 1],
+                }]),
+            };
+        }
+        self.reserve_slot(r.source)?;
+        let label = if index + 1 == r.hops.len() {
+            let action = Action::Deliver {
+                peer: r.source,
+                epoch: r.epoch,
+            };
+            Some(self.allocate(
+                r.path,
+                r.generation,
+                (ingress, access.neighbors[&ingress]),
+                action,
+                now.saturating_add(INSTALL_TIMEOUT),
+            )?)
+        } else {
+            None
+        };
+        self.paths.insert(
+            r.path,
+            Path {
+                generation: r.generation,
+                hops: r.hops.clone(),
+                index,
+                epoch: r.epoch,
+                lease: r.lease,
+                policy_hint: r.policy_hint,
+                frame_budget: r.frame_budget,
+                label,
+                next_label: 0,
+                input_mode: Some(access.neighbors[&ingress]),
+                next_mode: None,
+                phase: Phase::Pending,
+                install_at: now,
+                deadline: 0,
+                refresh_at: 0,
+                pending: BTreeMap::new(),
+                retired: None,
+                request_issued: Some(e.issued),
+                signature_until: e.expires,
+            },
+        );
+        match label {
+            Some(_) => Ok(vec![self.offer(r.path)?]),
+            None => Ok(vec![Effect::Forward {
+                next: r.hops[index + 1],
+            }]),
+        }
+    }
+
+    fn on_offer(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        now: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
+        let Payload::Offer {
+            path,
+            index,
+            label,
+            downstream,
+            downstream_label,
+            generation,
+            action,
+            lease: granted,
+            ingress: offered_ingress,
+        } = &e.payload
+        else {
+            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+        };
+        let (pindex, n, hops, epoch, phase, stored, stored_down, lease, stored_gen) = {
+            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            (
+                p.index,
+                p.hops.len(),
+                p.hops.clone(),
+                p.epoch,
+                p.phase,
+                p.label,
+                p.next_label,
+                p.lease,
+                p.generation,
+            )
+        };
+        if *generation != stored_gen {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        match phase {
+            Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
+            _ => {}
+        }
+        if pindex + 1 != usize::from(*index) || pindex + 1 >= n {
+            return Err(Error::Invalid("BAD_OFFER_INDEX"));
+        }
+        let up = hops[pindex + 1];
+        if e.origin != up || ingress != up || e.recipient != self.local {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        // ACL, adjacency and Session can be revoked between ticks; re-check per message.
+        if !self.authorized(&hops, pindex, epoch, access) {
+            return Err(Error::Invalid("NOT_AUTHORIZED"));
+        }
+        if *label == 0 {
+            return Err(Error::Invalid("INVALID_LABEL"));
+        }
+        if *granted != lease {
+            return Err(Error::Invalid("LEASE_MISMATCH"));
+        }
+        let expected_action = if pindex + 1 == n - 1 { 1 } else { 2 };
+        if *action != expected_action {
+            return Err(Error::Invalid("BAD_OFFER_ACTION"));
+        }
+        if pindex + 1 == n - 1 {
+            if *downstream != [0; 32] || *downstream_label != 0 {
+                return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
+            }
+        } else if *downstream != hops[pindex + 2] || *downstream_label == 0 {
+            return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
+        }
+        let p = &self.paths[path];
+        if let Some(mode) = p.next_mode
+            && mode != *offered_ingress
+        {
+            return Err(Error::Invalid("OFFER_MODE_CHANGED"));
+        }
+        if phase == Phase::Pending
+            && (access.neighbors.get(&up) != Some(offered_ingress)
+                || p.input_mode
+                    .is_some_and(|mode| access.neighbors.get(&hops[pindex - 1]) != Some(&mode)))
+        {
+            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+        }
+        if phase == Phase::Pending && now >= p.install_at.saturating_add(INSTALL_TIMEOUT) {
+            return Err(Error::Invalid("EXPIRED"));
+        }
+        let install_deadline = p.install_at.saturating_add(INSTALL_TIMEOUT);
+        if let Some(existing) = stored {
+            if pindex == 0 {
+                if existing != *label {
+                    return Err(Error::Invalid("OFFER_CHANGED"));
+                }
+                if phase == Phase::Active || !self.paths[path].pending.is_empty() {
+                    // An outstanding COMMIT/REFRESH keeps its original id and sent
+                    // instant; the transport retransmits it instead of a new one.
+                    return Ok(Vec::new());
+                }
+                let target = hops[n - 1];
+                return Ok(vec![Effect::New {
+                    next: up,
+                    recipient: target,
+                    payload: Payload::Commit {
+                        path: *path,
+                        generation: *generation,
+                    },
+                }]);
+            }
+            if stored_down != *label {
+                return Err(Error::Invalid("OFFER_CHANGED"));
+            }
+            return Ok(vec![self.offer(*path)?]);
+        }
+        if pindex == 0 {
+            let p = self.paths.get_mut(path).expect("checked");
+            p.label = Some(*label);
+            p.next_mode = Some(*offered_ingress);
+            let target = hops[n - 1];
+            Ok(vec![Effect::New {
+                next: up,
+                recipient: target,
+                payload: Payload::Commit {
+                    path: *path,
+                    generation: *generation,
+                },
+            }])
+        } else {
+            let next = hops[pindex + 1];
+            // DATA arrives from the upstream hop, not from the OFFER's downstream sender.
+            let own = self.allocate(
+                *path,
+                *generation,
+                (
+                    hops[pindex - 1],
+                    self.paths[path].input_mode.expect("inbound path mode"),
+                ),
+                Action::Forward {
+                    next,
+                    label: *label,
+                    mode: *offered_ingress,
+                },
+                install_deadline,
+            )?;
+            let p = self.paths.get_mut(path).expect("checked");
+            p.label = Some(own);
+            p.next_label = *label;
+            p.next_mode = Some(*offered_ingress);
+            Ok(vec![self.offer(*path)?])
+        }
+    }
+
+    fn on_commit(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        now: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
+        let Payload::Commit { path, generation } = &e.payload else {
+            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+        };
+        let (pindex, n, hops, epoch, phase, label, lease, stored_gen) = {
+            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            (
+                p.index,
+                p.hops.len(),
+                p.hops.clone(),
+                p.epoch,
+                p.phase,
+                p.label,
+                p.lease,
+                p.generation,
+            )
+        };
+        if *generation != stored_gen {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        if pindex == 0 {
+            return Err(Error::Invalid("SOURCE_REFLECTED"));
+        }
+        if e.origin != hops[0] {
+            return Err(Error::Invalid("BAD_COMMIT_ORIGIN"));
+        }
+        if e.recipient != hops[n - 1] {
+            return Err(Error::Invalid("BAD_COMMIT_RECIPIENT"));
+        }
+        if ingress != hops[pindex - 1] {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        // Activation is state-changing: re-check ACL, adjacency and Session now.
+        if !self.authorized(&hops, pindex, epoch, access) {
+            return Err(Error::Invalid("NOT_AUTHORIZED"));
+        }
+        match phase {
+            Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
+            _ => {}
+        }
+        if phase == Phase::Pending
+            && now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT)
+        {
+            return Err(Error::Invalid("EXPIRED"));
+        }
+        let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
+        if self.labels.get(label)?.lease_until <= now {
+            return Err(Error::Invalid("EXPIRED"));
+        }
+        if phase == Phase::Pending {
+            if !self.current_modes(*path, access) {
+                return Err(Error::Invalid("STALE_HOP_EPOCH"));
+            }
+            self.labels.activate(label, *path, stored_gen, now)?;
+            self.labels
+                .refresh(label, now.saturating_add(u64::from(lease)), now)?;
+            self.paths.get_mut(path).expect("checked").phase = Phase::Active;
+        }
+        if pindex + 1 == n {
+            Ok(vec![Effect::New {
+                next: hops[pindex - 1],
+                recipient: hops[0],
+                payload: Payload::Ready {
+                    path: *path,
+                    generation: stored_gen,
+                    lease,
+                    request_id: e.id,
+                },
+            }])
+        } else {
+            Ok(vec![Effect::Forward {
+                next: hops[pindex + 1],
+            }])
+        }
+    }
+
+    fn on_ready(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        now: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
+        let Payload::Ready {
+            path,
+            generation,
+            lease,
+            request_id,
+        } = &e.payload
+        else {
+            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+        };
+        let (pindex, n, hops, epoch, phase, stored_gen) = {
+            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            (
+                p.index,
+                p.hops.len(),
+                p.hops.clone(),
+                p.epoch,
+                p.phase,
+                p.generation,
+            )
+        };
+        if *generation != stored_gen {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        if pindex + 1 == n {
+            return Err(Error::Invalid("DESTINATION_READY"));
+        }
+        if e.origin != hops[n - 1] {
+            return Err(Error::Invalid("BAD_READY_SIGNER"));
+        }
+        if e.recipient != hops[0] {
+            return Err(Error::Invalid("BAD_READY_RECIPIENT"));
+        }
+        if ingress != hops[pindex + 1] {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        if !self.authorized(&hops, pindex, epoch, access) {
+            return Err(Error::Invalid("NOT_AUTHORIZED"));
+        }
+        match phase {
+            Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
+            _ => {}
+        }
+        if pindex != 0 {
+            if phase != Phase::Active {
+                return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+            }
+            return Ok(vec![Effect::Forward {
+                next: hops[pindex - 1],
+            }]);
+        }
+        if phase == Phase::Pending {
+            if now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT) {
+                return Err(Error::Invalid("EXPIRED"));
+            }
+            if !self.current_modes(*path, access) {
+                return Err(Error::Invalid("STALE_HOP_EPOCH"));
+            }
+        }
+        let Some((sent_at, expected_lease)) = self.paths[path].pending.get(request_id).copied()
+        else {
+            // Stale or duplicate READY: it must never extend a newer refresh.
+            return Ok(Vec::new());
+        };
+        if *lease != expected_lease {
+            return Err(Error::Invalid("LEASE_MISMATCH"));
+        }
+        let candidate = sent_at.saturating_add(u64::from(*lease));
+        if phase == Phase::Pending && candidate <= now {
+            return Ok(Vec::new());
+        }
+        let p = self.paths.get_mut(path).expect("checked");
+        p.pending.remove(request_id);
+        if phase == Phase::Pending {
+            p.phase = Phase::Active;
+            p.deadline = candidate;
+            p.refresh_at = now.saturating_add(interval(*lease));
+        } else if candidate > p.deadline {
+            p.deadline = candidate;
+            p.refresh_at = p.refresh_at.min(now.saturating_add(interval(*lease)));
+        }
+        let deadline = p.deadline;
+        p.pending
+            .retain(|_, (sent, req_lease)| sent.saturating_add(u64::from(*req_lease)) > deadline);
+        Ok(Vec::new())
+    }
+
+    fn on_refresh(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        now: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
+        let Payload::Refresh {
+            path,
+            generation,
+            lease,
+        } = &e.payload
+        else {
+            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+        };
+        let (pindex, n, hops, epoch, phase, label, stored_gen, requested) = {
+            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            (
+                p.index,
+                p.hops.len(),
+                p.hops.clone(),
+                p.epoch,
+                p.phase,
+                p.label,
+                p.generation,
+                p.lease,
+            )
+        };
+        if *generation != stored_gen {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        if pindex == 0 {
+            return Err(Error::Invalid("SOURCE_REFLECTED"));
+        }
+        if e.origin != hops[0] {
+            return Err(Error::Invalid("BAD_REFRESH_ORIGIN"));
+        }
+        if e.recipient != hops[n - 1] {
+            return Err(Error::Invalid("BAD_REFRESH_RECIPIENT"));
+        }
+        if ingress != hops[pindex - 1] {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        // Extending a lease is state-changing; revoked ACL/adjacency/Session must fail.
+        if !self.authorized(&hops, pindex, epoch, access) {
+            return Err(Error::Invalid("NOT_AUTHORIZED"));
+        }
+        if phase != Phase::Active {
+            return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+        }
+        if *lease != requested {
+            return Err(Error::Invalid("LEASE_MISMATCH"));
+        }
+        if !self.current_modes(*path, access) {
+            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+        }
+        let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
+        self.labels
+            .refresh(label, now.saturating_add(u64::from(*lease)), now)?;
+        if pindex + 1 == n {
+            Ok(vec![Effect::New {
+                next: hops[pindex - 1],
+                recipient: hops[0],
+                payload: Payload::Ready {
+                    path: *path,
+                    generation: stored_gen,
+                    lease: *lease,
+                    request_id: e.id,
+                },
+            }])
+        } else {
+            Ok(vec![Effect::Forward {
+                next: hops[pindex + 1],
+            }])
+        }
+    }
+
+    fn on_release(&mut self, e: &Envelope, ingress: NodeId, now: u64) -> Result<Vec<Effect>> {
+        let Payload::Release { path, generation } = &e.payload else {
+            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+        };
+        let (pindex, n, hops, phase, label) = {
+            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            (p.index, p.hops.len(), p.hops.clone(), p.phase, p.label)
+        };
+        if *generation != self.paths[path].generation {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        if pindex == 0 {
+            return Err(Error::Invalid("SOURCE_REFLECTED"));
+        }
+        if e.origin != hops[0] {
+            return Err(Error::Invalid("BAD_RELEASE_ORIGIN"));
+        }
+        if e.recipient != hops[n - 1] {
+            return Err(Error::Invalid("BAD_RELEASE_RECIPIENT"));
+        }
+        if ingress != hops[pindex - 1] {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        if phase == Phase::Dead {
+            return Err(Error::Invalid("PATH_DEAD"));
+        }
+        if let Some(label) = label
+            && self
+                .labels
+                .get(label)
+                .is_ok_and(|binding| binding.path == *path && binding.generation == *generation)
+        {
+            self.labels.release(label, now)?;
+        }
+        let retired = self.retirement(now);
+        let path_state = self.paths.get_mut(path).expect("checked");
+        path_state.phase = Phase::Draining;
+        path_state.retired = path_state.retired.or(retired);
+        if pindex + 1 == n {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![Effect::Forward {
+                next: hops[pindex + 1],
+            }])
+        }
+    }
+
+    fn on_abort(&mut self, e: &Envelope, ingress: NodeId, now: u64) -> Result<Vec<Effect>> {
+        let Payload::Abort {
+            path,
+            generation,
+            reason,
+        } = &e.payload
+        else {
+            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+        };
+        let (pindex, n, hops, phase) = {
+            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            (p.index, p.hops.len(), p.hops.clone(), p.phase)
+        };
+        if *generation != self.paths[path].generation {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        if !hops.contains(&e.origin) || e.recipient != self.local {
+            return Err(Error::Invalid("BAD_ABORT_ORIGIN"));
+        }
+        let prev = if pindex > 0 {
+            Some(hops[pindex - 1])
+        } else {
+            None
+        };
+        let next = if pindex + 1 < n {
+            Some(hops[pindex + 1])
+        } else {
+            None
+        };
+        if Some(ingress) != prev && Some(ingress) != next {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        if phase == Phase::Dead {
+            return Ok(Vec::new());
+        }
+        self.kill(*path, now);
+        let onward = if Some(ingress) == prev { next } else { prev };
+        Ok(onward
+            .map(|t| {
+                vec![Effect::New {
+                    next: t,
+                    recipient: t,
+                    payload: Payload::Abort {
+                        path: *path,
+                        generation: *generation,
+                        reason: *reason,
+                    },
+                }]
+            })
+            .unwrap_or_default())
+    }
+
+    fn kill(&mut self, path: PathId, now: u64) {
+        let retired = self.retirement(now);
+        let Some(p) = self.paths.get_mut(&path) else {
+            return;
+        };
+        p.phase = Phase::Dead;
+        p.retired = p.retired.or(retired);
+        p.deadline = 0;
+        p.refresh_at = 0;
+        p.pending.clear();
+        // Only index > 0 owns an inbound label; a source's `label` belongs to the first hop.
+        if p.index > 0
+            && let Some(label) = p.label
+            && self
+                .labels
+                .get(label)
+                .is_ok_and(|binding| binding.path == path && binding.generation == p.generation)
+        {
+            let _ = self.labels.revoke(label, now);
+        }
+    }
+
+    /// Revoke locally and ABORT every adjacent hop on the path.
+    fn abort_path(&mut self, path: PathId, now: u64, reason: u16) -> Vec<Effect> {
+        let Some(p) = self.paths.get(&path) else {
+            return Vec::new();
+        };
+        if p.phase == Phase::Dead {
+            return Vec::new();
+        }
+        let (index, n, hops, generation) = (p.index, p.hops.len(), p.hops.clone(), p.generation);
+        self.kill(path, now);
+        let mut out = Vec::new();
+        if index > 0 {
+            out.push(abort_effect(&hops, index - 1, path, generation, reason));
+        }
+        if index + 1 < n {
+            out.push(abort_effect(&hops, index + 1, path, generation, reason));
+        }
+        out
+    }
+
+    fn allocate(
+        &mut self,
+        path: PathId,
+        generation: u32,
+        ingress: (NodeId, IngressMode),
+        action: Action,
+        install_deadline: u64,
+    ) -> Result<u16> {
+        self.labels.allocate(Binding::pending(
+            self.network,
+            path,
+            generation,
+            ingress.0,
+            action,
+            ingress.1,
+            install_deadline,
+        ))
+    }
+
+    fn offer(&self, path: PathId) -> Result<Effect> {
+        let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        let label = p.label.ok_or(Error::Invalid("NO_LABEL"))?;
+        let binding = self.labels.get(label)?;
+        let prev = p.hops[p.index - 1];
+        let terminal = p.index + 1 == p.hops.len();
+        Ok(Effect::New {
+            next: prev,
+            recipient: prev,
+            payload: Payload::Offer {
+                ingress: binding.mode,
+                path,
+                index: p.index as u8,
+                label,
+                downstream: if terminal {
+                    [0; 32]
+                } else {
+                    p.hops[p.index + 1]
+                },
+                downstream_label: p.next_label,
+                generation: p.generation,
+                action: if terminal { 1 } else { 2 },
+                lease: p.lease,
+            },
+        })
+    }
+
+    fn current_modes(&self, path: PathId, access: &Access) -> bool {
+        let p = &self.paths[&path];
+        if p.input_mode
+            .is_some_and(|mode| access.neighbors.get(&p.hops[p.index - 1]) != Some(&mode))
+        {
+            return false;
+        }
+        if p.index + 1 < p.hops.len()
+            && p.next_mode
+                .is_some_and(|mode| access.neighbors.get(&p.hops[p.index + 1]) != Some(&mode))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Includes draining/quarantined labels so retired keys cannot be freed too early.
+    pub fn hop_references(&self) -> BTreeSet<(NodeId, EpochId)> {
+        let mut needed = BTreeSet::new();
+        for p in self.paths.values() {
+            if p.index == 0
+                && matches!(p.phase, Phase::Pending | Phase::Active)
+                && let Some(IngressMode::HopAuth { epoch }) = p.next_mode
+            {
+                needed.insert((p.hops[1], epoch));
+            }
+        }
+        for (_, b) in self.labels.bindings() {
+            if let IngressMode::HopAuth { epoch } = b.mode {
+                needed.insert((b.ingress, epoch));
+            }
+            if let Action::Forward {
+                next,
+                mode: IngressMode::HopAuth { epoch },
+                ..
+            } = b.action
+            {
+                needed.insert((next, epoch));
+            }
+        }
+        needed
+    }
+
+    /// Includes tombstones; runtime admission must not recycle protocol state to evade a budget.
+    pub fn path_count(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Local transaction state for the controller; not a wire admission or READY proof.
+    pub fn phase(&self, path: PathId) -> Option<Phase> {
+        self.paths.get(&path).map(|p| p.phase)
+    }
+
+    pub fn contains_path(&self, path: PathId) -> bool {
+        self.paths.contains_key(&path)
+    }
+
+    /// Read-only authenticated path identity list for additional governance checks.
+    pub fn hops(&self, path: PathId) -> Option<&[NodeId]> {
+        self.paths.get(&path).map(|entry| entry.hops.as_slice())
+    }
+
+    /// Used by runtime revocation to discard queued controls for affected paths.
+    pub fn contains_hop(&self, path: PathId, peer: NodeId) -> bool {
+        self.paths
+            .get(&path)
+            .is_some_and(|p| p.hops.contains(&peer))
+    }
+
+    /// True only for a prepared outgoing leg of a locally usable directed overlay path.
+    pub fn sends_to(&self, path: PathId, peer: NodeId) -> bool {
+        self.paths.get(&path).is_some_and(|p| {
+            matches!(p.phase, Phase::Active | Phase::Draining)
+                && p.hops.get(p.index + 1) == Some(&peer)
+        })
+    }
+
+    /// Live per-source admission (`Pending | Active`); retired tombstones remain bounded by `MAX_PATHS`.
+    fn reserve_slot(&self, source: NodeId) -> Result<()> {
+        if let Some(policy) = &self.churn
+            && self
+                .paths
+                .values()
+                .filter(|path| {
+                    matches!(path.phase, Phase::Pending | Phase::Active)
+                        && path.hops.first() == Some(&source)
+                })
+                .count()
+                >= policy.source_limit
+        {
+            return Err(Error::Invalid("SOURCE_PATH_LIMIT"));
+        }
+        if self.paths.len() >= MAX_PATHS {
+            return Err(Error::Invalid("RESOURCE_LIMITED"));
+        }
+        Ok(())
+    }
+
+    fn access_ok(&self, access: &Access) -> Result<()> {
+        if access.trust.network != self.network {
+            return Err(Error::Invalid("NETWORK_DENIED"));
+        }
+        access.trust.member(&self.local)?;
+        Ok(())
+    }
+
+    fn index_of(&self, hops: &[NodeId]) -> Result<usize> {
+        hops.iter()
+            .position(|h| *h == self.local)
+            .ok_or(Error::Invalid("NOT_ON_PATH"))
+    }
+
+    fn validate_chain(&self, r: &Request, index: usize, access: &Access) -> Result<()> {
+        let n = r.hops.len();
+        if index >= n {
+            return Err(Error::Invalid("NOT_ON_PATH"));
+        }
+        for (i, hop) in r.hops.iter().enumerate() {
+            let m = access.trust.member(hop)?;
+            if i == 0 || i == n - 1 {
+                if !m.data {
+                    return Err(Error::Invalid("DATA_DENIED"));
+                }
+            } else if !m.relay {
+                return Err(Error::Invalid("RELAY_DENIED"));
+            }
+        }
+        if index > 0 && !access.neighbors.contains_key(&r.hops[index - 1]) {
+            return Err(Error::Invalid("NO_NEIGHBOR"));
+        }
+        if index + 1 < n && !access.neighbors.contains_key(&r.hops[index + 1]) {
+            return Err(Error::Invalid("NO_NEIGHBOR"));
+        }
+        if index == 0 && !access.epochs.contains(&(r.target, r.epoch)) {
+            return Err(Error::Invalid("NO_SESSION_EPOCH"));
+        }
+        if index + 1 == n && !access.epochs.contains(&(r.source, r.epoch)) {
+            return Err(Error::Invalid("NO_SESSION_EPOCH"));
+        }
+        Ok(())
+    }
+
+    fn authorized(&self, hops: &[NodeId], index: usize, epoch: EpochId, access: &Access) -> bool {
+        if access.trust.member(&self.local).is_err() {
+            return false;
+        }
+        let n = hops.len();
+        for (i, hop) in hops.iter().enumerate() {
+            match access.trust.member(hop) {
+                Ok(m) if i == 0 || i == n - 1 => {
+                    if !m.data {
+                        return false;
+                    }
+                }
+                Ok(m) => {
+                    if !m.relay {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        if index > 0 && !access.neighbors.contains_key(&hops[index - 1]) {
+            return false;
+        }
+        if index + 1 < n && !access.neighbors.contains_key(&hops[index + 1]) {
+            return false;
+        }
+        if index == 0 && !access.epochs.contains(&(hops[n - 1], epoch)) {
+            return false;
+        }
+        if index + 1 == n && !access.epochs.contains(&(hops[0], epoch)) {
+            return false;
+        }
+        true
+    }
+}
+
+fn abort_effect(hops: &[NodeId], at: usize, path: PathId, generation: u32, reason: u16) -> Effect {
+    let hop = hops[at];
+    Effect::New {
+        next: hop,
+        recipient: hop,
+        payload: Payload::Abort {
+            path,
+            generation,
+            reason,
+        },
+    }
+}
+
+fn interval(lease: u16) -> u64 {
+    u64::from(lease / 3).clamp(1, u64::from(REFRESH_CAP))
+}
+
+pub mod manager;
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use bee_core::{control::Envelope, identity::Identity};
+    struct Fixture {
+        source: NodeId,
+        target: NodeId,
+        trust: Trust,
+        neighbors: BTreeMap<NodeId, IngressMode>,
+        epochs: BTreeSet<(NodeId, EpochId)>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let a = Identity::generate().unwrap();
+            let b = Identity::generate().unwrap();
+            let mut trust = Trust::new([9; 32]);
+            trust.add(a.public(), true, true);
+            trust.add(b.public(), true, true);
+            Self {
+                source: a.id(),
+                target: b.id(),
+                trust,
+                neighbors: BTreeMap::from([
+                    (a.id(), IngressMode::TrustedLab),
+                    (b.id(), IngressMode::TrustedLab),
+                ]),
+                epochs: BTreeSet::from([(a.id(), [7; 16]), (b.id(), [7; 16])]),
+            }
+        }
+        fn access(&self) -> Access<'_> {
+            Access {
+                trust: &self.trust,
+                neighbors: &self.neighbors,
+                epochs: &self.epochs,
+            }
+        }
+        fn request(&self, id: u8) -> Request {
+            Request {
+                path: [id; 16],
+                generation: 1,
+                epoch: [7; 16],
+                source: self.source,
+                target: self.target,
+                hops: vec![self.source, self.target],
+                lease: 600,
+                policy_hint: 0,
+                frame_budget: 1200,
+            }
+        }
+        fn envelope(&self, r: Request, issued: u64) -> Envelope {
+            Envelope {
+                id: r.path,
+                origin: self.source,
+                recipient: self.target,
+                sequence: 10,
+                issued,
+                expires: issued + 300,
+                hop_limit: 8,
+                payload: Payload::Request(r),
+            }
+        }
+        fn receiver(&self) -> Installer {
+            let mut i = Installer::new(self.target, self.trust.network);
+            i.enable_churn_policy(2).unwrap();
+            i.observe_time(100, 0);
+            i
+        }
+    }
+    fn retired(f: &Fixture) -> Installer {
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        i.invalidate(f.source, 0);
+        i
+    }
+    #[test]
+    fn source_preflight_preserves_admission_order_without_allocating() {
+        let mut f = Fixture::new();
+        let mut installer = Installer::new(f.source, f.trust.network);
+        installer.enable_churn_policy(1).unwrap();
+        let request = f.request(1);
+        assert!(matches!(
+            installer.check_start(&request, &f.access()),
+            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+        ));
+        assert_eq!(installer.path_count(), 0);
+        installer.observe_time(100, 0);
+        installer.check_start(&request, &f.access()).unwrap();
+        assert_eq!(installer.path_count(), 0);
+        assert_eq!(installer.labels.occupied(), 0);
+        assert_eq!(
+            installer
+                .start(request.clone(), 0, &f.access())
+                .unwrap()
+                .len(),
+            1
+        );
+        // An existing identical request remains idempotent even with its source quota full.
+        installer.check_start(&request, &f.access()).unwrap();
+        assert!(installer.start(request, 0, &f.access()).unwrap().is_empty());
+        assert!(matches!(
+            installer.check_start(&f.request(2), &f.access()),
+            Err(Error::Invalid("SOURCE_PATH_LIMIT"))
+        ));
+        let mut conflicting = f.request(1);
+        conflicting.lease -= 1;
+        assert!(matches!(
+            installer.check_start(&conflicting, &f.access()),
+            Err(Error::Invalid("IMMUTABLE_PATH"))
+        ));
+        installer.churn.as_mut().unwrap().floors.insert(
+            f.source,
+            ReplayFloor {
+                issued_until: 100,
+                valid_until: 400,
+            },
+        );
+        // A local source never consults its own replay floor; only remote requests do.
+        installer.release([1; 16], 0).unwrap();
+        installer.check_start(&f.request(2), &f.access()).unwrap();
+        f.trust.members.get_mut(&f.source).unwrap().data = false;
+        assert!(matches!(
+            installer.check_start(&f.request(2), &f.access()),
+            Err(Error::Invalid("DATA_DENIED"))
+        ));
+        assert!(matches!(
+            installer.start(f.request(2), 0, &f.access()),
+            Err(Error::Invalid("DATA_DENIED"))
+        ));
+        f.trust.members.get_mut(&f.source).unwrap().data = true;
+        f.epochs.clear();
+        assert!(matches!(
+            installer.check_start(&f.request(2), &f.access()),
+            Err(Error::Invalid("NO_SESSION_EPOCH"))
+        ));
+        assert_eq!(installer.path_count(), 1);
+        assert_eq!(installer.labels.occupied(), 0);
+    }
+
+    #[test]
+    fn source_quota_keeps_another_source_and_active_slots_available() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        for id in [1, 2] {
+            i.handle(&f.envelope(f.request(id), 100), f.source, 0, &f.access())
+                .unwrap();
+        }
+        assert!(matches!(
+            i.handle(&f.envelope(f.request(3), 100), f.source, 0, &f.access()),
+            Err(Error::Invalid("SOURCE_PATH_LIMIT"))
+        ));
+        assert!(i.reserve_slot([4; 32]).is_ok());
+        assert_eq!(i.path_count(), 2);
+        for p in i.paths.values_mut() {
+            p.phase = Phase::Active;
+        }
+        assert!(i.reap_retired(10_000, 10_000, &BTreeSet::new()).is_empty());
+        assert_eq!(i.path_count(), 2);
+    }
+    #[test]
+    fn retire_all_preserves_generation_retention_and_replay_floors() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        let old = f.envelope(f.request(1), 100);
+        i.handle(&old, f.source, 0, &f.access()).unwrap();
+        let label = i.paths[&[1; 16]].label.unwrap();
+        i.labels.activate(label, [1; 16], 1, 0).unwrap();
+        i.paths.get_mut(&[1; 16]).unwrap().phase = Phase::Active;
+        i.retire_all(0);
+        assert_eq!(i.phase([1; 16]), Some(Phase::Dead));
+        assert_eq!(i.paths[&[1; 16]].generation, 1);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        assert_eq!(i.labels.get(label).unwrap().lease_until, 0);
+        i.retire_all(100);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        assert!(i.handle(&old, f.source, 100, &f.access()).is_err());
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        let floor = i.churn.as_ref().unwrap().floors[&f.source];
+        i.retire_all(1441);
+        assert_eq!(i.churn.as_ref().unwrap().floors[&f.source], floor);
+        i.observe_time(100, 1441);
+        assert!(matches!(
+            i.handle(&old, f.source, 1441, &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
+    }
+
+    #[test]
+    fn gc_waits_for_both_clocks_and_never_frees_a_referenced_label() {
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        assert!(i.reap_retired(1540, 1439, &BTreeSet::new()).is_empty());
+        assert!(i.reap_retired(1539, 1440, &BTreeSet::new()).is_empty());
+        assert!(i.reap_retired(100, 1, &BTreeSet::new()).is_empty());
+        // Reaching both clocks is insufficient while the old Label still exists.
+        assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+    }
+    #[test]
+    fn signed_expiry_is_an_additional_not_a_replacement_gc_guard() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        i.observe_sent(
+            &Payload::Abort {
+                path: [1; 16],
+                generation: 1,
+                reason: 1,
+            },
+            1600,
+            1900,
+        );
+        i.invalidate(f.source, 0);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        // A fresh no-op on a retired transaction cannot pin its tombstone indefinitely.
+        let mut noop = f.envelope(f.request(1), 2000);
+        noop.payload = Payload::Abort {
+            path: [1; 16],
+            generation: 1,
+            reason: 1,
+        };
+        i.handle(&noop, f.source, 1440, &f.access()).unwrap();
+        i.observe_sent(&noop.payload, 2000, 2300);
+        assert!(i.reap_retired(1899, 1440, &BTreeSet::new()).is_empty());
+        assert_eq!(i.reap_retired(1900, 1440, &BTreeSet::new()), vec![[1; 16]]);
+    }
+
+    #[test]
+    fn queued_io_keeps_only_its_own_retired_path_until_the_reference_is_gone() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        for id in [1, 2] {
+            i.handle(&f.envelope(f.request(id), 100), f.source, 0, &f.access())
+                .unwrap();
+        }
+        i.invalidate(f.source, 0);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        let retained = BTreeSet::from([[1; 16]]);
+        assert_eq!(i.reap_retired(1540, 1440, &retained), vec![[2; 16]]);
+        assert_eq!(i.path_count(), 1);
+        assert_ne!(i.phase([1; 16]), Some(Phase::Active));
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+    }
+
+    #[test]
+    fn old_request_cannot_reallocate_after_gc_even_when_wall_moves_back() {
+        let f = Fixture::new();
+        let old = f.envelope(f.request(1), 100);
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        i.observe_time(100, 1441);
+        assert!(matches!(
+            i.handle(&old, f.source, 1441, &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
+        assert_eq!(i.path_count(), 0);
+        let unseen_future = f.envelope(f.request(1), 400);
+        i.observe_time(401, 1441);
+        assert!(matches!(
+            i.handle(&unseen_future, f.source, 1441, &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
+        // Lower RPC sequence is not a global replay rule; a fresh request time is accepted.
+        i.observe_time(401, 1441);
+        let mut fresh = f.envelope(f.request(2), 401);
+        fresh.sequence = 1;
+        assert!(i.handle(&fresh, f.source, 1441, &f.access()).is_ok());
+        assert_eq!(i.path_count(), 1);
+    }
+    #[test]
+    fn source_draining_metadata_is_collectable_and_legacy_mode_is_unchanged() {
+        let f = Fixture::new();
+        let mut source = Installer::new(f.source, f.trust.network);
+        source.enable_churn_policy(2).unwrap();
+        source.observe_time(100, 0);
+        source.start(f.request(1), 0, &f.access()).unwrap();
+        source.observe_sent(&Payload::Request(f.request(1)), 100, 160);
+        source.release([1; 16], 0).unwrap();
+        assert_eq!(
+            source.reap_retired(1540, 1440, &BTreeSet::new()),
+            vec![[1; 16]]
+        );
+        // A failed unsigned source attempt must not leak an uncollectable quota slot.
+        source.observe_time(1600, 1500);
+        source.start(f.request(2), 1500, &f.access()).unwrap();
+        source.release([2; 16], 1500).unwrap();
+        assert_eq!(
+            source.reap_retired(3040, 2940, &BTreeSet::new()),
+            vec![[2; 16]]
+        );
+        let mut legacy = Installer::new(f.target, f.trust.network);
+        legacy
+            .handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        legacy.invalidate(f.source, 0);
+        legacy.labels.reap(100_000);
+        legacy.labels.reap(100_000);
+        assert!(
+            legacy
+                .reap_retired(100_000, 100_000, &BTreeSet::new())
+                .is_empty()
+        );
+        assert_eq!(legacy.path_count(), 1);
+    }
+    #[test]
+    fn sent_prunes_expired_pending_and_evicts_the_oldest_when_full() {
+        let f = Fixture::new();
+        let mut i = Installer::new(f.source, f.trust.network);
+        i.enable_churn_policy(2).unwrap();
+        i.observe_time(100, 0);
+        i.start(f.request(1), 0, &f.access()).unwrap();
+        let commit = Payload::Commit {
+            path: [1; 16],
+            generation: 1,
+        };
+        for n in 0..MAX_PENDING as u8 {
+            i.sent(&commit, [n.wrapping_add(1); 16], 0).unwrap();
+        }
+        let pending = &i.paths[&[1; 16]].pending;
+        assert_eq!(pending.len(), MAX_PENDING);
+        // A full table admits the newest request by dropping the oldest one.
+        i.sent(&commit, [0xf0; 16], 0).unwrap();
+        let pending = &i.paths[&[1; 16]].pending;
+        assert_eq!(pending.len(), MAX_PENDING);
+        assert!(pending.contains_key(&[0xf0; 16]));
+        assert!(!pending.contains_key(&[1; 16]));
+        // Uncorrelated entries only hold a slot for one install window.
+        i.sent(&commit, [0xf1; 16], INSTALL_TIMEOUT).unwrap();
+        let pending = &i.paths[&[1; 16]].pending;
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&[0xf1; 16]));
+    }
+
+    #[test]
+    fn observe_time_backfills_retirement_for_tombstones_created_before_trusted_clocks() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        i.invalidate(f.source, 0);
+        // Model a tombstone that was killed while the policy was not clock-ready yet.
+        i.paths.get_mut(&[1; 16]).unwrap().retired = None;
+        i.churn.as_mut().unwrap().clock_ready = false;
+        assert!(i.paths[&[1; 16]].retired.is_none());
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        // Becoming clock-ready backfills both retention clocks exactly once.
+        i.observe_time(100, 0);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        i.observe_time(200, 100);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+    }
+
+    #[test]
+    fn request_clock_is_required_even_for_known_paths() {
+        let f = Fixture::new();
+        let mut i = Installer::new(f.target, f.trust.network);
+        i.enable_churn_policy(2).unwrap();
+        let env = f.envelope(f.request(1), 100);
+        assert!(matches!(
+            i.handle(&env, f.source, 0, &f.access()),
+            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+        ));
+        i.observe_time(100, 0);
+        i.handle(&env, f.source, 0, &f.access()).unwrap();
+        // The transaction is known now, but a clock-less node must still reject it.
+        i.churn.as_mut().unwrap().clock_ready = false;
+        assert!(matches!(
+            i.handle(&env, f.source, 0, &f.access()),
+            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+        ));
+        i.observe_time(100, 0);
+        i.handle(&env, f.source, 0, &f.access()).unwrap();
+    }
+
+    #[test]
+    fn replay_floor_capacity_prevents_gc_instead_of_forgetting_history() {
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for byte in 0..=255u8 {
+            i.churn.as_mut().unwrap().floors.insert(
+                [byte; 32],
+                ReplayFloor {
+                    issued_until: 1,
+                    valid_until: 10_000,
+                },
+            );
+        }
+        assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
+        assert_eq!(i.path_count(), 1);
+    }
+
+    #[test]
+    fn expired_floors_are_pruned_so_a_full_table_cannot_pin_retired_paths() {
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for byte in 0..=255u8 {
+            i.churn.as_mut().unwrap().floors.insert(
+                [byte; 32],
+                ReplayFloor {
+                    issued_until: 1,
+                    valid_until: 100,
+                },
+            );
+        }
+        // Every stale floor is reclaimable, so the full table does not block GC.
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+        assert!(i.churn.as_ref().unwrap().floors.len() <= MAX_REPLAY_SOURCES);
+        let floor = i.churn.as_ref().unwrap().floors[&f.source];
+        assert_eq!(floor.issued_until, 400);
+        assert!(floor.valid_until > 400);
+    }
+
+    #[test]
+    fn only_unexpired_floors_consume_the_replay_source_budget() {
+        // More than `MAX_REPLAY_SOURCES` expired floors are pruned, never counted.
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for n in 0..300u16 {
+            let mut key = [0x01; 32];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            i.churn.as_mut().unwrap().floors.insert(
+                key,
+                ReplayFloor {
+                    issued_until: 1,
+                    valid_until: 100,
+                },
+            );
+        }
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+        assert_eq!(i.churn.as_ref().unwrap().floors.len(), 1);
+
+        // Exactly `MAX_REPLAY_SOURCES` unexpired floors still block GC by capacity.
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for n in 0..MAX_REPLAY_SOURCES as u16 {
+            let mut key = [0x02; 32];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            i.churn.as_mut().unwrap().floors.insert(
+                key,
+                ReplayFloor {
+                    issued_until: 100,
+                    valid_until: 10_000,
+                },
+            );
+        }
+        assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
+        assert_eq!(i.path_count(), 1);
+        assert_eq!(i.churn.as_ref().unwrap().floors.len(), MAX_REPLAY_SOURCES);
+        // Once those floors reach their validity horizon, GC can proceed again.
+        assert_eq!(
+            i.reap_retired(20_000, 20_000, &BTreeSet::new()),
+            vec![[1; 16]]
+        );
+        assert_eq!(i.path_count(), 0);
+    }
+
+    #[test]
+    fn a_late_abort_for_draining_metadata_cannot_revoke_a_reused_numeric_label() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        let label = i.paths[&[1; 16]].label.unwrap();
+        i.labels.activate(label, [1; 16], 1, 0).unwrap();
+        i.paths.get_mut(&[1; 16]).unwrap().phase = Phase::Active;
+        let mut release = f.envelope(f.request(1), 100);
+        release.payload = Payload::Release {
+            path: [1; 16],
+            generation: 1,
+        };
+        i.handle(&release, f.source, 0, &f.access()).unwrap();
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        // Equivalent to the allocator wrapping after old isolation has completed.
+        i.labels = Labels::with_start(label);
+        let reused = i
+            .labels
+            .allocate(Binding::pending(
+                f.trust.network,
+                [9; 16],
+                1,
+                f.source,
+                Action::Deliver {
+                    peer: f.source,
+                    epoch: [7; 16],
+                },
+                IngressMode::TrustedLab,
+                2000,
+            ))
+            .unwrap();
+        assert_eq!(reused, label);
+        i.labels.activate(reused, [9; 16], 1, 0).unwrap();
+        let mut abort = f.envelope(f.request(1), 101);
+        abort.payload = Payload::Abort {
+            path: [1; 16],
+            generation: 1,
+            reason: 1,
+        };
+        i.handle(&abort, f.source, 1440, &f.access()).unwrap();
+        assert_eq!(i.labels.get(reused).unwrap().path, [9; 16]);
+        assert_eq!(
+            i.labels.get(reused).unwrap().state,
+            bee_core::label::State::Active
+        );
+    }
+}

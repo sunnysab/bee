@@ -1,0 +1,940 @@
+//! Bounded durable service fact store (`m6.state`); not an authorization verdict.
+//!
+//! The store persists already accepted public signed objects plus restore hints
+//! (observed expiry / historical parent). Typed service handling must still restore members,
+//! Policy/Grant/Consent state and verify any current lease before authorizing.
+use bee_core::{
+    Error, NetworkId, NodeId, Result,
+    membership::{TICKET_LEN, Ticket},
+    service::{Kind, Record},
+};
+use bee_wire::control::{SERVICE_OBJECT_MAX, SERVICE_OBJECT_MIN};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+const PREFIX: usize = 68;
+const CAPACITY: usize = 4096;
+const RECORD_MAX: usize = SERVICE_OBJECT_MAX;
+const ROW: usize = 2 + RECORD_MAX + TICKET_LEN + 1;
+const SLOT: usize = 8 + 2 + 1 + CAPACITY * ROW + 32;
+const LENGTH: usize = PREFIX + 2 * SLOT;
+const MAX_AUTHORITIES: usize = 4;
+const DOMAIN: &[u8] = b"mesh-m6-state-store-v1\0";
+const FLAG_ROW_EXPIRED: u8 = 1;
+const FLAG_ROW_HISTORICAL: u8 = 2;
+const FLAG_SLOT_UNAVAILABLE: u8 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub(crate) record: Record,
+    /// Must be `None` exactly for `GuestConsent`.
+    pub(crate) ticket: Option<Ticket>,
+    pub(crate) expired: bool,
+    pub(crate) historical: bool,
+}
+
+pub(crate) struct Store {
+    file: File,
+    prefix: [u8; PREFIX],
+    network: NetworkId,
+    authorities: Vec<[u8; 32]>,
+    generation: u64,
+    active: usize,
+    rows: Vec<Row>,
+    unavailable: bool,
+    poisoned: bool,
+}
+
+fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(DOMAIN);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+fn validate_authorities(authorities: &[[u8; 32]]) -> Result<()> {
+    if authorities.is_empty() || authorities.len() > MAX_AUTHORITIES {
+        return Err(Error::Invalid("BAD_SERVICE_AUTHORITY_SET"));
+    }
+    let mut unique = BTreeSet::new();
+    for authority in authorities {
+        if *authority == [0; 32] || !unique.insert(*authority) {
+            return Err(Error::Invalid("BAD_SERVICE_AUTHORITY_SET"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static CHECK_ROW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Structural, signature, ticket and role checks; returns the ObjectID.
+fn check_row(row: &Row, network: NetworkId, authorities: &[[u8; 32]]) -> Result<[u8; 32]> {
+    #[cfg(test)]
+    CHECK_ROW_CALLS.with(|calls| calls.set(calls.get() + 1));
+    row.record.verify_signature(network)?;
+    if row.historical && row.record.claims.kind != Kind::Policy {
+        return Err(Error::Invalid("SERVICE_STATE_HISTORICAL_KIND"));
+    }
+    match (row.record.claims.kind == Kind::GuestConsent, &row.ticket) {
+        (true, None) => {}
+        (true, Some(_)) => return Err(Error::Invalid("SERVICE_STATE_TICKET_UNEXPECTED")),
+        (false, None) => return Err(Error::Invalid("SERVICE_STATE_TICKET_REQUIRED")),
+        (false, Some(ticket)) => {
+            ticket.verify(network, authorities, row.record.claims.issued)?;
+            if ticket.claims.subject != row.record.origin {
+                return Err(Error::Invalid("SERVICE_STATE_TICKET_SUBJECT"));
+            }
+            if ticket.claims.revision != row.record.claims.issuer_revision {
+                return Err(Error::Invalid("SERVICE_STATE_TICKET_REVISION"));
+            }
+            if ticket.claims.revoked {
+                return Err(Error::Invalid("SERVICE_STATE_TICKET_REVOKED"));
+            }
+        }
+    }
+    row.record.id()
+}
+
+/// Encodes an already validated row.
+fn encode_row(row: &Row) -> Result<[u8; ROW]> {
+    let record = row.record.encode()?;
+    let length = record.len();
+    if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&length) {
+        return Err(Error::Invalid("SERVICE_STATE_RECORD_LENGTH"));
+    }
+    let mut bytes = [0; ROW];
+    bytes[..2].copy_from_slice(&(length as u16).to_be_bytes());
+    bytes[2..2 + length].copy_from_slice(&record);
+    if let Some(ticket) = &row.ticket {
+        bytes[2 + RECORD_MAX..2 + RECORD_MAX + TICKET_LEN].copy_from_slice(&ticket.encode()?);
+    }
+    bytes[ROW - 1] = u8::from(row.expired) | (u8::from(row.historical) << 1);
+    Ok(bytes)
+}
+
+fn decode_row(
+    bytes: &[u8],
+    network: NetworkId,
+    authorities: &[[u8; 32]],
+) -> Result<([u8; 32], Row)> {
+    let corrupt = || Error::Invalid("SERVICE_STATE_CORRUPT");
+    if bytes.len() != ROW {
+        return Err(corrupt());
+    }
+    let length = u16::from_be_bytes(bytes[..2].try_into().expect("fixed row")) as usize;
+    if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&length) {
+        return Err(corrupt());
+    }
+    if bytes[2 + length..2 + RECORD_MAX]
+        .iter()
+        .any(|byte| *byte != 0)
+    {
+        return Err(corrupt());
+    }
+    let flags = bytes[ROW - 1];
+    if flags & !(FLAG_ROW_EXPIRED | FLAG_ROW_HISTORICAL) != 0 {
+        return Err(corrupt());
+    }
+    let record = Record::decode(&bytes[2..2 + length]).map_err(|_| corrupt())?;
+    let ticket_bytes = &bytes[2 + RECORD_MAX..ROW - 1];
+    let ticket = if record.claims.kind == Kind::GuestConsent {
+        if ticket_bytes.iter().any(|byte| *byte != 0) {
+            return Err(corrupt());
+        }
+        None
+    } else {
+        Some(Ticket::decode(ticket_bytes).map_err(|_| corrupt())?)
+    };
+    let row = Row {
+        record,
+        ticket,
+        expired: flags & FLAG_ROW_EXPIRED != 0,
+        historical: flags & FLAG_ROW_HISTORICAL != 0,
+    };
+    let id = check_row(&row, network, authorities).map_err(|_| corrupt())?;
+    Ok((id, row))
+}
+
+fn decode_slot(
+    prefix: &[u8; PREFIX],
+    network: NetworkId,
+    authorities: &[[u8; 32]],
+    bytes: &[u8],
+) -> Result<(u64, bool, Vec<Row>)> {
+    let corrupt = || Error::Invalid("SERVICE_STATE_CORRUPT");
+    if bytes.len() != SLOT || checksum(prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..] {
+        return Err(corrupt());
+    }
+    let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
+    let count = u16::from_be_bytes(bytes[8..10].try_into().expect("fixed slot")) as usize;
+    let flags = bytes[10];
+    if count > CAPACITY || flags & !FLAG_SLOT_UNAVAILABLE != 0 {
+        return Err(corrupt());
+    }
+    let rows_end = 11 + count * ROW;
+    if bytes[rows_end..SLOT - 32].iter().any(|byte| *byte != 0) {
+        return Err(corrupt());
+    }
+    let mut rows = Vec::with_capacity(count);
+    let mut previous = None;
+    for row in bytes[11..rows_end].as_chunks::<ROW>().0 {
+        let (id, row) = decode_row(row, network, authorities).map_err(|_| corrupt())?;
+        if previous.is_some_and(|previous| previous >= id) {
+            return Err(corrupt());
+        }
+        previous = Some(id);
+        rows.push(row);
+    }
+    Ok((generation, flags & FLAG_SLOT_UNAVAILABLE != 0, rows))
+}
+
+fn encode_slot(
+    prefix: &[u8; PREFIX],
+    generation: u64,
+    rows: &[Row],
+    unavailable: bool,
+) -> Result<Vec<u8>> {
+    if rows.len() > CAPACITY {
+        return Err(Error::Invalid("SERVICE_STATE_FULL"));
+    }
+    let mut bytes = vec![0; SLOT];
+    bytes[..8].copy_from_slice(&generation.to_be_bytes());
+    bytes[8..10].copy_from_slice(&(rows.len() as u16).to_be_bytes());
+    bytes[10] = u8::from(unavailable);
+    for (index, row) in rows.iter().enumerate() {
+        let start = 11 + index * ROW;
+        bytes[start..start + ROW].copy_from_slice(&encode_row(row)?);
+    }
+    let hash = checksum(prefix, &bytes[..SLOT - 32]);
+    bytes[SLOT - 32..].copy_from_slice(&hash);
+    Ok(bytes)
+}
+
+impl Store {
+    /// The caller supplies an owned, trusted directory. `initialize` requires a new file;
+    /// otherwise a missing file is `SERVICE_STATE_REQUIRED` and an existing one is loaded.
+    pub(crate) fn open(
+        path: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        authorities: Vec<[u8; 32]>,
+        initialize: bool,
+    ) -> Result<Self> {
+        if network == [0; 32] || owner == [0; 32] {
+            return Err(Error::Invalid("BAD_SERVICE_STATE_CONTEXT"));
+        }
+        validate_authorities(&authorities)?;
+        let options = || {
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+            options
+        };
+        let mut file = if initialize {
+            match options().create_new(true).open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(Error::Invalid("SERVICE_STATE_EXISTS"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            match options().open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        file.try_lock()
+            .map_err(|_| Error::Invalid("SERVICE_STATE_LOCKED"))?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no arguments and only returns the effective uid.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Error::Invalid("UNSAFE_SERVICE_STATE"));
+        }
+        let mut prefix = [0; PREFIX];
+        prefix[..4].copy_from_slice(b"M6F1");
+        prefix[4..36].copy_from_slice(&network);
+        prefix[36..].copy_from_slice(&owner);
+        if initialize {
+            file.write_all(&prefix)?;
+            file.write_all(&encode_slot(&prefix, 1, &[], false)?)?;
+            file.write_all(&encode_slot(&prefix, 0, &[], false)?)?;
+            file.sync_all()?;
+            File::open(
+                path.parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )?
+            .sync_all()?;
+        }
+        if file.metadata()?.len() != LENGTH as u64 {
+            return Err(Error::Invalid("SERVICE_STATE_CORRUPT"));
+        }
+        let mut bytes = vec![0; LENGTH];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut bytes)?;
+        if bytes[..PREFIX] != prefix {
+            return Err(Error::Invalid("SERVICE_STATE_CONTEXT"));
+        }
+        let first = decode_slot(
+            &prefix,
+            network,
+            &authorities,
+            &bytes[PREFIX..PREFIX + SLOT],
+        )?;
+        let second = decode_slot(&prefix, network, &authorities, &bytes[PREFIX + SLOT..])?;
+        let (active, newer, older) = if first.0 > second.0 {
+            (0, first, second)
+        } else {
+            (1, second, first)
+        };
+        if older.0.checked_add(1) != Some(newer.0) {
+            return Err(Error::Invalid("SERVICE_STATE_CORRUPT"));
+        }
+        if older.1 && !newer.1 {
+            return Err(Error::Invalid("SERVICE_STATE_CORRUPT"));
+        }
+        Self::check_retention(&older.2, &newer.2)
+            .map_err(|_| Error::Invalid("SERVICE_STATE_CORRUPT"))?;
+        Ok(Self {
+            file,
+            prefix,
+            network,
+            authorities,
+            generation: newer.0,
+            active,
+            rows: newer.2,
+            unavailable: newer.1,
+            poisoned: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_writes_for_test(&mut self, path: &Path) -> Result<()> {
+        self.file = File::open(path)?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Invalid("SERVICE_STATE_POISONED"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn generation(&self) -> Result<u64> {
+        self.ensure_healthy()?;
+        Ok(self.generation)
+    }
+
+    pub(crate) fn rows(&self) -> Result<&[Row]> {
+        self.ensure_healthy()?;
+        Ok(&self.rows)
+    }
+
+    pub(crate) fn unavailable(&self) -> Result<bool> {
+        self.ensure_healthy()?;
+        Ok(self.unavailable)
+    }
+
+    fn sorted_rows(&self, rows: &[Row]) -> Result<Vec<Row>> {
+        if rows.len() > CAPACITY {
+            return Err(Error::Invalid("SERVICE_STATE_FULL"));
+        }
+        let verified: BTreeMap<_, _> = self
+            .rows
+            .iter()
+            .map(|row| Ok((row.record.id()?, row)))
+            .collect::<Result<_>>()?;
+        let mut keyed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.record.id()?;
+            if row.historical && row.record.claims.kind != Kind::Policy {
+                return Err(Error::Invalid("SERVICE_STATE_HISTORICAL_KIND"));
+            }
+            // Only immutable facts verified on open or a successful commit are reusable.
+            if !verified
+                .get(&id)
+                .is_some_and(|old| old.record == row.record && old.ticket == row.ticket)
+            {
+                check_row(row, self.network, &self.authorities)?;
+            }
+            keyed.push((id, row.clone()));
+        }
+        keyed.sort_by_key(|entry| entry.0);
+        for pair in keyed.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(Error::Invalid("SERVICE_STATE_DUPLICATE"));
+            }
+        }
+        Ok(keyed.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// Immutable facts are never dropped and observed flags never return to false.
+    fn check_retention(previous: &[Row], rows: &[Row]) -> Result<()> {
+        let mut next = BTreeMap::new();
+        for row in rows {
+            next.insert(row.record.id()?, row);
+        }
+        for old in previous {
+            let id = old.record.id()?;
+            let immutable = matches!(
+                old.record.claims.kind,
+                Kind::Policy | Kind::GuestGrant | Kind::Revocation
+            );
+            match next.get(&id) {
+                None if immutable => return Err(Error::Invalid("SERVICE_STATE_FACT_DROPPED")),
+                None => {}
+                Some(new) => {
+                    if old.expired && !new.expired {
+                        return Err(Error::Invalid("SERVICE_STATE_EXPIRED_CLEARED"));
+                    }
+                    if old.historical && !new.historical {
+                        return Err(Error::Invalid("SERVICE_STATE_HISTORICAL_CLEARED"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the whole candidate first. Any write/sync failure poisons the store and
+    /// never publishes the candidate or falls back to the previously active slot.
+    pub(crate) fn commit(&mut self, rows: &[Row], unavailable: bool) -> Result<()> {
+        self.ensure_healthy()?;
+        if self.unavailable && !unavailable {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE_STICKY"));
+        }
+        let next = self.sorted_rows(rows)?;
+        Self::check_retention(&self.rows, &next)?;
+        if next == self.rows && unavailable == self.unavailable {
+            return Ok(());
+        }
+        let generation = match self.generation.checked_add(1) {
+            Some(generation) => generation,
+            None => {
+                self.poisoned = true;
+                return Err(Error::Invalid("SERVICE_STATE_GENERATION_EXHAUSTED"));
+            }
+        };
+        let bytes = encode_slot(&self.prefix, generation, &next, unavailable)?;
+        self.poisoned = true;
+        let inactive = 1 - self.active;
+        self.file
+            .seek(SeekFrom::Start((PREFIX + inactive * SLOT) as u64))?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        self.rows = next;
+        self.generation = generation;
+        self.active = inactive;
+        self.unavailable = unavailable;
+        self.poisoned = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bee_core::{identity::Identity, membership::TicketClaims, service::Claims};
+
+    const NET: NetworkId = [7; 32];
+    const OWNER: NodeId = [3; 32];
+    const WALL: u64 = 1_000;
+
+    struct Temp(std::path::PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let id = u64::from_be_bytes(bee_core::random().unwrap());
+            let path =
+                std::env::temp_dir().join(format!("bee-state-{}-{id:x}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> std::path::PathBuf {
+            self.0.join("m6.state")
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn open(temp: &Temp, root: &Identity, initialize: bool) -> Result<Store> {
+        Store::open(&temp.path(), NET, OWNER, vec![root.public()], initialize)
+    }
+
+    fn expires(kind: Kind) -> u64 {
+        match kind {
+            Kind::Policy => u64::MAX,
+            Kind::ServiceInstance => WALL + 30,
+            _ => WALL + 3600,
+        }
+    }
+
+    fn row(root: &Identity, subject: &Identity, kind: Kind) -> Row {
+        let record = Record::signed(
+            subject,
+            Claims {
+                kind,
+                network: NET,
+                issuer_revision: if kind == Kind::GuestConsent { 0 } else { 1 },
+                sequence: 1,
+                issued: WALL,
+                not_before: WALL,
+                expires: expires(kind),
+            },
+            vec![kind as u8],
+        )
+        .unwrap();
+        let ticket = (kind != Kind::GuestConsent).then(|| {
+            Ticket::sign(
+                TicketClaims {
+                    network: NET,
+                    subject: subject.public(),
+                    revision: 1,
+                    not_before: WALL,
+                    expires: WALL + 3600,
+                    relay: true,
+                    data: true,
+                    revoked: false,
+                },
+                root,
+            )
+            .unwrap()
+        });
+        Row {
+            record,
+            ticket,
+            expired: false,
+            historical: false,
+        }
+    }
+
+    fn reseal(bytes: &mut [u8], slot: usize) {
+        let start = PREFIX + slot * SLOT;
+        let mut prefix = [0; PREFIX];
+        prefix.copy_from_slice(&bytes[..PREFIX]);
+        let hash = checksum(&prefix, &bytes[start..start + SLOT - 32]);
+        bytes[start + SLOT - 32..start + SLOT].copy_from_slice(&hash);
+    }
+
+    #[test]
+    fn verified_facts_skip_signatures_but_not_flags_or_changed_candidates() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let mut policy = row(&root, &subject, Kind::Policy);
+        let mut consent = row(&root, &subject, Kind::GuestConsent);
+        store
+            .commit(&[policy.clone(), consent.clone()], false)
+            .unwrap();
+        CHECK_ROW_CALLS.with(|calls| calls.set(0));
+        store
+            .commit(&[policy.clone(), consent.clone()], false)
+            .unwrap();
+        policy.expired = true;
+        policy.historical = true;
+        consent.expired = true;
+        store
+            .commit(&[policy.clone(), consent.clone()], false)
+            .unwrap();
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 0);
+        let mut bad = consent.clone();
+        bad.historical = true;
+        assert!(matches!(
+            store.commit(&[policy.clone(), bad], false),
+            Err(Error::Invalid("SERVICE_STATE_HISTORICAL_KIND"))
+        ));
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 0);
+        let extra = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        store
+            .commit(&[policy.clone(), consent.clone(), extra.clone()], false)
+            .unwrap();
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 1);
+        let before = std::fs::read(temp.path()).unwrap();
+        let mut changed_record = policy.clone();
+        changed_record.record.claims.sequence += 1;
+        let mut changed_ticket = policy.clone();
+        changed_ticket.ticket.as_mut().unwrap().claims.data = false;
+        assert_eq!(
+            changed_ticket.record.id().unwrap(),
+            policy.record.id().unwrap()
+        );
+        let mut new_invalid = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        new_invalid.ticket.as_mut().unwrap().claims.data = false;
+        for bad in [changed_record, changed_ticket, new_invalid] {
+            CHECK_ROW_CALLS.with(|calls| calls.set(0));
+            assert!(
+                store
+                    .commit(
+                        &[policy.clone(), consent.clone(), extra.clone(), bad],
+                        false
+                    )
+                    .is_err()
+            );
+            assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 1);
+            assert_eq!(std::fs::read(temp.path()).unwrap(), before);
+            assert!(store.ensure_healthy().is_ok());
+        }
+    }
+
+    #[test]
+    fn reopen_checks_signatures_in_both_slots_even_for_identical_facts() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let mut fact = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        store.commit(std::slice::from_ref(&fact), false).unwrap();
+        store.commit(std::slice::from_ref(&fact), true).unwrap();
+        drop(store);
+        CHECK_ROW_CALLS.with(|calls| calls.set(0));
+        drop(open(&temp, &root, false).unwrap());
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 2);
+        let original = std::fs::read(temp.path()).unwrap();
+        fact.ticket.as_mut().unwrap().claims.data = false;
+        for slot in 0..2 {
+            let mut bad = original.clone();
+            let start = PREFIX + slot * SLOT;
+            bad[start + 11..start + 11 + ROW].copy_from_slice(&encode_row(&fact).unwrap());
+            reseal(&mut bad, slot);
+            std::fs::write(temp.path(), bad).unwrap();
+            CHECK_ROW_CALLS.with(|calls| calls.set(0));
+            assert!(matches!(
+                open(&temp, &root, false),
+                Err(Error::Invalid("SERVICE_STATE_CORRUPT"))
+            ));
+            assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), slot + 1);
+        }
+    }
+
+    #[test]
+    fn fresh_state_requires_explicit_initialization_and_binds_context() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        assert!(matches!(
+            open(&temp, &root, false),
+            Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
+        ));
+        let store = open(&temp, &root, true).unwrap();
+        assert!(store.rows().unwrap().is_empty());
+        assert!(!store.unavailable().unwrap());
+        let metadata = std::fs::metadata(temp.path()).unwrap();
+        assert_eq!(metadata.len(), LENGTH as u64);
+        assert_eq!(metadata.permissions().mode() & 0o077, 0);
+        // Initialization never reuses an existing file.
+        assert!(matches!(
+            open(&temp, &root, true),
+            Err(Error::Invalid("SERVICE_STATE_EXISTS"))
+        ));
+        assert!(matches!(
+            open(&temp, &root, false),
+            Err(Error::Invalid("SERVICE_STATE_LOCKED"))
+        ));
+        drop(store);
+        let mut store = open(&temp, &root, false).unwrap();
+        store.commit(&[], true).unwrap();
+        drop(store);
+        let store = open(&temp, &root, false).unwrap();
+        assert!(store.unavailable().unwrap());
+        drop(store);
+        assert!(Store::open(&temp.path(), [8; 32], OWNER, vec![root.public()], false).is_err());
+        assert!(Store::open(&temp.path(), NET, [8; 32], vec![root.public()], false).is_err());
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            open(&temp, &root, false),
+            Err(Error::Invalid("UNSAFE_SERVICE_STATE"))
+        ));
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp.0.join("link");
+        std::os::unix::fs::symlink(temp.path(), &link).unwrap();
+        assert!(
+            Store::open(&link, NET, OWNER, vec![root.public()], false).is_err(),
+            "O_NOFOLLOW must reject a symlinked state file"
+        );
+    }
+
+    #[test]
+    fn signed_rows_roundtrip_sorted_with_flags_and_guest_ticket_policy() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let subjects: Vec<Identity> = (0..3).map(|_| Identity::generate().unwrap()).collect();
+        let mut policy = row(&root, &subjects[0], Kind::Policy);
+        policy.expired = true;
+        policy.historical = true;
+        let grant = row(&root, &subjects[1], Kind::GuestGrant);
+        let mut consent = row(&root, &subjects[2], Kind::GuestConsent);
+        consent.expired = true;
+        // Caller order is not sorted; commit sorts by ObjectID.
+        store
+            .commit(&[consent.clone(), policy.clone(), grant.clone()], false)
+            .unwrap();
+        let rows = store.rows().unwrap();
+        let ids: Vec<[u8; 32]> = rows.iter().map(|row| row.record.id().unwrap()).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(rows.contains(&policy));
+        assert!(rows.contains(&grant));
+        assert!(rows.contains(&consent));
+        let guest = rows
+            .iter()
+            .find(|row| row.record.claims.kind == Kind::GuestConsent)
+            .unwrap();
+        assert_eq!(guest.ticket, None);
+        let expected = rows.to_vec();
+        drop(store);
+        let store = open(&temp, &root, false).unwrap();
+        assert_eq!(store.rows().unwrap(), expected.as_slice());
+    }
+
+    #[test]
+    fn immutable_facts_and_observed_flags_never_roll_back() {
+        for kind in [Kind::Policy, Kind::GuestGrant, Kind::Revocation] {
+            let temp = Temp::new();
+            let root = Identity::generate().unwrap();
+            let subject = Identity::generate().unwrap();
+            let mut store = open(&temp, &root, true).unwrap();
+            let mut fact = row(&root, &subject, kind);
+            fact.expired = true;
+            store.commit(std::slice::from_ref(&fact), false).unwrap();
+            assert!(matches!(
+                store.commit(&[], false),
+                Err(Error::Invalid("SERVICE_STATE_FACT_DROPPED"))
+            ));
+            let mut cleared = fact.clone();
+            cleared.expired = false;
+            assert!(matches!(
+                store.commit(&[cleared], false),
+                Err(Error::Invalid("SERVICE_STATE_EXPIRED_CLEARED"))
+            ));
+            assert!(store.ensure_healthy().is_ok());
+            assert_eq!(store.rows().unwrap(), std::slice::from_ref(&fact));
+        }
+
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let mut policy = row(&root, &subject, Kind::Policy);
+        policy.historical = true;
+        store.commit(&[policy.clone()], false).unwrap();
+        let mut cleared = policy.clone();
+        cleared.historical = false;
+        assert!(matches!(
+            store.commit(&[cleared], false),
+            Err(Error::Invalid("SERVICE_STATE_HISTORICAL_CLEARED"))
+        ));
+        let mut grant = row(&root, &subject, Kind::GuestGrant);
+        grant.historical = true;
+        assert!(matches!(
+            store.commit(&[grant], false),
+            Err(Error::Invalid("SERVICE_STATE_HISTORICAL_KIND"))
+        ));
+        // Unavailable is sticky until a later explicit state transition, never in this layer.
+        store.commit(&[policy.clone()], true).unwrap();
+        assert!(matches!(
+            store.commit(&[policy], false),
+            Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE_STICKY"))
+        ));
+        assert!(store.ensure_healthy().is_ok());
+    }
+
+    #[test]
+    fn either_slot_damage_or_selective_truncation_fails_closed() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        store
+            .commit(&[row(&root, &subject, Kind::Policy)], false)
+            .unwrap();
+        drop(store);
+        let original = std::fs::read(temp.path()).unwrap();
+        // One older-slot checksum byte, one newer-slot checksum byte, one newer row byte.
+        for index in [PREFIX + SLOT - 1, LENGTH - 1, PREFIX + SLOT + 11] {
+            let mut bad = original.clone();
+            bad[index] ^= 1;
+            std::fs::write(temp.path(), bad).unwrap();
+            assert!(
+                open(&temp, &root, false).is_err(),
+                "damage at {index} must not fall back"
+            );
+        }
+        let mut short = original.clone();
+        short.truncate(LENGTH - 1);
+        std::fs::write(temp.path(), short).unwrap();
+        assert!(open(&temp, &root, false).is_err());
+        let mut trailing = original.clone();
+        trailing.push(0);
+        std::fs::write(temp.path(), trailing).unwrap();
+        assert!(open(&temp, &root, false).is_err());
+        std::fs::write(temp.path(), []).unwrap();
+        assert!(open(&temp, &root, false).is_err());
+    }
+
+    #[test]
+    fn resealed_bad_padding_flags_and_unused_rows_are_still_rejected() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        store
+            .commit(&[row(&root, &subject, Kind::Policy)], false)
+            .unwrap();
+        drop(store);
+        let original = std::fs::read(temp.path()).unwrap();
+        // The single row has a minimum-length record, so its field has padding.
+        let row_start = PREFIX + SLOT + 11;
+        let length =
+            u16::from_be_bytes(original[row_start..row_start + 2].try_into().unwrap()) as usize;
+        assert_eq!(length, SERVICE_OBJECT_MIN);
+        let padding = row_start + 2 + length;
+        assert_eq!(original[padding], 0);
+        for (index, value) in [
+            (padding, 1),
+            (row_start + ROW - 1, 4),
+            (row_start + ROW, 1),
+            (PREFIX + SLOT + 10, 2),
+        ] {
+            let mut bad = original.clone();
+            bad[index] = value;
+            reseal(&mut bad, 1);
+            std::fs::write(temp.path(), bad).unwrap();
+            assert!(
+                open(&temp, &root, false).is_err(),
+                "resealed structural corruption at {index} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn generation_overflow_poisons_without_publishing() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let fact = row(&root, &subject, Kind::Policy);
+        store.commit(std::slice::from_ref(&fact), false).unwrap();
+        store.generation = u64::MAX;
+        let extra = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        assert!(store.commit(&[fact.clone(), extra], false).is_err());
+        assert!(matches!(
+            store.rows(),
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+        ));
+        assert!(matches!(
+            store.unavailable(),
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+        ));
+        assert!(matches!(
+            store.commit(&[fact], false),
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+        ));
+        drop(store);
+        let store = open(&temp, &root, false).unwrap();
+        assert_eq!(store.rows().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn write_failure_poisons_and_never_publishes_the_candidate() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let fact = row(&root, &subject, Kind::Policy);
+        store.commit(std::slice::from_ref(&fact), false).unwrap();
+        // Replace only this owned test descriptor with a read-only one: write_all fails.
+        store.file = File::open(temp.path()).unwrap();
+        let extra = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        assert!(store.commit(&[fact.clone(), extra], false).is_err());
+        assert!(matches!(
+            store.rows(),
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+        ));
+        assert!(matches!(
+            store.commit(&[fact], false),
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+        ));
+        drop(store);
+        let store = open(&temp, &root, false).unwrap();
+        assert_eq!(store.rows().unwrap().len(), 1);
+        assert!(!store.unavailable().unwrap());
+    }
+
+    #[test]
+    fn ticket_and_role_mismatches_are_rejected_before_writing() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let policy = row(&root, &subject, Kind::Policy);
+        let mut missing = policy.clone();
+        missing.ticket = None;
+        assert!(matches!(
+            store.commit(&[missing], false),
+            Err(Error::Invalid("SERVICE_STATE_TICKET_REQUIRED"))
+        ));
+        let mut wrong_subject = policy.clone();
+        let other = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        wrong_subject.ticket = other.ticket.clone();
+        assert!(matches!(
+            store.commit(&[wrong_subject], false),
+            Err(Error::Invalid("SERVICE_STATE_TICKET_SUBJECT"))
+        ));
+        let mut consent = row(&root, &subject, Kind::GuestConsent);
+        consent.ticket = policy.ticket.clone();
+        assert!(matches!(
+            store.commit(&[consent], false),
+            Err(Error::Invalid("SERVICE_STATE_TICKET_UNEXPECTED"))
+        ));
+        assert!(store.ensure_healthy().is_ok());
+        assert!(store.rows().unwrap().is_empty());
+    }
+    #[test]
+    fn resealed_cross_slot_fact_or_unavailable_rollback_is_rejected() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut s = open(&temp, &root, true).unwrap();
+        let fact = row(&root, &subject, Kind::Policy);
+        s.commit(std::slice::from_ref(&fact), false).unwrap();
+        s.commit(std::slice::from_ref(&fact), true).unwrap();
+        drop(s);
+        let original = std::fs::read(temp.path()).unwrap();
+        let mut bad = original.clone();
+        bad[PREFIX + 8..PREFIX + 10].fill(0);
+        bad[PREFIX + 11..PREFIX + SLOT - 32].fill(0);
+        reseal(&mut bad, 0);
+        std::fs::write(temp.path(), bad).unwrap();
+        assert!(open(&temp, &root, false).is_err());
+        let mut bad = original;
+        bad[PREFIX + SLOT + 10] = 1;
+        reseal(&mut bad, 1);
+        bad[PREFIX + 10] = 0;
+        reseal(&mut bad, 0);
+        std::fs::write(temp.path(), bad).unwrap();
+        assert!(open(&temp, &root, false).is_err());
+    }
+}

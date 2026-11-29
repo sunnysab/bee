@@ -1,0 +1,350 @@
+//! Bounded durable governance state (`m8.state`): two 8 MiB slots, one complete
+//! `M8L1` image each, committed as an inactive-slot transaction.
+//!
+//! The store never authorizes. It persists a state the core already validated and
+//! re-verifies both slots with [`State::decode_store`] on open, so a damaged or torn
+//! slot can never fall back to an older allow view. A failure before the first slot byte
+//! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
+//! a locked reopen. The caller owns a trusted parent directory and runs this file work on
+//! a bounded background worker.
+use bee_core::{Error, NetworkId, NodeId, Result, management::State};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+const PREFIX: usize = 108;
+const HEADER: usize = 12;
+const HASH: usize = 32;
+/// Fixed slot size; the whole file is `PREFIX + 2 * SLOT`.
+const SLOT: usize = 8 * 1024 * 1024;
+/// A slot is `Generation | ImageLen | image | zero padding | SHA256`.
+const MAX_IMAGE: usize = SLOT - HEADER - HASH;
+const LENGTH: usize = PREFIX + 2 * SLOT;
+const DOMAIN: &[u8] = b"mesh-management-store-v1\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Healthy,
+    /// A write may have reached the inactive slot but its outcome is not known. Reads and
+    /// writes fail until a locked reopen can validate both slots again.
+    RecoveryRequired,
+    /// No successor generation can be represented. The last committed state is intact, but
+    /// this instance must not continue authorizing changes it cannot persist.
+    GenerationExhausted,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Seek,
+    WriteBefore,
+    WritePartial(usize),
+    Sync,
+}
+
+pub struct Store {
+    file: File,
+    prefix: [u8; PREFIX],
+    generation: u64,
+    active: usize,
+    state: State,
+    health: Health,
+    #[cfg(test)]
+    fault: Option<Fault>,
+}
+
+fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; HASH] {
+    let mut hash = Sha256::new();
+    hash.update(DOMAIN);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+fn encode_slot(prefix: &[u8; PREFIX], generation: u64, image: &[u8]) -> Result<Vec<u8>> {
+    if image.len() > MAX_IMAGE {
+        return Err(Error::Invalid("MANAGEMENT_STATE_IMAGE_TOO_LARGE"));
+    }
+    let mut bytes = vec![0; SLOT];
+    bytes[..8].copy_from_slice(&generation.to_be_bytes());
+    bytes[8..HEADER].copy_from_slice(&(image.len() as u32).to_be_bytes());
+    bytes[HEADER..HEADER + image.len()].copy_from_slice(image);
+    let hash = checksum(prefix, &bytes[..SLOT - HASH]);
+    bytes[SLOT - HASH..].copy_from_slice(&hash);
+    Ok(bytes)
+}
+
+/// Structural checks plus a full core restore; any failure is a rejected slot.
+fn decode_slot(
+    prefix: &[u8; PREFIX],
+    network: NetworkId,
+    root: [u8; 32],
+    epoch: u64,
+    bytes: &[u8],
+) -> Result<(u64, State)> {
+    let corrupt = || Error::Invalid("MANAGEMENT_STATE_CORRUPT");
+    if bytes.len() != SLOT || checksum(prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..] {
+        return Err(corrupt());
+    }
+    let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
+    let length = u32::from_be_bytes(bytes[8..HEADER].try_into().expect("fixed slot")) as usize;
+    if length > MAX_IMAGE || bytes[HEADER + length..SLOT - HASH].iter().any(|b| *b != 0) {
+        return Err(corrupt());
+    }
+    let state = State::decode_store(&bytes[HEADER..HEADER + length], network, root, epoch)
+        .map_err(|_| corrupt())?;
+    Ok((generation, state))
+}
+
+/// Reads one slot into the caller's buffer so both decodes never need two 8 MiB copies.
+fn read_slot(
+    file: &mut File,
+    prefix: &[u8; PREFIX],
+    network: NetworkId,
+    root: [u8; 32],
+    epoch: u64,
+    index: usize,
+    buffer: &mut [u8],
+) -> Result<(u64, State)> {
+    file.seek(SeekFrom::Start((PREFIX + index * SLOT) as u64))?;
+    file.read_exact(buffer)?;
+    decode_slot(prefix, network, root, epoch, buffer)
+}
+
+impl Store {
+    /// The caller supplies an owned, trusted directory. `initialize` requires a new file;
+    /// otherwise a missing file is `MANAGEMENT_STATE_REQUIRED` and an existing one is loaded.
+    pub fn open(
+        path: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        root: [u8; 32],
+        epoch: u64,
+        initialize: bool,
+    ) -> Result<Self> {
+        if network == [0; 32] || owner == [0; 32] || root == [0; 32] || epoch == 0 {
+            return Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"));
+        }
+        let options = || {
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+            options
+        };
+        let mut file = if initialize {
+            match options().create_new(true).open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(Error::Invalid("MANAGEMENT_STATE_EXISTS"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            match options().open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        file.try_lock()
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no arguments and only returns the effective uid.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"));
+        }
+        let mut prefix = [0; PREFIX];
+        prefix[..4].copy_from_slice(b"M8F1");
+        prefix[4..36].copy_from_slice(&network);
+        prefix[36..68].copy_from_slice(&owner);
+        prefix[68..100].copy_from_slice(&root);
+        prefix[100..].copy_from_slice(&epoch.to_be_bytes());
+        if initialize {
+            // Encoding the fresh state rejects a bad context before any byte reaches disk.
+            let empty = State::new(network, root, epoch)?.encode_store()?;
+            file.write_all(&prefix)?;
+            file.write_all(&encode_slot(&prefix, 1, &empty)?)?;
+            file.write_all(&encode_slot(&prefix, 0, &empty)?)?;
+            file.sync_all()?;
+            File::open(
+                path.parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )?
+            .sync_all()?;
+        }
+        if file.metadata()?.len() != LENGTH as u64 {
+            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+        }
+        let mut stored = [0; PREFIX];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut stored)?;
+        if stored != prefix {
+            return Err(Error::Invalid("MANAGEMENT_STATE_CONTEXT"));
+        }
+        let mut buffer = vec![0; SLOT];
+        let first = read_slot(&mut file, &prefix, network, root, epoch, 0, &mut buffer);
+        let second = read_slot(&mut file, &prefix, network, root, epoch, 1, &mut buffer);
+        let (active, newer, older) = match (first, second) {
+            (Ok(first), Ok(second)) => {
+                if first.0 > second.0 {
+                    (0, first, second)
+                } else {
+                    (1, second, first)
+                }
+            }
+            // A lost slot may be the torn target of an interrupted commit. Falling back
+            // to the surviving slot could resurrect a revocation or an unspent allowance,
+            // so only a complete pair is unambiguous.
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+            }
+            (Err(_), Err(_)) => return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT")),
+        };
+        if older.0.checked_add(1) != Some(newer.0) {
+            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+        }
+        newer
+            .1
+            .ensure_successor(&older.1)
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_CORRUPT"))?;
+        // A prior failed sync may have left a complete image visible in the page cache.
+        // Establish its durability while still holding the exclusive lock before publishing it.
+        file.sync_all()
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))?;
+        Ok(Self {
+            file,
+            prefix,
+            generation: newer.0,
+            active,
+            state: newer.1,
+            health: Health::Healthy,
+            #[cfg(test)]
+            fault: None,
+        })
+    }
+
+    pub fn ensure_healthy(&self) -> Result<()> {
+        match self.health {
+            Health::Healthy => Ok(()),
+            Health::RecoveryRequired => Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED")),
+            Health::GenerationExhausted => {
+                Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
+            }
+        }
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.health == Health::Healthy
+    }
+
+    /// A store that is uncertain about its last write never hands out a possibly stale
+    /// state that still looks authorized.
+    pub fn state(&self) -> Result<&State> {
+        self.ensure_healthy()?;
+        Ok(&self.state)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Writes one complete slot. A seek or first-byte failure changed nothing and stays
+    /// retryable. A short write or failed sync leaves the active slot uncertain: this
+    /// instance fails closed until a locked reopen can validate a complete pair.
+    fn persist(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if self.fault == Some(Fault::Seek) {
+            self.fault = None;
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        if let Err(error) = self.file.seek(SeekFrom::Start(offset)) {
+            return Err(error.into());
+        }
+        #[cfg(test)]
+        if self.fault == Some(Fault::WriteBefore) {
+            self.fault = None;
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+        }
+        #[cfg(test)]
+        let fault = self.fault.take();
+        let mut written = 0;
+        while written < bytes.len() {
+            #[cfg(test)]
+            if let Some(Fault::WritePartial(prefix)) = fault {
+                let prefix = prefix.min(bytes.len());
+                if prefix == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+                }
+                let _ = self.file.write_all(&bytes[..prefix]);
+                self.health = Health::RecoveryRequired;
+                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+            }
+            match self.file.write(&bytes[written..]) {
+                Ok(0) if written == 0 => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+                }
+                Ok(0) => {
+                    self.health = Health::RecoveryRequired;
+                    return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if written == 0 => return Err(error.into()),
+                Err(_) => {
+                    self.health = Health::RecoveryRequired;
+                    return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                }
+            }
+        }
+        #[cfg(test)]
+        if fault == Some(Fault::Sync) {
+            self.health = Health::RecoveryRequired;
+            return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+        }
+        if self.file.sync_all().is_err() {
+            self.health = Health::RecoveryRequired;
+            return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+        }
+        Ok(())
+    }
+
+    /// Validates the whole candidate first. Generation exhaustion is a distinct terminal
+    /// condition. Only an ambiguous write/sync outcome requires recovery; a pre-write
+    /// failure remains retryable and never publishes the candidate.
+    pub fn commit(&mut self, candidate: State) -> Result<()> {
+        self.ensure_healthy()?;
+        candidate.ensure_successor(&self.state)?;
+        let generation = match self.generation.checked_add(1) {
+            Some(generation) => generation,
+            None => {
+                self.health = Health::GenerationExhausted;
+                return Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"));
+            }
+        };
+        let image = candidate.encode_store()?;
+        let bytes = encode_slot(&self.prefix, generation, &image)?;
+        let inactive = 1 - self.active;
+        self.persist((PREFIX + inactive * SLOT) as u64, &bytes)?;
+        self.state = candidate;
+        self.generation = generation;
+        self.active = inactive;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -99,44 +99,44 @@ PEER_CASES = frozenset({'peer-version', 'peer-restart', 'peer-perf', 'peer-flip'
 # store, the governance state and its checkpoint, plus the experiment helper and this module tree.
 RESTART_CASES = frozenset({'peer-restart'})
 RESTART_SOURCES = frozenset({
-    'src/journal.rs', 'src/authorization.rs',
-    'src/management/store.rs', 'src/management/mode.rs',
-    'src/management/ipam_store.rs',
-    'crates/mesh-core/src/management/state.rs',
-    'crates/mesh-core/src/management/state/checkpoint.rs',
-    'src/experiment.rs', 'src/connectivity.rs'})
+    'crates/bee/src/journal.rs', 'crates/bee/src/authorization.rs',
+    'crates/bee/src/management/store.rs', 'crates/bee/src/management/mode.rs',
+    'crates/bee/src/management/ipam_store.rs',
+    'crates/bee-core/src/management/state.rs',
+    'crates/bee-core/src/management/state/checkpoint.rs',
+    'crates/bee/src/experiment.rs', 'crates/bee/src/connectivity.rs'})
 PEER_SOURCES = frozenset({
-    'src/connectivity/native_peer_tests.rs',
-    'src/enrollment.rs', 'src/identity.rs',
-    'src/lib.rs', 'src/management.rs',
-    'src/native.rs', 'crates/mesh-core/src/control.rs',
-    'crates/mesh-core/src/identity.rs', 'crates/mesh-wire/src/control.rs',
-    'crates/mesh-wire/src/envelope.rs'})
+    'crates/bee/src/connectivity/native_peer_tests.rs',
+    'crates/bee/src/enrollment.rs', 'crates/bee/src/identity.rs',
+    'crates/bee/src/lib.rs', 'crates/bee/src/management.rs',
+    'crates/bee/src/native.rs', 'crates/bee-core/src/control.rs',
+    'crates/bee-core/src/identity.rs', 'crates/bee-wire/src/control.rs',
+    'crates/bee-wire/src/envelope.rs'})
 # Files a case reads through shared helpers but does not own. The ladder and the flip both build
 # their packet, their Session and their Path through `experiment`, so a manifest that omitted it
 # would not bind the Source that produced the measured numbers. The rx case builds a real Member
 # and a Native factory through the same helpers, so those files bind its Source too. Case-specific
 # extras only: no old case's required set is widened here.
-CASE_SOURCES = {'peer-perf': frozenset({'src/experiment.rs'}),
-                'peer-flip': frozenset({'src/experiment.rs'}),
+CASE_SOURCES = {'peer-perf': frozenset({'crates/bee/src/experiment.rs'}),
+                'peer-flip': frozenset({'crates/bee/src/experiment.rs'}),
                 'upnp-rx-budget': frozenset({
-                    'src/connectivity.rs', 'src/enrollment.rs',
-                    'src/identity.rs', 'src/lib.rs',
-                    'src/management.rs', 'src/native.rs',
-                    'src/native/member.rs',
-                    'crates/mesh-core/src/identity.rs'}),
+                    'crates/bee/src/connectivity.rs', 'crates/bee/src/enrollment.rs',
+                    'crates/bee/src/identity.rs', 'crates/bee/src/lib.rs',
+                    'crates/bee/src/management.rs', 'crates/bee/src/native.rs',
+                    'crates/bee/src/native/member.rs',
+                    'crates/bee-core/src/identity.rs'}),
                 'chain-ticket': frozenset({
-                    'src/enrollment.rs', 'src/authorization.rs',
-                    'src/native/member.rs', 'src/identity.rs',
-                    'src/journal.rs', 'src/management/store.rs',
-                    'src/management/mode.rs',
-                    'crates/mesh-core/src/membership.rs', 'crates/mesh-core/src/identity.rs',
+                    'crates/bee/src/enrollment.rs', 'crates/bee/src/authorization.rs',
+                    'crates/bee/src/native/member.rs', 'crates/bee/src/identity.rs',
+                    'crates/bee/src/journal.rs', 'crates/bee/src/management/store.rs',
+                    'crates/bee/src/management/mode.rs',
+                    'crates/bee-core/src/membership.rs', 'crates/bee-core/src/identity.rs',
                     'vendor/portmapper/src/task.rs', 'vendor/portmapper/src/network.rs',
                     'vendor/portmapper/src/binding.rs'})}
 # Both revision modes exercise the same admission and withdrawal implementation. The DATA case
 # adds only its own selector and peer role, never source requirements for an older case.
 CASE_SOURCES['chain-ticket-data'] = CASE_SOURCES['chain-ticket'] | frozenset({
-    'src/connectivity/candidate.rs'})
+    'crates/bee/src/connectivity/candidate.rs'})
 CASE_SOURCES['upnp-default-rx-budget'] = CASE_SOURCES['upnp-rx-budget']
 # Only these two supervised cases may install a head rule, each from its fixed source tuple.
 RX_SOURCES = {'upnp-rx-budget': 2, 'upnp-default-rx-budget': 3}
@@ -491,19 +491,19 @@ def source_check(manifest):
                                         cwd=ROOT), 'tracked source changes')
     require(1 <= len(manifest['files']) <= 128, 'source subset size')
     names = [entry['path'] for entry in manifest['files']]
-    common = {'Cargo.toml', 'Cargo.lock', 'Cargo.toml',
-              'src/permit.rs', 'src/connectivity/join_tests.rs',
-              'crates/mesh-core/src/native.rs', 'scripts/harness/native-mapping.py'}
-    mapping = {'src/connectivity/mapping.rs',
-               'src/connectivity/native_mapping_tests.rs',
-               'src/native/mapping.rs', 'src/native/mapping/transport.rs',
-               'crates/mesh-core/src/native/mapping.rs', 'vendor/portmapper/Cargo.toml',
+    common = {'Cargo.toml', 'Cargo.lock', 'crates/bee/Cargo.toml',
+              'crates/bee/src/permit.rs', 'crates/bee/src/connectivity/join_tests.rs',
+              'crates/bee-core/src/native.rs', 'scripts/harness/native-mapping.py'}
+    mapping = {'crates/bee/src/connectivity/mapping.rs',
+               'crates/bee/src/connectivity/native_mapping_tests.rs',
+               'crates/bee/src/native/mapping.rs', 'crates/bee/src/native/mapping/transport.rs',
+               'crates/bee-core/src/native/mapping.rs', 'vendor/portmapper/Cargo.toml',
                'vendor/portmapper/src/lib.rs', 'vendor/portmapper/src/mapping.rs',
                'vendor/portmapper/src/pcp.rs', 'vendor/portmapper/src/nat_pmp.rs'}
-    dht = {'src/native/dht.rs', 'src/connectivity/dht.rs',
-           'src/connectivity/discovery.rs',
-           'src/connectivity/native_isolated_dht_tests.rs',
-           'src/connectivity.rs', 'src/lib.rs',
+    dht = {'crates/bee/src/native/dht.rs', 'crates/bee/src/connectivity/dht.rs',
+           'crates/bee/src/connectivity/discovery.rs',
+           'crates/bee/src/connectivity/native_isolated_dht_tests.rs',
+           'crates/bee/src/connectivity.rs', 'crates/bee/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
     if manifest.get('case') in CHAIN_CASES:
         required = common | mapping | dht | CASE_SOURCES.get(manifest.get('case'), frozenset())
@@ -1691,8 +1691,8 @@ def selfcheck():
     require(CASES['peer-version'] == ('connectivity::join_tests::native_peer_tests::'
                                       'owned_native_peer_control_version_is_exact'),
             'peer version exact case')
-    require('src/connectivity/native_peer_tests.rs' in PEER_SOURCES
-            and {'crates/mesh-wire/src/control.rs', 'crates/mesh-wire/src/envelope.rs'}
+    require('crates/bee/src/connectivity/native_peer_tests.rs' in PEER_SOURCES
+            and {'crates/bee-wire/src/control.rs', 'crates/bee-wire/src/envelope.rs'}
             <= PEER_SOURCES, 'peer version source manifest')
     version_summary = SUMMARIES['peer-version']
     accepted = ('native_peer_version legal=v1 drop=UNSOLICITED_SESSION_READY unsolicited=1 '
@@ -1776,8 +1776,8 @@ def selfcheck():
     # both read `experiment`, and neither widens an old case's required set.
     require(CASE_SOURCES.keys() - {'chain-ticket-data', 'upnp-default-rx-budget'}
             == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
-            and CASE_SOURCES['peer-perf'] == {'src/experiment.rs'}
-            and CASE_SOURCES['peer-flip'] == {'src/experiment.rs'}
+            and CASE_SOURCES['peer-perf'] == {'crates/bee/src/experiment.rs'}
+            and CASE_SOURCES['peer-flip'] == {'crates/bee/src/experiment.rs'}
             and all((ROOT / path).is_file()
                     for paths in CASE_SOURCES.values() for path in paths),
             'case source extras')
@@ -1803,11 +1803,11 @@ def selfcheck():
                                           'owned_native_chain_ticket_revision'),
             'ticket revision exact case and roles')
     require(CASE_SOURCES['chain-ticket'] == {
-        'src/enrollment.rs', 'src/authorization.rs',
-        'src/native/member.rs', 'src/identity.rs',
-        'src/journal.rs', 'src/management/store.rs',
-        'src/management/mode.rs', 'crates/mesh-core/src/membership.rs',
-        'crates/mesh-core/src/identity.rs', 'vendor/portmapper/src/task.rs',
+        'crates/bee/src/enrollment.rs', 'crates/bee/src/authorization.rs',
+        'crates/bee/src/native/member.rs', 'crates/bee/src/identity.rs',
+        'crates/bee/src/journal.rs', 'crates/bee/src/management/store.rs',
+        'crates/bee/src/management/mode.rs', 'crates/bee-core/src/membership.rs',
+        'crates/bee-core/src/identity.rs', 'vendor/portmapper/src/task.rs',
         'vendor/portmapper/src/network.rs', 'vendor/portmapper/src/binding.rs'},
         'ticket revision source extras')
     ticket_summary = SUMMARIES['chain-ticket']
@@ -1847,7 +1847,7 @@ def selfcheck():
             and peer_role_allowed('chain-ticket', True) is False,
             'ticket DATA explicit peer role')
     require(CASE_SOURCES['chain-ticket-data'] == CASE_SOURCES['chain-ticket'] | {
-                'src/connectivity/candidate.rs'}
+                'crates/bee/src/connectivity/candidate.rs'}
             and run_root('chain-ticket-data') == run_root('chain')
             and expected_rules('chain-ticket-data') == expected_rules('chain'),
             'ticket DATA sources and fixture scope')
@@ -2269,7 +2269,7 @@ def selfcheck():
     # required for every supervised case, so no old mapping case's required set is widened.
     require(set(CASE_SOURCES) - {'chain-ticket-data', 'upnp-default-rx-budget'}
             == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
-            and 'src/connectivity/native_mapping_tests.rs'
+            and 'crates/bee/src/connectivity/native_mapping_tests.rs'
             not in CASE_SOURCES['upnp-rx-budget']
             and all((ROOT / path).is_file() for path in CASE_SOURCES['upnp-rx-budget']),
             'rx budget source extras')

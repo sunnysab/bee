@@ -226,9 +226,9 @@ NODE_AUTH_STATE = ('neighbors', 'handshakes', 'sessions', 'hop_epochs', 'paths',
 SOURCE_FILES = (
     'mesh-fixture.py', 'usernat.py', 'usernat-lab.sh', 'axis-selfcheck.py',
     'nat-selfcheck.py', 'stun-server.py', 'mesh-nat-fixture.py',
-    'examples/network-fixture/main.rs',
-    'examples/network-fixture/probe.rs',
-    'examples/network-fixture/peer.rs',
+    'crates/bee/examples/network-fixture/main.rs',
+    'crates/bee/examples/network-fixture/probe.rs',
+    'crates/bee/examples/network-fixture/peer.rs',
 )
 SOURCE_PATHS = {
     'mesh-fixture.py': FIXTURE_PATH,
@@ -238,12 +238,12 @@ SOURCE_PATHS = {
     'nat-selfcheck.py': NATSELF_PATH,
     'stun-server.py': STUN_PATH,
     'mesh-nat-fixture.py': DRIVER_PATH,
-    'examples/network-fixture/main.rs':
-        os.path.join(REPO_ROOT, 'examples/network-fixture/main.rs'),
-    'examples/network-fixture/probe.rs':
-        os.path.join(REPO_ROOT, 'examples/network-fixture/probe.rs'),
-    'examples/network-fixture/peer.rs':
-        os.path.join(REPO_ROOT, 'examples/network-fixture/peer.rs'),
+    'crates/bee/examples/network-fixture/main.rs':
+        os.path.join(REPO_ROOT, 'crates/bee/examples/network-fixture/main.rs'),
+    'crates/bee/examples/network-fixture/probe.rs':
+        os.path.join(REPO_ROOT, 'crates/bee/examples/network-fixture/probe.rs'),
+    'crates/bee/examples/network-fixture/peer.rs':
+        os.path.join(REPO_ROOT, 'crates/bee/examples/network-fixture/peer.rs'),
 }
 
 # One worker entry point runs inside a child netns and calls back into this file,

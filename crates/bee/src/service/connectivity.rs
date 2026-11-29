@@ -1,0 +1,438 @@
+//! Formal member entry wiring; optional backends keep their existing authority and ownership.
+use crate::Node;
+use bee_core::{Error, Result};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+
+#[derive(Default)]
+pub(super) struct Config {
+    stun: Vec<(usize, SocketAddr)>,
+    next_stun: u64,
+    #[cfg(feature = "connectivity-mapping")]
+    mapping: Option<portmapper::GatewayBinding>,
+    #[cfg(feature = "connectivity-dht")]
+    dht: Option<Dht>,
+}
+
+#[cfg(feature = "connectivity-dht")]
+struct Dht {
+    secret_file: std::path::PathBuf,
+    seeds_file: Option<std::path::PathBuf>,
+    bootstrap: Vec<std::net::SocketAddrV4>,
+    announce: bool,
+    allow_unverified_announce: bool,
+}
+
+fn bad() -> Error {
+    Error::Invalid("BAD_CONNECTIVITY_CONFIG")
+}
+fn keys(value: &Value, allowed: &[&str]) -> Result<()> {
+    let object = value.as_object().ok_or_else(bad)?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(bad());
+    }
+    Ok(())
+}
+fn socket(value: &Value) -> Result<usize> {
+    usize::try_from(
+        value
+            .get("socket")
+            .and_then(Value::as_u64)
+            .ok_or_else(bad)?,
+    )
+    .map_err(|_| bad())
+}
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value.get(key).and_then(Value::as_str).ok_or_else(bad)
+}
+#[cfg(feature = "connectivity-dht")]
+fn flag(value: &Value, key: &str) -> Result<bool> {
+    match value.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => Err(bad()),
+    }
+}
+
+impl Config {
+    pub(super) fn parse(value: Option<&Value>) -> Result<Self> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        keys(value, &["stun", "mapping", "dht"])?;
+        let mut config = Self::default();
+        if let Some(servers) = value.get("stun") {
+            let servers = servers.as_array().ok_or_else(bad)?;
+            if servers.len() > 8 {
+                return Err(bad());
+            }
+            for server in servers {
+                keys(server, &["socket", "server"])?;
+                let pair = (
+                    socket(server)?,
+                    text(server, "server")?.parse().map_err(|_| bad())?,
+                );
+                if config.stun.contains(&pair) {
+                    return Err(bad());
+                }
+                config.stun.push(pair);
+            }
+        }
+        if let Some(mapping) = value.get("mapping") {
+            #[cfg(not(feature = "connectivity-mapping"))]
+            {
+                let _ = mapping;
+                return Err(Error::Invalid("CONNECTIVITY_MAPPING_FEATURE_DISABLED"));
+            }
+            #[cfg(feature = "connectivity-mapping")]
+            {
+                keys(mapping, &["local_addr", "gateway_addr", "interface"])?;
+                let binding = portmapper::GatewayBinding {
+                    local_addr: text(mapping, "local_addr")?.parse().map_err(|_| bad())?,
+                    gateway_addr: text(mapping, "gateway_addr")?.parse().map_err(|_| bad())?,
+                    interface: text(mapping, "interface")?.to_owned(),
+                };
+                binding.validate().map_err(|_| bad())?;
+                config.mapping = Some(binding);
+            }
+        }
+        if let Some(dht) = value.get("dht") {
+            #[cfg(not(feature = "connectivity-dht"))]
+            {
+                let _ = dht;
+                return Err(Error::Invalid("CONNECTIVITY_DHT_FEATURE_DISABLED"));
+            }
+            #[cfg(feature = "connectivity-dht")]
+            {
+                keys(
+                    dht,
+                    &[
+                        "secret_file",
+                        "seeds_file",
+                        "bootstrap",
+                        "announce",
+                        "allow_unverified_announce",
+                    ],
+                )?;
+                let secret_file = std::path::PathBuf::from(text(dht, "secret_file")?);
+                if !secret_file.is_absolute() {
+                    return Err(bad());
+                }
+                // 可选。声明后启动只允许该文件里的票据作种子；未声明时沿用全部受信成员。
+                let mut seeds_file = None;
+                if let Some(value) = dht.get("seeds_file") {
+                    let path = std::path::PathBuf::from(value.as_str().ok_or_else(bad)?);
+                    if !path.is_absolute() {
+                        return Err(bad());
+                    }
+                    seeds_file = Some(path);
+                }
+                let bootstrap = dht
+                    .get("bootstrap")
+                    .and_then(Value::as_array)
+                    .ok_or_else(bad)?;
+                if bootstrap.is_empty() || bootstrap.len() > 4 {
+                    return Err(bad());
+                }
+                let bootstrap = bootstrap
+                    .iter()
+                    .map(|entry| entry.as_str().ok_or_else(bad)?.parse().map_err(|_| bad()))
+                    .collect::<Result<Vec<_>>>()?;
+                config.dht = Some(Dht {
+                    secret_file,
+                    seeds_file,
+                    bootstrap,
+                    announce: flag(dht, "announce")?,
+                    allow_unverified_announce: flag(dht, "allow_unverified_announce")?,
+                });
+            }
+        }
+        Ok(config)
+    }
+
+    pub(super) fn needs_management(&self) -> bool {
+        #[cfg(feature = "connectivity-mapping")]
+        let mapping = self.mapping.is_some();
+        #[cfg(not(feature = "connectivity-mapping"))]
+        let mapping = false;
+        #[cfg(feature = "connectivity-dht")]
+        let dht = self.dht.is_some();
+        #[cfg(not(feature = "connectivity-dht"))]
+        let dht = false;
+        mapping || dht
+    }
+
+    pub(super) fn start(&mut self, node: &mut Node, now: u64) -> Result<()> {
+        #[cfg(feature = "connectivity-mapping")]
+        if let Some(binding) = self.mapping.take() {
+            node.enable_port_mapping(binding, &tokio::runtime::Handle::current())?;
+        }
+        #[cfg(feature = "connectivity-dht")]
+        if let Some(dht) = self.dht.take() {
+            use crate::connectivity::{DiscoverySecret, DiscoverySeeds, discovery};
+            let Dht {
+                secret_file,
+                seeds_file,
+                bootstrap,
+                announce,
+                allow_unverified_announce,
+            } = dht;
+            // All members must receive the same protected discovery secret; never invent one here.
+            drop(DiscoverySecret::load(&secret_file, node.trust.network)?);
+            let config = discovery::Config {
+                secret: secret_file,
+                // 声明了 `seeds_file` 时由文件票据填充，见下面的两个分支。
+                seeds: Vec::new(),
+                bootstrap,
+                bootstrap_names: Vec::new(),
+                announce,
+                allow_unverified_announce,
+            };
+            let runtime = tokio::runtime::Handle::current();
+            match seeds_file {
+                // 声明了 `seeds_file`：钉子只来自文件，加载失败直接向上返回，不回退到全部成员。
+                Some(path) => {
+                    let seeds = DiscoverySeeds::load(&path, node.trust.network, node.id())?;
+                    let wall = crate::service::runtime::wall()?;
+                    node.enable_discovery_with_seeds(seeds, config, &runtime, wall, now)?;
+                }
+                // 未声明 `seeds_file` 时沿用旧行为：每个受信成员都可能被当作种子。
+                None => {
+                    let seeds = node
+                        .trust
+                        .members
+                        .keys()
+                        .copied()
+                        .filter(|id| *id != node.id())
+                        .collect();
+                    node.enable_discovery(discovery::Config { seeds, ..config }, &runtime)?;
+                }
+            }
+        }
+        self.poll(node, now)
+    }
+
+    pub(super) fn poll(&mut self, node: &mut Node, now: u64) -> Result<()> {
+        if now < self.next_stun {
+            return Ok(());
+        }
+        self.next_stun = now.saturating_add(20_000);
+        for &(socket, server) in &self.stun {
+            node.begin_stun(socket, server, now)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn shutdown(node: &mut Node) -> Result<()> {
+    #[cfg(feature = "connectivity-dht")]
+    let discovery = node.disable_discovery();
+    #[cfg(not(feature = "connectivity-dht"))]
+    let discovery: Result<()> = Ok(());
+    #[cfg(feature = "connectivity-mapping")]
+    let mapping = node.disable_port_mapping();
+    #[cfg(not(feature = "connectivity-mapping"))]
+    let mapping: Result<()> = {
+        let _ = node;
+        Ok(())
+    };
+    #[cfg(feature = "connectivity-dht")]
+    let discovery = discovery.await;
+    #[cfg(feature = "connectivity-mapping")]
+    let mapping = mapping.await;
+    discovery.and(mapping)
+}
+
+pub(super) fn status(node: &mut Node, now: u64) -> Value {
+    #[cfg(feature = "connectivity-dht")]
+    let discovery = json!({"enabled":node.discovery_enabled(),
+        "cleanup_pending":node.discovery_cleanup_pending(), "local":node.discovery_local_addr()});
+    #[cfg(not(feature = "connectivity-dht"))]
+    let discovery = json!({"enabled":false,"feature_available":false});
+    #[cfg(feature = "connectivity-mapping")]
+    let mapping = node.port_mapping_observation().map(|fact| {
+        json!({
+            "socket":fact.socket,"local":fact.local,"external":fact.external,
+            "generation":fact.generation,"observed_at":fact.observed_ms,
+            "expires_at":fact.validation_deadline_ms,"public_reachability_proven":false,
+        })
+    });
+    #[cfg(not(feature = "connectivity-mapping"))]
+    let mapping: Option<Value> = None;
+    json!({"dht":discovery,"mapping":mapping,
+        "mapping_samples":node.mapping_summaries(now),
+        "punch":node.punch_status(now),
+        "punch_announcement_rejections":node.punch_announcement_rejections(),
+        "direct_probe_events":node.direct_probe_events().collect::<Vec<_>>(),
+        "stun":node.stun_observations(now).into_iter().map(|fact|json!({
+            "socket":fact.socket,"generation":fact.generation,"local":fact.local_addr,"server":fact.server,
+            "external":fact.external_addr,"observed_at":fact.observed_at,"expires_at":fact.expires_at,
+        })).collect::<Vec<_>>()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn defaults_are_off_and_config_is_bounded() {
+        assert!(Config::parse(None).unwrap().stun.is_empty());
+        for value in [
+            json!(null),
+            json!({"unknown":true}),
+            json!({"stun":null}),
+            json!({"stun":[{"socket":0,"server":"not-an-address"}]}),
+            json!({"stun":[{"socket":-1,"server":"127.0.0.1:3478"}]}),
+            json!({"stun":[{"socket":0,"server":"127.0.0.1:3478","extra":true}]}),
+            json!({"stun":vec![json!({"socket":0,"server":"127.0.0.1:3478"});9]}),
+        ] {
+            assert!(Config::parse(Some(&value)).is_err(), "{value}");
+        }
+        let value = json!({"stun":[{"socket":0,"server":"127.0.0.1:3478"}]});
+        assert_eq!(Config::parse(Some(&value)).unwrap().stun.len(), 1);
+    }
+
+    #[test]
+    fn configured_stun_refreshes_only_on_the_existing_mesh_socket() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let value =
+            json!({"stun":[{"socket":0,"server":server.local_addr().unwrap().to_string()}]});
+        let mut config = Config::parse(Some(&value)).unwrap();
+        let mut lab = crate::autonomy::tests::Lab::new(1);
+        let node = &mut lab.nodes[0];
+        let local = node.addresses().unwrap()[0];
+        config.start(node, 0).unwrap();
+        let mut bytes = [0; 128];
+        assert_eq!(server.recv_from(&mut bytes).unwrap().1, local);
+        config.poll(node, 19_999).unwrap();
+        assert_eq!(node.stats.stun_requests, 1);
+        assert!(server.recv_from(&mut bytes).is_err());
+        node.poll(1020, 20_000).unwrap();
+        config.poll(node, 20_000).unwrap();
+        assert_eq!(server.recv_from(&mut bytes).unwrap().1, local);
+        assert_eq!(node.stats.stun_requests, 2);
+        assert_eq!(node.resources().paths, 0);
+        assert_eq!(node.session_count(), 0);
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn mapping_config_pins_the_existing_gateway_binding() {
+        let value = json!({"mapping":{"local_addr":"192.168.1.2","gateway_addr":"192.168.1.1","interface":"eth0"}});
+        let config = Config::parse(Some(&value)).unwrap();
+        assert_eq!(config.mapping.unwrap().interface, "eth0");
+        let mut invalid = value;
+        invalid["mapping"]["local_addr"] = json!("0.0.0.0");
+        assert!(Config::parse(Some(&invalid)).is_err());
+    }
+
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
+    fn dht_requires_an_explicit_protected_secret_and_literal_routers() {
+        let value = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","bootstrap":["127.0.0.1:6881"]}});
+        let config = Config::parse(Some(&value)).unwrap();
+        assert!(!config.dht.unwrap().announce);
+        let mut invalid = value.clone();
+        invalid["dht"]["secret_file"] = json!("relative-record");
+        assert!(Config::parse(Some(&invalid)).is_err());
+        let mut invalid = value;
+        invalid["dht"]["bootstrap"] = json!(["example.invalid:6881"]);
+        assert!(Config::parse(Some(&invalid)).is_err());
+        // 可选 seeds_file：绝对路径接受，相对路径拒绝（与 secret_file 同规则）。
+        let mut with_seeds = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","seeds_file":"/tmp/bee-discovery-test-seeds","bootstrap":["127.0.0.1:6881"]}});
+        let parsed = Config::parse(Some(&with_seeds)).unwrap().dht.unwrap();
+        assert_eq!(
+            parsed.seeds_file.as_deref(),
+            Some(std::path::Path::new("/tmp/bee-discovery-test-seeds"))
+        );
+        with_seeds["dht"]["seeds_file"] = json!("relative-seeds");
+        assert!(Config::parse(Some(&with_seeds)).is_err());
+    }
+
+    #[cfg(not(feature = "connectivity-mapping"))]
+    #[test]
+    fn unavailable_mapping_is_not_silently_ignored() {
+        assert!(matches!(
+            Config::parse(Some(&json!({"mapping":{}}))),
+            Err(Error::Invalid("CONNECTIVITY_MAPPING_FEATURE_DISABLED"))
+        ));
+    }
+
+    #[cfg(not(feature = "connectivity-dht"))]
+    #[test]
+    fn unavailable_dht_is_not_silently_ignored() {
+        assert!(matches!(
+            Config::parse(Some(&json!({"dht":{}}))),
+            Err(Error::Invalid("CONNECTIVITY_DHT_FEATURE_DISABLED"))
+        ));
+    }
+
+    // 声明了 `seeds_file` 后，缺失或损坏的文件必须直接失败，不得回退到全部受信成员。
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
+    fn a_declared_seed_file_never_falls_back_to_all_members() {
+        use crate::connectivity::{DiscoverySecret, DiscoverySeeds};
+        use std::os::unix::fs::PermissionsExt;
+        // 断言失败也要清干净，所以目录跟着作用域走。
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let network = lab.nodes[0].trust.network;
+        let owner = lab.nodes[0].id();
+        let dir = std::env::temp_dir().join(format!(
+            "bee-dht-seeds-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(bee_core::random().unwrap())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let scratch = Dir(dir);
+        let dir = &scratch.0;
+        let secret = dir.join("secret");
+        // `Config::start` 先加载 secret：这里必须是真实可加载的 MDS1 记录，否则失败原因不是 seeds。
+        drop(DiscoverySecret::create(&secret, network).unwrap());
+        drop(DiscoverySecret::load(&secret, network).unwrap());
+        // 同一台主机上的一份合法票据文件，说明下面的负例失败于文件本身而不是平台或 secret。
+        let seeds = dir.join("seeds");
+        let ticket = lab.nodes[1].enrollment.as_ref().unwrap().own.clone();
+        drop(DiscoverySeeds::create(&seeds, network, owner, &[ticket]).unwrap());
+        drop(DiscoverySeeds::load(&seeds, network, owner).unwrap());
+        let config = |seeds_file: &std::path::Path| {
+            Config::parse(Some(&json!({"dht":{
+                "secret_file":secret.to_str().unwrap(),
+                "seeds_file":seeds_file.to_str().unwrap(),
+                "bootstrap":["127.0.0.1:6881"],
+            }})))
+            .unwrap()
+        };
+        // `start` 用 `Handle::current()` 取执行器；先进入共享执行器，负例才能走到 seeds 分支。
+        let runtime = crate::runtime::handle();
+        let _entered = runtime.enter();
+        // 缺文件：错误必须来自 seeds 的打开动作，而不是 secret 加载或回退后的成员选择。
+        let mut missing = config(&dir.join("absent"));
+        let error = missing.start(&mut lab.nodes[0], 0).unwrap_err();
+        assert!(
+            matches!(error, Error::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "{error}"
+        );
+        assert!(!lab.nodes[0].discovery_enabled());
+        // secret 明知仍然可加载，所以上面的 NotFound 只可能来自 seeds 阶段，而不是 secret 阶段。
+        assert!(secret.exists() && !dir.join("absent").exists());
+        drop(DiscoverySecret::load(&secret, network).unwrap());
+        // 内容无效：512 字节随机数据在任何 `count` 字节上都对不上合法长度，稳定报长度错误。
+        let corrupt = dir.join("corrupt");
+        std::fs::write(&corrupt, bee_core::random::<512>().unwrap()).unwrap();
+        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut broken = config(&corrupt);
+        let error = broken.start(&mut lab.nodes[0], 0).unwrap_err();
+        assert!(
+            matches!(error, Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH")),
+            "{error}"
+        );
+        assert!(!lab.nodes[0].discovery_enabled());
+    }
+}

@@ -1,11 +1,11 @@
 #![no_main]
 //! Controlled aggregate Manager state fuzz: READY DTOs only, no real I/O.
 use libfuzzer_sys::fuzz_target;
-use mesh_core::{
+use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId,
     transport::{NetScope, PUBLIC_DEPLOYMENT_ALLOWED, TransportKind},
 };
-use mesh_path::manager::{
+use bee_path::manager::{
     AGGREGATE_LEAD_US, AggregateConfig, FlowKey, Manager, ReadyPath, ScheduleMode,
 };
 use std::io::ErrorKind;

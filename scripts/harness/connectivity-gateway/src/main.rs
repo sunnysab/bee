@@ -8,7 +8,7 @@
 //! answers remain `unknown`. `owned-node` additionally drives real authenticated DATA in a
 //! private three-namespace WAN fixture, without promoting mapping observations to Verified.
 //! `preferred-node` only controls local bind/enable stages while the SDK renews on its real timer.
-use mesh_core::{
+use bee_core::{
     identity::{Identity, Trust, node_id},
     transport::NetScope,
 };
@@ -217,7 +217,7 @@ async fn wait_seen(
     started: Instant,
     bound: Duration,
     after_observed_ms: Option<u64>,
-) -> Result<Option<Seen>, mesh_core::Error> {
+) -> Result<Option<Seen>, bee_core::Error> {
     let since = Instant::now();
     loop {
         let elapsed = started.elapsed();
@@ -248,7 +248,7 @@ async fn wait_withdrawal(
     started: Instant,
     first: &Seen,
     bound: Duration,
-) -> Result<(bool, Option<Seen>), mesh_core::Error> {
+) -> Result<(bool, Option<Seen>), bee_core::Error> {
     let since = Instant::now();
     let mut sampled = false;
     loop {
@@ -591,12 +591,12 @@ fn owned_peer_address(role: &str, peer: &str, address: SocketAddrV4) -> bool {
 /// Public ephemeral lab identities arrive over the driver's pipes, never a credential file.
 struct OwnedPeer {
     name: String,
-    id: mesh_core::NodeId,
+    id: bee_core::NodeId,
     address: SocketAddrV4,
     initiate: bool,
     neighbor_started: bool,
     session_started: bool,
-    path: Option<mesh_core::PathId>,
+    path: Option<bee_core::PathId>,
 }
 
 fn owned_packet(role: &str, sequence: u64) -> Vec<u8> {
@@ -1007,7 +1007,7 @@ mod tests {
             );
         }
         let first = owned_packet("witness", 1);
-        mesh_core::session::validate_ip(&first).unwrap();
+        bee_core::session::validate_ip(&first).unwrap();
         assert_eq!(&first[20..], b"owned-wan:witness:1");
         assert_ne!(first, owned_packet("witness", 2));
     }

@@ -287,4 +287,4 @@ HTTP 用 TCP，按 UDP 路径的同等强度：
 | `namespace_cookie`、`socket_cookie`、`check_socket_namespace_fd` | `src/native.rs` |
 | Observation 与发布门槛（不改） | `src/connectivity/mapping.rs` |
 
-`crates/mesh-core/src/native.rs` 与 `crates/mesh-core/src/native/mapping.rs` 不改。
+`crates/bee-core/src/native.rs` 与 `crates/bee-core/src/native/mapping.rs` 不改。

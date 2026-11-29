@@ -1,8 +1,8 @@
 #![no_main]
 //! Payload parsing and signed-envelope parsing have independent entry points.
 use libfuzzer_sys::fuzz_target;
-use mesh_core::control::{Envelope, Payload};
-use mesh_core::identity::Trust;
+use bee_core::control::{Envelope, Payload};
+use bee_core::identity::Trust;
 
 fuzz_target!(|data: &[u8]| {
     let code = data.first().copied().unwrap_or(0);
