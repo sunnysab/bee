@@ -252,8 +252,8 @@ impl Manager {
         self.mode
     }
 
-    /// Mode changes retarget new selections only; existing bindings stay in place so
-    /// ordinary sticky flows survive a policy change.
+    /// Mode changes retarget new selections while preserving ordinary sticky flows;
+    /// leaving `Aggregate` retires its owner binding, virtual timing, and session latch.
     pub fn set_mode(&mut self, mode: ScheduleMode) -> Result<()> {
         self.check_native()?;
         if self.mode == mode {
@@ -262,7 +262,11 @@ impl Manager {
         if mode == ScheduleMode::Aggregate && self.aggregate.is_none() {
             return Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"));
         }
-        // A mode change retires virtual timing; the Session latch follows its owner binding.
+        if self.mode == ScheduleMode::Aggregate
+            && let Some(config) = self.aggregate
+        {
+            self.flows.remove(&config.flow);
+        }
         self.aggregate_finish.clear();
         self.retire_aggregate();
         self.mode = mode;
@@ -2182,5 +2186,51 @@ mod tests {
         }
         assert!(sized.aggregate_queue(0).is_empty());
         assert_eq!(sized.aggregate_session, None);
+    }
+
+    #[test]
+    fn leaving_aggregate_mode_retires_owner_and_latch_while_preserving_other_sessions() {
+        for next_mode in [ScheduleMode::Failover, ScheduleMode::FlowBalance] {
+            let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+            ready_pair(&mut m, 10_000);
+            let other_peer = [9; 32];
+            let other_epoch = [9; 16];
+            let other_path = [99; 16];
+            m.ready(
+                ReadyPath {
+                    path: other_path,
+                    peer: other_peer,
+                    epoch: other_epoch,
+                    network: NET,
+                    transport: 99,
+                    kind: TransportKind::Udp4,
+                    next_hop: other_peer,
+                    validated_at: 0,
+                    expires_at: 10_000,
+                    rtt_us: Some(5_000),
+                    loss_ppm: Some(0),
+                },
+                0,
+            )
+            .unwrap();
+            let sticky_other = flow(8888);
+            let selected_other = m.select(other_peer, sticky_other, other_epoch, 0).unwrap();
+            assert_eq!(selected_other.path, other_path);
+
+            assert!(m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).is_ok());
+            assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
+
+            m.set_mode(next_mode).unwrap();
+            assert_eq!(m.aggregate_session, None);
+            assert!(m.aggregate_queue(0).is_empty());
+
+            // Both the former aggregate flow and sibling flows on the session must select cleanly.
+            assert!(m.select(PEER, agg_flow(), EPOCH, 1).is_ok());
+            assert!(m.select(PEER, flow(1234), EPOCH, 1).is_ok());
+            // Unrelated ordinary sticky bindings remain intact across the mode transition.
+            let kept = m.select(other_peer, sticky_other, other_epoch, 1).unwrap();
+            assert_eq!(kept.path, other_path);
+            assert_eq!(kept.reason, REASON_STICKY);
+        }
     }
 }
