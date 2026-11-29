@@ -452,7 +452,8 @@ fn idle_disconnect_and_reconnect_leave_no_queued_frame_on_the_next_stream() {
     assert!(nodes[0].neighbor_epoch(r).is_some());
 
     // The stream idle deadline is a monotonic decision: it tears the mapping down.
-    nodes[0].poll(WALL, 20_000).unwrap();
+    let expired = crate::stream::IDLE_MS + 100;
+    nodes[0].poll(WALL, expired).unwrap();
     assert_eq!(nodes[0].resources().tcp_connections, 0);
     assert!(nodes[0].stats.tcp_disconnects > 0);
     assert!(nodes[0].neighbor_epoch(r).is_none());
@@ -461,7 +462,7 @@ fn idle_disconnect_and_reconnect_leave_no_queued_frame_on_the_next_stream() {
     assert_eq!(nodes[0].session_count(), 1);
 
     // Reconnect with fresh streams that are not already past their own idle deadline.
-    replace(&mut nodes, 1, 0, 20_900);
+    replace(&mut nodes, 1, 0, expired + 900);
     assert_eq!(nodes[0].resources().tcp_connections, 1);
     assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
     assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
@@ -472,13 +473,13 @@ fn idle_disconnect_and_reconnect_leave_no_queued_frame_on_the_next_stream() {
             .all(|cached| cached.output.iter().all(|packet| packet.next != r))
     );
 
-    nodes[0].begin_neighbor(r, WALL, 21_000).unwrap();
-    settle(&mut nodes, 21_000);
+    nodes[0].begin_neighbor(r, WALL, expired + 1_000).unwrap();
+    settle(&mut nodes, expired + 1_000);
     assert!(nodes[0].neighbor_epoch(r).is_some());
-    let restored = path(&mut nodes, &[0, 1, 2], 21_000).unwrap();
+    let restored = path(&mut nodes, &[0, 1, 2], expired + 1_000).unwrap();
     assert_eq!(
         nodes[0]
-            .path_transport(restored, false, 21_000)
+            .path_transport(restored, false, expired + 1_000)
             .unwrap()
             .kind,
         TransportKind::Tcp6

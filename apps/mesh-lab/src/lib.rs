@@ -105,6 +105,8 @@ pub(crate) const MAX_BIND_ADDRESSES: usize = 2;
 pub(crate) const MAX_NEIGHBOR_ENDPOINTS: usize = 2;
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
+/// Longest scheduled interval between transport probes.
+const PROBE_INTERVAL_MS: u64 = 20_000;
 // Output credits cover control-plane work only, never established DATA.
 const NODE_CONTROL_OUTPUT_BYTES: u64 = 4 << 20;
 const PEER_CONTROL_OUTPUT_BYTES: u64 = 1 << 20;
@@ -5462,10 +5464,10 @@ impl Node {
         let probe_interval = if self.enrollment.is_some() {
             5000
         } else {
-            20_000
+            PROBE_INTERVAL_MS
         };
         #[cfg(not(target_os = "linux"))]
-        let probe_interval = 20_000;
+        let probe_interval = PROBE_INTERVAL_MS;
         if now.saturating_sub(self.last_probe) >= probe_interval {
             let result = self.probe_all(wall, now);
             #[cfg(target_os = "linux")]

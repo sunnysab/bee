@@ -12,12 +12,13 @@ pub const MAX_FRAME: usize = mesh_wire::DATA_FRAME_MAX;
 pub const MAX_CONTROL_FRAME: usize = mesh_wire::envelope::STREAM_MAX;
 const MIN_FRAME: usize = mesh_wire::MIN_LEN;
 pub const MAX_QUEUE: usize = 64;
-/// Whole queued wire bytes, including every two-byte prefix. Keeps the old 64 * 1474 bound.
+/// Whole queued wire bytes, including every two-byte prefix.
 pub const MAX_QUEUE_BYTES: usize = 120 * 1024;
 /// Guest DATA leaves eight existing queue slots for signed control progress.
 pub(crate) const GUEST_DATA_QUEUE: usize = MAX_QUEUE - 8;
 const PARTIAL_MS: u64 = 5000;
-const IDLE_MS: u64 = 15000;
+/// Permit one missed probe interval plus scheduling/network grace before closing an idle stream.
+pub(crate) const IDLE_MS: u64 = 2 * crate::PROBE_INTERVAL_MS + 5_000;
 
 /// The carrier-specific liveness seam of one framed byte stream.
 ///
@@ -914,7 +915,8 @@ mod tests {
         );
         assert_eq!(blocked.queued_frames(), 64);
         assert!(blocked.retained_bytes() < 100_000);
-        assert!(blocked.poll(15000).is_err());
+        assert!(blocked.poll(crate::PROBE_INTERVAL_MS + 5_000).is_ok());
+        assert!(blocked.poll(IDLE_MS).is_err());
     }
     #[test]
     fn member_control_uses_the_stream_budget_while_data_and_guest_stay_bounded() {
