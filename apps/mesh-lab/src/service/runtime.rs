@@ -1424,6 +1424,8 @@ async fn serve_config(
                 }
                 readiness.finish()
                 }) => { ready?; None },
+                // 每批都有固定的工作量上限；就绪的业务 I/O 优先，未就绪时直接推进测速。
+                _ = tokio::task::yield_now(), if node.bench.sending() => None,
                 _ = tokio::time::sleep(delay) => None,
             };
             if next_command.is_some() { queued_command = next_command; }
