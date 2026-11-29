@@ -1,7 +1,7 @@
 //! Signed Guest-only CONTROL over a bounded reliable carrier, never member admission.
 use crate::{
     Error, NetworkId, NodeId, PathId, Result,
-    control::Envelope,
+    control::{Envelope, FUTURE_ISSUE_SKEW_SECS},
     identity::{Identity, node_id},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -120,7 +120,7 @@ pub fn decode(
     }
     if parsed.sequence == 0
         || parsed.expires <= wall
-        || parsed.issued > wall.saturating_add(300)
+        || parsed.issued > wall.saturating_add(FUTURE_ISSUE_SKEW_SECS)
         || parsed.expires <= parsed.issued
         || parsed.expires - parsed.issued > 300
     {

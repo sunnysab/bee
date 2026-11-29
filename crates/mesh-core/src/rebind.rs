@@ -73,6 +73,13 @@ pub struct Pending {
     pub attempts: u8,
 }
 
+impl Pending {
+    /// The pending record stops being usable at the earlier of its two local deadlines.
+    pub fn usable_until(&self) -> u64 {
+        self.candidate.expires_at.min(self.challenge.expires_at)
+    }
+}
+
 /// Current validated selection for one peer on one local socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Current {
@@ -116,6 +123,26 @@ struct Entry {
     received_bytes: u64,
     sent_bytes: u64,
     attempts: u8,
+}
+
+impl Entry {
+    /// Pending usability ends at the earlier of the candidate and challenge deadlines.
+    fn usable_until(&self) -> u64 {
+        self.candidate.expires_at.min(self.challenge.expires_at)
+    }
+}
+
+/// Classifies an expired pending record while preserving the caller-visible reason. The
+/// classification is only reached after the earlier of the two deadlines has passed.
+fn deadline_error(entry: &Entry, now: u64) -> Option<Error> {
+    if now < entry.usable_until() {
+        return None;
+    }
+    if now >= entry.candidate.expires_at {
+        Some(Error::Invalid("REBIND_EXPIRED"))
+    } else {
+        Some(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+    }
 }
 
 /// One committed local socket. Bounded by `max_peers * 2`, i.e. one IPv4 and one IPv6 socket per
@@ -247,11 +274,13 @@ impl Rebindings {
         {
             return Err(Error::Invalid("BAD_REBIND_CONTEXT"));
         }
-        // Local-only boundary checks: a zero candidate id, a zero port or a tuple whose address
-        // family contradicts the declared transport kind is never a valid local record.
+        // Local-only boundary checks: a zero candidate id, a zero port, a non-UDP transport or a
+        // tuple whose address family contradicts the declared transport kind is never a valid
+        // local record. Udp4/Udp6 are required even in lab mode.
         if challenge.candidate_id == 0
             || challenge.local_addr.port() == 0
             || challenge.remote_addr.port() == 0
+            || !is_udp(obs.kind)
             || challenge.local_addr.is_ipv4() != matches!(obs.kind, TransportKind::Udp4)
             || challenge.remote_addr.is_ipv4() != matches!(obs.kind, TransportKind::Udp4)
         {
@@ -275,6 +304,13 @@ impl Rebindings {
             scope: obs.scope,
         };
         check_permission(self.native.as_ref(), &candidate)?;
+        if let Some(error) = self
+            .candidates
+            .get(&challenge.transport)
+            .and_then(|entry| deadline_error(entry, now))
+        {
+            return Err(error);
+        }
         // Reaping first keeps capacity checks on live records and bounds the ancillary table.
         self.expire(now);
         let key = (challenge.network, challenge.peer);
@@ -365,6 +401,10 @@ impl Rebindings {
     /// Read-only bounded tuple lookup so the Node can map a repeated DATA tuple back to its
     /// original transport id and token without building a second index. Repeated observations
     /// still never reset the deadline, token or spent credit.
+    ///
+    /// This signature stays compatible with existing applications and therefore has no clock:
+    /// use `usable_until` on the result or `by_tuple_at` to exclude expired records. The record
+    /// still disappears from here once `expire` reaps it.
     pub fn by_tuple(
         &self,
         network: NetworkId,
@@ -373,18 +413,44 @@ impl Rebindings {
         local_addr: SocketAddr,
         remote_addr: SocketAddr,
     ) -> Option<Pending> {
-        self.candidates
-            .values()
-            .find(|entry| {
-                let candidate = &entry.candidate;
-                candidate.network == network
-                    && candidate.peer == peer
-                    && candidate.socket == socket
-                    && candidate.local_addr == local_addr
-                    && candidate.remote_addr == remote_addr
-            })
+        self.entry_by_tuple(network, peer, socket, local_addr, remote_addr)
             .filter(|entry| check_permission(self.native.as_ref(), &entry.candidate).is_ok())
             .map(|entry| self.snapshot(entry))
+    }
+
+    /// Time-aware tuple lookup. Unlike the compatibility `by_tuple`, it refuses a record whose
+    /// earlier candidate/challenge deadline has already passed, even before `expire` reaps it.
+    pub fn by_tuple_at(
+        &self,
+        network: NetworkId,
+        peer: NeighborId,
+        socket: u32,
+        local_addr: SocketAddr,
+        remote_addr: SocketAddr,
+        now: u64,
+    ) -> Option<Pending> {
+        self.entry_by_tuple(network, peer, socket, local_addr, remote_addr)
+            .filter(|entry| now < entry.usable_until())
+            .filter(|entry| check_permission(self.native.as_ref(), &entry.candidate).is_ok())
+            .map(|entry| self.snapshot(entry))
+    }
+
+    fn entry_by_tuple(
+        &self,
+        network: NetworkId,
+        peer: NeighborId,
+        socket: u32,
+        local_addr: SocketAddr,
+        remote_addr: SocketAddr,
+    ) -> Option<&Entry> {
+        self.candidates.values().find(|entry| {
+            let candidate = &entry.candidate;
+            candidate.network == network
+                && candidate.peer == peer
+                && candidate.socket == socket
+                && candidate.local_addr == local_addr
+                && candidate.remote_addr == remote_addr
+        })
     }
 
     /// Validated selection of one peer on one local socket.
@@ -452,14 +518,11 @@ impl Rebindings {
         let cooldown = seat.is_some_and(|seat| seat.active && now < seat.cooldown_until);
         let max_probes = self.config.max_probes;
         let entry = self.candidates.get_mut(&transport).ok_or_else(unknown)?;
-        if now >= entry.candidate.expires_at {
-            return Err(Error::Invalid("REBIND_EXPIRED"));
+        if let Some(error) = deadline_error(entry, now) {
+            return Err(error);
         }
         if cooldown {
             return Err(Error::Invalid("REBIND_COOLDOWN"));
-        }
-        if now >= entry.challenge.expires_at {
-            return Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"));
         }
         if entry.attempts >= max_probes {
             return Err(Error::Invalid("REBIND_PROBE_LIMIT"));
@@ -531,7 +594,8 @@ impl Rebindings {
         })
     }
 
-    /// Drops expired candidates and idle socket records. A selection, its cooldown, its Hop epoch
+    /// Drops candidates once either their candidate or challenge deadline has passed, and idle
+    /// socket records. A selection, its cooldown, its Hop epoch
     /// and its generation watermark outlive the pending record, so the caller keeps serving the
     /// Active transport and a replayed ACK stays dead. Selections are never evicted: they are
     /// bounded by `max_seats()` and refuse new sockets instead of forgetting a watermark.
@@ -539,7 +603,7 @@ impl Rebindings {
         let before = self.candidates.len();
         self.reap_unpermitted();
         self.candidates
-            .retain(|_, entry| now < entry.candidate.expires_at);
+            .retain(|_, entry| now < entry.usable_until());
         let removed = before - self.candidates.len();
         // Keep only the ancillary records that still carry state worth remembering.
         let live: BTreeSet<PeerKey> = self
@@ -626,11 +690,8 @@ impl Rebindings {
         if entry.attempts == 0 {
             return Err(Error::Invalid("REBIND_NO_CHALLENGE"));
         }
-        if now >= entry.candidate.expires_at {
-            return Err(Error::Invalid("REBIND_EXPIRED"));
-        }
-        if now >= entry.challenge.expires_at {
-            return Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"));
+        if let Some(error) = deadline_error(entry, now) {
+            return Err(error);
         }
         // Generations are compared per local socket, so the IPv4 and IPv6 sockets of one peer can
         // each commit the same generation once while a repeat on either socket is already stale.
@@ -667,10 +728,7 @@ fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Res
         permit.check()?;
         if candidate.scope != NetScope::ControlledPublic
             || permit.network_id() != candidate.network
-            || !matches!(
-                candidate.transport,
-                TransportKind::Udp4 | TransportKind::Udp6
-            )
+            || !is_udp(candidate.transport)
         {
             return Err(Error::Invalid("REBIND_NATIVE_CONTEXT"));
         }
@@ -685,6 +743,10 @@ fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Res
         }
     } else {
         candidate.scope.ensure_lab()?;
+        // Lab mode still only ever uses UDP: TCP has no path-challenge transport here.
+        if !is_udp(candidate.transport) {
+            return Err(Error::Invalid("BAD_REBIND_TUPLE"));
+        }
         if !candidate.scope.permits_address(candidate.local_addr.ip())
             || !candidate.scope.permits_address(candidate.remote_addr.ip())
         {
@@ -692,6 +754,10 @@ fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Res
         }
         Ok(())
     }
+}
+
+fn is_udp(kind: TransportKind) -> bool {
+    matches!(kind, TransportKind::Udp4 | TransportKind::Udp6)
 }
 
 fn unknown() -> Error {
@@ -1115,17 +1181,18 @@ mod tests {
             Config::default().candidate_ttl_ms
         );
         assert_eq!(pending.state, PathState::Challenged);
-        // A later observation does not move the candidate deadline.
-        r.observe(obs(c, 100), 20_000).unwrap();
+        // A repeat before the earlier deadline does not move either deadline or reset credit.
+        r.observe(obs(c, 100), 4_999).unwrap();
         let pending = r.pending(id).unwrap();
-        assert_eq!(
-            pending.candidate.expires_at,
-            Config::default().candidate_ttl_ms
-        );
+        assert_eq!(pending.usable_until(), Config::default().challenge_ttl_ms);
         assert_eq!(pending.attempts, 2);
         assert!(matches!(
-            r.reserve_probe(id, 1, 30_000),
-            Err(Error::Invalid("REBIND_EXPIRED"))
+            r.observe(obs(c, 100), 5_000),
+            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+        ));
+        assert!(matches!(
+            r.reserve_probe(id, 1, 5_000),
+            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
         ));
     }
 
@@ -1225,8 +1292,9 @@ mod tests {
             r.commit(&c, 5_000),
             Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
         ));
-        assert_eq!(r.expire(5_000), 0);
-        assert_eq!(r.expire(30_000), 1);
+        // Pending usability ends at the challenge deadline, not the longer candidate deadline.
+        assert_eq!(r.expire(5_000), 1);
+        assert_eq!(r.expire(30_000), 0);
         assert!(matches!(
             r.pending(c.transport),
             Err(Error::Invalid("UNKNOWN_CANDIDATE"))
@@ -1235,6 +1303,60 @@ mod tests {
             r.commit(&c, 30_000),
             Err(Error::Invalid("UNKNOWN_CANDIDATE"))
         ));
+    }
+
+    #[test]
+    fn pending_is_unusable_after_the_earlier_deadline() {
+        let mut c = challenge(1, 0x22);
+        // The caller's earlier challenge deadline wins over the local candidate TTL.
+        c.expires_at = 1_234;
+        let mut r = ready(c, 1_000);
+        r.reserve_probe(c.transport, 10, 0).unwrap();
+        let pending = r.pending(c.transport).unwrap();
+        assert_eq!(pending.usable_until(), 1_234);
+        assert_eq!(pending.challenge.expires_at, 1_234);
+        assert_eq!(
+            pending.candidate.expires_at,
+            Config::default().candidate_ttl_ms
+        );
+        // Every time-aware entry point agrees before the reaper runs.
+        assert!(matches!(
+            r.reserve_probe(c.transport, 10, 1_234),
+            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+        ));
+        assert!(matches!(
+            r.validate(&c, 1_234),
+            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+        ));
+        assert!(matches!(
+            r.commit(&c, 1_234),
+            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+        ));
+        assert!(
+            r.by_tuple_at(
+                c.network,
+                c.peer,
+                c.socket,
+                c.local_addr,
+                c.remote_addr,
+                1_234,
+            )
+            .is_none()
+        );
+        // The compatibility lookup has no clock and still returns the stored record.
+        assert!(
+            r.by_tuple(c.network, c.peer, c.socket, c.local_addr, c.remote_addr,)
+                .is_some()
+        );
+        assert_eq!(r.expire(1_234), 1);
+        assert!(
+            r.by_tuple(c.network, c.peer, c.socket, c.local_addr, c.remote_addr,)
+                .is_none()
+        );
+        // A fresh observation after the deadline is admitted again, with a fresh budget.
+        let mut fresh = c;
+        fresh.expires_at = 10_000;
+        assert!(!r.observe(obs(fresh, 1_000), 1_234).unwrap().existing);
     }
 
     #[test]
@@ -1798,6 +1920,31 @@ mod tests {
             r.observe(mismatch, 0),
             Err(Error::Invalid("BAD_REBIND_TUPLE"))
         ));
+        // Lab mode explicitly requires a UDP transport, even with matching address families.
+        for kind in [TransportKind::Tcp4, TransportKind::Tcp6] {
+            let mut tcp = obs(c, 100);
+            tcp.kind = kind;
+            assert!(matches!(
+                r.observe(tcp, 0),
+                Err(Error::Invalid("BAD_REBIND_TUPLE"))
+            ));
+        }
+        let observation = obs(c, 100);
+        let stored = {
+            r.observe(observation, 0).unwrap();
+            r.pending(observation.challenge.transport)
+                .unwrap()
+                .candidate
+        };
+        for kind in [TransportKind::Tcp4, TransportKind::Tcp6] {
+            let mut tcp = stored;
+            tcp.transport = kind;
+            assert!(matches!(
+                check_permission(None, &tcp),
+                Err(Error::Invalid("BAD_REBIND_TUPLE"))
+            ));
+        }
+        r.candidates.clear();
         let (v6, mut v6_obs) = challenge_v6(1, 0x22, 2);
         v6_obs.kind = TransportKind::Udp4;
         assert!(matches!(

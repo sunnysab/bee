@@ -8,6 +8,8 @@ pub use mesh_wire::control::{Candidate, IngressMode, MAX_HOPS, Payload, Request,
 pub use mesh_wire::envelope::{BODY_MIN, HEADER_LEN as HEADER, STREAM_MAX, UDP_MAX};
 use mesh_wire::envelope::{CONTROL_OVERHEAD, SignedFrame};
 pub const MAX_CACHE: usize = 4096;
+/// Maximum number of seconds a signed CONTROL issue time may be ahead of local wall time.
+pub const FUTURE_ISSUE_SKEW_SECS: u64 = 300;
 
 #[derive(Clone, Debug)]
 pub struct Envelope {
@@ -278,7 +280,7 @@ impl Envelope {
         }
         if parsed.sequence == 0
             || parsed.expires <= now
-            || parsed.issued > now.saturating_add(300)
+            || parsed.issued > now.saturating_add(FUTURE_ISSUE_SKEW_SECS)
             || parsed.expires <= parsed.issued
             || parsed.expires - parsed.issued > 300
         {

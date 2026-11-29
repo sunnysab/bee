@@ -1,4 +1,5 @@
 //! Noise authentication and per-Epoch end-to-end DATA state.
+use crate::control::FUTURE_ISSUE_SKEW_SECS;
 use crate::fragment::AuthenticatedFragment;
 use crate::identity::{Identity, NOISE, Trust};
 use crate::replay::Replay;
@@ -149,7 +150,7 @@ impl Handshake {
             noise,
             certificate: local.certificate(
                 trust.network,
-                now.saturating_sub(1),
+                now.saturating_sub(FUTURE_ISSUE_SKEW_SECS),
                 now.saturating_add(7200),
             ),
             network: trust.network,
@@ -679,6 +680,30 @@ pub(crate) mod tests {
         assert!(b.decrypt(&old).is_ok());
     }
     #[test]
+    fn noise_handshake_accepts_the_control_clock_skew_boundary() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(a.public(), true, true);
+        trust.add(b.public(), true, true);
+        for offset in [FUTURE_ISSUE_SKEW_SECS, FUTURE_ISSUE_SKEW_SECS + 1] {
+            let now = 1000;
+            let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], now).unwrap();
+            let mut r = Handshake::new(&b, &trust, a.id(), false, [7; 16], now + offset).unwrap();
+            r.read(&i.write().unwrap(), &trust, now + offset).unwrap();
+            let step = r.write().unwrap();
+            assert_eq!(
+                i.read(&step, &trust, now).is_ok(),
+                offset == FUTURE_ISSUE_SKEW_SECS
+            );
+            if offset == FUTURE_ISSUE_SKEW_SECS {
+                r.read(&i.write().unwrap(), &trust, now + offset).unwrap();
+                assert_eq!(i.finish(0).unwrap().epoch, r.finish(0).unwrap().epoch);
+            }
+        }
+    }
+
+    #[test]
     fn fixed_crypto_vector() {
         fn bytes(s: &str) -> [u8; 32] {
             let mut out = [0; 32];
@@ -730,23 +755,23 @@ pub(crate) mod tests {
         assert_eq!(i.noise.get_handshake_hash(), r.noise.get_handshake_hash());
         assert_eq!(
             hex(i.noise.get_handshake_hash()),
-            "daeb9ab1c04f049ae8f308d031a248e01b73cef4ee5155640f148b6b3f3f28a8"
+            "74d170ad1b162af5ba0866ba09e0d16c9b9a0a3b5c42c96168d7344b606b8fb7"
         );
         let i = i.finish(0).unwrap();
         let mut r = r.finish(0).unwrap();
-        assert_eq!(hex(&i.epoch), "47446c13ea0c211187e7b708513f0b04");
+        assert_eq!(hex(&i.epoch), "8ec7d95479311d37348ce0c9b58ab3e9");
         assert_eq!(
             hex(&one),
             "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22"
         );
         assert_eq!(
             hex(&i.send_aad),
-            "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b0047446c13ea0c211187e7b708513f0b04"
+            "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b008ec7d95479311d37348ce0c9b58ab3e9"
         );
         let encrypted = i.encrypt(&ip(), 100, 8, 0).unwrap();
         assert_eq!(
             hex(&encrypted),
-            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f777846c2afa25c5fee93c420f9c4c090090b"
+            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f7778e61201a96cb193b18141479a55958dfa"
         );
         assert_ne!(&i.epoch[..], &i.send[..16]);
         assert_eq!(r.decrypt(&encrypted).unwrap(), ip());
