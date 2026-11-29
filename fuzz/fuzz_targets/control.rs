@@ -1,19 +1,15 @@
 #![no_main]
-//! Payload parsing and signed-envelope parsing have independent entry points.
-use libfuzzer_sys::fuzz_target;
+//! Arbitrary payloads and envelopes plus structured valid payloads from small seeds.
 use bee_core::control::{Envelope, Payload};
 use bee_core::identity::Trust;
+use libfuzzer_sys::fuzz_target;
+use std::sync::LazyLock;
 
-fuzz_target!(|data: &[u8]| {
-    let code = data.first().copied().unwrap_or(0);
-    let body = data.get(1..).unwrap_or(&[]);
-    if let Ok(payload) = Payload::decode(code, body) {
-        let reencoded = payload.encode().expect("decoded payload re-encodes");
-        assert_eq!(Payload::decode(code, &reencoded).unwrap(), payload);
-    }
+const SIGNED_ACK_V02: &[u8] = include_bytes!("../corpus/control/ack_signed_v02.bin");
+const WALL: u64 = 1_700_000_000;
 
-    // The public ACK-vector signer is a test-only allowlisted identity.
-    // The full signed seed reaches successful verification, not just early rejection.
+// Verify the committed ACK once, not on every arbitrary input. Its signer is test-only.
+static TRUST: LazyLock<Trust> = LazyLock::new(|| {
     let mut trust = Trust::new([0x11; 32]);
     trust.add(
         [
@@ -24,10 +20,56 @@ fuzz_target!(|data: &[u8]| {
         false,
         true,
     );
-    if Envelope::decode(data, &trust, 1_700_000_000).is_ok()
+    assert!(Envelope::decode(SIGNED_ACK_V02, &trust, WALL).is_ok());
+    trust
+});
+
+fn word(data: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes([
+        data.get(offset).copied().unwrap_or(0),
+        data.get(offset + 1).copied().unwrap_or(0),
+    ])
+}
+
+fn path(data: &[u8]) -> [u8; 16] {
+    let mut path = [0x5a; 16];
+    path[..2].copy_from_slice(&word(data, 0).to_be_bytes());
+    path
+}
+
+fn valid_payload(data: &[u8]) -> Payload {
+    match data.first().copied().unwrap_or(0) % 2 {
+        0 => Payload::Ack {
+            id: path(data),
+            stage: u8::from(word(data, 2) > 0),
+        },
+        _ => Payload::Ready {
+            path: path(data),
+            generation: u32::from(word(data, 2)) | 1,
+            lease: 5 + word(data, 4) % 596,
+            request_id: path(&data[1..]),
+        },
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let code = data.first().copied().unwrap_or(0);
+    let body = data.get(1..).unwrap_or(&[]);
+    if let Ok(payload) = Payload::decode(code, body) {
+        let reencoded = payload.encode().expect("decoded payload re-encodes");
+        assert_eq!(Payload::decode(code, &reencoded).unwrap(), payload);
+    }
+
+    let payload = valid_payload(data);
+    let encoded = payload.encode().expect("structured payload encodes");
+    let decoded = Payload::decode(payload.code(), &encoded).expect("structured payload decodes");
+    assert_eq!(decoded, payload);
+    assert_eq!(decoded.encode().unwrap(), encoded);
+
+    if Envelope::decode(data, &TRUST, WALL).is_ok()
         && let Ok(forwarded) = Envelope::forward(data)
     {
         assert_eq!(&forwarded[7..], &data[7..]);
-        Envelope::decode(&forwarded, &trust, 1_700_000_000).expect("only HopLimit changed");
+        Envelope::decode(&forwarded, &TRUST, WALL).expect("only HopLimit changed");
     }
 });
