@@ -187,8 +187,7 @@ impl Manager {
             self.weights.clear();
             self.flows.clear();
             self.cooling.clear();
-            self.aggregate_finish.clear();
-            self.aggregate_session = None;
+            self.clear_aggregate();
             return Err(error);
         }
         Ok(())
@@ -235,6 +234,10 @@ impl Manager {
             return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
         }
         self.paths.insert(view.path, view);
+        if aggregate_carrier(view.kind).is_none() {
+            self.aggregate_finish.remove(&view.path);
+            self.reconcile_aggregate(Some(now));
+        }
         Ok(())
     }
 
@@ -267,8 +270,7 @@ impl Manager {
         {
             self.flows.remove(&config.flow);
         }
-        self.aggregate_finish.clear();
-        self.retire_aggregate();
+        self.clear_aggregate();
         self.mode = mode;
         Ok(())
     }
@@ -304,8 +306,7 @@ impl Manager {
         if let Some(old) = self.aggregate {
             self.flows.remove(&old.flow);
         }
-        self.aggregate_finish.clear();
-        self.aggregate_session = None;
+        self.clear_aggregate();
         self.aggregate = Some(config);
         Ok(())
     }
@@ -374,12 +375,7 @@ impl Manager {
         if self.check_native().is_err() {
             return false;
         }
-        let removed = self.paths.remove(&path).is_some();
-        self.priorities.remove(&path);
-        self.weights.remove(&path);
-        self.aggregate_finish.remove(&path);
-        self.flows.retain(|_, binding| binding.path != path);
-        self.retire_aggregate();
+        let removed = self.remove_ready_path(path, Some(now));
         // An unknown ID adds no state; a known one keeps or refreshes its own deadline, so
         // no cooldown is ever skipped for capacity.
         if !removed && !self.cooling.contains_key(&path) {
@@ -399,12 +395,17 @@ impl Manager {
         if self.check_native().is_err() {
             return false;
         }
-        self.flows.retain(|_, binding| binding.path != path);
+        self.remove_ready_path(path, None)
+    }
+
+    fn remove_ready_path(&mut self, path: PathId, now: Option<u64>) -> bool {
+        let removed = self.paths.remove(&path).is_some();
         self.priorities.remove(&path);
         self.weights.remove(&path);
         self.aggregate_finish.remove(&path);
-        self.retire_aggregate();
-        self.paths.remove(&path).is_some()
+        self.reconcile_aggregate(now);
+        self.flows.retain(|_, binding| binding.path != path);
+        removed
     }
 
     /// Pick (or keep) one validated path for this inner flow.
@@ -420,20 +421,10 @@ impl Manager {
         if self.is_aggregate_flow(flow) {
             return Err(Error::Invalid("AGGREGATE_PACKET_SIZE_REQUIRED"));
         }
-        if self.aggregate_session == Some((peer, epoch))
-            && self.aggregate.is_some_and(|config| {
-                self.flows.get(&config.flow).is_some_and(|binding| {
-                    binding.until > now
-                        && self
-                            .paths
-                            .get(&binding.path)
-                            .is_some_and(|view| self.usable(view, binding.peer, binding.epoch, now))
-                })
-            })
-        {
+        self.reap(now);
+        if self.aggregate_session == Some((peer, epoch)) {
             return Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"));
         }
-        self.reap(now);
         if self.mode == ScheduleMode::FlowBalance {
             // A live flow keeps its path without a table-wide weighted scan.
             if let Some(binding) = self.sticky(flow, peer, epoch, now) {
@@ -488,30 +479,24 @@ impl Manager {
         let config = self
             .aggregate
             .ok_or(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))?;
+        self.reap(now);
         // Exclusivity is checked before any pacing advance or binding is written, so a
-        // rejected aggregate packet leaves both the shared Session and virtual time alone.
-        if self.aggregate_session.is_some_and(|session| {
-            session != (peer, epoch)
-                && self.flows.get(&flow).is_some_and(|binding| {
-                    binding.until > now
-                        && self
-                            .paths
-                            .get(&binding.path)
-                            .is_some_and(|view| self.usable(view, binding.peer, binding.epoch, now))
-                })
-        }) || self.flows.iter().any(|(key, binding)| {
-            binding.peer == peer
-                && binding.epoch == epoch
-                && *key != flow
-                && binding.until > now
-                && self
-                    .paths
-                    .get(&binding.path)
-                    .is_some_and(|view| self.usable(view, binding.peer, binding.epoch, now))
-        }) {
+        // rejected aggregate packet leaves the live Session and virtual time alone.
+        if self
+            .aggregate_session
+            .is_some_and(|session| session != (peer, epoch))
+            || self.flows.iter().any(|(key, binding)| {
+                binding.peer == peer
+                    && binding.epoch == epoch
+                    && *key != flow
+                    && self
+                        .paths
+                        .get(&binding.path)
+                        .is_some_and(|view| self.usable(view, peer, epoch, now))
+            })
+        {
             return Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"));
         }
-        self.reap(now);
         let now_us = u128::from(now).saturating_mul(1_000);
         let lead_us = now_us.saturating_add(u128::from(AGGREGATE_LEAD_US));
         let mut any_candidate = false;
@@ -520,11 +505,8 @@ impl Manager {
             if !self.usable(view, peer, epoch, now) {
                 continue;
             }
-            // Aggregate striping is only defined for UDP carriers, one family each.
-            let (family, outer_bytes) = match view.kind {
-                TransportKind::Udp4 => (0usize, 28u128),
-                TransportKind::Udp6 => (1usize, 48u128),
-                _ => continue,
+            let Some((family, outer_bytes)) = aggregate_carrier(view.kind) else {
+                continue;
             };
             any_candidate = true;
             let service = aggregate_service_us(
@@ -610,7 +592,6 @@ impl Manager {
                 return Err(Error::Invalid("FLOW_RESOURCE_LIMITED"));
             };
             self.flows.remove(&victim);
-            self.retire_aggregate();
         }
         // Keep the moment of the last move, so the next quality switch waits a cooldown.
         let since = self
@@ -750,16 +731,36 @@ impl Manager {
             && !self.cooling.contains_key(&view.path)
     }
 
-    /// Keep the aggregate latch exactly as long as its own binding. Called wherever a
-    /// binding can disappear (reap, invalidate, withdraw, LRU eviction) so virtual timing
-    /// and the Session latch never outlive the flow that owns them.
-    fn retire_aggregate(&mut self) {
-        if self
-            .aggregate
-            .is_some_and(|config| self.flows.contains_key(&config.flow))
-        {
+    /// The owner binding represents the aggregate Session lease, not just the
+    /// last path chosen by ETA. Keep it on a live member of that Session without
+    /// renewing the idle lease or disturbing the other members' virtual timing.
+    fn reconcile_aggregate(&mut self, now: Option<u64>) {
+        let Some(((peer, epoch), config)) = self.aggregate_session.zip(self.aggregate) else {
             return;
+        };
+        if let Some(binding) = self.flows.get_mut(&config.flow)
+            && now.is_none_or(|now| binding.until > now)
+        {
+            let live = |view: &ReadyPath| {
+                (view.peer, view.epoch) == (peer, epoch)
+                    && aggregate_carrier(view.kind).is_some()
+                    && !self.cooling.contains_key(&view.path)
+                    // `withdraw` has no clock; expiry is driven by timed operations.
+                    && now.is_none_or(|now| view.expires_at > now)
+            };
+            if self.paths.get(&binding.path).is_some_and(live) {
+                return;
+            }
+            if let Some(view) = self.paths.values().find(|view| live(view)) {
+                binding.path = view.path;
+                return;
+            }
         }
+        self.flows.remove(&config.flow);
+        self.clear_aggregate();
+    }
+
+    fn clear_aggregate(&mut self) {
         self.aggregate_finish.clear();
         self.aggregate_session = None;
     }
@@ -772,13 +773,22 @@ impl Manager {
         self.cooling.retain(|_, until| *until > now);
         self.aggregate_finish
             .retain(|path, _| self.paths.contains_key(path));
+        self.reconcile_aggregate(Some(now));
         let (paths, cooling) = (&self.paths, &self.cooling);
         self.flows.retain(|_, binding| {
             binding.until > now
                 && !cooling.contains_key(&binding.path)
                 && paths.contains_key(&binding.path)
         });
-        self.retire_aggregate();
+    }
+}
+
+/// Aggregate striping is only defined for UDP; the model is indexed by IP family.
+fn aggregate_carrier(kind: TransportKind) -> Option<(usize, u128)> {
+    match kind {
+        TransportKind::Udp4 => Some((0, 28)),
+        TransportKind::Udp6 => Some((1, 48)),
+        _ => None,
     }
 }
 
@@ -2035,6 +2045,85 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_keeps_session_and_pacing_when_last_selected_path_retires() {
+        #[derive(Debug)]
+        enum Retirement {
+            Invalidate,
+            Withdraw,
+            Expire,
+        }
+
+        for retirement in [
+            Retirement::Invalidate,
+            Retirement::Withdraw,
+            Retirement::Expire,
+        ] {
+            let mut m = aggregate_manager(aggregate_config([64_000, 64_000], [0, 0]));
+            let v4 = path_id(1);
+            let v6 = path_id(2);
+            let tcp = path_id(3);
+            let other_epoch = [4; 16];
+            let mut first = view(1, TransportKind::Udp4, 0);
+            if matches!(retirement, Retirement::Expire) {
+                first.expires_at = 1;
+            }
+            m.ready(first, 0).unwrap();
+            m.ready(view(2, TransportKind::Udp6, 0), 0).unwrap();
+            m.ready(view(3, TransportKind::Tcp4, 0), 0).unwrap();
+            m.ready(
+                ReadyPath {
+                    epoch: other_epoch,
+                    ..view(4, TransportKind::Udp4, 0)
+                },
+                0,
+            )
+            .unwrap();
+
+            for (bytes, expected) in [(40, v4), (1_000, v6), (1_000, v4)] {
+                let selected = m.select_packet(PEER, agg_flow(), EPOCH, bytes, 0).unwrap();
+                assert_eq!(selected.path, expected);
+            }
+            assert_eq!(m.bound_path(agg_flow()), Some(v4));
+            let v6_timing = m
+                .aggregate_queue(1)
+                .into_iter()
+                .find(|(id, _)| *id == v6)
+                .unwrap();
+            match retirement {
+                Retirement::Invalidate => assert!(m.invalidate(v4, 1)),
+                Retirement::Withdraw => assert!(m.withdraw(v4)),
+                Retirement::Expire => m.tick(1),
+            }
+            assert_eq!(m.aggregate_session, Some((PEER, EPOCH)), "{retirement:?}");
+            assert_eq!(m.bound_path(agg_flow()), Some(v6));
+            assert!(matches!(
+                m.select(PEER, flow(3000), EPOCH, 1),
+                Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            ));
+            assert!(matches!(
+                m.select_packet(PEER, agg_flow(), other_epoch, 40, 1),
+                Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            ));
+            assert!(matches!(
+                m.select_packet(PEER, agg_flow(), EPOCH, 40, 1),
+                Err(Error::Io(ref io)) if io.kind() == std::io::ErrorKind::WouldBlock
+            ));
+            assert_eq!(m.aggregate_queue(1), vec![v6_timing]);
+
+            // Neither a non-UDP view nor a UDP view from another epoch can keep the lease.
+            assert!(m.withdraw(v6));
+            assert_eq!(m.aggregate_session, None);
+            assert_eq!(m.bound_path(agg_flow()), None);
+            assert!(m.aggregate_queue(1).is_empty());
+            assert_eq!(m.select(PEER, flow(3000), EPOCH, 1).unwrap().path, tcp);
+            assert!(
+                m.select_packet(PEER, agg_flow(), other_epoch, 40, 1)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn aggregate_large_clock_does_not_saturate_and_release_pacing() {
         let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
         let now = u64::MAX / 2;
@@ -2078,10 +2167,14 @@ mod tests {
         ));
         assert_eq!(m.aggregate_queue(0), timing);
         assert_eq!(m.flow_count(), 1);
+        // Even a sibling that hasn't carried a packet yet can keep the Session alive.
+        assert!(m.invalidate(path_id(1), 0));
+        assert!(matches!(
+            m.select(PEER, flow(3000), EPOCH, 0),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
         // Losing every path drops the owner binding, so the latch and timing retire with it.
-        for path in [path_id(1), path_id(2)] {
-            m.invalidate(path, 0);
-        }
+        assert!(m.invalidate(path_id(2), 0));
         assert_eq!(m.flow_count(), 0);
         assert_eq!(m.aggregate_session, None);
         assert!(m.aggregate_queue(0).is_empty());
