@@ -1271,6 +1271,10 @@ async fn serve_config(
                     }
                 };
                 let CommandInput { bytes, reply } = input;
+                if reply.is_some() && let Some(response) = super::mgmt_api::dispatch(&bytes, &mut node, now) {
+                    reply_to(reply, Ok(response))?;
+                    continue;
+                }
                 let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
                 let op=text(&v,"op")?;match op {
                     "status"=>{
