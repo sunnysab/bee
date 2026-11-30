@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -408,6 +408,61 @@ fn pause_proxies(
     for exposure in exposures.values() {
         exposure.proxy.pause();
     }
+}
+
+/// What one DNS publication carries: at most one confirmed IPv4 and one confirmed IPv6 per
+/// node. The choice within each family is the minimum address, the same selection
+/// `ManagementView::address_for` makes for the data path.
+type DnsMember = (NodeId, Option<Ipv4Addr>, Option<Ipv6Addr>);
+
+/// The confirmed member set for the member-only zone. `address_view` is one coherent owner
+/// snapshot: readiness, availability and every entry's ownership were already checked, so a
+/// pending, unavailable or conflict-affected view is `None` and publishes no member names. One
+/// traversal then keeps the minimum address per node and family; there is no per-node rescan.
+fn dns_members(node: &Node) -> Vec<DnsMember> {
+    // The same active business view the data path forwards on: pending, unconfirmed or
+    // unavailable state has no member names to publish.
+    if !node.managed_business_ready() {
+        return Vec::new();
+    }
+    let Some(view) = node.address_view() else {
+        return Vec::new();
+    };
+    let mut members: std::collections::BTreeMap<NodeId, (Option<Ipv4Addr>, Option<Ipv6Addr>)> =
+        std::collections::BTreeMap::new();
+    for entry in view.entries {
+        let slot = members.entry(entry.node).or_default();
+        match entry.address {
+            IpAddr::V4(address) => {
+                slot.0 = Some(slot.0.map_or(address, |current| current.min(address)))
+            }
+            IpAddr::V6(address) => {
+                slot.1 = Some(slot.1.map_or(address, |current| current.min(address)))
+            }
+        }
+    }
+    members
+        .into_iter()
+        .filter(|(_, (ipv4, ipv6))| ipv4.is_some() || ipv6.is_some())
+        .map(|(id, (ipv4, ipv6))| (id, ipv4, ipv6))
+        .collect()
+}
+
+/// Republish only when the confirmed member set changed. This runs in the member loop right
+/// after the management view is published and again before the loop waits, so the responder
+/// never keeps a view the node has already withdrawn; the bounded refresh interval is not the
+/// revocation path.
+fn publish_dns(node: &Node, server: &super::dns::DnsServer, published: &mut Vec<DnsMember>) {
+    let members = dns_members(node);
+    if members == *published {
+        return;
+    }
+    server.update_zone(super::dns::member_zone(
+        super::dns::DEFAULT_DOMAIN,
+        super::dns::DEFAULT_TTL,
+        members.iter().copied(),
+    ));
+    *published = members;
 }
 
 fn exposure_proxy(
@@ -1093,6 +1148,7 @@ async fn serve_config(
         bootstraps,
         business,
         guest_bind,
+        dns: dns_bind,
         ..
     } = cfg;
     // The declaration tunes the admission bounds; the runtime still adds the memory its own
@@ -1148,6 +1204,7 @@ async fn serve_config(
     let host_start = Instant::now();
     let mut service_closed = false;
     let mut connectivity_closed = false;
+    let mut dns: Option<super::dns::DnsServer> = None;
     let mut stopped_event = None;
     let outcome: Result<()> = async {
     node.set_statistics_enabled(statistics_mode != "off");
@@ -1194,6 +1251,33 @@ async fn serve_config(
     } else {
         Bridge::new(tun)
     };
+    if dns_bind.is_some() && node.management_state().is_none() {
+        return Err(Error::Invalid("DNS_REQUIRES_MANAGEMENT"));
+    }
+    let mut dns_published = Vec::new();
+    dns = match dns_bind {
+        None => None,
+        Some(address) => {
+            // The listener belongs to the owned business namespace; this process stays outside.
+            let (tcp, udp) = crate::tun::in_owned_namespace(pid, inode, move || {
+                let tcp = std::net::TcpListener::bind(address)?;
+                let local = tcp.local_addr()?;
+                let udp = std::net::UdpSocket::bind(local)?;
+                Ok((tcp, udp))
+            })?;
+            // The responder starts with the same snapshot the data path can already confirm.
+            dns_published = dns_members(&node);
+            Some(super::dns::DnsServer::from_listeners(
+                tcp,
+                udp,
+                super::dns::member_zone(
+                    super::dns::DEFAULT_DOMAIN,
+                    super::dns::DEFAULT_TTL,
+                    dns_published.iter().copied(),
+                ),
+            )?)
+        }
+    };
     if host_mode || (connectivity.needs_management() && node.management_state().is_some()) {
         let deadline = host_start + Duration::from_secs(5);
         let prepared: Result<()> = async {
@@ -1202,9 +1286,18 @@ async fn serve_config(
                     return Err(Error::Invalid(if host_mode { "HOST_STARTUP_TIMEOUT" } else { "CONNECTIVITY_STARTUP_TIMEOUT" }));
                 }
                 let now = host_start.elapsed().as_millis() as u64;
-                node.poll(wall()?, now)?;
+                let wall = wall()?;
+                node.poll(wall, now)?;
+                if let Some(server) = &dns {
+                    publish_dns(&node, server, &mut dns_published);
+                }
                 if let Some(permit) = &node.native { permit.check()?; }
-                if bridge.prepare(&mut node, now)? { return Ok(()); }
+                if bridge.prepare(&mut node, now)? {
+                    if let Some(server) = &dns {
+                        publish_dns(&node, server, &mut dns_published);
+                    }
+                    return Ok(());
+                }
                 tokio::select! {
                     _ = stop_signal(&mut signals) => return Err(Error::Invalid(if host_mode { "HOST_STARTUP_CANCELLED" } else { "CONNECTIVITY_STARTUP_CANCELLED" })),
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {},
@@ -1282,6 +1375,9 @@ async fn serve_config(
                 let _ = emit(json!({"event":"handshake_expired"}));
             }
             node.poll(wall, now)?;
+            if let Some(server) = &dns {
+                publish_dns(&node, server, &mut dns_published);
+            }
             connectivity.poll(&mut node, now)?;
             node.check_host_routes()?;
             if daemon && node.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
@@ -1522,6 +1618,9 @@ async fn serve_config(
             } else {
                 bridge.maintenance_delay()
             };
+            if let Some(server) = &dns {
+                publish_dns(&node, server, &mut dns_published);
+            }
             let next_command = tokio::select! {
                 biased;
                 _ = stop_signal(&mut signals) => { break; },
@@ -1546,6 +1645,10 @@ async fn serve_config(
         }
         Ok(())
     }.await;
+    let dns_cleanup = match dns.take() {
+        Some(server) => server.shutdown().await.map_err(Error::from),
+        None => Ok(()),
+    };
     rpc.cancel_waiters();
     inputs.stop_accepting();
     rpc.shutdown_journal().await;
@@ -1586,7 +1689,7 @@ async fn serve_config(
         };
         reply_to(reply, response)?;
     }
-    result?;
+    result.and(dns_cleanup)?;
     reload_cleanup?;
     connectivity_cleanup?;
     host_cleanup?;
@@ -1598,6 +1701,10 @@ async fn serve_config(
     );
     Ok(())
     }.await;
+    let dns_cleanup = match dns.take() {
+        Some(server) => server.shutdown().await.map_err(Error::from),
+        None => Ok(()),
+    };
     inputs.stop_accepting();
     rpc.shutdown_journal().await;
     let reload_cleanup = rpc.shutdown_reload().await;
@@ -1625,7 +1732,8 @@ async fn serve_config(
         .and(reload_cleanup)
         .and(cleanup)
         .and(connectivity_cleanup)
-        .and(management_cleanup)?;
+        .and(management_cleanup)
+        .and(dns_cleanup)?;
     if let Some(event) = stopped_event {
         log(event)?;
     }

@@ -490,6 +490,35 @@ fn management_config(
 /// Same declaration syntax as network packet ACLs, but scoped to this process's config.
 pub(super) type LocalPacketAclSpec = PacketAclSpec;
 
+/// The member-only DNS listener inside the owned business namespace.
+///
+/// Only a managed member daemon owns a namespace to answer from: the host entry rejects the
+/// field before this point, a one-shot member is refused here, and an unmanaged member has no
+/// view to publish from. The port must be fixed and the address must be loopback inside that
+/// owned namespace.
+fn dns_config(
+    value: Option<Field<'_>>,
+    daemon: bool,
+    management: bool,
+) -> Result<Option<SocketAddr>> {
+    let Some(field) = value else {
+        return Ok(None);
+    };
+    field.keys(&["listen"])?;
+    if !daemon {
+        return Err(Error::Invalid("DNS_REQUIRES_MEMBER_DAEMON"));
+    }
+    let listen = field.child("listen");
+    let address = listen.parse::<SocketAddr>()?;
+    if address.port() == 0 || !address.ip().is_loopback() {
+        return Err(listen.error("BAD_DNS_LISTEN"));
+    }
+    if !management {
+        return Err(Error::Invalid("DNS_REQUIRES_MANAGEMENT"));
+    }
+    Ok(Some(address))
+}
+
 fn local_options(
     cfg: &Field<'_>,
     daemon: bool,
@@ -654,6 +683,8 @@ pub(super) struct Config {
     /// until `guest_initial` succeeds, so an off-host address can only come from a permit that
     /// declares it (`Host::bind_native`). The runtime re-checks the same rule before binding.
     pub guest_bind: Option<SocketAddr>,
+    /// The member-only DNS listener inside the owned business namespace, when declared.
+    pub dns: Option<SocketAddr>,
 }
 
 impl Config {
@@ -689,6 +720,7 @@ impl Config {
             "packet_acl",
             "exposure_enabled",
             "guest_bind",
+            "dns",
             "tcp",
             "connectivity",
             "path_mode",
@@ -703,6 +735,7 @@ impl Config {
                 "business_inode",
                 "duration_seconds",
                 "guest_bind",
+                "dns",
             ]
             .iter()
             .any(|field| value.get(field).is_some())
@@ -939,6 +972,8 @@ impl Config {
                 None,
             ),
         };
+        let management = requested.or(stored);
+        let dns = dns_config(cfg.optional("dns"), daemon, management.is_some())?;
         Ok(Self {
             identity,
             enrollment: enrollment::Config {
@@ -967,11 +1002,12 @@ impl Config {
             path_mode,
             aggregate,
             exposure_enabled,
-            management: requested.or(stored),
+            management,
             signer,
             bootstraps,
             business,
             guest_bind,
+            dns,
         })
     }
 }

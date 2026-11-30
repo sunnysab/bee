@@ -363,6 +363,32 @@ impl DnsZone {
     }
 }
 
+/// A member-only zone: at most one A and one AAAA per node, plus a PTR for every published
+/// address. `members` must carry the same per-family choice the business data path makes, so a
+/// family is present only when that address is confirmed. Nothing else is published here: no
+/// service names, aliases, forwarding or recursion. A set that cannot be represented in full —
+/// more than [`MAX_ZONE_HOSTS`] nodes, a duplicate name or address, or an invalid name —
+/// produces an empty zone instead of a partial answer.
+pub fn member_zone(
+    domain: &str,
+    ttl: u32,
+    members: impl IntoIterator<Item = (NodeId, Option<Ipv4Addr>, Option<Ipv6Addr>)>,
+) -> DnsZone {
+    let empty = || DnsZone::new(domain, ttl).unwrap_or_default();
+    let Ok(mut zone) = DnsZone::new(domain, ttl) else {
+        return DnsZone::default();
+    };
+    for (id, ipv4, ipv6) in members {
+        if ipv4.is_none() && ipv6.is_none() {
+            continue;
+        }
+        if zone.insert_node(id, None, ipv4, ipv6).is_err() {
+            return empty();
+        }
+    }
+    zone
+}
+
 fn reverse_ipv4(address: Ipv4Addr) -> Result<Name> {
     let [a, b, c, d] = address.octets();
     Name::domain(&format!("{d}.{c}.{b}.{a}.in-addr.arpa"))
@@ -419,6 +445,30 @@ impl DnsServer {
         let tcp = TcpListener::bind(addr).await?;
         let local_addr = tcp.local_addr()?;
         let udp = UdpSocket::bind(local_addr).await?;
+        Self::start(tcp, udp, zone)
+    }
+
+    /// Starts on listeners that were already bound, for a caller that had to open them in
+    /// another namespace. Both sockets must name the same local address, so the paired
+    /// transports cannot end up on different ports.
+    pub fn from_listeners(
+        tcp: std::net::TcpListener,
+        udp: std::net::UdpSocket,
+        zone: DnsZone,
+    ) -> io::Result<Self> {
+        tcp.set_nonblocking(true)?;
+        udp.set_nonblocking(true)?;
+        Self::start(TcpListener::from_std(tcp)?, UdpSocket::from_std(udp)?, zone)
+    }
+
+    fn start(tcp: TcpListener, udp: UdpSocket, zone: DnsZone) -> io::Result<Self> {
+        let local_addr = tcp.local_addr()?;
+        if udp.local_addr()? != local_addr {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS_LISTEN_MISMATCH",
+            ));
+        }
         let handle = DnsHandle {
             local_addr,
             zone: Arc::new(RwLock::new(Arc::new(zone))),

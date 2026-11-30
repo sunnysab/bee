@@ -85,6 +85,26 @@ target/debug/bee control /absolute/device/control/member.sock '{"op":"stop"}'
 
 `--policy FILE` 是给同一条入口的一份受保护 TOML 主机策略文件（0600、当前 euid 所有、`O_NOFOLLOW` 打开，并核对声明的接口与 namespace）；不接受 JSON、重复键或未知字段。不给 `--policy` 时使用生产默认的 `DirectPolicy`：任何单播目标都可配置，只受共享速率上限约束。`member-daemon-native` 是历史别名，接受同样的 `[--policy FILE] <config>`，也可以继续用旧的 `<config> <policy>` 位置写法。策略文件只能收窄、不能放宽 Cookie／Noise／READY 与逐跳认证；文件缺失是拒绝，不会静默回退到 `DirectPolicy`。`show`／`stats` 报告当前策略是 `direct` 还是 `file`，主机策略的能力状态是 `absent`／`open`／`closed`。
 
+### Magic DNS
+
+需要在成员自己的业务 namespace 内按节点 ID 查地址时，可以增加只含 `listen` 的 `[dns]` 表：
+
+```toml
+[dns]
+listen = "127.0.0.1:5353"
+```
+
+它默认关闭，只适用于启用治理管理面、由 `member-daemon` 管理业务 namespace 的常驻成员。`member-host` 拒绝该字段，报 `HOST_MEMBER_CONFIG_FORBIDDEN_FIELD`；一次性 `member` 入口报 `DNS_REQUIRES_MEMBER_DAEMON`；未启用管理面时报 `DNS_REQUIRES_MANAGEMENT`。`listen` 必须是 loopback 地址且端口非零，否则报 `BAD_DNS_LISTEN`。监听在业务 namespace 内同时打开同一地址和端口的 UDP 与 TCP，只在启动时建立，修改该表需要重启生效。
+
+域为 `bee`，TTL 30 秒。每个已有确认业务地址的成员按节点 ID 前 8 位和前 16 位十六进制前缀各发布一个名字，查询它得到该成员已确认的 A 与 AAAA；这些地址还有指向前 16 位名字的 PTR。查询前需要业务 namespace 的 `lo` 已启用、本机已安装 `dig`，且当前用户有进入该 namespace 的权限。`dig` 按自身的本地 resolver 配置处理搜索域、`ndots` 一类选项，产品不读取也不修改这份配置：
+
+```bash
+nsenter -t <business_pid> -n -- dig +short @127.0.0.1 -p 5353 <8位前缀>.bee A
+nsenter -t <business_pid> -n -- dig +short @127.0.0.1 -p 5353 -x <节点业务地址>
+```
+
+它不发布服务名和别名，不做递归和转发；`bee` 之外的名称返回 `REFUSED`，未收录的名称返回 `NXDOMAIN`。回答只来自已确认的成员地址快照，成员视图暂不可用时为空，因此能查到名字只表示地址已进入这份视图，不表示对端已连通。
+
 ## 控制权限与结果
 
 Socket 为 0600，服务端和客户端均检查实际 Unix peer uid；只允许当前 euid。已有路径一律拒绝，包括残留 socket，不会自动删除。正常退出只删除本进程记录的 socket 对象；同名替换文件保留。
