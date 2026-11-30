@@ -168,36 +168,61 @@ fn is_scenario(name: &str) -> bool {
     name == "all" || SCENARIOS.contains(&name)
 }
 
-/// 顶层帮助由 `COMMANDS` 和 `SCENARIOS` 生成，不另维护一份命令清单。
+/// 顶层只给能直接粘贴的主路径；详尽签名和选项留在各命令的 `--help` 里。
+const SHORT_PATHS: &[&str] = &[
+    "bee init <profile> <state-dir>",
+    "bee join --ticket FILE --network PROFILE <state-dir>",
+    "bee member-daemon [--policy FILE] <config>",
+    "bee show [--socket <path>]",
+    #[cfg(target_os = "linux")]
+    "bee node status",
+];
+
+/// 其余命令按用户路径给一行名字索引；名字与 `COMMANDS` 的键一致，摘要不在顶层重复。
+const INDEX: &str = "Join a network: discovery, network-profile, ticket-issue, guest-key, \
+identity-create, identity-show
+Run a member: member, member-host, guest
+Inspect: stats, bench
+Administer: host-config, member-rejoin, member-rejoin-issue
+";
+
+/// 顶层只补一个通用命令和一个兼容入口；其余 `*-native` 别名仍在各自帮助里。
+const ADVANCED: &str = "Advanced:
+  bee control <socket> <command-json>
+  bee member-daemon-native [--policy FILE] <config>  compatibility alias of member-daemon
+";
+
+/// 顶层帮助先给主要路径，再用短分组索引其余命令；完整帮助由 `command_help` 提供。
 fn help_text() -> String {
     let mut text = String::from("Bee Mesh\n\nUsage:\n");
-    for (_, usage, _) in COMMANDS {
+    for path in SHORT_PATHS {
         text.push_str("  ");
-        text.push_str(usage);
+        text.push_str(path);
         text.push('\n');
     }
-    #[cfg(feature = "lab")]
-    text.push_str("  bee [--json] <scenario>\n");
-    text.push_str("  bee --help\n  bee --version\n\nCommands:\n");
-    for (name, _, summary) in COMMANDS {
-        text.push_str(&format!("  {name:<22}{summary}\n"));
-    }
+    text.push('\n');
+    text.push_str(INDEX);
+    text.push('\n');
+    text.push_str(ADVANCED);
     text.push('\n');
     text.push_str(GLOBAL_OPTIONS);
     #[cfg(feature = "lab")]
     {
-        text.push_str(EXPERIMENT_OPTION);
-        text.push_str("\nScenarios:\n");
-        for scenario in SCENARIOS {
-            text.push_str(&format!("  {scenario}\n"));
-        }
+        text.push_str("\nLab (built with --features lab, loopback only):\n");
+        text.push_str(
+            "  bee fixture <directory> <count>, bee [--json] <scenario>, bee --json all\n",
+        );
+        text.push_str("Scenarios: ");
+        text.push_str(&SCENARIOS.join(", "));
+        text.push('\n');
     }
     #[cfg(target_os = "linux")]
     {
         text.push('\n');
         text.push_str(mgmt_cli::USAGE);
     }
-    text.push_str("\nConfiguration and operating instructions: docs/operations.md\n");
+    text.push_str("\nFull syntax and options: bee <command> --help\n");
+    text.push_str("Configuration and operating instructions: docs/operations.md\n");
     text
 }
 
