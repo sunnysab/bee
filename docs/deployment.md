@@ -23,7 +23,7 @@
 cargo build -p bee-cli --release --locked
 ```
 
-发布只使用未启用 `lab`、`fuzzing` 或 `isolated-kernel-fixture` 的构建。`direct` 等 loopback 场景、`all` 和 `fixture` 只供启用 `--features lab` 的测试构建使用；`bench` 和 `*-native` 兼容别名仍随生产二进制发布。成员与宿主配置仍使用 JSON。
+发布只使用未启用 `lab`、`fuzzing` 或 `isolated-kernel-fixture` 的构建。`direct` 等 loopback 场景、`all` 和 `fixture` 只供启用 `--features lab` 的测试构建使用；`bench` 和 `*-native` 兼容别名仍随生产二进制发布。成员与宿主配置使用 TOML。
 
 `bee` 的默认 feature 集合是 `connectivity`、`connectivity-dht` 与 `connectivity-mapping`，因此 `discovery`、DHT 发现与端口映射都在默认构建里。如果显式裁剪了默认 feature，就要保证装到主机上的二进制与 `discovery`／`join` 使用同一组 feature，否则成员配置里的 `connectivity` 会以 `CONNECTIVITY_DHT_FEATURE_DISABLED` 或 `CONNECTIVITY_MAPPING_FEATURE_DISABLED` 拒绝。
 
