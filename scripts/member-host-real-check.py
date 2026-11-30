@@ -209,8 +209,8 @@ def inner(binary, digest, anchor):
         configs[0]['control_socket'] = str(control_path)
         member_path = work / 'host-member.json'
         h.write_json(member_path, configs[0], 0o600, h.UID, h.GID)
-        policy_path = box / 'host.json'
-        h.write_json(policy_path, {'member_config': str(member_path), 'runtime_uid': h.UID,
+        policy_path = box / 'host.toml'
+        h.write_toml(policy_path, {'member_config': str(member_path), 'runtime_uid': h.UID,
                                   'runtime_gid': h.GID, 'tun_name': NAME,
                                   'allowed_prefixes': h.POLICY_PREFIXES}, 0o600, 0, 0)
         peer_dir = work / 'peer'

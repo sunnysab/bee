@@ -9,7 +9,7 @@ StartLimitBurst=3
 
 [Service]
 Type=exec
-# /etc/bee/host.json 的 runtime_uid/runtime_gid 必须与本机 bee 账户和主组一致。
+# /etc/bee/host.toml 的 runtime_uid/runtime_gid 必须与本机 bee 账户和主组一致。
 User=bee
 # 成员配置只允许恢复已有身份，control_socket 固定为 /run/bee/member.sock。
 # ExecStart 的助手 socket 路径必须与 bee-host.socket 一致。

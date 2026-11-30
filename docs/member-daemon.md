@@ -87,9 +87,9 @@ RTT 是往返时间。每轮最多发送 1 MiB，分批连续发送，批次之�
 set -euo pipefail
 cargo build -p bee-cli --locked
 # 生产默认策略（DirectPolicy），宿主配置与成员配置分开持有
-sudo target/debug/bee member-host /absolute/device/host.json
+sudo target/debug/bee member-host /absolute/device/host.toml
 # 再收窄到一份受保护的主机策略文件
-sudo target/debug/bee member-host --policy /absolute/device/host.policy.toml /absolute/device/host.json
+sudo target/debug/bee member-host --policy /absolute/device/host.policy.toml /absolute/device/host.toml
 ```
 
 成员配置沿用常驻入口的字段，不放业务命名空间字段。最小示例：
@@ -118,14 +118,12 @@ sudo target/debug/bee member-host --policy /absolute/device/host.policy.toml /ab
 
 宿主配置与成员配置分离：
 
-```json
-{
-  "member_config": "/absolute/device/member.json",
-  "runtime_uid": 1000,
-  "runtime_gid": 1000,
-  "tun_name": "bee0",
-  "allowed_prefixes": ["172.29.0.0/16", "fd42:6::/32"]
-}
+```toml
+member_config = "/absolute/device/member.json"
+runtime_uid = 1000
+runtime_gid = 1000
+tun_name = "bee0"
+allowed_prefixes = ["172.29.0.0/16", "fd42:6::/32"]
 ```
 
 - `member_config` 必须是绝对路径。

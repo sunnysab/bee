@@ -141,7 +141,7 @@ sudo bash scripts/uninstall-bee.sh
 
 脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，删除三个单元的 `*.previous` 升级备份、`/usr/local/libexec/bee/bee` 与 `bee.previous`、`/usr/local/bin/bee` 包装脚本，并在 `/usr/local/libexec/bee` 变空时删除该目录，最后执行 `systemctl daemon-reload`。每一步都幂等：单元未安装、文件已不存在都算成功，`systemctl disable` 报单元不存在也按成功处理。未检出运行中的 systemd 时（例如容器里报 `System has not been booted with systemd`）改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不会删除任何文件。
 
-保留的路径：`/var/lib/bee` 下全部内容（身份、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`），以及 `/etc/bee` 下的全部文件（含 `host.json`、`member.json`）。脚本没有删除状态的选项，也不接受 `--force`。
+保留的路径：`/var/lib/bee` 下全部内容（身份、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`），以及 `/etc/bee` 下的全部文件（含 `host.toml`、`member.json`）。脚本没有删除状态的选项，也不接受 `--force`。
 
 单元路径存在但不是 root 所有的 0644 普通文件（例如符号链接、权限不符）时，脚本报出该路径并拒绝执行；`bee`、`bee.previous` 与 `/usr/local/bin/bee` 同理，必须是 root 所有的 0755 普通文件才会删除。脚本不做猜测性 `rm`。
 

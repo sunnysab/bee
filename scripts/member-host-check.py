@@ -250,8 +250,18 @@ def underlay_plan(pid_a, pid_b, ip=None):
     ]
 
 
+from toml_config import dumps as config_toml
+
+
 def write_json(path, value, mode, owner, group, exclusive=True):
-    data = json.dumps(value).encode()
+    write_bytes(path, json.dumps(value).encode(), mode, owner, group, exclusive)
+
+
+def write_toml(path, value, mode, owner, group, exclusive=True):
+    write_bytes(path, config_toml(value).encode('utf-8'), mode, owner, group, exclusive)
+
+
+def write_bytes(path, data, mode, owner, group, exclusive=True):
     flags = (os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
              | (os.O_EXCL if exclusive else os.O_TRUNC))
     descriptor = os.open(path, flags, 0o600)
@@ -788,8 +798,8 @@ def coordinator(binary, expected_sha256, outer_fd):
                 'allowed_prefixes': list(POLICY_PREFIXES),
             }
             require(host_policy_ok(host), 'SCRIPT_POLICY_REJECTS_VALID_HOST_CONFIG')
-            host_path = box / f'host-{index}.json'
-            write_json(host_path, host, 0o600, 0, 0)
+            host_path = box / f'host-{index}.toml'
+            write_toml(host_path, host, 0o600, 0, 0)
             hosts.append({'path': host_path, 'value': host})
         report['cases']['ownership'] = {
             'host_config': 'root 0600 under /run/bee-host-check-*',
@@ -845,10 +855,10 @@ def coordinator(binary, expected_sha256, outer_fd):
             return {'path': path, 'value': config, 'directory': directory}
 
         def negative_host(name, member_path, tun_name):
-            path = box / f'host-neg-{name}.json'
+            path = box / f'host-neg-{name}.toml'
             value = dict(hosts[0]['value'], member_config=str(member_path),
                          tun_name=tun_name)
-            write_json(path, value, 0o600, 0, 0)
+            write_toml(path, value, 0o600, 0, 0)
             return {'path': path, 'value': value}
 
         # Rejected HOST_CONFIG policies: the product must fail before any TUN exists.
@@ -864,16 +874,16 @@ def coordinator(binary, expected_sha256, outer_fd):
         ]:
             value = dict(hosts[0]['value'], **patch)
             require(not host_policy_ok(value), 'SCRIPT_POLICY_DID_NOT_CLASSIFY:' + name)
-            path = box / f'host-reject-{name}.json'
-            write_json(path, value, 0o600, 0, 0)
+            path = box / f'host-reject-{name}.toml'
+            write_toml(path, value, 0o600, 0, 0)
             result = expect_failure(ns(negative_ns, str(product), 'member-host',
                                        str(path)))
             require(result['exit'] != 0, 'INVALID_HOST_CONFIG_ACCEPTED:' + name)
             require(expected in result['detail'], 'WRONG_HOST_CONFIG_REJECTION:' + name)
             rejections.append({'case': name, 'exit': result['exit'],
                                'detail': result['detail']})
-        wide = box / 'host-wide.json'
-        write_json(wide, dict(hosts[0]['value'], tun_name='bhwide'), 0o600, 0, 0)
+        wide = box / 'host-wide.toml'
+        write_toml(wide, dict(hosts[0]['value'], tun_name='bhwide'), 0o600, 0, 0)
         os.chmod(wide, 0o644)
         result = expect_failure(ns(negative_ns, str(product), 'member-host', str(wide)))
         require(result['exit'] != 0, 'WIDE_HOST_CONFIG_ACCEPTED')

@@ -220,7 +220,7 @@ impl Config {
             return Err(Error::Invalid(HOST_CONFIG_SIZE));
         }
         let raw: Raw =
-            serde_json::from_slice(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+            crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         Ok(Self {
             member_config: member_path(&raw.member_config)?,
             runtime_uid: runtime_id(raw.runtime_uid, HOST_RUNTIME_UID)?,
@@ -487,14 +487,14 @@ mod tests {
     use serde_json::{Value, json};
 
     fn document(member: &str, uid: u32, gid: u32, name: &str, prefixes: &[&str]) -> Vec<u8> {
-        json!({
+        toml_edit::ser::to_string(&json!({
             "member_config": member,
             "runtime_uid": uid,
             "runtime_gid": gid,
             "tun_name": name,
             "allowed_prefixes": prefixes,
-        })
-        .to_string()
+        }))
+        .unwrap()
         .into_bytes()
     }
 
@@ -542,21 +542,24 @@ mod tests {
         assert!(config.allowed_prefixes[1].contains(v6));
         assert!(!config.allowed_prefixes[1].contains("fc00::1".parse().unwrap()));
 
-        let mut unknown: Value = serde_json::from_slice(&standard()).unwrap();
+        let mut unknown: Value = crate::toml_config::value_tree(&standard()).unwrap();
         unknown["business_pid"] = json!(1);
         assert_eq!(
-            code(Config::parse(unknown.to_string().as_bytes())),
+            code(Config::parse(
+                toml_edit::ser::to_string(&unknown).unwrap().as_bytes()
+            )),
             HOST_CONFIG_JSON
         );
-        for invalid in [b"{}".as_slice(), b"[]".as_slice(), b"".as_slice()] {
+        for invalid in [
+            b"{}".as_slice(),
+            br#"{"member_config":"/etc/bee/member.json","runtime_uid":1000}"#.as_slice(),
+            b"[]".as_slice(),
+            b"".as_slice(),
+        ] {
             assert_eq!(code(Config::parse(invalid)), HOST_CONFIG_JSON);
         }
         // A repeated field is refused by the derived struct decoder, never resolved by "last wins".
-        let repeated = concat!(
-            "{\"member_config\":\"/etc/bee/member.json\",\"runtime_uid\":1000,",
-            "\"runtime_uid\":1001,\"runtime_gid\":1000,\"tun_name\":\"tun0\",",
-            "\"allowed_prefixes\":[\"10.0.0.0/8\"]}"
-        );
+        let repeated = "runtime_uid = 1000\nruntime_uid = 1001\n";
         assert_eq!(code(Config::parse(repeated.as_bytes())), HOST_CONFIG_JSON);
         // A document above the unchanged 64 KiB ceiling is refused before parsing.
         let oversize = vec![b' '; MAX_BYTES + 1];
@@ -568,10 +571,11 @@ mod tests {
     /// The standard document with one raw `tun_gso` fragment spliced in, so a type error or a
     /// repeated key is the only thing the parse can observe.
     fn with_gso(fragment: &str) -> Vec<u8> {
-        String::from_utf8(standard())
-            .unwrap()
-            .replacen('{', &format!("{{\"tun_gso\":{fragment},"), 1)
-            .into_bytes()
+        format!(
+            "tun_gso = {fragment}\n{}",
+            String::from_utf8(standard()).unwrap()
+        )
+        .into_bytes()
     }
 
     #[test]
@@ -585,7 +589,7 @@ mod tests {
             Config::parse(&with_gso("false")).unwrap().tun_gso,
             Some(false)
         );
-        // Only a JSON boolean is accepted; nothing is coerced from a string or a number.
+        // Only a TOML boolean is accepted; nothing is coerced from a string or a number.
         for invalid in ["\"true\"", "1", "0", "null", "[]", "{}"] {
             assert_eq!(
                 code(Config::parse(&with_gso(invalid))),
@@ -596,7 +600,7 @@ mod tests {
         // The optional field does not relax the document: a repeated key is still refused instead
         // of being resolved by "last wins".
         assert_eq!(
-            code(Config::parse(&with_gso("true,\"tun_gso\":false"))),
+            code(Config::parse(&with_gso("true\ntun_gso = false"))),
             HOST_CONFIG_JSON
         );
         // Nor does it change any other check or widen the accepted view. The neighbours below are
@@ -609,13 +613,13 @@ mod tests {
                 HOST_PREFIX_SCOPE,
                 "{fragment}"
             );
-            let unknown = text.replacen('{', "{\"business_pid\":1,", 1);
+            let unknown = format!("business_pid = 1\n{text}");
             assert_eq!(
                 code(Config::parse(unknown.as_bytes())),
                 HOST_CONFIG_JSON,
                 "{fragment}"
             );
-            let root = text.replace("\"runtime_uid\":1000", "\"runtime_uid\":0");
+            let root = text.replace("runtime_uid = 1000", "runtime_uid = 0");
             assert_eq!(
                 code(Config::parse(root.as_bytes())),
                 HOST_RUNTIME_UID,
@@ -681,12 +685,11 @@ mod tests {
             ))),
             "OK"
         );
-        // JSON has no negative or fractional uid, so those documents never reach the field check.
+        // Negative, fractional and string IDs never reach the field check.
         for invalid in ["-1", "1.5", "\"1000\""] {
-            let body = String::from_utf8(standard()).unwrap().replace(
-                "\"runtime_uid\":1000",
-                &format!("\"runtime_uid\":{invalid}"),
-            );
+            let body = String::from_utf8(standard())
+                .unwrap()
+                .replace("runtime_uid = 1000", &format!("runtime_uid = {invalid}"));
             assert_eq!(code(Config::parse(body.as_bytes())), HOST_CONFIG_JSON);
         }
     }
@@ -1038,15 +1041,15 @@ mod tests {
     fn the_configuration_path_is_checked_before_any_file_io() {
         for path in [
             "",
-            "host.json",
-            "./host.json",
-            "/host.json/",
+            "host.toml",
+            "./host.toml",
+            "/host.toml/",
             "/",
-            "/./host.json",
-            "/../host.json",
-            "/etc/../host.json",
-            "/etc//host.json",
-            "/etc/./host.json",
+            "/./host.toml",
+            "/../host.toml",
+            "/etc/../host.toml",
+            "/etc//host.toml",
+            "/etc/./host.toml",
         ] {
             assert_eq!(
                 code(Config::load(Path::new(path))),
@@ -1059,7 +1062,7 @@ mod tests {
         // Only a canonical path reaches the pin, and a missing component is a refused open, not a
         // lexical refusal. A host whose `/` is not root-owned would report the directory rule.
         let missing = code(Config::load(Path::new(
-            "/mesh-host-policy-absent/host.json",
+            "/mesh-host-policy-absent/host.toml",
         )));
         assert!(
             missing == HOST_CONFIG_OPEN || missing == HOST_CONFIG_DIRECTORY,

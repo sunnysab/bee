@@ -112,7 +112,7 @@ bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
 
 ## 5. 生成宿主 TUN 策略
 
-以普通宿主 TUN 运行成员时，宿主助手读 `/etc/bee/host.json`。这份文档由 `host-config` 生成，操作员不需要手填 UID/GID：
+以普通宿主 TUN 运行成员时，宿主助手读 `/etc/bee/host.toml`。这份文档由 `host-config` 生成，操作员不需要手填 UID/GID：
 
 ```bash
 sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... <output>
@@ -128,7 +128,7 @@ sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]...
 
 ## 5. 接入 `bee` 服务
 
-设备入网到以 systemd 服务运行的形态时，使用 `identity-create`、`ticket-issue`、`network-profile`、`host-config` 与 `join` 这一组入口，完整路径见[部署到一台 Linux 主机](deployment.md)。其中 `host-config` 与 `network-profile` 分别取代了手写宿主 JSON 与手写管理员网络配置，不再需要手填 UID/GID 或 NetworkID。
+设备入网到以 systemd 服务运行的形态时，使用 `identity-create`、`ticket-issue`、`network-profile`、`host-config` 与 `join` 这一组入口，完整路径见[部署到一台 Linux 主机](deployment.md)。其中 `host-config` 与 `network-profile` 分别取代了手写宿主 TOML 与手写管理员网络配置，不再需要手填 UID/GID 或 NetworkID。
 
 ## 6. 接到成员运行入口
 

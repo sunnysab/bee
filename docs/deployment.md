@@ -166,15 +166,15 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
 服务需要两份配置：
 
-- `/etc/bee/host.json`：宿主配置，由 `bee-host@.service` 的 root 助手读取。
+- `/etc/bee/host.toml`：宿主配置，由 `bee-host@.service` 的 root 助手读取。
 - `/var/lib/bee/member.json`：成员配置，由 `bee.service` 读取；`ExecStart` 固定把它交给服务入口。
 
 ### 4.1 宿主配置用 `host-config` 生成
 
-`bee host-config` 必须以 root 运行（否则 `HOST_CONFIG_REQUIRES_ROOT`），它从 NSS 取 `bee` 账户的 uid 与主组 gid，操作员不再需要手填 UID/GID 或整份宿主 JSON：
+`bee host-config` 必须以 root 运行（否则 `HOST_CONFIG_REQUIRES_ROOT`），它从 NSS 取 `bee` 账户的 uid 与主组 gid，操作员不再需要手填 UID/GID 或整份宿主 TOML：
 
 ```bash
-sudo bee host-config /etc/bee/host.json
+sudo bee host-config /etc/bee/host.toml
 ```
 
 - 缺省 `member_config` 为 `/var/lib/bee/member.json`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
@@ -352,7 +352,7 @@ sudo -u bee bee stats --json
 排查按四层走，不要从应用层往下猜：
 
 1. 服务层：`systemctl status bee.service`、`systemctl status bee-host.socket 'bee-host@*'`、`journalctl -u bee.service -u 'bee-host@*'`。先确认单元是否 active、是否 `start-limit-hit`、成员日志是否出现 `ready`。
-2. TUN 与路由：`ip -d link show bee`（名字取 `host.json` 的 `tun_name`）、`ip route | grep bee`。确认接口存在、状态正确、路由指向该接口。
+2. TUN 与路由：`ip -d link show bee`（名字取 `host.toml` 的 `tun_name`）、`ip route | grep bee`。确认接口存在、状态正确、路由指向该接口。
 3. 认证路径：`sudo -u bee bee show`，看对端的 `route:` 是否为 `direct`／`relay via`、`active_paths` 是否大于 0。`route: none` 说明没有已安装路径，业务不通。
 4. 应用往返：在同一业务网内做一次真实 TCP／UDP。路由在、路径已安装，都不等于业务已交付；只有端到端往返才算。
 
@@ -383,7 +383,7 @@ sudo bash /root/bee-release/scripts/uninstall-bee.sh
 ```
 
 - 脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，连带删除三个单元的 `*.previous`、`/usr/local/libexec/bee/bee` 与 `bee.previous`，以及 `/usr/local/bin/bee`；`/usr/local/libexec/bee` 变空时删除该目录，最后 `systemctl daemon-reload`。
-- 保留 `/var/lib/bee` 下全部内容（身份、`member.json`、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`）和 `/etc/bee` 下的全部文件（含 `host.json`）。重新安装后可直接沿用。
+- 保留 `/var/lib/bee` 下全部内容（身份、`member.json`、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`）和 `/etc/bee` 下的全部文件（含 `host.toml`）。重新安装后可直接沿用。
 - 每一步都幂等：单元未安装、文件已不存在都算成功。未检出运行中的 systemd 时改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不删除任何文件。
 - 默认保留 `bee` 账户与组。只有显式加 `--remove-account` 才删除，且 `/var/lib/bee` 非空、`/etc/bee` 下有文件或 `/run/bee`、`/run/bee-host` 仍存在时拒绝并列出理由。
 - 单元或二进制存在但不是预期的 root 所有普通文件（符号链接、权限不符）时，脚本报出路径并拒绝，不做猜测性删除。

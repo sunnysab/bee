@@ -56,8 +56,8 @@ bee network-profile --authority /root/bee/authority.identity \
   /srv/bee/network.json
 bee discovery /srv/bee/network.json /srv/bee           # profile 声明了 dht_bootstrap 时
 bee join --ticket /srv/bee/device.ticket --network /srv/bee/network.json /srv/bee
-sudo bee host-config /etc/bee/host.json                # 宿主 TUN 配置，需要 root 与 bee 服务账户
-sudo bee member-host /etc/bee/host.json                # 需要 /dev/net/tun、CAP_NET_ADMIN 与 root
+sudo bee host-config /etc/bee/host.toml                # 宿主 TUN 配置，需要 root 与 bee 服务账户
+sudo bee member-host /etc/bee/host.toml                # 需要 /dev/net/tun、CAP_NET_ADMIN 与 root
 ```
 
 `join` 从 `<state-dir>/identity` 读设备身份，所以设备身份要正好放在这个位置；`member.json` 只有 `bind`、`bootstraps`、`control_socket` 等字段，没有 `business_pid`／`business_inode`，因此它在 systemd／宿主入口下运行。要在协调器自建的 user/network namespace 里跑 `member-daemon`，还需按[双节点快速开始](docs/two-member-quickstart.md)补上业务命名空间的两个字段。

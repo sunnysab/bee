@@ -128,7 +128,7 @@ B 侧用同样方式配置自己的 `bee0`：地址取 `B_V4`，到 A 的路由�
 
 地址按 NodeID 派生，两族总是同时产出：IPv4 为 `172.29` 加 NodeID 最后两个字节（`172.29.a.b/32`），IPv6 为 `fd42:6::` 前缀加 NodeID 低 8 字节（`fd42:6::xxxx:xxxx/128`）。`ready` 事件里的 `node_ipv4`／`node_ipv6` 就是这两项，已安装路径与流量统计按它们区分。IPv4 只取低 2 字节，两个成员的值碰巧相同时该 IPv4 对双方都不生效（IPv6 不受影响）；仍用 `ready` 的值，不要手改地址。
 
-宿主入口同样按两族同时派生地址，`host.json` 的 `allowed_prefixes` 必须同时覆盖 `172.29.0.0/16` 与 `fd42:6::/64`（`bee host-config` 的缺省值就是这两个）。把 `allowed_prefixes` 收成只剩 IPv4 会返回 `HOST_VIEW_OUTSIDE`，不会退化成单族。宿主上 ULA 能否真正物化还取决于本机的既有路由：已经把这些前缀当作外部覆盖的环境会让助手以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝，详见[部署到一台 Linux 主机](deployment.md#1221-前台-member-host-入口的独立实测)。
+宿主入口同样按两族同时派生地址，`host.toml` 的 `allowed_prefixes` 必须同时覆盖 `172.29.0.0/16` 与 `fd42:6::/64`（`bee host-config` 的缺省值就是这两个）。把 `allowed_prefixes` 收成只剩 IPv4 会返回 `HOST_VIEW_OUTSIDE`，不会退化成单族。宿主上 ULA 能否真正物化还取决于本机的既有路由：已经把这些前缀当作外部覆盖的环境会让助手以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝，详见[部署到一台 Linux 主机](deployment.md#1221-前台-member-host-入口的独立实测)。
 
 两侧都配好后，在同一个 shell 里直接确认连通：
 

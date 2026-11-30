@@ -47,7 +47,7 @@ printf 'state:m6.state\n' > "$state_dir/service/m6.state"
 printf 'state:m6.sequence\n' > "$state_dir/service/m6.sequence"
 printf 'state:discovery.secret\n' > "$state_dir/discovery.secret"
 printf 'state:discovery.seeds\n' > "$state_dir/discovery.seeds"
-printf '{"node":"host"}\n' > "$config_dir/host.json"
+printf 'node = "host"\n' > "$config_dir/host.toml"
 printf '{"member":"x"}\n' > "$config_dir/member.json"
 chmod 0600 -- "$state_dir/member.sequence" "$state_dir/.auth" \
     "$state_dir/service/m6.state" "$state_dir/service/m6.sequence" \
@@ -83,7 +83,7 @@ snapshot() {
     for f in "${state_files[@]}"; do
         sha256sum -- "$state_dir/$f"
     done
-    sha256sum -- "$config_dir/host.json" "$config_dir/member.json"
+    sha256sum -- "$config_dir/host.toml" "$config_dir/member.json"
 }
 before=$(snapshot)
 
@@ -124,7 +124,7 @@ done
 for f in "${state_files[@]}"; do
     [[ -f $state_dir/$f ]] || fail "持久状态文件被删除：$state_dir/$f"
 done
-for f in host.json member.json; do
+for f in host.toml member.json; do
     [[ -f $config_dir/$f ]] || fail "配置文件被删除：$config_dir/$f"
 done
 [[ $(snapshot) == "$before" ]] || fail '持久状态或配置的字节发生变化。'

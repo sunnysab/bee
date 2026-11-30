@@ -55,7 +55,7 @@ fn rejected(output: Output) -> String {
 }
 
 fn host_config(dir: &Path) -> String {
-    dir.join("host.json").to_string_lossy().into_owned()
+    dir.join("host.toml").to_string_lossy().into_owned()
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
             "BAD_PROVISION_ARGUMENTS",
         ),
         // 相对输出路径在参数阶段就被拒。
-        (&["host.json"][..], "BAD_PROVISION_CONFIG"),
+        (&["host.toml"][..], "BAD_PROVISION_CONFIG"),
         // 相对成员配置路径同样被拒。
         (
             &["--member-config", "member.json", output][..],
@@ -103,7 +103,7 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
     ] {
         let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
         assert_eq!(rejected(cli(&arguments)), expected, "{arguments:?}");
-        assert!(!dir.join("host.json").exists(), "{arguments:?}");
+        assert!(!dir.join("host.toml").exists(), "{arguments:?}");
     }
 }
 
@@ -129,6 +129,6 @@ fn the_entry_needs_root_before_it_touches_the_service_account() {
             "HOST_CONFIG_REQUIRES_ROOT",
             "{prefix}"
         );
-        assert!(!dir.join("host.json").exists(), "{prefix}");
+        assert!(!dir.join("host.toml").exists(), "{prefix}");
     }
 }
