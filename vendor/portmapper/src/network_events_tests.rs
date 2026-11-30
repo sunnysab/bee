@@ -6,6 +6,10 @@ use tokio::sync::mpsc;
 
 const ROUTES: &str = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\nwifi0 00000000 010000C0 0003 0 0 0 00000000 0 0 0\n";
 
+fn matches_default(binding: &GatewayBinding, state: &State, routes: &str) -> bool {
+    matches(binding, state, routes, GatewayRoute::Default)
+}
+
 #[test]
 fn address_interface_and_gateway_must_all_match_and_recovery_is_exact() {
     let binding = GatewayBinding {
@@ -14,34 +18,56 @@ fn address_interface_and_gateway_must_all_match_and_recovery_is_exact() {
         gateway_addr: Ipv4Addr::new(192, 0, 0, 1),
     };
     let state = State::fake();
-    assert!(matches(&binding, &state, ROUTES));
+    assert!(matches_default(&binding, &state, ROUTES));
     let mut missing = state.clone();
     missing.interfaces.clear();
     assert!(
-        !matches(&binding, &missing, ROUTES),
+        !matches_default(&binding, &missing, ROUTES),
         "removed/down interface cannot authorize traffic"
     );
     let mut deleted = binding.clone();
     deleted.local_addr = Ipv4Addr::new(192, 168, 0, 190);
     assert!(
-        !matches(&deleted, &state, ROUTES),
+        !matches_default(&deleted, &state, ROUTES),
         "LAN prefix membership is not an assigned address"
     );
-    assert!(!matches(
+    assert!(!matches_default(
         &binding,
         &state,
         &ROUTES.replace("010000C0", "020000C0")
     ));
-    assert!(!matches(
+    assert!(!matches_default(
         &binding,
         &state,
         &format!("{ROUTES}wifi0 00000000 010000C0 0003 0 0 1 00000000 0 0 0\n")
     ));
-    assert!(!matches(&binding, &state, "unreadable route snapshot"));
+    assert!(!matches_default(
+        &binding,
+        &state,
+        "unreadable route snapshot"
+    ));
     assert!(
-        matches(&binding, &state, ROUTES),
+        matches_default(&binding, &state, ROUTES),
         "only the same binding recovers"
     );
+}
+
+#[test]
+fn explicit_gateway_can_use_a_non_default_interface() {
+    let state = State::fake();
+    let binding = GatewayBinding {
+        interface: "wifi0".into(),
+        local_addr: Ipv4Addr::new(192, 168, 0, 189),
+        gateway_addr: Ipv4Addr::new(192, 168, 0, 1),
+    };
+    let defaults = ROUTES.replace("wifi0", "eth0");
+    let connected = "wifi0 0000A8C0 00000000 0001 0 0 0 00FFFFFF 0 0 0\n";
+    let routes = format!("{defaults}{connected}");
+    assert!(!matches_default(&binding, &state, &routes));
+    assert!(matches(&binding, &state, &routes, GatewayRoute::Pinned));
+    assert!(!matches(&binding, &state, &defaults, GatewayRoute::Pinned));
+    let rejected = format!("{routes}wifi0 0100A8C0 00000000 0201 0 0 0 FFFFFFFF 0 0 0\n");
+    assert!(!matches(&binding, &state, &rejected, GatewayRoute::Pinned));
 }
 
 #[test]
@@ -607,8 +633,14 @@ async fn a_real_loopback_subscription_is_joined_on_stop() {
         revision: 0,
         valid: false,
     });
-    let listener =
-        start(Arc::new(bound), tx, Arc::new(AtomicU8::new(ACTIVE)), None).expect("kernel event fd");
+    let listener = start(
+        Arc::new(bound),
+        GatewayRoute::Default,
+        tx,
+        Arc::new(AtomicU8::new(ACTIVE)),
+        None,
+    )
+    .expect("kernel event fd");
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !rx.borrow().valid {
             tokio::task::yield_now().await;

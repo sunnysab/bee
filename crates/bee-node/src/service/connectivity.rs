@@ -16,7 +16,13 @@ pub(super) struct Config {
 
 /// One port-mapping request: either a fully pinned binding or a discovered gateway.
 #[cfg(feature = "connectivity-mapping")]
-enum Mapping {
+struct Mapping {
+    gateway: MappingGateway,
+    source_socket: Option<usize>,
+}
+
+#[cfg(feature = "connectivity-mapping")]
+enum MappingGateway {
     /// Every fact is declared, so the request leaves over exactly this egress.
     Binding(portmapper::GatewayBinding),
     /// The gateway is discovered; the local address and device come from the bound socket.
@@ -61,6 +67,20 @@ fn socket(value: &Value) -> Result<usize> {
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value.get(key).and_then(Value::as_str).ok_or_else(bad)
 }
+#[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
+fn source_socket(config: &Value) -> Result<Option<usize>> {
+    config
+        .get("source_socket")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|index| *index < crate::MAX_BIND_ADDRESSES)
+                .ok_or_else(bad)
+        })
+        .transpose()
+}
+
 #[cfg(feature = "connectivity-dht")]
 fn flag(value: &Value, key: &str) -> Result<bool> {
     match value.get(key) {
@@ -102,37 +122,35 @@ impl Config {
             }
             #[cfg(feature = "connectivity-mapping")]
             {
-                keys(
-                    mapping,
-                    &["gateway", "local_addr", "gateway_addr", "interface"],
-                )?;
-                config.mapping = Some(match mapping.get("gateway") {
-                    // The small form: only the gateway is named, or it is discovered outright.
-                    Some(_) => {
-                        let gateway = match text(mapping, "gateway")? {
-                            "auto" => crate::connectivity::mapping::Gateway::Auto,
-                            value => crate::connectivity::mapping::Gateway::Explicit(
-                                value.parse().map_err(|_| bad())?,
-                            ),
-                        };
-                        let interface = mapping
-                            .get("interface")
-                            .map(|value| value.as_str().map(str::to_owned).ok_or_else(bad))
-                            .transpose()?;
-                        Mapping::Discovered { gateway, interface }
-                    }
-                    // The pinned form keeps the older meaning: every field is declared.
-                    None => {
-                        let binding = portmapper::GatewayBinding {
-                            local_addr: text(mapping, "local_addr")?.parse().map_err(|_| bad())?,
-                            gateway_addr: text(mapping, "gateway_addr")?
-                                .parse()
-                                .map_err(|_| bad())?,
-                            interface: text(mapping, "interface")?.to_owned(),
-                        };
-                        binding.validate().map_err(|_| bad())?;
-                        Mapping::Binding(binding)
-                    }
+                let gateway = if mapping.get("gateway").is_some() {
+                    keys(mapping, &["gateway", "interface", "source_socket"])?;
+                    let gateway = match text(mapping, "gateway")? {
+                        "auto" => crate::connectivity::mapping::Gateway::Auto,
+                        value => crate::connectivity::mapping::Gateway::Explicit(
+                            value.parse().map_err(|_| bad())?,
+                        ),
+                    };
+                    let interface = mapping
+                        .get("interface")
+                        .map(|value| value.as_str().map(str::to_owned).ok_or_else(bad))
+                        .transpose()?;
+                    MappingGateway::Discovered { gateway, interface }
+                } else {
+                    keys(
+                        mapping,
+                        &["local_addr", "gateway_addr", "interface", "source_socket"],
+                    )?;
+                    let binding = portmapper::GatewayBinding {
+                        local_addr: text(mapping, "local_addr")?.parse().map_err(|_| bad())?,
+                        gateway_addr: text(mapping, "gateway_addr")?.parse().map_err(|_| bad())?,
+                        interface: text(mapping, "interface")?.to_owned(),
+                    };
+                    binding.validate().map_err(|_| bad())?;
+                    MappingGateway::Binding(binding)
+                };
+                config.mapping = Some(Mapping {
+                    gateway,
+                    source_socket: source_socket(mapping)?,
                 });
             }
         }
@@ -158,22 +176,7 @@ impl Config {
                         "source_socket",
                     ],
                 )?;
-                let source_socket = dht
-                    .get("source_socket")
-                    .map(|value| {
-                        let index = value
-                            .as_u64()
-                            .and_then(|index| usize::try_from(index).ok())
-                            .ok_or_else(bad)?;
-                        // The index names one of this member's own bound sockets, so it is bounded
-                        // by the same largest bind list the member config accepts. A declared
-                        // index outside it is a configuration error, not a later lookup failure.
-                        if index >= crate::MAX_BIND_ADDRESSES {
-                            return Err(bad());
-                        }
-                        Ok(index)
-                    })
-                    .transpose()?;
+                let source_socket = source_socket(dht)?;
                 let secret_file = std::path::PathBuf::from(text(dht, "secret_file")?);
                 if !secret_file.is_absolute() {
                     return Err(bad());
@@ -225,12 +228,23 @@ impl Config {
 
     pub(super) fn start(&mut self, node: &mut Node, now: u64) -> Result<()> {
         #[cfg(feature = "connectivity-mapping")]
-        if let Some(mapping) = self.mapping.take() {
+        if let Some(Mapping {
+            gateway,
+            source_socket,
+        }) = self.mapping.take()
+        {
             let handle = tokio::runtime::Handle::current();
-            match mapping {
-                Mapping::Binding(binding) => node.enable_port_mapping(binding, &handle)?,
-                Mapping::Discovered { gateway, interface } => {
-                    node.enable_direct_port_mapping(gateway, interface.as_deref(), &handle)?;
+            match gateway {
+                MappingGateway::Binding(binding) => {
+                    node.enable_port_mapping_with_source(binding, source_socket, &handle)?;
+                }
+                MappingGateway::Discovered { gateway, interface } => {
+                    node.enable_direct_port_mapping_with_source(
+                        gateway,
+                        interface.as_deref(),
+                        source_socket,
+                        &handle,
+                    )?;
                 }
             }
         }
@@ -387,9 +401,9 @@ mod tests {
     fn mapping_config_pins_the_existing_gateway_binding() {
         let value = json!({"mapping":{"local_addr":"192.168.1.2","gateway_addr":"192.168.1.1","interface":"eth0"}});
         let config = Config::parse(Some(&value)).unwrap();
-        match config.mapping.unwrap() {
-            Mapping::Binding(binding) => assert_eq!(binding.interface, "eth0"),
-            Mapping::Discovered { .. } => panic!("a fully pinned declaration stays pinned"),
+        match config.mapping.unwrap().gateway {
+            MappingGateway::Binding(binding) => assert_eq!(binding.interface, "eth0"),
+            MappingGateway::Discovered { .. } => panic!("a fully pinned declaration stays pinned"),
         }
         let mut invalid = value;
         invalid["mapping"]["local_addr"] = json!("0.0.0.0");
@@ -404,24 +418,28 @@ mod tests {
             &json!({"mapping":{"gateway":"192.168.1.1","interface":"eth0"}}),
         ))
         .unwrap();
-        match config.mapping.unwrap() {
-            Mapping::Discovered { gateway, interface } => {
+        let mapping = config.mapping.unwrap();
+        assert!(mapping.source_socket.is_none());
+        match mapping.gateway {
+            MappingGateway::Discovered { gateway, interface } => {
                 assert_eq!(
                     gateway,
                     crate::connectivity::mapping::Gateway::Explicit("192.168.1.1".parse().unwrap())
                 );
                 assert_eq!(interface.as_deref(), Some("eth0"));
             }
-            Mapping::Binding(_) => panic!("a gateway-only declaration is not a pinned binding"),
+            MappingGateway::Binding(_) => {
+                panic!("a gateway-only declaration is not a pinned binding")
+            }
         }
         // `auto` reads the host's default route instead of a declared address.
         let config = Config::parse(Some(&json!({"mapping":{"gateway":"auto"}}))).unwrap();
-        match config.mapping.unwrap() {
-            Mapping::Discovered { gateway, interface } => {
+        match config.mapping.unwrap().gateway {
+            MappingGateway::Discovered { gateway, interface } => {
                 assert_eq!(gateway, crate::connectivity::mapping::Gateway::Auto);
                 assert!(interface.is_none());
             }
-            Mapping::Binding(_) => panic!("`auto` never produces a pinned binding"),
+            MappingGateway::Binding(_) => panic!("`auto` never produces a pinned binding"),
         }
         for invalid in [
             json!({"mapping":{"gateway":"not-an-address"}}),
@@ -429,6 +447,30 @@ mod tests {
             json!({"mapping":{"gateway":"auto","extra":true}}),
         ] {
             assert!(Config::parse(Some(&invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn mapping_socket_index_is_bounded_in_both_config_forms() {
+        for mapping in [
+            json!({"gateway": "192.168.1.1", "interface": "eth0"}),
+            json!({"local_addr": "192.168.1.2", "gateway_addr": "192.168.1.1", "interface": "eth0"}),
+        ] {
+            let mut value = json!({"mapping": mapping});
+            let index = crate::MAX_BIND_ADDRESSES - 1;
+            value["mapping"]["source_socket"] = json!(index);
+            let mapping = Config::parse(Some(&value)).unwrap().mapping.unwrap();
+            assert_eq!(mapping.source_socket, Some(index));
+            for invalid in [
+                json!(crate::MAX_BIND_ADDRESSES),
+                json!(-1),
+                json!("1"),
+                json!(null),
+            ] {
+                value["mapping"]["source_socket"] = invalid;
+                assert!(Config::parse(Some(&value)).is_err(), "{value}");
+            }
         }
     }
 

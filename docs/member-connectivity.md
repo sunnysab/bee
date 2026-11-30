@@ -75,16 +75,21 @@ id[16] || generation:u64 || announcement:u64 || expires:u64
 
 `member`、`member-daemon` 及普通宿主入口的成员配置均接受可选 `connectivity`（`*-native` 是同一入口的历史别名）。省略或空对象不启动任何可选后端；bootstrap 反射不需要配置公共 STUN。
 
+成员配置的 `bind` 是 1～4 个互不重复的 Mesh UDP 监听地址，支持同一网卡的多个 IP、不同网卡的 IP，也支持同一 IP 上的不同端口。`bee network-profile` 和 `bee join` 接受重复的 `--bind ADDR` 选项；`join` 不带该选项时继承 profile 的整个列表，带该选项时替换整个列表（`--replace-config` 同理）。配置保留顺序，socket 索引从 0 开始。
+
 以下只是对象结构示例，不是可直接运行的完整成员配置。地址、接口和文件必须替换为本次环境明确允许的值；可以只保留其中一种后端。
 
 ```json
 {
+  "bind": ["192.0.2.10:47817", "198.51.100.10:47817"],
   "connectivity": {
     "stun": [
       {"socket": 0, "server": "192.0.2.1:3478"}
     ],
     "mapping": {
-      "gateway": "auto"
+      "gateway": "198.51.100.1",
+      "interface": "eth1",
+      "source_socket": 1
     },
     "dht": {
       "secret_file": "/absolute/device/discovery.secret",
@@ -97,11 +102,11 @@ id[16] || generation:u64 || announcement:u64 || expires:u64
 }
 ```
 
-`mapping.gateway` 取 `"auto"` 时读本机默认路由，`interface` 可省略（由 socket 自身地址推出）；也可以写成显式 IPv4 网关 `"gateway": "192.0.2.1"` 并附 `"interface": "eth0"`。另一种写法是完整固定绑定 `{"local_addr", "gateway_addr", "interface"}`，三个字段都必须给出。
+`mapping.gateway` 取 `"auto"` 时使用本机唯一默认路由；也可以像上面一样指定选中网卡上直连的显式 IPv4 网关，不要求它是默认网关。`interface` 可省略（由选中 socket 的本地地址唯一定位）；给出时必须与本地地址所在网卡一致。另一种写法是完整固定绑定 `{"local_addr", "gateway_addr", "interface"}`，三个字段都必须给出，并保留默认路由校验。两种写法都支持 `source_socket`。
 
 - **STUN**：最多八个不同的 `(socket, server)`；`socket` 是现有 Mesh UDP socket 的索引，`server` 为 literal socket 地址。大约每 20 秒启动一个新事务。同一个 `(socket, generation, server, transaction_id)` 的重传保持请求字节不变；本地定时从 500 ms 起倍增，正常轮询下可在 0、500、1500、3500 ms 各发送一次，最多四次尝试且总窗口为 5 秒。每次发出请求都占用控制输出额度及全局 STUN 请求桶（burst 8、8 次/秒）。响应、取消、过期或 socket 替换停止重传；不创建第二个数据 socket。
-- **Mapping**：需要 `connectivity-mapping` feature（`bee` 的默认构建已启用）。`"gateway": "auto"` 从 `/proc/thread-self/net/route` 读默认路由，`"gateway": "<ipv4>"` 用声明的网关；`interface` 省略时由 `getifaddrs(3)` 用 socket 自身地址唯一定位，给出时必须与之一致；网关可达性由 `/proc/thread-self/net/route` 证明，证明不了就以 `PORT_MAPPING_BAD_BINDING` 拒绝。也可以写完整固定绑定。只映射本 Node 已绑定的 Mesh UDP socket，不提供任意端口字段，并受策略、映射租约与清理检查约束。配置不代表映射成功：`status.connectivity.mapping` 是观测，`public_reachability_proven` 恒为 `false`。
-- **DHT**：需要 `connectivity-dht` feature（`bee` 的默认构建已启用）。`secret_file` 必须是已存在的受保护 MDS1 文件的绝对路径，参与成员必须使用同一网络的发现秘密；入口不会自行创建或替换。`bootstrap` 是 1～8 个 IPv4 literal socket 地址（`MAX_BOOTSTRAP = 8`），不解析 DNS；公网与私网地址都接受，但 `public_dht_target` 会拒绝 loopback、私网、CGNAT 等特殊用途块，所以公网 rendezvous 必须是真正的公网 IPv4。查询结果只与当前已受信任的其它成员配对，不能从 DHT 学到成员权限。`announce` 缺省为 false；打开后仍要求本机有一个真实的端口映射观测、`Announce` 管理策略与成员有效期，公告路径还会把 tuple 与 DHT 自己确认的 WAN 元组比对。`allow_unverified_announce` 仅为兼容既有配置保留，不再作为独立门闩。`source_socket` 可选，用于一台主机同时有公网地址与管理地址时指定 DHT 源 socket 的索引；省略则自动选唯一的 IPv4 socket，两个都要求时拒绝。可选 `seeds_file` 给出受保护 MST1 文件的绝对路径：声明后只允许该文件列出的票据充当 DHT 种子，未声明时沿用“当前全部受信成员”的旧行为；种子票据与 `bootstraps[].ticket_file` 同为操作者钉住的输入，会被准入为受信成员并用作配对候选；它们不授予直接路径或公告权，实际地址仍需认证。发现尝试表最多 64 项，IPv4 /24 前缀表最多 16 项；闲置记录保留四个查询周期（4 分钟）后回收，仍在进行或带有效认证证据的尝试不驱逐。本地临时忙而没有开始拨号不消耗一次尝试。
+- **Mapping**：需要 `connectivity-mapping` feature（`bee` 的默认构建已启用）。`source_socket` 指定 `bind` 中的 IPv4 socket 索引（0～3）；省略时跳过 IPv6、未绑定或通配地址 socket，仅有一个有效 IPv4 socket 时自动选中，多个时返回 `PORT_MAPPING_SOCKET_AMBIGUOUS`。只映射选中 socket 的实际端口，不提供任意端口字段，并受策略、映射租约与清理检查约束。配置不代表映射成功：`status.connectivity.mapping` 是观测，`public_reachability_proven` 恒为 `false`。
+- **DHT**：需要 `connectivity-dht` feature（`bee` 的默认构建已启用）。`secret_file` 必须是已存在的受保护 MDS1 文件的绝对路径，参与成员必须使用同一网络的发现秘密；入口不会自行创建或替换。`bootstrap` 是 1～8 个 IPv4 literal socket 地址（`MAX_BOOTSTRAP = 8`），不解析 DNS；公网与私网地址都接受，但 `public_dht_target` 会拒绝 loopback、私网、CGNAT 等特殊用途块，所以公网 rendezvous 必须是真正的公网 IPv4。查询结果只与当前已受信任的其它成员配对，不能从 DHT 学到成员权限。`announce` 缺省为 false；打开后仍要求本机有一个真实的端口映射观测、`Announce` 管理策略与成员有效期，公告路径还会把 tuple 与 DHT 自己确认的 WAN 元组比对。`allow_unverified_announce` 仅为兼容既有配置保留，不再作为独立门闩。`source_socket` 可选，按 `bind` 顺序指定 IPv4 socket 的索引；多个 IPv4 地址（原生策略下为多个 IPv4 socket）必须显式选择。原生策略还要求该 Mesh IP 上另有唯一的、声明为本机 endpoint 的 DHT UDP 监听地址。可选 `seeds_file` 给出受保护 MST1 文件的绝对路径：声明后只允许该文件列出的票据充当 DHT 种子，未声明时沿用“当前全部受信成员”的旧行为；种子票据与 `bootstraps[].ticket_file` 同为操作者钉住的输入，会被准入为受信成员并用作配对候选；它们不授予直接路径或公告权，实际地址仍需认证。发现尝试表最多 64 项，IPv4 /24 前缀表最多 16 项；闲置记录保留四个查询周期（4 分钟）后回收，仍在进行或带有效认证证据的尝试不驱逐。本地临时忙而没有开始拨号不消耗一次尝试。
 
 `bee` 的默认 feature 集合已经包含 `connectivity`、`connectivity-dht` 与 `connectivity-mapping`，正常构建即可：
 

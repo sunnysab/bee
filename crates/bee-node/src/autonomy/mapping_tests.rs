@@ -2,7 +2,7 @@
 use super::{tests::Lab, *};
 use crate::connectivity::mapping::{
     Reachability,
-    tests::{announced, authorize, binding, injected_watch, test_runtime},
+    tests::{announced, authorize, binding, injected_lab_watch, injected_watch, test_runtime},
 };
 use bee_wire::{DataHeader, envelope::SignedFrame};
 use std::{net::UdpSocket, time::Duration};
@@ -56,6 +56,35 @@ fn observe_stun(node: &mut Node, external: SocketAddr, now: u64) {
     let transaction = node.begin_stun(0, source, now).unwrap();
     let bytes = bee_wire::stun::binding_success(&transaction, external);
     node.stun_at(0, source, &bytes, now).unwrap().unwrap();
+}
+
+#[test]
+fn mapping_on_second_ipv4_socket_is_published_with_three_bound_hints() {
+    let runtime = test_runtime();
+    let mut lab = Lab::with_bindings(1, true, crate::Limits::default(), |_| {
+        ["127.0.0.1:0", "127.0.0.2:0", "[::1]:0"]
+            .map(|address| address.parse().unwrap())
+            .to_vec()
+    });
+    let node = &mut lab.nodes[0];
+    let bound = node.addresses().unwrap();
+    let SocketAddr::V4(selected) = bound[1] else {
+        unreachable!()
+    };
+    node.enable_port_mapping_with_source(binding(*selected.ip()), Some(1), runtime.handle())
+        .unwrap();
+    let answer = injected_lab_watch(node);
+    let external = "198.51.100.10:47817".parse().unwrap();
+    announced(&answer, selected, external, None);
+    tick(node, 0);
+    let record = own_record(node, 0);
+    let addresses: Vec<_> = endpoints(&record).iter().map(|hint| hint.address).collect();
+    assert_eq!(
+        addresses,
+        [bound[0], bound[1], bound[2], SocketAddr::V4(external)]
+    );
+    assert_eq!(node.port_mapping_observation().unwrap().socket, 1);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
 #[test]

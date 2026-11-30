@@ -27,7 +27,7 @@ mod controlled_io_tests;
 mod current_mapping;
 mod network;
 use igd_next::aio::RequestGuard;
-pub use network::BindingState;
+pub use network::{BindingState, gateway_on_link};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // Run may only leave INACTIVE; STOPPED is terminal for every reader and work task.
@@ -123,6 +123,16 @@ mod upnp_tests;
 mod util;
 
 pub use binding::GatewayBinding;
+
+/// Which live route must keep a bound gateway reachable on the pinned interface.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum GatewayRoute {
+    /// Require the binding to match the host's sole IPv4 default route.
+    #[default]
+    Default,
+    /// Require an on-link route to the declared gateway on the pinned interface.
+    Pinned,
+}
 /// Host transports and checked mapping wire views.
 pub mod controlled;
 #[cfg(test)]
@@ -429,7 +439,16 @@ impl Client {
     /// A bound client keeps the task of its service, so [`Client::shutdown`] can end it and
     /// release the mapping. It also needs a tokio runtime.
     pub fn new_bound(config: Config, binding: GatewayBinding) -> Result<Self, BindingError> {
-        Self::new_bound_inner(config, binding, None)
+        Self::new_bound_with_route(config, binding, GatewayRoute::Default)
+    }
+
+    /// Creates a bound client with an explicit route validation policy.
+    pub fn new_bound_with_route(
+        config: Config,
+        binding: GatewayBinding,
+        route: GatewayRoute,
+    ) -> Result<Self, BindingError> {
+        Self::new_bound_inner(config, binding, None, route)
     }
 
     /// Creates a bound client using host-provided controlled I/O. Missing capabilities fail closed.
@@ -439,13 +458,24 @@ impl Client {
         binding: GatewayBinding,
         factory: Arc<dyn igd_next::aio::controlled::Factory>,
     ) -> Result<Self, BindingError> {
-        Self::new_bound_inner(config, binding, Some(factory))
+        Self::new_bound_controlled_with_route(config, binding, factory, GatewayRoute::Default)
+    }
+
+    /// Creates a controlled bound client with an explicit route validation policy.
+    pub fn new_bound_controlled_with_route(
+        config: Config,
+        binding: GatewayBinding,
+        factory: Arc<dyn igd_next::aio::controlled::Factory>,
+        route: GatewayRoute,
+    ) -> Result<Self, BindingError> {
+        Self::new_bound_inner(config, binding, Some(factory), route)
     }
 
     fn new_bound_inner(
         config: Config,
         binding: GatewayBinding,
         factory: Option<Arc<dyn igd_next::aio::controlled::Factory>>,
+        route: GatewayRoute,
     ) -> Result<Self, BindingError> {
         if !cfg!(target_os = "linux") {
             return Err(e!(BindingError::UnsupportedPlatform));
@@ -478,11 +508,13 @@ impl Client {
         );
 
         service.io_factory = factory;
+        service.gateway_route = route;
         let binding_state = service.binding_tx.subscribe();
         let mapping_snapshot = service.snapshot_tx.subscribe();
         service.listener = Some(
             network::start(
                 service.bound.as_ref().expect("bound client").clone(),
+                route,
                 service.binding_tx.clone(),
                 service.active.clone(),
                 service.tasks.as_ref(),
@@ -992,6 +1024,7 @@ pub struct Service {
     binding_rx: watch::Receiver<BindingState>,
     listener: Option<network::Listener>,
     network_managed: bool,
+    gateway_route: GatewayRoute,
     active: Arc<AtomicU8>,
     /// Shared with the client owner: an owned mapping was not released during stop.
     ///
@@ -1096,6 +1129,7 @@ impl Service {
             binding_rx,
             listener: None,
             network_managed: false,
+            gateway_route: GatewayRoute::Default,
             active: Arc::new(AtomicU8::new(ACTIVE)),
             release_failed: Arc::new(AtomicBool::new(false)),
             probe_task_revision: 0,
@@ -1719,6 +1753,7 @@ impl Service {
                     let binding = self.bound.as_ref().expect("managed bound service").clone();
                     match network::start(
                         binding,
+                        self.gateway_route,
                         self.binding_tx.clone(),
                         self.active.clone(),
                         self.tasks.as_ref(),

@@ -18,6 +18,7 @@
 
 use crate::netif;
 use bee_core::{Error, Result};
+use portmapper::GatewayBinding;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// RTF_UP and RTF_GATEWAY, the two flags a default route needs to be usable.
@@ -32,29 +33,6 @@ pub enum Gateway {
     Auto,
     /// Use this exact IPv4 gateway.
     Explicit(Ipv4Addr),
-}
-
-/// Where one mapping request may leave from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DirectBinding {
-    pub(crate) local_addr: Ipv4Addr,
-    pub(crate) gateway_addr: Ipv4Addr,
-    pub(crate) interface: String,
-}
-
-impl DirectBinding {
-    /// Hands this declaration to `portmapper`, which validates it again before any I/O.
-    pub(crate) fn gateway_binding(&self) -> Result<portmapper::GatewayBinding> {
-        let binding = portmapper::GatewayBinding {
-            local_addr: self.local_addr,
-            gateway_addr: self.gateway_addr,
-            interface: self.interface.clone(),
-        };
-        binding
-            .validate()
-            .map_err(|_| Error::Invalid("PORT_MAPPING_BAD_BINDING"))?;
-        Ok(binding)
-    }
 }
 
 /// One default route as the kernel reports it.
@@ -120,7 +98,7 @@ pub(crate) fn resolve(
     gateway: Gateway,
     local: SocketAddrV4,
     interface: Option<&str>,
-) -> Result<DirectBinding> {
+) -> Result<GatewayBinding> {
     if local.port() == 0 || local.ip().is_unspecified() {
         return Err(Error::Invalid("PORT_MAPPING_BAD_PORT"));
     }
@@ -135,24 +113,23 @@ pub(crate) fn resolve(
         return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
     }
     let gateway_addr = match gateway {
-        Gateway::Explicit(gateway_addr) => {
-            // A declared gateway is only usable where the kernel's own route table proves this
-            // device reaches it from this address. Otherwise the request could leave through an
-            // egress this host does not own, describing a mapping it could never keep.
-            if !netif::gateway_reachable(*local.ip(), gateway_addr, &interface) {
-                return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
-            }
-            gateway_addr
-        }
+        Gateway::Explicit(gateway_addr) => gateway_addr,
         Gateway::Auto => default_route()?.gateway,
     };
-    let binding = DirectBinding {
+    let binding = GatewayBinding {
         local_addr: *local.ip(),
         gateway_addr,
         interface,
     };
-    // Validate here too, so a rejected declaration never reaches the client constructor.
-    binding.gateway_binding()?;
+    binding
+        .validate()
+        .map_err(|_| Error::Invalid("PORT_MAPPING_BAD_BINDING"))?;
+    // Use the same route proof that the SDK will re-check after every kernel change.
+    if matches!(gateway, Gateway::Explicit(_))
+        && (gateway_addr.is_loopback() || !portmapper::gateway_on_link(&binding))
+    {
+        return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
+    }
     Ok(binding)
 }
 
@@ -212,7 +189,7 @@ mod tests {
             .expect("a local address has one device and a reachable gateway");
         assert_eq!(binding.local_addr, *local.ip());
         assert_eq!(binding.gateway_addr, gateway);
-        assert!(binding.gateway_binding().is_ok());
+        assert!(binding.validate().is_ok());
         // A device this host does not own the address on is refused, not silently replaced.
         assert_eq!(
             code(resolve(
@@ -225,33 +202,17 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_gateway_must_be_provably_reachable_from_the_socket() {
-        let local = Ipv4Addr::new(192, 0, 2, 10);
-        // A gateway the kernel's own route table never names for this device is refused even when
-        // it is an ordinary unicast address: it could direct a request out of another egress.
-        assert!(!netif::gateway_reachable(
-            local,
-            Ipv4Addr::new(203, 0, 113, 1),
-            "not-this-host"
-        ));
-        // A loopback, wildcard, broadcast or group next hop is never a mapping gateway.
-        assert!(!netif::gateway_reachable(local, Ipv4Addr::LOCALHOST, "lo"));
-        for refused in [
-            Ipv4Addr::UNSPECIFIED,
-            Ipv4Addr::BROADCAST,
-            Ipv4Addr::new(224, 0, 0, 1),
-        ] {
-            assert!(!netif::gateway_reachable(local, refused, "lo"), "{refused}");
-        }
-    }
-
-    #[test]
     fn a_declaration_that_cannot_leave_is_refused_before_any_request() {
         let local: SocketAddrV4 = match local_address() {
             Some(address) => address,
             None => return,
         };
-        for gateway in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST] {
+        for gateway in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(224, 0, 0, 1),
+        ] {
             assert_eq!(
                 code(resolve(Gateway::Explicit(gateway), local, None)),
                 "PORT_MAPPING_BAD_BINDING",
@@ -284,22 +245,6 @@ mod tests {
         assert_eq!(interface_for(Ipv4Addr::LOCALHOST).unwrap(), "lo");
     }
 
-    #[test]
-    fn the_route_table_proof_prefers_the_most_specific_matching_route() {
-        // A host with two devices: one default route through a gateway, one on-link subnet.
-        let text = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
-                    eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
-                    eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
-        let routes = netif::parse_routes(text);
-        assert_eq!(routes.len(), 2);
-        assert_eq!(routes[0].0, "eth0");
-        assert!(routes[0].1.covers(Ipv4Addr::new(10, 1, 2, 3)));
-        // The subnet route only covers its own /24 and never the default route's reach.
-        assert!(routes[1].1.covers(Ipv4Addr::new(192, 168, 1, 133)));
-        assert!(!routes[1].1.covers(Ipv4Addr::new(192, 168, 2, 1)));
-        assert!(routes[0].1.uses_gateway && !routes[1].1.uses_gateway);
-    }
-
     /// The first non-loopback IPv4 address this host owns, when it has one.
     fn local_address() -> Option<SocketAddrV4> {
         netif::local_ipv4().ok()?.into_iter().find_map(|(_, ip)| {
@@ -309,10 +254,6 @@ mod tests {
 
     /// A gateway this host really reaches, when the host has a default route.
     fn reachable_gateway() -> Option<Ipv4Addr> {
-        let text = std::fs::read_to_string("/proc/thread-self/net/route").ok()?;
-        netif::parse_routes(&text)
-            .into_iter()
-            .find(|(_, route)| route.uses_gateway && route.destination == Ipv4Addr::UNSPECIFIED)
-            .map(|(_, route)| route.gateway)
+        default_route().ok().map(|route| route.gateway)
     }
 }

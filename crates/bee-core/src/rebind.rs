@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 /// Candidate quota is aggregated per peer across all of its local sockets.
 type PeerKey = (NetworkId, NeighborId);
 /// A validated selection is per peer *and* per local socket, so a dual-stack peer can keep one
-/// Active transport on its IPv4 socket and another on its IPv6 socket at the same time.
+/// A peer may retain an independent selection on each of the Node's bound sockets.
 type SeatKey = (NetworkId, NeighborId, u32);
 
 /// Local bounds only; never populated from a received packet or a remote hint.
@@ -219,14 +219,15 @@ impl Rebindings {
         self.candidates.len()
     }
 
-    /// Hard bound on the ancillary selection table: two local sockets per peer.
+    /// Hard bound on the ancillary selection table: four local sockets per peer.
     fn max_seats(&self) -> usize {
-        self.config.max_peers.saturating_mul(2)
+        self.config
+            .max_peers
+            .saturating_mul(Self::MAX_SEATS_PER_PEER)
     }
 
-    /// A single peer may hold two local socket selections, both of the same family: dual-stack is
-    /// what a two-socket interface usually is, not a requirement.
-    const MAX_SEATS_PER_PEER: usize = 2;
+    /// Match the largest bind list a Node supports, regardless of address family.
+    const MAX_SEATS_PER_PEER: usize = 4;
 
     pub fn seat_count(&self) -> usize {
         self.seats.len()
@@ -462,7 +463,7 @@ impl Rebindings {
         })
     }
 
-    /// Both sockets of one peer; at most two entries exist per peer.
+    /// Validated selections of one peer, with at most four local sockets.
     pub fn selections(
         &self,
         network: NetworkId,
@@ -1634,57 +1635,54 @@ mod tests {
     fn ancillary_selection_table_is_bounded_per_peer_socket() {
         let mut r = Rebindings::new(Config {
             max_peers: 1,
+            max_per_peer: 5,
             ..Config::default()
         })
         .unwrap();
-        let first = challenge_on(1, 0x22, 2);
-        let second = challenge_on(2, 0x22, 3);
-        let third = challenge_on(3, 0x22, 4);
-        for c in [first, second, third] {
+        for seed in 1..=4 {
+            let c = challenge_on(seed, 0x22, u32::from(seed));
             r.observe(obs(c, 1_000), 0).unwrap();
             r.reserve_probe(c.transport, 10, 0).unwrap();
+            r.commit(&c, 0).unwrap();
+            assert!(r.current(c.network, c.peer, c.socket).unwrap().active);
         }
-        r.commit(&first, 0).unwrap();
-        r.commit(&second, 0).unwrap();
-        // max_peers = 1 allows exactly two local socket records for the single peer.
-        assert_eq!(r.seat_count(), 2);
+        assert_eq!(r.max_seats(), 4);
+        let fifth = challenge_on(5, 0x22, 5);
+        r.observe(obs(fifth, 1_000), 0).unwrap();
+        r.reserve_probe(fifth.transport, 10, 0).unwrap();
         assert!(matches!(
-            r.commit(&third, 0),
+            r.commit(&fifth, 0),
             Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"))
         ));
-        assert_eq!(r.seat_count(), 2);
-        assert!(r.current([0x11; 32], [0x22; 32], 4).is_none());
+        assert_eq!(r.selections(fifth.network, fifth.peer).count(), 4);
+        assert!(r.current(fifth.network, fifth.peer, fifth.socket).is_none());
     }
 
     #[test]
     fn one_peer_cannot_consume_every_socket_record_of_the_table() {
         let mut r = Rebindings::new(Config {
             max_peers: 2,
+            max_per_peer: 5,
             ..Config::default()
         })
         .unwrap();
-        let mut challenges = Vec::new();
-        for (seed, socket) in [(1u8, 2u32), (2, 3), (3, 4), (4, 5)] {
-            let c = challenge_on(seed, 0x22, socket);
-            r.observe(obs(c, 1_000), 0).unwrap();
-            r.reserve_probe(c.transport, 10, 0).unwrap();
-            challenges.push(c);
+        for (peer, seed) in [(0x22, 1), (0x23, 6)] {
+            for socket in 0..4 {
+                let c = challenge_on(seed + socket, peer, u32::from(socket));
+                r.observe(obs(c, 1_000), 0).unwrap();
+                r.reserve_probe(c.transport, 10, 0).unwrap();
+                r.commit(&c, 0).unwrap();
+            }
+            let extra = challenge_on(seed + 4, peer, 4);
+            r.observe(obs(extra, 1_000), 0).unwrap();
+            r.reserve_probe(extra.transport, 10, 0).unwrap();
+            assert!(matches!(
+                r.commit(&extra, 0),
+                Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"))
+            ));
         }
-        r.commit(&challenges[0], 0).unwrap();
-        r.commit(&challenges[1], 0).unwrap();
-        // Two peers would fit four seats globally, but one peer is capped at two sockets.
-        assert_eq!(r.max_seats(), 4);
-        assert!(matches!(
-            r.commit(&challenges[2], 0),
-            Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"))
-        ));
-        assert_eq!(r.seat_count(), 2);
-        // Another peer still gets its own seat, so the global bound is not reserved by one peer.
-        let other = challenge_on(5, 0x23, 6);
-        r.observe(obs(other, 1_000), 0).unwrap();
-        r.reserve_probe(other.transport, 10, 0).unwrap();
-        r.commit(&other, 0).unwrap();
-        assert_eq!(r.seat_count(), 3);
+        assert_eq!(r.max_seats(), 8);
+        assert_eq!(r.seat_count(), 8);
         assert_eq!(r.peer_count(), 2);
     }
 

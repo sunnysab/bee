@@ -338,6 +338,7 @@ impl MappingFailure {
             "PORT_MAPPING_BAD_BINDING"
             | "PORT_MAPPING_BINDING_MISMATCH"
             | "PORT_MAPPING_BAD_PORT"
+            | "PORT_MAPPING_SOURCE_SOCKET"
             | "PORT_MAPPING_SOCKET_AMBIGUOUS" => Self::Binding,
             "PORT_MAPPING_CLIENT_FAILED"
             | "PORT_MAPPING_ALREADY_ACTIVE"

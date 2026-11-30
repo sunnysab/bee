@@ -1036,7 +1036,9 @@ impl NativePermit {
         )?;
         self.interface_index(local.ip())
     }
-    /// Select one declared DHT source for an actual IPv4 Mesh socket; metadata only.
+    /// Select a separate DHT listener on the exact mesh IP, not just on its interface.
+    /// Other mesh IPs on the same device may each declare their own source (and self-endpoint)
+    /// without introducing ambiguity. This only selects metadata; the caller checks the mesh FD.
     pub fn dht_source_for_mesh(&self, mesh: SocketAddrV4) -> Result<SocketAddrV4> {
         self.check()?;
         require(
@@ -1045,6 +1047,12 @@ impl NativePermit {
         )?;
         require(mesh.port() != 0, "NATIVE_DHT_SOURCE_MISSING")?;
         let spec = &self.inner.spec;
+        let local_host = spec
+            .hosts
+            .iter()
+            .find(|host| node_id(&host.public_key) == spec.local_node_id)
+            .ok_or(Error::Invalid("NATIVE_DHT_SOURCE_MISSING"))?
+            .host;
         let mut candidates = spec.allowed_endpoints.iter().filter_map(|endpoint| {
             let SocketAddr::V4(address) = endpoint.address else {
                 return None;
@@ -1052,9 +1060,7 @@ impl NativePermit {
             (endpoint.protocol == Protocol::Udp
                 && address.ip() == mesh.ip()
                 && address != mesh
-                && spec.hosts.iter().any(|host| {
-                    host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id
-                })
+                && endpoint.host == local_host
                 && spec.listeners.iter().any(|listener| {
                     listener.protocol == Protocol::Udp && listener.address == endpoint.address
                 }))
@@ -1983,6 +1989,61 @@ mod tests {
         let closed = permit(&spec);
         closed.close();
         assert!(closed.dht_source_for_mesh(mesh).is_err());
+    }
+
+    #[test]
+    fn dht_sources_are_independent_per_mesh_ip_on_one_or_two_interfaces() {
+        for second_interface in [false, true] {
+            let mut spec = fixture();
+            let now = now_secs();
+            spec.created_at = Some(now);
+            spec.expires_at = Some(now + 100);
+            spec.public_dht = true;
+            let first: SocketAddrV4 = "100.64.1.2:4000".parse().unwrap();
+            let second: SocketAddrV4 = if second_interface {
+                "100.64.2.2:4000"
+            } else {
+                "100.64.1.4:4000"
+            }
+            .parse()
+            .unwrap();
+            if second_interface {
+                spec.interfaces.push(Interface {
+                    name: "eth1".into(),
+                    index: 3,
+                    addresses: vec![IpAddr::V4(*second.ip())],
+                });
+            } else {
+                spec.interfaces[0].addresses.push(IpAddr::V4(*second.ip()));
+            }
+            for mesh in [first, second] {
+                let source = SocketAddrV4::new(*mesh.ip(), 4001);
+                for address in [mesh, source].map(SocketAddr::V4) {
+                    spec.allowed_endpoints.push(Endpoint {
+                        host: LOCAL,
+                        protocol: Protocol::Udp,
+                        address,
+                    });
+                    if address != spec.listeners[0].address {
+                        spec.listeners.push(Listener {
+                            address,
+                            ..spec.listeners[0].clone()
+                        });
+                    }
+                }
+            }
+            let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+            for (mesh, index) in [(first, 2), (second, if second_interface { 3 } else { 2 })] {
+                let source = permit.dht_source_for_mesh(mesh).unwrap();
+                assert_eq!(source, SocketAddrV4::new(*mesh.ip(), 4001));
+                assert_eq!(
+                    permit
+                        .check_bind(Protocol::Udp, SocketAddr::V4(source))
+                        .unwrap(),
+                    index
+                );
+            }
+        }
     }
 
     #[test]

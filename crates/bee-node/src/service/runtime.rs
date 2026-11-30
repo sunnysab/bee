@@ -2365,6 +2365,11 @@ mod tests {
                 "BOOTSTRAP_ALREADY_CONFIGURED: $.bootstraps[1].ticket_file",
             ),
             (
+                "bind",
+                json!(["127.0.0.1:47817", "127.0.0.1:47817"]),
+                "BAD_BIND_ADDRESSES: $.bind[1]",
+            ),
+            (
                 "guest_bind",
                 json!("private invalid address"),
                 "$.guest_bind",

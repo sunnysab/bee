@@ -692,7 +692,12 @@ impl Node {
         permit: Option<permit::HostPermit>,
     ) -> Result<Self> {
         policy.check_alive()?;
-        if addresses.is_empty() || addresses.len() > MAX_BIND_ADDRESSES {
+        if !(1..=MAX_BIND_ADDRESSES).contains(&addresses.len())
+            || addresses
+                .iter()
+                .enumerate()
+                .any(|(index, address)| addresses[..index].contains(address))
+        {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
         // Trusted mode is loopback-only for the same reason it exists: without HopAuth there is

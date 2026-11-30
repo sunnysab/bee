@@ -39,7 +39,7 @@
 - 生产入口不做地址形状的分类禁止：公网单播网关与私网网关一样可以映射，差别只在操作员是否在配置里声明了它。需要收窄时用 `--policy FILE`，它只能收紧、不能放开。
 - 生产网关设备发现走 `getifaddrs(3)` 匹配本机地址，再用 `/proc/thread-self/net/route` 证明网关是这条 socket 自己的下一跳；显式声明的 `Gateway::Explicit` 必须能被证明可达，否则以 `PORT_MAPPING_BAD_BINDING` 拒绝。旧实现从 `fib_trie` 里找设备名，而内核的 `fib_trie` 里没有设备名，因此那条路径永远不可能成功。
 - native 部署保持静态白名单（`NativePermit::check_peer`）；动态映射在 native 返回明确错误，不放宽 permit。
-- 单 IPv4 网关闭环：网关或出口不唯一、不一致时拒绝（`PORT_MAPPING_MULTI_WAN_UNSUPPORTED`），不跨 WAN 串用映射。多个 IPv4 socket 或无法确定唯一可信 WAN 时同样拒绝，不能自动检测相同本地 IP 下的网关变化。
+- 单映射槽位：通过 `source_socket` 选择一个 IPv4 Mesh socket；省略时必须只有一个有效 IPv4 socket。自动网关要求唯一默认路由，显式 `gateway` 可指定所选网卡直连的非默认网关；设备、地址和网关仍须一致，不会跨 WAN 串用映射。
 - 宿主不自建网关或接口监听：网络变化由 SDK 的 binding 事件在 §10 处理；宿主侧仍需显式 stop、等清理确认，再按新的可信 binding 重启。
 - 非 Linux bound 返回 `UnsupportedPlatform`，unbound 行为不变。
 
@@ -62,7 +62,7 @@
 
 ## 7 宿主本机公告
 
-`autonomy_tick` 在 refresh 判断前比较仅本机发布用的完整指纹：Mapping generation、socket、local、可信 binding（本地 IPv4/网关/接口）、external、observed/deadline。只有 `deadline > now`、当前唯一 IPv4 socket 与 local、binding 匹配且非 TCP-only、当前本地资格仍有效时，才把 `external` 作为 `Udp4`、`priority: 1` 的 hint 追加到 Node endpoints。保留最多两个 local 与既有 STUN，按地址去重，总数不超过四项；`Reachability::Unknown` 不变。
+`autonomy_tick` 在 refresh 判断前比较仅本机发布用的完整指纹：Mapping generation、socket、local、可信 binding（本地 IPv4/网关/接口）、external、observed/deadline。只有 `deadline > now`、当前选中 IPv4 socket 与 local、binding 匹配且非 TCP-only、当前本地资格仍有效时，才把 `external` 作为 `Udp4`、`priority: 0` 的 hint 追加到 Node endpoints。优先保留所有具体绑定地址，再用有效 STUN、映射及 bootstrap 反射填充空位，按地址去重，总数不超过四项；`Reachability::Unknown` 不变。
 
 发送复用 `Body::Node.endpoints → publish_record` 签名/sequence → 有界 `flood` 队列 → `send_new(Payload::Autonomy)`。`gossip_peers` 只选已有 Hop、存活且当前授权的邻居；“私有信令”不表示另有加密保密保证。不向本机 directory、neighbors/configured、validated、controller.ready 写入本机映射，也不由此拨号或创建 Active/Verified Path。
 
@@ -76,7 +76,7 @@ TCP carrier 的首字节 fence：仅本地可选 own Node sequence 标记，普�
 
 `GatewayBinding` 同时绑定本地 IPv4、接口和唯一网关。SSDP 错误来源在 HTTP 之前丢弃；描述、SCPD、SOAP 共享同一源地址与设备，不能由额外允许列表或改写 URL 扩大目标。不支持的同步/IPv6 绑定路径在 I/O 前拒绝；默认 `None` 保留原行为。
 
-`portmapper` 使用该绑定：`Client::new_bound` 只映射 Node 的唯一实际 IPv4 socket。这是出口钉住，不是 NAT 映射或外部可达验证，也不是网关的加密认证。
+`portmapper` 使用该绑定：bound Client 只映射 Node 选定的实际 IPv4 socket。这是出口钉住，不是 NAT 映射或外部可达验证，也不是网关的加密认证。
 
 ## 9 依赖与已知限制
 
@@ -94,7 +94,7 @@ TCP carrier 的首字节 fence：仅本地可选 own Node sequence 标记，普�
 
 bound SDK Service 独占一个 Linux RTNETLINK 事件 fd 与受管 listener。LINK、IPv4 地址、路由与规则事件在任何恢复检查前累计 `BindingState.revision` 并撤有效资格，不依赖可能被合并掉的 `None`；报文界限、截断、`ENOBUFS` 与解析错误都检查，错误与 revision 溢出是 fail-closed 终态。普通 unbound Client 行为不变。
 
-恢复流程：先在同 fd 上有界 dump IPv4 规则，只认可默认 `local`/`main`/`default`，拒绝复杂 policy routing；中途事件不能让旧 dump 授权新 epoch。之后用新的 netwatch 接口快照和有界内核 route 快照，精确核对接口 UP、LAN local IP、唯一默认网关；loopback 除配置前缀外须同 fd 对 local/gateway 精确 `RTM_GETROUTE` 核实真实 `RTN_LOCAL`，不要求全局 default GW。旧网关仍可达不构成恢复，也不自动迁移 WAN。
+恢复流程：先在同 fd 上有界 dump IPv4 规则，只认可默认 `local`/`main`/`default`，拒绝复杂 policy routing；中途事件不能让旧 dump 授权新 epoch。之后用新的 netwatch 接口快照和有界内核 route 快照，精确核对接口 UP、LAN local IP 和网关路由：自动模式核对唯一默认网关，显式网关模式核对所选接口上到网关的直连路由；loopback 除配置前缀外须同 fd 对 local/gateway 精确 `RTM_GETROUTE` 核实真实 `RTN_LOCAL`，不要求全局 default GW。旧网关仍可达不构成恢复，也不自动迁移 WAN。
 
 状态机会：`ACTIVE`/`INACTIVE`/`STOPPED`。`Run` 只做 `INACTIVE → ACTIVE` 的 CAS；`shutdown` 与 owner 退出进入不可逆 `STOPPED`，`deactivate` 不得降级；getter、网络验证完成与每 RPC guard 只认 `ACTIVE`。
 

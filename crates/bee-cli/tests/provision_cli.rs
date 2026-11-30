@@ -566,6 +566,53 @@ const PUBLIC_BIND: &str = "203.0.113.7:47817";
 const PUBLIC_ENDPOINT: &str = "198.51.100.9:6881";
 
 #[test]
+fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates() {
+    let owned = OwnedDir::new("bee-provision-multi-bind");
+    let dir = owned.path();
+    let authority = dir.join("authority");
+    success(cli("identity-create", &authority));
+    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    let ticket = dir.join("bootstrap.ticket");
+    let binds = [
+        PROFILE_BIND,
+        "172.29.0.1:47819",
+        "172.29.0.3:47817",
+        "192.168.50.5:47817",
+    ];
+    let options = |binds: &[&str]| {
+        let mut options = profile_options(&authority, &bootstrap, &ticket, binds[0], None);
+        for bind in &binds[1..] {
+            options.extend(["--bind".to_owned(), (*bind).to_owned()]);
+        }
+        options.extend(["--endpoint".to_owned(), PROFILE_ENDPOINT.to_owned()]);
+        options
+    };
+    for count in 2..=binds.len() {
+        let path = dir.join(format!("network-{count}.json"));
+        success(argv(&profile_arguments(&options(&binds[..count]), &path)));
+        let profile: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(profile["bind"], json!(&binds[..count]));
+    }
+    let path = dir.join("refused.json");
+    for (binds, error) in [
+        (&[PROFILE_BIND, PROFILE_BIND][..], "NETWORK_PROFILE_INVALID"),
+        (
+            &["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"][..],
+            "NETWORK_PROFILE_INVALID",
+        ),
+        (
+            &[binds[0], binds[1], binds[2], binds[3], "192.168.50.6:47817"][..],
+            "BAD_PROVISION_ARGUMENTS",
+        ),
+    ] {
+        let output = argv(&profile_arguments(&options(binds), &path));
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stderr(&output), format!("PROVISION_FAILED: {error}"));
+        assert!(!path.exists());
+    }
+}
+
+#[test]
 fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();

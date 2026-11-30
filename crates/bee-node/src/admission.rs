@@ -154,7 +154,7 @@ impl Limits {
             + self.paths * (8192 + 2 * std::mem::size_of::<crate::metrics::PathMetrics>() + 256)
             + self.labels * 4096
             + self.rebind_candidates * 4096
-            + self.neighbors * 2 * 512
+            + self.neighbors * crate::MAX_BIND_ADDRESSES * 512 // rebind seats
             + self.handshakes * 65536
             + self.sessions * 8192
             + self.pending * 4096

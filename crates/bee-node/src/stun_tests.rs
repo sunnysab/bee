@@ -111,7 +111,7 @@ fn assert_observing_only(node: &Node) {
 #[cfg(target_os = "linux")]
 #[test]
 fn mapping_summary_compares_target_ips_and_discards_replaced_socket_generation() {
-    let mut node = fixture(&["127.0.0.1:0", "127.0.0.1:0"]);
+    let mut node = fixture(&["127.0.0.1:0", "127.0.0.2:0"]);
     let local = node.addresses().unwrap()[0];
     assert_eq!(
         node.mapping_summaries(0)[0].state,

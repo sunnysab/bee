@@ -248,12 +248,27 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
     }
     #[cfg(feature = "connectivity-mapping")]
     if let Some(mapping) = connectivity.optional("mapping") {
-        mapping.keys(&["local_addr", "gateway_addr", "interface"])?;
-        mapping.child("local_addr").parse::<std::net::Ipv4Addr>()?;
-        mapping
-            .child("gateway_addr")
-            .parse::<std::net::Ipv4Addr>()?;
-        mapping.child("interface").text()?;
+        if let Some(gateway) = mapping.optional("gateway") {
+            mapping.keys(&["gateway", "interface", "source_socket"])?;
+            if gateway.text()? != "auto" {
+                gateway.parse::<std::net::Ipv4Addr>()?;
+            }
+            if let Some(interface) = mapping.optional("interface") {
+                interface.text()?;
+            }
+        } else {
+            mapping.keys(&["local_addr", "gateway_addr", "interface", "source_socket"])?;
+            mapping.child("local_addr").parse::<std::net::Ipv4Addr>()?;
+            mapping
+                .child("gateway_addr")
+                .parse::<std::net::Ipv4Addr>()?;
+            mapping.child("interface").text()?;
+        }
+        if let Some(socket) = mapping.optional("source_socket")
+            && socket.number()? >= MAX_BIND_ADDRESSES as u64
+        {
+            return Err(socket.invalid());
+        }
     }
     #[cfg(feature = "connectivity-dht")]
     if let Some(dht) = connectivity.optional("dht") {
@@ -666,10 +681,14 @@ impl Config {
             .map(|field| field.decode::<32>())
             .collect::<Result<Vec<_>>>()?;
         let bind_fields = cfg.child("bind").array(1..=MAX_BIND_ADDRESSES)?;
-        let binds = bind_fields
-            .iter()
-            .map(Field::parse::<SocketAddr>)
-            .collect::<Result<Vec<_>>>()?;
+        let mut binds = Vec::with_capacity(bind_fields.len());
+        for field in &bind_fields {
+            let address = field.parse::<SocketAddr>()?;
+            if binds.contains(&address) {
+                return Err(field.error("BAD_BIND_ADDRESSES"));
+            }
+            binds.push(address);
+        }
         // The legacy `scope` field is a backward-compatible label only. It never turns HopAuth
         // off and never selects a transport: `"loopback"` still has to describe a loopback bind,
         // and any other spelling is accepted and ignored.
