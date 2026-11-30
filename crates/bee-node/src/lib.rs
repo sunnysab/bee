@@ -79,6 +79,7 @@ mod native;
 mod neighbor_tests;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
+pub mod network_config;
 #[cfg(target_os = "linux")]
 pub mod permit;
 #[cfg(target_os = "linux")]

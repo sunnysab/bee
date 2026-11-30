@@ -470,13 +470,18 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
     Ok(Some(pinned))
 }
 
+struct JoinOutput {
+    file_name: &'static str,
+    replace: bool,
+}
+
 /// 从既有身份、Authority 票据和管理员钉住的配置写出成员配置。
 ///
 /// profile 声明了私有 DHT bootstrap 时，成员配置只接线到 `discovery` 已经建立的密钥与种子：
 /// 只向钉住的受信 bootstrap 查询，`announce` 取 profile 的声明。这里不证明查询成功，
 /// 也不证明两端可以互通。
 ///
-/// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.toml`；重复执行只会拒绝，不会覆盖或
+/// 每个输入都先校验完，最后才以 `O_EXCL` 建立本机配置；重复执行只会拒绝，不会覆盖或
 /// 重建任何既有状态。
 ///
 /// `announce` 是公告开关：`--announce` 或 profile 的 `announce = true` 任一为真都允许公告，
@@ -484,14 +489,14 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 ///
 /// `replace_config` 是操作员改变监听地址或固定 bootstrap 的唯一入口：它先备份旧文档，再原子
 /// 替换；其余检查与首次 join 一字不变，`state/`、身份、票据与发现材料都不被触碰。
-pub fn join(
+fn join(
     ticket_path: &Path,
     profile: &Path,
     bootstrap: Option<&str>,
     bind: &[&str],
     // 只有 DHT 后端会把这个开关写进成员配置；没有它时该值不参与任何决定。
     #[cfg_attr(not(feature = "connectivity-dht"), allow(unused_variables))] announce: bool,
-    replace_config: bool,
+    output: JoinOutput,
     directory: &Path,
 ) -> Result<Value> {
     let profile = Profile::load(profile)?;
@@ -570,9 +575,9 @@ pub fn join(
     }
     #[cfg(not(feature = "connectivity-dht"))]
     let dht: Option<Value> = None;
-    let config_path = directory.join("member.toml");
+    let config_path = directory.join(output.file_name);
     let existing = fs::symlink_metadata(&config_path).is_ok();
-    if existing && !replace_config {
+    if existing && !output.replace {
         return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
     }
     // 首次启动要在这里建立状态；既有状态的目录只做只读检查，不补建任何文件。
@@ -602,7 +607,7 @@ pub fn join(
         &endpoints,
         dht,
     );
-    if replace_config && existing {
+    if output.replace && existing {
         replace_config_file(&config_path, &Value::Object(member))?;
     } else {
         write_config(&config_path, &Value::Object(member))?;
@@ -613,7 +618,11 @@ pub fn join(
         "network": hex(&profile.network),
         "member_config": path_text(&config_path),
         "bootstraps": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
-        "first_start": "run bee.service once to create state; later starts restore only",
+        "first_start": if output.file_name == "node.toml" {
+            "point the member entry at this node.toml; the packaged bee.service still uses member.toml"
+        } else {
+            "run bee.service once to create state; later starts restore only"
+        },
     }))
 }
 
@@ -770,7 +779,9 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
         ("control_socket", "同用户管理控制 socket 的绝对路径。"),
     ] {
         let comment = if key == first {
-            format!("Bee 成员配置；请以 0600 权限保护此文件。\n{comment}")
+            format!(
+                "Bee 成员配置；请以 0600 权限保护此文件。\n此文件仅供本节点使用，不随治理在网络内同步。\n{comment}"
+            )
         } else {
             comment.to_owned()
         };
@@ -882,7 +893,7 @@ fn member_document(
     member
 }
 
-/// 显式改写既有 `member.toml`：旧文档先备份成同目录的 `member.toml.previous`，新文档在
+/// 显式改写既有本机配置：旧文档先备份成同目录的 `*.toml.previous`，新文档在
 /// 同目录里新建、`fsync` 后 `rename` 覆盖，最后 `fsync` 目录。
 ///
 /// 同一目录内的 `rename` 是原子的：读者要么看到旧文档，要么看到完整的新文档。备份用
@@ -896,7 +907,7 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let previous = path.with_file_name("member.toml.previous");
+    let previous = path.with_extension("toml.previous");
     let bytes = member_bytes(member)?;
     let mut backup = OpenOptions::new()
         .write(true)
@@ -956,7 +967,7 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
 }
 
 /// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
-/// 1～4 个 `--bind`（可整体省略）和两个裸开关 `--announce`、`--replace-config`，最后是状态目录。
+/// 1～4 个 `--bind`（可整体省略）、可选 `--announce`、`--replace-config`、`--node-config`，最后是状态目录。
 /// 缺失、重复的地址、多余或顺序错全部拒绝。
 pub fn join_arguments(args: &[String]) -> Result<Value> {
     let (ticket, rest) = option(args, "--ticket")?;
@@ -975,7 +986,8 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
         rest = tail;
     }
     let (rest, announce) = switch(rest, "--announce");
-    let (rest, replace_config) = replace(rest);
+    let (rest, replace) = switch(rest, "--replace-config");
+    let (rest, node_config) = switch(rest, "--node-config");
     let [directory] = rest else {
         return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
     };
@@ -985,7 +997,14 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
         bootstrap,
         &binds,
         announce,
-        replace_config,
+        JoinOutput {
+            file_name: if node_config {
+                "node.toml"
+            } else {
+                "member.toml"
+            },
+            replace,
+        },
         Path::new(directory),
     )
 }
@@ -996,11 +1015,6 @@ fn switch<'a>(args: &'a [String], flag: &str) -> (&'a [String], bool) {
         [first, rest @ ..] if first == flag => (rest, true),
         _ => (args, false),
     }
-}
-
-/// 裸开关，只允许出现在最后一个选项位置；重复或错位都会落到尾部的形状检查里。
-fn replace(args: &[String]) -> (&[String], bool) {
-    switch(args, "--replace-config")
 }
 
 fn option<'a>(args: &'a [String], name: &str) -> Result<(&'a str, &'a [String])> {

@@ -164,12 +164,11 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
 7. 各自执行 `join`（第 5 节）写出成员配置，然后启动 `bee.service`。
 
-## 4. 两份配置
+## 4. 本机配置与网络治理声明
 
-服务需要两份配置：
-
-- `/etc/bee/host.toml`：宿主配置，由 `bee-host@.service` 的 root 助手读取。
-- `/var/lib/bee/member.toml`：成员配置，由 `bee.service` 读取；`ExecStart` 固定把它交给服务入口。
+- `node.toml` 是每台主机独有的成员配置：监听地址、身份和票据路径、bootstrap、STUN、`control_socket` 等都只在本机使用，从不随治理同步。`member.toml` 是兼容文件名，格式相同；随包的 `bee.service` 仍固定读取 `/var/lib/bee/member.toml`。
+- `network-<id>.toml` 声明整个网络的成员、ACL、地址池和保留地址、访客及连通性策略。它不接收本机路径或端点；只有根确认的签名治理提交才会同步，TOML 文件本身不会自动分发或由服务加载。当前支持库级解析、导出和差异规划，见[网络治理声明](operations.md#网络治理声明)。
+- 宿主 TUN 入口另外需要 `/etc/bee/host.toml`，由 `bee-host@.service` 的 root 助手读取。这是本机配置，不属于治理声明。
 
 ### 4.1 宿主配置用 `host-config` 生成
 
@@ -200,7 +199,7 @@ sudo bee host-config /etc/bee/host.toml
 
 ## 5. 首次入网
 
-`join` 用管理员签发的票据和该台的网络配置写出成员配置。它不连接任何对端，也不发起入网；配置里的域名候选地址会在本地做一次有界解析，但最终对端身份只由 profile 钉住的公钥决定。
+`join` 用管理员签发的票据和该台的入网 profile 写出本机成员配置。历史部署把 profile 命名为 `network.toml`，它不是 `network-<id>.toml` 治理声明；新部署可命名为 `join-profile.toml` 以免混淆。`join` 不连接任何对端，也不发起入网；profile 里的域名候选地址会在本地做一次有界解析，但最终对端身份只由 profile 钉住的公钥决定。
 
 以服务账户执行，让生成的文件属于 `bee`：
 
@@ -209,14 +208,15 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
   --network /var/lib/bee/network.toml /var/lib/bee
 ```
 
-- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.toml` 都写在这里，`state_dir` 指向新建的 `/var/lib/bee/state`。
+- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.toml` 都在这里，`state_dir` 指向 `/var/lib/bee/state`。
+- 如果自管启动入口，在目录参数前加 `--node-config` 可写出 `node.toml`，然后让入口读取该文件。`--replace-config --node-config` 只替换 `node.toml`，旧文档备份为 `node.toml.previous`。使用随包 `bee.service` 时不要加 `--node-config`。
 - `--bootstrap HOST:PORT` 和 `--bind ADDR` 可选，分别替换配置里的候选地址和监听地址；不给就用 profile 里的值。
 - profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件并通过验签，主体还必须是钉住的公钥且未撤销，否则 `UNSAFE_TICKET_FILE` 或 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`；文件不存在时 `join` 跳过这项校验（profile 声明了 `dht_bootstrap` 时除外），`discovery` 则视为不满足条件。
 - `--announce` 与 profile 的 `announce = true` 任一为真都会把 `connectivity.dht.announce` 写成 `true`；它只改公告开关，不改其它字段或检查。
 - 返回结果里 `first_start` 提示：先让 `bee.service` 启动一次来建立状态，之后的启动只做恢复。
 - 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建 `member.toml`，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap 用 `--replace-config`，见第 8 节；要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
 
-管理员网络配置是一份 TOML 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
+管理员入网 profile 是一份 TOML 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
 
 | 字段 | 取值 |
 | --- | --- |

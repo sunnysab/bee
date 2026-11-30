@@ -1,6 +1,9 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
-use crate::{MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, enrollment, identity};
+use crate::{
+    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, enrollment, identity,
+    network_config::{self, PacketAclSpec},
+};
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
@@ -127,6 +130,14 @@ impl<'a> Field<'a> {
         let path = self.file_path()?;
         if !path.is_absolute() {
             return Err(self.invalid());
+        }
+        Ok(path)
+    }
+    fn socket_path(&self, unsafe_path: &'static str) -> Result<PathBuf> {
+        let text = self.text()?;
+        let path = PathBuf::from(text);
+        if !path.is_absolute() || path.file_name().is_none() || text.as_bytes().contains(&0) {
+            return Err(Error::Invalid(unsafe_path));
         }
         Ok(path)
     }
@@ -476,6 +487,44 @@ fn management_config(
     Ok((Some(config), signer))
 }
 
+/// Same declaration syntax as network packet ACLs, but scoped to this process's config.
+pub(super) type LocalPacketAclSpec = PacketAclSpec;
+
+fn local_options(
+    cfg: &Field<'_>,
+    daemon: bool,
+) -> Result<(Option<PathBuf>, Vec<LocalPacketAclSpec>)> {
+    let admin_socket = cfg
+        .optional("admin_socket")
+        .map(|field| {
+            if !daemon {
+                return Err(field.invalid());
+            }
+            field.socket_path("UNSAFE_ADMIN_SOCKET")
+        })
+        .transpose()?;
+    let mut specs = Vec::new();
+    let mut ids = BTreeSet::new();
+    if let Some(packet_acl) = cfg.optional("packet_acl") {
+        for field in packet_acl.array(0..=bee_core::management::MAX_RULES)? {
+            let spec: LocalPacketAclSpec =
+                serde_json::from_value(field.value.clone()).map_err(|error| {
+                    if network_config::unknown_field(&error.to_string()) {
+                        field.error("UNKNOWN_MEMBER_CONFIG_FIELD")
+                    } else {
+                        field.error("BAD_PACKET_ACL_SPEC")
+                    }
+                })?;
+            if !ids.insert(spec.rule) {
+                return Err(field.error("DUPLICATE_MEMBER_PACKET_ACL_RULE"));
+            }
+            specs.push(spec);
+        }
+    }
+    network_config::sort_packets(&mut specs);
+    Ok((admin_socket, specs))
+}
+
 pub(super) struct Config {
     pub identity: Identity,
     pub enrollment: enrollment::Config,
@@ -490,6 +539,12 @@ pub(super) struct Config {
     pub initial: u64,
     pub duration: Option<Duration>,
     pub control_socket: Option<PathBuf>,
+    /// Validated local declaration only; no listener is bound by the current runtime.
+    #[allow(dead_code)]
+    pub admin_socket: Option<PathBuf>,
+    /// Validated local declarations only; the current runtime does not install these filters.
+    #[allow(dead_code)]
+    pub packet_acl: Vec<LocalPacketAclSpec>,
     pub tcp: Option<transport::Config>,
     pub connectivity: connectivity::Config,
     pub statistics_mode: &'static str,
@@ -535,6 +590,8 @@ impl Config {
             "initialize",
             "duration_seconds",
             "control_socket",
+            "admin_socket",
+            "packet_acl",
             "exposure_enabled",
             "guest_bind",
             "tcp",
@@ -586,11 +643,9 @@ impl Config {
             if let Some(field) = cfg.optional("duration_seconds") {
                 return Err(field.invalid());
             }
-            let text = cfg.child("control_socket").text()?;
-            let path = PathBuf::from(text);
-            if !path.is_absolute() || path.file_name().is_none() || text.as_bytes().contains(&0) {
-                return Err(Error::Invalid("UNSAFE_CONTROL_SOCKET"));
-            }
+            let path = cfg
+                .child("control_socket")
+                .socket_path("UNSAFE_CONTROL_SOCKET")?;
             (None, Some(path))
         } else {
             if let Some(field) = cfg.optional("control_socket") {
@@ -603,6 +658,7 @@ impl Config {
             }
             (Some(Duration::from_secs(seconds)), None)
         };
+        let (admin_socket, packet_acl) = local_options(&cfg, daemon)?;
         let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
@@ -819,6 +875,8 @@ impl Config {
             initial,
             duration,
             control_socket,
+            admin_socket,
+            packet_acl,
             tcp,
             connectivity,
             statistics_mode,
@@ -838,6 +896,99 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_admin_socket_has_the_same_path_constraints_as_control_socket() {
+        let options = |value: &Value, daemon| {
+            local_options(
+                &Field {
+                    value,
+                    path: "$".into(),
+                },
+                daemon,
+            )
+        };
+        assert_eq!(
+            options(&serde_json::json!({}), true).unwrap(),
+            (None, vec![])
+        );
+        let valid = serde_json::json!({ "admin_socket": "/run/bee/admin.sock" });
+        assert_eq!(
+            options(&valid, true).unwrap().0,
+            Some(PathBuf::from("/run/bee/admin.sock"))
+        );
+        assert!(options(&valid, false).is_err());
+        for path in ["", "/", "relative.sock", "/admin\0.sock"] {
+            let value = serde_json::json!(path);
+            let field = Field {
+                value: &value,
+                path: "$".into(),
+            };
+            assert!(matches!(
+                field.socket_path("UNSAFE_CONTROL_SOCKET"),
+                Err(Error::Invalid("UNSAFE_CONTROL_SOCKET"))
+            ));
+            assert!(matches!(
+                options(&serde_json::json!({"admin_socket": path}), true),
+                Err(Error::Invalid("UNSAFE_ADMIN_SOCKET"))
+            ));
+        }
+    }
+
+    #[test]
+    fn local_packet_acls_are_strict_sorted_and_do_not_need_connectivity_features() {
+        let text = |id: u8, priority: u32| {
+            format!(
+                "[[packet_acl]]\nrule = '{}'\npriority = {priority}\nsrc = 'any'\ndst = '10.0.0.0/8'\nproto = 'udp'\ndst_ports = '8000-8100'\neffect = 'deny'\n",
+                format!("{id:02x}").repeat(16),
+            )
+        };
+        let parse = |text: &str| {
+            let value = parse_toml(text.as_bytes())?;
+            local_options(
+                &Field {
+                    value: &value,
+                    path: "$".into(),
+                },
+                true,
+            )
+            .map(|(_, rules)| rules)
+        };
+        let valid = text(1, 2) + &text(2, 1);
+        let specs = parse(&valid).unwrap();
+        assert_eq!(specs[0].rule, [2; 16]);
+        assert_eq!(specs[0].dst_ports.unwrap().last(), 8100);
+        assert_eq!(specs[0].valid_until, bee_core::management::PERMANENT);
+        for (invalid, expected) in [
+            (
+                valid.clone() + "device = '/hidden'\n",
+                "UNKNOWN_MEMBER_CONFIG_FIELD: $.packet_acl[1]",
+            ),
+            (
+                valid.clone() + "priority = 3\n",
+                "DUPLICATE_MEMBER_CONFIG_KEY",
+            ),
+            (
+                valid.clone() + &text(1, 3),
+                "DUPLICATE_MEMBER_PACKET_ACL_RULE",
+            ),
+            (
+                valid.replace("'10.0.0.0/8'", "'10.0.0.1/8'"),
+                "BAD_PACKET_ACL_SPEC",
+            ),
+            (valid.replace("'udp'", "'any'"), "BAD_PACKET_ACL_SPEC"),
+            (
+                "admin_socket='/a'\nadmin_socket='/b'\n".into(),
+                "DUPLICATE_MEMBER_CONFIG_KEY",
+            ),
+        ] {
+            let error = parse(&invalid).unwrap_err().to_string();
+            assert!(
+                error.contains(expected) && !error.contains("hidden"),
+                "{error}"
+            );
+        }
+    }
 
     #[cfg(feature = "connectivity-mapping")]
     #[test]

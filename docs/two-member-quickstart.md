@@ -54,6 +54,8 @@ python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 
 ### 2.2 两份镜像配置
 
+每个成员各写一份本机 `node.toml`，使用旧文件名 `member.toml` 也兼容。这些文件不随治理同步。下面的票据示例不需要 `network-<id>.toml`；该文件只用于[网络治理声明](operations.md#网络治理声明)，不存本机地址、路径或 socket。
+
 两份票据必须属于同一 NetworkID，`roots` 必须包含各自票据的签发 Authority 公钥。两个成员除路径、端口和对端引用外完全对称。先写 A：
 
 ```toml
@@ -85,7 +87,7 @@ B 镜像同一份内容：换成自己的 `identity_file`、`ticket_file`、`sta
 
 ```bash
 set -euo pipefail
-target/debug/bee member-daemon /absolute/node-a/member.toml
+target/debug/bee member-daemon /absolute/node-a/node.toml
 ```
 
 stdout 是行式 JSON 事件日志，不读 stdin。判活与状态以控制 socket 为准；日志不是存活信号，也不能代替状态查询。

@@ -1,0 +1,1229 @@
+//! Declarative network settings. Parsing, export and planning are read-only; only signed,
+//! root-confirmed governance commits synchronize changes. Host settings belong in `node.toml`.
+
+use bee_core::{Error, NetworkId, Result, management::*};
+use serde::{Deserialize, Serialize, de};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fmt, net::IpAddr, str::FromStr};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+
+const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
+const BAD: Error = Error::Invalid("BAD_NETWORK_CONFIG");
+
+/// A network-wide declaration, normalized and indexed by governance identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkConfig {
+    pub network: NetworkId,
+    pub epoch: u64,
+    pub realm: Option<RealmId>,
+    pub description: Option<String>,
+    pub members: BTreeMap<bee_core::NodeId, AddMember>,
+    pub acl: BTreeMap<RuleId, PutAclRule>,
+    pub packet_acl: Vec<PacketAclSpec>,
+    pub ip_pools: BTreeMap<PoolId, SetIpPool>,
+    pub ip_reservations: BTreeMap<ClaimId, ReserveAddress>,
+    pub guest_policies: BTreeMap<ResourceId, SetGuestPolicy>,
+    pub connectivity_policies: BTreeMap<bee_core::NodeId, SetConnectivityPolicy>,
+}
+
+impl NetworkConfig {
+    /// Parse strict UTF-8 TOML. Diagnostics do not echo the document or its values.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
+        // Keep the immutable document for deserialization so TOML is only parsed once.
+        let doc = text.parse::<toml_edit::Document<_>>().map_err(|error| {
+            let message = error.message();
+            if message.contains("duplicate key")
+                || message.starts_with("cannot extend value of type ")
+            {
+                Error::Invalid("DUPLICATE_NETWORK_CONFIG_KEY")
+            } else {
+                Error::Invalid("BAD_NETWORK_CONFIG_TOML")
+            }
+        })?;
+        let raw: RawNetwork = toml_edit::de::from_document(doc).map_err(|error| {
+            if unknown_field(error.message()) {
+                Error::Invalid("UNKNOWN_NETWORK_CONFIG_FIELD")
+            } else {
+                BAD
+            }
+        })?;
+        let mut config = Self {
+            network: raw.network.0,
+            epoch: raw.epoch.0,
+            realm: raw.realm.map(|id| id.0),
+            description: raw.description,
+            members: index(
+                raw.members.into_iter().map(|m| AddMember {
+                    node: m.node.0,
+                    expires: m.expires.0,
+                    relay: m.relay,
+                    data: m.data,
+                }),
+                |m| m.node,
+            )?,
+            acl: index(
+                raw.acl
+                    .into_iter()
+                    .map(RawAcl::resolve)
+                    .collect::<Result<Vec<_>>>()?,
+                |r| r.rule,
+            )?,
+            packet_acl: raw.packet_acl,
+            ip_pools: index(
+                raw.ip_pools.into_iter().map(|p| SetIpPool {
+                    pool: p.pool.0,
+                    realm: p.realm.0,
+                    address: p.cidr.address(),
+                    prefix_len: p.cidr.prefix_len(),
+                    kind: p.kind,
+                    lease_secs: p.lease_secs,
+                }),
+                |p| p.pool,
+            )?,
+            ip_reservations: index(
+                raw.ip_reservations.into_iter().map(|c| ReserveAddress {
+                    claim: c.claim.0,
+                    realm: c.realm.0,
+                    pool: c.pool.0,
+                    node: c.node.0,
+                    address: c.address,
+                    kind: c.kind,
+                    generation: c.generation.0,
+                    valid_until: c.valid_until.0,
+                }),
+                |c| c.claim,
+            )?,
+            guest_policies: index(
+                raw.guest_policies.into_iter().map(|p| SetGuestPolicy {
+                    resource: p.resource.0,
+                    enabled: p.enabled,
+                    max_lease_secs: p.max_lease_secs,
+                }),
+                |p| p.resource,
+            )?,
+            connectivity_policies: index(
+                raw.connectivity_policies
+                    .into_iter()
+                    .map(|p| SetConnectivityPolicy {
+                        node: p.node.0,
+                        mapping_allow: p.mapping_allow,
+                        dht_allow: p.dht_allow,
+                    }),
+                |p| p.node,
+            )?,
+        };
+        config.validate()?;
+        sort_packets(&mut config.packet_acl);
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.network == [0; 32] || self.epoch == 0 || self.realm == Some([0; 16]) {
+            return Err(BAD);
+        }
+        validate_packets(&self.packet_acl)?;
+        check_entries(&self.members, MAX_MEMBERS, |m| m.node, Action::AddMember)?;
+        check_entries(&self.acl, MAX_RULES, |r| r.rule, Action::PutAclRule)?;
+        check_entries(&self.ip_pools, MAX_POOLS, |p| p.pool, Action::SetIpPool)?;
+        check_entries(
+            &self.ip_reservations,
+            MAX_CLAIMS,
+            |c| c.claim,
+            Action::ReserveAddress,
+        )?;
+        check_entries(
+            &self.guest_policies,
+            MAX_GUEST_POLICIES,
+            |p| p.resource,
+            Action::SetGuestPolicy,
+        )?;
+        check_entries(
+            &self.connectivity_policies,
+            MAX_CONNECTIVITY_POLICIES,
+            |p| p.node,
+            Action::SetConnectivityPolicy,
+        )
+    }
+}
+
+fn index<K: Ord, T>(
+    rows: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> K,
+) -> Result<BTreeMap<K, T>> {
+    let mut map = BTreeMap::new();
+    for row in rows {
+        if map.insert(key(&row), row).is_some() {
+            return Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"));
+        }
+    }
+    Ok(map)
+}
+
+fn check_entries<K: Eq, T: Clone>(
+    rows: &BTreeMap<K, T>,
+    max: usize,
+    key: impl Fn(&T) -> K,
+    action: impl Fn(T) -> Action,
+) -> Result<()> {
+    if rows.len() > max {
+        return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
+    }
+    for (id, row) in rows {
+        if *id != key(row) {
+            return Err(BAD);
+        }
+        // Reuse the core structural constraints without changing its encoding or signing.
+        action(row.clone()).encode()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unknown_field(message: &str) -> bool {
+    message.starts_with("unknown field ")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+struct Hex<const N: usize>([u8; N]);
+
+impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
+    fn deserialize<D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let bad = || de::Error::custom("invalid identifier");
+        if text.len() != 2 * N || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        let mut id = [0; N];
+        for (i, byte) in id.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+        }
+        if id == [0; N] {
+            return Err(bad());
+        }
+        Ok(Self(id))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NumberText {
+    Number(u64),
+    Text(String),
+}
+
+fn decimal<T: FromStr>(text: &str) -> Option<T> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+impl NumberText {
+    fn number(&self) -> Option<u64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            Self::Text(s) => decimal(s),
+        }
+    }
+}
+
+struct Unsigned(u64);
+struct Term(u64);
+
+impl<'de> Deserialize<'de> for Unsigned {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        NumberText::deserialize(d)?
+            .number()
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("invalid unsigned integer"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Term {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let raw = NumberText::deserialize(d)?;
+        if matches!(&raw, NumberText::Text(text) if text == "permanent") {
+            return Ok(Self(PERMANENT));
+        }
+        raw.number()
+            .filter(|n| *n != 0)
+            .map(Self)
+            .ok_or_else(|| de::Error::custom("invalid validity time"))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "Effect", rename_all = "snake_case")]
+enum EffectName {
+    Allow,
+    Deny,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "PoolKind", rename_all = "snake_case")]
+enum PoolKindName {
+    Member,
+    Guest,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "ClaimKind", rename_all = "snake_case")]
+enum ClaimKindName {
+    Static,
+    Dynamic,
+    Guest,
+    Vip,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "DhtMode", rename_all = "snake_case")]
+enum DhtModeName {
+    Off,
+    Lookup,
+    Announce,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNetwork {
+    network: Hex<32>,
+    epoch: Unsigned,
+    realm: Option<Hex<16>>,
+    description: Option<String>,
+    #[serde(default)]
+    members: Vec<RawMember>,
+    #[serde(default)]
+    acl: Vec<RawAcl>,
+    #[serde(default)]
+    packet_acl: Vec<PacketAclSpec>,
+    #[serde(default)]
+    ip_pools: Vec<RawPool>,
+    #[serde(default)]
+    ip_reservations: Vec<RawReservation>,
+    #[serde(default)]
+    guest_policies: Vec<RawGuest>,
+    #[serde(default)]
+    connectivity_policies: Vec<RawConnectivity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMember {
+    node: Hex<32>,
+    expires: Term,
+    relay: bool,
+    data: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAcl {
+    rule: Option<Hex<16>>,
+    id: Option<String>,
+    subject: Hex<32>,
+    target_node: Option<Hex<32>>,
+    resource: Option<Hex<16>>,
+    #[serde(with = "EffectName")]
+    effect: Effect,
+    valid_until: Term,
+}
+
+impl RawAcl {
+    fn resolve(self) -> Result<PutAclRule> {
+        let rule = match (self.rule, self.id) {
+            (Some(rule), None) => rule.0,
+            (None, Some(id))
+                if (1..=128).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+            {
+                let mut hash = Sha256::new();
+                hash.update(b"bee-network-config-rule-v1\0");
+                hash.update(id.as_bytes());
+                hash.finalize()[..16].try_into().expect("fixed rule size")
+            }
+            _ => return Err(Error::Invalid("BAD_NETWORK_CONFIG_RULE_ID")),
+        };
+        let resource = match (self.target_node, self.resource) {
+            (Some(node), None) => node_resource(&node.0),
+            (None, Some(resource)) => resource.0,
+            _ => return Err(Error::Invalid("BAD_NETWORK_CONFIG_ACL_TARGET")),
+        };
+        Ok(PutAclRule {
+            rule,
+            subject: self.subject.0,
+            resource,
+            effect: self.effect,
+            valid_until: self.valid_until.0,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPool {
+    pool: Hex<16>,
+    realm: Hex<16>,
+    cidr: Cidr,
+    #[serde(with = "PoolKindName")]
+    kind: PoolKind,
+    lease_secs: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReservation {
+    claim: Hex<32>,
+    realm: Hex<16>,
+    pool: Hex<16>,
+    node: Hex<32>,
+    address: IpAddr,
+    #[serde(with = "ClaimKindName")]
+    kind: ClaimKind,
+    generation: Unsigned,
+    valid_until: Term,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuest {
+    resource: Hex<16>,
+    enabled: bool,
+    max_lease_secs: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConnectivity {
+    node: Hex<32>,
+    mapping_allow: bool,
+    #[serde(with = "DhtModeName")]
+    dht_allow: DhtMode,
+}
+
+/// An IPv4 or IPv6 prefix with no host bits set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    address: IpAddr,
+    prefix_len: u8,
+}
+
+impl Cidr {
+    pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self> {
+        let prefix = Self {
+            address,
+            prefix_len,
+        };
+        // A prefix is canonical if masking off the host bits changes nothing.
+        let canonical = match address {
+            IpAddr::V4(ip) if prefix_len <= 32 => {
+                u32::from(ip).trailing_zeros() >= u32::from(32 - prefix_len)
+            }
+            IpAddr::V6(ip) if prefix_len <= 128 => {
+                u128::from(ip).trailing_zeros() >= u32::from(128 - prefix_len)
+            }
+            _ => false,
+        };
+        if !canonical {
+            return Err(Error::Invalid("BAD_NETWORK_CONFIG_CIDR"));
+        }
+        Ok(prefix)
+    }
+
+    pub fn address(self) -> IpAddr {
+        self.address
+    }
+    pub fn prefix_len(self) -> u8 {
+        self.prefix_len
+    }
+
+    fn contains(self, address: IpAddr) -> bool {
+        match (self.address, address) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                (u32::from(a) ^ u32::from(b)).leading_zeros() >= u32::from(self.prefix_len)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                (u128::from(a) ^ u128::from(b)).leading_zeros() >= u32::from(self.prefix_len)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for Cidr {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let bad = || Error::Invalid("BAD_NETWORK_CONFIG_CIDR");
+        let (address, len) = text.split_once('/').ok_or_else(bad)?;
+        Self::new(
+            address.parse().map_err(|_| bad())?,
+            decimal(len).ok_or_else(bad)?,
+        )
+    }
+}
+
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.address, self.prefix_len)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cidr {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(d)?.parse().map_err(de::Error::custom)
+    }
+}
+
+/// L3 match: either address family, or one canonical prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketSelector {
+    Any,
+    Prefix(Cidr),
+}
+
+impl PacketSelector {
+    fn family(self) -> Option<bool> {
+        match self {
+            Self::Any => None,
+            Self::Prefix(prefix) => Some(prefix.address().is_ipv4()),
+        }
+    }
+}
+
+impl fmt::Display for PacketSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Any => f.write_str("any"),
+            Self::Prefix(prefix) => write!(f, "{prefix}"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PacketSelector {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        if text == "any" {
+            return Ok(Self::Any);
+        }
+        text.parse().map(Self::Prefix).map_err(de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacketProtocol {
+    Any,
+    Tcp,
+    Udp,
+    Icmp,
+    Icmpv6,
+}
+
+/// Inclusive TCP or UDP port interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketPorts {
+    first: u16,
+    last: u16,
+}
+
+impl PacketPorts {
+    pub fn new(first: u16, last: u16) -> Result<Self> {
+        if first == 0 || last < first {
+            return Err(Error::Invalid("BAD_PACKET_ACL_PORTS"));
+        }
+        Ok(Self { first, last })
+    }
+
+    pub fn first(self) -> u16 {
+        self.first
+    }
+    pub fn last(self) -> u16 {
+        self.last
+    }
+}
+
+impl<'de> Deserialize<'de> for PacketPorts {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let bad = || de::Error::custom("invalid port interval");
+        let (first, last) = match NumberText::deserialize(d)? {
+            NumberText::Number(n) => {
+                let port = u16::try_from(n).map_err(|_| bad())?;
+                (port, port)
+            }
+            NumberText::Text(text) => {
+                let (first, last) = text.split_once('-').ok_or_else(bad)?;
+                (
+                    decimal(first).ok_or_else(bad)?,
+                    decimal(last).ok_or_else(bad)?,
+                )
+            }
+        };
+        Self::new(first, last).map_err(de::Error::custom)
+    }
+}
+
+/// L3/L4 declaration. It is deliberately separate from the existing node/resource ACL actions.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "RawPacketAcl")]
+pub struct PacketAclSpec {
+    #[serde(serialize_with = "serialize_hex")]
+    pub rule: RuleId,
+    pub priority: u32,
+    #[serde(serialize_with = "serialize_selector")]
+    pub src: PacketSelector,
+    #[serde(serialize_with = "serialize_selector")]
+    pub dst: PacketSelector,
+    pub proto: PacketProtocol,
+    #[serde(
+        serialize_with = "serialize_ports",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub src_ports: Option<PacketPorts>,
+    #[serde(
+        serialize_with = "serialize_ports",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dst_ports: Option<PacketPorts>,
+    #[serde(with = "EffectName")]
+    pub effect: Effect,
+    #[serde(serialize_with = "serialize_term")]
+    pub valid_until: u64,
+}
+
+fn serialize_hex<S: serde::Serializer>(id: &RuleId, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(&hex(id))
+}
+fn serialize_selector<S: serde::Serializer>(
+    selector: &PacketSelector,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_str(selector)
+}
+fn serialize_ports<S: serde::Serializer>(
+    ports: &Option<PacketPorts>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match ports {
+        None => s.serialize_none(),
+        Some(p) if p.first == p.last => s.serialize_u16(p.first),
+        Some(p) => s.collect_str(&format_args!("{}-{}", p.first, p.last)),
+    }
+}
+
+fn serialize_term<S: serde::Serializer>(n: &u64, s: S) -> std::result::Result<S::Ok, S::Error> {
+    match *n {
+        PERMANENT => s.serialize_str("permanent"),
+        n => match i64::try_from(n) {
+            Ok(n) => s.serialize_i64(n),
+            Err(_) => s.collect_str(&n),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPacketAcl {
+    rule: Hex<16>,
+    priority: u32,
+    src: PacketSelector,
+    dst: PacketSelector,
+    proto: PacketProtocol,
+    src_ports: Option<PacketPorts>,
+    dst_ports: Option<PacketPorts>,
+    #[serde(with = "EffectName")]
+    effect: Effect,
+    valid_until: Option<Term>,
+}
+
+impl TryFrom<RawPacketAcl> for PacketAclSpec {
+    type Error = Error;
+    fn try_from(raw: RawPacketAcl) -> Result<Self> {
+        let packet = Self {
+            rule: raw.rule.0,
+            priority: raw.priority,
+            src: raw.src,
+            dst: raw.dst,
+            proto: raw.proto,
+            src_ports: raw.src_ports,
+            dst_ports: raw.dst_ports,
+            effect: raw.effect,
+            valid_until: raw.valid_until.map_or(PERMANENT, |term| term.0),
+        };
+        packet.validate()?;
+        Ok(packet)
+    }
+}
+
+impl PacketAclSpec {
+    fn validate(&self) -> Result<()> {
+        let families = [self.src.family(), self.dst.family()];
+        if self.rule == [0; 16]
+            || self.valid_until == 0
+            || matches!(families, [Some(a), Some(b)] if a != b)
+            || (self.proto == PacketProtocol::Icmp && families.contains(&Some(false)))
+            || (self.proto == PacketProtocol::Icmpv6 && families.contains(&Some(true)))
+            || (!matches!(self.proto, PacketProtocol::Tcp | PacketProtocol::Udp)
+                && (self.src_ports.is_some() || self.dst_ports.is_some()))
+        {
+            return Err(Error::Invalid("BAD_PACKET_ACL_SPEC"));
+        }
+        Ok(())
+    }
+}
+
+fn validate_packets(specs: &[PacketAclSpec]) -> Result<()> {
+    if specs.len() > MAX_RULES {
+        return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for spec in specs {
+        spec.validate()?;
+        if !ids.insert(spec.rule) {
+            return Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn sort_packets(specs: &mut [PacketAclSpec]) {
+    specs.sort_unstable_by_key(|spec| (spec.priority, spec.rule));
+}
+
+struct Committed {
+    config: NetworkConfig,
+    rule_versions: BTreeMap<RuleId, OpId>,
+}
+
+impl Committed {
+    fn read(state: &State, network: NetworkId, epoch: u64) -> Result<Self> {
+        if state.is_unavailable() {
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+        }
+        if network != state.network() || epoch != state.epoch() {
+            return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
+        }
+        let rules = state.rules();
+        Ok(Self {
+            rule_versions: rules.iter().map(|r| (r.rule, r.op)).collect(),
+            config: NetworkConfig {
+                network,
+                epoch,
+                realm: None,
+                description: None,
+                packet_acl: Vec::new(),
+                members: state
+                    .configured_members()
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            m.node,
+                            AddMember {
+                                node: m.node,
+                                expires: m.expires,
+                                relay: m.relay,
+                                data: m.data,
+                            },
+                        )
+                    })
+                    .collect(),
+                acl: rules
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.rule,
+                            PutAclRule {
+                                rule: r.rule,
+                                subject: r.subject,
+                                resource: r.resource,
+                                effect: r.effect,
+                                valid_until: r.valid_until,
+                            },
+                        )
+                    })
+                    .collect(),
+                ip_pools: state
+                    .pools()
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            p.pool,
+                            SetIpPool {
+                                pool: p.pool,
+                                realm: p.realm,
+                                address: p.address,
+                                prefix_len: p.prefix_len,
+                                kind: p.kind,
+                                lease_secs: p.lease_secs,
+                            },
+                        )
+                    })
+                    .collect(),
+                ip_reservations: state
+                    .claims()
+                    .into_iter()
+                    .map(|c| {
+                        (
+                            c.claim,
+                            ReserveAddress {
+                                claim: c.claim,
+                                realm: c.realm,
+                                pool: c.pool,
+                                node: c.node,
+                                address: c.address,
+                                kind: c.kind,
+                                generation: c.generation,
+                                valid_until: c.valid_until,
+                            },
+                        )
+                    })
+                    .collect(),
+                guest_policies: state
+                    .guest_policies()
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            p.resource,
+                            SetGuestPolicy {
+                                resource: p.resource,
+                                enabled: p.enabled,
+                                max_lease_secs: p.max_lease_secs,
+                            },
+                        )
+                    })
+                    .collect(),
+                connectivity_policies: state
+                    .configured_connectivity_policies()
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            p.node,
+                            SetConnectivityPolicy {
+                                node: p.node,
+                                mapping_allow: p.mapping_allow,
+                                dht_allow: p.dht_allow,
+                            },
+                        )
+                    })
+                    .collect(),
+            },
+        })
+    }
+}
+
+fn unsigned(n: u64) -> Item {
+    i64::try_from(n).map_or_else(|_| value(n.to_string()), value)
+}
+
+fn term(n: u64) -> Item {
+    if n == PERMANENT {
+        value("permanent")
+    } else {
+        unsigned(n)
+    }
+}
+
+fn effect_name(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Allow => "allow",
+        Effect::Deny => "deny",
+    }
+}
+
+fn row<const N: usize>(fields: [(&str, Item); N]) -> Table {
+    fields
+        .into_iter()
+        .map(|(key, val)| (key.to_owned(), val))
+        .collect()
+}
+
+fn section(
+    doc: &mut DocumentMut,
+    key: &str,
+    comment: &str,
+    rows: impl IntoIterator<Item = Table>,
+) -> Result<()> {
+    let mut tables: ArrayOfTables = rows.into_iter().collect();
+    if let Some(first) = tables.get_mut(0) {
+        crate::toml_config::comment_section(first, &format!("\n{comment}"));
+        doc[key] = Item::ArrayOfTables(tables);
+    } else {
+        doc[key] = value(toml_edit::Array::new());
+        crate::toml_config::comment_field(doc.as_table_mut(), key, comment).map_err(|_| BAD)?;
+    }
+    Ok(())
+}
+
+/// Export committed declarations, including expired terms and inactive connectivity policies.
+/// Packet ACLs are supplied by the caller because the governance state does not store them.
+pub fn export_network_toml(
+    state: &State,
+    network: NetworkId,
+    epoch: u64,
+    realm: Option<RealmId>,
+    extra_packet_acls: &[PacketAclSpec],
+) -> Result<String> {
+    let c = Committed::read(state, network, epoch)?.config;
+    validate_packets(extra_packet_acls)?;
+    let mut packets = extra_packet_acls.to_vec();
+    sort_packets(&mut packets);
+    let mut doc = DocumentMut::new();
+    doc["network"] = value(hex(&network));
+    doc["epoch"] = unsigned(epoch);
+    if let Some(realm) = realm {
+        if realm == [0; 16] {
+            return Err(BAD);
+        }
+        doc["realm"] = value(hex(&realm));
+    }
+    crate::toml_config::comment_field(doc.as_table_mut(), "network",
+        "Bee 网络治理声明。只有根确认的签名治理提交才会同步；此文件不会自动分发。\n监听地址、身份和票据路径、引导节点、STUN 服务器及控制套接字只写在本机 node.toml。",
+    ).map_err(|_| BAD)?;
+    section(
+        &mut doc,
+        "members",
+        "成员资格、过期时间和转发／数据权限。",
+        c.members.values().map(|m| {
+            row([
+                ("node", value(hex(&m.node))),
+                ("expires", term(m.expires)),
+                ("relay", value(m.relay)),
+                ("data", value(m.data)),
+            ])
+        }),
+    )?;
+    section(
+        &mut doc,
+        "acl",
+        "节点与资源的治理 ACL。节点目标导出为对应的资源 ID。",
+        c.acl.values().map(|r| {
+            row([
+                ("rule", value(hex(&r.rule))),
+                ("subject", value(hex(&r.subject))),
+                ("resource", value(hex(&r.resource))),
+                ("effect", value(effect_name(r.effect))),
+                ("valid_until", term(r.valid_until)),
+            ])
+        }),
+    )?;
+    let packet_rows = packets
+        .iter()
+        .map(|p| {
+            toml_edit::ser::to_document(p)
+                .map(DocumentMut::into_table)
+                .map_err(|_| BAD)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    section(
+        &mut doc,
+        "packet_acl",
+        "网络包过滤声明，仅供规划；当前治理动作不会提交这些规则。",
+        packet_rows,
+    )?;
+    section(
+        &mut doc,
+        "ip_pools",
+        "地址池使用无主机位的网络前缀；省略既有地址池不会删除它。",
+        c.ip_pools.values().map(|p| {
+            row([
+                ("pool", value(hex(&p.pool))),
+                ("realm", value(hex(&p.realm))),
+                ("cidr", value(format!("{}/{}", p.address, p.prefix_len))),
+                (
+                    "kind",
+                    value(match p.kind {
+                        PoolKind::Member => "member",
+                        PoolKind::Guest => "guest",
+                    }),
+                ),
+                ("lease_secs", value(i64::from(p.lease_secs))),
+            ])
+        }),
+    )?;
+    section(
+        &mut doc,
+        "ip_reservations",
+        "网络地址保留记录；省略既有记录会计划释放。",
+        c.ip_reservations.values().map(|c| {
+            row([
+                ("claim", value(hex(&c.claim))),
+                ("realm", value(hex(&c.realm))),
+                ("pool", value(hex(&c.pool))),
+                ("node", value(hex(&c.node))),
+                ("address", value(c.address.to_string())),
+                (
+                    "kind",
+                    value(match c.kind {
+                        ClaimKind::Static => "static",
+                        ClaimKind::Dynamic => "dynamic",
+                        ClaimKind::Guest => "guest",
+                        ClaimKind::Vip => "vip",
+                    }),
+                ),
+                ("generation", unsigned(c.generation)),
+                ("valid_until", term(c.valid_until)),
+            ])
+        }),
+    )?;
+    section(
+        &mut doc,
+        "guest_policies",
+        "按资源配置访客租约；省略既有策略会恢复为禁用。",
+        c.guest_policies.values().map(|p| {
+            row([
+                ("resource", value(hex(&p.resource))),
+                ("enabled", value(p.enabled)),
+                ("max_lease_secs", value(i64::from(p.max_lease_secs))),
+            ])
+        }),
+    )?;
+    section(
+        &mut doc,
+        "connectivity_policies",
+        "治理允许的映射和 DHT 模式；本机仍需明确启用。",
+        c.connectivity_policies.values().map(|p| {
+            row([
+                ("node", value(hex(&p.node))),
+                ("mapping_allow", value(p.mapping_allow)),
+                (
+                    "dht_allow",
+                    value(match p.dht_allow {
+                        DhtMode::Off => "off",
+                        DhtMode::Lookup => "lookup",
+                        DhtMode::Announce => "announce",
+                    }),
+                ),
+            ])
+        }),
+    )?;
+    Ok(doc.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkPlan {
+    /// Unsigned items in dependency order. A `RemoveAclRule` also needs its `expected` OpId
+    /// in the signed proposal's parent list. Authority, time and state are rechecked at commit.
+    pub actions: Vec<Action>,
+    pub summary: NetworkPlanSummary,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct NetworkPlanSummary {
+    pub to_add: Vec<PlanEntry>,
+    pub to_update: Vec<PlanEntry>,
+    pub to_remove: Vec<PlanEntry>,
+    pub unchanged: Vec<PlanEntry>,
+    pub packet_acl_specs: Vec<PacketAclSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlanEntry {
+    pub section: &'static str,
+    pub id: String,
+}
+
+impl fmt::Display for NetworkPlanSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "{} to add, {} to update, {} to remove, {} unchanged; {} packet ACL declarations (not applied)",
+            self.to_add.len(),
+            self.to_update.len(),
+            self.to_remove.len(),
+            self.unchanged.len(),
+            self.packet_acl_specs.len()
+        )?;
+        for (label, entries) in [
+            ("add", &self.to_add),
+            ("update", &self.to_update),
+            ("remove", &self.to_remove),
+        ] {
+            for entry in entries {
+                writeln!(f, "{label} {} {}", entry.section, entry.id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Delta {
+    removals: Vec<Action>,
+    upserts: Vec<Action>,
+}
+
+fn diff<K: Ord + AsRef<[u8]>, T: PartialEq + Clone>(
+    section: &'static str,
+    desired: &BTreeMap<K, T>,
+    current: &BTreeMap<K, T>,
+    summary: &mut NetworkPlanSummary,
+    upsert: impl Fn(T) -> Action,
+    remove: impl Fn(&K, &T) -> Option<Action>,
+) -> Delta {
+    let mut delta = Delta::default();
+    let entry = |id: &K| PlanEntry {
+        section,
+        id: hex(id.as_ref()),
+    };
+    for (id, row) in desired {
+        let bucket = match current.get(id) {
+            Some(old) if row == old => {
+                summary.unchanged.push(entry(id));
+                continue;
+            }
+            Some(_) => &mut summary.to_update,
+            None => &mut summary.to_add,
+        };
+        bucket.push(entry(id));
+        delta.upserts.push(upsert(row.clone()));
+    }
+    for (id, row) in current {
+        if !desired.contains_key(id) {
+            if let Some(action) = remove(id, row) {
+                summary.to_remove.push(entry(id));
+                delta.removals.push(action);
+            } else {
+                summary.unchanged.push(entry(id));
+            }
+        }
+    }
+    delta
+}
+
+/// Compare committed declarations, not time-filtered authorization views. Omission removes
+/// members, node ACLs and reservations; it resets guest/connectivity policies to deny defaults.
+/// Omitted pools are retained because there is no governance action to delete a pool.
+pub fn plan_network_changes(desired: &NetworkConfig, current: &State) -> Result<NetworkPlan> {
+    desired.validate()?;
+    let Committed {
+        config: current,
+        rule_versions,
+    } = Committed::read(current, desired.network, desired.epoch)?;
+    let mut summary = NetworkPlanSummary {
+        packet_acl_specs: desired.packet_acl.clone(),
+        ..Default::default()
+    };
+    sort_packets(&mut summary.packet_acl_specs);
+    let members = diff(
+        "members",
+        &desired.members,
+        &current.members,
+        &mut summary,
+        Action::AddMember,
+        |node, _| Some(Action::RemoveMember(RemoveMember { node: *node })),
+    );
+    let acl = diff(
+        "acl",
+        &desired.acl,
+        &current.acl,
+        &mut summary,
+        Action::PutAclRule,
+        |rule, _| {
+            Some(Action::RemoveAclRule(RemoveAclRule {
+                rule: *rule,
+                expected: rule_versions[rule],
+            }))
+        },
+    );
+    let pools = diff(
+        "ip_pools",
+        &desired.ip_pools,
+        &current.ip_pools,
+        &mut summary,
+        Action::SetIpPool,
+        |_, _| None,
+    );
+    let reservations = diff(
+        "ip_reservations",
+        &desired.ip_reservations,
+        &current.ip_reservations,
+        &mut summary,
+        Action::ReserveAddress,
+        |claim, _| Some(Action::ReleaseAddress(ReleaseAddress { claim: *claim })),
+    );
+    let guests = diff(
+        "guest_policies",
+        &desired.guest_policies,
+        &current.guest_policies,
+        &mut summary,
+        Action::SetGuestPolicy,
+        |resource, policy| {
+            policy
+                .enabled
+                .then_some(Action::SetGuestPolicy(SetGuestPolicy {
+                    resource: *resource,
+                    enabled: false,
+                    max_lease_secs: 0,
+                }))
+        },
+    );
+    let connectivity = diff(
+        "connectivity_policies",
+        &desired.connectivity_policies,
+        &current.connectivity_policies,
+        &mut summary,
+        Action::SetConnectivityPolicy,
+        |node, policy| {
+            (policy.mapping_allow || policy.dht_allow != DhtMode::Off).then_some(
+                Action::SetConnectivityPolicy(SetConnectivityPolicy {
+                    node: *node,
+                    mapping_allow: false,
+                    dht_allow: DhtMode::Off,
+                }),
+            )
+        },
+    );
+    for action in &reservations.upserts {
+        let Action::ReserveAddress(claim) = action else {
+            unreachable!("reservation delta")
+        };
+        let pool = desired
+            .ip_pools
+            .get(&claim.pool)
+            .or_else(|| current.ip_pools.get(&claim.pool))
+            .ok_or(Error::Invalid("NETWORK_CONFIG_UNKNOWN_POOL"))?;
+        if !desired.members.contains_key(&claim.node) {
+            return Err(Error::Invalid("NETWORK_CONFIG_UNKNOWN_MEMBER"));
+        }
+        if claim.realm != pool.realm
+            || !Cidr::new(pool.address, pool.prefix_len)?.contains(claim.address)
+        {
+            return Err(Error::Invalid("NETWORK_CONFIG_RESERVATION_OUT_OF_POOL"));
+        }
+    }
+    // Withdraw dependent permissions/addresses before removing their members; install pools
+    // and membership declarations before new reservations. Each group is sorted by ID.
+    let actions = [
+        acl.removals,
+        reservations.removals,
+        guests.removals,
+        connectivity.removals,
+        members.removals,
+        members.upserts,
+        acl.upserts,
+        pools.upserts,
+        reservations.upserts,
+        guests.upserts,
+        connectivity.upserts,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    Ok(NetworkPlan { actions, summary })
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,367 @@
+use super::*;
+use bee_core::identity::Identity;
+
+const NETWORK: NetworkId = [1; 32];
+const REALM: RealmId = [2; 16];
+const NODE: bee_core::NodeId = [3; 32];
+const POOL: PoolId = [4; 16];
+const CLAIM: ClaimId = [5; 32];
+const RESOURCE: ResourceId = [6; 16];
+const POLICY_ONLY: bee_core::NodeId = [7; 32];
+const EPOCH: u64 = u64::MAX;
+
+fn header() -> String {
+    format!(
+        "network = '{}'\nepoch = '{}'\nrealm = '{}'\n",
+        hex(&NETWORK),
+        EPOCH,
+        hex(&REALM)
+    )
+}
+
+fn packet(rule: RuleId, priority: u32) -> String {
+    format!(
+        "\n[[packet_acl]]\nrule = '{}'\npriority = {priority}\nsrc = 'fd42::/64'\ndst = 'any'\nproto = 'tcp'\nsrc_ports = '1024-65535'\ndst_ports = 443\neffect = 'deny'\n",
+        hex(&rule)
+    )
+}
+
+fn full_toml() -> String {
+    format!(
+        "{}description = '治理声明'\n\
+        [[members]]\nnode = '{}'\nexpires = '20'\nrelay = false\ndata = true\n\
+        [[acl]]\nid = 'node-to-peer'\nsubject = '{}'\ntarget_node = '{}'\neffect = 'allow'\nvalid_until = 'permanent'\n\
+        [[ip_pools]]\npool = '{}'\nrealm = '{}'\ncidr = '10.0.0.0/24'\nkind = 'member'\nlease_secs = 600\n\
+        [[ip_reservations]]\nclaim = '{}'\nrealm = '{}'\npool = '{}'\nnode = '{}'\naddress = '10.0.0.42'\nkind = 'static'\ngeneration = '{}'\nvalid_until = '18446744073709551614'\n\
+        [[guest_policies]]\nresource = '{}'\nenabled = true\nmax_lease_secs = 600\n\
+        [[connectivity_policies]]\nnode = '{}'\nmapping_allow = true\ndht_allow = 'lookup'\n{}{}",
+        header(),
+        hex(&NODE),
+        hex(&NODE),
+        hex(&POLICY_ONLY),
+        hex(&POOL),
+        hex(&REALM),
+        hex(&CLAIM),
+        hex(&REALM),
+        hex(&POOL),
+        hex(&NODE),
+        u64::MAX,
+        hex(&RESOURCE),
+        hex(&POLICY_ONLY),
+        packet([9; 16], 20),
+        packet([8; 16], 10)
+    )
+}
+
+fn parse(text: &str) -> NetworkConfig {
+    NetworkConfig::parse(text.as_bytes()).unwrap()
+}
+
+fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64) {
+    for action in actions {
+        let op = Op::signed(
+            root,
+            Claims {
+                network: state.network(),
+                epoch: state.epoch(),
+                author_seq: state.next_root_sequence().unwrap(),
+                issued: at,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: match action {
+                    Action::RemoveAclRule(remove) => vec![remove.expected],
+                    _ => vec![],
+                },
+            },
+            action.clone(),
+        )
+        .unwrap();
+        let commit = state.prepare(op, root, at).unwrap();
+        state.accept(commit).unwrap();
+    }
+}
+
+#[test]
+fn export_parse_and_plan_are_stable_after_compaction() {
+    let root = Identity::generate().unwrap();
+    let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
+    let desired = parse(&full_toml());
+    assert_eq!(desired.description.as_deref(), Some("治理声明"));
+    assert_eq!(
+        desired.acl.values().next().unwrap().resource,
+        node_resource(&POLICY_ONLY)
+    );
+    assert_eq!(desired.packet_acl[0].rule, [8; 16]);
+    let plan = plan_network_changes(&desired, &state).unwrap();
+    assert!(matches!(
+        plan.actions.as_slice(),
+        [
+            Action::AddMember(_),
+            Action::PutAclRule(_),
+            Action::SetIpPool(_),
+            Action::ReserveAddress(_),
+            Action::SetGuestPolicy(_),
+            Action::SetConnectivityPolicy(_)
+        ]
+    ));
+    assert_eq!(plan.summary.to_add.len(), 6);
+    apply_actions(&mut state, &root, &plan.actions, 10);
+    // Past the member's expiry; export must still include its committed declaration.
+    apply_actions(
+        &mut state,
+        &root,
+        &[Action::SetGuestPolicy(
+            desired.guest_policies[&RESOURCE].clone(),
+        )],
+        30,
+    );
+    assert!(state.member(&NODE, 30).is_none());
+    assert!(state.connectivity_policy(&POLICY_ONLY, 30).is_none());
+    let exported =
+        export_network_toml(&state, NETWORK, EPOCH, Some(REALM), &desired.packet_acl).unwrap();
+    let snapshot = state.compact(&root).unwrap();
+    assert!(state.commits().is_empty());
+    let mut restored = State::new(NETWORK, root.public(), EPOCH).unwrap();
+    restored.install_snapshot(&snapshot).unwrap();
+    let mut reverse = desired.packet_acl.clone();
+    reverse.reverse();
+    assert_eq!(
+        export_network_toml(&restored, NETWORK, EPOCH, Some(REALM), &reverse).unwrap(),
+        exported
+    );
+    assert!(exported.contains("本机 node.toml") && exported.contains("[[packet_acl]]"));
+    let roundtrip = parse(&exported);
+    assert_eq!(
+        roundtrip,
+        NetworkConfig {
+            description: None,
+            ..desired
+        }
+    );
+    let clean = plan_network_changes(&roundtrip, &restored).unwrap();
+    assert!(clean.actions.is_empty());
+    assert_eq!(clean.summary.unchanged.len(), 6);
+    let json = serde_json::to_value(&clean.summary).unwrap();
+    assert_eq!(json["to_add"], serde_json::json!([]));
+    assert_eq!(json["packet_acl_specs"][0]["rule"], hex(&[8; 16]));
+    assert_eq!(json["packet_acl_specs"][0]["valid_until"], "permanent");
+    assert!(
+        clean
+            .summary
+            .to_string()
+            .contains("2 packet ACL declarations (not applied)")
+    );
+}
+
+#[test]
+fn removals_precede_member_changes_and_can_be_committed_in_order() {
+    let root = Identity::generate().unwrap();
+    let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
+    let original = parse(&full_toml());
+    let plan = plan_network_changes(&original, &state).unwrap();
+    apply_actions(&mut state, &root, &plan.actions, 10);
+    let rule = *original.acl.keys().next().unwrap();
+    let expected = state.rule(&rule).unwrap().op;
+
+    let mut desired = parse(&header());
+    let new_node = [10; 32];
+    desired.members.insert(
+        new_node,
+        AddMember {
+            node: new_node,
+            expires: PERMANENT,
+            relay: true,
+            data: true,
+        },
+    );
+    let mut pool = original.ip_pools[&POOL].clone();
+    pool.lease_secs += 1;
+    desired.ip_pools.insert(POOL, pool.clone());
+    let mut claim = original.ip_reservations[&CLAIM].clone();
+    claim.claim = [11; 32];
+    claim.node = new_node;
+    desired.ip_reservations.insert(claim.claim, claim.clone());
+    let head = state.head();
+    let plan = plan_network_changes(&desired, &state).unwrap();
+    assert_eq!(state.head(), head);
+    assert_eq!(plan.summary.to_remove.len(), 5);
+    assert_eq!(plan.summary.to_add.len(), 2);
+    assert_eq!(plan.summary.to_update.len(), 1);
+    assert_eq!(
+        plan.actions,
+        [
+            Action::RemoveAclRule(RemoveAclRule { rule, expected }),
+            Action::ReleaseAddress(ReleaseAddress { claim: CLAIM }),
+            Action::SetGuestPolicy(SetGuestPolicy {
+                resource: RESOURCE,
+                enabled: false,
+                max_lease_secs: 0
+            }),
+            Action::SetConnectivityPolicy(SetConnectivityPolicy {
+                node: POLICY_ONLY,
+                mapping_allow: false,
+                dht_allow: DhtMode::Off
+            }),
+            Action::RemoveMember(RemoveMember { node: NODE }),
+            Action::AddMember(desired.members[&new_node].clone()),
+            Action::SetIpPool(pool),
+            Action::ReserveAddress(claim),
+        ]
+    );
+    apply_actions(&mut state, &root, &plan.actions, 11);
+    assert!(
+        plan_network_changes(&desired, &state)
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    // Pools cannot be removed via governance; a claim may reference a retained pool.
+    desired.ip_pools.clear();
+    assert!(
+        plan_network_changes(&desired, &state)
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+}
+
+#[test]
+fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
+    for (suffix, code) in [
+        ("epoch = 2\n", "DUPLICATE_NETWORK_CONFIG_KEY"),
+        ("epoch.extra = 2\n", "DUPLICATE_NETWORK_CONFIG_KEY"),
+        (
+            "[description]\nsecret = 'hidden'\n[description]\nother = 1\n",
+            "DUPLICATE_NETWORK_CONFIG_KEY",
+        ),
+        (
+            "bind = ['127.0.0.1:1234']\n",
+            "UNKNOWN_NETWORK_CONFIG_FIELD",
+        ),
+        (
+            "identity_file = '/hidden'\n",
+            "UNKNOWN_NETWORK_CONFIG_FIELD",
+        ),
+        (
+            "control_socket = '/hidden'\n",
+            "UNKNOWN_NETWORK_CONFIG_FIELD",
+        ),
+        (
+            "[connectivity.stun]\nserver = 'hidden'\n",
+            "UNKNOWN_NETWORK_CONFIG_FIELD",
+        ),
+    ] {
+        let error = NetworkConfig::parse(format!("{}{suffix}", header()).as_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), code);
+    }
+    for (suffix, code) in [
+        ("proto = 'udp'", "DUPLICATE_NETWORK_CONFIG_KEY"),
+        ("verdict = 'hidden'", "UNKNOWN_NETWORK_CONFIG_FIELD"),
+    ] {
+        let text = format!("{}{}{suffix}\n", header(), packet([9; 16], 10));
+        assert_eq!(
+            NetworkConfig::parse(text.as_bytes())
+                .unwrap_err()
+                .to_string(),
+            code
+        );
+    }
+    let text = full_toml().replace("relay = false", "ticket_file = '/hidden'\nrelay = false");
+    assert_eq!(
+        NetworkConfig::parse(text.as_bytes())
+            .unwrap_err()
+            .to_string(),
+        "UNKNOWN_NETWORK_CONFIG_FIELD"
+    );
+}
+
+#[test]
+fn malformed_semantic_values_are_rejected() {
+    let valid = full_toml();
+    for (original, replacement) in [
+        ("expires = '20'", "expires = '0'"),
+        ("expires = '20'", "expires = -1"),
+        ("expires = '20'", "expires = 20.0"),
+        ("expires = '20'", "expires = true"),
+        ("'10.0.0.0/24'", "'10.0.0.1/24'"),
+        ("'10.0.0.0/24'", "'10.0.0.0/33'"),
+        ("'fd42::/64'", "'fd42::1/64'"),
+        ("'fd42::/64'", "'fd42::/129'"),
+        ("dst = 'any'", "dst = '10.0.0.0/8'"),
+        ("'tcp'", "'icmpv6'"),
+        ("'tcp'", "'sctp'"),
+        ("'1024-65535'", "'10-9'"),
+        ("dst_ports = 443", "dst_ports = 0"),
+        ("dst_ports = 443", "dst_ports = 65536"),
+        ("priority = 20", "priority = -1"),
+        ("dht_allow = 'lookup'", "dht_allow = 'on'"),
+        ("enabled = true", "enabled = false"),
+        ("lease_secs = 600", "lease_secs = 0"),
+        ("id = 'node-to-peer'", "id = 'not a slug'"),
+    ] {
+        assert!(
+            NetworkConfig::parse(valid.replace(original, replacement).as_bytes()).is_err(),
+            "accepted {replacement}"
+        );
+    }
+    for prefix in [
+        "0.0.0.0/0",
+        "::/0",
+        "FD42:0:0:0::/64",
+        "2001:db8::1/128",
+        "10.0.0.1/32",
+    ] {
+        prefix.parse::<Cidr>().unwrap();
+    }
+    let text = format!("{}{}{}", header(), packet([9; 16], 10), packet([9; 16], 20));
+    assert!(matches!(
+        NetworkConfig::parse(text.as_bytes()),
+        Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"))
+    ));
+    let rule = *parse(&valid).acl.keys().next().unwrap();
+    let explicit = format!(
+        "{valid}\n[[acl]]\nrule = '{}'\nsubject = '{}'\nresource = '{}'\neffect = 'deny'\nvalid_until = 30\n",
+        hex(&rule),
+        hex(&NODE),
+        hex(&RESOURCE)
+    );
+    assert!(matches!(
+        NetworkConfig::parse(explicit.as_bytes()),
+        Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"))
+    ));
+    let mut too_many = header();
+    for i in 0..=MAX_MEMBERS {
+        use fmt::Write as _;
+        writeln!(
+            too_many,
+            "[[members]]\nnode = '{:064x}'\nexpires = 99\nrelay = false\ndata = true",
+            i + 1
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        NetworkConfig::parse(too_many.as_bytes()),
+        Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"))
+    ));
+}
+
+#[test]
+fn planning_checks_context_and_changed_reservation_references() {
+    let state = State::new(NETWORK, [1; 32], EPOCH).unwrap();
+    let mut desired = parse(&full_toml());
+    desired.network = [2; 32];
+    assert!(matches!(
+        plan_network_changes(&desired, &state),
+        Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"))
+    ));
+    assert!(export_network_toml(&state, NETWORK, 1, Some(REALM), &[]).is_err());
+    desired.network = NETWORK;
+    desired.ip_reservations.get_mut(&CLAIM).unwrap().address = "10.0.1.1".parse().unwrap();
+    assert!(matches!(
+        plan_network_changes(&desired, &state),
+        Err(Error::Invalid("NETWORK_CONFIG_RESERVATION_OUT_OF_POOL"))
+    ));
+    let mut unavailable = state.clone();
+    unavailable.disable();
+    assert!(export_network_toml(&unavailable, NETWORK, EPOCH, None, &[]).is_err());
+}
