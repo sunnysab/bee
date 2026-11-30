@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 
 HERE = Path(__file__).resolve()
 _spec = importlib.util.spec_from_file_location('host_check', HERE.with_name('member-host-check.py'))
@@ -71,7 +72,7 @@ def peer(config_path, anchor):
     h.require(fcntl.ioctl(anchor, 0xB703) == 0x40000000, 'PEER_NETNS_FD')
     h.require(os.fstat(anchor).st_ino == os.stat('/proc/self/ns/net').st_ino, 'PEER_HOST_NETNS')
     os.close(anchor)
-    config = json.loads(config_path.read_text())
+    config = tomllib.loads(config_path.read_text(encoding='utf-8'))
     h.require(set(config) == {'binary', 'member', 'own', 'other'}, 'PEER_CONFIG_KEYS')
     directory = config_path.parent
     actors = []
@@ -84,8 +85,8 @@ def peer(config_path, anchor):
         h.require(info['inode'] != os.stat('/proc/self/ns/net').st_ino, 'PEER_OWNED_NETNS')
         value = dict(config['member'], business_pid=info['pid'], business_inode=info['inode'],
                      duration_seconds=140)
-        path = directory / 'member.json'
-        h.write_json(path, value, 0o600, 0, 0)
+        path = directory / 'member.toml'
+        h.write_toml(path, value, 0o600, 0, 0)
         member = h.spawn(actors, base, [config['binary'], 'member', str(path)], directory, 'member')
         ready = member.wait('ready')
         h.require((ready['node_ipv4'], ready['node_ipv6']) == tuple(config['own']), 'PEER_NODE_IP')
@@ -207,16 +208,16 @@ def inner(binary, digest, anchor):
                             'initialize': True, 'exposure_enabled': False})
         control_path = work / 'host.sock'
         configs[0]['control_socket'] = str(control_path)
-        member_path = work / 'host-member.json'
-        h.write_json(member_path, configs[0], 0o600, h.UID, h.GID)
+        member_path = work / 'host-member.toml'
+        h.write_toml(member_path, configs[0], 0o600, h.UID, h.GID)
         policy_path = box / 'host.toml'
         h.write_toml(policy_path, {'member_config': str(member_path), 'runtime_uid': h.UID,
                                   'runtime_gid': h.GID, 'tun_name': NAME,
                                   'allowed_prefixes': h.POLICY_PREFIXES}, 0o600, 0, 0)
         peer_dir = work / 'peer'
         h.owned_directory(peer_dir, 0o700, h.UID, h.GID)
-        peer_path = peer_dir / 'peer.json'
-        h.write_json(peer_path, {'binary': str(product), 'member': configs[1],
+        peer_path = peer_dir / 'peer.toml'
+        h.write_toml(peer_path, {'binary': str(product), 'member': configs[1],
                                  'own': other, 'other': own}, 0o600, h.UID, h.GID)
         runner = base.Actor(h.demoted(h.program('unshare'), '--user', '--map-root-user', '--',
                             sys.executable, '-B', str(HERE), '--peer', str(peer_path),
@@ -280,7 +281,7 @@ def inner(binary, digest, anchor):
         gone()
         report['cases']['normal_stop'] = True
         configs[0]['initialize'] = False
-        h.write_json(member_path, configs[0], 0o600, h.UID, h.GID, exclusive=False)
+        h.write_toml(member_path, configs[0], 0o600, h.UID, h.GID, exclusive=False)
         host, child = start_host()
         host.process.send_signal(signal.SIGTERM)
         h.require(host.process.wait(timeout=15) == 0, 'HOST_SIGTERM_EXIT')

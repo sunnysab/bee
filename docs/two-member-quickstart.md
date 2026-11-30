@@ -56,25 +56,21 @@ python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 
 两份票据必须属于同一 NetworkID，`roots` 必须包含各自票据的签发 Authority 公钥。两个成员除路径、端口和对端引用外完全对称。先写 A：
 
-```json
-{
-  "identity_file": "/absolute/node-a/identity",
-  "ticket_file": "/absolute/node-a/device.ticket",
-  "roots": ["PUT_64_LOWERCASE_HEX_AUTHORITY_PUBKEY_HERE"],
-  "state_dir": "/absolute/node-a/state",
-  "bind": ["127.0.0.1:47817"],
-  "scope": "loopback",
-  "bootstraps": [
-    {
-      "ticket_file": "/absolute/node-b/device.ticket",
-      "endpoints": ["127.0.0.1:47819"]
-    }
-  ],
-  "business_pid": 12345,
-  "business_inode": 4026532000,
-  "initialize": true,
-  "control_socket": "/absolute/node-a/control/member.sock"
-}
+```toml
+identity_file = "/absolute/node-a/identity"
+ticket_file = "/absolute/node-a/device.ticket"
+roots = ["PUT_64_LOWERCASE_HEX_AUTHORITY_PUBKEY_HERE"]
+state_dir = "/absolute/node-a/state"
+bind = ["127.0.0.1:47817"]
+scope = "loopback"
+business_pid = 12345
+business_inode = 4026532000
+initialize = true
+control_socket = "/absolute/node-a/control/member.sock"
+
+[[bootstraps]]
+ticket_file = "/absolute/node-b/device.ticket"
+endpoints = ["127.0.0.1:47819"]
 ```
 
 B 镜像同一份内容：换成自己的 `identity_file`、`ticket_file`、`state_dir`、`control_socket` 与 `business_pid`／`business_inode`；`bind` 改成 `127.0.0.1:47819`；`bootstraps` 指向 A 的票据与 `127.0.0.1:47817`。`roots` 填各自票据的签发 Authority 公钥，端口按本次环境实际值改写。
@@ -89,7 +85,7 @@ B 镜像同一份内容：换成自己的 `identity_file`、`ticket_file`、`sta
 
 ```bash
 set -euo pipefail
-target/debug/bee member-daemon /absolute/node-a/member.json
+target/debug/bee member-daemon /absolute/node-a/member.toml
 ```
 
 stdout 是行式 JSON 事件日志，不读 stdin。判活与状态以控制 socket 为准；日志不是存活信号，也不能代替状态查询。
@@ -151,7 +147,7 @@ target/debug/bee control "$SOCKET" '{"op":"stop"}'
 
 ## 3. 成员配置参考
 
-成员配置拒绝未知字段和任意层级的重复 JSON 键。字段错误会指出位置（例如 `$.bootstraps[0].endpoints[0]`），不回显配置值。配置文件本身也受保护文件检查：普通文件、属主为当前 euid、组和其他位为空、不跟随符号链接、不超过 64 KiB。
+成员配置拒绝未知字段和任意层级的重复 TOML 键，也不接受 JSON 配置。字段错误会指出位置（例如 `$.bootstraps[0].endpoints[0]`），不回显配置值。配置文件本身也受保护文件检查：普通文件、属主为当前 euid、组和其他位为空、不跟随符号链接、不超过 64 KiB。
 
 启动先预检配置，再绑定控制 socket、创建或改写成员状态。端口被占用、业务命名空间 inode 与实际不符、DHT 密钥无法打开等运行环境错误仍在使用资源时报告；此时可能已经有持久状态，启动失败不会自动删除它。
 

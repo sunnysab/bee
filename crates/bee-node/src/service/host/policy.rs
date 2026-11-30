@@ -500,7 +500,7 @@ mod tests {
 
     fn standard() -> Vec<u8> {
         document(
-            "/etc/bee/member.json",
+            "/etc/bee/member.toml",
             1000,
             1000,
             "m6host0",
@@ -509,7 +509,7 @@ mod tests {
     }
 
     fn single(prefix: &str) -> Vec<u8> {
-        document("/etc/bee/member.json", 1000, 1000, "tun0", &[prefix])
+        document("/etc/bee/member.toml", 1000, 1000, "tun0", &[prefix])
     }
 
     fn code<T>(result: Result<T>) -> &'static str {
@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn the_document_is_strict_and_complete() {
         let config = Config::parse(&standard()).expect("a complete document parses");
-        assert_eq!(config.member_config, PathBuf::from("/etc/bee/member.json"));
+        assert_eq!(config.member_config, PathBuf::from("/etc/bee/member.toml"));
         assert_eq!((config.runtime_uid, config.runtime_gid), (1000, 1000));
         assert_eq!(config.tun_name, "m6host0");
         assert_eq!(config.allowed_prefixes.len(), 2);
@@ -552,7 +552,7 @@ mod tests {
         );
         for invalid in [
             b"{}".as_slice(),
-            br#"{"member_config":"/etc/bee/member.json","runtime_uid":1000}"#.as_slice(),
+            br#"{"member_config":"/etc/bee/member.toml","runtime_uid":1000}"#.as_slice(),
             b"[]".as_slice(),
             b"".as_slice(),
         ] {
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn the_runtime_identity_is_never_root() {
-        let member = "/etc/bee/member.json";
+        let member = "/etc/bee/member.toml";
         assert_eq!(
             code(Config::parse(&document(
                 member,
@@ -699,7 +699,7 @@ mod tests {
         for name in ["t", "tun0", "member_host-1", "0123456789abcde"] {
             assert_eq!(
                 code(Config::parse(&document(
-                    "/etc/bee/member.json",
+                    "/etc/bee/member.toml",
                     1000,
                     1000,
                     name,
@@ -721,7 +721,7 @@ mod tests {
         ] {
             assert_eq!(
                 code(Config::parse(&document(
-                    "/etc/bee/member.json",
+                    "/etc/bee/member.toml",
                     1000,
                     1000,
                     name,
@@ -823,7 +823,7 @@ mod tests {
         ] {
             assert_eq!(
                 code(Config::parse(&document(
-                    "/etc/bee/member.json",
+                    "/etc/bee/member.toml",
                     1000,
                     1000,
                     "tun0",
@@ -835,7 +835,7 @@ mod tests {
         }
         assert_eq!(
             code(Config::parse(&document(
-                "/etc/bee/member.json",
+                "/etc/bee/member.toml",
                 1000,
                 1000,
                 "tun0",
@@ -849,7 +849,7 @@ mod tests {
     fn the_prefix_count_is_bounded() {
         assert_eq!(
             code(Config::parse(&document(
-                "/etc/bee/member.json",
+                "/etc/bee/member.toml",
                 1000,
                 1000,
                 "tun0",
@@ -863,7 +863,7 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert_eq!(
             code(Config::parse(&document(
-                "/etc/bee/member.json",
+                "/etc/bee/member.toml",
                 1000,
                 1000,
                 "tun0",
@@ -877,7 +877,7 @@ mod tests {
         let full: Vec<&str> = full.iter().map(String::as_str).collect();
         assert_eq!(
             code(Config::parse(&document(
-                "/etc/bee/member.json",
+                "/etc/bee/member.toml",
                 1000,
                 1000,
                 "tun0",
@@ -1074,13 +1074,13 @@ mod tests {
     fn the_member_configuration_is_only_a_canonical_path() {
         for member in [
             "",
-            "member.json",
-            "./member.json",
+            "member.toml",
+            "./member.toml",
             "/",
-            "/etc/member.json/",
-            "/etc/./member.json",
-            "/etc/../etc/member.json",
-            "/etc//member.json",
+            "/etc/member.toml/",
+            "/etc/./member.toml",
+            "/etc/../etc/member.toml",
+            "/etc//member.toml",
         ] {
             assert_eq!(
                 code(Config::parse(&document(
@@ -1096,7 +1096,7 @@ mod tests {
         }
         assert!(
             Config::parse(&document(
-                "/etc/bee/member.json",
+                "/etc/bee/member.toml",
                 1000,
                 1000,
                 "tun0",

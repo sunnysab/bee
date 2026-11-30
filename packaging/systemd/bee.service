@@ -13,7 +13,7 @@ Type=exec
 User=bee
 # 成员配置只允许恢复已有身份，control_socket 固定为 /run/bee/member.sock。
 # ExecStart 的助手 socket 路径必须与 bee-host.socket 一致。
-ExecStart=/usr/local/libexec/bee/bee __host-service /var/lib/bee/member.json /run/bee-host/helper.sock
+ExecStart=/usr/local/libexec/bee/bee __host-service /var/lib/bee/member.toml /run/bee-host/helper.sock
 RuntimeDirectory=bee
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=no

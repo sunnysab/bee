@@ -78,7 +78,7 @@ sudo systemctl start bee.service
 
 ### 4.3 地址变更
 
-改监听地址或固定 bootstrap 只走一条路径：改管理员网络配置里的 `bind`／`bootstrap_endpoints`，用 `join --replace-config` 重写 `member.json`，再重启服务。不需要重建身份。
+改监听地址或固定 bootstrap 只走一条路径：改管理员网络配置里的 `bind`／`bootstrap_endpoints`，用 `join --replace-config` 重写 `member.toml`，再重启服务。不需要重建身份。
 
 ```bash
 sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
@@ -86,10 +86,10 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 sudo systemctl restart bee.service
 ```
 
-- 默认行为仍是「`member.json` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份为同目录的 `member.json.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
+- 默认行为仍是「`member.toml` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份为同目录的 `member.toml.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
 - 替换不碰 `state/`、身份、票据与发现材料；新文档的 `initialize` 仍写 `true`，是否初始化只看 `service/.first-start`。
-- 只改网络配置而不执行 `--replace-config`，`member.json` 不会变，重启不会生效。
-- 域名只在 `join` 读配置的那一次做有界解析，解析结果写进 `member.json`。运行期不监视 DNS，没有 watcher：域名指向新地址后，仍要重做 `--replace-config` 并重启。
+- 只改网络配置而不执行 `--replace-config`，`member.toml` 不会变，重启不会生效。
+- 域名只在 `join` 读配置的那一次做有界解析，解析结果写进 `member.toml`。运行期不监视 DNS，没有 watcher：域名指向新地址后，仍要重做 `--replace-config` 并重启。
 
 完整步骤与诊断分层见[部署到一台 Linux 主机](deployment.md#8-地址变更)。
 
@@ -106,7 +106,7 @@ sudo systemctl restart bee.service
 - 授权 floor 满 512 条后拒绝新节点（`AUTHORIZATION_STORE_FULL`），既有条目不会被驱逐；新 revision 的票据只更新自身条目。
 - Policy 平面（`crates/bee-core/src/service/policy.rs`）全局 1024 事件、每 key 128 事件、每条最多 16 个父事件。超限时置 `unavailable` 并返回 `CapacityDenied`，此后写入得到 `POLICY_UNAVAILABLE`；该标志在存储层同样粘滞（`SERVICE_STATE_UNAVAILABLE_STICKY`），没有回收接口。
 - 运行时并发项：`bind` 最多 4 项，每个 bootstrap 的 `endpoints` 最多 4 个，`roots`、`bootstraps` 各不超过 4；DHT `bootstrap` 不超过 8 个路由器（`MAX_BOOTSTRAP = 8`）；`connectivity.stun` 不超过 8 项；proxy 与 exposure 各不超过 16；stdin 单行 JSON 不超过 64 KiB；命令体不超过 1250 个十六进制字符；状态报告只列 64 条路径、128 条流。
-- 运输策略上限：`max_connections` 默认 64、范围 1..=4096；`max_bytes_per_second` 默认 64 MiB/s、上限 1 GiB/s；`control_objects_per_second` 默认 1024、上限 4096。`max_connections` 与邻居表规模 `neighbors`（1..=64）是两个独立字段，不是别名：`max_connections` 只看 `DirectPolicy` 的连接上限，`neighbors` 只看邻居表。两者都在 `member.json` 的 `limits` 里可调，并在启动前校验，越界或为零即拒绝；字节与控制对象速率不是 `member.json` 的 `limits` 键，无 permit 时取 `DirectPolicy` 默认值，要自定义就用 `--policy FILE` 写出。
+- 运输策略上限：`max_connections` 默认 64、范围 1..=4096；`max_bytes_per_second` 默认 64 MiB/s、上限 1 GiB/s；`control_objects_per_second` 默认 1024、上限 4096。`max_connections` 与邻居表规模 `neighbors`（1..=64）是两个独立字段，不是别名：`max_connections` 只看 `DirectPolicy` 的连接上限，`neighbors` 只看邻居表。两者都在 `member.toml` 的 `limits` 里可调，并在启动前校验，越界或为零即拒绝；字节与控制对象速率不是 `member.toml` 的 `limits` 键，无 permit 时取 `DirectPolicy` 默认值，要自定义就用 `--policy FILE` 写出。
 - 容量耗尽时先停止继续消耗并保留状态；降低负载不能清除已经粘滞的 unavailable/poisoned 状态。需要新的治理域、身份或容量方案时必须走明确授权流程，不能删除状态文件或驱逐 live replay/dedup 条目来恢复服务，否则会解除反回滚保护。
 
 ## 7. 退出语义
@@ -141,7 +141,7 @@ sudo bash scripts/uninstall-bee.sh
 
 脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，删除三个单元的 `*.previous` 升级备份、`/usr/local/libexec/bee/bee` 与 `bee.previous`、`/usr/local/bin/bee` 包装脚本，并在 `/usr/local/libexec/bee` 变空时删除该目录，最后执行 `systemctl daemon-reload`。每一步都幂等：单元未安装、文件已不存在都算成功，`systemctl disable` 报单元不存在也按成功处理。未检出运行中的 systemd 时（例如容器里报 `System has not been booted with systemd`）改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不会删除任何文件。
 
-保留的路径：`/var/lib/bee` 下全部内容（身份、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`），以及 `/etc/bee` 下的全部文件（含 `host.toml`、`member.json`）。脚本没有删除状态的选项，也不接受 `--force`。
+保留的路径：`/var/lib/bee` 下全部内容（身份、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`），以及 `/etc/bee` 下的全部文件（含 `host.toml`、`member.toml`）。脚本没有删除状态的选项，也不接受 `--force`。
 
 单元路径存在但不是 root 所有的 0644 普通文件（例如符号链接、权限不符）时，脚本报出该路径并拒绝执行；`bee`、`bee.previous` 与 `/usr/local/bin/bee` 同理，必须是 root 所有的 0755 普通文件才会删除。脚本不做猜测性 `rm`。
 

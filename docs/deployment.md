@@ -130,7 +130,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
    缺省签发长期票（`expires` 为 `u64::MAX`）。需要一小时内的短票时加 `--valid-seconds 3600`（取值 1–3600）。`--network` 必须与该 Authority 对应该网络的 NetworkID，即 `identity-create` 输出的 `network` 或 `network-profile` 输出的 `network`；写成别的网络会签出一张无法用于本次入网的票据。`--revoked` 必须配合 `--no-data`，否则会被 core 规则 `REVOKED_WITH_RIGHTS` 拒绝。签票细节见[身份与成员票据](node-provisioning.md)。
 
-   这一步也能先写一份 JSON 配置再 `bee ticket-issue <config>`，行为不变；参数形式省掉了这一步。
+   这一步也能先写一份 TOML 配置再 `bee ticket-issue <config>`，行为不变；参数形式省掉了这一步。
 
 5. 管理员逐台生成网络配置，每台一份，钉住对方：
 
@@ -167,7 +167,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 服务需要两份配置：
 
 - `/etc/bee/host.toml`：宿主配置，由 `bee-host@.service` 的 root 助手读取。
-- `/var/lib/bee/member.json`：成员配置，由 `bee.service` 读取；`ExecStart` 固定把它交给服务入口。
+- `/var/lib/bee/member.toml`：成员配置，由 `bee.service` 读取；`ExecStart` 固定把它交给服务入口。
 
 ### 4.1 宿主配置用 `host-config` 生成
 
@@ -177,20 +177,20 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 sudo bee host-config /etc/bee/host.toml
 ```
 
-- 缺省 `member_config` 为 `/var/lib/bee/member.json`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
+- 缺省 `member_config` 为 `/var/lib/bee/member.toml`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
 - 前缀按 IP 与前缀长度解析，不要求固定的 IPv6 大小写或压缩写法；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内。例如 `172.29.1.0/16` 因带主机位报 `HOST_PREFIX_HOST_BITS`，`8.8.8.0/24` 报 `HOST_PREFIX_SCOPE`，重复前缀报 `HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso`，宿主入口因而走自动协商：内核支持读侧分段卸载时启用，不支持时回退到普通 TUN。要固定任一行为由管理员手写该字段。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘；输出文件的父目录必须由 root 所有、不是符号链接、组与其他用户不可写。已存在时返回 `HOST_CONFIG_EXISTS`，不覆盖、不留半份文件。
 - 账户缺失为 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或主 gid 为 0 时返回 `HOST_CONFIG_ACCOUNT_INVALID`。
 - 输出是一行 `host_config_created`，含实际写入的 `runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes`，以及 `tun_gso: "auto"`（说明该字段没有写进文档）。
 
-字段定义见[常驻成员的宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。生成的文档要求 root 所有、权限恰好 0600、普通文件、不超过 64 KiB；路径必须是绝对路径，且不含 `.`、`..`、空组件或结尾斜杠；每一级父目录必须 root 所有、不是符号链接、组与其他用户不可写。其中 `runtime_uid`／`runtime_gid` 必须等于本机 `bee` 账户和主组，root 助手按这两个值核对已接受连接的对端凭据，不符返回 `HOST_IPC_PEER_CREDENTIALS`；`member_config` 只做规范绝对路径校验，不会被打开，实际加载的成员配置由 `bee.service` 的 `ExecStart` 决定，把它写成 `/var/lib/bee/member.json`。
+字段定义见[常驻成员的宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。生成的文档要求 root 所有、权限恰好 0600、普通文件、不超过 64 KiB；路径必须是绝对路径，且不含 `.`、`..`、空组件或结尾斜杠；每一级父目录必须 root 所有、不是符号链接、组与其他用户不可写。其中 `runtime_uid`／`runtime_gid` 必须等于本机 `bee` 账户和主组，root 助手按这两个值核对已接受连接的对端凭据，不符返回 `HOST_IPC_PEER_CREDENTIALS`；`member_config` 只做规范绝对路径校验，不会被打开，实际加载的成员配置由 `bee.service` 的 `ExecStart` 决定，把它写成 `/var/lib/bee/member.toml`。
 
 ### 4.2 成员配置由 `join` 写出
 
-`/var/lib/bee/member.json` 由第 5 节的 `join` 写出，属主为运行用户 `bee`、组和其他位为空、普通文件、不跟随符号链接。字段定义见[常驻成员与本地控制](member-daemon.md)和[双节点快速开始](two-member-quickstart.md)的成员配置参考。
+`/var/lib/bee/member.toml` 由第 5 节的 `join` 写出，属主为运行用户 `bee`、组和其他位为空、普通文件、不跟随符号链接。字段定义见[常驻成员与本地控制](member-daemon.md)和[双节点快速开始](two-member-quickstart.md)的成员配置参考。
 
-`ExecStart` 固定把 `/var/lib/bee/member.json` 交给成员入口，因此成员配置里的 `control_socket` 必须写成 `/run/bee/member.sock`；写成其它路径时服务入口在建立任何状态之前就返回 `HOST_SERVICE_CONTROL_SOCKET_PATH`。
+`ExecStart` 固定把 `/var/lib/bee/member.toml` 交给成员入口，因此成员配置里的 `control_socket` 必须写成 `/run/bee/member.sock`；写成其它路径时服务入口在建立任何状态之前就返回 `HOST_SERVICE_CONTROL_SOCKET_PATH`。
 
 服务入口按宿主入口的规则加载成员配置，所以禁止出现 `business_pid`、`business_inode`、`duration_seconds`、`guest_bind`（`HOST_MEMBER_CONFIG_FORBIDDEN_FIELD`）。旧配置里的 `scope` 字段仍被读取：`"loopback"` 继续把监听与 bootstrap 地址约束在回环，`"isolated"`／`"native"` 被接受并忽略，未知拼写按 `BAD_MEMBER_SCOPE` 拒绝。它不关闭 HopAuth，也不选择运输；`bee join` 写出的成员配置不带该字段。
 
@@ -207,12 +207,12 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
   --network /var/lib/bee/network.toml /var/lib/bee
 ```
 
-- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.json` 都写在这里，`state_dir` 指向新建的 `/var/lib/bee/state`。
+- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.toml` 都写在这里，`state_dir` 指向新建的 `/var/lib/bee/state`。
 - `--bootstrap HOST:PORT` 和 `--bind ADDR` 可选，分别替换配置里的候选地址和监听地址；不给就用 profile 里的值。
 - profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件并通过验签，主体还必须是钉住的公钥且未撤销，否则 `UNSAFE_TICKET_FILE` 或 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`；文件不存在时 `join` 跳过这项校验（profile 声明了 `dht_bootstrap` 时除外），`discovery` 则视为不满足条件。
 - `--announce` 与 profile 的 `announce = true` 任一为真都会把 `connectivity.dht.announce` 写成 `true`；它只改公告开关，不改其它字段或检查。
 - 返回结果里 `first_start` 提示：先让 `bee.service` 启动一次来建立状态，之后的启动只做恢复。
-- 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建 `member.json`，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap 用 `--replace-config`，见第 8 节；要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
+- 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建 `member.toml`，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap 用 `--replace-config`，见第 8 节；要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
 
 管理员网络配置是一份 TOML 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
 
@@ -327,11 +327,11 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 sudo systemctl restart bee.service
 ```
 
-- 默认仍是「`member.json` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份成同目录的 `member.json.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
+- 默认仍是「`member.toml` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份成同目录的 `member.toml.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
 - 替换不碰 `state/`、身份、票据与发现材料。新文档里的 `initialize` 仍写 `true`，是否初始化由 `service/.first-start` 决定。
-- 只改配置而不用 `--replace-config`，`member.json` 不会变，重启也不会生效。
+- 只改配置而不用 `--replace-config`，`member.toml` 不会变，重启也不会生效。
 - 不想改 profile 文件时，`join` 的 `--bind ADDR` 与 `--bootstrap HOST:PORT` 在这一次重写里同样生效，它们替换的是该次写入的取值；profile 仍是下次 `join` 的基准。
-- 域名只在读配置的那几次做有界解析：`network-profile` 校验自己写出的文档时一次，`join`（含 `--replace-config`）重写成员配置时再一次；结果写进 `member.json`。运行期不监视 DNS，也不重新解析：把域名指向新地址后，运行中的旧进程仍用 `member.json` 里的旧地址，实测窗口内没有出现新解析，外层报文也仍然只发向旧地址。那个窗口没有落盘的业务回显，能引用的只有抓包与 DNS 日志。
+- 域名只在读配置的那几次做有界解析：`network-profile` 校验自己写出的文档时一次，`join`（含 `--replace-config`）重写成员配置时再一次；结果写进 `member.toml`。运行期不监视 DNS，也不重新解析：把域名指向新地址后，运行中的旧进程仍用 `member.toml` 里的旧地址，实测窗口内没有出现新解析，外层报文也仍然只发向旧地址。那个窗口没有落盘的业务回显，能引用的只有抓包与 DNS 日志。
 - 所以地址变更的持久配置只有上面这一条路径：改网络配置，`--replace-config` 重写，再重启让新文档生效。
 - 运行期仍能通信不等于重新解析。实测对端换址后，未改配置的旧进程仍能在新地址上和对端收发；抓包只能证明继续收发，不能证明本端改写过保存的对端地址。这不改变上面三步的操作约定。
 
@@ -374,7 +374,7 @@ sudo -u bee bee discovery --announce /var/lib/bee/network.toml /var/lib/bee   # 
 - profile 没写 `dht_bootstrap` 时为 `DISCOVERY_PROFILE_REQUIRED`；缺身份为 `DISCOVERY_IDENTITY_REQUIRED`；票据文件缺失或与钉住的公钥不符为 `DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH`；材料已存在为 `DISCOVERY_SECRET_EXISTS`／`DISCOVERY_SEEDS_EXISTS`。
 - 两份文件分开建立：密钥成功而种子失败时不回滚。这一步只建立材料与配置接线，不证明向 bootstrap 的查询成功，也不证明两端可以互通。
 
-要让成员真的在公网被找到，还需要在成员配置里打开端口映射，例如 `"mapping": {"gateway": "auto"}`。生产网关设备发现走 `getifaddrs(3)` 匹配 socket 自身地址，再用 `/proc/thread-self/net/route` 确认网关是这条 socket 自己的下一跳；显式写出的 `"gateway": "<ipv4>"` 必须能被同一条路由证明可达，否则以 `PORT_MAPPING_BAD_BINDING` 拒绝，而不是把映射发到别人拥有的网关上。映射失败不会阻止成员运行，只是它保留为中继可达的成员；看 `status.connectivity.mapping` 与 `mapping_samples` 判断本机观测。后端的运行期行为、`status` 里对应的观测字段与 feature 组合见[自动发现、直连与中继](member-connectivity.md)。
+要让成员真的在公网被找到，还需要在成员配置里打开端口映射，例如 `[connectivity.mapping]` 表中写 `gateway = "auto"`。生产网关设备发现走 `getifaddrs(3)` 匹配 socket 自身地址，再用 `/proc/thread-self/net/route` 确认网关是这条 socket 自己的下一跳；显式写出的 `gateway = "<ipv4>"` 必须能被同一条路由证明可达，否则以 `PORT_MAPPING_BAD_BINDING` 拒绝，而不是把映射发到别人拥有的网关上。映射失败不会阻止成员运行，只是它保留为中继可达的成员；看 `status.connectivity.mapping` 与 `mapping_samples` 判断本机观测。后端的运行期行为、`status` 里对应的观测字段与 feature 组合见[自动发现、直连与中继](member-connectivity.md)。
 
 ## 11. 卸载
 
@@ -383,7 +383,7 @@ sudo bash /root/bee-release/scripts/uninstall-bee.sh
 ```
 
 - 脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，连带删除三个单元的 `*.previous`、`/usr/local/libexec/bee/bee` 与 `bee.previous`，以及 `/usr/local/bin/bee`；`/usr/local/libexec/bee` 变空时删除该目录，最后 `systemctl daemon-reload`。
-- 保留 `/var/lib/bee` 下全部内容（身份、`member.json`、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`）和 `/etc/bee` 下的全部文件（含 `host.toml`）。重新安装后可直接沿用。
+- 保留 `/var/lib/bee` 下全部内容（身份、`member.toml`、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`）和 `/etc/bee` 下的全部文件（含 `host.toml`）。重新安装后可直接沿用。
 - 每一步都幂等：单元未安装、文件已不存在都算成功。未检出运行中的 systemd 时改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不删除任何文件。
 - 默认保留 `bee` 账户与组。只有显式加 `--remove-account` 才删除，且 `/var/lib/bee` 非空、`/etc/bee` 下有文件或 `/run/bee`、`/run/bee-host` 仍存在时拒绝并列出理由。
 - 单元或二进制存在但不是预期的 root 所有普通文件（符号链接、权限不符）时，脚本报出路径并拒绝，不做猜测性删除。
@@ -406,9 +406,9 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 - TUN 设备能创建并完成 fd 交接（成员日志出现 `ready` 事件并含 `node_ipv4`/`node_ipv6`）。
 - `stop` 后 `start` 恢复同一身份；强制终止活动助手实例后成员自动重启、重新 `ready`、TUN 地址不变。
 - **认证路径与业务往返已通过**：两端 unit 均 `active`、互指 `target_registered`，TUN 双栈地址与 `/32`、`/128` 路由就位。已证明的条目：A→B 的 64 KiB TCP 逐字节一致；A→B 与 B→A 的 IPv4 UDP 逐字节回显一致；A→B 的 IPv6 UDP 逐字节回显一致。
-- **固定 DNS 引导已验证**：profile 的 `bootstrap_endpoints` 写主机名，`join` 在本地做一次有界解析后把解析到的 IP 写进 `member.json`（运行期不再解析）。
-- **DNS 换址循环**：三个 guest 里跑真实 `bee.service` 与 `bee-host.socket`，A 的 profile 把 bootstrap 写成域名，`join` 在本地解析一次后把地址写进 `member.json`；随后只改这条 DNS 记录、对端不动，运行中的旧进程继续用 `member.json` 里的旧地址，窗口内没有出现任何新解析，外层报文也仍然只发向旧地址。再只把对端搬到一个新地址（改它的网络配置、`--replace-config` 重写成员配置、重启它的服务），本端仍未重解析、配置也未改。最后按 §8 对本端执行 `--replace-config` 并重启。
-- **换址后的持久配置与身份**：重启前后是同一设备身份（node 与公钥相同），TUN 的业务地址不变，`state/member.sequence` 与 `state/service/.first-start` 两个 inode 不变，旧文档备份为同目录的 `member.json.previous`；重启后外层只在新地址上与对端收发，业务 IPv4 UDP 与 IPv4 TCP 都逐字节一致。这一组的业务证据只有这两项 IPv4 回显，且只走了「对端先迁、本端后迁」这一个顺序；身份证据限于记录里两次采到的同一对 node 与公钥，以及上面两个 inode，同目录其余持久文件没有在重启后逐个比对。
+- **固定 DNS 引导已验证**：profile 的 `bootstrap_endpoints` 写主机名，`join` 在本地做一次有界解析后把解析到的 IP 写进 `member.toml`（运行期不再解析）。
+- **DNS 换址循环**：三个 guest 里跑真实 `bee.service` 与 `bee-host.socket`，A 的 profile 把 bootstrap 写成域名，`join` 在本地解析一次后把地址写进 `member.toml`；随后只改这条 DNS 记录、对端不动，运行中的旧进程继续用 `member.toml` 里的旧地址，窗口内没有出现任何新解析，外层报文也仍然只发向旧地址。再只把对端搬到一个新地址（改它的网络配置、`--replace-config` 重写成员配置、重启它的服务），本端仍未重解析、配置也未改。最后按 §8 对本端执行 `--replace-config` 并重启。
+- **换址后的持久配置与身份**：重启前后是同一设备身份（node 与公钥相同），TUN 的业务地址不变，`state/member.sequence` 与 `state/service/.first-start` 两个 inode 不变，旧文档备份为同目录的 `member.toml.previous`；重启后外层只在新地址上与对端收发，业务 IPv4 UDP 与 IPv4 TCP 都逐字节一致。这一组的业务证据只有这两项 IPv4 回显，且只走了「对端先迁、本端后迁」这一个顺序；身份证据限于记录里两次采到的同一对 node 与公钥，以及上面两个 inode，同目录其余持久文件没有在重启后逐个比对。
 - **部分撤路由**：同一台机器上的三个成员里，第三个成员的短时票据到期后，宿主侧的助手在同一成员进程（MainPID 不变）存活期间收到两次路由视图更新，从「两条对端」改成「一条对端」，并由它自己确认；内核里被撤那一方的 `/32` 与 `/128` 消失，另一方的两条保留，另一方的 IPv4 UDP 与 IPv4 TCP 仍然逐字节一致，被撤方的同一业务变成不可达。这里能认定的是「同一个 Bridge 实例、成员进程与助手进程都没有重启、也没有全撤」；两次更新请求各自由哪个线程发出、是否出自同一条连接都没有证明。IPv6 只核对了路由的增删，没有跑 IPv6 业务。
 
 ### 12.1.1 已实测（两台物理主机，经既有 WireGuard 隧道承载）
@@ -422,7 +422,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 - 停启同身份：`stop` 后 `start` 恢复同一身份，TUN 地址不变，首次启动标记仍在。
 - 卸载保留状态：执行卸载脚本后单元与 `bee` 命令被移除、`bee` 账户保留，而记录里列出的那几个持久文件（`state/service/m6.state`、`state/member.sequence`、`identity`）的 inode 与大小前后一致。这里核对的是「文件没有被重建、替换或删除」，**不是**逐字节比对。
 - **二进制升级与回滚**：两端都是在本文流程下装好并正常运行的主机；按 §7 先停 `bee.service` 与 `bee-host.socket`（升级脚本会拒绝在服务运行中升级），再用 `install-bee.sh --upgrade` 并 `daemon-reload`：二进制被替换，旧二进制落到 `bee.previous`；三个单元与包装脚本的哈希与本次发布一致，所以没有生成单元级 `.previous`（脚本只对内容不同的单元建备份，包装脚本本来就没有 `.previous`）。脚本不启动服务，也不碰账户与 `/var/lib/bee`。启动后两端 `ready`、同一 node 标识、同一 TUN 地址，外层仍只绑隧道接口，业务逐字节一致。随后按 §7 手工回滚：停服务、把 `.previous` 装回、`daemon-reload`、启动；`--version` 回到升级前的提交，两端再次 `ready`，身份与 TUN 地址不变，业务同样逐字节一致。
-- **升级不重建状态**：升级前、升级后、回滚后三次取同一组哈希与 inode，`identity`、`member.json`、`device.ticket`、`peer.ticket`、`network.toml`、`state/service/m6.state`、`state/service/.first-start` 的哈希与 inode 都不变；`state/member.sequence` 与 `state/service/m6.sequence` 内容变、inode 与大小不变。单独的 stop/start 循环对照显示只有这两个序号文件会变，所以升级期间的变化与普通重启同源，是序号日志的合法追加，不是升级改写了状态。
+- **升级不重建状态**：升级前、升级后、回滚后三次取同一组哈希与 inode，`identity`、`member.toml`、`device.ticket`、`peer.ticket`、`network.toml`、`state/service/m6.state`、`state/service/.first-start` 的哈希与 inode 都不变；`state/member.sequence` 与 `state/service/m6.sequence` 内容变、inode 与大小不变。单独的 stop/start 循环对照显示只有这两个序号文件会变，所以升级期间的变化与普通重启同源，是序号日志的合法追加，不是升级改写了状态。
 
 ### 12.2 尚未实测的部分
 

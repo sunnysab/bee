@@ -18,8 +18,8 @@
 
 ## Member 侧配置
 
-```json
-{"guest_bind": "127.0.0.1:47823"}
+```toml
+guest_bind = "127.0.0.1:47823"
 ```
 
 未配置时不创建 Guest listener，传播 Grant 本身不会启用它。不带 `--policy FILE` 时 `guest_bind` 必须是 loopback 地址：公开或私网地址以 `BAD_GUEST_BIND`（配置预检）或 `SERVICE_GUEST_LOOPBACK_REQUIRED`（Host 装机时的同一检查）拒绝。要在一个非 loopback 地址上监听 Guest 控制面，必须显式提供 `--policy FILE`，由那份受保护声明批准该精确 tuple；这不是默认行为，也不从"主机策略存在"推断。端点必须是 cap 指定且当前具有 DATA 权限的 Member。接纳顺序为 Cookie／来源与前缀预算、Noise 与验签预算、当前 Grant、ACL、epoch、Consent、Registry 校验，全部通过后才分配私有握手。

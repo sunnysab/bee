@@ -1914,10 +1914,13 @@ mod tests {
             "initialize": true,
             "duration_seconds": 1,
         });
-        write_protected(&dir.0.join("member.json"), config.to_string().as_bytes());
+        write_protected(
+            &dir.0.join("member.toml"),
+            toml_edit::ser::to_string(&config).unwrap().as_bytes(),
+        );
         // A declared permit path always produces one verified permit or an error, so a missing
         // file is a refusal and never a silent fall back to the direct policy.
-        let error = run_native(&dir.0.join("member.json"), &dir.0.join("missing.permit"))
+        let error = run_native(&dir.0.join("member.toml"), &dir.0.join("missing.permit"))
             .expect_err("native entry without a usable permit must fail");
         assert!(
             matches!(&error, Error::Invalid("NATIVE_FILE_OPEN")),
@@ -1968,8 +1971,11 @@ mod tests {
             "management": {"state_file": state_file,
                 "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16])},
         });
-        let path = dir.0.join("member.json");
-        write_protected(&path, config.to_string().as_bytes());
+        let path = dir.0.join("member.toml");
+        write_protected(
+            &path,
+            toml_edit::ser::to_string(&config).unwrap().as_bytes(),
+        );
         for existing in [false, true] {
             if existing {
                 write_protected(&state.join("member.sequence"), b"unchanged journal");
@@ -1997,7 +2003,10 @@ mod tests {
         }
         let mut conflicting = config.clone();
         conflicting["legacy_management_mode"] = json!("unmanaged");
-        write_protected(&path, conflicting.to_string().as_bytes());
+        write_protected(
+            &path,
+            toml_edit::ser::to_string(&conflicting).unwrap().as_bytes(),
+        );
         assert!(matches!(
             run(&path),
             Err(Error::Invalid("MEMBER_MODE_CONFLICT"))
@@ -2019,7 +2028,10 @@ mod tests {
         let mut automatic = config.clone();
         automatic.as_object_mut().unwrap().remove("management");
         automatic["bind"] = json!([occupied.local_addr().unwrap().to_string()]);
-        write_protected(&path, automatic.to_string().as_bytes());
+        write_protected(
+            &path,
+            toml_edit::ser::to_string(&automatic).unwrap().as_bytes(),
+        );
         assert!(matches!(
             run(&path),
             Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
@@ -2034,7 +2046,10 @@ mod tests {
         );
         assert!(!state.join("service").exists());
         write_protected(&state.join("member.sequence"), b"unchanged journal");
-        write_protected(&path, config.to_string().as_bytes());
+        write_protected(
+            &path,
+            toml_edit::ser::to_string(&config).unwrap().as_bytes(),
+        );
         std::fs::create_dir(&governance).unwrap();
         write_protected(&state_file, b"test-owned canonical path");
         crate::management::mode::save(
@@ -2127,8 +2142,11 @@ mod tests {
             "initialize": false,
             "duration_seconds": 1,
         });
-        let path = dir.0.join("member.json");
-        write_protected(&path, config.to_string().as_bytes());
+        let path = dir.0.join("member.toml");
+        write_protected(
+            &path,
+            toml_edit::ser::to_string(&config).unwrap().as_bytes(),
+        );
         let sequence = state.join("member.sequence");
         let authorization = state.join("member.sequence.auth");
         let service = state.join("service");
@@ -2214,29 +2232,29 @@ mod tests {
     #[test]
     fn a_tcp_declaration_is_validated_before_any_member_artifact() {
         let dir = Dir::new();
-        let path = dir.0.join("member.json");
+        let path = dir.0.join("member.toml");
         // An empty carrier declaration is well formed, so the next refusal is the missing member
         // configuration itself rather than a carrier error.
-        write_protected(&path, br#"{"tcp":{"listen":[],"dial":[]}}"#);
+        write_protected(&path, b"[tcp]\nlisten = []\ndial = []\n");
         assert!(run(&path).is_err());
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("service").exists());
         // A wildcard listener is refused on its own shape, before any member state exists.
-        write_protected(&path, br#"{"tcp":{"listen":["0.0.0.0:49001"],"dial":[]}}"#);
+        write_protected(&path, b"[tcp]\nlisten = [\"0.0.0.0:49001\"]\ndial = []\n");
         assert!(run(&path).is_err());
         assert!(!dir.0.join("member.sequence").exists());
     }
     #[test]
     fn invalid_connectivity_fails_before_member_artifacts() {
         let dir = Dir::new();
-        let path = dir.0.join("member.json");
+        let path = dir.0.join("member.toml");
         for (bytes, field) in [
             (
-                &br#"{"connectivity":{"unknown":true}}"#[..],
+                &b"[connectivity]\nunknown = true\n"[..],
                 "UNKNOWN_MEMBER_CONFIG_FIELD: $.connectivity.unknown",
             ),
             (
-                &br#"{"connectivity":{"stun":[{"socket":"private value","server":"127.0.0.1:3478"}]}}"#[..],
+                &b"[connectivity]\nstun = [{socket = \"private value\", server = \"127.0.0.1:3478\"}]\n"[..],
                 "$.connectivity.stun[0].socket",
             ),
         ] {
@@ -2288,7 +2306,7 @@ mod tests {
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let control_socket = dir.0.join("member.sock");
-        let config_path = dir.0.join("member.json");
+        let config_path = dir.0.join("member.toml");
         let config = json!({
             "identity_file": identity_path,
             "ticket_file": ticket_path,
@@ -2372,7 +2390,10 @@ mod tests {
         ] {
             let mut invalid = config.clone();
             invalid[key] = value;
-            write_protected(&config_path, invalid.to_string().as_bytes());
+            write_protected(
+                &config_path,
+                toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
+            );
             let error = run_daemon(&config_path, None).unwrap_err().to_string();
             assert!(error.ends_with(field), "{key}: {error}");
             assert!(!error.contains("private invalid"));
@@ -2391,7 +2412,10 @@ mod tests {
         let mut invalid = config;
         invalid["scope"] = json!("isolated");
         invalid["bind"] = json!(["0.0.0.0:0"]);
-        write_protected(&config_path, invalid.to_string().as_bytes());
+        write_protected(
+            &config_path,
+            toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
+        );
         let error = run_daemon(&config_path, None).unwrap_err().to_string();
         // A wildcard bind is a shape refusal whatever the legacy label says.
         assert!(error.ends_with("BAD_BIND_ADDRESSES: $.bind[0]"), "{error}");
@@ -2403,7 +2427,10 @@ mod tests {
         for guest in ["0.0.0.0:40001", "192.0.2.10:40001"] {
             invalid["bind"] = json!(["127.0.0.1:0"]);
             invalid["guest_bind"] = json!(guest);
-            write_protected(&config_path, invalid.to_string().as_bytes());
+            write_protected(
+                &config_path,
+                toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
+            );
             let error = run_daemon(&config_path, None).unwrap_err().to_string();
             assert!(error.ends_with("BAD_GUEST_BIND: $.guest_bind"), "{error}");
             assert!(!control_socket.exists());

@@ -208,9 +208,9 @@ fn daemon_and_legacy_configs_cannot_silently_use_each_others_lifecycle() {
 #[test]
 fn every_run_entry_accepts_an_optional_policy_file() {
     let directory = owned_directory();
-    let config = directory.join("config.json");
-    let policy = directory.join("policy.json");
-    let missing = directory.join("missing.json");
+    let config = directory.join("config.toml");
+    let policy = directory.join("policy.toml");
+    let missing = directory.join("missing.toml");
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -304,20 +304,20 @@ fn an_invalid_policy_file_fails_while_loading_it() {
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(directory.join("config.json"))
+        .open(directory.join("config.toml"))
         .unwrap();
     write!(file, "{{}}").unwrap();
     drop(file);
     // 一个 0600 普通文件，内容不可能是任何有效的策略文档。
-    fs::write(directory.join("policy.json"), b"{}").unwrap();
+    fs::write(directory.join("policy.toml"), b"{}").unwrap();
     fs::set_permissions(
-        directory.join("policy.json"),
+        directory.join("policy.toml"),
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
-    let config = directory.join("config.json");
-    let invalid = directory.join("policy.json");
-    let missing = directory.join("absent-policy.json");
+    let config = directory.join("config.toml");
+    let invalid = directory.join("policy.toml");
+    let missing = directory.join("absent-policy.toml");
 
     // 一份真实成员配置，让 `member` 走到读取策略这一步而不是先死在配置上。
     let fixture = directory.join("fixture");
@@ -330,10 +330,10 @@ fn an_invalid_policy_file_fails_while_loading_it() {
     assert!(created.status.success(), "{created:?}");
     let public: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.join("public.json")).unwrap()).unwrap();
-    let member = directory.join("member.json");
+    let member = directory.join("member.toml");
     fs::write(
         &member,
-        json!({
+        toml_edit::ser::to_string(&json!({
             "identity_file": fixture.join("node0.id"),
             "ticket_file": fixture.join("node0.ticket"),
             "roots": public["roots"],
@@ -342,8 +342,8 @@ fn an_invalid_policy_file_fails_while_loading_it() {
             "bootstraps": [],
             "duration_seconds": 1,
             "initialize": true,
-        })
-        .to_string(),
+        }))
+        .unwrap(),
     )
     .unwrap();
     fs::set_permissions(&member, fs::Permissions::from_mode(0o600)).unwrap();

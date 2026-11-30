@@ -15,7 +15,7 @@ def _value(value):
         return str(value)
     if type(value) is str:
         return json.dumps(value, ensure_ascii=False)
-    if type(value) is list:
+    if type(value) in (list, tuple):
         return '[' + ', '.join(_value(item) for item in value) + ']'
     if type(value) is dict:
         return '{ ' + ', '.join(_key(key) + ' = ' + _value(item)

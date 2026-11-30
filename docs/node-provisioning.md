@@ -72,7 +72,7 @@ bee ticket-issue /absolute/admin/issue.toml
 
 ### 3.1 不写 JSON 的签发形式
 
-同一份签票逻辑还有一个参数形式，不需要落一份 JSON 配置：
+同一份签票逻辑还有一个参数形式，不需要落一份 TOML 配置：
 
 ```bash
 bee ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
@@ -120,7 +120,7 @@ sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]...
 
 - 必须由 root 执行，否则返回 `HOST_CONFIG_REQUIRES_ROOT`。
 - 从 NSS 解析 `bee` 账户的登录 uid 与主组 gid：查不到账户返回 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或主 gid 为 0 时返回 `HOST_CONFIG_ACCOUNT_INVALID`。
-- 缺省 `--member-config /var/lib/bee/member.json`、`--tun-name bee`、`--prefix 172.29.0.0/16` 与 `--prefix fd42:6::/64`（成员 NodeIP 的两段派生空间）。`--member-config` 必须是绝对路径；`--tun-name` 不超过 15 个字符；`--prefix` 可重复、最多 16 个，给了就整体替代缺省前缀。
+- 缺省 `--member-config /var/lib/bee/member.toml`、`--tun-name bee`、`--prefix 172.29.0.0/16` 与 `--prefix fd42:6::/64`（成员 NodeIP 的两段派生空间）。`--member-config` 必须是绝对路径；`--tun-name` 不超过 15 个字符；`--prefix` 可重复、最多 16 个，给了就整体替代缺省前缀。
 - 前缀按语义解析，接受等价 IPv6 拼写；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内，重复前缀也拒绝。越界分别对应 `HOST_PREFIX_FORMAT`、`HOST_PREFIX_HOST_BITS`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso` 字段，宿主入口因而走自动协商（内核支持则启用读侧分段卸载，否则回退到普通 TUN）。要固定行为需管理员手写该字段。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘。输出已存在时返回 `HOST_CONFIG_EXISTS`；输出文件的父目录必须 root 所有、不是符号链接、组与其他用户不可写。

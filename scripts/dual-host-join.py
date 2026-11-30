@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from toml_config import dumps as config_toml
 
@@ -122,7 +123,7 @@ class Plane:
 
     def __init__(self, tag, member_configs, ports):
         self.tag = tag
-        self.configs = member_configs      # 由 join 产生的 member.json 内容
+        self.configs = member_configs      # 由 join 产生的 member.toml 内容
         self.ports = ports
         self.slots = []
         self.daemons = {}
@@ -139,8 +140,8 @@ class Plane:
         config['business_inode'] = self.slots[index]['inode']
         config['control_socket'] = str(WORK / f'{self.tag}-control-{index}.sock')
         config['initialize'] = initialize
-        path = WORK / f'{self.tag}-config-{name}-{self.serial}.json'
-        write_json(path, config)
+        path = WORK / f'{self.tag}-config-{name}-{self.serial}.toml'
+        write_toml(path, config)
         return config, path
 
     def start(self, index, initialize=False, name='run'):
@@ -307,7 +308,7 @@ def fixture_plane():
         require(result.returncode == 0, f'JOIN_FAILED:{result.stderr[:400]}')
         joined = json.loads(result.stdout)
         require(joined['event'] == 'joined', 'JOIN_EVENT')
-        config = json.loads((directory / 'member.json').read_text())
+        config = tomllib.loads((directory / 'member.toml').read_text())
         require(config['bind'] == [f'127.0.0.1:{ports[index]}'], 'JOIN_BIND_MISMATCH')
         require(config['bootstraps'][0]['endpoints'] == [f'127.0.0.1:{ports[1 - index]}'],
                 'JOIN_BOOTSTRAP_MISMATCH')
@@ -359,7 +360,7 @@ def onboarding_plane():
         again = run([str(BINARY), 'init', str(path), str(directory)])
         require(again.returncode != 0, 'INIT_REPLACED_IDENTITY')
         require('INIT_IDENTITY_EXISTS' in again.stderr, 'INIT_WRONG_REFUSAL')
-        require(not (directory / 'member.json').exists(), 'INIT_WROTE_MEMBER_CONFIG')
+        require(not (directory / 'member.toml').exists(), 'INIT_WROTE_MEMBER_CONFIG')
         require(not (directory / 'state').exists(), 'INIT_WROTE_STATE')
         require(set(initialized.keys()) == {'event', 'node', 'public', 'network',
                                            'identity_file', 'next'}, 'INIT_OUTPUT_SHAPE')
@@ -393,7 +394,7 @@ def onboarding_plane():
         require(result.returncode == 0, f'ONBOARD_JOIN_FAILED:{result.stderr[:400]}')
         joined = json.loads(result.stdout)
         require(joined['event'] == 'joined', 'ONBOARD_JOIN_EVENT')
-        config = json.loads((device['dir'] / 'member.json').read_text())
+        config = tomllib.loads((device['dir'] / 'member.toml').read_text())
         require(config['bootstraps'][0]['endpoints'] == [f'127.0.0.1:{ports[1 - index]}'],
                 'ONBOARD_BOOTSTRAP_MISMATCH')
         require(config['bootstraps'][0]['ticket_file'] == str(WORK / f'onboard-node{1 - index}.ticket'),
@@ -406,7 +407,7 @@ def onboarding_plane():
                      'identity_size': 132, 'identity_mode': '0600',
                      'second_init_refused': True} for d in devices],
         'ticket_issue': 'per-device ticket signed by the local Authority, 189 bytes',
-        'join_wrote': 'member.json (0600) + empty state dir',
+        'join_wrote': 'member.toml (0600) + empty state dir',
     }
     return Plane('onboard', configs, ports), {'network': network,
                                              'roots': roots,
@@ -459,7 +460,7 @@ def dns_fixture(plane, public):
                       '--network', str(path), *extra, str(directory)])
         elapsed = time.monotonic() - started
         require(result.returncode != 0, f'DNS_BOOTSTRAP_ACCEPTED:{name}')
-        require(not (directory / 'member.json').exists(), f'DNS_WROTE_CONFIG:{name}')
+        require(not (directory / 'member.toml').exists(), f'DNS_WROTE_CONFIG:{name}')
         require(not (directory / 'state').exists(), f'DNS_WROTE_STATE:{name}')
         return {'exit': result.returncode, 'elapsed_seconds': round(elapsed, 3),
                 'stderr_last': result.stderr.strip().splitlines()[-1][:200],

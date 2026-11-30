@@ -64,7 +64,7 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
     let dir = &owned.0;
     let output = host_config(dir);
     let output = output.as_str();
-    let member = dir.join("member.json").to_string_lossy().into_owned();
+    let member = dir.join("member.toml").to_string_lossy().into_owned();
     // 每个用例自带一份期望错误码；形状由 `host-config` 后面的参数决定。
     for (arguments, expected) in [
         // 没有任何参数：连输出路径都没有。
@@ -92,7 +92,7 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
         (&["host.toml"][..], "BAD_PROVISION_CONFIG"),
         // 相对成员配置路径同样被拒。
         (
-            &["--member-config", "member.json", output][..],
+            &["--member-config", "member.toml", output][..],
             "BAD_PROVISION_CONFIG",
         ),
         // 只是把绝对路径写错位置也不行。

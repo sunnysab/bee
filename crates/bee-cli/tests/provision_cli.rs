@@ -737,7 +737,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     assert_eq!(joined["network"], json!(hex(&network)));
     assert_eq!(joined["bootstraps"], json!([PROFILE_ENDPOINT]));
     let member: Value =
-        serde_json::from_slice(&fs::read(seed.join("member.json")).unwrap()).unwrap();
+        bee_node::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
     assert_eq!(member["bind"], json!([PROFILE_BIND]));
     // 成员配置不再写 `scope`：部署范围不是成员可以声明的属性。
     assert!(member.get("scope").is_none());
@@ -837,7 +837,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(joined["event"], "joined");
     assert_eq!(joined["bootstraps"], json!([PUBLIC_ENDPOINT]));
     let member: Value =
-        serde_json::from_slice(&fs::read(seed.join("member.json")).unwrap()).unwrap();
+        bee_node::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
     assert_eq!(member["bind"], json!([PUBLIC_BIND]));
     assert!(member.get("scope").is_none());
     assert_eq!(

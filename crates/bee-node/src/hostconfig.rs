@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 /// 成员配置的默认位置，与 `bee.service` 的首次 `join` 写出位置一致。
-const DEFAULT_MEMBER_CONFIG: &str = "/var/lib/bee/member.json";
+const DEFAULT_MEMBER_CONFIG: &str = "/var/lib/bee/member.toml";
 /// 接口名缺省值。
 const DEFAULT_TUN_NAME: &str = "bee";
 /// 成员 NodeIP 的派生段：IPv4 是 `172.29` 加 NodeID 低 2 字节，IPv6 是 `fd42:6::` 加低 8 字节。
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_relative_member_configuration_is_refused_while_rendering() {
-        for member in ["member.json", "./member.json", "bee/member.json"] {
+        for member in ["member.toml", "./member.toml", "bee/member.toml"] {
             assert_eq!(
                 code(
                     render(
@@ -492,7 +492,7 @@ mod tests {
             assert_eq!(code(parse(&arguments).map(|_| ())), "BAD_PROVISION_CONFIG");
         }
         // 相对成员配置路径同样在参数阶段被拒。
-        let mut relative_member = vec!["--member-config".to_owned(), "member.json".to_owned()];
+        let mut relative_member = vec!["--member-config".to_owned(), "member.toml".to_owned()];
         relative_member.extend(with_output.clone());
         assert_eq!(
             code(parse(&relative_member).map(|_| ())),

@@ -195,13 +195,13 @@ class Plane:
                 },
             },
         }
-        path = directory / 'member.json'
-        write_json(path, config)
+        path = directory / 'member.toml'
+        write_toml(path, config)
         self.configs[index] = config
         return config, path
 
     def start(self, index):
-        path = self.directories[index] / 'member.json'
+        path = self.directories[index] / 'member.toml'
         actor = BASE.Actor(['sh', '-c', 'exec "$@" </dev/null', 'dht-process-check',
                             str(BINARY), 'member-daemon', str(path)],
                            WORK, f'dht-daemon-{index}')
@@ -624,7 +624,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
                 'work_dir': report['namespace']['work_dir_mode'],
                 'identity': [mode_of(directories[index] / 'identity') for index in range(2)],
                 'profile': [mode_of(materials['profiles'][index]) for index in range(2)],
-                'member_json': [mode_of(directories[index] / 'member.json')
+                'member_json': [mode_of(directories[index] / 'member.toml')
                                 for index in range(2)],
                 'state_dir': [mode_of(directories[index] / 'state') for index in range(2)],
             },
@@ -835,7 +835,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
             'counter_totals': totals,
             'configured_note': 'responder 侧 neighbor.configured 的地址来自入站认证 tuple，'
                                '由 src/lib.rs 的 dynamic add_peer 分支写入，'
-                               '不是静态配置；两侧 member.json 的 bootstraps=[] 已单独断言。',
+                               '不是静态配置；两侧 member.toml 的 bootstraps=[] 已单独断言。',
             'assertions': {
                 'hop_epoch_installed': True,
                 'discovery_initiator_configured_empty': True,

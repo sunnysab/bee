@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from toml_config import dumps as config_toml
 import queue
 import select
 import shutil
@@ -96,9 +97,9 @@ def run(argv, timeout=20):
                           stdin=subprocess.DEVNULL)
 
 
-def write_json(path, value):
+def write_toml(path, value):
     with open(path, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
-        json.dump(value, out)
+        out.write(config_toml(value))
 
 
 def named_payload(tag):
@@ -607,8 +608,8 @@ def inner(binary, deadline, outer_netns_fd):
             holders.clear()
 
             for index in range(3):
-                path = work / f'config-{index}.json'
-                write_json(path, configs[index])
+                path = work / f'config-{index}.toml'
+                write_toml(path, configs[index])
                 actor = base.Actor(['sh', '-c', 'exec "$@" </dev/null', 'relay-fallback',
                                     binary, 'member-daemon', str(path)], work, f'member-{index}')
                 actors.append(actor)

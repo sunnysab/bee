@@ -13,9 +13,9 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 ```bash
 set -euo pipefail
 cargo build -p bee-cli --locked
-target/debug/bee member-daemon /absolute/device/member.json
+target/debug/bee member-daemon /absolute/device/member.toml
 # 用一份受保护的主机策略文件收窄运输权限：
-target/debug/bee member-daemon --policy /absolute/device/host.policy.toml /absolute/device/member.json
+target/debug/bee member-daemon --policy /absolute/device/host.policy.toml /absolute/device/member.toml
 ```
 
 它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，正常情况下看到 `ready` 即进入业务循环。stdout 只是日志与观测通道：读端关闭、管道断开或写满都不会让 `member-daemon` 退出，也不影响转发、命令执行和收尾；这类行直接丢弃，不重试，也不会延长或阻塞业务循环（既有的一次有界日志 writer 仍然存在）。`ready` 行本身也可能在这种情况下丢失，所以不要把 stdout 当作就绪或存活依据，判断进程状态与停止服务始终用控制 socket。查询和停止从另一个终端进行：
@@ -94,22 +94,18 @@ sudo target/debug/bee member-host --policy /absolute/device/host.policy.toml /ab
 
 成员配置沿用常驻入口的字段，不放业务命名空间字段。最小示例：
 
-```json
-{
-  "identity_file": "/absolute/device/identity",
-  "ticket_file": "/absolute/device/device.ticket",
-  "roots": ["<64位小写十六进制Authority公钥>"],
-  "state_dir": "/absolute/device/state",
-  "bind": ["10.203.0.1:47817"],
-  "bootstraps": [
-    {
-      "ticket_file": "/absolute/home/home.ticket",
-      "endpoints": ["10.203.0.2:47817"]
-    }
-  ],
-  "initialize": true,
-  "control_socket": "/absolute/device/control/member.sock"
-}
+```toml
+identity_file = "/absolute/device/identity"
+ticket_file = "/absolute/device/device.ticket"
+roots = ["<64位小写十六进制Authority公钥>"]
+state_dir = "/absolute/device/state"
+bind = ["10.203.0.1:47817"]
+initialize = true
+control_socket = "/absolute/device/control/member.sock"
+
+[[bootstraps]]
+ticket_file = "/absolute/home/home.ticket"
+endpoints = ["10.203.0.2:47817"]
 ```
 
 `identity_file`、`ticket_file`、`state_dir`、`control_socket` 必须是绝对路径；`roots`、`bind` 非空，`bootstraps` 可为空数组；首次创建状态用 `initialize: true`，恢复用 `false`。成员配置不允许出现 `duration_seconds`、`business_pid`、`business_inode` 或 `guest_bind`，后者由入口自己创建和管理。不带 `--policy FILE` 时 `guest_bind` 必须是 loopback 地址（`BAD_GUEST_BIND` / `SERVICE_GUEST_LOOPBACK_REQUIRED`）；非 loopback 监听只能由 `--policy FILE` 显式批准。
@@ -119,7 +115,7 @@ sudo target/debug/bee member-host --policy /absolute/device/host.policy.toml /ab
 宿主配置与成员配置分离：
 
 ```toml
-member_config = "/absolute/device/member.json"
+member_config = "/absolute/device/member.toml"
 runtime_uid = 1000
 runtime_gid = 1000
 tun_name = "bee0"
@@ -130,7 +126,7 @@ allowed_prefixes = ["172.29.0.0/16", "fd42:6::/32"]
 - `runtime_uid`／`runtime_gid` 不能为 0；协议子进程降权到该 uid/gid，清空补充组、能力集，并置 `no_new_privs`。校验数字身份和 IPC 凭据，不要求特定组名或初始 user namespace。
 - `tun_name` 为 1～15 个 ASCII 字母、数字、`_` 或 `-`；已存在的普通接口或同名 TUN 一律拒绝，不会被改动。
 - `allowed_prefixes` 为 1～16 个互不重叠的前缀，接受等价 IP 拼写，但不得含主机位，且必须落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内；`bee host-config` 的缺省值是成员 NodeIP 的两段派生空间 `172.29.0.0/16` 与 `fd42:6::/64`。
-- `tun_gso` 为可选布尔值，`bee host-config` 默认不写该字段。缺省时自动协商 TCP GSO，内核不支持所需能力时在交接设备前回退到普通 TUN；其他错误仍使启动失败。显式 `true` 强制启用，协商失败时启动失败；显式 `false` 使用普通 TUN。只接受 JSON 布尔值，`null`、字符串或数字按 `HOST_CONFIG_JSON` 拒绝。启用时 TUN 带 `IFF_VNET_HDR`，读侧按 10 字节 `virtio_net_hdr` 解析，IPv4／IPv6 TCP 超大包由 `tun-rs` 分段后逐包检查和转发。写侧逐包前置 10 字节全零头；UDP 内层 offload、ECN 与 TUN GRO 暂不启用。运行中遇到无效头或未知帧会丢弃，不会切换设备格式。
+- `tun_gso` 为可选布尔值，`bee host-config` 默认不写该字段。缺省时自动协商 TCP GSO，内核不支持所需能力时在交接设备前回退到普通 TUN；其他错误仍使启动失败。显式 `true` 强制启用，协商失败时启动失败；显式 `false` 使用普通 TUN。只接受 TOML 布尔值，`null`、字符串或数字按 `HOST_CONFIG_JSON` 拒绝。启用时 TUN 带 `IFF_VNET_HDR`，读侧按 10 字节 `virtio_net_hdr` 解析，IPv4／IPv6 TCP 超大包由 `tun-rs` 分段后逐包检查和转发。写侧逐包前置 10 字节全零头；UDP 内层 offload、ECN 与 TUN GRO 暂不启用。运行中遇到无效头或未知帧会丢弃，不会切换设备格式。
 
 启动按顺序校验宿主配置、成员配置、TUN 独占创建，任一失败都在创建 TUN 前返回 `HOST_CONFIG_JSON`、`HOST_CONFIG_MODE`、`HOST_MEMBER_CONFIG_PATH`、`HOST_RUNTIME_UID`、`HOST_TUN_NAME`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP` 或 `HOST_MEMBER_CONFIG_FORBIDDEN_FIELD` 等稳定标识。宿主上已有覆盖同一前缀的路由时以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝。TUN 的 MTU 固定 1280，只安装业务地址和对端的宿主路由，不设默认路由。`ready` 事件给出实际 TUN 名、绑定和节点地址，不含业务命名空间字段。该入口仍运行在前台，收尾由 `stop`、SIGINT、SIGTERM 触发。宿主进程被 SIGKILL 时，TUN 随降权协议子进程退出由内核回收，控制 socket 与其它残留路径需按上节核对后处理。
 

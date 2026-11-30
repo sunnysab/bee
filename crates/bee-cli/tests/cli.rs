@@ -108,7 +108,7 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
             // 指向不存在的配置文件也必须先给出帮助，而不是报配置错误。
             let output = run_in(
                 Path::new("/"),
-                &[name, "/nonexistent/bee/config.json", flag],
+                &[name, "/nonexistent/bee/config.toml", flag],
             );
             assert_eq!(output.status.code(), Some(0), "{name} {flag}");
             assert!(

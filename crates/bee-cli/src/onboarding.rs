@@ -450,7 +450,7 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 /// 只向钉住的受信 bootstrap 查询，`announce` 取 profile 的声明。这里不证明查询成功，
 /// 也不证明两端可以互通。
 ///
-/// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.json`；重复执行只会拒绝，不会覆盖或
+/// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.toml`；重复执行只会拒绝，不会覆盖或
 /// 重建任何既有状态。
 ///
 /// `announce` 是公告开关：`--announce` 或 profile 的 `announce = true` 任一为真都允许公告，
@@ -546,7 +546,7 @@ pub fn join(
     }
     #[cfg(not(feature = "connectivity-dht"))]
     let dht: Option<Value> = None;
-    let config_path = directory.join("member.json");
+    let config_path = directory.join("member.toml");
     let existing = fs::symlink_metadata(&config_path).is_ok();
     if existing && !replace_config {
         return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
@@ -668,9 +668,84 @@ pub fn discovery_arguments(args: &[String]) -> Result<Value> {
     }
 }
 
+fn member_bytes(member: &Value) -> Result<Vec<u8>> {
+    let bad = || Error::Invalid("JOIN_CONFIG_INVALID");
+    let mut doc = toml_edit::ser::to_document(member).map_err(|_| bad())?;
+    let bootstraps = std::mem::take(&mut doc["bootstraps"])
+        .into_array_of_tables()
+        .map_err(|_| bad())?;
+    doc["bootstraps"] = toml_edit::Item::ArrayOfTables(bootstraps);
+    if doc.contains_key("connectivity") {
+        let mut connectivity = std::mem::take(&mut doc["connectivity"])
+            .into_table()
+            .map_err(|_| bad())?;
+        let dht = std::mem::take(&mut connectivity["dht"])
+            .into_table()
+            .map_err(|_| bad())?;
+        connectivity["dht"] = toml_edit::Item::Table(dht);
+        doc["connectivity"] = toml_edit::Item::Table(connectivity);
+    }
+    let first = doc
+        .iter()
+        .find(|(_, item)| item.is_value())
+        .map(|(key, _)| key.to_owned())
+        .ok_or_else(bad)?;
+    for (key, comment) in [
+        ("identity_file", "成员私钥文件的绝对路径。"),
+        ("ticket_file", "本成员票据文件的绝对路径。"),
+        ("roots", "受信任的 Authority 公钥列表。"),
+        ("state_dir", "成员持久状态目录的绝对路径。"),
+        ("bind", "本成员监听地址列表。"),
+        ("initialize", "首次启动允许初始化；恢复由持久首启标记控制。"),
+        ("control_socket", "同用户管理控制 socket 的绝对路径。"),
+    ] {
+        let comment = if key == first {
+            format!("Bee 成员配置；请以 0600 权限保护此文件。\n{comment}")
+        } else {
+            comment.to_owned()
+        };
+        bee_node::toml_config::comment_field(doc.as_table_mut(), key, &comment)
+            .map_err(|_| bad())?;
+    }
+    for bootstrap in doc["bootstraps"]
+        .as_array_of_tables_mut()
+        .ok_or_else(bad)?
+        .iter_mut()
+    {
+        bee_node::toml_config::comment_section(bootstrap, "受信的引导节点。 ");
+        bee_node::toml_config::comment_field(bootstrap, "ticket_file", "引导节点的票据路径。")
+            .map_err(|_| bad())?;
+        bee_node::toml_config::comment_field(bootstrap, "endpoints", "引导节点的候选地址。")
+            .map_err(|_| bad())?;
+    }
+    if let Some(connectivity) = doc
+        .get_mut("connectivity")
+        .and_then(toml_edit::Item::as_table_mut)
+    {
+        bee_node::toml_config::comment_section(connectivity, "成员自动发现配置。");
+        let dht = connectivity["dht"].as_table_mut().ok_or_else(bad)?;
+        bee_node::toml_config::comment_section(dht, "私有 DHT 发现与公告配置。");
+        for (key, comment) in [
+            ("secret_file", "私有发现密钥文件的绝对路径。"),
+            ("seeds_file", "受信发现种子文件的绝对路径。"),
+            ("bootstrap", "受信 DHT 引导节点地址列表。"),
+            ("announce", "是否允许公告本成员。"),
+        ] {
+            bee_node::toml_config::comment_field(dht, key, comment).map_err(|_| bad())?;
+        }
+    }
+    let bytes = doc.to_string().into_bytes();
+    if bytes.len() > MAX_MEMBER_CONFIG
+        || bee_node::toml_config::value_tree(&bytes).map_err(|_| bad())? != *member
+    {
+        return Err(bad());
+    }
+    Ok(bytes)
+}
+
 /// 新成员配置只建立一次：`O_EXCL`、0600、不跟随符号链接，并且内容与目录一起落盘。
 fn write_config(path: &Path, member: &Value) -> Result<()> {
-    let bytes = serde_json::to_vec(member).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+    let bytes = member_bytes(member)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -737,7 +812,7 @@ fn member_document(
     member
 }
 
-/// 显式改写既有 `member.json`：旧文档先备份成同目录的 `member.json.previous`，新文档在
+/// 显式改写既有 `member.toml`：旧文档先备份成同目录的 `member.toml.previous`，新文档在
 /// 同目录里新建、`fsync` 后 `rename` 覆盖，最后 `fsync` 目录。
 ///
 /// 同一目录内的 `rename` 是原子的：读者要么看到旧文档，要么看到完整的新文档。备份用
@@ -751,8 +826,8 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let previous = path.with_file_name("member.json.previous");
-    let bytes = serde_json::to_vec(member).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+    let previous = path.with_file_name("member.toml.previous");
+    let bytes = member_bytes(member)?;
     let mut backup = OpenOptions::new()
         .write(true)
         .create_new(true)
