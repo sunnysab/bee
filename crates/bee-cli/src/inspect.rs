@@ -780,6 +780,82 @@ fn document<'a>(view: &'a StatusView, snapshot: &'a Snapshot<'_>) -> Document<'a
     }
 }
 
+fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
+    let Some(connectivity) = status.get("connectivity").filter(|v| v.is_object()) else {
+        return Ok(());
+    };
+    writeln!(out, "  connectivity:")?;
+    let dht = &connectivity["dht"];
+    if let Some(enabled) = dht["enabled"].as_bool() {
+        let state = if dht["feature_available"].as_bool() == Some(false) {
+            "unavailable"
+        } else if enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        write!(out, "    dht: {state}")?;
+        if enabled {
+            if let Some(hints) = dht["hints_count"].as_u64() {
+                write!(out, " hints={hints}")?;
+            }
+            if let Some(error) = dht["last_error"].as_str() {
+                write!(out, " lookup_error={error}")?;
+            }
+            if dht["announce_enabled"].as_bool() == Some(true) {
+                write!(out, " announce=enabled")?;
+            }
+            if let Some(error) = dht["last_announce_error"].as_str() {
+                write!(out, " announce_error={error}")?;
+            }
+        }
+        writeln!(out)?;
+    }
+    if let Some(mapping) = connectivity.get("mapping") {
+        match (mapping["local"].as_str(), mapping["external"].as_str()) {
+            (Some(local), Some(external)) => {
+                writeln!(out, "    mapping: {local} -> {external} (gateway reported)")?;
+            }
+            _ => writeln!(out, "    mapping: no active observation")?,
+        }
+    }
+    if let Some(stun) = connectivity["stun"].as_array() {
+        let mut endpoints = std::collections::BTreeSet::new();
+        for entry in stun {
+            if let (Some(socket), Some(external)) =
+                (entry["socket"].as_u64(), entry["external"].as_str())
+            {
+                endpoints.insert((socket, external));
+            }
+        }
+        if endpoints.is_empty() {
+            writeln!(out, "    stun: no active observations")?;
+        } else {
+            for (socket, endpoint) in endpoints {
+                writeln!(out, "    stun: socket={socket} external={endpoint}")?;
+            }
+        }
+    }
+    if let Some(punch) = connectivity["punch"].as_array() {
+        let proved = punch
+            .iter()
+            .filter(|round| {
+                round["candidates"].as_array().is_some_and(|candidates| {
+                    candidates
+                        .iter()
+                        .any(|candidate| candidate["proved"].as_bool() == Some(true))
+                })
+            })
+            .count();
+        writeln!(
+            out,
+            "    punch: rounds={} with_proved_tuple={proved}",
+            punch.len()
+        )?;
+    }
+    Ok(())
+}
+
 /// WireGuard 风格的分块文本：只写本次查询拿到的字段，缺失的整行省略。
 pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     const BAD: &str = "SHOW_BAD_STATUS";
@@ -834,6 +910,7 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(out, "  native capability: {}", view.capability())?;
     writeln!(out, "  transport policy: {}", view.policy_line())?;
+    show_connectivity(&status, out)?;
     for peer in &view.peers {
         writeln!(out)?;
         writeln!(out, "peer: {}", peer.node)?;

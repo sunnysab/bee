@@ -138,7 +138,7 @@ target/debug/bee control /absolute/device/control/member.sock '{"op":"stop"}'
 
 `status` 的 `diagnostics.bootstrap_observations` 显示有效反射的 bootstrap、socket、本地／外部 tuple 和期限；无 NAT 时的相同 tuple 不显示为额外反射。
 
-`status` 顶层的 `connectivity` 与 `diagnostics` 是同级字段，不嵌在 `diagnostics` 内。它包含 `dht`、`mapping`、`mapping_samples`、`punch`、`punch_announcement_rejections`、`direct_probe_events`、`stun`：
+`status` 顶层的 `connectivity` 与 `diagnostics` 是同级字段，不嵌在 `diagnostics` 内。`bee show` 也会从同一份 `status` 读出 DHT 查询及公告错误、现有网关映射、各 socket 的 STUN 外部地址和已证明 tuple 的打洞轮次数。这些观察不是业务路由；`route` 和 `path` 仍要与业务流量一起核对。`connectivity` 包含 `dht`、`mapping`、`mapping_samples`、`punch`、`punch_announcement_rejections`、`direct_probe_events`、`stun`：
 
 - `dht`／`mapping`／`stun` 显示启用与清理状态、受控 Mapping 事实和 STUN 观察。`dht` 额外报告 `read_only`（`true` 表示不应答，`false` 表示允许对等参与、并不保证已开始应答，禁用时为 `null`）、`announce_enabled`、最近快照的 `sequence`、`generation`、`hints_count`、`last_error` 和 `last_announce_error`；快照不可用或正忙时这些快照字段为 null。DNS 解析失败可报告 `DHT_BOOTSTRAP_UNRESOLVED`，worker 回收后可从 drop reasons 查看。`mapping` 是单个槽位的最近事实，`public_reachability_proven` 恒为 false；未编译 `connectivity-mapping` 时为 `null`，未编译 `connectivity-dht` 时 `dht` 只剩 `enabled` 与 `feature_available`。
 - `punch` 是打洞轮次摘要：每个 peer 的 `peer`、`generation`、`transaction`、`candidates`（`address`、`socket`、`generation`、`proved`）、`state`、`reason`、`sent`、`received`、`deadline_ms`。`state` 取 `probing`、`authenticating`、`direct`、`backoff`，`reason` 取 `none`、`no_response`、`authorization_expired`；`direct` 只表示该 peer 当前仍是 active 且存在本地优选下一跳，不代表已建立一次物理直连。`backoff` 同时覆盖轮次到期与成员／主机策略失效。这里不输出 Cookie、票据或策略材料。`peer` 与 `transaction` 按 serde 默认编成字节数组，不是十六进制字符串，不能直接和 `scheduler.paths[].peer` 比较。

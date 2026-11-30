@@ -399,6 +399,36 @@ fn show_and_stats_name_the_policy_file_the_daemon_reports() {
 }
 
 #[test]
+fn show_summarizes_observations_without_inventing_routes() {
+    let control = FakeControl::new();
+    let mut current = status(5_000, "direct");
+    current["connectivity"] = json!({
+        "dht": {"enabled":true,"hints_count":0,"last_error":"DISCOVERY_LOOKUP_EMPTY",
+                "announce_enabled":true,"last_announce_error":"DHT_PUT_FAILED"},
+        "mapping": {"local":"192.168.2.5:47818","external":"198.51.100.1:47818"},
+        "stun": [{"socket":0,"external":"198.51.100.1:47818"},
+                 {"socket":0,"external":"198.51.100.1:47818"},
+                 {"socket":1,"external":"198.51.100.1:47819"}],
+        "punch": [{"state":"direct","candidates":[{"proved":false}]},
+                  {"state":"authenticating","candidates":[{"proved":true}]}],
+    });
+    let server = control.serve(vec![line(&current), line(&statistics(1000, 0, &[], 0))]);
+    let result = show(&control.socket);
+    assert!(result.status.success());
+    assert_eq!(server.join().unwrap().len(), 2);
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("dht: enabled hints=0 lookup_error=DISCOVERY_LOOKUP_EMPTY announce=enabled announce_error=DHT_PUT_FAILED"));
+    assert!(text.contains("mapping: 192.168.2.5:47818 -> 198.51.100.1:47818 (gateway reported)"));
+    assert_eq!(
+        text.matches("stun: socket=0 external=198.51.100.1:47818")
+            .count(),
+        1
+    );
+    assert!(text.contains("stun: socket=1 external=198.51.100.1:47819"));
+    assert!(text.contains("punch: rounds=2 with_proved_tuple=1"));
+}
+
+#[test]
 fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
     let server = control.serve(vec![
