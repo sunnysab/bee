@@ -2859,8 +2859,8 @@ impl Node {
         self.enable_discovery(config, runtime)
     }
 
-    /// Mapping withdrawal invalidates only announcement permission, never lookup or sessions.
-    #[cfg(feature = "connectivity-mapping")]
+    /// Withdrawal of a mapping or STUN observation invalidates only announcement permission,
+    /// never lookup or sessions.
     pub(crate) fn discovery_revoke_announcement(&mut self) {
         if let Some(discovery) = self.discovery.as_mut() {
             discovery.revoke();
