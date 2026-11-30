@@ -1,10 +1,12 @@
 # 管理 API：认证、结构化操作与运行时重配置
 
-**Status: Proposed (Design Only — Not Implemented)**
+**Status: Proposed; Phase 1 partially implemented (read-only `node.status` on `member.sock` only).**
+
+当前实现仅接受本地同 UID 控制 socket 上的 `node.status` JSON-RPC 请求；其他 RPC 方法返回 `UNSUPPORTED`。此入口沿用现有 socket 权限，不提供独立 principal 认证、RBAC 或管理员隔离。独立 `admin.sock`、请求 journal、签名治理操作、热重载、等待提交和 typed CLI 均未实现；不能将此有限入口视为 Phase 1 验收完成。
 
 ## 背景与范围
 
-需求是完备的管理 API；本文只提出设计，不声明已有入口、配置字段或协议已实现。现有行为以源码和现行文档为准，本文中的 `v1`、端点、限制和状态机都是拟议契约。与 [治理](governance.md)、[配置编码](management-config-encoding.md)、[同步和存储](management-sync-storage.md)、[连通性契约](connectivity-contracts.md)、[服务与 Guest](service-and-guest.md)、[IPAM](ipam.md)、[纯 TCP](raw-tcp-transport.md)、[常驻成员与本地控制](../member-daemon.md)共同阅读。仓库目前没有 `docs/adr/member-daemon-control.md`；本设计链接实际存在的成员控制文档，不创建悬空链接。
+需求是完备的管理 API；除上述有限的只读入口外，本文仍是设计，不声明其余入口、配置字段或协议已实现。现有行为以源码和现行文档为准，本文中的 `v1`、端点、限制和状态机都是拟议契约。与 [治理](governance.md)、[配置编码](management-config-encoding.md)、[同步和存储](management-sync-storage.md)、[连通性契约](connectivity-contracts.md)、[服务与 Guest](service-and-guest.md)、[IPAM](ipam.md)、[纯 TCP](raw-tcp-transport.md)、[常驻成员与本地控制](../member-daemon.md)共同阅读。仓库目前没有 `docs/adr/member-daemon-control.md`；本设计链接实际存在的成员控制文档，不创建悬空链接。
 
 ### 现状与缺口
 
