@@ -985,6 +985,7 @@ fn fixture(seed: bool) -> Result<()> {
                 seeds: vec![],
                 bootstrap,
                 bootstrap_names: names,
+                options: Default::default(),
                 source_socket: None,
                 announce: false,
             }
@@ -1297,6 +1298,7 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
             seeds: vec![],
             bootstrap: vec![BOOTSTRAP],
             bootstrap_names: vec![],
+            options: Default::default(),
             source_socket: None,
             announce: false,
         },
@@ -2542,6 +2544,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 seeds: vec![],
                 bootstrap: vec![BOOTSTRAP],
                 bootstrap_names: vec![],
+                options: Default::default(),
                 source_socket: None,
                 announce: true,
                 // A mapping answer is not a reachability proof; the announcement is explicitly
@@ -3594,6 +3597,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 seeds: vec![],
                 bootstrap: vec![BOOTSTRAP],
                 bootstrap_names: vec![],
+                options: Default::default(),
                 source_socket: None,
                 announce: false,
             },

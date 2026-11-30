@@ -273,11 +273,15 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
             "announce",
             "allow_unverified_announce",
             "source_socket",
+            "role",
+            "listen_port",
+            "public_ip",
+            "public_endpoint",
         ])?;
         dht_seeds_path(&dht)?;
         for item in dht
             .child("bootstrap")
-            .array(1..=crate::connectivity::dht::MAX_BOOTSTRAP)?
+            .array(0..=crate::connectivity::dht::MAX_BOOTSTRAP)?
         {
             item.text()?;
         }
@@ -285,6 +289,18 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
             if let Some(flag) = dht.optional(key) {
                 flag.flag()?;
             }
+        }
+        if let Some(role) = dht.optional("role") {
+            role.text()?;
+        }
+        if let Some(port) = dht.optional("listen_port") {
+            port.number()?;
+        }
+        if let Some(endpoint) = dht.optional("public_endpoint") {
+            endpoint.parse::<std::net::SocketAddrV4>()?;
+        }
+        if let Some(ip) = dht.optional("public_ip") {
+            ip.parse::<std::net::Ipv4Addr>()?;
         }
         if let Some(socket) = dht.optional("source_socket") {
             socket.number()?;

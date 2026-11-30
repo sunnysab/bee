@@ -1,4 +1,4 @@
-//! Default-off background discovery: one blocking worker per Node owns the client-only DHT actor
+//! Default-off background discovery: one blocking worker per Node owns the DHT actor
 //! and the protected secret, runs one lookup every 60 s and publishes at most 64 addresses.
 //!
 //! The Node pairs each published address with an already trusted seed and hands the pair to the
@@ -7,9 +7,9 @@
 //! PROBE/PEX/Relay/Session heuristics stay untouched.
 //!
 //! Announcement is never the worker's own idea. The Node captures at most one approval per tick —
-//! the exact external tuple of its own mapped mesh socket, the generation it was captured in and an
+//! the exact external tuple of its own mesh socket, the generation it was captured in and an
 //! absolute deadline — and the worker publishes it only with the same key it just queried, while
-//! that generation and deadline still hold. A mapping answer is not a reachability proof, so the
+//! that generation and deadline still hold. An observation is not a reachability proof, so the
 //! side is gated by the local opt-in and the strict `Announce` policy, and the compensating gate is
 //! [`dht::verify_announce`]: the published tuple must name the WAN this backend really observed and
 //! may not borrow the DHT socket's own port.
@@ -106,6 +106,26 @@ const ATTEMPTS_BURST: u64 = 8;
 /// A trusted seed is dialed at most once per two seconds.
 const SEED_COOLDOWN_MS: u64 = 2_000;
 
+/// DHT actor role. Client-only remains the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DhtRole {
+    #[default]
+    Client,
+    Server,
+}
+
+/// Optional direct-policy DHT actor settings.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DhtOptions {
+    pub role: DhtRole,
+    pub listen_port: Option<u16>,
+    pub public_ip: Option<Ipv4Addr>,
+    /// Operator-declared external mesh tuple, still requiring corroboration.
+    pub public_endpoint: Option<SocketAddrV4>,
+    /// Recompute the local seed set from Trust on each tick.
+    pub dynamic_seeds: bool,
+}
+
 /// One protected secret record plus the bounded list of already trusted seeds it may be paired
 /// with, and at most 8 literal IPv4 DHT routers or host names. Nothing here is a mesh address or
 /// a port.
@@ -120,6 +140,8 @@ pub struct Config {
     /// At most [`MAX_BOOTSTRAP`] host names, resolved once when discovery starts. Only IPv4
     /// answers are accepted; the adapter still receives literals and never resolves anything.
     pub bootstrap_names: Vec<String>,
+    /// Direct-policy actor configuration; native permits remain client-only.
+    pub options: DhtOptions,
     /// Local opt-in of the announcement side; the lookup side never needs it.
     pub announce: bool,
     /// Optional index of the local IPv4 socket the DHT source is bound on.
@@ -208,6 +230,13 @@ impl Config {
         }
         if self.secret.as_os_str().is_empty() {
             return Err(Error::Invalid("DISCOVERY_SECRET_PATH"));
+        }
+        if self
+            .options
+            .public_endpoint
+            .is_some_and(|endpoint| !unicast(endpoint))
+        {
+            return Err(Error::Invalid("DHT_ANNOUNCE_NOT_PERMITTED"));
         }
         if self.seeds.len() > MAX_POLL_SEEDS {
             return Err(Error::Invalid("DISCOVERY_SEED_LIMIT"));
@@ -416,9 +445,18 @@ struct BindingFence {
     expected_revision: u64,
     #[cfg(target_os = "linux")]
     native: Option<crate::native::mapping::MappingFence>,
-    // Pure control/clock fixtures only; production Node capture always leaves this empty.
-    #[cfg(test)]
-    _synthetic_source: Option<tokio::sync::watch::Sender<portmapper::BindingState>>,
+    /// Retains a local synthetic watch for non-mapping observations.
+    _source: Option<tokio::sync::watch::Sender<portmapper::BindingState>>,
+    socket: Option<std::sync::Weak<()>>,
+    policy: Option<PolicyFence>,
+}
+
+#[cfg(feature = "connectivity-mapping")]
+#[derive(Clone)]
+struct PolicyFence {
+    ready: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
+    expected: u64,
 }
 
 #[cfg(feature = "connectivity-mapping")]
@@ -432,6 +470,14 @@ impl BindingFence {
         #[cfg(target_os = "linux")]
         let current = current && self.native.as_ref().is_none_or(|fence| fence.current());
         current
+            && self
+                .socket
+                .as_ref()
+                .is_none_or(|socket| socket.upgrade().is_some())
+            && self.policy.as_ref().is_none_or(|policy| {
+                policy.ready.load(Ordering::Acquire)
+                    && policy.version.load(Ordering::Acquire) == policy.expected
+            })
     }
 
     fn same_fact(&self, other: &Self) -> bool {
@@ -443,7 +489,15 @@ impl BindingFence {
                 (Some(a), Some(b)) => a.same_fact(b),
                 _ => false,
             };
-        same
+        same && match (&self.socket, &other.socket) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Weak::ptr_eq(a, b),
+            _ => false,
+        } && match (&self.policy, &other.policy) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.version, &b.version) && a.expected == b.expected,
+            _ => false,
+        }
     }
 
     /// Synthetic source for legacy control/clock units only, never for a Node/kernel fixture.
@@ -458,7 +512,9 @@ impl BindingFence {
             expected_revision: 7,
             #[cfg(target_os = "linux")]
             native: None,
-            _synthetic_source: Some(source),
+            _source: Some(source),
+            socket: None,
+            policy: None,
         }
     }
 }
@@ -561,6 +617,8 @@ struct TestAnnounceResult {
 enum Command {
     Stop,
     Rotate(u64),
+    /// Mirror the Node's trusted seed selection on the worker control stream.
+    ReplaceSeeds(Vec<NodeId>),
     /// Host decision: publish `external` for the generation it was captured in until it expires.
     Approve(Approval),
     /// Void the current approval at once, so a pending or revoked authorization is never handed
@@ -935,6 +993,10 @@ pub(crate) struct Discovery {
     /// Cancellation a busy slot could not deliver; the worker still owes the actor that stop.
     stop_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    role: DhtRole,
+    public_endpoint: Option<SocketAddrV4>,
+    source_socket: Option<usize>,
+    dynamic_seeds: bool,
     seeds: Vec<NodeId>,
     admission: Admission,
     /// Local opt-in of the announcement side, from [`Config`].
@@ -1204,6 +1266,8 @@ impl Discovery {
             local,
             bootstrap: config.bootstrap,
             bootstrap_names: config.bootstrap_names,
+            options: config.options,
+            seeds: config.seeds.clone(),
             native,
             control: receiver,
             results: Arc::clone(&results),
@@ -1219,6 +1283,7 @@ impl Discovery {
             sequence: 0,
             cycles: 0,
             rotation_deadline: None,
+            pending_announce: None,
             approval: None,
             permit_epoch: Arc::clone(&permit_epoch),
             telemetry,
@@ -1245,6 +1310,10 @@ impl Discovery {
             stopping,
             stop_requested,
             generation,
+            role: config.options.role,
+            public_endpoint: config.options.public_endpoint,
+            source_socket: config.source_socket,
+            dynamic_seeds: config.options.dynamic_seeds,
             seeds: config.seeds,
             admission: Admission::new(),
             #[cfg(feature = "connectivity-mapping")]
@@ -1899,6 +1968,8 @@ struct Worker {
     local: Ipv4Addr,
     bootstrap: Vec<SocketAddrV4>,
     bootstrap_names: Vec<String>,
+    options: DhtOptions,
+    seeds: Vec<NodeId>,
     native: Option<NativeContext>,
     control: Receiver<Command>,
     results: Arc<Mutex<Option<Snapshot>>>,
@@ -1919,6 +1990,8 @@ struct Worker {
     /// Cycles this worker ran; the parity of this counter, never of `sequence`, picks the key.
     cycles: u64,
     rotation_deadline: Option<u64>,
+    /// Key retained until a live approval succeeds, is refused, or expires.
+    pending_announce: Option<(u64, CycleKey)>,
     /// The latest host decision; `None` means this cycle announces nothing at all.
     approval: Option<Approval>,
     permit_epoch: Arc<AtomicU64>,
@@ -2119,9 +2192,10 @@ impl Worker {
                         guard,
                     )
                 } else {
-                    DhtBackend::open_guarded(
+                    DhtBackend::open_configured_guarded(
                         self.local,
                         &self.bootstrap,
+                        self.options,
                         Some(guard),
                         #[cfg(test)]
                         self.open_pause.take(),
@@ -2177,7 +2251,17 @@ impl Worker {
             {
                 continue;
             }
-            if now >= due {
+            if now >= due
+                && self.pending_announce.is_some()
+                && self.approval.as_ref().is_some_and(|approval| {
+                    approval.generation == self.generation.load(Ordering::Acquire)
+                        && approval.epoch == self.permit_epoch.load(Ordering::Acquire)
+                        && now < approval.expires
+                })
+            {
+                // Never replace a still-authorized busy PUT with a later lookup key.
+                due = now.saturating_add(100);
+            } else if now >= due {
                 // A cycle is the only blocking step of the loop: its duration is the latency a stop
                 // can be seen with.
                 timed("worker.cycle", || {
@@ -2187,8 +2271,43 @@ impl Worker {
                 if self.backend_fatal() {
                     continue;
                 }
+                // Bound this drain even if a producer refills the queue concurrently.
+                for _ in 0..CONTROL_QUEUE {
+                    let Ok(command) = self.control.try_recv() else {
+                        break;
+                    };
+                    match self.command(command) {
+                        Woke::Stop | Woke::Gone => return self.close(),
+                        Woke::Rotate(overlap) => pending_rotate = Some(overlap),
+                        Woke::Timeout => {}
+                    }
+                }
             }
+            // A rotation queued during lookup takes precedence over publishing its old key.
+            if let Some(overlap) = pending_rotate.take() {
+                let rotated_at = self.now();
+                if secret
+                    .as_mut()
+                    .expect("loaded")
+                    .rotate(rotated_at, overlap)
+                    .is_err()
+                {
+                    self.publish(Vec::new(), Some("DISCOVERY_ROTATE_FAILED"));
+                } else {
+                    self.rotation_deadline = Some(rotated_at.saturating_add(overlap));
+                }
+            }
+            if let Some((generation, key)) = self.pending_announce
+                && self.announce(secret.as_ref().expect("loaded"), generation, key)
+            {
+                self.pending_announce = None;
+            }
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            self.finish_test_cycle();
             let mut wait = due.saturating_sub(self.now()).clamp(1, LOOKUP_PERIOD_MS);
+            if self.pending_announce.is_some() {
+                wait = wait.min(100);
+            }
             if open && self.native.is_some() {
                 wait = wait.min(PARK_MS);
             }
@@ -2249,10 +2368,8 @@ impl Worker {
         };
         self.cycles = self.cycles.wrapping_add(1);
         self.lookup(generation, key.bytes);
-        // A completed empty lookup is diagnostic, not a transport failure or an announce veto.
-        self.announce(secret, generation, key);
-        #[cfg(all(test, feature = "connectivity-mapping"))]
-        self.finish_test_cycle();
+        // Keep the queried key while approvals and actor capacity are pending.
+        self.pending_announce = Some((generation, key));
     }
 
     #[cfg(all(test, feature = "connectivity-mapping"))]
@@ -2394,9 +2511,15 @@ impl Worker {
     /// same snapshot instead. The approval keeps the generation it was captured in and is never
     /// re-stamped, and the rotated-out key is re-checked here, so a query that outlived its window
     /// announces nothing.
-    fn announce(&mut self, secret: &DiscoverySecret, generation: u64, key: CycleKey) {
+    /// Returns false while the announcement is still pending.
+    fn announce(&mut self, secret: &DiscoverySecret, generation: u64, key: CycleKey) -> bool {
+        if generation != self.generation.load(Ordering::Acquire)
+            || self.stopping.load(Ordering::Acquire)
+        {
+            return true;
+        }
         let Some(approval) = self.approval.clone() else {
-            return;
+            return false;
         };
         let now = self.now();
         if approval.generation != generation
@@ -2408,16 +2531,21 @@ impl Worker {
         {
             // A dead approval is dropped once and never revived by a later generation.
             self.approval = None;
-            return;
+            return false;
         }
-        if key.rotated && !matches!(secret.previous(now), Ok(Some(_))) {
-            // The query outlived its window: this key is not published, the approval is kept for
-            // the next cycle's current key.
-            return;
+        let is_current_key = match secret.current() {
+            Ok(current) => !key.rotated && *current.as_bytes() == key.bytes,
+            Err(_) => return true,
+        };
+        if !is_current_key
+            && !matches!(secret.previous(now), Ok(Some(previous)) if *previous.as_bytes() == key.bytes)
+        {
+            // A retry may cross a rotation: never treat the old key as current afterwards.
+            return true;
         }
         let backend = lock(&self.backend).as_ref().cloned();
         let Some(backend) = backend else {
-            return;
+            return true;
         };
         let epoch = Arc::clone(&self.permit_epoch);
         let current = Arc::clone(&self.generation);
@@ -2428,7 +2556,7 @@ impl Worker {
             .native
             .as_ref()
             .map(|native| Arc::clone(&native.member));
-        let expires = if key.rotated {
+        let expires = if !is_current_key {
             approval.expires.min(self.rotation_deadline.unwrap_or(0))
         } else {
             approval.expires
@@ -2470,6 +2598,7 @@ impl Worker {
             Some(*approval.external.ip()),
             Some(guard),
         );
+        let busy = matches!(outcome, Err(Error::Invalid("DHT_BUSY")));
         #[cfg(all(test, feature = "connectivity-mapping"))]
         if self.test_cycle_id.is_some() {
             self.test_cycle_result = Some((
@@ -2490,7 +2619,7 @@ impl Worker {
         // A record that really left this Node stays counted even if the generation moved meanwhile;
         // an already published BEP5 record cannot be retracted, and claiming otherwise would lie.
         if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
-            return;
+            return true;
         }
         // Keep the stable refusal code instead of collapsing every failure into one label: the
         // exact reason is what makes an announce diagnosable after the fact.
@@ -2499,6 +2628,7 @@ impl Worker {
             _ => "DISCOVERY_ANNOUNCE_FAILED",
         });
         self.publish_announce(generation, error);
+        !busy
     }
 
     fn publish(&mut self, hints: Vec<SocketAddrV4>, error: Option<&'static str>) {
@@ -2544,29 +2674,41 @@ impl Worker {
         // Never park on a pending cancellation: the actor gets it before this block.
         self.deliver_stop();
         match self.control.recv_timeout(Duration::from_millis(ms.max(1))) {
-            Ok(Command::Stop) => Woke::Stop,
-            Ok(Command::Rotate(overlap)) => Woke::Rotate(overlap),
-            Ok(Command::Approve(approval)) => {
+            Ok(command) => self.command(command),
+            Err(RecvTimeoutError::Timeout) => Woke::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Woke::Gone,
+        }
+    }
+
+    fn command(&mut self, command: Command) -> Woke {
+        match command {
+            Command::Stop => Woke::Stop,
+            Command::Rotate(overlap) => Woke::Rotate(overlap),
+            Command::ReplaceSeeds(seeds) => {
+                if self.seeds != seeds {
+                    self.seeds = seeds;
+                }
+                Woke::Timeout
+            }
+            Command::Approve(approval) => {
                 self.approval = Some(approval);
                 Woke::Timeout
             }
-            Ok(Command::Revoke) => {
+            Command::Revoke => {
                 self.approval = None;
                 Woke::Timeout
             }
             #[cfg(all(test, feature = "connectivity-mapping"))]
-            Ok(Command::Cycle) => {
+            Command::Cycle => {
                 self.forced = true;
                 Woke::Timeout
             }
             #[cfg(all(test, feature = "connectivity-mapping"))]
-            Ok(Command::TrackedCycle(id)) => {
+            Command::TrackedCycle(id) => {
                 self.test_cycle_id = Some(id);
                 self.forced = true;
                 Woke::Timeout
             }
-            Err(RecvTimeoutError::Timeout) => Woke::Timeout,
-            Err(RecvTimeoutError::Disconnected) => Woke::Gone,
         }
     }
 
@@ -2749,6 +2891,10 @@ impl Node {
             if permit.network_id() != trust.network
                 || permit.local_node_id() != self.id()
                 || !(permit.core().public_dht() || permit.core().isolated_dht_role())
+                || config.options.role != DhtRole::Client
+                || config.options.listen_port.is_some()
+                || config.options.public_ip.is_some()
+                || config.options.public_endpoint.is_some()
                 || !config.bootstrap_names.is_empty()
                 || !(1..=MAX_BOOTSTRAP).contains(&config.bootstrap.len())
             {
@@ -2930,6 +3076,11 @@ impl Node {
         }
     }
 
+    /// The configured role of the live worker, if any.
+    pub(crate) fn discovery_role(&self) -> Option<DhtRole> {
+        self.discovery.as_ref().map(|discovery| discovery.role)
+    }
+
     /// Whether a worker is registered (not whether its actor is currently open).
     pub fn discovery_enabled(&self) -> bool {
         self.discovery.is_some()
@@ -2966,6 +3117,37 @@ impl Node {
             })
     }
 
+    /// Refresh unpinned discovery seeds from the current Trust snapshot.
+    pub fn refresh_discovery_seeds(&mut self) -> Result<usize> {
+        let own = self.id();
+        let seeds: Vec<_> = self
+            .trust
+            .members
+            .keys()
+            .copied()
+            .filter(|id| *id != own)
+            .take(MAX_POLL_SEEDS)
+            .collect();
+        let discovery = self
+            .discovery
+            .as_mut()
+            .ok_or(Error::Invalid("DISCOVERY_DISABLED"))?;
+        if !discovery.dynamic_seeds {
+            return Err(Error::Invalid("DISCOVERY_SEEDS_PINNED"));
+        }
+        if discovery.seeds != seeds {
+            discovery
+                .control
+                .try_send(Command::ReplaceSeeds(seeds.clone()))
+                .map_err(|error| match error {
+                    TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
+                    TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                })?;
+            discovery.seeds = seeds;
+        }
+        Ok(discovery.seeds.len())
+    }
+
     /// One bounded poll of the published batch and of the host's own announcement decision; never
     /// fails the surrounding poll.
     pub(crate) fn discovery_tick(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -2990,6 +3172,14 @@ impl Node {
         } else {
             self.discovery_permitted(now)
         };
+        if self
+            .discovery
+            .as_ref()
+            .is_some_and(|discovery| discovery.dynamic_seeds)
+        {
+            // A full queue leaves the previous set in place and retries on the next tick.
+            let _ = self.refresh_discovery_seeds();
+        }
         let Some(mut discovery) = self.discovery.take() else {
             return Ok(());
         };
@@ -3330,8 +3520,10 @@ impl Node {
     /// administrative endpoint. Nothing here creates a verified tuple: a mapping stays an
     /// unverified hint.
     #[cfg(feature = "connectivity-mapping")]
-    fn discovery_announcement(&self, discovery: &Discovery, now: u64) -> Option<Candidate> {
-        let observation = self.port_mapping_observation()?;
+    fn discovery_announcement(&mut self, discovery: &Discovery, now: u64) -> Option<Candidate> {
+        let Some(observation) = self.port_mapping_observation() else {
+            return self.discovery_observed_announcement(discovery, now);
+        };
         // The answer belongs to one exact socket tuple; a rebound or replaced tuple is not this
         // Node's mesh endpoint any more.
         let exact = self
@@ -3362,26 +3554,194 @@ impl Node {
         } else {
             None
         };
-        announce_candidate(
-            gate,
-            Some((observation.external, observation.validation_deadline_ms)),
-            now,
-        )
-        .map(|external| Candidate {
-            mapping_generation: observation.generation,
-            observed_ms: observation.observed_ms,
-            revision,
-            socket: observation.socket,
-            local: observation.local,
+        let deadline = self.discovery_member_deadline(now, observation.validation_deadline_ms)?;
+        announce_candidate(gate, Some((observation.external, deadline)), now).map(|external| {
+            Candidate {
+                mapping_generation: observation.generation,
+                observed_ms: observation.observed_ms,
+                revision,
+                socket: observation.socket,
+                local: observation.local,
+                external,
+                deadline,
+                binding: Some(BindingFence {
+                    reader,
+                    expected_revision,
+                    #[cfg(target_os = "linux")]
+                    native,
+                    _source: None,
+                    socket: self
+                        .sockets
+                        .get(observation.socket)
+                        .map(|socket| socket.lifetime()),
+                    policy: self.discovery_policy_fence(),
+                }),
+            }
+        })
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    fn discovery_member_deadline(&self, now: u64, mut deadline: u64) -> Option<u64> {
+        self.check_member_lease(self.id(), now, false).ok()?;
+        if let Some(state) = &self.enrollment {
+            let wall = self
+                .management_view
+                .as_ref()
+                .map_or(state.wall, |view| state.wall.max(view.wall_at(Some(now))));
+            let ticket = state.members.ticket(&self.id())?;
+            let remaining = state.members.remaining(&self.id(), wall, now).ok()?;
+            let wall_remaining = ticket
+                .claims
+                .expires
+                .saturating_sub(wall)
+                .saturating_mul(1000)
+                .saturating_sub(999);
+            deadline =
+                deadline.min(now.saturating_add(remaining.saturating_sub(1).min(wall_remaining)));
+        }
+        if let Some(view) = &self.management_view {
+            let at = view.wall_at(Some(now));
+            let member = view.state.member(&self.id(), at)?;
+            let remaining = member
+                .expires
+                .saturating_sub(at)
+                .saturating_mul(1000)
+                .saturating_sub(999);
+            deadline = deadline.min(now.saturating_add(remaining));
+        }
+        (deadline > now).then_some(deadline)
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    fn discovery_policy_fence(&self) -> Option<PolicyFence> {
+        self.management_view.as_ref().map(|view| PolicyFence {
+            ready: Arc::clone(&view.ready),
+            version: Arc::clone(&view.version),
+            expected: view.version.load(Ordering::Acquire),
+        })
+    }
+
+    /// Construct a short-lived mesh-side observation; it never relies on KRPC votes.
+    #[cfg(feature = "connectivity-mapping")]
+    fn discovery_observed_announcement(
+        &mut self,
+        discovery: &Discovery,
+        now: u64,
+    ) -> Option<Candidate> {
+        // Native policy has not declared this external tuple; do not widen its authority.
+        if self.native.is_some()
+            || !discovery.announce
+            || !managed_announce_allows(self.discovery_gate(now))
+        {
+            return None;
+        }
+        let index = match discovery.source_socket {
+            Some(index) => index,
+            None => {
+                let mut ipv4 = self
+                    .sockets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, socket)| socket.local_addr().is_ok_and(|addr| addr.is_ipv4()));
+                let index = ipv4.next()?.0;
+                if ipv4.next().is_some() {
+                    return None;
+                }
+                index
+            }
+        };
+        let socket = self.sockets.get(index)?;
+        let SocketAddr::V4(local) = socket.local_addr().ok()? else {
+            return None;
+        };
+        let generation = socket.generation();
+        let lifetime = socket.lifetime();
+        let observations: Vec<_> = self
+            .stun_observations(now)
+            .into_iter()
+            .filter(|fact| {
+                fact.socket as usize == index
+                    && fact.generation == generation
+                    && fact.local_addr == SocketAddr::V4(local)
+                    && fact.expires_at > now
+            })
+            .collect();
+        let reflections = self.bootstrap_observations(now);
+        let candidate = if let Some(endpoint) = discovery.public_endpoint {
+            let bind_match = endpoint == local && super::dht::public_target(local);
+            let stun = observations
+                .iter()
+                .filter(|fact| fact.external_addr.ip() == std::net::IpAddr::V4(*endpoint.ip()))
+                .max_by_key(|fact| fact.expires_at)
+                .map(|fact| (fact.observed_at, fact.expires_at));
+            let reflection = reflections
+                .iter()
+                .filter(|fact| {
+                    fact.socket == index
+                        && fact.generation == generation
+                        && fact.local_addr == SocketAddr::V4(local)
+                        && fact.external_addr.ip() == std::net::IpAddr::V4(*endpoint.ip())
+                })
+                .max_by_key(|fact| fact.expires_at)
+                .map(|fact| (fact.observed_at, fact.expires_at));
+            if bind_match {
+                let observed = now / 20_000 * 20_000;
+                Some((endpoint, observed, observed.saturating_add(30_000)))
+            } else {
+                stun.or(reflection)
+                    .map(|(observed, expires)| (endpoint, observed, expires))
+            }
+        } else {
+            let first = observations.first()?;
+            let SocketAddr::V4(external) = first.external_addr else {
+                return None;
+            };
+            let distinct: BTreeSet<_> = observations.iter().map(|fact| fact.server.ip()).collect();
+            if distinct.len() < 2
+                || external.port() != local.port()
+                || observations
+                    .iter()
+                    .any(|fact| fact.external_addr != first.external_addr)
+                || reflections.iter().any(|fact| {
+                    fact.socket == index
+                        && fact.generation == generation
+                        && fact.local_addr == SocketAddr::V4(local)
+                        && fact.external_addr != first.external_addr
+                })
+            {
+                return None;
+            }
+            Some((
+                external,
+                observations.iter().map(|fact| fact.observed_at).max()?,
+                observations.iter().map(|fact| fact.expires_at).min()?,
+            ))
+        }?;
+        let (external, observed_ms, deadline) = candidate;
+        if !super::dht::public_target(external) {
+            return None;
+        }
+        let deadline = self.discovery_member_deadline(now, deadline)?;
+        let (source, reader) = tokio::sync::watch::channel(portmapper::BindingState {
+            revision: 1,
+            valid: true,
+        });
+        Some(Candidate {
+            mapping_generation: generation,
+            observed_ms,
+            revision: observed_ms,
+            socket: index,
+            local,
             external,
-            deadline: observation.validation_deadline_ms,
+            deadline,
             binding: Some(BindingFence {
                 reader,
-                expected_revision,
+                expected_revision: 1,
                 #[cfg(target_os = "linux")]
-                native,
-                #[cfg(test)]
-                _synthetic_source: None,
+                native: None,
+                _source: Some(source),
+                socket: Some(lifetime),
+                policy: self.discovery_policy_fence(),
             }),
         })
     }
@@ -3408,8 +3768,7 @@ impl Node {
     }
 
     pub(crate) fn withdraw_native_discovery(&mut self) {
-        if self.native.is_some()
-            && let Some(discovery) = self.discovery.as_mut()
+        if let Some(discovery) = self.discovery.as_mut()
             && discovery.allowed.load(Ordering::Acquire)
         {
             discovery.withdraw();
@@ -3417,6 +3776,11 @@ impl Node {
     }
 
     fn discovery_permitted(&self, now: u64) -> bool {
+        if self.trust.member(&self.id()).is_err()
+            || self.check_member_lease(self.id(), now, false).is_err()
+        {
+            return false;
+        }
         if self.native.is_some() {
             let now = self.native_member_now(now);
             let member = self.native_member_fence(now, 0).map(|_| ());
@@ -3443,6 +3807,197 @@ mod wait_tests {
     use bee_core::identity::{Identity, Trust, network_id};
 
     static RESOLVER_TEST: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn stun_public_endpoint_is_corroborated_and_socket_fenced() -> Result<()> {
+        use std::net::UdpSocket;
+        let identity = Identity::generate()?;
+        let mut trust = Trust::new([0x11; 32]);
+        trust.add(identity.public(), true, true);
+        let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()])?;
+        let server = UdpSocket::bind("127.0.0.1:0")?;
+        server.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (mut discovery, _) = diagnostic_fixture();
+        discovery.announce = true;
+        discovery.public_endpoint = Some("8.8.8.8:4000".parse().unwrap());
+        assert!(
+            node.discovery_observed_announcement(&discovery, 0)
+                .is_none()
+        );
+        node.begin_stun(0, server.local_addr()?, 0)?;
+        let mut request = [0u8; 64];
+        let (_, peer) = server.recv_from(&mut request)?;
+        let transaction = request[8..20].try_into().unwrap();
+        let external = "8.8.8.8:4999".parse().unwrap();
+        server.send_to(
+            &bee_wire::stun::binding_success(&transaction, external),
+            peer,
+        )?;
+        for _ in 0..100 {
+            node.poll(WALL, 0)?;
+            if !node.stun_observations(0).is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let fact = node
+            .discovery_observed_announcement(&discovery, 0)
+            .expect("STUN corroborates declared public IP");
+        assert_eq!(fact.external, discovery.public_endpoint.unwrap());
+        assert!(fact.binding.as_ref().unwrap().current());
+        assert!(
+            node.discovery_observed_announcement(&discovery, fact.deadline)
+                .is_none()
+        );
+        let replacement = UdpSocket::bind("127.0.0.1:0")?;
+        node.sockets[0] = replacement.into();
+        assert!(!fact.binding.unwrap().current());
+        Ok(())
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn policy_and_socket_fences_are_revoked_synchronously() {
+        let mut fence = BindingFence::synthetic();
+        let socket = Arc::new(());
+        let ready = Arc::new(AtomicBool::new(true));
+        let version = Arc::new(AtomicU64::new(4));
+        fence.socket = Some(Arc::downgrade(&socket));
+        fence.policy = Some(PolicyFence {
+            ready: Arc::clone(&ready),
+            version: Arc::clone(&version),
+            expected: 4,
+        });
+        assert!(fence.current());
+        ready.store(false, Ordering::Release);
+        assert!(!fence.current());
+        ready.store(true, Ordering::Release);
+        version.store(5, Ordering::Release);
+        assert!(!fence.current());
+        version.store(4, Ordering::Release);
+        drop(socket);
+        assert!(!fence.current());
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn pending_key_is_not_announced_after_zero_overlap_rotation() -> Result<()> {
+        let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
+        let mut secret = DiscoverySecret::create(&scratch.record(), [12; 32])?;
+        let old = CycleKey {
+            bytes: *secret.current()?.as_bytes(),
+            rotated: false,
+        };
+        secret.rotate(0, 0)?;
+        let (_discovery, mut worker) = diagnostic_fixture();
+        *lock(&worker.backend) = Some(Arc::new(DhtBackend::test_fatal_backend()));
+        worker.publish_at(1, Vec::new(), None);
+        worker.approval = Some(Approval {
+            generation: 1,
+            epoch: worker.permit_epoch.load(Ordering::Acquire),
+            external: "127.0.0.1:40401".parse().unwrap(),
+            expires: worker.now().saturating_add(10_000),
+            binding: Some(BindingFence::synthetic()),
+        });
+        assert!(worker.announce(&secret, 1, old));
+        assert_eq!(lock(&worker.results).as_ref().unwrap().announce_error, None);
+        Ok(())
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn busy_announce_retains_approval_for_retry() -> Result<()> {
+        let (_network, bootstrap) = crate::connectivity::discovery_tests::testnet();
+        let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
+        let secret = DiscoverySecret::create(&scratch.record(), [11; 32])?;
+        let key = CycleKey {
+            bytes: *secret.current()?.as_bytes(),
+            rotated: false,
+        };
+        let backend = Arc::new(DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap)?);
+        backend.lookup(key.bytes)?;
+        let (_discovery, mut worker) = diagnostic_fixture();
+        *lock(&worker.backend) = Some(Arc::clone(&backend));
+        worker.approval = Some(Approval {
+            generation: 1,
+            epoch: worker.permit_epoch.load(Ordering::Acquire),
+            external: "127.0.0.1:40401".parse().unwrap(),
+            expires: worker.now().saturating_add(15_000),
+            binding: Some(BindingFence::synthetic()),
+        });
+        let active = backend.test_hold_active();
+        assert!(!worker.announce(&secret, 1, key));
+        assert!(worker.approval.is_some());
+        drop(active);
+        assert!(worker.announce(&secret, 1, key));
+        assert!(worker.approval.is_some());
+        worker.close();
+        Ok(())
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn consistent_stun_requires_distinct_servers_and_local_port() -> Result<()> {
+        use std::net::UdpSocket;
+        let identity = Identity::generate()?;
+        let mut trust = Trust::new([0x11; 32]);
+        trust.add(identity.public(), true, true);
+        let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()])?;
+        let local = node.addresses()?[0];
+        let external = SocketAddr::new("8.8.8.8".parse().unwrap(), local.port());
+        let (mut discovery, _) = diagnostic_fixture();
+        discovery.announce = true;
+        for (index, bind) in ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"]
+            .into_iter()
+            .enumerate()
+        {
+            let server = UdpSocket::bind(bind)?;
+            server.set_read_timeout(Some(Duration::from_secs(2)))?;
+            node.begin_stun(0, server.local_addr()?, 0)?;
+            let mut request = [0u8; 64];
+            let (_, peer) = server.recv_from(&mut request)?;
+            let transaction = request[8..20].try_into().unwrap();
+            let answer = if index == 2 {
+                SocketAddr::new("8.8.4.4".parse().unwrap(), local.port())
+            } else {
+                external
+            };
+            server.send_to(&bee_wire::stun::binding_success(&transaction, answer), peer)?;
+            for _ in 0..100 {
+                node.poll(WALL, 0)?;
+                if node.stun_observations(0).len() == index + 1 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let found = node.discovery_observed_announcement(&discovery, 0);
+            assert_eq!(found.is_some(), index == 1, "sample {index}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unpinned_seeds_refresh_and_pinned_seeds_refuse_replacement() -> Result<()> {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let peer = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let (discovery, mut worker) = diagnostic_fixture();
+        nodes[0].discovery = Some(discovery);
+        assert!(matches!(
+            nodes[0].refresh_discovery_seeds(),
+            Err(Error::Invalid("DISCOVERY_SEEDS_PINNED"))
+        ));
+        nodes[0].discovery.as_mut().unwrap().dynamic_seeds = true;
+        assert_eq!(nodes[0].refresh_discovery_seeds()?, 1);
+        assert!(matches!(worker.wait(1), Woke::Timeout));
+        assert_eq!(worker.seeds, vec![peer]);
+        nodes[0].trust.members.remove(&peer);
+        assert_eq!(nodes[0].refresh_discovery_seeds()?, 0);
+        assert!(matches!(worker.wait(1), Woke::Timeout));
+        assert!(worker.seeds.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn resolved_addresses_stop_at_the_unique_limit() -> Result<()> {
@@ -3497,6 +4052,7 @@ mod wait_tests {
                 seeds: vec![seed],
                 bootstrap: vec![address],
                 bootstrap_names: Vec::new(),
+                options: Default::default(),
                 source_socket: None,
                 announce: false,
             },
@@ -3597,6 +4153,7 @@ mod wait_tests {
             seeds: vec![seed],
             bootstrap: Vec::new(),
             bootstrap_names: vec!["resolver-failure.invalid:6881".to_string()],
+            options: Default::default(),
             source_socket: None,
             announce: false,
         }
@@ -3750,6 +4307,7 @@ mod wait_tests {
             seeds: vec![seed],
             bootstrap: Vec::new(),
             bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
+            options: Default::default(),
             source_socket: None,
             announce: false,
         };
@@ -3819,6 +4377,7 @@ mod wait_tests {
             seeds: vec![seed],
             bootstrap: Vec::new(),
             bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
+            options: Default::default(),
             source_socket: None,
             announce: false,
         };
@@ -3895,6 +4454,8 @@ mod wait_tests {
             local: Ipv4Addr::LOCALHOST,
             bootstrap: Vec::new(),
             bootstrap_names: Vec::new(),
+            options: Default::default(),
+            seeds: Vec::new(),
             native: None,
             control: receiver,
             results: Arc::clone(&results),
@@ -3910,6 +4471,7 @@ mod wait_tests {
             sequence: 0,
             cycles: 0,
             rotation_deadline: None,
+            pending_announce: None,
             approval: None,
             permit_epoch: Arc::clone(&permit_epoch),
             telemetry: Arc::new(crate::telemetry::Registry::default()),
@@ -3933,6 +4495,10 @@ mod wait_tests {
             stopping,
             stop_requested,
             generation,
+            role: DhtRole::Client,
+            public_endpoint: None,
+            source_socket: None,
+            dynamic_seeds: false,
             seeds: Vec::new(),
             admission: Admission::new(),
             #[cfg(feature = "connectivity-mapping")]
@@ -5085,7 +5651,9 @@ mod wait_tests {
                     expected_revision: 7,
                     #[cfg(target_os = "linux")]
                     native: None,
-                    _synthetic_source: None,
+                    _source: None,
+                    socket: None,
+                    policy: None,
                 }),
             };
             discovery.approve(0, Some(candidate), &mut None);
@@ -5617,6 +6185,7 @@ mod wait_tests {
                     seeds: Vec::new(),
                     bootstrap: Vec::new(),
                     bootstrap_names: Vec::new(),
+                    options: Default::default(),
                     source_socket: None,
                     announce: false,
                 },

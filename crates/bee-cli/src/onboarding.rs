@@ -40,6 +40,19 @@ const CONTROL_SOCKET: &str = "/run/bee/member.sock";
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 const MAX_MEMBER_CONFIG: usize = 64 * 1024;
 
+/// Shape-check a hostname without performing DNS during provisioning.
+pub(crate) fn valid_dht_name(value: &str) -> bool {
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.parse::<IpAddr>().is_err()
+        && !host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b':' || b == 0)
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
 /// 管理员文档。`deny_unknown_fields` 让拼错或扩展的字段直接失败，不回落到默认值。
 ///
 /// `scope` 是旧版文档遗留的可选标签：`"loopback"` 仍然把每个地址约束在 loopback 上，
@@ -87,7 +100,7 @@ pub(crate) struct Profile {
     #[cfg_attr(not(feature = "connectivity-dht"), allow(dead_code))]
     announce: bool,
     endpoints: Vec<SocketAddr>,
-    dht_bootstrap: Vec<SocketAddrV4>,
+    dht_bootstrap: Vec<String>,
     /// 旧版文档里已被忽略的 `"scope"` 标签，`load` 用它决定是否在 stderr 提示一次。
     ignored_scope: Option<&'static str>,
 }
@@ -325,8 +338,7 @@ addresses are validated by unicast shape only"
                 bounded(resolved).map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?
             }
         };
-        // 私有 DHT 只向这里钉住的受信 bootstrap 查询：每项必须是可作单播目标、端口非零的字面
-        // IPv4 —— 公网与私网地址同样接受。域名和 IPv6 一律拒绝，配置里不会出现需要解析的地址。
+        // Preserve DNS names for the discovery worker; the legacy loopback scope is literal-only.
         let dht_bootstrap = match raw.dht_bootstrap.as_deref() {
             None => Vec::new(),
             Some(values) => {
@@ -335,15 +347,16 @@ addresses are validated by unicast shape only"
                 }
                 let mut parsed = Vec::with_capacity(values.len());
                 for value in values {
-                    let endpoint = value
-                        .parse::<SocketAddrV4>()
-                        .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_DHT"))?;
-                    if !is_unicast_target(SocketAddr::V4(endpoint))
-                        || (loopback_only && !IpAddr::V4(*endpoint.ip()).is_loopback())
-                    {
+                    if let Ok(endpoint) = value.parse::<SocketAddrV4>() {
+                        if !is_unicast_target(SocketAddr::V4(endpoint))
+                            || (loopback_only && !endpoint.ip().is_loopback())
+                        {
+                            return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
+                        }
+                    } else if loopback_only || !valid_dht_name(value) {
                         return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
                     }
-                    parsed.push(endpoint);
+                    parsed.push(value.clone());
                 }
                 parsed
             }
@@ -510,11 +523,7 @@ pub fn join(
             "dht": {
                 "secret_file": path_text(&secret_file),
                 "seeds_file": path_text(&seeds_file),
-                "bootstrap": profile
-                    .dht_bootstrap
-                    .iter()
-                    .map(SocketAddrV4::to_string)
-                    .collect::<Vec<_>>(),
+                "bootstrap": profile.dht_bootstrap.to_vec(),
                 "announce": announce || profile.announce,
             }
         }))
@@ -580,10 +589,14 @@ pub fn join(
 /// 自己的公告路径比对 DHT 已确认的 WAN 元组。这一步只建立发现材料与 `join` 的配置接线，
 /// 不证明查询成功，也不证明两端可以互通。
 ///
-/// 两个文件分开建立：密钥成功而种子失败时不回滚，状态目录可能只含其中一个文件；重试会因
-/// 存在性检查被拒绝，需要操作员核验后手工处理。
+/// 失败时撤销本次创建的密钥；外部导入源和已有密钥从不删除。
 #[cfg(feature = "connectivity")]
-pub fn discovery(profile: &Path, directory: &Path, announce: bool) -> Result<Value> {
+pub fn discovery(
+    profile: &Path,
+    directory: &Path,
+    announce: bool,
+    import: Option<&Path>,
+) -> Result<Value> {
     let profile = Profile::load(profile)?;
     let directory = checked_directory(directory)?;
     let identity_path = directory.join("identity");
@@ -602,47 +615,89 @@ pub fn discovery(profile: &Path, directory: &Path, announce: bool) -> Result<Val
         .ok_or(Error::Invalid("DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH"))?;
     let secret_file = directory.join("discovery.secret");
     let seeds_file = directory.join("discovery.seeds");
-    DiscoverySecret::create(&secret_file, profile.network).map_err(|error| match error {
-        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
-            Error::Invalid("DISCOVERY_SECRET_EXISTS")
+    let created = if let Some(import) = import {
+        let source = DiscoverySecret::load(import, profile.network)?;
+        if import == secret_file {
+            false
+        } else {
+            source
+                .copy_to(&secret_file)
+                .map_err(discovery_secret_error)?;
+            true
         }
-        other => other,
-    })?;
-    DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket]).map_err(
-        |error| match error {
+    } else {
+        drop(
+            DiscoverySecret::create(&secret_file, profile.network)
+                .map_err(discovery_secret_error)?,
+        );
+        true
+    };
+    if let Err(error) = DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket])
+    {
+        if created {
+            fs::remove_file(&secret_file)?;
+            File::open(&directory)?.sync_all()?;
+        }
+        return Err(match error {
             Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
                 Error::Invalid("DISCOVERY_SEEDS_EXISTS")
             }
             other => other,
-        },
-    )?;
+        });
+    }
     // 只报告路径和网络，密钥字节从不出现在输出里。
     Ok(json!({
         "event": "discovery_ready",
         "network": hex(&profile.network),
         "secret_file": path_text(&secret_file),
         "seeds_file": path_text(&seeds_file),
-        "bootstrap": profile
-            .dht_bootstrap
-            .iter()
-            .map(SocketAddrV4::to_string)
-            .collect::<Vec<_>>(),
+        "bootstrap": profile.dht_bootstrap.to_vec(),
         "announce": announce || profile.announce,
     }))
 }
 
+#[cfg(feature = "connectivity")]
+fn discovery_secret_error(error: Error) -> Error {
+    match error {
+        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Error::Invalid("DISCOVERY_SECRET_EXISTS")
+        }
+        other => other,
+    }
+}
+
 /// 未启用 `connectivity` 时没有可用的发现材料实现，入口直接拒绝而不是假装成功。
 #[cfg(not(feature = "connectivity"))]
-pub fn discovery(_profile: &Path, _directory: &Path, _announce: bool) -> Result<Value> {
+pub fn discovery(
+    _profile: &Path,
+    _directory: &Path,
+    _announce: bool,
+    _import: Option<&Path>,
+) -> Result<Value> {
     Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"))
 }
 
 /// `discovery [--announce] <profile> <state-dir>`：可选开关只表达公告意愿，不改其它检查。
 pub fn discovery_arguments(args: &[String]) -> Result<Value> {
-    match args {
-        [profile, directory] => discovery(Path::new(profile), Path::new(directory), false),
-        [flag, profile, directory] if flag == "--announce" => {
-            discovery(Path::new(profile), Path::new(directory), true)
+    let mut announce = false;
+    let mut secret = None;
+    let mut index = 0;
+    while index < args.len() && args[index].starts_with("--") {
+        match args[index].as_str() {
+            "--announce" if !announce => {
+                announce = true;
+                index += 1;
+            }
+            "--secret" | "--import-secret" if secret.is_none() && index + 1 < args.len() => {
+                secret = Some(Path::new(&args[index + 1]));
+                index += 2;
+            }
+            _ => return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
+        }
+    }
+    match &args[index..] {
+        [profile, directory] => {
+            discovery(Path::new(profile), Path::new(directory), announce, secret)
         }
         _ => Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
     }

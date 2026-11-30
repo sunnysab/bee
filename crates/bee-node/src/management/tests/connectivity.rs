@@ -430,6 +430,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
                 seeds: vec![ids[1]],
                 bootstrap: bootstrap.clone(),
                 bootstrap_names: Vec::new(),
+                options: Default::default(),
                 source_socket: None,
                 announce: true,
             },

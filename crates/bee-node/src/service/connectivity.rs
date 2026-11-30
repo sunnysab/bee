@@ -32,6 +32,7 @@ struct Dht {
     seeds_file: Option<std::path::PathBuf>,
     bootstrap: Vec<std::net::SocketAddrV4>,
     bootstrap_names: Vec<String>,
+    options: crate::connectivity::discovery::DhtOptions,
     announce: bool,
     /// Optional index of the local IPv4 socket the discovery source is bound on.
     ///
@@ -157,6 +158,10 @@ impl Config {
                         // path itself compares the tuple with the WAN the DHT confirmed.
                         "allow_unverified_announce",
                         "source_socket",
+                        "role",
+                        "listen_port",
+                        "public_ip",
+                        "public_endpoint",
                     ],
                 )?;
                 let source_socket = dht
@@ -188,11 +193,65 @@ impl Config {
                     }
                     seeds_file = Some(path);
                 }
+                use crate::connectivity::discovery::{DhtOptions, DhtRole};
+                let role = match dht.get("role") {
+                    None => DhtRole::Client,
+                    Some(Value::String(role)) if role == "client" => DhtRole::Client,
+                    Some(Value::String(role)) if role == "server" => DhtRole::Server,
+                    _ => return Err(bad()),
+                };
+                let listen_port = dht
+                    .get("listen_port")
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|v| u16::try_from(v).ok())
+                            .filter(|v| *v != 0)
+                            .ok_or_else(bad)
+                    })
+                    .transpose()?;
+                let public_ip = dht
+                    .get("public_ip")
+                    .map(|v| {
+                        v.as_str()
+                            .ok_or_else(bad)?
+                            .parse::<std::net::Ipv4Addr>()
+                            .map_err(|_| bad())
+                    })
+                    .transpose()?;
+                if public_ip.is_some_and(|ip| {
+                    !bee_core::transport::is_unicast_target(std::net::SocketAddr::V4(
+                        std::net::SocketAddrV4::new(ip, 1),
+                    ))
+                }) {
+                    return Err(bad());
+                }
+                let public_endpoint = dht
+                    .get("public_endpoint")
+                    .map(|value| {
+                        let endpoint = value
+                            .as_str()
+                            .ok_or_else(bad)?
+                            .parse::<std::net::SocketAddrV4>()
+                            .map_err(|_| bad())?;
+                        if !bee_core::transport::is_unicast_target(endpoint.into()) {
+                            return Err(bad());
+                        }
+                        Ok(endpoint)
+                    })
+                    .transpose()?;
+                let options = DhtOptions {
+                    role,
+                    listen_port,
+                    public_ip,
+                    public_endpoint,
+                    dynamic_seeds: seeds_file.is_none(),
+                };
                 let bootstrap = dht
                     .get("bootstrap")
                     .and_then(Value::as_array)
                     .ok_or_else(bad)?;
-                if bootstrap.is_empty() || bootstrap.len() > crate::connectivity::dht::MAX_BOOTSTRAP
+                if (bootstrap.is_empty() && role != DhtRole::Server)
+                    || bootstrap.len() > crate::connectivity::dht::MAX_BOOTSTRAP
                 {
                     return Err(bad());
                 }
@@ -221,6 +280,7 @@ impl Config {
                     seeds_file,
                     bootstrap: literals,
                     bootstrap_names: names,
+                    options,
                     announce: flag(dht, "announce")?,
                     source_socket,
                 });
@@ -260,6 +320,7 @@ impl Config {
                 seeds_file,
                 bootstrap,
                 bootstrap_names,
+                options,
                 announce,
                 source_socket,
             } = dht;
@@ -272,6 +333,7 @@ impl Config {
                 seeds: Vec::new(),
                 bootstrap,
                 bootstrap_names,
+                options,
                 announce,
             };
             let runtime = tokio::runtime::Handle::current();
@@ -290,6 +352,7 @@ impl Config {
                         .keys()
                         .copied()
                         .filter(|id| *id != node.id())
+                        .take(discovery::MAX_POLL_SEEDS)
                         .collect();
                     node.enable_discovery(discovery::Config { seeds, ..config }, &runtime)?;
                 }
@@ -333,7 +396,11 @@ pub(super) fn status(node: &mut Node, now: u64) -> Value {
     #[cfg(feature = "connectivity-dht")]
     let discovery = {
         let snapshot = node.discovery_diagnostics();
-        json!({"enabled":node.discovery_enabled(), "role":"client",
+        let role = match node.discovery_role() {
+            Some(crate::connectivity::discovery::DhtRole::Server) => "server",
+            _ => "client",
+        };
+        json!({"enabled":node.discovery_enabled(), "role":role,
             "cleanup_pending":node.discovery_cleanup_pending(), "local":node.discovery_local_addr(),
             "announce_enabled":node.discovery_announce_enabled(),
             "sequence":snapshot.as_ref().map(|s|s.sequence), "generation":snapshot.as_ref().map(|s|s.generation),
@@ -460,6 +527,28 @@ mod tests {
 
     #[cfg(feature = "connectivity-dht")]
     #[test]
+    fn server_requires_explicit_role_and_valid_actor_options() {
+        let mut value = json!({"dht":{"secret_file":"/tmp/dht-secret","bootstrap":[],"role":"server","listen_port":6881,"public_ip":"127.0.0.1"}});
+        let parsed = Config::parse(Some(&value)).unwrap().dht.unwrap();
+        assert_eq!(
+            parsed.options.role,
+            crate::connectivity::discovery::DhtRole::Server
+        );
+        assert_eq!(parsed.options.listen_port, Some(6881));
+        for (key, bad_value) in [
+            ("role", json!("client")),
+            ("listen_port", json!(0)),
+            ("public_ip", json!("0.0.0.0")),
+        ] {
+            let old = value["dht"][key].clone();
+            value["dht"][key] = bad_value;
+            assert!(Config::parse(Some(&value)).is_err(), "{key}");
+            value["dht"][key] = old;
+        }
+    }
+
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
     fn dht_requires_an_explicit_protected_secret_and_accepts_names() {
         let value = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","bootstrap":["127.0.0.1:6881"]}});
         let config = Config::parse(Some(&value)).unwrap();
@@ -488,6 +577,23 @@ mod tests {
         ] {
             named["dht"]["bootstrap"] = json!([entry]);
             assert!(Config::parse(Some(&named)).is_err(), "{entry}");
+        }
+        let mut endpoint = value.clone();
+        endpoint["dht"]["public_endpoint"] = json!("8.8.8.8:4000");
+        assert_eq!(
+            Config::parse(Some(&endpoint))
+                .unwrap()
+                .dht
+                .unwrap()
+                .options
+                .public_endpoint
+                .unwrap()
+                .to_string(),
+            "8.8.8.8:4000"
+        );
+        for invalid in ["0.0.0.0:4000", "8.8.8.8:0", "[::1]:4000", "invalid"] {
+            endpoint["dht"]["public_endpoint"] = json!(invalid);
+            assert!(Config::parse(Some(&endpoint)).is_err(), "{invalid}");
         }
         // 可选 seeds_file：绝对路径接受，相对路径拒绝（与 secret_file 同规则）。
         let mut with_seeds = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","seeds_file":"/tmp/bee-discovery-test-seeds","bootstrap":["127.0.0.1:6881"]}});

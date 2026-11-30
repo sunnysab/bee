@@ -95,6 +95,8 @@ mod descriptor {
     #[derive(Debug)]
     pub struct Io<T: Descriptor> {
         generation: u64,
+        #[cfg(feature = "connectivity-dht")]
+        lifetime: std::sync::Arc<()>,
         plain: Option<T>,
         registered: Option<AsyncFd<T>>,
     }
@@ -106,6 +108,8 @@ mod descriptor {
             assert!(generation != u64::MAX, "descriptor generation exhausted");
             Self {
                 generation,
+                #[cfg(feature = "connectivity-dht")]
+                lifetime: std::sync::Arc::new(()),
                 plain: Some(inner),
                 registered: None,
             }
@@ -113,6 +117,12 @@ mod descriptor {
 
         pub(crate) fn generation(&self) -> u64 {
             self.generation
+        }
+
+        /// A non-owning fence which expires when this exact descriptor is dropped.
+        #[cfg(feature = "connectivity-dht")]
+        pub(crate) fn lifetime(&self) -> std::sync::Weak<()> {
+            std::sync::Arc::downgrade(&self.lifetime)
         }
 
         fn register(&mut self) -> io::Result<&mut AsyncFd<T>> {

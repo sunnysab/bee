@@ -1177,6 +1177,7 @@ fn owned_udp_block_reports_existing_codes_and_tcp_carries_data() -> Result<()> {
             seeds: vec![ids[2]],
             bootstrap: Vec::new(),
             bootstrap_names: Vec::new(),
+            options: Default::default(),
             source_socket: None,
             announce: false,
         };
@@ -1393,6 +1394,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                     seeds: vec![ids[1]],
                     bootstrap,
                     bootstrap_names: Vec::new(),
+                    options: Default::default(),
                     source_socket: None,
                     announce: false,
                 },
@@ -1769,6 +1771,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                         seeds: Vec::new(),
                         bootstrap: Vec::new(),
                         bootstrap_names: Vec::new(),
+                        options: Default::default(),
                         source_socket: None,
                         announce: false,
                     },
@@ -2337,6 +2340,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 seeds: Vec::new(),
                 bootstrap: bootstrap.clone(),
                 bootstrap_names: Vec::new(),
+                options: Default::default(),
                 source_socket: None,
                 announce: true,
             };

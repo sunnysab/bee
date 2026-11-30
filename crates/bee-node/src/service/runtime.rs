@@ -575,6 +575,13 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
     }))
 }
 
+#[cfg(feature = "connectivity-dht")]
+fn dht_seeds_refresh_command(node: &mut Node, value: &Value) -> Result<Value> {
+    keys(value, &["op"])?;
+    let count = node.refresh_discovery_seeds()?;
+    Ok(json!({"event":"dht_seeds_refreshed","seeds_count":count}))
+}
+
 /// Local STUN management only: one explicit request on an already-bound socket, or a read of the
 /// existing observation table. That table is a local fact, never a Neighbor, Path or Hint.
 fn stun_command(node: &mut Node, v: &Value, now: u64) -> Result<Value> {
@@ -1313,6 +1320,8 @@ async fn serve_config(
                     },
                     "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":hex(&state.head().1),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"business_materialized":node.managed_business_ready(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":hex(&entry.id),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),
+                    #[cfg(feature="connectivity-dht")]
+                    "dht_seeds_refresh"=>dht_seeds_refresh_command(&mut node,&v),
                     #[cfg(feature="connectivity-dht")]
                     "dht_secret_rotate"=>{
                         keys(&v,&["op","overlap_ms"])?;
@@ -2497,6 +2506,20 @@ mod tests {
     }
     /// A real loopback UDP responder, not a NAT: only the existing `(socket, local, server)`
     /// pending may claim the answer, and no member state may change around it.
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
+    fn seeds_refresh_control_rejects_extra_fields_and_disabled_discovery() {
+        let mut lab = crate::autonomy::tests::Lab::new(1);
+        let node = &mut lab.nodes[0];
+        let extra = serde_json::json!({"op":"dht_seeds_refresh","seeds":[]});
+        assert!(super::dht_seeds_refresh_command(node, &extra).is_err());
+        let valid = serde_json::json!({"op":"dht_seeds_refresh"});
+        assert!(matches!(
+            super::dht_seeds_refresh_command(node, &valid),
+            Err(bee_core::Error::Invalid("DISCOVERY_DISABLED"))
+        ));
+    }
+
     #[test]
     fn stun_command_reports_local_observations_without_member_state() {
         use bee_wire::stun as wire_stun;

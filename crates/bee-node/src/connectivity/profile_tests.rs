@@ -87,6 +87,7 @@ impl Fixture {
                 seeds: vec![[0x77; 32]],
                 bootstrap,
                 bootstrap_names: Vec::new(),
+                options: Default::default(),
                 source_socket: None,
                 announce: false,
             },

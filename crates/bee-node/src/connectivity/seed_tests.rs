@@ -92,6 +92,7 @@ pub(super) fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config 
         seeds: Vec::new(),
         bootstrap,
         bootstrap_names: Vec::new(),
+        options: Default::default(),
         source_socket: None,
         announce: false,
     }
@@ -706,6 +707,7 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
         seeds,
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),
+        options: Default::default(),
         source_socket: None,
         announce: false,
     };

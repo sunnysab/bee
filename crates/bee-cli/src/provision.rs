@@ -409,7 +409,11 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     // file is created.
     if !usable_address(bind)
         || !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
-        || !dht_bootstrap.iter().all(|dht| usable_address(dht))
+        || !dht_bootstrap.iter().all(|dht| {
+            dht.parse::<std::net::SocketAddrV4>()
+                .is_ok_and(|addr| is_unicast_target(addr.into()))
+                || crate::onboarding::valid_dht_name(dht)
+        })
     {
         return Err(Error::Invalid("NETWORK_PROFILE_INVALID"));
     }
