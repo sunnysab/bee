@@ -42,10 +42,12 @@ impl From<std::io::Error> for CliError {
 /// 顶层只给可粘贴的示例和分组名，完整 typed 选项见各命令的 `--help`。
 pub const USAGE: &str = "Management: node, peers, config, mgmt, member, acl, ipam, policy, network
   bee --admin-key FILE member list
+  bee node status  same command as bee status
 ";
 
 pub const HELP: &str = "Typed management (Linux):
-  bee [--socket PATH] [--admin-key FILE] [--json] node status|disconnect NODE|stop
+  bee [--socket PATH] [--admin-key FILE] [--json] status|node status
+  bee node disconnect NODE|stop
   bee peers | bee peer ls | bee ls | bee paths
   bee config get|validate PATCH.toml|reload PATCH.toml [--durable]|reload-status ID
   bee mgmt head|commits|op-status ID|wait ID [--timeout MS] [--require-materialized]
@@ -79,6 +81,7 @@ pub fn requested(args: &[String]) -> bool {
                         .get(index + 1)
                         .is_some_and(|word| matches!(word.as_str(), "list" | "add" | "remove"));
             }
+            "status" => return true,
             "node" | "peers" | "peer" | "ls" | "paths" | "config" | "mgmt" | "network" | "acl"
             | "ipam" | "policy" | "connectivity" => return true,
             _ => return false,
@@ -724,7 +727,7 @@ fn write_network(client: &Client, args: &mut Args<'_>, file: &str) -> Result<()>
 fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
     let words = std::mem::take(&mut args.words);
     let read = match words.as_slice() {
-        ["node", "status"] | ["network", "status"] => Some("node.status"),
+        ["status"] | ["node", "status"] | ["network", "status"] => Some("node.status"),
         ["config", "get"] => Some("config.get"),
         ["mgmt", "head"] => Some("management.head"),
         ["connectivity", "status"] => Some("connectivity.status"),

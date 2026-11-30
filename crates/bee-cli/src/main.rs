@@ -23,6 +23,12 @@ mod provision;
 type CommandHelp = (&'static str, &'static str, &'static str);
 
 const COMMANDS: &[CommandHelp] = &[
+    #[cfg(target_os = "linux")]
+    (
+        "status",
+        "bee status [--socket PATH] [--admin-key FILE] [--json]",
+        "Print node status from the running member daemon; bee node status is the same command",
+    ),
     (
         "init",
         "bee init <profile> <state-dir>",
@@ -170,12 +176,12 @@ fn is_scenario(name: &str) -> bool {
 
 /// 顶层只给能直接粘贴的主路径；详尽签名和选项留在各命令的 `--help` 里。
 const SHORT_PATHS: &[&str] = &[
+    #[cfg(target_os = "linux")]
+    "bee status",
     "bee init <profile> <state-dir>",
     "bee join --ticket FILE --network PROFILE <state-dir>",
     "bee member-daemon [--policy FILE] <config>",
     "bee show [--socket <path>]",
-    #[cfg(target_os = "linux")]
-    "bee node status",
 ];
 
 /// 其余命令按用户路径给一行名字索引；名字与 `COMMANDS` 的键一致，摘要不在顶层重复。
@@ -186,7 +192,7 @@ Inspect: stats, bench
 Administer: host-config, member-rejoin, member-rejoin-issue
 ";
 
-/// 顶层只补一个通用命令和一个兼容入口；其余 `*-native` 别名仍在各自帮助里。
+/// 顶层只补通用命令和兼容入口；其余 `*-native` 别名仍在各自帮助里。
 const ADVANCED: &str = "Advanced:
   bee control <socket> <command-json>
   bee member-daemon-native [--policy FILE] <config>  compatibility alias of member-daemon
@@ -287,6 +293,10 @@ fn command_help(name: &str) -> Option<String> {
     }
     if let Some((_, usage, summary)) = COMMANDS.iter().find(|(known, _, _)| *known == name) {
         let (usage, options) = match name {
+            "status" => (
+                *usage,
+                "  --socket PATH          Management socket; with --admin-key it defaults to\n                         /run/bee/admin.sock, otherwise /run/bee/member.sock\n  --admin-key FILE       Authenticate with this admin identity\n  --json                 Emit one machine-readable JSON document\n",
+            ),
             "stats" => (
                 "bee stats [--json] [--socket <path>]",
                 "  --json                 Emit one bee.stats.v1 document\n",

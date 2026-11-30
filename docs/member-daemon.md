@@ -28,10 +28,16 @@ admin_public_key = "<64位十六进制管理员公钥>"
 admin_local_operator = false
 ```
 
-管理客户端使用已有 identity 格式的私钥文件，通过 `--admin-key FILE` 在本地签名证明持钥，私钥不通过 socket 发送。带该参数时默认连接 `/run/bee/admin.sock`，不带时默认连接 `/run/bee/member.sock`；`--socket PATH` 可覆盖默认路径。例如，使用具备全网 `DELEGATE_ADMIN` 能力的管理员查询状态：
+日常查看本机成员状态不需要管理员密钥，默认连接 `/run/bee/member.sock`：
 
 ```bash
-target/debug/bee --socket /absolute/device/control/admin.sock --admin-key /absolute/device/admin.identity node status
+target/debug/bee status
+```
+
+`bee node status` 与该入口等价，保留作兼容写法。管理客户端使用已有 identity 格式的私钥文件，通过 `--admin-key FILE` 在本地签名证明持钥，私钥不通过 socket 发送。带该参数时默认连接 `/run/bee/admin.sock`，不带时默认连接 `/run/bee/member.sock`；`--socket PATH` 可覆盖默认路径。例如，使用具备全网 `DELEGATE_ADMIN` 能力的管理员经管理 socket 查询状态：
+
+```bash
+target/debug/bee --socket /absolute/device/control/admin.sock --admin-key /absolute/device/admin.identity status
 ```
 
 治理写入另需 `--signer FILE`，其公钥须与管理密钥的公钥一致；委派作者还需 `--proof OP_ID`。管理 socket 在同 euid 检查之外验证配置公钥的持钥证明，并按当前治理状态检查方法所需能力和范围。全网列表要求对应的全网能力；资源级能力用于有精确目标范围的方法，以及持有效 proof 的本人作者序号查询。`config.get` 和 `config.reload_status` 要求 `admin_local_operator = true` 及全网 `MANAGE_PEERING`、`MANAGE_ACL`；`config.validate` 和 `config.reload` 要求 local operator 和全网 `MANAGE_PEERING`，修改 `packet_acl` 时还需全网 `MANAGE_ACL`。CLI 未显式提供 `--base-generation` 时会先调用 `config.get`。

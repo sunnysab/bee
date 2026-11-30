@@ -104,6 +104,19 @@ sudo systemctl restart bee.service
 
 ## 5. 只读诊断
 
+日常状态用 `bee status`；`bee node status` 是同一条查询保留的旧名字，已有脚本不必改写。
+
+| 目的 | 命令 | 输出与权限 |
+|---|---|---|
+| 日常状态 | `bee status` | 本机成员运行状态（JSON，可加 `--json` 输出单行） |
+| 对端、路由与路径流量 | `bee show [--socket <path>]` | WireGuard 风格视图，只走成员控制 socket（默认 `/run/bee/member.sock`），不接受 `--admin-key`；退出码 0 正常、3 被拒绝、4 结果未知、1 本地失败 |
+| 脚本取数 | `bee stats --json [--socket <path>]` | 单份 `bee.stats.v1` 文档；统计不可得时 stdout 仍是完整文档，退出码 5 |
+| 单项诊断 | `bee peers`、`bee paths` | 邻居表与路径表（含 RTT），可加 `--json`；走配置的管理 socket 并需 `--admin-key`，控制 socket 的六个只读 RPC 不包含这两项 |
+
+这些输出都是本地观测，发送计数不等于对端收到，不能用于确认业务流量是否通，业务结论按端到端结果判定。
+
+`bee show` 与 `bee stats` 只连成员控制 socket，默认 `/run/bee/member.sock`，`--socket PATH` 可改。`bee peers` 与 `bee paths` 走管理 socket：带 `--admin-key FILE` 时默认 `/run/bee/admin.sock`，成员配置需同时声明 `admin_socket` 与 `admin_public_key`，管理员权限要求不变。
+
 - 进程内诊断只用已有命令：`{"op":"status"}` 看路径、能力位、丢弃原因与 scheduler 状态。不要为了排查去打开或改写状态文件。
 - 离线诊断在副本上做：核对文件大小（见上表固定长度）、权限、`sha256sum` 与 `cmp`。原件保持不动，副本核对完成前不当作可用备份。
 - 任一存储报 `*_CORRUPT`、`*_CONTEXT`、`*_POISONED` 时按失败关闭处理：进程不应继续对外提供授权视图。
