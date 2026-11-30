@@ -1115,6 +1115,31 @@ impl Node {
             .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         context.bind_ipam(&plane.addresses, &plane.state, wall, now)
     }
+    /// Staged admission needs the same verified pair before any Noise allocation reaches a
+    /// Guard, but that pass must not mint, queue or renew a lease and must not write a record.
+    /// This reads only the pair the management plane already confirmed for this exact cap, so
+    /// a missing, contested or unowned family fails as pending instead of a derived or hinted
+    /// address. An unmanaged Node is still a no-op.
+    pub(crate) fn bind_staged_guest_context(
+        &self,
+        context: &mut bee_core::service::channel::VerifiedGuestContext,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self.management_view.is_none() {
+            return Ok(());
+        }
+        let plane = self
+            .management_plane
+            .as_ref()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        if plane.owner != self.id() || plane.disabled {
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+        }
+        // `bind_ipam` itself re-checks the current management head, the address owner and the
+        // ACTIVE same-cap dual stack, and reports anything else as pending.
+        context.bind_ipam(&plane.addresses, &plane.state, wall, now)
+    }
     pub(crate) fn management_pending(&self) -> bool {
         self.management_plane
             .as_ref()

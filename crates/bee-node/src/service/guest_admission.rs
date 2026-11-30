@@ -257,6 +257,10 @@ impl Node {
             }
             p.store.ensure_healthy()?;
             self.bind_guest_address_context(&mut context, wall, now)?;
+        } else {
+            // The staged context reaches a Guard before publication, so it still carries the
+            // pair, read-only: no lease, request, commit or record is created here.
+            self.bind_staged_guest_context(&mut context, wall, now)?;
         }
         Ok((context, local))
     }
