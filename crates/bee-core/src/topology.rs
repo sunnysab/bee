@@ -28,7 +28,8 @@ const SIG_LEN: usize = 64;
 const MAX_RECORD: usize = 800;
 const TICKET_LEN: usize = 189;
 const HINT_LEN: usize = 22;
-const MAX_HINTS: usize = 4;
+/// Maximum number of endpoint hints in a signed Node record.
+pub const MAX_HINTS: usize = 4;
 /// Wire windows are UNIX seconds; the ADR caps a record at 30s with 5s of skew.
 const MAX_TTL_SECS: u64 = 30;
 const MAX_SKEW_SECS: u64 = 5;

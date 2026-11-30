@@ -27,7 +27,7 @@ use std::{
 /// 管理员文档的保护上限；未知字段和超长内容一律拒绝。
 const MAX_PROFILE: usize = 8 * 1024;
 /// 与成员配置的 `MAX_BIND_ADDRESSES` 一致。
-const MAX_BIND: usize = 4;
+pub(crate) const MAX_BIND: usize = 4;
 /// 与成员配置的 `MAX_NEIGHBOR_ENDPOINTS` 一致。
 const MAX_ENDPOINTS: usize = 4;
 /// 与 `Ticket::verify` 接受的 Authority 集合上限一致。
@@ -133,6 +133,25 @@ fn unicast(address: SocketAddr, loopback_only: bool) -> std::result::Result<Sock
 fn address(text: &str, loopback_only: bool) -> std::result::Result<SocketAddr, ()> {
     let address = text.parse::<SocketAddr>().map_err(|_| ())?;
     unicast(address, loopback_only)
+}
+
+pub(crate) fn bind_addresses<'a>(
+    values: impl ExactSizeIterator<Item = &'a str>,
+    loopback_only: bool,
+    error: &'static str,
+) -> Result<Vec<SocketAddr>> {
+    if !(1..=MAX_BIND).contains(&values.len()) {
+        return Err(Error::Invalid(error));
+    }
+    let mut binds = Vec::with_capacity(values.len());
+    for text in values {
+        let bind = address(text, loopback_only).map_err(|_| Error::Invalid(error))?;
+        if binds.contains(&bind) {
+            return Err(Error::Invalid(error));
+        }
+        binds.push(bind);
+    }
+    Ok(binds)
 }
 
 /// `--bootstrap` 与 `bootstrap_endpoints` 的共用入口：字面地址只做策略校验，只有真正的域名
@@ -298,17 +317,11 @@ addresses are validated by unicast shape only"
             Some(_) => return Err(Error::Invalid("BAD_NETWORK_PROFILE_SCOPE")),
         };
         let announce = raw.announce.unwrap_or(announce);
-        if !(1..=MAX_BIND).contains(&raw.bind.len()) {
-            return Err(Error::Invalid("BAD_NETWORK_PROFILE_BIND"));
-        }
-        let bind = raw
-            .bind
-            .iter()
-            .map(|value| {
-                address(value, loopback_only)
-                    .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_BIND"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let bind = bind_addresses(
+            raw.bind.iter().map(String::as_str),
+            loopback_only,
+            "BAD_NETWORK_PROFILE_BIND",
+        )?;
         let endpoints = match raw.bootstrap_endpoints.as_deref() {
             None => Vec::new(),
             Some(values) => {
@@ -442,7 +455,7 @@ pub fn join(
     ticket_path: &Path,
     profile: &Path,
     bootstrap: Option<&str>,
-    bind: Option<&str>,
+    bind: &[&str],
     // 只有 DHT 后端会把这个开关写进成员配置；没有它时该值不参与任何决定。
     #[cfg_attr(not(feature = "connectivity-dht"), allow(unused_variables))] announce: bool,
     replace_config: bool,
@@ -476,12 +489,14 @@ pub fn join(
     if pinned_bootstrap(&profile, &device)?.is_none() && !profile.dht_bootstrap.is_empty() {
         return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
     }
-    let binds = match bind {
-        Some(text) => vec![
-            address(text, profile.loopback_only)
-                .map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?,
-        ],
-        None => profile.bind.clone(),
+    let binds = if bind.is_empty() {
+        profile.bind.clone()
+    } else {
+        bind_addresses(
+            bind.iter().copied(),
+            profile.loopback_only,
+            "JOIN_BIND_ADDRESS",
+        )?
     };
     let endpoints = match bootstrap {
         Some(text) => resolve(text, profile.loopback_only)
@@ -791,13 +806,24 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
 }
 
 /// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
-/// `--bind` 和两个裸开关 `--announce`、`--replace-config`，最后是状态目录。缺失、重复、多余
-/// 或顺序错全部拒绝。
+/// 1～4 个 `--bind`（可整体省略）和两个裸开关 `--announce`、`--replace-config`，最后是状态目录。
+/// 缺失、重复的地址、多余或顺序错全部拒绝。
 pub fn join_arguments(args: &[String]) -> Result<Value> {
     let (ticket, rest) = option(args, "--ticket")?;
     let (profile, rest) = option(rest, "--network")?;
     let (bootstrap, rest) = optional(rest, "--bootstrap")?;
-    let (bind, rest) = optional(rest, "--bind")?;
+    let mut rest = rest;
+    let mut binds = Vec::new();
+    while let [flag, value, tail @ ..] = rest {
+        if flag != "--bind" {
+            break;
+        }
+        if binds.len() == MAX_BIND {
+            return Err(Error::Invalid("JOIN_BIND_ADDRESS"));
+        }
+        binds.push(value.as_str());
+        rest = tail;
+    }
     let (rest, announce) = switch(rest, "--announce");
     let (rest, replace_config) = replace(rest);
     let [directory] = rest else {
@@ -807,7 +833,7 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
         Path::new(ticket),
         Path::new(profile),
         bootstrap,
-        bind,
+        &binds,
         announce,
         replace_config,
         Path::new(directory),

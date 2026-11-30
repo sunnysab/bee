@@ -289,6 +289,14 @@ pub(crate) fn bind_udp(permit: &HostPermit, local: SocketAddr) -> Result<UdpSock
     Ok(socket)
 }
 
+/// Reads the socket's bound tuple without checking its permit or device.
+pub(crate) fn udp_local_addr(socket: &UdpSocket) -> Result<SocketAddr> {
+    let local = socket.local_addr()?;
+    #[cfg(test)]
+    let local = socket_test::local(socket).unwrap_or(local);
+    Ok(local)
+}
+
 /// Rechecks the lease, OS interface, exact registered listener and bound device.
 pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Result<SocketAddr> {
     let result = (|| {
@@ -297,9 +305,7 @@ pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Resul
         } else {
             permit.check()?;
         }
-        let local = socket.local_addr()?;
-        #[cfg(test)]
-        let local = socket_test::local(socket).unwrap_or(local);
+        let local = udp_local_addr(socket)?;
         let interface = interface(permit, local)?;
         check_device(
             socket.as_raw_fd(),
@@ -450,10 +456,20 @@ pub(crate) mod socket_test {
         local: SocketAddr,
         operation: impl FnOnce(Rc<RefCell<State>>) -> T,
     ) -> T {
+        with_entries(
+            identities.into_iter().map(|identity| (identity, local)),
+            operation,
+        )
+    }
+
+    pub(crate) fn with_entries<T>(
+        entries: impl IntoIterator<Item = ((u64, u64), SocketAddr)>,
+        operation: impl FnOnce(Rc<RefCell<State>>) -> T,
+    ) -> T {
         let state = Rc::new(RefCell::new(State {
-            entries: identities
+            entries: entries
                 .into_iter()
-                .map(|identity| Entry { identity, local })
+                .map(|(identity, local)| Entry { identity, local })
                 .collect(),
             fault: None,
             consumed: 0,

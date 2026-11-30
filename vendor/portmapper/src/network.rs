@@ -11,7 +11,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::ACTIVE;
-use crate::GatewayBinding;
+use crate::{GatewayBinding, GatewayRoute};
 
 /// Cumulative invalidation fence. `u64::MAX` is terminal and never valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +88,8 @@ impl Drop for RevokeOnDrop {
     }
 }
 
-/// Checks the exact interface/address and the unique IPv4 default route, never choosing another WAN.
-fn matches(binding: &GatewayBinding, state: &State, routes: &str) -> bool {
+/// Checks the exact interface/address and gateway route, never choosing another WAN.
+fn matches(binding: &GatewayBinding, state: &State, routes: &str, route: GatewayRoute) -> bool {
     let Some(interface) = state.interfaces.get(&binding.interface) else {
         return false;
     };
@@ -104,6 +104,9 @@ fn matches(binding: &GatewayBinding, state: &State, routes: &str) -> bool {
         .any(|address| address.addr() == IpAddr::V4(binding.local_addr))
     {
         return false;
+    }
+    if let GatewayRoute::Pinned = route {
+        return route_is_on_link(binding, routes);
     }
     let mut defaults = 0;
     let mut matching = false;
@@ -135,6 +138,59 @@ fn matches(binding: &GatewayBinding, state: &State, routes: &str) -> bool {
     defaults == 1 && matching
 }
 
+/// Check whether the thread's route table reaches the declared gateway directly on its device.
+/// This performs no network I/O and does not grant authority to use that device or gateway.
+pub fn gateway_on_link(binding: &GatewayBinding) -> bool {
+    use std::io::Read;
+
+    let Ok(file) = std::fs::File::open("/proc/thread-self/net/route") else {
+        return false;
+    };
+    let mut routes = String::new();
+    if file.take(65_537).read_to_string(&mut routes).is_err() || routes.len() > 65_536 {
+        return false;
+    }
+    route_is_on_link(binding, &routes)
+}
+
+// With the socket pinned to a device, consider only that device's routes to the gateway.
+// A more specific reject or indirect route must not be masked by a broad connected subnet.
+fn route_is_on_link(binding: &GatewayBinding, routes: &str) -> bool {
+    let target = u32::from(binding.gateway_addr);
+    let mut best = None;
+    let mut on_link = false;
+    for line in routes.lines().skip(1) {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if fields.len() < 11 {
+            return false;
+        }
+        if fields[0] != binding.interface {
+            continue;
+        }
+        let hex = |index: usize| u32::from_str_radix(fields[index], 16);
+        let (Ok(destination), Ok(gateway), Ok(flags), Ok(metric), Ok(mask)) =
+            (hex(1), hex(2), hex(3), fields[6].parse::<u32>(), hex(7))
+        else {
+            return false;
+        };
+        let mask = mask.swap_bytes();
+        if flags & 1 == 0 || target & mask != destination.swap_bytes() & mask {
+            continue;
+        }
+        let rank = (mask.count_ones(), std::cmp::Reverse(metric));
+        let direct = mask != 0 && gateway == 0 && flags & (0x200 | 2) == 0;
+        match best {
+            Some(old) if rank < old => {}
+            Some(old) if rank == old => on_link &= direct,
+            _ => {
+                best = Some(rank);
+                on_link = direct;
+            }
+        }
+    }
+    on_link
+}
+
 fn loopback_addresses(
     binding: &GatewayBinding,
     addresses: impl Iterator<Item = netwatch::interfaces::IpNet>,
@@ -160,7 +216,7 @@ fn loopback_addresses(
     !both_loopback && local && gateway
 }
 
-async fn validate(binding: &GatewayBinding) -> bool {
+async fn validate(binding: &GatewayBinding, route: GatewayRoute) -> bool {
     use tokio::io::AsyncReadExt;
     // Bound the kernel text snapshot, including pathological route tables.
     let Ok(file) = tokio::fs::File::open("/proc/net/route").await else {
@@ -170,7 +226,7 @@ async fn validate(binding: &GatewayBinding) -> bool {
     if file.take(65_537).read_to_string(&mut routes).await.is_err() || routes.len() > 65_536 {
         return false;
     }
-    matches(binding, &State::new().await, &routes)
+    matches(binding, &State::new().await, &routes, route)
 }
 
 #[cfg(target_os = "linux")]
@@ -532,6 +588,7 @@ mod linux {
 
     pub(crate) fn start(
         binding: Arc<GatewayBinding>,
+        route: GatewayRoute,
         state: watch::Sender<BindingState>,
         active: Arc<AtomicU8>,
         tasks: Option<&TaskTracker>,
@@ -614,7 +671,7 @@ mod linux {
                                     }
                                 } else {
                                     let Dump { revision, local_ok, .. } = finished;
-                                    checking.set(Some(async move { (revision, validate(binding).await && local_ok) }));
+                                    checking.set(Some(async move { (revision, validate(binding, route).await && local_ok) }));
                                 }
                                 check_at = None;
                             } else {
@@ -1055,6 +1112,7 @@ pub(crate) use linux::start;
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn start(
     _binding: Arc<GatewayBinding>,
+    _route: GatewayRoute,
     _state: watch::Sender<BindingState>,
     _active: Arc<AtomicU8>,
     _tasks: Option<&TaskTracker>,

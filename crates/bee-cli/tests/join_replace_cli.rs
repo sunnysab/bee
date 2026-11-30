@@ -127,6 +127,71 @@ fn state_snapshot(state: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
     files
 }
 
+fn bind_flags<'a>(binds: &[&'a str]) -> Vec<&'a OsStr> {
+    binds
+        .iter()
+        .copied()
+        .flat_map(|bind| [OsStr::new("--bind"), OsStr::new(bind)])
+        .collect()
+}
+
+fn member_binds(lab: &Lab) -> Value {
+    let member: Value = serde_json::from_slice(&fs::read(lab.config()).unwrap()).unwrap();
+    member["bind"].clone()
+}
+
+#[test]
+fn join_and_replace_config_use_all_overrides_in_order() {
+    let binds = [BIND, OTHER_BIND, "172.29.0.3:47817", "192.168.50.5:47817"];
+    for count in 2..=binds.len() {
+        let lab = Lab::new("multi-bind");
+        success(lab.join(&bind_flags(&binds[..count])));
+        let old = fs::read(lab.config()).unwrap();
+        assert_eq!(member_binds(&lab), json!(&binds[..count]));
+
+        // A duplicate replacement leaves the old file untouched and doesn't create a backup.
+        let mut duplicate = bind_flags(&[OTHER_BIND, OTHER_BIND]);
+        duplicate.push(OsStr::new("--replace-config"));
+        let error = rejected(lab.join(&duplicate));
+        assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
+        let previous = lab.device.join("member.json.previous");
+        assert!(!previous.exists());
+        assert_eq!(fs::read(lab.config()).unwrap(), old);
+
+        let replacement = ["192.168.50.6:47817", "192.168.50.7:47817"];
+        let mut flags = bind_flags(&replacement);
+        flags.push(OsStr::new("--replace-config"));
+        success(lab.join(&flags));
+        assert_eq!(member_binds(&lab), json!(replacement));
+        assert_eq!(fs::read(previous).unwrap(), old);
+    }
+}
+
+#[test]
+fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_overrides() {
+    let lab = Lab::new("profile-binds");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    let binds = [BIND, OTHER_BIND, "172.29.0.3:47817", "192.168.50.5:47817"];
+    profile["bind"] = json!(["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"]);
+    rewrite(&lab.profile, profile.to_string().as_bytes());
+    let error = rejected(lab.join(&bind_flags(&binds)));
+    assert!(error.ends_with("BAD_NETWORK_PROFILE_BIND"), "{error}");
+    profile["bind"] = json!(binds);
+    rewrite(&lab.profile, profile.to_string().as_bytes());
+    for invalid in [
+        &[BIND, BIND][..],
+        &[BIND, "0.0.0.0:47817"][..],
+        &[binds[0], binds[1], binds[2], binds[3], "192.168.50.6:47817"][..],
+    ] {
+        let error = rejected(lab.join(&bind_flags(invalid)));
+        assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
+        assert!(!lab.config().exists());
+        assert!(!lab.device.join("state").exists());
+    }
+    success(lab.join(&[]));
+    assert_eq!(member_binds(&lab), json!(binds));
+}
+
 #[test]
 fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     let lab = Lab::new("keep");

@@ -121,10 +121,7 @@ struct SourceFact {
 #[derive(PartialEq, Eq)]
 enum OfferSource {
     Reflected(Vec<SourceFact>),
-    PublicBind {
-        address: SocketAddr,
-        generation: u64,
-    },
+    PublicBind(Vec<(SocketAddr, u64)>),
 }
 
 /// Publisher-side proof only: an older signed Node record of this node whose body, source, local
@@ -1836,31 +1833,30 @@ impl Node {
                 .native
                 .as_ref()
                 .filter(|permit| permit.core().discovery_peers())?;
-            let [socket] = self.sockets.as_slice() else {
-                return None;
-            };
             let Body::Node { endpoints, .. } = &record.body else {
                 return None;
             };
-            let [hint] = endpoints.as_slice() else {
-                return None;
-            };
-            let SocketAddr::V4(bound) = hint.address else {
-                return None;
-            };
-            if hint.transport != TransportKind::Udp4
-                || !bee_core::native::public_dht_target(bound)
-                || crate::native::check_udp_socket(permit, socket).ok() != Some(hint.address)
-            {
-                return None;
+            let mut sources = Vec::new();
+            for hint in endpoints {
+                let SocketAddr::V4(bound) = hint.address else {
+                    continue;
+                };
+                if hint.transport != TransportKind::Udp4
+                    || !bee_core::native::public_dht_target(bound)
+                {
+                    continue;
+                }
+                let Some(socket) = self.sockets.iter().find(|socket| {
+                    crate::native::udp_local_addr(socket).ok() == Some(hint.address)
+                }) else {
+                    continue;
+                };
+                if crate::native::check_udp_socket(permit, socket).ok() != Some(hint.address) {
+                    return None;
+                }
+                sources.push((hint.address, socket.generation()));
             }
-            return Some((
-                OfferSource::PublicBind {
-                    address: hint.address,
-                    generation: socket.generation(),
-                },
-                u64::MAX,
-            ));
+            return (!sources.is_empty()).then_some((OfferSource::PublicBind(sources), u64::MAX));
         }
         let until = observations.iter().map(|o| o.expires_at).min()?;
         let facts = observations
@@ -2340,6 +2336,90 @@ mod tests {
                         "same address on a replaced FD is not the original binding"
                     );
                     assert_eq!(spy.borrow().io.sendto, 0);
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn multi_socket_offer_matches_public_hints_and_tracks_each_fd() {
+        use crate::{native::socket_test, runtime::Io};
+        use std::{net::UdpSocket, os::fd::AsRawFd};
+
+        let mut lab = Lab::new(1);
+        let node = &mut lab.nodes[0];
+        let (wall, now) = (1000, 0);
+        node.autonomy_tick(wall, now).unwrap();
+        let mut record = node
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .node_record(&node.id(), wall, now)
+            .unwrap()
+            .clone();
+        let first: SocketAddr = "8.8.8.8:48101".parse().unwrap();
+        let last: SocketAddr = "8.8.4.4:48104".parse().unwrap();
+        let unused = "1.1.1.1:48105".parse().unwrap();
+        let open = || {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            Io::new(socket)
+        };
+        node.sockets.extend((1..4).map(|_| open()));
+        let spare = open();
+        let entries = [
+            (&node.sockets[0], first),
+            (&node.sockets[3], last),
+            (&spare, last),
+        ]
+        .map(|(socket, address)| (socket_test::identity(socket.as_raw_fd()), address));
+        crate::permit::tests::with_synthetic_native_spec(
+            node,
+            &[],
+            |spec| {
+                spec.discovery_peers = true;
+                spec.interfaces[0].addresses = vec![first.ip(), last.ip()];
+                spec.listeners[0].address = first;
+                spec.listeners.push(bee_core::native::Listener {
+                    address: last,
+                    ..spec.listeners[0].clone()
+                });
+            },
+            |node| {
+                socket_test::with_entries(entries, |_| {
+                    let hint = |address| EndpointHint {
+                        address,
+                        transport: TransportKind::Udp4,
+                        priority: 1,
+                    };
+                    let Body::Node { endpoints, .. } = &mut record.body else {
+                        unreachable!()
+                    };
+                    *endpoints = vec![hint(unused), hint(last), hint(first)];
+                    let source = node.offer_source(&record, now).unwrap();
+                    assert!(
+                        source
+                            == (
+                                OfferSource::PublicBind(vec![
+                                    (last, node.sockets[3].generation()),
+                                    (first, node.sockets[0].generation()),
+                                ]),
+                                u64::MAX
+                            )
+                    );
+                    node.sockets[3] = spare;
+                    assert!(node.offer_source(&record, now).unwrap() != source);
+                    let Body::Node { endpoints, .. } = &mut record.body else {
+                        unreachable!()
+                    };
+                    *endpoints = vec![hint(unused)];
+                    assert!(node.offer_source(&record, now).is_none());
+                    assert!(
+                        node.native.as_ref().unwrap().check().is_ok(),
+                        "unmatched sockets are not checked as native offers"
+                    );
                 });
             },
         );

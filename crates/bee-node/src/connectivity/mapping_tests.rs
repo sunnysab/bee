@@ -252,20 +252,86 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
 }
 
 #[test]
+fn mapping_selects_the_named_ipv4_socket_from_two_binds() {
+    let runtime = test_runtime();
+    let mut node = lab(&[
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.2:0".parse().unwrap(),
+    ]);
+    let SocketAddr::V4(selected) = node.addresses().unwrap()[1] else {
+        unreachable!()
+    };
+    let handle = runtime.handle();
+    assert!(matches!(
+        node.enable_port_mapping_with_source(binding(*selected.ip()), Some(0), handle),
+        Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"))
+    ));
+    node.enable_port_mapping_with_source(binding(*selected.ip()), Some(1), handle)
+        .unwrap();
+    let mapping = node.port_mapping.as_ref().unwrap();
+    assert_eq!((mapping.socket, mapping.local), (1, selected));
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn mapping_skips_port_zero_and_unspecified_unless_selected() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut node = lab(&["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()]);
+    let wildcard = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // SAFETY: the returned fd is checked and immediately given one owner.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    assert!(fd >= 0);
+    // SAFETY: the fresh fd is live and exclusively owned here.
+    let unbound = std::net::UdpSocket::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    assert_eq!(unbound.local_addr().unwrap().port(), 0);
+    node.sockets.insert(0, unbound.into());
+    node.sockets.push(wildcard.into());
+    let (index, local) = node.port_mapping_candidate(None).unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(
+        SocketAddr::V4(local),
+        node.sockets[index].local_addr().unwrap()
+    );
+    for selected in [0, 3] {
+        assert!(matches!(
+            node.port_mapping_candidate(Some(selected)),
+            Err(Error::Invalid("PORT_MAPPING_BAD_PORT"))
+        ));
+    }
+    for selected in [2, 4] {
+        assert!(matches!(
+            node.port_mapping_candidate(Some(selected)),
+            Err(Error::Invalid("PORT_MAPPING_SOURCE_SOCKET"))
+        ));
+    }
+    node.sockets.remove(1);
+    assert!(matches!(
+        node.port_mapping_candidate(None),
+        Err(Error::Invalid("PORT_MAPPING_BAD_PORT"))
+    ));
+}
+
+#[test]
 fn a_mapping_needs_its_own_hop_auth_and_udp_carrier() {
     // Without a permit the request leaves over an ordinary OS socket, so the only local
     // preconditions are the ones that make the answer meaningful.
     let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
-    assert!(node.port_mapping_scope().is_ok());
+    assert!(node.port_mapping_scope(None).is_ok());
     node.require_hop_auth = false;
     assert!(matches!(
-        node.port_mapping_scope(),
+        node.port_mapping_scope(None),
         Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"))
     ));
     node.require_hop_auth = true;
     node.tcp_only = true;
     assert!(matches!(
-        node.port_mapping_scope(),
+        node.port_mapping_scope(None),
         Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
     ));
 }
@@ -657,7 +723,7 @@ pub(crate) fn injected_watch(
 }
 
 /// Inject only the backend inputs; the loopback slot, its client and peer sockets are real.
-fn injected_lab_watch(node: &mut Node) -> watch::Sender<MappingSnapshot> {
+pub(crate) fn injected_lab_watch(node: &mut Node) -> watch::Sender<MappingSnapshot> {
     assert!(node.native.is_none());
     let state = node.port_mapping.as_mut().expect("enabled slot");
     assert!(state.client.is_some());

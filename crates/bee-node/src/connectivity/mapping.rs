@@ -10,7 +10,8 @@
 use crate::Node;
 use bee_core::{Error, Result};
 use portmapper::{
-    Client, Config, GatewayBinding, MappingFailureCounts, MappingProtocol, MappingSnapshot,
+    Client, Config, GatewayBinding, GatewayRoute, MappingFailureCounts, MappingProtocol,
+    MappingSnapshot,
 };
 use std::{
     future::Future,
@@ -561,8 +562,9 @@ impl Node {
 
     /// Requests UDP port mapping for this Node's single actual IPv4 socket.
     ///
-    /// The port is never a caller argument: exactly one already bound IPv4 socket must exist, and
-    /// the backend receives only that socket's actual port, pinned to `binding`. Managed Nodes need
+    /// The port is never a caller argument: the backend receives only a bound socket's actual
+    /// port, pinned to `binding`. This entry point requires one eligible IPv4 socket; use
+    /// [`Self::enable_port_mapping_with_source`] to select among several. Managed Nodes need
     /// a currently valid, durable connectivity policy that allows mapping; a policy never grants
     /// membership, data, relay or admin. With a permit the controlled factory's actual socket,
     /// namespace, device and mapping-grant checks still apply, and the fixed isolated fixture keeps
@@ -579,9 +581,25 @@ impl Node {
         binding: GatewayBinding,
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
+        self.enable_port_mapping_with_source(binding, None, handle)
+    }
+
+    /// Request mapping with an optional zero-based index into the Node's bind list.
+    pub fn enable_port_mapping_with_source(
+        &mut self,
+        binding: GatewayBinding,
+        source_socket: Option<usize>,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        self.track_mapping_enable(|node| {
+            node.enable_port_mapping_gated(binding, source_socket, GatewayRoute::Default, handle)
+        })
+    }
+
+    fn track_mapping_enable(&mut self, enable: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         self.telemetry
             .add(crate::telemetry::Counter::PortMappingEnableAttempts, 1);
-        let result = self.enable_port_mapping_gated(binding, handle);
+        let result = enable(self);
         match &result {
             Ok(()) => self
                 .telemetry
@@ -596,6 +614,8 @@ impl Node {
     fn enable_port_mapping_gated(
         &mut self,
         binding: GatewayBinding,
+        source_socket: Option<usize>,
+        route: GatewayRoute,
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
         // A confirmed stop frees its slot first; an unconfirmed one keeps it and stays refused.
@@ -608,7 +628,7 @@ impl Node {
                 "PORT_MAPPING_ALREADY_ACTIVE"
             }));
         }
-        self.port_mapping_scope()?;
+        self.port_mapping_scope(source_socket)?;
         self.trust.member(&self.id())?;
         #[cfg(target_os = "linux")]
         let policy_at = if self.native.is_some() {
@@ -623,7 +643,7 @@ impl Node {
             // No confirmed authority, so no new lease may be requested for a candidate.
             Policy::Pending { .. } => return Err(Error::Invalid("PORT_MAPPING_POLICY_PENDING")),
         };
-        let (socket, local) = self.port_mapping_socket(&binding)?;
+        let (socket, local) = self.port_mapping_socket(&binding, source_socket)?;
         let port = NonZeroU16::new(local.port()).ok_or(Error::Invalid("PORT_MAPPING_BAD_PORT"))?;
         let Some(generation) = self
             .port_mapping_serial
@@ -657,14 +677,17 @@ impl Node {
         };
         #[cfg(target_os = "linux")]
         let client = match &native {
-            Some((factory, config)) => {
-                Client::new_bound_controlled(config.clone(), binding.clone(), factory.clone())
-            }
-            None => Client::new_bound(Config::default(), binding.clone()),
+            Some((factory, config)) => Client::new_bound_controlled_with_route(
+                config.clone(),
+                binding.clone(),
+                factory.clone(),
+                route,
+            ),
+            None => Client::new_bound_with_route(Config::default(), binding.clone(), route),
         }
         .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
         #[cfg(not(target_os = "linux"))]
-        let client = Client::new_bound(Config::default(), binding.clone())
+        let client = Client::new_bound_with_route(Config::default(), binding.clone(), route)
             .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
         #[cfg(target_os = "linux")]
         let native = native.map(|(factory, _)| factory);
@@ -727,22 +750,26 @@ impl Node {
         interface: Option<&str>,
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
-        self.telemetry
-            .add(crate::telemetry::Counter::PortMappingEnableAttempts, 1);
-        let result = (|| {
-            let (socket, local) = self.port_mapping_candidate()?;
-            let _ = socket;
-            let binding = direct::resolve(gateway, local, interface)?.gateway_binding()?;
-            self.enable_port_mapping_gated(binding, handle)
-        })();
-        match &result {
-            Ok(()) => self
-                .telemetry
-                .add(crate::telemetry::Counter::PortMappingEnableAccepted, 1),
-            Err(Error::Invalid(code)) => self.telemetry.record_mapping_failure(code),
-            Err(_) => self.telemetry.record_mapping_failure(""),
-        }
-        result
+        self.enable_direct_port_mapping_with_source(gateway, interface, None, handle)
+    }
+
+    /// Resolve the gateway binding from a specific mesh socket, or the sole eligible IPv4 socket.
+    pub fn enable_direct_port_mapping_with_source(
+        &mut self,
+        gateway: Gateway,
+        interface: Option<&str>,
+        source_socket: Option<usize>,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        self.track_mapping_enable(|node| {
+            let (socket, local) = node.port_mapping_candidate(source_socket)?;
+            let binding = direct::resolve(gateway, local, interface)?;
+            let route = match gateway {
+                Gateway::Auto => GatewayRoute::Default,
+                Gateway::Explicit(_) => GatewayRoute::Pinned,
+            };
+            node.enable_port_mapping_gated(binding, Some(socket), route, handle)
+        })
     }
 
     /// The latest observation of this Node's mapping slot, if one is still publishable and its own
@@ -912,7 +939,7 @@ impl Node {
             .get(socket)
             .and_then(|socket| socket.local_addr().ok());
         let retained = tuple == Some(SocketAddr::V4(local))
-            && self.port_mapping_scope().is_ok()
+            && self.port_mapping_scope(Some(socket)).is_ok()
             && self.trust.member(&self.id()).is_ok();
         if !retained {
             self.port_mapping_stop();
@@ -971,7 +998,7 @@ impl Node {
             let stopped = state.disabled;
             let confirmed = state.confirmed;
             if stopped
-                || self.port_mapping_scope().is_err()
+                || self.port_mapping_scope(Some(socket)).is_err()
                 || self.trust.member(&self.id()).is_err()
             {
                 self.port_mapping_stop();
@@ -1129,21 +1156,15 @@ impl Node {
     /// A mapping is requested for one already bound IPv4 socket of a HopAuth node. With a permit
     /// the declared gateway mapping and the fixture's FD checks decide; without one the request
     /// goes out over an ordinary OS socket, which is exactly what the direct policy allows.
-    fn port_mapping_scope(&self) -> Result<()> {
+    fn port_mapping_scope(&self, _source_socket: Option<usize>) -> Result<()> {
         if let Some(permit) = &self.native {
             permit.check()?;
             #[cfg(feature = "isolated-kernel-fixture")]
             if permit.core().fixture().is_some() {
                 let mesh = SocketAddrV4::new(std::net::Ipv4Addr::new(11, 0, 0, 1), 47817);
                 permit.core().mapping_for_mesh(mesh)?;
-                let mut socket = None;
-                for candidate in &self.sockets {
-                    if candidate.local_addr()?.is_ipv4() && socket.replace(candidate).is_some() {
-                        return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"));
-                    }
-                }
-                let socket = socket.ok_or(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))?;
-                permit.check_mapping_fixture(socket)?;
+                let (socket, _) = self.port_mapping_candidate(_source_socket)?;
+                permit.check_mapping_fixture(&self.sockets[socket])?;
             }
         }
         if !self.require_hop_auth {
@@ -1198,36 +1219,49 @@ impl Node {
         })
     }
 
-    /// The one actual IPv4 socket this mapping belongs to. Two IPv4 sockets are ambiguous, so the
-    /// port is refused instead of guessed, and the address must be the binding's own egress.
-    fn port_mapping_socket(&self, binding: &GatewayBinding) -> Result<(usize, SocketAddrV4)> {
+    /// The selected socket's address must be the binding's own egress.
+    fn port_mapping_socket(
+        &self,
+        binding: &GatewayBinding,
+        source_socket: Option<usize>,
+    ) -> Result<(usize, SocketAddrV4)> {
         if binding.local_addr.is_unspecified() || binding.interface.is_empty() {
             return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
         }
-        let (index, local) = self.port_mapping_candidate()?;
+        let (index, local) = self.port_mapping_candidate(source_socket)?;
         if *local.ip() != binding.local_addr {
             return Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"));
         }
         Ok((index, local))
     }
 
-    /// The one IPv4 socket this mapping could belong to, before any gateway is named.
-    fn port_mapping_candidate(&self) -> Result<(usize, SocketAddrV4)> {
-        let mut candidates = Vec::new();
-        for (index, socket) in self.sockets.iter().enumerate() {
-            let local = match socket.local_addr()? {
-                SocketAddr::V4(local) => local,
-                SocketAddr::V6(_) => continue,
+    /// Select an actual, concrete IPv4 socket, never a wildcard or an unbound FD.
+    fn port_mapping_candidate(
+        &self,
+        source_socket: Option<usize>,
+    ) -> Result<(usize, SocketAddrV4)> {
+        let eligible = |local: SocketAddrV4| local.port() != 0 && !local.ip().is_unspecified();
+        let bad_port = || Error::Invalid("PORT_MAPPING_BAD_PORT");
+        if let Some(index) = source_socket {
+            let bad_source = || Error::Invalid("PORT_MAPPING_SOURCE_SOCKET");
+            let socket = self.sockets.get(index).ok_or_else(bad_source)?;
+            let SocketAddr::V4(local) = socket.local_addr()? else {
+                return Err(bad_source());
             };
-            if local.port() == 0 || local.ip().is_unspecified() {
-                return Err(Error::Invalid("PORT_MAPPING_BAD_PORT"));
+            return eligible(local)
+                .then_some((index, local))
+                .ok_or_else(bad_port);
+        }
+        let mut found = None;
+        for (index, socket) in self.sockets.iter().enumerate() {
+            if let SocketAddr::V4(local) = socket.local_addr()?
+                && eligible(local)
+                && found.replace((index, local)).is_some()
+            {
+                return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"));
             }
-            candidates.push((index, local));
         }
-        match candidates.as_slice() {
-            [(index, local)] => Ok((*index, *local)),
-            _ => Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS")),
-        }
+        found.ok_or_else(bad_port)
     }
 }
 

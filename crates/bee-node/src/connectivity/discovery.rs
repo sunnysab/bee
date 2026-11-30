@@ -2693,9 +2693,9 @@ impl Node {
 
     /// Start the default-off worker on the caller's runtime handle.
     ///
-    /// Refused unless the Node is a real HopAuth member bound to exactly one IPv4 listener in an
-    /// explicit lab scope, and — when a management plane is present — its committed connectivity
-    /// policy allows lookups and the view is healthy. Name resolution, the record, the DHT actor
+    /// Refused unless the Node is a real HopAuth member with a selected IPv4 source and — when a
+    /// management plane is present — its committed connectivity policy allows lookups and the
+    /// view is healthy. Name resolution, the record, the DHT actor
     /// and every query stay on the blocking thread. Success means the worker was started, not that
     /// resolution or bootstrap succeeded; subsequent failures appear in diagnostics.
     ///
@@ -2735,7 +2735,7 @@ impl Node {
         if !self.require_hop_auth || self.tcp_only {
             return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
         }
-        let native = if let Some(permit) = &self.native {
+        let (local, native) = if let Some(permit) = &self.native {
             if permit.network_id() != trust.network
                 || permit.local_node_id() != self.id()
                 || !(permit.core().public_dht() || permit.core().isolated_dht_role())
@@ -2745,31 +2745,23 @@ impl Node {
                 return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
             }
             permit.check()?;
-            let mut found = None;
-            for socket in &self.sockets {
-                if socket.local_addr()?.is_ipv4() && found.replace(socket).is_some() {
-                    return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
-                }
-            }
-            let socket = found.ok_or(Error::Invalid("DISCOVERY_LOCAL_IPV4"))?;
-            let SocketAddr::V4(mesh) = crate::native::check_udp_socket(permit, socket)? else {
-                return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
-            };
+            let (local, source) = self.discovery_native_source(permit, config.source_socket)?;
             for target in &config.bootstrap {
                 permit.core().check_dht_endpoint(*target)?;
             }
-            let source = permit.core().dht_source_for_mesh(mesh)?;
             let now = self.native_member_now(0);
             let member = self.native_member_fence(now, 0)?;
-            Some(NativeContext {
-                permit: permit.clone(),
-                source,
-                member: Arc::new(Mutex::new(member)),
-            })
+            (
+                local,
+                Some(NativeContext {
+                    permit: permit.clone(),
+                    source,
+                    member: Arc::new(Mutex::new(member)),
+                }),
+            )
         } else {
-            None
+            (self.discovery_local_v4(config.source_socket)?, None)
         };
-        let local = self.discovery_local_v4(config.source_socket)?;
         config.validate(trust, self.id())?;
         let at = if native.is_some() {
             self.native_member_now(0)
@@ -3254,15 +3246,46 @@ impl Node {
         }
     }
 
+    /// Native discovery needs the exact socket, not just its IP, to check the owned FD and select
+    /// the separately registered DHT source. Only inspect other sockets when no index was named.
+    fn discovery_native_source(
+        &self,
+        permit: &crate::permit::HostPermit,
+        declared: Option<usize>,
+    ) -> Result<(Ipv4Addr, SocketAddrV4)> {
+        let socket = if let Some(index) = declared {
+            let socket = self
+                .sockets
+                .get(index)
+                .ok_or(Error::Invalid("DISCOVERY_SOURCE_SOCKET"))?;
+            if !socket.local_addr()?.is_ipv4() {
+                return Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET"));
+            }
+            socket
+        } else {
+            let mut found = None;
+            for socket in &self.sockets {
+                if socket.local_addr()?.is_ipv4() && found.replace(socket).is_some() {
+                    return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
+                }
+            }
+            found.ok_or(Error::Invalid("DISCOVERY_LOCAL_IPV4"))?
+        };
+        let SocketAddr::V4(mesh) = crate::native::check_udp_socket(permit, socket)? else {
+            return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
+        };
+        let source = permit.core().dht_source_for_mesh(mesh)?;
+        Ok((*mesh.ip(), source))
+    }
+
     /// The IPv4 address the DHT source binds on, honouring one declared socket index.
     fn discovery_local_v4(&self, declared: Option<usize>) -> Result<Ipv4Addr> {
         if let Some(index) = declared {
-            let address = self
-                .addresses()?
+            let socket = self
+                .sockets
                 .get(index)
-                .copied()
                 .ok_or(Error::Invalid("DISCOVERY_SOURCE_SOCKET"))?;
-            return match address {
+            return match socket.local_addr()? {
                 SocketAddr::V4(address) => Ok(*address.ip()),
                 SocketAddr::V6(_) => Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET")),
             };
@@ -3426,6 +3449,83 @@ mod wait_tests {
         ));
         assert_eq!(addresses.len(), MAX_BOOTSTRAP);
         Ok(())
+    }
+
+    #[test]
+    fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence() {
+        use crate::{native::socket_test, runtime::Io};
+        use bee_core::native::{Endpoint, Listener, Protocol};
+        use std::{net::UdpSocket, os::fd::AsRawFd};
+
+        let mut lab = crate::autonomy::tests::Lab::new(1);
+        let node = &mut lab.nodes[0];
+        for address in ["127.0.0.2:0", "[::1]:0"] {
+            let socket = UdpSocket::bind(address).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            node.sockets.push(Io::new(socket));
+        }
+        let mesh: [SocketAddrV4; 2] =
+            ["192.0.2.10:49000", "192.0.2.11:49000"].map(|a| a.parse().unwrap());
+        let dht = mesh.map(|a| SocketAddrV4::new(*a.ip(), 49001));
+        let entries = std::array::from_fn::<_, 2, _>(|i| {
+            (
+                socket_test::identity(node.sockets[i].as_raw_fd()),
+                SocketAddr::V4(mesh[i]),
+            )
+        });
+        crate::permit::tests::with_synthetic_native_spec(
+            node,
+            &[],
+            |spec| {
+                spec.public_dht = true;
+                spec.interfaces[0].addresses = mesh.map(|a| (*a.ip()).into()).to_vec();
+                let listener = spec.listeners.pop().unwrap();
+                for address in mesh.into_iter().chain(dht).map(SocketAddr::V4) {
+                    spec.listeners.push(Listener {
+                        address,
+                        ..listener.clone()
+                    });
+                    spec.allowed_endpoints.push(Endpoint {
+                        address,
+                        protocol: Protocol::Udp,
+                        host: spec.hosts[0].host,
+                    });
+                }
+            },
+            |node| {
+                socket_test::with_entries(entries, |_| {
+                    let permit = node.native.as_ref().unwrap();
+                    for index in 0..2 {
+                        let (local, source) =
+                            node.discovery_native_source(permit, Some(index)).unwrap();
+                        assert_eq!((local, source), (*mesh[index].ip(), dht[index]));
+                    }
+                    let config = |source_socket| Config {
+                        secret: PathBuf::from("unused"),
+                        seeds: Vec::new(),
+                        bootstrap: vec!["8.8.8.8:6881".parse().unwrap()],
+                        bootstrap_names: Vec::new(),
+                        source_socket,
+                        announce: false,
+                    };
+                    assert!(matches!(
+                        node.validate_discovery_start(config(Some(1)), &node.trust),
+                        Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+                    ));
+                    for invalid in [Some(2), Some(3)] {
+                        assert!(matches!(
+                            node.validate_discovery_start(config(invalid), &node.trust),
+                            Err(Error::Invalid("DISCOVERY_SOURCE_SOCKET"))
+                        ));
+                    }
+                    assert!(matches!(
+                        node.validate_discovery_start(config(None), &node.trust),
+                        Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"))
+                    ));
+                    assert!(permit.check().is_ok());
+                });
+            },
+        );
     }
 
     #[test]

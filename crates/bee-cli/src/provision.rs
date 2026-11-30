@@ -8,6 +8,7 @@
 //! `network-profile` writes the administrator document a device needs before `join`. It pins the
 //! signing identity itself as the Authority, derives the NetworkID from that public key, and
 //! refuses to publish anything the existing `onboarding::Profile` checks would reject.
+use crate::onboarding::{MAX_BIND, Profile, bind_addresses, resolve_bootstrap};
 use bee_core::{
     Error, Result,
     identity::{network_id, node_id},
@@ -306,7 +307,7 @@ struct NetworkProfile {
     authority: PathBuf,
     bootstrap_public: String,
     bootstrap_ticket: PathBuf,
-    bind: String,
+    bind: Vec<String>,
     endpoints: Vec<String>,
     dht_bootstrap: Vec<String>,
     alias: String,
@@ -330,7 +331,7 @@ fn usable_address(text: &str) -> bool {
 /// than rejecting a name the loader would accept. A name that does not resolve is still an
 /// invalid profile: the document has to name a peer this build can dial.
 fn usable_endpoint(text: &str) -> bool {
-    crate::onboarding::resolve_bootstrap(text)
+    resolve_bootstrap(text)
         .is_some_and(|addresses| addresses.iter().all(|address| is_unicast_target(*address)))
 }
 
@@ -349,7 +350,7 @@ fn network_profile_document(
             "public": request.bootstrap_public,
             "ticket_file": request.bootstrap_ticket.to_string_lossy(),
         },
-        "bind": [request.bind],
+        "bind": request.bind,
         "bootstrap_endpoints": request.endpoints,
     });
     if !request.dht_bootstrap.is_empty() {
@@ -381,8 +382,9 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// `network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind ADDR`
-/// `--endpoint HOST:PORT [--endpoint HOST:PORT] [--dht-bootstrap IP:PORT]… [--alias NAME] <output>`.
+/// `network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE`
+/// `--bind ADDR [--bind ADDR]… --endpoint HOST:PORT [--endpoint HOST:PORT]…`
+/// `[--dht-bootstrap IP:PORT]… [--alias NAME] <output>`.
 ///
 /// `--bind` is this device's own listening address, while `--endpoint` is the pinned bootstrap's
 /// address: they are different machines, so the two are never derived from one another. The
@@ -392,23 +394,23 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     let (authority, rest) = option(arguments, "--authority")?;
     let (bootstrap_public, rest) = option(rest, "--bootstrap-public")?;
     let (bootstrap_ticket, rest) = option(rest, "--bootstrap-ticket")?;
-    let (bind, rest) = option(rest, "--bind")?;
+    let (bind, rest) = repeated(rest, "--bind", MAX_BIND)?;
     let (endpoints, rest) = repeated(rest, "--endpoint", MAX_ENDPOINTS)?;
     let (dht_bootstrap, rest) = repeated(rest, "--dht-bootstrap", MAX_DHT_BOOTSTRAP)?;
     let (alias, rest) = optional_option(rest, "--alias")?;
     let [output] = rest else {
         return Err(bad_arguments());
     };
-    if endpoints.is_empty() {
-        // A profile pins exactly one bootstrap, so its address is never optional here.
+    if bind.is_empty() || endpoints.is_empty() {
+        // A profile needs at least one local bind and one pinned bootstrap endpoint.
         return Err(bad_arguments());
     }
     // `--bind` names a local tuple this host will own, so it has to be a literal address;
     // each `--endpoint` names the bootstrap and may be written `HOST:PORT`, exactly as the
     // `join` loader reads it back. A wildcard, group or zero-port address is refused before any
     // file is created.
-    if !usable_address(bind)
-        || !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
+    bind_addresses(bind.iter().copied(), false, "NETWORK_PROFILE_INVALID")?;
+    if !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
         || !dht_bootstrap.iter().all(|dht| usable_address(dht))
     {
         return Err(Error::Invalid("NETWORK_PROFILE_INVALID"));
@@ -417,7 +419,7 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
         authority: PathBuf::from(authority),
         bootstrap_public: bootstrap_public.to_owned(),
         bootstrap_ticket: PathBuf::from(bootstrap_ticket),
-        bind: bind.to_owned(),
+        bind: bind.into_iter().map(str::to_owned).collect(),
         endpoints: endpoints.iter().map(|value| (*value).to_owned()).collect(),
         dht_bootstrap: dht_bootstrap
             .iter()
@@ -436,8 +438,7 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     let document = network_profile_document(network, public, &request);
     let bytes = serde_json::to_vec(&document).map_err(|_| bad())?;
     // Review the exact bytes before anything is created: a rejected profile leaves no file behind.
-    crate::onboarding::Profile::parse(&bytes)
-        .map_err(|_| Error::Invalid("NETWORK_PROFILE_INVALID"))?;
+    Profile::parse(&bytes).map_err(|_| Error::Invalid("NETWORK_PROFILE_INVALID"))?;
     publish_network_profile(&request.output, &bytes)?;
     Ok(json!({
         "event": "network_profile_created",

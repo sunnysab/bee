@@ -28,7 +28,7 @@ const COMMANDS: &[CommandHelp] = &[
     ),
     (
         "join",
-        "bee join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR] \
+        "bee join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR [--bind ADDR]...] \
 [--announce] [--replace-config] <state-dir>",
         "Write the member configuration from a ticket and the trusted network profile",
     ),
@@ -122,10 +122,10 @@ exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete
     (
         "network-profile",
         "bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
---bind ADDR --endpoint HOST:PORT [--endpoint HOST:PORT]... [--dht-bootstrap IP:PORT]... \
-[--alias NAME] <output>",
-        "Write the trusted network profile a device needs before join (at most 4 --endpoint, 8 \
---dht-bootstrap)",
+--bind ADDR [--bind ADDR]... --endpoint HOST:PORT [--endpoint HOST:PORT]... \
+[--dht-bootstrap IP:PORT]... [--alias NAME] <output>",
+        "Write the trusted network profile a device needs before join (at most 4 --bind, \
+4 --endpoint, 8 --dht-bootstrap)",
     ),
     (
         "host-config",

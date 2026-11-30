@@ -14,7 +14,7 @@ use bee_core::{
     membership::Ticket,
     native::NativePermit,
     session::Mode,
-    topology::{Body, GraphSnapshot, Record, Topology},
+    topology::{Body, GraphSnapshot, MAX_HINTS, Record, Topology},
     transport::TransportKind,
 };
 use std::{
@@ -228,6 +228,38 @@ pub struct Resources {
     pub punch_peers: usize,
     pub punch_bytes_bound: usize,
 }
+fn endpoint_hint(address: SocketAddr, priority: u16) -> EndpointHint {
+    EndpointHint {
+        address,
+        transport: if address.is_ipv6() {
+            TransportKind::Udp6
+        } else {
+            TransportKind::Udp4
+        },
+        priority,
+    }
+}
+
+fn bound_endpoint_hints(addresses: impl IntoIterator<Item = SocketAddr>) -> Vec<EndpointHint> {
+    let mut endpoints = Vec::new();
+    for address in addresses.into_iter().filter(|a| !a.ip().is_unspecified()) {
+        if endpoints
+            .iter()
+            .any(|hint: &EndpointHint| hint.address == address)
+        {
+            continue;
+        }
+        let hint = endpoint_hint(address, 1);
+        if endpoints.len() < MAX_HINTS {
+            endpoints.push(hint);
+        } else if endpoints.iter().all(|old| old.transport != hint.transport) {
+            // Keep both families represented if a future bind limit exceeds MAX_HINTS.
+            endpoints[MAX_HINTS - 1] = hint;
+        }
+    }
+    endpoints
+}
+
 impl Node {
     fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
         #[cfg(feature = "connectivity-mapping")]
@@ -236,15 +268,9 @@ impl Node {
                 return None;
             }
             let observation = self.port_mapping_observation()?;
-            let locals: Vec<_> = self
-                .sockets
-                .iter()
-                .map(|s| s.local_addr())
-                .collect::<std::io::Result<_>>()
-                .ok()?;
+            let local = self.sockets.get(observation.socket)?.local_addr().ok()?;
             if observation.validation_deadline_ms <= now
-                || locals.get(observation.socket) != Some(&SocketAddr::V4(observation.local))
-                || locals.iter().filter(|a| a.is_ipv4()).count() != 1
+                || local != SocketAddr::V4(observation.local)
                 || *observation.local.ip() != observation.binding.local_addr
                 || observation.binding.interface.is_empty()
             {
@@ -334,46 +360,30 @@ impl Node {
     }
 
     fn local_node_endpoints(&mut self, now: u64) -> Result<Vec<EndpointHint>> {
-        let mut endpoints: Vec<_> = self
-            .addresses()?
-            .into_iter()
-            .take(2)
-            .filter(|a| !a.ip().is_unspecified())
-            .map(|address| EndpointHint {
-                address,
-                transport: if address.is_ipv6() {
-                    TransportKind::Udp6
-                } else {
-                    TransportKind::Udp4
-                },
-                priority: 1,
-            })
-            .collect();
-        let observed = self
+        let mut endpoints = bound_endpoint_hints(self.addresses()?);
+        let mut observed = self
             .stun_observations(now)
             .into_iter()
-            .find(|o| o.expires_at > now)
+            .filter(|o| o.expires_at > now)
             .map(|o| o.external_addr);
         let mapped = self
             .local_mapping_fingerprint(now)
             .map(|m| SocketAddr::V4(m.external));
-        // Observations are only signed hints, never local dial targets or reachability proofs.
-        for address in observed.into_iter().chain(mapped).chain(
-            self.bootstrap_observations(now)
-                .into_iter()
-                .map(|o| o.external_addr),
-        ) {
-            if endpoints.len() < 4 && !endpoints.iter().any(|h| h.address == address) {
-                endpoints.push(EndpointHint {
-                    address,
-                    transport: if address.is_ipv6() {
-                        TransportKind::Udp6
-                    } else {
-                        TransportKind::Udp4
-                    },
-                    // Prefer the observed mesh socket; a bind address can itself be behind NAT.
-                    priority: 0,
-                });
+        // Keep room for the mapping alongside STUN, then use any spare slots for more
+        // observations. These are signed hints, never dial targets or reachability proofs.
+        let reflected = self.bootstrap_observations(now);
+        for address in observed
+            .next()
+            .into_iter()
+            .chain(mapped)
+            .chain(observed)
+            .chain(reflected.into_iter().map(|o| o.external_addr))
+        {
+            if endpoints.len() == MAX_HINTS {
+                break;
+            }
+            if !endpoints.iter().any(|h| h.address == address) {
+                endpoints.push(endpoint_hint(address, 0));
             }
         }
         Ok(endpoints)
@@ -1514,6 +1524,109 @@ pub(crate) mod tests {
     use bee_core::{identity::Identity, membership::TicketClaims};
     use std::path::PathBuf;
     const WALL: u64 = 1000;
+    #[test]
+    fn publishes_three_and_four_bound_endpoints_in_bind_order() {
+        let binds = ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0", "[::1]:0"]
+            .map(|text| text.parse().unwrap());
+        for count in 3..=4 {
+            let mut lab =
+                Lab::with_bindings(1, true, Limits::default(), |_| binds[..count].to_vec());
+            let node = &mut lab.nodes[0];
+            let addresses = node.addresses().unwrap();
+            assert_eq!(addresses.len(), count);
+            for (bound, requested) in addresses.iter().zip(binds) {
+                assert_eq!(bound.ip(), requested.ip());
+                assert_ne!(bound.port(), 0);
+            }
+            node.autonomy_tick(WALL, 0).unwrap();
+            let record = node
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .node_record(&node.id(), WALL, 0)
+                .expect("signed local record");
+            let Body::Node { endpoints, .. } = &record.body else {
+                unreachable!()
+            };
+            assert_eq!(
+                *endpoints,
+                addresses
+                    .into_iter()
+                    .map(|address| endpoint_hint(address, 1))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn bind_rejects_duplicate_socket_addresses_before_opening_any() {
+        for text in ["127.0.0.1:0", "127.0.0.1:47817", "[::1]:47817"] {
+            let address = text.parse().unwrap();
+            let identity = Identity::generate().unwrap();
+            let mut trust = bee_core::identity::Trust::new([1; 32]);
+            trust.add(identity.public(), true, true);
+            assert!(matches!(
+                Node::bind(identity, trust, &[address; 2]),
+                Err(Error::Invalid("BAD_BIND_ADDRESSES"))
+            ));
+        }
+    }
+
+    #[test]
+    fn publishes_distinct_live_stun_observations_from_both_bound_sockets() {
+        use bee_wire::stun::binding_success;
+        let mut lab = Lab::with_bindings(1, true, Limits::default(), |_| {
+            ["127.0.0.1:0", "127.0.0.2:0"]
+                .map(|a| a.parse().unwrap())
+                .to_vec()
+        });
+        let node = &mut lab.nodes[0];
+        let bound = node.addresses().unwrap();
+        let mapped = ["192.0.2.1:40101", "192.0.2.2:40102"].map(|a| a.parse().unwrap());
+        let mut servers = Vec::new();
+        for (socket, external, now) in [(0, bound[0], 0), (0, mapped[0], 0), (1, mapped[1], 1)] {
+            let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            let tx = node.begin_stun(socket, address, now).unwrap();
+            node.stun_at(socket, address, &binding_success(&tx, external), now)
+                .unwrap()
+                .unwrap();
+            servers.push(server);
+        }
+        let expected: Vec<_> = bound
+            .iter()
+            .map(|&address| endpoint_hint(address, 1))
+            .chain(mapped.map(|address| endpoint_hint(address, 0)))
+            .collect();
+        assert_eq!(node.local_node_endpoints(1).unwrap(), expected);
+        let after_expiry = node.local_node_endpoints(30_000).unwrap();
+        assert_eq!(after_expiry.len(), 3);
+        assert_eq!(after_expiry[2].address, mapped[1]);
+        assert_eq!(node.local_node_endpoints(30_001).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bound_hints_skip_wildcards_and_duplicates_and_keep_both_families() {
+        let addresses = [
+            "0.0.0.0:1",
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+            "127.0.0.1:2",
+            "127.0.0.2:1",
+            "127.0.0.3:1",
+            "[::]:1",
+            "[::1]:1",
+        ]
+        .map(|text| text.parse().unwrap());
+        let hints = bound_endpoint_hints(addresses);
+        assert_eq!(
+            hints.iter().map(|hint| hint.address).collect::<Vec<_>>(),
+            [addresses[1], addresses[3], addresses[4], addresses[7]]
+        );
+    }
+
     pub(crate) struct Lab {
         pub(crate) nodes: Vec<Node>,
         pub(crate) root: Identity,
