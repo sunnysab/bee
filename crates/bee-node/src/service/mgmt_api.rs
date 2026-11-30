@@ -243,8 +243,8 @@ pub(super) struct Context<'a> {
     pub connectivity: &'a mut connectivity::Config,
     pub wall: u64,
     pub now: u64,
-    /// 当前 owner 运行表与本地入口事实：状态查询只读实际在跑的项，Exposure 启停从同一处
-    /// 借出运行表、退役队列和业务命名空间身份；不建立连接，也不新建通道。
+    /// 当前 owner 运行表与本地入口事实：状态查询只读实际在跑的项，代理与 Exposure 启停从同一
+    /// 处借出运行表、退役队列和业务命名空间身份；不建立连接，也不新建通道。
     pub running: runtime::Running<'a>,
 }
 
@@ -671,6 +671,8 @@ impl Dispatcher {
                     | "config.reload"
                     | "exposure.start"
                     | "exposure.stop"
+                    | "proxy.start"
+                    | "proxy.stop"
             );
         if keyed != idempotency_key.is_some() {
             let _ = reply.send(error(
@@ -972,6 +974,8 @@ impl Dispatcher {
                 // 授权范围与 plan 解析出的服务不一致都是冲突。
                 let err = if matches!(trail.method.as_str(), "exposure.lease" | "exposure.start") {
                     exposure_failure(err)
+                } else if matches!(trail.method.as_str(), "proxy.start") {
+                    proxy_failure(err)
                 } else if matches!(
                     trail.method.as_str(),
                     "services.definition_put"
@@ -1621,6 +1625,23 @@ impl Dispatcher {
                 context.running.stop_exposure(id);
                 Ok(json!({"exposure":hex(&id),"state":"stopped"}))
             }
+            // 本机代理启停只改运行表：监听地址与 backend 全由既有 plan 派生，不接受自报。
+            "proxy.start" => {
+                fields(&params, &["service", "ipv6"])?;
+                let service = key::<16>(&params, "service")?;
+                let family6 = params.get("ipv6").and_then(Value::as_bool).ok_or(BAD)?;
+                let listen = context
+                    .running
+                    .bind_proxy(node, service, family6, wall, now)?;
+                Ok(json!({"service":hex(&service),"listen":listen,"state":"started"}))
+            }
+            // 已授权但当前不在运行表时同样报告 `stopped`：不以未命中运行表拒绝。
+            "proxy.stop" => {
+                fields(&params, &["service"])?;
+                let service = key::<16>(&params, "service")?;
+                let _ = context.running.stop_proxy(service);
+                Ok(json!({"service":hex(&service),"state":"stopped"}))
+            }
             "services.list" | "services.candidates" => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
@@ -2046,6 +2067,27 @@ fn exposure_failure(err: Error) -> Error {
     }
 }
 
+/// 本机代理启动的已知拒绝：运行表容量（含退役队列已满）是终态资源拒绝；同一服务重复、VIP
+/// 冲突、地址派生冲突和监听已被占用都是冲突；ACL 拒绝与服务定义不可用与授权失败不区分，
+/// 一律 `PERMISSION_DENIED`，不泄露具体原因。均在同一个既有启动路径上拒绝，授权阶段不提前查
+/// 对象是否存在。`SERVICE_COMMIT_BUSY` 不在其中：启动 plan 可能已要求向其他节点建连，
+/// 保持当前终态策略。
+fn proxy_failure(err: Error) -> Error {
+    match err {
+        Error::Invalid("SERVICE_PROXY_CAPACITY") => Error::Invalid("RESOURCE_EXHAUSTED"),
+        Error::Invalid(
+            "SERVICE_PROXY_RESOURCE_OR_DUPLICATE"
+            | "VIP_CONFLICT"
+            | "SERVICE_PROXY_ADDRESS_CONFLICT",
+        ) => Error::Invalid("CONFLICT"),
+        Error::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            Error::Invalid("CONFLICT")
+        }
+        Error::Invalid("SERVICE_ACL_DENIED" | "SERVICE_DEFINITION_UNAVAILABLE") => DENIED,
+        other => other,
+    }
+}
+
 /// ExposureID 到服务资源的唯一映射：优先当前运行项，其次已验证的纯读租约索引。
 ///
 /// 运行项来自已经通过 `exposure_plan` 校验的 plan；未运行时只读接收或恢复时已验签的索引，
@@ -2174,6 +2216,8 @@ fn authorize(
             | "exposure.start"
             | "exposure.stop"
             | "proxy.status"
+            | "proxy.start"
+            | "proxy.stop"
             | "exposure.status"
             | "guest.status"
     );
@@ -2315,6 +2359,12 @@ fn authorize(
         // 两个只读运行状态：授权只看治理 `PUBLISH_SERVICES` 的精确服务范围，未知与无权一致。
         // 运行项本身不解宽任何权限，也不代表服务可连通。
         "proxy.status" => permits(PUBLISH_SERVICES, Scope::Resource(key(params, "service")?)),
+        // 本机代理启停：管理员在精确服务资源上持有 `PUBLISH_SERVICES` 即可。启动的本机成员
+        // 租约、治理 ACL、策略、监听地址和后端判定全留在既有 `service_proxy_plan` 路径，
+        // 授权不提前检查对象是否存在。
+        "proxy.start" | "proxy.stop" => {
+            permits(PUBLISH_SERVICES, Scope::Resource(key(params, "service")?))
+        }
         "exposure.status" => {
             let running = running.ok_or(DENIED)?;
             let id = key::<16>(params, "exposure")?;

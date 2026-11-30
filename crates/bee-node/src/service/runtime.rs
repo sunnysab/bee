@@ -16,6 +16,16 @@ const MAX_JSON: usize = 64 * 1024;
 fn bad() -> Error {
     Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND")
 }
+/// legacy `proxy` 命令原先把运行表容量与重复项共用一个拒绝文本。共享启动路径把两者拆开后，
+/// legacy 入口在这里还原原响应，触发条件与位置不变；typed 入口自己映射。
+fn legacy_proxy_error(error: Error) -> Error {
+    match error {
+        Error::Invalid("SERVICE_PROXY_CAPACITY") => {
+            Error::Invalid("SERVICE_PROXY_RESOURCE_OR_DUPLICATE")
+        }
+        other => other,
+    }
+}
 pub(super) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k).and_then(Value::as_str).ok_or_else(bad)
 }
@@ -309,7 +319,14 @@ struct ManagedProxy {
 }
 impl ManagedProxy {
     fn apply(&mut self, plan: super::proxy::Plan, deadline: Instant) {
-        let outcome = if plan.listen == self.plan.listen && plan.backends == self.plan.backends {
+        // 服务定义换虚拟端口后，plan 的监听地址也会变。运行表里的监听仍然绑在旧地址上，
+        // 不能把新地址当成已挂载且不存在的走私；旧真实监听留到管理员显式 stop/start 才换代。
+        // 不转发、不授权新后端，也不记录未绑定的地址。
+        if plan.listen != self.plan.listen {
+            self.proxy.disable();
+            return;
+        }
+        let outcome = if plan.backends == self.plan.backends {
             // The new plan is already authorized; a new allow head need not reset a pinned flow.
             self.proxy
                 .renew(deadline)
@@ -346,12 +363,14 @@ struct ManagedExposure {
 }
 
 /// 当前实际运行表与本地入口事实的借用：本地 admin 的状态查询直接读代理与 Exposure 表，
-/// Exposure 启停从同一处借出运行表、退役队列和业务命名空间身份。
+/// 代理与 Exposure 启停从同一处借出运行表、退役队列和业务命名空间身份。
 ///
 /// 视图只包含运行项自身的字段与计数，不建立连接、不探测后端，也不表示该服务可连通。
 /// `guest` 是本机 Guest Host 的只读引用：未配置访客入口时为 `None`，同样不触发任何转发。
+/// `pid` 与 `inode` 是本机业务命名空间身份，不能由请求自报；监听由宿主 guard 还是该命名空间
+/// 持有，与 Exposure 一样由 `node.host_guard` 判定。
 pub(super) struct Running<'a> {
-    proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
+    proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
     exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
     retiring: &'a mut RetiringProxies,
     guest: Option<&'a super::guest::member::Member>,
@@ -361,7 +380,7 @@ pub(super) struct Running<'a> {
 }
 impl<'a> Running<'a> {
     fn new(
-        proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
+        proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
         exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
         retiring: &'a mut RetiringProxies,
         guest: Option<&'a super::guest::member::Member>,
@@ -377,6 +396,79 @@ impl<'a> Running<'a> {
             pid,
             inode,
             daemon,
+        }
+    }
+
+    /// 把一个本机代理加入运行表：容量、重复项、监听冲突、plan、监听能力和授权失败退役全部
+    /// 沿用原有 legacy `proxy` 路径。监听地址与 backend 只由 `service_proxy_plan` 派生，
+    /// 请求自报的地址族之外没有可选输入。
+    pub(super) fn bind_proxy(
+        &mut self,
+        node: &mut Node,
+        service: [u8; 16],
+        family6: bool,
+        wall: u64,
+        now: u64,
+    ) -> Result<SocketAddr> {
+        if self.proxies.len() >= 16 || self.retiring.full() {
+            return Err(Error::Invalid("SERVICE_PROXY_CAPACITY"));
+        }
+        if self.proxies.contains_key(&service) {
+            return Err(Error::Invalid("SERVICE_PROXY_RESOURCE_OR_DUPLICATE"));
+        }
+        let plan = node.service_proxy_plan(service, family6, wall, now)?;
+        if self
+            .proxies
+            .values()
+            .any(|managed| managed.plan.listen == plan.listen)
+        {
+            return Err(Error::Invalid("VIP_CONFLICT"));
+        }
+        let listen = plan.listen;
+        let (pid, inode) = (self.pid, self.inode);
+        // 宿主入口在 `serve_config` 里先建立了 guard，之后不会再变；与 `exposure_proxy`
+        // 选同一个监听分支，不另带一份可以不同步的布尔值。
+        let proxy = if node.host_guard.is_some() {
+            super::tcp::Proxy::start(TcpListener::bind(listen)?, super::tcp::Limits::default())?
+        } else {
+            crate::tun::in_owned_namespace(pid, inode, move || {
+                let listener = TcpListener::bind(listen)?;
+                Ok(super::tcp::Proxy::start_owned(
+                    listener,
+                    super::tcp::Limits::default(),
+                    pid,
+                    inode,
+                )?)
+            })?
+        };
+        if !plan.backends.is_empty()
+            && let Err(error) = proxy.authorize(
+                plan.backends.clone(),
+                Instant::now() + Duration::from_secs(2),
+            )
+        {
+            self.retiring.retire(proxy, self.daemon);
+            return Err(error.into());
+        }
+        self.proxies.insert(
+            service,
+            ManagedProxy {
+                family6,
+                proxy,
+                plan,
+            },
+        );
+        Ok(listen)
+    }
+
+    /// 把一项移出代理运行表并交给既有退役队列；已经在表外时返回 `false`，不做任何事。
+    pub(super) fn stop_proxy(&mut self, service: [u8; 16]) -> bool {
+        match self.proxies.remove(&service) {
+            Some(removed) => {
+                self.retiring.retire(removed.proxy, self.daemon);
+                true
+            }
+            None => false,
         }
     }
 
@@ -1602,7 +1694,7 @@ async fn serve_config(
             bridge.pump(&mut node, wall, now)?;
             rpc.tick(&mut node, wall, now).await;
             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                running: Running::new(&proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
+                running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
                 *stop_reply = Some((reply, Some((id, journal, key))));
                 break;
@@ -1653,7 +1745,7 @@ async fn serve_config(
                         Err(response) => { let _ = reply.send(response); }
                         Ok(request) => {
                             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                                running: Running::new(&proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
+                                running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, &mut context) {
                                 *stop_reply = Some((reply, Some((id, journal, key))));
                                 stop = true;
@@ -1737,23 +1829,16 @@ async fn serve_config(
                     "proxy"=>{
                         keys(&v,&["op","service","ipv6"])?;
                         let service=decode::<16>(text(&v,"service")?)?;let family6=v.get("ipv6").and_then(Value::as_bool).ok_or_else(bad)?;
-                        if proxies.len()>=16 || retiring.full() || proxies.contains_key(&service){return Err(Error::Invalid("SERVICE_PROXY_RESOURCE_OR_DUPLICATE"));}
-                        let plan=node.service_proxy_plan(service,family6,wall,now)?;
-                        if proxies.values().any(|p|p.plan.listen==plan.listen){return Err(Error::Invalid("VIP_CONFLICT"));}
-                        let listen=plan.listen;
-                        let proxy=if host_mode {
-                            super::tcp::Proxy::start(TcpListener::bind(listen)?,super::tcp::Limits::default())?
-                        } else {
-                            crate::tun::in_owned_namespace(pid,inode,move || {
-                                let listener=TcpListener::bind(listen)?;
-                                Ok(super::tcp::Proxy::start_owned(listener,super::tcp::Limits::default(),pid,inode)?)
-                            })?
-                        };
-                        if !plan.backends.is_empty() && let Err(error)=proxy.authorize(plan.backends.clone(),Instant::now()+Duration::from_secs(2)){retiring.retire(proxy,daemon);return Err(error.into());}
-                        proxies.insert(service,ManagedProxy {family6,proxy,plan});
+                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
+                        let listen=running.bind_proxy(&mut node,service,family6,wall,now).map_err(legacy_proxy_error)?;
                         Ok(json!({"event":"proxy","listen":listen,"service":hex(&service)}))
                     }
-                    "stop_proxy"=>{keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;let removed=proxies.remove(&service).ok_or_else(bad)?;retiring.retire(removed.proxy,daemon);Ok(json!({"event":"proxy_stopped","service":hex(&service)}))}
+                    "stop_proxy"=>{
+                        keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
+                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
+                        if !running.stop_proxy(service){return Err(bad());}
+                        Ok(json!({"event":"proxy_stopped","service":hex(&service)}))
+                    }
                     "proxy_status"=>{
                         keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
                         let p=proxies.get(&service).ok_or_else(bad)?;let s=p.proxy.stats();
@@ -1770,7 +1855,7 @@ async fn serve_config(
                         keys(&v,&["op","exposure"])?;
                         if !exposure_enabled{return Err(Error::Invalid("EXPOSURE_DISABLED"));}
                         let id=decode::<16>(text(&v,"exposure")?)?;
-                        let mut running=Running::new(&proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
+                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
                         let listen=running.bind_exposure(&mut node,id,None,wall,now)?;
                         Ok(json!({"event":"exposed","exposure":hex(&id),"listen":listen}))
                     }

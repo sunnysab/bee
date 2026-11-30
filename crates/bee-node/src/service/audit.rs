@@ -103,6 +103,8 @@ pub(super) enum Method {
     ExposureStart,
     ExposureStop,
     ExposureLease,
+    ProxyStart,
+    ProxyStop,
 }
 
 impl Method {
@@ -124,6 +126,8 @@ impl Method {
             "exposure.start" => Self::ExposureStart,
             "exposure.stop" => Self::ExposureStop,
             "exposure.lease" => Self::ExposureLease,
+            "proxy.start" => Self::ProxyStart,
+            "proxy.stop" => Self::ProxyStop,
             _ => return None,
         })
     }
@@ -145,6 +149,8 @@ impl Method {
             Self::ExposureStart => "exposure.start",
             Self::ExposureStop => "exposure.stop",
             Self::ExposureLease => "exposure.lease",
+            Self::ProxyStart => "proxy.start",
+            Self::ProxyStop => "proxy.stop",
         }
     }
 }
