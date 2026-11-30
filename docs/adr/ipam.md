@@ -22,13 +22,13 @@ AddressClaim 是独立域分离签名资源对象，字段包括 ClaimID、Netwo
 
 节点按 PoolID 顺序发现本 Realm 已确认的 Member 池，只在当前成员允许 `data` 且持有覆盖该池的有效 `allocate_addresses` grant 时申请。同一 Realm 的 IPv4、IPv6 池分别申请；Guest 池和本节点已有静态保留的池不走普通动态申请。运行时默认启用自动申请，调用方可通过 `Node::set_auto_claim_policy` 为每个地址族设置本地偏好或关闭自动申请。关闭不提前释放现有租约，偏好变更在后续申请或续租时生效。
 
-`preferred_ip` 只影响本地候选选择，不加入 `M8A1`，也不赋予额外权限或裁决优先级。偏好应用于包含该地址的已授权池；若该地址族还没有已授权池，则等待授权。已指定池的偏好若不在池内、地址族不匹配，或属于网络、广播等不可用端点，则返回 `MANAGEMENT_OUT_OF_POOL`。未占用的初始偏好仍需经过 `TENTATIVE` 观察。若偏好已被本地视图中的其他声明占用，或分区合并后本节点输掉该地址，普通模式改用避开已知占用的确定性候选；严格模式拒绝替代地址并返回 `MANAGEMENT_PREFERRED_IP_CONFLICT`，不影响其它池的租约更新。
+`preferred_ip` 只影响本地候选选择，不加入 `M8A1`，也不赋予额外权限或裁决优先级。偏好应用于包含该地址的已授权池；若该地址族还没有已授权池，则等待授权。已指定池的偏好若不在池内、地址族不匹配，或属于网络、广播等不可用端点，则返回 `MANAGEMENT_OUT_OF_POOL`。未占用的初始偏好仍需经过 `TENTATIVE` 观察。若偏好已被本地视图中的其他声明占用，或分区合并后本节点输掉该地址，普通模式先保留仍无冲突的当前最高世代 live 地址并原位续租，没有这样的地址才改用避开已知占用的确定性候选，保留与候选都不可得时返回 `MANAGEMENT_ATTEMPTS`；严格模式拒绝替代地址并返回 `MANAGEMENT_PREFERRED_IP_CONFLICT`，不影响其它池的租约更新。
 
-首选地址空闲且 `attempt` 未满时，按当前最高世代声明的状态和地址（live 即 `PROPOSED`、`TENTATIVE`、`ACTIVE`、`CONFLICT`）决定计数：没有 live 声明就直接采用首选地址，`attempt` 不变，首次选择即取 0；现有 live 声明就在该地址上则原位续租，同样不变；现有 live 声明在别的地址上则采用首选地址并加一。这一步只看该 `(node, pool, family)` 键最高世代的那条记录，更早世代的 `ACTIVE` 记录不参与判断。上一条记录处于 `EXPIRED`、`RELEASED` 或 `UNASSIGNED` 时同样视为没有 live 声明，再选首选地址不加一；`RENUMBERING` 不是 live 记录，但再选首选地址仍加一，避免借撤回绕过上限。最高世代记录处于 `EXPIRED` 或 `RELEASED` 时，更早世代的 `ACTIVE` 仍可能留在发布的地址视图里，但候选选择不把它当作续租或保留的依据。确定性候选每选一次加一，因此没有 live 声明、也没有可用首选地址的首次选择是第 1 次。`attempt` 只在本节点提出申请时变化，远端冲突与撤销不改变它，计数持久保存在既有 floor 中且只增不减，上限 16。
+首选地址空闲且 `attempt` 未满时，按当前最高世代声明的状态和地址（live 即 `PROPOSED`、`TENTATIVE`、`ACTIVE`、`CONFLICT`）决定计数：没有 live 声明就直接采用首选地址，`attempt` 不变，首次选择即取 0；现有 live 声明就在该地址上则原位续租，同样不变；现有 live 声明在别的地址上则采用首选地址并加一。这一步只看该 `(node, pool, family)` 键最高世代的那条记录，更早世代的 `ACTIVE` 记录不参与判断。上一条记录处于 `EXPIRED`、`RELEASED` 或 `UNASSIGNED` 时同样视为没有 live 声明，再选首选地址不加一；`RENUMBERING` 不是 live 记录，但再选首选地址仍加一，避免借撤回绕过上限。最高世代记录处于 `EXPIRED` 或 `RELEASED` 时，更早世代的 `ACTIVE` 仍可能留在发布的地址视图里，但候选选择不把它当作续租或保留的依据。确定性候选每选一次加一，因此没有 live 声明、也没有可用首选地址的首次选择是第 1 次。`attempt` 只在本节点提出申请时变化，远端冲突与撤销不改变它，修改 `preferred_ip` 也不重置计数，计数持久保存在既有 floor 中且只增不减，上限 16。
 
 预算用尽（`attempt` 已达 16）后的实际结果：
 
-- 首选地址被其它 live 声明或静态保留占用：严格模式返回 `MANAGEMENT_PREFERRED_IP_CONFLICT`，这一判断先于预算判断；普通模式在预算未用时改走确定性候选并加一，预算用尽时候选无法再递增，返回 `MANAGEMENT_ATTEMPTS`。
+- 首选地址被其它 live 声明或静态保留占用：严格模式返回 `MANAGEMENT_PREFERRED_IP_CONFLICT`，这一判断先于预算判断；普通模式先保留仍无冲突的当前最高世代 live 地址并原位续租，不加一，没有这样的地址才改走确定性候选并加一，保留与候选都不可得时返回 `MANAGEMENT_ATTEMPTS`。
 - 首选地址空闲且就是现有 live 地址：两种模式都原位续租，不加一、不报错。
 - 首选地址空闲但需要迁移：严格模式返回 `MANAGEMENT_ATTEMPTS`；普通模式改走保留分支，只有现有 live 地址未被占用时才保留并原位续租，否则返回 `MANAGEMENT_ATTEMPTS`。
 - `attempt` 从 15 增到 16 的候选仍可进入观察，已达 16 后不再接受需要计费的新候选。
