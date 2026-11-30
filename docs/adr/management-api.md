@@ -9,7 +9,7 @@
 ### 现状与缺口
 
 * `member.sock` 是同 euid 的 0600 Unix socket，一连接一条 JSON 行，8 并发、输入 64 KiB、输出 256 KiB、5 秒期限。`service/runtime.rs` 的 29 个操作是 `status`, `statistics`, `config_submit`, `config_status`, `stun`, `stun_status`, `disconnect`, `definition`, `instance`, `policy`, `candidates`, `proxy`, `stop_proxy`, `proxy_status`, `guest_resource`, `guest_grant`, `guest_bundle`, `guest_status`, `exposure_lease`, `withdraw`, `revoke`, `expose`, `exposure_status`, `stop_exposure`, `stop`, `bench_start`, `bench_status`, `dht_secret_rotate`, `dht_seeds_refresh`。它不是独立管理员认证或远程管理边界；同 UID 恶意进程不在其隔离范围。
-* `management::Plane` 支持有界提案队列、根确认链、持久化先于发布和反熵；`submit_config` 成功只意味着排队，不是提交。`management::State` 有 11 种 Action、7 个稳定能力位，`M8O1`/`M8C1` 是固定二进制签名对象；tag 11 由连通性契约补充，早期编码 ADR 的动作表只列 1–10。
+* `management::Plane` 支持有界提案队列、根确认链、持久化先于发布和反熵；`submit_config` 成功只意味着排队，不是提交。`management::State` 有 13 种 Action、7 个稳定能力位，`M8O1`/`M8C1` 是固定二进制签名对象；tag 11 由连通性契约补充，tag 12/13 定义包过滤规则。
 * `config_submit` 和 `definition`、`instance`、`policy`、`guest_grant`、`exposure_lease` 依赖原始 hex；没有完整 typed 管理界面。成员 TOML 配置（`member.toml`）主要在启动时读取并校验，无通用安全热重载；现有状态/统计有截断而不是稳定分页。没有持久审计日志、订阅事件流、通用远程控制面或等待本地提交的 read-your-writes 原语。断线后结果可能未知；管理员既非一定是成员，也不应被同 UID 自动提升为治理根。
 * 当前成员配置（`member_config.rs`）已采用受保护的 TOML（`member.toml`，通过 `toml_edit` 解析与带中文注释渲染，不再接受 JSON 配置文件）。本设计要求管理 API 的配置读写与增量变更保持 TOML 注释往返和既有安全校验；现有本地命令与 `member.sock` 兼容保留，迁移不允许扩大其权限。
 
@@ -42,6 +42,7 @@
 |---|---|
 | 成员、票据、rejoin | `MANAGE_MEMBERS`, N；Authority 私钥及票据签发是独立信任角色，不由能力自动取得 |
 | ACL、GuestPolicy | `MANAGE_ACL`, R(目标 resource)；规则替换同时覆盖旧和新 resource，删除从已提交规则取范围 |
+| 包过滤 ACL | `MANAGE_ACL`, N；CIDR、节点和通配符规则可以影响整个网络 |
 | 池 / 地址保留或释放 | `MANAGE_IP_POOLS`, R(pool) / `ALLOCATE_ADDRESSES`, R(pool)；释放从已提交 claim 取池 |
 | 连通性 | `MANAGE_PEERING`, R(node_resource(node))；本地配置替换涉及全局策略时 N |
 | 授权委派/撤销 | `DELEGATE_ADMIN`, 目标 scope；子 mask、期限、scope、深度和祖先约束仍由 State 校验 |
@@ -71,6 +72,10 @@ API v1 对象使用封闭字段、明确类型：ID 用定长小写 hex（32B ID
 | `release_address` | `claim` |
 | `set_guest_policy` | `resource,enabled,max_lease_secs` |
 | `set_connectivity_policy` | `node,mapping_allow,dht_allow`；后者 `off|lookup|announce` |
+| `put_packet_acl_rule` | `rule,priority,src,dst,proto,src_port_start,src_port_end,dst_port_start,dst_port_end,effect,valid_until`；地址支持 Any、Node、规范 CIDR；协议支持 Any、TCP、UDP、ICMP、ICMPv6、Other |
+| `remove_packet_acl_rule` | `rule,expected`；expected 为当前版本且也是 parent |
+
+包规则在受管状态中随已签快照和反熵同步；节点本地规则另外收紧 TX/RX，不能覆盖受管 Deny 或既有节点/服务 ACL。匹配按 priority 升序，同优先级 Deny 胜出，无匹配默认不添加限制。本地规则由调用者负责按期限更新。畸形包和 IP 分片在启用包规则时拒绝。
 
 创建流程：客户端先请求 `management.prepare_op`，提供完整 claims、author_public、action；服务端验证和编码**不含 signature** 的规范记录并返回签名输入（base64，明确包含 `mesh-config-op-v1\0` 域）和短期 prepare token。客户端用自己的 Ed25519 私钥签名，`management.submit_op` 带原 DTO、signature 和 token；服务端重新编码并比对 token 中的摘要、网络、principal 和期限，验证签名、`principal_id(author_public)` 等于认证调用者，重新检查权限/状态，才提交原有 Plane。客户端也可离线按同一 codec 构造 signed DTO，token 可省略；不能由服务端替换 author 或暗用 root key。客户端必须持久且独占分配每作者 `author_seq`，不可多设备复用；prepare 不分配或消耗序号。准备结果不是预留，竞争后可能拒绝。唯一根签发者按既有规则准备和持久化 Commit，不暴露根私钥或远程根签名接口。
 
@@ -217,7 +222,7 @@ Phase 2 审计是**本节点**独立受保护的 append-only 有界日志；记�
 
 ## 实施阶段与验收
 
-1. **Phase 1：本地认证、typed API、热重载 hooks。** 独立 socket、绑定/PoP、per-op RBAC、typed M8/M6 编解码、bounded request journal、`wait_commit`、配置 validate/reload 和明确的 local-only 操作。验收：不同 UID/错误密钥/越权 scope/被撤销与隔离主体均拒绝；root 和委派 proof 边界正确；11 动作与 M6 DTO 对既有黄金字节、签名域和负例一致；只排队不报告 committed，根离线超时、持久失败、路由未物化均正确；断线/崩溃恢复和同 key 冲突无重复执行；热重载 CAS、不可变字段、撤销优先、文件故障及重启恢复均经故障注入；现有 TOML 注释往返、`member.toml` 安全校验与既有 `member.sock` 操作不破坏。不可安全支持的热重载字段必须明确返回 `RESTART_REQUIRED`，不是无声忽略。
+1. **Phase 1：本地认证、typed API、热重载 hooks。** 独立 socket、绑定/PoP、per-op RBAC、typed M8/M6 编解码、bounded request journal、`wait_commit`、配置 validate/reload 和明确的 local-only 操作。验收：不同 UID/错误密钥/越权 scope/被撤销与隔离主体均拒绝；root 和委派 proof 边界正确；13 动作与 M6 DTO 对既有黄金字节、签名域和负例一致；只排队不报告 committed，根离线超时、持久失败、路由未物化均正确；断线/崩溃恢复和同 key 冲突无重复执行；热重载 CAS、不可变字段、撤销优先、文件故障及重启恢复均经故障注入；现有 TOML 注释往返、`member.toml` 安全校验与既有 `member.sock` 操作不破坏。不可安全支持的热重载字段必须明确返回 `RESTART_REQUIRED`，不是无声忽略。
 2. **Phase 2：审计、事件、分页。** 验收：每个成功副作用前 durable intent、结果关联；磁盘满/损坏 fail closed，安全停止例外有缺口告警；导出/轮转/重启缺口可检测；拒绝、未知结果可区分且日志不含敏感数据；快照过期、越权游标、变更中分页、慢订阅、环溢出及订阅屏障均有有界真实测试；telemetry label 基数仍固定。
 3. **Phase 3：可选远程 mTLS 或单独评审的 mesh 网关。** 验收：默认关闭，证书/密钥轮换和撤销、身份映射、跨网络重放、错误 principal、隔离服务端口及机密性端到端测试通过；local-only 方法不可通过任何转发路径触达；遥测聚合报告落后/不可达/冲突，不把远端 ACK 视为本地提交；Mesh wire、预算与 raw TCP 既有向量不变。mesh 网关如需要新 wire，先有单独 ADR、兼容设计和安全审查，不因本 ADR 默认批准。
 

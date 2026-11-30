@@ -202,7 +202,7 @@ impl Gauge {
     }
 }
 
-/// Exactly eight drop classes. `classify` maps a stable error code to one of them; the code
+/// Closed drop classes. `classify` maps a stable error code to one of them; the code
 /// itself is never emitted, so an attacker-controlled string cannot create a label.
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,10 +215,11 @@ pub enum DropReason {
     Expired,
     Transport,
     Other,
+    PacketAclDenied,
 }
 
 impl DropReason {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Malformed,
         Self::Unauthorized,
         Self::Replay,
@@ -227,6 +228,7 @@ impl DropReason {
         Self::Expired,
         Self::Transport,
         Self::Other,
+        Self::PacketAclDenied,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -252,6 +254,7 @@ impl DropReason {
                 Self::Malformed
             }
             "IO_ERROR" | "UNEXPECTED_TCP_CARRIER" => Self::Transport,
+            "PACKET_ACL_DENIED" => Self::PacketAclDenied,
             "MANAGEMENT_QUEUED_ACCESS_REJECTED" => Self::Unauthorized,
             _ if code.starts_with("REPLAY") => Self::Replay,
             _ if ["COOKIE", "UNAUTHORIZED", "FORBIDDEN"]
@@ -281,6 +284,7 @@ impl DropReason {
             Self::Expired => "expired",
             Self::Transport => "transport",
             Self::Other => "other",
+            Self::PacketAclDenied => "packet_acl_denied",
         }
     }
 }

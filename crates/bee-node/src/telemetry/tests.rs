@@ -184,6 +184,7 @@ fn drop_classes_are_fixed_and_unknown_reasons_are_other() {
         "CAPACITY_LIMIT",
         "EXPIRED",
         "NO_VALIDATED_TRANSPORT",
+        "PACKET_ACL_DENIED",
     ] {
         registry.record_drop(code);
     }
@@ -201,7 +202,8 @@ fn drop_classes_are_fixed_and_unknown_reasons_are_other() {
     assert_eq!(snapshot.drops[DropReason::Expired as usize], 1);
     assert_eq!(snapshot.drops[DropReason::Transport as usize], 1);
     assert_eq!(snapshot.drops[DropReason::Other as usize], 3);
-    assert_eq!(snapshot.drops.iter().sum::<u64>(), 10);
+    assert_eq!(snapshot.drops[DropReason::PacketAclDenied as usize], 1);
+    assert_eq!(snapshot.drops.iter().sum::<u64>(), 11);
     assert_eq!(snapshot.counters[Counter::HopAuthFailures as usize], 1);
     assert_eq!(snapshot.counters[Counter::ReplayRejects as usize], 1);
 

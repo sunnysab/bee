@@ -79,6 +79,8 @@ mod native;
 mod neighbor_tests;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
+#[cfg(test)]
+mod packet_acl_tests;
 #[cfg(target_os = "linux")]
 pub mod permit;
 #[cfg(target_os = "linux")]
@@ -519,6 +521,7 @@ pub struct Node {
     ))]
     native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
     management_view: Option<ManagementView>,
+    local_packet_acl: Vec<bee_core::management::PacketFilterRule>,
     management_failed: bool,
     #[cfg(target_os = "linux")]
     management_plane: Option<management::Plane>,
@@ -775,6 +778,7 @@ impl Node {
             ))]
             native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
             management_view: None,
+            local_packet_acl: Vec::new(),
             management_failed: false,
             #[cfg(target_os = "linux")]
             management_plane: None,
@@ -3335,6 +3339,44 @@ impl Node {
         Ok(())
     }
 
+    /// Replace the local packet policy. Local rules can only restrict access.
+    /// Callers retain responsibility for updating local rules when their validity changes.
+    pub fn set_local_packet_acl(&mut self, rules: Vec<bee_core::management::PacketFilterRule>) {
+        self.local_packet_acl = rules;
+    }
+
+    fn check_packet_acl(
+        &self,
+        peer: NodeId,
+        outgoing: bool,
+        packet: &[u8],
+        now: Option<u64>,
+    ) -> Result<()> {
+        use bee_core::management::{Access, evaluate_packet_rules};
+        let (src, dst) = if outgoing {
+            (self.id(), peer)
+        } else {
+            (peer, self.id())
+        };
+        if !self.local_packet_acl.is_empty()
+            && evaluate_packet_rules(&self.local_packet_acl, src, dst, packet) == Access::Deny
+        {
+            return Err(Error::Invalid("PACKET_ACL_DENIED"));
+        }
+        if let Some(view) = &self.management_view {
+            if !view.active() {
+                return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            }
+            let wall = view.wall_at(now);
+            if view.state.has_active_packet_rules(wall)
+                && view.state.packet_acl(src, dst, packet, wall) == Access::Deny
+            {
+                return Err(Error::Invalid("PACKET_ACL_DENIED"));
+            }
+        }
+        Ok(())
+    }
+
     fn management_relay_allowed(&self, now: u64) -> bool {
         self.management_view.as_ref().is_none_or(|view| {
             view.active()
@@ -3371,6 +3413,12 @@ impl Node {
         let route = self.paths.route(path, now / 1000)?;
         self.check_management_access(route.peer, true, Some(now))?;
         self.check_management_packet(route.peer, true, packet, Some(now))?;
+        if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
+            if matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                self.record_drop(Error::Invalid("PACKET_ACL_DENIED"));
+            }
+            return Err(error);
+        }
         if self.management_view.is_some() {
             self.check_management_hops(
                 self.paths
@@ -3450,14 +3498,20 @@ impl Node {
                     .and_then(|()| {
                         node.check_management_packet(packet.peer, false, &packet.packet, None)
                     })
-                    .is_ok()
+                    .is_err()
                 {
-                    node.telemetry.delivered(packet.packet.len());
-                    return Ok(Some(packet));
+                    node.stats.dropped += 1;
+                    node.telemetry
+                        .record_drop("MANAGEMENT_QUEUED_ACCESS_REJECTED");
+                    continue;
                 }
-                node.stats.dropped += 1;
-                node.telemetry
-                    .record_drop("MANAGEMENT_QUEUED_ACCESS_REJECTED");
+                if let Err(error) = node.check_packet_acl(packet.peer, false, &packet.packet, None)
+                {
+                    node.record_drop(error);
+                    continue;
+                }
+                node.telemetry.delivered(packet.packet.len());
+                return Ok(Some(packet));
             }
             Ok(None)
         })
