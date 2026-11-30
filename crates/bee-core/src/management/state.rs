@@ -37,6 +37,13 @@ struct RuleEntry {
 }
 
 #[derive(Clone)]
+struct PacketRuleEntry {
+    rule: PutPacketAclRule,
+    op: OpId,
+    deleted: Option<OpId>,
+}
+
+#[derive(Clone)]
 struct PoolEntry {
     pool: SetIpPool,
     op: OpId,
@@ -81,6 +88,7 @@ pub struct State {
     revocations: BTreeMap<OpId, OpId>,
     members: BTreeMap<NodeId, MemberEntry>,
     rules: BTreeMap<RuleId, RuleEntry>,
+    packet_rules: BTreeMap<RuleId, PacketRuleEntry>,
     pools: BTreeMap<PoolId, PoolEntry>,
     claims: BTreeMap<ClaimId, ClaimEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
@@ -116,6 +124,7 @@ impl State {
             revocations: BTreeMap::new(),
             members: BTreeMap::new(),
             rules: BTreeMap::new(),
+            packet_rules: BTreeMap::new(),
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
             guests: BTreeMap::new(),
@@ -457,6 +466,38 @@ impl State {
             .collect()
     }
 
+    pub fn has_active_packet_rules(&self, at: u64) -> bool {
+        self.packet_rules
+            .values()
+            .any(|entry| entry.deleted.is_none() && at < entry.rule.valid_until)
+    }
+
+    /// Evaluate currently valid packet rules; an unavailable state denies.
+    pub fn packet_acl(&self, src: NodeId, dst: NodeId, packet: &[u8], at: u64) -> Access {
+        if self.unavailable {
+            return Access::Deny;
+        }
+        let rules: Vec<_> = self
+            .packet_rules
+            .values()
+            .filter(|entry| entry.deleted.is_none() && at < entry.rule.valid_until)
+            .map(|entry| entry.rule.clone())
+            .collect();
+        evaluate_packet_rules(&rules, src, dst, packet)
+    }
+
+    /// Current packet rule and its version, including expired rules.
+    pub fn packet_rule(&self, id: &RuleId) -> Option<(PacketFilterRule, OpId)> {
+        if self.unavailable {
+            return None;
+        }
+        let entry = self.packet_rules.get(id)?;
+        entry
+            .deleted
+            .is_none()
+            .then(|| (entry.rule.clone(), entry.op))
+    }
+
     pub fn pool(&self, pool: &PoolId) -> Option<PoolView> {
         if self.unavailable {
             return None;
@@ -733,6 +774,34 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
+            Action::PutPacketAclRule(rule) => {
+                require(mask, MANAGE_ACL)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+                if rule.valid_until != PERMANENT && rule.valid_until <= at {
+                    return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
+                }
+            }
+            Action::RemovePacketAclRule(remove) => {
+                let current = self
+                    .packet_rules
+                    .get(&remove.rule)
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_RULE"))?;
+                if current.deleted.is_some() {
+                    return Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"));
+                }
+                if current.op != remove.expected {
+                    return Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"));
+                }
+                if !op.claims.parents.contains(&remove.expected) {
+                    return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
+                }
+                require(mask, MANAGE_ACL)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+            }
             Action::SetIpPool(pool) => {
                 require(mask, MANAGE_IP_POOLS)?;
                 if !covers(scope, Scope::Resource(pool.pool)) {
@@ -825,6 +894,11 @@ impl State {
                 MAX_RULES,
                 self.rules.contains_key(&rule.rule),
             ),
+            Action::PutPacketAclRule(rule) => (
+                self.packet_rules.len(),
+                MAX_PACKET_RULES,
+                self.packet_rules.contains_key(&rule.rule),
+            ),
             Action::SetIpPool(pool) => (
                 self.pools.len(),
                 MAX_POOLS,
@@ -845,9 +919,10 @@ impl State {
                 MAX_CONNECTIVITY_POLICIES,
                 self.connectivity.contains_key(&policy.node),
             ),
-            Action::RemoveMember(_) | Action::RemoveAclRule(_) | Action::ReleaseAddress(_) => {
-                (0, usize::MAX, true)
-            }
+            Action::RemoveMember(_)
+            | Action::RemoveAclRule(_)
+            | Action::RemovePacketAclRule(_)
+            | Action::ReleaseAddress(_) => (0, usize::MAX, true),
         };
         if !present && len >= limit {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
@@ -901,6 +976,21 @@ impl State {
             }
             Action::RemoveAclRule(remove) => {
                 if let Some(entry) = self.rules.get_mut(&remove.rule) {
+                    entry.deleted = Some(id);
+                }
+            }
+            Action::PutPacketAclRule(rule) => {
+                self.packet_rules.insert(
+                    rule.rule,
+                    PacketRuleEntry {
+                        rule: rule.clone(),
+                        op: id,
+                        deleted: None,
+                    },
+                );
+            }
+            Action::RemovePacketAclRule(remove) => {
+                if let Some(entry) = self.packet_rules.get_mut(&remove.rule) {
                     entry.deleted = Some(id);
                 }
             }

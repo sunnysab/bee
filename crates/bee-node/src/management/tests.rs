@@ -837,6 +837,84 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         }
     }
 
+    // The sender remains on its previous view while the receiver installs the new policy.
+    lab.nodes[1].set_statistics_enabled(true);
+    lab.nodes[2].set_statistics_enabled(true);
+    let deny = {
+        use bee_core::management::{PacketAddrMatch, PacketFilterRule, PacketProto};
+        let root = lab.nodes[0]
+            .management_plane
+            .as_ref()
+            .unwrap()
+            .signer
+            .as_ref()
+            .unwrap();
+        op(
+            root,
+            12,
+            Action::PutPacketAclRule(PacketFilterRule {
+                rule: [99; 16],
+                priority: 1,
+                src: PacketAddrMatch::Node(ids[1]),
+                dst: PacketAddrMatch::Node(ids[2]),
+                proto: PacketProto::Udp,
+                src_port_start: 0,
+                src_port_end: 0,
+                dst_port_start: 10001,
+                dst_port_end: 10001,
+                effect: Effect::Deny,
+                valid_until: PERMANENT,
+            }),
+            vec![],
+        )
+    };
+    let deny_id = deny.id().unwrap();
+    now = submit_propagate_observe(&mut lab, started, &[0, 2], now, [deny], 9, |_| true);
+    lab.nodes[1]
+        .send_packet(path, &bytes, 8, Some(false), now)
+        .unwrap();
+    now = pump_until(&mut lab, started, &[0, 2], |lab, _| {
+        !lab.nodes[2].inbox.is_empty()
+    });
+    let bucket = crate::telemetry::DropReason::PacketAclDenied as usize;
+    let before = lab.nodes[2].statistics_snapshot(WALL, now).drops[bucket];
+    assert!(lab.nodes[2].receive_ip().is_none());
+    assert_eq!(
+        lab.nodes[2].statistics_snapshot(WALL, now).drops[bucket],
+        before + 1
+    );
+    now = pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes[1].management_ready() && lab.nodes[1].management_state().unwrap().head().0 == 9
+    });
+    let before = lab.nodes[1].statistics_snapshot(WALL, now).drops[bucket];
+    assert!(matches!(
+        lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
+        Err(Error::Invalid("PACKET_ACL_DENIED"))
+    ));
+    assert_eq!(
+        lab.nodes[1].statistics_snapshot(WALL, now).drops[bucket],
+        before + 1
+    );
+    let remove = {
+        let root = lab.nodes[0]
+            .management_plane
+            .as_ref()
+            .unwrap()
+            .signer
+            .as_ref()
+            .unwrap();
+        op(
+            root,
+            13,
+            Action::RemovePacketAclRule(bee_core::management::RemovePacketAclRule {
+                rule: [99; 16],
+                expected: deny_id,
+            }),
+            vec![deny_id],
+        )
+    };
+    submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [remove], 10, |_| true);
+
     let old_packet = bytes.clone();
     let renumber = {
         let root = lab.nodes[0]
@@ -863,7 +941,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         )
     };
     let at = 1500 + started.elapsed().as_millis() as u64;
-    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], at, [renumber], 9, |lab| {
+    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], at, [renumber], 11, |lab| {
         lab.nodes.iter().all(|node| {
             node.management_view
                 .as_ref()
@@ -886,7 +964,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         .unwrap();
     assert_eq!(
         bee_wire::DataHeader::decode(&frames[0]).unwrap().counter,
-        first_counter + 3
+        first_counter + 4
     );
     pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes[2]
@@ -915,7 +993,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .receive_ip()
             .is_some_and(|received| received.packet == bytes)
     });
-    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [revoke], 10, |_| true);
+    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [revoke], 12, |_| true);
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
@@ -952,7 +1030,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             vec![],
         )
     };
-    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [term], 11, |_| true);
+    now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [term], 13, |_| true);
     for payload in [&bytes, &icmp] {
         assert!(matches!(
             lab.nodes[1].send_packet(path, payload, 8, Some(false), now + 11_000),

@@ -2,7 +2,9 @@
 
 use super::*;
 use bee_core::identity::Identity;
-use bee_core::management::{Action, AddMember, Claims, PERMANENT};
+use bee_core::management::{
+    Action, AddMember, Claims, Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto,
+};
 
 const NET: NetworkId = [0x7a; 32];
 const EPOCH: u64 = 1;
@@ -91,6 +93,57 @@ fn receive_snapshot(
         candidate = candidate.or(sync.receive(peer, &chunk, state, NOW, now, true)?.candidate);
     }
     Ok(candidate)
+}
+
+#[test]
+fn packet_rule_survives_record_and_snapshot_sync() {
+    let root = Identity::generate().unwrap();
+    let mut source = State::new(NET, root.public(), EPOCH).unwrap();
+    let rule = PacketFilterRule {
+        rule: [4; 16],
+        priority: 2,
+        src: PacketAddrMatch::Any,
+        dst: PacketAddrMatch::Any,
+        proto: PacketProto::Udp,
+        src_port_start: 0,
+        src_port_end: 0,
+        dst_port_start: 53,
+        dst_port_end: 53,
+        effect: Effect::Deny,
+        valid_until: PERMANENT,
+    };
+    let op = Op::signed(&root, claims(1), Action::PutPacketAclRule(rule.clone())).unwrap();
+    let commit = source.prepare(op, &root, NOW).unwrap();
+    source.accept(commit.clone()).unwrap();
+    let empty = State::new(NET, root.public(), EPOCH).unwrap();
+    let mut sync = Sync::new(NET, EPOCH).unwrap();
+    let received = sync
+        .receive(
+            PEER_A,
+            &packet(Message::Record(commit)),
+            &empty,
+            NOW,
+            0,
+            true,
+        )
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert_eq!(received.packet_rule(&rule.rule).unwrap().0, rule);
+    let snapshot = source.compact(&root).unwrap();
+    let mut sync = Sync::new(NET, EPOCH).unwrap();
+    let received = receive_snapshot(
+        &mut sync,
+        &empty,
+        PEER_A,
+        snapshot_id(&snapshot),
+        &snapshot,
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(received.packet_rule(&rule.rule).unwrap().0, rule);
+    assert_eq!(received.digest().unwrap(), source.digest().unwrap());
 }
 
 #[test]

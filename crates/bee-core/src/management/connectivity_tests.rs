@@ -144,7 +144,7 @@ fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
         Err(Error::Invalid("MANAGEMENT_BAD_DHT_MODE"))
     ));
     let mut tag = bytes.clone();
-    tag[0] = 12;
+    tag[0] = 14;
     assert!(matches!(
         Action::decode(&tag),
         Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG"))

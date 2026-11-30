@@ -762,6 +762,7 @@ fn local_send_error(error: &Error) -> bool {
                 | "MTU_TOO_SMALL"
                 | "PATH_MTU_EXCEEDED"
                 | "FRAGMENTATION_NOT_NEGOTIATED"
+                | "PACKET_ACL_DENIED"
         ),
         Error::Io(error) => matches!(
             error.kind(),
