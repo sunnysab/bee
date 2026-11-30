@@ -1,21 +1,74 @@
 # 管理 API：认证、结构化操作与运行时重配置
 
-**Status: Proposed; Phase 1 partially implemented (selected read-only RPCs and CLI commands).**
+**状态：提议；本地管理 API 已部分实现，完整契约尚未通过验收。**
 
-当前实现仅支持本地同 UID 控制 socket 上的 `node.status`、`connectivity.status`、`management.head`、`management.op_status`、`members.get` 和 `acl.evaluate` JSON-RPC 请求；其他 RPC 方法返回 `UNSUPPORTED`。CLI 支持 `node status`、`network status`、`mgmt head`、`mgmt op-status` 和 `acl evaluate`。此入口沿用现有 socket 权限，不提供独立 principal 认证、RBAC 或管理员隔离。独立 `admin.sock`、请求 journal、签名治理操作、热重载、等待提交和其余 typed CLI 均未实现；不能将此有限入口视为 Phase 1 验收完成。
+常驻成员同时配置 `admin_socket` 和 `admin_public_key` 时绑定独立的本地 Unix socket；两者均未配置时不监听，单独声明其中一项会被拒绝。公钥为非零的 32 字节 Ed25519 公钥十六进制编码，`admin_local_operator` 可选，默认为 `false`，且只能与管理公钥一起声明。`member.sock` 保留 legacy 请求和 `node.status`、`connectivity.status`、`management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六个版本化只读 RPC 的原有权限，新增 RPC 仅在 admin socket 提供。两个 socket 均为 0600，限制同 euid 访问；admin socket 还以启动配置的单一公钥验证持钥证明，并按当前治理状态逐操作检查能力和范围。治理写入仍须经过既有签名、能力证明和根提交检查。同 euid 与单一配置公钥不构成同主机进程间的强隔离，旧 `member.sock` 的既有权限也未收窄；需要强隔离时应使用更强的操作系统隔离。
+
+CLI 的 `--admin-key FILE` 使用已有 identity 格式在客户端签名，私钥不发送给服务端。指定密钥时默认连接 `/run/bee/admin.sock`，否则默认连接 `/run/bee/member.sock`；`--socket PATH` 可覆盖路径。治理写入的 `--signer FILE` 须与管理密钥的公钥一致，委派作者还需 `--proof OP_ID`。配置示例和用法见[常驻成员与本地控制](../member-daemon.md)。
+
+当前全网列表要求对应的全网能力，不按资源级授权过滤列表。资源级能力用于具有精确目标范围的方法，例如 `acl.evaluate`、`node.disconnect`、`guest.grant`、`exposure.lease` 和对应治理操作；`management.head` 的本人作者序号查询也可使用属于该主体的有效 capability proof。`config.get` 和 `config.reload_status` 要求 local operator、全网 `MANAGE_PEERING` 和 `MANAGE_ACL`；`config.validate` 和 `config.reload` 要求 local operator 和全网 `MANAGE_PEERING`，修改 `packet_acl` 时还需全网 `MANAGE_ACL`。CLI 未指定 `--base-generation` 时先调用 `config.get`。
+
+`admin.sock` 当前已交付下列只读方法：`node.status`、`connectivity.status`、`management.head`、`management.op_status`、`management.commits`、`management.capabilities`、`management.connectivity_policies`、`members.get`、`members.list`、`acl.rules`、`acl.evaluate`、`ipam.pools`、`ipam.claims`、`ipam.addresses`、`services.list`、`services.candidates`、`network.export`、`config.get`、`config.validate`、`config.reload_status`、`observability.paths`、`observability.neighbors` 和 `observability.topology`。其中 `config.validate` 只校验 patch，不写文件。`management.prepare_op` 只返回签名输入和短期 token，`management.wait_commit` 只按本机已持久连续的提交返回结果，两者都没有持久副作用。写入侧已交付 `management.submit_op`、`config.reload`、`node.disconnect`、`node.stop`、`connectivity.stun`、`connectivity.dht_secret_rotate`，以及下文所列的服务、访客和 Exposure 对象方法。业务物化字段只出现在三个查询里：`node.status` 报告 `business_materialized`，`management.op_status` 和 `management.wait_commit` 报告 `materialized` 与 `business_materialized`；`management.head` 只报告治理 head 和 `ready`，各列表与 `observability.*` 不报告业务物化状态。CLI 的 typed 命令覆盖上述只读查询中除 `members.get`、`management.capabilities`、`observability.topology`、`services.list` 和 `services.candidates` 的部分，`bee peers` 和 `bee paths` 分别对应 `observability.neighbors` 和 `observability.paths`。`bee member add` 和 `bee member remove` 提交的是 `add_member`、`remove_member` 治理动作，走通用的 `management.prepare_op` 与 `management.submit_op`，不是设计中的 `members.add`、`members.remove` 专用 RPC。以下 typed 服务注册、服务策略、访客授权与撤销、Exposure 租约声明 RPC 仅由 admin socket 提供，当前没有对应 CLI：
+
+- `services.definition_put {definition}`：`definition` 包含 `service`、`namespace`、`virtual_port`、`delegates`（元素为 `{node,port}`）和十进制字符串 `expires`。服务 ID 按网络、本机成员公钥和 namespace 派生。
+- `services.instance_put {instance}`：`instance` 包含 `service`、`id`、`definition`、`target`、`target_port` 和 `weight`；target 必须是本机，weight 为 1。
+- `services.policy_put {policy}`：`policy` 包含 `resource_kind`、`resource_id`、`subject_kind`、`subject_id`、`action`、`direction`、`effect`、`parents` 和 `expires`。`resource_kind` 只接受整数 1，即服务资源；`resource_id` 为 16 字节 ID，`subject_id` 与 `parents` 中每个 ID 为 32 字节，均用定长小写 hex。`subject_kind`、`action`、`direction` 为整数，组合须符合 Core 的服务 PolicyKey 规则；`effect` 为 `allow`、`deny` 或 `revoke`，`expires` 为 Unix 秒的规范十进制字符串。`parents` 最多 16 个，须非零、严格升序且无重复；父对象的存在及同一策略 key 由现有策略 DAG 判定，缺失或冲突不会产生允许结果。
+- `services.withdraw {kind,target}`：kind 为 `definition` 或 `instance`，目标为对象 ID。
+- `guest.grant {grant}`：`grant` 提交一条由本机成员签发的访客授权声明。`guest_public` 为 32 字节公钥，`nonce` 为 16 字节，`guest_id`、`guest_epoch`、`capabilities[].member_id` 和 `capabilities[].policy_head` 为 32 字节 ID，`capabilities[].resource_id` 为 16 字节 ID，全部使用定长小写 hex；`connection_limit`、`rate_bytes_per_second`、`capabilities[].resource_kind`、`action`、`direction`、`target_port` 和 `flags` 为 JSON 整数；`byte_budget` 为字节数的规范十进制字符串，`expires` 为 Unix 秒的规范十进制字符串。`capabilities` 的元素为 `{resource_kind,resource_id,member_id,target_port,action,direction,policy_head}`，数量限 1..4，按完整能力字节严格升序且不得重复。服务端调用 Core 的 `Grant::encode_body(network)` 重新派生 GuestID，并校验能力数量、顺序、非零字段和方向组合；`flags` 只接受 0。声明期限是上限，实际有效期由下文的签发检查决定。
+- `guest.revoke {kind,target}`：`kind` 为 `grant` 或 `guest`，`target` 为 32 字节 ID。服务端映射为 Core 的 Revocation kind 1/2，并用 `Revocation::encode_body` 重新校验目标类别与字段；ExposureID、服务对象和其余目标一律拒绝。撤销 Grant 时按本地现有能力项推导每个精确资源的 `MANAGE_ACL`；Guest 目标以及本地未知的 Grant 目标要求全网 `MANAGE_ACL`，未知目标仍写入永久撤销记录，不返回 `NOT_FOUND`。管理员和实际本机成员签名者都在当前状态上分别通过这些检查，同一条撤销记录已经存在时也一样。这里的整身份和本地未知 Grant 的全网要求只适用于这条本机 typed RPC；legacy 的 `revoke` 命令与同步接收仍按原有签名、成员和收紧规则处理，不因本接口收窄或放宽。已知 Grant 的逐项范围取自它当前能力项的实际资源 ID，包括由 Guest 身份与本地服务反向派生的 GuestLocalResourceID。同一个 body 换新的幂等 key 可能再写入一条同类永久撤销记录，记录条数不只由幂等 key 决定。
+- `exposure.lease {lease}`：`lease` 提交一条由本机成员签发的 Exposure 租约声明，字段严格为 `exposure_id`、`service_id`、`listen`、`sources`、`connection_limit`、`rate_bytes_per_second`、`policy_head`、`public_bind` 和 `expires`。`exposure_id`、`service_id` 为 16 字节 ID，`policy_head` 为 32 字节 ID，均使用定长小写 hex；`listen` 为 `addr:port` 文本；`sources` 为 `addr/prefix` 文本数组，按声明顺序解析，服务端不排序、不归一 host bits；幂等比较仍按提交的文本，同一地址的不同拼写可能导致 `IDEMPOTENCY_CONFLICT`；`connection_limit`、`rate_bytes_per_second` 为 JSON 整数；`public_bind` 为 JSON bool，不是 wire flags 数字；`expires` 为 Unix 秒的规范十进制字符串。服务端调用 Core 的 `Lease::encode_body` 重新校验结构、严格 CIDR、来源顺序与重复、监听形状以及连接和速率限额，再交给 `Node::submit_exposure_lease` 签名并持久化。管理员和实际本机成员签名者分别需要该租约所声明服务资源的 `PUBLISH_SERVICES`，不按 ExposureID 的资源范围授权。
+- `services.list {cursor?,limit?}` 返回当前有效定义，要求全网 `PUBLISH_SERVICES`；`services.candidates {service,cursor?,limit?}` 返回该服务的候选，要求对应服务资源的 `PUBLISH_SERVICES`。两者返回 `{items,next_cursor,view}`，候选包含 `node,port,definition,instance`，不表示健康或连接权限。
+
+策略对象的签发者必须是当前成员，合法的策略主体则可以是非成员，例如 Guest 或外部主体；接收记录本身不授予成员身份或连接权限。Core 接受的合法 PolicyKey 组合不代表每种组合都在所有连接路径生效：启用管理面时，成员服务访问判定拒绝 `subject_kind != 1`；服务代理使用成员主体的访问与接收规则，Exposure 分别检查外部访问及目标成员的接收规则。实际判定还受对应路径的身份、租约和其他授权检查约束，不能把某一合法记录当作通用授权。
+
+服务策略当前没有 typed 的直接读回或按策略对象 ID 查询接口；`acl.evaluate` 查询治理 ACL，不能替代服务策略判定。`services.list` 只列当前有效定义，`services.candidates` 只列候选，均不能确认策略写入是否发生。对于 `services.policy_put` 的 `RESULT_UNKNOWN`，同 key、相同参数只能在日志已有已知 outcome 时回读原结果；未终结 intent 仍返回 `RESULT_UNKNOWN`，需要通过适当的外部事实核实，不能换新 key 盲目重发。每次回读仍受当前认证、权限和服务状态约束。
+
+上述四个服务写方法、`guest.grant`、`guest.revoke` 和 `exposure.lease` 都要求幂等 key。服务定义、实例和撤销要求管理员和实际本机成员签名者分别具备所处理服务资源的 `PUBLISH_SERVICES`；撤销范围从现有事实推导，未知目标要求全网权限，授权通过后返回 `NOT_FOUND`。服务策略的管理员对精确服务资源同时需要 `PUBLISH_SERVICES` 和 `MANAGE_ACL`，包括 `deny` 和 `revoke`；本机成员签名者提交 `allow` 时还需要该服务资源当前的 `MANAGE_ACL`。非 `allow` 策略遵循现有收紧规则，仍检查本机成员身份和签名。服务记录固定由本机成员密钥签名，继续检查原有成员租约、所有权和委派；未启用服务或缺少签名能力返回 `SIGNER_UNAVAILABLE`。可确认的定义、实例、本机服务预算和撤销锚点容量不足返回 `RESOURCE_EXHAUSTED`，注册或策略状态不可用返回 `MANAGEMENT_UNAVAILABLE`；只有引用的定义 ID 与当前版本不符时返回 `STALE_VERSION`。已知容量拒绝作为终态，同 key 回读首次结果。成功 `{object_id,state:"committed"}` 只表示健康的已发布本机服务存储含该对象，不表示治理 Commit 或远端收到。序号用尽时，请求在签发服务对象之前启动后台序号预留；请求日志确认删除 intent 后返回可重试的 `RESOURCE_EXHAUSTED`，此时可使用相同 key 和参数再次请求。该响应确认本请求未签发对象，不确认后台预留已完成；后续写入仍须通过服务存储健康检查，预留失败会使存储拒绝写入。请求日志删除无法确认时返回 `RESULT_UNKNOWN`。其他提交返回错误时若服务存储 worker 仍在处理，或持久证明缺失，返回 `RESULT_UNKNOWN`，保留 intent 并先对账。策略容量拒绝与策略不可用可能使用同一内部错误，并可能先产生持久副作用；不得盲目重试。已持久化的终态不会自动重试。
+
+`guest.grant` 由本机成员密钥签发访客授权声明。管理员对每个能力项的精确资源都需要 `MANAGE_ACL`，逐项检查，不要求全网范围；请求受理、二次授权和同 key 结果回读都会重新检查。声明期限是上限：本机签名者同样要对每个精确资源持有 `MANAGE_ACL`，该资源必须启用 `guest_policy`，有效期夹取到签发者权限期限和 `max_lease_secs` 之内。Core 随后按派生 GuestID、当前 GuestEpoch 和每个能力的 PolicyHead 校验整条声明，任一能力项不满足当前允许值时不保存该声明。成功 `{object_id,state:"committed"}` 只表示健康的已发布本机服务存储含这条声明，不表示访客会话、Consent、监听、地址分配或治理提交；该端点不产生地址能力，也不触发 `ALLOCATE_ADDRESSES`。
+
+`guest.grant` 和 `guest.revoke` 与其他服务对象写入共用持久请求日志、序号预留和存储确认路径：序号用尽时在签发前启动后台预留，日志确认删除 intent 后返回可重试的 `RESOURCE_EXHAUSTED`；提交后服务存储仍在处理或持久证明缺失时返回 `RESULT_UNKNOWN` 并保留 intent。访客容量拒绝以 `GUEST_STATE_UNAVAILABLE` 作为已知拒绝映射到 `MANAGEMENT_UNAVAILABLE`，这个错误码不能证明只是容量不足；拒绝前已经推进时钟、预留或消耗序号，无法确认的持久结果仍按未知处理。结果未知没有专用的访客授权查询：`management.capabilities` 只列治理能力授权，`ipam.claims` 与 `ipam.addresses` 只列地址声明，都不能证明访客授权声明或撤销记录是否写入。按对象与授权声明的实际状态核对后再决定是否重发，不要换新 key 盲目重试。版本化管理 API 当前不提供访客凭证导出、访客状态查询、Exposure 监听启动、停止或状态查询、Proxy 或远端服务管理，也不提供统计快照；统计只经 legacy `member.sock` 的 `statistics` 操作取得。
+
+旧 `guest_bundle` 命令仍从 `member.sock` 直接回复凭证；一次性 `member` 可从 stdin 处理该命令并将回复写到 stdout。常驻模式必须配置 `control_socket`，不从 stdin 接收该命令。旧导出在受管节点上还会为所选能力项发起地址分配请求，因此不能作为无副作用查询接入管理 API。凭证不应重定向到日志。
+
+撤销与后续签发是两件事。撤销单条 Grant 记录只影响该记录，之后可以用新的 nonce 重新签发同一 Guest 身份，并按上面的写入路径持久化；撤销 GuestID 则使该身份下所有 Grant 不可用，本机再次为它签发会在 Core 的能力检查阶段被拒，声明不会写入服务存储，因此本地新签发不是无条件可持久。资源级 `MANAGE_ACL` 只覆盖该精确资源，不能用于撤销未知目标或整个 Guest 身份，补足那一项资源授权也不会放宽全网要求。同步接收只按签名、成员和结构接受并保存已签事实；GuestID 已被撤销时接受的 GuestGrant 仍然不可用，接受一个已签事实不等于该声明可用。
+
+本机 `exposure_enabled` 默认 `false`，是启动时读取的静态配置，不参与热重载。禁用时 `exposure.lease` 在 typed 授权中、写 intent 之前就返回 `UNSUPPORTED`，包括重启后已改为禁用但仍留有历史记录时的同 key 回读；这个开关既不替代也不放宽 Core 的租约校验。成功 `{object_id,state:"committed"}` 只表示健康的已发布本机服务存储含这条租约声明：不打开监听，不新增 listener 或状态接口，不接入业务流量，也不表示策略、policy head、backend 或 host permit 已通过，这些判定仍属于既有的启动监听路径，声明已持久也不保证该 ExposureID 没有冲突。已知拒绝中，`EXPOSURE_CAPACITY` 作为终态映射为 `RESOURCE_EXHAUSTED`，`EXPOSURE_RETIRED` 映射为 `CONFLICT`，签发者状态不符返回 `PERMISSION_DENIED`，非法字段返回 `INVALID_ARGUMENT`。提交后服务存储仍在处理或持久证明缺失时返回 `RESULT_UNKNOWN` 并保留 intent，不提前猜测结果。legacy 的 `exposure_lease` 和 `expose` 命令保持原行为。
+
+当前已实现的分页游标绑定认证通过的网络和管理员公钥，以及方法、查询和视图；每页仍按当前状态重新授权。游标在进程内有效期最多 60 秒，进程重启、身份或绑定的视图变化后需从头查询。daemon 当前只配置一个管理公钥，切换公钥需要重启，重启也会更换游标签名密钥；身份绑定同样适用于其他网络或主体的游标隔离。
+
+要求幂等 key 的写方法使用本地受保护的持久请求日志：调用 owner 前同步 intent，已知结果同步后才回执；重启后未终结的请求返回 `RESULT_UNKNOWN`，不自动执行。每次回读仍重新认证并按当前状态授权。`config.get`、`config.validate`、`config.reload` 和 `config.reload_status` 支持有限的本机 TOML 热重载：可处理 `bootstraps`、`packet_acl` 和部分 connectivity 字段，其他字段要求重启。非持久 overlay 只保留在运行期；后续对不同字段进行持久变更时，不会把该 overlay 写入文件。强操作系统隔离、多主体、远程管理、审计与事件流、票据与 rejoin、Proxy 与 Exposure 监听启停、统计快照、多节点摘要，以及 `members.add`、`members.remove`、`connectivity.mapping_set`、`connectivity.seeds_replace`、`connectivity.dht_set`、`node.bench_start`、`node.bench_status` 等端点尚未实现，只在下文设计中给出；完整授权模型、热重载状态机和整体契约尚未通过验收。
+
+请求日志位于节点 `state_dir` 的 `management-requests/records.json`，绑定网络及节点身份，按网络、主体、方法和 key 的域分离摘要索引；记录参数规范摘要、原始墙钟秒数和非敏感终结响应，不保存请求 ID、原始参数、签名提案或 token。最多保留 4096 项，24 小时后仅清理终结项；未终结项不逐出，满时拒绝新写。文件以受保护的临时文件同步、同目录原子替换和目录同步更新；整体文件上限 10 MiB，每次写入需要重写当前日志。日志的序列化和写盘在后台执行，同一时间只处理一项带 key 的写请求；写入期间，已授权的只读查询和已确认的历史结果仍可读取，新的带 key 写请求在授权后可返回可重试的 `RESOURCE_EXHAUSTED`，表示该请求未执行。intent 落盘后执行前再次按当前状态授权；已经受理的请求即使客户端断开也继续处理。intent 落盘后，二次授权和执行前置检查的明确拒绝按终态保存，同 key 回读得到同一结果；只有列明可复用 key 的暂态拒绝才例外。同一个 `MANAGEMENT_UNAVAILABLE` 在 intent 落盘前可能可重试，应以响应中的 `retryable` 字段为准。服务进入清理时，仍在 intent 阶段的请求不再执行，等待写入结束后保留未终结记录；已经执行的请求等待 outcome 写入结束。intent 持久化失败时，请求尚未发送给 owner，当前进程停止日志写入；已确认且仍在保留期内的结果仍可按当前授权回读。若替换后的目录同步未获确认，重启后读到的落盘 intent 仍按结果未知处理，不自动重放。成功回读表示首次接受时的结果，不表示运行时配置 overlay 在重启后仍存在，也不表示 `queued` 已提交；治理操作可用已有 `management.op_status` 对账。
+
+持久 TOML 热重载在 intent 落盘和当轮授权后，将文件比较、替换与同步交给后台执行。写入期间 `config.get` 返回旧的运行时配置、`effective.state: "applying"` 和 `effective.durable: false`；只读请求和已确认的历史结果仍可处理。`config.reload` 和 `config.reload_status` 的顶层 `durable` 只表示本次 patch 已写入并确认目录同步；`effective.durable` 反映整份当前配置是否与已同步文件一致且已完成激活，运行期 overlay、激活未完成或失败都会使其为 `false`。单次重载成功不代表其他组件的故障已消除：`effective.state` 会保留未修复组件的 `degraded` 状态，直到该组件经新请求成功更改或关闭，或重启后从可用配置恢复。重载返回的 `effective` 与对应状态查询一致，异步激活结束后查询会更新。`config.get` 的配置是声明视图，bootstrap 安装失败可能已经部分增加新 pin，声明不等于实际后端或 pin 的清单。
+
+文件替换后目录同步失败时，结果报告 `CONFIG_DIRECTORY_SYNC_FAILED`、`degraded` 和 `durable: false`，文件可能已经更新。写盘后激活失败时，文件也可能包含尚未激活的声明；重启会重新读取磁盘，操作前应检查并修正文件，避免恢复过宽允许。DHT 或 mapping 激活失败不恢复旧后端，也不自动重试；操作者修正条件后可发起新请求，或在检查配置和原有恢复条件后重启。热重载不会恢复旧允许。
+
+持久写入的 CAS 发现源文件被外部更改或删除时返回 `STALE_VERSION`，保留此前运行配置和 generation，并在 `config.get` 标记 `effective.source_changed: true`、`effective.state: "degraded"` 和 `effective.durable: false`。不会轮询或自动采用外部修改；校正文件并遵守原有恢复要求后重启，外部编辑才会生效。同 key 的终态不会重放，正常完成的持久写入会重新确认磁盘状态。处于 applying 或文件锁被占用且可确认尚无文件副作用时，返回可重试的 `RESOURCE_EXHAUSTED`。其他已持久终态不复用这条重试路径。
+
+配置文件仍须由当前 euid 所有、不允许组或其他用户访问，使用 no-follow 打开；父目录本身须为无符号链接及 `..` 的规范路径、由当前 euid 所有且不可被组或其他用户写入。保留已有 bootstrap pin 时更改其票据或端点，以及需要超出容量限制的新旧 pin 重叠或暂态容量的替换，均要求重启。无需放宽这些保护要求。开始停机时等待在途文件写入和已摘除后端的清理结束，不再启动新的运行时激活；清理失败计入停机结果。未发布结果的请求保留 intent 并返回 `RESULT_UNKNOWN`，重启不会自动重放。运行时激活使用当前节点状态和时间重新检查 bootstrap 与连通性约束。
+
+客户端在保留期内用相同 key 回读 `node.stop` 的旧结果时，得到的是先前停止的结果，不会停止后来启动的进程。要发起新的停止，先通过 `node.status` 区分当前状态，再为新操作使用新 key；遇到 `RESULT_UNKNOWN` 时先对账，不要盲目更换 key 重试。
+
+`management.submit_op` 的重试会重新认证调用者并检查原 proof 的当前权限，包括网络、epoch、状态和作者隔离条件。缓存有效期内，相同 key 和完全相同的请求参数返回原响应；已签提案的 OpId 若与本机已提交记录一致，也可以查询提交结果，两种路径都不会再次执行提案。历史结果查询不重新检查提案的执行有效期、父依赖或动作当前是否可执行；proof 自身仍须在查询时有效。新提案只在当前 proof 和动作权限可独立确定时报告已声明的缺失父操作，RPC 返回可重试的 `MISSING_DEPENDENCY`。例如 root 撤销的目标授权本身是缺失的父操作时可以报告缺失；委派者撤销未知授权时，目标范围和祖先关系尚无法确认，仍拒绝。ACL 删除的 `expected` 父操作缺失时，只有具备全网 `MANAGE_ACL` 才能独立确认权限；未知 proof、范围不符和未声明为父操作的未知目标均不会因此报告缺失。提案的实际执行仍按原有顺序检查来源、父依赖、授权和动作条件。
+
+本地 admin 协议每连接处理一个请求。两个 socket 的版本化请求均要求 `id` 为 1..128 字节的字符串，`method` 不超过 64 字节；长度按 UTF-8 字节计算；若 `id` 超长，错误响应的 `id` 为 `null`。服务端先发送一行 JSON challenge，包含 `v: 1`、网络 ID `network` 和新生成的 32 字节随机数 `nonce`，后两者为十六进制。客户端以 Ed25519 签名以下字节的拼接：`bee-admin-request-v1\0`、32 字节网络 ID、32 字节 nonce、请求原始字节的 SHA-256 摘要；摘要不含行尾换行。客户端随后发送一行：64 字节签名的十六进制、一个 ASCII 空格、JSON 请求原始字节和换行。服务端验证签名后处理请求并回复一行 JSON。请求不能含回车或换行；输入、输出和连接数量均有上限，普通请求使用 5 秒期限，`management.wait_commit` 使用单独等待额度和较长期限。
 
 ## 背景与范围
 
-需求是完备的管理 API；除上述有限的只读入口外，本文仍是设计，不声明其余入口、配置字段或协议已实现。现有行为以源码和现行文档为准，本文中的 `v1`、端点、限制和状态机都是拟议契约。与 [治理](governance.md)、[配置编码](management-config-encoding.md)、[同步和存储](management-sync-storage.md)、[连通性契约](connectivity-contracts.md)、[服务与 Guest](service-and-guest.md)、[IPAM](ipam.md)、[纯 TCP](raw-tcp-transport.md)、[常驻成员与本地控制](../member-daemon.md)共同阅读。仓库目前没有 `docs/adr/member-daemon-control.md`；本设计链接实际存在的成员控制文档，不创建悬空链接。
+需求是完备的管理 API；当前实现范围和限制以上述说明为准。下文保留完整设计，其中的端点、限制和状态机不代表均已实现。现有行为以源码和现行文档为准。与 [治理](governance.md)、[配置编码](management-config-encoding.md)、[同步和存储](management-sync-storage.md)、[连通性契约](connectivity-contracts.md)、[服务与 Guest](service-and-guest.md)、[IPAM](ipam.md)、[纯 TCP](raw-tcp-transport.md)、[常驻成员与本地控制](../member-daemon.md)共同阅读。
 
 ### 现状与缺口
 
 * `member.sock` 是同 euid 的 0600 Unix socket，一连接一条 JSON 行，8 并发、输入 64 KiB、输出 256 KiB、5 秒期限。`service/runtime.rs` 的 29 个操作是 `status`, `statistics`, `config_submit`, `config_status`, `stun`, `stun_status`, `disconnect`, `definition`, `instance`, `policy`, `candidates`, `proxy`, `stop_proxy`, `proxy_status`, `guest_resource`, `guest_grant`, `guest_bundle`, `guest_status`, `exposure_lease`, `withdraw`, `revoke`, `expose`, `exposure_status`, `stop_exposure`, `stop`, `bench_start`, `bench_status`, `dht_secret_rotate`, `dht_seeds_refresh`。它不是独立管理员认证或远程管理边界；同 UID 恶意进程不在其隔离范围。
 * `management::Plane` 支持有界提案队列、根确认链、持久化先于发布和反熵；`submit_config` 成功只意味着排队，不是提交。`management::State` 有 13 种 Action、7 个稳定能力位，`M8O1`/`M8C1` 是固定二进制签名对象；tag 11 由连通性契约补充，tag 12/13 定义包过滤规则。
-* `config_submit` 和 `definition`、`instance`、`policy`、`guest_grant`、`exposure_lease` 依赖原始 hex；没有完整 typed 管理界面。成员 TOML 配置（`member.toml`）主要在启动时读取并校验，无通用安全热重载；现有状态/统计有截断而不是稳定分页。没有持久审计日志、订阅事件流、通用远程控制面或等待本地提交的 read-your-writes 原语。断线后结果可能未知；管理员既非一定是成员，也不应被同 UID 自动提升为治理根。
+* `config_submit` 和 `definition`、`instance`、`policy`、`guest_grant`、`exposure_lease` 依赖原始 hex；typed 管理界面尚未覆盖完整契约。成员 TOML 配置支持上文所述的有限热重载，完整热重载状态机仍待实现。分页游标和 `management.wait_commit` 已按上文实现，范围以上文为准；没有持久审计日志、订阅事件流或通用远程控制面。断线后结果可能未知；管理员既非一定是成员，也不应被同 UID 自动提升为治理根。
 * 当前成员配置（`member_config.rs`）已采用受保护的 TOML（`member.toml`，通过 `toml_edit` 解析与带中文注释渲染，不再接受 JSON 配置文件）。本设计要求管理 API 的配置读写与增量变更保持 TOML 注释往返和既有安全校验；现有本地命令与 `member.sock` 兼容保留，迁移不允许扩大其权限。
 
 ## 决策：架构与边界
+
+以下为完整设计目标；现有 admin socket 的认证与授权限制见文首。
 
 ```text
  local operator ── peer credentials + principal proof ── admin.sock ─┐
@@ -28,7 +81,7 @@
 
 `member.sock` 及 host helper 仍负责本地生命周期和数据面，保留既有安全及关闭契约；管理 socket 是独立路径、权限、监听器和请求队列，不能让 API 直接取得 TUN、任意文件或 host IPC。owner 串行执行命令，协议维护不等待客户端或慢输出。迁移期间旧 socket 仍可执行其现有命令，因而不能声称新 RBAC 隔离同 UID 进程；部署若需要此隔离，必须把旧 socket 和 runtime UID 放入更强的操作系统隔离，或经另行评审限制旧入口，不能仅隐藏路径。
 
-默认仅本地 Unix `admin.sock`；可信目录和 socket 使用不低于现有目录固定、no-follow、owner/mode、已有路径拒绝及按 inode 清理规则。API 不以任意传入路径打开密钥或配置。远程默认关闭；Phase 3 首选独立监听的 mTLS HTTP/JSON-RPC，明确证书信任和管理授权，与 Mesh listener、业务端口及数据帧隔离。可替代方案是经评审的签名 mesh CONTROL 网关，需另行定义版本、消息码/协商、端到端加密及分片、重放、路由和限额；已有 0x14 仅承载固定管理同步消息，不能塞 JSON 或假设提供机密性。两个方案均不改变 raw TCP 只承载现有 Noise/Mesh 帧、不在 Mesh TCP 上叠 TLS 的决定；mTLS 仅属于独立管理服务。CONTROL 的 985B message、UDP 1200B 等上限及原 Cookie/认证/额度继续适用，不能为管理 RPC 透支。
+默认仅本地 Unix `admin.sock`；可信目录和 socket 使用不低于现有目录固定、no-follow、owner/mode、已有路径拒绝及按 inode 清理规则。API 不以任意传入路径打开密钥或配置。远程默认关闭；远程管理首选独立监听的 mTLS HTTP/JSON-RPC，明确证书信任和管理授权，与 Mesh listener、业务端口及数据帧隔离。可替代方案是经评审的签名 mesh CONTROL 网关，需另行定义版本、消息码/协商、端到端加密及分片、重放、路由和限额；已有 0x14 仅承载固定管理同步消息，不能塞 JSON 或假设提供机密性。两个方案均不改变 raw TCP 只承载现有 Noise/Mesh 帧、不在 Mesh TCP 上叠 TLS 的决定；mTLS 仅属于独立管理服务。CONTROL 的 985B message、UDP 1200B 等上限及原 Cookie/认证/额度继续适用，不能为管理 RPC 透支。
 
 ## 身份、授权和签名者
 
@@ -38,7 +91,7 @@
 * 远程 mTLS 校验证书链、用途、时效和吊销策略，并以受保护的显式证书 SPKI 指纹到 Ed25519 公钥映射得出 PrincipalId；不从可自行选择的 CN 推断。禁用未知、过期、撤销和歧义映射；连接中的证书轮换、撤销和授权变更应终止或重验会话。网关必须验证原调用者签名/绑定，不能把网关 NodeId 作为调用者或接受可伪造的转发头。审计可同时记录网关身份。
 * 映射不是能力授予。每次访问及执行前，按当前可用 `State::permits(principal, bits, scope, now)` 检查，且由目标当前已提交对象推导 scope；不能相信请求自报范围。写入再由 `State::validate_proposal`/根在提交时按提交前状态核验签名、proof、scope、时效、父、委派和资源。排队后撤权可使操作拒绝，不得以入队时的检查代替提交检查。根只按现有 `State` 规则特权处理；隔离作者、不可用状态仍拒绝。
 
-真实 bit 是 `MANAGE_MEMBERS` (1)、`MANAGE_ACL` (2)、`ALLOCATE_ADDRESSES` (4)、`MANAGE_IP_POOLS` (8)、`PUBLISH_SERVICES` (16)、`MANAGE_PEERING` (32)、`DELEGATE_ADMIN` (64)。需求中的 `MANAGE_GUESTS`、`MANAGE_SERVICES` **不是现有 bit**：拟议端点分类别名分别要求 `MANAGE_ACL`（Guest policy/grant）和 `PUBLISH_SERVICES`（service/instance/proxy/exposure）；Guest 涉及地址另需 `ALLOCATE_ADDRESSES`，服务策略另需 `MANAGE_ACL`。这些检查是新 API 的附加门禁，不改变 M6 对象所有权、成员 revision、Policy、Grant 和 Exposure 现行签名规则，不能让一个独立管理员公钥冒充 M6 成员签名者。治理 tag 11 用 `MANAGE_PEERING`；旧治理文档中 peering 无动作的描述以当前代码及连通性契约为准。未知 mask 位拒绝，不创建新 bit。
+真实 bit 是 `MANAGE_MEMBERS` (1)、`MANAGE_ACL` (2)、`ALLOCATE_ADDRESSES` (4)、`MANAGE_IP_POOLS` (8)、`PUBLISH_SERVICES` (16)、`MANAGE_PEERING` (32)、`DELEGATE_ADMIN` (64)。需求中的 `MANAGE_GUESTS`、`MANAGE_SERVICES` **不是现有 bit**：拟议端点分类别名分别要求 `MANAGE_ACL`（Guest policy/grant）和 `PUBLISH_SERVICES`（service/instance/proxy/exposure）；Guest 涉及地址另需 `ALLOCATE_ADDRESSES`，服务策略另需 `MANAGE_ACL`。这些检查是新 API 的附加门禁，不改变服务与访客对象所有权、成员 revision、Policy、Grant 和 Exposure 现行签名规则，不能让一个独立管理员公钥冒充成员签名者。治理 tag 11 用 `MANAGE_PEERING`；旧治理文档中 peering 无动作的描述以当前代码及连通性契约为准。未知 mask 位拒绝，不创建新 bit。
 
 | 操作族 | 访问控制（`N`=Network；`R(x)`=精确 Resource） |
 |---|---|
@@ -83,21 +136,21 @@ API v1 对象使用封闭字段、明确类型：ID 用定长小写 hex（32B ID
 
 提交时由严格 codec 生成并验证 `M8O1`，限 `MAX_OP=800`、action 256B、parents 4；根 seal 为 `M8C1`、`MAX_COMMIT=918`。返回 OpId 和真实状态；读取 Commit 返回 typed `{op,seq,previous,committed_at,signature,commit_id}`，可重新编码验签，不接受 API 用伪造的 typed Commit 推进状态。签名和 ID 域、规范布局均以[配置编码](management-config-encoding.md)为准；不扩 schema 或隐藏 wire 变更。
 
-服务 DTO 同样不能只是 body hex。结构（字段、范围、排序、签名域及期限的最终权威是 [M6 ADR](service-and-guest.md)）：
+服务 DTO 同样不能只是 body hex。结构（字段、范围、排序、签名域及期限的最终权威是 [服务与 Guest ADR](service-and-guest.md)）：
 
 * `definition`: `{service_id,namespace_key,virtual_port,delegates:[{publisher_node,target_port}],expires}`；服务 ID 和 owner 验证、1..8 排序委托。
-* `instance`: `{service_id,instance_id,definition_object_id,target_node,target_port,weight}`，weight 必须 1；由合格 publisher 以自己的 M6 成员身份签名，有限租期由现有规则决定。
-* `policy`: `{resource_kind,resource_id,subject_kind,subject_id,action,direction,effect,parents,expires}`；严格 PolicyKey 组合与父 DAG，不能用管理 ACL 绕开 M6 DENY。
+* `instance`: `{service_id,instance_id,definition_object_id,target_node,target_port,weight}`，weight 必须 1；由合格 publisher 以自己的成员身份签名，有限租期由现有规则决定。
+* `policy`: `{resource_kind,resource_id,subject_kind,subject_id,action,direction,effect,parents,expires}`；严格 PolicyKey 组合与父 DAG，不能用管理 ACL 绕开服务策略的 DENY。
 * `guest_grant`: `{guest_public,guest_id,nonce,guest_epoch,connection_limit,rate_bytes_per_second,byte_budget,flags,capabilities:[{resource_kind,resource_id,member_id,target_port,action,direction,policy_head}],expires}`；GuestId 必须重新派生，cap 1..4，逐项授权。
-* `exposure_lease`: `{exposure_id,service_id,listen,sources,connection_limit,rate_bytes_per_second,policy_head,flags,expires}`；严格 CIDR、端口、本地 opt-in/permit 和 lease 验证。
+* `exposure_lease`: `{exposure_id,service_id,listen,sources,connection_limit,rate_bytes_per_second,policy_head,public_bind,expires}`；`public_bind` 为 JSON bool，严格 CIDR、端口、本地 opt-in/permit 和 lease 验证。
 
-上述 DTO 编译成现有 M6 body，使用现有成员持久序号和 `M6R1` 签名域、现有所有权及持久化/有效期验证；管理 principal 授权只是附加门禁，不把它转换成 member。仅本机明确配置的 M6 成员 signer 可执行需要代签的 service 操作；无 signer 返回 `SIGNER_UNAVAILABLE`，不得替换身份。外部签名支持须另行定义持久序号和完整验签路径。服务及 Guest 对象不是 M8 Op/Commit，不宣称根确认。`guest_bundle` 含能力材料，只经认证加密通道交付一次或由具权调用者重新获取，禁止进入日志/事件。示例 M8 请求：
+上述 DTO 编译成现有服务与访客对象的 body，使用现有成员持久序号和 `M6R1` 签名域、现有所有权及持久化/有效期验证；管理 principal 授权只是附加门禁，不把它转换成 member。仅本机明确配置的成员 signer 可执行需要代签的 service 操作；无 signer 返回 `SIGNER_UNAVAILABLE`，不得替换身份。外部签名支持须另行定义持久序号和完整验签路径。服务及 Guest 对象不是治理 Op/Commit，不宣称根确认。`guest_bundle` 含能力材料，只经认证加密通道交付一次或由具权调用者重新获取，禁止进入日志/事件。示例治理请求：
 
 ```json
 {"v":1,"id":"req-1","method":"management.prepare_op","params":{"claims":{"network":"<32-byte-hex>","epoch":"1","author_seq":"7","issued":"1700000000","expires":"18446744073709551615","capability_proof":"<32-byte-op-id>","parents":["<same-op-id>"]},"author_public":"<32-byte-ed25519-public>","action":{"type":"set_connectivity_policy","node":"<32-byte-node-id>","mapping_allow":false,"dht_allow":"lookup"}}}
 ```
 
-占位符仅示意，不是可执行请求。服务端最终 codec 校验始终优先，类型转换不能绕过 M8/M6、IPAM 或成员规则。
+占位符仅示意，不是可执行请求。服务端最终 codec 校验始终优先，类型转换不能绕过治理、服务与访客授权、IPAM 或成员规则。
 
 ## API 形状与操作目录
 
@@ -118,7 +171,7 @@ API v1 对象使用封闭字段、明确类型：ID 用定长小写 hex（32B ID
 |---|---|
 | `config.get {}` | `{generation,source_format,config:redacted,effective,head}`；敏感值仅有 `configured`/公开 fingerprint |
 | `config.validate {base_generation,patch}` | `{valid,changes:[{field,classification}],warnings}`；只验证、不写文件/不发包 |
-| `config.reload {base_generation,patch,durable}` | `{reload_id,generation,state,changes}`；CAS + 下述状态机；`durable=false` 仅运行期 overlay，重启丢失 |
+| `config.reload {base_generation,patch,durable}` | `{reload_id,generation,state,changes,durable,effective}`；CAS + 下述状态机；顶层 `durable` 表示本次 patch 的写入确认，`durable=false` 请求仅保留运行期 overlay，重启丢失 |
 | `config.reload_status {reload_id}` | `{reload_id,state,generation,error?,effective}`；不以排队冒充生效 |
 
 patch 是按完整字段名的 typed 局部替换，数组整体替换；显式 null 表示删除可选字段，缺失表示不变，禁止 RFC 6902 任意路径访问。敏感 secret 不经通用 patch 注入，使用下述本地轮换。不可热重载字段整次拒绝并返回 `RESTART_REQUIRED`，不做部分应用。
@@ -140,8 +193,8 @@ patch 是按完整字段名的 typed 局部替换，数组整体替换；显式 
 |---|---|
 | `management.prepare_op {claims,author_public,action}` | `{signing_input_base64,prepare_token,expires_at}`，无状态副作用 |
 | `management.submit_op {op,prepare_token?}` | `{op_id,state:"queued",committed:false}`；不接受任意 Commit、不能同步保证根在线 |
-| `management.op_status {op_id}` | `{op_id,state,commit?:{seq,commit_id},materialized,head}`；未知不能证明未提交 |
-| `management.wait_commit {op_id,timeout_ms,require_materialized?}` | `{op_id,state,commit?,head,materialized,business_materialized}`；只等待本节点，细节如下 |
+| `management.op_status {op_id}` | `{op_id,state,commit?:{seq,commit_id},materialized,head}`；未知不能证明未提交。当前实现还固定返回 `committed` 和 `business_materialized`，`commit` 键始终存在，无提交时为 `null`，`state` 取 `committed`、`queued` 或 `unknown` |
+| `management.wait_commit {op_id,timeout_ms,require_materialized?}` | `{op_id,state,commit?,head,materialized,business_materialized}`；只等待本节点，细节如下。当前实现返回与 `management.op_status` 相同的字段，同样含 `committed`；超时的 `WAIT_TIMEOUT` 把该结果放在 `error.details` |
 | `management.head {}` / `management.commits {cursor?,limit?}` | `{network,epoch,seq,commit_id,digest,ready}` / `Page<Commit>`；只读真实已持久连续链 |
 | `acl.rules`, `ipam.pools`, `ipam.claims`, `management.capabilities`, `management.connectivity_policies` | 每个参数 `{cursor?,limit?}`，返回对应 `Page`，含对象 ID、字段和产生版本的 OpId；不可用时不返回空列表冒充正常 |
 | `acl.evaluate {subject,resource}` | `{verdict:"allow|deny|absent",head}`；按当前管理 ACL，不能视作完整 Service/Guest 判定 |
@@ -166,15 +219,15 @@ patch 是按完整字段名的 typed 局部替换，数组整体替换；显式 
 
 | method / params | result / 行为 |
 |---|---|
-| `services.definition_put {definition}` / `services.instance_put {instance}` | `{object_id,state}`；typed M6 对象，状态报告服务存储事实而非 M8 Commit |
-| `services.policy_put {policy}` | `{object_id,state}`，仍执行 M6 DAG 与治理交集 |
+| `services.definition_put {definition}` / `services.instance_put {instance}` | `{object_id,state}`；typed 服务对象，状态报告服务存储事实而非治理 Commit |
+| `services.policy_put {policy}` | `{object_id,state}`，仍执行服务策略 DAG 与治理交集 |
 | `services.list {cursor?,limit?}` / `services.candidates {service,cursor?,limit?}` | `Page<Service>` / `Page<{node,port,definition,instance}>`；候选不等于健康或有权连接 |
-| `services.withdraw {kind,target}` | `{object_id,state}`；kind 使用 M6 明确枚举及 owner/publisher 校验 |
+| `services.withdraw {kind,target}` | `{object_id,state}`；kind 使用服务与访客对象的明确枚举及 owner/publisher 校验 |
 | `proxy.start {service,ipv6}` / `proxy.stop {service}` / `proxy.status {service}` | `{service,listen,state}` / `{service,state}` / `{service,active,accepted,rejected,bytes,backends}`；受本地绑定/资源限制 |
 | `guest.resource {guest,local_service}` | `{resource_id}`，只做确定派生 |
-| `guest.grant {grant}` / `guest.revoke {kind,target}` | `{object_id,state}`，M6 Grant/revocation 及每个资源的授权 |
+| `guest.grant {grant}` / `guest.revoke {kind,target}` | `{object_id,state}`，Grant/revocation 及每个资源的授权 |
 | `guest.bundle {grant,index}` / `guest.status {}` | `{bundle}` 敏感且禁止缓存；`{enabled,bindings}` 需按资源过滤 |
-| `exposure.lease {lease}` | `{object_id,state}`，需要显式本地启用与现有 M6 约束 |
+| `exposure.lease {lease}` | `{object_id,state}`；只保存声明，不打开监听；需要本地 `exposure_enabled` 和现有 Exposure 约束 |
 | `exposure.start {exposure}` / `exposure.stop {exposure}` / `exposure.status {exposure}` | `{exposure,listen,state}` / `{exposure,state}` / `{listening,active,accepted,rejected,bytes}`；非 loopback 必须符合本地 permit |
 
 ### Observability 与 Audit
@@ -190,13 +243,13 @@ patch 是按完整字段名的 typed 局部替换，数组整体替换；显式 
 ### 一致性、分页、限流与错误
 
 * 列表缺省 `limit=50`，上限 100；服务端不得先构造无界列表再分页。按稳定 ID 升序，游标是服务端 MAC 保护的 base64url token，绑定 principal、方法、过滤器、network/epoch、视图版本、最后 key 和 60 秒过期；不信任客户端偏移。最多 16 个固定上限的快照句柄、总计 8 MiB，满时拒绝新快照；支持按 immutable `Arc` 视图与有界增量扫描实现。视图变化或快照失效返回 `CURSOR_EXPIRED`，从头重查，不混用两版本。每页按授权过滤，不能暴露其他资源的数量。网络状态快速变化时也明确可过期，不保证无界快照存活。
-* key 为 16..128 个可打印 ASCII 字符，作用域 `(network,principal,method,key)`；同键同规范 DTO 摘要返回原状态/结果，不同摘要 `IDEMPOTENCY_CONFLICT`。身份认证和当前权限每次重验。Phase 1 为本地受保护的有界持久请求 journal（最多 4096 项、24 小时；满时拒绝新写，不能逐出未终结项），先持久 intent，再调用 owner；完成持久 outcome。重启对未终结 intent 返回 `RESULT_UNKNOWN` 并按 OpId/对象/实际状态对账，不自动重执行不可证明幂等的操作；M8 保存原已签字节/OpId，重复只能使用原序号和原字节，并由日志去重。达到保留期可删除终结项，客户端不能在窗口后假设同键有去重保证；跨重启、跨节点及外部副作用不承诺 exactly-once。避免把 bundle/secret 存进 journal，敏感响应仅存对象引用或结果已交付标记。
+* key 为 16..128 个可打印 ASCII 字符，作用域 `(network,principal,method,key)`；同键同规范 DTO 摘要返回原状态/结果，不同摘要 `IDEMPOTENCY_CONFLICT`。身份认证和当前权限每次重验。本地受保护的有界持久请求 journal 最多 4096 项；记录满 24 小时后可删除终结项，未终结项不逐出，满时拒绝新写。先持久 intent，再调用 owner；完成后持久 outcome。重启对未终结 intent 返回 `RESULT_UNKNOWN` 并按 OpId/对象/实际状态对账，不自动重执行不可证明幂等的操作。治理已签提案的独立持久事实由管理 Plane 维护；请求日志不保存已签字节。达到保留期可删除终结项，客户端不能在窗口后假设同键有去重保证；跨重启、跨节点及外部副作用不承诺 exactly-once。避免把 bundle/secret 存进 journal，敏感响应仅存对象引用或结果已交付标记。
 * 建议 v1 初始硬上限：普通请求 64 KiB、响应 256 KiB、16 连接、owner 队列 64、单请求 5 秒（wait 单独最多 30 秒）；每 principal 读 20/s burst 40、写 4/s burst 8，另有全局读 100/s、写 20/s；令牌按单调时间计，未认证连接另限 8 并设置 5 秒握手。仅可配置更严格，不绕过现有 Plane、transport 或 host 限额。排队满立即拒绝，不阻塞 poll。最大订阅 16、每 principal 2，每订阅队列 128 帧/256 KiB；慢消费者断开并给可恢复 gap，不反压 owner。
 * 稳定错误 `INVALID_ARGUMENT`, `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`（或统一隐藏的权限拒绝）, `CONFLICT`, `IDEMPOTENCY_CONFLICT`, `CURSOR_EXPIRED`, `RATE_LIMITED`, `RESOURCE_EXHAUSTED`, `RESTART_REQUIRED`, `SIGNER_UNAVAILABLE`, `MANAGEMENT_UNAVAILABLE`, `MISSING_DEPENDENCY`, `STALE_VERSION`, `WAIT_TIMEOUT`, `RESULT_UNKNOWN`, `UNSUPPORTED`, `INTERNAL`。HTTP 对应 400/401/403/404/409/429/503/500；`retryable` 和可选 `retry_after_ms` 明确指引，敏感字段、原始密钥、路径和未经净化的内部错误不进入 message。明确拒绝与已发出后未知结果不可混淆；`RESULT_UNKNOWN` 不允许创建新 key 盲重试。底层安全错误可在受控 `details.reason` 映射为稳定非敏感代码，不承诺任意 Rust 错误字符串为 API ABI。
 
 ## 热重载状态机与 TOML
 
-本节是新增 hooks 的设计，不是现有实现。变更分为：
+本节描述完整热重载状态机的设计；当前实现仅支持文首所列的有限本机 TOML 热重载。变更分为：
 
 | 参数 | 处理 | 安全前提 |
 |---|---|---|
@@ -205,7 +258,7 @@ patch 是按完整字段名的 typed 局部替换，数组整体替换；显式 
 | discovery seeds | 热替换 | 可信种子身份来自受保护配置/票据；代次使旧查询失效，仍走 admission |
 | discovery secret | 专用轮换 | 先 fsync 新 current，旧 key 仅内存、单调重叠 ≤600s；重启不恢复旧 key；远端永不调用 |
 | STUN endpoint / mapping binding | 条件热替换 | 家族、socket、scope、permit 和策略检查；撤旧公告、停 worker/释放 mapping，再启动新代次；失败不声称新 mapping 可达 |
-| service / ACL / IPAM | 既有签名操作在线生效 | 走 M6 或 M8 各自持久化与重验；不是 config patch 中的直接表替换，提交、物化和路由确认分开 |
+| service / ACL / IPAM | 既有签名操作在线生效 | 走服务与访客授权或治理各自的持久化与重验；不是 config patch 中的直接表替换，提交、物化和路由确认分开 |
 | identity、Network、governance root/epoch/realm、state 路径/模式绑定、`control_socket`/admin socket 路径、bind、UID/GID、TUN/namespace、host permit 与 privilege 边界 | 启动不可变 | 修改需显式停机、恢复/迁移及必要的独立 ADR；不可用 reload 改写持久绑定或自动 initialize |
 
 `RECEIVED → VALIDATING → PREPARED → QUIESCING → PERSISTING → APPLYING → ACTIVE`；失败进入 `REJECTED`（尚无副作用）、`ROLLED_BACK`（仅能证明旧安全状态仍有效时）或 `DEGRADED`（不可逆/持久性不确定、撤销允许视图）。CAS `base_generation` 与当前 generation 不等返回 `STALE_VERSION`，一次只有一个 reload，generation 不回绕。验证先建立完整候选和资源计划，检查所有变更权限；执行前重验权限。`QUIESCING` 先撤可能过宽的旧权限/公告、停相关 worker，保持原 host/transport 安全检查；慢任务不阻塞 owner。可回滚对象在提交前失败保留旧代次，提交后失败不能把已撤销或已持久的新安全状态倒退成旧允许；进入 degraded 并显示所需修复。新配置文件 durable 替换须同目录安全临时文件、mode/owner/no-follow/锁、sync 文件、原子 rename、sync 父目录，再发布对应代次；外部进程同时编辑则 CAS 失败。重启读取已提交配置并按既有持久 floor 恢复，不自动重放未完成外部副作用。多种子、映射、内核路由无法跨系统原子事务：逐项结果可观测但禁止声称全局原子，安全相关中间态默认拒绝。`durable=false` overlay 不改文件，明确标识重启会丢失；安全撤销仍不能回退持久 floor。
@@ -216,17 +269,17 @@ TOML 成员配置继续按 `member_config.rs` 的受保护文件检查、重复�
 
 事件仅含公开 ID/状态：固定枚举至少 `config_queued`, `commit_persisted`, `materialized`, `reload_state`, `membership_changed`, `connectivity_changed`, `service_changed`, `audit_gap`。事件 `(seq,ts,type,view,payload)` 中 seq 是本节点单调序号，不是 Commit seq；持久审计和事件是不同流。固定内存 ring 4096 条/4 MiB，超额淘汰最旧条；启动 ID 变化、过旧 `after` 或慢消费者导致缺口时返回 `EVENT_GAP {oldest_seq,boot_id}`，客户端重读快照再订阅。先注册订阅再获取快照/屏障以防空窗，按权限过滤，权限变化重验并断开；单调心跳不泄露其他主体事件。不得通过事件传输 Ticket、bundle、secret、完整签名请求或任意业务内容。
 
-Phase 2 审计是**本节点**独立受保护的 append-only 有界日志；记录 `{seq,ts,actor_uid,principal_id,op,target_id,op_id,outcome}`，另可含 `network,request_id,transport,commit_id,reason_code`。UID 对远程为 null；未认证拒绝的 principal 为 null，字段只能来自内核/经验证绑定而非请求。`outcome` 区分 `attempt`, `denied`, `accepted`, `committed`, `materialized`, `failed`, `unknown`；长操作用相同 request_id 多条关联，不能以 accepted 冒充成功。绝不记录密钥、secret、challenge、token、bundle、ticket 内容、原始 body 或流量；ID/时间也需受访问控制。
+审计设计是**本节点**独立受保护的 append-only 有界日志；记录 `{seq,ts,actor_uid,principal_id,op,target_id,op_id,outcome}`，另可含 `network,request_id,transport,commit_id,reason_code`。UID 对远程为 null；未认证拒绝的 principal 为 null，字段只能来自内核/经验证绑定而非请求。`outcome` 区分 `attempt`, `denied`, `accepted`, `committed`, `materialized`, `failed`, `unknown`；长操作用相同 request_id 多条关联，不能以 accepted 冒充成功。绝不记录密钥、secret、challenge、token、bundle、ticket 内容、原始 body 或流量；ID/时间也需受访问控制。
 
-实现建议固定 16 MiB 分段、每段 append 顺序序号，记录长度/校验及前段 hash；0600、可信目录、no-follow、独占锁。每个副作用写入前先 sync `attempt`，结果写 outcome 后 sync 再确认；审计 I/O 不可用、容量满或无法保留意图时拒绝新管理写（安全 stop 和使权限更严的紧急本地处置例外，必须向 OS 日志告警并标记审计缺口）。失败拒绝可能也无法记录，不能宣称绝对完整。轮转只删除已通过显式操作导出并确认的完整最旧段，记录保留起点/丢失区间；未导出时满则停写，不覆盖旧段。崩溃时不完整尾部必须检测；若不能证明 outcome 则 `unknown` 并对账，不能用截断掩盖已确认记录。hash 链仅检测部分篡改，不能防有本地管理员权限者重写整个日志；需要外部锚定/集中归档才有更强完整性。Phase 1 只有请求 journal 与必要的 OS 安全告警，不声称完整审计已经具备。
+实现建议固定 16 MiB 分段、每段 append 顺序序号，记录长度/校验及前段 hash；0600、可信目录、no-follow、独占锁。每个副作用写入前先 sync `attempt`，结果写 outcome 后 sync 再确认；审计 I/O 不可用、容量满或无法保留意图时拒绝新管理写（安全 stop 和使权限更严的紧急本地处置例外，必须向 OS 日志告警并标记审计缺口）。失败拒绝可能也无法记录，不能宣称绝对完整。轮转只删除已通过显式操作导出并确认的完整最旧段，记录保留起点/丢失区间；未导出时满则停写，不覆盖旧段。崩溃时不完整尾部必须检测；若不能证明 outcome 则 `unknown` 并对账，不能用截断掩盖已确认记录。hash 链仅检测部分篡改，不能防有本地管理员权限者重写整个日志；需要外部锚定/集中归档才有更强完整性。当前只有请求 journal 与必要的 OS 安全告警，不声称完整审计已经具备。
 
-`observability.nodes` 只聚合显式授权可查询节点的 `{node_id,network,epoch,head_seq,head_id,digest,ready,business_materialized,observed_at,age_ms,source}`；本地返回已知事实及缺失/超时/权限拒绝节点，不把未响应当空或健康。远程轮询是 Phase 3 可选组件，按上限分页并限制 fanout；不进行分布式提交。相同 network/epoch 和 head 的 digest 不同报告 `DIGEST_MISMATCH`；同 seq 不同有效根签 Commit 是分叉证据，按现有状态验证和 fail-closed，不以未经验证的远端自报关闭本地授权。较低 head 表示可能落后，不判断为错误或将 ACK 当成本地提交。离线、分区和时钟偏差由 `observed_at`/本地 age 表示；read-your-writes 仅在指定节点 `wait_commit`，不保证全网或多数派。
+`observability.nodes` 只聚合显式授权可查询节点的 `{node_id,network,epoch,head_seq,head_id,digest,ready,business_materialized,observed_at,age_ms,source}`；本地返回已知事实及缺失/超时/权限拒绝节点，不把未响应当空或健康。远程轮询是远程管理的可选组件，按上限分页并限制 fanout；不进行分布式提交。相同 network/epoch 和 head 的 digest 不同报告 `DIGEST_MISMATCH`；同 seq 不同有效根签 Commit 是分叉证据，按现有状态验证和 fail-closed，不以未经验证的远端自报关闭本地授权。较低 head 表示可能落后，不判断为错误或将 ACK 当成本地提交。离线、分区和时钟偏差由 `observed_at`/本地 age 表示；read-your-writes 仅在指定节点 `wait_commit`，不保证全网或多数派。
 
-## 实施阶段与验收
+## 功能验收要求
 
-1. **Phase 1：本地认证、typed API、热重载 hooks。** 独立 socket、绑定/PoP、per-op RBAC、typed M8/M6 编解码、bounded request journal、`wait_commit`、配置 validate/reload 和明确的 local-only 操作。验收：不同 UID/错误密钥/越权 scope/被撤销与隔离主体均拒绝；root 和委派 proof 边界正确；13 动作与 M6 DTO 对既有黄金字节、签名域和负例一致；只排队不报告 committed，根离线超时、持久失败、路由未物化均正确；断线/崩溃恢复和同 key 冲突无重复执行；热重载 CAS、不可变字段、撤销优先、文件故障及重启恢复均经故障注入；现有 TOML 注释往返、`member.toml` 安全校验与既有 `member.sock` 操作不破坏。不可安全支持的热重载字段必须明确返回 `RESTART_REQUIRED`，不是无声忽略。
-2. **Phase 2：审计、事件、分页。** 验收：每个成功副作用前 durable intent、结果关联；磁盘满/损坏 fail closed，安全停止例外有缺口告警；导出/轮转/重启缺口可检测；拒绝、未知结果可区分且日志不含敏感数据；快照过期、越权游标、变更中分页、慢订阅、环溢出及订阅屏障均有有界真实测试；telemetry label 基数仍固定。
-3. **Phase 3：可选远程 mTLS 或单独评审的 mesh 网关。** 验收：默认关闭，证书/密钥轮换和撤销、身份映射、跨网络重放、错误 principal、隔离服务端口及机密性端到端测试通过；local-only 方法不可通过任何转发路径触达；遥测聚合报告落后/不可达/冲突，不把远端 ACK 视为本地提交；Mesh wire、预算与 raw TCP 既有向量不变。mesh 网关如需要新 wire，先有单独 ADR、兼容设计和安全审查，不因本 ADR 默认批准。
+- **本地认证、治理操作、服务注册与热重载。** 独立 socket、绑定/PoP、per-op RBAC、typed 治理与服务及访客对象编解码、bounded request journal、`wait_commit`、配置 validate/reload 和明确的 local-only 操作。验收：不同 UID/错误密钥/越权 scope/被撤销与隔离主体均拒绝；root 和委派 proof 边界正确；13 动作与服务及访客 DTO 对既有黄金字节、签名域和负例一致；只排队不报告 committed，根离线超时、持久失败、路由未物化均正确；断线/崩溃恢复和同 key 冲突无重复执行；热重载 CAS、不可变字段、撤销优先、文件故障及重启恢复均经故障注入；现有 TOML 注释往返、`member.toml` 安全校验与既有 `member.sock` 操作不破坏。不可安全支持的热重载字段必须明确返回 `RESTART_REQUIRED`，不是无声忽略。
+- **审计、事件与分页。** 验收：每个成功副作用前 durable intent、结果关联；磁盘满/损坏 fail closed，安全停止例外有缺口告警；导出/轮转/重启缺口可检测；拒绝、未知结果可区分且日志不含敏感数据；快照过期、越权游标、变更中分页、慢订阅、环溢出及订阅屏障均有有界真实测试；telemetry label 基数仍固定。
+- **可选远程管理。** 使用 mTLS 或单独评审的 mesh 网关。验收：默认关闭，证书/密钥轮换和撤销、身份映射、跨网络重放、错误 principal、隔离服务端口及机密性端到端测试通过；local-only 方法不可通过任何转发路径触达；遥测聚合报告落后/不可达/冲突，不把远端 ACK 视为本地提交；Mesh wire、预算与 raw TCP 既有向量不变。mesh 网关如需要新 wire，先有单独 ADR、兼容设计和安全审查，不因本 ADR 默认批准。
 
 ## 安全检查与未解决事项
 
