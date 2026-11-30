@@ -623,12 +623,12 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
         options
     };
     for count in 2..=binds.len() {
-        let path = dir.join(format!("network-{count}.json"));
+        let path = dir.join(format!("network-{count}.toml"));
         success(argv(&profile_arguments(&options(&binds[..count]), &path)));
-        let profile: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let profile = bee_node::toml_config::value_tree(&fs::read(path).unwrap()).unwrap();
         assert_eq!(profile["bind"], json!(&binds[..count]));
     }
-    let path = dir.join("refused.json");
+    let path = dir.join("refused.toml");
     for (binds, error) in [
         (&[PROFILE_BIND, PROFILE_BIND][..], "NETWORK_PROFILE_INVALID"),
         (

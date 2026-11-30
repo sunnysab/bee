@@ -137,7 +137,7 @@ fn bind_flags<'a>(binds: &[&'a str]) -> Vec<&'a OsStr> {
 }
 
 fn member_binds(lab: &Lab) -> Value {
-    let member: Value = serde_json::from_slice(&fs::read(lab.config()).unwrap()).unwrap();
+    let member = bee_node::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     member["bind"].clone()
 }
 
@@ -155,7 +155,7 @@ fn join_and_replace_config_use_all_overrides_in_order() {
         duplicate.push(OsStr::new("--replace-config"));
         let error = rejected(lab.join(&duplicate));
         assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
-        let previous = lab.device.join("member.json.previous");
+        let previous = lab.device.join("member.toml.previous");
         assert!(!previous.exists());
         assert_eq!(fs::read(lab.config()).unwrap(), old);
 
@@ -171,14 +171,20 @@ fn join_and_replace_config_use_all_overrides_in_order() {
 #[test]
 fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_overrides() {
     let lab = Lab::new("profile-binds");
-    let mut profile: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut profile = bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     let binds = [BIND, OTHER_BIND, "172.29.0.3:47817", "192.168.50.5:47817"];
     profile["bind"] = json!(["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"]);
-    rewrite(&lab.profile, profile.to_string().as_bytes());
+    rewrite(
+        &lab.profile,
+        toml_edit::ser::to_string(&profile).unwrap().as_bytes(),
+    );
     let error = rejected(lab.join(&bind_flags(&binds)));
     assert!(error.ends_with("BAD_NETWORK_PROFILE_BIND"), "{error}");
     profile["bind"] = json!(binds);
-    rewrite(&lab.profile, profile.to_string().as_bytes());
+    rewrite(
+        &lab.profile,
+        toml_edit::ser::to_string(&profile).unwrap().as_bytes(),
+    );
     for invalid in [
         &[BIND, BIND][..],
         &[BIND, "0.0.0.0:47817"][..],

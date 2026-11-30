@@ -713,13 +713,17 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
 fn dht_profile_preserves_dns_names_for_member_discovery() {
     let lab = Lab::new("discovery-dns");
     let profile = lab.discovery_profile(json!(["router.example:6881"]));
-    let mut value: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let mut value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     value.as_object_mut().unwrap().remove("scope");
-    rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     success(lab.discovery(&profile));
     success(lab.join(&profile, &[]));
-    let config: Value =
-        serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+    let config =
+        bee_node::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
+            .unwrap();
     assert_eq!(
         config["connectivity"]["dht"]["bootstrap"],
         json!(["router.example:6881"])
