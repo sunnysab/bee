@@ -345,6 +345,9 @@ impl DnsZone {
             }
             if *name != self.domain
                 && (self.services.is_empty() || self.service_domain.as_ref() != Some(name))
+                // 反向记录只在 arpa 下；普通域的未命中不扫描反向索引。
+                && !(name.0.ends_with(b"\x04arpa\0")
+                    && self.reverse.keys().any(|owner| owner.is_within(name)))
             {
                 return Err(Rcode::NxDomain);
             }
@@ -461,7 +464,7 @@ async fn run(
             received = udp.recv_from(&mut packet) => {
                 match received {
                     Ok((len, peer)) => {
-                        if let Some(response) = reply(&handle.snapshot(), &packet[..len], Transport::Udp) {
+                        if let Some(response) = reply_to_query(&handle.snapshot(), &packet[..len], Transport::Udp) {
                             // A backed-up socket must not delay other queries or shutdown.
                             let _ = udp.try_send_to(&response, peer);
                         }
@@ -497,8 +500,8 @@ async fn serve_tcp(stream: TcpStream, handle: DnsHandle) {
         let length = usize::from(u16::from_be_bytes(length));
         let packet = packet.get_mut(..length).ok_or(io::ErrorKind::InvalidData)?;
         read_exact(&stream, packet).await?;
-        let response =
-            reply(&handle.snapshot(), packet, Transport::Tcp).ok_or(io::ErrorKind::InvalidData)?;
+        let response = reply_to_query(&handle.snapshot(), packet, Transport::Tcp)
+            .ok_or(io::ErrorKind::InvalidData)?;
         write_all(&stream, &(response.len() as u16).to_be_bytes()).await?;
         write_all(&stream, &response).await
     })
@@ -721,6 +724,16 @@ impl Rdata<'_> {
             }
         }
     }
+}
+
+fn reply_to_query(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>> {
+    if packet
+        .get(2)
+        .is_some_and(|flags| *flags & (QR >> 8) as u8 != 0)
+    {
+        return None;
+    }
+    reply(zone, packet, transport)
 }
 
 fn reply(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>> {
