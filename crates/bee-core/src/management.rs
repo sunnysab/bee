@@ -8,6 +8,8 @@
 //! stops new governance writes.
 
 mod codec;
+mod packet_acl;
+pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_packet_rules};
 #[cfg(test)]
 mod connectivity_tests;
 mod state;
