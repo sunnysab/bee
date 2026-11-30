@@ -37,6 +37,7 @@ FILES = frozenset((
 ))
 SOURCES = (
     'scripts/rejoin-recovery.py', 'scripts/recovery-drill.py', 'scripts/netns-tcp-lab.py',
+    'scripts/toml_config.py',
     'crates/bee-node/src/rejoin.rs', 'crates/bee-node/src/rejoin/tests.rs',
     'crates/bee-node/src/rejoin/tests/owned_recovery.rs',
     'crates/bee-node/src/rejoin/persist.rs', 'crates/bee-node/src/rejoin/issuer.rs',

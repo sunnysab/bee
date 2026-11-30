@@ -826,7 +826,7 @@ impl Cell {
                     keeper: Keeper::new(),
                     state,
                     socket: base.join("control.sock"),
-                    config: base.join("member.json"),
+                    config: base.join("member.toml"),
                     stderr: base.join("daemon.stderr.log"),
                     daemon: None,
                 };
@@ -868,7 +868,10 @@ impl Cell {
                     "control_socket": member.socket.to_str().unwrap(),
                     "connectivity": connectivity,
                 });
-                private(&member.config, value.to_string().as_bytes());
+                private(
+                    &member.config,
+                    toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+                );
                 member
             })
             .collect::<Vec<_>>();

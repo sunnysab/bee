@@ -1,6 +1,6 @@
 //! 宿主配置生成器：把服务账户与接口参数换成 `member-host` 读的守护者文档。
 //!
-//! 操作员不再手填 UID/GID、前缀或整份宿主 JSON。渲染是纯函数，普通用户也能单元测试；权限
+//! 操作员不再手填 UID/GID、前缀或整份宿主 TOML。渲染是纯函数，普通用户也能单元测试；权限
 //! 检查与 NSS 查询只在 CLI 路径上，因为 `bee-host@.service` 就是以 root 跑的。生成的字节必须
 //! 先通过 `service::host::policy::Config` 的既有校验，再落盘；已存在的路径一律拒绝。
 use crate::service::host::policy;
@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 /// 成员配置的默认位置，与 `bee.service` 的首次 `join` 写出位置一致。
-const DEFAULT_MEMBER_CONFIG: &str = "/var/lib/bee/member.json";
+const DEFAULT_MEMBER_CONFIG: &str = "/var/lib/bee/member.toml";
 /// 接口名缺省值。
 const DEFAULT_TUN_NAME: &str = "bee";
 /// 成员 NodeIP 的派生段：IPv4 是 `172.29` 加 NodeID 低 2 字节，IPv6 是 `fd42:6::` 加低 8 字节。
@@ -53,14 +53,33 @@ fn render(
     prefixes: &[String],
 ) -> Result<Vec<u8>> {
     absolute(member_config)?;
-    serde_json::to_vec(&json!({
-        "member_config": member_config.to_string_lossy(),
-        "runtime_uid": runtime_uid,
-        "runtime_gid": runtime_gid,
-        "tun_name": tun_name,
-        "allowed_prefixes": prefixes,
-    }))
-    .map_err(|_| bad())
+    let mut document = toml_edit::DocumentMut::new();
+    document["member_config"] = toml_edit::value(member_config.to_string_lossy().into_owned());
+    document["runtime_uid"] = toml_edit::value(i64::from(runtime_uid));
+    document["runtime_gid"] = toml_edit::value(i64::from(runtime_gid));
+    document["tun_name"] = toml_edit::value(tun_name);
+    let mut array = toml_edit::Array::new();
+    for prefix in prefixes {
+        array.push(prefix.as_str());
+    }
+    document["allowed_prefixes"] = toml_edit::value(array);
+    for (field, comment) in [
+        (
+            "member_config",
+            "宿主 TUN 策略；文件应由管理员持有，权限为 0600。\n成员配置的绝对路径。",
+        ),
+        ("runtime_uid", "成员进程降权后的用户 ID，不得为 root。"),
+        ("runtime_gid", "成员进程降权后的主组 ID，不得为 root。"),
+        ("tun_name", "宿主 TUN 设备名称。"),
+        (
+            "allowed_prefixes",
+            "允许配置的私有地址与路由前缀。tun_gso 未指定时自动协商。",
+        ),
+    ] {
+        crate::toml_config::comment_field(document.as_table_mut(), field, comment)
+            .map_err(|_| bad())?;
+    }
+    Ok(document.to_string().into_bytes())
 }
 
 /// 服务账户的一次 NSS 查询结果：登录 uid 与主组 gid。
@@ -286,7 +305,7 @@ mod tests {
 
     #[test]
     fn the_default_document_carries_the_service_account_and_both_derived_prefixes() {
-        let value: Value = serde_json::from_slice(&rendered()).unwrap();
+        let value: Value = crate::toml_config::value_tree(&rendered()).unwrap();
         assert_eq!(value["member_config"], json!(DEFAULT_MEMBER_CONFIG));
         assert_eq!(value["runtime_uid"], json!(1000));
         assert_eq!(value["runtime_gid"], json!(1001));
@@ -322,7 +341,7 @@ mod tests {
         )
         .expect("an arbitrary primary gid renders");
         assert!(policy::Config::parse(&bytes).is_ok());
-        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let value: Value = crate::toml_config::value_tree(&bytes).unwrap();
         assert_eq!(value["runtime_uid"], json!(1000));
         assert_eq!(value["runtime_gid"], json!(4242));
     }
@@ -350,14 +369,23 @@ mod tests {
         // 既有的校验器只接受严格形式：同样的字节换掉一个字段就拒绝，说明上面是真实校验。
         let broken = String::from_utf8(rendered())
             .unwrap()
-            .replace("\"tun_name\":\"bee\"", "\"tun_name\":\"\"");
+            .replace("tun_name = \"bee\"", "tun_name = \"\"");
         assert_eq!(
             code(policy::Config::parse(broken.as_bytes()).map(|_| ())),
             "HOST_TUN_NAME"
         );
         // 默认不写 `tun_gso`，宿主入口采用自动协商。
         let text = String::from_utf8(rendered()).unwrap();
-        assert!(!text.contains("tun_gso"));
+        for comment in [
+            "# 宿主 TUN 策略",
+            "# 成员配置的绝对路径",
+            "# 成员进程降权后的用户 ID",
+            "# 成员进程降权后的主组 ID",
+            "# 宿主 TUN 设备名称",
+            "# 允许配置的私有地址与路由前缀",
+        ] {
+            assert!(text.contains(comment), "missing {comment}");
+        }
         assert!(!text.contains("\"tun_gso\""));
     }
 
@@ -433,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_relative_member_configuration_is_refused_while_rendering() {
-        for member in ["member.json", "./member.json", "bee/member.json"] {
+        for member in ["member.toml", "./member.toml", "bee/member.toml"] {
             assert_eq!(
                 code(
                     render(
@@ -456,15 +484,15 @@ mod tests {
         let base = ["--prefix", "172.29.0.0/16"];
         let joined: Vec<String> = base.iter().map(|value| (*value).to_owned()).collect();
         let mut with_output = joined.clone();
-        with_output.push("/etc/bee/host.json".to_owned());
+        with_output.push("/etc/bee/host.toml".to_owned());
         assert!(parse(&with_output).is_ok());
-        for name in ["", "host.json", "./host.json", "etc/bee/host.json"] {
+        for name in ["", "host.toml", "./host.toml", "etc/bee/host.toml"] {
             let mut arguments = with_output.clone();
             *arguments.last_mut().expect("output") = name.to_owned();
             assert_eq!(code(parse(&arguments).map(|_| ())), "BAD_PROVISION_CONFIG");
         }
         // 相对成员配置路径同样在参数阶段被拒。
-        let mut relative_member = vec!["--member-config".to_owned(), "member.json".to_owned()];
+        let mut relative_member = vec!["--member-config".to_owned(), "member.toml".to_owned()];
         relative_member.extend(with_output.clone());
         assert_eq!(
             code(parse(&relative_member).map(|_| ())),
@@ -474,11 +502,11 @@ mod tests {
         for arguments in [
             vec!["--prefix".to_owned()],
             vec![
-                "/etc/bee/host.json".to_owned(),
+                "/etc/bee/host.toml".to_owned(),
                 "/etc/bee/other.json".to_owned(),
             ],
-            vec!["--unknown".to_owned(), "/etc/bee/host.json".to_owned()],
-            vec!["/etc/bee/host.json".to_owned(), "--prefix".to_owned()],
+            vec!["--unknown".to_owned(), "/etc/bee/host.toml".to_owned()],
+            vec!["/etc/bee/host.toml".to_owned(), "--prefix".to_owned()],
         ] {
             assert_eq!(
                 code(parse(&arguments).map(|_| ())),
@@ -490,17 +518,17 @@ mod tests {
             many.push("--prefix".to_owned());
             many.push(format!("10.{index}.0.0/16"));
         }
-        many.push("/etc/bee/host.json".to_owned());
+        many.push("/etc/bee/host.toml".to_owned());
         assert_eq!(code(parse(&many).map(|_| ())), "BAD_PROVISION_ARGUMENTS");
     }
 
     #[test]
     fn the_defaults_are_the_derived_member_segments() {
         let (member, name, prefixes, output) =
-            parse(&["/etc/bee/host.json".to_owned()]).expect("the defaults parse");
+            parse(&["/etc/bee/host.toml".to_owned()]).expect("the defaults parse");
         assert_eq!(member, Path::new(DEFAULT_MEMBER_CONFIG));
         assert_eq!(name, DEFAULT_TUN_NAME);
         assert_eq!(prefixes, default_prefixes());
-        assert_eq!(output, Path::new("/etc/bee/host.json"));
+        assert_eq!(output, Path::new("/etc/bee/host.toml"));
     }
 }

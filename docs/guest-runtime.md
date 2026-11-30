@@ -14,12 +14,12 @@
 
 - Linux 需要用户命名空间、网络命名空间和 TUN 支持，以及 `ip`、`ss`（支持在自有命名空间内销毁 socket）、`nsenter`、`unshare` 和 Python。不重挂载 `/proc`，不增加宿主权限。
 - Member 与业务 namespace keeper 是同一协调器创建的存活兄弟进程，处于同一 user namespace；目标 PID、netns inode 与 UID 映射会重新核验。
-- 配置文件为同 UID、0600、非符号链接 JSON，最多 64KiB，路径使用绝对路径。成员身份与服务控制面必须先按[身份与成员票据](node-provisioning.md)、[常驻成员](member-daemon.md)完成初始化。
+- Guest 配置文件为同 UID、0600、非符号链接的 TOML，最多 64KiB，路径使用绝对路径；不接受 JSON 或重复键。成员身份与服务控制面必须先按[身份与成员票据](node-provisioning.md)、[常驻成员](member-daemon.md)完成初始化。
 
 ## Member 侧配置
 
-```json
-{"guest_bind": "127.0.0.1:47823"}
+```toml
+guest_bind = "127.0.0.1:47823"
 ```
 
 未配置时不创建 Guest listener，传播 Grant 本身不会启用它。不带 `--policy FILE` 时 `guest_bind` 必须是 loopback 地址：公开或私网地址以 `BAD_GUEST_BIND`（配置预检）或 `SERVICE_GUEST_LOOPBACK_REQUIRED`（Host 装机时的同一检查）拒绝。要在一个非 loopback 地址上监听 Guest 控制面，必须显式提供 `--policy FILE`，由那份受保护声明批准该精确 tuple；这不是默认行为，也不从"主机策略存在"推断。端点必须是 cap 指定且当前具有 DATA 权限的 Member。接纳顺序为 Cookie／来源与前缀预算、Noise 与验签预算、当前 Grant、ACL、epoch、Consent、Registry 校验，全部通过后才分配私有握手。
@@ -44,7 +44,7 @@ bee guest-key NETWORK_ID /absolute/private/guest.id
 
 ```text
 bee guest CONFIG
-bee guest --policy /absolute/private/host.policy.json CONFIG
+bee guest --policy /absolute/private/host.policy.toml CONFIG
 ```
 
 CONFIG 字段：
@@ -72,22 +72,26 @@ CONFIG 字段：
 
 示例结构（尖括号处为运维生成的真实签名值，不能直接运行）：
 
-```text
-{
-  "identity_file": "/absolute/private/guest.id",
-  "sequence_file": "/absolute/private/guest.sequence",
-  "network": "independently-pinned-network-hex",
-  "roots": ["independently-pinned-authority-public-hex"],
-  "initialize": true,
-  "business_pid": <owned-live-keeper-pid>,
-  "business_inode": <held-netns-inode>,
-  "duration_seconds": 120,
-  "capabilities": [
-    {"bundle": <signed-dir2-proof>, "endpoint": "127.0.0.1:47823"},
-    {"bundle": <signed-dir3-proof>, "endpoint": "127.0.0.1:47823",
-     "local_service": "explicit-local-service-id-hex", "backend": "127.0.0.1:8443"}
-  ]
-}
+```toml
+identity_file = "/absolute/private/guest.id"
+sequence_file = "/absolute/private/guest.sequence"
+network = "independently-pinned-network-hex"
+roots = ["independently-pinned-authority-public-hex"]
+initialize = true
+business_pid = 1234 # 换成自有 keeper 的 PID
+business_inode = 1234 # 换成已持有的 netns inode
+duration_seconds = 120
+
+[[capabilities]]
+endpoint = "127.0.0.1:47823"
+# bundle 是公开 JSON 证明包中各字段组成的 TOML 表；必须填入真实签名值。
+bundle = { format = "m6-guest-bundle-v1", network = "...", grant = "...", cap_index = 0, tickets = [], policies = [] }
+
+[[capabilities]]
+endpoint = "127.0.0.1:47823"
+local_service = "explicit-local-service-id-hex"
+backend = "127.0.0.1:8443"
+bundle = { format = "m6-guest-bundle-v1", network = "...", grant = "...", cap_index = 1, tickets = [], policies = [] }
 ```
 
 ### 4. 运行期接口

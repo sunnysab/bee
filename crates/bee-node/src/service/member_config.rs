@@ -8,11 +8,10 @@ use bee_core::{
     policy::{DirectPolicy, TransportPolicy},
 };
 use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    fmt, io,
+    io,
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -42,89 +41,16 @@ fn key_path(parent: &str, key: &str) -> String {
     }
 }
 
-struct Json<'a> {
-    path: String,
-    duplicate: &'a mut Option<String>,
-}
-impl<'de> DeserializeSeed<'de> for Json<'_> {
-    type Value = Value;
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<Value, D::Error> {
-        deserializer.deserialize_any(self)
+fn parse_toml(bytes: &[u8]) -> Result<Value> {
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && let Err(error) = text.parse::<toml_edit::DocumentMut>()
+        && error.message().contains("duplicate key")
+    {
+        // Do not print the parser diagnostic: it can include configuration values. TOML's
+        // duplicate error does not expose a structured field path, so report the document root.
+        return Err(diagnostic("DUPLICATE_MEMBER_CONFIG_KEY", "$"));
     }
-}
-impl<'de> Visitor<'de> for Json<'_> {
-    type Value = Value;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("JSON")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
-        let mut object = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let path = key_path(&self.path, &key);
-            if object.contains_key(&key) {
-                *self.duplicate = Some(path);
-                return Err(de::Error::custom("duplicate member config key"));
-            }
-            let value = map.next_value_seed(Json {
-                path,
-                duplicate: &mut *self.duplicate,
-            })?;
-            object.insert(key, value);
-        }
-        Ok(Value::Object(object))
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Value, A::Error> {
-        let mut array = Vec::new();
-        while let Some(value) = seq.next_element_seed(Json {
-            path: format!("{}[{}]", self.path, array.len()),
-            duplicate: &mut *self.duplicate,
-        })? {
-            array.push(value);
-        }
-        Ok(Value::Array(array))
-    }
-    fn visit_bool<E: de::Error>(self, value: bool) -> std::result::Result<Value, E> {
-        Ok(Value::from(value))
-    }
-    fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Value, E> {
-        Ok(Value::from(value))
-    }
-    fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Value, E> {
-        Ok(Value::from(value))
-    }
-    fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<Value, E> {
-        Ok(Value::from(value))
-    }
-    fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Value, E> {
-        Ok(Value::from(value))
-    }
-    fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
-        Ok(Value::Null)
-    }
-}
-
-fn parse_json(bytes: &[u8]) -> Result<Value> {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let mut duplicate = None;
-    let result = Json {
-        path: "$".into(),
-        duplicate: &mut duplicate,
-    }
-    .deserialize(&mut deserializer)
-    .and_then(|value| {
-        deserializer.end()?;
-        Ok(value)
-    });
-    result.map_err(|error| match duplicate {
-        Some(path) => diagnostic("DUPLICATE_MEMBER_CONFIG_KEY", &path),
-        None => diagnostic(
-            "BAD_MEMBER_CONFIG_JSON",
-            &format!("line {}, column {}", error.line(), error.column()),
-        ),
-    })
+    crate::toml_config::value_tree(bytes).map_err(|_| diagnostic("BAD_MEMBER_CONFIG_TOML", "$"))
 }
 
 struct Field<'a> {
@@ -370,7 +296,7 @@ fn policy_limits(max_connections: u16) -> Result<bee_core::policy::Limits> {
     Ok(limits)
 }
 
-/// The admission ceilings one `member.json` may declare, overriding the local defaults.
+/// The admission ceilings one `member.toml` may declare, overriding the local defaults.
 ///
 /// Only the fields a deployment actually tunes need to appear; everything else keeps its default,
 /// and the declaration is then put through the same validator the runtime uses, so a shorter
@@ -593,7 +519,7 @@ impl Config {
         daemon: bool,
         host: bool,
     ) -> Result<Self> {
-        let value = parse_json(&runtime::protected(path, MAX_CONFIG_BYTES)?)?;
+        let value = parse_toml(&runtime::protected(path, MAX_CONFIG_BYTES)?)?;
         let cfg = Field {
             value: &value,
             path: "$".into(),
@@ -933,30 +859,25 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_keys_name_the_member_config_location() {
-        for (bytes, path) in [
+    fn toml_rejects_json_duplicate_conflicts_and_nonfinite_values() {
+        for (bytes, expected) in [
+            (&br#"{"scope":"loopback"}"#[..], "BAD_MEMBER_CONFIG_TOML"),
             (
-                &br#"{"scope":"hidden scope","scop\u0065":"another value"}"#[..],
-                "$.scope",
+                &b"scope = 'loopback'\nscope = 'native'\n"[..],
+                "DUPLICATE_MEMBER_CONFIG_KEY",
             ),
             (
-                &br#"{"bootstraps":[{"ticket_file":"hidden file","ticket_file":"another value"}]}"#
-                    [..],
-                "$.bootstraps[0].ticket_file",
+                &b"[connectivity]\na = 1\n[connectivity]\nb = 2\n"[..],
+                "DUPLICATE_MEMBER_CONFIG_KEY",
             ),
-            (
-                &br#"{"unknown":[[{"nested":false,"nested":true}]]}"#[..],
-                "$.unknown[0][0].nested",
-            ),
+            (&b"bind = [nan]\n"[..], "BAD_MEMBER_CONFIG_TOML"),
+            (&[0xff][..], "BAD_MEMBER_CONFIG_TOML"),
         ] {
-            let error = parse_json(bytes).unwrap_err().to_string();
-            assert!(
-                error.ends_with(&format!("DUPLICATE_MEMBER_CONFIG_KEY: {path}")),
-                "{error}"
-            );
-            assert!(!error.contains("hidden") && !error.contains("another value"));
+            let error = parse_toml(bytes).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
         }
-        assert!(parse_json(br#"{"nested":[{"key":true},{"key":false}]}"#).is_ok());
+        let value = parse_toml(b"[[bootstraps]]\nendpoints = ['127.0.0.1:1']\n").unwrap();
+        assert_eq!(value["bootstraps"][0]["endpoints"][0], "127.0.0.1:1");
     }
 
     #[test]

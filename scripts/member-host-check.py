@@ -250,8 +250,18 @@ def underlay_plan(pid_a, pid_b, ip=None):
     ]
 
 
+from toml_config import dumps as config_toml
+
+
 def write_json(path, value, mode, owner, group, exclusive=True):
-    data = json.dumps(value).encode()
+    write_bytes(path, json.dumps(value).encode(), mode, owner, group, exclusive)
+
+
+def write_toml(path, value, mode, owner, group, exclusive=True):
+    write_bytes(path, config_toml(value).encode('utf-8'), mode, owner, group, exclusive)
+
+
+def write_bytes(path, data, mode, owner, group, exclusive=True):
     flags = (os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
              | (os.O_EXCL if exclusive else os.O_TRUNC))
     descriptor = os.open(path, flags, 0o600)
@@ -777,8 +787,8 @@ def coordinator(binary, expected_sha256, outer_fd):
                 'control_socket': str(directory / 'control.sock'),
             }
             require(member_config_ok(config), 'SCRIPT_POLICY_REJECTS_VALID_MEMBER_CONFIG')
-            path = member_root / f'config-{index}.json'
-            write_json(path, config, 0o600, UID, GID)
+            path = member_root / f'config-{index}.toml'
+            write_toml(path, config, 0o600, UID, GID)
             configs.append({'path': path, 'value': config, 'member': member})
             host = {
                 'member_config': str(path),
@@ -788,8 +798,8 @@ def coordinator(binary, expected_sha256, outer_fd):
                 'allowed_prefixes': list(POLICY_PREFIXES),
             }
             require(host_policy_ok(host), 'SCRIPT_POLICY_REJECTS_VALID_HOST_CONFIG')
-            host_path = box / f'host-{index}.json'
-            write_json(host_path, host, 0o600, 0, 0)
+            host_path = box / f'host-{index}.toml'
+            write_toml(host_path, host, 0o600, 0, 0)
             hosts.append({'path': host_path, 'value': host})
         report['cases']['ownership'] = {
             'host_config': 'root 0600 under /run/bee-host-check-*',
@@ -840,15 +850,15 @@ def coordinator(binary, expected_sha256, outer_fd):
                           control_socket=str(directory / (name + '.sock')), bootstraps=[])
             if forbidden:
                 config.update(forbidden)
-            path = directory / 'member.json'
-            write_json(path, config, 0o600, UID, GID)
+            path = directory / 'member.toml'
+            write_toml(path, config, 0o600, UID, GID)
             return {'path': path, 'value': config, 'directory': directory}
 
         def negative_host(name, member_path, tun_name):
-            path = box / f'host-neg-{name}.json'
+            path = box / f'host-neg-{name}.toml'
             value = dict(hosts[0]['value'], member_config=str(member_path),
                          tun_name=tun_name)
-            write_json(path, value, 0o600, 0, 0)
+            write_toml(path, value, 0o600, 0, 0)
             return {'path': path, 'value': value}
 
         # Rejected HOST_CONFIG policies: the product must fail before any TUN exists.
@@ -858,22 +868,22 @@ def coordinator(binary, expected_sha256, outer_fd):
             ('overlapping_prefixes', {'allowed_prefixes': ['172.29.0.0/16',
                                                          '172.29.1.0/24']}, 'HOST_PREFIX_OVERLAP'),
             ('root_runtime_uid', {'runtime_uid': 0}, 'HOST_RUNTIME_UID'),
-            ('relative_member_config', {'member_config': 'config-0.json'}, 'HOST_MEMBER_CONFIG_PATH'),
+            ('relative_member_config', {'member_config': 'config-0.toml'}, 'HOST_MEMBER_CONFIG_PATH'),
             ('unknown_field', {'business_pid': 1}, 'HOST_CONFIG_JSON'),
             ('long_tun_name', {'tun_name': 'bh' + 'x' * 14}, 'HOST_TUN_NAME'),
         ]:
             value = dict(hosts[0]['value'], **patch)
             require(not host_policy_ok(value), 'SCRIPT_POLICY_DID_NOT_CLASSIFY:' + name)
-            path = box / f'host-reject-{name}.json'
-            write_json(path, value, 0o600, 0, 0)
+            path = box / f'host-reject-{name}.toml'
+            write_toml(path, value, 0o600, 0, 0)
             result = expect_failure(ns(negative_ns, str(product), 'member-host',
                                        str(path)))
             require(result['exit'] != 0, 'INVALID_HOST_CONFIG_ACCEPTED:' + name)
             require(expected in result['detail'], 'WRONG_HOST_CONFIG_REJECTION:' + name)
             rejections.append({'case': name, 'exit': result['exit'],
                                'detail': result['detail']})
-        wide = box / 'host-wide.json'
-        write_json(wide, dict(hosts[0]['value'], tun_name='bhwide'), 0o600, 0, 0)
+        wide = box / 'host-wide.toml'
+        write_toml(wide, dict(hosts[0]['value'], tun_name='bhwide'), 0o600, 0, 0)
         os.chmod(wide, 0o644)
         result = expect_failure(ns(negative_ns, str(product), 'member-host', str(wide)))
         require(result['exit'] != 0, 'WIDE_HOST_CONFIG_ACCEPTED')
@@ -943,7 +953,7 @@ def coordinator(binary, expected_sha256, outer_fd):
 
         def start_member(index, initialize):
             config = dict(configs[index]['value'], initialize=initialize)
-            write_json(configs[index]['path'], config, 0o600, UID, GID, exclusive=False)
+            write_toml(configs[index]['path'], config, 0o600, UID, GID, exclusive=False)
             actor = spawn(actors, base, ns(keepers[index]['pid'], str(product),
                                           'member-host', str(hosts[index]['path'])),
                           logs, f'member-host-{index}')
@@ -1337,7 +1347,7 @@ def self_test():
     # 7. Policies this round rejects are classified before the product is invoked.
     valid = {'allowed_prefixes': list(POLICY_PREFIXES), 'runtime_uid': 1000,
              'runtime_gid': 1000, 'tun_name': 'bh0tun',
-             'member_config': '/run/bee/config.json'}
+             'member_config': '/run/bee/config.toml'}
     assert host_policy_ok(valid)
     assert FORBIDDEN_TUN != NEGATIVE_TUN and FORBIDDEN_TUN not in TUN_NAMES
     for patch_value in ({'allowed_prefixes': ['198.18.0.0/16']},
@@ -1348,7 +1358,7 @@ def self_test():
                         {'allowed_prefixes': ['172.29.0.0/15']},
                         {'runtime_uid': 0}, {'runtime_gid': 0}, {'runtime_uid': True},
                         {'tun_name': 'bh/tun'}, {'tun_name': ''}, {'tun_name': 'x' * 16},
-                        {'member_config': 'config.json'}, {'business_pid': 1}):
+                        {'member_config': 'config.toml'}, {'business_pid': 1}):
         assert not host_policy_ok(dict(valid, **patch_value)), patch_value
     member = {'identity_file': '/x/id', 'ticket_file': '/x/ticket', 'roots': ['00'],
               'state_dir': '/run/s', 'bind': ['10.203.0.1:47817'],

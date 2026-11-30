@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from toml_config import dumps as config_toml
 import queue
 import re
 import signal
@@ -22,7 +23,7 @@ BASE = ROOT / '.artifacts/recovery-drill-qa'
 SCRIPT = ROOT / 'scripts/recovery-drill.py'
 HOLD = ROOT / 'scripts/netns-tcp-lab.py'
 SOURCES = (
-    'scripts/recovery-drill.py', 'scripts/netns-tcp-lab.py',
+    'scripts/recovery-drill.py', 'scripts/netns-tcp-lab.py', 'scripts/toml_config.py',
     'docs/operations.md',
     'crates/bee-node/src/service/persistence.rs', 'crates/bee-node/src/service/store.rs',
     'crates/bee-node/src/service/runtime.rs', 'crates/bee-node/src/tun.rs',
@@ -90,6 +91,17 @@ def save(path, value):
         os.chmod(path, 0o600)
         json.dump(value, stream, indent=2, sort_keys=True)
         stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    check_deadline()
+
+
+def save_config(path, value):
+    # Configuration is TOML; JSON evidence and metadata continue to use save().
+    check_deadline()
+    with path.open('x', encoding='utf-8') as stream:
+        os.chmod(path, 0o600)
+        stream.write(config_toml(value))
         stream.flush()
         os.fsync(stream.fileno())
     check_deadline()
@@ -612,8 +624,8 @@ def start_member(runner, binary, private, plan, initialize, label):
                        'epoch': plan['epoch'],
                        'signer_file': str(private / 'fixture/node0.id')},
     }
-    config_path = runner.private / (label + '-config.json')
-    save(config_path, config)
+    config_path = runner.private / (label + '-config.toml')
+    save_config(config_path, config)
     member = runner.actor([str(binary), 'member', str(config_path)], label + '-member')
     return member, keeper, info
 

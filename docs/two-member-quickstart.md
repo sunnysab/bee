@@ -56,25 +56,21 @@ python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 
 两份票据必须属于同一 NetworkID，`roots` 必须包含各自票据的签发 Authority 公钥。两个成员除路径、端口和对端引用外完全对称。先写 A：
 
-```json
-{
-  "identity_file": "/absolute/node-a/identity",
-  "ticket_file": "/absolute/node-a/device.ticket",
-  "roots": ["PUT_64_LOWERCASE_HEX_AUTHORITY_PUBKEY_HERE"],
-  "state_dir": "/absolute/node-a/state",
-  "bind": ["127.0.0.1:47817"],
-  "scope": "loopback",
-  "bootstraps": [
-    {
-      "ticket_file": "/absolute/node-b/device.ticket",
-      "endpoints": ["127.0.0.1:47819"]
-    }
-  ],
-  "business_pid": 12345,
-  "business_inode": 4026532000,
-  "initialize": true,
-  "control_socket": "/absolute/node-a/control/member.sock"
-}
+```toml
+identity_file = "/absolute/node-a/identity"
+ticket_file = "/absolute/node-a/device.ticket"
+roots = ["PUT_64_LOWERCASE_HEX_AUTHORITY_PUBKEY_HERE"]
+state_dir = "/absolute/node-a/state"
+bind = ["127.0.0.1:47817"]
+scope = "loopback"
+business_pid = 12345
+business_inode = 4026532000
+initialize = true
+control_socket = "/absolute/node-a/control/member.sock"
+
+[[bootstraps]]
+ticket_file = "/absolute/node-b/device.ticket"
+endpoints = ["127.0.0.1:47819"]
 ```
 
 B 镜像同一份内容：换成自己的 `identity_file`、`ticket_file`、`state_dir`、`control_socket` 与 `business_pid`／`business_inode`；`bind` 改成 `127.0.0.1:47819`；`bootstraps` 指向 A 的票据与 `127.0.0.1:47817`。`roots` 填各自票据的签发 Authority 公钥，端口按本次环境实际值改写。
@@ -89,7 +85,7 @@ B 镜像同一份内容：换成自己的 `identity_file`、`ticket_file`、`sta
 
 ```bash
 set -euo pipefail
-target/debug/bee member-daemon /absolute/node-a/member.json
+target/debug/bee member-daemon /absolute/node-a/member.toml
 ```
 
 stdout 是行式 JSON 事件日志，不读 stdin。判活与状态以控制 socket 为准；日志不是存活信号，也不能代替状态查询。
@@ -128,7 +124,7 @@ B 侧用同样方式配置自己的 `bee0`：地址取 `B_V4`，到 A 的路由�
 
 地址按 NodeID 派生，两族总是同时产出：IPv4 为 `172.29` 加 NodeID 最后两个字节（`172.29.a.b/32`），IPv6 为 `fd42:6::` 前缀加 NodeID 低 8 字节（`fd42:6::xxxx:xxxx/128`）。`ready` 事件里的 `node_ipv4`／`node_ipv6` 就是这两项，已安装路径与流量统计按它们区分。IPv4 只取低 2 字节，两个成员的值碰巧相同时该 IPv4 对双方都不生效（IPv6 不受影响）；仍用 `ready` 的值，不要手改地址。
 
-宿主入口同样按两族同时派生地址，`host.json` 的 `allowed_prefixes` 必须同时覆盖 `172.29.0.0/16` 与 `fd42:6::/64`（`bee host-config` 的缺省值就是这两个）。把 `allowed_prefixes` 收成只剩 IPv4 会返回 `HOST_VIEW_OUTSIDE`，不会退化成单族。宿主上 ULA 能否真正物化还取决于本机的既有路由：已经把这些前缀当作外部覆盖的环境会让助手以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝，详见[部署到一台 Linux 主机](deployment.md#1221-前台-member-host-入口的独立实测)。
+宿主入口同样按两族同时派生地址，`host.toml` 的 `allowed_prefixes` 必须同时覆盖 `172.29.0.0/16` 与 `fd42:6::/64`（`bee host-config` 的缺省值就是这两个）。把 `allowed_prefixes` 收成只剩 IPv4 会返回 `HOST_VIEW_OUTSIDE`，不会退化成单族。宿主上 ULA 能否真正物化还取决于本机的既有路由：已经把这些前缀当作外部覆盖的环境会让助手以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝，详见[部署到一台 Linux 主机](deployment.md#1221-前台-member-host-入口的独立实测)。
 
 两侧都配好后，在同一个 shell 里直接确认连通：
 
@@ -151,7 +147,7 @@ target/debug/bee control "$SOCKET" '{"op":"stop"}'
 
 ## 3. 成员配置参考
 
-成员配置拒绝未知字段和任意层级的重复 JSON 键。字段错误会指出位置（例如 `$.bootstraps[0].endpoints[0]`），不回显配置值。配置文件本身也受保护文件检查：普通文件、属主为当前 euid、组和其他位为空、不跟随符号链接、不超过 64 KiB。
+成员配置拒绝未知字段和任意层级的重复 TOML 键，也不接受 JSON 配置。字段错误会指出位置（例如 `$.bootstraps[0].endpoints[0]`），不回显配置值。配置文件本身也受保护文件检查：普通文件、属主为当前 euid、组和其他位为空、不跟随符号链接、不超过 64 KiB。
 
 启动先预检配置，再绑定控制 socket、创建或改写成员状态。端口被占用、业务命名空间 inode 与实际不符、DHT 密钥无法打开等运行环境错误仍在使用资源时报告；此时可能已经有持久状态，启动失败不会自动删除它。
 

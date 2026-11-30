@@ -8,7 +8,7 @@
 | UDP 直连 | 常见 NAT 环境可用；对称 NAT、目标相关映射和运营商过滤不保证 |
 | 打洞（Punch） | 已实现并覆盖隔离回归，不保证任意环境成功 |
 | 公网 DHT 查询与公告 | 已实现；公告默认关闭，须显式 opt-in 与受验证的本机 WAN 观测 |
-| 网关端口映射（PCP／NAT-PMP／UPnP） | 已实现；`"gateway": "auto"` 或显式 IPv4 网关 |
+| 网关端口映射（PCP／NAT-PMP／UPnP） | 已实现；`gateway = "auto"` 或显式 IPv4 网关 |
 | 跨网 Guest／Exposure | 需要相应票据和 Grant，不在本文的实测范围 |
 | 端口预测、多 socket 并行、TCP simultaneous open | 未实现 |
 
@@ -79,33 +79,32 @@ id[16] || generation:u64 || announcement:u64 || expires:u64
 
 以下只是对象结构示例，不是可直接运行的完整成员配置。地址、接口和文件必须替换为本次环境明确允许的值；可以只保留其中一种后端。
 
-```json
-{
-  "bind": ["192.0.2.10:47817", "198.51.100.10:47817"],
-  "connectivity": {
-    "stun": [
-      {"socket": 0, "server": "192.0.2.1:3478"}
-    ],
-    "mapping": {
-      "gateway": "198.51.100.1",
-      "interface": "eth1",
-      "source_socket": 1
-    },
-    "dht": {
-      "secret_file": "/absolute/device/discovery.secret",
-      "seeds_file": "/absolute/device/discovery.seeds",
-      "bootstrap": ["198.51.100.7:6881"],
-      "announce": true,
-      "source_socket": 0
-    }
-  }
-}
+```toml
+bind = ["192.0.2.10:47817", "198.51.100.10:47817"]
+
+[connectivity]
+
+[[connectivity.stun]]
+socket = 0
+server = "192.0.2.1:3478"
+
+[connectivity.mapping]
+gateway = "198.51.100.1"
+interface = "eth1"
+source_socket = 1
+
+[connectivity.dht]
+secret_file = "/absolute/device/discovery.secret"
+seeds_file = "/absolute/device/discovery.seeds"
+bootstrap = ["198.51.100.7:6881"]
+announce = true
+source_socket = 0
 ```
 
-`mapping.gateway` 取 `"auto"` 时使用本机唯一默认路由；也可以像上面一样指定选中网卡上直连的显式 IPv4 网关，不要求它是默认网关。`interface` 可省略（由选中 socket 的本地地址唯一定位）；给出时必须与本地地址所在网卡一致。另一种写法是完整固定绑定 `{"local_addr", "gateway_addr", "interface"}`，三个字段都必须给出，并保留默认路由校验。两种写法都支持 `source_socket`。
+`mapping.gateway` 取 `"auto"` 时使用本机唯一默认路由；也可以像上面一样指定选中网卡上直连的显式 IPv4 网关，不要求它是默认网关。`interface` 可省略（由选中 socket 的本地地址唯一定位）；给出时必须与本地地址所在网卡一致。另一种写法是完整固定绑定 `{ local_addr = "...", gateway_addr = "...", interface = "..." }`，三个字段都必须给出，并保留默认路由校验。两种写法都支持 `source_socket`。
 
 - **STUN**：最多八个不同的 `(socket, server)`；`socket` 是现有 Mesh UDP socket 的索引，`server` 为 literal socket 地址。大约每 20 秒启动一个新事务。同一个 `(socket, generation, server, transaction_id)` 的重传保持请求字节不变；本地定时从 500 ms 起倍增，正常轮询下可在 0、500、1500、3500 ms 各发送一次，最多四次尝试且总窗口为 5 秒。每次发出请求都占用控制输出额度及全局 STUN 请求桶（burst 8、8 次/秒）。响应、取消、过期或 socket 替换停止重传；不创建第二个数据 socket。
-- **Mapping**：需要 `connectivity-mapping` feature（`bee` 的默认构建已启用）。`"gateway": "auto"` 从 `/proc/thread-self/net/route` 读默认路由，`"gateway": "<ipv4>"` 用声明的网关；`interface` 省略时由 `getifaddrs(3)` 用选中 socket 自身地址唯一定位，给出时必须与之一致；网关可达性由 `/proc/thread-self/net/route` 证明，证明不了就以 `PORT_MAPPING_BAD_BINDING` 拒绝。也可以写完整固定绑定。`source_socket` 可选，指定 `bind` 中的 IPv4 socket 索引（0～3）；省略时跳过 IPv6、未绑定或通配地址 socket，仅有一个有效 IPv4 socket 时自动选中，多个时返回 `PORT_MAPPING_SOCKET_AMBIGUOUS`。只映射选中 socket 的实际端口，不提供任意端口字段，并受策略、映射租约与清理检查约束。配置不代表映射成功：`status.connectivity.mapping` 是观测，`public_reachability_proven` 恒为 `false`。
+- **Mapping**：需要 `connectivity-mapping` feature（`bee` 的默认构建已启用）。`gateway = "auto"` 从 `/proc/thread-self/net/route` 读默认路由，`gateway = "<ipv4>"` 用声明的网关；`interface` 省略时由 `getifaddrs(3)` 用选中 socket 自身地址唯一定位，给出时必须与之一致；网关可达性由 `/proc/thread-self/net/route` 证明，证明不了就以 `PORT_MAPPING_BAD_BINDING` 拒绝。也可以写完整固定绑定。`source_socket` 可选，指定 `bind` 中的 IPv4 socket 索引（0～3）；省略时跳过 IPv6、未绑定或通配地址 socket，仅有一个有效 IPv4 socket 时自动选中，多个时返回 `PORT_MAPPING_SOCKET_AMBIGUOUS`。只映射选中 socket 的实际端口，不提供任意端口字段，并受策略、映射租约与清理检查约束。配置不代表映射成功：`status.connectivity.mapping` 是观测，`public_reachability_proven` 恒为 `false`。
 - **DHT**：需要 `connectivity-dht` feature（`bee` 的默认构建已启用）。`secret_file` 必须是已存在的受保护 MDS1 文件的绝对路径，参与成员必须使用同一网络的发现秘密；入口不会自行创建或替换。`bootstrap` 默认须有 1～8 项；显式 server 可以为空。每项为 IPv4 literal socket 地址或 `HOST:PORT`（`MAX_BOOTSTRAP = 8`）；DirectPolicy 路径在后台启动时解析域名，仅接受 IPv4 答案并对合并结果施加同一上限，失败为 `DHT_BOOTSTRAP_UNRESOLVED`。带 HostPermit 的路径仍只接受 literal 地址。公网与私网地址都接受，但 `public_dht_target` 会拒绝 loopback、私网、CGNAT 等特殊用途块，所以公网 rendezvous 必须是真正的公网 IPv4。查询结果只与当前已受信任的其它成员配对，不能从 DHT 学到成员权限。公告缺省关闭；打开后仍要求 `Announce` 管理策略与成员有效期，以及本机可信的 mesh socket 观测。映射以外，可配置 `public_endpoint`（IPv4 tuple），并由同一 socket 和代次上未过期的 STUN 或 bootstrap 反射确认外部 IP；本机字面公网绑定与该 tuple 完全一致也可。未配置时需至少两个不同目标 IP 的 STUN 样本一致，外部端口等于本地端口，且没有冲突的 bootstrap 反射。单独的 KRPC 投票不足以授权公网公告；主机许可路径不接受 `public_endpoint`，非映射公告仅支持 DirectPolicy。观测和成员期限、socket 存活与管理版本均在发送前再次检查。`allow_unverified_announce` 仅为兼容既有配置保留，不再作为独立门闩。`source_socket` 可选，按 `bind` 顺序指定 IPv4 socket 的索引；多个 IPv4 地址（原生策略下为多个 IPv4 socket）必须显式选择。原生策略还要求该 Mesh IP 上另有唯一的、声明为本机 endpoint 的 DHT UDP 监听地址。可选 `seeds_file` 给出受保护 MST1 文件的绝对路径：声明后只允许该文件列出的票据充当 DHT 种子，未声明时沿用“当前全部受信成员”的旧行为；种子票据与 `bootstraps[].ticket_file` 同为操作者钉住的输入，会被准入为受信成员并用作配对候选；它们不授予直接路径或公告权，实际地址仍需认证。发现尝试表最多 64 项，IPv4 /24 前缀表最多 16 项；闲置记录保留四个查询周期后回收，仍在进行或带有效认证证据的尝试不驱逐。本地临时忙而没有开始拨号不消耗一次尝试。
 
 `bee` 的默认 feature 集合已经包含 `connectivity`、`connectivity-dht` 与 `connectivity-mapping`，正常构建即可：
@@ -117,7 +116,7 @@ cargo build -p bee-cli --locked
 
 只有在显式裁剪默认 feature 的构建里，`mapping`／`dht` 才会以 `CONNECTIVITY_MAPPING_FEATURE_DISABLED`／`CONNECTIVITY_DHT_FEATURE_DISABLED` 拒绝。未知字段、类型错误或越界配置同样明确拒绝，不会静默忽略。启用管理面时，Mapping／DHT 启动先等待必要的地址／路由物化和管理端确认，使用统一 5 秒准备期限；`ready` 不代表远端已发现、映射成功或跨网业务通过。
 
-DHT 默认使用 `client`；DirectPolicy 可以设置 `"role":"server"`、可选非零 `listen_port` 与 IPv4 `public_ip`。server 可以配置空 `bootstrap` 作为私有网络的根路由器，不使用默认公共路由器；HostPermit 仍仅允许 client。`dht_seeds_refresh` 本地控制操作会立即重新读取 Trust 并排队更新未固定的种子；声明 `seeds_file` 时返回 `DISCOVERY_SEEDS_PINNED`。公告可以使用上面所述的映射、静态公网绑定或经验证的 STUN／反射观测。已启用的 worker 可以通过本地控制命令 `{"op":"dht_secret_rotate","overlap_ms":60000}` 排队轮换；`overlap_ms` 可省略（默认 0），最大 600000。返回仅表示已排队，不保证磁盘轮换已完成。旧 key 仅在该进程内的重叠窗口有效，重启不保留旧 key；应通过安全渠道协调分发新 secret，轮换本身不会更新其它节点。
+DHT 默认使用 `client`；DirectPolicy 可以设置 `role = "server"`、可选非零 `listen_port` 与 IPv4 `public_ip`。server 可以配置空 `bootstrap` 作为私有网络的根路由器，不使用默认公共路由器；HostPermit 仍仅允许 client。`dht_seeds_refresh` 本地控制操作会立即重新读取 Trust 并排队更新未固定的种子；声明 `seeds_file` 时返回 `DISCOVERY_SEEDS_PINNED`。公告可以使用上面所述的映射、静态公网绑定或经验证的 STUN／反射观测。已启用的 worker 可以通过本地控制命令 `{"op":"dht_secret_rotate","overlap_ms":60000}` 排队轮换；`overlap_ms` 可省略（默认 0），最大 600000。返回仅表示已排队，不保证磁盘轮换已完成。旧 key 仅在该进程内的重叠窗口有效，重启不保留旧 key；应通过安全渠道协调分发新 secret，轮换本身不会更新其它节点。
 
 映射一律走受控 Client，没有普通网络 IO 回退。带 `--policy FILE` 时，主机策略文件还会核对 namespace、设备、本地 tuple、声明网关与协议；不带时按单播形状与共享速率上限放行。配置与源码放行不等于映射成功，真实网关操作仍应按本实例的端口、协议、期限与回收范围核对网关状态。
 

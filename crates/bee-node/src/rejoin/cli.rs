@@ -223,7 +223,7 @@ pub fn run(config: &Path, issuer: bool) -> Result<()> {
 /// Print MRQ1 as one hex line, accept one MRB1 line, and publish only a complete new state.
 fn begin(config: &Path, deadline: Instant) -> Result<()> {
     let cfg: BeginConfig =
-        serde_json::from_slice(&crate::service::runtime::protected(config, 65536)?)
+        crate::toml_config::deserialize(&crate::service::runtime::protected(config, 65536)?)
             .map_err(|_| bad())?;
     let session = Session::begin(cfg.anchors.into())?;
     output(session.request(), deadline)?;
@@ -235,7 +235,7 @@ fn begin(config: &Path, deadline: Instant) -> Result<()> {
 /// Issue once from the administrator-selected current store. Never accepts a supplied snapshot.
 fn issue(config: &Path, deadline: Instant) -> Result<()> {
     let cfg: IssuerConfig =
-        serde_json::from_slice(&crate::service::runtime::protected(config, 65536)?)
+        crate::toml_config::deserialize(&crate::service::runtime::protected(config, 65536)?)
             .map_err(|_| bad())?;
     let request_hex = crate::service::runtime::protected(&cfg.request_file, REQUEST_LEN * 2 + 1)?;
     let request = unhex(

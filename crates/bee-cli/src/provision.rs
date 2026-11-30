@@ -1,8 +1,8 @@
 //! Explicit offline identity creation and Authority ticket issuance.
 //!
-//! Two operator-facing shapes share the same checks: `ticket-issue <config>` reads one JSON
+//! Two operator-facing shapes share the same checks: `ticket-issue <config>` reads one TOML
 //! document, and `ticket-issue --authority … --network … --subject … --out …` takes the same
-//! fields as options, so a ticket can be signed without writing a JSON file by hand. Both build
+//! fields as options, so a ticket can be signed without writing a TOML file by hand. Both build
 //! one `TicketClaims`, then sign, self-verify and publish through the same code.
 //!
 //! `network-profile` writes the administrator document a device needs before `join`. It pins the
@@ -112,10 +112,31 @@ struct IssueConfig {
     subject_public: String,
     revision: u64,
     not_before: u64,
+    #[serde(default = "never_expires", deserialize_with = "deserialize_expires")]
     expires: u64,
     relay: bool,
     data: bool,
     revoked: bool,
+}
+
+fn never_expires() -> u64 {
+    u64::MAX
+}
+
+fn deserialize_expires<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Expires {
+        Integer(u64),
+        Text(String),
+    }
+    match Expires::deserialize(deserializer)? {
+        Expires::Integer(value) => Ok(value),
+        Expires::Text(value) if value == "never" => Ok(u64::MAX),
+        Expires::Text(_) => Err(serde::de::Error::custom("expected an integer or 'never'")),
+    }
 }
 
 /// Atomic, never-overwriting publication: one temporary file in the target directory, then
@@ -211,7 +232,8 @@ fn issue_claims(authority_file: &Path, output_file: &Path, claims: TicketClaims)
 }
 
 fn issue(path: &Path) -> Result<Value> {
-    let config: IssueConfig = serde_json::from_slice(&read_config(path)?).map_err(|_| bad())?;
+    let config: IssueConfig =
+        bee_node::toml_config::deserialize(&read_config(path)?).map_err(|_| bad())?;
     issue_claims(
         &config.authority_file,
         &config.output_file,
@@ -429,8 +451,44 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     let signer = bee_node::identity::load(&request.authority)?;
     let public = signer.public();
     let network = network_id(&public);
-    let document = network_profile_document(network, public, &request);
-    let bytes = serde_json::to_vec(&document).map_err(|_| bad())?;
+    let source = network_profile_document(network, public, &request);
+    let mut document = toml_edit::ser::to_document(&source).map_err(|_| bad())?;
+    let bootstrap = std::mem::take(&mut document["bootstrap"])
+        .into_table()
+        .map_err(|_| bad())?;
+    document["bootstrap"] = toml_edit::Item::Table(bootstrap);
+    let first = document
+        .iter()
+        .find(|(_, item)| item.is_value())
+        .map(|(key, _)| key.to_owned())
+        .ok_or_else(bad)?;
+    for (key, comment) in [
+        ("alias", "网络配置别名，仅用于识别。"),
+        ("network", "Authority 公钥派生的网络标识。"),
+        ("authorities", "受信任的 Authority 公钥列表。"),
+        ("bind", "本机监听地址列表。"),
+        ("bootstrap_endpoints", "钉住的引导节点候选地址。"),
+        ("dht_bootstrap", "私有 DHT 受信引导节点地址。"),
+    ] {
+        if document.contains_key(key) {
+            let comment = if key == first {
+                format!(
+                    "管理员网络配置；请以 0600 权限保护此文件。\n可选 announce = true 开启 DHT 公告；未设置时关闭。\n{comment}"
+                )
+            } else {
+                comment.to_owned()
+            };
+            bee_node::toml_config::comment_field(document.as_table_mut(), key, &comment)
+                .map_err(|_| bad())?;
+        }
+    }
+    let bootstrap = document["bootstrap"].as_table_mut().ok_or_else(bad)?;
+    bee_node::toml_config::comment_section(bootstrap, "固定的引导节点身份和成员票据。");
+    bee_node::toml_config::comment_field(bootstrap, "public", "引导节点的公钥。")
+        .map_err(|_| bad())?;
+    bee_node::toml_config::comment_field(bootstrap, "ticket_file", "引导节点票据的绝对路径。")
+        .map_err(|_| bad())?;
+    let bytes = document.to_string().into_bytes();
     // Review the exact bytes before anything is created: a rejected profile leaves no file behind.
     Profile::parse(&bytes).map_err(|_| Error::Invalid("NETWORK_PROFILE_INVALID"))?;
     publish_network_profile(&request.output, &bytes)?;

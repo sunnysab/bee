@@ -89,11 +89,11 @@ impl Lab {
         if let Some([endpoint]) = endpoints {
             value["bootstrap_endpoints"] = json!([endpoint]);
         }
-        let path = self.root().join("network.json");
+        let path = self.root().join("network.toml");
         if path.exists() {
             fs::remove_file(&path).unwrap();
         }
-        write(&path, &serde_json::to_vec(&value).unwrap());
+        write(&path, toml_edit::ser::to_string(&value).unwrap().as_bytes());
         path
     }
 
@@ -101,18 +101,18 @@ impl Lab {
     /// loopback 内，测试因此不需要命令行 `--bootstrap`。
     fn discovery_profile(&self, dht: Value) -> PathBuf {
         let mut value: Value =
-            serde_json::from_slice(&fs::read(self.profile(None)).unwrap()).unwrap();
+            bee_node::toml_config::value_tree(&fs::read(self.profile(None)).unwrap()).unwrap();
         value["bootstrap"] = json!({
             "public": hex(&self.bootstrap.public()),
             "ticket_file": self.root().join("bootstrap.ticket"),
         });
         value["bootstrap_endpoints"] = json!([BOOTSTRAP]);
         value["dht_bootstrap"] = dht;
-        let path = self.root().join("discovery.json");
+        let path = self.root().join("discovery.toml");
         if path.exists() {
             fs::remove_file(&path).unwrap();
         }
-        write(&path, &serde_json::to_vec(&value).unwrap());
+        write(&path, toml_edit::ser::to_string(&value).unwrap().as_bytes());
         path
     }
 
@@ -140,6 +140,30 @@ impl Lab {
 
 fn ticket(authority: &Identity, subject: [u8; 32], revoked: bool) -> Vec<u8> {
     common::onboarding::ticket(authority, NETWORK, subject, revoked)
+}
+
+#[test]
+fn profile_rejects_json_duplicates_unknowns_and_invalid_types() {
+    let lab = Lab::new("strict-profile");
+    let profile = lab.profile(None);
+    let valid = fs::read(&profile).unwrap();
+    let text = std::str::from_utf8(&valid).unwrap();
+    let unknown = format!("unexpected = true\n{text}");
+    let duplicate = format!("alias = \"other\"\n{text}");
+    let wrong_type = text.replace("alias = \"lab-home\"", "alias = true");
+    assert_ne!(wrong_type, text);
+    for bytes in [
+        &br#"{"alias":"lab-home"}"#[..],
+        unknown.as_bytes(),
+        duplicate.as_bytes(),
+        wrong_type.as_bytes(),
+        &[0xff],
+    ] {
+        rewrite(&profile, bytes);
+        let error = rejected(lab.join(&profile, &[]));
+        assert!(error.contains("BAD_NETWORK_PROFILE"), "{error}");
+        assert!(!lab.device.join("member.toml").exists());
+    }
 }
 
 #[test]
@@ -214,7 +238,7 @@ fn join_writes_one_protected_member_configuration() {
     assert_eq!(value["network"], hex(&NETWORK));
     assert_eq!(
         value["member_config"],
-        json!(lab.device.join("member.json").to_string_lossy())
+        json!(lab.device.join("member.toml").to_string_lossy())
     );
     assert_eq!(value["bootstraps"], json!([BOOTSTRAP]));
     assert_eq!(
@@ -222,7 +246,7 @@ fn join_writes_one_protected_member_configuration() {
         "run bee.service once to create state; later starts restore only"
     );
 
-    let config_path = lab.device.join("member.json");
+    let config_path = lab.device.join("member.toml");
     assert_eq!(mode(&config_path), 0o600);
     assert!(
         !fs::symlink_metadata(&config_path)
@@ -230,7 +254,24 @@ fn join_writes_one_protected_member_configuration() {
             .file_type()
             .is_symlink()
     );
-    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let bytes = fs::read(&config_path).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for comment in [
+        "# Bee 成员配置",
+        "# 成员私钥文件",
+        "# 本成员票据",
+        "# 受信任的 Authority",
+        "# 成员持久状态",
+        "# 本成员监听",
+        "# 首次启动",
+        "# 同用户管理",
+        "# 受信的引导节点",
+        "# 引导节点的票据",
+        "# 引导节点的候选地址",
+    ] {
+        assert!(text.contains(comment), "missing {comment}");
+    }
+    let config: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
     assert_eq!(config.as_object().unwrap().len(), 8);
     assert_eq!(config["initialize"], json!(true));
     assert_eq!(config["control_socket"], json!("/run/bee/member.sock"));
@@ -289,7 +330,7 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
     );
     let error = rejected(lab.join(&profile, &[]));
     assert!(error.ends_with("JOIN_TICKET_MISMATCH"), "{error}");
-    assert!(!lab.device.join("member.json").exists());
+    assert!(!lab.device.join("member.toml").exists());
 
     // 恢复本设备自己的票据，改让 profile 钉住另一个 bootstrap 公钥。
     let identity = bee_node::identity::load(&lab.device.join("identity")).unwrap();
@@ -297,26 +338,32 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
         &lab.device_ticket,
         &ticket(&lab.authority, identity.public(), false),
     );
-    let mut value: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let mut value: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     value["bootstrap"]["public"] = json!(hex(&lab.authority.public()));
-    rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     let error = rejected(lab.join(&profile, &[]));
     assert!(
         error.ends_with("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"),
         "{error}"
     );
-    assert!(!lab.device.join("member.json").exists());
+    assert!(!lab.device.join("member.toml").exists());
 
     // 撤销的自身票据同样不建立成员配置。
     value["bootstrap"]["public"] = json!(hex(&lab.home.public()));
-    rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     rewrite(
         &lab.device_ticket,
         &ticket(&lab.authority, identity.public(), true),
     );
     let error = rejected(lab.join(&profile, &[]));
     assert!(error.ends_with("JOIN_TICKET_MISMATCH"), "{error}");
-    assert!(!lab.device.join("member.json").exists());
+    assert!(!lab.device.join("member.toml").exists());
 }
 
 #[test]
@@ -342,7 +389,7 @@ fn join_rejects_wildcard_multicast_and_malformed_addresses() {
             "JOIN_BOOTSTRAP_ADDRESS"
         };
         assert!(error.ends_with(expected), "{value}: {error}");
-        assert!(!lab.device.join("member.json").exists());
+        assert!(!lab.device.join("member.toml").exists());
     }
 }
 
@@ -403,7 +450,7 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
         let error = rejected(cli(&args));
         assert_eq!(error, "BAD_ONBOARDING_ARGUMENTS");
     }
-    assert!(!lab.device.join("member.json").exists());
+    assert!(!lab.device.join("member.toml").exists());
 }
 
 #[cfg(feature = "connectivity")]
@@ -452,12 +499,23 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
     // 发现材料缺失时拒绝写出成员配置，也不留下半成品。
     let error = rejected(lab.join(&profile, &[]));
     assert!(error.ends_with("JOIN_DISCOVERY_REQUIRED"), "{error}");
-    assert!(!lab.device.join("member.json").exists());
+    assert!(!lab.device.join("member.toml").exists());
 
     success(lab.discovery(&profile));
     success(lab.join(&profile, &[]));
-    let config: Value =
-        serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+    let bytes = fs::read(lab.device.join("member.toml")).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for comment in [
+        "# 成员自动发现配置",
+        "# 私有 DHT",
+        "# 私有发现密钥",
+        "# 受信发现种子",
+        "# 受信 DHT",
+        "# 是否允许公告",
+    ] {
+        assert!(text.contains(comment), "missing {comment}");
+    }
+    let config: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
     let dht = &config["connectivity"]["dht"];
     assert_eq!(config.as_object().unwrap().len(), 9);
     assert_eq!(dht["announce"], json!(false));
@@ -498,9 +556,13 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
         let lab = Lab::new(&format!("announce-{flag}-{profile_announce}"));
         let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
         if profile_announce {
-            let mut value: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+            let mut value: Value =
+                bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
             value["announce"] = json!(true);
-            rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+            rewrite(
+                &profile,
+                toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+            );
         }
         success(lab.discovery(&profile));
         let extra: Vec<&OsStr> = if flag {
@@ -510,7 +572,8 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
         };
         success(lab.join(&profile, &extra));
         let config: Value =
-            serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+            bee_node::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
+                .unwrap();
         let dht = &config["connectivity"]["dht"];
         assert_eq!(
             dht["announce"],
@@ -562,7 +625,8 @@ fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configurati
     let lab = Lab::new("no-dht");
     success(lab.join(&lab.profile(Some([PROFILE_BOOTSTRAP])), &[]));
     let config: Value =
-        serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+        bee_node::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
+            .unwrap();
     assert!(config.get("connectivity").is_none());
     assert_eq!(config.as_object().unwrap().len(), 8);
 }
@@ -582,7 +646,7 @@ fn dht_bootstrap_must_be_a_literal_ipv4_inside_the_profile_scope() {
         let profile = lab.discovery_profile(dht);
         let error = rejected(lab.join(&profile, &[]));
         assert!(error.ends_with("BAD_NETWORK_PROFILE_DHT"), "{error}");
-        assert!(!lab.device.join("member.json").exists());
+        assert!(!lab.device.join("member.toml").exists());
         #[cfg(feature = "connectivity")]
         {
             let error = rejected(lab.discovery(&profile));

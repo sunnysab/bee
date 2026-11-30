@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from toml_config import dumps as config_toml
 
 MAX_LINE = 64 * 1024
 # Retained stdout is bounded per role: MAX_OUTPUT for ordinary rows plus one MAX_TERMINAL_LINE
@@ -704,8 +705,8 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
                 ]
             if configure_member is not None:
                 configure_member(index, config)
-            path = work / f'config-{index}.json'
-            path.write_text(json.dumps(config))
+            path = work / f'config-{index}.toml'
+            path.write_text(config_toml(config), encoding='utf-8')
             path.chmod(0o600)
             member_actor = Actor(
                 [str(binary), 'member', str(path)], output, f'member-{index}'

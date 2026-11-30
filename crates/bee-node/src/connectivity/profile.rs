@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf};
 ///
 /// The profile starts an ordinary member, so it runs under the production direct policy: the
 /// addresses it names are admitted by their unicast shape, and a permit-backed member goes
-/// through `member.json` instead.
+/// through `member.toml` instead.
 pub struct NetworkProfile {
     pub alias: String,
     pub identity_file: PathBuf,

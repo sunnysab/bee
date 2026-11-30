@@ -62,7 +62,7 @@ fn declaration_defaults_to_no_mapping_and_a_grant_is_self_checking() {
 }
 
 #[test]
-fn mapping_json_is_strict_in_the_declaration() {
+fn mapping_toml_is_strict_in_the_declaration() {
     let (permit, _) = documents();
     for (field, value) in [
         ("gateway", json!("::1")),
@@ -92,16 +92,11 @@ fn mapping_json_is_strict_in_the_declaration() {
             .remove(field);
         assert!(spec(&bad).is_err(), "{field}");
     }
-    let duplicated = grant()
-        .to_string()
-        .replacen('{', "{\"gateway\":\"192.0.2.3\",", 1);
-    let bad_permit = permit
-        .to_string()
-        .replace(&grant().to_string(), &duplicated);
-    assert!(parse::<RawPermit>(bad_permit.as_bytes()).is_err());
-    let duplicate_role = permit
-        .to_string()
-        .replacen('{', "{\"gateway_mapping\":null,", 1);
+    let encoded = toml_edit::ser::to_string(&permit).unwrap();
+    let duplicated = encoded.replacen("gateway = ", "gateway = \"192.0.2.3\"\ngateway = ", 1);
+    assert_ne!(duplicated, encoded);
+    assert!(parse::<RawPermit>(duplicated.as_bytes()).is_err());
+    let duplicate_role = format!("gateway_mapping = {{}}\n{encoded}");
     assert!(parse::<RawPermit>(duplicate_role.as_bytes()).is_err());
     // The declared tuple still has to be owned by this node: the mapping names one of its own
     // listeners, which is what makes the granted port the socket actually bound.

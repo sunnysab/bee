@@ -43,29 +43,27 @@ bee identity-show /absolute/device/identity
 
 ## 3. 管理员签发票据
 
-管理员创建 0600 的 JSON 配置，例如 `/absolute/admin/issue.json`：
+管理员创建 0600 的 TOML 配置，例如 `/absolute/admin/issue.toml`：
 
-```json
-{
-  "authority_file": "/absolute/admin/authority.identity",
-  "output_file": "/absolute/admin/device.ticket",
-  "network": "<网络的64位小写十六进制NetworkID>",
-  "subject_public": "<设备提交的64位小写十六进制公钥>",
-  "revision": 1,
-  "not_before": 1794200000,
-  "expires": 18446744073709551615,
-  "relay": false,
-  "data": true,
-  "revoked": false
-}
+```toml
+authority_file = "/absolute/admin/authority.identity"
+output_file = "/absolute/admin/device.ticket"
+network = "<网络的64位小写十六进制NetworkID>"
+subject_public = "<设备提交的64位小写十六进制公钥>"
+revision = 1
+not_before = 1794200000
+expires = "never"
+relay = false
+data = true
+revoked = false
 ```
 
-`not_before` 必须改为当前有效的 UNIX 秒数，可用 `date +%s` 查询。示例中的最大 `expires` 表示既有的长期成员资格；有限票据的 `expires - not_before` 必须大于零且不超过 3600 秒，签发时尚未生效或已经过期均拒绝。需要一小时票据时用 `not_before + 3600` 的实际整数值，JSON 不接受算式。
+`not_before` 必须改为当前有效的 UNIX 秒数，可用 `date +%s` 查询。`expires = "never"` 或省略 `expires` 表示既有的长期成员资格；有限票据的 `expires` 是不超过 `9223372036854775807` 的 TOML 整数，`expires - not_before` 必须大于零且不超过 3600 秒，签发时尚未生效或已经过期均拒绝。需要一小时票据时用 `not_before + 3600` 的实际整数值，TOML 不接受算式。
 
-所有字段都必填，未知字段、重复字段、错误类型和大写十六进制均拒绝。`relay`、`data` 分别控制中继与业务资格；成员资格不自动赋予管理员或服务访问权限。
+除 `expires` 外所有字段都必填，未知字段、重复字段、错误类型和大写十六进制均拒绝。`relay`、`data` 分别控制中继与业务资格；成员资格不自动赋予管理员或服务访问权限。
 
 ```bash
-bee ticket-issue /absolute/admin/issue.json
+bee ticket-issue /absolute/admin/issue.toml
 ```
 
 成功输出 `ticket_issued` 和公开授权摘要，189 字节票据写入 `output_file`，stdout 不输出票据正文。将票据文件交给对应设备，并通过可信渠道核对 NetworkID 和 Authority 公钥。不要传送 Authority 或设备私钥。
@@ -74,7 +72,7 @@ bee ticket-issue /absolute/admin/issue.json
 
 ### 3.1 不写 JSON 的签发形式
 
-同一份签票逻辑还有一个参数形式，不需要落一份 JSON 配置：
+同一份签票逻辑还有一个参数形式，不需要落一份 TOML 配置：
 
 ```bash
 bee ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
@@ -86,12 +84,12 @@ bee ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
 - `--valid-seconds N` 的取值是 1–3600，`expires` 取签票时的 wall clock 加 N 秒。不给该项时签发长期票，`expires` 为 `u64::MAX`。
 - `--relay` 授予中继资格；`--no-data` 不授予业务承载资格（`data` 为 false）；`--revoked` 把票据标记为撤销。
 - `--revoked` 不能与默认的 `data` 同用：带资格又声明撤销的票据会命中 core 规则 `REVOKED_WITH_RIGHTS`。撤销票据要同时给 `--no-data`，也不要加 `--relay`，并配一个比已签发版本更高的 `--revision`。生成文件不会自动把撤销传播给其他节点。
-- 旧的 JSON 形式 `bee ticket-issue <config>` 行为完全不变，两种形式共用同一段构造、签名、自校验与不覆盖发布代码。
+- TOML 配置形式 `bee ticket-issue <config>` 与参数形式共用同一段构造、签名、自校验与不覆盖发布代码；不接受 JSON 配置。
 - 输出同样只有 `ticket_issued` 与公开授权摘要，票据正文 189 字节写入 `--out`，不打印到 stdout。
 
 ## 4. 生成网络配置
 
-设备在 `join` 之前需要一份管理员维护的网络配置。`network-profile` 从 Authority 身份直接生成这份文档，不需要手写 JSON：
+设备在 `join` 之前需要一份管理员维护的网络配置。`network-profile` 从 Authority 身份直接生成这份文档，不需要手写 TOML：
 
 ```bash
 bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
@@ -105,7 +103,7 @@ bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
 - `--endpoint` 最多 4 项，`--dht-bootstrap` 最多 8 项；后者只接受 IPv4 字面 `地址:端口`。给了才写进文档。
 - 所有地址只按单播形状校验：公网、私网、共享地址空间与 loopback 都接受，通配、组播与端口 0 拒绝。
 - `--alias` 缺省为 `bee`。
-- network 由 Authority 公钥派生，不接受外部传入的 NetworkID；`authorities` 只写这一把签发公钥。文档不带 `scope` 字段；需要自动打开 DHT 公告时，在生成的文档里加 `"announce": true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
+- network 由 Authority 公钥派生，不接受外部传入的 NetworkID；`authorities` 只写这一把签发公钥。文档不带 `scope` 字段；需要自动打开 DHT 公告时，在生成的文档里加 `announce = true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
 - 生成前先用 `onboarding::Profile` 校验将要写出的字节，失败返回 `NETWORK_PROFILE_INVALID`，磁盘上不留文件。
 - 输出文件绝不覆盖：目标已存在时返回 `NETWORK_PROFILE_EXISTS`。输出文件的父目录必须由 root 或当前 euid 所有、不是符号链接、组与其他用户不可写，否则 `UNSAFE_PROVISION_CONFIG_FILE`。
 - 成功输出 `network_profile_created`，含 `network`、`alias`、`authorities`、`bootstrap`、`bootstrap_endpoints`（有 `--dht-bootstrap` 时还有 `dht_bootstrap`）、`path` 和下一步提示。
@@ -114,7 +112,7 @@ bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
 
 ## 5. 生成宿主 TUN 策略
 
-以普通宿主 TUN 运行成员时，宿主助手读 `/etc/bee/host.json`。这份文档由 `host-config` 生成，操作员不需要手填 UID/GID：
+以普通宿主 TUN 运行成员时，宿主助手读 `/etc/bee/host.toml`。这份文档由 `host-config` 生成，操作员不需要手填 UID/GID：
 
 ```bash
 sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... <output>
@@ -122,7 +120,7 @@ sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]...
 
 - 必须由 root 执行，否则返回 `HOST_CONFIG_REQUIRES_ROOT`。
 - 从 NSS 解析 `bee` 账户的登录 uid 与主组 gid：查不到账户返回 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或主 gid 为 0 时返回 `HOST_CONFIG_ACCOUNT_INVALID`。
-- 缺省 `--member-config /var/lib/bee/member.json`、`--tun-name bee`、`--prefix 172.29.0.0/16` 与 `--prefix fd42:6::/64`（成员 NodeIP 的两段派生空间）。`--member-config` 必须是绝对路径；`--tun-name` 不超过 15 个字符；`--prefix` 可重复、最多 16 个，给了就整体替代缺省前缀。
+- 缺省 `--member-config /var/lib/bee/member.toml`、`--tun-name bee`、`--prefix 172.29.0.0/16` 与 `--prefix fd42:6::/64`（成员 NodeIP 的两段派生空间）。`--member-config` 必须是绝对路径；`--tun-name` 不超过 15 个字符；`--prefix` 可重复、最多 16 个，给了就整体替代缺省前缀。
 - 前缀按语义解析，接受等价 IPv6 拼写；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内，重复前缀也拒绝。越界分别对应 `HOST_PREFIX_FORMAT`、`HOST_PREFIX_HOST_BITS`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso` 字段，宿主入口因而走自动协商（内核支持则启用读侧分段卸载，否则回退到普通 TUN）。要固定行为需管理员手写该字段。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘。输出已存在时返回 `HOST_CONFIG_EXISTS`；输出文件的父目录必须 root 所有、不是符号链接、组与其他用户不可写。
@@ -130,7 +128,7 @@ sudo bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]...
 
 ## 5. 接入 `bee` 服务
 
-设备入网到以 systemd 服务运行的形态时，使用 `identity-create`、`ticket-issue`、`network-profile`、`host-config` 与 `join` 这一组入口，完整路径见[部署到一台 Linux 主机](deployment.md)。其中 `host-config` 与 `network-profile` 分别取代了手写宿主 JSON 与手写管理员网络配置，不再需要手填 UID/GID 或 NetworkID。
+设备入网到以 systemd 服务运行的形态时，使用 `identity-create`、`ticket-issue`、`network-profile`、`host-config` 与 `join` 这一组入口，完整路径见[部署到一台 Linux 主机](deployment.md)。其中 `host-config` 与 `network-profile` 分别取代了手写宿主 TOML 与手写管理员网络配置，不再需要手填 UID/GID 或 NetworkID。
 
 ## 6. 接到成员运行入口
 

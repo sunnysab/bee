@@ -994,7 +994,9 @@ pub(crate) struct Discovery {
     stop_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     role: DhtRole,
+    #[cfg(feature = "connectivity-mapping")]
     public_endpoint: Option<SocketAddrV4>,
+    #[cfg(feature = "connectivity-mapping")]
     source_socket: Option<usize>,
     dynamic_seeds: bool,
     seeds: Vec<NodeId>,
@@ -1311,7 +1313,9 @@ impl Discovery {
             stop_requested,
             generation,
             role: config.options.role,
+            #[cfg(feature = "connectivity-mapping")]
             public_endpoint: config.options.public_endpoint,
+            #[cfg(feature = "connectivity-mapping")]
             source_socket: config.source_socket,
             dynamic_seeds: config.options.dynamic_seeds,
             seeds: config.seeds,

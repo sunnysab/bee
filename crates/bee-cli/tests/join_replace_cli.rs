@@ -55,10 +55,10 @@ impl Lab {
             &device_ticket,
             &ticket(&authority, identity.public(), false),
         );
-        let profile = root.join("network.json");
+        let profile = root.join("network.toml");
         write(
             &profile,
-            &serde_json::to_vec(&json!({
+            toml_edit::ser::to_string(&json!({
                 "alias": "lab-home",
                 "network": hex(&NETWORK),
                 "authorities": [hex(&authority.public())],
@@ -69,7 +69,8 @@ impl Lab {
                 "bind": [BIND],
                 "bootstrap_endpoints": [BOOTSTRAP],
             }))
-            .unwrap(),
+            .unwrap()
+            .as_bytes(),
         );
         Self {
             owned,
@@ -107,7 +108,7 @@ impl Lab {
     }
 
     fn config(&self) -> PathBuf {
-        self.device.join("member.json")
+        self.device.join("member.toml")
     }
 }
 
@@ -196,7 +197,7 @@ fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_override
 fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     let lab = Lab::new("keep");
     let config_path = lab.config();
-    let previous = lab.device.join("member.json.previous");
+    let previous = lab.device.join("member.toml.previous");
     success(lab.join(&[]));
     // 首次接入留下的状态：这里写两份稳定内容，改写后核对字节与 mtime 都不变。
     let state = lab.device.join("state");
@@ -204,7 +205,7 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     write(&state.join("m6.sequence"), b"sequence\n");
     let before_state = state_snapshot(&state);
     let old = fs::read(&config_path).unwrap();
-    let mut expected: Value = serde_json::from_slice(&old).unwrap();
+    let mut expected: Value = bee_node::toml_config::value_tree(&old).unwrap();
     assert_eq!(expected["bind"], json!([BIND]));
 
     // 同样的绑定改动，省略开关时不能覆盖也不能创建备份。
@@ -219,7 +220,9 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     assert_eq!(joined["event"], "joined");
     assert_eq!(joined["bootstraps"], json!([BOOTSTRAP]));
     let new = fs::read(&config_path).unwrap();
-    let new_value: Value = serde_json::from_slice(&new).unwrap();
+    let text = std::str::from_utf8(&new).unwrap();
+    assert!(text.contains("# Bee 成员配置") && text.contains("# 受信的引导节点"));
+    let new_value: Value = bee_node::toml_config::value_tree(&new).unwrap();
     // 内容与首次 join 同构：只有一个字段变了。
     expected["bind"] = json!([OTHER_BIND]);
     assert_eq!(new_value, expected);
@@ -270,7 +273,7 @@ fn the_switch_keeps_every_existing_check() {
     let error = rejected(lab.replace(OTHER_BIND));
     assert!(error.ends_with("JOIN_TICKET_MISMATCH"), "{error}");
     assert_eq!(before, fs::read(lab.config()).unwrap());
-    assert!(!lab.device.join("member.json.previous").exists());
+    assert!(!lab.device.join("member.toml.previous").exists());
     // 通配、组播和端口 0 名不到任何单个本机地址，仍然被拒；公网单播不在这个列表里。
     rewrite(
         &lab.device_ticket,
@@ -285,7 +288,7 @@ fn the_switch_keeps_every_existing_check() {
         let error = rejected(lab.replace(bind));
         assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{bind}: {error}");
         assert_eq!(before, fs::read(lab.config()).unwrap(), "{bind}");
-        assert!(!lab.device.join("member.json.previous").exists(), "{bind}");
+        assert!(!lab.device.join("member.toml.previous").exists(), "{bind}");
     }
 }
 
@@ -306,15 +309,16 @@ fn a_public_unicast_bind_and_bootstrap_replace_like_a_private_one() {
     ]));
     assert_eq!(joined["event"], "joined");
     assert_eq!(joined["bootstraps"], json!([PUBLIC_BOOTSTRAP]));
-    let mut expected: Value = serde_json::from_slice(&old).unwrap();
+    let mut expected: Value = bee_node::toml_config::value_tree(&old).unwrap();
     expected["bind"] = json!([PUBLIC_BIND]);
     expected["bootstraps"][0]["endpoints"] = json!([PUBLIC_BOOTSTRAP]);
-    let replaced: Value = serde_json::from_slice(&fs::read(lab.config()).unwrap()).unwrap();
+    let replaced: Value =
+        bee_node::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     assert_eq!(replaced, expected);
     assert!(replaced.get("scope").is_none());
     assert_eq!(
         old,
-        fs::read(lab.device.join("member.json.previous")).unwrap()
+        fs::read(lab.device.join("member.toml.previous")).unwrap()
     );
 }
 
@@ -322,11 +326,15 @@ fn a_public_unicast_bind_and_bootstrap_replace_like_a_private_one() {
 #[test]
 fn a_legacy_loopback_scope_label_still_constrains_the_address() {
     let lab = Lab::new("legacy-loopback");
-    let mut value: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut value: Value =
+        bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("loopback");
     value["bind"] = json!(["127.0.0.1:47817"]);
     value["bootstrap_endpoints"] = json!(["127.0.0.2:47818"]);
-    rewrite(&lab.profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &lab.profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     let error = rejected(lab.join(&[OsStr::new("--bind"), OsStr::new("203.0.113.7:47817")]));
     assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
     assert!(!lab.config().exists());
@@ -341,9 +349,13 @@ fn a_legacy_loopback_scope_label_still_constrains_the_address() {
 #[test]
 fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
     let lab = Lab::new("legacy-isolated");
-    let mut value: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut value: Value =
+        bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("isolated");
-    rewrite(&lab.profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &lab.profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     let output = lab.join(&[OsStr::new("--bind"), OsStr::new("203.0.113.7:47817")]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     // stdout 仍是单行 JSON：提示只走 stderr。
@@ -354,7 +366,8 @@ fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("PROFILE_SCOPE_IGNORED"), "{stderr}");
     assert!(stderr.contains("isolated"), "{stderr}");
-    let config: Value = serde_json::from_slice(&fs::read(lab.config()).unwrap()).unwrap();
+    let config: Value =
+        bee_node::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     assert_eq!(config["bind"], json!(["203.0.113.7:47817"]));
     assert!(config.get("scope").is_none());
 }
@@ -363,9 +376,13 @@ fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
 #[test]
 fn a_legacy_native_scope_label_is_reported_but_not_enforced() {
     let lab = Lab::new("legacy-native");
-    let mut value: Value = serde_json::from_slice(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut value: Value =
+        bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("native");
-    rewrite(&lab.profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &lab.profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     let output = lab.join(&[]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();

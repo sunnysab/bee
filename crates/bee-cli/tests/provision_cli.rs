@@ -36,7 +36,10 @@ fn config(dir: &Path, public: &Value) -> Value {
     let now = wall();
     json!({"authority_file":dir.join("authority"),"output_file":dir.join("member.ticket"),
         "network":"07".repeat(32),"subject_public":public["public"],"revision":1,
-        "not_before":now.saturating_sub(1),"expires":u64::MAX,"relay":false,"data":true,"revoked":false})
+        "not_before":now.saturating_sub(1),"expires":"never","relay":false,"data":true,"revoked":false})
+}
+fn toml_config(value: &Value) -> Vec<u8> {
+    toml_edit::ser::to_string(value).unwrap().into_bytes()
 }
 fn array32(text: &str) -> [u8; 32] {
     std::array::from_fn(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap())
@@ -69,8 +72,8 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
         assert_eq!(mode(&path) & 0o077, 0);
     }
     let cfg = config(dir, &a);
-    write(&dir.join("issue.json"), &serde_json::to_vec(&cfg).unwrap());
-    let issued = success(cli("ticket-issue", &dir.join("issue.json")));
+    write(&dir.join("issue.toml"), &toml_config(&cfg));
+    let issued = success(cli("ticket-issue", &dir.join("issue.toml")));
     assert_eq!(issued["event"], "ticket_issued");
     assert_eq!(issued["node"], a["node"]);
     assert_eq!(issued["public"], a["public"]);
@@ -133,8 +136,22 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     assert_eq!(ticket.claims.expires, u64::MAX);
     assert!(!ticket.claims.relay);
     assert_eq!(mode(&dir.join("member.ticket")) & 0o077, 0);
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
     assert_eq!(bytes, fs::read(dir.join("member.ticket")).unwrap());
+}
+
+#[test]
+fn omitted_expiry_is_a_long_lived_ticket() {
+    let owned = OwnedDir::new("bee-provision-expiry");
+    let dir = owned.path();
+    let public = success(cli("identity-create", &dir.join("authority")));
+    let mut cfg = config(dir, &public);
+    cfg.as_object_mut().unwrap().remove("expires");
+    let path = dir.join("issue.toml");
+    write(&path, &toml_config(&cfg));
+    success(cli("ticket-issue", &path));
+    let ticket = Ticket::decode(&fs::read(dir.join("member.ticket")).unwrap()).unwrap();
+    assert_eq!(ticket.claims.expires, u64::MAX);
 }
 
 #[test]
@@ -159,20 +176,38 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
             "expires",
             json!(base["not_before"].as_u64().unwrap() + 3601),
         ),
-        ("not_before", json!(u64::MAX - 1)),
+        ("not_before", json!(i64::MAX)),
         ("revoked", json!(true)),
     ] {
         let mut candidate = base.clone();
         candidate[key] = value;
-        cases.push(serde_json::to_vec(&candidate).unwrap());
+        cases.push(toml_config(&candidate));
     }
     let mut missing = base.clone();
     missing.as_object_mut().unwrap().remove("relay");
-    cases.push(serde_json::to_vec(&missing).unwrap());
-    let encoded = serde_json::to_string(&base).unwrap();
-    cases.push(format!("{{\"relay\":true,{}", &encoded[1..]).into_bytes());
+    cases.push(toml_config(&missing));
+    let encoded = String::from_utf8(toml_config(&base)).unwrap();
+    cases.push(format!("{encoded}\nrelay = true\n").into_bytes());
+    cases.push(serde_json::to_vec(&base).unwrap());
+    cases.push(vec![0xff, 0xfe]);
+    cases.push(
+        encoded
+            .replace("expires = \"never\"", "expires = \"forever\"")
+            .into_bytes(),
+    );
+    cases.push(
+        encoded
+            .replace("expires = \"never\"", "expires = 1.0")
+            .into_bytes(),
+    );
+    cases.push(format!("{encoded}\n[relay]\na = 1\n").into_bytes());
+    cases.push(
+        encoded
+            .replace("expires = \"never\"", "expires = 18446744073709551615")
+            .into_bytes(),
+    );
     for (index, bytes) in cases.into_iter().enumerate() {
-        let path = dir.join(format!("invalid-{index}.json"));
+        let path = dir.join(format!("invalid-{index}.toml"));
         write(&path, &bytes);
         rejected(cli("ticket-issue", &path));
         assert!(!dir.join("member.ticket").exists());
@@ -201,14 +236,14 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     rejected(cli("identity-show", &dir.join("authority")));
     set_mode(dir.join("authority"), 0o600);
     let cfg = config(dir, &public);
-    write(&dir.join("issue.json"), &serde_json::to_vec(&cfg).unwrap());
-    symlink(dir.join("issue.json"), dir.join("config-link")).unwrap();
+    write(&dir.join("issue.toml"), &toml_config(&cfg));
+    symlink(dir.join("issue.toml"), dir.join("config-link")).unwrap();
     rejected(cli("ticket-issue", &dir.join("config-link")));
-    set_mode(dir.join("issue.json"), 0o644);
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
-    set_mode(dir.join("issue.json"), 0o600);
+    set_mode(dir.join("issue.toml"), 0o644);
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
+    set_mode(dir.join("issue.toml"), 0o600);
     symlink(dir.join("authority"), dir.join("member.ticket")).unwrap();
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
     assert_eq!(original, fs::read(dir.join("authority")).unwrap());
     assert!(
         fs::symlink_metadata(dir.join("member.ticket"))
@@ -218,7 +253,7 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     );
     fs::remove_file(dir.join("member.ticket")).unwrap();
     directory(dir, "member.ticket");
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
     assert!(dir.join("member.ticket").is_dir());
 }
 
@@ -235,8 +270,8 @@ fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
         cfg["revoked"] = json!(revoked);
         let target = dir.join(format!("ticket-{revoked}"));
         cfg["output_file"] = json!(target);
-        let path = dir.join(format!("config-{revoked}.json"));
-        write(&path, &serde_json::to_vec(&cfg).unwrap());
+        let path = dir.join(format!("config-{revoked}.toml"));
+        write(&path, &toml_config(&cfg));
         success(cli("ticket-issue", &path));
         let ticket = Ticket::decode(&fs::read(target).unwrap()).unwrap();
         let now = wall();
@@ -643,7 +678,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         .encode()
         .unwrap(),
     );
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     let options = profile_options(
         &dir.join("authority"),
         &bootstrap,
@@ -679,6 +714,20 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         ]
     );
     let bytes = fs::read(&profile).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for comment in [
+        "# 管理员网络配置",
+        "# 网络配置别名",
+        "# Authority 公钥",
+        "# 受信任的 Authority",
+        "# 本机监听",
+        "# 钉住的引导",
+        "# 固定的引导",
+        "# 引导节点的公钥",
+        "# 引导节点票据",
+    ] {
+        assert!(text.contains(comment), "missing {comment}");
+    }
     assert_eq!(mode(&profile) & 0o077, 0);
     assert!(
         !fs::symlink_metadata(&profile)
@@ -686,7 +735,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
             .file_type()
             .is_symlink()
     );
-    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    let document: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
     // 字段名与既有的管理员文档一字不差，没有多余或改名的键。
     let mut keys: Vec<_> = document.as_object().unwrap().keys().cloned().collect();
     keys.sort();
@@ -735,7 +784,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     assert_eq!(joined["network"], json!(hex(&network)));
     assert_eq!(joined["bootstraps"], json!([PROFILE_ENDPOINT]));
     let member: Value =
-        serde_json::from_slice(&fs::read(seed.join("member.json")).unwrap()).unwrap();
+        bee_node::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
     assert_eq!(member["bind"], json!([PROFILE_BIND]));
     // 成员配置不再写 `scope`：部署范围不是成员可以声明的属性。
     assert!(member.get("scope").is_none());
@@ -791,7 +840,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
         .encode()
         .unwrap(),
     );
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     let mut options = profile_options(
         &dir.join("authority"),
         &bootstrap,
@@ -804,7 +853,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(created["event"], "network_profile_created");
     assert_eq!(created["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert!(created.get("scope").is_none());
-    let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bind"], json!([PUBLIC_BIND]));
     assert_eq!(document["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert_eq!(document["dht_bootstrap"], json!([PUBLIC_ENDPOINT]));
@@ -835,7 +884,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(joined["event"], "joined");
     assert_eq!(joined["bootstraps"], json!([PUBLIC_ENDPOINT]));
     let member: Value =
-        serde_json::from_slice(&fs::read(seed.join("member.json")).unwrap()).unwrap();
+        bee_node::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
     assert_eq!(member["bind"], json!([PUBLIC_BIND]));
     assert!(member.get("scope").is_none());
     assert_eq!(
@@ -877,7 +926,7 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
         .unwrap(),
     );
     let hostname = "localhost:47818";
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     let options = profile_options(
         &dir.join("authority"),
         &bootstrap,
@@ -889,7 +938,7 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
     assert_eq!(created["event"], "network_profile_created");
     // 写出的文档保持操作员给出的写法，不替他们改成解析结果。
     assert_eq!(created["bootstrap_endpoints"], json!([hostname]));
-    let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bootstrap_endpoints"], json!([hostname]));
 
     // 一个解不出来的名字与一个根本不是地址的词都不是可用的 profile，且不留文件。
@@ -919,7 +968,7 @@ fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
     success(cli("identity-create", &dir.join("authority")));
     let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     // 通配、组播、广播和端口 0 名不到任何一个对端，因此不进入 profile；公网单播不在这个列表里。
     for bind in [
         "0.0.0.0:47817",

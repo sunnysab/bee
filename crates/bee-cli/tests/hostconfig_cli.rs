@@ -55,7 +55,7 @@ fn rejected(output: Output) -> String {
 }
 
 fn host_config(dir: &Path) -> String {
-    dir.join("host.json").to_string_lossy().into_owned()
+    dir.join("host.toml").to_string_lossy().into_owned()
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
     let dir = &owned.0;
     let output = host_config(dir);
     let output = output.as_str();
-    let member = dir.join("member.json").to_string_lossy().into_owned();
+    let member = dir.join("member.toml").to_string_lossy().into_owned();
     // 每个用例自带一份期望错误码；形状由 `host-config` 后面的参数决定。
     for (arguments, expected) in [
         // 没有任何参数：连输出路径都没有。
@@ -89,10 +89,10 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
             "BAD_PROVISION_ARGUMENTS",
         ),
         // 相对输出路径在参数阶段就被拒。
-        (&["host.json"][..], "BAD_PROVISION_CONFIG"),
+        (&["host.toml"][..], "BAD_PROVISION_CONFIG"),
         // 相对成员配置路径同样被拒。
         (
-            &["--member-config", "member.json", output][..],
+            &["--member-config", "member.toml", output][..],
             "BAD_PROVISION_CONFIG",
         ),
         // 只是把绝对路径写错位置也不行。
@@ -103,7 +103,7 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
     ] {
         let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
         assert_eq!(rejected(cli(&arguments)), expected, "{arguments:?}");
-        assert!(!dir.join("host.json").exists(), "{arguments:?}");
+        assert!(!dir.join("host.toml").exists(), "{arguments:?}");
     }
 }
 
@@ -129,6 +129,6 @@ fn the_entry_needs_root_before_it_touches_the_service_account() {
             "HOST_CONFIG_REQUIRES_ROOT",
             "{prefix}"
         );
-        assert!(!dir.join("host.json").exists(), "{prefix}");
+        assert!(!dir.join("host.toml").exists(), "{prefix}");
     }
 }

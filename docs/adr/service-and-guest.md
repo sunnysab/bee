@@ -143,7 +143,7 @@ Guest→Member 的 E2E Noise endpoint 必须是实际服务目标 Member；Membe
 
 ### 8. 宿主能力许可
 
-网络作用域枚举与 `ControlledPublic` 已删除，改由 `TransportPolicy` 表达：默认 `DirectPolicy` 只做单播形状检查与共享速率上限，需要 allowlist 的部署提供 `--policy FILE`。受保护的主机策略文件绑定 NetworkID、本机公钥、实际接口/地址、允许的 endpoint 与来源、预算；`created_at`／`expires_at`／`cleanup_id`／provenance pins 都是可选项，声明了窗口就按该窗口 fail-closed，两者都不声明时该声明没有时间窗口。构造 Node 与拨号必须使用同一策略值，网络输入不能生成或放宽它。
+网络作用域枚举与 `ControlledPublic` 已删除，改由 `TransportPolicy` 表达：默认 `DirectPolicy` 只做单播形状检查与共享速率上限，需要 allowlist 的部署提供 `--policy FILE`（受保护的 TOML 文档，不接受 JSON、重复键或未知字段）。受保护的主机策略文件绑定 NetworkID、本机公钥、实际接口/地址、允许的 endpoint 与来源、预算；`created_at`／`expires_at`／`cleanup_id`／provenance pins 都是可选项，声明了窗口就按该窗口 fail-closed，两者都不声明时该声明没有时间窗口。构造 Node 与拨号必须使用同一策略值，网络输入不能生成或放宽它。
 
 permit 是至多 64KiB 的 UTF-8 JSON，未知字段/重复键/NaN/错类型拒绝。字段分两类：
 

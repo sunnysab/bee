@@ -20,7 +20,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
+from toml_config import dumps as config_toml
 
 DEADLINE = 600
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +51,12 @@ def checked(argv, timeout=90):
 def write_json(path, value, mode=0o600):
     with open(path, 'x', opener=lambda name, flags: os.open(name, flags, mode)) as out:
         json.dump(value, out)
+    os.chmod(path, mode)
+
+
+def write_toml(path, value, mode=0o600):
+    with open(path, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, mode)) as out:
+        out.write(config_toml(value))
     os.chmod(path, mode)
 
 
@@ -115,7 +123,7 @@ class Plane:
 
     def __init__(self, tag, member_configs, ports):
         self.tag = tag
-        self.configs = member_configs      # 由 join 产生的 member.json 内容
+        self.configs = member_configs      # 由 join 产生的 member.toml 内容
         self.ports = ports
         self.slots = []
         self.daemons = {}
@@ -132,8 +140,8 @@ class Plane:
         config['business_inode'] = self.slots[index]['inode']
         config['control_socket'] = str(WORK / f'{self.tag}-control-{index}.sock')
         config['initialize'] = initialize
-        path = WORK / f'{self.tag}-config-{name}-{self.serial}.json'
-        write_json(path, config)
+        path = WORK / f'{self.tag}-config-{name}-{self.serial}.toml'
+        write_toml(path, config)
         return config, path
 
     def start(self, index, initialize=False, name='run'):
@@ -290,8 +298,8 @@ def fixture_plane():
         directory.mkdir(mode=0o700)
         shutil.copyfile(member['identity_file'], directory / 'identity')
         os.chmod(directory / 'identity', 0o600)
-        path = WORK / f'fixture-profile-{index}.json'
-        write_json(path, profile(public['network'], public['roots'],
+        path = WORK / f'fixture-profile-{index}.toml'
+        write_toml(path, profile(public['network'], public['roots'],
                                  members[1 - index]['public'], members[1 - index]['ticket_file'],
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
         result = run([str(BINARY), 'join', '--ticket', member['ticket_file'],
@@ -300,7 +308,7 @@ def fixture_plane():
         require(result.returncode == 0, f'JOIN_FAILED:{result.stderr[:400]}')
         joined = json.loads(result.stdout)
         require(joined['event'] == 'joined', 'JOIN_EVENT')
-        config = json.loads((directory / 'member.json').read_text())
+        config = tomllib.loads((directory / 'member.toml').read_text())
         require(config['bind'] == [f'127.0.0.1:{ports[index]}'], 'JOIN_BIND_MISMATCH')
         require(config['bootstraps'][0]['endpoints'] == [f'127.0.0.1:{ports[1 - index]}'],
                 'JOIN_BOOTSTRAP_MISMATCH')
@@ -337,8 +345,8 @@ def onboarding_plane():
         directory.mkdir(mode=0o700)
         # init 只读 profile 的 network；bootstrap 公钥/票据要等另一台设备建好身份再定，
         # 所以 init 用一份一次性占位 profile，真正的 profile 在下面的 join 之前才写。
-        path = WORK / f'onboard-init-profile-{index}.json'
-        write_json(path, profile(network, roots, roots[0], str(WORK / 'absent.ticket'),
+        path = WORK / f'onboard-init-profile-{index}.toml'
+        write_toml(path, profile(network, roots, roots[0], str(WORK / 'absent.ticket'),
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
         first = run([str(BINARY), 'init', str(path), str(directory)])
         require(first.returncode == 0, f'INIT_FAILED:{first.stderr[:400]}')
@@ -352,7 +360,7 @@ def onboarding_plane():
         again = run([str(BINARY), 'init', str(path), str(directory)])
         require(again.returncode != 0, 'INIT_REPLACED_IDENTITY')
         require('INIT_IDENTITY_EXISTS' in again.stderr, 'INIT_WRONG_REFUSAL')
-        require(not (directory / 'member.json').exists(), 'INIT_WROTE_MEMBER_CONFIG')
+        require(not (directory / 'member.toml').exists(), 'INIT_WROTE_MEMBER_CONFIG')
         require(not (directory / 'state').exists(), 'INIT_WROTE_STATE')
         require(set(initialized.keys()) == {'event', 'node', 'public', 'network',
                                            'identity_file', 'next'}, 'INIT_OUTPUT_SHAPE')
@@ -360,30 +368,21 @@ def onboarding_plane():
                         'node': initialized['node'], 'refusal': again.stderr.strip()[-40:]})
 
     # 逐台签票：只有持有 Authority 私钥的一方能签。
-    now = int(time.time())
     for index, device in enumerate(devices):
-        request = WORK / f'onboard-issue-{index}.json'
-        write_json(request, {
-            'authority_file': str(authority_file),
-            'output_file': str(WORK / f'onboard-node{index}.ticket'),
-            'network': network,
-            'subject_public': device['public'],
-            'revision': 1,
-            'not_before': now - 1,
-            'expires': now + 3599,
-            'relay': True,
-            'data': True,
-            'revoked': False,
-        })
-        issued = json.loads(checked([str(BINARY), 'ticket-issue', str(request)]))
+        issued = json.loads(checked([
+            str(BINARY), 'ticket-issue', '--authority', str(authority_file),
+            '--network', network, '--subject', device['public'],
+            '--out', str(WORK / f'onboard-node{index}.ticket'),
+            '--valid-seconds', '3599', '--relay',
+        ]))
         require(issued['event'] == 'ticket_issued', 'ISSUE_EVENT')
         require(issued['public'] == device['public'], 'ISSUE_SUBJECT_MISMATCH')
         require((WORK / f'onboard-node{index}.ticket').stat().st_size == 189, 'TICKET_LENGTH')
 
     configs = []
     for index, device in enumerate(devices):
-        path = WORK / f'onboard-profile-{index}.json'
-        write_json(path, profile(network, roots, devices[1 - index]['public'],
+        path = WORK / f'onboard-profile-{index}.toml'
+        write_toml(path, profile(network, roots, devices[1 - index]['public'],
                                  str(WORK / f'onboard-node{1 - index}.ticket'),
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
         result = run([str(BINARY), 'join',
@@ -395,7 +394,7 @@ def onboarding_plane():
         require(result.returncode == 0, f'ONBOARD_JOIN_FAILED:{result.stderr[:400]}')
         joined = json.loads(result.stdout)
         require(joined['event'] == 'joined', 'ONBOARD_JOIN_EVENT')
-        config = json.loads((device['dir'] / 'member.json').read_text())
+        config = tomllib.loads((device['dir'] / 'member.toml').read_text())
         require(config['bootstraps'][0]['endpoints'] == [f'127.0.0.1:{ports[1 - index]}'],
                 'ONBOARD_BOOTSTRAP_MISMATCH')
         require(config['bootstraps'][0]['ticket_file'] == str(WORK / f'onboard-node{1 - index}.ticket'),
@@ -408,7 +407,7 @@ def onboarding_plane():
                      'identity_size': 132, 'identity_mode': '0600',
                      'second_init_refused': True} for d in devices],
         'ticket_issue': 'per-device ticket signed by the local Authority, 189 bytes',
-        'join_wrote': 'member.json (0600) + empty state dir',
+        'join_wrote': 'member.toml (0600) + empty state dir',
     }
     return Plane('onboard', configs, ports), {'network': network,
                                              'roots': roots,
@@ -451,9 +450,9 @@ def dns_fixture(plane, public):
         directory.mkdir(mode=0o700)
         shutil.copyfile(WORK / f'fixture-node0/identity', directory / 'identity')
         os.chmod(directory / 'identity', 0o600)
-        path = WORK / f'dns-profile-{name}.json'
+        path = WORK / f'dns-profile-{name}.toml'
         members = public['members']
-        write_json(path, profile(public['network'], public['roots'], members[1]['public'],
+        write_toml(path, profile(public['network'], public['roots'], members[1]['public'],
                                  members[1]['ticket_file'], f'127.0.0.1:{plane.ports[0]}',
                                  endpoints))
         started = time.monotonic()
@@ -461,7 +460,7 @@ def dns_fixture(plane, public):
                       '--network', str(path), *extra, str(directory)])
         elapsed = time.monotonic() - started
         require(result.returncode != 0, f'DNS_BOOTSTRAP_ACCEPTED:{name}')
-        require(not (directory / 'member.json').exists(), f'DNS_WROTE_CONFIG:{name}')
+        require(not (directory / 'member.toml').exists(), f'DNS_WROTE_CONFIG:{name}')
         require(not (directory / 'state').exists(), f'DNS_WROTE_STATE:{name}')
         return {'exit': result.returncode, 'elapsed_seconds': round(elapsed, 3),
                 'stderr_last': result.stderr.strip().splitlines()[-1][:200],

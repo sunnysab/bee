@@ -25,7 +25,7 @@ Bee 是一个用 Rust 实现的点对点 Mesh 网络，面向公网部署：成�
 - 宿主 TUN 入口会修改本机接口和相关路由：需要 `/dev/net/tun`、`CAP_NET_ADMIN`，并以 root 启动，随后把协议子进程降权运行。
 - 两端 wall clock 需要在约 1 秒内一致，否则会话证书校验会失败；运行期间不要手工改表。
 - `DirectPolicy` 真的会执行它声明的边界，而不只是记录：绑定形状（拒绝 unspecified、multicast、IPv4 有限广播与端口 0）、直接 TCP 承载数量上限、以及字节/控制对象速率预算都在默认（无 permit）路径上生效。需要 allowlist 时用 `--policy FILE`，它只能收紧。
-- `member.json` 的 `limits` 有两个彼此独立的字段：`neighbors`（1..=64，邻居表规模）与 `max_connections`（1..=4096，运输策略的连接上限）。它们不互相派生，也不互为别名；`max_connections` 只影响 `DirectPolicy` 的连接上限。字节与控制对象速率不是 `member.json` 的键：无 permit 时用 `DirectPolicy` 的默认 64 MiB/s 与 1024 次/秒，要改就用 `--policy FILE` 声明（上限 1 GiB/s 与 4096 次/秒）。
+- `member.toml` 的 `limits` 有两个彼此独立的字段：`neighbors`（1..=64，邻居表规模）与 `max_connections`（1..=4096，运输策略的连接上限）。它们不互相派生，也不互为别名；`max_connections` 只影响 `DirectPolicy` 的连接上限。字节与控制对象速率不是 `member.toml` 的键：无 permit 时用 `DirectPolicy` 的默认 64 MiB/s 与 1024 次/秒，要改就用 `--policy FILE` 声明（上限 1 GiB/s 与 4096 次/秒）。
 
 ## 快速开始
 
@@ -52,14 +52,14 @@ bee ticket-issue --authority /root/bee/authority.identity \
 bee network-profile --authority /root/bee/authority.identity \
   --bootstrap-public <对端公钥> --bootstrap-ticket /srv/bee/peer.ticket \
   --bind <本机公网地址>:47817 --endpoint <对端公网地址>:47817 \
-  /srv/bee/network.json
-bee discovery /srv/bee/network.json /srv/bee           # profile 声明了 dht_bootstrap 时
-bee join --ticket /srv/bee/device.ticket --network /srv/bee/network.json /srv/bee
-sudo bee host-config /etc/bee/host.json                # 宿主 TUN 配置，需要 root 与 bee 服务账户
-sudo bee member-host /etc/bee/host.json                # 需要 /dev/net/tun、CAP_NET_ADMIN 与 root
+  /srv/bee/network.toml
+bee discovery /srv/bee/network.toml /srv/bee           # profile 声明了 dht_bootstrap 时
+bee join --ticket /srv/bee/device.ticket --network /srv/bee/network.toml /srv/bee
+sudo bee host-config /etc/bee/host.toml                # 宿主 TUN 配置，需要 root 与 bee 服务账户
+sudo bee member-host /etc/bee/host.toml                # 需要 /dev/net/tun、CAP_NET_ADMIN 与 root
 ```
 
-`join` 从 `<state-dir>/identity` 读设备身份，所以设备身份要正好放在这个位置；`member.json` 只有 `bind`、`bootstraps`、`control_socket` 等字段，没有 `business_pid`／`business_inode`，因此它在 systemd／宿主入口下运行。要在协调器自建的 user/network namespace 里跑 `member-daemon`，还需按[双节点快速开始](docs/two-member-quickstart.md)补上业务命名空间的两个字段。
+`join` 从 `<state-dir>/identity` 读设备身份，所以设备身份要正好放在这个位置；`member.toml` 只有 `bind`、`bootstraps`、`control_socket` 等字段，没有 `business_pid`／`business_inode`，因此它在 systemd／宿主入口下运行。要在协调器自建的 user/network namespace 里跑 `member-daemon`，还需按[双节点快速开始](docs/two-member-quickstart.md)补上业务命名空间的两个字段。
 
 装到真实主机：`sudo bash scripts/install-bee.sh <已核验的 bee 二进制>`。这条命令只安装、不启动服务；完整路径与前置检查见[从干净发布材料到两台 Linux 已启动](docs/deployment.md)。
 

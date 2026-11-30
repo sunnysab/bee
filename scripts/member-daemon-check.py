@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from toml_config import dumps as config_toml
 import signal
 import socket
 import subprocess
@@ -33,7 +34,7 @@ def checked(argv, timeout=20):
 
 def write(path, value):
     with open(path, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
-        json.dump(value, out)
+        out.write(config_toml(value))
 
 
 def inner(binary, outer_netns_fd):
@@ -93,7 +94,7 @@ def inner(binary, outer_netns_fd):
                 nonlocal serial
                 serial += 1
                 config = configs[index] if config is None else config
-                path = work / f'config-{serial}.json'
+                path = work / f'config-{serial}.toml'
                 write(path, config)
                 actor = base.Actor(['sh', '-c', 'exec "$@" </dev/null', 'bee-daemon-check',
                                     binary, mode, str(path)], work, f'member-{serial}')
@@ -115,7 +116,7 @@ def inner(binary, outer_netns_fd):
                 # 与其它用例一样验证关闭 stdin 不影响运行。
                 nonlocal serial
                 serial += 1
-                path = work / f'config-{serial}.json'
+                path = work / f'config-{serial}.toml'
                 write(path, configs[index])
                 read, write_end = os.pipe()
                 driver = ('import os,sys; null=os.open(os.devnull,os.O_RDONLY); os.dup2(null,0); '

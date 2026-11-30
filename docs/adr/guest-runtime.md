@@ -44,7 +44,7 @@ GuestConsent 只能由此 Guest 签名持钥的专用入口受理，不从普通
 
 ## 配置与公开证明包
 
-同一二进制提供独立 `guest CONFIG` 和显式 `guest-key NETWORK FILE`。Guest 配置为 protected 0600/同 UID/no-follow 的 JSON（最多 64KiB），独立固定 `network` 和 `roots`，不能把下载的证明包自报根当信任来源。配置只含 Guest identity/sequence 路径、初始化标志、owned 业务 namespace PID/inode、最多四个 cap 的证明包与 loopback TCP endpoint、运行租期（1..900 秒），以及 dir3 的显式 local service/backend 映射。没有 dir3 本地映射不生成 Consent、不接收该方向。endpoint 只是连接提示，不替代目标 Member 的 Noise 持钥证明。
+同一二进制提供独立 `guest CONFIG` 和显式 `guest-key NETWORK FILE`。Guest 配置为 protected 0600/同 UID/no-follow 的 TOML（最多 64KiB），不接受 JSON 配置；公开证明包的机器输出仍是 JSON。独立固定 `network` 和 `roots`，不能把下载的证明包自报根当信任来源。配置只含 Guest identity/sequence 路径、初始化标志、owned 业务 namespace PID/inode、最多四个 cap 的证明包与 loopback TCP endpoint、运行租期（1..900 秒），以及 dir3 的显式 local service/backend 映射。没有 dir3 本地映射不生成 Consent、不接收该方向。endpoint 只是连接提示，不替代目标 Member 的 Noise 持钥证明。
 
 公开 `m6-guest-bundle-v1` 只携带原始签名 Grant、所选 cap index、Guest epoch 与所选 PolicyHead 的必要因果祖先和对应 Member 公开 Ticket。祖先最多 64 条、Member 证明最多 32 份；超限拒绝而不是裁剪证明。snapshot 的 expired/historical 标志保留并由现有 restore 规则重新验证。Guest 不导入全网 Member/Link/Service 目录，不创建普通 Node 或自己的 Member Ticket。权威 Member 每帧仍独立检查当前 Registry、ACL、epoch、Grant 和 Consent，静态公开包不成为绕过实时撤销的授权缓存。
 

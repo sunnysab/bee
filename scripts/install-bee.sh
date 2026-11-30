@@ -425,5 +425,5 @@ if (( upgrade )); then
 else
     printf '已安装 Bee，未启动或启用服务。\n服务账户：bee（UID %s，GID %s）。\n' "$uid" "$gid"
     printf '命令：bee 已在 PATH 中（%s），它执行 %s/bee。\n' "$wrapper" "$exec_dir"
-    printf '请准备 /etc/bee/host.json、/var/lib/bee/member.json 和已有成员状态，再执行 systemctl daemon-reload 并启动 bee.service。\n'
+    printf '请准备 /etc/bee/host.toml、/var/lib/bee/member.toml 和已有成员状态，再执行 systemctl daemon-reload 并启动 bee.service。\n'
 fi
