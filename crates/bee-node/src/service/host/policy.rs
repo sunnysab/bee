@@ -28,6 +28,7 @@ const NAME_MAX: usize = 15;
 /// Unchanged from the existing protected member configuration.
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_PREFIXES: usize = 16;
+pub(crate) const MAX_COEXIST: usize = 8;
 /// One link never needs more addresses, routes or endpoints than this.
 const MAX_ENTRIES: usize = 512;
 const ROOT_UID: u32 = 0;
@@ -73,9 +74,16 @@ const HOST_EXECUTABLE_MODE: &str = "HOST_EXECUTABLE_MODE";
 ///
 /// The address is stored with its host bits already cleared, so `contains` is a plain mask
 /// comparison and no caller can widen the administrator's choice by reusing this type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Prefix {
-    address: IpAddr,
-    length: u8,
+    pub(super) address: IpAddr,
+    pub(super) length: u8,
+}
+
+impl std::fmt::Display for Prefix {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.length)
+    }
 }
 
 impl Prefix {
@@ -165,8 +173,63 @@ fn v6_mask(length: u8) -> u128 {
     u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0)
 }
 
-/// The administrator document. Every field is required except `tun_gso`, and unknown or repeated
-/// fields are refused, so a mislabelled or extended file can never fall back to a default.
+/// One fwmark selector, applied separately to each allowed destination prefix.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Coexist {
+    #[serde(deserialize_with = "deserialize_mark")]
+    pub(crate) fwmark: u32,
+    #[serde(deserialize_with = "deserialize_mark")]
+    pub(crate) mask: u32,
+    pub(crate) priority: u32,
+}
+
+/// Mark text is ASCII decimal or 0x-prefixed hexadecimal, without signs or separators.
+pub(crate) fn parse_mark(text: &str) -> Option<u32> {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        if hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+    } else if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return text.parse().ok();
+    }
+    None
+}
+
+fn deserialize_mark<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Mark {
+        Integer(u32),
+        Text(String),
+    }
+    match Mark::deserialize(deserializer)? {
+        Mark::Integer(value) => Ok(value),
+        Mark::Text(text) => parse_mark(&text)
+            .ok_or_else(|| serde::de::Error::custom("expected an unsigned 32-bit mark")),
+    }
+}
+
+pub(crate) fn check_coexist(entries: &[Coexist]) -> Result<()> {
+    if entries.len() > MAX_COEXIST {
+        return Err(Error::Invalid("HOST_COEXIST_COUNT"));
+    }
+    let mut priorities = BTreeSet::new();
+    for entry in entries {
+        if entry.mask == 0 || entry.fwmark & !entry.mask != 0 {
+            return Err(Error::Invalid("HOST_COEXIST_MARK"));
+        }
+        if !(1..=32765).contains(&entry.priority) || !priorities.insert(entry.priority) {
+            return Err(Error::Invalid("HOST_COEXIST_PRIORITY"));
+        }
+    }
+    Ok(())
+}
+
+/// The administrator document. Unknown or repeated fields are refused, including within the
+/// optional coexistence entries.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
@@ -175,7 +238,9 @@ struct Raw {
     runtime_gid: u32,
     tun_name: String,
     allowed_prefixes: Vec<String>,
-    /// 缺省时自动协商；显式值只接受 JSON 布尔值。
+    #[serde(default)]
+    coexist: Vec<Coexist>,
+    /// 缺省时自动协商；显式值只接受 TOML 布尔值。
     #[serde(default, deserialize_with = "deserialize_gso")]
     tun_gso: Option<bool>,
 }
@@ -193,6 +258,7 @@ pub(crate) struct Config {
     pub(super) runtime_gid: u32,
     pub(super) tun_name: String,
     pub(super) allowed_prefixes: Vec<Prefix>,
+    pub(super) coexist: Vec<Coexist>,
     /// 缺省为自动协商，显式值指定是否强制启用。
     pub(super) tun_gso: Option<bool>,
 }
@@ -221,12 +287,14 @@ impl Config {
         }
         let raw: Raw =
             crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+        check_coexist(&raw.coexist)?;
         Ok(Self {
             member_config: member_path(&raw.member_config)?,
             runtime_uid: runtime_id(raw.runtime_uid, HOST_RUNTIME_UID)?,
             runtime_gid: runtime_id(raw.runtime_gid, HOST_RUNTIME_GID)?,
             tun_name: tun_name(&raw.tun_name)?,
             allowed_prefixes: prefixes(&raw.allowed_prefixes)?,
+            coexist: raw.coexist,
             tun_gso: raw.tun_gso,
         })
     }
@@ -566,6 +634,76 @@ mod tests {
         let full = vec![b' '; MAX_BYTES];
         assert_eq!(code(Config::parse(&oversize)), HOST_CONFIG_SIZE);
         assert_eq!(code(Config::parse(&full)), HOST_CONFIG_JSON);
+    }
+
+    #[test]
+    fn coexist_is_optional_and_parses_numeric_and_text_marks() {
+        assert!(Config::parse(&standard()).unwrap().coexist.is_empty());
+        let config = Config::parse(&with_coexist(&[
+            "fwmark = 0x80000\nmask = '0xff0000'\npriority = 1",
+            "fwmark = '34'\nmask = 0xffffffff\npriority = 32765",
+            "fwmark = 0\nmask = '0XFF'\npriority = 5200",
+        ]))
+        .unwrap();
+        assert_eq!(config.coexist[0].fwmark, 0x80000);
+        assert_eq!(config.coexist[0].mask, 0xff0000);
+        assert_eq!(config.coexist[1].fwmark, 34);
+        assert_eq!(config.coexist[1].mask, u32::MAX);
+        assert_eq!(config.coexist[2].fwmark, 0);
+    }
+
+    fn with_coexist(entries: &[&str]) -> Vec<u8> {
+        let mut document = standard();
+        for entry in entries {
+            document.extend_from_slice(format!("\n[[coexist]]\n{entry}\n").as_bytes());
+        }
+        document
+    }
+
+    #[test]
+    fn coexist_rejects_bad_selectors_priorities_and_extra_fields() {
+        for mark in [
+            "-1",
+            "4294967296",
+            "'+1'",
+            "' 1'",
+            "'0x'",
+            "'0xg'",
+            "'1_0'",
+            "true",
+        ] {
+            let doc = with_coexist(&[&format!("fwmark = {mark}\nmask = 255\npriority = 5200")]);
+            assert_eq!(code(Config::parse(&doc)), HOST_CONFIG_JSON, "{mark}");
+        }
+        for (mask, expected) in [
+            ("0", "HOST_COEXIST_MARK"),
+            ("'0xfe'", "HOST_COEXIST_MARK"),
+            ("'-1'", HOST_CONFIG_JSON),
+        ] {
+            let doc = with_coexist(&[&format!("fwmark = 1\nmask = {mask}\npriority = 5200")]);
+            assert_eq!(code(Config::parse(&doc)), expected);
+        }
+        for priority in [0, 32766, 32767, u32::MAX] {
+            let doc = with_coexist(&[&format!("fwmark = 1\nmask = 255\npriority = {priority}")]);
+            assert_eq!(code(Config::parse(&doc)), "HOST_COEXIST_PRIORITY");
+        }
+        let valid = "fwmark = 1\nmask = 255\npriority = 5200";
+        assert_eq!(
+            code(Config::parse(&with_coexist(&[valid; 2]))),
+            "HOST_COEXIST_PRIORITY"
+        );
+        assert_eq!(
+            code(Config::parse(&with_coexist(&[valid; MAX_COEXIST + 1]))),
+            "HOST_COEXIST_COUNT"
+        );
+        for field in ["to = '10.0.0.0/8'", "mask = 1"] {
+            assert_eq!(
+                code(Config::parse(&with_coexist(&[&format!(
+                    "{valid}\n{field}"
+                )]))),
+                HOST_CONFIG_JSON
+            );
+        }
     }
 
     /// The standard document with one raw `tun_gso` fragment spliced in, so a type error or a

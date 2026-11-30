@@ -13,6 +13,8 @@ mod bench_cli;
 #[cfg(target_os = "linux")]
 mod inspect;
 #[cfg(target_os = "linux")]
+mod mgmt_cli;
+#[cfg(target_os = "linux")]
 mod onboarding;
 #[cfg(target_os = "linux")]
 mod provision;
@@ -29,8 +31,8 @@ const COMMANDS: &[CommandHelp] = &[
     (
         "join",
         "bee join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR [--bind ADDR]...] \
-[--announce] [--replace-config] <state-dir>",
-        "Write the member configuration from a ticket and the trusted network profile",
+[--announce] [--replace-config] [--node-config] <state-dir>",
+        "Write local member.toml (or node.toml with --node-config) from a ticket and trusted join profile",
     ),
     (
         "discovery",
@@ -130,7 +132,7 @@ exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete
     (
         "host-config",
         "bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... \
-<output>",
+[--coexist-tailscale] [--coexist-fwmark MARK/MASK@PRIO]... <output>",
         "Write the host policy for member-host; needs root and the bee service account",
     ),
     (
@@ -190,6 +192,11 @@ fn help_text() -> String {
             text.push_str(&format!("  {scenario}\n"));
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        text.push('\n');
+        text.push_str(mgmt_cli::USAGE);
+    }
     text.push_str("\nConfiguration and operating instructions: docs/operations.md\n");
     text
 }
@@ -230,7 +237,7 @@ fn early_request(args: &[String]) -> Option<Early> {
     }
 }
 
-/// 帮助请求指向的子命令：跳过全局开关和带值选项（`--socket`、`--channel`、`--policy`）的值。
+/// 帮助请求指向的子命令：跳过全局开关和带值选项（`--socket`、`--admin-key`、`--channel`、`--policy`）的值。
 fn help_subject(args: &[String]) -> Option<&str> {
     let mut index = 0;
     while index < args.len() {
@@ -238,8 +245,10 @@ fn help_subject(args: &[String]) -> Option<&str> {
         index += 1;
         match arg {
             "-h" | "--help" => {}
-            "--json" if bench_requested(args) => {}
-            "--socket" | "--channel" | "--policy" => index += 1,
+            "--json" if bench_requested(args) || management_requested(args) => {}
+            #[cfg(feature = "lab")]
+            "--json" if index == 1 && args.get(index).is_some_and(|name| is_scenario(name)) => {}
+            "--socket" | "--admin-key" | "--channel" | "--policy" => index += 1,
             _ => return Some(arg),
         }
     }
@@ -248,11 +257,10 @@ fn help_subject(args: &[String]) -> Option<&str> {
 
 /// 子命令帮助从同一张 `COMMANDS` 表生成；场景帮助复用 `SCENARIOS`。
 fn command_help(name: &str) -> Option<String> {
+    if let Some(help) = platform_help(name) {
+        return Some(help);
+    }
     if let Some((_, usage, summary)) = COMMANDS.iter().find(|(known, _, _)| *known == name) {
-        // bench 的选项、限制与退出码只维护在它自己的实现里。
-        if let Some(help) = platform_help(name) {
-            return Some(help);
-        }
         let (usage, options) = match name {
             "stats" => (
                 "bee stats [--json] [--socket <path>]",
@@ -283,7 +291,16 @@ fn command_help(name: &str) -> Option<String> {
 /// 平台专用子命令的帮助：目前只有 Linux 上的 `bench`。
 #[cfg(target_os = "linux")]
 fn platform_help(name: &str) -> Option<String> {
-    (name == "bench").then(bench_cli::help_text)
+    match name {
+        "bench" => Some(bench_cli::help_text()),
+        "member" => Some(format!(
+            "Usage: bee member [--policy FILE] <config>\n\n{}",
+            mgmt_cli::HELP
+        )),
+        "node" | "mgmt" | "network" | "acl" | "peers" | "peer" | "ls" | "paths" | "config"
+        | "ipam" | "policy" | "connectivity" => Some(mgmt_cli::HELP.to_owned()),
+        _ => None,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -364,6 +381,16 @@ fn bench_requested(_args: &[String]) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn management_requested(args: &[String]) -> bool {
+    mgmt_cli::requested(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn management_requested(_args: &[String]) -> bool {
+    false
+}
+
 /// One local run entry: the configuration path plus the optional host policy file.
 ///
 /// A run without a policy file uses the production `DirectPolicy`: any unicast target the
@@ -403,20 +430,6 @@ fn run_entry(args: &[String], positional_policy: bool) -> Option<RunEntry<'_>> {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    #[cfg(feature = "lab")]
-    let (args, structured) = {
-        let mut args = args;
-        // `bench` 自己解析 `--json`，前置写法原样交给它；场景才在这里去掉前缀。
-        let structured = args.first().is_some_and(|arg| arg == "--json") && !bench_requested(&args);
-        if structured {
-            if !args.get(1).is_some_and(|name| is_scenario(name)) {
-                eprintln!("--json requires a loopback scenario or all");
-                return std::process::ExitCode::from(2);
-            }
-            args.remove(0);
-        }
-        (args, structured)
-    };
     // 帮助与版本先于读取配置、检查 root、建 socket 和输出实验结果。
     match early_request(&args) {
         Some(Early::Version) => {
@@ -432,6 +445,26 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
         None => {}
+    }
+    #[cfg(feature = "lab")]
+    let (args, structured) = {
+        let mut args = args;
+        // `bench` 自己解析 `--json`，前置写法原样交给它；场景才在这里去掉前缀。
+        let structured = args.first().is_some_and(|arg| arg == "--json")
+            && !bench_requested(&args)
+            && !management_requested(&args);
+        if structured {
+            if !args.get(1).is_some_and(|name| is_scenario(name)) {
+                eprintln!("--json requires a loopback scenario or all");
+                return std::process::ExitCode::from(2);
+            }
+            args.remove(0);
+        }
+        (args, structured)
+    };
+    #[cfg(target_os = "linux")]
+    if mgmt_cli::requested(&args) {
+        return mgmt_cli::run(&args);
     }
     #[cfg(target_os = "linux")]
     if matches!(

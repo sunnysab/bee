@@ -1,0 +1,1920 @@
+//! 本地管理 RPC 的逐操作授权与请求分派。
+use super::{
+    connectivity,
+    control::{AdminAccess, MAX_WAITERS},
+    reload::{self, Reload},
+    request_journal::{self, Journal},
+    runtime,
+};
+use crate::{Node, management_rpc::*, network_config};
+use bee_core::{
+    Error, NodeId, Result,
+    management::*,
+    service::{
+        exposure::Lease,
+        grant::{Grant, Revocation},
+        policy, registry,
+    },
+};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, de};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use tokio::{sync::oneshot::Sender, task::JoinHandle};
+
+type HmacSha256 = Hmac<Sha256>;
+const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
+const INTERNAL: Error = Error::Invalid("INTERNAL");
+const UNAVAILABLE: Error = Error::Invalid("MANAGEMENT_UNAVAILABLE");
+const DENIED: Error = Error::Invalid("PERMISSION_DENIED");
+const TOKEN_MS: u64 = 60_000;
+const PAGE_BYTES: usize = 224 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {
+    v: u8,
+    id: String,
+    method: String,
+    params: Unique,
+    idempotency_key: Option<String>,
+}
+
+/// Reject ambiguous nested parameters before hashing or decoding any DTO.
+pub(super) struct Unique(pub(super) Value);
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Unique;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("unambiguous JSON")
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_bool<E: de::Error>(self, value: bool) -> std::result::Result<Unique, E> {
+                Ok(Unique(json!(value)))
+            }
+            fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Unique, E> {
+                Ok(Unique(json!(value)))
+            }
+            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Unique, E> {
+                Ok(Unique(json!(value)))
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Unique, E> {
+                Ok(Unique(json!(value)))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Unique, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Unique(value)) = seq.next_element()? {
+                    items.push(value);
+                }
+                Ok(Unique(Value::Array(items)))
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> std::result::Result<Unique, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some((key, Unique(value))) = entries.next_entry()? {
+                    if object.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(Unique(Value::Object(object)))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Result<Request, Value>> {
+    let envelope: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(_) if typed_only => {
+            return Some(Err(error(
+                Value::Null,
+                "INVALID_ARGUMENT",
+                "Invalid request",
+            )));
+        }
+        Err(_) => return None,
+    };
+    if !typed_only && envelope.get("v").is_none() {
+        return None;
+    }
+    Some(
+        serde_json::from_slice::<Request>(bytes)
+            .ok()
+            .filter(|request| {
+                request.v == 1
+                    && (1..=128).contains(&request.id.len())
+                    && request.method.len() <= 64
+                    && request.params.0.is_object()
+                    && request.idempotency_key.as_ref().is_none_or(|key| {
+                        (16..=128).contains(&key.len())
+                            && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+                    })
+            })
+            .ok_or_else(|| {
+                error(
+                    envelope
+                        .get("id")
+                        .filter(|id| id.as_str().is_some_and(|id| id.len() <= 128))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "INVALID_ARGUMENT",
+                    "Invalid request",
+                )
+            })
+            .and_then(|request| {
+                if !typed_only
+                    && !matches!(
+                        request.method.as_str(),
+                        "node.status"
+                            | "connectivity.status"
+                            | "management.head"
+                            | "management.op_status"
+                            | "members.get"
+                            | "acl.evaluate"
+                    )
+                {
+                    Err(error(
+                        json!(request.id),
+                        "UNSUPPORTED",
+                        "Method or feature unavailable",
+                    ))
+                } else {
+                    Ok(request)
+                }
+            }),
+    )
+}
+
+pub(super) fn error(id: Value, code: &'static str, message: &'static str) -> Value {
+    json!({"v":1,"id":id,"error":{"code":code,"message":message,"retryable":matches!(code,"RESOURCE_EXHAUSTED"|"RATE_LIMITED"|"WAIT_TIMEOUT"|"CURSOR_EXPIRED"|"STALE_VERSION"|"MANAGEMENT_UNAVAILABLE"|"MISSING_DEPENDENCY")}})
+}
+fn result(id: Value, value: Value) -> Value {
+    json!({"v":1,"id":id,"result":value})
+}
+
+fn failure(id: Value, failure: Error) -> Value {
+    let code = match failure {
+        Error::Invalid(
+            code @ ("INVALID_ARGUMENT"
+            | "IDEMPOTENCY_CONFLICT"
+            | "STALE_VERSION"
+            | "WAIT_TIMEOUT"
+            | "CURSOR_EXPIRED"
+            | "RESOURCE_EXHAUSTED"
+            | "RESTART_REQUIRED"
+            | "NOT_FOUND"
+            | "CONFLICT"
+            | "MANAGEMENT_UNAVAILABLE"
+            | "UNSUPPORTED"
+            | "PERMISSION_DENIED"
+            | "SIGNER_UNAVAILABLE"
+            | "INTERNAL"),
+        ) => code,
+        Error::Invalid(
+            "MANAGEMENT_NOT_ENABLED"
+            | "MANAGEMENT_VIEW_UNAVAILABLE"
+            | "SERVICE_STATE_UNAVAILABLE"
+            | "GUEST_STATE_UNAVAILABLE"
+            | "SERVICE_STATE_POISONED"
+            | "SERVICE_COMMIT_STOPPED"
+            | "POLICY_UNAVAILABLE",
+        ) => "MANAGEMENT_UNAVAILABLE",
+        Error::Invalid("SERVICE_NOT_ENABLED" | "SERVICE_REQUIRES_ENROLLMENT") => {
+            "SIGNER_UNAVAILABLE"
+        }
+        Error::Invalid("SERVICE_COMMIT_BUSY") => "RESOURCE_EXHAUSTED",
+        Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
+        Error::Invalid("MANAGEMENT_MISSING_DEPS") => "MISSING_DEPENDENCY",
+        Error::Invalid(
+            "MANAGEMENT_BAD_SIGNATURE"
+            | "MANAGEMENT_BAD_ROOT_SEAL"
+            | "MANAGEMENT_DENIED"
+            | "MANAGEMENT_BAD_PROOF"
+            | "MANAGEMENT_AUTHOR_ISOLATED"
+            | "MANAGEMENT_BAD_AUTHOR_KEY"
+            | "MANAGEMENT_SERVICE_UNAUTHORIZED"
+            | "UNAUTHORIZED_REVOCATION"
+            | "INSTANCE_NOT_DELEGATED"
+            | "PUBLISHER_NOT_DATA"
+            | "REGISTRY_ISSUER_NOT_CURRENT"
+            | "EXPOSURE_ISSUER_NOT_CURRENT",
+        ) => "PERMISSION_DENIED",
+        Error::Invalid("MANAGEMENT_OP_RESUBMITTED") => "CONFLICT",
+        Error::Invalid(
+            "MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY" | "MANAGEMENT_PROPOSAL_QUEUE_FULL",
+        ) => "RESOURCE_EXHAUSTED",
+        Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
+        Error::Invalid(_) => "INVALID_ARGUMENT",
+        _ => "INTERNAL",
+    };
+    let message = match code {
+        "STALE_VERSION" => "The supplied version is not current",
+        "WAIT_TIMEOUT" => "Commit not observed before the deadline",
+        "CURSOR_EXPIRED" => "List changed or cursor expired; start again",
+        "IDEMPOTENCY_CONFLICT" => "This key was used with different parameters",
+        "RESTART_REQUIRED" => "This configuration field cannot be changed live",
+        "MANAGEMENT_UNAVAILABLE" => "No usable management view",
+        "PERMISSION_DENIED" => "Invalid signature or insufficient governance permission",
+        "INTERNAL" => "The operation could not be completed",
+        "UNSUPPORTED" => "Method or feature unavailable",
+        _ => "Request rejected",
+    };
+    error(id, code, message)
+}
+
+pub(super) struct Context<'a> {
+    pub node: &'a mut Node,
+    pub connectivity: &'a mut connectivity::Config,
+    pub wall: u64,
+    pub now: u64,
+}
+
+type Outcome = std::result::Result<Value, Error>;
+struct Waiter {
+    params: Wait,
+    deadline: u64,
+    id: Value,
+    reply: Sender<Value>,
+    admin: AdminAccess,
+}
+
+pub(super) struct Dispatcher {
+    secret: [u8; 32],
+    journal: Option<Journal>,
+    records: Option<Arc<BTreeMap<String, request_journal::Record>>>,
+    pending: Option<Pending>,
+    waiters: Vec<Waiter>,
+    reload: Option<Reload>,
+    /// 本机静态 `exposure_enabled`：启动时读取，不是热更新项。
+    exposure_enabled: bool,
+}
+
+struct PendingRequest {
+    method: String,
+    params: Value,
+    id: Value,
+    reply: Sender<Value>,
+    admin: Option<AdminAccess>,
+    key: String,
+}
+
+enum Pending {
+    Intent {
+        worker: JoinHandle<(Journal, Result<()>)>,
+        request: PendingRequest,
+    },
+    Reload {
+        worker: JoinHandle<Result<bool>>,
+        prepared: Box<reload::PreparedReload>,
+        reply: Sender<Value>,
+        id: Value,
+        key: String,
+    },
+    Service {
+        object_id: [u8; 32],
+        reply: Sender<Value>,
+        id: Value,
+        key: String,
+    },
+    Outcome {
+        worker: JoinHandle<(Journal, Result<()>)>,
+        reply: Sender<Value>,
+        id: Value,
+        response: Value,
+    },
+}
+
+type Stop = (Sender<Value>, Value, Journal, String);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wait {
+    op_id: Hex<32>,
+    timeout_ms: u32,
+    #[serde(default)]
+    require_materialized: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submit {
+    op: OpDto,
+    prepare_token: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageParams {
+    cursor: Option<String>,
+    limit: Option<u8>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateParams {
+    service: Hex<16>,
+    cursor: Option<String>,
+    limit: Option<u8>,
+}
+
+fn typed<T: de::DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|_| BAD)
+}
+fn encode(value: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(|_| INTERNAL)
+}
+fn key<const N: usize>(value: &Value, name: &str) -> Result<[u8; N]> {
+    decode(runtime::text(value, name)?)
+}
+fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
+    runtime::keys(value, allowed).map_err(|_| BAD)
+}
+fn integer(value: &Value, name: &str) -> Result<u64> {
+    Ok(typed::<Decimal>(value.get(name).cloned().ok_or(BAD)?)?.0)
+}
+
+impl Dispatcher {
+    pub fn new(reload: Option<Reload>, exposure_enabled: bool) -> Result<Self> {
+        Ok(Self {
+            secret: bee_core::random()?,
+            journal: None,
+            records: None,
+            pending: None,
+            waiters: Vec::new(),
+            reload,
+            exposure_enabled,
+        })
+    }
+
+    /// 租约声明是否可用：禁用时任何新请求和历史回读都得到 UNSUPPORTED。
+    fn exposure_available(&self, method: &str) -> Result<()> {
+        if method == "exposure.lease" && !self.exposure_enabled {
+            return Err(Error::Invalid("UNSUPPORTED"));
+        }
+        Ok(())
+    }
+
+    pub fn install_journal(&mut self, journal: Journal) {
+        self.records = Some(journal.view());
+        self.journal = Some(journal);
+    }
+
+    fn recorded(&self, key: &str, wall: u64) -> Option<&request_journal::Record> {
+        match self.journal.as_ref() {
+            Some(journal) => journal.get(key, wall),
+            None => self
+                .records
+                .as_deref()
+                .and_then(|records| Journal::get_view(records, key, wall)),
+        }
+    }
+
+    /// 停止请求的 intent 随日志一起交给 runtime，清理完成后持久化结果。
+    pub fn handle(
+        &mut self,
+        request: Request,
+        reply: Sender<Value>,
+        admin: Option<AdminAccess>,
+        context: &mut Context<'_>,
+    ) -> Option<Stop> {
+        if reply.is_closed() {
+            return None;
+        }
+        let Request {
+            method,
+            id,
+            params: Unique(params),
+            idempotency_key,
+            ..
+        } = request;
+        let id = json!(id);
+        // 禁用发生在检查历史结果之前：已落盘的终态也不能越过本机开关。
+        if let Err(err) = self.exposure_available(&method) {
+            let _ = reply.send(failure(id, err));
+            return None;
+        }
+        let journal_wall = context.wall;
+        if admin.is_some() {
+            context.wall = management_wall(context.node, context.wall, context.now);
+        }
+        let identity = idempotency_key.as_ref().and_then(|key| {
+            admin
+                .map(|admin| request_journal::identity(&admin.network, &admin.public, &method, key))
+        });
+        let digest = identity.as_ref().map(|_| digest(&params));
+        let recorded = (method == "management.submit_op" || object_write_method(&method))
+            && identity.as_ref().zip(digest).is_some_and(|(key, digest)| {
+                self.recorded(key, journal_wall)
+                    .is_some_and(|record| record.digest == digest)
+            });
+        if let Err(err) = authorize(
+            &method,
+            &params,
+            admin,
+            context.node,
+            context.wall,
+            recorded,
+        ) {
+            let _ = reply.send(failure(id, err));
+            return None;
+        }
+        let keyed = object_write_method(&method)
+            || matches!(
+                method.as_str(),
+                "node.disconnect"
+                    | "node.stop"
+                    | "connectivity.stun"
+                    | "connectivity.dht_secret_rotate"
+                    | "management.submit_op"
+                    | "config.reload"
+            );
+        if keyed != idempotency_key.is_some() {
+            let _ = reply.send(error(
+                id,
+                "INVALID_ARGUMENT",
+                if keyed {
+                    "Idempotency key required"
+                } else {
+                    "Unexpected idempotency key"
+                },
+            ));
+            return None;
+        }
+        if method == "management.wait_commit" {
+            self.wait(
+                params,
+                id,
+                reply,
+                admin.expect("授权后等待必须有管理员身份"),
+                context.node,
+                context.now,
+            );
+            return None;
+        }
+        let recorded_entry = identity
+            .as_ref()
+            .and_then(|key| self.recorded(key, journal_wall));
+        if let Some(cached) = recorded_entry {
+            let response = if Some(cached.digest) != digest {
+                failure(id, Error::Invalid("IDEMPOTENCY_CONFLICT"))
+            } else if let Some(mut response) = cached.outcome.clone() {
+                response["id"] = id;
+                response
+            } else {
+                error(
+                    id,
+                    "RESULT_UNKNOWN",
+                    "The previous request outcome is unknown",
+                )
+            };
+            let _ = reply.send(response);
+            return None;
+        }
+        if let Some((key, digest)) = identity.zip(digest) {
+            if self.pending.is_some() {
+                let _ = reply.send(failure(id, Error::Invalid("RESOURCE_EXHAUSTED")));
+                return None;
+            }
+            let Some(mut journal) = self.journal.take() else {
+                let _ = reply.send(error(id, "INTERNAL", "Request was not sent to the owner"));
+                return None;
+            };
+            let worker_key = key.clone();
+            let worker = tokio::task::spawn_blocking(move || {
+                let result =
+                    journal.run_write(|journal| journal.begin(worker_key, digest, journal_wall));
+                (journal, result)
+            });
+            self.pending = Some(Pending::Intent {
+                worker,
+                request: PendingRequest {
+                    method,
+                    params,
+                    id,
+                    reply,
+                    admin,
+                    key,
+                },
+            });
+            return None;
+        }
+        let response = match self.execute(&method, params, admin, context) {
+            Ok(value) => result(id.clone(), value),
+            Err(err) => failure(id, err),
+        };
+        let _ = reply.send(response);
+        None
+    }
+
+    fn finish_intent(
+        &mut self,
+        request: PendingRequest,
+        context: &mut Context<'_>,
+    ) -> Option<Stop> {
+        let PendingRequest {
+            method,
+            params,
+            id,
+            reply,
+            admin,
+            key,
+        } = request;
+        context.wall = management_wall(context.node, context.wall, context.now);
+        let authorization = authorize(&method, &params, admin, context.node, context.wall, false)
+            .and_then(|()| self.exposure_available(&method));
+        if authorization.is_ok() && method == "node.stop" && fields(&params, &[]).is_ok() {
+            return Some((
+                reply,
+                id,
+                self.journal.take().expect("已持久化停止 intent"),
+                key,
+            ));
+        }
+        if object_write_method(&method) {
+            if let Err(err) = authorization {
+                self.finish_execution(method, Err(err), reply, id, key);
+                return None;
+            }
+            // 此处尚未签发服务对象；预留只由既有 worker 处理。
+            match context.node.reserve_service_sequence_if_needed() {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.finish_execution(
+                        method,
+                        Err(Error::Invalid("SERVICE_COMMIT_BUSY")),
+                        reply,
+                        id,
+                        key,
+                    );
+                    return None;
+                }
+                Err(err) => {
+                    self.finish_execution(method, Err(err), reply, id, key);
+                    return None;
+                }
+            }
+            let submitted = submit_object(&method, params, context);
+            match submitted {
+                Ok(object_id) => {
+                    self.pending = Some(Pending::Service {
+                        object_id,
+                        reply,
+                        id,
+                        key,
+                    });
+                }
+                Err(err) if !context.node.service_pending() => {
+                    self.finish_execution(method, Err(err), reply, id, key);
+                }
+                Err(_) => {
+                    let _ = reply.send(error(
+                        id,
+                        "RESULT_UNKNOWN",
+                        "The request outcome is unknown",
+                    ));
+                }
+            }
+            return None;
+        }
+        let executed = authorization.and_then(|()| {
+            if method == "config.reload" {
+                fields(&params, &["base_generation", "patch", "durable"])?;
+                let applied = self.reload.as_mut().ok_or(INTERNAL)?.apply(
+                    integer(&params, "base_generation")?,
+                    &params["patch"],
+                    params["durable"].as_bool().ok_or(BAD)?,
+                    context,
+                )?;
+                Ok(applied)
+            } else {
+                self.execute(&method, params, admin, context)
+                    .map(reload::Apply::Complete)
+            }
+        });
+        let executed = match executed {
+            Ok(reload::Apply::Write { worker, prepared }) => {
+                self.pending = Some(Pending::Reload {
+                    worker,
+                    prepared,
+                    reply,
+                    id,
+                    key,
+                });
+                return None;
+            }
+            Ok(reload::Apply::Complete(value)) => Ok(value),
+            Err(err) => Err(err),
+        };
+        self.finish_execution(method, executed, reply, id, key);
+        None
+    }
+
+    fn finish_execution(
+        &mut self,
+        method: String,
+        executed: Outcome,
+        reply: Sender<Value>,
+        id: Value,
+        key: String,
+    ) {
+        let (response, retryable) = match executed {
+            Ok(value) => (result(id.clone(), value), false),
+            Err(err) => {
+                // 服务与访客对象共用一个存储 worker；忙碌是可重试的暂时状态。
+                let retryable = matches!(
+                    (method.as_str(), &err),
+                    ("connectivity.stun", Error::Invalid("STUN_RATE_LIMITED"))
+                        | ("config.reload", Error::Invalid("RELOAD_BUSY"))
+                        | (
+                            "management.submit_op",
+                            Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL")
+                        )
+                ) || (object_write_method(&method)
+                    && matches!(&err, Error::Invalid("SERVICE_COMMIT_BUSY")));
+                let err = if method == "exposure.lease" {
+                    exposure_failure(err)
+                } else if matches!(
+                    method.as_str(),
+                    "services.definition_put"
+                        | "services.instance_put"
+                        | "services.withdraw"
+                        | "services.policy_put"
+                ) {
+                    match err {
+                        Error::Invalid(
+                            "DEFINITION_CAPACITY"
+                            | "INSTANCE_CAPACITY"
+                            | "SERVICE_INSTANCE_CAPACITY"
+                            | "LOCAL_SERVICE_BUDGET"
+                            | "REVOCATION_ANCHOR_CAPACITY",
+                        ) => Error::Invalid("RESOURCE_EXHAUSTED"),
+                        Error::Invalid("REGISTRY_UNAVAILABLE") => UNAVAILABLE,
+                        Error::Invalid("UNKNOWN_TARGET") => Error::Invalid("NOT_FOUND"),
+                        Error::Invalid("INSTANCE_DEFINITION_STALE") => {
+                            Error::Invalid("STALE_VERSION")
+                        }
+                        other => other,
+                    }
+                } else {
+                    err
+                };
+                let mut response = failure(id.clone(), err);
+                if !retryable {
+                    response["error"]["retryable"] = json!(false);
+                }
+                (response, retryable)
+            }
+        };
+        let mut journal = self.journal.take().expect("写请求需要日志");
+        let mut saved = response.clone();
+        saved["id"] = Value::Null;
+        let worker = tokio::task::spawn_blocking(move || {
+            let persisted = journal.run_write(|journal| {
+                if retryable {
+                    journal.forget(&key)
+                } else {
+                    journal.complete(&key, saved)
+                }
+            });
+            (journal, persisted)
+        });
+        self.pending = Some(Pending::Outcome {
+            worker,
+            reply,
+            id,
+            response,
+        });
+    }
+
+    pub async fn poll_journal(&mut self, context: &mut Context<'_>) -> Option<Stop> {
+        let finished = match self.pending.as_ref() {
+            Some(Pending::Intent { worker, .. }) => {
+                worker.is_finished() && !context.node.service_pending()
+            }
+            Some(Pending::Reload { worker, .. }) => worker.is_finished(),
+            Some(Pending::Service { .. }) => !context.node.service_pending(),
+            Some(Pending::Outcome { worker, .. }) => worker.is_finished(),
+            None => false,
+        };
+        if !finished {
+            return None;
+        }
+        match self.pending.take().expect("已检查任务") {
+            Pending::Intent { worker, request } => match worker.await {
+                Ok((journal, result)) => {
+                    self.journal = Some(journal);
+                    match result {
+                        Ok(()) => self.finish_intent(request, context),
+                        Err(err) => {
+                            self.records = self.journal.as_ref().map(Journal::view);
+                            let response = if matches!(err, Error::Invalid("RESOURCE_EXHAUSTED")) {
+                                failure(request.id, err)
+                            } else {
+                                error(request.id, "INTERNAL", "Request was not sent to the owner")
+                            };
+                            let _ = request.reply.send(response);
+                            None
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = request.reply.send(error(
+                        request.id,
+                        "INTERNAL",
+                        "Request was not sent to the owner",
+                    ));
+                    None
+                }
+            },
+            Pending::Reload {
+                worker,
+                prepared,
+                reply,
+                id,
+                key,
+            } => {
+                match worker.await {
+                    Ok(written) => {
+                        context.wall = management_wall(context.node, context.wall, context.now);
+                        let executed = self
+                            .reload
+                            .as_mut()
+                            .expect("重载状态存在")
+                            .finish_write(*prepared, written, context);
+                        self.finish_execution("config.reload".to_owned(), executed, reply, id, key);
+                    }
+                    Err(_) => {
+                        self.reload.as_mut().expect("重载状态存在").unknown_write();
+                        let _ = reply.send(error(
+                            id,
+                            "RESULT_UNKNOWN",
+                            "The request outcome is unknown",
+                        ));
+                    }
+                }
+                None
+            }
+            Pending::Service {
+                object_id,
+                reply,
+                id,
+                key,
+            } => {
+                match context.node.service_store_contains(object_id) {
+                    Ok(true) => self.finish_execution(
+                        "services".to_owned(),
+                        Ok(json!({"object_id":hex(&object_id),"state":"committed"})),
+                        reply,
+                        id,
+                        key,
+                    ),
+                    _ => {
+                        let _ = reply.send(error(
+                            id,
+                            "RESULT_UNKNOWN",
+                            "The service commit could not be confirmed",
+                        ));
+                    }
+                }
+                None
+            }
+            Pending::Outcome {
+                worker,
+                reply,
+                id,
+                response,
+            } => {
+                let persisted = match worker.await {
+                    Ok((journal, persisted)) => {
+                        self.records = Some(journal.view());
+                        self.journal = Some(journal);
+                        persisted.is_ok()
+                    }
+                    Err(_) => false,
+                };
+                let response = if persisted {
+                    response
+                } else {
+                    error(
+                        id,
+                        "RESULT_UNKNOWN",
+                        "The request outcome could not be persisted",
+                    )
+                };
+                let _ = reply.send(response);
+                None
+            }
+        }
+    }
+
+    pub async fn shutdown_journal(&mut self) {
+        match self.pending.take() {
+            Some(Pending::Intent { worker, request }) => {
+                let response = match worker.await {
+                    Ok((journal, result)) => {
+                        self.records = Some(journal.view());
+                        self.journal = Some(journal);
+                        match result {
+                            Ok(()) => error(request.id, "RESULT_UNKNOWN", "Daemon is stopping"),
+                            Err(err @ Error::Invalid("RESOURCE_EXHAUSTED")) => {
+                                failure(request.id, err)
+                            }
+                            Err(_) => {
+                                error(request.id, "INTERNAL", "Request was not sent to the owner")
+                            }
+                        }
+                    }
+                    Err(_) => error(request.id, "INTERNAL", "Request was not sent to the owner"),
+                };
+                let _ = request.reply.send(response);
+            }
+            Some(Pending::Reload {
+                worker, reply, id, ..
+            }) => {
+                let _ = worker.await;
+                self.reload.as_mut().expect("重载状态存在").unknown_write();
+                let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
+            }
+            Some(Pending::Service { reply, id, .. }) => {
+                let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
+            }
+            Some(Pending::Outcome {
+                worker,
+                reply,
+                id,
+                response,
+            }) => {
+                let persisted = match worker.await {
+                    Ok((journal, result)) => {
+                        self.records = Some(journal.view());
+                        self.journal = Some(journal);
+                        result.is_ok()
+                    }
+                    Err(_) => false,
+                };
+                let _ = reply.send(if persisted {
+                    response
+                } else {
+                    error(
+                        id,
+                        "RESULT_UNKNOWN",
+                        "The request outcome could not be persisted",
+                    )
+                });
+            }
+            None => {}
+        }
+    }
+
+    pub async fn shutdown_reload(&mut self) -> Result<()> {
+        match &mut self.reload {
+            Some(reload) => reload.shutdown().await,
+            None => Ok(()),
+        }
+    }
+
+    fn wait(
+        &mut self,
+        params: Value,
+        id: Value,
+        reply: Sender<Value>,
+        admin: AdminAccess,
+        node: &Node,
+        now: u64,
+    ) {
+        let params = match typed::<Wait>(params) {
+            Ok(params) if params.timeout_ms <= 30_000 => params,
+            _ => {
+                let _ = reply.send(failure(id, BAD));
+                return;
+            }
+        };
+        let deadline = now.saturating_add(u64::from(params.timeout_ms));
+        let waiter = Waiter {
+            params,
+            deadline,
+            id,
+            reply,
+            admin,
+        };
+        if let Some(response) = wait_result(&waiter, node, now) {
+            let _ = waiter.reply.send(response);
+        } else {
+            self.waiters.retain(|waiter| !waiter.reply.is_closed());
+            if self.waiters.len() >= MAX_WAITERS
+                || self
+                    .waiters
+                    .iter()
+                    .filter(|waiter| {
+                        waiter.admin.public == admin.public && waiter.admin.network == admin.network
+                    })
+                    .count()
+                    >= 4
+            {
+                let _ = waiter
+                    .reply
+                    .send(failure(waiter.id, Error::Invalid("RESOURCE_EXHAUSTED")));
+            } else {
+                self.waiters.push(waiter);
+            }
+        }
+    }
+
+    pub fn cancel_waiters(&mut self) {
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter
+                .reply
+                .send(error(waiter.id, "RESULT_UNKNOWN", "Daemon is stopping"));
+        }
+    }
+
+    pub async fn tick(&mut self, node: &mut Node, wall: u64, now: u64) {
+        if let Some(reload) = &mut self.reload {
+            reload.tick(node, now).await;
+        }
+        let wall = management_wall(node, wall, now);
+        let mut index = 0;
+        while index < self.waiters.len() {
+            let waiter = &self.waiters[index];
+            if waiter.reply.is_closed() {
+                self.waiters.swap_remove(index);
+            } else if let Err(err) = authorize(
+                "management.wait_commit",
+                &json!({}),
+                Some(waiter.admin),
+                node,
+                wall,
+                false,
+            ) {
+                let waiter = self.waiters.swap_remove(index);
+                let _ = waiter.reply.send(failure(waiter.id, err));
+            } else if let Some(response) = wait_result(waiter, node, now) {
+                let _ = self.waiters.swap_remove(index).reply.send(response);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn mac(&self, purpose: &[u8], context: &[u8], body: &[u8]) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("fixed key");
+        for value in [purpose, context, body] {
+            mac.update(&(value.len() as u64).to_be_bytes());
+            mac.update(value);
+        }
+        mac
+    }
+    fn token(&self, purpose: &[u8], context: &[u8], body: &[u8; 12]) -> String {
+        let mut bytes = Vec::with_capacity(44);
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&self.mac(purpose, context, body).finalize().into_bytes());
+        hex(&bytes)
+    }
+    fn token_body(&self, purpose: &[u8], context: &[u8], token: &str, now: u64) -> Option<u32> {
+        let bytes = decode::<44>(token).ok()?;
+        let body = &bytes[..12];
+        self.mac(purpose, context, body)
+            .verify_slice(&bytes[12..])
+            .ok()?;
+        let deadline = u64::from_be_bytes(body[..8].try_into().ok()?);
+        (now < deadline).then(|| u32::from_be_bytes(body[8..].try_into().expect("four bytes")))
+    }
+    fn new_token(&self, purpose: &[u8], context: &[u8], now: u64, offset: u32) -> String {
+        let mut body = [0; 12];
+        body[..8].copy_from_slice(&now.saturating_add(TOKEN_MS).to_be_bytes());
+        body[8..].copy_from_slice(&offset.to_be_bytes());
+        self.token(purpose, context, &body)
+    }
+
+    fn execute(
+        &mut self,
+        method: &str,
+        params: Value,
+        admin: Option<AdminAccess>,
+        context: &mut Context<'_>,
+    ) -> Outcome {
+        let (wall, now) = (context.wall, context.now);
+        let node = &mut *context.node;
+        match method {
+            "node.status" => {
+                fields(&params, &[])?;
+                Ok(
+                    json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"ready":true,
+                    "management_ready":node.management_ready(),"business_materialized":node.managed_business_ready(),
+                    "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),
+                    "bind":node.addresses()?,"connectivity_summary":connectivity::status(node,now)}),
+                )
+            }
+            "node.stop" => Err(BAD),
+            "node.disconnect" => {
+                fields(&params, &["peer"])?;
+                let peer = key(&params, "peer")?;
+                if peer == node.id() {
+                    return Err(BAD);
+                }
+                node.disconnect_mesh(peer, wall, now)?;
+                Ok(json!({"peer":hex(&peer),"state":"requested"}))
+            }
+            "connectivity.status" => {
+                fields(&params, &[])?;
+                Ok(connectivity::status(node, now))
+            }
+            "connectivity.stun" => {
+                fields(&params, &["socket", "server"])?;
+                let socket =
+                    usize::try_from(runtime::number(&params, "socket")?).map_err(|_| BAD)?;
+                let server = runtime::text(&params, "server")?.parse().map_err(|_| BAD)?;
+                node.begin_stun(socket, server, now)?;
+                Ok(json!({"state":"started","socket":socket,"server":server}))
+            }
+            "connectivity.dht_secret_rotate" => {
+                fields(&params, &["overlap_ms"])?;
+                let overlap = params
+                    .get("overlap_ms")
+                    .map(|value| value.as_u64().ok_or(BAD))
+                    .transpose()?
+                    .unwrap_or(0);
+                if overlap > 600_000 {
+                    return Err(BAD);
+                }
+                #[cfg(feature = "connectivity-dht")]
+                {
+                    node.rotate_discovery_secret(overlap)?;
+                    Ok(json!({"state":"queued","overlap_ms":overlap}))
+                }
+                #[cfg(not(feature = "connectivity-dht"))]
+                {
+                    Err(Error::Invalid("UNSUPPORTED"))
+                }
+            }
+            "config.get" => {
+                fields(&params, &[])?;
+                let mut value = self.reload.as_ref().ok_or(INTERNAL)?.get();
+                value["head"] = json!(node.management_state().map(head_ref));
+                Ok(value)
+            }
+            "config.validate" => {
+                fields(&params, &["base_generation", "patch"])?;
+                self.reload.as_ref().ok_or(INTERNAL)?.validate(
+                    integer(&params, "base_generation")?,
+                    &params["patch"],
+                    node,
+                    wall,
+                    now,
+                )
+            }
+            "config.reload_status" => {
+                fields(&params, &["reload_id"])?;
+                self.reload
+                    .as_ref()
+                    .ok_or(INTERNAL)?
+                    .status(runtime::text(&params, "reload_id")?)
+            }
+            "management.head" => {
+                fields(&params, &["author_public", "capability_proof"])?;
+                let state = authorized(node)?;
+                let mut head = head(node, state)?;
+                if params.get("author_public").is_some() {
+                    let public = key::<32>(&params, "author_public")?;
+                    if admin.is_none_or(|access| access.public != public) {
+                        return Err(DENIED);
+                    }
+                    head["next_author_seq"] = json!(
+                        state
+                            .next_author_sequence(principal_id(&public))?
+                            .to_string()
+                    );
+                }
+                Ok(head)
+            }
+            "management.op_status" => {
+                fields(&params, &["op_id"])?;
+                op_status(node, &key(&params, "op_id")?)
+            }
+            "management.prepare_op" => {
+                let op = typed::<PrepareOp>(params)?.into_unsigned();
+                let state = authorized(node)?;
+                if op.claims.network != state.network() || op.claims.epoch != state.epoch() {
+                    return Err(BAD);
+                }
+                let input = op.signing_input()?;
+                Ok(json!({"signing_input_base64":signing_input_base64(&input),
+                    "prepare_token":self.new_token(b"prepare", &Sha256::digest(&input), now, 0),
+                    "expires_at":wall.saturating_add(TOKEN_MS/1000).to_string()}))
+            }
+            "management.submit_op" => {
+                let Submit { op, prepare_token } = typed(params)?;
+                let op: Op = op.into();
+                let state = authorized(node)?;
+                let id = op.id()?;
+                if state.has_op(&id) {
+                    return op_status(node, &id);
+                }
+                if let Some(token) = prepare_token {
+                    let input = op.signing_input()?;
+                    if self
+                        .token_body(b"prepare", &Sha256::digest(&input), &token, now)
+                        .is_none()
+                    {
+                        return Err(BAD);
+                    }
+                }
+                op.verify(state.network(), state.epoch(), wall)?;
+                node.submit_config(op, wall, now)?;
+                Ok(json!({"op_id":hex(&id),"state":"queued","committed":false}))
+            }
+            "members.get" => {
+                fields(&params, &["node"])?;
+                let state = authorized(node)?;
+                let member = state
+                    .member(&key(&params, "node")?, wall)
+                    .ok_or(Error::Invalid("NOT_FOUND"))?;
+                Ok(json!({"head":head_ref(state),"member":member_value(member)}))
+            }
+            "acl.evaluate" => {
+                fields(&params, &["subject", "resource"])?;
+                let state = authorized(node)?;
+                let verdict =
+                    match state.acl(&key(&params, "subject")?, &key(&params, "resource")?, wall) {
+                        Access::Allow => "allow",
+                        Access::Deny => "deny",
+                        Access::Absent => "absent",
+                    };
+                Ok(json!({"head":head_ref(state),"verdict":verdict}))
+            }
+            "services.list" | "services.candidates" => {
+                self.service_list(method, params, admin.ok_or(DENIED)?, context)
+            }
+            "management.commits"
+            | "members.list"
+            | "acl.rules"
+            | "ipam.pools"
+            | "ipam.claims"
+            | "ipam.addresses"
+            | "management.capabilities"
+            | "management.connectivity_policies"
+            | "observability.paths"
+            | "observability.neighbors"
+            | "observability.topology"
+            | "network.export" => self.list(method, params, admin.ok_or(DENIED)?, context),
+            _ => Err(Error::Invalid("UNSUPPORTED")),
+        }
+    }
+
+    fn service_list(
+        &self,
+        method: &str,
+        params: Value,
+        admin: AdminAccess,
+        context: &mut Context<'_>,
+    ) -> Outcome {
+        let (wall, now) = (context.wall, context.now);
+        let state = authorized(context.node)?;
+        let (seq, id) = state.head();
+        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)});
+        let (cursor, limit, service) = if method == "services.list" {
+            let p: PageParams = typed(params)?;
+            (p.cursor, p.limit, None)
+        } else {
+            let p: CandidateParams = typed(params)?;
+            (p.cursor, p.limit, Some(p.service.0))
+        };
+        let limit = usize::from(limit.unwrap_or(50));
+        if !(1..=100).contains(&limit) {
+            return Err(BAD);
+        }
+        let mut items: Vec<Value> = if let Some(service) = service {
+            context.node.service_candidates(service, wall, now)?.into_iter().map(|c| json!({"node":hex(&c.target),"port":c.port,"definition":hex(&c.definition),"instance":hex(&c.instance)})).collect()
+        } else {
+            context.node.current_service_definitions(wall, now)?.into_iter().map(|(id, d)| json!({"object_id":hex(&id),"service":hex(&d.service),"namespace":hex(&d.namespace),"virtual_port":d.virtual_port,"delegates":d.delegates.into_iter().map(ServiceDelegateDto::from).collect::<Vec<_>>() })).collect()
+        };
+        items.sort_unstable_by_key(Value::to_string);
+        let mut binding = Sha256::new();
+        binding.update(admin.network);
+        binding.update(admin.public);
+        binding.update(digest(&view));
+        if let Some(service) = service {
+            binding.update(service);
+        }
+        for item in &items {
+            binding.update(digest(item));
+        }
+        let binding = binding.finalize();
+        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
+        let more = start.saturating_add(limit) < items.len();
+        self.page(Page {
+            method,
+            binding: &binding,
+            items: items.into_iter().skip(start).take(limit).collect(),
+            start,
+            more,
+            view,
+            now,
+            wall,
+        })
+    }
+
+    fn list(
+        &self,
+        method: &str,
+        params: Value,
+        admin: AdminAccess,
+        context: &Context<'_>,
+    ) -> Outcome {
+        let node = &*context.node;
+        let (wall, now) = (context.wall, context.now);
+        let local = method.starts_with("observability.");
+        let state = if local {
+            node.management_state()
+                .filter(|state| !state.is_unavailable())
+        } else {
+            Some(authorized(node)?)
+        };
+        let view = state.map(|state| -> Result<Value> {
+            let (seq, id) = state.head();
+            Ok(json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)}))
+        }).transpose()?.unwrap_or(Value::Null);
+        let mut binding = Sha256::new();
+        binding.update(admin.network);
+        binding.update(admin.public);
+        binding.update(digest(&view));
+        let PageParams { cursor, limit } = typed(params)?;
+        let limit = usize::from(limit.unwrap_or(50));
+        if !(1..=100).contains(&limit) {
+            return Err(BAD);
+        }
+        let items = if local {
+            match method {
+                "observability.paths" => path_values(node, now)
+                    .into_values()
+                    .map(|(_, value)| value)
+                    .collect(),
+                "observability.neighbors" => neighbor_values(node, wall, now),
+                _ => topology_values(node, wall, now)?,
+            }
+        } else {
+            let state = state.ok_or(UNAVAILABLE)?;
+            match method {
+                "management.commits" => {
+                    let binding = binding.finalize();
+                    let start = self.offset(method, cursor.as_deref(), &binding, now)?;
+                    let items = state.retained_commits(start, limit).into_iter().map(|commit| encode(CommitDto::try_from(commit.clone())?)).collect::<Result<Vec<_>>>()?;
+                    return self.page(Page { method, binding: &binding, items, start, more: start.saturating_add(limit) < state.retained_commit_count(), view, now, wall });
+                }
+                "members.list" => state.configured_members().into_iter().map(member_value).collect(),
+                "acl.rules" => acl_values(state)?,
+                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":hex(&p.pool),"realm":hex(&p.realm),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":hex(&p.op)})).collect(),
+                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":hex(&c.claim),"realm":hex(&c.realm),"pool":hex(&c.pool),"node":hex(&c.node),"address":c.address,"kind":ClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":hex(&c.op)})).collect(),
+                "ipam.addresses" => {
+                    let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
+                    address_view.entries.sort_unstable_by_key(|entry| entry.id);
+                    address_view.entries.into_iter().map(|a| json!({"claim":hex(&a.id),"node":hex(&a.node),"pool":hex(&a.pool),"address":a.address,"kind":ClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(&a.authority_proof)})).collect()
+                }
+                "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":hex(&id),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|hex(&id)),"active":state.capability(&id,wall).is_some()})).collect(),
+                "management.connectivity_policies" => state.configured_connectivity_policies().into_iter().map(|p| json!({"node":hex(&p.node),"mapping_allow":p.mapping_allow,"dht_allow":DhtModeName::from(p.dht_allow),"op":hex(&p.op)})).collect(),
+                "network.export" => {
+                    let text = network_config::export_network_toml(state, state.network(), state.epoch(), node.config_realm())?;
+                    let mut items = Vec::new();
+                    let mut from = 0;
+                    while from < text.len() {
+                        let mut to = (from + 16_384).min(text.len());
+                        while !text.is_char_boundary(to) { to -= 1; }
+                        items.push(json!({"toml":&text[from..to]}));
+                        from = to;
+                    }
+                    items
+                }
+                _ => unreachable!("list method checked"),
+            }
+        };
+        if local || matches!(method, "ipam.addresses" | "management.capabilities") {
+            for item in &items {
+                binding.update(digest(item));
+            }
+        }
+        let binding = binding.finalize();
+        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
+        let more = start.saturating_add(limit) < items.len();
+        self.page(Page {
+            method,
+            binding: &binding,
+            items: items.into_iter().skip(start).take(limit).collect(),
+            start,
+            more,
+            view,
+            now,
+            wall,
+        })
+    }
+
+    fn offset(
+        &self,
+        method: &str,
+        cursor: Option<&str>,
+        binding: &[u8],
+        now: u64,
+    ) -> Result<usize> {
+        cursor
+            .map(|cursor| {
+                self.token_body(method.as_bytes(), binding, cursor, now)
+                    .map(|offset| offset as usize)
+                    .ok_or(Error::Invalid("CURSOR_EXPIRED"))
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+    fn page(&self, mut page: Page<'_>) -> Outcome {
+        let mut bytes = 0;
+        let count = page
+            .items
+            .iter()
+            .take_while(|item| {
+                bytes += serde_json::to_vec(item).map_or(PAGE_BYTES, |encoded| encoded.len()) + 1;
+                bytes <= PAGE_BYTES
+            })
+            .count();
+        if count < page.items.len() {
+            if count == 0 {
+                return Err(Error::Invalid("RESOURCE_EXHAUSTED"));
+            }
+            page.items.truncate(count);
+            page.more = true;
+        }
+        if !page.view.is_null() {
+            page.view["observed_at"] = json!(page.wall.to_string());
+        }
+        let cursor = page.more.then(|| {
+            self.new_token(
+                page.method.as_bytes(),
+                page.binding,
+                page.now,
+                (page.start + count) as u32,
+            )
+        });
+        Ok(json!({"items":page.items,"next_cursor":cursor,"view":page.view}))
+    }
+}
+
+struct Page<'a> {
+    method: &'a str,
+    binding: &'a [u8],
+    items: Vec<Value>,
+    start: usize,
+    more: bool,
+    view: Value,
+    now: u64,
+    wall: u64,
+}
+
+fn digest(value: &Value) -> [u8; 32] {
+    // Sort object keys regardless of feature unification in serde_json.
+    fn canonical(value: &Value, hash: &mut Sha256) {
+        match value {
+            Value::Object(map) => {
+                hash.update(b"{");
+                for (key, value) in map.iter().collect::<BTreeMap<_, _>>() {
+                    hash.update(serde_json::to_string(key).expect("string"));
+                    hash.update(b":");
+                    canonical(value, hash);
+                    hash.update(b",");
+                }
+                hash.update(b"}");
+            }
+            Value::Array(items) => {
+                hash.update(b"[");
+                for item in items {
+                    canonical(item, hash);
+                    hash.update(b",");
+                }
+                hash.update(b"]");
+            }
+            _ => hash.update(value.to_string()),
+        }
+    }
+    let mut hash = Sha256::new();
+    canonical(value, &mut hash);
+    hash.finalize().into()
+}
+/// 服务、访客与 Exposure 对象写入：共用持久 intent、序号预留和存储确认路径。
+fn object_write_method(method: &str) -> bool {
+    matches!(
+        method,
+        "services.definition_put"
+            | "services.instance_put"
+            | "services.withdraw"
+            | "services.policy_put"
+            | "guest.grant"
+            | "guest.revoke"
+            | "exposure.lease"
+    )
+}
+fn service_scope(
+    method: &str,
+    params: &Value,
+    node: &Node,
+    wall: u64,
+    recorded: bool,
+) -> Result<Scope> {
+    // 服务存储必须可用；管理账号的授权不替代本机成员的签名权限。
+    node.service_store_healthy()?;
+    match method {
+        "services.definition_put" => {
+            let dto: ServiceDefinitionPut = typed(params.clone())?;
+            let (definition, expires) = dto.definition.into_parts();
+            definition.encode_body().map_err(|_| BAD)?;
+            if definition.service
+                != registry::service_id(
+                    node.trust.network,
+                    &node.identity.public(),
+                    &definition.namespace,
+                )
+                || (!recorded && expires <= wall)
+            {
+                return Err(BAD);
+            }
+            Ok(Scope::Resource(definition.service))
+        }
+        "services.instance_put" => {
+            let dto: ServiceInstancePut = typed(params.clone())?;
+            let instance: registry::Instance = dto.instance.into();
+            instance.encode_body().map_err(|_| BAD)?;
+            if instance.target != node.id() {
+                return Err(BAD);
+            }
+            Ok(Scope::Resource(instance.service))
+        }
+        "services.policy_put" => {
+            let dto: ServicePolicyPut = typed(params.clone())?;
+            let (event, expires) = dto.policy.into_parts();
+            event.encode_body().map_err(|_| BAD)?;
+            if event.key.resource_kind != 1 || (!recorded && expires <= wall) {
+                return Err(BAD);
+            }
+            Ok(Scope::Resource(event.key.resource))
+        }
+        "services.withdraw" => {
+            let dto: ServiceWithdraw = typed(params.clone())?;
+            let revoke: bee_core::service::grant::Revocation = dto.into();
+            revoke.encode_body().map_err(|_| BAD)?;
+            node.service_revocation_scope(&revoke)
+                .map(|scope| scope.unwrap_or(Scope::Network))
+        }
+        _ => Err(BAD),
+    }
+}
+
+/// 访客授权声明：按 Core 的 wire 校验派生 GuestID、能力数量与顺序，并返回记录期限。
+fn guest_grant(params: &Value, node: &Node, wall: u64, recorded: bool) -> Result<(Grant, u64)> {
+    node.service_store_healthy()?;
+    let dto: GuestGrantPut = typed(params.clone())?;
+    let (grant, expires) = dto.grant.into_parts()?;
+    grant.encode_body(node.trust.network).map_err(|_| BAD)?;
+    // 已持久化的结果可以晚于声明期限回读，仍按当前权限重新授权。
+    if !recorded && expires <= wall {
+        return Err(BAD);
+    }
+    Ok((grant, expires))
+}
+
+/// Exposure 租约声明：存储健康与 Core 的结构校验先于授权；期限只在新请求验证。
+///
+/// 回读已持久结果时仍经过本函数与当前授权；晚期声明不因回读重新变成新请求，也不能因回读
+/// 获得超出当前授权的权限。
+fn exposure_lease(params: &Value, node: &Node, wall: u64, recorded: bool) -> Result<(Lease, u64)> {
+    node.service_store_healthy()?;
+    let dto: ExposureLeasePut = typed(params.clone())?;
+    let (lease, expires) = dto.lease.into_parts()?;
+    // 结构、严格 CIDR、顺序、重复和限额上限的唯一校验入口。
+    lease.encode_body().map_err(|_| BAD)?;
+    if !recorded && expires <= wall {
+        return Err(BAD);
+    }
+    Ok((lease, expires))
+}
+
+/// Exposure 声明的已知拒绝：容量是终态资源拒绝，冲突和已撤销的租约 ID 是冲突。
+fn exposure_failure(err: Error) -> Error {
+    match err {
+        Error::Invalid("EXPOSURE_CAPACITY") => Error::Invalid("RESOURCE_EXHAUSTED"),
+        Error::Invalid("EXPOSURE_RETIRED") => Error::Invalid("CONFLICT"),
+        other => other,
+    }
+}
+
+fn submit_object(method: &str, params: Value, context: &mut Context<'_>) -> Result<[u8; 32]> {
+    let (wall, now) = (context.wall, context.now);
+    match method {
+        "exposure.lease" => {
+            let dto: ExposureLeasePut = typed(params)?;
+            let (lease, expires) = dto.lease.into_parts()?;
+            context
+                .node
+                .submit_exposure_lease(lease, expires, wall, now)
+        }
+        "guest.grant" => {
+            let dto: GuestGrantPut = typed(params)?;
+            let (grant, expires) = dto.grant.into_parts()?;
+            context.node.submit_guest_grant(grant, expires, wall, now)
+        }
+        "guest.revoke" => {
+            let dto: GuestRevoke = typed(params)?;
+            context.node.submit_guest_revocation(dto.into(), wall, now)
+        }
+        "services.definition_put" => {
+            let dto: ServiceDefinitionPut = typed(params)?;
+            let (definition, expires) = dto.definition.into_parts();
+            context
+                .node
+                .submit_service_definition(definition, expires, wall, now)
+        }
+        "services.instance_put" => {
+            let dto: ServiceInstancePut = typed(params)?;
+            context
+                .node
+                .submit_service_instance(dto.instance.into(), wall, now)
+        }
+        "services.policy_put" => {
+            let dto: ServicePolicyPut = typed(params)?;
+            let (event, expires) = dto.policy.into_parts();
+            context.node.submit_policy(event, expires, wall, now)
+        }
+        "services.withdraw" => {
+            let dto: ServiceWithdraw = typed(params)?;
+            context
+                .node
+                .submit_service_withdrawal(dto.kind.into(), dto.target.0, wall, now)
+        }
+        _ => Err(BAD),
+    }
+}
+
+fn authorize(
+    method: &str,
+    params: &Value,
+    admin: Option<AdminAccess>,
+    node: &Node,
+    wall: u64,
+    recorded: bool,
+) -> Result<()> {
+    let known = matches!(
+        method,
+        "node.status"
+            | "node.stop"
+            | "node.disconnect"
+            | "connectivity.status"
+            | "connectivity.stun"
+            | "connectivity.dht_secret_rotate"
+            | "config.get"
+            | "config.validate"
+            | "config.reload"
+            | "config.reload_status"
+            | "management.head"
+            | "management.op_status"
+            | "management.prepare_op"
+            | "management.submit_op"
+            | "management.wait_commit"
+            | "members.get"
+            | "acl.evaluate"
+            | "management.commits"
+            | "members.list"
+            | "acl.rules"
+            | "ipam.pools"
+            | "ipam.claims"
+            | "ipam.addresses"
+            | "management.capabilities"
+            | "management.connectivity_policies"
+            | "observability.paths"
+            | "observability.neighbors"
+            | "observability.topology"
+            | "network.export"
+            | "services.definition_put"
+            | "services.instance_put"
+            | "services.withdraw"
+            | "services.policy_put"
+            | "services.list"
+            | "services.candidates"
+            | "guest.grant"
+            | "guest.revoke"
+            | "exposure.lease"
+    );
+    if !known {
+        return Err(Error::Invalid("UNSUPPORTED"));
+    }
+    let Some(admin) = admin else {
+        if !matches!(
+            method,
+            "node.status"
+                | "connectivity.status"
+                | "management.head"
+                | "management.op_status"
+                | "members.get"
+                | "acl.evaluate"
+        ) {
+            return Err(Error::Invalid("UNSUPPORTED"));
+        }
+        if method == "management.head"
+            && (params.get("author_public").is_some() || params.get("capability_proof").is_some())
+        {
+            return Err(BAD);
+        }
+        return Ok(());
+    };
+    if admin.network != node.trust.network {
+        return Err(DENIED);
+    }
+    if method == "node.stop" && !admin.local_operator {
+        return Err(DENIED);
+    }
+    let state = match authorized(node) {
+        Ok(state) => state,
+        Err(_) if method == "node.stop" && admin.local_operator => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if state.network() != admin.network {
+        return Err(DENIED);
+    }
+    let principal = principal_id(&admin.public);
+    let permits = |permission, scope| state.permits(principal, permission, scope, wall);
+    let network = |permission| permits(permission, Scope::Network);
+    let local = || {
+        if admin.local_operator {
+            Ok(())
+        } else {
+            Err(DENIED)
+        }
+    };
+    let permitted = match method {
+        "node.disconnect" => permits(
+            MANAGE_PEERING,
+            Scope::Resource(node_resource(&key(params, "peer")?)),
+        ),
+        "connectivity.status" | "management.connectivity_policies" => network(MANAGE_PEERING),
+        "node.stop" | "connectivity.stun" | "connectivity.dht_secret_rotate" => {
+            local()?;
+            network(MANAGE_PEERING)
+        }
+        "config.get" | "config.reload_status" => {
+            local()?;
+            network(MANAGE_PEERING) && network(MANAGE_ACL)
+        }
+        "config.validate" | "config.reload" => {
+            local()?;
+            if !network(MANAGE_PEERING) {
+                return Err(DENIED);
+            }
+            let patch = reload::flatten(params.get("patch").ok_or(BAD)?)?;
+            !patch.contains_key("packet_acl") || network(MANAGE_ACL)
+        }
+        "members.get" | "members.list" => network(MANAGE_MEMBERS),
+        "acl.evaluate" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
+        "acl.rules" => network(MANAGE_ACL),
+        "ipam.pools" => network(MANAGE_IP_POOLS),
+        "ipam.addresses" | "ipam.claims" => network(ALLOCATE_ADDRESSES),
+        "management.head" => {
+            if let Some(public) = params.get("author_public") {
+                let public: Hex<32> = typed(public.clone())?;
+                if public.0 != admin.public {
+                    return Err(DENIED);
+                }
+            }
+            if network(DELEGATE_ADMIN) {
+                true
+            } else if params.get("author_public").is_some()
+                && params.get("capability_proof").is_some()
+            {
+                let proof = key::<32>(params, "capability_proof")?;
+                state
+                    .capability(&proof, wall)
+                    .is_some_and(|grant| grant.subject == principal)
+            } else {
+                false
+            }
+        }
+        "management.prepare_op" | "management.submit_op" => {
+            let op = if method == "management.prepare_op" {
+                typed::<PrepareOp>(params.clone())?.into_unsigned()
+            } else {
+                let submit: Submit = typed(params.clone())?;
+                submit.op.into()
+            };
+            if op.author_public != admin.public {
+                return Err(DENIED);
+            }
+            if method == "management.submit_op" && (recorded || state.has_op(&op.id()?)) {
+                state
+                    .recheck_recorded_proposal_authority(&op, wall)
+                    .map_err(|_| DENIED)?;
+            } else {
+                state
+                    .check_unsigned_authorization(&op, wall)
+                    .map_err(|err| {
+                        if matches!(err, Error::Invalid("MANAGEMENT_MISSING_DEPS")) {
+                            err
+                        } else {
+                            DENIED
+                        }
+                    })?;
+            }
+            true
+        }
+        "services.definition_put" | "services.instance_put" | "services.withdraw" => {
+            let scope = service_scope(method, params, node, wall, recorded)?;
+            let signer = principal_id(&node.identity.public());
+            permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
+        }
+        "services.policy_put" => {
+            let scope = service_scope(method, params, node, wall, recorded)?;
+            let dto: ServicePolicyPut = typed(params.clone())?;
+            let (event, _) = dto.policy.into_parts();
+            let signer = principal_id(&node.identity.public());
+            permits(PUBLISH_SERVICES, scope)
+                && permits(MANAGE_ACL, scope)
+                && (event.effect != policy::Effect::Allow
+                    || state.permits(signer, MANAGE_ACL, scope, wall))
+        }
+        "services.list" => network(PUBLISH_SERVICES),
+        "services.candidates" => {
+            let p: CandidateParams = typed(params.clone())?;
+            permits(PUBLISH_SERVICES, Scope::Resource(p.service.0))
+        }
+        // 管理调用者对每个能力项的精确资源分别重新检查，不要求全网范围。
+        "guest.grant" => {
+            let (grant, _) = guest_grant(params, node, wall, recorded)?;
+            grant
+                .capabilities
+                .iter()
+                .all(|cap| permits(MANAGE_ACL, Scope::Resource(cap.resource)))
+        }
+        // 访客撤销：已知 Grant 按现有能力项的精确资源，Guest 和本地未知目标要求全网范围。
+        // 管理员与本机成员签名者都在当前状态上分别重验，已存在的同一撤销记录也不例外。
+        "guest.revoke" => {
+            let revoke: Revocation = typed::<GuestRevoke>(params.clone())?.into();
+            revoke.encode_body().map_err(|_| BAD)?;
+            let scopes = node.guest_revocation_scopes(&revoke)?;
+            let signer = principal_id(&node.identity.public());
+            scopes.into_iter().all(|(mask, scope)| {
+                permits(mask, scope) && state.permits(signer, mask, scope, wall)
+            })
+        }
+        // 本机 Exposure 租约声明只保存声明：管理员与本机成员签名者分别需要该租约所声明服务
+        // 资源的 `PUBLISH_SERVICES`，与 ExposureID 无关。
+        "exposure.lease" => {
+            let (lease, _) = exposure_lease(params, node, wall, recorded)?;
+            let scope = Scope::Resource(lease.service);
+            let signer = principal_id(&node.identity.public());
+            permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
+        }
+        "network.export" => [
+            DELEGATE_ADMIN,
+            MANAGE_MEMBERS,
+            MANAGE_ACL,
+            MANAGE_IP_POOLS,
+            ALLOCATE_ADDRESSES,
+            MANAGE_PEERING,
+        ]
+        .into_iter()
+        .all(network),
+        "node.status"
+        | "management.op_status"
+        | "management.wait_commit"
+        | "management.commits"
+        | "management.capabilities"
+        | "observability.paths"
+        | "observability.neighbors"
+        | "observability.topology" => network(DELEGATE_ADMIN),
+        _ => false,
+    };
+    if permitted { Ok(()) } else { Err(DENIED) }
+}
+
+fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
+    node.management_view
+        .as_ref()
+        .map_or(wall, |view| wall.max(view.wall_at(Some(now))))
+}
+
+fn authorized(node: &Node) -> Result<&State> {
+    node.authorized_config().map_err(|_| UNAVAILABLE)
+}
+fn committed(node: &Node) -> Result<&State> {
+    node.management_state()
+        .filter(|state| !state.is_unavailable())
+        .ok_or(UNAVAILABLE)
+}
+fn head_ref(state: &State) -> Value {
+    let (seq, id) = state.head();
+    json!({"seq":seq.to_string(),"commit_id":hex(&id)})
+}
+fn head(node: &Node, state: &State) -> Outcome {
+    let mut head = head_ref(state);
+    head["network"] = json!(hex(&state.network()));
+    head["epoch"] = json!(state.epoch().to_string());
+    head["governance_public"] = json!(hex(&state.root()));
+    head["realm"] = json!(node.config_realm().map(|id| hex(&id)));
+    head["digest"] = json!(hex(&state.digest()?));
+    head["ready"] = json!(node.management_ready());
+    head["local_root"] = json!(node.config_root_local());
+    Ok(head)
+}
+fn op_status(node: &Node, id: &OpId) -> Outcome {
+    let state = committed(node)?;
+    let seq = state.op_sequence(id);
+    let commit = seq.and_then(|seq| {
+        state
+            .commit_id(seq)
+            .map(|id| json!({"seq":seq.to_string(),"commit_id":hex(&id)}))
+    });
+    Ok(
+        json!({"op_id":hex(id),"state":if seq.is_some() {"committed"} else if node.config_proposal_queued(id) {"queued"} else {"unknown"},
+        "committed":seq.is_some(),"commit":commit,"materialized":seq.is_some()&&node.management_ready(),
+        "business_materialized":seq.is_some()&&node.managed_business_ready(),"head":head(node,state)?}),
+    )
+}
+fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
+    let id = &waiter.params.op_id.0;
+    let state = match committed(node) {
+        Ok(state) => state,
+        Err(err) => return Some(failure(waiter.id.clone(), err)),
+    };
+    if state.op_sequence(id).is_some()
+        && (!waiter.params.require_materialized || node.management_ready())
+    {
+        return Some(match op_status(node, id) {
+            Ok(value) => result(waiter.id.clone(), value),
+            Err(err) => failure(waiter.id.clone(), err),
+        });
+    }
+    if now < waiter.deadline {
+        return None;
+    }
+    let mut response = failure(waiter.id.clone(), Error::Invalid("WAIT_TIMEOUT"));
+    response["error"]["details"] = op_status(node, id).unwrap_or(Value::Null);
+    Some(response)
+}
+fn member_value(m: MemberView) -> Value {
+    json!({"node":hex(&m.node),"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":hex(&m.op)})
+}
+fn acl_values(state: &State) -> Result<Vec<Value>> {
+    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":hex(&r.rule),"subject":hex(&r.subject),"resource":hex(&r.resource),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":hex(&r.op)})).collect();
+    for (rule, op) in state.configured_packet_acls() {
+        let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule)))?;
+        row.as_object_mut().expect("action object").remove("type");
+        row["kind"] = json!("packet");
+        row["op"] = json!(hex(&op));
+        result.push(row);
+    }
+    Ok(result)
+}
+
+fn path_values(node: &Node, now: u64) -> BTreeMap<bee_core::PathId, (NodeId, Value)> {
+    let metrics: BTreeMap<_, _> = node.path_metrics().into_iter().collect();
+    node.mesh_path_views(now).into_iter().map(|path| {
+        (path.path, (path.peer, json!({"path":hex(&path.path),"peer":hex(&path.peer),"next_hop":hex(&path.next_hop),
+            "kind":if path.next_hop == path.peer {"direct"} else {"relay"},"transport":runtime::transport_name(path.kind),
+            "scheduler_mode":node.path_mode().map(|mode|mode.as_str()),"local":path.local_addr,"remote":path.remote_addr,
+            "generation":path.generation,"expires_at_ms":path.expires_at,"rtt_us":metrics.get(&path.path).and_then(|m|m.rtt_us)})))
+    }).collect()
+}
+fn neighbor_values(node: &Node, wall: u64, now: u64) -> Vec<Value> {
+    let mut paths: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (peer, value) in path_values(node, now).into_values() {
+        paths.entry(peer).or_default().push(value);
+    }
+    node.trust.members.keys().filter(|peer| **peer != node.id()).map(|peer| {
+        let active = paths.remove(peer).unwrap_or_default();
+        let mut endpoints = BTreeSet::new();
+        if let Some(neighbor) = node.neighbors.get(peer) {
+            endpoints.extend(neighbor.configured.iter().copied());
+            endpoints.extend(neighbor.endpoints.iter().filter(|(_,until)| **until > now).map(|(address,_)| *address));
+        }
+        json!({"node":hex(peer),"alias":Value::Null,"node_ipv4":node.business_ip(*peer,false,wall),"node_ipv6":node.business_ip(*peer,true,wall),
+            "endpoints":endpoints,"neighbor":node.neighbor_epoch(*peer).is_some(),"active_paths":active})
+    }).collect()
+}
+fn topology_values(node: &Node, wall: u64, now: u64) -> Result<Vec<Value>> {
+    let mut view = runtime::topology_view(node, wall, now)?;
+    let mut result = Vec::new();
+    for (name, kind) in [("nodes", "node"), ("links", "link"), ("routes", "route")] {
+        if let Some(items) = view.get_mut(name).and_then(Value::as_array_mut) {
+            items.sort_unstable_by_key(Value::to_string);
+            result.extend(items.drain(..).map(|mut item| {
+                item["kind"] = json!(kind);
+                item
+            }));
+        }
+    }
+    Ok(result)
+}

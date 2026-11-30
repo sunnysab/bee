@@ -306,13 +306,11 @@ impl Node {
         self.native_operation(|node| node.begin_stun_active(socket, server, now))
     }
 
-    fn begin_stun_active(
-        &mut self,
+    pub(crate) fn validate_stun_target(
+        &self,
         socket: usize,
         server: SocketAddr,
-        now: u64,
-    ) -> Result<[u8; wire_stun::TRANSACTION_LEN]> {
-        self.check_native()?;
+    ) -> Result<SocketAddr> {
         if self.tcp_only {
             return Err(Error::Invalid("UDP_BLOCKED"));
         }
@@ -332,6 +330,17 @@ impl Node {
         {
             return Err(Error::Invalid("BAD_STUN_SERVER"));
         }
+        Ok(local)
+    }
+
+    fn begin_stun_active(
+        &mut self,
+        socket: usize,
+        server: SocketAddr,
+        now: u64,
+    ) -> Result<[u8; wire_stun::TRANSACTION_LEN]> {
+        self.check_native()?;
+        let local = self.validate_stun_target(socket, server)?;
         // A STUN server needs no membership, but it also never becomes a Neighbor, a route or a
         // Core Candidate: only these two bounded local tables remember it.
         // Expired transactions and replaced local addresses are reaped before the lookups, so a
@@ -422,6 +431,13 @@ impl Node {
             .pending
             .retain(|key, _| key.socket != socket as u32 || key.server != server);
         Ok(())
+    }
+
+    pub(crate) fn withdraw_stun_target(&mut self, socket: usize, server: SocketAddr) {
+        let _ = self.cancel_stun(socket, server);
+        self.stun.observations.remove(&(socket as u32, server));
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        self.discovery_revoke_announcement();
     }
 
     /// Drives one bounded retransmission pass. Every successful send charges the same output and

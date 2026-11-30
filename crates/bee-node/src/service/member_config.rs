@@ -1,6 +1,9 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
-use crate::{MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, enrollment, identity};
+use crate::{
+    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, enrollment, identity,
+    network_config::{self, PacketAclSpec},
+};
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
@@ -17,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const MAX_CONFIG_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
 // 核心错误类型只接受静态错误码；带字段位置的错误沿用 I/O InvalidData。
 fn diagnostic(code: &str, location: &str) -> Error {
@@ -127,6 +130,14 @@ impl<'a> Field<'a> {
         let path = self.file_path()?;
         if !path.is_absolute() {
             return Err(self.invalid());
+        }
+        Ok(path)
+    }
+    fn socket_path(&self, unsafe_path: &'static str) -> Result<PathBuf> {
+        let text = self.text()?;
+        let path = PathBuf::from(text);
+        if !path.is_absolute() || path.file_name().is_none() || text.as_bytes().contains(&0) {
+            return Err(Error::Invalid(unsafe_path));
         }
         Ok(path)
     }
@@ -476,7 +487,140 @@ fn management_config(
     Ok((Some(config), signer))
 }
 
+/// Same declaration syntax as network packet ACLs, but scoped to this process's config.
+pub(super) type LocalPacketAclSpec = PacketAclSpec;
+
+fn local_options(
+    cfg: &Field<'_>,
+    daemon: bool,
+) -> Result<(Option<PathBuf>, Vec<LocalPacketAclSpec>)> {
+    let admin_socket = cfg
+        .optional("admin_socket")
+        .map(|field| {
+            if !daemon {
+                return Err(field.invalid());
+            }
+            field.socket_path("UNSAFE_ADMIN_SOCKET")
+        })
+        .transpose()?;
+    let mut specs = Vec::new();
+    let mut ids = BTreeSet::new();
+    if let Some(packet_acl) = cfg.optional("packet_acl") {
+        for field in packet_acl.array(0..=bee_core::management::MAX_RULES)? {
+            let spec: LocalPacketAclSpec =
+                serde_json::from_value(field.value.clone()).map_err(|error| {
+                    if network_config::unknown_field(&error.to_string()) {
+                        field.error("UNKNOWN_MEMBER_CONFIG_FIELD")
+                    } else {
+                        field.error("BAD_PACKET_ACL_SPEC")
+                    }
+                })?;
+            if !ids.insert(spec.rule) {
+                return Err(field.error("DUPLICATE_MEMBER_PACKET_ACL_RULE"));
+            }
+            specs.push(spec);
+        }
+    }
+    network_config::sort_packets(&mut specs);
+    Ok((admin_socket, specs))
+}
+
+pub(super) type Bootstraps = Vec<(Ticket, Vec<SocketAddr>)>;
+
+pub(super) fn hot_options(
+    value: &Value,
+    node: &crate::Node,
+    wall: u64,
+    reload_bootstraps: bool,
+) -> Result<(
+    Vec<LocalPacketAclSpec>,
+    connectivity::Config,
+    Option<Bootstraps>,
+)> {
+    let cfg = Field {
+        value,
+        path: "$".into(),
+    };
+    let (_, acl) = local_options(&cfg, true)?;
+    let binds = node.addresses()?;
+    preflight_stun(&cfg.child("connectivity"), &binds)?;
+    let connectivity = connectivity::Config::parse(value.get("connectivity"))?;
+    let pins = if reload_bootstraps {
+        let enrollment = node
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        let loopback = matches!(
+            cfg.optional("scope")
+                .and_then(|scope| legacy_scope_label(scope.text().ok()?).ok().flatten()),
+            Some(ScopeHint::Loopback)
+        );
+        Some(bootstraps(
+            &cfg,
+            node.trust.network,
+            node.id(),
+            &enrollment.roots,
+            &binds,
+            loopback,
+            wall,
+        )?)
+    } else {
+        None
+    };
+    Ok((acl, connectivity, pins))
+}
+
+fn bootstraps(
+    cfg: &Field<'_>,
+    network: bee_core::NetworkId,
+    local: bee_core::NodeId,
+    roots: &[[u8; 32]],
+    binds: &[SocketAddr],
+    loopback_only: bool,
+    wall: u64,
+) -> Result<Bootstraps> {
+    let mut bootstraps = Vec::new();
+    let mut bootstrap_ids = BTreeSet::new();
+    let mut lab_endpoints = BTreeSet::new();
+    for bootstrap in cfg.child("bootstraps").array(0..=4)? {
+        bootstrap.keys(&["ticket_file", "endpoints"])?;
+        let ticket_file = bootstrap.child("ticket_file");
+        let ticket = ticket_file.ticket()?;
+        let mut endpoints = Vec::new();
+        for field in bootstrap
+            .child("endpoints")
+            .array(1..=MAX_NEIGHBOR_ENDPOINTS)?
+        {
+            let address = field.parse::<SocketAddr>()?;
+            if !bee_core::transport::is_unicast_target(address) {
+                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
+            }
+            if binds.contains(&address) {
+                return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+            }
+            if (loopback_only && !address.ip().is_loopback()) || !lab_endpoints.insert(address) {
+                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
+            }
+            endpoints.push(address);
+        }
+        ticket.verify(network, roots, wall)?;
+        let peer = node_id(&ticket.claims.subject);
+        if peer == local {
+            return Err(ticket_file.error("SELF_BOOTSTRAP_TICKET"));
+        }
+        if ticket.claims.revoked {
+            return Err(ticket_file.error("INVALID_BOOTSTRAP_TICKET"));
+        }
+        if !bootstrap_ids.insert(peer) {
+            return Err(ticket_file.error("BOOTSTRAP_ALREADY_CONFIGURED"));
+        }
+        bootstraps.push((ticket, endpoints));
+    }
+    Ok(bootstraps)
+}
+
 pub(super) struct Config {
+    pub source: (PathBuf, Vec<u8>),
     pub identity: Identity,
     pub enrollment: enrollment::Config,
     pub binds: Vec<SocketAddr>,
@@ -490,6 +634,9 @@ pub(super) struct Config {
     pub initial: u64,
     pub duration: Option<Duration>,
     pub control_socket: Option<PathBuf>,
+    pub admin_socket: Option<PathBuf>,
+    pub admin_access: Option<super::control::AdminAccess>,
+    pub packet_acl: Vec<LocalPacketAclSpec>,
     pub tcp: Option<transport::Config>,
     pub connectivity: connectivity::Config,
     pub statistics_mode: &'static str,
@@ -499,7 +646,7 @@ pub(super) struct Config {
     pub exposure_enabled: bool,
     pub management: Option<crate::management::Config>,
     pub signer: Option<Identity>,
-    pub bootstraps: Vec<(Ticket, Vec<SocketAddr>)>,
+    pub bootstraps: Bootstraps,
     pub business: Option<(u32, u64)>,
     /// The guest control-plane listener, when the deployment declares one.
     ///
@@ -516,7 +663,8 @@ impl Config {
         daemon: bool,
         host: bool,
     ) -> Result<Self> {
-        let value = parse_toml(&runtime::protected(path, MAX_CONFIG_BYTES)?)?;
+        let bytes = runtime::protected(path, MAX_CONFIG_BYTES)?;
+        let value = parse_toml(&bytes)?;
         let cfg = Field {
             value: &value,
             path: "$".into(),
@@ -535,6 +683,10 @@ impl Config {
             "initialize",
             "duration_seconds",
             "control_socket",
+            "admin_socket",
+            "admin_public_key",
+            "admin_local_operator",
+            "packet_acl",
             "exposure_enabled",
             "guest_bind",
             "tcp",
@@ -586,11 +738,9 @@ impl Config {
             if let Some(field) = cfg.optional("duration_seconds") {
                 return Err(field.invalid());
             }
-            let text = cfg.child("control_socket").text()?;
-            let path = PathBuf::from(text);
-            if !path.is_absolute() || path.file_name().is_none() || text.as_bytes().contains(&0) {
-                return Err(Error::Invalid("UNSAFE_CONTROL_SOCKET"));
-            }
+            let path = cfg
+                .child("control_socket")
+                .socket_path("UNSAFE_CONTROL_SOCKET")?;
             (None, Some(path))
         } else {
             if let Some(field) = cfg.optional("control_socket") {
@@ -602,6 +752,24 @@ impl Config {
                 return Err(field.invalid());
             }
             (Some(Duration::from_secs(seconds)), None)
+        };
+        let (admin_socket, packet_acl) = local_options(&cfg, daemon)?;
+        let admin_public = match (admin_socket.as_ref(), cfg.optional("admin_public_key")) {
+            (Some(_), Some(field)) => {
+                let public = field.decode::<32>()?;
+                if public == [0; 32] {
+                    return Err(field.invalid());
+                }
+                Some(public)
+            }
+            (Some(_), None) => return Err(cfg.child("admin_public_key").invalid()),
+            (None, Some(field)) => return Err(field.invalid()),
+            (None, None) => None,
+        };
+        let admin_local_operator = match cfg.optional("admin_local_operator") {
+            Some(field) if admin_public.is_some() => field.flag()?,
+            Some(field) => return Err(field.invalid()),
+            None => false,
         };
         let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
         let path_mode = parse_path_mode(value.get("path_mode"))?;
@@ -643,6 +811,11 @@ impl Config {
         let directory = cfg.child("state_dir").absolute_path()?;
         let initial = runtime::wall()?;
         let network = ticket.claims.network;
+        let admin_access = admin_public.map(|public| super::control::AdminAccess {
+            network,
+            public,
+            local_operator: admin_local_operator,
+        });
         let local = identity.id();
         let mut legacy_mode = match cfg.optional("legacy_management_mode") {
             None => None,
@@ -718,43 +891,7 @@ impl Config {
             dht_seeds_path(&dht)?;
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
-        let mut bootstraps = Vec::new();
-        let mut bootstrap_ids = BTreeSet::new();
-        let mut lab_endpoints = BTreeSet::new();
-        for bootstrap in cfg.child("bootstraps").array(0..=4)? {
-            bootstrap.keys(&["ticket_file", "endpoints"])?;
-            let ticket_file = bootstrap.child("ticket_file");
-            let ticket = ticket_file.ticket()?;
-            let peer = node_id(&ticket.claims.subject);
-            let mut endpoints = Vec::new();
-            for field in bootstrap
-                .child("endpoints")
-                .array(1..=MAX_NEIGHBOR_ENDPOINTS)?
-            {
-                let address = field.parse::<SocketAddr>()?;
-                if address.port() != 0 && binds.contains(&address) {
-                    return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
-                }
-                if !bee_core::transport::is_unicast_target(address)
-                    || (loopback_only && !address.ip().is_loopback())
-                    || (lab_endpoints.contains(&address) && !bootstrap_ids.contains(&peer))
-                {
-                    return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
-                }
-                endpoints.push(address);
-            }
-            ticket.verify(network, &roots, initial)?;
-            if peer == local {
-                return Err(ticket_file.error("SELF_BOOTSTRAP_TICKET"));
-            }
-            if !bootstrap_ids.insert(peer) {
-                return Err(ticket_file.error("BOOTSTRAP_ALREADY_CONFIGURED"));
-            }
-            if loopback_only {
-                lab_endpoints.extend(endpoints.iter().copied());
-            }
-            bootstraps.push((ticket, endpoints));
-        }
+        let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, loopback_only, initial)?;
         let business = if host {
             None
         } else {
@@ -819,6 +956,10 @@ impl Config {
             initial,
             duration,
             control_socket,
+            source: (path.to_path_buf(), bytes),
+            admin_socket,
+            admin_access,
+            packet_acl,
             tcp,
             connectivity,
             statistics_mode,
@@ -838,6 +979,99 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_admin_socket_has_the_same_path_constraints_as_control_socket() {
+        let options = |value: &Value, daemon| {
+            local_options(
+                &Field {
+                    value,
+                    path: "$".into(),
+                },
+                daemon,
+            )
+        };
+        assert_eq!(
+            options(&serde_json::json!({}), true).unwrap(),
+            (None, vec![])
+        );
+        let valid = serde_json::json!({ "admin_socket": "/run/bee/admin.sock" });
+        assert_eq!(
+            options(&valid, true).unwrap().0,
+            Some(PathBuf::from("/run/bee/admin.sock"))
+        );
+        assert!(options(&valid, false).is_err());
+        for path in ["", "/", "relative.sock", "/admin\0.sock"] {
+            let value = serde_json::json!(path);
+            let field = Field {
+                value: &value,
+                path: "$".into(),
+            };
+            assert!(matches!(
+                field.socket_path("UNSAFE_CONTROL_SOCKET"),
+                Err(Error::Invalid("UNSAFE_CONTROL_SOCKET"))
+            ));
+            assert!(matches!(
+                options(&serde_json::json!({"admin_socket": path}), true),
+                Err(Error::Invalid("UNSAFE_ADMIN_SOCKET"))
+            ));
+        }
+    }
+
+    #[test]
+    fn local_packet_acls_are_strict_sorted_and_do_not_need_connectivity_features() {
+        let text = |id: u8, priority: u32| {
+            format!(
+                "[[packet_acl]]\nrule = '{}'\npriority = {priority}\nsrc = 'any'\ndst = '10.0.0.0/8'\nproto = 'udp'\ndst_ports = '8000-8100'\neffect = 'deny'\n",
+                format!("{id:02x}").repeat(16),
+            )
+        };
+        let parse = |text: &str| {
+            let value = parse_toml(text.as_bytes())?;
+            local_options(
+                &Field {
+                    value: &value,
+                    path: "$".into(),
+                },
+                true,
+            )
+            .map(|(_, rules)| rules)
+        };
+        let valid = text(1, 2) + &text(2, 1);
+        let specs = parse(&valid).unwrap();
+        assert_eq!(specs[0].rule, [2; 16]);
+        assert_eq!(specs[0].dst_ports.unwrap().last(), 8100);
+        assert_eq!(specs[0].valid_until, bee_core::management::PERMANENT);
+        for (invalid, expected) in [
+            (
+                valid.clone() + "device = '/hidden'\n",
+                "UNKNOWN_MEMBER_CONFIG_FIELD: $.packet_acl[1]",
+            ),
+            (
+                valid.clone() + "priority = 3\n",
+                "DUPLICATE_MEMBER_CONFIG_KEY",
+            ),
+            (
+                valid.clone() + &text(1, 3),
+                "DUPLICATE_MEMBER_PACKET_ACL_RULE",
+            ),
+            (
+                valid.replace("'10.0.0.0/8'", "'10.0.0.1/8'"),
+                "BAD_PACKET_ACL_SPEC",
+            ),
+            (valid.replace("'udp'", "'any'"), "BAD_PACKET_ACL_SPEC"),
+            (
+                "admin_socket='/a'\nadmin_socket='/b'\n".into(),
+                "DUPLICATE_MEMBER_CONFIG_KEY",
+            ),
+        ] {
+            let error = parse(&invalid).unwrap_err().to_string();
+            assert!(
+                error.contains(expected) && !error.contains("hidden"),
+                "{error}"
+            );
+        }
+    }
 
     #[cfg(feature = "connectivity-mapping")]
     #[test]

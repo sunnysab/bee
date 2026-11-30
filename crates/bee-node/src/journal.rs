@@ -266,6 +266,21 @@ impl Journal {
         Ok(range)
     }
 
+    /// Reserve one sequence at or beyond an independently verified committed floor.
+    pub fn reserve_at_least(&mut self, floor: u64) -> Result<u64> {
+        if self.poisoned {
+            return Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"));
+        }
+        let sequence = self.next.max(floor);
+        self.persist(
+            sequence
+                .checked_add(1)
+                .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?,
+            self.managed,
+        )?;
+        Ok(sequence)
+    }
+
     fn persist(&mut self, next: u64, managed: Option<bool>) -> Result<()> {
         let generation = self
             .generation

@@ -16,7 +16,7 @@
 
 固定 201B，parents 最多 4 个（完整 32B、严格升序、非零），action 最多 256B，因此当前实际最大 585B；保留总操作 800B 硬上限，不能靠保留空间默默扩 schema。epoch/seq 从 1 开始，expires=MAX 表示默认无到期；显式有限期限要求 expires>issued，提交时间仍须处于该窗口。允许未来 issued 最多 5 秒。root 提案 proof=0，其他提案 proof 非零且必须含于 parents。签名输入为 `mesh-config-op-v1\0` 加除末尾 signature 外的全部规范字节；OpID=BLAKE3(`mesh-config-op-id-v1\0` || 完整已签操作)。author PrincipalID 从公钥派生，不内联自引用 OpID。
 
-动作 tag=1..10，精确按下表序列化；地址为 `family:u8(4/6) | address[16]`，IPv4 前 12B 必须 0。布尔只接受 0/1，permission mask 只接受 1..127，Scope=`kind:u8(0 Network/1 Resource)|resource[16]`，Network 时 resource 全 0，Resource 时非零。
+动作 tag=1..13，精确按下表序列化；地址为 `family:u8(4/6) | address[16]`，IPv4 前 12B 必须 0。布尔只接受 0/1，permission mask 只接受 1..127，Scope=`kind:u8(0 Network/1 Resource)|resource[16]`，Network 时 resource 全 0，Resource 时非零。
 
 | tag / 动作 | action tag 后字段 | 资源/权限 |
 |---|---|---|
@@ -30,6 +30,11 @@
 | 8 ReserveAddress | claim[32], realm[16], pool[16], node[32], address[17], kind:u8(1 Static/2 Dynamic/3 Guest/4 Vip), generation:u64, valid_until:u64 | pool / allocate_addresses；业务语义由 IPAM 进一步验证 |
 | 9 ReleaseAddress | claim[32] | 原 Claim pool / allocate_addresses，不能靠未知 claim 推导任意 scope |
 | 10 SetGuestPolicy | resource[16], enabled:u8, max_lease_secs:u32 | resource / manage_acl；0 期限仅 disabled 时允许 |
+| 11 SetConnectivityPolicy | node[32], mapping_allow:u8, dht_allow:u8 (0 Off/1 Lookup/2 Announce) | node resource / manage_peering |
+| 12 PutPacketAclRule | rule[16], priority:u16, src[34], dst[34], proto[2], src_start:u16, src_end:u16, dst_start:u16, dst_end:u16, effect:u8, valid_until:u64 | Network / manage_acl |
+| 13 RemovePacketAclRule | rule[16], expected OpID[32] | Network / manage_acl；expected 必须为当前版本且包含于 parents |
+
+包地址匹配编码固定 34 字节：`0|zero[33]` 为 Any，`1|node[32]|zero[1]` 为 Node，`2|family:u8|address[16]|prefix:u8|zero[15]` 为 CIDR。CIDR 必须是主机位为零的规范网络前缀；Node 非零。协议为两字节：`0,0` Any、`1,0` TCP、`2,0` UDP、`3,0` ICMP、`4,0` ICMPv6、`5,n` Other(n)。其余保留字节必须为零。端口范围 `(0,0)` 表示任意，否则必须 `1 <= start <= end` 且协议为 TCP 或 UDP。规则 ID 和 valid_until 非零；动作 12 总长 106 字节。最多保留 256 个规则 ID（含删除记录），快照保留版本与删除事实。按 priority 升序匹配，同优先级 Deny 胜出；无匹配不扩大现有访问权限。畸形和分片 IP 包在启用包规则时拒绝。
 
 Rule/Pool/Claim 的零 ID、成员 expires=0、授权空角色、零租期等语义非法；受信宿主传入的 Rust 值也必须走同样 encode/validate，不能让本地签名器签出非法对象。ReserveAddress 为治理保留动作；节点动态签名 AddressClaim 是单独的资源声明，不因此取得管理员权利。
 

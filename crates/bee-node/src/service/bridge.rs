@@ -469,7 +469,9 @@ impl Bridge {
                 }
                 Err(error) => {
                     self.stats.dropped += 1;
-                    node.record_drop(error);
+                    if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                        node.record_drop(error);
+                    }
                 }
             }
             self.sync_queue_stats();
@@ -684,7 +686,9 @@ impl Bridge {
                     }
                     Err(error) => {
                         self.stats.dropped += 1;
-                        node.record_drop(error);
+                        if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                            node.record_drop(error);
+                        }
                     }
                 }
             } else {
@@ -692,7 +696,9 @@ impl Bridge {
                     Ok(_) => self.stats.sent += 1,
                     Err(error) => {
                         self.stats.dropped += 1;
-                        node.record_drop(error);
+                        if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                            node.record_drop(error);
+                        }
                     }
                 }
             }
@@ -914,6 +920,131 @@ mod tests {
         assert_eq!(receiver.resources().inbox, 0);
         assert_eq!(bridge.stats.dropped, 0);
         assert!(bridge.poll_ready(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn packet_acl_rejects_tun_egress_without_retiring_the_path() {
+        use bee_core::management::{
+            Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto,
+        };
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        lab.pump(0, 2000);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(2025, 8000);
+        assert!(!lab.nodes[0].mesh_paths(peer, 8000).is_empty());
+        let (IpAddr::V6(source), IpAddr::V6(destination)) =
+            (node_ips(lab.nodes[0].id()).1, node_ips(peer).1)
+        else {
+            unreachable!()
+        };
+        let (tun, wire) = Tun::test_pair().unwrap();
+        let mut bridge = Bridge::new(tun);
+        lab.nodes[0].set_statistics_enabled(true);
+        for (index, (protocol, proto)) in [
+            (17, PacketProto::Udp),
+            (6, PacketProto::Tcp),
+            (58, PacketProto::Icmpv6),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload = match protocol {
+                17 => udp_payload(1234, 443),
+                6 => {
+                    let mut p = vec![0; 20];
+                    p[..2].copy_from_slice(&1234u16.to_be_bytes());
+                    p[2..4].copy_from_slice(&443u16.to_be_bytes());
+                    p[12] = 0x50;
+                    p
+                }
+                _ => {
+                    let mut p = vec![0; 8];
+                    p[0] = 128;
+                    p
+                }
+            };
+            let mut packet = member_packet(false, protocol, &payload);
+            packet[8..24].copy_from_slice(&source.octets());
+            packet[24..40].copy_from_slice(&destination.octets());
+            lab.nodes[0].set_local_packet_acl(vec![PacketFilterRule {
+                rule: [1; 16],
+                priority: 1,
+                src: PacketAddrMatch::Any,
+                dst: PacketAddrMatch::Any,
+                proto,
+                src_port_start: 0,
+                src_port_end: 0,
+                dst_port_start: 0,
+                dst_port_end: 0,
+                effect: Effect::Deny,
+                valid_until: PERMANENT,
+            }]);
+            wire.send(&packet).unwrap();
+            bridge.pump(&mut lab.nodes[0], 1008, 8000).unwrap();
+            assert_eq!(
+                lab.nodes[0].statistics_snapshot(1008, 8000).drops
+                    [crate::telemetry::DropReason::PacketAclDenied as usize],
+                index as u64 + 1
+            );
+            assert!(!lab.nodes[0].mesh_paths(peer, 8000).is_empty());
+        }
+        assert_eq!(bridge.stats.dropped, 3);
+    }
+
+    #[test]
+    fn packet_acl_blocks_real_mesh_delivery_to_tun() {
+        use crate::experiment::{WALL, path, pump, session, setup_hop};
+        use bee_core::management::{
+            Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto,
+        };
+        let mut nodes = (0..8)
+            .map(|_| setup_hop(2, &[(0, 1)], false).unwrap())
+            .find(|nodes| node_ips(nodes[0].id()).0 != node_ips(nodes[1].id()).0)
+            .unwrap();
+        session(&mut nodes, 0, 1, 0).unwrap();
+        let path = path(&mut nodes, &[0, 1], 0).unwrap();
+        let (IpAddr::V4(source), IpAddr::V4(destination)) =
+            (node_ips(nodes[0].id()).0, node_ips(nodes[1].id()).0)
+        else {
+            unreachable!()
+        };
+        let mut packet = member_packet(true, 17, &udp_payload(1234, 443));
+        packet[12..16].copy_from_slice(&source.octets());
+        packet[16..20].copy_from_slice(&destination.octets());
+        let (tun, wire) = Tun::test_pair().unwrap();
+        let mut bridge = Bridge::new(tun);
+        nodes[1].set_statistics_enabled(true);
+        nodes[1].set_local_packet_acl(vec![PacketFilterRule {
+            rule: [1; 16],
+            priority: 1,
+            src: PacketAddrMatch::Any,
+            dst: PacketAddrMatch::Any,
+            proto: PacketProto::Udp,
+            src_port_start: 0,
+            src_port_end: 0,
+            dst_port_start: 443,
+            dst_port_end: 443,
+            effect: Effect::Deny,
+            valid_until: PERMANENT,
+        }]);
+        nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
+        pump(&mut nodes, 0).unwrap();
+        bridge.pump(&mut nodes[1], WALL, 0).unwrap();
+        assert_eq!(bridge.stats.writes, 0);
+        assert_eq!(
+            nodes[1].statistics_snapshot(WALL, 0).drops
+                [crate::telemetry::DropReason::PacketAclDenied as usize],
+            1
+        );
+        nodes[1].set_local_packet_acl(vec![]);
+        nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
+        pump(&mut nodes, 0).unwrap();
+        bridge.pump(&mut nodes[1], WALL, 0).unwrap();
+        assert_eq!(bridge.stats.writes, 1);
+        let mut buffer = [0; 128];
+        let received = wire.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..received], packet.as_slice());
     }
 
     #[test]

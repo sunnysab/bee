@@ -164,12 +164,11 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
 7. 各自执行 `join`（第 5 节）写出成员配置，然后启动 `bee.service`。
 
-## 4. 两份配置
+## 4. 本机配置与网络治理声明
 
-服务需要两份配置：
-
-- `/etc/bee/host.toml`：宿主配置，由 `bee-host@.service` 的 root 助手读取。
-- `/var/lib/bee/member.toml`：成员配置，由 `bee.service` 读取；`ExecStart` 固定把它交给服务入口。
+- `node.toml` 是每台主机独有的成员配置：监听地址、身份和票据路径、bootstrap、STUN、`control_socket` 等都只在本机使用，从不随治理同步。`member.toml` 是兼容文件名，格式相同；随包的 `bee.service` 仍固定读取 `/var/lib/bee/member.toml`。
+- `network-<id>.toml` 声明整个网络的成员、ACL、地址池和保留地址、访客及连通性策略。它不接收本机路径或端点；只有根确认的签名治理提交才会同步，TOML 文件本身不会自动分发或由服务加载。当前支持库级解析、导出和差异规划，见[网络治理声明](operations.md#网络治理声明)。
+- 宿主 TUN 入口另外需要 `/etc/bee/host.toml`，由 `bee-host@.service` 的 root 助手读取。这是本机配置，不属于治理声明。
 
 ### 4.1 宿主配置用 `host-config` 生成
 
@@ -200,7 +199,7 @@ sudo bee host-config /etc/bee/host.toml
 
 ## 5. 首次入网
 
-`join` 用管理员签发的票据和该台的网络配置写出成员配置。它不连接任何对端，也不发起入网；配置里的域名候选地址会在本地做一次有界解析，但最终对端身份只由 profile 钉住的公钥决定。
+`join` 用管理员签发的票据和该台的入网 profile 写出本机成员配置。历史部署把 profile 命名为 `network.toml`，它不是 `network-<id>.toml` 治理声明；新部署可命名为 `join-profile.toml` 以免混淆。`join` 不连接任何对端，也不发起入网；profile 里的域名候选地址会在本地做一次有界解析，但最终对端身份只由 profile 钉住的公钥决定。
 
 以服务账户执行，让生成的文件属于 `bee`：
 
@@ -209,14 +208,15 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
   --network /var/lib/bee/network.toml /var/lib/bee
 ```
 
-- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.toml` 都写在这里，`state_dir` 指向新建的 `/var/lib/bee/state`。
+- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.toml` 都在这里，`state_dir` 指向 `/var/lib/bee/state`。
+- 如果自管启动入口，在目录参数前加 `--node-config` 可写出 `node.toml`，然后让入口读取该文件。`--replace-config --node-config` 只替换 `node.toml`，旧文档备份为 `node.toml.previous`。使用随包 `bee.service` 时不要加 `--node-config`。
 - `--bootstrap HOST:PORT` 和 `--bind ADDR` 可选，分别替换配置里的候选地址和监听地址；不给就用 profile 里的值。
 - profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件并通过验签，主体还必须是钉住的公钥且未撤销，否则 `UNSAFE_TICKET_FILE` 或 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`；文件不存在时 `join` 跳过这项校验（profile 声明了 `dht_bootstrap` 时除外），`discovery` 则视为不满足条件。
 - `--announce` 与 profile 的 `announce = true` 任一为真都会把 `connectivity.dht.announce` 写成 `true`；它只改公告开关，不改其它字段或检查。
 - 返回结果里 `first_start` 提示：先让 `bee.service` 启动一次来建立状态，之后的启动只做恢复。
 - 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建 `member.toml`，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap 用 `--replace-config`，见第 8 节；要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
 
-管理员网络配置是一份 TOML 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
+管理员入网 profile 是一份 TOML 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
 
 | 字段 | 取值 |
 | --- | --- |
@@ -293,14 +293,24 @@ sudo systemctl start bee.service
 
 ### 6.3 与 Tailscale 共存
 
-在已运行 Tailscale 的 Linux 宿主上，先确认 Bee 的监听地址只来自实际 LAN／WAN 接口。Tailscale 也可能把 `bee` 接口的地址选作自己的外层 UDP 端点；外层流量进入 Bee 后会受 MTU 和分片限制，原有 Tailscale 会话可能停顿。若 `ip rule` 显示本机确实用 `0x80000/0xff0000` 标记 Tailscale 外层流量，可在现有 Tailscale 规则之前仅对该标记禁止 Bee 前缀。以下使用缺省 Bee 前缀，要求优先级 `5200` 空闲，并在每台共存宿主上执行：
+在已运行 Tailscale 的 Linux 宿主上，先确认 Bee 的监听地址只来自实际 LAN／WAN 接口。Tailscale 可能把 `bee` 接口的地址选作外层 UDP 端点；外层流量一旦进入 Bee，原有 Tailscale 会话可能因 MTU 和分片限制而停顿。如果 `ip -4 rule show` 和 `ip -6 rule show` 确认本机用 `0x80000/0xff0000` 标记 Tailscale 外层流量，可在生成宿主配置时启用保护：
 
 ```bash
-sudo ip -4 rule add pref 5200 fwmark 0x80000/0xff0000 to 172.29.0.0/16 prohibit
-sudo ip -6 rule add pref 5200 fwmark 0x80000/0xff0000 to fd42:6::/64 prohibit
+sudo bee host-config --coexist-tailscale /etc/bee/host.toml
 ```
 
-这是宿主路由策略，不改 Bee 的配置或普通（未标记）流量。确认规则先于 Tailscale 的查找规则，随后用 `tailscale status` 和 `tailscale ping` 验证已连接对端未选用 Bee 地址。`ip rule add` 本身不跨重启；如需长期共存，用宿主网络管理器持久化并保证 Bee 启动前已生效。回滚时只删除这两条匹配规则，不刷新整张规则表。
+`host-config` 不覆盖已有文件。已有配置时，停止 Bee 后由管理员把等价的 `[[coexist]]` 条目加到 `/etc/bee/host.toml`（保留 root 属主与 `0600` 权限），再启动服务：
+
+```toml
+[[coexist]]
+fwmark = "0x80000"
+mask = "0xff0000"
+priority = 5200
+```
+
+选定的优先级要先于会接管这些流量的路由查找规则，并且两族都不能有占用该优先级的其他规则；完全匹配的手工 `prohibit` 规则可保留。如果本机标记或优先级不同，可改用 `--coexist-fwmark MARK/MASK@PRIO`。助手只对 `allowed_prefixes` 中同族的目的前缀安装规则，不改变 Tailscale 规则，也不影响未匹配的流量。省略选项时不启用。
+
+启动后用 `ip -4 rule show`、`ip -6 rule show` 检查 `prohibit` 的顺序，再用 `tailscale status` 和 `tailscale ping` 验证对端未选用 Bee 地址。正常停止时助手只撤销自己添加的规则；需要回滚时删除对应的 `[[coexist]]` 条目并重启。强制杀死助手可能留下规则，先核对归属再按精确规则删除，不要刷新规则表。详见[宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。
 
 ## 7. 升级与回滚
 

@@ -37,6 +37,13 @@ struct RuleEntry {
 }
 
 #[derive(Clone)]
+struct PacketRuleEntry {
+    rule: PutPacketAclRule,
+    op: OpId,
+    deleted: Option<OpId>,
+}
+
+#[derive(Clone)]
 struct PoolEntry {
     pool: SetIpPool,
     op: OpId,
@@ -81,6 +88,7 @@ pub struct State {
     revocations: BTreeMap<OpId, OpId>,
     members: BTreeMap<NodeId, MemberEntry>,
     rules: BTreeMap<RuleId, RuleEntry>,
+    packet_rules: BTreeMap<RuleId, PacketRuleEntry>,
     pools: BTreeMap<PoolId, PoolEntry>,
     claims: BTreeMap<ClaimId, ClaimEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
@@ -116,6 +124,7 @@ impl State {
             revocations: BTreeMap::new(),
             members: BTreeMap::new(),
             rules: BTreeMap::new(),
+            packet_rules: BTreeMap::new(),
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
             guests: BTreeMap::new(),
@@ -148,8 +157,13 @@ impl State {
 
     /// Continue the root's durable author floor, which may exceed the commit sequence.
     pub fn next_root_sequence(&self) -> Result<u64> {
+        self.next_author_sequence(principal_id(&self.root))
+    }
+
+    /// Floor for an author based on committed proposals only, not a reservation.
+    pub fn next_author_sequence(&self, author: PrincipalId) -> Result<u64> {
         self.authors
-            .get(&principal_id(&self.root))
+            .get(&author)
             .and_then(|sequences| sequences.last_key_value().map(|(sequence, _)| *sequence))
             .unwrap_or(0)
             .checked_add(1)
@@ -236,7 +250,23 @@ impl State {
     /// One node's connectivity policy, only while that node is a currently valid member.
     /// Managed networks deny by default; a policy grants no membership, data, relay or admin.
     pub fn connectivity_policy(&self, node: &NodeId, at: u64) -> Option<ConnectivityPolicyView> {
-        if self.unavailable || !self.member_active(node, at) {
+        if !self.member_active(node, at) {
+            return None;
+        }
+        self.configured_connectivity_policy(node)
+    }
+
+    /// Committed policies, including those for nodes that are not currently members.
+    /// Use [`Self::connectivity_policy`] for authorization.
+    pub fn configured_connectivity_policies(&self) -> Vec<ConnectivityPolicyView> {
+        self.connectivity
+            .keys()
+            .filter_map(|node| self.configured_connectivity_policy(node))
+            .collect()
+    }
+
+    fn configured_connectivity_policy(&self, node: &NodeId) -> Option<ConnectivityPolicyView> {
+        if self.unavailable {
             return None;
         }
         let entry = self.connectivity.get(node)?;
@@ -262,6 +292,19 @@ impl State {
             .take(count.min(8))
             .map(|(_, commit)| commit.clone())
             .collect()
+    }
+
+    /// Page through retained commits without cloning the entire history.
+    pub fn retained_commits(&self, offset: usize, limit: usize) -> Vec<&Commit> {
+        self.commits
+            .values()
+            .skip(offset)
+            .take(limit.min(100))
+            .collect()
+    }
+
+    pub fn retained_commit_count(&self) -> usize {
+        self.commits.len()
     }
 
     pub fn commits(&self) -> Vec<Commit> {
@@ -321,6 +364,70 @@ impl State {
         Commit::signed(root, op, self.head.0 + 1, self.head.1, at)
     }
 
+    /// 检查新提案当前的权限与对象条件；签名和提交校验仍由原有入口执行。
+    /// 缺少 proof 时拒绝授权，不将其作为可等待的父依赖。
+    pub fn check_unsigned_authorization(&self, op: &Op, at: u64) -> Result<()> {
+        self.check_header(op, at)?;
+        let (mask, scope) = self.current_authority(op, at)?;
+        // 目标操作尚未到达时，只对无需依赖目标内容即可确定权限的动作报告缺失。
+        let missing_target = match &op.action {
+            Action::RevokeCapability(revoke)
+                if op.principal() == principal_id(&self.root)
+                    && !self.ops.contains_key(&revoke.grant)
+                    && op.claims.parents.contains(&revoke.grant) =>
+            {
+                true
+            }
+            Action::RemoveAclRule(remove)
+                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
+            {
+                !self.ops.contains_key(&remove.expected)
+                    && op.claims.parents.contains(&remove.expected)
+            }
+            Action::RemovePacketAclRule(remove)
+                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
+            {
+                !self.ops.contains_key(&remove.expected)
+                    && op.claims.parents.contains(&remove.expected)
+            }
+            _ => false,
+        };
+        if missing_target {
+            return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
+        }
+        self.check_action(op, at, mask, scope)?;
+        self.check_parents(op)
+    }
+
+    /// 重新检查已记录提案的原 proof 当前是否仍有效且属于原作者。
+    /// 调用者必须证明签名和完整提案与先前授权的记录相同，例如使用相同的
+    /// 已授权缓存摘要，或使用不可变的已提交 OpId。此接口不可用于新提案；
+    /// 它不检查父依赖，也不检查动作当前是否仍可执行。
+    pub fn recheck_recorded_proposal_authority(&self, op: &Op, at: u64) -> Result<()> {
+        self.check_header(op, at)?;
+        self.current_authority(op, at)?;
+        Ok(())
+    }
+
+    fn check_header(&self, op: &Op, at: u64) -> Result<()> {
+        if self.unavailable {
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+        }
+        if op.claims.network != self.network || op.claims.epoch != self.epoch {
+            return Err(Error::Invalid("MANAGEMENT_DENIED"));
+        }
+        self.check_origin(op, at)
+    }
+
+    fn current_authority(&self, op: &Op, at: u64) -> Result<(u16, Scope)> {
+        match self.authority(op, at) {
+            Err(Error::Invalid("MANAGEMENT_MISSING_DEPS")) => {
+                Err(Error::Invalid("MANAGEMENT_BAD_PROOF"))
+            }
+            result => result,
+        }
+    }
+
     /// Nodes may check a proposal before relaying it; this does not confirm or apply it.
     pub fn validate_proposal(&self, op: &Op, at: u64) -> Result<()> {
         if self.unavailable {
@@ -378,6 +485,15 @@ impl State {
     }
 
     /// A grant that is currently valid, including every ancestor in its proof chain.
+    /// Committed grants and any direct revocation. Effective permissions still use `permits`.
+    pub fn configured_capabilities(
+        &self,
+    ) -> impl Iterator<Item = (OpId, &GrantCapability, Option<OpId>)> {
+        self.capabilities
+            .iter()
+            .map(|(id, entry)| (*id, &entry.grant, self.revocations.get(id).copied()))
+    }
+
     pub fn capability(&self, grant: &OpId, at: u64) -> Option<&GrantCapability> {
         if self.unavailable {
             return None;
@@ -389,11 +505,25 @@ impl State {
     }
 
     pub fn member(&self, node: &NodeId, at: u64) -> Option<MemberView> {
+        self.configured_member(node)
+            .filter(|member| at < member.expires)
+    }
+
+    /// Committed, non-removed membership declarations, including expired entries.
+    /// Use [`Self::member`] for authorization.
+    pub fn configured_members(&self) -> Vec<MemberView> {
+        self.members
+            .keys()
+            .filter_map(|node| self.configured_member(node))
+            .collect()
+    }
+
+    fn configured_member(&self, node: &NodeId) -> Option<MemberView> {
         if self.unavailable {
             return None;
         }
         let entry = self.members.get(node)?;
-        if entry.removed.is_some() || at >= entry.member.expires {
+        if entry.removed.is_some() {
             return None;
         }
         Some(MemberView {
@@ -455,6 +585,46 @@ impl State {
             .keys()
             .filter_map(|rule| self.rule(rule))
             .collect()
+    }
+
+    pub fn has_active_packet_rules(&self, at: u64) -> bool {
+        self.packet_rules
+            .values()
+            .any(|entry| entry.deleted.is_none() && at < entry.rule.valid_until)
+    }
+
+    /// Evaluate currently valid packet rules; an unavailable state denies.
+    pub fn packet_acl(&self, src: NodeId, dst: NodeId, packet: &[u8], at: u64) -> Access {
+        if self.unavailable {
+            return Access::Deny;
+        }
+        let rules: Vec<_> = self
+            .packet_rules
+            .values()
+            .filter(|entry| entry.deleted.is_none() && at < entry.rule.valid_until)
+            .map(|entry| entry.rule.clone())
+            .collect();
+        evaluate_packet_rules(&rules, src, dst, packet)
+    }
+
+    /// Current packet rule and its version, including expired rules.
+    /// All committed packet rules and their versions, including expired rules.
+    pub fn configured_packet_acls(&self) -> Vec<(PacketFilterRule, OpId)> {
+        self.packet_rules
+            .keys()
+            .filter_map(|id| self.packet_rule(id))
+            .collect()
+    }
+
+    pub fn packet_rule(&self, id: &RuleId) -> Option<(PacketFilterRule, OpId)> {
+        if self.unavailable {
+            return None;
+        }
+        let entry = self.packet_rules.get(id)?;
+        entry
+            .deleted
+            .is_none()
+            .then(|| (entry.rule.clone(), entry.op))
     }
 
     pub fn pool(&self, pool: &PoolId) -> Option<PoolView> {
@@ -623,18 +793,32 @@ impl State {
 
     /// Permission, dependency and causality checks against pre-commit state at `at`.
     fn check(&self, op: &Op, at: u64) -> Result<()> {
+        self.check_origin(op, at)?;
+        self.check_parents(op)?;
+        let (mask, scope) = self.authority(op, at)?;
+        self.check_action(op, at, mask, scope)
+    }
+
+    fn check_origin(&self, op: &Op, at: u64) -> Result<()> {
         if at < self.head_at {
             return Err(Error::Invalid("MANAGEMENT_TIME_REGRESSION"));
         }
         if self.isolated.contains(&op.principal()) {
             return Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"));
         }
+        Ok(())
+    }
+
+    fn check_parents(&self, op: &Op) -> Result<()> {
         for parent in &op.claims.parents {
             if !self.ops.contains_key(parent) {
                 return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
             }
         }
-        let (mask, scope) = self.authority(op, at)?;
+        Ok(())
+    }
+
+    fn check_action(&self, op: &Op, at: u64, mask: u16, scope: Scope) -> Result<()> {
         match &op.action {
             Action::GrantCapability(grant) => {
                 require(mask, DELEGATE_ADMIN)?;
@@ -733,6 +917,34 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
+            Action::PutPacketAclRule(rule) => {
+                require(mask, MANAGE_ACL)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+                if rule.valid_until != PERMANENT && rule.valid_until <= at {
+                    return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
+                }
+            }
+            Action::RemovePacketAclRule(remove) => {
+                let current = self
+                    .packet_rules
+                    .get(&remove.rule)
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_RULE"))?;
+                if current.deleted.is_some() {
+                    return Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"));
+                }
+                if current.op != remove.expected {
+                    return Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"));
+                }
+                if !op.claims.parents.contains(&remove.expected) {
+                    return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
+                }
+                require(mask, MANAGE_ACL)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+            }
             Action::SetIpPool(pool) => {
                 require(mask, MANAGE_IP_POOLS)?;
                 if !covers(scope, Scope::Resource(pool.pool)) {
@@ -825,6 +1037,11 @@ impl State {
                 MAX_RULES,
                 self.rules.contains_key(&rule.rule),
             ),
+            Action::PutPacketAclRule(rule) => (
+                self.packet_rules.len(),
+                MAX_PACKET_RULES,
+                self.packet_rules.contains_key(&rule.rule),
+            ),
             Action::SetIpPool(pool) => (
                 self.pools.len(),
                 MAX_POOLS,
@@ -845,9 +1062,10 @@ impl State {
                 MAX_CONNECTIVITY_POLICIES,
                 self.connectivity.contains_key(&policy.node),
             ),
-            Action::RemoveMember(_) | Action::RemoveAclRule(_) | Action::ReleaseAddress(_) => {
-                (0, usize::MAX, true)
-            }
+            Action::RemoveMember(_)
+            | Action::RemoveAclRule(_)
+            | Action::RemovePacketAclRule(_)
+            | Action::ReleaseAddress(_) => (0, usize::MAX, true),
         };
         if !present && len >= limit {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
@@ -901,6 +1119,21 @@ impl State {
             }
             Action::RemoveAclRule(remove) => {
                 if let Some(entry) = self.rules.get_mut(&remove.rule) {
+                    entry.deleted = Some(id);
+                }
+            }
+            Action::PutPacketAclRule(rule) => {
+                self.packet_rules.insert(
+                    rule.rule,
+                    PacketRuleEntry {
+                        rule: rule.clone(),
+                        op: id,
+                        deleted: None,
+                    },
+                );
+            }
+            Action::RemovePacketAclRule(remove) => {
+                if let Some(entry) = self.packet_rules.get_mut(&remove.rule) {
                     entry.deleted = Some(id);
                 }
             }

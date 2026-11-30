@@ -167,6 +167,7 @@ impl Config {
                 keys(
                     dht,
                     &[
+                        "mode",
                         "secret_file",
                         "seeds_file",
                         "bootstrap",
@@ -182,6 +183,16 @@ impl Config {
                         "public_endpoint",
                     ],
                 )?;
+                let mode = dht
+                    .get("mode")
+                    .map(|value| value.as_str().ok_or_else(bad))
+                    .transpose()?;
+                let announce = match mode {
+                    None => flag(dht, "announce")?,
+                    Some("off" | "lookup") => false,
+                    Some("announce") => true,
+                    _ => return Err(bad()),
+                };
                 let source_socket = source_socket(dht)?;
                 let secret_file = std::path::PathBuf::from(text(dht, "secret_file")?);
                 if !secret_file.is_absolute() {
@@ -276,18 +287,67 @@ impl Config {
                         names.push(entry.to_owned());
                     }
                 }
+                if mode == Some("off") {
+                    return Ok(config);
+                }
                 config.dht = Some(Dht {
                     secret_file,
                     seeds_file,
                     bootstrap: literals,
                     bootstrap_names: names,
                     options,
-                    announce: flag(dht, "announce")?,
+                    announce,
                     source_socket,
                 });
             }
         }
         Ok(config)
+    }
+
+    pub(super) fn preflight_reload(
+        &self,
+        node: &Node,
+        dht_changed: bool,
+        stun_changed: bool,
+    ) -> Result<()> {
+        if stun_changed {
+            for &(socket, server) in &self.stun {
+                node.validate_stun_target(socket, server)?;
+            }
+        }
+        #[cfg(feature = "connectivity-dht")]
+        if dht_changed && let Some(path) = self.dht.as_ref().and_then(|dht| dht.seeds_file.as_ref())
+        {
+            crate::connectivity::DiscoverySeeds::load(path, node.trust.network, node.id())?;
+        }
+        let _ = dht_changed;
+        Ok(())
+    }
+
+    pub(super) fn take_reload(
+        &mut self,
+        candidate: &mut Self,
+        changes: ReloadFields,
+        node: &mut Node,
+    ) {
+        if changes.stun {
+            for &(socket, server) in &self.stun {
+                if !candidate.stun.contains(&(socket, server)) {
+                    node.withdraw_stun_target(socket, server);
+                }
+            }
+            self.stun = std::mem::take(&mut candidate.stun);
+            // Retain the cadence so a reload cannot bypass existing probe bounds.
+        }
+        candidate.stun.clear();
+        #[cfg(feature = "connectivity-mapping")]
+        if !changes.mapping {
+            candidate.mapping = None;
+        }
+        #[cfg(feature = "connectivity-dht")]
+        if !changes.dht {
+            candidate.dht = None;
+        }
     }
 
     pub(super) fn needs_management(&self) -> bool {
@@ -379,9 +439,45 @@ impl Config {
         }
         self.next_stun = now.saturating_add(20_000);
         for &(socket, server) in &self.stun {
-            node.begin_stun(socket, server, now)?;
+            if let Err(error) = node.begin_stun(socket, server, now) {
+                node.record_drop(error);
+            }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReloadFields {
+    pub stun: bool,
+    pub mapping: bool,
+    pub dht: bool,
+}
+
+pub(super) fn stop_changed(
+    node: &mut Node,
+    fields: ReloadFields,
+) -> impl std::future::Future<Output = Result<()>> + use<> {
+    #[cfg(feature = "connectivity-dht")]
+    let dht = fields.dht.then(|| node.disable_discovery());
+    #[cfg(feature = "connectivity-mapping")]
+    let mapping = fields.mapping.then(|| node.disable_port_mapping());
+    let _ = (node, fields.dht, fields.mapping);
+    async move {
+        let result = Ok(());
+        #[cfg(feature = "connectivity-dht")]
+        let result = if let Some(dht) = dht {
+            dht.await
+        } else {
+            result
+        };
+        #[cfg(feature = "connectivity-mapping")]
+        let result = if let Some(mapping) = mapping {
+            result.and(mapping.await)
+        } else {
+            result
+        };
+        result
     }
 }
 

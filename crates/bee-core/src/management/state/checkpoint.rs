@@ -231,6 +231,19 @@ impl State {
                 old.rule == new.rule,
             )?;
         }
+        for (id, old) in &previous.packet_rules {
+            let new = self
+                .packet_rules
+                .get(id)
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+            self.latest(
+                old.op,
+                old.deleted,
+                new.op,
+                new.deleted,
+                old.rule == new.rule,
+            )?;
+        }
         for (id, old) in &previous.claims {
             let new = self
                 .claims
@@ -445,6 +458,25 @@ impl State {
                 )?;
             }
         }
+        for entry in self.packet_rules.values() {
+            add(
+                entry.op,
+                Action::PutPacketAclRule(entry.rule.clone()),
+                zero,
+                [0; 32],
+            )?;
+            if let Some(id) = entry.deleted {
+                add(
+                    id,
+                    Action::RemovePacketAclRule(RemovePacketAclRule {
+                        rule: entry.rule.rule,
+                        expected: entry.op,
+                    }),
+                    zero,
+                    [0; 32],
+                )?;
+            }
+        }
         for entry in self.pools.values() {
             add(
                 entry.op,
@@ -597,6 +629,7 @@ impl State {
                 && self.revocations.len() <= MAX_REVOCATIONS
                 && self.members.len() <= MAX_MEMBERS
                 && self.rules.len() <= MAX_RULES
+                && self.packet_rules.len() <= MAX_PACKET_RULES
                 && self.pools.len() <= MAX_POOLS
                 && self.claims.len() <= MAX_CLAIMS
                 && self.guests.len() <= MAX_GUEST_POLICIES

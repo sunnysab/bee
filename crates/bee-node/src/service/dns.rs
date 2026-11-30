@@ -1,0 +1,823 @@
+//! Local, authoritative DNS for an explicitly supplied mesh snapshot. There is no
+//! forwarding, recursion, or discovery. Bind to a loopback or trusted mesh address:
+//! this responder does not authenticate DNS clients. Publication and reachability
+//! remain the caller's responsibility.
+
+use bee_core::{
+    Error, NetworkId, NodeId, Result,
+    service::registry::{service_id, vip4, vip6},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
+    time::{Instant, sleep_until, timeout},
+};
+
+pub const DEFAULT_DOMAIN: &str = "bee";
+pub const DEFAULT_TTL: u32 = 30;
+pub const MAX_ZONE_HOSTS: usize = 512;
+pub const MAX_ZONE_SERVICES: usize = 256;
+
+const HEADER_LEN: usize = 12;
+const MAX_NAME_LEN: usize = 255;
+const UDP_PAYLOAD: usize = 512;
+const MAX_UDP_PAYLOAD: usize = 1232;
+const MAX_TCP_PAYLOAD: usize = 4096;
+const MAX_TCP_CLIENTS: usize = 32;
+const TCP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+const IN: u16 = 1;
+const A: u16 = 1;
+const PTR: u16 = 12;
+const AAAA: u16 = 28;
+const SRV: u16 = 33;
+const OPT: u16 = 41;
+const ANY: u16 = 255;
+const QR: u16 = 0x8000;
+const OPCODE: u16 = 0x7800;
+const AA: u16 = 0x0400;
+const TC: u16 = 0x0200;
+const RD: u16 = 0x0100;
+const RA: u16 = 0x0080;
+const Z: u16 = 0x0040;
+const RCODE: u16 = 0x000f;
+
+/// An assigned service address pair. Supply only VIPs that publication actually binds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceVip {
+    pub ipv4: Ipv4Addr,
+    pub ipv6: Ipv6Addr,
+}
+
+impl ServiceVip {
+    pub fn from_id(id: &[u8; 16]) -> Self {
+        Self {
+            ipv4: vip4(id),
+            ipv6: vip6(id),
+        }
+    }
+}
+
+/// Namespace key for a bare service label: the first 16 bytes of
+/// SHA-256(`bee-magic-dns-namespace-v1\0` || ASCII-lowercase(name)).
+pub fn service_namespace_from_name(name: &str) -> [u8; 16] {
+    let mut hash = Sha256::new();
+    hash.update(b"bee-magic-dns-namespace-v1\0");
+    for chunk in name.as_bytes().chunks(63) {
+        let mut lower = [0; 63];
+        lower[..chunk.len()].copy_from_slice(chunk);
+        lower.make_ascii_lowercase();
+        hash.update(&lower[..chunk.len()]);
+    }
+    let digest: [u8; 32] = hash.finalize().into();
+    let mut key = [0; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+/// Derives the registry addresses for a service label, without allocating or binding them.
+pub fn derive_service_vip(network: NetworkId, owner_public: &[u8; 32], name: &str) -> ServiceVip {
+    ServiceVip::from_id(&service_id(
+        network,
+        owner_public,
+        &service_namespace_from_name(name),
+    ))
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Name(Vec<u8>);
+
+impl Name {
+    fn domain(domain: &str) -> Result<Self> {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
+        if domain.len() > MAX_NAME_LEN - 2 {
+            return Err(Error::Invalid("DNS_NAME_TOO_LONG"));
+        }
+        let mut wire = Vec::with_capacity(domain.len() + 2);
+        for label in domain.split('.') {
+            Self::append_label(&mut wire, label)?;
+        }
+        wire.push(0);
+        Ok(Self(wire))
+    }
+
+    fn child(&self, label: &str) -> Result<Self> {
+        if label.len().saturating_add(1 + self.0.len()) > MAX_NAME_LEN {
+            return Err(Error::Invalid("DNS_NAME_TOO_LONG"));
+        }
+        let mut wire = Vec::with_capacity(label.len() + 1 + self.0.len());
+        Self::append_label(&mut wire, label)?;
+        wire.extend_from_slice(&self.0);
+        Ok(Self(wire))
+    }
+
+    fn append_label(wire: &mut Vec<u8>, label: &str) -> Result<()> {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::Invalid("DNS_INVALID_LABEL"));
+        }
+        wire.push(label.len() as u8);
+        wire.extend(label.bytes().map(|b| b.to_ascii_lowercase()));
+        Ok(())
+    }
+
+    fn is_within(&self, parent: &Self) -> bool {
+        let mut name = self.0.as_slice();
+        while name.len() > parent.0.len() {
+            name = &name[usize::from(name[0]) + 1..];
+        }
+        name == parent.0
+    }
+}
+
+struct Host {
+    canonical: Name,
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
+}
+
+struct Service {
+    canonical: Name,
+    vip: ServiceVip,
+    port: u16,
+    priority: u16,
+    weight: u16,
+}
+
+#[derive(Clone, Copy)]
+enum Owner {
+    Host(usize),
+    Service(usize),
+}
+
+/// A bounded snapshot. Build it off the query path and publish it as a unit.
+/// Configured names use ASCII letters, digits and interior hyphens. Only reverse
+/// owners for assigned node addresses are served; Bee does not claim all of ARPA.
+pub struct DnsZone {
+    domain: Name,
+    service_domain: Option<Name>,
+    ttl: u32,
+    hosts: Vec<Host>,
+    services: Vec<Service>,
+    forward: BTreeMap<Name, Owner>,
+    reverse: BTreeMap<Name, usize>,
+}
+
+impl Default for DnsZone {
+    fn default() -> Self {
+        Self::empty(Name(b"\x03bee\0".to_vec()), DEFAULT_TTL)
+    }
+}
+
+impl DnsZone {
+    /// Creates an empty zone. `domain` may have a trailing dot; `ttl` is in seconds
+    /// and must fit in the 31 bits allowed by RFC 2181.
+    pub fn new(domain: &str, ttl: u32) -> Result<Self> {
+        if ttl > i32::MAX as u32 {
+            return Err(Error::Invalid("DNS_INVALID_TTL"));
+        }
+        Ok(Self::empty(Name::domain(domain)?, ttl))
+    }
+
+    fn empty(domain: Name, ttl: u32) -> Self {
+        Self {
+            service_domain: domain.child("svc").ok(),
+            domain,
+            ttl,
+            hosts: Vec::new(),
+            services: Vec::new(),
+            forward: BTreeMap::new(),
+            reverse: BTreeMap::new(),
+        }
+    }
+
+    /// Adds a node under its 8- and 16-digit ID prefixes and optional alias. PTR
+    /// targets the alias or, if none is supplied, the 16-digit name. A collision
+    /// on a name or address rejects the entire insertion without changing the zone.
+    pub fn insert_node(
+        &mut self,
+        id: NodeId,
+        alias: Option<&str>,
+        ipv4: Option<Ipv4Addr>,
+        ipv6: Option<Ipv6Addr>,
+    ) -> Result<()> {
+        if self.hosts.len() == MAX_ZONE_HOSTS {
+            return Err(Error::Invalid("DNS_HOST_LIMIT"));
+        }
+        if ipv4.is_none() && ipv6.is_none() {
+            return Err(Error::Invalid("DNS_HOST_REQUIRES_ADDRESS"));
+        }
+        let prefix = format!("{:016x}", u64::from_be_bytes(id.as_chunks::<8>().0[0]));
+        let short = self.domain.child(&prefix[..8])?;
+        let long = self.domain.child(&prefix)?;
+        let alias = alias.map(|alias| self.domain.child(alias)).transpose()?;
+        let canonical = alias.clone().unwrap_or_else(|| long.clone());
+        let names = [Some(short), Some(long), alias];
+        let reverse = [
+            ipv4.map(reverse_ipv4).transpose()?,
+            ipv6.map(reverse_ipv6).transpose()?,
+        ];
+        if names
+            .iter()
+            .flatten()
+            .any(|name| self.forward.contains_key(name))
+            || reverse
+                .iter()
+                .flatten()
+                .any(|name| self.reverse.contains_key(name))
+        {
+            return Err(Error::Invalid("DNS_HOST_COLLISION"));
+        }
+        let index = self.hosts.len();
+        self.hosts.push(Host {
+            canonical,
+            ipv4,
+            ipv6,
+        });
+        self.forward.extend(
+            names
+                .into_iter()
+                .flatten()
+                .map(|name| (name, Owner::Host(index))),
+        );
+        self.reverse
+            .extend(reverse.into_iter().flatten().map(|name| (name, index)));
+        Ok(())
+    }
+
+    /// Publishes a service at `name.<domain>` and `name.svc.<domain>`. Its SRV
+    /// records use the latter name as target and the supplied virtual port.
+    /// Duplicate names or VIPs are rejected without changing the zone.
+    pub fn insert_service(
+        &mut self,
+        name: &str,
+        vip: ServiceVip,
+        virtual_port: u16,
+        priority: u16,
+        weight: u16,
+    ) -> Result<()> {
+        if self.services.len() == MAX_ZONE_SERVICES {
+            return Err(Error::Invalid("DNS_SERVICE_LIMIT"));
+        }
+        if virtual_port == 0
+            || !vip.ipv4.octets().starts_with(&[198, 18])
+            || !vip
+                .ipv6
+                .octets()
+                .starts_with(&[0xfd, 0x6e, 0x6d, 0x36, 0, 0, 0, 0, 0, 0, 0, 0])
+        {
+            return Err(Error::Invalid("DNS_INVALID_SERVICE_ENDPOINT"));
+        }
+        let short = self.domain.child(name)?;
+        let canonical = self
+            .service_domain
+            .as_ref()
+            .ok_or(Error::Invalid("DNS_NAME_TOO_LONG"))?
+            .child(name)?;
+        if self.forward.contains_key(&short)
+            || self.forward.contains_key(&canonical)
+            || self
+                .services
+                .iter()
+                .any(|s| s.vip.ipv4 == vip.ipv4 || s.vip.ipv6 == vip.ipv6)
+        {
+            return Err(Error::Invalid("DNS_SERVICE_COLLISION"));
+        }
+        let index = self.services.len();
+        self.forward.insert(short, Owner::Service(index));
+        self.forward
+            .insert(canonical.clone(), Owner::Service(index));
+        self.services.push(Service {
+            canonical,
+            vip,
+            port: virtual_port,
+            priority,
+            weight,
+        });
+        Ok(())
+    }
+
+    fn lookup(&self, name: &Name, kind: u16) -> std::result::Result<[Option<Rdata<'_>>; 4], Rcode> {
+        let forward = self.forward.get(name);
+        let mut records = match forward {
+            Some(Owner::Host(index)) => {
+                let host = &self.hosts[*index];
+                [
+                    host.ipv4.map(Rdata::A),
+                    host.ipv6.map(Rdata::Aaaa),
+                    None,
+                    None,
+                ]
+            }
+            Some(Owner::Service(index)) => {
+                let service = &self.services[*index];
+                [
+                    Some(Rdata::A(service.vip.ipv4)),
+                    Some(Rdata::Aaaa(service.vip.ipv6)),
+                    Some(Rdata::Srv(service)),
+                    None,
+                ]
+            }
+            None => [None; 4],
+        };
+        if let Some(index) = self.reverse.get(name) {
+            // A forward owner can also be a reverse owner if the zone overlaps ARPA.
+            records[3] = Some(Rdata::Ptr(&self.hosts[*index].canonical));
+        } else if forward.is_none() {
+            if !name.is_within(&self.domain) {
+                return Err(Rcode::Refused);
+            }
+            if *name != self.domain
+                && (self.services.is_empty() || self.service_domain.as_ref() != Some(name))
+                // 反向记录只在 arpa 下；普通域的未命中不扫描反向索引。
+                && !(name.0.ends_with(b"\x04arpa\0")
+                    && self.reverse.keys().any(|owner| owner.is_within(name)))
+            {
+                return Err(Rcode::NxDomain);
+            }
+        }
+        if kind != ANY {
+            for record in &mut records {
+                if record.as_ref().is_some_and(|data| data.kind() != kind) {
+                    *record = None;
+                }
+            }
+        }
+        Ok(records)
+    }
+}
+
+fn reverse_ipv4(address: Ipv4Addr) -> Result<Name> {
+    let [a, b, c, d] = address.octets();
+    Name::domain(&format!("{d}.{c}.{b}.{a}.in-addr.arpa"))
+}
+
+fn reverse_ipv6(address: Ipv6Addr) -> Result<Name> {
+    use std::fmt::Write as _;
+
+    let mut domain = String::with_capacity(72);
+    for byte in address.octets().into_iter().rev() {
+        let _ = write!(domain, "{:x}.{:x}.", byte & 15, byte >> 4);
+    }
+    domain.push_str("ip6.arpa");
+    Name::domain(&domain)
+}
+
+/// Cloneable publication handle. Query processing retains one immutable snapshot;
+/// the lock only covers cloning or replacing the shared pointer.
+#[derive(Clone)]
+pub struct DnsHandle {
+    local_addr: SocketAddr,
+    zone: Arc<RwLock<Arc<DnsZone>>>,
+}
+
+impl DnsHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn update_zone(&self, zone: DnsZone) {
+        let zone = Arc::new(zone);
+        let old = {
+            let mut current = self.zone.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *current, zone)
+        };
+        drop(old);
+    }
+
+    fn snapshot(&self) -> Arc<DnsZone> {
+        Arc::clone(&self.zone.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Owns the UDP and TCP listeners on the same address and port. Dropping this
+/// owner signals shutdown; call `shutdown` to wait until the sockets are closed.
+pub struct DnsServer {
+    handle: DnsHandle,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<io::Result<()>>,
+}
+
+impl DnsServer {
+    pub async fn bind(addr: SocketAddr, zone: DnsZone) -> io::Result<Self> {
+        let tcp = TcpListener::bind(addr).await?;
+        let local_addr = tcp.local_addr()?;
+        let udp = UdpSocket::bind(local_addr).await?;
+        let handle = DnsHandle {
+            local_addr,
+            zone: Arc::new(RwLock::new(Arc::new(zone))),
+        };
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(run(udp, tcp, handle.clone(), stopped));
+        Ok(Self { handle, stop, task })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.handle.local_addr()
+    }
+
+    pub fn handle(&self) -> DnsHandle {
+        self.handle.clone()
+    }
+
+    pub fn update_zone(&self, zone: DnsZone) {
+        self.handle.update_zone(zone);
+    }
+
+    /// Stops accepting work, cancels any pending TCP exchanges and waits for all
+    /// responder tasks to exit.
+    pub async fn shutdown(self) -> io::Result<()> {
+        let _ = self.stop.send(());
+        self.task.await.map_err(io::Error::other)?
+    }
+}
+
+async fn run(
+    udp: UdpSocket,
+    tcp: TcpListener,
+    handle: DnsHandle,
+    mut stopped: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    // One extra byte distinguishes an over-limit datagram from an exact fit.
+    let mut packet = [0; MAX_UDP_PAYLOAD + 1];
+    let mut clients = JoinSet::new();
+    let mut accept_at = Instant::now();
+    let result = loop {
+        tokio::select! {
+            _ = &mut stopped => break Ok(()),
+            received = udp.recv_from(&mut packet) => {
+                match received {
+                    Ok((len, peer)) => {
+                        if let Some(response) = reply_to_query(&handle.snapshot(), &packet[..len], Transport::Udp) {
+                            // A backed-up socket must not delay other queries or shutdown.
+                            let _ = udp.try_send_to(&response, peer);
+                        }
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused) => {}
+                    Err(e) => break Err(e),
+                }
+            }
+            accepted = async {
+                if accept_at > Instant::now() {
+                    sleep_until(accept_at).await;
+                }
+                tcp.accept().await
+            }, if clients.len() < MAX_TCP_CLIENTS => {
+                match accepted {
+                    Ok((stream, _)) => { clients.spawn(serve_tcp(stream, handle.clone())); }
+                    Err(_) => accept_at = Instant::now() + TCP_ACCEPT_BACKOFF,
+                }
+            }
+            _ = clients.join_next(), if !clients.is_empty() => {}
+        }
+    };
+    clients.shutdown().await;
+    result
+}
+
+async fn serve_tcp(stream: TcpStream, handle: DnsHandle) {
+    let mut packet = [0; MAX_TCP_PAYLOAD];
+    // Bound each complete read/write exchange, not each individual byte read.
+    while let Ok(Ok(())) = timeout(TCP_EXCHANGE_TIMEOUT, async {
+        let mut length = [0; 2];
+        read_exact(&stream, &mut length).await?;
+        let length = usize::from(u16::from_be_bytes(length));
+        let packet = packet.get_mut(..length).ok_or(io::ErrorKind::InvalidData)?;
+        read_exact(&stream, packet).await?;
+        let response = reply_to_query(&handle.snapshot(), packet, Transport::Tcp)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        write_all(&stream, &(response.len() as u16).to_be_bytes()).await?;
+        write_all(&stream, &response).await
+    })
+    .await
+    {}
+}
+
+// Use Tokio's readiness APIs to avoid enabling its optional I/O utility dependencies.
+async fn read_exact(stream: &TcpStream, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        stream.readable().await?;
+        match stream.try_read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn write_all(stream: &TcpStream, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        stream.writable().await?;
+        match stream.try_write(buf) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Transport {
+    Udp,
+    Tcp,
+}
+
+#[derive(Clone, Copy)]
+enum Rcode {
+    NoError = 0,
+    FormErr = 1,
+    NxDomain = 3,
+    NotImp = 4,
+    Refused = 5,
+    BadVers = 16,
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let bytes = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(bytes)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn name(&mut self) -> Option<Name> {
+        let mut name = Vec::new();
+        let mut pos = self.pos;
+        let mut ceiling = self.bytes.len();
+        let mut segment = pos;
+        let mut end = None;
+        loop {
+            let len = *self.bytes.get(..ceiling)?.get(pos)?;
+            pos += 1;
+            match len {
+                0 => {
+                    name.push(0);
+                    self.pos = end.unwrap_or(pos);
+                    return Some(Name(name));
+                }
+                1..=63 => {
+                    let next = pos + usize::from(len);
+                    if name.len() + 1 + usize::from(len) >= MAX_NAME_LEN {
+                        return None;
+                    }
+                    name.push(len);
+                    name.extend_from_slice(self.bytes.get(..ceiling)?.get(pos..next)?);
+                    pos = next;
+                }
+                0xc0..=0xff => {
+                    let low = *self.bytes.get(..ceiling)?.get(pos)?;
+                    let target = (usize::from(len & 0x3f) << 8) | usize::from(low);
+                    // RFC 1035 pointers refer to a prior occurrence. Each new
+                    // segment must end before this one starts, excluding cycles,
+                    // header offsets, forward pointers and overlapping encodings.
+                    if !(HEADER_LEN..segment).contains(&target) {
+                        return None;
+                    }
+                    end.get_or_insert(pos + 1);
+                    ceiling = segment;
+                    segment = target;
+                    pos = target;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+}
+
+struct Question {
+    name: Name,
+    kind: u16,
+    class: u16,
+}
+
+struct Edns {
+    payload: usize,
+    version: u8,
+}
+
+fn parse_query(packet: &[u8]) -> Option<(Question, Option<Edns>)> {
+    let mut cur = Cursor {
+        bytes: packet,
+        pos: 4,
+    };
+    if cur.u16()? != 1 || cur.u16()? != 0 || cur.u16()? != 0 {
+        return None;
+    }
+    let additional = cur.u16()?;
+    // A standard QUERY has one question (RFC 9619). There is no earlier name
+    // in this packet that its QNAME can legally reference.
+    let question = Question {
+        name: cur.name()?,
+        kind: cur.u16()?,
+        class: cur.u16()?,
+    };
+    let edns = match additional {
+        0 => None,
+        1 => Some(parse_edns(&mut cur)?),
+        _ => return None,
+    };
+    cur.done().then_some((question, edns))
+}
+
+fn parse_edns(cur: &mut Cursor<'_>) -> Option<Edns> {
+    if cur.take(1)? != [0] || cur.u16()? != OPT {
+        return None;
+    }
+    let payload = usize::from(cur.u16()?).clamp(UDP_PAYLOAD, MAX_UDP_PAYLOAD);
+    let control = cur.u32()?;
+    let len = usize::from(cur.u16()?);
+    let mut options = Cursor {
+        bytes: cur.take(len)?,
+        pos: 0,
+    };
+    while !options.done() {
+        options.u16()?; // Unknown options are ignored after their framing is checked.
+        let len = usize::from(options.u16()?);
+        options.take(len)?;
+    }
+    Some(Edns {
+        payload,
+        version: (control >> 16) as u8,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Rdata<'a> {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    Ptr(&'a Name),
+    Srv(&'a Service),
+}
+
+impl Rdata<'_> {
+    fn kind(self) -> u16 {
+        match self {
+            Self::A(_) => A,
+            Self::Aaaa(_) => AAAA,
+            Self::Ptr(_) => PTR,
+            Self::Srv(_) => SRV,
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::A(_) => 4,
+            Self::Aaaa(_) => 16,
+            Self::Ptr(name) => name.0.len(),
+            Self::Srv(service) => 6 + service.canonical.0.len(),
+        }
+    }
+
+    fn append(self, out: &mut Vec<u8>, ttl: u32) {
+        out.extend_from_slice(&[0xc0, HEADER_LEN as u8]); // Owner is the echoed question name.
+        out.extend_from_slice(&self.kind().to_be_bytes());
+        out.extend_from_slice(&IN.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(self.len() as u16).to_be_bytes());
+        match self {
+            Self::A(addr) => out.extend_from_slice(&addr.octets()),
+            Self::Aaaa(addr) => out.extend_from_slice(&addr.octets()),
+            Self::Ptr(name) => out.extend_from_slice(&name.0),
+            Self::Srv(service) => {
+                out.extend_from_slice(&service.priority.to_be_bytes());
+                out.extend_from_slice(&service.weight.to_be_bytes());
+                out.extend_from_slice(&service.port.to_be_bytes());
+                // RFC 2782 forbids compression of the target name.
+                out.extend_from_slice(&service.canonical.0);
+            }
+        }
+    }
+}
+
+fn reply_to_query(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>> {
+    if packet
+        .get(2)
+        .is_some_and(|flags| *flags & (QR >> 8) as u8 != 0)
+    {
+        return None;
+    }
+    reply(zone, packet, transport)
+}
+
+fn reply(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>> {
+    let id = packet.first_chunk::<2>()?;
+    let request_flags = packet
+        .get(2..4)
+        .and_then(|flags| flags.try_into().ok())
+        .map_or(0, u16::from_be_bytes);
+    let mut flags = QR | AA | (request_flags & (OPCODE | RD));
+    let max_request = match transport {
+        Transport::Udp => MAX_UDP_PAYLOAD,
+        Transport::Tcp => MAX_TCP_PAYLOAD,
+    };
+    let parsed = if !(HEADER_LEN..=max_request).contains(&packet.len()) {
+        Err(Rcode::FormErr)
+    } else if request_flags & (QR | OPCODE) != 0 {
+        Err(Rcode::NotImp)
+    } else if request_flags & (TC | RA | Z | RCODE) != 0 {
+        Err(Rcode::FormErr)
+    } else {
+        parse_query(packet).ok_or(Rcode::FormErr)
+    };
+
+    let mut out = vec![0; HEADER_LEN];
+    out[..2].copy_from_slice(id);
+    let rcode = match parsed {
+        Ok((question, edns)) => {
+            let udp_budget = edns.as_ref().map_or(UDP_PAYLOAD, |opt| opt.payload);
+            let limit = match transport {
+                Transport::Udp => udp_budget,
+                Transport::Tcp => MAX_TCP_PAYLOAD,
+            };
+            // The advertised size bounds responses. For requests, EDNS clients may
+            // send up to our own advertised maximum, regardless of their receive size.
+            if matches!(transport, Transport::Udp) && edns.is_none() && packet.len() > UDP_PAYLOAD {
+                Rcode::FormErr
+            } else {
+                // Echo the expanded original case and compare canonical wire names.
+                out[5] = 1;
+                out.extend_from_slice(&question.name.0);
+                out.extend_from_slice(&question.kind.to_be_bytes());
+                out.extend_from_slice(&question.class.to_be_bytes());
+                let result = if edns.as_ref().is_some_and(|opt| opt.version != 0) {
+                    Err(Rcode::BadVers)
+                } else if question.class != IN {
+                    Err(Rcode::Refused)
+                } else {
+                    let mut name = question.name;
+                    // Label lengths are 0..=63, so only label bytes can change.
+                    name.0.make_ascii_lowercase();
+                    zone.lookup(&name, question.kind)
+                };
+                let rcode = match result {
+                    Ok(records) => {
+                        let records = records.into_iter().flatten();
+                        let size = records.clone().map(|data| 12 + data.len()).sum::<usize>();
+                        let opt_size = if edns.is_some() { 11 } else { 0 };
+                        if out.len() + size + opt_size <= limit {
+                            for data in records {
+                                data.append(&mut out, zone.ttl);
+                                out[7] += 1;
+                            }
+                        } else {
+                            flags |= TC; // Never split an answer set across datagrams.
+                        }
+                        Rcode::NoError
+                    }
+                    Err(rcode) => rcode,
+                };
+                if edns.is_some() {
+                    out[11] = 1;
+                    out.extend_from_slice(&[0, 0, OPT as u8]);
+                    out.extend_from_slice(&(MAX_UDP_PAYLOAD as u16).to_be_bytes());
+                    out.extend_from_slice(&[(rcode as u8) >> 4, 0, 0, 0, 0, 0]);
+                }
+                rcode
+            }
+        }
+        Err(rcode) => rcode,
+    };
+    flags |= (rcode as u16) & RCODE;
+    out[2..4].copy_from_slice(&flags.to_be_bytes());
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests;

@@ -22,6 +22,13 @@ fn hash_id(domain: &[u8], value: &[u8]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+pub fn verify_signature(public: &[u8; 32], input: &[u8], signature: &[u8]) -> Result<()> {
+    let key = VerifyingKey::from_bytes(public).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+    let sig = Signature::from_slice(signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+    key.verify_strict(input, &sig)
+        .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
+}
+
 pub struct Identity {
     signing: SigningKey,
     private: Zeroizing<Vec<u8>>,
@@ -155,11 +162,7 @@ impl Trust {
         if self.member(&id)?.public != public {
             return Err(Error::Invalid("IDENTITY_MISMATCH"));
         }
-        let key =
-            VerifyingKey::from_bytes(&public).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
-        let sig = Signature::from_slice(signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
-        key.verify_strict(input, &sig)
-            .map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+        verify_signature(&public, input, signature)?;
         Ok(id)
     }
     pub fn verify_certificate(

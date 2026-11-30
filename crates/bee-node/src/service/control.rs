@@ -1,6 +1,11 @@
 //! Bounded, same-user local control. Protocol state stays in the member owner.
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    management_rpc::{self, Hex},
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
@@ -24,9 +29,18 @@ use tokio::{
 };
 
 const MAX_INPUT: usize = 64 * 1024;
+const ADMIN_PREFIX: usize = 129;
+const MAX_CHALLENGE: usize = 512;
 const MAX_OUTPUT: usize = 256 * 1024;
 const CONNECTIONS: usize = 8;
 const DEADLINE: Duration = Duration::from_secs(5);
+const WAIT_DEADLINE: Duration = Duration::from_secs(35);
+pub(super) const MAX_WAITERS: usize = 32;
+
+fn is_wait(value: &Value) -> bool {
+    value.get("v").and_then(Value::as_u64) == Some(1)
+        && value.get("method").and_then(Value::as_str) == Some("management.wait_commit")
+}
 
 fn invalid(reason: &'static str) -> Error {
     Error::Invalid(reason)
@@ -123,20 +137,72 @@ impl Drop for SocketGuard {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AdminAccess {
+    pub network: bee_core::NetworkId,
+    pub public: [u8; 32],
+    pub local_operator: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminChallenge {
+    v: u8,
+    network: Hex<32>,
+    nonce: Hex<32>,
+}
+
+fn admin_input(network: &[u8; 32], nonce: &[u8; 32], request: &[u8]) -> Vec<u8> {
+    let mut input = Vec::with_capacity(b"bee-admin-request-v1\0".len() + 96);
+    input.extend_from_slice(b"bee-admin-request-v1\0");
+    input.extend_from_slice(network);
+    input.extend_from_slice(nonce);
+    input.extend_from_slice(&Sha256::digest(request));
+    input
+}
+
 pub(super) struct Request {
     pub bytes: Vec<u8>,
     pub reply: oneshot::Sender<Value>,
+    pub admin: Option<AdminAccess>,
 }
 
 pub(super) struct Server {
     pub receiver: mpsc::Receiver<Option<Request>>,
-    accept: Option<JoinHandle<Result<()>>>,
+    accept: Vec<JoinHandle<Result<()>>>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    socket: Option<SocketGuard>,
+    sockets: Vec<SocketGuard>,
 }
 
 impl Server {
+    #[cfg(test)]
     pub fn bind(path: &Path) -> Result<Self> {
+        Self::bind_pair(path, None)
+    }
+
+    pub fn bind_pair(member: &Path, admin: Option<(&Path, AdminAccess)>) -> Result<Self> {
+        let (sender, receiver) = mpsc::channel(16);
+        let mut server = Self {
+            receiver,
+            accept: Vec::new(),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+            sockets: Vec::new(),
+        };
+        let waits = Arc::new(Semaphore::new(MAX_WAITERS));
+        server.listen(member, None, sender.clone(), waits.clone())?;
+        if let Some((path, access)) = admin {
+            server.listen(path, Some(access), sender, waits)?;
+        }
+        Ok(server)
+    }
+
+    fn listen(
+        &mut self,
+        path: &Path,
+        admin: Option<AdminAccess>,
+        sender: mpsc::Sender<Option<Request>>,
+        waits: Arc<Semaphore>,
+    ) -> Result<()> {
         let path = SocketPath::open(path)?;
         match path.metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -154,9 +220,7 @@ impl Server {
             return Err(invalid("UNSAFE_CONTROL_SOCKET"));
         }
         std::fs::set_permissions(&guard.path.anchored, std::fs::Permissions::from_mode(0o600))?;
-        let (sender, receiver) = mpsc::channel(16);
-        let tasks = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
-        let owned_tasks = tasks.clone();
+        let owned_tasks = self.tasks.clone();
         let slots = Arc::new(Semaphore::new(CONNECTIONS));
         let accept = tokio::spawn(async move {
             loop {
@@ -174,25 +238,22 @@ impl Server {
                     continue;
                 }
                 let sender = sender.clone();
+                let waits = waits.clone();
                 let deadline = Instant::now() + DEADLINE;
                 let task = tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = timeout_at(deadline, serve_connection(stream, sender)).await;
+                    let _ = serve_connection(stream, sender, admin, slot, waits, deadline).await;
                 });
                 let mut tasks = owned_tasks.lock().expect("control task list poisoned");
                 tasks.push(task);
             }
         });
-        Ok(Self {
-            receiver,
-            accept: Some(accept),
-            tasks,
-            socket: Some(guard),
-        })
+        self.accept.push(accept);
+        self.sockets.push(guard);
+        Ok(())
     }
 
     pub fn stop_accepting(&mut self) {
-        if let Some(task) = &self.accept {
+        for task in &self.accept {
             task.abort();
         }
         self.receiver.close();
@@ -204,8 +265,8 @@ impl Server {
     }
 
     pub async fn check(&mut self) -> Result<()> {
-        if self.accept.as_ref().is_some_and(|task| task.is_finished()) {
-            return match self.accept.take().expect("finished accept").await {
+        if let Some(index) = self.accept.iter().position(|task| task.is_finished()) {
+            return match self.accept.swap_remove(index).await {
                 Ok(Err(error)) => Err(error),
                 _ => Err(invalid("CONTROL_LISTENER_STOPPED")),
             };
@@ -215,15 +276,14 @@ impl Server {
 
     pub async fn quiesce(&mut self) -> Result<()> {
         self.stop_accepting();
-        let accepted = if let Some(task) = self.accept.take() {
-            match task.await {
+        let mut accepted = Ok(());
+        for task in self.accept.drain(..) {
+            accepted = accepted.and(match task.await {
                 Ok(result) => result,
                 Err(error) if error.is_cancelled() => Ok(()),
                 Err(_) => Err(invalid("CONTROL_TASK_FAILED")),
-            }
-        } else {
-            Ok(())
-        };
+            });
+        }
         accepted.and(reap_finished(&self.tasks).await)
     }
 
@@ -245,14 +305,14 @@ impl Server {
                 }
             }
         }
-        self.socket.take();
+        self.sockets.clear();
         result
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if let Some(task) = &self.accept {
+        for task in &self.accept {
             task.abort();
         }
         for task in self
@@ -264,7 +324,7 @@ impl Drop for Server {
             task.abort();
         }
         // The guard removes only this invocation's socket, including failed startup.
-        self.socket.take();
+        self.sockets.clear();
     }
 }
 
@@ -362,30 +422,160 @@ impl io::Write for ResponseBuffer {
     }
 }
 
-async fn serve_connection(stream: UnixStream, sender: mpsc::Sender<Option<Request>>) -> Result<()> {
-    let bytes = read_line(&stream, MAX_INPUT).await?;
+async fn authenticate_admin(
+    stream: &UnixStream,
+    access: AdminAccess,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let nonce = bee_core::random::<32>()?;
+    let challenge = AdminChallenge {
+        v: 1,
+        network: Hex(access.network),
+        nonce: Hex(nonce),
+    };
+    let mut encoded = serde_json::to_vec(&challenge).map_err(|_| invalid("CONTROL_AUTH_FAILED"))?;
+    encoded.push(b'\n');
+    timeout_at(deadline, write_all(stream, &encoded))
+        .await
+        .map_err(|_| invalid("CONTROL_AUTH_FAILED"))??;
+
+    let verified = async {
+        let bytes = read_line(stream, MAX_INPUT + ADMIN_PREFIX).await.ok()?;
+        if bytes.len() <= ADMIN_PREFIX + 1
+            || bytes[128] != b' '
+            || bytes[ADMIN_PREFIX..].contains(&b'\r')
+        {
+            return None;
+        }
+        let signature = std::str::from_utf8(&bytes[..128])
+            .ok()
+            .and_then(|text| management_rpc::decode::<64>(text).ok())?;
+        let request = &bytes[ADMIN_PREFIX..bytes.len() - 1];
+        let input = admin_input(&access.network, &nonce, request);
+        bee_core::identity::verify_signature(&access.public, &input, &signature).ok()?;
+        Some(bytes[ADMIN_PREFIX..].to_vec())
+    };
+    match timeout_at(deadline, verified).await {
+        Ok(Some(bytes)) => Ok(bytes),
+        _ => {
+            let _ = timeout_at(
+                deadline,
+                write_response(
+                    stream,
+                    super::mgmt_api::error(
+                        Value::Null,
+                        "UNAUTHENTICATED",
+                        "Admin authentication failed",
+                    ),
+                ),
+            )
+            .await;
+            Err(invalid("CONTROL_AUTH_FAILED"))
+        }
+    }
+}
+
+async fn serve_connection(
+    stream: UnixStream,
+    sender: mpsc::Sender<Option<Request>>,
+    admin: Option<AdminAccess>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    waits: Arc<Semaphore>,
+    deadline: Instant,
+) -> Result<()> {
+    let bytes = if let Some(access) = admin {
+        authenticate_admin(&stream, access, deadline).await?
+    } else {
+        timeout_at(deadline, read_line(&stream, MAX_INPUT))
+            .await
+            .map_err(|_| invalid("CONTROL_READ_TIMEOUT"))??
+    };
+    let envelope = serde_json::from_slice::<Value>(&bytes).ok();
+    let wait = admin.is_some() && envelope.as_ref().is_some_and(is_wait);
+    let slot = if wait {
+        match waits.try_acquire_owned() {
+            Ok(wait_slot) => {
+                drop(slot);
+                wait_slot
+            }
+            Err(_) => {
+                let id = envelope
+                    .and_then(|value| value.get("id").cloned())
+                    .unwrap_or(Value::Null);
+                return timeout_at(
+                    deadline,
+                    write_response(
+                        &stream,
+                        super::mgmt_api::error(id, "RESOURCE_EXHAUSTED", "Too many commit waiters"),
+                    ),
+                )
+                .await
+                .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
+            }
+        }
+    } else {
+        slot
+    };
+    let deadline = if wait {
+        Instant::now() + WAIT_DEADLINE
+    } else {
+        deadline
+    };
     let (reply, response) = oneshot::channel();
-    sender
-        .send(Some(Request { bytes, reply }))
-        .await
-        .map_err(|_| invalid("CONTROL_STOPPING"))?;
-    let value = response
-        .await
-        .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
+    timeout_at(deadline, async {
+        let _slot = slot;
+        // Preserve the legacy bounded queue semantics and never perform a command after its
+        // connection has already been cancelled.
+        sender
+            .send(Some(Request {
+                bytes,
+                reply,
+                admin,
+            }))
+            .await
+            .map_err(|_| invalid("CONTROL_STOPPING"))?;
+        let value = response
+            .await
+            .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
+        write_response(&stream, value).await
+    })
+    .await
+    .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?
+}
+
+async fn write_response(stream: &UnixStream, value: Value) -> Result<()> {
     let mut bytes = ResponseBuffer(Vec::new());
     serde_json::to_writer(&mut bytes, &value).map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
     bytes.0.push(b'\n');
-    write_all(&stream, &bytes.0).await?;
+    write_all(stream, &bytes.0).await?;
     Ok(())
 }
 
 /// Executes exactly one local request. Once bytes have been submitted, any missing or invalid
 /// result is unknown: a transport failure cannot reverse an already committed command.
 pub(super) async fn client(path: &Path, command: &str) -> Result<Value> {
+    client_inner(path, command, None).await
+}
+
+pub(super) async fn admin_client(
+    path: &Path,
+    command: &str,
+    identity: &bee_core::identity::Identity,
+) -> Result<Value> {
+    client_inner(path, command, Some(identity)).await
+}
+
+async fn client_inner(
+    path: &Path,
+    command: &str,
+    identity: Option<&bee_core::identity::Identity>,
+) -> Result<Value> {
     if command.len() >= MAX_INPUT || command.contains('\n') || command.contains('\r') {
         return Err(invalid("BAD_CONTROL_COMMAND"));
     }
-    let _: Value = serde_json::from_str(command).map_err(|_| invalid("BAD_CONTROL_COMMAND"))?;
+    let request: Value =
+        serde_json::from_str(command).map_err(|_| invalid("BAD_CONTROL_COMMAND"))?;
+    let wait = identity.is_some() && is_wait(&request);
     let path = SocketPath::open(path)?;
     let stat = path.metadata()?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK
@@ -401,10 +591,36 @@ pub(super) async fn client(path: &Path, command: &str) -> Result<Value> {
     if !same_user(&stream) {
         return Err(invalid("UNSAFE_CONTROL_PEER"));
     }
-    let mut request = command.as_bytes().to_vec();
+    let mut request = if let Some(identity) = identity {
+        let challenge = timeout_at(deadline, read_line(&stream, MAX_CHALLENGE))
+            .await
+            .map_err(|_| invalid("CONTROL_AUTH_HANDSHAKE_FAILED"))?
+            .map_err(|_| invalid("CONTROL_AUTH_HANDSHAKE_FAILED"))?;
+        if challenge.contains(&b'\r') {
+            return Err(invalid("CONTROL_AUTH_HANDSHAKE_FAILED"));
+        }
+        let challenge: AdminChallenge = serde_json::from_slice(&challenge)
+            .map_err(|_| invalid("CONTROL_AUTH_HANDSHAKE_FAILED"))?;
+        if challenge.v != 1 {
+            return Err(invalid("CONTROL_AUTH_HANDSHAKE_FAILED"));
+        }
+        let input = admin_input(&challenge.network.0, &challenge.nonce.0, command.as_bytes());
+        let signature = identity.sign(&input);
+        let mut request = management_rpc::hex(&signature).into_bytes();
+        request.push(b' ');
+        request.extend_from_slice(command.as_bytes());
+        request
+    } else {
+        command.as_bytes().to_vec()
+    };
     request.push(b'\n');
     // Even a failed write can have delivered the final bytes to the kernel. Conservatively
     // report unknown after starting submission rather than inviting an unsafe retry.
+    let deadline = if wait {
+        Instant::now() + WAIT_DEADLINE
+    } else {
+        deadline
+    };
     timeout_at(deadline, async {
         write_all(&stream, &request).await?;
         let response = read_line(&stream, MAX_OUTPUT).await?;
@@ -462,13 +678,13 @@ mod tests {
                 // Inject a task failure, not a fabricated peer or protocol state. Both
                 // failures must reach the lifecycle owner and still remove its socket.
                 if listener_fault {
-                    let accept = server.accept.take().unwrap();
+                    let accept = server.accept.pop().unwrap();
                     accept.abort();
                     let _ = accept.await;
-                    server.accept = Some(tokio::spawn(async {
+                    server.accept.push(tokio::spawn(async {
                         Err(Error::Invalid("TEST_LISTENER_FAILURE"))
                     }));
-                    while !server.accept.as_ref().unwrap().is_finished() {
+                    while !server.accept[0].is_finished() {
                         tokio::task::yield_now().await;
                     }
                 } else {

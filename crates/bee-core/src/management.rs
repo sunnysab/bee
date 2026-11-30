@@ -8,6 +8,10 @@
 //! stops new governance writes.
 
 mod codec;
+mod packet_acl;
+#[cfg(test)]
+mod packet_acl_governance_tests;
+pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_packet_rules};
 #[cfg(test)]
 mod connectivity_tests;
 mod state;
@@ -43,6 +47,7 @@ pub const MAX_AUTHORS: usize = 128;
 pub const MAX_CAPABILITIES: usize = 512;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_RULES: usize = 1024;
+pub const MAX_PACKET_RULES: usize = 256;
 pub const MAX_POOLS: usize = 16;
 pub const MAX_CLAIMS: usize = 1024;
 pub const MAX_GUEST_POLICIES: usize = 64;
@@ -173,6 +178,15 @@ pub struct RemoveAclRule {
     pub expected: OpId,
 }
 
+/// A packet-filter rule has the same fields in a proposal and in local policy.
+pub type PutPacketAclRule = PacketFilterRule;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovePacketAclRule {
+    pub rule: RuleId,
+    pub expected: OpId,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetIpPool {
     pub pool: PoolId,
@@ -214,7 +228,7 @@ pub struct SetConnectivityPolicy {
     pub dht_allow: DhtMode,
 }
 
-/// The frozen action tags (1..=11); no opaque bytes and no arbitrary JSON.
+/// Frozen action tags 1 through 13; no opaque bytes and no arbitrary JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     GrantCapability(GrantCapability),
@@ -228,6 +242,8 @@ pub enum Action {
     ReleaseAddress(ReleaseAddress),
     SetGuestPolicy(SetGuestPolicy),
     SetConnectivityPolicy(SetConnectivityPolicy),
+    PutPacketAclRule(PutPacketAclRule),
+    RemovePacketAclRule(RemovePacketAclRule),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -4,6 +4,8 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 
 ## 配置与启动
 
+`node.toml` 是本机成员配置：身份、票据、监听地址、bootstrap、STUN 和控制 socket 都只在本机使用，不随治理同步。旧文件名 `member.toml` 完全兼容，随包的 `bee.service` 仍读取旧路径。`network-<id>.toml` 是[网络治理声明](operations.md#网络治理声明)，不作为 `member-daemon` 的配置参数。
+
 先按[身份与成员票据](node-provisioning.md)准备本设备身份、票据和受信任 Authority。沿用已有成员配置中的身份、状态、监听地址、bootstrap、治理以及业务 namespace 字段，再做三处调整：
 
 1. 删除 `duration_seconds`；常驻配置禁止出现该字段。
@@ -13,10 +15,56 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 ```bash
 set -euo pipefail
 cargo build -p bee-cli --locked
-target/debug/bee member-daemon /absolute/device/member.toml
+target/debug/bee member-daemon /absolute/device/node.toml
 # 用一份受保护的主机策略文件收窄运输权限：
-target/debug/bee member-daemon --policy /absolute/device/host.policy.toml /absolute/device/member.toml
+target/debug/bee member-daemon --policy /absolute/device/host.policy.toml /absolute/device/node.toml
 ```
+
+常驻本机配置可启用独立的管理 socket，必须同时声明 `admin_socket` 和 `admin_public_key`；两者都不声明时不创建管理 socket。`admin_socket` 使用与 `control_socket` 相同的可信目录和绝对路径要求，`admin_public_key` 是管理员 Ed25519 公钥的 32 字节十六进制编码，不能全为零。可选布尔字段 `admin_local_operator` 默认为 `false`，仅在配置管理公钥时可声明：
+
+```toml
+admin_socket = "/absolute/device/control/admin.sock"
+admin_public_key = "<64位十六进制管理员公钥>"
+admin_local_operator = false
+```
+
+管理客户端使用已有 identity 格式的私钥文件，通过 `--admin-key FILE` 在本地签名证明持钥，私钥不通过 socket 发送。带该参数时默认连接 `/run/bee/admin.sock`，不带时默认连接 `/run/bee/member.sock`；`--socket PATH` 可覆盖默认路径。例如，使用具备全网 `DELEGATE_ADMIN` 能力的管理员查询状态：
+
+```bash
+target/debug/bee --socket /absolute/device/control/admin.sock --admin-key /absolute/device/admin.identity node status
+```
+
+治理写入另需 `--signer FILE`，其公钥须与管理密钥的公钥一致；委派作者还需 `--proof OP_ID`。管理 socket 在同 euid 检查之外验证配置公钥的持钥证明，并按当前治理状态检查方法所需能力和范围。全网列表要求对应的全网能力；资源级能力用于有精确目标范围的方法，以及持有效 proof 的本人作者序号查询。`config.get` 和 `config.reload_status` 要求 `admin_local_operator = true` 及全网 `MANAGE_PEERING`、`MANAGE_ACL`；`config.validate` 和 `config.reload` 要求 local operator 和全网 `MANAGE_PEERING`，修改 `packet_acl` 时还需全网 `MANAGE_ACL`。CLI 未显式提供 `--base-generation` 时会先调用 `config.get`。
+
+本地 admin RPC 支持 `services.definition_put`、`services.instance_put`、`services.policy_put`、`services.withdraw`、`services.list`、`services.candidates`、`guest.grant`、`guest.revoke` 和 `exposure.lease`；详细字段见[管理 API](adr/management-api.md)。服务写操作、`guest.grant`、`guest.revoke` 和 `exposure.lease` 要求幂等 key。服务定义、实例和撤销要求管理员与实际本机成员签名者均具备目标服务的 `PUBLISH_SERVICES`；未知撤销目标要求全网权限，授权通过后返回 `NOT_FOUND`。服务策略只接受服务资源，管理员对该精确资源同时需要 `PUBLISH_SERVICES` 和 `MANAGE_ACL`，包括 `deny` 和 `revoke`；本机成员签名者发布 `allow` 时还需要该资源的 `MANAGE_ACL`，其他策略仍检查成员身份和签名。成员租约、服务所有权和委派继续按现有规则检查。可确认的服务注册容量不足返回 `RESOURCE_EXHAUSTED`，并作为终态供同 key 回读首次结果；注册或策略状态不可用返回 `MANAGEMENT_UNAVAILABLE`，只有引用的定义 ID 与当前版本不符时返回 `STALE_VERSION`。写入成功的 `committed` 表示健康的已发布本机服务存储含该对象，不表示治理提交或远端已收到。序号用尽时，请求在签发服务对象前启动后台序号预留；请求日志确认删除 intent 后返回可重试的 `RESOURCE_EXHAUSTED`，可以用相同 key 和参数再次请求。该响应不确认预留已完成；后续写入仍检查服务存储健康，预留失败会使存储拒绝写入。请求日志删除无法确认，以及其他提交后服务存储仍在处理或持久证明缺失时，结果可能未知，应先对账，不盲目换 key。候选不代表健康或连接权限；当前 CLI 不提供这些 typed 服务注册或服务策略命令。
+
+合法的服务策略主体可以是非成员，策略签发者仍须是当前成员。接受记录不等于授予连接权限：启用管理面时，成员服务访问判定拒绝 `subject_kind != 1`；服务代理和 Exposure 仍按各自路径检查相关策略组合，还要满足身份、租约及其他授权要求。当前没有 typed 服务策略直接读回接口；`acl.evaluate` 是治理 ACL 查询，`services.list` 和 `services.candidates` 也不能证明策略写入是否发生。`services.policy_put` 的结果未知时，同 key、相同参数只有在日志已有已知 outcome 时才能回读原结果，未终结 intent 仍报告 `RESULT_UNKNOWN`。通过适当的外部事实核实，不能换新 key 盲目重发；回读仍须通过当前认证、权限及服务状态检查。
+
+`guest.grant` 只签发本机成员签名的访客授权声明。`grant` 的能力项数量为 1 到 4，按完整能力字节严格升序；`guest_id`、GuestEpoch 与每个能力的 PolicyHead 由服务端按 Core 规则重新校验，`flags` 只接受 0。管理员和实际本机成员签名者都要对每个能力项的精确资源持有 `MANAGE_ACL`，该资源必须启用 `guest_policy`，声明期限夹取到签发者权限期限和 `max_lease_secs` 之内。签发成功只表示这条声明已进入健康的服务存储，不产生访客会话、Consent、监听或地址分配，也不构成治理提交。结果未知没有专用查询接口，先核对声明与对象的实际状态，不要换新 key 重发。
+
+`guest.revoke {kind,target}` 提交一条 Grant 或 Guest 的永久撤销声明，`kind` 为 `grant` 或 `guest`，`target` 为 32 字节 ID；ExposureID、服务对象及其他目标一律拒绝。撤销 Grant 时按本地现有能力项要求每个精确资源的 `MANAGE_ACL`；Guest 目标以及本地未知的 Grant 目标要求全网 `MANAGE_ACL`，未知目标仍会写入撤销记录，不返回 `NOT_FOUND`。管理员和实际本机成员签名者都要分别满足这些检查，同一条撤销记录已经存在时也一样。这里的整身份和本地未知 Grant 的全网要求只适用于这条本机 typed RPC；legacy 的 `revoke` 命令和同步接收仍按原有签名、成员与收紧规则处理。已知 Grant 的逐项范围包含由 Guest 身份与本地服务反向派生的 GuestLocalResourceID。同一个 body 换新的幂等 key 可能再写入一条同类永久撤销记录。访客容量拒绝与访客状态不可用共用 `GUEST_STATE_UNAVAILABLE`，对外映射为 `MANAGEMENT_UNAVAILABLE`；该错误码不能证明只是容量不足，拒绝前已经推进时钟或消耗序号，实际结果仍需按对象状态核对。请求日志在 intent 落盘后、执行前会再次按当前状态授权，这次失败会作为终态保存，不同于落盘之前因管理视图不可用而返回的可重试 `MANAGEMENT_UNAVAILABLE`。撤销单条 Grant 记录后可以用新的 nonce 重新签发同一身份；撤销 GuestID 后本机再为该身份签发会在 Core 的能力检查阶段被拒绝，声明不会写入服务存储，不能笼统认为本地新签发一定成功。只有该精确资源的 `MANAGE_ACL` 不能撤销未知目标或整个身份。同步接收的已签声明即使被本地接受，也不因接受而可用。
+
+`exposure.lease {lease}` 只保存本机成员签发的 Exposure 租约声明，字段为 `exposure_id`、`service_id`、`listen`、`sources`、`connection_limit`、`rate_bytes_per_second`、`policy_head`、`public_bind` 和 `expires`。`sources` 为按声明顺序解析的 `addr/prefix` 文本数组，服务端不排序、不归一 host bits；结构、严格 CIDR、顺序、重复和限额由 Core 的租约编码器校验；`public_bind` 为 JSON bool。管理员和实际本机成员签名者分别需要该租约所声明服务资源的 `PUBLISH_SERVICES`，不按 ExposureID 授权。本机 `exposure_enabled` 默认 `false`，是启动时读取的静态配置，不是热重载项；禁用时请求在写 intent 之前返回 `UNSUPPORTED`，重启后改为禁用时同 key 回读也如此。已知拒绝中，容量不足作为终态返回 `RESOURCE_EXHAUSTED`，已撤销的租约 ID 返回 `CONFLICT`，签发者状态不符返回 `PERMISSION_DENIED`，非法字段返回 `INVALID_ARGUMENT`；提交后无法确认的结果仍是 `RESULT_UNKNOWN`，保留 intent 并对账。成功 `committed` 只表示健康的已发布本机服务存储含这条声明：不打开监听，不新增 listener 或状态 RPC，不接业务流量，标识是否冲突、策略、policy head、backend 和 host permit 仍由既有启动监听路径判定。legacy 的 `exposure_lease` 与 `expose` 命令保持原行为。
+
+分页游标绑定认证的网络、管理员公钥、方法、查询和视图，每页重新授权；过期或绑定变化时从头查询。daemon 当前只配置一个管理公钥，切换公钥需要重启，重启后原游标也会失效。
+
+`member list`、`member add` 和 `member remove` 只有显式提供 `--admin-key` 时才作为管理命令处理。管理 CLI 返回退出码 4 表示执行结果未知，或已收到的结果未能输出。先查询实际状态，避免直接重试写操作。`node.stop` 在保留期内使用相同 key 回读时返回旧停止结果，不会停止后来启动的进程；要发起新的停止，先通过 `node.status` 区分当前状态，再使用新 key。遇到 `RESULT_UNKNOWN` 时先对账，不要盲目更换 key 重试。
+
+持久配置热重载的文件替换和同步在后台执行。写入期间 `config.get` 显示旧运行时配置，`effective.state` 为 `applying` 且 `effective.durable` 为 `false`；已授权只读查询和已确认的历史结果仍可处理。重载结果顶层 `durable` 表示本次 patch 已写入并确认目录同步；`effective.durable` 表示整份配置与已同步文件一致且已完成激活，运行期 overlay 或激活失败时为 `false`。单次重载成功时，其他未修复组件仍使 `effective.state` 保持 `degraded`；修正后需对该组件发起成功的更改或关闭请求，或按恢复要求重启。`config.reload_status` 的 `effective` 初始与重载返回一致，并在异步激活结束后更新。配置视图描述声明，bootstrap 安装失败可能已部分增加新 pin，实际后端与 pin 不一定和声明一致。
+
+若文件已替换但目录同步失败，结果报告 `CONFIG_DIRECTORY_SYNC_FAILED`、`degraded` 和 `durable: false`；激活失败时文件也可能已含尚未激活的声明。检查并修正文件及运行状态后，再发起新的重载请求，或在满足原有恢复条件时重启；重启会读取磁盘声明。DHT 和 mapping 失败后不恢复旧后端，也不自动重试。
+
+如果持久写入发现配置文件被外部更改或删除，CAS 返回 `STALE_VERSION`，此前运行配置和 generation 保持不变，`config.get` 标记 `effective.source_changed: true`、状态 `degraded`、`effective.durable: false`。服务不会轮询或自动采用外部编辑；校正文件并遵守恢复要求后重启，编辑才会生效。同一个 key 的终态不会重放；正常完成持久写入会重新确认磁盘状态。处于 applying 或确定文件锁冲突且尚无文件副作用时返回可重试的 `RESOURCE_EXHAUSTED`。
+
+配置文件须由当前 euid 所有，不能向组或其他用户开放，并使用 no-follow 打开；父目录本身必须是无符号链接及 `..` 的规范路径，由当前 euid 所有且不能由组或其他用户写入。保留已有 bootstrap pin 时更改其票据或端点，以及新旧 pin 重叠或暂态容量超出限制的替换，需要重启；无需放宽这些保护要求。停机等待在途写入和已摘除后端的清理结束，不启动新的配置激活；清理失败计入停机结果，未发布的结果返回 `RESULT_UNKNOWN`，重启不会自动重放该请求。
+
+`control_socket` 保留原有请求和六个版本化只读 RPC 的权限，新增管理 RPC 仅在 `admin_socket` 提供。两个 socket 的版本化请求均要求 `id` 为 1..128 字节的字符串，`method` 不超过 64 字节，按 UTF-8 字节计量。同 euid 与单一配置公钥的组合不提供同主机进程间强隔离；旧 `member.sock` 的既有权限也保持不变。需要强隔离时应使用更强的操作系统隔离。持久请求 journal、强操作系统隔离和多主体能力尚未验收；管理 API 的实现范围和设计见[管理 API](adr/management-api.md)。
+
+启用管理 socket 的 daemon 启动时必须打开持久请求日志；日志权限不安全、被另一进程锁定、内容损坏或网络及节点身份与原上下文不符时，daemon 拒绝启动。日志位于 `state_dir/management-requests/`，其中 `records.json` 保存请求记录，`lock` 用于独占访问。检查状态目录及日志目录、文件的所有者和权限，恢复当前运行用户所需的基本访问权限并保持目录仅所有者可访问、文件不对组或其他用户开放；排除另一进程重复占用，并使用该节点原有的状态目录和身份启动。损坏或上下文不符时保留日志和状态，先确认原因与恢复方式，不通过删除旧日志绕过去重。
+
+若需要先恢复业务，可从成员配置中同时移除 `admin_socket`、`admin_public_key` 和已声明的 `admin_local_operator`，再按上文既有的 `member-daemon` 方式启动；恢复管理功能前仍需处理日志问题。此时 `control_socket` 保留既有权限和只读 RPC，不能作为新版管理 socket 使用。
+
+本机和网络都可声明 `[[packet_acl]]`，两处各自校验：`rule` 为 32 位十六进制，`priority` 为无符号 32 位整数，`src` / `dst` 为 `"any"` 或无主机位的 CIDR。`proto` 支持 `"any"`、`"tcp"`、`"udp"`、`"icmp"`、`"icmpv6"`；两端明确指定 CIDR 时须同地址族，ICMP 协议也须与地址族相符。仅 TCP/UDP 可指定 `src_ports` / `dst_ports`：1–65535 的单个整数或 `"起始-结束"` 闭区间。`effect` 为 `"allow"` 或 `"deny"`；`valid_until` 省略时为 `"permanent"`。成员启动时将本机规则安装到节点；网络规则通过治理管理。
 
 它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，正常情况下看到 `ready` 即进入业务循环。stdout 只是日志与观测通道：读端关闭、管道断开或写满都不会让 `member-daemon` 退出，也不影响转发、命令执行和收尾；这类行直接丢弃，不重试，也不会延长或阻塞业务循环（既有的一次有界日志 writer 仍然存在）。`ready` 行本身也可能在这种情况下丢失，所以不要把 stdout 当作就绪或存活依据，判断进程状态与停止服务始终用控制 socket。查询和停止从另一个终端进行：
 
@@ -35,7 +83,7 @@ target/debug/bee control /absolute/device/control/member.sock '{"op":"stop"}'
 
 Socket 为 0600，服务端和客户端均检查实际 Unix peer uid；只允许当前 euid。已有路径一律拒绝，包括残留 socket，不会自动删除。正常退出只删除本进程记录的 socket 对象；同名替换文件保留。
 
-最多同时处理 8 条连接，每条只接受一个换行结束的 JSON。输入上限 64 KiB，响应上限 256 KiB；客户端和服务端分别使用覆盖 IO、排队和回复的 5 秒单调期限。无自动重试。
+最多同时处理 8 条连接，每条只接受一个换行结束的 JSON。输入上限 64 KiB，响应上限 256 KiB；普通请求的客户端和服务端分别使用覆盖 IO、排队和回复的 5 秒单调期限。`management.wait_commit` 使用单独的等待额度和较长期限。无自动重试。
 
 命令提交后，如果连接中断、超时或结果无法完整交付，客户端报告 `CONTROL_RESULT_UNKNOWN`，即操作可能已经执行并落盘。查询实际状态再决定后续动作，不能直接重放变更。`config_queued` 仍只代表排队，`committed: false` 不表示治理已完成。
 
@@ -115,7 +163,7 @@ endpoints = ["10.203.0.2:47817"]
 宿主配置与成员配置分离：
 
 ```toml
-member_config = "/absolute/device/member.toml"
+member_config = "/absolute/device/node.toml"
 runtime_uid = 1000
 runtime_gid = 1000
 tun_name = "bee0"
@@ -127,6 +175,19 @@ allowed_prefixes = ["172.29.0.0/16", "fd42:6::/32"]
 - `tun_name` 为 1～15 个 ASCII 字母、数字、`_` 或 `-`；已存在的普通接口或同名 TUN 一律拒绝，不会被改动。
 - `allowed_prefixes` 为 1～16 个互不重叠的前缀，接受等价 IP 拼写，但不得含主机位，且必须落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内；`bee host-config` 的缺省值是成员 NodeIP 的两段派生空间 `172.29.0.0/16` 与 `fd42:6::/64`。
 - `tun_gso` 为可选布尔值，`bee host-config` 默认不写该字段。缺省时自动协商 TCP GSO，内核不支持所需能力时在交接设备前回退到普通 TUN；其他错误仍使启动失败。显式 `true` 强制启用，协商失败时启动失败；显式 `false` 使用普通 TUN。只接受 TOML 布尔值，`null`、字符串或数字按 `HOST_CONFIG_JSON` 拒绝。启用时 TUN 带 `IFF_VNET_HDR`，读侧按 10 字节 `virtio_net_hdr` 解析，IPv4／IPv6 TCP 超大包由 `tun-rs` 分段后逐包检查和转发。写侧逐包前置 10 字节全零头；UDP 内层 offload、ECN 与 TUN GRO 暂不启用。运行中遇到无效头或未知帧会丢弃，不会切换设备格式。
+
+可选的 `[[coexist]]` 由宿主助手在交接 TUN 前生效，不从成员配置或 IPC 读取。每个条目为 `allowed_prefixes` 的每个同族目的前缀各安装一条 `fwmark … to … prohibit` 规则。省略或设为 `coexist = []` 时，不读取也不修改内核规则表。例如 `bee host-config --coexist-tailscale /etc/bee/host.toml` 生成：
+
+```toml
+[[coexist]]
+fwmark = "0x80000"
+mask = "0xff0000"
+priority = 5200
+```
+
+- 最多 8 个条目；`fwmark` 和 `mask` 接受无符号 32 位 TOML 整数或十进制／`0x` 十六进制字符串。`mask` 不得为 0，且 `fwmark` 在掩码之外不得置位。`priority` 为互不重复的 `1..=32765` 整数，不使用内核保留的 `0`、`32766`、`32767`。目的范围只来自 `allowed_prefixes`，不能单独指定。
+- 可重复指定 `--coexist-fwmark MARK/MASK@PRIO`，也可和 Tailscale 预设一起使用。预设只匹配相应标记；自定义 `fwmark = 0` 也会匹配未标记流量。规则必须排在相关的路由查找之前才会生效，参见[部署指南](deployment.md#63-与-tailscale-共存)。
+- 助手保留已存在的完全匹配规则，只添加缺失规则。所选优先级有其他规则时以 `HOST_COEXIST_RULE_CONFLICT` 拒绝启动；查询或添加失败也不会继续交接。退出时只撤销本实例确认添加成功的规则。不要在助手运行期间并发改动这些优先级；若检测到冲突，收尾会保留该优先级的规则并记录 `HOST_COEXIST_CLEANUP_FAILED`。强制终止或内核操作未能确认时，可能需要管理员核对残留规则。
 
 启动按顺序校验宿主配置、成员配置、TUN 独占创建，任一失败都在创建 TUN 前返回 `HOST_CONFIG_JSON`、`HOST_CONFIG_MODE`、`HOST_MEMBER_CONFIG_PATH`、`HOST_RUNTIME_UID`、`HOST_TUN_NAME`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP` 或 `HOST_MEMBER_CONFIG_FORBIDDEN_FIELD` 等稳定标识。宿主上已有覆盖同一前缀的路由时以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝。TUN 的 MTU 固定 1280，只安装业务地址和对端的宿主路由，不设默认路由。`ready` 事件给出实际 TUN 名、绑定和节点地址，不含业务命名空间字段。该入口仍运行在前台，收尾由 `stop`、SIGINT、SIGTERM 触发。宿主进程被 SIGKILL 时，TUN 随降权协议子进程退出由内核回收，控制 socket 与其它残留路径需按上节核对后处理。
 

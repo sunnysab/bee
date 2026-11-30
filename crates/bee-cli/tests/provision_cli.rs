@@ -46,6 +46,86 @@ fn array32(text: &str) -> [u8; 32] {
 }
 
 #[test]
+fn host_config_rejects_bad_coexist_flags_before_writing() {
+    let owned = OwnedDir::new("bee-host-config");
+    let file = owned.path().join("host.toml");
+    for (flags, error) in [
+        (&["--coexist-fwmark"][..], "BAD_PROVISION_ARGUMENTS"),
+        (
+            &["--coexist-fwmark", "0xg/0xff@10"],
+            "BAD_PROVISION_ARGUMENTS",
+        ),
+        (&["--coexist-fwmark", "1/0@10"], "HOST_COEXIST_MARK"),
+        (&["--coexist-fwmark", "1/0xfe@10"], "HOST_COEXIST_MARK"),
+        (&["--coexist-fwmark", "0/1@32766"], "HOST_COEXIST_PRIORITY"),
+        (
+            &["--coexist-tailscale", "--coexist-fwmark", "1/1@5200"],
+            "HOST_COEXIST_PRIORITY",
+        ),
+        (
+            &["--coexist-tailscale", "--coexist-tailscale"],
+            "BAD_PROVISION_ARGUMENTS",
+        ),
+    ] {
+        let output = bee_command()
+            .arg("host-config")
+            .args(flags)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            stderr(&output).ends_with(error),
+            "{flags:?}: {}",
+            stderr(&output)
+        );
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires root and an installed bee service account"]
+fn host_config_writes_coexist_toml_only_when_requested() {
+    let owned = OwnedDir::new("bee-host-config");
+    let default = owned.path().join("default.toml");
+    success(cli("host-config", &default));
+    let text = fs::read_to_string(&default).unwrap();
+    let document: toml_edit::DocumentMut = text.parse().unwrap();
+    assert!(!document.contains_key("coexist"));
+
+    let file = owned.path().join("host.toml");
+    let event = success(
+        bee_command()
+            .args([
+                "host-config",
+                "--coexist-tailscale",
+                "--coexist-fwmark",
+                "16/255@5100",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(event["event"], "host_config_created");
+    assert_eq!(mode(&file), 0o600);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("# 禁止匹配此标记的流量访问上述前缀"));
+    let document: toml_edit::DocumentMut = text.parse().unwrap();
+    let entries = document["coexist"].as_array_of_tables().unwrap();
+    assert_eq!(entries.len(), 2);
+    for (entry, (mark, mask, priority)) in entries
+        .iter()
+        .zip([("0x80000", "0xff0000", 5200), ("0x10", "0xff", 5100)])
+    {
+        assert_eq!(entry.len(), 3);
+        assert_eq!(entry["fwmark"].as_str(), Some(mark));
+        assert_eq!(entry["mask"].as_str(), Some(mask));
+        assert_eq!(entry["priority"].as_integer(), Some(priority));
+    }
+}
+
+#[test]
 fn devices_keep_their_own_identities_and_original_verification_accepts_the_issued_ticket() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();

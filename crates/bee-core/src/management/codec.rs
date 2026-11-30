@@ -130,6 +130,59 @@ fn mask128(bits: u128, prefix_len: u8) -> u128 {
     }
 }
 
+fn packet_address_bytes(value: PacketAddrMatch) -> [u8; 34] {
+    let mut out = [0; 34];
+    match value {
+        PacketAddrMatch::Any => {}
+        PacketAddrMatch::Node(node) => {
+            out[0] = 1;
+            out[1..33].copy_from_slice(&node);
+        }
+        PacketAddrMatch::Cidr(ip, prefix) => {
+            out[0] = 2;
+            out[1..18].copy_from_slice(&address_bytes(ip));
+            out[18] = prefix;
+        }
+    }
+    out
+}
+
+fn packet_address(bytes: &[u8]) -> Result<PacketAddrMatch> {
+    let value = match bytes[0] {
+        0 => PacketAddrMatch::Any,
+        1 => PacketAddrMatch::Node(fixed(&bytes[1..33])),
+        2 => PacketAddrMatch::Cidr(address(&bytes[1..18])?, bytes[18]),
+        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PACKET_ADDRESS")),
+    };
+    if packet_address_bytes(value) != bytes {
+        return Err(Error::Invalid("MANAGEMENT_BAD_PACKET_ADDRESS"));
+    }
+    Ok(value)
+}
+
+fn packet_proto_bytes(value: PacketProto) -> [u8; 2] {
+    match value {
+        PacketProto::Any => [0, 0],
+        PacketProto::Tcp => [1, 0],
+        PacketProto::Udp => [2, 0],
+        PacketProto::Icmp => [3, 0],
+        PacketProto::Icmpv6 => [4, 0],
+        PacketProto::Other(n) => [5, n],
+    }
+}
+
+fn packet_proto(bytes: &[u8]) -> Result<PacketProto> {
+    match (bytes[0], bytes[1]) {
+        (0, 0) => Ok(PacketProto::Any),
+        (1, 0) => Ok(PacketProto::Tcp),
+        (2, 0) => Ok(PacketProto::Udp),
+        (3, 0) => Ok(PacketProto::Icmp),
+        (4, 0) => Ok(PacketProto::Icmpv6),
+        (5, n) => Ok(PacketProto::Other(n)),
+        _ => Err(Error::Invalid("MANAGEMENT_BAD_PACKET_PROTO")),
+    }
+}
+
 impl Scope {
     fn serialize(self) -> [u8; 17] {
         let mut out = [0u8; 17];
@@ -162,7 +215,7 @@ impl Action {
         Ok(bytes)
     }
 
-    /// Tag 1..=11 plus fixed fields; unknown tag, wrong length and illegal values fail.
+    /// Frozen action tags with exact lengths; unknown tags and illegal values fail.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (tag, body) = bytes
             .split_first()
@@ -315,6 +368,37 @@ impl Action {
                     },
                 }))
             }
+            12 => {
+                exact(body.len(), 105)?;
+                let rule = PacketFilterRule {
+                    rule: fixed(&body[..16]),
+                    priority: u16::from_be_bytes(fixed(&body[16..18])),
+                    src: packet_address(&body[18..52])?,
+                    dst: packet_address(&body[52..86])?,
+                    proto: packet_proto(&body[86..88])?,
+                    src_port_start: u16::from_be_bytes(fixed(&body[88..90])),
+                    src_port_end: u16::from_be_bytes(fixed(&body[90..92])),
+                    dst_port_start: u16::from_be_bytes(fixed(&body[92..94])),
+                    dst_port_end: u16::from_be_bytes(fixed(&body[94..96])),
+                    effect: match body[96] {
+                        1 => Effect::Allow,
+                        2 => Effect::Deny,
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
+                    },
+                    valid_until: u64::from_be_bytes(fixed(&body[97..105])),
+                };
+                if !rule.is_valid() {
+                    return Err(Error::Invalid("MANAGEMENT_BAD_PACKET_RULE"));
+                }
+                Ok(Self::PutPacketAclRule(rule))
+            }
+            13 => {
+                exact(body.len(), 48)?;
+                Ok(Self::RemovePacketAclRule(RemovePacketAclRule {
+                    rule: nonzero(fixed(&body[..16]), "MANAGEMENT_ZERO_RULE")?,
+                    expected: nonzero(fixed(&body[16..48]), "MANAGEMENT_ZERO_EXPECTED")?,
+                }))
+            }
             _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
@@ -388,6 +472,25 @@ impl Action {
                 out.push(u8::from(policy.enabled));
                 out.extend_from_slice(&policy.max_lease_secs.to_be_bytes());
             }
+            Self::PutPacketAclRule(rule) => {
+                out.push(12);
+                out.extend_from_slice(&rule.rule);
+                out.extend_from_slice(&rule.priority.to_be_bytes());
+                out.extend_from_slice(&packet_address_bytes(rule.src));
+                out.extend_from_slice(&packet_address_bytes(rule.dst));
+                out.extend_from_slice(&packet_proto_bytes(rule.proto));
+                out.extend_from_slice(&rule.src_port_start.to_be_bytes());
+                out.extend_from_slice(&rule.src_port_end.to_be_bytes());
+                out.extend_from_slice(&rule.dst_port_start.to_be_bytes());
+                out.extend_from_slice(&rule.dst_port_end.to_be_bytes());
+                out.push(rule.effect as u8);
+                out.extend_from_slice(&rule.valid_until.to_be_bytes());
+            }
+            Self::RemovePacketAclRule(remove) => {
+                out.push(13);
+                out.extend_from_slice(&remove.rule);
+                out.extend_from_slice(&remove.expected);
+            }
             Self::SetConnectivityPolicy(policy) => {
                 out.push(11);
                 out.extend_from_slice(&policy.node);
@@ -400,6 +503,10 @@ impl Action {
 }
 
 impl Op {
+    pub fn signing_input(&self) -> Result<Vec<u8>> {
+        self.input()
+    }
+
     /// Signs the canonical bytes; the author public key is the signer's Ed25519 key.
     pub fn signed(identity: &Identity, claims: Claims, action: Action) -> Result<Self> {
         let mut op = Self {

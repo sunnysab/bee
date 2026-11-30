@@ -1400,7 +1400,7 @@ impl Discovery {
             if let Some((entered, release)) = slot.borrow_mut().take() {
                 let deadline = fence
                     .management_deadline
-                    .map_or(fence.deadline, |m8| m8.min(fence.deadline));
+                    .map_or(fence.deadline, |managed| managed.min(fence.deadline));
                 let _ = entered.send((expired, deadline));
                 let _ = release.recv_timeout(Duration::from_secs(10));
             }
@@ -2859,8 +2859,8 @@ impl Node {
         self.enable_discovery(config, runtime)
     }
 
-    /// Mapping withdrawal invalidates only announcement permission, never lookup or sessions.
-    #[cfg(feature = "connectivity-mapping")]
+    /// Withdrawal of a mapping or STUN observation invalidates only announcement permission,
+    /// never lookup or sessions.
     pub(crate) fn discovery_revoke_announcement(&mut self) {
         if let Some(discovery) = self.discovery.as_mut() {
             discovery.revoke();

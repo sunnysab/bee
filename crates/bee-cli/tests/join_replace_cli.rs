@@ -142,6 +142,30 @@ fn member_binds(lab: &Lab) -> Value {
 }
 
 #[test]
+fn node_config_selects_local_filename_and_keeps_legacy_config_intact() {
+    let lab = Lab::new("node-config");
+    let flag = OsStr::new("--node-config");
+    let path = lab.device.join("node.toml");
+    let previous = lab.device.join("node.toml.previous");
+    success(lab.join(&[flag]));
+    assert!(!lab.config().exists());
+    assert_eq!(mode(&path), 0o600);
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(original.contains("不随治理在网络内同步"));
+    assert!(rejected(lab.join(&[flag])).ends_with("JOIN_CONFIG_EXISTS"));
+    success(lab.join(&[]));
+    let legacy = fs::read(lab.config()).unwrap();
+    let mut flags = bind_flags(&[OTHER_BIND]);
+    flags.extend([OsStr::new("--replace-config"), flag]);
+    success(lab.join(&flags));
+    assert_eq!(fs::read_to_string(previous).unwrap(), original);
+    assert_eq!(fs::read(lab.config()).unwrap(), legacy);
+    assert!(!lab.device.join("member.toml.previous").exists());
+    let replacement = bee_node::toml_config::value_tree(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(replacement["bind"], json!([OTHER_BIND]));
+}
+
+#[test]
 fn join_and_replace_config_use_all_overrides_in_order() {
     let binds = [BIND, OTHER_BIND, "172.29.0.3:47817", "192.168.50.5:47817"];
     for count in 2..=binds.len() {

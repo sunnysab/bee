@@ -59,7 +59,8 @@ echo '== verify (production release CLI)'
 cargo build -p bee-cli --bin bee --release --features connectivity,connectivity-dht,connectivity-mapping --locked
 bee="${CARGO_TARGET_DIR:-target}/release/bee"
 help=$("$bee" --help)
-if grep -Ew -- 'fixture|all|--json|direct|relay|multihop|dualstack|rekey|failover|faults|hopauth|hop_rekey' <<< "$help"; then
+# 管理命令也使用 --json 和 --relay；这里只检查实验命令和全局实验选项。
+if grep -E -- '^  (bee (\[--json\] )?)?(fixture|all|direct|relay|multihop|dualstack|rekey|failover|faults|hopauth|hop_rekey)( |$)|^  --json[[:space:]]|^  bee \[--json\] <scenario>$|^Scenarios:$' <<< "$help"; then
     echo 'Production help exposes lab commands or options' >&2
     exit 1
 fi
