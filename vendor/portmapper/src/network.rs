@@ -573,6 +573,117 @@ mod linux {
         })
     }
 
+    fn direct_gateway_route(route: &RouteMessage, target: std::net::Ipv4Addr, index: u32) -> bool {
+        route.header.address_family == AddressFamily::Inet
+            && route.header.kind == RouteType::Unicast
+            && route.header.destination_prefix_length == 32
+            && route
+                .attributes
+                .contains(&RouteAttribute::Destination(RouteAddress::Inet(target)))
+            && route.attributes.contains(&RouteAttribute::Oif(index))
+            && !route.attributes.iter().any(|attr| {
+                matches!(
+                    attr,
+                    RouteAttribute::Gateway(_)
+                        | RouteAttribute::MultiPath(_)
+                        | RouteAttribute::Via(_)
+                        | RouteAttribute::Encap(_)
+                )
+            })
+    }
+
+    #[test]
+    fn direct_gateway_lookup_rejects_other_devices_and_indirect_routes() {
+        let gateway = std::net::Ipv4Addr::new(192, 168, 2, 1);
+        let mut route = RouteMessage::default();
+        route.header.address_family = AddressFamily::Inet;
+        route.header.kind = RouteType::Unicast;
+        route.header.destination_prefix_length = 32;
+        route.attributes.extend([
+            RouteAttribute::Destination(RouteAddress::Inet(gateway)),
+            RouteAttribute::Oif(7),
+        ]);
+        assert!(direct_gateway_route(&route, gateway, 7));
+        assert!(!direct_gateway_route(&route, gateway, 8));
+        assert!(!direct_gateway_route(
+            &route,
+            std::net::Ipv4Addr::LOCALHOST,
+            7
+        ));
+        route.header.kind = RouteType::Unreachable;
+        assert!(!direct_gateway_route(&route, gateway, 7));
+        route.header.kind = RouteType::Unicast;
+        route
+            .attributes
+            .push(RouteAttribute::Gateway(RouteAddress::Inet(
+                std::net::Ipv4Addr::new(192, 168, 2, 254),
+            )));
+        assert!(!direct_gateway_route(&route, gateway, 7));
+    }
+
+    /// Verify the actual route for ordinary sockets, which bind this address and device.
+    /// Unrelated policy rules (for example, a VPN's rules) need not invalidate the binding.
+    async fn lookup_gateway(binding: &GatewayBinding) -> io::Result<bool> {
+        let name = std::ffi::CString::new(binding.interface.as_str()).map_err(|_| invalid())?;
+        // SAFETY: the name is NUL-terminated and remains live for the read-only lookup.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 {
+            return Ok(false);
+        }
+        let mut socket = Socket::new(NETLINK_ROUTE)?;
+        socket.set_non_blocking(true)?;
+        socket.bind_auto()?;
+        // SAFETY: this lookup owns the descriptor exclusively and drops its registration first.
+        let fd = unsafe { AsyncFd::register(socket) }.map_err(io::Error::from)?;
+        let mut route = RouteMessage::default();
+        route.header.address_family = AddressFamily::Inet;
+        route.header.destination_prefix_length = 32;
+        route.header.source_prefix_length = 32;
+        route.attributes.extend([
+            RouteAttribute::Destination(RouteAddress::Inet(binding.gateway_addr)),
+            RouteAttribute::Source(RouteAddress::Inet(binding.local_addr)),
+            RouteAttribute::Oif(index),
+            RouteAttribute::IpProto(libc::IPPROTO_UDP as u8),
+            RouteAttribute::Dport(5351), // PCP and NAT-PMP
+        ]);
+        let mut request = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(route));
+        request.header.sequence_number = 1;
+        request.header.flags = NLM_F_REQUEST;
+        request.finalize();
+        let mut bytes = vec![0; request.header.length as usize];
+        request.serialize(&mut bytes);
+        if fd.get_ref().send_to(&bytes, &SocketAddr::new(0, 0), 0)? != bytes.len() {
+            return Ok(false);
+        }
+        let mut reply = [0; 4096];
+        let (size, sender, multicast) = receive(&fd, &mut reply).await?;
+        let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply[..size])
+            .map_err(|_| invalid())?;
+        Ok(sender == 0
+            && !multicast
+            && message.header.sequence_number == 1
+            && usize::try_from(message.header.length).ok() == Some(size)
+            && matches!(message.payload, NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route))
+                if direct_gateway_route(&route, binding.gateway_addr, index)))
+    }
+
+    async fn validate_binding(
+        binding: &GatewayBinding,
+        route: GatewayRoute,
+        probe: bool,
+        local_ok: bool,
+        revision: u64,
+    ) -> (u64, bool) {
+        let valid = local_ok
+            && (!probe
+                || matches!(
+                    tokio::time::timeout(DUMP_TIMEOUT, lookup_gateway(binding)).await,
+                    Ok(Ok(true))
+                ))
+            && validate(binding, route).await;
+        (revision, valid)
+    }
+
     fn complete_validation(
         state: &watch::Sender<BindingState>,
         active: &AtomicU8,
@@ -592,6 +703,7 @@ mod linux {
         state: watch::Sender<BindingState>,
         active: Arc<AtomicU8>,
         tasks: Option<&TaskTracker>,
+        direct_io: bool,
     ) -> io::Result<Listener> {
         if state.borrow().revision == u64::MAX || active.load(Ordering::Acquire) != ACTIVE {
             return Err(invalid());
@@ -671,7 +783,7 @@ mod linux {
                                     }
                                 } else {
                                     let Dump { revision, local_ok, .. } = finished;
-                                    checking.set(Some(async move { (revision, validate(binding, route).await && local_ok) }));
+                                    checking.set(Some(validate_binding(binding, route, false, local_ok, revision)));
                                 }
                                 check_at = None;
                             } else {
@@ -691,6 +803,11 @@ mod linux {
                         let Some(next) = sequence.checked_add(1) else { record_event(&state, Err(invalid())); break; };
                         sequence = next;
                         let revision = state.borrow().revision;
+                        if direct_io && binding.interface != "lo" {
+                            checking.set(Some(validate_binding(binding, route, true, true, revision)));
+                            check_at = None;
+                            continue;
+                        }
                         match request_rules(&fd, sequence, revision) {
                             Ok(request) => dump = Some(request),
                             Err(error) => { record_event(&state, Err(error)); break; }
@@ -1116,6 +1233,7 @@ pub(crate) fn start(
     _state: watch::Sender<BindingState>,
     _active: Arc<AtomicU8>,
     _tasks: Option<&TaskTracker>,
+    _direct_io: bool,
 ) -> std::io::Result<Listener> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

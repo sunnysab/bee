@@ -639,6 +639,7 @@ async fn a_real_loopback_subscription_is_joined_on_stop() {
         tx,
         Arc::new(AtomicU8::new(ACTIVE)),
         None,
+        true,
     )
     .expect("kernel event fd");
     tokio::time::timeout(std::time::Duration::from_secs(2), async {

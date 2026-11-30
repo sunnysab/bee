@@ -518,6 +518,7 @@ impl Client {
                 service.binding_tx.clone(),
                 service.active.clone(),
                 service.tasks.as_ref(),
+                service.io_factory.is_none(),
             )
             .map_err(|_| e!(BindingError::NetworkEvents))?,
         );
@@ -1757,6 +1758,7 @@ impl Service {
                         self.binding_tx.clone(),
                         self.active.clone(),
                         self.tasks.as_ref(),
+                        self.io_factory.is_none(),
                     ) {
                         Ok(listener) => self.listener = Some(listener),
                         Err(_) => {
