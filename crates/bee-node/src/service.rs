@@ -1,4 +1,5 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
+mod audit;
 pub mod bridge;
 mod connectivity;
 mod control;

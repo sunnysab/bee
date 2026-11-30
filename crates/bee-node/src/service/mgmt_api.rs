@@ -1,6 +1,6 @@
 //! 本地管理 RPC 的逐操作授权与请求分派。
 use super::{
-    connectivity,
+    audit, connectivity,
     control::{AdminAccess, MAX_WAITERS},
     reload::{self, Reload},
     request_journal::{self, Journal},
@@ -249,6 +249,143 @@ pub(super) struct Context<'a> {
 }
 
 type Outcome = std::result::Result<Value, Error>;
+
+/// 一次 keyed 写的审计关联：attempt 与 journal intent 同批持久化，终态与 journal 结果
+/// 在同一个阻塞 worker 中落盘。审计未启用时全部为空操作。
+pub(super) struct Trail {
+    audit: Option<audit::Audit>,
+    attempt: Option<u64>,
+    principal: [u8; 32],
+    method: String,
+}
+
+impl Trail {
+    /// 持久一条成功终态；审计已启用但 attempt 未持久化时返回错误，调用方不得报成功。
+    pub(super) fn succeeded(&mut self, wall: u64) -> Result<()> {
+        match self.attempt {
+            Some(attempt) => self.append(wall, audit::Terminal::Succeeded { attempt }),
+            None => self.missing(),
+        }
+    }
+
+    fn failed(&mut self, wall: u64, reason: audit::Reason) -> Result<()> {
+        match self.attempt {
+            Some(attempt) => self.append(wall, audit::Terminal::Failed { attempt, reason }),
+            None => self.missing(),
+        }
+    }
+
+    pub(super) fn unknown(&mut self, wall: u64) -> Result<()> {
+        match self.attempt {
+            Some(attempt) => self.append(
+                wall,
+                audit::Terminal::Unknown {
+                    attempt,
+                    reason: audit::Reason::ResultUnknown,
+                },
+            ),
+            None => self.missing(),
+        }
+    }
+
+    fn cancelled(&mut self, wall: u64) -> Result<()> {
+        match self.attempt {
+            Some(attempt) => self.append(
+                wall,
+                audit::Terminal::Cancelled {
+                    attempt,
+                    reason: audit::Reason::Cancelled,
+                },
+            ),
+            None => self.missing(),
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.audit.is_some()
+    }
+
+    fn append(&mut self, wall: u64, terminal: audit::Terminal) -> Result<()> {
+        let method =
+            audit::Method::parse(&self.method).expect("keyed method is in the fixed audit set");
+        let Some(audit) = self.audit.as_mut() else {
+            return Ok(());
+        };
+        audit
+            .append(audit::Event {
+                principal: self.principal,
+                method,
+                wall,
+                terminal: Some(terminal),
+            })
+            .map(|_| ())
+    }
+
+    fn missing(&self) -> Result<()> {
+        if self.audit.is_some() {
+            Err(Error::Invalid("MANAGEMENT_AUDIT_UNAVAILABLE"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// 终态原因码只用管理 API 已稳定的错误码。
+fn audit_reason(code: &str) -> audit::Reason {
+    use audit::Reason;
+    match code {
+        "INVALID_ARGUMENT" => Reason::InvalidArgument,
+        "PERMISSION_DENIED" => Reason::PermissionDenied,
+        "NOT_FOUND" => Reason::NotFound,
+        "CONFLICT" => Reason::Conflict,
+        "IDEMPOTENCY_CONFLICT" => Reason::IdempotencyConflict,
+        "RATE_LIMITED" => Reason::RateLimited,
+        "RESOURCE_EXHAUSTED" => Reason::ResourceExhausted,
+        "RESTART_REQUIRED" => Reason::RestartRequired,
+        "SIGNER_UNAVAILABLE" => Reason::SignerUnavailable,
+        "MANAGEMENT_UNAVAILABLE" => Reason::ManagementUnavailable,
+        "MISSING_DEPENDENCY" => Reason::MissingDependency,
+        "STALE_VERSION" => Reason::StaleVersion,
+        "RESULT_UNKNOWN" => Reason::ResultUnknown,
+        "UNSUPPORTED" => Reason::Unsupported,
+        _ => Reason::Internal,
+    }
+}
+
+/// intent 持久化失败时关闭已经落盘的 attempt：请求确定没有交付 owner，属于可证未执行。
+fn close_attempt(
+    log: &mut Option<audit::Audit>,
+    principal: [u8; 32],
+    method: audit::Method,
+    wall: u64,
+    attempt: Option<u64>,
+    error: &Error,
+) {
+    let (Some(log), Some(attempt)) = (log.as_mut(), attempt) else {
+        return;
+    };
+    let reason = if matches!(error, Error::Invalid("RESOURCE_EXHAUSTED")) {
+        audit::Reason::ResourceExhausted
+    } else {
+        audit::Reason::Internal
+    };
+    let _ = log.append(audit::Event {
+        principal,
+        method,
+        wall,
+        terminal: Some(audit::Terminal::Cancelled { attempt, reason }),
+    });
+}
+
+/// 关停专用固定告警：只在停机收尾使用，不输出请求参数。
+pub(super) fn warn_observation(observed: Result<bool>) {
+    match observed {
+        Ok(true) => eprintln!("MANAGEMENT_RESULT_UNKNOWN"),
+        Err(_) => eprintln!("MANAGEMENT_AUDIT_TERMINAL_UNCONFIRMED"),
+        Ok(false) => {}
+    }
+}
+
 struct Waiter {
     params: Wait,
     deadline: u64,
@@ -260,6 +397,9 @@ struct Waiter {
 pub(super) struct Dispatcher {
     secret: [u8; 32],
     journal: Option<Journal>,
+    audit: Option<audit::Audit>,
+    /// 审计曾启用；worker 丢失后仍能识别停止的安全回退。
+    audit_enabled: bool,
     records: Option<Arc<BTreeMap<String, request_journal::Record>>>,
     pending: Option<Pending>,
     waiters: Vec<Waiter>,
@@ -279,7 +419,7 @@ struct PendingRequest {
 
 enum Pending {
     Intent {
-        worker: JoinHandle<(Journal, Result<()>)>,
+        worker: JoinHandle<(Journal, Option<audit::Audit>, Result<Option<u64>>)>,
         request: PendingRequest,
     },
     Reload {
@@ -288,22 +428,27 @@ enum Pending {
         reply: Sender<Value>,
         id: Value,
         key: String,
+        principal: [u8; 32],
+        attempt: Option<u64>,
     },
     Service {
         object_id: [u8; 32],
+        method: String,
+        principal: [u8; 32],
+        attempt: Option<u64>,
         reply: Sender<Value>,
         id: Value,
         key: String,
     },
     Outcome {
-        worker: JoinHandle<(Journal, Result<()>)>,
+        worker: JoinHandle<(Journal, Trail, Result<()>)>,
         reply: Sender<Value>,
         id: Value,
         response: Value,
     },
 }
 
-type Stop = (Sender<Value>, Value, Journal, String);
+type Stop = (Sender<Value>, Value, Option<(Journal, Trail)>, String);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -361,6 +506,8 @@ impl Dispatcher {
         Ok(Self {
             secret: bee_core::random()?,
             journal: None,
+            audit: None,
+            audit_enabled: false,
             records: None,
             pending: None,
             waiters: Vec::new(),
@@ -381,6 +528,76 @@ impl Dispatcher {
     pub fn install_journal(&mut self, journal: Journal) {
         self.records = Some(journal.view());
         self.journal = Some(journal);
+    }
+
+    pub fn install_audit(&mut self, audit: audit::Audit) {
+        self.audit = Some(audit);
+        self.audit_enabled = true;
+    }
+
+    fn trail(&mut self, method: String, principal: [u8; 32], attempt: Option<u64>) -> Trail {
+        Trail {
+            audit: self.audit.take(),
+            attempt,
+            principal,
+            method,
+        }
+    }
+
+    /// 写一条观察终态：`Ok(false)` 表示审计未启用，`Ok(true)` 表示已持久。
+    async fn observe(&mut self, mut trail: Trail, cancelled: bool) -> Result<bool> {
+        if !trail.enabled() {
+            return Ok(false);
+        }
+        let wall = runtime::wall().unwrap_or(0);
+        let worker = tokio::task::spawn_blocking(move || {
+            let result = if cancelled {
+                trail.cancelled(wall)
+            } else {
+                trail.unknown(wall)
+            };
+            (trail, result)
+        });
+        match worker.await {
+            Ok((mut trail, result)) => {
+                self.audit = trail.audit.take();
+                result.map(|()| true)
+            }
+            Err(_) => {
+                // 审计句柄随 worker 丢失；journal 句柄一并丢弃，后续不再无审计写。
+                self.journal = None;
+                Err(Error::Invalid("MANAGEMENT_AUDIT_UNAVAILABLE"))
+            }
+        }
+    }
+
+    /// 在既有 Outcome 任务中只追加 Unknown 观察终态，不改动 journal intent。
+    fn observe_unknown(
+        &mut self,
+        journal: Option<Journal>,
+        mut trail: Trail,
+        reply: Sender<Value>,
+        id: Value,
+        message: &'static str,
+    ) {
+        let Some(journal) = journal else {
+            self.audit = trail.audit.take();
+            let _ = reply.send(error(id, "RESULT_UNKNOWN", message));
+            return;
+        };
+        let wall = runtime::wall().unwrap_or(0);
+        let response = error(id.clone(), "RESULT_UNKNOWN", message);
+        self.pending = Some(Pending::Outcome {
+            worker: tokio::task::spawn_blocking(move || {
+                // 未知由审计的 durable unknown 与 RPC 的 RESULT_UNKNOWN 表达，不写日志；
+                // 写失败时 attempt 保持未终结，journal 仍原样归还。
+                let result = trail.unknown(wall);
+                (journal, trail, result)
+            }),
+            reply,
+            id,
+            response,
+        });
     }
 
     fn recorded(&self, key: &str, wall: u64) -> Option<&request_journal::Record> {
@@ -503,14 +720,73 @@ impl Dispatcher {
                 return None;
             }
             let Some(mut journal) = self.journal.take() else {
+                if self.audit_enabled && method == "node.stop" {
+                    if fields(&params, &[]).is_err() {
+                        let _ = reply.send(failure(id, BAD));
+                        return None;
+                    }
+                    if let Err(err) = authorize(
+                        &method,
+                        &params,
+                        admin,
+                        context.node,
+                        context.wall,
+                        false,
+                        Some(&context.running),
+                    ) {
+                        let _ = reply.send(failure(id, err));
+                        return None;
+                    }
+                    return Some((reply, id, None, key));
+                }
                 let _ = reply.send(error(id, "INTERNAL", "Request was not sent to the owner"));
                 return None;
             };
             let worker_key = key.clone();
+            let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
+            let audit_method =
+                audit::Method::parse(&method).expect("keyed method is in the fixed audit set");
+            let mut audit = self.audit.take();
+            let stopping = method == "node.stop";
             let worker = tokio::task::spawn_blocking(move || {
-                let result =
-                    journal.run_write(|journal| journal.begin(worker_key, digest, journal_wall));
-                (journal, result)
+                // attempt 必须先于 journal intent 和副作用持久化。
+                let attempt = match audit.as_mut() {
+                    Some(audit) => audit
+                        .append(audit::Event {
+                            principal,
+                            method: audit_method,
+                            wall: journal_wall,
+                            terminal: None,
+                        })
+                        .map(Some),
+                    None => Ok(None),
+                };
+                // 紧急安全停止不因审计不可用而无法执行；这次停止不以成功终结。
+                let attempt = match (attempt, stopping) {
+                    (Ok(attempt), _) => Ok(attempt),
+                    (Err(_), true) => Ok(None),
+                    (Err(error), false) => Err(error),
+                };
+                let result = match attempt {
+                    Ok(attempt) => match journal
+                        .run_write(|journal| journal.begin(worker_key, digest, journal_wall))
+                    {
+                        Ok(()) => Ok(attempt),
+                        Err(error) => {
+                            close_attempt(
+                                &mut audit,
+                                principal,
+                                audit_method,
+                                journal_wall,
+                                attempt,
+                                &error,
+                            );
+                            Err(error)
+                        }
+                    },
+                    Err(error) => Err(error),
+                };
+                (journal, audit, result)
             });
             self.pending = Some(Pending::Intent {
                 worker,
@@ -536,6 +812,7 @@ impl Dispatcher {
     fn finish_intent(
         &mut self,
         request: PendingRequest,
+        attempt: Option<u64>,
         context: &mut Context<'_>,
     ) -> Option<Stop> {
         let PendingRequest {
@@ -546,6 +823,7 @@ impl Dispatcher {
             admin,
             key,
         } = request;
+        let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
         context.wall = management_wall(context.node, context.wall, context.now);
         let authorization = authorize(
             &method,
@@ -558,33 +836,38 @@ impl Dispatcher {
         )
         .and_then(|()| self.exposure_available(&method));
         if authorization.is_ok() && method == "node.stop" && fields(&params, &[]).is_ok() {
+            let trail = self.trail(method, principal, attempt);
             return Some((
                 reply,
                 id,
-                self.journal.take().expect("已持久化停止 intent"),
+                Some((self.journal.take().expect("已持久化停止 intent"), trail)),
                 key,
             ));
         }
         if object_write_method(&method) {
             if let Err(err) = authorization {
-                self.finish_execution(method, Err(err), reply, id, key);
+                let trail = self.trail(method, principal, attempt);
+                self.finish_execution(trail, Err(err), reply, id, key, context.wall);
                 return None;
             }
             // 此处尚未签发服务对象；预留只由既有 worker 处理。
             match context.node.reserve_service_sequence_if_needed() {
                 Ok(false) => {}
                 Ok(true) => {
+                    let trail = self.trail(method, principal, attempt);
                     self.finish_execution(
-                        method,
+                        trail,
                         Err(Error::Invalid("SERVICE_COMMIT_BUSY")),
                         reply,
                         id,
                         key,
+                        context.wall,
                     );
                     return None;
                 }
                 Err(err) => {
-                    self.finish_execution(method, Err(err), reply, id, key);
+                    let trail = self.trail(method, principal, attempt);
+                    self.finish_execution(trail, Err(err), reply, id, key, context.wall);
                     return None;
                 }
             }
@@ -593,13 +876,28 @@ impl Dispatcher {
                 Ok(object_id) => {
                     self.pending = Some(Pending::Service {
                         object_id,
+                        method,
+                        principal,
+                        attempt,
                         reply,
                         id,
                         key,
                     });
                 }
                 Err(err) if !context.node.service_pending() => {
-                    self.finish_execution(method, Err(err), reply, id, key);
+                    let trail = self.trail(method, principal, attempt);
+                    self.finish_execution(trail, Err(err), reply, id, key, context.wall);
+                }
+                Err(_) if self.audit_enabled && self.audit.is_some() => {
+                    let trail = self.trail(method, principal, attempt);
+                    let journal = self.journal.take();
+                    self.observe_unknown(
+                        journal,
+                        trail,
+                        reply,
+                        id,
+                        "The request outcome is unknown",
+                    );
                 }
                 Err(_) => {
                     let _ = reply.send(error(
@@ -634,44 +932,48 @@ impl Dispatcher {
                     reply,
                     id,
                     key,
+                    principal,
+                    attempt,
                 });
                 return None;
             }
             Ok(reload::Apply::Complete(value)) => Ok(value),
             Err(err) => Err(err),
         };
-        self.finish_execution(method, executed, reply, id, key);
+        let trail = self.trail(method, principal, attempt);
+        self.finish_execution(trail, executed, reply, id, key, context.wall);
         None
     }
 
     fn finish_execution(
         &mut self,
-        method: String,
+        mut trail: Trail,
         executed: Outcome,
         reply: Sender<Value>,
         id: Value,
         key: String,
+        wall: u64,
     ) {
         let (response, retryable) = match executed {
             Ok(value) => (result(id.clone(), value), false),
             Err(err) => {
                 // 服务与访客对象共用一个存储 worker；忙碌是可重试的暂时状态。
                 let retryable = matches!(
-                    (method.as_str(), &err),
+                    (trail.method.as_str(), &err),
                     ("connectivity.stun", Error::Invalid("STUN_RATE_LIMITED"))
                         | ("config.reload", Error::Invalid("RELOAD_BUSY"))
                         | (
                             "management.submit_op",
                             Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL")
                         )
-                ) || (object_write_method(&method)
+                ) || (object_write_method(&trail.method)
                     && matches!(&err, Error::Invalid("SERVICE_COMMIT_BUSY")));
                 // Exposure 启动与租约声明共用已知拒绝映射：容量是终态资源拒绝，退役以及
                 // 授权范围与 plan 解析出的服务不一致都是冲突。
-                let err = if matches!(method.as_str(), "exposure.lease" | "exposure.start") {
+                let err = if matches!(trail.method.as_str(), "exposure.lease" | "exposure.start") {
                     exposure_failure(err)
                 } else if matches!(
-                    method.as_str(),
+                    trail.method.as_str(),
                     "services.definition_put"
                         | "services.instance_put"
                         | "services.withdraw"
@@ -702,18 +1004,32 @@ impl Dispatcher {
                 (response, retryable)
             }
         };
+        let reason = response
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str)
+            .map(audit_reason);
         let mut journal = self.journal.take().expect("写请求需要日志");
         let mut saved = response.clone();
         saved["id"] = Value::Null;
         let worker = tokio::task::spawn_blocking(move || {
-            let persisted = journal.run_write(|journal| {
-                if retryable {
-                    journal.forget(&key)
-                } else {
-                    journal.complete(&key, saved)
-                }
-            });
-            (journal, persisted)
+            // 先持久审计终态；失败则不碰 journal intent，回读保持未知且 key 不被释放。
+            // 未知与写失败只由 durable 记录、未终结 attempt 和 RPC 结果表达，不写日志。
+            let audited = match reason {
+                Some(reason) => trail.failed(wall, reason),
+                None => trail.succeeded(wall),
+            };
+            let result = match audited {
+                Ok(()) => journal.run_write(|journal| {
+                    if retryable {
+                        journal.forget(&key)
+                    } else {
+                        journal.complete(&key, saved)
+                    }
+                }),
+                Err(error) => Err(error),
+            };
+            (journal, trail, result)
         });
         self.pending = Some(Pending::Outcome {
             worker,
@@ -738,10 +1054,12 @@ impl Dispatcher {
         }
         match self.pending.take().expect("已检查任务") {
             Pending::Intent { worker, request } => match worker.await {
-                Ok((journal, result)) => {
+                Ok((journal, audit, result)) => {
+                    self.records = Some(journal.view());
                     self.journal = Some(journal);
+                    self.audit = audit;
                     match result {
-                        Ok(()) => self.finish_intent(request, context),
+                        Ok(attempt) => self.finish_intent(request, attempt, context),
                         Err(err) => {
                             self.records = self.journal.as_ref().map(Journal::view);
                             let response = if matches!(err, Error::Invalid("RESOURCE_EXHAUSTED")) {
@@ -769,6 +1087,8 @@ impl Dispatcher {
                 reply,
                 id,
                 key,
+                principal,
+                attempt,
             } => {
                 match worker.await {
                     Ok(written) => {
@@ -778,39 +1098,71 @@ impl Dispatcher {
                             .as_mut()
                             .expect("重载状态存在")
                             .finish_write(*prepared, written, context);
-                        self.finish_execution("config.reload".to_owned(), executed, reply, id, key);
+                        let trail = self.trail("config.reload".to_owned(), principal, attempt);
+                        self.finish_execution(trail, executed, reply, id, key, context.wall);
                     }
                     Err(_) => {
                         self.reload.as_mut().expect("重载状态存在").unknown_write();
-                        let _ = reply.send(error(
-                            id,
-                            "RESULT_UNKNOWN",
-                            "The request outcome is unknown",
-                        ));
+                        if self.audit_enabled && self.audit.is_some() {
+                            let trail = self.trail("config.reload".to_owned(), principal, attempt);
+                            let journal = self.journal.take();
+                            self.observe_unknown(
+                                journal,
+                                trail,
+                                reply,
+                                id,
+                                "The request outcome is unknown",
+                            );
+                        } else {
+                            let _ = reply.send(error(
+                                id,
+                                "RESULT_UNKNOWN",
+                                "The request outcome is unknown",
+                            ));
+                        }
                     }
                 }
                 None
             }
             Pending::Service {
                 object_id,
+                method,
+                principal,
+                attempt,
                 reply,
                 id,
                 key,
             } => {
                 match context.node.service_store_contains(object_id) {
-                    Ok(true) => self.finish_execution(
-                        "services".to_owned(),
-                        Ok(json!({"object_id":hex(&object_id),"state":"committed"})),
-                        reply,
-                        id,
-                        key,
-                    ),
-                    _ => {
-                        let _ = reply.send(error(
+                    Ok(true) => {
+                        let trail = self.trail(method, principal, attempt);
+                        self.finish_execution(
+                            trail,
+                            Ok(json!({"object_id":hex(&object_id),"state":"committed"})),
+                            reply,
                             id,
-                            "RESULT_UNKNOWN",
-                            "The service commit could not be confirmed",
-                        ));
+                            key,
+                            context.wall,
+                        );
+                    }
+                    _ => {
+                        if self.audit_enabled && self.audit.is_some() {
+                            let trail = self.trail(method, principal, attempt);
+                            let journal = self.journal.take();
+                            self.observe_unknown(
+                                journal,
+                                trail,
+                                reply,
+                                id,
+                                "The service commit could not be confirmed",
+                            );
+                        } else {
+                            let _ = reply.send(error(
+                                id,
+                                "RESULT_UNKNOWN",
+                                "The service commit could not be confirmed",
+                            ));
+                        }
                     }
                 }
                 None
@@ -822,9 +1174,10 @@ impl Dispatcher {
                 response,
             } => {
                 let persisted = match worker.await {
-                    Ok((journal, persisted)) => {
+                    Ok((journal, mut trail, persisted)) => {
                         self.records = Some(journal.view());
                         self.journal = Some(journal);
+                        self.audit = trail.audit.take();
                         persisted.is_ok()
                     }
                     Err(_) => false,
@@ -848,11 +1201,22 @@ impl Dispatcher {
         match self.pending.take() {
             Some(Pending::Intent { worker, request }) => {
                 let response = match worker.await {
-                    Ok((journal, result)) => {
+                    Ok((journal, audit, result)) => {
                         self.records = Some(journal.view());
                         self.journal = Some(journal);
+                        self.audit = audit;
                         match result {
-                            Ok(()) => error(request.id, "RESULT_UNKNOWN", "Daemon is stopping"),
+                            Ok(attempt) => {
+                                let principal = principal_id(
+                                    &request.admin.expect("keyed write requires an admin").public,
+                                )
+                                .0;
+                                let trail = self.trail(request.method, principal, attempt);
+                                if self.observe(trail, true).await.is_err() {
+                                    eprintln!("MANAGEMENT_AUDIT_TERMINAL_UNCONFIRMED");
+                                }
+                                error(request.id, "RESULT_UNKNOWN", "Daemon is stopping")
+                            }
                             Err(err @ Error::Invalid("RESOURCE_EXHAUSTED")) => {
                                 failure(request.id, err)
                             }
@@ -866,13 +1230,29 @@ impl Dispatcher {
                 let _ = request.reply.send(response);
             }
             Some(Pending::Reload {
-                worker, reply, id, ..
+                worker,
+                reply,
+                id,
+                principal,
+                attempt,
+                ..
             }) => {
                 let _ = worker.await;
                 self.reload.as_mut().expect("重载状态存在").unknown_write();
+                let trail = self.trail("config.reload".to_owned(), principal, attempt);
+                warn_observation(self.observe(trail, false).await);
                 let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
             }
-            Some(Pending::Service { reply, id, .. }) => {
+            Some(Pending::Service {
+                method,
+                principal,
+                attempt,
+                reply,
+                id,
+                ..
+            }) => {
+                let trail = self.trail(method, principal, attempt);
+                warn_observation(self.observe(trail, false).await);
                 let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
             }
             Some(Pending::Outcome {
@@ -882,9 +1262,10 @@ impl Dispatcher {
                 response,
             }) => {
                 let persisted = match worker.await {
-                    Ok((journal, result)) => {
+                    Ok((journal, mut trail, result)) => {
                         self.records = Some(journal.view());
                         self.journal = Some(journal);
+                        self.audit = trail.audit.take();
                         result.is_ok()
                     }
                     Err(_) => false,
@@ -892,6 +1273,9 @@ impl Dispatcher {
                 let _ = reply.send(if persisted {
                     response
                 } else {
+                    if self.audit_enabled {
+                        eprintln!("MANAGEMENT_RESULT_UNKNOWN");
+                    }
                     error(
                         id,
                         "RESULT_UNKNOWN",

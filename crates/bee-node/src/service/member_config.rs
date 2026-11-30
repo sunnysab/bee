@@ -665,6 +665,8 @@ pub(super) struct Config {
     pub control_socket: Option<PathBuf>,
     pub admin_socket: Option<PathBuf>,
     pub admin_access: Option<super::control::AdminAccess>,
+    /// 本机 keyed 管理写的审计日志开关；启动时读取，不从热重载更新。
+    pub admin_audit: bool,
     pub packet_acl: Vec<LocalPacketAclSpec>,
     pub tcp: Option<transport::Config>,
     pub connectivity: connectivity::Config,
@@ -717,6 +719,7 @@ impl Config {
             "admin_socket",
             "admin_public_key",
             "admin_local_operator",
+            "admin_audit",
             "packet_acl",
             "exposure_enabled",
             "guest_bind",
@@ -803,6 +806,17 @@ impl Config {
             Some(field) if admin_public.is_some() => field.flag()?,
             Some(field) => return Err(field.invalid()),
             None => false,
+        };
+        // 静态开关：只在启动时读取，不参与热重载；启用时才要求本地认证管理员。
+        let admin_audit = match cfg.optional("admin_audit") {
+            None => false,
+            Some(field) => {
+                let enabled = field.flag()?;
+                if enabled && admin_public.is_none() {
+                    return Err(Error::Invalid("ADMIN_AUDIT_REQUIRES_ADMIN_KEY"));
+                }
+                enabled
+            }
         };
         let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
         let path_mode = parse_path_mode(value.get("path_mode"))?;
@@ -994,6 +1008,7 @@ impl Config {
             source: (path.to_path_buf(), bytes),
             admin_socket,
             admin_access,
+            admin_audit,
             packet_acl,
             tcp,
             connectivity,

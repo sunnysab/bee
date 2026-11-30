@@ -1217,25 +1217,65 @@ async fn serve_loaded(
     let result = result.and(inputs.quiesce().await);
     if let Some((reply, typed)) = stop_reply {
         let value = match (typed, &result) {
-            (Some((id, mut journal, key)), Ok(())) => {
+            (Some((id, Some((mut journal, mut trail)), key)), Ok(())) => {
                 let mut saved = json!({"v":1,"id":null,"result":{"state":"stopped"}});
                 let outcome = saved.clone();
+                let wall = wall().unwrap_or(0);
+                let audit_enabled = trail.enabled();
                 let persisted = tokio::task::spawn_blocking(move || {
-                    journal.run_write(|journal| journal.complete(&key, outcome))
+                    // 审计终态先于 journal；审计不可确认时保留 intent，不释放 key。
+                    let audited = trail.succeeded(wall);
+                    match audited {
+                        Ok(()) => (
+                            true,
+                            journal.run_write(|journal| journal.complete(&key, outcome)),
+                        ),
+                        Err(error) => (false, Err(error)),
+                    }
                 })
                 .await;
-                if matches!(persisted, Ok(Ok(()))) {
-                    saved["id"] = id;
-                    saved
-                } else {
-                    super::mgmt_api::error(
-                        id,
-                        "RESULT_UNKNOWN",
-                        "The request outcome could not be persisted",
-                    )
+                match persisted {
+                    Ok((true, Ok(()))) => {
+                        saved["id"] = id;
+                        saved
+                    }
+                    Ok((false, _)) => {
+                        // 固定文案，不含任何请求参数；安全停止已执行，审计缺口不伪装成成功。
+                        eprintln!("MANAGEMENT_AUDIT_STOP_UNCONFIRMED");
+                        super::mgmt_api::error(
+                            id,
+                            "RESULT_UNKNOWN",
+                            "The request outcome could not be persisted",
+                        )
+                    }
+                    _ => {
+                        if audit_enabled {
+                            eprintln!("MANAGEMENT_RESULT_UNKNOWN");
+                        }
+                        super::mgmt_api::error(
+                            id,
+                            "RESULT_UNKNOWN",
+                            "The request outcome could not be persisted",
+                        )
+                    }
                 }
             }
-            (Some((id, _, _)), Err(_)) => {
+            (Some((id, Some((_, mut trail)), _)), Err(_)) => {
+                let wall = wall().unwrap_or(0);
+                let enabled = trail.enabled();
+                let observed = if enabled {
+                    match tokio::task::spawn_blocking(move || trail.unknown(wall)).await {
+                        Ok(result) => result.map(|()| true),
+                        Err(_) => Err(Error::Invalid("MANAGEMENT_AUDIT_UNAVAILABLE")),
+                    }
+                } else {
+                    Ok(false)
+                };
+                super::mgmt_api::warn_observation(observed);
+                super::mgmt_api::error(id, "RESULT_UNKNOWN", "Daemon shutdown outcome is unknown")
+            }
+            (Some((id, None, _)), _) => {
+                eprintln!("MANAGEMENT_AUDIT_STOP_UNCONFIRMED");
                 super::mgmt_api::error(id, "RESULT_UNKNOWN", "Daemon shutdown outcome is unknown")
             }
             (None, Ok(())) => json!({"event":"stopped"}),
@@ -1249,7 +1289,11 @@ async fn serve_loaded(
 
 type StopReply = Option<(
     tokio::sync::oneshot::Sender<Value>,
-    Option<(Value, super::request_journal::Journal, String)>,
+    Option<(
+        Value,
+        Option<(super::request_journal::Journal, super::mgmt_api::Trail)>,
+        String,
+    )>,
 )>;
 
 async fn serve_config(
@@ -1293,6 +1337,7 @@ async fn serve_config(
         path_mode,
         aggregate,
         exposure_enabled,
+        admin_audit,
         management,
         signer,
         bootstraps,
@@ -1344,6 +1389,16 @@ async fn serve_config(
             node.trust.network,
             node.id(),
         )?);
+    }
+    if admin_audit {
+        let path = directory.clone();
+        let network = node.trust.network;
+        let owner = node.id();
+        let audit =
+            tokio::task::spawn_blocking(move || super::audit::Audit::open(&path, network, owner))
+                .await
+                .map_err(|_| Error::Invalid("MANAGEMENT_AUDIT_UNAVAILABLE"))??;
+        rpc.install_audit(audit);
     }
     if host_mode {
         node.enable_host_guard();
