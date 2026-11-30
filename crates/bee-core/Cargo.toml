@@ -10,12 +10,12 @@ isolated-kernel-fixture = []
 
 [dependencies]
 bee-wire = { path = "../bee-wire" }
-blake3 = "1.8.7"
+blake3 = "1.8.8"
 snow = { version = "0.10.0", features = ["risky-raw-split"] }
 ed25519-dalek = "3.0.0"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 thiserror = "2.0.21"
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 hkdf = "0.13"
