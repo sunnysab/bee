@@ -18,6 +18,14 @@ AddressClaim 是独立域分离签名资源对象，字段包括 ClaimID、Netwo
 
 冲突先从原子有效路由视图撤下同地址的所有冲突声明，再裁决：两份静态保留冻结为 CONFLICT，必须治理 Release/新保留解决，不按 Node 排序选静态赢家；静态与动态冲突静态优先，动态输家进入 RENUMBERING；动态按更高 policy_epoch 优先，再按较小 NodeID、较小 ClaimID 优先。赢家也必须重新经过无冲突 TENTATIVE 才 ACTIVE；generation 仅在同 Node/池的显式续租/重编号增加，不允许借任意大 generation 压过其它 Node。输家 attempt 单调递增并避开该次重编号时已知占用地址，16 次耗尽停在 UNASSIGNED 并报警，不无限振荡。到期/撤销/RELEASED 先失去权限和路由，再回收可用地址，旧 generation/已撤销 ClaimID 不能重放复活。
 
+### 自动选池与 `preferred_ip`
+
+节点按 PoolID 顺序发现本 Realm 已确认的 Member 池，只在当前成员允许 `data` 且持有覆盖该池的有效 `allocate_addresses` grant 时申请。同一 Realm 的 IPv4、IPv6 池分别申请；Guest 池和本节点已有静态保留的池不走普通动态申请。运行时默认启用自动申请，调用方可通过 `Node::set_auto_claim_policy` 为每个地址族设置本地偏好或关闭自动申请。关闭不提前释放现有租约，偏好变更在后续申请或续租时生效。
+
+`preferred_ip` 只影响本地候选选择，不加入 `M8A1`，也不赋予额外权限或裁决优先级。偏好应用于包含该地址的已授权池；若该地址族还没有已授权池，则等待授权。已指定池的偏好若不在池内、地址族不匹配，或属于网络、广播等不可用端点，则返回 `MANAGEMENT_OUT_OF_POOL`。未占用的初始偏好仍需经过 `TENTATIVE` 观察。若偏好已被本地视图中的其他声明占用，或分区合并后本节点输掉该地址，普通模式改用避开已知占用的确定性候选；严格模式拒绝替代地址并返回 `MANAGEMENT_PREFERRED_IP_CONFLICT`，不影响其它池的租约更新。
+
+分区内两个节点仍可能同时将同一偏好置为 `ACTIVE`。合并时先从有效视图撤下该地址，继续执行原有静态优先及 `(policy_epoch DESC, NodeID ASC, ClaimID ASC)` 裁决；赢家重新观察后才恢复路由。严格模式只阻止输家改用替代地址，不能阻止撤回冲突路由，也不提供分区期间的全网唯一性。
+
 ### 资源声明编码
 
 Node 签名声明规范字节为 `M8A1|schema:u16=1|network[32]|realm[16]|pool[16]|node[32]|address[17]|kind:u8|policy_epoch:u64|generation:u64|valid_until:u64|authority_proof[32]|author_public[32]|signature[64]`，固定 272B。签名域 `mesh-address-claim-v1\0` 覆盖签名前全部字节；ClaimID=BLAKE3(`mesh-address-claim-id-v1\0`||完整已签字节)，不内联自引用 ID。该对象仅接纳 Dynamic/Guest，不接纳伪装 Static/Vip；Static 由 ReserveAddress seal 产生，VIP 保持原 Registry ServiceID 的只读绑定并校验保留/普通池不冲突，不因 kind 字段自报获得优先级。

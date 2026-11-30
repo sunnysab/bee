@@ -403,6 +403,322 @@ fn dual_stack_candidates_observe_before_active() {
     assert_ne!(state.revision(), revision);
 }
 
+#[test]
+fn member_allocation_discovery_filters_authority_realm_kind_and_time() {
+    let mut lab = lab();
+    let mut seq = 100;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::SetIpPool(SetIpPool {
+            pool: [0x10; 16],
+            realm: [0x12; 16],
+            address: "10.8.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 300,
+        }),
+    );
+    let state = State::new(NET, host().id(), REALM).unwrap();
+    let expected = [POOL4, POOL6, POOL_SMALL].map(|pool| allocation(pool, lab.host_cap));
+    assert_eq!(
+        state.eligible_member_allocations(&host(), &lab.gov, NOW),
+        expected
+    );
+
+    let grant = seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::GrantCapability(GrantCapability {
+            subject: management::principal_id(&admin().public()),
+            mask: ALLOCATE_ADDRESSES,
+            scope: Scope::Resource(POOL6),
+            not_before: NOW + 1,
+            expires: NOW + 100,
+        }),
+    );
+    let add_admin = |data, expires| {
+        Action::AddMember(AddMember {
+            node: admin().id(),
+            expires,
+            relay: true,
+            data,
+        })
+    };
+    let mut relay_only = lab.gov.clone();
+    seal(&mut relay_only, &mut seq, add_admin(false, PERMANENT));
+    assert!(
+        state
+            .eligible_member_allocations(&admin(), &relay_only, NOW + 1)
+            .is_empty()
+    );
+    let mut expiring_member = lab.gov.clone();
+    seal(&mut expiring_member, &mut seq, add_admin(true, NOW + 2));
+    assert_eq!(
+        state.eligible_member_allocations(&admin(), &expiring_member, NOW + 1),
+        [allocation(POOL6, grant)]
+    );
+    assert!(
+        state
+            .eligible_member_allocations(&admin(), &expiring_member, NOW + 2)
+            .is_empty()
+    );
+    seal(&mut lab.gov, &mut seq, add_admin(true, PERMANENT));
+    assert!(
+        state
+            .eligible_member_allocations(&admin(), &lab.gov, NOW)
+            .is_empty()
+    );
+    assert_eq!(
+        state.eligible_member_allocations(&admin(), &lab.gov, NOW + 1),
+        [allocation(POOL6, grant)]
+    );
+    assert!(
+        state
+            .eligible_member_allocations(&admin(), &lab.gov, NOW + 100)
+            .is_empty()
+    );
+    assert!(
+        state
+            .eligible_member_allocations(&guest(), &lab.gov, NOW + 1)
+            .is_empty()
+    );
+    let mut advanced = state.clone();
+    advanced.tick(&lab.gov, NOW + 100, 0).unwrap();
+    assert!(
+        advanced
+            .eligible_member_allocations(&admin(), &lab.gov, NOW + 1)
+            .is_empty()
+    );
+}
+
+fn favorite(address: &str, strict: bool) -> DynamicPreference {
+    DynamicPreference {
+        preferred: Some(address.parse().unwrap()),
+        strict,
+    }
+}
+
+#[test]
+fn preferred_ip_validates_before_signing_and_observes_on_clean_changes() {
+    let lab = lab();
+    let identity = host();
+    let mut state = State::new(NET, identity.id(), REALM).unwrap();
+    let image = state.encode_store().unwrap();
+    for (pool, invalid) in [
+        (POOL4, "10.1.0.1"),
+        (POOL4, "10.0.0.0"),
+        (POOL4, "10.0.0.255"),
+        (POOL4, "fd00:1::1"),
+        (POOL6, "fd00:1::"),
+        (POOL6, "10.0.0.1"),
+    ] {
+        assert!(matches!(
+            state.propose_with_preference(
+                &identity,
+                &lab.gov,
+                allocation(pool, lab.host_cap),
+                favorite(invalid, false),
+                PERMANENT,
+                NOW,
+                0
+            ),
+            Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
+        ));
+    }
+    assert_eq!(state.encode_store().unwrap(), image);
+    let allocation = allocation(POOL4, lab.host_cap);
+    let preferred = favorite("10.0.0.42", true);
+    let claim = state
+        .propose_with_preference(&identity, &lab.gov, allocation, preferred, NOW + 10, NOW, 0)
+        .unwrap();
+    assert_eq!(Some(claim.address), preferred.preferred);
+    assert_eq!(claim.valid_until, NOW + 10);
+    assert_eq!(state.entries()[0].phase, Phase::Tentative);
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.owner(claim.address), Some(identity.id()));
+    let renew = state
+        .propose_with_preference(
+            &identity,
+            &lab.gov,
+            allocation,
+            preferred,
+            PERMANENT,
+            NOW + 1,
+            OBSERVE_MS + 1,
+        )
+        .unwrap();
+    assert_eq!(renew.address, claim.address);
+    assert_eq!(renew.valid_until, NOW + 1 + 3600);
+    assert_eq!(state.owner(claim.address), Some(identity.id()));
+
+    let next = favorite("10.0.0.43", true);
+    let changed = state
+        .propose_with_preference(
+            &identity,
+            &lab.gov,
+            allocation,
+            next,
+            PERMANENT,
+            NOW + 1,
+            OBSERVE_MS + 2,
+        )
+        .unwrap();
+    assert_eq!(Some(changed.address), next.preferred);
+    assert!(state.active().is_empty());
+    state.tick(&lab.gov, NOW + 2, 2 * OBSERVE_MS + 2).unwrap();
+    assert_eq!(state.active().len(), 1);
+    assert_eq!(state.owner(changed.address), Some(identity.id()));
+}
+
+#[test]
+fn observed_preferred_ip_refuses_or_allocates_an_unoccupied_fallback() {
+    let lab = lab();
+    let mut origin = State::new(NET, host().id(), REALM).unwrap();
+    let strict = favorite("10.0.0.42", true);
+    let first = origin
+        .propose_with_preference(
+            &host(),
+            &lab.gov,
+            allocation(POOL4, lab.host_cap),
+            strict,
+            PERMANENT,
+            NOW,
+            0,
+        )
+        .unwrap();
+    let mut state = State::new(NET, peer().id(), REALM).unwrap();
+    state.accept(first, &lab.gov, NOW, 0).unwrap();
+    let image = state.encode_store().unwrap();
+    let allocation = allocation(POOL4, lab.peer_cap);
+    assert!(matches!(
+        state.propose_with_preference(&peer(), &lab.gov, allocation, strict, PERMANENT, NOW, 1),
+        Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"))
+    ));
+    assert_eq!(state.encode_store().unwrap(), image);
+    let soft = DynamicPreference {
+        strict: false,
+        ..strict
+    };
+    let fallback = state
+        .propose_with_preference(&peer(), &lab.gov, allocation, soft, PERMANENT, NOW, 1)
+        .unwrap();
+    assert_ne!(first.address, fallback.address);
+    state.tick(&lab.gov, NOW, OBSERVE_MS + 1).unwrap();
+    assert_eq!(state.owner(first.address), Some(host().id()));
+    assert_eq!(state.owner(fallback.address), Some(peer().id()));
+    let renew = state
+        .propose_with_preference(
+            &peer(),
+            &lab.gov,
+            allocation,
+            soft,
+            PERMANENT,
+            NOW + 1,
+            OBSERVE_MS + 2,
+        )
+        .unwrap();
+    assert_eq!(renew.address, fallback.address);
+}
+
+#[test]
+fn preferred_ip_respects_a_confirmed_reservation_before_the_first_tick() {
+    let mut lab = lab();
+    let preferred = favorite(STATIC_IP, true);
+    let address = preferred.preferred.unwrap();
+    let mut seq = 100;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::ReserveAddress(ReserveAddress {
+            claim: STATIC_A,
+            realm: REALM,
+            pool: POOL4,
+            node: host().id(),
+            address,
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: PERMANENT,
+        }),
+    );
+    let identity = peer();
+    let mut state = State::new(NET, identity.id(), REALM).unwrap();
+    let allocation = allocation(POOL4, lab.peer_cap);
+    assert!(matches!(
+        state.propose_with_preference(
+            &identity, &lab.gov, allocation, preferred, PERMANENT, NOW, 0
+        ),
+        Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"))
+    ));
+    assert!(state.entries().is_empty());
+    let fallback = state
+        .propose_with_preference(
+            &identity,
+            &lab.gov,
+            allocation,
+            DynamicPreference {
+                strict: false,
+                ..preferred
+            },
+            PERMANENT,
+            NOW,
+            0,
+        )
+        .unwrap();
+    assert_ne!(fallback.address, address);
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.owner(address), Some(host().id()));
+    assert_eq!(state.owner(fallback.address), Some(identity.id()));
+}
+
+#[test]
+fn preferred_renewal_cannot_use_its_old_deadline_after_a_merge() {
+    let lab = lab();
+    let (winner, win_proof, loser, lose_proof) = if host().id() < peer().id() {
+        (host(), lab.host_cap, peer(), lab.peer_cap)
+    } else {
+        (peer(), lab.peer_cap, host(), lab.host_cap)
+    };
+    let mut state = State::new(NET, winner.id(), REALM).unwrap();
+    let preferred = favorite("10.0.0.42", true);
+    let allocation = allocation(POOL4, win_proof);
+    let first = state
+        .propose_with_preference(&winner, &lab.gov, allocation, preferred, PERMANENT, NOW, 0)
+        .unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    let renewal = state
+        .propose_with_preference(
+            &winner,
+            &lab.gov,
+            allocation,
+            preferred,
+            PERMANENT,
+            NOW + 1,
+            OBSERVE_MS,
+        )
+        .unwrap();
+    assert_eq!(state.owner(first.address), Some(winner.id()));
+    let mut rival = fields(&lab.gov, POOL4, loser.id(), "10.0.0.42");
+    rival.authority_proof = lose_proof;
+    let merged = OBSERVE_MS * 2;
+    state
+        .accept(
+            Claim::signed(&loser, rival).unwrap(),
+            &lab.gov,
+            NOW + 1,
+            merged,
+        )
+        .unwrap();
+    assert!(state.active().is_empty());
+    state
+        .tick(&lab.gov, NOW + 1, merged + OBSERVE_MS - 1)
+        .unwrap();
+    assert!(state.active().is_empty());
+    state.tick(&lab.gov, NOW + 1, merged + OBSERVE_MS).unwrap();
+    assert_eq!(state.active().len(), 1);
+    assert_eq!(state.active()[0].id, renewal.id().unwrap());
+}
+
 fn static_lab() -> (Lab, u64) {
     let mut lab = lab();
     let mut seq = 100;

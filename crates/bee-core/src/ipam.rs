@@ -457,6 +457,19 @@ pub struct Allocation {
     pub authority_proof: OpId,
 }
 
+/// Local candidate selection only; neither the preference nor its strictness is sent to peers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DynamicPreference {
+    pub preferred: Option<IpAddr>,
+    pub strict: bool,
+}
+
+struct Proposal {
+    guest: Option<NodeId>,
+    preference: DynamicPreference,
+    valid_until: u64,
+}
+
 /// Canonical pool check: one realm, canonical prefix, no VIP overlap, ULA-only IPv6 and
 /// at least `/48` for IPv6. Rejection is the caller's proposal pre-check.
 pub fn validate_pool(realm: RealmId, address: IpAddr, prefix_len: u8) -> Result<Cidr> {
@@ -1032,16 +1045,17 @@ impl State {
         {
             return Err(Error::Invalid("MANAGEMENT_ACTIVE_CAPACITY"));
         }
-        // A successor on a new address or under a new pool policy withdraws the old route
-        // first; an unchanged renewal keeps serving until the new generation is ACTIVE.
+        // A successor supersedes earlier pending claims. Only an unchanged ACTIVE
+        // predecessor can keep serving until the new generation is ACTIVE.
         let withdrawn: Vec<ClaimId> = self
             .claims
             .values()
             .filter(|slot| {
                 Key::of(&slot.claim) == key
                     && slot.source == Source::Signed
-                    && slot.phase == Phase::Active
-                    && (slot.claim.address != claim.address
+                    && slot.phase.live()
+                    && (slot.phase != Phase::Active
+                        || slot.claim.address != claim.address
                         || slot.claim.policy_epoch != claim.policy_epoch)
             })
             .map(|slot| slot.id)
@@ -1102,6 +1116,43 @@ impl State {
         self.refresh(governance, wall, now)
     }
 
+    /// Confirmed Member pools in this realm for which the identity has data access and
+    /// an active allocation grant. Each pool has one family; a dual-stack realm has both.
+    pub fn eligible_member_allocations(
+        &self,
+        identity: &Identity,
+        governance: &management::State,
+        wall: u64,
+    ) -> Vec<Allocation> {
+        let wall = wall.max(self.wall);
+        if governance.network() != self.network
+            || !governance
+                .member(&identity.id(), wall)
+                .is_some_and(|member| member.data)
+        {
+            return Vec::new();
+        }
+        let principal = management::principal_id(&identity.public());
+        let mut pools = governance.pools();
+        pools.sort_by_key(|pool| (pool.pool, family(&pool.address)));
+        pools
+            .into_iter()
+            .filter(|pool| pool.realm == self.realm && pool.kind == PoolKind::Member)
+            .filter_map(|pool| {
+                let authority_proof = governance.capability_for(
+                    principal,
+                    ALLOCATE_ADDRESSES,
+                    Scope::Resource(pool.pool),
+                    wall,
+                )?;
+                Some(Allocation {
+                    pool: pool.pool,
+                    authority_proof,
+                })
+            })
+            .collect()
+    }
+
     /// Produces the next local claim and puts it into the local state first. The caller
     /// persists this image and only then broadcasts the claim and publishes an address.
     pub fn propose(
@@ -1110,6 +1161,59 @@ impl State {
         governance: &management::State,
         allocation: Allocation,
         guest: Option<NodeId>,
+        wall: u64,
+        now: u64,
+    ) -> Result<Claim> {
+        self.propose_claim(
+            identity,
+            governance,
+            allocation,
+            Proposal {
+                guest,
+                preference: DynamicPreference::default(),
+                valid_until: management::PERMANENT,
+            },
+            wall,
+            now,
+        )
+    }
+
+    /// Proposes a Member claim, with the requested expiry capped by the usual lease bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_with_preference(
+        &mut self,
+        identity: &Identity,
+        governance: &management::State,
+        allocation: Allocation,
+        preference: DynamicPreference,
+        valid_until: u64,
+        wall: u64,
+        now: u64,
+    ) -> Result<Claim> {
+        self.propose_claim(
+            identity,
+            governance,
+            allocation,
+            Proposal {
+                guest: None,
+                preference,
+                valid_until,
+            },
+            wall,
+            now,
+        )
+    }
+
+    fn propose_claim(
+        &mut self,
+        identity: &Identity,
+        governance: &management::State,
+        allocation: Allocation,
+        Proposal {
+            guest,
+            preference,
+            valid_until,
+        }: Proposal,
         wall: u64,
         now: u64,
     ) -> Result<Claim> {
@@ -1133,6 +1237,12 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_POOL_KIND"));
         }
         let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
+        if preference
+            .preferred
+            .is_some_and(|ip| !cidr.contains(ip) || !cidr.usable(ip))
+        {
+            return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
+        }
         let author = management::principal_id(&identity.public());
         let author_node = identity.id();
         let mut expires = match guest {
@@ -1210,6 +1320,7 @@ impl State {
                 node
             }
         };
+        let expires = expires.min(valid_until);
         if expires <= wall {
             return Err(Error::Invalid("MANAGEMENT_CLAIM_EXPIRED"));
         }
@@ -1224,16 +1335,19 @@ impl State {
             family: family(&pool.address),
             proof,
         };
+        // A caller may not have ticked since a governance update or an expiry. Check
+        // occupancy on a current copy, without altering the original on refusal.
+        let mut refreshed = preference.preferred.map(|_| self.clone());
+        if let Some(state) = &mut refreshed {
+            state.tick(governance, wall, now)?;
+        }
+        let current = refreshed.as_ref().unwrap_or(self);
         // A missing floor stays missing: a synthetic zero-generation placeholder must
         // never reach the image, because it is no claim a successor could honor.
-        let floor = self.floors.get(&key).copied();
+        let floor = current.floors.get(&key).copied();
         let previous_attempt = floor.map_or(0, |floor| floor.attempt);
-        let (address, attempt) = match self.current(&key) {
-            Some(slot) if !slot.phase.terminal() && slot.phase != Phase::Renumbering => {
-                (slot.claim.address, previous_attempt)
-            }
-            _ => self.candidate(&cidr, &key, previous_attempt)?,
-        };
+        let (address, attempt) =
+            current.proposal_address(&cidr, &key, previous_attempt, preference)?;
         let policy_epoch = self
             .policy_epoch(governance, allocation.pool)
             .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
@@ -1252,14 +1366,12 @@ impl State {
                 authority_proof: allocation.authority_proof,
             },
         )?;
-        // Staged acceptance: the candidate floor is published only when the claim itself
-        // was accepted, so a failed proposal leaves no trace in the image.
-        let mut staged = self.clone();
-        staged.accept(claim, governance, wall, now)?;
-        if let Some(floor) = staged.floors.get_mut(&key) {
+        let mut candidate = refreshed.unwrap_or_else(|| self.clone());
+        candidate.accept(claim, governance, wall, now)?;
+        if let Some(floor) = candidate.floors.get_mut(&key) {
             floor.attempt = floor.attempt.max(attempt);
         }
-        *self = staged;
+        *self = candidate;
         Ok(claim)
     }
 
@@ -1747,8 +1859,11 @@ impl State {
     /// policy epoch then smaller node then smaller claim id.
     fn arbitrate(&mut self) {
         let mut groups: BTreeMap<IpAddr, Vec<ClaimId>> = BTreeMap::new();
-        for slot in self.claims.values() {
-            if slot.phase.live() && !self.renewal(slot.id) {
+        let mut renewals = BTreeMap::new();
+        for slot in self.claims.values().filter(|slot| slot.phase.live()) {
+            if let Some(predecessor) = self.renewed_predecessor(slot) {
+                renewals.insert(predecessor, slot.id);
+            } else {
                 groups.entry(slot.claim.address).or_default().push(slot.id);
             }
         }
@@ -1809,7 +1924,14 @@ impl State {
             }
         }
         for (id, phase, deadline) in updates {
-            self.set(id, phase, deadline);
+            if let Some(renewal) = renewals.get(&id) {
+                // A renewal cannot bypass quarantine with its earlier observation
+                // deadline. Keep the arbitration result on the newest generation.
+                self.set(id, Phase::Released, 0);
+                self.set(*renewal, phase, deadline);
+            } else {
+                self.set(id, phase, deadline);
+            }
         }
     }
 
@@ -2050,21 +2172,22 @@ impl State {
 
     /// A newer generation of the same key that keeps the same address and the same pool
     /// policy may let its ACTIVE predecessor serve until it is ACTIVE itself.
-    fn renewal(&self, id: ClaimId) -> bool {
-        let Some(slot) = self.claims.get(&id) else {
-            return false;
-        };
+    fn renewed_predecessor(&self, slot: &Slot) -> Option<ClaimId> {
+        if slot.source != Source::Signed || slot.phase != Phase::Tentative {
+            return None;
+        }
         let key = Key::of(&slot.claim);
-        self.claims.values().any(|other| {
-            other.id != id
-                && other.source == Source::Signed
-                && slot.source == Source::Signed
-                && Key::of(&other.claim) == key
-                && other.claim.generation < slot.claim.generation
-                && other.phase == Phase::Active
-                && other.claim.address == slot.claim.address
-                && other.claim.policy_epoch == slot.claim.policy_epoch
-        })
+        self.claims
+            .values()
+            .find(|other| {
+                other.source == Source::Signed
+                    && other.phase == Phase::Active
+                    && Key::of(&other.claim) == key
+                    && other.claim.generation < slot.claim.generation
+                    && other.claim.address == slot.claim.address
+                    && other.claim.policy_epoch == slot.claim.policy_epoch
+            })
+            .map(|other| other.id)
     }
 
     fn contended(&self, id: ClaimId) -> bool {
@@ -2120,10 +2243,44 @@ impl State {
             .max_by_key(|slot| slot.claim.generation)
     }
 
-    fn occupied(&self, address: IpAddr) -> bool {
-        self.claims
-            .values()
-            .any(|slot| slot.claim.address == address && slot.phase.live())
+    fn proposal_address(
+        &self,
+        cidr: &Cidr,
+        key: &Key,
+        attempt: u8,
+        preference: DynamicPreference,
+    ) -> Result<(IpAddr, u8)> {
+        let current = self.current(key).filter(|slot| slot.phase.live());
+        if let Some(ip) = preference.preferred {
+            // Our own current claim does not prevent an unchanged renewal.
+            if self.occupied(ip, Some(key)) {
+                if preference.strict {
+                    return Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"));
+                }
+            } else if attempt == 0 || current.is_some_and(|slot| slot.claim.address == ip) {
+                return Ok((ip, attempt));
+            } else if preference.strict {
+                return if attempt < MAX_ATTEMPTS {
+                    Ok((ip, attempt))
+                } else {
+                    Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
+                };
+            }
+        }
+        if let Some(slot) = current
+            && (preference.preferred.is_none() || !self.occupied(slot.claim.address, Some(key)))
+        {
+            return Ok((slot.claim.address, attempt));
+        }
+        self.candidate(cidr, key, attempt)
+    }
+
+    fn occupied(&self, address: IpAddr, except: Option<&Key>) -> bool {
+        self.claims.values().any(|slot| {
+            slot.claim.address == address
+                && slot.phase.live()
+                && (slot.source == Source::Static || except != Some(&Key::of(&slot.claim)))
+        })
     }
 
     fn candidate(&self, cidr: &Cidr, key: &Key, attempt: u8) -> Result<(IpAddr, u8)> {
@@ -2143,7 +2300,7 @@ impl State {
             }
             hash.update(&[attempt]);
             let address = cidr.candidate(hash.finalize().as_bytes())?;
-            if !self.occupied(address) {
+            if !self.occupied(address, None) {
                 return Ok((address, attempt));
             }
         }

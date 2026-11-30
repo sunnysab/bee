@@ -16,6 +16,7 @@ use bee_core::{
 };
 use std::{
     collections::VecDeque,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::{
         Arc,
@@ -89,6 +90,26 @@ pub(crate) fn initialize_rejoin(
     addresses.ensure_healthy()
 }
 
+/// Local policy for automatic Member claims. Guest leases and static reservations are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoClaimPolicy {
+    pub enabled: bool,
+    pub prefer_v4: Option<Ipv4Addr>,
+    pub prefer_v6: Option<Ipv6Addr>,
+    pub strict_preferred: bool,
+}
+
+impl Default for AutoClaimPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prefer_v4: None,
+            prefer_v6: None,
+            strict_preferred: false,
+        }
+    }
+}
+
 struct Candidate {
     configuration: Option<State>,
     addresses: ipam::State,
@@ -121,6 +142,7 @@ pub(crate) struct Plane {
     completed: Receiver<std::result::Result<Published, CommitFailure>>,
     addresses: Arc<ipam::State>,
     owner: NodeId,
+    auto_claim_policy: AutoClaimPolicy,
     clock: (u64, u64),
     resource_at: u64,
     resource_cursor: usize,
@@ -260,6 +282,7 @@ impl Plane {
             completed,
             addresses,
             owner,
+            auto_claim_policy: AutoClaimPolicy::default(),
             clock: (wall, now),
             resource_at: 0,
             resource_cursor: 0,
@@ -436,11 +459,11 @@ impl Plane {
                 addresses.set_guest_leases(self.guest_leases.clone())?;
                 addresses.accept(claim, &self.state, wall, now)?;
                 if addresses.revision() != self.addresses.revision() {
-                    self.announcements.push(claim);
                     self.enqueue_candidate(Candidate {
                         configuration: None,
                         addresses,
                     })?;
+                    self.announcements.push(claim);
                 }
                 return Ok(());
             }
@@ -462,24 +485,132 @@ impl Plane {
             .receive(peer, bytes, &self.state, wall, now, !self.busy)?;
         self.effects(effects, peers, wall)
     }
-    fn resources(
-        &mut self,
+    // Claims received while the writer was busy must reach arbitration before an
+    // otherwise durable but potentially contested ordinary address view is republished.
+    fn has_pending_member_claims(&self) -> bool {
+        self.claims
+            .iter()
+            .any(|(_, claim)| claim.kind == bee_core::management::ClaimKind::Dynamic)
+    }
+
+    fn propose_member_addresses(
+        &self,
+        candidate: &mut ipam::State,
         identity: &Identity,
-        peers: &[NodeId],
+        policy: &AutoClaimPolicy,
+        entries: &[ipam::Entry],
         wall: u64,
         now: u64,
-    ) -> Result<()> {
-        if self.busy || self.disabled || now < self.resource_at {
-            return Ok(());
+    ) -> (Vec<Claim>, Option<Error>) {
+        let pools: Vec<_> = candidate
+            .eligible_member_allocations(identity, &self.state, wall)
+            .into_iter()
+            .filter_map(|allocation| {
+                let pool = self.state.pool(&allocation.pool)?;
+                let cidr = ipam::Cidr::new(pool.address, pool.prefix_len).ok()?;
+                Some((allocation, pool, cidr))
+            })
+            .collect();
+        let preferences = [
+            policy.prefer_v4.map(IpAddr::V4),
+            policy.prefer_v6.map(IpAddr::V6),
+        ];
+        let invalid = preferences.map(|preferred| {
+            preferred.is_some_and(|ip| {
+                pools
+                    .iter()
+                    .any(|(_, pool, _)| pool.address.is_ipv4() == ip.is_ipv4())
+                    && !pools
+                        .iter()
+                        .any(|(_, _, cidr)| cidr.contains(ip) && cidr.usable(ip))
+            })
+        });
+        let mut error = invalid
+            .contains(&true)
+            .then_some(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
+        let mut proposals = Vec::new();
+        let reserves = self.state.claims();
+        for (allocation, pool, cidr) in pools {
+            let family = usize::from(pool.address.is_ipv6());
+            if invalid[family]
+                || reserves.iter().any(|entry| {
+                    entry.node == self.owner
+                        && entry.pool == pool.pool
+                        && entry.valid_until > wall
+                        && entry.kind == bee_core::management::ClaimKind::Static
+                })
+                || entries
+                    .iter()
+                    .filter(|entry| entry.node == self.owner && entry.pool == pool.pool)
+                    .max_by_key(|entry| entry.generation)
+                    .is_some_and(|entry| match entry.phase {
+                        ipam::Phase::Proposed | ipam::Phase::Tentative => true,
+                        ipam::Phase::Active => {
+                            entry.valid_until.saturating_sub(wall)
+                                > u64::from(pool.lease_secs / 3).min(30)
+                        }
+                        _ => false,
+                    })
+            {
+                continue;
+            }
+            let preference = ipam::DynamicPreference {
+                preferred: preferences[family].filter(|ip| cidr.contains(*ip)),
+                strict: policy.strict_preferred,
+            };
+            match candidate.propose_with_preference(
+                identity,
+                &self.state,
+                allocation,
+                preference,
+                bee_core::management::PERMANENT,
+                wall,
+                now,
+            ) {
+                Ok(claim) => proposals.push(claim),
+                Err(
+                    failure @ Error::Invalid(
+                        "MANAGEMENT_OUT_OF_POOL" | "MANAGEMENT_PREFERRED_IP_CONFLICT",
+                    ),
+                ) => {
+                    error.get_or_insert(failure);
+                }
+                // Capacity and attempt limits in one pool do not block other allocations.
+                Err(_) => {}
+            }
         }
-        self.resource_at = now.saturating_add(100);
+        (proposals, error)
+    }
+
+    /// Advances IPAM and queues one durable update. Returns newly proposed Member claims;
+    /// `tick` announces them only after the worker succeeds. A preference error does not
+    /// prevent expiry, quarantine, or successful proposals in other pools from committing.
+    pub(crate) fn auto_claim_addresses(
+        &mut self,
+        identity: &Identity,
+        policy: &AutoClaimPolicy,
+        wall: u64,
+        now: u64,
+    ) -> Result<Vec<Claim>> {
+        if self.disabled || self.state.is_unavailable() {
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+        }
+        if self.busy {
+            return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
+        }
+        if identity.id() != self.owner {
+            return Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"));
+        }
+        self.clock = (wall, now);
         let mut candidate = (*self.addresses).clone();
         candidate.set_guest_leases(self.guest_leases.clone())?;
         if let Err(error) = candidate.tick(&self.state, wall, now) {
             self.materialization_failed = true;
+            self.ready.store(false, Ordering::Release);
             return Err(error);
         }
         self.materialization_failed = false;
+        let mut announcements = Vec::new();
         for _ in 0..8 {
             let Some((_, claim)) = self.claims.pop_front() else {
                 break;
@@ -489,65 +620,16 @@ impl Plane {
                 continue;
             }
             if candidate.revision() != before {
-                self.announcements.push(claim);
+                announcements.push(claim);
             }
         }
         let entries = candidate.entries();
-        let reserves = self.state.claims();
-        let pools: Vec<_> = self
-            .state
-            .pools()
-            .into_iter()
-            .filter(|pool| {
-                pool.realm == candidate.realm()
-                    && pool.kind == bee_core::management::PoolKind::Member
-            })
-            .collect();
-        for pool in pools {
-            if reserves.iter().any(|entry| {
-                entry.node == self.owner
-                    && entry.pool == pool.pool
-                    && entry.valid_until > wall
-                    && entry.kind == bee_core::management::ClaimKind::Static
-            }) {
-                continue;
-            }
-            if entries.iter().any(|entry| {
-                entry.node == self.owner
-                    && entry.pool == pool.pool
-                    && match entry.phase {
-                        ipam::Phase::Proposed | ipam::Phase::Tentative => true,
-                        ipam::Phase::Active => {
-                            entry.valid_until.saturating_sub(wall)
-                                > u64::from(pool.lease_secs / 3).min(30)
-                        }
-                        _ => false,
-                    }
-            }) {
-                continue;
-            }
-            let Some(proof) = self.state.capability_for(
-                bee_core::management::principal_id(&identity.public()),
-                bee_core::management::ALLOCATE_ADDRESSES,
-                bee_core::management::Scope::Resource(pool.pool),
-                wall,
-            ) else {
-                continue;
-            };
-            if let Ok(claim) = candidate.propose(
-                identity,
-                &self.state,
-                ipam::Allocation {
-                    pool: pool.pool,
-                    authority_proof: proof,
-                },
-                None,
-                wall,
-                now,
-            ) {
-                self.announcements.push(claim);
-            }
-        }
+        let (proposals, error) = if policy.enabled && !self.has_pending_member_claims() {
+            self.propose_member_addresses(&mut candidate, identity, policy, &entries, wall, now)
+        } else {
+            (Vec::new(), None)
+        };
+        announcements.extend_from_slice(&proposals);
         let guest_pools: Vec<_> = self
             .state
             .pools()
@@ -622,7 +704,7 @@ impl Plane {
                     now,
                 ) {
                     families.insert(family);
-                    self.announcements.push(claim);
+                    announcements.push(claim);
                 }
             }
         }
@@ -631,7 +713,28 @@ impl Plane {
                 configuration: None,
                 addresses: candidate,
             })?;
-        } else if now >= self.gossip_at {
+            self.announcements.extend(announcements);
+        }
+        error.map_or(Ok(proposals), Err)
+    }
+
+    fn resources(
+        &mut self,
+        identity: &Identity,
+        peers: &[NodeId],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self.busy
+            || self.disabled
+            || (now < self.resource_at && !self.has_pending_member_claims())
+        {
+            return Ok(());
+        }
+        self.resource_at = now.saturating_add(100);
+        let policy = self.auto_claim_policy;
+        let result = self.auto_claim_addresses(identity, &policy, wall, now);
+        if !self.busy && !self.materialization_failed && now >= self.gossip_at {
             self.gossip_at = now.saturating_add(1000);
             let own: Vec<_> = self
                 .addresses
@@ -649,7 +752,7 @@ impl Plane {
                 }
             }
         }
-        Ok(())
+        result.map(|_| ())
     }
 
     fn tick(&mut self, peers: &[NodeId], wall: u64, now: u64) -> Result<()> {
@@ -683,7 +786,15 @@ impl Plane {
                 }
                 for claim in std::mem::take(&mut self.announcements) {
                     let packet = self.packet(Message::Claim(claim.encode()?))?;
-                    self.flood(peers, packet);
+                    let effects = Effects {
+                        outbound: peers
+                            .iter()
+                            .take(QUEUE)
+                            .map(|peer| (*peer, packet.clone()))
+                            .collect(),
+                        ..Effects::default()
+                    };
+                    self.effects(effects, peers, wall)?;
                 }
                 self.sync.committed();
             }
@@ -1044,6 +1155,18 @@ impl Node {
         .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
     }
 
+    /// Sets the local policy used for future Member proposals and renewals. Disabling
+    /// automatic proposals does not release a signed lease before its normal expiry.
+    pub fn set_auto_claim_policy(&mut self, policy: AutoClaimPolicy) -> Result<()> {
+        self.check_management_available()?;
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        plane.auto_claim_policy = policy;
+        Ok(())
+    }
+
     pub fn require_address_routes(&mut self) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_none() {
@@ -1276,6 +1399,7 @@ impl Node {
             }
             view.ready.store(
                 !plane.busy
+                    && !plane.has_pending_member_claims()
                     && !plane.disabled
                     && !plane.materialization_failed
                     && !view.state.is_unavailable(),

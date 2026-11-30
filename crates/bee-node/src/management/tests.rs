@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(feature = "connectivity-mapping")]
 mod connectivity;
+mod ipam_auto;
 mod partition;
 use crate::autonomy::tests::Lab;
 use bee_core::management::{
