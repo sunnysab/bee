@@ -199,6 +199,8 @@ target/debug/bee control /absolute/device/control/member.sock '{"op":"status"}' 
 - 打洞负例：伪造、未公告、错误事务、过期、改签名或未知来源 tuple 的 phase 3 不得进入邻接认证，撤权后的迟到包不复活；主机策略关闭与 socket 代次替换取消轮次且不产生新 IO；目标相关映射夹具不出现 `direct`，home 业务转发继续增长。全部由同一用户态夹具自动完成，不手工注入 Session 或 READY。
 - DATA 原样交付：两叶节点场景检查双向交付；四成员场景只配置 Home bootstrap，Home 同时是业务端点。在同一轮次内先发出十二个方向的数据再轮询，共 4 轮、每方向每轮 512 字节，逐包核对实际发送路径、接收侧认证的相邻发送者和内容，且每台成员的线路 DATA 发送计数只增加自己的发送量。该测试不代替现场应用回显。
 - 正式配置拒绝、同 socket STUN 定期请求、受保护 DHT 配置、`connectivity` 的 `punch`／`mapping_samples` 投影和既有 Mapping／Discovery 生命周期回归。
+下面两项验收脚本需要 `--features lab` 构建的 `bee` 来生成测试票据；私有 DHT router 示例还需要 `connectivity-dht`。
+
 - 三节点真实内核网络的 Relay 回退：`scripts/relay-fallback-check.py` 在本机自有的 user／network namespace 内启动三个真实 `member-daemon` 和真实 TUN，用 OUTPUT 链精确丢弃两端之间的外层 UDP，依次验证丢弃、放通、再丢弃、再放通四个阶段：中继阶段业务经第三个成员逐字节交付且它的中继转发计数增加，直连阶段业务 flow 绑回对端且该计数增量归零；每个阶段同时核对 `scheduler.paths[].next_hop`、`scheduler.flows` 的实际下一跳、中继转发增量与应用层逐字节回显。
 - 两真实 daemon 的私有 DHT 发现：`scripts/dht-process-check.py` 配合 `examples/dht-private-lab.rs`，在自有 user／network namespace 内让两端 `bootstraps` 为空、只经一个只绑 loopback 的私有 Mainline testnet 相互发现。两条负例分别是「合规 key 下没有记录」与「记录在但不在合规 key 下」，都先证明查询确实在发生而没有认证路径；正例要求只经该发现路径装上邻居与路径，并跑通 1024 字节内核 UDP 逐字节回显，公告计数保持为零。
 

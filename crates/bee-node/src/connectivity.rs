@@ -17,7 +17,7 @@ pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, Disc
 ///
 /// Both are the functions the secret manager itself uses: no parsing, validation or IO is added
 /// here, so a fuzz finding is a finding in the shipped path.
-#[cfg(feature = "connectivity")]
+#[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
     use super::secret;

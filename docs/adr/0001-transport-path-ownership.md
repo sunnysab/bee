@@ -20,7 +20,7 @@ DATA12B、MCTL25B、MCK142B、HopTag16B及HKDF/AEAD不变。本ADR不新增消�
 
 ## 监听范围门禁
 
-`Node::bind`／`bind_with_limits` 默认 `require_hop_auth = true`，并按 `DirectPolicy` 检查：任何单播目标都可配置，只拒绝 unspecified、multicast、IPv4有限广播与端口 0，同时受共享速率上限约束。需要 allowlist 的部署用 `--policy FILE` 载入受保护的主机策略文件，它只能收窄。`bind_trusted_lab` 是关闭 HopAuth 的唯一入口，只允许 loopback 监听与目标。地址形状不是 NAT/防火墙证明；隔离环境必须另由 harness 的 namespace 证据确认。
+`Node::bind`／`bind_with_limits` 默认 `require_hop_auth = true`，并按 `DirectPolicy` 检查：任何单播目标都可配置，只拒绝 unspecified、multicast、IPv4有限广播与端口 0，同时受共享速率上限约束。需要 allowlist 的部署用 `--policy FILE` 载入受保护的主机策略文件，它只能收窄。`bind_trusted_lab` 仅在单元测试或 `--features lab` 构建中存在，是关闭 HopAuth 的唯一入口，只允许 loopback 监听与目标。TrustedLab 的线上编码不因编译门禁改变。地址形状不是 NAT/防火墙证明；隔离环境必须另由 harness 的 namespace 证据确认。
 
 ## 重绑定边界
 

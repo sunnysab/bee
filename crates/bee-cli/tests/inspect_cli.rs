@@ -580,6 +580,7 @@ fn show_and_stats_arguments_do_not_capture_other_subcommands() {
         &["identity-create", "show"][..],
         &["identity-show", "stats"][..],
         &["member-rejoin", "show"][..],
+        #[cfg(feature = "lab")]
         &["fixture", "show", "2"][..],
     ] {
         let output = cli(args);

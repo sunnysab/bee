@@ -15,6 +15,13 @@ edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-only"
 
+[profile.release]
+strip = "symbols"
+debug = 0
+lto = "thin"
+codegen-units = 1
+overflow-checks = false
+
 [profile.dev]
 debug = 0
 

@@ -6,14 +6,36 @@ rust-version.workspace = true
 license.workspace = true
 
 [[example]]
+name = "single-path-baseline"
+required-features = ["lab"]
+
+[[example]]
 name = "network-fixture"
+required-features = ["lab"]
 test = true
+
+[[example]]
+name = "device-joint"
+required-features = ["isolated-kernel-fixture"]
+
+[[example]]
+name = "dht-private-lab"
+required-features = ["lab", "connectivity-dht"]
+
+[[example]]
+name = "native-udp-probe"
+required-features = ["lab"]
+
+[[test]]
+name = "recovery"
+required-features = ["lab"]
 
 [features]
 connectivity = ["dep:hmac", "dep:zeroize"]
 connectivity-dht = ["dep:mainline", "connectivity"]
 connectivity-mapping = ["connectivity", "dep:portmapper"]
-native-acceptance = []
+lab = []
+fuzzing = ["connectivity"]
 isolated-kernel-fixture = ["bee-core/isolated-kernel-fixture"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 

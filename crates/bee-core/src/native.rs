@@ -277,8 +277,8 @@ pub(crate) fn usable_socket(address: SocketAddr) -> bool {
 
 /// Recorded identity of an isolated namespace pair; metadata only, granting no capability.
 ///
-/// Only a build with the `isolated-kernel-fixture` feature can populate one; production
-/// permits always report `None`.
+/// Only a build with the `isolated-kernel-fixture` feature can populate a permit with these facts.
+#[cfg(any(test, feature = "isolated-kernel-fixture"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fixture {
     pub host_uid: u32,
@@ -426,6 +426,7 @@ impl Topology {
 
 /// A recorded namespace pair must match the topology that was selected, and it must describe
 /// two real, distinct, unprivileged namespaces.
+#[cfg(any(test, feature = "isolated-kernel-fixture"))]
 fn check_namespace(topology: Topology, fixture: Option<Fixture>) -> Result<()> {
     #[cfg(feature = "isolated-kernel-fixture")]
     {
@@ -707,6 +708,7 @@ struct Inner {
     /// Bounded original reservations survive a subject narrowing its endpoint subset.
     authority_endpoints: Vec<Endpoint>,
     topology: Topology,
+    #[cfg(any(test, feature = "isolated-kernel-fixture"))]
     fixture: Option<Fixture>,
     /// Monotonic expiry; `None` means the permit never expires.
     deadline: Option<Instant>,
@@ -744,6 +746,7 @@ impl NativePermit {
         Self::authorize_at(spec, authority, wall, Instant::now())
     }
     /// Isolated fixture without the isolated DHT role; the common case.
+    #[cfg(any(test, feature = "isolated-kernel-fixture"))]
     pub fn authorize_isolated_fixture(
         spec: Spec,
         authority: &Spec,
@@ -753,8 +756,9 @@ impl NativePermit {
     }
     /// Isolated fixture whose build authorization enabled the isolated DHT role.
     ///
-    /// A build without the fixture feature cannot mint one: the call fails closed instead of
-    /// silently downgrading to the production topology.
+    /// Without the fixture feature this entry point is available only in unit tests, where
+    /// it fails closed instead of silently downgrading to the production topology.
+    #[cfg(any(test, feature = "isolated-kernel-fixture"))]
     pub fn authorize_isolated_dht_fixture(
         spec: Spec,
         authority: &Spec,
@@ -788,6 +792,7 @@ impl NativePermit {
             spec,
             authority,
             Topology::Normal,
+            #[cfg(any(test, feature = "isolated-kernel-fixture"))]
             None,
             wall,
             tick,
@@ -802,11 +807,12 @@ impl NativePermit {
         spec: Spec,
         authority: &Spec,
         topology: Topology,
-        fixture: Option<Fixture>,
+        #[cfg(any(test, feature = "isolated-kernel-fixture"))] fixture: Option<Fixture>,
         wall: Duration,
         tick: Instant,
         isolated_dht: Vec<SocketAddrV4>,
     ) -> Result<Self> {
+        #[cfg(any(test, feature = "isolated-kernel-fixture"))]
         check_namespace(topology, fixture)?;
         let authority_topology = authority_topology(topology, &spec, authority, &isolated_dht)?;
         validate(authority, authority_topology)?;
@@ -864,6 +870,7 @@ impl NativePermit {
                 spec,
                 authority_endpoints: authority.allowed_endpoints.clone(),
                 topology,
+                #[cfg(any(test, feature = "isolated-kernel-fixture"))]
                 fixture,
                 deadline,
                 state: Mutex::new(state),
@@ -966,6 +973,7 @@ impl NativePermit {
         &self.inner.spec.interfaces
     }
     /// Recorded isolated-namespace identity; `Some` only for a fixture permit.
+    #[cfg(any(test, feature = "isolated-kernel-fixture"))]
     pub fn fixture(&self) -> Option<&Fixture> {
         self.inner.fixture.as_ref()
     }
@@ -3111,6 +3119,24 @@ mod tests {
                 .to_string(),
             "NATIVE_ISOLATED_DHT_SUBSET"
         );
+    }
+
+    #[cfg(not(feature = "isolated-kernel-fixture"))]
+    #[test]
+    fn fixture_authorization_fails_closed_without_the_feature() {
+        let spec = fixture();
+        let facts = Fixture {
+            host_uid: 1000,
+            userns: 11,
+            netns: 12,
+            host_userns: 13,
+            host_netns: 14,
+        };
+        assert!(matches!(
+            NativePermit::authorize_isolated_fixture(spec.clone(), &spec, facts),
+            Err(Error::Invalid("NATIVE_FIXTURE_UNSUPPORTED"))
+        ));
+        assert!(mint(spec.clone(), &spec).unwrap().fixture().is_none());
     }
 
     #[cfg(feature = "isolated-kernel-fixture")]

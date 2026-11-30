@@ -81,7 +81,7 @@ release 是原有优雅 Draining：先前已排队的帧保留 FIFO，禁止再�
 
 接收计数表示通过现有 Label/Hop 校验的 DATA 帧，不是 E2E 解密成功或业务交付；两者与实际 socket 收到的流量分别对照。未通过承载、成员／管理授权、租约或 Hop/Label 验证的包不会新建路径接收指标。
 
-`Node::record_path_probe(path, rtt_us, now)` 只接受本地宿主对已 ACTIVE、真实 READY Path 的确认观测：Some 为应用探测 RTT，None 为宿主确认的探测超时；不接受远端自报 RTT，也不因此授予探测发送权限。RTT 用首样本加 1/8 EWMA，loss 是探测结果比例而非 DATA 缺号；未观测为 None/null。不新增线上探测格式，默认不开启主动探测。Member status 最多展示 64 项并给出总数与上限，完整有界快照由 SDK 获取。
+`Node::record_path_probe(path, rtt_us, now)` 仅在单元测试或 `--features lab` 构建中提供，只接受本地宿主对已 ACTIVE、真实 READY Path 的确认观测：Some 为应用探测 RTT，None 为宿主确认的探测超时；不接受远端自报 RTT，也不因此授予探测发送权限。RTT 用首样本加 1/8 EWMA，loss 是探测结果比例而非 DATA 缺号；未观测为 None/null。不新增线上探测格式，默认不开启主动探测。Member status 最多展示 64 项并给出总数与上限，完整有界快照由 SDK 获取。
 
 ### 4. 测量口径
 

@@ -21,7 +21,7 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 - EndToEnd Session 与 NeighborAuth 分离。双方 READY 确认前不发布可用的 Hop keys；邻接认证不自动授予 DATA、Relay 或管理员权限。
 - Session 原子预留 Counter 区间；AEAD/MAC 成功前不提交 Replay。换密钥走新握手、新 Epoch、新 Path/Label，不原地覆盖旧密钥或重置 Counter。
 - HopAuth 覆盖完整逐跳帧与 network/path/generation/epoch；中继修改 TTL/Label 后重算出站 HopTag，不解密端到端 payload。
-- Cookie 只提供受限可达性证明，不是成员资格。`bind_trusted_lab` 只用于显式 loopback 实验，不能作为公网降级路径：它要求每个监听地址都是回环地址，否则在 `Node::bind_policy` 里以 `TRUSTED_LAB_REQUIRES_LOOPBACK` 拒绝。
+- Cookie 只提供受限可达性证明，不是成员资格。仅在单元测试或启用 `--features lab` 的构建中提供 `bind_trusted_lab`，且只用于显式 loopback 实验，不能作为公网降级路径：它要求每个监听地址都是回环地址，否则在 `Node::bind_policy` 里以 `TRUSTED_LAB_REQUIRES_LOOPBACK` 拒绝。
 
 ## 3. CONTROL 与消息类型
 
@@ -98,7 +98,7 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 
 ## 7. 安全前置条件
 
-- `Node::bind`／`bind_with_limits` 默认 `require_hop_auth = true`，所以默认监听器要求 HopAuth。`bind_trusted_lab` 是唯一关闭它的构造函数，且只接受 loopback 监听与目标，不接受 wildcard、公网或私网地址。
+- `Node::bind`／`bind_with_limits` 默认 `require_hop_auth = true`，所以默认监听器要求 HopAuth。测试专用的 `bind_trusted_lab` 是唯一关闭它的构造函数，且只接受 loopback 监听与目标，不接受 wildcard、公网或私网地址。此编译门禁不改变 `IngressMode::TrustedLab` 的线上编码。
 - 未完成 Noise 身份校验、模式匹配与双方 READY 前，不发布 Hop keys、动态路由、Session 或可用于业务的 Label。
 - Cookie 只证明来源曾可收到挑战，不授予成员资格；资源耗尽时丢弃，不切换到 TrustedLab。
 - 收包顺序为已验证 source tuple、Label/ACL/租约、MAC 与 replay，之后才改 TTL/Label 并重算出站 HopTag。

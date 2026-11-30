@@ -32,12 +32,11 @@ Bee 是一个用 Rust 实现的点对点 Mesh 网络，面向公网部署：成�
 需要 Linux 和 Rust 1.99 或更新版本。从仓库根目录执行：
 
 ```bash
-cargo build -p bee-cli --locked
-target/debug/bee --help
-target/debug/bee direct
+cargo build -p bee-cli --release --locked
+target/release/bee --help
 ```
 
-`direct` 在本机 loopback 上运行，不创建 TUN 接口，也不修改路由。提交前运行完整检查：
+生产构建不包含 loopback 实验或 `fixture`。要在本机验证协议收发，可单独运行 `cargo run -p bee-cli --features lab --locked -- direct`；该场景只使用 loopback，不创建 TUN 接口，也不修改路由。提交前运行完整检查：
 
 ```bash
 bash scripts/check.sh

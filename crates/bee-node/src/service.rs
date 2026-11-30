@@ -3,6 +3,7 @@ pub mod bridge;
 mod connectivity;
 mod control;
 pub mod exposure;
+#[cfg(any(test, feature = "lab"))]
 pub mod fixture;
 mod guest;
 pub(crate) mod host;

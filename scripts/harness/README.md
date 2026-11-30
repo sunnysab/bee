@@ -11,7 +11,7 @@ bash scripts/check.sh
 python3 -B scripts/harness/native-mapping.py --selfcheck
 ```
 
-前者运行默认功能检查，后者检查测试工具的输入、状态和收尾逻辑，不启动任何真实映射实验。只验证协议收发时用 `cargo run -p bee-cli --locked -- direct`，它只使用 loopback，不创建 TUN，也不改路由。
+前者运行默认功能检查，后者检查测试工具的输入、状态和收尾逻辑，不启动任何真实映射实验。只验证协议收发时用 `cargo run -p bee-cli --features lab --locked -- direct`，它只使用 loopback，不创建 TUN，也不改路由。
 
 ## 集成工具
 
@@ -27,7 +27,7 @@ python3 -B scripts/harness/native-mapping.py --selfcheck
 需要 STUN 或真实进程参与的场景使用 Cargo example，成员命令不包含 `nat_*` 和 `tun-forwarding` 子命令。从仓库根目录构建测试程序：
 
 ```bash
-cargo build -p bee-node --locked --example network-fixture
+cargo build -p bee-node --features lab --locked --example network-fixture
 target/debug/examples/network-fixture --help
 ```
 
