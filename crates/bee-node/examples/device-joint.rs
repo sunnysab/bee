@@ -13,16 +13,15 @@
 //! The children receive the *host* (pre-unshare) inodes, which `coordinator` read from its own
 //! inherited anchor descriptors, so every later check can require "current namespace != anchor".
 //!
-//! Exit codes: 0 = passed, 2 = blocked by the real environment (or the feature is off),
-//! 1 = failed. Build and run with `--features isolated-kernel-fixture`; `lib.rs` must expose the
-//! module as `pub mod joint;` (linux cfg) for this example to link.
+//! Exit codes: 0 = passed, 2 = blocked by the real environment, 1 = failed.
+//! Cargo requires `--features isolated-kernel-fixture` to build this example; it runs on Linux.
 //!
 //! Example: `cargo run --example device-joint --features isolated-kernel-fixture -- \
 //!           coordinator 3 4 /run/bee-joint-<nonce> 4`, inside the `unshare` invocation the parent
 //! froze, with descriptors 3 and 4 opened on the *host* `/proc/self/ns/user` and
 //! `/proc/self/ns/net` before entering the new namespaces.
 
-#[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
+#[cfg(target_os = "linux")]
 fn main() {
     // Fixed diagnostics only: never a secret-bearing panic payload.
     std::panic::set_hook(Box::new(|_| eprintln!("DEVICE_JOINT_PANIC")));
@@ -30,11 +29,8 @@ fn main() {
     std::process::exit(bee_node::joint::run(&args));
 }
 
-#[cfg(not(all(target_os = "linux", feature = "isolated-kernel-fixture")))]
+#[cfg(not(target_os = "linux"))]
 fn main() {
-    // A test-only artifact: the default build refuses instead of offering a weaker admission path.
-    println!(
-        r#"{{"status":"UNAVAILABLE","reason":"linux with --features isolated-kernel-fixture is required","executed":false}}"#
-    );
+    println!(r#"{{"status":"UNAVAILABLE","reason":"Linux is required","executed":false}}"#);
     std::process::exit(2);
 }

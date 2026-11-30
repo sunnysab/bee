@@ -20,8 +20,10 @@
 ### 2.1 构建
 
 ```bash
-cargo build -p bee-cli --locked
+cargo build -p bee-cli --release --locked
 ```
+
+发布只使用未启用 `lab`、`fuzzing` 或 `isolated-kernel-fixture` 的构建。`direct` 等 loopback 场景、`all` 和 `fixture` 只供启用 `--features lab` 的测试构建使用；`bench` 和 `*-native` 兼容别名仍随生产二进制发布。成员与宿主配置仍使用 JSON。
 
 `bee` 的默认 feature 集合是 `connectivity`、`connectivity-dht` 与 `connectivity-mapping`，因此 `discovery`、DHT 发现与端口映射都在默认构建里。如果显式裁剪了默认 feature，就要保证装到主机上的二进制与 `discovery`／`join` 使用同一组 feature，否则成员配置里的 `connectivity` 会以 `CONNECTIVITY_DHT_FEATURE_DISABLED` 或 `CONNECTIVITY_MAPPING_FEATURE_DISABLED` 拒绝。
 
@@ -32,7 +34,7 @@ cargo build -p bee-cli --locked
 ```bash
 sudo install -d -o root -g root -m 0700 /root/bee-release
 sudo cp -a scripts packaging /root/bee-release/
-sudo install -o root -g root -m 0755 target/debug/bee /root/bee-release/bee
+sudo install -o root -g root -m 0755 target/release/bee /root/bee-release/bee
 sudo chown -R root:root /root/bee-release/scripts /root/bee-release/packaging
 ```
 
@@ -400,7 +402,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 全部结果。
 
 - 安装不启动、`bee` 包装脚本，以及脚本对来源、权限、已有同名文件冲突的拒绝。
-- 首装按本文 §3 执行：`bee identity-create` 建 Authority 与设备身份，`ticket-issue` 签票，`network-profile` 生成钉住对端公钥的 profile，`join` 写出成员配置，`host-config` 生成宿主配置。身份与票据由本轮临时 Authority 经真实 CLI 签发，不是 `bee fixture`。
+- 首装按本文 §3 执行：`bee identity-create` 建 Authority 与设备身份，`ticket-issue` 签票，`network-profile` 生成钉住对端公钥的 profile，`join` 写出成员配置，`host-config` 生成宿主配置。身份与票据由本轮临时 Authority 经真实 CLI 签发，不是仅测试构建提供的 `bee fixture`。
 - `bee-host@.service` 以 `DevicePolicy=closed` + `DeviceAllow=/dev/net/tun rw` + `CapabilityBoundingSet=cap_net_admin` 运行；`bee.service` 的成员进程 `CapEff=0`、`NoNewPrivs=1`、`Seccomp=2`，且 `/dev/net/tun` 对其不可见。
 - `RuntimeDirectory=/run/bee` 在启动时以 `bee` 及其主组、权限 0700 建立；`/run/bee/member.sock` 为 `0600`，停止后被移除；助手 socket 的属主为 `bee`、权限 0600，存放在 root 管理的目录中；连续失败三次后 `start-limit-hit` 生效。
 - TUN 设备能创建并完成 fd 交接（成员日志出现 `ready` 事件并含 `node_ipv4`/`node_ipv6`）。
@@ -475,8 +477,9 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 
 这两条都只在本机自有的 user／network namespace 里跑真实进程，需要显式参数才执行，不是默认的
 `cargo test` 内容；它们不访问公网、不读真实设备，也不改宿主网络。两者都是测试侧验收手段，不是
-产品的一项能力；需要的工具（`python3`、`unshare`、`ip`、`nsenter`、`nft` 或 `iptables`，以及构建好的
-`bee`）由调用方准备。
+产品的一项能力。两条脚本都使用 `bee fixture` 生成临时材料，需用 `cargo build -p bee-cli --features lab --locked`
+构建独立的测试二进制（不要安装到生产环境）。`python3`、`unshare`、`ip`、`nsenter`、`nft` 或 `iptables`
+由调用方准备。
 
 - **Relay 兜底**：`scripts/relay-fallback-check.py` 起三个真实 `member-daemon` 和真实 TUN，用
   OUTPUT 链精确丢弃两端之间的外层 UDP，依次跑丢弃、放通、再丢弃、再放通四个阶段。中继阶段业务
@@ -518,21 +521,11 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 ## 13. 从干净检出执行的验证命令
 
 ```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo check --workspace --all-targets --all-features --locked
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo clippy -p bee-cli --no-default-features --all-targets --locked -- -D warnings
-cargo check --manifest-path fuzz/Cargo.toml --locked
-for script in scripts/*.sh scripts/harness/*.sh; do bash -n "$script"; done
-cargo test -p bee-core -p bee-path -p bee-wire -p bee-cli --all-features --locked
-cargo test -p bee-node --locked
-cargo test -p bee-node --all-features --locked --test '*'
+bash scripts/check.sh
 bash scripts/uninstall-bee-check.sh
 ```
 
-`bash scripts/uninstall-bee-check.sh` 需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。下面两条隔离验收需要构建好的 `bee`；DHT 那条还需要 `cargo build -p bee-node --locked --example dht-private-lab` 作为 router，并要求本机允许创建自有 user／network namespace。上面的命令就是 `scripts/check.sh` 逐条执行的同一组（顺序也相同，只多了最后一条需要 root 的卸载脚本），本地提交前跑 `bash scripts/check.sh` 即可。
+`bash scripts/uninstall-bee-check.sh` 需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。下面两条隔离验收需要用 `--features lab` 构建的 `bee`；DHT 那条还需要 `cargo build -p bee-node --features lab,connectivity-dht --locked --example dht-private-lab` 作为 router。两条脚本都要求本机允许创建自有 user／network namespace。
 
 `bee-node` 的 **all-features 库**测试不在 `scripts/check.sh` 里：它的 fixture-namespace 用例需要自有的网络命名空间和一个活的公网 testnet，普通检出两者都没有。`.github/workflows/rust.yml` 在隔离的 loopback 命名空间里单独跑这组，并额外跑一条 `--no-default-features` 的编译/clippy 腿。
 
@@ -546,7 +539,10 @@ bash scripts/uninstall-bee-check.sh
 | `for script in scripts/*.sh scripts/harness/*.sh; do bash -n "$script"; done` | 每个 shell 入口都能被 bash 解析 | 脚本的语义；它不执行任何命令 |
 | `cargo test -p bee-core -p bee-path -p bee-wire -p bee-cli --all-features --locked` | 协议与 CLI crate 在全部 feature 下的单元、属性、固定向量与 CLI 回归 | systemd 接线、跨机互通、NAT 行为 |
 | `cargo test -p bee-node --locked` | `bee-node` 在默认 feature 下的库与单元测试，是每个部署共享的那套配置 | 可选连通性后端；命名空间与物理网络用例 |
+| `cargo test -p bee-cli --locked` | 默认 CLI 测试，包括顶层帮助与实验命令拒绝 | 启用 `lab` 后的实验行为 |
+| `cargo test -p bee-node --features lab --locked --test recovery --example network-fixture` | 启用 `lab` 后的恢复与网络 fixture 回归 | 需要自有 namespace 的显式验收 |
 | `cargo test -p bee-node --all-features --locked --test '*'` | `bee-node` 的集成测试在全部 feature 下连通性后端端到端可用 | all-features 库用例（需要命名空间与公网 testnet，CI 单独跑） |
+| `cargo build -p bee-cli --bin bee --release --features connectivity,connectivity-dht,connectivity-mapping --locked`，并执行 `scripts/check.sh` 中的 CLI 检查 | release 产物的顶层帮助不列实验命令，实验入口以 2 退出 | 部署到目标机后的系统环境与 ABI |
 | `bash scripts/uninstall-bee-check.sh` | 卸载脚本在临时根里的删除范围、幂等、拒绝条件与状态保留，成功输出 `PASS_UNINSTALL_KEEPS_STATE` | 安装脚本本身；真实宿主上的单元与账户操作 |
 | `python3 -B scripts/relay-fallback-check.py --binary <bee> --deadline <秒>`、`python3 -B scripts/dht-process-check.py --binary <bee> --router <dht-private-lab> --output <目录> --run` | 自有 user／network namespace 内三个或两个真实 `member-daemon` 的中继回退链与私有 DHT 发现链；两者都要显式参数，不加参数时拒绝而不执行任何实验 | 公网可达、真实 NAT、跨机路径、systemd 承载；DHT 那条用的是仅绑 loopback 的 router fixture，不是生产 DHT 服务器 |
 

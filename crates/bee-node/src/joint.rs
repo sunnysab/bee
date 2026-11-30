@@ -1259,8 +1259,8 @@ fn ticket(root: &Identity, identity: &Identity, network: [u8; 32], wall: u64) ->
 }
 fn packet(family: Family, payload: &[u8]) -> Vec<u8> {
     match family {
-        Family::V4 => crate::experiment::ipv4(payload),
-        Family::V6 => crate::experiment::ipv6(payload),
+        Family::V4 => crate::fixture_packet::ipv4(payload),
+        Family::V6 => crate::fixture_packet::ipv6(payload),
     }
 }
 /// Real polling loop: each round samples one real wall/monotonic pair for every Node.

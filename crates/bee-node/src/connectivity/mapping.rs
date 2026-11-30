@@ -1132,23 +1132,18 @@ impl Node {
     fn port_mapping_scope(&self) -> Result<()> {
         if let Some(permit) = &self.native {
             permit.check()?;
+            #[cfg(feature = "isolated-kernel-fixture")]
             if permit.core().fixture().is_some() {
-                #[cfg(feature = "isolated-kernel-fixture")]
-                {
-                    let mesh = SocketAddrV4::new(std::net::Ipv4Addr::new(11, 0, 0, 1), 47817);
-                    permit.core().mapping_for_mesh(mesh)?;
-                    let mut socket = None;
-                    for candidate in &self.sockets {
-                        if candidate.local_addr()?.is_ipv4() && socket.replace(candidate).is_some()
-                        {
-                            return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"));
-                        }
+                let mesh = SocketAddrV4::new(std::net::Ipv4Addr::new(11, 0, 0, 1), 47817);
+                permit.core().mapping_for_mesh(mesh)?;
+                let mut socket = None;
+                for candidate in &self.sockets {
+                    if candidate.local_addr()?.is_ipv4() && socket.replace(candidate).is_some() {
+                        return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"));
                     }
-                    let socket = socket.ok_or(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))?;
-                    permit.check_mapping_fixture(socket)?;
                 }
-                #[cfg(not(feature = "isolated-kernel-fixture"))]
-                return Err(Error::Invalid("NATIVE_FIXTURE_UNSUPPORTED"));
+                let socket = socket.ok_or(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))?;
+                permit.check_mapping_fixture(socket)?;
             }
         }
         if !self.require_hop_auth {

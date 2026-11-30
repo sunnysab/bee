@@ -92,6 +92,7 @@ impl PathMetrics {
 
     /// `Some(rtt)` is a confirmed application probe; `None` is a timeout and
     /// never fabricates an RTT sample.
+    #[cfg(any(test, feature = "lab"))]
     pub fn observe_probe(&mut self, rtt_us: Option<u32>) {
         self.probe_sent += 1;
         if let Some(sample) = rtt_us {

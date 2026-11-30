@@ -20,9 +20,11 @@
 bash scripts/check.sh
 ```
 
-脚本按顺序执行：`cargo fmt --all -- --check`；默认 feature 与 `--all-features` 的 `cargo check --workspace --all-targets`；`--all-features` 的 Clippy `-D warnings`；`bee-core`／`bee-path`／`bee-wire`／`bee-cli` 的 `--all-features` 测试；`bee-node` 默认 feature 的库测试；`bee-node --all-features` 的集成测试。`Cargo.lock` 固定依赖，首次构建需要下载本地尚无缓存的依赖。它不运行需要自有 user/network namespace、TUN 或真实主机/公网对端的用例——那些要显式调用下表中的脚本。
+脚本检查格式、默认与全 feature 的所有构建目标（含 `clippy -D warnings`）、`bee-cli --no-default-features` 的 Clippy、独立 fuzz workspace 的编译和 shell 入口的语法。它运行默认与全 feature 的 CLI 测试、协议 crate 测试、`bee-node` 默认测试、需要 `lab` 的测试目标和全 feature 集成测试。最后构建默认连通性功能的 release `bee`，确认顶层帮助不列实验命令，且实验入口退出码为 2。`Cargo.lock` 固定依赖，首次构建需要下载本地尚无缓存的依赖。脚本不运行需要自有 user/network namespace、TUN 或真实主机/公网对端的用例。
 
-CI 另行检查[可选功能组合](../.github/workflows/rust.yml)（`connectivity`、`connectivity-dht`、`connectivity-mapping`、`isolated-kernel-fixture` 等组合），并在一份独立的 loopback 网络命名空间里跑全功能测试；两个 job 都只做编译与自检，不执行任何原生网络或公网实验。
+CI 另行检查[可选功能组合](../.github/workflows/rust.yml)（`connectivity`、`connectivity-dht`、`connectivity-mapping`、`isolated-kernel-fixture` 等组合），并在一份独立的 loopback 网络命名空间里跑全功能测试；这些任务不执行需要授权的真实主机或公网实验。
+
+`lab` 不属于默认构建。`single-path-baseline`、`network-fixture`、`native-udp-probe` 示例及 `recovery` 集成测试需要显式启用 `lab`；`dht-private-lab` 还需要 `connectivity-dht`。`device-joint` 单独要求 `isolated-kernel-fixture`，fuzz workspace 则为 `bee-node` 启用 `fuzzing`。
 
 ## 测试分层
 
@@ -37,23 +39,26 @@ CI 另行检查[可选功能组合](../.github/workflows/rust.yml)（`connectivi
 | 模糊测试 | [fuzz/README.md](../fuzz/README.md) | 报文编解码和状态机的定向输入 |
 | 多机验证 | 见[成员连通性](member-connectivity.md#多机直连验证) | 多台真实主机上的路径与业务回显，需要物理网络和对端配合 |
 
-最窄的本地入口（全部只碰 loopback 或临时目录）：
+最窄的本地入口（权限与隔离要求见各脚本）：
 
 ```bash
 cargo build -p bee-cli --locked
-target/debug/bee --help     # 全部子命令与全局选项
-target/debug/bee direct -h  # 单个子命令的帮助
+target/debug/bee --help     # 生产命令与全局选项
 target/debug/bee --version  # 版本、构建期提交和 tracked 改动状态
+
+# 单独构建测试二进制，不要把它当作发布材料。
+cargo build -p bee-cli --features lab --locked
+target/debug/bee direct -h  # 单个实验场景的帮助
 target/debug/bee direct     # 只使用 loopback，不创建 TUN，不改路由
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 python3 -B scripts/dual-host-join.py --run --binary target/debug/bee --output <dir>
 ```
 
-不带参数时只显示顶层帮助。`-h`/`--help` 支持全部已知子命令与场景，帮助先于配置读取、权限检查和 socket 创建；未知子命令带 `--help` 仍以 2 退出。要执行全部本机 loopback 场景，请显式运行 `bee all`；这些场景只验证本机 loopback，不测试 NAT 穿越或 TUN。
+不带参数时只显示顶层帮助。`-h`/`--help` 支持当前构建的子命令与场景，帮助先于配置读取、权限检查和 socket 创建；未知子命令带 `--help` 仍以 2 退出。`--features lab` 才编入 `direct` 等实验场景、`all` 和 `fixture`；上面的隔离脚本使用 `fixture` 生成测试材料。要执行全部本机 loopback 场景，运行 `cargo run -p bee-cli --features lab --locked -- all`；这些场景不测试 NAT 穿越或 TUN。
 
 有网络参与的脚本都要显式 `--run`／`--execute`，否则只报错退出；它们自建 user/network namespace，不修改宿主路由。宿主 TUN 入口另需 `/dev/net/tun` 与 `CAP_NET_ADMIN`，并以 root 启动。
 
-`--json` 只用于 `bee --json <scenario>` 或 `bee --json all`，必须放在场景名称前。可以用 `bee direct --help` 查看单个场景的帮助；`--json` 不接受运维命令，也不能和顶层 `--help` 或 `--version` 组合。运维命令自己的 JSON 输出不受影响。
+`lab` 构建的全局 `--json` 只用于 `bee --json <scenario>` 或 `bee --json all`，必须放在场景名称前，不能和顶层 `--help` 或 `--version` 组合。生产命令 `bee stats --json` 和 `bee bench --json` 的子命令选项不受影响，见各自的 `--help`。
 
 `--version` 和 `--json` 场景结果共用 `build.rs` 在编译期写入的标识：包版本、`rustc --version` 输出、提交号以及 tracked 文件是否有改动。运行时不再执行 `git`，所以换工作目录、清空 `PATH` 或有源码无 `.git` 都不影响这一行；构建时取不到的字段为空，`--version` 会写明没有可识别的构建期 Git 来源，场景 JSON 中的 `commit`/`source_dirty` 相应为 `null`。dirty 状态只记录“有无 tracked 改动”，不记录文件名或内容哈希。
 

@@ -1,6 +1,9 @@
 //! One-shot CLI responses must be written before process exit.
 //! Help and version answer from arguments and build-time constants alone.
 #![cfg(target_os = "linux")]
+#[cfg(feature = "lab")]
+mod common;
+
 use std::{fs, path::Path, process::Command};
 
 fn run_in(directory: &Path, args: &[&str]) -> std::process::Output {
@@ -76,8 +79,11 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
         "ticket-issue",
         "member-rejoin",
         "member-rejoin-issue",
+        #[cfg(feature = "lab")]
         "fixture",
+        #[cfg(feature = "lab")]
         "all",
+        #[cfg(feature = "lab")]
         "direct",
     ] {
         for flag in ["-h", "--help"] {
@@ -128,6 +134,71 @@ fn no_arguments_print_top_level_help() {
     assert_eq!(output.stdout, run(&["--help"]).stdout);
 }
 
+#[cfg(not(feature = "lab"))]
+#[test]
+fn production_help_and_dispatch_exclude_lab_commands() {
+    let run = |args: &[&str]| run_in(Path::new("/"), args);
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(!help.contains("--json"));
+    for name in [
+        "fixture",
+        "all",
+        "direct",
+        "relay",
+        "multihop",
+        "dualstack",
+        "rekey",
+        "failover",
+        "faults",
+        "hopauth",
+        "hop_rekey",
+    ] {
+        assert!(!help.contains(name), "{name}");
+        for args in [&[name][..], &[name, "--help"]] {
+            let output = run(args);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+        }
+    }
+    for args in [
+        &["--json", "direct"][..],
+        &["--json", "--help"],
+        &["fixture", "/nonexistent/bee/fixture", "2"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    for (name, option) in [
+        ("stats", "--json"),
+        ("bench", "--json"),
+        ("ticket-issue", "--relay"),
+    ] {
+        let output = run(&[name, "--help"]);
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        assert!(String::from_utf8(output.stdout).unwrap().contains(option));
+    }
+}
+
+#[cfg(feature = "lab")]
+#[test]
+fn fixture_command_creates_local_test_identities() {
+    let directory = common::OwnedDir::new("bee-cli");
+    let fixture = directory.path().join("fixture");
+    let output = run_in(
+        directory.path(),
+        &["fixture", fixture.to_str().unwrap(), "2"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let public: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.join("public.json")).unwrap()).unwrap();
+    assert_eq!(public["members"].as_array().unwrap().len(), 2);
+    assert_eq!(public["authority_private_exported"], false);
+}
+
+#[cfg(feature = "lab")]
 #[test]
 fn json_prefix_requires_a_loopback_scenario() {
     let run = |args: &[&str]| run_in(Path::new("/"), args);
@@ -151,6 +222,7 @@ fn json_prefix_requires_a_loopback_scenario() {
     assert!(!String::from_utf8(help.stdout).unwrap().contains("--json"));
 }
 
+#[cfg(feature = "lab")]
 #[test]
 fn explicit_loopback_scenarios_still_report_json() {
     for (command, expected) in [
@@ -176,6 +248,7 @@ fn explicit_loopback_scenarios_still_report_json() {
 ///
 /// 开了逐跳认证的场景报 `direct`（生产默认策略的名字），关掉它的可信实验报
 /// `trusted_lab`；两者不能写成同一个值。
+#[cfg(feature = "lab")]
 #[test]
 fn experiment_json_reports_the_policy_each_scenario_actually_used() {
     let output = run_in(Path::new("/"), &["--json", "all"]);
@@ -214,6 +287,7 @@ fn unknown_arguments_still_fail() {
         &["--json", "no-such-subcommand"],
         &["no-such-subcommand", "--help"],
         &["--version", "extra"],
+        #[cfg(feature = "lab")]
         &["direct", "extra"],
     ] {
         let output = run_in(Path::new("/"), args);

@@ -1,5 +1,8 @@
+#[cfg(feature = "lab")]
 use bee_node::experiment::{SCENARIOS, run};
+#[cfg(feature = "lab")]
 use serde_json::json;
+#[cfg(feature = "lab")]
 use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -76,15 +79,14 @@ const COMMANDS: &[CommandHelp] = &[
     ),
     (
         "stats",
-        "bee stats [--json] [--socket <path>]",
-        "Print process-lifetime counters; --json emits one bee.stats.v1 document; \
+        "bee stats [options]",
+        "Print process-lifetime counters; \
 exit 0 ok, 1 local failure, 3 rejected, 4 unknown, 5 without statistics",
     ),
     (
         "bench",
-        "bee bench [--channel udp4|udp6|tcp4|tcp6] [--json] [--socket <path>] \
-<NodeID|IPv4|IPv6>",
-        "Measure one permitted member over the paths this member installed; \
+        "bee bench [options] <NodeID|IPv4|IPv6>",
+        "Measure throughput to one permitted member over active paths; \
 exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete",
     ),
     (
@@ -114,8 +116,7 @@ exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete
     ),
     (
         "ticket-issue",
-        "bee ticket-issue <config> | bee ticket-issue --authority FILE --network HEX \
---subject HEX --out FILE [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]",
+        "bee ticket-issue <config> | bee ticket-issue [options]",
         "Issue a membership ticket for a device's public key",
     ),
     (
@@ -142,11 +143,13 @@ exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete
         "bee member-rejoin-issue <config>",
         "Authorize a managed member's rejoin request",
     ),
+    #[cfg(all(target_os = "linux", feature = "lab"))]
     (
         "fixture",
         "bee fixture <directory> <count>",
         "Create fresh local test identities (2 to 4 nodes)",
     ),
+    #[cfg(feature = "lab")]
     ("all", "bee [--json] all", "Run all loopback scenarios"),
 ];
 
@@ -154,9 +157,11 @@ const GLOBAL_OPTIONS: &str = "Options:
   -h, --help             Show help for this command or subcommand
   --version              Show build version and source identity
 ";
+#[cfg(feature = "lab")]
 const EXPERIMENT_OPTION: &str =
     "  --json                 Print machine-readable loopback results\n";
 
+#[cfg(feature = "lab")]
 fn is_scenario(name: &str) -> bool {
     name == "all" || SCENARIOS.contains(&name)
 }
@@ -169,16 +174,21 @@ fn help_text() -> String {
         text.push_str(usage);
         text.push('\n');
     }
+    #[cfg(feature = "lab")]
     text.push_str("  bee [--json] <scenario>\n");
     text.push_str("  bee --help\n  bee --version\n\nCommands:\n");
     for (name, _, summary) in COMMANDS {
         text.push_str(&format!("  {name:<22}{summary}\n"));
     }
-    text.push_str(&format!(
-        "\n{GLOBAL_OPTIONS}{EXPERIMENT_OPTION}\nScenarios:\n"
-    ));
-    for scenario in SCENARIOS {
-        text.push_str(&format!("  {scenario}\n"));
+    text.push('\n');
+    text.push_str(GLOBAL_OPTIONS);
+    #[cfg(feature = "lab")]
+    {
+        text.push_str(EXPERIMENT_OPTION);
+        text.push_str("\nScenarios:\n");
+        for scenario in SCENARIOS {
+            text.push_str(&format!("  {scenario}\n"));
+        }
     }
     text.push_str("\nConfiguration and operating instructions: docs/operations.md\n");
     text
@@ -227,7 +237,8 @@ fn help_subject(args: &[String]) -> Option<&str> {
         let arg = args[index].as_str();
         index += 1;
         match arg {
-            "-h" | "--help" | "--json" => {}
+            "-h" | "--help" => {}
+            "--json" if bench_requested(args) => {}
             "--socket" | "--channel" | "--policy" => index += 1,
             _ => return Some(arg),
         }
@@ -242,20 +253,31 @@ fn command_help(name: &str) -> Option<String> {
         if let Some(help) = platform_help(name) {
             return Some(help);
         }
-        let options = if is_scenario(name) {
-            EXPERIMENT_OPTION
-        } else {
-            ""
+        let (usage, options) = match name {
+            "stats" => (
+                "bee stats [--json] [--socket <path>]",
+                "  --json                 Emit one bee.stats.v1 document\n",
+            ),
+            "ticket-issue" => (
+                "bee ticket-issue <config> | bee ticket-issue --authority FILE --network HEX \
+--subject HEX --out FILE [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]",
+                "",
+            ),
+            #[cfg(feature = "lab")]
+            "all" => (*usage, EXPERIMENT_OPTION),
+            _ => (*usage, ""),
         };
         return Some(format!(
             "Bee Mesh\n\nUsage:\n  {usage}\n\n{summary}.\n\n{GLOBAL_OPTIONS}{options}"
         ));
     }
-    SCENARIOS.contains(&name).then(|| {
-        format!(
+    #[cfg(feature = "lab")]
+    if SCENARIOS.contains(&name) {
+        return Some(format!(
             "Bee Mesh\n\nUsage:\n  bee [--json] {name}\n\nRun the {name} loopback scenario.\n\n{GLOBAL_OPTIONS}{EXPERIMENT_OPTION}"
-        )
-    })
+        ));
+    }
+    None
 }
 
 /// 平台专用子命令的帮助：目前只有 Linux 上的 `bench`。
@@ -289,6 +311,7 @@ fn build_dirty() -> Option<bool> {
 /// 场景用 `Node::bind` 时逐跳认证开着（`HOP_AUTH`），用 `Node::bind_trusted_lab` 时它关着
 /// （`TRUSTED_LAB`）。这两个姿势不能都写成 `direct`：那是没有策略文件的成员入口的名字，
 /// 与一个关闭了逐跳认证的本地实验不是一回事。
+#[cfg(feature = "lab")]
 fn transport_policy(evidence: &serde_json::Value) -> &'static str {
     match evidence.get("mode").and_then(serde_json::Value::as_str) {
         Some("HOP_AUTH") => "direct",
@@ -321,6 +344,7 @@ fn version_line() -> String {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(feature = "lab")]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     output
@@ -345,6 +369,7 @@ fn bench_requested(_args: &[String]) -> bool {
 /// A run without a policy file uses the production `DirectPolicy`: any unicast target the
 /// operator configured, with the shared rate ceilings and no address allowlist. A run with one
 /// uses that verified policy file instead and therefore never widens what it declares.
+#[cfg(target_os = "linux")]
 struct RunEntry<'a> {
     config: &'a str,
     policy: Option<&'a str>,
@@ -358,6 +383,7 @@ struct RunEntry<'a> {
 /// documented one. The production names (`member`, `member-daemon`, `member-host`, `guest`)
 /// deliberately accept only the option form: a truncated unit file with a stray second word must
 /// fail as bad arguments instead of silently loading that word as a policy document.
+#[cfg(target_os = "linux")]
 fn run_entry(args: &[String], positional_policy: bool) -> Option<RunEntry<'_>> {
     let (config, policy) = match args {
         [config] if !config.starts_with("--") => (config, None),
@@ -376,16 +402,21 @@ fn run_entry(args: &[String], positional_policy: bool) -> Option<RunEntry<'_>> {
 }
 
 fn main() -> std::process::ExitCode {
-    let mut args: Vec<_> = std::env::args().skip(1).collect();
-    // `bench` 自己解析 `--json`，前置写法原样交给它；场景才在这里去掉前缀。
-    let structured = args.first().is_some_and(|arg| arg == "--json") && !bench_requested(&args);
-    if structured {
-        if !args.get(1).is_some_and(|name| is_scenario(name)) {
-            eprintln!("--json requires a loopback scenario or all");
-            return std::process::ExitCode::from(2);
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "lab")]
+    let (args, structured) = {
+        let mut args = args;
+        // `bench` 自己解析 `--json`，前置写法原样交给它；场景才在这里去掉前缀。
+        let structured = args.first().is_some_and(|arg| arg == "--json") && !bench_requested(&args);
+        if structured {
+            if !args.get(1).is_some_and(|name| is_scenario(name)) {
+                eprintln!("--json requires a loopback scenario or all");
+                return std::process::ExitCode::from(2);
+            }
+            args.remove(0);
         }
-        args.remove(0);
-    }
+        (args, structured)
+    };
     // 帮助与版本先于读取配置、检查 root、建 socket 和输出实验结果。
     match early_request(&args) {
         Some(Early::Version) => {
@@ -708,7 +739,7 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "lab"))]
     if let [mode, directory, count] = args.as_slice()
         && mode == "fixture"
     {
@@ -798,13 +829,18 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    let name = match args.as_slice() {
-        [name] if is_scenario(name) => name.as_str(),
-        _ => {
-            eprint!("{}", help_text());
-            return std::process::ExitCode::from(2);
-        }
-    };
+    #[cfg(feature = "lab")]
+    if let [name] = args.as_slice()
+        && is_scenario(name)
+    {
+        return run_scenarios(name, structured);
+    }
+    eprint!("{}", help_text());
+    std::process::ExitCode::from(2)
+}
+
+#[cfg(feature = "lab")]
+fn run_scenarios(name: &str, structured: bool) -> std::process::ExitCode {
     let scenarios: Vec<_> = if name == "all" {
         SCENARIOS.to_vec()
     } else {

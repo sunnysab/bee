@@ -18,7 +18,7 @@ libfuzzer-sys = "0.4.13"
 bee-wire = { path = "../crates/bee-wire" }
 bee-core = { path = "../crates/bee-core" }
 bee-path = { path = "../crates/bee-path" }
-bee-node = { path = "../crates/bee-node", features = ["connectivity-dht"] }
+bee-node = { path = "../crates/bee-node", features = ["connectivity-dht", "fuzzing"] }
 mainline = { path = "../vendor/mainline", default-features = false, features = ["async"] }
 portmapper = { path = "../vendor/portmapper" }
 igd-next = { path = "../vendor/igd-next", default-features = false, features = ["aio_tokio"] }

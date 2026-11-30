@@ -148,16 +148,17 @@ MTU 保持 1280。IPv4 仅接受无选项、未分片的基础头；IPv6 仅接�
 
 ```bash
 set -euo pipefail
-cargo build -p bee-cli --locked
+cargo build -p bee-cli --features lab --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 ```
 
-脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例，还包括 stdout 无读端时 daemon 不退出、仍能应答 `status` 并正常 `stop`。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不修改宿主网络，也不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与主机策略文件的退役时机尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
+脚本使用 `lab` 构建中的 `bee fixture` 创建全新测试身份，并创建自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例，还包括 stdout 无读端时 daemon 不退出、仍能应答 `status` 并正常 `stop`。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不修改宿主网络，也不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与主机策略文件的退役时机尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
 
 宿主 TUN 入口另有自有命名空间检查，只在该脚本创建并回收的 mount/pid/net namespace 内配置 veth、地址和 TUN，不修改宿主路由或防火墙。`--run` 需要 root 以及 `unshare`、`nsenter`、`setpriv`、`mount`、`ip`、`ping`；`--self-test` 只用 mock 和临时目录，不需要 root。
 
 ```bash
 set -euo pipefail
+cargo build -p bee-cli --features lab --locked
 python3 -B scripts/member-host-check.py --self-test
 sudo python3 -B scripts/member-host-check.py --run \
   --binary target/debug/bee --binary-sha256 "$(sha256sum target/debug/bee | cut -d' ' -f1)"

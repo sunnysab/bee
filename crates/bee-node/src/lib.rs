@@ -46,7 +46,14 @@ mod device_fault_tests;
 mod egress_tests;
 #[cfg(target_os = "linux")]
 pub mod enrollment;
+#[cfg(any(test, feature = "lab"))]
 pub mod experiment;
+#[cfg(any(
+    test,
+    feature = "lab",
+    all(target_os = "linux", feature = "isolated-kernel-fixture")
+))]
+mod fixture_packet;
 #[cfg(test)]
 mod fragment_tests;
 #[cfg(target_os = "linux")]
@@ -604,6 +611,7 @@ pub struct Node {
 }
 impl Node {
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
+    #[cfg(any(test, feature = "lab"))]
     pub fn require_tcp(&mut self) {
         self.tcp_only = true;
     }
@@ -616,6 +624,7 @@ impl Node {
     /// Every address must be loopback: a Node that skips HopAuth has no authenticated ingress,
     /// so it may never be reachable from off-host. The gate is enforced here, at the one place
     /// that can turn the mode on, instead of being re-derived by each caller.
+    #[cfg(any(test, feature = "lab"))]
     pub fn bind_trusted_lab(
         identity: Identity,
         trust: Trust,
@@ -695,6 +704,11 @@ impl Node {
         if addresses.is_empty() || addresses.len() > MAX_BIND_ADDRESSES {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
+        #[cfg(not(any(test, feature = "lab")))]
+        assert!(
+            require_hop_auth,
+            "trusted ingress is only available in lab builds"
+        );
         // Trusted mode is loopback-only for the same reason it exists: without HopAuth there is
         // no authenticated ingress, so a non-loopback listener would be reachable unauthenticated.
         if !require_hop_auth && addresses.iter().any(|address| !address.ip().is_loopback()) {
@@ -2044,6 +2058,11 @@ impl Node {
         )
     }
     // Unattributed lab fault injection; normal DATA uses transmit_data or send_packet.
+    #[cfg(any(
+        test,
+        feature = "lab",
+        all(target_os = "linux", feature = "isolated-kernel-fixture")
+    ))]
     fn transmit_bytes(
         &mut self,
         next: NodeId,
@@ -2756,11 +2775,12 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
-        self.install_with_budget(hops, lease, 1200, wall, now)
+        self.install_budgeted(hops, lease, 1200, wall, now)
     }
 
     /// Effective PMTU of one explicitly configured, actual socket/remote transport.
     /// Unknown and rebound tuples remain at the conservative 1200-byte default.
+    #[cfg(any(test, feature = "lab"))]
     pub fn set_transport_mtu(
         &mut self,
         peer: NodeId,
@@ -2893,7 +2913,20 @@ impl Node {
         Ok(())
     }
 
+    /// Install an explicit frame budget in a controlled lab topology.
+    #[cfg(any(test, feature = "lab"))]
     pub fn install_with_budget(
+        &mut self,
+        hops: Vec<NodeId>,
+        lease: u16,
+        frame_budget: u16,
+        wall: u64,
+        now: u64,
+    ) -> Result<PathId> {
+        self.install_budgeted(hops, lease, frame_budget, wall, now)
+    }
+
+    fn install_budgeted(
         &mut self,
         hops: Vec<NodeId>,
         lease: u16,
@@ -3524,6 +3557,7 @@ impl Node {
         }
     }
 
+    #[cfg(any(test, feature = "lab"))]
     pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
         if let Some(e) = self.enrollment.as_mut()
@@ -5914,6 +5948,7 @@ impl Node {
     }
 
     /// Record a host-confirmed application probe, never an unauthenticated peer claim.
+    #[cfg(any(test, feature = "lab"))]
     pub fn record_path_probe(&mut self, path: PathId, rtt_us: Option<u32>, now: u64) -> Result<()> {
         self.native_operation(|node| {
             let route = node

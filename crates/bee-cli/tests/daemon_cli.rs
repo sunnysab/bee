@@ -1,5 +1,8 @@
 //! Process-level refusal checks need no host network or existing credentials.
 #![cfg(target_os = "linux")]
+mod common;
+
+use bee_core::identity::{Identity, network_id};
 use serde_json::json;
 use std::{
     ffi::OsStr,
@@ -320,23 +323,20 @@ fn an_invalid_policy_file_fails_while_loading_it() {
     let missing = directory.join("absent-policy.json");
 
     // 一份真实成员配置，让 `member` 走到读取策略这一步而不是先死在配置上。
-    let fixture = directory.join("fixture");
-    let created = Command::new(env!("CARGO_BIN_EXE_bee"))
-        .arg("fixture")
-        .arg(&fixture)
-        .arg("2")
-        .output()
-        .unwrap();
-    assert!(created.status.success(), "{created:?}");
-    let public: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.join("public.json")).unwrap()).unwrap();
+    let authority = Identity::generate().unwrap();
+    let network = network_id(&authority.public());
+    let identity_path = directory.join("member.id");
+    let identity = bee_node::identity::create(&identity_path).unwrap();
+    let ticket_path = directory.join("member.ticket");
+    let ticket = common::onboarding::ticket(&authority, network, identity.public(), false);
+    common::write(&ticket_path, &ticket);
     let member = directory.join("member.json");
     fs::write(
         &member,
         json!({
-            "identity_file": fixture.join("node0.id"),
-            "ticket_file": fixture.join("node0.ticket"),
-            "roots": public["roots"],
+            "identity_file": identity_path,
+            "ticket_file": ticket_path,
+            "roots": [common::hex(&authority.public())],
             "state_dir": directory.join("state"),
             "bind": ["127.0.0.1:47817"],
             "bootstraps": [],
