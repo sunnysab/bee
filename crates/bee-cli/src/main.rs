@@ -13,6 +13,8 @@ mod bench_cli;
 #[cfg(target_os = "linux")]
 mod inspect;
 #[cfg(target_os = "linux")]
+mod mgmt_cli;
+#[cfg(target_os = "linux")]
 mod onboarding;
 #[cfg(target_os = "linux")]
 mod provision;
@@ -21,6 +23,30 @@ mod provision;
 type CommandHelp = (&'static str, &'static str, &'static str);
 
 const COMMANDS: &[CommandHelp] = &[
+    #[cfg(target_os = "linux")]
+    (
+        "node",
+        "bee node status [--socket PATH] [--json]",
+        "Show local node status via management RPC",
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "mgmt",
+        "bee mgmt head | op-status <id> [--socket PATH] [--json]",
+        "Inspect the local governance head or an operation",
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "network",
+        "bee network status [--socket PATH] [--json]",
+        "Show local network status",
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "acl",
+        "bee acl evaluate <subject> <resource> [--socket PATH] [--json]",
+        "Evaluate a local governance ACL decision",
+    ),
     (
         "init",
         "bee init <profile> <state-dir>",
@@ -238,7 +264,7 @@ fn help_subject(args: &[String]) -> Option<&str> {
         index += 1;
         match arg {
             "-h" | "--help" => {}
-            "--json" if bench_requested(args) => {}
+            "--json" if bench_requested(args) || management_requested(args) => {}
             "--socket" | "--channel" | "--policy" => index += 1,
             _ => return Some(arg),
         }
@@ -364,6 +390,16 @@ fn bench_requested(_args: &[String]) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn management_requested(args: &[String]) -> bool {
+    mgmt_cli::requested(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn management_requested(_args: &[String]) -> bool {
+    false
+}
+
 /// One local run entry: the configuration path plus the optional host policy file.
 ///
 /// A run without a policy file uses the production `DirectPolicy`: any unicast target the
@@ -407,7 +443,9 @@ fn main() -> std::process::ExitCode {
     let (args, structured) = {
         let mut args = args;
         // `bench` 自己解析 `--json`，前置写法原样交给它；场景才在这里去掉前缀。
-        let structured = args.first().is_some_and(|arg| arg == "--json") && !bench_requested(&args);
+        let structured = args.first().is_some_and(|arg| arg == "--json")
+            && !bench_requested(&args)
+            && !management_requested(&args);
         if structured {
             if !args.get(1).is_some_and(|name| is_scenario(name)) {
                 eprintln!("--json requires a loopback scenario or all");
@@ -432,6 +470,10 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
         None => {}
+    }
+    #[cfg(target_os = "linux")]
+    if mgmt_cli::requested(&args) {
+        return mgmt_cli::run(&args);
     }
     #[cfg(target_os = "linux")]
     if matches!(

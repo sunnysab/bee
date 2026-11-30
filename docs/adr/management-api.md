@@ -1,8 +1,8 @@
 # 管理 API：认证、结构化操作与运行时重配置
 
-**Status: Proposed; Phase 1 partially implemented (read-only `node.status` on `member.sock` only).**
+**Status: Proposed; Phase 1 partially implemented (selected read-only RPCs and CLI commands).**
 
-当前实现仅接受本地同 UID 控制 socket 上的 `node.status` JSON-RPC 请求；其他 RPC 方法返回 `UNSUPPORTED`。此入口沿用现有 socket 权限，不提供独立 principal 认证、RBAC 或管理员隔离。独立 `admin.sock`、请求 journal、签名治理操作、热重载、等待提交和 typed CLI 均未实现；不能将此有限入口视为 Phase 1 验收完成。
+当前实现仅支持本地同 UID 控制 socket 上的 `node.status`、`connectivity.status`、`management.head`、`management.op_status`、`members.get` 和 `acl.evaluate` JSON-RPC 请求；其他 RPC 方法返回 `UNSUPPORTED`。CLI 支持 `node status`、`network status`、`mgmt head`、`mgmt op-status` 和 `acl evaluate`。此入口沿用现有 socket 权限，不提供独立 principal 认证、RBAC 或管理员隔离。独立 `admin.sock`、请求 journal、签名治理操作、热重载、等待提交和其余 typed CLI 均未实现；不能将此有限入口视为 Phase 1 验收完成。
 
 ## 背景与范围
 

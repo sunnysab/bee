@@ -1,4 +1,4 @@
-//! Minimal read-only management RPC on the existing local control boundary.
+//! Read-only management RPC on the existing local control boundary.
 //!
 //! This does not provide the separate principal authentication or authorization described in
 //! the management API design. No mutating method is exposed here.
@@ -67,6 +67,137 @@ pub(super) fn dispatch(bytes: &[u8], node: &mut Node, now: u64) -> Option<Value>
                 "connectivity_summary": super::connectivity::status(node, now),
             })
         }
+        "connectivity.status" => {
+            if !request
+                .params
+                .as_object()
+                .expect("checked object")
+                .is_empty()
+            {
+                return Some(error(id, "INVALID_ARGUMENT", "Invalid parameters"));
+            }
+            super::connectivity::status(node, now)
+        }
+        "management.head" | "management.op_status" => {
+            let Some(state) = node
+                .management_state()
+                .filter(|state| !state.is_unavailable())
+            else {
+                return Some(error(
+                    id,
+                    "MANAGEMENT_UNAVAILABLE",
+                    "Management unavailable",
+                ));
+            };
+            if !node.management_ready() {
+                return Some(error(
+                    id,
+                    "MANAGEMENT_UNAVAILABLE",
+                    "Management unavailable",
+                ));
+            }
+            let (seq, commit_id) = state.head();
+            let head = json!({
+                "network": hex(&state.network()),
+                "epoch": state.epoch().to_string(),
+                "seq": seq.to_string(),
+                "commit_id": hex(&commit_id),
+                "digest": match state.digest() {
+                    Ok(digest) => hex(&digest),
+                    Err(_) => return Some(error(id, "INTERNAL", "Management digest unavailable")),
+                },
+                "ready": true,
+            });
+            if request.method == "management.head" {
+                if !request
+                    .params
+                    .as_object()
+                    .expect("checked object")
+                    .is_empty()
+                {
+                    return Some(error(id, "INVALID_ARGUMENT", "Invalid parameters"));
+                }
+                head
+            } else {
+                let params = request.params.as_object().expect("checked object");
+                let op_id = params
+                    .get("op_id")
+                    .and_then(Value::as_str)
+                    .and_then(|value| super::runtime::decode::<32>(value).ok());
+                let Some(op_id) = op_id.filter(|_| params.len() == 1) else {
+                    return Some(error(id, "INVALID_ARGUMENT", "Invalid parameters"));
+                };
+                let sequence = state.op_sequence(&op_id);
+                let commit = sequence.and_then(|seq| {
+                    state.commit_id(seq).map(
+                        |commit_id| json!({"seq": seq.to_string(), "commit_id": hex(&commit_id)}),
+                    )
+                });
+                json!({"op_id": hex(&op_id), "state": if sequence.is_some() { "committed" } else { "unknown" }, "commit": commit,
+                    "materialized": sequence.is_some() && node.management_ready(),
+                    "business_materialized": sequence.is_some() && node.managed_business_ready(), "head": head})
+            }
+        }
+        "members.get" | "acl.evaluate" => {
+            let Some(state) = node
+                .management_state()
+                .filter(|state| !state.is_unavailable())
+            else {
+                return Some(error(
+                    id,
+                    "MANAGEMENT_UNAVAILABLE",
+                    "Management unavailable",
+                ));
+            };
+            if !node.management_ready() {
+                return Some(error(
+                    id,
+                    "MANAGEMENT_UNAVAILABLE",
+                    "Management unavailable",
+                ));
+            }
+            let at = match super::runtime::wall() {
+                Ok(at) => at,
+                Err(_) => return Some(error(id, "INTERNAL", "Clock unavailable")),
+            };
+            let (seq, commit_id) = state.head();
+            let head = json!({"seq":seq.to_string(),"commit_id":hex(&commit_id)});
+            let params = request.params.as_object().expect("checked object");
+            if request.method == "members.get" {
+                let member_id = params
+                    .get("node")
+                    .and_then(Value::as_str)
+                    .and_then(|value| super::runtime::decode::<32>(value).ok());
+                let Some(member_id) = member_id.filter(|_| params.len() == 1) else {
+                    return Some(error(id, "INVALID_ARGUMENT", "Invalid parameters"));
+                };
+                let Some(member) = state.member(&member_id, at) else {
+                    return Some(error(id, "NOT_FOUND", "Member not found"));
+                };
+                json!({"head":head,"member":{"node":hex(&member.node),"expires":member.expires.to_string(),"relay":member.relay,"data":member.data,"op":hex(&member.op)}})
+            } else {
+                let subject = params
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .and_then(|value| super::runtime::decode::<32>(value).ok());
+                let resource = params
+                    .get("resource")
+                    .and_then(Value::as_str)
+                    .and_then(|value| super::runtime::decode::<16>(value).ok());
+                let (Some(subject), Some(resource)) = (subject, resource) else {
+                    return Some(error(id, "INVALID_ARGUMENT", "Invalid parameters"));
+                };
+                if params.len() != 2 {
+                    return Some(error(id, "INVALID_ARGUMENT", "Invalid parameters"));
+                }
+                let verdict = match state.acl(&subject, &resource, at) {
+                    bee_core::management::Access::Allow => "allow",
+                    bee_core::management::Access::Deny => "deny",
+                    bee_core::management::Access::Absent => "absent",
+                };
+                json!({"head":head,"verdict":verdict})
+            }
+        }
         _ => return Some(error(id, "UNSUPPORTED", "Method not implemented")),
     };
     Some(json!({"v": 1, "id": id, "result": result}))
@@ -95,6 +226,59 @@ mod tests {
             let response = dispatch(&serde_json::to_vec(&request).unwrap(), node, 0).unwrap();
             assert_eq!(response["error"]["code"], "UNSUPPORTED");
         }
+    }
+
+    #[test]
+    fn management_head_and_unknown_operation_reflect_real_state() {
+        let limits = crate::Limits {
+            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+            ..Default::default()
+        };
+        let mut lab = crate::autonomy::tests::Lab::with_limits(1, true, limits);
+        let root = bee_core::identity::Identity::generate().unwrap();
+        let node = &mut lab.nodes[0];
+        node.enable_management(
+            crate::management::Config {
+                state_file: lab.dir.join("rpc-management.state"),
+                governance_public: root.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            None,
+            1000,
+            0,
+        )
+        .unwrap();
+        assert!(node.management_ready());
+        let head = dispatch(
+            br#"{"v":1,"id":"head","method":"management.head","params":{}}"#,
+            node,
+            0,
+        )
+        .unwrap();
+        assert_eq!(head["result"]["seq"], "0");
+        assert_eq!(
+            head["result"]["digest"],
+            hex(&node.management_state().unwrap().digest().unwrap())
+        );
+        let op_id = "01".repeat(32);
+        let request =
+            json!({"v":1,"id":"op","method":"management.op_status","params":{"op_id":op_id}});
+        let status = dispatch(&serde_json::to_vec(&request).unwrap(), node, 0).unwrap();
+        assert_eq!(status["result"]["state"], "unknown");
+        assert_eq!(status["result"]["materialized"], false);
+        assert_eq!(status["result"]["commit"], Value::Null);
+        let request = json!({"v":1,"id":"acl","method":"acl.evaluate","params":{"subject":"01".repeat(32),"resource":"02".repeat(16)}});
+        let acl = dispatch(&serde_json::to_vec(&request).unwrap(), node, 0).unwrap();
+        assert_eq!(acl["result"]["verdict"], "absent");
+        let request =
+            json!({"v":1,"id":"member","method":"members.get","params":{"node":"01".repeat(32)}});
+        let member = dispatch(&serde_json::to_vec(&request).unwrap(), node, 0).unwrap();
+        assert_eq!(member["error"]["code"], "NOT_FOUND");
+        crate::runtime::handle()
+            .block_on(node.shutdown_management())
+            .unwrap();
     }
 
     #[test]

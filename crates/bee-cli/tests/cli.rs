@@ -141,7 +141,8 @@ fn production_help_and_dispatch_exclude_lab_commands() {
     let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let help = String::from_utf8(help.stdout).unwrap();
-    assert!(!help.contains("--json"));
+    assert!(!help.contains("machine-readable loopback results"));
+    assert!(help.contains("bee node status"));
     for name in [
         "fixture",
         "all",
