@@ -329,6 +329,13 @@ struct CandidateParams {
     cursor: Option<String>,
     limit: Option<u8>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantStatusParams {
+    resource: Hex<16>,
+    cursor: Option<String>,
+    limit: Option<u8>,
+}
 
 fn typed<T: de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| BAD)
@@ -1158,6 +1165,7 @@ impl Dispatcher {
             "services.list" | "services.candidates" => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
+            "guest.grant_status" => self.grant_status(params, admin.ok_or(DENIED)?, context),
             "management.commits"
             | "members.list"
             | "acl.rules"
@@ -1213,6 +1221,68 @@ impl Dispatcher {
             binding.update(digest(item));
         }
         let binding = binding.finalize();
+        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
+        let more = start.saturating_add(limit) < items.len();
+        self.page(Page {
+            method,
+            binding: &binding,
+            items: items.into_iter().skip(start).take(limit).collect(),
+            start,
+            more,
+            view,
+            now,
+            wall,
+        })
+    }
+
+    /// 按精确服务资源查询健康的已发布存储中的访客授权声明。
+    ///
+    /// 每条只报告该资源上的声明期限和已存在的签名撤销记录；缺失记录不推断原因，也不报告会话、
+    /// 可用性、其他资源、凭证或地址事实。游标绑定管理员、资源、视图和条目内容。
+    fn grant_status(
+        &self,
+        params: Value,
+        admin: AdminAccess,
+        context: &mut Context<'_>,
+    ) -> Outcome {
+        let (wall, now) = (context.wall, context.now);
+        let state = authorized(context.node)?;
+        let (seq, id) = state.head();
+        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)});
+        let GrantStatusParams {
+            resource,
+            cursor,
+            limit,
+        } = typed(params)?;
+        let limit = usize::from(limit.unwrap_or(50));
+        if !(1..=100).contains(&limit) {
+            return Err(BAD);
+        }
+        let rows = context.node.guest_grant_status(resource.0, wall)?;
+        // `State::snapshot()` 已按对象 ID 顺序遍历事实，条目沿用该稳定顺序，不再二次排序。
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "object_id":hex(&row.object_id),
+                    "resource":hex(&resource.0),
+                    "expires":row.expires.to_string(),
+                    "expired":row.expired,
+                    "revocation":row.revocation,
+                    "revoked_by":row.revoked_by.map(|id| hex(&id)),
+                })
+            })
+            .collect();
+        let mut binding = Sha256::new();
+        binding.update(admin.network);
+        binding.update(admin.public);
+        binding.update(digest(&view));
+        binding.update(resource.0);
+        for item in &items {
+            binding.update(digest(item));
+        }
+        let binding = binding.finalize();
+        let method = "guest.grant_status";
         let start = self.offset(method, cursor.as_deref(), &binding, now)?;
         let more = start.saturating_add(limit) < items.len();
         self.page(Page {
@@ -1608,6 +1678,7 @@ fn authorize(
             | "services.candidates"
             | "guest.grant"
             | "guest.revoke"
+            | "guest.grant_status"
             | "exposure.lease"
     );
     if !known {
@@ -1746,6 +1817,8 @@ fn authorize(
                     || state.permits(signer, MANAGE_ACL, scope, wall))
         }
         "services.list" => network(PUBLISH_SERVICES),
+        // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
+        "guest.grant_status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
         "services.candidates" => {
             let p: CandidateParams = typed(params.clone())?;
             permits(PUBLISH_SERVICES, Scope::Resource(p.service.0))

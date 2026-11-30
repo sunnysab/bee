@@ -140,7 +140,91 @@ impl Plane {
         Ok(r)
     }
 }
+/// 一条访客授权声明在一个精确服务资源上的只读事实。
+///
+/// 只来自健康的已发布本机服务存储：记录声明的期限上限，以及已存在的签名撤销记录。缺失的记录
+/// 不能区分从未写入、容量拒绝和存储丢失，因此不产生条目，也不推断原因。
+pub(crate) struct GrantStatus {
+    pub object_id: [u8; 32],
+    /// 记录声明的有效期上限；不是会话期限。
+    pub expires: u64,
+    /// 声明的有效期已经结束：`State` 已保存的过期标记，或本次请求的墙钟已越过 `expires`。
+    pub expired: bool,
+    /// 能证明的撤销目标类别：`grant` 为这条声明本身，`guest` 为它声明的访客身份。
+    pub revocation: Option<&'static str>,
+    /// 证明这条撤销的撤销记录对象 ID。
+    pub revoked_by: Option<[u8; 32]>,
+}
+
 impl Node {
+    /// 按精确服务资源读取本机健康存储中的访客授权声明。
+    ///
+    /// 只读：不推进时钟、不写入、不预留或分配地址、不导出凭证材料，也不判定会话、可用性、
+    /// 当前成员或策略条件。撤销只取已存在的签名撤销记录，过期只取声明期限和已保存的过期标记。
+    pub(crate) fn guest_grant_status(
+        &self,
+        resource: [u8; 16],
+        wall: u64,
+    ) -> Result<Vec<GrantStatus>> {
+        self.service_store_healthy()?;
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+        if plane.guests.unavailable() {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        // 读取存储事实时的解码与对象 ID 异常只收敛在这一边界：不伪装成“没有声明”或“未撤销”。
+        let unreadable = |_: Error| Error::Invalid("SERVICE_STATE_UNAVAILABLE");
+        let rows = plane.guests.snapshot();
+        let mut revoked_grants = std::collections::BTreeMap::new();
+        let mut revoked_guests = std::collections::BTreeMap::new();
+        for row in &rows {
+            if row.record.claims.kind != Kind::Revocation {
+                continue;
+            }
+            let revoke = Revocation::decode_body(&row.record.body).map_err(unreadable)?;
+            let by = row.record.id().map_err(unreadable)?;
+            if revoke.target_kind == 1 {
+                revoked_grants.insert(revoke.target, by);
+            } else if revoke.target_kind == 2 {
+                revoked_guests.insert(revoke.target, by);
+            }
+        }
+        let mut result = Vec::new();
+        for row in &rows {
+            if row.record.claims.kind != Kind::GuestGrant {
+                continue;
+            }
+            let grant = Grant::decode_body(&row.record.body, row.record.claims.network)
+                .map_err(unreadable)?;
+            // 只取该资源的服务资源能力项；其他资源、凭证和计数都不出现在结果里。
+            if !grant
+                .capabilities
+                .iter()
+                .any(|cap| cap.resource_kind == 1 && cap.resource == resource)
+            {
+                continue;
+            }
+            let object_id = row.record.id().map_err(unreadable)?;
+            let (revocation, revoked_by) = if let Some(by) = revoked_grants.get(&object_id) {
+                (Some("grant"), Some(*by))
+            } else if let Some(by) = revoked_guests.get(&grant.guest_id) {
+                (Some("guest"), Some(*by))
+            } else {
+                (None, None)
+            };
+            result.push(GrantStatus {
+                object_id,
+                expires: row.record.claims.expires,
+                expired: row.expired || wall >= row.record.claims.expires,
+                revocation,
+                revoked_by,
+            });
+        }
+        Ok(result)
+    }
+
     /// Issues a bounded Guest descriptor after current ACL/epoch validation; no session is admitted.
     pub async fn publish_guest_grant(
         &mut self,
