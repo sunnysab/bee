@@ -15,7 +15,7 @@ set -euo pipefail
 cargo build -p bee-cli --locked
 target/debug/bee member-daemon /absolute/device/member.json
 # 用一份受保护的主机策略文件收窄运输权限：
-target/debug/bee member-daemon --policy /absolute/device/host.policy.json /absolute/device/member.json
+target/debug/bee member-daemon --policy /absolute/device/host.policy.toml /absolute/device/member.json
 ```
 
 它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，正常情况下看到 `ready` 即进入业务循环。stdout 只是日志与观测通道：读端关闭、管道断开或写满都不会让 `member-daemon` 退出，也不影响转发、命令执行和收尾；这类行直接丢弃，不重试，也不会延长或阻塞业务循环（既有的一次有界日志 writer 仍然存在）。`ready` 行本身也可能在这种情况下丢失，所以不要把 stdout 当作就绪或存活依据，判断进程状态与停止服务始终用控制 socket。查询和停止从另一个终端进行：
@@ -29,7 +29,7 @@ target/debug/bee control /absolute/device/control/member.sock '{"op":"stop"}'
 
 `config_status` 要求该成员已启用治理管理面。签名治理、Service、Guest 与 Exposure 命令沿用同一分派和授权检查；控制通道不会把本地同用户身份转换成远端成员权限。一次调用只提交一条 JSON，结果中的 `command_error` 表示命令执行被拒绝，对应的退出码是 3，见[退出码](#退出码)。
 
-`--policy FILE` 是给同一条入口的一份受保护主机策略文件（0600、当前 euid 所有、`O_NOFOLLOW` 打开，并核对声明的接口与 namespace）。不给 `--policy` 时使用生产默认的 `DirectPolicy`：任何单播目标都可配置，只受共享速率上限约束。`member-daemon-native` 是历史别名，接受同样的 `[--policy FILE] <config>`，也可以继续用旧的 `<config> <policy>` 位置写法。策略文件只能收窄、不能放宽 Cookie／Noise／READY 与逐跳认证；文件缺失是拒绝，不会静默回退到 `DirectPolicy`。`show`／`stats` 报告当前策略是 `direct` 还是 `file`，主机策略的能力状态是 `absent`／`open`／`closed`。
+`--policy FILE` 是给同一条入口的一份受保护 TOML 主机策略文件（0600、当前 euid 所有、`O_NOFOLLOW` 打开，并核对声明的接口与 namespace）；不接受 JSON、重复键或未知字段。不给 `--policy` 时使用生产默认的 `DirectPolicy`：任何单播目标都可配置，只受共享速率上限约束。`member-daemon-native` 是历史别名，接受同样的 `[--policy FILE] <config>`，也可以继续用旧的 `<config> <policy>` 位置写法。策略文件只能收窄、不能放宽 Cookie／Noise／READY 与逐跳认证；文件缺失是拒绝，不会静默回退到 `DirectPolicy`。`show`／`stats` 报告当前策略是 `direct` 还是 `file`，主机策略的能力状态是 `absent`／`open`／`closed`。
 
 ## 控制权限与结果
 
@@ -89,7 +89,7 @@ cargo build -p bee-cli --locked
 # 生产默认策略（DirectPolicy），宿主配置与成员配置分开持有
 sudo target/debug/bee member-host /absolute/device/host.json
 # 再收窄到一份受保护的主机策略文件
-sudo target/debug/bee member-host --policy /absolute/device/host.policy.json /absolute/device/host.json
+sudo target/debug/bee member-host --policy /absolute/device/host.policy.toml /absolute/device/host.json
 ```
 
 成员配置沿用常驻入口的字段，不放业务命名空间字段。最小示例：

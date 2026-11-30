@@ -70,7 +70,7 @@ fn hex<const N: usize>(value: &str) -> Result<[u8; N]> {
 }
 fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     require(bytes.len() <= MAX_JSON, "NATIVE_JSON_SIZE")?;
-    serde_json::from_slice(bytes).map_err(|_| Error::Invalid("NATIVE_JSON"))
+    crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid("NATIVE_JSON"))
 }
 fn ip(value: &str) -> Result<IpAddr> {
     value.parse().map_err(|_| Error::Invalid("NATIVE_IP"))
@@ -996,7 +996,8 @@ pub(crate) mod tests {
         network: NetworkId,
         local: NodeId,
     ) -> Result<HostPermit> {
-        let spec = authorized_spec(value.to_string().as_bytes(), network, local)?;
+        let text = toml_edit::ser::to_string(value).map_err(|_| Error::Invalid("NATIVE_JSON"))?;
+        let spec = authorized_spec(text.as_bytes(), network, local)?;
         Ok(HostPermit {
             native: NativePermit::authorize(spec.clone(), &spec)?,
         })
@@ -1036,12 +1037,14 @@ pub(crate) mod tests {
     }
 
     pub(super) fn spec(value: &Value) -> Result<Spec> {
-        parse::<RawPermit>(value.to_string().as_bytes())?.into_spec()
+        let text = toml_edit::ser::to_string(value).map_err(|_| Error::Invalid("NATIVE_JSON"))?;
+        parse::<RawPermit>(text.as_bytes())?.into_spec()
     }
 
     /// Reads one declaration the way the loader does, without touching the file system.
     fn authorize(value: &Value, network: NetworkId, local: NodeId) -> Result<HostPermit> {
-        let spec = authorized_spec(value.to_string().as_bytes(), network, local)?;
+        let text = toml_edit::ser::to_string(value).map_err(|_| Error::Invalid("NATIVE_JSON"))?;
+        let spec = authorized_spec(text.as_bytes(), network, local)?;
         Ok(HostPermit {
             native: NativePermit::authorize(spec.clone(), &spec)?,
         })
@@ -1115,7 +1118,8 @@ pub(crate) mod tests {
             }
             let parsed = spec(&labelled).expect("the label is not part of the schema");
             assert_eq!(parsed.local_node_id, local);
-            assert!(authorized_spec(labelled.to_string().as_bytes(), [4; 32], local).is_ok());
+            let text = toml_edit::ser::to_string(&labelled).unwrap();
+            assert!(authorized_spec(text.as_bytes(), [4; 32], local).is_ok());
         }
         assert_eq!(
             spec(&value).unwrap().local_node_id,
@@ -1204,11 +1208,10 @@ pub(crate) mod tests {
             enabled[role] = json!(true);
             assert!(spec(&enabled).is_ok(), "{role}");
             enabled[role] = json!("true");
-            assert!(parse::<RawPermit>(enabled.to_string().as_bytes()).is_err());
-            let duplicate_permit = permit.to_string().replacen(
-                "{",
-                &format!("{{\"{role}\":true,\"{role}\":false,"),
-                1,
+            assert!(spec(&enabled).is_err());
+            let duplicate_permit = format!(
+                "{role} = true\n{role} = false\n{}",
+                toml_edit::ser::to_string(&permit).unwrap()
             );
             assert!(parse::<RawPermit>(duplicate_permit.as_bytes()).is_err());
         }
@@ -1354,7 +1357,7 @@ pub(crate) mod tests {
     #[test]
     fn strict_named_schemas_reject_duplicates_and_unknowns_at_every_layer() {
         let (permit, _, _) = fixture();
-        let permit_text = permit.to_string();
+        let permit_text = toml_edit::ser::to_string(&permit).unwrap();
         for (pointer, key) in [
             ("", "version"),
             ("/hosts/0", "name"),
@@ -1363,10 +1366,37 @@ pub(crate) mod tests {
             ("/listeners/0", "protocol"),
             ("/listeners/0/sources/0", "network"),
         ] {
-            let object = permit.pointer(pointer).unwrap();
-            let original = object.to_string();
-            let duplicate = format!("{{\"{key}\":{},{}", object[key], &original[1..]);
-            let changed = permit_text.replacen(&original, &duplicate, 1);
+            let section = match pointer {
+                "" => "",
+                "/hosts/0" => "hosts = [",
+                "/interfaces/0" => "interfaces = [",
+                "/allowed_endpoints/0" => "allowed_endpoints = [",
+                "/listeners/0" => "listeners = [",
+                "/listeners/0/sources/0" => "sources = [",
+                _ => unreachable!(),
+            };
+            let start = if section.is_empty() {
+                0
+            } else {
+                permit_text
+                    .find(section)
+                    .unwrap_or_else(|| panic!("missing {section} in {permit_text}"))
+            };
+            let offset = permit_text[start..].find(&format!("{key} = ")).unwrap() + start;
+            let end = if section.is_empty() {
+                permit_text[offset..].find('\n').unwrap() + offset
+            } else {
+                permit_text[offset..].find([',', '}']).unwrap() + offset
+            };
+            let duplicate = &permit_text[offset..end];
+            let mut changed = permit_text.clone();
+            changed.insert_str(
+                offset,
+                &format!(
+                    "{duplicate}{}",
+                    if section.is_empty() { "\n" } else { ", " }
+                ),
+            );
             assert!(
                 parse::<RawPermit>(changed.as_bytes()).is_err(),
                 "duplicate {pointer}/{key}"
@@ -1387,24 +1417,24 @@ pub(crate) mod tests {
                 .as_object_mut()
                 .unwrap()
                 .insert("unknown".into(), json!(1));
-            assert!(parse::<RawPermit>(changed.to_string().as_bytes()).is_err());
+            assert!(spec(&changed).is_err());
         }
     }
 
     #[test]
-    fn named_enums_require_json_strings_not_tagged_objects() {
+    fn named_enums_require_toml_strings_not_tagged_objects() {
         let (permit, _, _) = fixture();
         for (pointer, replacement) in [
-            ("/hosts/0/name", json!({"local": null})),
-            ("/hosts/0/network_group", json!({"local": null})),
-            ("/allowed_endpoints/0/host", json!({"local": null})),
-            ("/allowed_endpoints/0/protocol", json!({"udp": null})),
-            ("/listeners/0/protocol", json!({"udp": null})),
+            ("/hosts/0/name", json!({"local": true})),
+            ("/hosts/0/network_group", json!({"local": true})),
+            ("/allowed_endpoints/0/host", json!({"local": true})),
+            ("/allowed_endpoints/0/protocol", json!({"udp": true})),
+            ("/listeners/0/protocol", json!({"udp": true})),
         ] {
             let mut changed = permit.clone();
             *changed.pointer_mut(pointer).unwrap() = replacement;
             assert!(
-                parse::<RawPermit>(changed.to_string().as_bytes()).is_err(),
+                spec(&changed).is_err(),
                 "accepted non-string enum at {pointer}"
             );
         }
@@ -1413,11 +1443,12 @@ pub(crate) mod tests {
     #[test]
     fn strict_numbers_utf8_and_size() {
         let (permit, _, _) = fixture();
-        let text = permit.to_string();
-        for value in ["true", "1.0", "1e0", "NaN", "-1", "256"] {
-            let changed = text.replacen("\"version\":1", &format!("\"version\":{value}"), 1);
+        let text = toml_edit::ser::to_string(&permit).unwrap();
+        for value in ["true", "1.0", "1e0", "nan", "-1", "256"] {
+            let changed = text.replacen("version = 1", &format!("version = {value}"), 1);
             assert!(parse::<RawPermit>(changed.as_bytes()).is_err());
         }
+        assert!(parse::<RawPermit>(permit.to_string().as_bytes()).is_err());
         assert!(parse::<RawPermit>(&[0xff]).is_err());
         assert!(parse::<RawPermit>(&vec![b' '; MAX_JSON + 1]).is_err());
         for invalid in [
@@ -1625,9 +1656,9 @@ pub(crate) mod tests {
     #[test]
     fn protected_file_requires_exact_mode_owner_regular_and_no_follow() {
         let temp = Temp::new();
-        let path = temp.0.join("permit.json");
+        let path = temp.0.join("permit.toml");
         let (permit, _, local) = fixture();
-        std::fs::write(&path, permit.to_string()).unwrap();
+        std::fs::write(&path, toml_edit::ser::to_string(&permit).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_protected(&path).is_ok());
         let metadata = std::fs::metadata(&path).unwrap();
@@ -1655,9 +1686,9 @@ pub(crate) mod tests {
     #[test]
     fn a_protected_file_loads_into_one_verified_permit() {
         let temp = Temp::new();
-        let path = temp.0.join("permit.json");
+        let path = temp.0.join("permit.toml");
         let (permit, _, local) = fixture();
-        std::fs::write(&path, permit.to_string()).unwrap();
+        std::fs::write(&path, toml_edit::ser::to_string(&permit).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         // The declaration names interface `eth0`, which this test process does not own, so the
         // topology check is the predicate that refuses; the loader never falls back.

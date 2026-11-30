@@ -1,7 +1,7 @@
 //! Strict TOML input shared by the node and its CLI. This module is for configuration files,
 //! not JSON control protocols, events, fixtures or other machine-readable data.
 use serde::de::DeserializeOwned;
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 /// The document is malformed, is not UTF-8, or contains an unsupported TOML value.
 #[derive(Debug, Clone, Copy)]
@@ -45,9 +45,65 @@ pub fn deserialize<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, InvalidConfig
     toml_edit::de::from_str(text).map_err(|_| InvalidConfig)
 }
 
+/// Convert strictly parsed TOML into the existing JSON-shaped in-memory tree used by field
+/// validators. This does not accept JSON input, and does not affect any JSON wire formats.
+pub fn value_tree(bytes: &[u8]) -> Result<serde_json::Value, InvalidConfig> {
+    deserialize(bytes)
+}
+
+fn comment_prefix(comment: &str) -> String {
+    comment.lines().map(|line| format!("# {line}\n")).collect()
+}
+
+/// Attach a comment immediately before a field. Returns an error if the field is absent.
+/// Each line is prefixed independently so comment text cannot inject TOML keys.
+pub fn comment_field(table: &mut Table, name: &str, comment: &str) -> Result<(), InvalidConfig> {
+    table
+        .key_mut(name)
+        .ok_or(InvalidConfig)?
+        .leaf_decor_mut()
+        .set_prefix(comment_prefix(comment));
+    Ok(())
+}
+
+/// Attach a comment immediately before a table header, including an array-of-tables element.
+pub fn comment_section(table: &mut Table, comment: &str) {
+    table.decor_mut().set_prefix(comment_prefix(comment));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_preserves_nested_arrays_and_rejects_json() {
+        let value = value_tree(b"bind = ['a', 'b']\n[[bootstraps]]\nname = 'peer'\n[connectivity.dht]\nannounce = true\n").unwrap();
+        assert_eq!(value["bind"][1], "b");
+        assert_eq!(value["bootstraps"][0]["name"], "peer");
+        assert_eq!(value["connectivity"]["dht"]["announce"], true);
+        assert!(value_tree(br#"{"bind":["a"]}"#).is_err());
+    }
+
+    #[test]
+    fn decorations_are_utf8_comments_and_round_trip() {
+        let mut doc = DocumentMut::new();
+        doc["name"] = toml_edit::value("测试");
+        doc["nested"] = toml_edit::table();
+        doc["nested"]["enabled"] = toml_edit::value(true);
+        comment_field(doc.as_table_mut(), "name", "文件用途与权限：0600\n名字").unwrap();
+        let section = doc["nested"].as_table_mut().unwrap();
+        comment_section(section, "设置");
+        comment_field(section, "enabled", "是否启用").unwrap();
+        let output = doc.to_string();
+        assert!(output.contains("# 文件用途与权限：0600\n# 名字\n"));
+        assert!(output.contains("# 设置\n[nested]"));
+        assert!(output.contains("# 是否启用\n"));
+        assert_eq!(
+            value_tree(output.as_bytes()).unwrap()["nested"]["enabled"],
+            true
+        );
+        assert!(comment_field(doc.as_table_mut(), "missing", "无").is_err());
+    }
 
     #[test]
     fn typed_deserialization_enforces_schema_at_each_depth() {

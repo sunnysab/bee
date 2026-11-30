@@ -214,7 +214,7 @@ def scenario(ctx):
                                    for b in g['bundles']]}
         if mapping:
             config['capabilities'][-1].update(local_service=guest.LOCAL, backend='127.0.0.1:8443')
-        g['config'].write_text(json.dumps(config))
+        g['config'].write_text(guest.config_toml(config), encoding='utf-8')
         g['config'].chmod(0o600)
 
     def start(name):
@@ -269,7 +269,7 @@ def scenario(ctx):
         backend.wait('backend_ready')
         guests[name] = {'key': key, 'key_path': key_path, 'keeper': info, 'caps': caps,
                         'bodies': bodies, 'grant': grant_id, 'bundles': bundles,
-                        'config': work / (name + '.json')}
+                        'config': work / (name + '.toml')}
         save_config(name, True, name == 'A')
         start(name)
     require(guests['A']['key']['guest'] != guests['B']['key']['guest']

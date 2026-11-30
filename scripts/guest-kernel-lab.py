@@ -14,6 +14,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from toml_config import dumps as config_toml
 
 spec = importlib.util.spec_from_file_location('netns_tcp_lab', Path(__file__).with_name('netns-tcp-lab.py'))
 base = importlib.util.module_from_spec(spec)
@@ -194,8 +195,8 @@ def scenario(ctx, faults=False):
              'local_service': LOCAL, 'backend': '127.0.0.1:8443'},
         ],
     }
-    path = work / 'guest.json'
-    path.write_text(json.dumps(config))
+    path = work / 'guest.toml'
+    path.write_text(config_toml(config), encoding='utf-8')
     path.chmod(0o600)
     actor = base.Actor([str(ctx['binary']), 'guest', str(path)], output, 'guest')
     actors.append(actor)

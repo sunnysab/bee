@@ -363,8 +363,8 @@ pub async fn run_native_async(path: &Path, permit_path: &Path) -> Result<()> {
     result.and(flushed)
 }
 
-async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
-    let cfg: Value = serde_json::from_slice(&protected(path, 64 * 1024)?).map_err(|_| bad())?;
+fn parse_config(bytes: &[u8]) -> Result<Value> {
+    let cfg = crate::toml_config::value_tree(bytes).map_err(|_| bad())?;
     keys(
         &cfg,
         &[
@@ -379,6 +379,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "capabilities",
         ],
     )?;
+    Ok(cfg)
+}
+
+async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
+    let cfg = parse_config(&protected(path, 64 * 1024)?)?;
     let identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
     let network = decode::<32>(text(&cfg, "network")?)?;
     #[cfg(target_os = "linux")]
@@ -784,6 +789,29 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn guest_config_is_strict_toml_but_bundle_keeps_its_shape() {
+        let bytes = br#"
+network = "abc"
+capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "m6-guest-bundle-v1", tickets = ["one"] } }]
+"#;
+        let config = parse_config(bytes).unwrap();
+        assert_eq!(
+            config["capabilities"][0]["bundle"]["format"],
+            "m6-guest-bundle-v1"
+        );
+        assert_eq!(config["capabilities"][0]["bundle"]["tickets"][0], "one");
+        for bytes in [
+            &br#"{"network":"abc"}"#[..],
+            &b"network = 'abc'\nnetwork = 'def'\n"[..],
+            &b"network = nan\n"[..],
+            &b"unknown = 1\n"[..],
+            &[0xff][..],
+        ] {
+            assert!(parse_config(bytes).is_err());
+        }
+    }
 
     #[test]
     fn source_is_explicit_and_exclusive_to_native_scope() {

@@ -73,7 +73,11 @@ pub(super) fn strict_fixture_mapping(
 impl FixtureAuthorization {
     /// Decode and bound one fixture grant document; `wall` is UNIX seconds.
     pub(super) fn decode(document: &[u8], wall: u64) -> Result<Self> {
-        let raw: RawFixtureAuthorization = parse(document)?;
+        // This is the build-time fixture authorization, not the on-disk host policy. Its
+        // signed/hash-pinned interchange remains JSON and is deliberately not a TOML config.
+        require(document.len() <= MAX_JSON, "NATIVE_JSON_SIZE")?;
+        let raw: RawFixtureAuthorization =
+            serde_json::from_slice(document).map_err(|_| Error::Invalid("NATIVE_JSON"))?;
         require(
             raw.version == 1 && raw.purpose == "isolated_kernel_fixture_authorization",
             "FIXTURE_AUTHORIZATION_SCHEMA",

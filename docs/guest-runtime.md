@@ -14,7 +14,7 @@
 
 - Linux 需要用户命名空间、网络命名空间和 TUN 支持，以及 `ip`、`ss`（支持在自有命名空间内销毁 socket）、`nsenter`、`unshare` 和 Python。不重挂载 `/proc`，不增加宿主权限。
 - Member 与业务 namespace keeper 是同一协调器创建的存活兄弟进程，处于同一 user namespace；目标 PID、netns inode 与 UID 映射会重新核验。
-- 配置文件为同 UID、0600、非符号链接 JSON，最多 64KiB，路径使用绝对路径。成员身份与服务控制面必须先按[身份与成员票据](node-provisioning.md)、[常驻成员](member-daemon.md)完成初始化。
+- Guest 配置文件为同 UID、0600、非符号链接的 TOML，最多 64KiB，路径使用绝对路径；不接受 JSON 或重复键。成员身份与服务控制面必须先按[身份与成员票据](node-provisioning.md)、[常驻成员](member-daemon.md)完成初始化。
 
 ## Member 侧配置
 
@@ -44,7 +44,7 @@ bee guest-key NETWORK_ID /absolute/private/guest.id
 
 ```text
 bee guest CONFIG
-bee guest --policy /absolute/private/host.policy.json CONFIG
+bee guest --policy /absolute/private/host.policy.toml CONFIG
 ```
 
 CONFIG 字段：
@@ -72,22 +72,26 @@ CONFIG 字段：
 
 示例结构（尖括号处为运维生成的真实签名值，不能直接运行）：
 
-```text
-{
-  "identity_file": "/absolute/private/guest.id",
-  "sequence_file": "/absolute/private/guest.sequence",
-  "network": "independently-pinned-network-hex",
-  "roots": ["independently-pinned-authority-public-hex"],
-  "initialize": true,
-  "business_pid": <owned-live-keeper-pid>,
-  "business_inode": <held-netns-inode>,
-  "duration_seconds": 120,
-  "capabilities": [
-    {"bundle": <signed-dir2-proof>, "endpoint": "127.0.0.1:47823"},
-    {"bundle": <signed-dir3-proof>, "endpoint": "127.0.0.1:47823",
-     "local_service": "explicit-local-service-id-hex", "backend": "127.0.0.1:8443"}
-  ]
-}
+```toml
+identity_file = "/absolute/private/guest.id"
+sequence_file = "/absolute/private/guest.sequence"
+network = "independently-pinned-network-hex"
+roots = ["independently-pinned-authority-public-hex"]
+initialize = true
+business_pid = 1234 # 换成自有 keeper 的 PID
+business_inode = 1234 # 换成已持有的 netns inode
+duration_seconds = 120
+
+[[capabilities]]
+endpoint = "127.0.0.1:47823"
+# bundle 是公开 JSON 证明包中各字段组成的 TOML 表；必须填入真实签名值。
+bundle = { format = "m6-guest-bundle-v1", network = "...", grant = "...", cap_index = 0, tickets = [], policies = [] }
+
+[[capabilities]]
+endpoint = "127.0.0.1:47823"
+local_service = "explicit-local-service-id-hex"
+backend = "127.0.0.1:8443"
+bundle = { format = "m6-guest-bundle-v1", network = "...", grant = "...", cap_index = 1, tickets = [], policies = [] }
 ```
 
 ### 4. 运行期接口
