@@ -549,6 +549,26 @@ impl Candidate {
         (self.mapping_generation, self.revision)
     }
 
+    /// Mapping revisions and STUN revisions are independent; only their observation clock is
+    /// shared. Prefer a gateway fact if both were observed in the same poll.
+    fn newer_than(&self, previous: &Self) -> bool {
+        #[cfg(feature = "connectivity-mapping")]
+        {
+            let from_observation = |candidate: &Self| {
+                candidate
+                    .binding
+                    .as_ref()
+                    .is_some_and(|fence| fence._source.is_some())
+            };
+            let observed = from_observation(self);
+            let previous_observed = from_observation(previous);
+            if observed != previous_observed {
+                return (self.observed_ms, !observed) > (previous.observed_ms, !previous_observed);
+            }
+        }
+        self.stamp() > previous.stamp()
+    }
+
     fn same_fact(&self, other: &Self) -> bool {
         let same = self.stamp() == other.stamp()
             && self.observed_ms == other.observed_ms
@@ -1484,7 +1504,7 @@ impl Discovery {
             .is_none_or(|old| !old.fact.same_fact(&candidate));
         let expires = match window.as_ref() {
             Some(old) if old.fact.same_fact(&candidate) => old.expires.min(converted),
-            Some(old) if candidate.stamp() <= old.fact.stamp() => {
+            Some(old) if !candidate.newer_than(&old.fact) => {
                 self.revoke();
                 return;
             }
@@ -5742,6 +5762,50 @@ mod wait_tests {
         ));
         assert!(!discovery.queued);
         assert!(discovery.test_approval().is_none());
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn mapping_replaces_earlier_stun_approval_without_reviving_it() {
+        let (mut discovery, _worker) = diagnostic_fixture();
+        discovery.clock.store(0, Ordering::Release);
+        let local = "192.168.2.5:47818".parse().unwrap();
+        let make_candidate = |observed: bool, observed_ms, revision, port| {
+            let (source, reader) = tokio::sync::watch::channel(portmapper::BindingState {
+                revision: 1,
+                valid: true,
+            });
+            Candidate {
+                mapping_generation: 1,
+                observed_ms,
+                revision,
+                socket: 0,
+                local,
+                external: SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), port),
+                deadline: 30_000,
+                binding: Some(BindingFence {
+                    reader,
+                    expected_revision: 1,
+                    #[cfg(target_os = "linux")]
+                    native: None,
+                    _source: observed.then_some(source),
+                    socket: None,
+                    policy: None,
+                }),
+            }
+        };
+        let stun = make_candidate(true, 120, 120, 47818);
+        let mapped = make_candidate(false, 625, 1, 50575);
+        let mut window = None;
+        discovery.approve(120, Some(stun.clone()), &mut window);
+        let first = discovery.test_approval().unwrap();
+        discovery.approve(625, Some(mapped.clone()), &mut window);
+        let next = discovery.test_approval().unwrap();
+        assert_eq!(next.external, mapped.external);
+        assert_ne!(next.epoch, first.epoch);
+        discovery.approve(626, Some(stun), &mut window);
+        assert!(discovery.test_approval().is_none());
+        assert_eq!(window.unwrap().fact.external, mapped.external);
     }
 
     #[cfg(feature = "connectivity-mapping")]
