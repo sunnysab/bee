@@ -15,10 +15,14 @@
 //!
 //! `open` 和 `append` 是阻塞调用，必须在 journal 的阻塞 worker 中执行，不能在 owner
 //! 任务内同步调用。锁只协调同一 euid 的实例，不构成跨 euid 的隔离声明。
+//!
+//! 进程内另外保留最近 4096 条已持久记录，按序号升序供 `audit.list` 的只读摘要窗口使用：
+//! 启动校验时解析出的记录直接播种，追加在写入并同步成功后才进入。该窗口不读磁盘、
+//! 不轮转、不保存快照，也不参与日志校验。
 use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::{
@@ -33,6 +37,8 @@ const FILE: &str = "audit.ndjson";
 const LOCK: &str = "lock";
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_LINE: usize = 512;
+/// `audit.list` 可见窗口保留的最近记录数；查询不另存磁盘历史或快照。
+const RETAINED: usize = 4096;
 
 const UNSAFE: Error = Error::Invalid("UNSAFE_MANAGEMENT_AUDIT");
 const LOCKED: Error = Error::Invalid("MANAGEMENT_AUDIT_LOCKED");
@@ -47,7 +53,7 @@ const MISSING: Error = Error::Invalid("MANAGEMENT_AUDIT_MISSING");
 /// 观察终态，不表示成功或失败。
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Outcome {
+pub(super) enum Outcome {
     Attempt,
     Succeeded,
     Failed,
@@ -216,18 +222,19 @@ struct Context {
     node: [u8; 32],
 }
 
+/// 一条持久记录；`audit.list` 直接把这些字段作为摘要输出，不附加任何请求内容。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
-    seq: u64,
-    wall: u64,
-    principal: [u8; 32],
-    method: Method,
-    outcome: Outcome,
+pub(super) struct Record {
+    pub(super) seq: u64,
+    pub(super) wall: u64,
+    pub(super) principal: [u8; 32],
+    pub(super) method: Method,
+    pub(super) outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    attempt: Option<u64>,
+    pub(super) attempt: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<Reason>,
+    pub(super) reason: Option<Reason>,
 }
 
 impl Record {
@@ -260,6 +267,8 @@ pub(super) struct Audit {
     last: u64,
     open: BTreeMap<u64, Open>,
     failed: bool,
+    /// 最近 `RETAINED` 条已持久记录，按序号升序；只服务本机只读摘要窗口。
+    recent: VecDeque<Record>,
 }
 
 impl Audit {
@@ -363,6 +372,7 @@ impl Audit {
             last: 0,
             open: BTreeMap::new(),
             failed: false,
+            recent: VecDeque::new(),
         };
         if created {
             // 只有本次新建的空文件才初始化 context；已存在的空文件按损坏拒绝。
@@ -453,7 +463,30 @@ impl Audit {
         self.written += line.len() as u64;
         self.last = seq;
         self.apply(&record);
+        self.keep(record);
         Ok(seq)
+    }
+
+    /// 按序号升序返回进程内保留的最近记录；不读磁盘，也不构造副本。
+    pub(super) fn retained(&self) -> &VecDeque<Record> {
+        &self.recent
+    }
+
+    /// 可见窗口的最早与最新序号；日志还没有任何记录时返回 `None`。
+    pub(super) fn window(&self) -> Option<(u64, u64)> {
+        Some((self.recent.front()?.seq, self.recent.back()?.seq))
+    }
+
+    /// 写入、同步或元数据异常后实例拒绝继续追加，此时摘要窗口同样不可用。
+    pub(super) fn degraded(&self) -> bool {
+        self.failed
+    }
+
+    fn keep(&mut self, record: Record) {
+        if self.recent.len() == RETAINED {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(record);
     }
 
     fn write_context(&mut self, network: [u8; 32], node: [u8; 32]) -> Result<()> {
@@ -510,6 +543,7 @@ impl Audit {
             }
             self.apply(&record);
             self.last = seq;
+            self.keep(record);
         }
         self.written = bytes.len() as u64;
         Ok(())

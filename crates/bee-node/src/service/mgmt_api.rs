@@ -479,6 +479,13 @@ struct CandidateParams {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AuditParams {
+    cursor: Option<String>,
+    limit: Option<u8>,
+    after_seq: Option<Decimal>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GrantStatusParams {
     resource: Hex<16>,
     cursor: Option<String>,
@@ -1645,6 +1652,7 @@ impl Dispatcher {
             "services.list" | "services.candidates" => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
+            "audit.list" => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
             "guest.grant_status" => self.grant_status(params, admin.ok_or(DENIED)?, context),
             "management.commits"
             | "members.list"
@@ -1772,6 +1780,76 @@ impl Dispatcher {
             start,
             more,
             view,
+            now,
+            wall,
+        })
+    }
+
+    /// 只读本机审计摘要窗口：不读磁盘，不写入，也不产生审计记录。
+    ///
+    /// 序号用规范十进制字符串，主体用定长小写 hex，方法、结果与固定原因码复用枚举序列化。
+    /// 游标绑定认证网络、管理员公钥、方法、当前窗口边界和 `after_seq`；窗口一变化就
+    /// `CURSOR_EXPIRED`，不另存快照。日志还没有任何记录时边界为 `null`/`null`。
+    fn audit_list(&self, params: Value, admin: AdminAccess, wall: u64, now: u64) -> Outcome {
+        let method = "audit.list";
+        let AuditParams {
+            cursor,
+            limit,
+            after_seq,
+        } = typed(params)?;
+        let limit = usize::from(limit.unwrap_or(50));
+        if !(1..=100).contains(&limit) {
+            return Err(BAD);
+        }
+        let Some(audit) = self.audit.as_ref().filter(|audit| !audit.degraded()) else {
+            return if self.audit_enabled {
+                // 审计曾启用但写入句柄已丢失：不把不可用解释为空日志。
+                Err(UNAVAILABLE)
+            } else {
+                Err(Error::Invalid("UNSUPPORTED"))
+            };
+        };
+        // 窗口为空时边界为 null/null；内部用 0 表示没有可跟的序号。
+        let window = audit.window();
+        let (oldest, latest) = window.unwrap_or((0, 0));
+        let after = after_seq.map_or(0, |seq| seq.0);
+        if after_seq.is_some_and(|seq| seq.0 < oldest.saturating_sub(1)) {
+            // 0 允许作为起点；只有比 `oldest - 1` 更早才能确认那一段已不可见。
+            // 不带 `after_seq` 的查询始终从整个可见窗口开始；大于 `latest` 返回空页。
+            return Err(Error::Invalid("CURSOR_EXPIRED"));
+        }
+        let mut binding = Sha256::new();
+        binding.update(admin.network);
+        binding.update(admin.public);
+        binding.update(oldest.to_be_bytes());
+        binding.update(latest.to_be_bytes());
+        binding.update(after.to_be_bytes());
+        let binding = binding.finalize();
+        let matched = audit
+            .retained()
+            .iter()
+            .filter(|record| record.seq > after)
+            .count();
+        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
+        if start > matched {
+            return Err(Error::Invalid("CURSOR_EXPIRED"));
+        }
+        let items = audit
+            .retained()
+            .iter()
+            .filter(|record| record.seq > after)
+            .skip(start)
+            .take(limit)
+            .map(audit_item)
+            .collect::<Result<Vec<_>>>()?;
+        let more = start.saturating_add(items.len()) < matched;
+        self.page(Page {
+            method,
+            binding: &binding,
+            items,
+            start,
+            more,
+            view: audit_view(window),
             now,
             wall,
         })
@@ -2209,6 +2287,7 @@ fn authorize(
             | "services.policy_put"
             | "services.list"
             | "services.candidates"
+            | "audit.list"
             | "guest.grant"
             | "guest.revoke"
             | "guest.grant_status"
@@ -2372,6 +2451,8 @@ fn authorize(
             permits(PUBLISH_SERVICES, Scope::Resource(service))
         }
         "services.list" => network(PUBLISH_SERVICES),
+        // 审计摘要窗口只读 admin socket 的本机日志：逐页按当前状态要求全网 DELEGATE_ADMIN。
+        "audit.list" => network(DELEGATE_ADMIN),
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
         "guest.grant_status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
         // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
@@ -2445,6 +2526,29 @@ fn authorize(
         _ => false,
     };
     if permitted { Ok(()) } else { Err(DENIED) }
+}
+
+/// 可见窗口边界：`seq` 从 1 开始连续递增，`oldest` 随保留数满后前移。
+fn audit_view(window: Option<(u64, u64)>) -> Value {
+    match window {
+        Some((oldest, latest)) => {
+            json!({"oldest_seq":oldest.to_string(),"latest_seq":latest.to_string()})
+        }
+        None => json!({"oldest_seq":Value::Null,"latest_seq":Value::Null}),
+    }
+}
+
+/// 一条记录即一条摘要：只含序号、墙钟、主体、固定方法、结果、attempt 和固定原因码。
+fn audit_item(record: &audit::Record) -> Result<Value> {
+    Ok(json!({
+        "seq":record.seq.to_string(),
+        "wall":record.wall.to_string(),
+        "principal":hex(&record.principal),
+        "method":encode(record.method)?,
+        "outcome":encode(record.outcome)?,
+        "attempt":record.attempt.map(|attempt| attempt.to_string()),
+        "reason":record.reason.map(encode).transpose()?,
+    }))
 }
 
 fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
