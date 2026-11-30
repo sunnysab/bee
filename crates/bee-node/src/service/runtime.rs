@@ -344,6 +344,64 @@ struct ManagedExposure {
     proxy: super::tcp::Proxy,
     plan: super::exposure::Plan,
 }
+
+/// 当前实际运行表的只读借用：本地 admin 的两个状态查询直接读这两个表。
+///
+/// 视图只包含运行项自身的字段与计数，不建立连接、不探测后端，也不表示该服务可连通。
+pub(super) struct Running<'a> {
+    proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
+    exposures: &'a std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+}
+impl<'a> Running<'a> {
+    fn new(
+        proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
+        exposures: &'a std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+    ) -> Self {
+        Self { proxies, exposures }
+    }
+    /// 该服务当前的 proxy 运行项；未运行时为 `None`。
+    pub(super) fn proxy(&self, service: &[u8; 16]) -> Option<Value> {
+        let managed = self.proxies.get(service)?;
+        let stats = managed.proxy.stats();
+        Some(json!({
+            "service":hex(service),
+            "running":true,
+            "listen":managed.plan.listen,
+            "active":stats.active,
+            "accepted":stats.accepted,
+            "rejected":stats.rejected,
+            "bytes":stats.bytes,
+            "selections":stats.backend_selections,
+            "healthy":stats.healthy_backends,
+            "backends":stats.backends.iter().map(|backend| json!({
+                "addr":backend.addr,
+                "healthy":backend.healthy,
+                "selected":backend.selected,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+    /// 该 Exposure 当前的运行项；未运行时为 `None`。
+    pub(super) fn exposure(&self, id: &[u8; 16]) -> Option<Value> {
+        let entry = self.exposures.get(id)?;
+        let stats = entry.proxy.stats();
+        Some(json!({
+            "exposure":hex(id),
+            "service":hex(&entry.plan.lease.service),
+            "running":true,
+            "listening":true,
+            "listen":entry.plan.lease.listen,
+            "active":stats.active,
+            "accepted":stats.accepted,
+            "rejected":stats.rejected,
+            "bytes":stats.bytes,
+            "selections":stats.backend_selections,
+        }))
+    }
+    /// 运行项租约声明的服务资源；未运行时为 `None`。
+    pub(super) fn exposure_service(&self, id: &[u8; 16]) -> Option<[u8; 16]> {
+        self.exposures.get(id).map(|entry| entry.plan.lease.service)
+    }
+}
 fn exposure_deadline(plan: &super::exposure::Plan, now: u64) -> Result<Instant> {
     let expiry = UNIX_EPOCH
         .checked_add(Duration::from_secs(plan.expires))
@@ -1396,7 +1454,8 @@ async fn serve_config(
             }
             bridge.pump(&mut node, wall, now)?;
             rpc.tick(&mut node, wall, now).await;
-            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now };
+            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
+                running: Running::new(&proxies, &exposures) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
                 *stop_reply = Some((reply, Some((id, journal, key))));
                 break;
@@ -1446,7 +1505,8 @@ async fn serve_config(
                     match request {
                         Err(response) => { let _ = reply.send(response); }
                         Ok(request) => {
-                            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now };
+                            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
+                                running: Running::new(&proxies, &exposures) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, &mut context) {
                                 *stop_reply = Some((reply, Some((id, journal, key))));
                                 stop = true;

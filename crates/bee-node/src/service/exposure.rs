@@ -224,6 +224,30 @@ impl Table {
         }
         Ok((r.clone(), Lease::decode_body(&r.body)?, slot.deadline))
     }
+    /// 纯读：按 ExposureID 取唯一有效租约声明的服务资源。
+    ///
+    /// 索引行在接收或恢复时已验签并按时间校验；这里不重新验签、不推进时钟、不写入。缺失、
+    /// 过期和多个 origin 或记录造成的歧义分别失败，绝不替换成别的服务。
+    pub(super) fn lease_service(&self, id: [u8; 16], wall: u64) -> Result<[u8; 16]> {
+        let group = self
+            .entries
+            .get(&id)
+            .ok_or(Error::Invalid("EXPOSURE_UNKNOWN"))?;
+        if group.len() != 1 {
+            return Err(Error::Invalid("EXPOSURE_CONFLICT"));
+        }
+        let (_, slot) = group.first_key_value().expect("one origin");
+        if slot.rows.len() != 1 {
+            return Err(Error::Invalid("EXPOSURE_CONFLICT"));
+        }
+        let row = &slot.rows[0];
+        if slot.expired || row.expired || row.record.claims.expires <= wall {
+            return Err(Error::Invalid("EXPOSURE_EXPIRED"));
+        }
+        Lease::decode_body(&row.record.body)
+            .map(|lease| lease.service)
+            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -303,6 +327,20 @@ impl Node {
         let id = r.id()?;
         p.enqueue(id, &peers, None)?;
         Ok(id)
+    }
+    /// 纯读：该 ExposureID 声明的服务资源。
+    ///
+    /// 优先由调用方从当前运行项取；这里回答未运行或已停止时的同一映射。只读既有已验证索引，
+    /// 不重新验签、不推进时钟、不写入，也不报告监听、健康或可用性。
+    pub(super) fn exposure_lease_service(&self, id: [u8; 16], wall: u64) -> Result<[u8; 16]> {
+        // 与写入路径共用同一健康判断：写入 worker 毒化后不再回答已发布事实。
+        self.service_store_healthy()
+            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+        plane.exposures.lease_service(id, wall)
     }
     /// Authenticates the descriptor and current ACL; caller still needs explicit local bind permission.
     pub fn exposure_plan(&mut self, id: [u8; 16], wall: u64, now: u64) -> Result<Plan> {

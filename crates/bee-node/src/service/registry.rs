@@ -194,6 +194,47 @@ impl Node {
         Ok(definitions)
     }
 
+    /// 纯读：该服务有且仅有一条当前有效、未撤销的已发布定义事实。
+    ///
+    /// 只读已接受的签名事实快照与撤销索引：不推进时钟、不 clone Registry、不调用
+    /// `definition()`、不重验签，也不构造候选。返回 `false` 表示没有可证明的发布事实，
+    /// 不区分从未发布、过期、撤销和冲突；调用方按未知处理。
+    pub(super) fn service_definition_published(
+        &self,
+        service: [u8; 16],
+        wall: u64,
+    ) -> Result<bool> {
+        // 与写入路径共用同一健康判断：写入 worker 毒化后不再回答已发布事实。
+        self.service_store_healthy()
+            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+        if plane.registry.unavailable() {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        let mut matched = Vec::new();
+        for fact in plane.registry.snapshot().definitions {
+            let definition = Definition::decode_body(&fact.record.body)
+                .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            if definition.service == service {
+                matched.push(fact);
+            }
+        }
+        let [fact] = matched.as_slice() else {
+            return Ok(false);
+        };
+        if fact.expired || fact.record.claims.expires <= wall {
+            return Ok(false);
+        }
+        let id = fact
+            .record
+            .id()
+            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+        Ok(!plane.registry.is_revoked(6, &id))
+    }
+
     /// 推导撤销权限范围；未知目标由上层使用 Network 范围。
     pub(super) fn service_revocation_scope(&self, revoke: &Revocation) -> Result<Option<Scope>> {
         if !matches!(revoke.target_kind, 5 | 6) {

@@ -243,6 +243,8 @@ pub(super) struct Context<'a> {
     pub connectivity: &'a mut connectivity::Config,
     pub wall: u64,
     pub now: u64,
+    /// 当前运行表的只读借用：只回答实际在跑的项，不建立连接。
+    pub running: runtime::Running<'a>,
 }
 
 type Outcome = std::result::Result<Value, Error>;
@@ -434,6 +436,7 @@ impl Dispatcher {
             context.node,
             context.wall,
             recorded,
+            Some(&context.running),
         ) {
             let _ = reply.send(failure(id, err));
             return None;
@@ -540,8 +543,16 @@ impl Dispatcher {
             key,
         } = request;
         context.wall = management_wall(context.node, context.wall, context.now);
-        let authorization = authorize(&method, &params, admin, context.node, context.wall, false)
-            .and_then(|()| self.exposure_available(&method));
+        let authorization = authorize(
+            &method,
+            &params,
+            admin,
+            context.node,
+            context.wall,
+            false,
+            Some(&context.running),
+        )
+        .and_then(|()| self.exposure_available(&method));
         if authorization.is_ok() && method == "node.stop" && fields(&params, &[]).is_ok() {
             return Some((
                 reply,
@@ -965,6 +976,7 @@ impl Dispatcher {
                 node,
                 wall,
                 false,
+                None,
             ) {
                 let waiter = self.waiters.swap_remove(index);
                 let _ = waiter.reply.send(failure(waiter.id, err));
@@ -1014,6 +1026,7 @@ impl Dispatcher {
         context: &mut Context<'_>,
     ) -> Outcome {
         let (wall, now) = (context.wall, context.now);
+        let running = &context.running;
         let node = &mut *context.node;
         match method {
             "node.status" => {
@@ -1161,6 +1174,27 @@ impl Dispatcher {
                         Access::Absent => "absent",
                     };
                 Ok(json!({"head":head_ref(state),"verdict":verdict}))
+            }
+            // 两个只读运行状态：只读本机当前运行表与既有租约索引。
+            "proxy.status" => {
+                fields(&params, &["service"])?;
+                let service = key::<16>(&params, "service")?;
+                if let Some(view) = running.proxy(&service) {
+                    return Ok(view);
+                }
+                // 授权已确认；此处才检查该服务是否有可证明的已发布定义，未知与无权一致。
+                if !node.service_definition_published(service, wall)? {
+                    return Err(DENIED);
+                }
+                Ok(json!({"service":hex(&service),"running":false}))
+            }
+            "exposure.status" => {
+                fields(&params, &["exposure"])?;
+                let id = key::<16>(&params, "exposure")?;
+                let service = exposure_service(&id, node, running, wall)?;
+                Ok(running.exposure(&id).unwrap_or_else(|| {
+                    json!({"exposure":hex(&id),"service":hex(&service),"running":false,"listening":false})
+                }))
             }
             "services.list" | "services.candidates" => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
@@ -1584,6 +1618,34 @@ fn exposure_failure(err: Error) -> Error {
     }
 }
 
+/// ExposureID 到服务资源的唯一映射：优先当前运行项，其次已验证的纯读租约索引。
+///
+/// 运行项来自已经通过 `exposure_plan` 校验的 plan；未运行时只读接收或恢复时已验签的索引，
+/// 不重新验签、不推进时钟。缺失、过期和歧义都与无权一致，绝不改写成别的服务；
+/// 只有事实存储本身的读取失败保留为不可用。
+fn exposure_service(
+    id: &[u8; 16],
+    node: &Node,
+    running: &runtime::Running<'_>,
+    wall: u64,
+) -> Result<[u8; 16]> {
+    match running.exposure_service(id) {
+        Some(service) => Ok(service),
+        None => node
+            .exposure_lease_service(*id, wall)
+            .map_err(exposure_status_failure),
+    }
+}
+
+/// 只读状态查询无法证明唯一有效 Service scope 时与无权一致：不向认证者透露租约是否存在、
+/// 过期或冲突。只有读取事实存储本身的失败才保持 `MANAGEMENT_UNAVAILABLE`。
+fn exposure_status_failure(err: Error) -> Error {
+    match err {
+        Error::Invalid("EXPOSURE_UNKNOWN" | "EXPOSURE_EXPIRED" | "EXPOSURE_CONFLICT") => DENIED,
+        other => other,
+    }
+}
+
 fn submit_object(method: &str, params: Value, context: &mut Context<'_>) -> Result<[u8; 32]> {
     let (wall, now) = (context.wall, context.now);
     match method {
@@ -1638,6 +1700,7 @@ fn authorize(
     node: &Node,
     wall: u64,
     recorded: bool,
+    running: Option<&runtime::Running<'_>>,
 ) -> Result<()> {
     let known = matches!(
         method,
@@ -1680,6 +1743,8 @@ fn authorize(
             | "guest.revoke"
             | "guest.grant_status"
             | "exposure.lease"
+            | "proxy.status"
+            | "exposure.status"
     );
     if !known {
         return Err(Error::Invalid("UNSUPPORTED"));
@@ -1815,6 +1880,15 @@ fn authorize(
                 && permits(MANAGE_ACL, scope)
                 && (event.effect != policy::Effect::Allow
                     || state.permits(signer, MANAGE_ACL, scope, wall))
+        }
+        // 两个只读运行状态：授权只看治理 `PUBLISH_SERVICES` 的精确服务范围，未知与无权一致。
+        // 运行项本身不解宽任何权限，也不代表服务可连通。
+        "proxy.status" => permits(PUBLISH_SERVICES, Scope::Resource(key(params, "service")?)),
+        "exposure.status" => {
+            let running = running.ok_or(DENIED)?;
+            let id = key::<16>(params, "exposure")?;
+            let service = exposure_service(&id, node, running, wall)?;
+            permits(PUBLISH_SERVICES, Scope::Resource(service))
         }
         "services.list" => network(PUBLISH_SERVICES),
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
