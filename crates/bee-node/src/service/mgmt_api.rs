@@ -1196,6 +1196,23 @@ impl Dispatcher {
                     json!({"exposure":hex(&id),"service":hex(&service),"running":false,"listening":false})
                 }))
             }
+            // 只读当前本机已配置的转发绑定：按该精确服务资源（kind 1）过滤 Host 快照与已安装
+            // 网络的交集。不报告 host 全局状态、地址、访客身份或公钥、密钥、日志、同一 Grant
+            // 的其他能力项；配置已安装不保证可连通。
+            "guest.status" => {
+                // 管理或服务写入在途时运行表可能尚未重建，不把过时快照当作当前配置态。
+                if node.management_pending() || node.service_pending() {
+                    return Err(UNAVAILABLE);
+                }
+                fields(&params, &["resource"])?;
+                let resource = key::<16>(&params, "resource")?;
+                let bindings = running
+                    .guest_bindings(&resource)
+                    .into_iter()
+                    .map(|(object_id, index)| json!({"object_id":hex(&object_id),"index":index}))
+                    .collect::<Vec<_>>();
+                Ok(json!({"resource":hex(&resource),"bindings":bindings}))
+            }
             "services.list" | "services.candidates" => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
@@ -1745,6 +1762,7 @@ fn authorize(
             | "exposure.lease"
             | "proxy.status"
             | "exposure.status"
+            | "guest.status"
     );
     if !known {
         return Err(Error::Invalid("UNSUPPORTED"));
@@ -1893,6 +1911,8 @@ fn authorize(
         "services.list" => network(PUBLISH_SERVICES),
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
         "guest.grant_status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
+        // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
+        "guest.status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
         "services.candidates" => {
             let p: CandidateParams = typed(params.clone())?;
             permits(PUBLISH_SERVICES, Scope::Resource(p.service.0))

@@ -348,17 +348,32 @@ struct ManagedExposure {
 /// 当前实际运行表的只读借用：本地 admin 的两个状态查询直接读这两个表。
 ///
 /// 视图只包含运行项自身的字段与计数，不建立连接、不探测后端，也不表示该服务可连通。
+/// `guest` 是本机 Guest Host 的只读引用：未配置访客入口时为 `None`，同样不触发任何转发。
 pub(super) struct Running<'a> {
     proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
     exposures: &'a std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+    guest: Option<&'a super::guest::member::Member>,
 }
 impl<'a> Running<'a> {
     fn new(
         proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
         exposures: &'a std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+        guest: Option<&'a super::guest::member::Member>,
     ) -> Self {
-        Self { proxies, exposures }
+        Self {
+            proxies,
+            exposures,
+            guest,
+        }
     }
+
+    /// 该服务资源当前本机已配置的转发绑定；没有访客入口时为空。
+    pub(super) fn guest_bindings(&self, resource: &[u8; 16]) -> Vec<([u8; 32], usize)> {
+        self.guest
+            .map(|guest| guest.resource_bindings(resource))
+            .unwrap_or_default()
+    }
+
     /// 该服务当前的 proxy 运行项；未运行时为 `None`。
     pub(super) fn proxy(&self, service: &[u8; 16]) -> Option<Value> {
         let managed = self.proxies.get(service)?;
@@ -1455,7 +1470,7 @@ async fn serve_config(
             bridge.pump(&mut node, wall, now)?;
             rpc.tick(&mut node, wall, now).await;
             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                running: Running::new(&proxies, &exposures) };
+                running: Running::new(&proxies, &exposures, guest.as_ref()) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
                 *stop_reply = Some((reply, Some((id, journal, key))));
                 break;
@@ -1506,7 +1521,7 @@ async fn serve_config(
                         Err(response) => { let _ = reply.send(response); }
                         Ok(request) => {
                             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                                running: Running::new(&proxies, &exposures) };
+                                running: Running::new(&proxies, &exposures, guest.as_ref()) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, &mut context) {
                                 *stop_reply = Some((reply, Some((id, journal, key))));
                                 stop = true;

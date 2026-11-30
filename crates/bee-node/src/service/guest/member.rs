@@ -198,6 +198,25 @@ impl Member {
     pub fn status(&self) -> Value {
         json!({"event":"guest_host_status","enabled":true,"listen":self.host.address().ok(),"clients":self.host.diagnostics().0,"active_flows":self.host.total_flows(),"backpressure_drops":self.host.backpressure_drops(),"rejected":self.host.diagnostics().1,"last_error":self.host.diagnostics().2,"tun":"bee-guest0","bindings":self.host.bindings().iter().map(|b|json!({"grant":hex(&b.grant),"index":b.index,"guest":hex(&b.guest),"direction":b.cap.direction,"port":b.cap.port,"guest4":b.mapping.guest4(),"member4":b.mapping.member4(),"guest6":b.mapping.guest6(),"member6":b.mapping.member6(),"proxies":self.proxies.keys().filter(|(grant,index,_)|*grant==b.grant && *index==b.index).count(),"healthy_backends":self.proxies.iter().filter(|((grant,index,_),_)|*grant==b.grant && *index==b.index).map(|(_,p)|p.stats().healthy_backends).sum::<usize>()})).collect::<Vec<_>>()})
     }
+    /// 当前本机已配置的转发绑定，按 `(Grant 对象 ID, 能力项序号)` 报告。
+    ///
+    /// `Host::bindings` 是最近一次轮询 ready 的快照，可能含尚未进入 `networks` 的项（pending 会
+    /// 提前退出，第二次 poll 也可能产生新项），因此与已安装的 `networks` 取交集。本函数不推进
+    /// 时钟、不分配地址、不导出凭证，也不报告访客身份、映射、端口、其他能力项或 host 的全局
+    /// 状态；配置已安装不保证可连通。
+    pub(crate) fn resource_bindings(&self, resource: &[u8; 16]) -> Vec<([u8; 32], usize)> {
+        self.host
+            .bindings()
+            .into_iter()
+            // 只有服务资源（kind 1）且已安装网络的项才真正被本机配置转发。
+            .filter(|binding| {
+                binding.cap.resource_kind == 1
+                    && binding.cap.resource == *resource
+                    && self.networks.contains_key(&(binding.grant, binding.index))
+            })
+            .map(|binding| (binding.grant, binding.index))
+            .collect()
+    }
     pub fn close(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.host.close(node, wall, now);
         for proxy in self.proxies.values() {
