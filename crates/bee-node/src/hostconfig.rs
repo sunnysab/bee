@@ -3,7 +3,7 @@
 //! 操作员不再手填 UID/GID、前缀或整份宿主 TOML。渲染是纯函数，普通用户也能单元测试；权限
 //! 检查与 NSS 查询只在 CLI 路径上，因为 `bee-host@.service` 就是以 root 跑的。生成的字节必须
 //! 先通过 `service::host::policy::Config` 的既有校验，再落盘；已存在的路径一律拒绝。
-use crate::service::host::policy;
+use crate::service::host::policy::{self, Coexist, MAX_COEXIST};
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +23,11 @@ const DEFAULT_PREFIXES: [&str; 2] = ["172.29.0.0/16", "fd42:6::/64"];
 const SERVICE_ACCOUNT: &str = "bee";
 /// 重复选项的上限，与宿主策略的 `MAX_PREFIXES` 一致。
 const MAX_PREFIXES: usize = 16;
+const TAILSCALE: Coexist = Coexist {
+    fwmark: 0x80000,
+    mask: 0xff0000,
+    priority: 5200,
+};
 /// `getpwnam_r` 的缓冲区起点；不够时按 `ERANGE` 翻倍，直到上限。
 const NSS_BUFFER: usize = 4096;
 const NSS_BUFFER_MAX: usize = 64 * 1024;
@@ -51,6 +56,7 @@ fn render(
     member_config: &Path,
     tun_name: &str,
     prefixes: &[String],
+    coexist: &[Coexist],
 ) -> Result<Vec<u8>> {
     absolute(member_config)?;
     let mut document = toml_edit::DocumentMut::new();
@@ -78,6 +84,23 @@ fn render(
     ] {
         crate::toml_config::comment_field(document.as_table_mut(), field, comment)
             .map_err(|_| bad())?;
+    }
+    if !coexist.is_empty() {
+        let mut tables = toml_edit::ArrayOfTables::new();
+        for entry in coexist {
+            let mut table = toml_edit::Table::new();
+            table["fwmark"] = toml_edit::value(format!("{:#x}", entry.fwmark));
+            table["mask"] = toml_edit::value(format!("{:#x}", entry.mask));
+            table["priority"] = toml_edit::value(i64::from(entry.priority));
+            if tables.is_empty() {
+                crate::toml_config::comment_section(
+                    &mut table,
+                    "禁止匹配此标记的流量访问上述前缀；数值越小越先匹配。",
+                );
+            }
+            tables.push(table);
+        }
+        document["coexist"] = toml_edit::Item::ArrayOfTables(tables);
     }
     Ok(document.to_string().into_bytes())
 }
@@ -216,10 +239,49 @@ fn repeated<'a>(
     Ok((values, rest))
 }
 
-fn parse(arguments: &[String]) -> Result<(PathBuf, String, Vec<String>, PathBuf)> {
+struct Options {
+    member_config: PathBuf,
+    tun_name: String,
+    prefixes: Vec<String>,
+    coexist: Vec<Coexist>,
+    output: PathBuf,
+}
+
+fn fwmark_option(text: &str) -> Result<Coexist> {
+    let (selector, priority) = text.split_once('@').ok_or_else(bad_arguments)?;
+    let (mark, mask) = selector.split_once('/').ok_or_else(bad_arguments)?;
+    if !priority.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(bad_arguments());
+    }
+    Ok(Coexist {
+        fwmark: policy::parse_mark(mark).ok_or_else(bad_arguments)?,
+        mask: policy::parse_mark(mask).ok_or_else(bad_arguments)?,
+        priority: priority.parse().map_err(|_| bad_arguments())?,
+    })
+}
+
+fn parse(arguments: &[String]) -> Result<Options> {
     let (member_config, rest) = option(arguments, "--member-config")?;
     let (tun_name, rest) = option(rest, "--tun-name")?;
-    let (prefixes, rest) = repeated(rest, "--prefix", MAX_PREFIXES)?;
+    let (prefixes, mut rest) = repeated(rest, "--prefix", MAX_PREFIXES)?;
+    let mut coexist = Vec::new();
+    let mut tailscale = false;
+    loop {
+        let (entry, tail) = match rest {
+            [flag, tail @ ..] if flag == "--coexist-tailscale" && !tailscale => {
+                tailscale = true;
+                (TAILSCALE, tail)
+            }
+            [flag, value, tail @ ..] if flag == "--coexist-fwmark" => (fwmark_option(value)?, tail),
+            _ => break,
+        };
+        coexist.push(entry);
+        if coexist.len() > MAX_COEXIST {
+            return Err(bad_arguments());
+        }
+        rest = tail;
+    }
+    policy::check_coexist(&coexist)?;
     // 最后一个位置参数必须真的是路径：剩下一个选项名就是缺值，而不是把 `--prefix` 当输出。
     let [output] = rest else {
         return Err(bad_arguments());
@@ -237,17 +299,24 @@ fn parse(arguments: &[String]) -> Result<(PathBuf, String, Vec<String>, PathBuf)
     } else {
         prefixes.iter().map(|value| (*value).to_owned()).collect()
     };
-    Ok((
+    Ok(Options {
         member_config,
-        tun_name.unwrap_or(DEFAULT_TUN_NAME).to_owned(),
+        tun_name: tun_name.unwrap_or(DEFAULT_TUN_NAME).to_owned(),
         prefixes,
+        coexist,
         output,
-    ))
+    })
 }
 
-/// `host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]… <output>`。
+/// Generates a host policy, optionally with fwmark prohibit selectors.
 pub fn run(arguments: &[String]) -> Result<Value> {
-    let (member_config, tun_name, prefixes, output) = parse(arguments)?;
+    let Options {
+        member_config,
+        tun_name,
+        prefixes,
+        coexist,
+        output,
+    } = parse(arguments)?;
     // SAFETY: geteuid 只读取本进程的有效用户 ID。
     if unsafe { libc::geteuid() } != 0 {
         return Err(Error::Invalid("HOST_CONFIG_REQUIRES_ROOT"));
@@ -259,6 +328,7 @@ pub fn run(arguments: &[String]) -> Result<Value> {
         &member_config,
         &tun_name,
         &prefixes,
+        &coexist,
     )?;
     // 先跑既有的宿主策略校验：失败时原样返回它的稳定错误码，也不会留下文件。
     policy::Config::parse(&bytes)?;
@@ -291,6 +361,7 @@ mod tests {
             Path::new(DEFAULT_MEMBER_CONFIG),
             DEFAULT_TUN_NAME,
             &default_prefixes(),
+            &[],
         )
         .expect("the default document renders")
     }
@@ -338,6 +409,7 @@ mod tests {
             Path::new(DEFAULT_MEMBER_CONFIG),
             DEFAULT_TUN_NAME,
             &default_prefixes(),
+            &[],
         )
         .expect("an arbitrary primary gid renders");
         assert!(policy::Config::parse(&bytes).is_ok());
@@ -398,6 +470,7 @@ mod tests {
                 Path::new(DEFAULT_MEMBER_CONFIG),
                 name,
                 &default_prefixes(),
+                &[],
             )
             .expect("rendering does not judge the name");
             assert_eq!(
@@ -417,6 +490,7 @@ mod tests {
                 Path::new(DEFAULT_MEMBER_CONFIG),
                 DEFAULT_TUN_NAME,
                 &[prefix.to_owned()],
+                &[],
             )
             .unwrap();
             assert_ne!(
@@ -436,6 +510,7 @@ mod tests {
                 Path::new(DEFAULT_MEMBER_CONFIG),
                 DEFAULT_TUN_NAME,
                 &prefixes,
+                &[],
             )
             .unwrap();
             assert_eq!(
@@ -451,6 +526,7 @@ mod tests {
             Path::new(DEFAULT_MEMBER_CONFIG),
             DEFAULT_TUN_NAME,
             &duplicated,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -469,7 +545,8 @@ mod tests {
                         1001,
                         Path::new(member),
                         DEFAULT_TUN_NAME,
-                        &default_prefixes()
+                        &default_prefixes(),
+                        &[],
                     )
                     .map(|_| ())
                 ),
@@ -523,12 +600,41 @@ mod tests {
     }
 
     #[test]
+    fn coexist_flags_render_a_valid_policy_without_needing_nss() {
+        let arguments = [
+            "--coexist-fwmark",
+            "0x20/255@5100",
+            "--coexist-tailscale",
+            "/etc/bee/host.toml",
+        ];
+        let opts = parse(&arguments.map(str::to_owned)).unwrap();
+        let bytes = render(
+            1000,
+            1001,
+            &opts.member_config,
+            &opts.tun_name,
+            &opts.prefixes,
+            &opts.coexist,
+        )
+        .unwrap();
+        policy::Config::parse(&bytes).unwrap();
+        let document = crate::toml_config::document(&bytes).unwrap();
+        let entries = document["coexist"].as_array_of_tables().unwrap();
+        assert_eq!(entries.len(), 2);
+        let custom = entries.get(0).unwrap();
+        assert_eq!(custom["fwmark"].as_str(), Some("0x20"));
+        assert_eq!(custom["mask"].as_str(), Some("0xff"));
+        assert_eq!(custom["priority"].as_integer(), Some(5100));
+        assert_eq!(entries.get(1).unwrap()["priority"].as_integer(), Some(5200));
+    }
+
+    #[test]
     fn the_defaults_are_the_derived_member_segments() {
-        let (member, name, prefixes, output) =
-            parse(&["/etc/bee/host.toml".to_owned()]).expect("the defaults parse");
-        assert_eq!(member, Path::new(DEFAULT_MEMBER_CONFIG));
-        assert_eq!(name, DEFAULT_TUN_NAME);
-        assert_eq!(prefixes, default_prefixes());
-        assert_eq!(output, Path::new("/etc/bee/host.toml"));
+        let opts = parse(&["/etc/bee/host.toml".to_owned()]).expect("the defaults parse");
+        assert_eq!(opts.member_config, Path::new(DEFAULT_MEMBER_CONFIG));
+        assert_eq!(opts.tun_name, DEFAULT_TUN_NAME);
+        assert_eq!(opts.prefixes, default_prefixes());
+        assert!(opts.coexist.is_empty());
+        assert_eq!(opts.output, Path::new("/etc/bee/host.toml"));
     }
 }

@@ -293,14 +293,24 @@ sudo systemctl start bee.service
 
 ### 6.3 与 Tailscale 共存
 
-在已运行 Tailscale 的 Linux 宿主上，先确认 Bee 的监听地址只来自实际 LAN／WAN 接口。Tailscale 也可能把 `bee` 接口的地址选作自己的外层 UDP 端点；外层流量进入 Bee 后会受 MTU 和分片限制，原有 Tailscale 会话可能停顿。若 `ip rule` 显示本机确实用 `0x80000/0xff0000` 标记 Tailscale 外层流量，可在现有 Tailscale 规则之前仅对该标记禁止 Bee 前缀。以下使用缺省 Bee 前缀，要求优先级 `5200` 空闲，并在每台共存宿主上执行：
+在已运行 Tailscale 的 Linux 宿主上，先确认 Bee 的监听地址只来自实际 LAN／WAN 接口。Tailscale 可能把 `bee` 接口的地址选作外层 UDP 端点；外层流量一旦进入 Bee，原有 Tailscale 会话可能因 MTU 和分片限制而停顿。如果 `ip -4 rule show` 和 `ip -6 rule show` 确认本机用 `0x80000/0xff0000` 标记 Tailscale 外层流量，可在生成宿主配置时启用保护：
 
 ```bash
-sudo ip -4 rule add pref 5200 fwmark 0x80000/0xff0000 to 172.29.0.0/16 prohibit
-sudo ip -6 rule add pref 5200 fwmark 0x80000/0xff0000 to fd42:6::/64 prohibit
+sudo bee host-config --coexist-tailscale /etc/bee/host.toml
 ```
 
-这是宿主路由策略，不改 Bee 的配置或普通（未标记）流量。确认规则先于 Tailscale 的查找规则，随后用 `tailscale status` 和 `tailscale ping` 验证已连接对端未选用 Bee 地址。`ip rule add` 本身不跨重启；如需长期共存，用宿主网络管理器持久化并保证 Bee 启动前已生效。回滚时只删除这两条匹配规则，不刷新整张规则表。
+`host-config` 不覆盖已有文件。已有配置时，停止 Bee 后由管理员把等价的 `[[coexist]]` 条目加到 `/etc/bee/host.toml`（保留 root 属主与 `0600` 权限），再启动服务：
+
+```toml
+[[coexist]]
+fwmark = "0x80000"
+mask = "0xff0000"
+priority = 5200
+```
+
+选定的优先级要先于会接管这些流量的路由查找规则，并且两族都不能有占用该优先级的其他规则；完全匹配的手工 `prohibit` 规则可保留。如果本机标记或优先级不同，可改用 `--coexist-fwmark MARK/MASK@PRIO`。助手只对 `allowed_prefixes` 中同族的目的前缀安装规则，不改变 Tailscale 规则，也不影响未匹配的流量。省略选项时不启用。
+
+启动后用 `ip -4 rule show`、`ip -6 rule show` 检查 `prohibit` 的顺序，再用 `tailscale status` 和 `tailscale ping` 验证对端未选用 Bee 地址。正常停止时助手只撤销自己添加的规则；需要回滚时删除对应的 `[[coexist]]` 条目并重启。强制杀死助手可能留下规则，先核对归属再按精确规则删除，不要刷新规则表。详见[宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。
 
 ## 7. 升级与回滚
 

@@ -1,4 +1,4 @@
-//! 普通宿主入口：非特权成员使用 TUN，网络助手只管理自己拥有的接口、地址与路由。
+//! 普通宿主入口：非特权成员使用 TUN，网络助手管理接口、地址、路由和管理员启用的共存规则。
 //!
 //! `member-host` 通过匿名 socketpair 启动并监督降权子进程。systemd 入口由系统服务管理器
 //! 接受有名 SOCK_SEQPACKET 连接，成员与助手各自核验对端身份，然后走同一份协议与路由策略。
@@ -292,11 +292,14 @@ fn supervise(
         return refuse(channel, Error::Invalid("HOST_HELPER_PROTOCOL"), handshake);
     }
 
-    // Phase 2: the device exists only now, and the parent never wraps it in a `Tun`.
+    // Phase 2: create the device and install any host-only policy rules before handing it over.
     if stopping() {
         return Err(Error::Invalid("HOST_STARTUP_CANCELLED"));
     }
-    let (resource, file) = resource::Resource::create(document, child.is_some())?;
+    let (resource, file) = match resource::Resource::create(document, child.is_some(), handshake) {
+        Ok(created) => created,
+        Err(error) => return refuse(channel, error, handshake),
+    };
     if stopping() {
         return Err(Error::Invalid("HOST_STARTUP_CANCELLED"));
     }

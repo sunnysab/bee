@@ -130,7 +130,7 @@ exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete
     (
         "host-config",
         "bee host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... \
-<output>",
+[--coexist-tailscale] [--coexist-fwmark MARK/MASK@PRIO]... <output>",
         "Write the host policy for member-host; needs root and the bee service account",
     ),
     (

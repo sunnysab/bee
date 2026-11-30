@@ -23,10 +23,12 @@
 //! policy-table prefix that would capture a requested address also refuses it. A `throw` rule is
 //! not such a prefix: it only ends that table's lookup and policy-rule iteration continues, so an
 //! identical host route elsewhere stays usable. Only the exact host routes on the recorded device
-//! are ever written, and only in the main table.
+//! are ever written, and only in the main table. Optional fwmark prohibit rules are scoped to
+//! the administrator's allowed prefixes and are independent of the child's address/route view.
 
-use super::policy::Config;
+use super::policy::{Coexist, Config, Prefix, parse_mark};
 use bee_core::{Error, Result};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -85,6 +87,8 @@ pub(crate) struct Resource {
     config: Config,
     // 旧入口会主动停止自己的子进程；激活入口还须在有界收尾期间服务另一单元。
     stop_on_signal: bool,
+    /// Only rules for which this instance saw `ip rule add` succeed.
+    owned_rules: Vec<Rule>,
     state: Mutex<State>,
 }
 
@@ -126,12 +130,61 @@ struct Observation {
     routes: Vec<(IpAddr, u8)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rule {
+    selector: Coexist,
+    destination: Prefix,
+}
+
+impl Rule {
+    fn mark(self) -> String {
+        format!("{:#x}/{:#x}", self.selector.fwmark, self.selector.mask)
+    }
+
+    fn args(self, action: &str) -> Vec<String> {
+        [
+            family_of(self.destination),
+            "rule",
+            action,
+            "pref",
+            &self.selector.priority.to_string(),
+            "fwmark",
+            &self.mark(),
+            "to",
+            &self.destination.to_string(),
+            "prohibit",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+}
+
+fn family_of(prefix: Prefix) -> &'static str {
+    if prefix.address.is_ipv4() { "-4" } else { "-6" }
+}
+
+fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
+    config.coexist.iter().flat_map(move |&selector| {
+        config
+            .allowed_prefixes
+            .iter()
+            .copied()
+            .filter(move |&destination| family_of(destination) == family)
+            .map(move |destination| Rule {
+                selector,
+                destination,
+            })
+    })
+}
+
 impl Resource {
     /// Subscribes to link notifications, creates the exclusive device and records its identity.
-    /// Returns the one and only TUN `File`; the caller hands it to the child and drops it.
-    ///
-    /// `pub(super)` because [`Config`] is only visible inside `service::host`.
-    pub(super) fn create(config: Config, stop_on_signal: bool) -> Result<(Self, File)> {
+    /// Returns the one and only TUN `File` after any coexistence rules are in place.
+    pub(super) fn create(
+        config: Config,
+        stop_on_signal: bool,
+        deadline: Instant,
+    ) -> Result<(Self, File)> {
         // Ordering matters: the subscription must exist before the device, otherwise the device
         // could already be replaced by the time the first notification is queued.
         let watcher = watch()?;
@@ -161,7 +214,7 @@ impl Resource {
         if name_of(index)? != name {
             return Err(Error::Invalid("HOST_TUN_NAME"));
         }
-        let resource = Self {
+        let mut resource = Self {
             name,
             index,
             vnet_hdr,
@@ -170,12 +223,98 @@ impl Resource {
             pin,
             config,
             stop_on_signal,
+            owned_rules: Vec::new(),
             state: Mutex::new(State::default()),
         };
         // A device that vanished during creation fails creation here. Dropping `file` destroys the
         // device, so a failed handover never leaves one behind.
         resource.check()?;
+        resource.ensure_coexist(deadline)?;
         Ok((resource, file))
+    }
+
+    fn ensure_coexist(&mut self, deadline: Instant) -> Result<()> {
+        if self.config.coexist.is_empty() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        // Check both families before any write so a conflicting priority cannot cause a partial
+        // install. Skip a family without configured prefixes.
+        for family in ["-4", "-6"] {
+            let desired: Vec<_> = rules(&self.config, family).collect();
+            if desired.is_empty() {
+                continue;
+            }
+            startup_running()?;
+            let snapshot = self.rule_snapshot(family, deadline)?;
+            let existing = existing_rules(&desired, &snapshot)?;
+            missing.extend(desired.into_iter().filter(|rule| !existing.contains(rule)));
+        }
+        for rule in missing {
+            startup_running()?;
+            self.check()?;
+            // `add` is exclusive. A failed command, including a concurrent duplicate, never
+            // confers ownership, even if the same rule is observable afterwards.
+            self.change_rule(rule, "add", "HOST_IP_RULE_ADD", deadline)?;
+            self.owned_rules.push(rule);
+        }
+        self.check()
+    }
+
+    fn rule_snapshot(&self, family: &str, deadline: Instant) -> Result<Value> {
+        let args = ["-j", family, "rule", "show"].map(str::to_owned);
+        check_args(&self.config, &args, None)?;
+        self.read_json("HOST_IP_RULE_SHOW", &args, deadline)
+    }
+
+    fn change_rule(
+        &self,
+        rule: Rule,
+        operation: &str,
+        error: &'static str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let args = rule.args(operation);
+        check_args(&self.config, &args, None)?;
+        self.execute(error, &args, false, deadline).map(|_| ())
+    }
+
+    fn cleanup_rules(&self, family: &str, deadline: Instant) -> Result<()> {
+        if netns()? != self.netns {
+            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+        }
+        let snapshot = self.rule_snapshot(family, deadline)?;
+        let mut first_error = None;
+        for selector in &self.config.coexist {
+            let owned =
+                self.owned_rules.iter().copied().filter(|rule| {
+                    rule.selector == *selector && family_of(rule.destination) == family
+                });
+            if owned.clone().next().is_none() {
+                continue;
+            }
+            let desired: Vec<_> = rules(&self.config, family)
+                .filter(|rule| rule.selector == *selector)
+                .collect();
+            // The kernel's delete selector is not exact (e.g. a zero mark can act as a
+            // wildcard). Refuse a priority with any unexpected rule, rather than risk deleting
+            // a foreign rule there. A missing owned rule needs no deletion.
+            match existing_rules(&desired, &snapshot) {
+                Ok(existing) => {
+                    for rule in owned.filter(|rule| existing.contains(rule)) {
+                        if let Err(error) =
+                            self.change_rule(rule, "del", "HOST_IP_RULE_DEL", deadline)
+                        {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// The recorded interface name, which is also the only `dev` argument ever accepted.
@@ -243,7 +382,11 @@ impl Resource {
             if state.dead {
                 return Err(Error::Invalid("HOST_TUN_LOST"));
             }
-            check_args(&self.name, args, state.accepted.as_ref())?;
+            check_args(&self.config, args, state.accepted.as_ref())?;
+            // Rule writes are only issued by the helper's own bring-up and cleanup paths.
+            if args.get(1).is_some_and(|kind| kind == "rule") {
+                return Err(refused());
+            }
             // A withdrawal only removes this instance's own object; an install must still not
             // collide with an address or prefix that appeared after `validate`.
             if installs(args) {
@@ -262,7 +405,10 @@ impl Resource {
                 &accepted.endpoints,
             )?;
         }
-        let result = self.execute(kind, args, false, deadline).map(|_| ());
+        let result = self
+            .check_signal()
+            .and_then(|()| self.execute(kind, args, false, deadline))
+            .map(|_| ());
         // The link can be replaced while the child runs; a second check makes the instance fail
         // closed instead of reporting success for an operation it can no longer attribute.
         let verified = self.check();
@@ -378,13 +524,25 @@ impl Resource {
         args: &[&str],
         deadline: Instant,
     ) -> Result<serde_json::Value> {
+        self.check_signal()?;
         let words = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let output = self.execute(kind, &words, true, deadline)?;
-        serde_json::from_slice::<serde_json::Value>(&output)
-            .map_err(|_| Error::Invalid("HOST_SNAPSHOT_MALFORMED"))
+        self.read_json(kind, &words, deadline)
+    }
+
+    fn read_json(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<Value> {
+        let output = self.execute(kind, args, true, deadline)?;
+        serde_json::from_slice(&output).map_err(|_| Error::Invalid("HOST_SNAPSHOT_MALFORMED"))
+    }
+
+    fn check_signal(&self) -> Result<()> {
+        if self.stop_on_signal {
+            startup_running()?;
+        }
+        Ok(())
     }
 
     /// Spawns the pinned `ip`, then supervises it until it exits or the request deadline passes.
+    /// Cleanup uses the same runner but is permitted after a stop signal.
     fn execute(
         &self,
         kind: &'static str,
@@ -392,9 +550,6 @@ impl Resource {
         capture: bool,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
-        if self.stop_on_signal && super::stopping() {
-            return Err(Error::Invalid("HOST_STOPPING"));
-        }
         if Instant::now() >= deadline {
             return Err(Error::Invalid("HOST_IP_DEADLINE"));
         }
@@ -426,6 +581,103 @@ impl Resource {
             Err(Error::Invalid(kind))
         }
     }
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        // One bounded window for teardown (also on partial startup failure), even if the TUN
+        // already disappeared. Policy rules belong to the namespace, not to the interface.
+        let deadline = Instant::now() + super::TIMEOUT;
+        for family in ["-4", "-6"] {
+            if self
+                .owned_rules
+                .iter()
+                .any(|rule| family_of(rule.destination) == family)
+                && let Err(error) = self.cleanup_rules(family, deadline)
+            {
+                eprintln!("HOST_COEXIST_CLEANUP_FAILED {family}: {error}");
+            }
+        }
+    }
+}
+
+fn startup_running() -> Result<()> {
+    if super::stopping() {
+        return Err(Error::Invalid("HOST_STOPPING"));
+    }
+    Ok(())
+}
+
+/// Reads only the priorities the administrator reserved for this family. Other rules need not
+/// have the same shape; at our priorities unfamiliar selectors are collisions, not matches.
+fn existing_rules(desired: &[Rule], snapshot: &Value) -> Result<Vec<Rule>> {
+    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let mut found = Vec::new();
+    for entry in snapshot.as_array().ok_or_else(malformed)? {
+        let entry = entry.as_object().ok_or_else(malformed)?;
+        let priority = entry
+            .get("priority")
+            .and_then(Value::as_u64)
+            .and_then(|priority| u32::try_from(priority).ok())
+            .ok_or_else(malformed)?;
+        let mut same_priority = desired
+            .iter()
+            .filter(|rule| rule.selector.priority == priority);
+        let Some(first) = same_priority.next() else {
+            continue;
+        };
+        let rule = std::iter::once(first)
+            .chain(same_priority)
+            .find(|rule| rule_matches(**rule, entry));
+        match rule {
+            Some(rule) if !found.contains(rule) => found.push(*rule),
+            _ => return Err(Error::Invalid("HOST_COEXIST_RULE_CONFLICT")),
+        }
+    }
+    Ok(found)
+}
+
+fn rule_matches(rule: Rule, entry: &serde_json::Map<String, Value>) -> bool {
+    if !entry.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "priority" | "src" | "dst" | "dstlen" | "fwmark" | "fwmask" | "action" | "protocol"
+        )
+    }) || entry.get("src").and_then(Value::as_str) != Some("all")
+        || entry.get("action").and_then(Value::as_str) != Some("prohibit")
+    {
+        return false;
+    }
+    let number = |value: &Value| {
+        value
+            .as_str()
+            .and_then(parse_mark)
+            .or_else(|| value.as_u64().and_then(|number| u32::try_from(number).ok()))
+    };
+    // iproute2 omits the mask when all bits are selected.
+    let mask = entry.get("fwmask").map_or(Some(u32::MAX), number);
+    entry.get("fwmark").and_then(number) == Some(rule.selector.fwmark)
+        && mask == Some(rule.selector.mask)
+        && rule_destination(entry) == Some((rule.destination.address, rule.destination.length))
+}
+
+fn rule_destination(entry: &serde_json::Map<String, Value>) -> Option<(IpAddr, u8)> {
+    let text = entry.get("dst")?.as_str()?;
+    // Older iproute2 appends the length to `dst` instead of printing a separate `dstlen`.
+    if let Some((address, length)) = text.split_once('/') {
+        return if entry.contains_key("dstlen") {
+            None
+        } else {
+            Some((address.parse().ok()?, length.parse().ok()?))
+        };
+    }
+    let address: IpAddr = text.parse().ok()?;
+    let length = match entry.get("dstlen") {
+        Some(length) => u8::try_from(length.as_u64()?).ok()?,
+        None if address.is_ipv4() => 32,
+        None => 128,
+    };
+    Some((address, length))
 }
 
 /// Reports the queued datagram's real size without consuming it. `Ok(None)` means the queue is
@@ -619,13 +871,38 @@ fn pin_ip() -> Result<File> {
     super::policy::executable(std::path::Path::new(IP))
 }
 
-/// Accepts only the fixed argv list, against the recorded device only. Membership of an added
-/// address or route in the last validated view is part of the check, so an argv that the view
-/// never contained can never reach the kernel.
-fn check_args(name: &str, args: &[String], accepted: Option<&Accepted>) -> Result<()> {
+/// Accepts only the fixed argv list. Link writes require the recorded device and any added
+/// address or route must be in the last validated view. Rule writes require an exact policy rule.
+fn check_args(config: &Config, args: &[String], accepted: Option<&Accepted>) -> Result<()> {
+    let name = config.tun_name.as_str();
     let text = args.iter().map(String::as_str).collect::<Vec<_>>();
     // Matching a `&[&str]` slice binds `&&str` for each element; deref coercion covers the rest.
     match text.as_slice() {
+        ["-j", "-4" | "-6", "rule", "show"] => Ok(()),
+        [
+            family @ ("-4" | "-6"),
+            "rule",
+            "add" | "del",
+            "pref",
+            priority,
+            "fwmark",
+            mark,
+            "to",
+            destination,
+            "prohibit",
+        ] => {
+            // Compare canonical argv, not a second parser with possibly different numeric bases
+            // from iproute2. In particular, no extra selectors or shorter destination prefixes.
+            if rules(config, family).any(|rule| {
+                rule.selector.priority.to_string() == *priority
+                    && rule.destination.to_string() == *destination
+                    && rule.mark() == *mark
+            }) {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
         ["link", "set", "dev", device, "up"] => {
             if *device == name {
                 Ok(())
@@ -1128,7 +1405,7 @@ mod tests {
 
     #[test]
     fn only_the_fixed_single_host_argv_is_accepted() {
-        let name = "bee0";
+        let config = config("");
         let view = accepted(
             &["10.7.0.1", "fd00::1"],
             &["10.7.0.2", "fd00::2"],
@@ -1153,7 +1430,7 @@ mod tests {
             vec!["-6", "route", "del", "fd00::2/128", "dev", "bee0"],
         ] {
             assert!(
-                check_args(name, &words(&allowed), Some(&view)).is_ok(),
+                check_args(&config, &words(&allowed), Some(&view)).is_ok(),
                 "{allowed:?}"
             );
         }
@@ -1247,7 +1524,7 @@ mod tests {
             vec!["-4", "address", "add", "10.7.0.1/32/8", "dev", "bee0"],
         ] {
             assert_eq!(
-                failure(check_args(name, &words(&refused), Some(&view))),
+                failure(check_args(&config, &words(&refused), Some(&view))),
                 "HOST_COMMAND_REFUSED",
                 "{refused:?}"
             );
@@ -1256,7 +1533,7 @@ mod tests {
 
     #[test]
     fn adds_require_the_validated_view_and_never_an_endpoint() {
-        let name = "bee0";
+        let config = config("");
         // 10.7.0.3 is an endpoint that the view also claims as a local address.
         let view = accepted(
             &["10.7.0.1", "10.7.0.3"],
@@ -1265,7 +1542,7 @@ mod tests {
         );
         assert_eq!(
             failure(check_args(
-                name,
+                &config,
                 &words(&["-4", "address", "add", "10.7.0.9/32", "dev", "bee0"]),
                 Some(&view)
             )),
@@ -1273,7 +1550,7 @@ mod tests {
         );
         assert_eq!(
             failure(check_args(
-                name,
+                &config,
                 &words(&["-4", "route", "add", "10.7.0.9/32", "dev", "bee0"]),
                 Some(&view)
             )),
@@ -1281,7 +1558,7 @@ mod tests {
         );
         assert_eq!(
             failure(check_args(
-                name,
+                &config,
                 &words(&["-4", "address", "add", "10.7.0.3/32", "dev", "bee0"]),
                 Some(&view)
             )),
@@ -1289,7 +1566,7 @@ mod tests {
         );
         assert_eq!(
             failure(check_args(
-                name,
+                &config,
                 &words(&["-6", "route", "add", "fd00::3/128", "dev", "bee0"]),
                 Some(&accepted(&[], &["fd00::3"], &["fd00::3"]))
             )),
@@ -1299,7 +1576,7 @@ mod tests {
         // before a view was validated at all.
         assert!(
             check_args(
-                name,
+                &config,
                 &words(&["-4", "route", "del", "10.7.0.1/32", "dev", "bee0"]),
                 None
             )
@@ -1310,11 +1587,216 @@ mod tests {
             vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
         ] {
             assert_eq!(
-                failure(check_args(name, &words(&install), None)),
+                failure(check_args(&config, &words(&install), None)),
                 "HOST_VIEW_NOT_VALIDATED",
                 "{install:?}"
             );
         }
+    }
+
+    fn config(extra: &str) -> Config {
+        Config::parse(
+            format!(
+                "\
+member_config = '/etc/bee/member.toml'
+runtime_uid = 1000
+runtime_gid = 1000
+tun_name = 'bee0'
+tun_gso = false
+allowed_prefixes = ['10.7.0.0/16', '10.8.0.0/16', 'fd42:6::/64']
+{extra}"
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    const COEXIST: &str = "\
+[[coexist]]
+fwmark = 0x80000
+mask = 0xff0000
+priority = 5200";
+
+    #[test]
+    fn rule_argv_is_limited_to_the_configured_mark_and_exact_family_prefix() {
+        let config = config(COEXIST);
+        for family in ["-4", "-6"] {
+            assert!(check_args(&config, &words(&["-j", family, "rule", "show"]), None).is_ok());
+            for rule in rules(&config, family) {
+                for operation in ["add", "del"] {
+                    assert!(check_args(&config, &rule.args(operation), None).is_ok());
+                }
+            }
+        }
+        let valid = rules(&config, "-4").next().unwrap().args("add");
+        for (index, value) in [
+            (0, "-6"),
+            (0, "-0"),
+            (2, "replace"),
+            (2, "flush"),
+            (3, "priority"),
+            (4, "05200"),
+            (4, "32766"),
+            (5, "table"),
+            (6, "0x80000/0"),
+            (6, "0x80000/0xff0001"),
+            (6, "0x90000/0xff0000"),
+            (7, "from"),
+            (8, "0.0.0.0/0"),
+            (8, "10.0.0.0/8"),
+            (8, "10.7.1.0/24"),
+            (8, "10.9.0.0/16"),
+            (8, "fd42:6::/64"),
+            (9, "unreachable"),
+        ] {
+            let mut wrong = valid.clone();
+            wrong[index] = value.to_owned();
+            assert_eq!(
+                failure(check_args(&config, &wrong, None)),
+                "HOST_COMMAND_REFUSED",
+                "{wrong:?}"
+            );
+        }
+        for wrong in [
+            words(&["-j", "-4", "rule", "flush"]),
+            words(&["-4", "rule", "show"]),
+            words(&["-j", "-4", "rule", "show", "pref", "5200"]),
+            valid.iter().cloned().chain(words(&["iif", "lo"])).collect(),
+        ] {
+            assert_eq!(
+                failure(check_args(&config, &wrong, None)),
+                "HOST_COMMAND_REFUSED"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_snapshot_accepts_both_iproute_formats_and_refuses_ambiguous_priorities() {
+        use serde_json::json;
+        let config = config(COEXIST);
+        let desired: Vec<_> = rules(&config, "-4").collect();
+        let first = json!({"priority":5200,"src":"all","dst":"10.7.0.0","dstlen":16,
+            "fwmark":"0x80000","fwmask":"0xff0000","action":"prohibit"});
+        let second = json!({"priority":5200,"src":"all","dst":"10.8.0.0/16",
+            "fwmark":"0x80000","fwmask":"0xff0000","action":"prohibit"});
+        let foreign = json!({"priority":5210,"src":"all","table":"main"});
+        assert_eq!(
+            existing_rules(&desired, &json!([first, foreign, second])).unwrap(),
+            desired
+        );
+        for (field, value) in [
+            ("iif", json!("eth0")),
+            ("src", json!("10.1.0.0/16")),
+            ("dstlen", json!(24)),
+            ("action", json!("unreachable")),
+            ("fwmark", json!("0x90000")),
+            ("fwmask", json!(null)),
+        ] {
+            let mut wrong = first.clone();
+            wrong[field] = value;
+            assert_eq!(
+                failure(existing_rules(&desired, &json!([wrong]))),
+                "HOST_COEXIST_RULE_CONFLICT"
+            );
+        }
+        assert_eq!(
+            failure(existing_rules(&desired, &json!([first, first]))),
+            "HOST_COEXIST_RULE_CONFLICT"
+        );
+        assert_eq!(
+            failure(existing_rules(&desired, &json!({}))),
+            "HOST_SNAPSHOT_MALFORMED"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root and a fresh unshare --net namespace with /dev/net/tun"]
+    fn coexist_kernel_rules_block_only_marked_destinations_and_preserve_manual_rules() {
+        let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
+        assert_ne!(
+            parent,
+            std::fs::read_link("/proc/self/ns/net")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let ip = |args: &[&str]| {
+            let output = Command::new(IP).env_clear().args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        ip(&[
+            "-4",
+            "rule",
+            "add",
+            "pref",
+            "5200",
+            "fwmark",
+            "0x80000/0xff0000",
+            "to",
+            "10.7.0.0/16",
+            "prohibit",
+        ]);
+        let before_v4 = ip(&["-j", "-4", "rule", "show"]);
+        let before_v6 = ip(&["-j", "-6", "rule", "show"]);
+        let deadline = || Instant::now() + super::super::TIMEOUT;
+
+        // A foreign rule at a requested priority in the other family prevents all writes.
+        ip(&["-6", "rule", "add", "pref", "5200", "table", "main"]);
+        assert_eq!(
+            failure(Resource::create(config(COEXIST), true, deadline())),
+            "HOST_COEXIST_RULE_CONFLICT"
+        );
+        assert_eq!(ip(&["-j", "-4", "rule", "show"]), before_v4);
+        ip(&["-6", "rule", "del", "pref", "5200", "table", "main"]);
+
+        let (mut resource, file) = Resource::create(config(COEXIST), true, deadline()).unwrap();
+        assert_eq!(resource.owned_rules.len(), 2);
+        let current_v4 = ip(&["-j", "-4", "rule", "show"]);
+        let current_v6 = ip(&["-j", "-6", "rule", "show"]);
+        resource.ensure_coexist(deadline()).unwrap();
+        assert_eq!(resource.owned_rules.len(), 2);
+        assert_eq!(ip(&["-j", "-4", "rule", "show"]), current_v4);
+        assert_eq!(ip(&["-j", "-6", "rule", "show"]), current_v6);
+
+        ip(&["link", "set", "dev", "bee0", "up"]);
+        for (family, prefix, inside, outside) in [
+            ("-4", "10.8.0.0/16", "10.8.0.1", "10.9.0.1"),
+            ("-6", "fd42:6::/64", "fd42:6::1", "fd42:7::1"),
+        ] {
+            ip(&[
+                family,
+                "address",
+                "add",
+                if family == "-4" {
+                    "10.99.0.1/32"
+                } else {
+                    "fd42:99::1/128"
+                },
+                "dev",
+                "bee0",
+            ]);
+            ip(&[family, "route", "add", prefix, "dev", "bee0"]);
+            ip(&[family, "route", "add", "default", "dev", "bee0"]);
+            ip(&[family, "route", "get", inside]);
+            ip(&[family, "route", "get", outside, "mark", "0x80000"]);
+            let output = Command::new(IP)
+                .env_clear()
+                .args([family, "route", "get", inside, "mark", "0x80001"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Permission denied"));
+        }
+
+        drop(file); // Cleanup must still work after the interface has disappeared.
+        drop(resource);
+        assert_eq!(ip(&["-j", "-4", "rule", "show"]), before_v4);
+        assert_eq!(ip(&["-j", "-6", "rule", "show"]), before_v6);
     }
 
     #[test]

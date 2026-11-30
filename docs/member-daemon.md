@@ -128,6 +128,19 @@ allowed_prefixes = ["172.29.0.0/16", "fd42:6::/32"]
 - `allowed_prefixes` 为 1～16 个互不重叠的前缀，接受等价 IP 拼写，但不得含主机位，且必须落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内；`bee host-config` 的缺省值是成员 NodeIP 的两段派生空间 `172.29.0.0/16` 与 `fd42:6::/64`。
 - `tun_gso` 为可选布尔值，`bee host-config` 默认不写该字段。缺省时自动协商 TCP GSO，内核不支持所需能力时在交接设备前回退到普通 TUN；其他错误仍使启动失败。显式 `true` 强制启用，协商失败时启动失败；显式 `false` 使用普通 TUN。只接受 TOML 布尔值，`null`、字符串或数字按 `HOST_CONFIG_JSON` 拒绝。启用时 TUN 带 `IFF_VNET_HDR`，读侧按 10 字节 `virtio_net_hdr` 解析，IPv4／IPv6 TCP 超大包由 `tun-rs` 分段后逐包检查和转发。写侧逐包前置 10 字节全零头；UDP 内层 offload、ECN 与 TUN GRO 暂不启用。运行中遇到无效头或未知帧会丢弃，不会切换设备格式。
 
+可选的 `[[coexist]]` 由宿主助手在交接 TUN 前生效，不从成员配置或 IPC 读取。每个条目为 `allowed_prefixes` 的每个同族目的前缀各安装一条 `fwmark … to … prohibit` 规则。省略或设为 `coexist = []` 时，不读取也不修改内核规则表。例如 `bee host-config --coexist-tailscale /etc/bee/host.toml` 生成：
+
+```toml
+[[coexist]]
+fwmark = "0x80000"
+mask = "0xff0000"
+priority = 5200
+```
+
+- 最多 8 个条目；`fwmark` 和 `mask` 接受无符号 32 位 TOML 整数或十进制／`0x` 十六进制字符串。`mask` 不得为 0，且 `fwmark` 在掩码之外不得置位。`priority` 为互不重复的 `1..=32765` 整数，不使用内核保留的 `0`、`32766`、`32767`。目的范围只来自 `allowed_prefixes`，不能单独指定。
+- 可重复指定 `--coexist-fwmark MARK/MASK@PRIO`，也可和 Tailscale 预设一起使用。预设只匹配相应标记；自定义 `fwmark = 0` 也会匹配未标记流量。规则必须排在相关的路由查找之前才会生效，参见[部署指南](deployment.md#63-与-tailscale-共存)。
+- 助手保留已存在的完全匹配规则，只添加缺失规则。所选优先级有其他规则时以 `HOST_COEXIST_RULE_CONFLICT` 拒绝启动；查询或添加失败也不会继续交接。退出时只撤销本实例确认添加成功的规则。不要在助手运行期间并发改动这些优先级；若检测到冲突，收尾会保留该优先级的规则并记录 `HOST_COEXIST_CLEANUP_FAILED`。强制终止或内核操作未能确认时，可能需要管理员核对残留规则。
+
 启动按顺序校验宿主配置、成员配置、TUN 独占创建，任一失败都在创建 TUN 前返回 `HOST_CONFIG_JSON`、`HOST_CONFIG_MODE`、`HOST_MEMBER_CONFIG_PATH`、`HOST_RUNTIME_UID`、`HOST_TUN_NAME`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP` 或 `HOST_MEMBER_CONFIG_FORBIDDEN_FIELD` 等稳定标识。宿主上已有覆盖同一前缀的路由时以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝。TUN 的 MTU 固定 1280，只安装业务地址和对端的宿主路由，不设默认路由。`ready` 事件给出实际 TUN 名、绑定和节点地址，不含业务命名空间字段。该入口仍运行在前台，收尾由 `stop`、SIGINT、SIGTERM 触发。宿主进程被 SIGKILL 时，TUN 随降权协议子进程退出由内核回收，控制 socket 与其它残留路径需按上节核对后处理。
 
 ## IP 桥接范围
