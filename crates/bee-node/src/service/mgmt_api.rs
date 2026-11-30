@@ -144,6 +144,19 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
                 )
             })
             .and_then(|request| {
+                // `observability.statistics` 不接受幂等 key。`Option` 会丢掉显式 null 的
+                // 存在性，所以用原始 envelope 判定：显式 null 按参数错误拒绝，合法 key 仍
+                // 走既有的授权与 keyed 检查顺序，其它方法与 member socket 的白名单不变。
+                if typed_only
+                    && request.method == "observability.statistics"
+                    && envelope.get("idempotency_key").is_some_and(Value::is_null)
+                {
+                    return Err(error(
+                        json!(request.id),
+                        "INVALID_ARGUMENT",
+                        "Invalid request",
+                    ));
+                }
                 if !typed_only
                     && !matches!(
                         request.method.as_str(),
@@ -582,6 +595,9 @@ pub(super) struct Dispatcher {
     reload: Option<Reload>,
     /// 本机静态 `exposure_enabled`：启动时读取，不是热更新项。
     exposure_enabled: bool,
+    /// 启动配置的统计模式（`off`、`builtin` 或 `otel`）：legacy `statistics` 与本机只读统计
+    /// 视图报告同一个值，不由此处启停采集或 exporter。
+    statistics_mode: &'static str,
 }
 
 struct PendingRequest {
@@ -685,7 +701,11 @@ fn integer(value: &Value, name: &str) -> Result<u64> {
 }
 
 impl Dispatcher {
-    pub fn new(reload: Option<Reload>, exposure_enabled: bool) -> Result<Self> {
+    pub fn new(
+        reload: Option<Reload>,
+        exposure_enabled: bool,
+        statistics_mode: &'static str,
+    ) -> Result<Self> {
         Ok(Self {
             secret: bee_core::random()?,
             journal: None,
@@ -697,6 +717,7 @@ impl Dispatcher {
             streams: Vec::new(),
             reload,
             exposure_enabled,
+            statistics_mode,
         })
     }
 
@@ -2006,6 +2027,20 @@ impl Dispatcher {
             }
             "audit.list" => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
             "guest.grant_status" => self.grant_status(params, admin.ok_or(DENIED)?, context),
+            // 本机固定形状的统计快照：直接读固定原子表，不触发主动采样，也不报告
+            // endpoint、relay punch 事件或任何 peer、flow 个体内容。
+            "observability.statistics" => {
+                fields(&params, &[])?;
+                let snapshot = node.statistics_registry().snapshot(wall, now);
+                Ok(json!({
+                    "mode":self.statistics_mode,
+                    "snapshot":snapshot,
+                    "counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),
+                    "gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),
+                    "histogram_bounds_us":crate::telemetry::BOUNDS_US,
+                    "transport_order":["udp4","udp6","tcp4","tcp6"],
+                }))
+            }
             "management.commits"
             | "members.list"
             | "acl.rules"
@@ -2632,6 +2667,7 @@ fn authorize(
             | "observability.paths"
             | "observability.neighbors"
             | "observability.topology"
+            | "observability.statistics"
             | "network.export"
             | "services.definition_put"
             | "services.instance_put"
@@ -2877,7 +2913,8 @@ fn authorize(
         | "management.capabilities"
         | "observability.paths"
         | "observability.neighbors"
-        | "observability.topology" => network(DELEGATE_ADMIN),
+        | "observability.topology"
+        | "observability.statistics" => network(DELEGATE_ADMIN),
         _ => false,
     };
     if permitted { Ok(()) } else { Err(DENIED) }

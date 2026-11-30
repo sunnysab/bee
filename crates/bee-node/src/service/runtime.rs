@@ -1480,6 +1480,7 @@ async fn serve_config(
             .then(|| super::reload::Reload::new(source))
             .transpose()?,
         exposure_enabled,
+        statistics_mode,
     )?;
     if journal_enabled {
         rpc.install_journal(super::request_journal::Journal::open(
