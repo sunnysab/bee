@@ -144,6 +144,7 @@ fn announcing_config(scratch: &Scratch, seed: [u8; 32], bootstrap: Vec<SocketAdd
         seeds: vec![seed],
         bootstrap,
         bootstrap_names: Vec::new(),
+        options: Default::default(),
         source_socket: None,
         announce: true,
     }
@@ -162,7 +163,9 @@ fn binding_fence_requires_live_matching_nonterminal_revision() {
         expected_revision: 11,
         #[cfg(target_os = "linux")]
         native: None,
-        _synthetic_source: None,
+        _source: None,
+        socket: None,
+        policy: None,
     };
     assert!(fence.current());
     assert!(fence.same_fact(&fence.clone()));
@@ -189,7 +192,9 @@ fn binding_fence_requires_live_matching_nonterminal_revision() {
         expected_revision: 12,
         #[cfg(target_os = "linux")]
         native: None,
-        _synthetic_source: None,
+        _source: None,
+        socket: None,
+        policy: None,
     };
     assert!(fresh.current());
     assert!(!fence.same_fact(&fresh));
@@ -203,7 +208,9 @@ fn binding_fence_requires_live_matching_nonterminal_revision() {
         expected_revision: u64::MAX,
         #[cfg(target_os = "linux")]
         native: None,
-        _synthetic_source: None,
+        _source: None,
+        socket: None,
+        policy: None,
     };
     assert!(!terminal.current());
 }
@@ -220,7 +227,9 @@ fn binding_fence_reader_does_not_keep_a_closed_source_authorized() {
         expected_revision: 3,
         #[cfg(target_os = "linux")]
         native: None,
-        _synthetic_source: None,
+        _source: None,
+        socket: None,
+        policy: None,
     };
     assert!(fence.current());
     let retained = fence.clone();

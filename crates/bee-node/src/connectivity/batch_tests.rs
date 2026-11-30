@@ -93,6 +93,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             seeds: vec![seed],
             bootstrap: bootstrap.clone(),
             bootstrap_names: Vec::new(),
+            options: Default::default(),
             source_socket: None,
             announce: false,
         },
@@ -268,6 +269,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             seeds: vec![seed],
             bootstrap,
             bootstrap_names: Vec::new(),
+            options: Default::default(),
             source_socket: None,
             announce: false,
         },
@@ -379,6 +381,7 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
             seeds: vec![seed],
             bootstrap,
             bootstrap_names: Vec::new(),
+            options: Default::default(),
             source_socket: None,
             announce: false,
         },
@@ -435,8 +438,10 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     nodes[0].poll(WALL, 30_000)?;
     assert_batch(&nodes[0], &batch);
     let attempt = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)];
-    assert_eq!(attempt.count, 2);
-    assert!(attempt.inflight.is_none());
+    assert_eq!(attempt.count, 3);
+    assert!(attempt.inflight.is_some());
+    nodes[0].poll(WALL, 40_000)?;
+    nodes[0].poll(WALL, super::HINT_TTL_MS)?;
     assert!(nodes[0].handshakes.is_empty());
     assert!(
         nodes[0]
@@ -455,11 +460,11 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
         .ok_or(Error::Invalid("DISCOVERY_NO_SOCKET"))?;
     let cleanup = nodes[0].stop_discovery();
     runtime.block_on(cleanup.wait())?;
-    nodes[0].poll(WALL, 30_000)?;
+    nodes[0].poll(WALL, super::HINT_TTL_MS)?;
     assert!(!nodes[0].discovery_cleanup_pending());
     assert!(UdpSocket::bind(local).is_ok());
     eprintln!(
-        "{{\"singleBackoff\":{{\"actualCount\":1,\"started\":2,\"backoffSuppressed\":true,\"ttlSuppressed\":true,\"logicalClock\":true}},\"cleanup\":true}}"
+        "{{\"singleBackoff\":{{\"actualCount\":1,\"started\":3,\"backoffSuppressed\":true,\"ttlSuppressed\":true,\"logicalClock\":true}},\"cleanup\":true}}"
     );
     Ok(())
 }

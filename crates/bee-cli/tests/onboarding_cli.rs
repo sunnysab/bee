@@ -593,6 +593,75 @@ fn dht_bootstrap_must_be_a_literal_ipv4_inside_the_profile_scope() {
     }
 }
 
+#[cfg(feature = "connectivity")]
+#[test]
+fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
+    let lab = Lab::new("discovery-import");
+    let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
+    success(lab.discovery(&profile));
+    let source = lab.device.join("discovery.secret");
+    let destination = directory(lab.root(), "second-device");
+    bee_node::identity::create(&destination.join("identity")).unwrap();
+    let run = || {
+        cli(&[
+            OsStr::new("discovery"),
+            OsStr::new("--secret"),
+            source.as_os_str(),
+            profile.as_os_str(),
+            destination.as_os_str(),
+        ])
+    };
+    success(run());
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        fs::read(destination.join("discovery.secret")).unwrap()
+    );
+    assert_eq!(mode(&destination.join("discovery.secret")), 0o600);
+    fs::remove_file(destination.join("discovery.secret")).unwrap();
+    let error = rejected(run());
+    assert!(error.ends_with("DISCOVERY_SEEDS_EXISTS"), "{error}");
+    assert!(!destination.join("discovery.secret").exists());
+    assert!(source.exists());
+    // Creating a fresh random secret also rolls back if the seeds already exist.
+    let error = rejected(cli(&[
+        OsStr::new("discovery"),
+        profile.as_os_str(),
+        destination.as_os_str(),
+    ]));
+    assert!(error.ends_with("DISCOVERY_SEEDS_EXISTS"), "{error}");
+    assert!(!destination.join("discovery.secret").exists());
+    // An already installed secret may explicitly be reused without being overwritten.
+    fs::copy(&source, destination.join("discovery.secret")).unwrap();
+    fs::remove_file(destination.join("discovery.seeds")).unwrap();
+    let installed = destination.join("discovery.secret");
+    success(cli(&[
+        OsStr::new("discovery"),
+        OsStr::new("--secret"),
+        installed.as_os_str(),
+        profile.as_os_str(),
+        destination.as_os_str(),
+    ]));
+    assert_eq!(fs::read(&installed).unwrap(), fs::read(&source).unwrap());
+}
+
+#[cfg(feature = "connectivity")]
+#[test]
+fn dht_profile_preserves_dns_names_for_member_discovery() {
+    let lab = Lab::new("discovery-dns");
+    let profile = lab.discovery_profile(json!(["router.example:6881"]));
+    let mut value: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("scope");
+    rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+    success(lab.discovery(&profile));
+    success(lab.join(&profile, &[]));
+    let config: Value =
+        serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["connectivity"]["dht"]["bootstrap"],
+        json!(["router.example:6881"])
+    );
+}
+
 #[cfg(not(feature = "connectivity"))]
 #[test]
 fn discovery_is_rejected_when_the_connectivity_feature_is_off() {

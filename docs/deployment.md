@@ -229,7 +229,7 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 | `scope`（可选，旧版） | `loopback`、`isolated`、`native`；`loopback` 仍把地址约束在回环，其它拼写接受并忽略，未知拼写按 `BAD_NETWORK_PROFILE_SCOPE` 拒绝；`network-profile` 不生成该字段 |
 | `announce`（可选） | 布尔；`true` 让 `join` 打开 DHT 公告，缺省关闭 |
 | `bootstrap_endpoints`（可选） | 1–4 项字面地址或域名；逐项解析后合并去重，最终必须恰好 1–4 个单播地址 |
-| `dht_bootstrap`（可选） | 1–8 个 IPv4 字面 `地址:端口`，端口非 0；公网与私网都接受，域名与 IPv6 一律拒绝 |
+| `dht_bootstrap`（可选） | 1–8 个 IPv4 字面 `地址:端口` 或 `HOST:PORT`，端口非 0；旧版 loopback scope 只接受回环字面地址 |
 
 网络配置本身还要满足受保护文件检查：root 或当前 euid 所有、权限恰好 0600、普通文件、不跟随符号链接、不超过 8 KiB，否则 `UNSAFE_NETWORK_PROFILE_FILE`。权限由操作系统判定，所以文件被 root 生成后必须 `chown bee:` 并保持 0600；root 所有的 0600 文件 `bee` 账户读不到。票据文件则必须由当前 euid 所有。
 
@@ -362,6 +362,8 @@ sudo -u bee bee stats --json
 
 只有当成员配置需要 `connectivity.dht` 时才做这一步。`bee` 的默认 feature 集合已包含 DHT 与端口映射；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/bee` 必须与它使用同一组 feature。
 
+成员 JSON 的 `connectivity.dht.bootstrap` 和网络配置的 `dht_bootstrap` 可指定 `HOST:PORT`；后台只解析 IPv4，解析失败可在 DHT 诊断中查看。带 HostPermit 时仍要求字面地址；旧版 `scope: loopback` 的网络配置也只允许回环字面地址。可在其他节点使用 `bee discovery --secret <受保护的源文件> <profile> <state-dir>` 复制同一密钥并建立本机种子文件。参见[成员互联](member-connectivity.md)了解服务端、公告限制、快照字段与 `dht_secret_rotate` 控制命令。
+
 先用同一份管理员网络配置建立材料。`--announce` 只表达公告意愿，材料内容不变：
 
 ```bash
@@ -371,10 +373,10 @@ sudo -u bee bee discovery --announce /var/lib/bee/network.json /var/lib/bee   # 
 
 - 它建立两份文件：`discovery.secret`（该网络的发现密钥记录）和 `discovery.seeds`（只收录 profile 钉住的受信 bootstrap）。输出只给路径和网络，不打印密钥字节。
 - 只有在成员配置声明了 `connectivity.dht` 时才接线。`join` 在这种情况下要求两份材料已经存在（`JOIN_DISCOVERY_REQUIRED`），并写出 `secret_file`、`seeds_file`、来自 `dht_bootstrap` 的 `bootstrap` 与 `announce`。成员启动时只把 `seeds_file` 列出的票据当作 DHT 种子。
-- `announce` 的取值来自 profile 的 `"announce"` 与 `--announce` 的并集，缺省 `false`。打开公告还不够：成员必须先在 `connectivity.mapping` 拿到本机真实的端口映射观测，公告路径再把该 tuple 与 DHT 自己确认的 WAN 元组比对；比对不上的答案不会发布。默认的 `DirectPolicy` 允许任意单播目标，因此公网 bootstrap 与私网 bootstrap 可在同一列表里混用。
+- `announce` 的取值来自 profile 的 `"announce"` 与 `--announce` 的并集，缺省 `false`。打开公告还不够：需要真实端口映射，或在 DirectPolicy 下使用经同 socket 的 STUN／bootstrap 反射核验的 `public_endpoint`，或一致 STUN 样本；字面公网绑定匹配 `public_endpoint` 也可。细节与发送时撤销约束见[成员互联](member-connectivity.md)。默认的 `DirectPolicy` 允许单播目标，因此公网 bootstrap 与私网 bootstrap 可在同一列表里混用。
 - 缺少对应 feature 时，`discovery` 直接返回 `CONNECTIVITY_FEATURE_DISABLED`；`join` 遇到 `dht_bootstrap` 声明也以同一码拒绝。
 - profile 没写 `dht_bootstrap` 时为 `DISCOVERY_PROFILE_REQUIRED`；缺身份为 `DISCOVERY_IDENTITY_REQUIRED`；票据文件缺失或与钉住的公钥不符为 `DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH`；材料已存在为 `DISCOVERY_SECRET_EXISTS`／`DISCOVERY_SEEDS_EXISTS`。
-- 两份文件分开建立：密钥成功而种子失败时不回滚。这一步只建立材料与配置接线，不证明向 bootstrap 的查询成功，也不证明两端可以互通。
+- 种子文件创建失败时撤销本次创建的密钥，已有导入源不受影响。这一步只建立材料与配置接线，不证明向 bootstrap 的查询成功，也不证明两端可以互通。
 
 要让成员真的在公网被找到，还需要在成员配置里打开端口映射，例如 `"mapping": {"gateway": "auto"}`。生产网关设备发现走 `getifaddrs(3)` 匹配 socket 自身地址，再用 `/proc/thread-self/net/route` 确认网关是这条 socket 自己的下一跳；显式写出的 `"gateway": "<ipv4>"` 必须能被同一条路由证明可达，否则以 `PORT_MAPPING_BAD_BINDING` 拒绝，而不是把映射发到别人拥有的网关上。映射失败不会阻止成员运行，只是它保留为中继可达的成员；看 `status.connectivity.mapping` 与 `mapping_samples` 判断本机观测。后端的运行期行为、`status` 里对应的观测字段与 feature 组合见[自动发现、直连与中继](member-connectivity.md)。
 

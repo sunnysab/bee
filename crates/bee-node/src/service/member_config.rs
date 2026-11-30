@@ -281,18 +281,34 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
             "announce",
             "allow_unverified_announce",
             "source_socket",
+            "role",
+            "listen_port",
+            "public_ip",
+            "public_endpoint",
         ])?;
         dht_seeds_path(&dht)?;
         for item in dht
             .child("bootstrap")
-            .array(1..=crate::connectivity::dht::MAX_BOOTSTRAP)?
+            .array(0..=crate::connectivity::dht::MAX_BOOTSTRAP)?
         {
-            item.parse::<std::net::SocketAddrV4>()?;
+            item.text()?;
         }
         for key in ["announce", "allow_unverified_announce"] {
             if let Some(flag) = dht.optional(key) {
                 flag.flag()?;
             }
+        }
+        if let Some(role) = dht.optional("role") {
+            role.text()?;
+        }
+        if let Some(port) = dht.optional("listen_port") {
+            port.number()?;
+        }
+        if let Some(endpoint) = dht.optional("public_endpoint") {
+            endpoint.parse::<std::net::SocketAddrV4>()?;
+        }
+        if let Some(ip) = dht.optional("public_ip") {
+            ip.parse::<std::net::Ipv4Addr>()?;
         }
         if let Some(socket) = dht.optional("source_socket") {
             socket.number()?;
@@ -899,6 +915,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn mapping_gateway_diagnostics_do_not_report_a_known_field_as_unknown() {
+        let value = serde_json::json!({"mapping":{"gateway":"auto","interface":7}});
+        let field = Field {
+            value: &value,
+            path: "$.connectivity".into(),
+        };
+        let error = connectivity_fields(&field).unwrap_err().to_string();
+        assert!(
+            error.ends_with("$.connectivity.mapping.interface"),
+            "{error}"
+        );
+        assert!(!error.contains("UNKNOWN_MEMBER_CONFIG_FIELD"), "{error}");
+    }
 
     #[test]
     fn duplicate_keys_name_the_member_config_location() {

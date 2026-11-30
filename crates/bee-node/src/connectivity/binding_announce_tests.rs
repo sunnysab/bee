@@ -232,7 +232,9 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
             reader,
             expected_revision,
             native: None,
-            _synthetic_source: None,
+            _source: None,
+            socket: None,
+            policy: None,
         };
         assert!(old.current());
         let permit_epoch = node
@@ -329,7 +331,9 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
             reader,
             expected_revision,
             native: None,
-            _synthetic_source: None,
+            _source: None,
+            socket: None,
+            policy: None,
         };
         assert!(fresh.current());
         assert!(!old.current());

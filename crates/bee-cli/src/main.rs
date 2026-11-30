@@ -34,7 +34,7 @@ const COMMANDS: &[CommandHelp] = &[
     ),
     (
         "discovery",
-        "bee discovery [--announce] <profile> <state-dir>",
+        "bee discovery [--announce] [--secret FILE] <profile> <state-dir>",
         "Create the discovery secret and seed list for the pinned trusted bootstrap",
     ),
     (

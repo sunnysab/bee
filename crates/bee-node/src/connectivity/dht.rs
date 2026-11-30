@@ -1,6 +1,6 @@
-//! Bounded, client-only mainline DHT discovery.
+//! Bounded mainline DHT discovery with a client-only default.
 //!
-//! This is a transport adapter, not a discovery policy. It owns one client-only DHT actor, allows
+//! This is a transport adapter, not a discovery policy. It owns one DHT actor, allows
 //! one active query at a time, and refuses every outbound target the backend's own target rule
 //! does not admit, so a poisoned node table cannot turn this node into a prober of loopback or
 //! private UDP services. Keys are handed in by the caller and are never logged; no peer, path or
@@ -38,7 +38,7 @@ pub(super) struct OpenPause {
     pub(super) local: std::sync::mpsc::Sender<SocketAddrV4>,
 }
 
-/// One client-only DHT actor and one active query.
+/// One DHT actor and one active query.
 pub struct DhtBackend {
     state: Mutex<State>,
     /// Held for a whole lookup or announce; a second caller is refused, never queued.
@@ -95,10 +95,35 @@ impl DhtBackend {
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         #[cfg(test)] pause: Option<OpenPause>,
     ) -> Result<Self> {
-        // An empty or oversized bootstrap list is the same refusal as the native entry's: a
-        // backend with nothing to query would look like a working lookup with no peers.
-        if !(1..=MAX_BOOTSTRAP).contains(&bootstrap.len()) {
+        Self::open_configured_guarded(
+            local,
+            bootstrap,
+            super::discovery::DhtOptions::default(),
+            guard,
+            #[cfg(test)]
+            pause,
+        )
+    }
+
+    pub(super) fn open_configured_guarded(
+        local: Ipv4Addr,
+        bootstrap: &[SocketAddrV4],
+        options: super::discovery::DhtOptions,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        #[cfg(test)] pause: Option<OpenPause>,
+    ) -> Result<Self> {
+        use super::discovery::DhtRole;
+        if bootstrap.len() > MAX_BOOTSTRAP
+            || (bootstrap.is_empty() && options.role != DhtRole::Server)
+        {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+        }
+        if options.listen_port == Some(0)
+            || options
+                .public_ip
+                .is_some_and(|ip| !usable_source(IpAddr::V4(ip)))
+        {
+            return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
         }
         if !usable_source(IpAddr::V4(local)) {
             return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
@@ -108,17 +133,36 @@ impl DhtBackend {
         }
         // Naming a non-public bootstrap is the operator's explicit opt-in for a private testnet;
         // it also decides which target rule every request of this backend has to pass.
-        let private_targets = bootstrap.iter().any(|address| !public_target(*address));
+        let private_targets = bootstrap.iter().any(|address| !public_target(*address))
+            || (bootstrap.is_empty()
+                && !public_target(SocketAddrV4::new(options.public_ip.unwrap_or(local), 1)));
         // A public rendezvous publishes reachability, so its announcements need the live fence.
         let requires_guard = !private_targets;
         // The filter is a plain fn pointer and cannot capture, so it names the one rule every
         // request has to pass. It runs before a request is sent or registered, which is what keeps
         // a poisoned routing table from probing an address the operator never declared.
         let mut builder = Dht::builder();
+        match options.role {
+            DhtRole::Client => {
+                builder.client_only();
+            }
+            DhtRole::Server => {
+                builder.server_mode();
+            }
+        }
+        if bootstrap.is_empty() {
+            builder.no_bootstrap();
+        } else {
+            builder.bootstrap(bootstrap);
+        }
+        if let Some(port) = options.listen_port {
+            builder.port(port);
+        }
+        if let Some(ip) = options.public_ip {
+            builder.public_ip(ip);
+        }
         builder
-            .client_only()
             .bind_address(local)
-            .bootstrap(bootstrap)
             .request_filter(if private_targets {
                 lab_target
             } else {
@@ -220,6 +264,11 @@ impl DhtBackend {
             #[cfg(test)]
             lookup_observation: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_hold_active(&self) -> MutexGuard<'_, ()> {
+        lock(&self.active)
     }
 
     #[cfg(test)]
@@ -634,6 +683,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod native_boundary_tests {
     use super::*;
+
+    #[test]
+    fn root_server_and_client_exchange_a_private_peer() -> Result<()> {
+        use super::super::discovery::{DhtOptions, DhtRole};
+        let server = DhtBackend::open_configured_guarded(
+            Ipv4Addr::LOCALHOST,
+            &[],
+            DhtOptions {
+                role: DhtRole::Server,
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        let client = DhtBackend::open(Ipv4Addr::LOCALHOST, &[server.local_addr()])?;
+        let key = [71; 20];
+        let mesh = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45123);
+        client.lookup(key)?;
+        client.announce(key, mesh)?;
+        let searcher = DhtBackend::open(Ipv4Addr::LOCALHOST, &[server.local_addr()])?;
+        assert!(searcher.lookup(key)?.contains(&mesh));
+        searcher.close()?;
+        client.close()?;
+        server.close()?;
+        Ok(())
+    }
 
     #[test]
     fn public_and_private_targets_share_one_shape_rule() {

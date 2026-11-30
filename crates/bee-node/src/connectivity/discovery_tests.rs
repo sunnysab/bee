@@ -779,6 +779,7 @@ fn a_cancelled_wait_keeps_the_owner_and_can_be_retried() -> Result<()> {
             seeds: vec![b_id],
             bootstrap,
             bootstrap_names: Vec::new(),
+            options: Default::default(),
             source_socket: None,
             announce: false,
         },
@@ -858,6 +859,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
             seeds: vec![b_id],
             bootstrap,
             bootstrap_names: Vec::new(),
+            options: Default::default(),
             source_socket: None,
             announce: false,
         },
@@ -982,6 +984,7 @@ fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
                 seeds: vec![b_id],
                 bootstrap: bootstrap.clone(),
                 bootstrap_names: Vec::new(),
+                options: Default::default(),
                 source_socket: None,
                 announce: false,
             },
@@ -1040,6 +1043,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
             seeds: vec![b_id],
             bootstrap,
             bootstrap_names: Vec::new(),
+            options: Default::default(),
             source_socket: None,
             announce: false,
         },
@@ -1085,6 +1089,7 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
         seeds,
         bootstrap,
         bootstrap_names: Vec::new(),
+        options: Default::default(),
         source_socket: None,
         announce: false,
     };
@@ -1168,6 +1173,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
         seeds: vec![b_id],
         bootstrap: Vec::new(),
         bootstrap_names: vec!["resolver-failure.invalid:6881".to_string()],
+        options: Default::default(),
         source_socket: None,
         announce: false,
     };
@@ -1229,6 +1235,7 @@ fn a_bootstrap_name_without_a_dialable_shape_is_refused_before_any_worker() -> R
         // A numeric host: `ToSocketAddrs` resolves it without any DNS lookup. A group address is
         // never a dialable target, so the resolved list is refused as a whole.
         bootstrap_names: vec!["224.0.0.1:6881".to_string()],
+        options: Default::default(),
         source_socket: None,
         announce: false,
     };
@@ -1243,6 +1250,7 @@ fn a_bootstrap_name_without_a_dialable_shape_is_refused_before_any_worker() -> R
         seeds: vec![b_id],
         bootstrap: Vec::new(),
         bootstrap_names: vec!["8.8.8.8:6881".to_string()],
+        options: Default::default(),
         source_socket: None,
         announce: false,
     };
@@ -1279,6 +1287,7 @@ fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Res
         seeds: vec![b_id],
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),
+        options: Default::default(),
         source_socket: None,
         announce: true,
     };
@@ -1292,6 +1301,7 @@ fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Res
         seeds: vec![b_id],
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),
+        options: Default::default(),
         source_socket: None,
         announce: false,
     };

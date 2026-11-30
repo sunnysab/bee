@@ -59,12 +59,16 @@ impl DiscoverySecret {
     pub fn create(path: &Path, network: NetworkId) -> Result<Self> {
         let (dir, lock) = open_lock(path)?;
         let secret = Zeroizing::new(random::<32>()?);
-        let mut file = private().create_new(true).open(path)?;
-        check_private_file(&file)?;
-        write_record(&mut file, network, &secret)?;
-        file.sync_all()?;
-        drop(file);
-        sync_dir(&dir)?;
+        let mut temp = Temp::create(path)?;
+        check_private_file(&temp.file)?;
+        write_record(&mut temp.file, network, &secret)?;
+        temp.file.sync_all()?;
+        std::fs::hard_link(&temp.path, path)?;
+        if let Err(error) = sync_dir(&dir) {
+            let _ = std::fs::remove_file(path);
+            let _ = sync_dir(&dir);
+            return Err(error);
+        }
         Ok(Self {
             path: path.to_path_buf(),
             dir,
@@ -76,6 +80,23 @@ impl DiscoverySecret {
             #[cfg(test)]
             fail_dir_sync: false,
         })
+    }
+
+    /// Copy this validated secret to a new protected record without replacing an existing file.
+    pub fn copy_to(&self, path: &Path) -> Result<()> {
+        self.check()?;
+        let (dir, _lock) = open_lock(path)?;
+        let mut temp = Temp::create(path)?;
+        check_private_file(&temp.file)?;
+        write_record(&mut temp.file, self.network, &self.current)?;
+        temp.file.sync_all()?;
+        std::fs::hard_link(&temp.path, path)?;
+        if let Err(error) = sync_dir(&dir) {
+            let _ = std::fs::remove_file(path);
+            let _ = sync_dir(&dir);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Reads an existing record. A missing or corrupt one is an error and is never recreated.
@@ -211,7 +232,11 @@ impl DiscoverySeeds {
         temp.file.sync_all()?;
         // A hard link publishes the complete inode atomically and never replaces an existing path.
         std::fs::hard_link(&temp.path, path)?;
-        sync_dir(&dir)?;
+        if let Err(error) = sync_dir(&dir) {
+            let _ = std::fs::remove_file(path);
+            let _ = sync_dir(&dir);
+            return Err(error);
+        }
         Ok(Self {
             #[cfg(feature = "connectivity-dht")]
             network,

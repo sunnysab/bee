@@ -52,7 +52,7 @@ pub(crate) struct Enrollment {
     pub(crate) own: Ticket,
     journal: Journal,
     records: Range<u64>,
-    wall: u64,
+    pub(crate) wall: u64,
     clock: (u64, std::time::Instant),
     pub(crate) autonomy: crate::autonomy::State,
     pub(crate) controller: crate::controller::State,
