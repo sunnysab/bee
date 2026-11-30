@@ -43,29 +43,27 @@ bee identity-show /absolute/device/identity
 
 ## 3. 管理员签发票据
 
-管理员创建 0600 的 JSON 配置，例如 `/absolute/admin/issue.json`：
+管理员创建 0600 的 TOML 配置，例如 `/absolute/admin/issue.toml`：
 
-```json
-{
-  "authority_file": "/absolute/admin/authority.identity",
-  "output_file": "/absolute/admin/device.ticket",
-  "network": "<网络的64位小写十六进制NetworkID>",
-  "subject_public": "<设备提交的64位小写十六进制公钥>",
-  "revision": 1,
-  "not_before": 1794200000,
-  "expires": 18446744073709551615,
-  "relay": false,
-  "data": true,
-  "revoked": false
-}
+```toml
+authority_file = "/absolute/admin/authority.identity"
+output_file = "/absolute/admin/device.ticket"
+network = "<网络的64位小写十六进制NetworkID>"
+subject_public = "<设备提交的64位小写十六进制公钥>"
+revision = 1
+not_before = 1794200000
+expires = "never"
+relay = false
+data = true
+revoked = false
 ```
 
-`not_before` 必须改为当前有效的 UNIX 秒数，可用 `date +%s` 查询。示例中的最大 `expires` 表示既有的长期成员资格；有限票据的 `expires - not_before` 必须大于零且不超过 3600 秒，签发时尚未生效或已经过期均拒绝。需要一小时票据时用 `not_before + 3600` 的实际整数值，JSON 不接受算式。
+`not_before` 必须改为当前有效的 UNIX 秒数，可用 `date +%s` 查询。`expires = "never"` 或省略 `expires` 表示既有的长期成员资格；有限票据的 `expires` 是不超过 `9223372036854775807` 的 TOML 整数，`expires - not_before` 必须大于零且不超过 3600 秒，签发时尚未生效或已经过期均拒绝。需要一小时票据时用 `not_before + 3600` 的实际整数值，TOML 不接受算式。
 
-所有字段都必填，未知字段、重复字段、错误类型和大写十六进制均拒绝。`relay`、`data` 分别控制中继与业务资格；成员资格不自动赋予管理员或服务访问权限。
+除 `expires` 外所有字段都必填，未知字段、重复字段、错误类型和大写十六进制均拒绝。`relay`、`data` 分别控制中继与业务资格；成员资格不自动赋予管理员或服务访问权限。
 
 ```bash
-bee ticket-issue /absolute/admin/issue.json
+bee ticket-issue /absolute/admin/issue.toml
 ```
 
 成功输出 `ticket_issued` 和公开授权摘要，189 字节票据写入 `output_file`，stdout 不输出票据正文。将票据文件交给对应设备，并通过可信渠道核对 NetworkID 和 Authority 公钥。不要传送 Authority 或设备私钥。
@@ -86,7 +84,7 @@ bee ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
 - `--valid-seconds N` 的取值是 1–3600，`expires` 取签票时的 wall clock 加 N 秒。不给该项时签发长期票，`expires` 为 `u64::MAX`。
 - `--relay` 授予中继资格；`--no-data` 不授予业务承载资格（`data` 为 false）；`--revoked` 把票据标记为撤销。
 - `--revoked` 不能与默认的 `data` 同用：带资格又声明撤销的票据会命中 core 规则 `REVOKED_WITH_RIGHTS`。撤销票据要同时给 `--no-data`，也不要加 `--relay`，并配一个比已签发版本更高的 `--revision`。生成文件不会自动把撤销传播给其他节点。
-- 旧的 JSON 形式 `bee ticket-issue <config>` 行为完全不变，两种形式共用同一段构造、签名、自校验与不覆盖发布代码。
+- TOML 配置形式 `bee ticket-issue <config>` 与参数形式共用同一段构造、签名、自校验与不覆盖发布代码；不接受 JSON 配置。
 - 输出同样只有 `ticket_issued` 与公开授权摘要，票据正文 189 字节写入 `--out`，不打印到 stdout。
 
 ## 4. 生成网络配置

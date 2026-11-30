@@ -360,22 +360,13 @@ def onboarding_plane():
                         'node': initialized['node'], 'refusal': again.stderr.strip()[-40:]})
 
     # 逐台签票：只有持有 Authority 私钥的一方能签。
-    now = int(time.time())
     for index, device in enumerate(devices):
-        request = WORK / f'onboard-issue-{index}.json'
-        write_json(request, {
-            'authority_file': str(authority_file),
-            'output_file': str(WORK / f'onboard-node{index}.ticket'),
-            'network': network,
-            'subject_public': device['public'],
-            'revision': 1,
-            'not_before': now - 1,
-            'expires': now + 3599,
-            'relay': True,
-            'data': True,
-            'revoked': False,
-        })
-        issued = json.loads(checked([str(BINARY), 'ticket-issue', str(request)]))
+        issued = json.loads(checked([
+            str(BINARY), 'ticket-issue', '--authority', str(authority_file),
+            '--network', network, '--subject', device['public'],
+            '--out', str(WORK / f'onboard-node{index}.ticket'),
+            '--valid-seconds', '3599', '--relay',
+        ]))
         require(issued['event'] == 'ticket_issued', 'ISSUE_EVENT')
         require(issued['public'] == device['public'], 'ISSUE_SUBJECT_MISMATCH')
         require((WORK / f'onboard-node{index}.ticket').stat().st_size == 189, 'TICKET_LENGTH')

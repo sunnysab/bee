@@ -1,8 +1,8 @@
 //! Explicit offline identity creation and Authority ticket issuance.
 //!
-//! Two operator-facing shapes share the same checks: `ticket-issue <config>` reads one JSON
+//! Two operator-facing shapes share the same checks: `ticket-issue <config>` reads one TOML
 //! document, and `ticket-issue --authority … --network … --subject … --out …` takes the same
-//! fields as options, so a ticket can be signed without writing a JSON file by hand. Both build
+//! fields as options, so a ticket can be signed without writing a TOML file by hand. Both build
 //! one `TicketClaims`, then sign, self-verify and publish through the same code.
 //!
 //! `network-profile` writes the administrator document a device needs before `join`. It pins the
@@ -111,10 +111,31 @@ struct IssueConfig {
     subject_public: String,
     revision: u64,
     not_before: u64,
+    #[serde(default = "never_expires", deserialize_with = "deserialize_expires")]
     expires: u64,
     relay: bool,
     data: bool,
     revoked: bool,
+}
+
+fn never_expires() -> u64 {
+    u64::MAX
+}
+
+fn deserialize_expires<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Expires {
+        Integer(u64),
+        Text(String),
+    }
+    match Expires::deserialize(deserializer)? {
+        Expires::Integer(value) => Ok(value),
+        Expires::Text(value) if value == "never" => Ok(u64::MAX),
+        Expires::Text(_) => Err(serde::de::Error::custom("expected an integer or 'never'")),
+    }
 }
 
 /// Atomic, never-overwriting publication: one temporary file in the target directory, then
@@ -210,7 +231,11 @@ fn issue_claims(authority_file: &Path, output_file: &Path, claims: TicketClaims)
 }
 
 fn issue(path: &Path) -> Result<Value> {
-    let config: IssueConfig = serde_json::from_slice(&read_config(path)?).map_err(|_| bad())?;
+    let bytes = read_config(path)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| bad())?;
+    // Parse the full TOML document first, rejecting duplicate or conflicting tables as well.
+    text.parse::<toml_edit::DocumentMut>().map_err(|_| bad())?;
+    let config: IssueConfig = toml_edit::de::from_str(text).map_err(|_| bad())?;
     issue_claims(
         &config.authority_file,
         &config.output_file,

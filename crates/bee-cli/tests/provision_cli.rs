@@ -36,7 +36,10 @@ fn config(dir: &Path, public: &Value) -> Value {
     let now = wall();
     json!({"authority_file":dir.join("authority"),"output_file":dir.join("member.ticket"),
         "network":"07".repeat(32),"subject_public":public["public"],"revision":1,
-        "not_before":now.saturating_sub(1),"expires":u64::MAX,"relay":false,"data":true,"revoked":false})
+        "not_before":now.saturating_sub(1),"expires":"never","relay":false,"data":true,"revoked":false})
+}
+fn toml_config(value: &Value) -> Vec<u8> {
+    toml_edit::ser::to_string(value).unwrap().into_bytes()
 }
 fn array32(text: &str) -> [u8; 32] {
     std::array::from_fn(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap())
@@ -69,8 +72,8 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
         assert_eq!(mode(&path) & 0o077, 0);
     }
     let cfg = config(dir, &a);
-    write(&dir.join("issue.json"), &serde_json::to_vec(&cfg).unwrap());
-    let issued = success(cli("ticket-issue", &dir.join("issue.json")));
+    write(&dir.join("issue.toml"), &toml_config(&cfg));
+    let issued = success(cli("ticket-issue", &dir.join("issue.toml")));
     assert_eq!(issued["event"], "ticket_issued");
     assert_eq!(issued["node"], a["node"]);
     assert_eq!(issued["public"], a["public"]);
@@ -133,8 +136,22 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     assert_eq!(ticket.claims.expires, u64::MAX);
     assert!(!ticket.claims.relay);
     assert_eq!(mode(&dir.join("member.ticket")) & 0o077, 0);
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
     assert_eq!(bytes, fs::read(dir.join("member.ticket")).unwrap());
+}
+
+#[test]
+fn omitted_expiry_is_a_long_lived_ticket() {
+    let owned = OwnedDir::new("bee-provision-expiry");
+    let dir = owned.path();
+    let public = success(cli("identity-create", &dir.join("authority")));
+    let mut cfg = config(dir, &public);
+    cfg.as_object_mut().unwrap().remove("expires");
+    let path = dir.join("issue.toml");
+    write(&path, &toml_config(&cfg));
+    success(cli("ticket-issue", &path));
+    let ticket = Ticket::decode(&fs::read(dir.join("member.ticket")).unwrap()).unwrap();
+    assert_eq!(ticket.claims.expires, u64::MAX);
 }
 
 #[test]
@@ -159,20 +176,38 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
             "expires",
             json!(base["not_before"].as_u64().unwrap() + 3601),
         ),
-        ("not_before", json!(u64::MAX - 1)),
+        ("not_before", json!(i64::MAX)),
         ("revoked", json!(true)),
     ] {
         let mut candidate = base.clone();
         candidate[key] = value;
-        cases.push(serde_json::to_vec(&candidate).unwrap());
+        cases.push(toml_config(&candidate));
     }
     let mut missing = base.clone();
     missing.as_object_mut().unwrap().remove("relay");
-    cases.push(serde_json::to_vec(&missing).unwrap());
-    let encoded = serde_json::to_string(&base).unwrap();
-    cases.push(format!("{{\"relay\":true,{}", &encoded[1..]).into_bytes());
+    cases.push(toml_config(&missing));
+    let encoded = String::from_utf8(toml_config(&base)).unwrap();
+    cases.push(format!("{encoded}\nrelay = true\n").into_bytes());
+    cases.push(serde_json::to_vec(&base).unwrap());
+    cases.push(vec![0xff, 0xfe]);
+    cases.push(
+        encoded
+            .replace("expires = \"never\"", "expires = \"forever\"")
+            .into_bytes(),
+    );
+    cases.push(
+        encoded
+            .replace("expires = \"never\"", "expires = 1.0")
+            .into_bytes(),
+    );
+    cases.push(format!("{encoded}\n[relay]\na = 1\n").into_bytes());
+    cases.push(
+        encoded
+            .replace("expires = \"never\"", "expires = 18446744073709551615")
+            .into_bytes(),
+    );
     for (index, bytes) in cases.into_iter().enumerate() {
-        let path = dir.join(format!("invalid-{index}.json"));
+        let path = dir.join(format!("invalid-{index}.toml"));
         write(&path, &bytes);
         rejected(cli("ticket-issue", &path));
         assert!(!dir.join("member.ticket").exists());
@@ -201,14 +236,14 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     rejected(cli("identity-show", &dir.join("authority")));
     set_mode(dir.join("authority"), 0o600);
     let cfg = config(dir, &public);
-    write(&dir.join("issue.json"), &serde_json::to_vec(&cfg).unwrap());
-    symlink(dir.join("issue.json"), dir.join("config-link")).unwrap();
+    write(&dir.join("issue.toml"), &toml_config(&cfg));
+    symlink(dir.join("issue.toml"), dir.join("config-link")).unwrap();
     rejected(cli("ticket-issue", &dir.join("config-link")));
-    set_mode(dir.join("issue.json"), 0o644);
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
-    set_mode(dir.join("issue.json"), 0o600);
+    set_mode(dir.join("issue.toml"), 0o644);
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
+    set_mode(dir.join("issue.toml"), 0o600);
     symlink(dir.join("authority"), dir.join("member.ticket")).unwrap();
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
     assert_eq!(original, fs::read(dir.join("authority")).unwrap());
     assert!(
         fs::symlink_metadata(dir.join("member.ticket"))
@@ -218,7 +253,7 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     );
     fs::remove_file(dir.join("member.ticket")).unwrap();
     directory(dir, "member.ticket");
-    rejected(cli("ticket-issue", &dir.join("issue.json")));
+    rejected(cli("ticket-issue", &dir.join("issue.toml")));
     assert!(dir.join("member.ticket").is_dir());
 }
 
@@ -235,8 +270,8 @@ fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
         cfg["revoked"] = json!(revoked);
         let target = dir.join(format!("ticket-{revoked}"));
         cfg["output_file"] = json!(target);
-        let path = dir.join(format!("config-{revoked}.json"));
-        write(&path, &serde_json::to_vec(&cfg).unwrap());
+        let path = dir.join(format!("config-{revoked}.toml"));
+        write(&path, &toml_config(&cfg));
         success(cli("ticket-issue", &path));
         let ticket = Ticket::decode(&fs::read(target).unwrap()).unwrap();
         let now = wall();
