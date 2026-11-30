@@ -8,10 +8,10 @@
 
 ### 现状与缺口
 
-* `member.sock` 是同 euid 的 0600 Unix socket，一连接一条 JSON 行，8 并发、输入 64 KiB、输出 256 KiB、5 秒期限。`service/runtime.rs` 的 27 个操作是 `status`, `statistics`, `config_submit`, `config_status`, `stun`, `stun_status`, `disconnect`, `definition`, `instance`, `policy`, `candidates`, `proxy`, `stop_proxy`, `proxy_status`, `guest_resource`, `guest_grant`, `guest_bundle`, `guest_status`, `exposure_lease`, `withdraw`, `revoke`, `expose`, `exposure_status`, `stop_exposure`, `stop`, `bench_start`, `bench_status`。它不是独立管理员认证或远程管理边界；同 UID 恶意进程不在其隔离范围。`dht_secret_rotate` 不是这个 socket 现有操作。
+* `member.sock` 是同 euid 的 0600 Unix socket，一连接一条 JSON 行，8 并发、输入 64 KiB、输出 256 KiB、5 秒期限。`service/runtime.rs` 的 29 个操作是 `status`, `statistics`, `config_submit`, `config_status`, `stun`, `stun_status`, `disconnect`, `definition`, `instance`, `policy`, `candidates`, `proxy`, `stop_proxy`, `proxy_status`, `guest_resource`, `guest_grant`, `guest_bundle`, `guest_status`, `exposure_lease`, `withdraw`, `revoke`, `expose`, `exposure_status`, `stop_exposure`, `stop`, `bench_start`, `bench_status`, `dht_secret_rotate`, `dht_seeds_refresh`。它不是独立管理员认证或远程管理边界；同 UID 恶意进程不在其隔离范围。
 * `management::Plane` 支持有界提案队列、根确认链、持久化先于发布和反熵；`submit_config` 成功只意味着排队，不是提交。`management::State` 有 11 种 Action、7 个稳定能力位，`M8O1`/`M8C1` 是固定二进制签名对象；tag 11 由连通性契约补充，早期编码 ADR 的动作表只列 1–10。
-* `config_submit` 和 `definition`、`instance`、`policy`、`guest_grant`、`exposure_lease` 依赖原始 hex；没有完整 typed 管理界面。成员 JSON 主要在启动时读取并校验，无通用安全热重载；现有状态/统计有截断而不是稳定分页。没有持久审计日志、订阅事件流、通用远程控制面或等待本地提交的 read-your-writes 原语。断线后结果可能未知；管理员既非一定是成员，也不应被同 UID 自动提升为治理根。
-* 当前成员配置读取的是受保护的 JSON（`member_config.rs`），不是 TOML。本设计同时保留这一事实和将来人类可编辑 TOML 的兼容需求，不声称当前 daemon 能加载 TOML。现有本地命令兼容保留，迁移不允许扩大其权限。
+* `config_submit` 和 `definition`、`instance`、`policy`、`guest_grant`、`exposure_lease` 依赖原始 hex；没有完整 typed 管理界面。成员 TOML 配置（`member.toml`）主要在启动时读取并校验，无通用安全热重载；现有状态/统计有截断而不是稳定分页。没有持久审计日志、订阅事件流、通用远程控制面或等待本地提交的 read-your-writes 原语。断线后结果可能未知；管理员既非一定是成员，也不应被同 UID 自动提升为治理根。
+* 当前成员配置（`member_config.rs`）已采用受保护的 TOML（`member.toml`，通过 `toml_edit` 解析与带中文注释渲染，不再接受 JSON 配置文件）。本设计要求管理 API 的配置读写与增量变更保持 TOML 注释往返和既有安全校验；现有本地命令与 `member.sock` 兼容保留，迁移不允许扩大其权限。
 
 ## 决策：架构与边界
 
@@ -203,7 +203,7 @@ patch 是按完整字段名的 typed 局部替换，数组整体替换；显式 
 
 `RECEIVED → VALIDATING → PREPARED → QUIESCING → PERSISTING → APPLYING → ACTIVE`；失败进入 `REJECTED`（尚无副作用）、`ROLLED_BACK`（仅能证明旧安全状态仍有效时）或 `DEGRADED`（不可逆/持久性不确定、撤销允许视图）。CAS `base_generation` 与当前 generation 不等返回 `STALE_VERSION`，一次只有一个 reload，generation 不回绕。验证先建立完整候选和资源计划，检查所有变更权限；执行前重验权限。`QUIESCING` 先撤可能过宽的旧权限/公告、停相关 worker，保持原 host/transport 安全检查；慢任务不阻塞 owner。可回滚对象在提交前失败保留旧代次，提交后失败不能把已撤销或已持久的新安全状态倒退成旧允许；进入 degraded 并显示所需修复。新配置文件 durable 替换须同目录安全临时文件、mode/owner/no-follow/锁、sync 文件、原子 rename、sync 父目录，再发布对应代次；外部进程同时编辑则 CAS 失败。重启读取已提交配置并按既有持久 floor 恢复，不自动重放未完成外部副作用。多种子、映射、内核路由无法跨系统原子事务：逐项结果可观测但禁止声称全局原子，安全相关中间态默认拒绝。`durable=false` overlay 不改文件，明确标识重启会丢失；安全撤销仍不能回退持久 floor。
 
-JSON 成员配置继续按 `member_config.rs` 的保护、重复键、未知字段和既有校验器读写，绝不静默迁移。未来 TOML 输入是可选 adapter，不取代 JSON：使用 `toml_edit` 保留注释、字段顺序和未知语法文本；但语义上未知字段仍拒绝，不能为保留注释绕过校验。只修改声明的字段，重解析产物并与候选 DTO 比较，通过相同安全文件写入；保留人为注释和可读布局，失败不写。API 不把 TOML 文本作为签名材料；TOML 支持本身需要后续实现和兼容测试。
+TOML 成员配置继续按 `member_config.rs` 的受保护文件检查、重复键、未知字段和既有校验器读写，禁止静默迁移或回退接受 JSON 配置。管理 API 对配置写回同样使用 `toml_edit` 保留注释、字段顺序和格式文本；语义上未知字段与重复键仍拒绝，不能为保留注释绕过校验。只修改声明的字段，重解析产物并与候选 DTO 比较，通过相同安全文件写入；保留人为中文注释和可读布局，失败不写。API 不把 TOML 文本本身作为签名材料。
 
 ## 事件、审计与多节点视图
 
@@ -217,7 +217,7 @@ Phase 2 审计是**本节点**独立受保护的 append-only 有界日志；记�
 
 ## 实施阶段与验收
 
-1. **Phase 1：本地认证、typed API、热重载 hooks。** 独立 socket、绑定/PoP、per-op RBAC、typed M8/M6 编解码、bounded request journal、`wait_commit`、配置 validate/reload 和明确的 local-only 操作。验收：不同 UID/错误密钥/越权 scope/被撤销与隔离主体均拒绝；root 和委派 proof 边界正确；11 动作与 M6 DTO 对既有黄金字节、签名域和负例一致；只排队不报告 committed，根离线超时、持久失败、路由未物化均正确；断线/崩溃恢复和同 key 冲突无重复执行；热重载 CAS、不可变字段、撤销优先、文件故障及重启恢复均经故障注入；旧 JSON、旧 socket 和可用时 TOML 注释往返不破坏。不可安全支持的热重载字段必须明确返回 `RESTART_REQUIRED`，不是无声忽略。
+1. **Phase 1：本地认证、typed API、热重载 hooks。** 独立 socket、绑定/PoP、per-op RBAC、typed M8/M6 编解码、bounded request journal、`wait_commit`、配置 validate/reload 和明确的 local-only 操作。验收：不同 UID/错误密钥/越权 scope/被撤销与隔离主体均拒绝；root 和委派 proof 边界正确；11 动作与 M6 DTO 对既有黄金字节、签名域和负例一致；只排队不报告 committed，根离线超时、持久失败、路由未物化均正确；断线/崩溃恢复和同 key 冲突无重复执行；热重载 CAS、不可变字段、撤销优先、文件故障及重启恢复均经故障注入；现有 TOML 注释往返、`member.toml` 安全校验与既有 `member.sock` 操作不破坏。不可安全支持的热重载字段必须明确返回 `RESTART_REQUIRED`，不是无声忽略。
 2. **Phase 2：审计、事件、分页。** 验收：每个成功副作用前 durable intent、结果关联；磁盘满/损坏 fail closed，安全停止例外有缺口告警；导出/轮转/重启缺口可检测；拒绝、未知结果可区分且日志不含敏感数据；快照过期、越权游标、变更中分页、慢订阅、环溢出及订阅屏障均有有界真实测试；telemetry label 基数仍固定。
 3. **Phase 3：可选远程 mTLS 或单独评审的 mesh 网关。** 验收：默认关闭，证书/密钥轮换和撤销、身份映射、跨网络重放、错误 principal、隔离服务端口及机密性端到端测试通过；local-only 方法不可通过任何转发路径触达；遥测聚合报告落后/不可达/冲突，不把远端 ACK 视为本地提交；Mesh wire、预算与 raw TCP 既有向量不变。mesh 网关如需要新 wire，先有单独 ADR、兼容设计和安全审查，不因本 ADR 默认批准。
 
