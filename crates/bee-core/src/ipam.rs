@@ -2250,21 +2250,23 @@ impl State {
         attempt: u8,
         preference: DynamicPreference,
     ) -> Result<(IpAddr, u8)> {
-        let current = self.current(key).filter(|slot| slot.phase.live());
+        let previous = self.current(key);
+        let current = previous.filter(|slot| slot.phase.live());
         if let Some(ip) = preference.preferred {
-            // Our own current claim does not prevent an unchanged renewal.
+            // 自己的当前声明不妨碍原位续租。
             if self.occupied(ip, Some(key)) {
                 if preference.strict {
                     return Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"));
                 }
-            } else if attempt == 0 || current.is_some_and(|slot| slot.claim.address == ip) {
+            } else if current.is_some_and(|slot| slot.claim.address == ip) {
                 return Ok((ip, attempt));
+            } else if attempt < MAX_ATTEMPTS {
+                // 已撤回的 Renumbering 仍是一次重选，不能借此绕过预算。
+                let switching = current.is_some()
+                    || previous.is_some_and(|slot| slot.phase == Phase::Renumbering);
+                return Ok((ip, attempt + u8::from(switching)));
             } else if preference.strict {
-                return if attempt < MAX_ATTEMPTS {
-                    Ok((ip, attempt))
-                } else {
-                    Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
-                };
+                return Err(Error::Invalid("MANAGEMENT_ATTEMPTS"));
             }
         }
         if let Some(slot) = current
