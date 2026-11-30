@@ -2,6 +2,7 @@
 pub mod bridge;
 mod connectivity;
 mod control;
+pub mod dns;
 pub mod exposure;
 #[cfg(any(test, feature = "lab"))]
 pub mod fixture;
