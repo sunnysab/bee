@@ -488,18 +488,33 @@ impl<'de> Deserialize<'de> for Cidr {
     }
 }
 
-/// L3 match: either address family, or one canonical prefix.
+/// L3 match against either address family, an authenticated node, or a canonical prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketSelector {
     Any,
+    Node(bee_core::NodeId),
     Prefix(Cidr),
 }
 
-impl PacketSelector {
-    fn family(self) -> Option<bool> {
-        match self {
-            Self::Any => None,
-            Self::Prefix(prefix) => Some(prefix.address().is_ipv4()),
+impl From<PacketAddrMatch> for PacketSelector {
+    fn from(value: PacketAddrMatch) -> Self {
+        match value {
+            PacketAddrMatch::Any => Self::Any,
+            PacketAddrMatch::Node(node) => Self::Node(node),
+            PacketAddrMatch::Cidr(address, prefix_len) => Self::Prefix(Cidr {
+                address,
+                prefix_len,
+            }),
+        }
+    }
+}
+
+impl From<PacketSelector> for PacketAddrMatch {
+    fn from(value: PacketSelector) -> Self {
+        match value {
+            PacketSelector::Any => Self::Any,
+            PacketSelector::Node(node) => Self::Node(node),
+            PacketSelector::Prefix(cidr) => Self::Cidr(cidr.address(), cidr.prefix_len()),
         }
     }
 }
@@ -508,6 +523,7 @@ impl fmt::Display for PacketSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Any => f.write_str("any"),
+            Self::Node(node) => write!(f, "node:{}", hex(node)),
             Self::Prefix(prefix) => write!(f, "{prefix}"),
         }
     }
@@ -519,18 +535,57 @@ impl<'de> Deserialize<'de> for PacketSelector {
         if text == "any" {
             return Ok(Self::Any);
         }
+        if let Some(node) = text.strip_prefix("node:") {
+            return Hex::deserialize(de::value::StrDeserializer::<D::Error>::new(node))
+                .map(|Hex(id)| Self::Node(id));
+        }
         text.parse().map(Self::Prefix).map_err(de::Error::custom)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(untagged)]
 pub enum PacketProtocol {
+    Named(PacketProtocolName),
+    Other(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PacketProtocolName {
     Any,
     Tcp,
     Udp,
     Icmp,
     Icmpv6,
+}
+
+impl From<PacketProto> for PacketProtocol {
+    fn from(value: PacketProto) -> Self {
+        use PacketProtocolName::*;
+        Self::Named(match value {
+            PacketProto::Any => Any,
+            PacketProto::Tcp => Tcp,
+            PacketProto::Udp => Udp,
+            PacketProto::Icmp => Icmp,
+            PacketProto::Icmpv6 => Icmpv6,
+            PacketProto::Other(n) => return Self::Other(n),
+        })
+    }
+}
+
+impl From<PacketProtocol> for PacketProto {
+    fn from(value: PacketProtocol) -> Self {
+        use PacketProtocolName::*;
+        match value {
+            PacketProtocol::Named(Any) => Self::Any,
+            PacketProtocol::Named(Tcp) => Self::Tcp,
+            PacketProtocol::Named(Udp) => Self::Udp,
+            PacketProtocol::Named(Icmp) => Self::Icmp,
+            PacketProtocol::Named(Icmpv6) => Self::Icmpv6,
+            PacketProtocol::Other(n) => Self::Other(n),
+        }
+    }
 }
 
 /// Inclusive TCP or UDP port interval.
@@ -582,7 +637,7 @@ impl<'de> Deserialize<'de> for PacketPorts {
 pub struct PacketAclSpec {
     #[serde(serialize_with = "serialize_hex")]
     pub rule: RuleId,
-    pub priority: u32,
+    pub priority: u16,
     #[serde(serialize_with = "serialize_selector")]
     pub src: PacketSelector,
     #[serde(serialize_with = "serialize_selector")]
@@ -607,7 +662,7 @@ pub struct PacketAclSpec {
 fn serialize_hex<S: serde::Serializer>(id: &RuleId, s: S) -> std::result::Result<S::Ok, S::Error> {
     s.serialize_str(&hex(id))
 }
-fn serialize_selector<S: serde::Serializer>(
+pub(crate) fn serialize_selector<S: serde::Serializer>(
     selector: &PacketSelector,
     s: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -638,7 +693,7 @@ fn serialize_term<S: serde::Serializer>(n: &u64, s: S) -> std::result::Result<S:
 #[serde(deny_unknown_fields)]
 struct RawPacketAcl {
     rule: Hex<16>,
-    priority: u32,
+    priority: u16,
     src: PacketSelector,
     dst: PacketSelector,
     proto: PacketProtocol,
@@ -670,14 +725,17 @@ impl TryFrom<RawPacketAcl> for PacketAclSpec {
 
 impl PacketAclSpec {
     fn validate(&self) -> Result<()> {
-        let families = [self.src.family(), self.dst.family()];
-        if self.rule == [0; 16]
-            || self.valid_until == 0
+        let family = |selector| match selector {
+            PacketSelector::Prefix(cidr) => Some(cidr.address().is_ipv4()),
+            _ => None,
+        };
+        let families = [family(self.src), family(self.dst)];
+        if !PacketFilterRule::from(self).is_valid()
             || matches!(families, [Some(a), Some(b)] if a != b)
-            || (self.proto == PacketProtocol::Icmp && families.contains(&Some(false)))
-            || (self.proto == PacketProtocol::Icmpv6 && families.contains(&Some(true)))
-            || (!matches!(self.proto, PacketProtocol::Tcp | PacketProtocol::Udp)
-                && (self.src_ports.is_some() || self.dst_ports.is_some()))
+            || (PacketProto::from(self.proto) == PacketProto::Icmp
+                && families.contains(&Some(false)))
+            || (PacketProto::from(self.proto) == PacketProto::Icmpv6
+                && families.contains(&Some(true)))
         {
             return Err(Error::Invalid("BAD_PACKET_ACL_SPEC"));
         }
@@ -685,8 +743,45 @@ impl PacketAclSpec {
     }
 }
 
+impl From<&PacketAclSpec> for PacketFilterRule {
+    fn from(spec: &PacketAclSpec) -> Self {
+        let (src_port_start, src_port_end) = spec.src_ports.map_or((0, 0), |p| (p.first, p.last));
+        let (dst_port_start, dst_port_end) = spec.dst_ports.map_or((0, 0), |p| (p.first, p.last));
+        Self {
+            rule: spec.rule,
+            priority: spec.priority,
+            src: spec.src.into(),
+            dst: spec.dst.into(),
+            proto: spec.proto.into(),
+            src_port_start,
+            src_port_end,
+            dst_port_start,
+            dst_port_end,
+            effect: spec.effect,
+            valid_until: spec.valid_until,
+        }
+    }
+}
+
+impl From<PacketFilterRule> for PacketAclSpec {
+    fn from(rule: PacketFilterRule) -> Self {
+        let ports = |first, last| (first != 0).then_some(PacketPorts { first, last });
+        Self {
+            rule: rule.rule,
+            priority: rule.priority,
+            src: rule.src.into(),
+            dst: rule.dst.into(),
+            proto: rule.proto.into(),
+            src_ports: ports(rule.src_port_start, rule.src_port_end),
+            dst_ports: ports(rule.dst_port_start, rule.dst_port_end),
+            effect: rule.effect,
+            valid_until: rule.valid_until,
+        }
+    }
+}
+
 fn validate_packets(specs: &[PacketAclSpec]) -> Result<()> {
-    if specs.len() > MAX_RULES {
+    if specs.len() > MAX_PACKET_RULES {
         return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
     }
     let mut ids = std::collections::BTreeSet::new();
@@ -706,6 +801,7 @@ pub(crate) fn sort_packets(specs: &mut [PacketAclSpec]) {
 struct Committed {
     config: NetworkConfig,
     rule_versions: BTreeMap<RuleId, OpId>,
+    packet_versions: BTreeMap<RuleId, OpId>,
 }
 
 impl Committed {
@@ -717,14 +813,16 @@ impl Committed {
             return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
         }
         let rules = state.rules();
+        let packets = state.configured_packet_acls();
         Ok(Self {
             rule_versions: rules.iter().map(|r| (r.rule, r.op)).collect(),
+            packet_versions: packets.iter().map(|(r, op)| (r.rule, *op)).collect(),
             config: NetworkConfig {
                 network,
                 epoch,
                 realm: None,
                 description: None,
-                packet_acl: Vec::new(),
+                packet_acl: packets.into_iter().map(|(r, _)| r.into()).collect(),
                 members: state
                     .configured_members()
                     .into_iter()
@@ -868,18 +966,14 @@ fn section(
 }
 
 /// Export committed declarations, including expired terms and inactive connectivity policies.
-/// Packet ACLs are supplied by the caller because the governance state does not store them.
 pub fn export_network_toml(
     state: &State,
     network: NetworkId,
     epoch: u64,
     realm: Option<RealmId>,
-    extra_packet_acls: &[PacketAclSpec],
 ) -> Result<String> {
-    let c = Committed::read(state, network, epoch)?.config;
-    validate_packets(extra_packet_acls)?;
-    let mut packets = extra_packet_acls.to_vec();
-    sort_packets(&mut packets);
+    let mut c = Committed::read(state, network, epoch)?.config;
+    sort_packets(&mut c.packet_acl);
     let mut doc = DocumentMut::new();
     doc["network"] = value(hex(&network));
     doc["epoch"] = unsigned(epoch);
@@ -919,7 +1013,8 @@ pub fn export_network_toml(
             ])
         }),
     )?;
-    let packet_rows = packets
+    let packet_rows = c
+        .packet_acl
         .iter()
         .map(|p| {
             toml_edit::ser::to_document(p)
@@ -930,7 +1025,7 @@ pub fn export_network_toml(
     section(
         &mut doc,
         "packet_acl",
-        "网络包过滤声明，仅供规划；当前治理动作不会提交这些规则。",
+        "随治理提交同步的网络包过滤规则；本机规则只能进一步限制。",
         packet_rows,
     )?;
     section(
@@ -1039,7 +1134,7 @@ impl fmt::Display for NetworkPlanSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "{} to add, {} to update, {} to remove, {} unchanged; {} packet ACL declarations (not applied)",
+            "{} to add, {} to update, {} to remove, {} unchanged; {} desired packet ACL rules",
             self.to_add.len(),
             self.to_update.len(),
             self.to_remove.len(),
@@ -1107,11 +1202,40 @@ fn diff<K: Ord + AsRef<[u8]>, T: PartialEq + Clone>(
 /// members, node ACLs and reservations; it resets guest/connectivity policies to deny defaults.
 /// Omitted pools are retained because there is no governance action to delete a pool.
 pub fn plan_network_changes(desired: &NetworkConfig, current: &State) -> Result<NetworkPlan> {
-    desired.validate()?;
     let Committed {
         config: current,
         rule_versions,
+        packet_versions,
     } = Committed::read(current, desired.network, desired.epoch)?;
+    plan_network_declarations(desired, &current, &rule_versions, &packet_versions)
+}
+
+/// Compare an exported committed view with the desired declarations. The caller must obtain
+/// both rule version maps from the same committed head as `current`.
+pub fn plan_network_declarations(
+    desired: &NetworkConfig,
+    current: &NetworkConfig,
+    rule_versions: &BTreeMap<RuleId, OpId>,
+    packet_versions: &BTreeMap<RuleId, OpId>,
+) -> Result<NetworkPlan> {
+    desired.validate()?;
+    if desired.network != current.network
+        || desired.epoch != current.epoch
+        || matches!((desired.realm, current.realm), (Some(a), Some(b)) if a != b)
+    {
+        return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
+    }
+    if current
+        .acl
+        .keys()
+        .any(|rule| !rule_versions.contains_key(rule))
+        || current
+            .packet_acl
+            .iter()
+            .any(|rule| !packet_versions.contains_key(&rule.rule))
+    {
+        return Err(Error::Invalid("NETWORK_CONFIG_RULE_VERSION_MISSING"));
+    }
     let mut summary = NetworkPlanSummary {
         packet_acl_specs: desired.packet_acl.clone(),
         ..Default::default()
@@ -1135,6 +1259,25 @@ pub fn plan_network_changes(desired: &NetworkConfig, current: &State) -> Result<
             Some(Action::RemoveAclRule(RemoveAclRule {
                 rule: *rule,
                 expected: rule_versions[rule],
+            }))
+        },
+    );
+    let by_rule = |rules: &[PacketAclSpec]| -> BTreeMap<_, _> {
+        rules
+            .iter()
+            .map(|spec| (spec.rule, PacketFilterRule::from(spec)))
+            .collect()
+    };
+    let packets = diff(
+        "packet_acl",
+        &by_rule(&desired.packet_acl),
+        &by_rule(&current.packet_acl),
+        &mut summary,
+        Action::PutPacketAclRule,
+        |rule, _| {
+            Some(Action::RemovePacketAclRule(RemovePacketAclRule {
+                rule: *rule,
+                expected: packet_versions[rule],
             }))
         },
     );
@@ -1208,12 +1351,14 @@ pub fn plan_network_changes(desired: &NetworkConfig, current: &State) -> Result<
     // and membership declarations before new reservations. Each group is sorted by ID.
     let actions = [
         acl.removals,
+        packets.removals,
         reservations.removals,
         guests.removals,
         connectivity.removals,
         members.removals,
         members.upserts,
         acl.upserts,
+        packets.upserts,
         pools.upserts,
         reservations.upserts,
         guests.upserts,

@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const MAX_CONFIG_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
 // 核心错误类型只接受静态错误码；带字段位置的错误沿用 I/O InvalidData。
 fn diagnostic(code: &str, location: &str) -> Error {
@@ -525,7 +525,102 @@ fn local_options(
     Ok((admin_socket, specs))
 }
 
+pub(super) type Bootstraps = Vec<(Ticket, Vec<SocketAddr>)>;
+
+pub(super) fn hot_options(
+    value: &Value,
+    node: &crate::Node,
+    wall: u64,
+    reload_bootstraps: bool,
+) -> Result<(
+    Vec<LocalPacketAclSpec>,
+    connectivity::Config,
+    Option<Bootstraps>,
+)> {
+    let cfg = Field {
+        value,
+        path: "$".into(),
+    };
+    let (_, acl) = local_options(&cfg, true)?;
+    let binds = node.addresses()?;
+    preflight_stun(&cfg.child("connectivity"), &binds)?;
+    let connectivity = connectivity::Config::parse(value.get("connectivity"))?;
+    let pins = if reload_bootstraps {
+        let enrollment = node
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        let loopback = matches!(
+            cfg.optional("scope")
+                .and_then(|scope| legacy_scope_label(scope.text().ok()?).ok().flatten()),
+            Some(ScopeHint::Loopback)
+        );
+        Some(bootstraps(
+            &cfg,
+            node.trust.network,
+            node.id(),
+            &enrollment.roots,
+            &binds,
+            loopback,
+            wall,
+        )?)
+    } else {
+        None
+    };
+    Ok((acl, connectivity, pins))
+}
+
+fn bootstraps(
+    cfg: &Field<'_>,
+    network: bee_core::NetworkId,
+    local: bee_core::NodeId,
+    roots: &[[u8; 32]],
+    binds: &[SocketAddr],
+    loopback_only: bool,
+    wall: u64,
+) -> Result<Bootstraps> {
+    let mut bootstraps = Vec::new();
+    let mut bootstrap_ids = BTreeSet::new();
+    let mut lab_endpoints = BTreeSet::new();
+    for bootstrap in cfg.child("bootstraps").array(0..=4)? {
+        bootstrap.keys(&["ticket_file", "endpoints"])?;
+        let ticket_file = bootstrap.child("ticket_file");
+        let ticket = ticket_file.ticket()?;
+        let mut endpoints = Vec::new();
+        for field in bootstrap
+            .child("endpoints")
+            .array(1..=MAX_NEIGHBOR_ENDPOINTS)?
+        {
+            let address = field.parse::<SocketAddr>()?;
+            if !bee_core::transport::is_unicast_target(address) {
+                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
+            }
+            if binds.contains(&address) {
+                return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+            }
+            if (loopback_only && !address.ip().is_loopback()) || !lab_endpoints.insert(address) {
+                return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
+            }
+            endpoints.push(address);
+        }
+        ticket.verify(network, roots, wall)?;
+        let peer = node_id(&ticket.claims.subject);
+        if peer == local {
+            return Err(ticket_file.error("SELF_BOOTSTRAP_TICKET"));
+        }
+        if ticket.claims.revoked {
+            return Err(ticket_file.error("INVALID_BOOTSTRAP_TICKET"));
+        }
+        if !bootstrap_ids.insert(peer) {
+            return Err(ticket_file.error("BOOTSTRAP_ALREADY_CONFIGURED"));
+        }
+        bootstraps.push((ticket, endpoints));
+    }
+    Ok(bootstraps)
+}
+
 pub(super) struct Config {
+    pub source: (PathBuf, Vec<u8>),
     pub identity: Identity,
     pub enrollment: enrollment::Config,
     pub binds: Vec<SocketAddr>,
@@ -539,11 +634,8 @@ pub(super) struct Config {
     pub initial: u64,
     pub duration: Option<Duration>,
     pub control_socket: Option<PathBuf>,
-    /// Validated local declaration only; no listener is bound by the current runtime.
-    #[allow(dead_code)]
     pub admin_socket: Option<PathBuf>,
-    /// Validated local declarations only; the current runtime does not install these filters.
-    #[allow(dead_code)]
+    pub admin_access: Option<super::control::AdminAccess>,
     pub packet_acl: Vec<LocalPacketAclSpec>,
     pub tcp: Option<transport::Config>,
     pub connectivity: connectivity::Config,
@@ -554,7 +646,7 @@ pub(super) struct Config {
     pub exposure_enabled: bool,
     pub management: Option<crate::management::Config>,
     pub signer: Option<Identity>,
-    pub bootstraps: Vec<(Ticket, Vec<SocketAddr>)>,
+    pub bootstraps: Bootstraps,
     pub business: Option<(u32, u64)>,
     /// The guest control-plane listener, when the deployment declares one.
     ///
@@ -571,7 +663,8 @@ impl Config {
         daemon: bool,
         host: bool,
     ) -> Result<Self> {
-        let value = parse_toml(&runtime::protected(path, MAX_CONFIG_BYTES)?)?;
+        let bytes = runtime::protected(path, MAX_CONFIG_BYTES)?;
+        let value = parse_toml(&bytes)?;
         let cfg = Field {
             value: &value,
             path: "$".into(),
@@ -591,6 +684,8 @@ impl Config {
             "duration_seconds",
             "control_socket",
             "admin_socket",
+            "admin_public_key",
+            "admin_local_operator",
             "packet_acl",
             "exposure_enabled",
             "guest_bind",
@@ -659,6 +754,23 @@ impl Config {
             (Some(Duration::from_secs(seconds)), None)
         };
         let (admin_socket, packet_acl) = local_options(&cfg, daemon)?;
+        let admin_public = match (admin_socket.as_ref(), cfg.optional("admin_public_key")) {
+            (Some(_), Some(field)) => {
+                let public = field.decode::<32>()?;
+                if public == [0; 32] {
+                    return Err(field.invalid());
+                }
+                Some(public)
+            }
+            (Some(_), None) => return Err(cfg.child("admin_public_key").invalid()),
+            (None, Some(field)) => return Err(field.invalid()),
+            (None, None) => None,
+        };
+        let admin_local_operator = match cfg.optional("admin_local_operator") {
+            Some(field) if admin_public.is_some() => field.flag()?,
+            Some(field) => return Err(field.invalid()),
+            None => false,
+        };
         let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
@@ -699,6 +811,11 @@ impl Config {
         let directory = cfg.child("state_dir").absolute_path()?;
         let initial = runtime::wall()?;
         let network = ticket.claims.network;
+        let admin_access = admin_public.map(|public| super::control::AdminAccess {
+            network,
+            public,
+            local_operator: admin_local_operator,
+        });
         let local = identity.id();
         let mut legacy_mode = match cfg.optional("legacy_management_mode") {
             None => None,
@@ -774,43 +891,7 @@ impl Config {
             dht_seeds_path(&dht)?;
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
-        let mut bootstraps = Vec::new();
-        let mut bootstrap_ids = BTreeSet::new();
-        let mut lab_endpoints = BTreeSet::new();
-        for bootstrap in cfg.child("bootstraps").array(0..=4)? {
-            bootstrap.keys(&["ticket_file", "endpoints"])?;
-            let ticket_file = bootstrap.child("ticket_file");
-            let ticket = ticket_file.ticket()?;
-            let peer = node_id(&ticket.claims.subject);
-            let mut endpoints = Vec::new();
-            for field in bootstrap
-                .child("endpoints")
-                .array(1..=MAX_NEIGHBOR_ENDPOINTS)?
-            {
-                let address = field.parse::<SocketAddr>()?;
-                if address.port() != 0 && binds.contains(&address) {
-                    return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
-                }
-                if !bee_core::transport::is_unicast_target(address)
-                    || (loopback_only && !address.ip().is_loopback())
-                    || (lab_endpoints.contains(&address) && !bootstrap_ids.contains(&peer))
-                {
-                    return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
-                }
-                endpoints.push(address);
-            }
-            ticket.verify(network, &roots, initial)?;
-            if peer == local {
-                return Err(ticket_file.error("SELF_BOOTSTRAP_TICKET"));
-            }
-            if !bootstrap_ids.insert(peer) {
-                return Err(ticket_file.error("BOOTSTRAP_ALREADY_CONFIGURED"));
-            }
-            if loopback_only {
-                lab_endpoints.extend(endpoints.iter().copied());
-            }
-            bootstraps.push((ticket, endpoints));
-        }
+        let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, loopback_only, initial)?;
         let business = if host {
             None
         } else {
@@ -875,7 +956,9 @@ impl Config {
             initial,
             duration,
             control_socket,
+            source: (path.to_path_buf(), bytes),
             admin_socket,
+            admin_access,
             packet_acl,
             tcp,
             connectivity,

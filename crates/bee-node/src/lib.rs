@@ -68,6 +68,8 @@ pub mod joint;
 pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod management;
+#[cfg(target_os = "linux")]
+pub mod management_rpc;
 pub mod metrics;
 #[cfg(test)]
 mod metrics_tests;

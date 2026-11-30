@@ -8,6 +8,8 @@ pub mod fixture;
 mod guest;
 pub(crate) mod host;
 mod mgmt_api;
+mod reload;
+mod request_journal;
 pub use guest::runtime::{
     create_key as create_guest_key, run as run_guest, run_async as run_guest_async,
     run_native as run_native_guest, run_native_async as run_native_guest_async,
@@ -972,6 +974,20 @@ impl Node {
         let result = operation(self);
         self.flush_service().await?;
         result
+    }
+
+    /// 为下一次签发预留序号；返回 true 表示本次只启动了预留。
+    fn reserve_service_sequence_if_needed(&mut self) -> Result<bool> {
+        let plane = self
+            .service_plane
+            .as_mut()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+        if plane.sequence.is_empty() {
+            plane.store.reserve(64)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn service_pending(&self) -> bool {

@@ -219,7 +219,7 @@ HTTP 用 TCP，按 UDP 路径的同等强度：
 
 一次 HTTP 事务一个绝对 deadline，同时覆盖 connect 与全部读写：
 
-- Live：`min(5s, permit.remaining(), policy.fence.deadline, policy.fence.m8_deadline)`；
+- Live：`min(5s, permit.remaining(), policy.fence.deadline, policy.fence.management_deadline)`；
 - Cleanup：`min(2s, permit.remaining())`，不看 member 的两个 deadline；permit 到期或 `close()` 之后清理同样失败。
 
 整次 release 仍是 vendor 的 `RELEASE_TIMEOUT = 2s`，其中扫描受 `OWNERSHIP_SCAN_TIMEOUT = 1s` 约束，剩余时间留给删除；host 不提高这两个常量，也不给单次 Cleanup 请求超过 2s 的预算。

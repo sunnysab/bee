@@ -503,6 +503,10 @@ impl Action {
 }
 
 impl Op {
+    pub fn signing_input(&self) -> Result<Vec<u8>> {
+        self.input()
+    }
+
     /// Signs the canonical bytes; the author public key is the signer's Ed25519 key.
     pub fn signed(identity: &Identity, claims: Claims, action: Action) -> Result<Self> {
         let mut op = Self {

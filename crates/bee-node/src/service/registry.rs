@@ -131,6 +131,91 @@ impl Plane {
     }
 }
 impl Node {
+    /// 检查服务存储的健康状态，不扫描已持久化对象。
+    pub(super) fn service_store_healthy(&self) -> Result<()> {
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+        if plane.store.unavailable()? {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        Ok(())
+    }
+
+    /// 核对已持久化的服务存储镜像；成功不代表治理提交。
+    pub(super) fn service_store_contains(&self, object_id: [u8; 32]) -> Result<bool> {
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+        if plane.store.unavailable()? {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        for row in plane.store.rows()? {
+            if row.record.id()? == object_id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 按 object_id 排序，只返回当前有效的公开 Definition。
+    /// 使用 Registry 副本进行时间校验，读取本身不改变已发布的状态。
+    pub(super) fn current_service_definitions(
+        &self,
+        wall: u64,
+        now: u64,
+    ) -> Result<Vec<([u8; 32], Definition)>> {
+        let enrollment = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+        if plane.store.unavailable()? || plane.registry.unavailable() {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        let services = plane
+            .registry
+            .snapshot()
+            .definitions
+            .into_iter()
+            .map(|fact| Definition::decode_body(&fact.record.body).map(|body| body.service))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let mut registry = plane.registry.clone();
+        let mut definitions: Vec<_> = services
+            .into_iter()
+            .filter_map(|service| registry.definition(&service, &enrollment.members, wall, now))
+            .collect();
+        definitions.sort_unstable_by_key(|(object_id, _)| *object_id);
+        Ok(definitions)
+    }
+
+    /// 推导撤销权限范围；未知目标由上层使用 Network 范围。
+    pub(super) fn service_revocation_scope(&self, revoke: &Revocation) -> Result<Option<Scope>> {
+        if !matches!(revoke.target_kind, 5 | 6) {
+            return Err(Error::Invalid("NOT_REGISTRY_REVOCATION"));
+        }
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+        if plane.store.unavailable()? || plane.registry.unavailable() {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        let resources = plane.revoked_resources(revoke);
+        let Some((resource, mask)) = resources.first().copied() else {
+            return Ok(None);
+        };
+        if mask != PUBLISH_SERVICES || resources.iter().any(|entry| *entry != (resource, mask)) {
+            return Ok(None);
+        }
+        Ok(Some(Scope::Resource(resource)))
+    }
+
     pub async fn publish_service_definition(
         &mut self,
         definition: Definition,

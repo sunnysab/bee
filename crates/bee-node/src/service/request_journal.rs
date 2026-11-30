@@ -1,0 +1,378 @@
+//! 本地管理请求的有界持久记录。
+use super::{mgmt_api::Unique, runtime};
+use bee_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const LIMIT: usize = 4096;
+const MAX_OUTCOME: usize = 2048;
+const MAX_FILE: usize = 10 * 1024 * 1024;
+const WINDOW: u64 = 86_400;
+const CORRUPT: Error = Error::Invalid("REQUEST_JOURNAL_CORRUPT");
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Record {
+    pub digest: [u8; 32],
+    pub created: u64,
+    #[serde(deserialize_with = "deserialize_outcome")]
+    pub outcome: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Contents {
+    version: u8,
+    network: [u8; 32],
+    owner: [u8; 32],
+    #[serde(
+        deserialize_with = "deserialize_records",
+        serialize_with = "serialize_records"
+    )]
+    records: Arc<BTreeMap<String, Record>>,
+}
+
+fn deserialize_outcome<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Option::<Unique>::deserialize(deserializer).map(|outcome| outcome.map(|value| value.0))
+}
+
+fn serialize_records<S: serde::Serializer>(
+    records: &Arc<BTreeMap<String, Record>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    records.as_ref().serialize(serializer)
+}
+
+fn deserialize_records<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Arc<BTreeMap<String, Record>>, D::Error> {
+    struct Records;
+    impl<'de> serde::de::Visitor<'de> for Records {
+        type Value = BTreeMap<String, Record>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("有界请求记录")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut records = BTreeMap::new();
+            while let Some((key, record)) = map.next_entry::<String, Record>()? {
+                if records.len() >= LIMIT || records.insert(key, record).is_some() {
+                    return Err(serde::de::Error::custom("请求记录重复或超限"));
+                }
+            }
+            Ok(records)
+        }
+    }
+    deserializer.deserialize_map(Records).map(Arc::new)
+}
+
+fn valid_outcome(outcome: &Value) -> bool {
+    let Some(response) = outcome.as_object() else {
+        return false;
+    };
+    if response.len() != 3
+        || response.get("v") != Some(&Value::from(1))
+        || response.get("id") != Some(&Value::Null)
+    {
+        return false;
+    }
+    match (response.get("result"), response.get("error")) {
+        (Some(result), None) => result.is_object(),
+        (None, Some(error)) => error.as_object().is_some_and(|error| {
+            error.len() == 3
+                && error.get("code").is_some_and(Value::is_string)
+                && error.get("message").is_some_and(Value::is_string)
+                && error.get("retryable").is_some_and(Value::is_boolean)
+        }),
+        _ => false,
+    }
+}
+
+pub(super) struct Journal {
+    dir: File,
+    path: PathBuf,
+    _lock: File,
+    contents: Contents,
+    initialized: bool,
+    poisoned: bool,
+}
+
+pub(super) fn identity(
+    network: &[u8; 32],
+    principal: &[u8; 32],
+    method: &str,
+    key: &str,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"bee-request-journal-key-v1\0");
+    for part in [
+        network.as_slice(),
+        principal.as_slice(),
+        method.as_bytes(),
+        key.as_bytes(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    runtime::hex(&hash.finalize())
+}
+
+impl Journal {
+    pub fn open(parent: &Path, network: [u8; 32], owner: [u8; 32]) -> Result<Self> {
+        let parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)?;
+        let metadata = parent.metadata()?;
+        // SAFETY: geteuid 只读取当前进程的有效用户 ID。
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
+        }
+        let directory = PathBuf::from(format!(
+            "/proc/self/fd/{}/management-requests",
+            parent.as_raw_fd()
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => parent.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&directory)?;
+        let metadata = dir.metadata()?;
+        // SAFETY: geteuid 只读取当前进程的有效用户 ID。
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
+        }
+        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path.join("lock"))?;
+        let metadata = lock.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
+        }
+        lock.try_lock()
+            .map_err(|_| Error::Invalid("REQUEST_JOURNAL_LOCKED"))?;
+        let tmp = path.join("tmp");
+        match fs::symlink_metadata(&tmp) {
+            Ok(_) => {
+                runtime::protected(&tmp, MAX_FILE)?;
+                fs::remove_file(&tmp)?;
+                dir.sync_all()?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let target = path.join("records.json");
+        let (contents, created) = match runtime::protected(&target, MAX_FILE) {
+            Ok(bytes) => {
+                let contents: Contents = serde_json::from_slice(&bytes).map_err(|_| CORRUPT)?;
+                if contents.version != 1
+                    || contents.network != network
+                    || contents.owner != owner
+                    || contents.records.len() > LIMIT
+                {
+                    return Err(CORRUPT);
+                }
+                for (key, record) in contents.records.iter() {
+                    if key.len() != 64
+                        || !key
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        || record.outcome.as_ref().is_some_and(|outcome| {
+                            !valid_outcome(outcome)
+                                || serde_json::to_vec(outcome)
+                                    .map_or(true, |v| v.len() > MAX_OUTCOME)
+                        })
+                    {
+                        return Err(CORRUPT);
+                    }
+                }
+                (contents, false)
+            }
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => (
+                Contents {
+                    version: 1,
+                    network,
+                    owner,
+                    records: Arc::new(BTreeMap::new()),
+                },
+                true,
+            ),
+            Err(error) => return Err(error),
+        };
+        let mut journal = Self {
+            dir,
+            path,
+            _lock: lock,
+            contents,
+            initialized: !created,
+            poisoned: false,
+        };
+        if created {
+            journal.persist()?;
+        }
+        Ok(journal)
+    }
+
+    pub fn run_write(&mut self, operation: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let records = self.contents.records.clone();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self))) {
+            Ok(result) => result,
+            Err(_) => {
+                self.contents.records = records;
+                self.poisoned = true;
+                Err(Error::Invalid("REQUEST_JOURNAL_UNAVAILABLE"))
+            }
+        }
+    }
+
+    pub fn view(&self) -> Arc<BTreeMap<String, Record>> {
+        Arc::clone(&self.contents.records)
+    }
+
+    pub fn get(&self, key: &str, wall: u64) -> Option<&Record> {
+        Self::get_view(&self.contents.records, key, wall)
+    }
+
+    pub fn get_view<'a>(
+        records: &'a BTreeMap<String, Record>,
+        key: &str,
+        wall: u64,
+    ) -> Option<&'a Record> {
+        records.get(key).filter(|record| {
+            record.outcome.is_none() || wall < record.created.saturating_add(WINDOW)
+        })
+    }
+
+    pub fn begin(&mut self, key: String, digest: [u8; 32], wall: u64) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Invalid("REQUEST_JOURNAL_UNAVAILABLE"));
+        }
+        Arc::make_mut(&mut self.contents.records).retain(|_, record| {
+            record.outcome.is_none() || wall < record.created.saturating_add(WINDOW)
+        });
+        if self.contents.records.len() >= LIMIT {
+            return Err(Error::Invalid("RESOURCE_EXHAUSTED"));
+        }
+        if self.contents.records.contains_key(&key) {
+            return Err(CORRUPT);
+        }
+        Arc::make_mut(&mut self.contents.records).insert(
+            key.clone(),
+            Record {
+                digest,
+                created: wall,
+                outcome: None,
+            },
+        );
+        let result = self.persist();
+        if result.is_err() {
+            // owner 尚未收到请求；保留 poison，避免当前进程继续写入日志。
+            Arc::make_mut(&mut self.contents.records).remove(&key);
+        }
+        result
+    }
+
+    pub fn complete(&mut self, key: &str, outcome: Value) -> Result<()> {
+        if !valid_outcome(&outcome)
+            || serde_json::to_vec(&outcome).map_err(|_| CORRUPT)?.len() > MAX_OUTCOME
+        {
+            return Err(CORRUPT);
+        }
+        if self.poisoned {
+            return Err(Error::Invalid("REQUEST_JOURNAL_UNAVAILABLE"));
+        }
+        let record = Arc::make_mut(&mut self.contents.records)
+            .get_mut(key)
+            .ok_or(CORRUPT)?;
+        if record.outcome.is_some() {
+            return Err(CORRUPT);
+        }
+        record.outcome = Some(outcome);
+        let result = self.persist();
+        if result.is_err() {
+            Arc::make_mut(&mut self.contents.records)
+                .get_mut(key)
+                .expect("intent 存在")
+                .outcome = None;
+        }
+        result
+    }
+
+    pub fn forget(&mut self, key: &str) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Invalid("REQUEST_JOURNAL_UNAVAILABLE"));
+        }
+        let record = Arc::make_mut(&mut self.contents.records)
+            .remove(key)
+            .ok_or(CORRUPT)?;
+        if record.outcome.is_some() {
+            Arc::make_mut(&mut self.contents.records).insert(key.to_owned(), record);
+            return Err(CORRUPT);
+        }
+        let result = self.persist();
+        if result.is_err() {
+            Arc::make_mut(&mut self.contents.records).insert(key.to_owned(), record);
+        }
+        result
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        self.poisoned = true;
+        let bytes = serde_json::to_vec(&self.contents).map_err(|_| CORRUPT)?;
+        if bytes.len() > MAX_FILE {
+            return Err(CORRUPT);
+        }
+        let temporary = self.path.join("tmp");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        match fs::symlink_metadata(self.path.join("records.json")) {
+            Ok(metadata)
+                if self.initialized
+                    && metadata.is_file()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o077 == 0 => {}
+            Err(error) if !self.initialized && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL")),
+        }
+        fs::rename(&temporary, self.path.join("records.json"))?;
+        self.dir.sync_all()?;
+        self.initialized = true;
+        self.poisoned = false;
+        Ok(())
+    }
+}

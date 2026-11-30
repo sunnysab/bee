@@ -1400,7 +1400,7 @@ impl Discovery {
             if let Some((entered, release)) = slot.borrow_mut().take() {
                 let deadline = fence
                     .management_deadline
-                    .map_or(fence.deadline, |m8| m8.min(fence.deadline));
+                    .map_or(fence.deadline, |managed| managed.min(fence.deadline));
                 let _ = entered.send((expired, deadline));
                 let _ = release.recv_timeout(Duration::from_secs(10));
             }

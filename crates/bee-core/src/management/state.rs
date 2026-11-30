@@ -157,8 +157,13 @@ impl State {
 
     /// Continue the root's durable author floor, which may exceed the commit sequence.
     pub fn next_root_sequence(&self) -> Result<u64> {
+        self.next_author_sequence(principal_id(&self.root))
+    }
+
+    /// Floor for an author based on committed proposals only, not a reservation.
+    pub fn next_author_sequence(&self, author: PrincipalId) -> Result<u64> {
         self.authors
-            .get(&principal_id(&self.root))
+            .get(&author)
             .and_then(|sequences| sequences.last_key_value().map(|(sequence, _)| *sequence))
             .unwrap_or(0)
             .checked_add(1)
@@ -289,6 +294,19 @@ impl State {
             .collect()
     }
 
+    /// Page through retained commits without cloning the entire history.
+    pub fn retained_commits(&self, offset: usize, limit: usize) -> Vec<&Commit> {
+        self.commits
+            .values()
+            .skip(offset)
+            .take(limit.min(100))
+            .collect()
+    }
+
+    pub fn retained_commit_count(&self) -> usize {
+        self.commits.len()
+    }
+
     pub fn commits(&self) -> Vec<Commit> {
         self.commits.values().cloned().collect()
     }
@@ -344,6 +362,70 @@ impl State {
         }
         self.validate_proposal(&op, at)?;
         Commit::signed(root, op, self.head.0 + 1, self.head.1, at)
+    }
+
+    /// 检查新提案当前的权限与对象条件；签名和提交校验仍由原有入口执行。
+    /// 缺少 proof 时拒绝授权，不将其作为可等待的父依赖。
+    pub fn check_unsigned_authorization(&self, op: &Op, at: u64) -> Result<()> {
+        self.check_header(op, at)?;
+        let (mask, scope) = self.current_authority(op, at)?;
+        // 目标操作尚未到达时，只对无需依赖目标内容即可确定权限的动作报告缺失。
+        let missing_target = match &op.action {
+            Action::RevokeCapability(revoke)
+                if op.principal() == principal_id(&self.root)
+                    && !self.ops.contains_key(&revoke.grant)
+                    && op.claims.parents.contains(&revoke.grant) =>
+            {
+                true
+            }
+            Action::RemoveAclRule(remove)
+                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
+            {
+                !self.ops.contains_key(&remove.expected)
+                    && op.claims.parents.contains(&remove.expected)
+            }
+            Action::RemovePacketAclRule(remove)
+                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
+            {
+                !self.ops.contains_key(&remove.expected)
+                    && op.claims.parents.contains(&remove.expected)
+            }
+            _ => false,
+        };
+        if missing_target {
+            return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
+        }
+        self.check_action(op, at, mask, scope)?;
+        self.check_parents(op)
+    }
+
+    /// 重新检查已记录提案的原 proof 当前是否仍有效且属于原作者。
+    /// 调用者必须证明签名和完整提案与先前授权的记录相同，例如使用相同的
+    /// 已授权缓存摘要，或使用不可变的已提交 OpId。此接口不可用于新提案；
+    /// 它不检查父依赖，也不检查动作当前是否仍可执行。
+    pub fn recheck_recorded_proposal_authority(&self, op: &Op, at: u64) -> Result<()> {
+        self.check_header(op, at)?;
+        self.current_authority(op, at)?;
+        Ok(())
+    }
+
+    fn check_header(&self, op: &Op, at: u64) -> Result<()> {
+        if self.unavailable {
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+        }
+        if op.claims.network != self.network || op.claims.epoch != self.epoch {
+            return Err(Error::Invalid("MANAGEMENT_DENIED"));
+        }
+        self.check_origin(op, at)
+    }
+
+    fn current_authority(&self, op: &Op, at: u64) -> Result<(u16, Scope)> {
+        match self.authority(op, at) {
+            Err(Error::Invalid("MANAGEMENT_MISSING_DEPS")) => {
+                Err(Error::Invalid("MANAGEMENT_BAD_PROOF"))
+            }
+            result => result,
+        }
     }
 
     /// Nodes may check a proposal before relaying it; this does not confirm or apply it.
@@ -403,6 +485,15 @@ impl State {
     }
 
     /// A grant that is currently valid, including every ancestor in its proof chain.
+    /// Committed grants and any direct revocation. Effective permissions still use `permits`.
+    pub fn configured_capabilities(
+        &self,
+    ) -> impl Iterator<Item = (OpId, &GrantCapability, Option<OpId>)> {
+        self.capabilities
+            .iter()
+            .map(|(id, entry)| (*id, &entry.grant, self.revocations.get(id).copied()))
+    }
+
     pub fn capability(&self, grant: &OpId, at: u64) -> Option<&GrantCapability> {
         if self.unavailable {
             return None;
@@ -517,6 +608,14 @@ impl State {
     }
 
     /// Current packet rule and its version, including expired rules.
+    /// All committed packet rules and their versions, including expired rules.
+    pub fn configured_packet_acls(&self) -> Vec<(PacketFilterRule, OpId)> {
+        self.packet_rules
+            .keys()
+            .filter_map(|id| self.packet_rule(id))
+            .collect()
+    }
+
     pub fn packet_rule(&self, id: &RuleId) -> Option<(PacketFilterRule, OpId)> {
         if self.unavailable {
             return None;
@@ -694,18 +793,32 @@ impl State {
 
     /// Permission, dependency and causality checks against pre-commit state at `at`.
     fn check(&self, op: &Op, at: u64) -> Result<()> {
+        self.check_origin(op, at)?;
+        self.check_parents(op)?;
+        let (mask, scope) = self.authority(op, at)?;
+        self.check_action(op, at, mask, scope)
+    }
+
+    fn check_origin(&self, op: &Op, at: u64) -> Result<()> {
         if at < self.head_at {
             return Err(Error::Invalid("MANAGEMENT_TIME_REGRESSION"));
         }
         if self.isolated.contains(&op.principal()) {
             return Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"));
         }
+        Ok(())
+    }
+
+    fn check_parents(&self, op: &Op) -> Result<()> {
         for parent in &op.claims.parents {
             if !self.ops.contains_key(parent) {
                 return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
             }
         }
-        let (mask, scope) = self.authority(op, at)?;
+        Ok(())
+    }
+
+    fn check_action(&self, op: &Op, at: u64, mask: u16, scope: Scope) -> Result<()> {
         match &op.action {
             Action::GrantCapability(grant) => {
                 require(mask, DELEGATE_ADMIN)?;

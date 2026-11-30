@@ -223,6 +223,31 @@ impl Node {
         p.enqueue(id, &peers, None)?;
         Ok(id)
     }
+    /// 已知授权按所有资源校验；访客身份和未知授权需要全网权限。
+    pub(super) fn guest_revocation_scopes(&self, revoke: &Revocation) -> Result<Vec<(u16, Scope)>> {
+        if !matches!(revoke.target_kind, 1 | 2) {
+            return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+        }
+        self.service_store_healthy()?;
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+        if plane.guests.unavailable() {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        if revoke.target_kind == 2 {
+            return Ok(vec![(MANAGE_ACL, Scope::Network)]);
+        }
+        let resources = plane.revoked_resources(revoke);
+        if resources.is_empty() {
+            return Ok(vec![(MANAGE_ACL, Scope::Network)]);
+        }
+        Ok(resources
+            .into_iter()
+            .map(|(resource, mask)| (mask, Scope::Resource(resource)))
+            .collect())
+    }
     /// Public capability metadata check; transport PoP, actual tuple and local mapping still required.
     pub fn guest_capability(
         &mut self,

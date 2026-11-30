@@ -88,6 +88,7 @@ fn respond(result: Result<Value>) -> Result<()> {
 struct CommandInput {
     bytes: Vec<u8>,
     reply: Option<tokio::sync::oneshot::Sender<Value>>,
+    admin: Option<super::control::AdminAccess>,
 }
 
 enum Inputs {
@@ -101,11 +102,18 @@ impl Inputs {
                 .as_mut()
                 .expect("stdin starts after ready")
                 .try_recv()
-                .map(|v| v.map(|bytes| CommandInput { bytes, reply: None })),
+                .map(|v| {
+                    v.map(|bytes| CommandInput {
+                        bytes,
+                        reply: None,
+                        admin: None,
+                    })
+                }),
             Self::Control(server) => server.receiver.try_recv().map(|v| {
                 v.map(|request| CommandInput {
                     bytes: request.bytes,
                     reply: Some(request.reply),
+                    admin: request.admin,
                 })
             }),
         }
@@ -118,7 +126,11 @@ impl Inputs {
                 .recv()
                 .await
                 .flatten()
-                .map(|bytes| CommandInput { bytes, reply: None }),
+                .map(|bytes| CommandInput {
+                    bytes,
+                    reply: None,
+                    admin: None,
+                }),
             Self::Control(server) => {
                 server
                     .receiver
@@ -128,6 +140,7 @@ impl Inputs {
                     .map(|request| CommandInput {
                         bytes: request.bytes,
                         reply: Some(request.reply),
+                        admin: request.admin,
                     })
             }
         }
@@ -436,7 +449,7 @@ fn exposure_proxy(
 }
 
 /// Lowercase transport name for the status view, matching `path_metrics_transport_order`.
-fn transport_name(kind: bee_core::transport::TransportKind) -> &'static str {
+pub(super) fn transport_name(kind: bee_core::transport::TransportKind) -> &'static str {
     use bee_core::transport::TransportKind;
     match kind {
         TransportKind::Udp4 => "udp4",
@@ -449,7 +462,7 @@ fn transport_name(kind: bee_core::transport::TransportKind) -> &'static str {
 /// Read-only connectivity facts for the local status command. Every value is read from state that
 /// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
 /// Read-only view of the signed topology the controller plans from. Nothing is dialed or created.
-fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
+pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
     let Some(enrollment) = node.enrollment.as_ref() else {
         return Ok(json!({"enabled": false}));
     };
@@ -945,6 +958,15 @@ pub fn control(socket: &Path, command: &str) -> Result<Value> {
     crate::runtime::handle().block_on(super::control::client(socket, command))
 }
 
+/// 使用指定身份提交一条管理命令。
+pub fn control_admin(
+    socket: &Path,
+    command: &str,
+    identity: &bee_core::identity::Identity,
+) -> Result<Value> {
+    crate::runtime::handle().block_on(super::control::admin_client(socket, command, identity))
+}
+
 /// 恢复入口的只读前置检查：Service 目录与它必需的 `m6.sequence`、`m6.state` 必须已存在。
 /// 只判定必需文件缺失，不打开文件、不加锁、不建目录，也不证明整套状态的新鲜度。
 fn require_service_state(directory: &Path) -> Result<()> {
@@ -971,7 +993,10 @@ async fn serve_loaded(
     initialized: &mut bool,
 ) -> Result<()> {
     let mut inputs = match cfg.control_socket.as_deref() {
-        Some(path) => Inputs::Control(super::control::Server::bind(path)?),
+        Some(path) => Inputs::Control(super::control::Server::bind_pair(
+            path,
+            cfg.admin_socket.as_deref().zip(cfg.admin_access),
+        )?),
         None => Inputs::Stdin(None),
     };
     let mut stop_reply = None;
@@ -985,10 +1010,31 @@ async fn serve_loaded(
     )
     .await;
     let result = result.and(inputs.quiesce().await);
-    if let Some(reply) = stop_reply {
-        let value = match &result {
-            Ok(()) => json!({"event":"stopped"}),
-            Err(error) => json!({"event":"command_error","reason":error.to_string()}),
+    if let Some((reply, typed)) = stop_reply {
+        let value = match (typed, &result) {
+            (Some((id, mut journal, key)), Ok(())) => {
+                let mut saved = json!({"v":1,"id":null,"result":{"state":"stopped"}});
+                let outcome = saved.clone();
+                let persisted = tokio::task::spawn_blocking(move || {
+                    journal.run_write(|journal| journal.complete(&key, outcome))
+                })
+                .await;
+                if matches!(persisted, Ok(Ok(()))) {
+                    saved["id"] = id;
+                    saved
+                } else {
+                    super::mgmt_api::error(
+                        id,
+                        "RESULT_UNKNOWN",
+                        "The request outcome could not be persisted",
+                    )
+                }
+            }
+            (Some((id, _, _)), Err(_)) => {
+                super::mgmt_api::error(id, "RESULT_UNKNOWN", "Daemon shutdown outcome is unknown")
+            }
+            (None, Ok(())) => json!({"event":"stopped"}),
+            (None, Err(error)) => json!({"event":"command_error","reason":error.to_string()}),
         };
         let _ = reply.send(value);
     }
@@ -996,16 +1042,22 @@ async fn serve_loaded(
     result.and(closed)
 }
 
+type StopReply = Option<(
+    tokio::sync::oneshot::Sender<Value>,
+    Option<(Value, super::request_journal::Journal, String)>,
+)>;
+
 async fn serve_config(
     cfg: member_config::Config,
     mut signals: Option<Signals>,
     inputs: &mut Inputs,
-    stop_reply: &mut Option<tokio::sync::oneshot::Sender<Value>>,
+    stop_reply: &mut StopReply,
     mut host: Option<super::host::Client>,
     initialized: &mut bool,
 ) -> Result<()> {
     let daemon = signals.is_some();
     let host_mode = host.is_some();
+    let journal_enabled = cfg.admin_access.is_some();
     // 常驻入口（member-daemon、含 native 的变体、降权后的宿主子进程）都把 stdout 当日志与
     // 观测通道，只有控制 socket 决定业务与停止结果；一次性 member 仍把响应写出去当成交付条件。
     let log = move |value: Value| {
@@ -1017,6 +1069,8 @@ async fn serve_config(
         }
     };
     let member_config::Config {
+        source,
+        packet_acl,
         identity,
         enrollment,
         binds,
@@ -1071,6 +1125,20 @@ async fn serve_config(
         },
         startup,
     )?;
+    node.set_local_packet_acl(packet_acl.iter().map(Into::into).collect());
+    let mut rpc = super::mgmt_api::Dispatcher::new(
+        daemon
+            .then(|| super::reload::Reload::new(source))
+            .transpose()?,
+        exposure_enabled,
+    )?;
+    if journal_enabled {
+        rpc.install_journal(super::request_journal::Journal::open(
+            &directory,
+            node.trust.network,
+            node.id(),
+        )?);
+    }
     if host_mode {
         node.enable_host_guard();
         if let Some(config) = &tcp_config {
@@ -1231,6 +1299,12 @@ async fn serve_config(
                 transport.tick(&mut node, wall, now)?;
             }
             bridge.pump(&mut node, wall, now)?;
+            rpc.tick(&mut node, wall, now).await;
+            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now };
+            if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
+                *stop_reply = Some((reply, Some((id, journal, key))));
+                break;
+            }
             node.bench_tick(now);
             if let Some(active) = &mut guest
                 && let Err(error) = active.pump(&mut node, wall, now)
@@ -1270,9 +1344,20 @@ async fn serve_config(
                         break;
                     }
                 };
-                let CommandInput { bytes, reply } = input;
-                if reply.is_some() && let Some(response) = super::mgmt_api::dispatch(&bytes, &mut node, now) {
-                    reply_to(reply, Ok(response))?;
+                let CommandInput { bytes, mut reply, admin } = input;
+                if let Some(request) = reply.as_ref().and_then(|_| super::mgmt_api::parse(&bytes, admin.is_some())) {
+                    let reply = reply.take().expect("socket request");
+                    match request {
+                        Err(response) => { let _ = reply.send(response); }
+                        Ok(request) => {
+                            let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now };
+                            if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, &mut context) {
+                                *stop_reply = Some((reply, Some((id, journal, key))));
+                                stop = true;
+                                break;
+                            }
+                        }
+                    }
                     continue;
                 }
                 let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
@@ -1418,14 +1503,14 @@ async fn serve_config(
                 }
                 if node.service_pending() {
                     if matches!(&command, Err(Error::Invalid("SERVICE_COMMIT_BUSY"))) {
-                        queued_command = Some(Some(CommandInput { bytes, reply }));
+                        queued_command = Some(Some(CommandInput { bytes, reply, admin }));
                     } else {
                         deferred_response = Some((command, reply));
                     }
                     break;
                 }
                 if stop && daemon && command.is_ok() {
-                    *stop_reply = reply;
+                    *stop_reply = reply.map(|reply| (reply, None));
                     break;
                 }
                 reply_to(reply, command)?;
@@ -1461,7 +1546,10 @@ async fn serve_config(
         }
         Ok(())
     }.await;
+    rpc.cancel_waiters();
     inputs.stop_accepting();
+    rpc.shutdown_journal().await;
+    let reload_cleanup = rpc.shutdown_reload().await;
     // TCP teardown closes the shared Native permit; release owned backends before that.
     let connectivity_cleanup = super::connectivity::shutdown(&mut node).await;
     connectivity_closed = true;
@@ -1499,6 +1587,7 @@ async fn serve_config(
         reply_to(reply, response)?;
     }
     result?;
+    reload_cleanup?;
     connectivity_cleanup?;
     host_cleanup?;
     guest_cleanup?;
@@ -1510,6 +1599,8 @@ async fn serve_config(
     Ok(())
     }.await;
     inputs.stop_accepting();
+    rpc.shutdown_journal().await;
+    let reload_cleanup = rpc.shutdown_reload().await;
     // Also run on failures during startup after service state has been opened.
     let cleanup = if service_closed {
         Ok(())
@@ -1531,6 +1622,7 @@ async fn serve_config(
         Ok(())
     };
     outcome
+        .and(reload_cleanup)
         .and(cleanup)
         .and(connectivity_cleanup)
         .and(management_cleanup)?;

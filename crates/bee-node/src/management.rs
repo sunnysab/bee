@@ -1179,6 +1179,27 @@ impl Node {
         );
         result
     }
+    pub(crate) fn config_proposal_queued(&self, id: &bee_core::management::OpId) -> bool {
+        self.management_plane.as_ref().is_some_and(|plane| {
+            plane
+                .proposals
+                .iter()
+                .any(|op| op.id().is_ok_and(|known| &known == id))
+        })
+    }
+
+    pub(crate) fn config_root_local(&self) -> bool {
+        self.management_plane
+            .as_ref()
+            .is_some_and(|plane| plane.signer.is_some())
+    }
+
+    pub(crate) fn config_realm(&self) -> Option<bee_core::management::RealmId> {
+        self.management_view
+            .as_ref()
+            .map(|view| view.addresses.realm())
+    }
+
     pub fn authorized_config(&self) -> Result<&State> {
         self.check_management_available()?;
         let view = self

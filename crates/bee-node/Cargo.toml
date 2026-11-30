@@ -31,7 +31,7 @@ name = "recovery"
 required-features = ["lab"]
 
 [features]
-connectivity = ["dep:hmac", "dep:zeroize"]
+connectivity = ["dep:zeroize"]
 connectivity-dht = ["dep:mainline", "connectivity"]
 connectivity-mapping = ["connectivity", "dep:portmapper"]
 lab = []
@@ -49,7 +49,7 @@ serde_json = "1"
 toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
-hmac = { version = "0.13", optional = true }
+hmac = "0.13"
 zeroize = { version = "1", optional = true }
 libc = "0.2"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "signal"] }

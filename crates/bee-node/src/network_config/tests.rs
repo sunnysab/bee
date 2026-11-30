@@ -70,6 +70,7 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
                 capability_proof: [0; 32],
                 parents: match action {
                     Action::RemoveAclRule(remove) => vec![remove.expected],
+                    Action::RemovePacketAclRule(remove) => vec![remove.expected],
                     _ => vec![],
                 },
             },
@@ -98,13 +99,15 @@ fn export_parse_and_plan_are_stable_after_compaction() {
         [
             Action::AddMember(_),
             Action::PutAclRule(_),
+            Action::PutPacketAclRule(_),
+            Action::PutPacketAclRule(_),
             Action::SetIpPool(_),
             Action::ReserveAddress(_),
             Action::SetGuestPolicy(_),
             Action::SetConnectivityPolicy(_)
         ]
     ));
-    assert_eq!(plan.summary.to_add.len(), 6);
+    assert_eq!(plan.summary.to_add.len(), 8);
     apply_actions(&mut state, &root, &plan.actions, 10);
     // Past the member's expiry; export must still include its committed declaration.
     apply_actions(
@@ -117,16 +120,13 @@ fn export_parse_and_plan_are_stable_after_compaction() {
     );
     assert!(state.member(&NODE, 30).is_none());
     assert!(state.connectivity_policy(&POLICY_ONLY, 30).is_none());
-    let exported =
-        export_network_toml(&state, NETWORK, EPOCH, Some(REALM), &desired.packet_acl).unwrap();
+    let exported = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
     let snapshot = state.compact(&root).unwrap();
     assert!(state.commits().is_empty());
     let mut restored = State::new(NETWORK, root.public(), EPOCH).unwrap();
     restored.install_snapshot(&snapshot).unwrap();
-    let mut reverse = desired.packet_acl.clone();
-    reverse.reverse();
     assert_eq!(
-        export_network_toml(&restored, NETWORK, EPOCH, Some(REALM), &reverse).unwrap(),
+        export_network_toml(&restored, NETWORK, EPOCH, Some(REALM)).unwrap(),
         exported
     );
     assert!(exported.contains("本机 node.toml") && exported.contains("[[packet_acl]]"));
@@ -140,7 +140,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
     );
     let clean = plan_network_changes(&roundtrip, &restored).unwrap();
     assert!(clean.actions.is_empty());
-    assert_eq!(clean.summary.unchanged.len(), 6);
+    assert_eq!(clean.summary.unchanged.len(), 8);
     let json = serde_json::to_value(&clean.summary).unwrap();
     assert_eq!(json["to_add"], serde_json::json!([]));
     assert_eq!(json["packet_acl_specs"][0]["rule"], hex(&[8; 16]));
@@ -149,7 +149,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
         clean
             .summary
             .to_string()
-            .contains("2 packet ACL declarations (not applied)")
+            .contains("2 desired packet ACL rules")
     );
 }
 
@@ -184,13 +184,21 @@ fn removals_precede_member_changes_and_can_be_committed_in_order() {
     let head = state.head();
     let plan = plan_network_changes(&desired, &state).unwrap();
     assert_eq!(state.head(), head);
-    assert_eq!(plan.summary.to_remove.len(), 5);
+    assert_eq!(plan.summary.to_remove.len(), 7);
     assert_eq!(plan.summary.to_add.len(), 2);
     assert_eq!(plan.summary.to_update.len(), 1);
     assert_eq!(
         plan.actions,
         [
             Action::RemoveAclRule(RemoveAclRule { rule, expected }),
+            Action::RemovePacketAclRule(RemovePacketAclRule {
+                rule: [8; 16],
+                expected: state.packet_rule(&[8; 16]).unwrap().1,
+            }),
+            Action::RemovePacketAclRule(RemovePacketAclRule {
+                rule: [9; 16],
+                expected: state.packet_rule(&[9; 16]).unwrap().1,
+            }),
             Action::ReleaseAddress(ReleaseAddress { claim: CLAIM }),
             Action::SetGuestPolicy(SetGuestPolicy {
                 resource: RESOURCE,
@@ -354,7 +362,7 @@ fn planning_checks_context_and_changed_reservation_references() {
         plan_network_changes(&desired, &state),
         Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"))
     ));
-    assert!(export_network_toml(&state, NETWORK, 1, Some(REALM), &[]).is_err());
+    assert!(export_network_toml(&state, NETWORK, 1, Some(REALM)).is_err());
     desired.network = NETWORK;
     desired.ip_reservations.get_mut(&CLAIM).unwrap().address = "10.0.1.1".parse().unwrap();
     assert!(matches!(
@@ -363,5 +371,5 @@ fn planning_checks_context_and_changed_reservation_references() {
     ));
     let mut unavailable = state.clone();
     unavailable.disable();
-    assert!(export_network_toml(&unavailable, NETWORK, EPOCH, None, &[]).is_err());
+    assert!(export_network_toml(&unavailable, NETWORK, EPOCH, None).is_err());
 }

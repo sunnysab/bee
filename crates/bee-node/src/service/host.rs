@@ -282,9 +282,7 @@ fn supervise(
     mut child: Option<&mut ManagedChild>,
     document: policy::Config,
 ) -> Result<()> {
-    // Phase 1: nothing is created before the demoted child has completed its own preflight. The
-    // whole handshake runs inside the deadline the child itself submitted, so it cannot gain a
-    // fresh window per step.
+    // 降权子进程通过前置检查后才创建资源。整个握手沿用子进程提交的截止时间。
     let (frame, fd) = channel.recv(Instant::now() + TIMEOUT)?;
     no_descriptor(fd)?;
     let (frame, handshake) = Frame::parse(&frame)?;
@@ -292,7 +290,7 @@ fn supervise(
         return refuse(channel, Error::Invalid("HOST_HELPER_PROTOCOL"), handshake);
     }
 
-    // Phase 2: create the device and install any host-only policy rules before handing it over.
+    // 创建设备并安装宿主策略后，再把设备交给子进程。
     if stopping() {
         return Err(Error::Invalid("HOST_STARTUP_CANCELLED"));
     }
@@ -332,7 +330,7 @@ fn supervise(
         handshake,
     )?;
 
-    // Phase 3: bounded request service with idle supervision.
+    // 设备交接完成后，开始处理有界请求并监督空闲连接。
     let mut endpoints = BTreeSet::new();
     // Nothing is installed yet, so the first conflict snapshot waits for one poll period.
     let mut next_conflict = Instant::now() + CONFLICT_POLL;
