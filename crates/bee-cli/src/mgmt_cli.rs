@@ -39,6 +39,14 @@ impl From<std::io::Error> for CliError {
     }
 }
 
+/// 顶层只给一个可粘贴示例和分组名，完整 typed 选项见各命令的 `--help`。
+pub const USAGE: &str = "Typed management (Linux):
+  bee node status
+  bee --admin-key FILE member list
+Groups: node, peers, config, mgmt, member, acl, ipam, policy, network.
+Run bee <command> --help for --socket, --admin-key, --json and the full options.
+";
+
 pub const HELP: &str = "Typed management (Linux):
   bee [--socket PATH] [--admin-key FILE] [--json] node status|disconnect NODE|stop
   bee peers | bee peer ls | bee ls | bee paths

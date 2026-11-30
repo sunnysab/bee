@@ -195,7 +195,7 @@ fn help_text() -> String {
     #[cfg(target_os = "linux")]
     {
         text.push('\n');
-        text.push_str(mgmt_cli::HELP);
+        text.push_str(mgmt_cli::USAGE);
     }
     text.push_str("\nConfiguration and operating instructions: docs/operations.md\n");
     text
