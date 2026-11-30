@@ -31,6 +31,7 @@ struct Dht {
     secret_file: std::path::PathBuf,
     seeds_file: Option<std::path::PathBuf>,
     bootstrap: Vec<std::net::SocketAddrV4>,
+    bootstrap_names: Vec<String>,
     announce: bool,
     /// Optional index of the local IPv4 socket the discovery source is bound on.
     ///
@@ -195,14 +196,31 @@ impl Config {
                 {
                     return Err(bad());
                 }
-                let bootstrap = bootstrap
-                    .iter()
-                    .map(|entry| entry.as_str().ok_or_else(bad)?.parse().map_err(|_| bad()))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut literals = Vec::new();
+                let mut names = Vec::new();
+                for entry in bootstrap {
+                    let entry = entry.as_str().ok_or_else(bad)?;
+                    if let Ok(address) = entry.parse::<std::net::SocketAddrV4>() {
+                        literals.push(address);
+                    } else {
+                        let (host, port) = entry.rsplit_once(':').ok_or_else(bad)?;
+                        if host.is_empty()
+                            || host
+                                .bytes()
+                                .any(|b| b.is_ascii_whitespace() || b == b':' || b == 0)
+                            || !port.parse::<u16>().is_ok_and(|port| port != 0)
+                            || host.parse::<std::net::IpAddr>().is_ok()
+                        {
+                            return Err(bad());
+                        }
+                        names.push(entry.to_owned());
+                    }
+                }
                 config.dht = Some(Dht {
                     secret_file,
                     seeds_file,
-                    bootstrap,
+                    bootstrap: literals,
+                    bootstrap_names: names,
                     announce: flag(dht, "announce")?,
                     source_socket,
                 });
@@ -241,6 +259,7 @@ impl Config {
                 secret_file,
                 seeds_file,
                 bootstrap,
+                bootstrap_names,
                 announce,
                 source_socket,
             } = dht;
@@ -252,7 +271,7 @@ impl Config {
                 // 声明了 `seeds_file` 时由文件票据填充，见下面的两个分支。
                 seeds: Vec::new(),
                 bootstrap,
-                bootstrap_names: Vec::new(),
+                bootstrap_names,
                 announce,
             };
             let runtime = tokio::runtime::Handle::current();
@@ -312,8 +331,15 @@ pub(super) async fn shutdown(node: &mut Node) -> Result<()> {
 
 pub(super) fn status(node: &mut Node, now: u64) -> Value {
     #[cfg(feature = "connectivity-dht")]
-    let discovery = json!({"enabled":node.discovery_enabled(),
-        "cleanup_pending":node.discovery_cleanup_pending(), "local":node.discovery_local_addr()});
+    let discovery = {
+        let snapshot = node.discovery_diagnostics();
+        json!({"enabled":node.discovery_enabled(), "role":"client",
+            "cleanup_pending":node.discovery_cleanup_pending(), "local":node.discovery_local_addr(),
+            "announce_enabled":node.discovery_announce_enabled(),
+            "sequence":snapshot.as_ref().map(|s|s.sequence), "generation":snapshot.as_ref().map(|s|s.generation),
+            "hints_count":snapshot.as_ref().map(|s|s.hints_count), "last_error":snapshot.as_ref().and_then(|s|s.error),
+            "last_announce_error":snapshot.as_ref().and_then(|s|s.announce_error)})
+    };
     #[cfg(not(feature = "connectivity-dht"))]
     let discovery = json!({"enabled":false,"feature_available":false});
     #[cfg(feature = "connectivity-mapping")]
@@ -434,7 +460,7 @@ mod tests {
 
     #[cfg(feature = "connectivity-dht")]
     #[test]
-    fn dht_requires_an_explicit_protected_secret_and_literal_routers() {
+    fn dht_requires_an_explicit_protected_secret_and_accepts_names() {
         let value = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","bootstrap":["127.0.0.1:6881"]}});
         let config = Config::parse(Some(&value)).unwrap();
         let parsed = config.dht.unwrap();
@@ -444,9 +470,25 @@ mod tests {
         let mut invalid = value.clone();
         invalid["dht"]["secret_file"] = json!("relative-record");
         assert!(Config::parse(Some(&invalid)).is_err());
-        let mut invalid = value.clone();
-        invalid["dht"]["bootstrap"] = json!(["example.invalid:6881"]);
-        assert!(Config::parse(Some(&invalid)).is_err());
+        let mut named = value.clone();
+        named["dht"]["bootstrap"] = json!(["example.invalid:6881"]);
+        assert_eq!(
+            Config::parse(Some(&named))
+                .unwrap()
+                .dht
+                .unwrap()
+                .bootstrap_names,
+            ["example.invalid:6881"]
+        );
+        for entry in [
+            "example.invalid:0",
+            ":6881",
+            "example.invalid",
+            "[::1]:6881",
+        ] {
+            named["dht"]["bootstrap"] = json!([entry]);
+            assert!(Config::parse(Some(&named)).is_err(), "{entry}");
+        }
         // 可选 seeds_file：绝对路径接受，相对路径拒绝（与 secret_file 同规则）。
         let mut with_seeds = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","seeds_file":"/tmp/bee-discovery-test-seeds","bootstrap":["127.0.0.1:6881"]}});
         let parsed = Config::parse(Some(&with_seeds)).unwrap().dht.unwrap();

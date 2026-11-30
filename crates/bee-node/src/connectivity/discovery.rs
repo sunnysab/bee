@@ -48,7 +48,7 @@ use std::{
 /// Fixed lookup period; the current and the rotated-out key take turns in the same budget.
 pub const LOOKUP_PERIOD_MS: u64 = 60_000;
 /// Local validity of one published batch, counted from its first local observation.
-pub const HINT_TTL_MS: u64 = 30_000;
+pub const HINT_TTL_MS: u64 = 75_000;
 /// Addresses accepted from one batch.
 pub const MAX_HINTS: usize = MAX_RESULTS;
 /// Hints and distinct seeds admitted per poll.
@@ -383,6 +383,16 @@ pub(super) fn cycle_key(secret: &DiscoverySecret, cycle: u64, now: u64) -> Optio
         bytes: *key.as_bytes(),
         rotated: false,
     })
+}
+
+/// Read-only summary of the latest discovery worker publication.
+#[derive(Clone, Debug)]
+pub(crate) struct Diagnostics {
+    pub(crate) sequence: u64,
+    pub(crate) generation: u64,
+    pub(crate) hints_count: usize,
+    pub(crate) error: Option<&'static str>,
+    pub(crate) announce_error: Option<&'static str>,
 }
 
 /// One published lookup batch: the latest value only, replaced in place.
@@ -2892,6 +2902,34 @@ impl Node {
         }
     }
 
+    /// Read the latest worker snapshot without waiting for a lookup.
+    pub(crate) fn discovery_diagnostics(&self) -> Option<Diagnostics> {
+        let discovery = self.discovery.as_ref()?;
+        let results = discovery.results.try_lock().ok()?;
+        let snapshot = results.as_ref()?;
+        Some(Diagnostics {
+            sequence: snapshot.sequence,
+            generation: snapshot.generation,
+            hints_count: snapshot.hints.len(),
+            error: snapshot.error,
+            announce_error: snapshot.announce_error,
+        })
+    }
+
+    /// Whether this worker was configured to permit announcements (not a reachability proof).
+    pub(crate) fn discovery_announce_enabled(&self) -> bool {
+        #[cfg(feature = "connectivity-mapping")]
+        {
+            self.discovery
+                .as_ref()
+                .is_some_and(|discovery| discovery.announce)
+        }
+        #[cfg(not(feature = "connectivity-mapping"))]
+        {
+            false
+        }
+    }
+
     /// Whether a worker is registered (not whether its actor is currently open).
     pub fn discovery_enabled(&self) -> bool {
         self.discovery.is_some()
@@ -5263,26 +5301,26 @@ mod wait_tests {
         );
         assert!(discovery.take(60_001).is_none());
         assert_eq!(discovery.admission.received_at, 50_000);
-        assert!(discovery.take(80_000).is_none());
-        assert!(discovery.take(80_001).is_none());
+        assert!(discovery.take(50_000 + HINT_TTL_MS).is_none());
+        assert!(discovery.take(50_001 + HINT_TTL_MS).is_none());
         assert_eq!(
             lock(&worker.results).as_ref().expect("expired").observed,
             Some((50_000, true))
         );
         // Even a repeated read with a regressed sample cannot revive an expired batch.
-        assert!(discovery.take(79_999).is_none());
+        assert!(discovery.take(49_999 + HINT_TTL_MS).is_none());
         assert_eq!(discovery.admission.received_at, 50_000);
         worker.lookup_result(1, Ok(Vec::new()));
         assert_eq!(
-            discovery.take(80_002),
+            discovery.take(50_002 + HINT_TTL_MS),
             Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
         );
-        assert!(discovery.take(80_003).is_none());
+        assert!(discovery.take(50_003 + HINT_TTL_MS).is_none());
         // A newer batch that has never been observed keeps the original latest-value behavior.
         worker.lookup_result(1, Ok(vec![hint]));
         worker.lookup_result(1, Ok(Vec::new()));
         assert_eq!(
-            discovery.take(80_004),
+            discovery.take(50_004 + HINT_TTL_MS),
             Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
         );
         assert!(
@@ -5336,8 +5374,8 @@ mod wait_tests {
                 assert_eq!(snapshot.error, None);
                 assert_eq!(snapshot.observed, Some((50_000, false)));
                 assert_eq!(discovery.take(60_000), Some((None, vec![(seed, hint)])));
-                assert!(discovery.take(80_000).is_none());
-                assert!(discovery.take(80_001).is_none());
+                assert!(discovery.take(50_000 + HINT_TTL_MS).is_none());
+                assert!(discovery.take(50_001 + HINT_TTL_MS).is_none());
             } else {
                 assert_eq!(snapshot.sequence, 2);
                 assert!(snapshot.hints.is_empty());

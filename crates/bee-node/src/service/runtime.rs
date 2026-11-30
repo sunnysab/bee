@@ -1313,6 +1313,13 @@ async fn serve_config(
                     },
                     "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":hex(&state.head().1),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"business_materialized":node.managed_business_ready(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":hex(&entry.id),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),
+                    #[cfg(feature="connectivity-dht")]
+                    "dht_secret_rotate"=>{
+                        keys(&v,&["op","overlap_ms"])?;
+                        let overlap = if v.get("overlap_ms").is_some() { number(&v,"overlap_ms")? } else { 0 };
+                        node.rotate_discovery_secret(overlap)?;
+                        Ok(json!({"event":"dht_secret_rotation_queued","overlap_ms":overlap}))
+                    },
                     // Local intent only: drops this node's own demand so the same controller and
                     // path machinery must rebuild it. No peer state, grant or Trust is edited.
                     "disconnect"=>{

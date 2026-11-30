@@ -360,6 +360,8 @@ sudo -u bee bee stats --json
 
 只有当成员配置需要 `connectivity.dht` 时才做这一步。`bee` 的默认 feature 集合已包含 DHT 与端口映射；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/bee` 必须与它使用同一组 feature。
 
+成员 JSON 的 `connectivity.dht.bootstrap` 在默认 DirectPolicy 下也可手工指定 `HOST:PORT`；后台只解析 IPv4，解析失败可在 DHT 诊断中查看。带 HostPermit 时仍要求字面地址，`network.json` 的 `dht_bootstrap` 和 `network-profile --dht-bootstrap` 目前也仍只接受 IPv4 字面地址。当前没有 DHT 服务端或 `bee discovery --secret` 导入选项；参见[成员互联](member-connectivity.md)了解公告限制、快照字段与 `dht_secret_rotate` 控制命令。
+
 先用同一份管理员网络配置建立材料。`--announce` 只表达公告意愿，材料内容不变：
 
 ```bash

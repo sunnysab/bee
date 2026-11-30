@@ -248,12 +248,19 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
     }
     #[cfg(feature = "connectivity-mapping")]
     if let Some(mapping) = connectivity.optional("mapping") {
-        mapping.keys(&["local_addr", "gateway_addr", "interface"])?;
-        mapping.child("local_addr").parse::<std::net::Ipv4Addr>()?;
-        mapping
-            .child("gateway_addr")
-            .parse::<std::net::Ipv4Addr>()?;
-        mapping.child("interface").text()?;
+        mapping.keys(&["gateway", "local_addr", "gateway_addr", "interface"])?;
+        if let Some(gateway) = mapping.optional("gateway") {
+            gateway.text()?;
+            if let Some(interface) = mapping.optional("interface") {
+                interface.text()?;
+            }
+        } else {
+            mapping.child("local_addr").parse::<std::net::Ipv4Addr>()?;
+            mapping
+                .child("gateway_addr")
+                .parse::<std::net::Ipv4Addr>()?;
+            mapping.child("interface").text()?;
+        }
     }
     #[cfg(feature = "connectivity-dht")]
     if let Some(dht) = connectivity.optional("dht") {
@@ -272,7 +279,7 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
             .child("bootstrap")
             .array(1..=crate::connectivity::dht::MAX_BOOTSTRAP)?
         {
-            item.parse::<std::net::SocketAddrV4>()?;
+            item.text()?;
         }
         for key in ["announce", "allow_unverified_announce"] {
             if let Some(flag) = dht.optional(key) {
@@ -880,6 +887,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn mapping_gateway_diagnostics_do_not_report_a_known_field_as_unknown() {
+        let value = serde_json::json!({"mapping":{"gateway":"auto","interface":7}});
+        let field = Field {
+            value: &value,
+            path: "$.connectivity".into(),
+        };
+        let error = connectivity_fields(&field).unwrap_err().to_string();
+        assert!(
+            error.ends_with("$.connectivity.mapping.interface"),
+            "{error}"
+        );
+        assert!(!error.contains("UNKNOWN_MEMBER_CONFIG_FIELD"), "{error}");
+    }
 
     #[test]
     fn duplicate_keys_name_the_member_config_location() {
