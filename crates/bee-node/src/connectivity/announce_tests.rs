@@ -1112,28 +1112,41 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
         let (a, b) = (Identity::generate()?, Identity::generate()?);
         let key = protected_key(&scratch, network_id(&a.public()))?;
         let b_id = b.id();
+        let runtime = runtime()?;
         let mut nodes = pair(a, b)?;
         let own = mesh_addr(&nodes[0])?;
-        let runtime = runtime()?;
         nodes[0].enable_discovery(
             announcing_config(&scratch, b_id, bootstrap.clone()),
             runtime.handle(),
         )?;
-        one_cycle(&mut nodes[0])?;
-        let (entered, release) = pause_next_lookup(&nodes[0]);
-        let mut window = None;
-        nodes[0].discovery.as_mut().expect("worker").approve(
-            0,
-            Some(candidate(own, 0, 60_000)),
-            &mut window,
+        // Wait for the startup lookup without scheduling another cycle. If the worker drains a
+        // cycle command at the end of startup, the next pause can catch that leftover work
+        // before the worker has consumed the approval and the intended cycle command.
+        let discovery = nodes[0].discovery.as_ref().expect("worker");
+        assert!(
+            poll_until(Instant::now() + CYCLE_TIMEOUT, || {
+                Ok(super::lock(&discovery.results)
+                    .as_ref()
+                    .is_some_and(|snapshot| {
+                        snapshot.sequence > 0
+                            && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
+                    }))
+            })?,
+            "startup lookup did not complete"
         );
+        let (entered, release) = pause_next_lookup(&nodes[0]);
         let deadline = Instant::now() + CYCLE_TIMEOUT;
         let cycle = Cycle::start_until(&mut nodes[0], deadline)?;
         entered
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("real lookup registered");
+        let mut window = None;
         {
             let discovery = nodes[0].discovery.as_mut().expect("worker");
+            // Queue the real approval only after the worker pauses; otherwise it could publish
+            // the old tuple before the queue is full and the test withdraws that permission.
+            discovery.approve(0, Some(candidate(own, 0, 60_000)), &mut window);
+            assert!(discovery.queued, "approval occupies the first queue slot");
             let (generation, external, expires) = discovery.approved.expect("host approval");
             let stale = super::Approval {
                 generation,
@@ -1142,7 +1155,7 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
                 epoch: discovery.permit_epoch.load(super::Ordering::Acquire),
                 binding: Some(super::BindingFence::synthetic()),
             };
-            for _ in 0..super::CONTROL_QUEUE {
+            for _ in 1..super::CONTROL_QUEUE {
                 assert!(
                     discovery
                         .control

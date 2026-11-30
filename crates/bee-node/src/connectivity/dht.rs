@@ -1,4 +1,4 @@
-//! Bounded mainline DHT discovery with a client-only default.
+//! Bounded mainline DHT discovery for symmetric peers and query-only actors.
 //!
 //! This is a transport adapter, not a discovery policy. It owns one DHT actor, allows
 //! one active query at a time, and refuses every outbound target the backend's own target rule
@@ -46,11 +46,10 @@ pub struct DhtBackend {
     local: SocketAddrV4,
     /// The backend's shared I/O health, when it owns one; `None` for an ordinary OS socket.
     native_status: Option<Arc<IoStatus>>,
-    /// Whether this backend was opened with a non-public bootstrap list.
+    /// Whether this backend was opened for a private testnet.
     ///
-    /// That is the operator's explicit opt-in for a private testnet: only then may a private,
-    /// loopback or link-local tuple be a query target or an announced external address. A
-    /// production node opened on a public bootstrap list stays public-only on both sides.
+    /// A non-public bootstrap or an empty bootstrap list with a non-public source selects the
+    /// private target rule. Otherwise the backend stays public-only on both sides.
     private_targets: bool,
     /// Whether every announcement from this backend needs the caller's live fence.
     ///
@@ -71,7 +70,7 @@ enum State {
 }
 
 impl DhtBackend {
-    /// Open a client-only backend bound to `local`, seeded only by already resolved `bootstrap`.
+    /// Open a DirectPolicy peer bound to `local`, seeded only by already resolved `bootstrap`.
     ///
     /// The local address only has to be one a transport may bind, and every bootstrap node is
     /// checked against the same kind of rule as the request filter, so a private and a public
@@ -112,10 +111,8 @@ impl DhtBackend {
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
         #[cfg(test)] pause: Option<OpenPause>,
     ) -> Result<Self> {
-        use super::discovery::DhtRole;
-        if bootstrap.len() > MAX_BOOTSTRAP
-            || (bootstrap.is_empty() && options.role != DhtRole::Server)
-        {
+        let read_only = options.read_only == Some(true);
+        if bootstrap.len() > MAX_BOOTSTRAP || (bootstrap.is_empty() && read_only) {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
         if options.listen_port == Some(0)
@@ -142,14 +139,16 @@ impl DhtBackend {
         // request has to pass. It runs before a request is sent or registered, which is what keeps
         // a poisoned routing table from probing an address the operator never declared.
         let mut builder = Dht::builder();
-        match options.role {
-            DhtRole::Client => {
-                builder.client_only();
-            }
-            DhtRole::Server => {
-                builder.server_mode();
-            }
+        if read_only {
+            builder.client_only();
+        } else if bootstrap.is_empty()
+            || private_targets
+            || options.listen_port.is_some()
+            || options.public_ip.is_some()
+        {
+            builder.server_mode();
         }
+        // Otherwise keep Adaptive: dynamic-port public peers answer once deemed reachable.
         if bootstrap.is_empty() {
             builder.no_bootstrap();
         } else {
@@ -266,7 +265,7 @@ impl DhtBackend {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "connectivity-mapping"))]
     pub(super) fn test_hold_active(&self) -> MutexGuard<'_, ()> {
         lock(&self.active)
     }
@@ -682,31 +681,48 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod native_boundary_tests {
+    use super::super::discovery::DhtOptions;
     use super::*;
 
     #[test]
-    fn root_server_and_client_exchange_a_private_peer() -> Result<()> {
-        use super::super::discovery::{DhtOptions, DhtRole};
-        let server = DhtBackend::open_configured_guarded(
-            Ipv4Addr::LOCALHOST,
-            &[],
-            DhtOptions {
-                role: DhtRole::Server,
-                ..Default::default()
-            },
-            None,
-            None,
-        )?;
-        let client = DhtBackend::open(Ipv4Addr::LOCALHOST, &[server.local_addr()])?;
+    fn empty_bootstrap_peer_and_follower_exchange_a_private_entry() -> Result<()> {
+        let first = DhtBackend::open(Ipv4Addr::LOCALHOST, &[])?;
+        let follower = DhtBackend::open(Ipv4Addr::LOCALHOST, &[first.local_addr()])?;
+        // Wait for the follower's FindNode exchange to teach the first peer its address.
+        #[allow(deprecated)]
+        let joined = follower.client()?.bootstrapped();
+        assert!(joined);
         let key = [71; 20];
         let mesh = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45123);
-        client.lookup(key)?;
-        client.announce(key, mesh)?;
-        let searcher = DhtBackend::open(Ipv4Addr::LOCALHOST, &[server.local_addr()])?;
-        assert!(searcher.lookup(key)?.contains(&mesh));
-        searcher.close()?;
-        client.close()?;
-        server.close()?;
+        first.lookup(key)?;
+        first.announce(key, mesh)?;
+        assert!(follower.lookup(key)?.contains(&mesh));
+        follower.close()?;
+        first.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_bootstrap_requires_peer_participation() -> Result<()> {
+        let open = |read_only| {
+            DhtBackend::open_configured_guarded(
+                Ipv4Addr::LOCALHOST,
+                &[],
+                DhtOptions {
+                    read_only,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+        };
+        assert!(matches!(
+            open(Some(true)),
+            Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
+        ));
+        for read_only in [None, Some(false)] {
+            open(read_only)?.close()?;
+        }
         Ok(())
     }
 

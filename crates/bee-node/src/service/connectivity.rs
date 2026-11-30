@@ -176,7 +176,7 @@ impl Config {
                         // path itself compares the tuple with the WAN the DHT confirmed.
                         "allow_unverified_announce",
                         "source_socket",
-                        "role",
+                        "read_only",
                         "listen_port",
                         "public_ip",
                         "public_endpoint",
@@ -196,13 +196,11 @@ impl Config {
                     }
                     seeds_file = Some(path);
                 }
-                use crate::connectivity::discovery::{DhtOptions, DhtRole};
-                let role = match dht.get("role") {
-                    None => DhtRole::Client,
-                    Some(Value::String(role)) if role == "client" => DhtRole::Client,
-                    Some(Value::String(role)) if role == "server" => DhtRole::Server,
-                    _ => return Err(bad()),
-                };
+                use crate::connectivity::discovery::DhtOptions;
+                let read_only = dht
+                    .get("read_only")
+                    .map(|v| v.as_bool().ok_or_else(bad))
+                    .transpose()?;
                 let listen_port = dht
                     .get("listen_port")
                     .map(|v| {
@@ -243,7 +241,7 @@ impl Config {
                     })
                     .transpose()?;
                 let options = DhtOptions {
-                    role,
+                    read_only,
                     listen_port,
                     public_ip,
                     public_endpoint,
@@ -253,7 +251,7 @@ impl Config {
                     .get("bootstrap")
                     .and_then(Value::as_array)
                     .ok_or_else(bad)?;
-                if (bootstrap.is_empty() && role != DhtRole::Server)
+                if (bootstrap.is_empty() && read_only == Some(true))
                     || bootstrap.len() > crate::connectivity::dht::MAX_BOOTSTRAP
                 {
                     return Err(bad());
@@ -410,11 +408,7 @@ pub(super) fn status(node: &mut Node, now: u64) -> Value {
     #[cfg(feature = "connectivity-dht")]
     let discovery = {
         let snapshot = node.discovery_diagnostics();
-        let role = match node.discovery_role() {
-            Some(crate::connectivity::discovery::DhtRole::Server) => "server",
-            _ => "client",
-        };
-        json!({"enabled":node.discovery_enabled(), "role":role,
+        json!({"enabled":node.discovery_enabled(), "read_only":node.discovery_read_only(),
             "cleanup_pending":node.discovery_cleanup_pending(), "local":node.discovery_local_addr(),
             "announce_enabled":node.discovery_announce_enabled(),
             "sequence":snapshot.as_ref().map(|s|s.sequence), "generation":snapshot.as_ref().map(|s|s.generation),
@@ -569,24 +563,103 @@ mod tests {
 
     #[cfg(feature = "connectivity-dht")]
     #[test]
-    fn server_requires_explicit_role_and_valid_actor_options() {
-        let mut value = json!({"dht":{"secret_file":"/tmp/dht-secret","bootstrap":[],"role":"server","listen_port":6881,"public_ip":"127.0.0.1"}});
-        let parsed = Config::parse(Some(&value)).unwrap().dht.unwrap();
-        assert_eq!(
-            parsed.options.role,
-            crate::connectivity::discovery::DhtRole::Server
-        );
+    fn dht_config_uses_symmetric_peers_unless_read_only() {
+        let mut value = json!({"dht":{"secret_file":"/tmp/dht-secret","bootstrap":[]}});
+        let parse = |value: &Value| Config::parse(Some(value)).map(|config| config.dht.unwrap());
+        let parsed = parse(&value).unwrap();
+        assert!(parsed.bootstrap.is_empty());
+        assert_eq!(parsed.options.read_only, None);
+
+        value["dht"]["read_only"] = json!(false);
+        value["dht"]["listen_port"] = json!(6881);
+        value["dht"]["public_ip"] = json!("127.0.0.1");
+        let parsed = parse(&value).unwrap();
+        assert!(parsed.bootstrap.is_empty());
+        assert_eq!(parsed.options.read_only, Some(false));
         assert_eq!(parsed.options.listen_port, Some(6881));
+        assert_eq!(
+            parsed.options.public_ip,
+            Some(std::net::Ipv4Addr::LOCALHOST)
+        );
         for (key, bad_value) in [
             ("role", json!("client")),
+            ("role", json!("server")),
+            ("read_only", json!("false")),
+            ("read_only", json!(0)),
+            ("read_only", json!(null)),
             ("listen_port", json!(0)),
             ("public_ip", json!("0.0.0.0")),
         ] {
-            let old = value["dht"][key].clone();
-            value["dht"][key] = bad_value;
-            assert!(Config::parse(Some(&value)).is_err(), "{key}");
-            value["dht"][key] = old;
+            let mut invalid = value.clone();
+            invalid["dht"][key] = bad_value;
+            assert!(
+                matches!(
+                    parse(&invalid),
+                    Err(Error::Invalid("BAD_CONNECTIVITY_CONFIG"))
+                ),
+                "{invalid}"
+            );
         }
+        value["dht"]["read_only"] = json!(true);
+        assert!(parse(&value).is_err());
+        value["dht"]["bootstrap"] = json!(["127.0.0.1:6882"]);
+        assert_eq!(parse(&value).unwrap().options.read_only, Some(true));
+    }
+
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
+    fn dht_status_reports_effective_participation() -> Result<()> {
+        use crate::connectivity::discovery::{Config, DhtOptions};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let mut lab = crate::autonomy::tests::Lab::new(1);
+        let private = lab.dir.join("private");
+        std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let secret = private.join("discovery");
+        let node = &mut lab.nodes[0];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        crate::connectivity::DiscoverySecret::create(&secret, node.trust.network)?;
+        let witness = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let SocketAddr::V4(witness_addr) = witness.local_addr()? else {
+            unreachable!("bound an IPv4 socket");
+        };
+        let sample = |node: &mut Node, expected: Option<bool>| {
+            let status = status(node, 0);
+            let dht = &status["dht"];
+            assert_eq!(dht.get("read_only"), Some(&json!(expected)));
+            assert!(dht.get("role").is_none());
+            assert_eq!(node.discovery_read_only(), expected);
+        };
+        let config = |read_only, bootstrap| Config {
+            secret: secret.clone(),
+            seeds: Vec::new(),
+            bootstrap,
+            bootstrap_names: Vec::new(),
+            options: DhtOptions {
+                read_only,
+                ..Default::default()
+            },
+            source_socket: None,
+            announce: false,
+        };
+        sample(node, None);
+        assert!(matches!(
+            node.enable_discovery(config(Some(true), vec![]), runtime.handle()),
+            Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
+        ));
+        for (read_only, bootstrap, expected) in [
+            (None, vec![], false),
+            (Some(false), vec![], false),
+            (Some(true), vec![witness_addr], true),
+        ] {
+            node.enable_discovery(config(read_only, bootstrap), runtime.handle())?;
+            sample(node, Some(expected));
+            runtime.block_on(node.disable_discovery())?;
+            sample(node, None);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "connectivity-dht")]

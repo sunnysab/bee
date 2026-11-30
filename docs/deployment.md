@@ -362,7 +362,7 @@ sudo -u bee bee stats --json
 
 只有当成员配置需要 `connectivity.dht` 时才做这一步。`bee` 的默认 feature 集合已包含 DHT 与端口映射；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/bee` 必须与它使用同一组 feature。
 
-成员配置的 `connectivity.dht.bootstrap` 和网络配置的 `dht_bootstrap` 可指定 `HOST:PORT`；后台只解析 IPv4，解析失败可在 DHT 诊断中查看。带 HostPermit 时仍要求字面地址；旧版 `scope = "loopback"` 的网络配置也只允许回环字面地址。可在其他节点使用 `bee discovery --secret <受保护的源文件> <profile> <state-dir>` 复制同一密钥并建立本机种子文件。参见[成员互联](member-connectivity.md)了解服务端、公告限制、快照字段与 `dht_secret_rotate` 控制命令。
+成员配置的 `connectivity.dht.bootstrap` 和网络配置的 `dht_bootstrap` 可指定 `HOST:PORT`；后台只解析 IPv4，解析失败可在 DHT 诊断中查看。带 HostPermit 时仍要求字面地址；旧版 `scope = "loopback"` 的网络配置也只允许回环字面地址。可在其他节点使用 `bee discovery --secret <受保护的源文件> <profile> <state-dir>` 复制同一密钥并建立本机种子文件。参见[成员互联](member-connectivity.md)了解 DHT 对等节点的启动方式、公告限制、快照字段与 `dht_secret_rotate` 控制命令。
 
 先用同一份管理员网络配置建立材料。`--announce` 只表达公告意愿，材料内容不变：
 

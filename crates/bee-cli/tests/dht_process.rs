@@ -1,18 +1,15 @@
-//! Two real `member-daemon` processes that can only meet through one private DHT testnet.
+//! Two real `member-daemon` processes that can only meet through a private DHT.
 //!
-//! The whole cell runs inside one owned user/network namespace, so the Testnet routers and the
-//! NAT-PMP fixture live in this process and every daemon socket is bound in the same namespace.
-//! Each daemon still creates its own TUN device in its own business namespace, exactly like the
-//! existing owned daemon check. Nothing here resolves a name, reaches a public router, borrows a
-//! host route or touches a real gateway: a mapping answer stays an unverified hint, and the only
-//! way from one daemon to the other is a record published to and read back from the private
-//! testnet.
+//! Each cell runs inside one owned user/network namespace. The two daemons may use local Testnet
+//! routers or bootstrap directly from one another. The NAT-PMP fixture stays in this process, and
+//! each daemon creates its own TUN inside its own business namespace. No case resolves a name,
+//! reaches a public router, borrows a host route or touches a real gateway. Only the DHT record
+//! can supply the initial mesh tuple.
 //!
-//! The sequence is the minimum the shipped periods allow: the publisher's first cycle runs at
-//! start, its approval is captured from its own mapping observation, and its next cycle publishes
-//! one minute later; the reader is started only after that success, so its own first cycle already
-//! queries a populated record. No period is shortened, no internal state is fabricated and no
-//! readiness is faked.
+//! The publisher's first cycle runs at start, and its next cycle can publish once it has approval
+//! from its own mapping observation. With external routers the reader starts after publication;
+//! without them both peers must run before the first peer can publish. No period is shortened,
+//! no internal state is fabricated and no readiness is faked.
 //!
 //! Nothing is skipped depending on the environment: the opt-in below refuses a parent user
 //! namespace or an unshared-but-identical network namespace instead of passing quietly.
@@ -24,11 +21,12 @@
 //! one publication period and does not apply here):
 //!
 //! ```text
-//! BIN=$(cargo test -p bee --features connectivity-dht,connectivity-mapping \
-//!       --test dht_process --no-run --offline --message-format=json \
+//! mkdir -p .tmp
+//! export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp"
+//! BIN=$(cargo test -p bee-cli --locked --test dht_process --no-run --message-format=json \
 //!   | jq -r 'select(.reason=="compiler-artifact" and .executable
 //!            and .target.name=="dht_process") | .executable' | tail -1)
-//! TMPDIR=$PWD/.tmp timeout -k 10s 400s unshare --user --map-root-user --net -- \
+//! timeout -k 10s 400s unshare --user --map-root-user --net -- \
 //!     env MESH_DHT_PROCESS_CELL=1 "$BIN" --exact \
 //!     private_dht_process_discovery_authenticates_tun_traffic --ignored --nocapture --test-threads=1
 //! ```
@@ -618,7 +616,7 @@ struct Member {
 
 impl Member {
     fn config(&self) -> Value {
-        serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap()
+        bee_node::toml_config::value_tree(&fs::read(&self.config).unwrap()).unwrap()
     }
 
     /// Exit code 3 is an explicit refusal carried by the delivered JSON; 0 is acceptance. The
@@ -785,7 +783,13 @@ fn phase_diagnostics(cell: &Cell, phase: &Phase) -> String {
     }
     format!("phase={} members={}", phase.name, Value::Array(rows))
 }
-/// One complete cell: private testnet, NAT-PMP fixture, two keepers and two daemons.
+#[derive(Clone, Copy)]
+enum Rendezvous {
+    Testnet,
+    Member,
+}
+
+/// One complete cell: NAT-PMP fixture, optional testnet, two keepers and two daemons.
 ///
 /// Field order is the drop order: a panicking test stops the daemons, the responder and the
 /// testnet before the work directory is removed, so the diagnostics it needs still exist while the
@@ -795,21 +799,29 @@ struct Cell {
     bootstrap: Vec<String>,
     members: Vec<Member>,
     responder: Option<Natpmp>,
-    testnet: Testnet,
+    testnet: Option<Testnet>,
     /// Owns the work directory only for its `Drop`; it is read by the daemons, not by this code.
     _temp: Temp,
 }
 
 impl Cell {
-    /// Both members are prepared, `b` is started first because only it publishes, and `a` is
-    /// started once the publisher really succeeded or once the caller decides it never will.
-    fn prepare(publisher: bool) -> Self {
+    /// Member `b` publishes. With no external testnet `a` uses `b` as its DHT bootstrap.
+    fn prepare(publisher: bool, rendezvous: Rendezvous) -> Self {
         require_owned_cell();
         ip(None, &["link", "set", "lo", "up"]);
         let temp = Temp::new();
         let dir = temp.0.clone();
-        let testnet = Testnet::builder(3).build().expect("private testnet");
-        let bootstrap: Vec<String> = testnet.bootstrap.clone();
+        let testnet = matches!(rendezvous, Rendezvous::Testnet)
+            .then(|| Testnet::builder(3).build().expect("private testnet"));
+        let bootstrap = testnet
+            .as_ref()
+            .map_or_else(Vec::new, |net| net.bootstrap.clone());
+        // Keep the reserved DHT port distinct from the mesh ports chosen below.
+        let port_reservation = matches!(rendezvous, Rendezvous::Member)
+            .then(|| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let first = port_reservation
+            .as_ref()
+            .map(|socket| socket.local_addr().unwrap());
         let responder = Natpmp::start();
         let fixture = fixture(&dir);
         discovery_material(&dir, &fixture);
@@ -845,6 +857,13 @@ impl Cell {
                         "allow_unverified_announce": node.role == "b" && publisher,
                     },
                 });
+                if let Some(first) = first {
+                    if node.role == "b" {
+                        connectivity["dht"]["listen_port"] = json!(first.port());
+                    } else {
+                        connectivity["dht"]["bootstrap"] = json!([first.to_string()]);
+                    }
+                }
                 // Only the publisher owns a mapping backend, so the reader has no tuple to publish
                 // even if its own announcement opt-in were flipped.
                 if node.role == "b" {
@@ -1082,7 +1101,7 @@ impl Cell {
 #[test]
 #[ignore = "needs one owned user/network namespace and both opt-in backends"]
 fn private_dht_process_discovery_authenticates_tun_traffic() {
-    let mut cell = Cell::prepare(true);
+    let mut cell = Cell::prepare(true, Rendezvous::Testnet);
     // The whole cell shares one deadline; reaching it first names the phase, so the outer wrapper
     // timeout is only a backstop.
     let mut phase = Phase::at("configuration", Duration::from_secs(150));
@@ -1202,8 +1221,83 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
 
 #[test]
 #[ignore = "needs one owned user/network namespace and both opt-in backends"]
+fn two_daemons_discover_each_other_without_a_dht_router_fixture() {
+    let mut cell = Cell::prepare(true, Rendezvous::Member);
+    let first = cell.member("b").config();
+    let follower = cell.member("a").config();
+    let port = first["connectivity"]["dht"]["listen_port"]
+        .as_u64()
+        .unwrap();
+    let bootstrap = format!("127.0.0.1:{port}");
+    assert_eq!(first["connectivity"]["dht"]["bootstrap"], json!([]));
+    assert_eq!(
+        follower["connectivity"]["dht"]["bootstrap"],
+        json!([bootstrap])
+    );
+    for config in [&first, &follower] {
+        assert_eq!(config["bootstraps"], json!([]));
+        let dht = &config["connectivity"]["dht"];
+        assert!(dht.get("role").is_none());
+        assert!(dht.get("read_only").is_none());
+    }
+
+    cell.start("b");
+    cell.await_ready("b", READY);
+    assert_eq!(cell.active_paths("b", cell.member("a").id), 0);
+    wait_until(
+        "first peer listening on its configured DHT port",
+        READY,
+        || cell.member("b").status()["connectivity"]["dht"]["local"] == bootstrap,
+    );
+    cell.start("a");
+    cell.await_ready("a", READY);
+
+    let ids = [hex(&cell.member("a").id), hex(&cell.member("b").id)];
+    let has_direct_path = |status: &Value, peer: &str| {
+        status["scheduler"]["paths"]
+            .as_array()
+            .is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| path["peer"] == peer && path["next_hop"] == peer)
+            })
+    };
+    let phase = Phase::at("direct discovery", CYCLE + CYCLE);
+    // The first peer must publish through the follower, then a lookup must find the record.
+    let statuses = loop {
+        let statuses = [cell.member("a").status(), cell.member("b").status()];
+        if has_direct_path(&statuses[0], &ids[1]) && has_direct_path(&statuses[1], &ids[0]) {
+            break statuses;
+        }
+        assert!(
+            Instant::now() < phase.deadline,
+            "{}",
+            phase_diagnostics(&cell, &phase)
+        );
+        thread::sleep(Duration::from_millis(200));
+    };
+    let [a_counters, b_counters] = [cell.member("a").counters(), cell.member("b").counters()];
+    assert!(
+        b_counters["dht_announce_success_total"] >= 1,
+        "{b_counters:?}"
+    );
+    assert!(
+        a_counters["discovery_candidates_authenticated_total"] >= 1,
+        "{a_counters:?}"
+    );
+    for status in statuses {
+        let dht = &status["connectivity"]["dht"];
+        assert_eq!(dht["read_only"], false, "{dht}");
+        assert!(dht.get("role").is_none(), "{dht}");
+    }
+    let (addresses, mappings) = cell.shutdown();
+    assert!(addresses >= 1 && mappings >= 1);
+}
+
+#[test]
+#[ignore = "needs one owned user/network namespace and both opt-in backends"]
 fn a_cell_without_announcement_reaches_no_authenticated_path() {
-    let mut cell = Cell::prepare(false);
+    let mut cell = Cell::prepare(false, Rendezvous::Testnet);
     let mut phase = Phase::at("ready", Duration::from_secs(150));
     let (a_id, b_id) = (cell.fixture.nodes[0].id, cell.fixture.nodes[1].id);
     let ready = phase.left("publisher ready");

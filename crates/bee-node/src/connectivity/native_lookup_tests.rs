@@ -416,6 +416,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     let options = protected_seeds::config(&scratch, bootstrap.to_vec());
     let now = started.elapsed().as_millis() as u64;
     node.enable_discovery_with_seeds(loaded, options, runtime.handle(), WALL + now / 1000, now)?;
+    assert_eq!(node.discovery_read_only(), Some(true));
     assert_eq!(node.member_count(), Some(2));
     let deadline = Instant::now() + Duration::from_secs(25);
     let snapshot = loop {

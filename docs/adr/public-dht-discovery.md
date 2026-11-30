@@ -60,7 +60,7 @@ DHT 只提供不可信地址提示。
 
 SDK 对每个新出站请求按 open generation 检查，覆盖 bootstrap、维护、GET 与 PUT；既有地址过滤和逐 PUT guard 独立生效。检查通过的请求可能在 stop 之后物理发送，不能承诺撤回已获准请求或远端记录。
 
-地址过滤拒绝 loopback、私有、保留、组播与本机地址并限速，杜绝内网扫描面；私有 testnet fixture 需显式授权。后端必须显式启用 `client_only()`，不能使用上游 Adaptive 默认。
+公网出站沿用 `default_target`，拒绝 loopback、私有、保留、组播等非公网地址；显式私网范围仍用 `lab_target` 检查单播地址形状。HostPermit 仍按许可逐包检查。对等参与不改变这些过滤规则，也不绕过公告守卫。
 
 ## 6 受保护可信种子
 
@@ -105,11 +105,11 @@ MST1[4] || raw NetworkId[32] || host NodeId[32] || count[1] || count * MTK1[189]
 
 ## 7 依赖与已知限制
 
-- `mainline` 固定 8.0.1（`vendor/` 与 lockfile），永久 client-only；`connectivity-dht` 后端为可选依赖，其阻塞 API 只能在后台使用，不能放进 `Node::poll`。
+- `mainline` 固定 8.0.1（`vendor/` 与 lockfile）；`connectivity-dht` 后端为可选依赖，其阻塞 API 只能在后台使用，不能放进 `Node::poll`。
 - 公共 DHT 对 IP 与查询行为不保密，稳定 key 可被第三方观察，不能宣称匿名。
 - 投毒与放大：接入仍依赖既有 Cookie、准入与 ACL，但候选过滤失败会变成对内的端口探测面，必须限速并拒绝内网地址。
 - 困难 NAT 双方无 rendezvous 时 DHT 无法保证连通，必须显式报错而非无限重试。
-- 上游默认 Adaptive 会在未被判定 firewalled 时自动成为服务端应答第三方请求；本地补丁提供 `client_only()`，接入必须测试未漏设该标志。
+- HostPermit 和显式 `read_only = true` 强制 `client_only()`，不应答第三方请求。DirectPolicy 默认对等参与：空 bootstrap、私有目标或显式监听端口／公网 IP 的节点立即应答；其余动态端口的公网节点使用 Adaptive，判定可达后才应答。
 - 库内 flume 通道无界；有效上限由适配层的在途查询数量与响应消费速率约束，完整峰值容量未作保证。
 - 公共查询与公告在成员配置的显式 opt-in 下启用：查询只看 `connectivity.dht` 是否声明，公告还要有真实映射观测、`Announce` 策略与有效成员身份。
 - 公告频率、双 key 公告顺序与每 Network 配额不作为稳定契约；已定型的结构常量见跨模块契约 §2。

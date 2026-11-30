@@ -207,7 +207,7 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
             "announce",
             "allow_unverified_announce",
             "source_socket",
-            "role",
+            "read_only",
             "listen_port",
             "public_ip",
             "public_endpoint",
@@ -219,13 +219,10 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
         {
             item.text()?;
         }
-        for key in ["announce", "allow_unverified_announce"] {
+        for key in ["announce", "allow_unverified_announce", "read_only"] {
             if let Some(flag) = dht.optional(key) {
                 flag.flag()?;
             }
-        }
-        if let Some(role) = dht.optional("role") {
-            role.text()?;
         }
         if let Some(port) = dht.optional("listen_port") {
             port.number()?;
@@ -918,6 +915,54 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
+    fn toml_dht_accepts_symmetric_peers_and_strict_read_only_flags() {
+        let check = |bootstrap: &str, options: &str| {
+            let text = format!(
+                "[connectivity.dht]\nsecret_file = '/tmp/discovery'\nbootstrap = {bootstrap}\n{options}"
+            );
+            let value = parse_toml(text.as_bytes())?;
+            let connectivity = Field {
+                value: &value["connectivity"],
+                path: "$.connectivity".into(),
+            };
+            connectivity_fields(&connectivity)?;
+            connectivity::Config::parse(Some(connectivity.value))?;
+            Ok::<(), Error>(())
+        };
+        check("[]", "").unwrap();
+        check(
+            "[]",
+            "read_only = false\nlisten_port = 6881\npublic_ip = '127.0.0.1'",
+        )
+        .unwrap();
+        check("['127.0.0.1:6881']", "read_only = true").unwrap();
+        assert!(check("[]", "read_only = true").is_err());
+        for options in ["role = 'client'", "role = 'server'"] {
+            let error = check("['127.0.0.1:6881']", options)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("UNKNOWN_MEMBER_CONFIG_FIELD: $.connectivity.dht.role"),
+                "{error}"
+            );
+        }
+        for options in ["read_only = 'true'", "read_only = 1", "read_only = []"] {
+            let error = check("['127.0.0.1:6881']", options)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("BAD_SERVICE_CONFIG_OR_COMMAND: $.connectivity.dht.read_only"),
+                "{error}"
+            );
+        }
+        let error = check("[]", "read_only = true\nread_only = false")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("DUPLICATE_MEMBER_CONFIG_KEY"), "{error}");
     }
 
     // 只校验 DHT 路径形状：不建 Node、不联网、不建 TUN，也不读取任何真实文件。

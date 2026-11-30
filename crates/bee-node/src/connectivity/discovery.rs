@@ -106,18 +106,11 @@ const ATTEMPTS_BURST: u64 = 8;
 /// A trusted seed is dialed at most once per two seconds.
 const SEED_COOLDOWN_MS: u64 = 2_000;
 
-/// DHT actor role. Client-only remains the default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DhtRole {
-    #[default]
-    Client,
-    Server,
-}
-
-/// Optional direct-policy DHT actor settings.
+/// Optional DHT actor settings.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DhtOptions {
-    pub role: DhtRole,
+    /// Force query-only participation; HostPermit requires it, even when unset.
+    pub read_only: Option<bool>,
     pub listen_port: Option<u16>,
     pub public_ip: Option<Ipv4Addr>,
     /// Operator-declared external mesh tuple, still requiring corroboration.
@@ -246,6 +239,12 @@ impl Config {
             .len()
             .saturating_add(self.bootstrap_names.len())
             > MAX_BOOTSTRAP
+        {
+            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+        }
+        if self.bootstrap.is_empty()
+            && self.bootstrap_names.is_empty()
+            && self.options.read_only == Some(true)
         {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
@@ -993,7 +992,7 @@ pub(crate) struct Discovery {
     /// Cancellation a busy slot could not deliver; the worker still owes the actor that stop.
     stop_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
-    role: DhtRole,
+    read_only: bool,
     #[cfg(feature = "connectivity-mapping")]
     public_endpoint: Option<SocketAddrV4>,
     #[cfg(feature = "connectivity-mapping")]
@@ -1260,6 +1259,7 @@ impl Discovery {
         let outcome = Arc::new(Outcome::default());
         let started = Instant::now();
         let member = native.as_ref().map(|native| Arc::clone(&native.member));
+        let read_only = native.is_some() || config.options.read_only == Some(true);
         #[cfg(all(test, feature = "connectivity-mapping"))]
         let test_announce = Arc::new(Mutex::new(None));
         let worker = Worker {
@@ -1312,7 +1312,7 @@ impl Discovery {
             stopping,
             stop_requested,
             generation,
-            role: config.options.role,
+            read_only,
             #[cfg(feature = "connectivity-mapping")]
             public_endpoint: config.options.public_endpoint,
             #[cfg(feature = "connectivity-mapping")]
@@ -2895,7 +2895,7 @@ impl Node {
             if permit.network_id() != trust.network
                 || permit.local_node_id() != self.id()
                 || !(permit.core().public_dht() || permit.core().isolated_dht_role())
-                || config.options.role != DhtRole::Client
+                || config.options.read_only == Some(false)
                 || config.options.listen_port.is_some()
                 || config.options.public_ip.is_some()
                 || config.options.public_endpoint.is_some()
@@ -3072,9 +3072,9 @@ impl Node {
         }
     }
 
-    /// The configured role of the live worker, if any.
-    pub(crate) fn discovery_role(&self) -> Option<DhtRole> {
-        self.discovery.as_ref().map(|discovery| discovery.role)
+    /// Whether the live worker is restricted to query-only participation, if enabled.
+    pub(crate) fn discovery_read_only(&self) -> Option<bool> {
+        self.discovery.as_ref().map(|discovery| discovery.read_only)
     }
 
     /// Whether a worker is registered (not whether its actor is currently open).
@@ -4106,9 +4106,19 @@ mod wait_tests {
                         announce: false,
                         options: Default::default(),
                     };
+                    for read_only in [None, Some(true)] {
+                        let mut allowed = config(Some(1));
+                        allowed.options.read_only = read_only;
+                        assert!(matches!(
+                            node.validate_discovery_start(allowed, &node.trust),
+                            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+                        ));
+                    }
+                    let mut refused = config(Some(1));
+                    refused.options.read_only = Some(false);
                     assert!(matches!(
-                        node.validate_discovery_start(config(Some(1)), &node.trust),
-                        Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+                        node.validate_discovery_start(refused, &node.trust),
+                        Err(Error::Invalid("DISCOVERY_UNSUPPORTED"))
                     ));
                     for invalid in [Some(2), Some(3)] {
                         assert!(matches!(
@@ -4600,8 +4610,10 @@ mod wait_tests {
             stopping,
             stop_requested,
             generation,
-            role: DhtRole::Client,
+            read_only: false,
+            #[cfg(feature = "connectivity-mapping")]
             public_endpoint: None,
+            #[cfg(feature = "connectivity-mapping")]
             source_socket: None,
             dynamic_seeds: false,
             seeds: Vec::new(),

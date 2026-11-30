@@ -985,7 +985,10 @@ fn fixture(seed: bool) -> Result<()> {
                 seeds: vec![],
                 bootstrap,
                 bootstrap_names: names,
-                options: Default::default(),
+                options: crate::connectivity::discovery::DhtOptions {
+                    read_only: Some(true),
+                    ..Default::default()
+                },
                 source_socket: None,
                 announce: false,
             }
@@ -1052,6 +1055,7 @@ fn fixture(seed: bool) -> Result<()> {
                 "NATIVE_DHT_FIXTURE_EMPTY_MISSING"
             }));
         }
+        assert_eq!(node.discovery_read_only(), Some(true));
         // The holder is not a bootstrap, so the responder must have been queried first.
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_ITERATION_UNPROVEN"));
