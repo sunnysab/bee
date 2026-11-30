@@ -1436,6 +1436,8 @@ async fn serve_config(
         aggregate,
         exposure_enabled,
         admin_audit,
+        admin_audit_rotate_segments,
+        admin_audit_dir,
         management,
         signer,
         bootstraps,
@@ -1490,13 +1492,23 @@ async fn serve_config(
         )?);
     }
     if admin_audit {
-        let path = directory.clone();
+        // 未声明位置时使用 Linux 默认的审计目录，显式 admin_audit_dir 覆盖它。
+        // 直属父目录由打开审计时的既有检查校验：open 要求它已存在、由服务 UID 拥有
+        // 且无组/其他权限，这里既不建父链也不改权限。
+        let (parent, name) = match admin_audit_dir {
+            Some((parent, name)) => (parent, name),
+            None => (
+                std::path::PathBuf::from("/var/log/bee"),
+                std::ffi::OsString::from("management-audit"),
+            ),
+        };
         let network = node.trust.network;
         let owner = node.id();
-        let audit =
-            tokio::task::spawn_blocking(move || super::audit::Audit::open(&path, network, owner))
-                .await
-                .map_err(|_| Error::Invalid("MANAGEMENT_AUDIT_UNAVAILABLE"))??;
+        let audit = tokio::task::spawn_blocking(move || {
+            super::audit::Audit::open(&parent, &name, network, owner, admin_audit_rotate_segments)
+        })
+        .await
+        .map_err(|_| Error::Invalid("MANAGEMENT_AUDIT_UNAVAILABLE"))??;
         rpc.install_audit(audit);
     }
     if host_mode {

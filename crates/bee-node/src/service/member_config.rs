@@ -14,6 +14,7 @@ use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -556,6 +557,27 @@ fn local_options(
 
 pub(super) type Bootstraps = Vec<(Ticket, Vec<SocketAddr>)>;
 
+/// 审计目录位置的形状检查：路径本身就是最终位置，不接受需要再归一化的写法。
+///
+/// 直属父目录必须预先存在，它是否由服务 UID 拥有且无组/其他权限也由打开审计时的既有
+/// 检查判定；这里不解析链接、不创建目录，也不改动任何权限。
+fn audit_directory(field: &Field<'_>) -> Result<(PathBuf, OsString)> {
+    let path = field.absolute_path()?;
+    // `absolute_path` 已拒绝空串和 NUL，并要求以 `/` 开头。首段以外的空组件、`.` 和 `..`
+    // 都意味着声明的不是最终目录，根路径也没有可用目录名。
+    let text = field.text()?;
+    if text
+        .split('/')
+        .skip(1)
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(field.invalid());
+    }
+    let name = path.file_name().ok_or_else(|| field.invalid())?;
+    let parent = path.parent().ok_or_else(|| field.invalid())?;
+    Ok((parent.to_path_buf(), name.to_os_string()))
+}
+
 pub(super) fn hot_options(
     value: &Value,
     node: &crate::Node,
@@ -667,6 +689,11 @@ pub(super) struct Config {
     pub admin_access: Option<super::control::AdminAccess>,
     /// 本机 keyed 管理写的审计日志开关；启动时读取，不从热重载更新。
     pub admin_audit: bool,
+    /// 审计日志总段数（含活动段）；启动时读取，不从热重载更新。
+    pub admin_audit_rotate_segments: Option<usize>,
+    /// 审计日志目录的直属父目录与目录名；未声明时是 `/var/log/bee/management-audit`。
+    /// 启动时读取，不从热重载更新。
+    pub admin_audit_dir: Option<(PathBuf, OsString)>,
     pub packet_acl: Vec<LocalPacketAclSpec>,
     pub tcp: Option<transport::Config>,
     pub connectivity: connectivity::Config,
@@ -720,6 +747,8 @@ impl Config {
             "admin_public_key",
             "admin_local_operator",
             "admin_audit",
+            "admin_audit_rotate_segments",
+            "admin_audit_dir",
             "packet_acl",
             "exposure_enabled",
             "guest_bind",
@@ -816,6 +845,30 @@ impl Config {
                     return Err(Error::Invalid("ADMIN_AUDIT_REQUIRES_ADMIN_KEY"));
                 }
                 enabled
+            }
+        };
+        // 段数只在启用审计时有效，且把活动段计入总段数；未声明时审计保持单文件。
+        let admin_audit_rotate_segments = match cfg.optional("admin_audit_rotate_segments") {
+            None => None,
+            Some(field) => {
+                if !admin_audit {
+                    return Err(Error::Invalid("ADMIN_AUDIT_ROTATE_REQUIRES_AUDIT"));
+                }
+                let segments = usize::try_from(field.number()?).map_err(|_| field.invalid())?;
+                if !(2..=super::audit::MAX_SEGMENTS).contains(&segments) {
+                    return Err(field.invalid());
+                }
+                Some(segments)
+            }
+        };
+        // 静态位置同样只在启用审计时可用，也不参与热重载。
+        let admin_audit_dir = match cfg.optional("admin_audit_dir") {
+            None => None,
+            Some(field) => {
+                if !admin_audit {
+                    return Err(Error::Invalid("ADMIN_AUDIT_DIR_REQUIRES_AUDIT"));
+                }
+                Some(audit_directory(&field)?)
             }
         };
         let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
@@ -1009,6 +1062,8 @@ impl Config {
             admin_socket,
             admin_access,
             admin_audit,
+            admin_audit_rotate_segments,
+            admin_audit_dir,
             packet_acl,
             tcp,
             connectivity,

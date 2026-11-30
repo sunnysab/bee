@@ -197,6 +197,8 @@ sudo bee host-config /etc/bee/host.toml
 
 公网成员的服务器端口、DHT 与端口映射都来自成员配置自己的字段；`bee.service` 本身不需要额外的许可文件。若要收窄运输权限，把 `ExecStart` 改成 `member-daemon [--policy FILE] <config>` 或 `member-host [--policy FILE] <host-config>`，并保证那份文件是运行账户所有、权限正好 0600 的普通文件；不给时使用生产默认的 `DirectPolicy`。
 
+成员 TOML 里 `admin_audit = true` 打开本机 keyed 写审计，日志默认写在 `/var/log/bee/management-audit`；随包的 `bee.service` 用 `LogsDirectory=bee` 准备 `/var/log/bee`。`admin_audit_dir` 是可选的显式覆盖项，写它时指定的也是审计目录本身，不是日志文件。审计目录的直属父目录必须由运行用户 `bee` 所有、组与其他用户不可访问，专用审计目录由服务在该父目录下创建；不经过 `bee.service` 独立启动前，这个父目录要按同一权限要求先建好，服务不替操作方创建父目录。用随包的 systemd 服务时，自定义目录还必须能由该服务访问并写入：单元以 `ProtectSystem=strict` 和 `ProtectHome=yes` 运行，并通过 `LogsDirectory=bee` 为 `/var/log/bee` 提供写权限。使用其他位置时，Bee 不会修改目录权限或放宽服务单元的限制。开启审计还要求同时配置 `admin_socket` 与 `admin_public_key`；审计日志的格式、容量上限、失败处理与轮转见[管理 API 的审计说明](adr/management-api.md)。`admin_audit` 与 `admin_audit_dir` 都在启动时读取，不从热重载更新。
+
 ## 5. 首次入网
 
 `join` 用管理员签发的票据和该台的入网 profile 写出本机成员配置。历史部署把 profile 命名为 `network.toml`，它不是 `network-<id>.toml` 治理声明；新部署可命名为 `join-profile.toml` 以免混淆。`join` 不连接任何对端，也不发起入网；profile 里的域名候选地址会在本地做一次有界解析，但最终对端身份只由 profile 钉住的公钥决定。
@@ -260,7 +262,7 @@ sudo systemctl enable --now bee.service
 - 整份状态被删除时标记一并消失，才回到允许初始化的状态。只删标记会让下一次重新成为首次启动，这不是修复丢失状态的手段。
 - 标记位置不是普通文件（目录、符号链接、设备）时报 `UNSAFE_FIRST_START_MARKER`；`service` 目录被放宽权限报 `UNSAFE_SERVICE_DIRECTORY`。建立或校验标记失败统一回到 `HOST_SERVICE_RESTORE_REQUIRED`，不另开入口。
 - 恢复语义下缺成员序号日志、授权 floor 或成对的服务事实文件时，按[运行、持久状态与恢复](operations.md)列出的稳定错误码拒绝启动，不能用 `initialize: true` 补齐。
-- `RuntimeDirectory=bee`（模式 0700，`RuntimeDirectoryPreserve=no`）由 systemd 管理，控制 socket 固定为 `/run/bee/member.sock`。`StateDirectory=bee` 对应 `/var/lib/bee`。
+- `RuntimeDirectory=bee`（模式 0700，`RuntimeDirectoryPreserve=no`）由 systemd 管理，控制 socket 固定为 `/run/bee/member.sock`。`StateDirectory=bee` 对应 `/var/lib/bee`。`LogsDirectory=bee`（`LogsDirectoryMode=0700`）由随包单元交给 systemd 在服务启动时建立，`/var/log/bee` 的属主与权限也由 systemd 管理；`ProtectSystem=strict` 下 `/var/log` 里只有该目录可写，Bee 的普通进程日志仍写 journald。
 - 成员入口启动时先校验自己确实已被降权：非 root 的 uid／euid／gid／egid、`NoNewPrivs` 为 1、五个能力集全为空，否则以 `HOST_CHILD_PRIVILEGED`、`HOST_CHILD_NO_NEW_PRIVS`、`HOST_CHILD_CAPABILITIES` 等码拒绝。`bee.service` 用 `User=` 及账户的主 GID，配合 `NoNewPrivileges=`、`CapabilityBoundingSet=` 满足这些条件；运行于用户命名空间并不自动拒绝，所以该入口只适合由单元启动，不要当作前台命令使用。
 - 失败重启受限频：`Restart=on-failure`、`RestartSec=2s`，`StartLimitIntervalSec=60s` 与 `StartLimitBurst=3` 生效后单元进入 failed 并停止重试。排查原因后执行 `sudo systemctl reset-failed bee.service`，再 `systemctl start bee.service`。
 - 停止时 `bee.service` 收 SIGTERM 走正常收尾，`TimeoutStopSec=30s`；宿主助手 `bee-host@.service` 的 `TimeoutStopSec=35s`，并用 `Before=bee.service` 在同一停机事务中先给成员机会完成路由和 TUN 收尾。
