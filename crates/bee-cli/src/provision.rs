@@ -314,16 +314,6 @@ struct NetworkProfile {
     output: PathBuf,
 }
 
-/// Whether one operator-supplied address may be published in a network profile.
-///
-/// Any unicast `ADDR:PORT` is accepted — loopback, private, shared and public alike. Wildcards,
-/// multicast, broadcast and port zero are refused: they name no single peer, so a profile that
-/// carried one could never describe a reachable bootstrap.
-fn usable_address(text: &str) -> bool {
-    text.parse::<std::net::SocketAddr>()
-        .is_ok_and(is_unicast_target)
-}
-
 /// The same rule applied to a `HOST:PORT` that may name a literal address or a domain.
 ///
 /// `onboarding::resolve` already accepts both when it reads a profile back, and the operator

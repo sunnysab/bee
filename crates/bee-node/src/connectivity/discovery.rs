@@ -4100,6 +4100,7 @@ mod wait_tests {
                         bootstrap_names: Vec::new(),
                         source_socket,
                         announce: false,
+                        options: Default::default(),
                     };
                     assert!(matches!(
                         node.validate_discovery_start(config(Some(1)), &node.trust),
