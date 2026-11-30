@@ -231,11 +231,8 @@ fn issue_claims(authority_file: &Path, output_file: &Path, claims: TicketClaims)
 }
 
 fn issue(path: &Path) -> Result<Value> {
-    let bytes = read_config(path)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| bad())?;
-    // Parse the full TOML document first, rejecting duplicate or conflicting tables as well.
-    text.parse::<toml_edit::DocumentMut>().map_err(|_| bad())?;
-    let config: IssueConfig = toml_edit::de::from_str(text).map_err(|_| bad())?;
+    let config: IssueConfig =
+        bee_node::toml_config::deserialize(&read_config(path)?).map_err(|_| bad())?;
     issue_claims(
         &config.authority_file,
         &config.output_file,

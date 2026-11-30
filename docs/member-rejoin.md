@@ -23,15 +23,15 @@
 
 ```bash
 set -euo pipefail
-bee member-rejoin begin.json
-bee member-rejoin-issue issue.json
+bee member-rejoin begin.toml
+bee member-rejoin-issue issue.toml
 ```
 
-`begin.json` 有 `anchors` 与 `target` 两个字段。`anchors` 的字段为 `network`、`governance_public`、`epoch`、`realm`、`old_node`、`authorities`。32 字节值使用含 32 个整数的 JSON 数组，realm 使用 16 个整数；authorities 是公钥数组，最多四个，不接受零公钥或重复公钥。target 为可信父目录下的全新目录。配置及输入文件必须为调用方所有的普通文件，权限不开放给组或其他用户，不接受符号链接。
+`begin.toml` 有 `anchors` 与 `target` 两个字段。`anchors` 的字段为 `network`、`governance_public`、`epoch`、`realm`、`old_node`、`authorities`。32 字节值使用含 32 个整数的 TOML 数组，realm 使用 16 个整数；authorities 是公钥数组，最多四个，不接受零公钥或重复公钥。target 为可信父目录下的全新目录。配置及输入文件必须为调用方所有的普通文件，权限不开放给组或其他用户，不接受符号链接。
 
 `member-rejoin` 的 stdout 只输出一行小写十六进制 MRQ1。上层协调程序应保留这个进程，通过管道取得公开申请，并在同一进程 stdin 送回一行小写十六进制 MRB1；不要把大 bundle 粘贴到存在行长限制的终端。输入、输出等待共用原 60 秒单调时限。该流程不创建 Node、业务 socket 或 TUN。
 
-`issue.json` 包含相同的 `anchors`，另有 `state_file`、`owner`、`governance_identity_file`、`ticket_file`、`request_file`。owner 同样为 32 整数数组；request_file 为上述十六进制申请，ticket_file 为 189 字节票据原文。签发使用现有 `Ticket::sign` API，不能直接复用旧 subject 的票据。签发命令只输出一行公开 MRB1，协调程序将其转交仍存活的申请进程。所有文件路径都应使用明确的绝对路径。
+`issue.toml` 包含相同的 `anchors`，另有 `state_file`、`owner`、`governance_identity_file`、`ticket_file`、`request_file`。owner 同样为 32 整数数组；request_file 为上述十六进制申请，ticket_file 为 189 字节票据原文。签发使用现有 `Ticket::sign` API，不能直接复用旧 subject 的票据。签发命令只输出一行公开 MRB1，协调程序将其转交仍存活的申请进程。所有文件路径都应使用明确的绝对路径。
 
 此版没有跨机器的自动管理协议。公开申请和 bundle 的传递方式由管理员安排，签发权限不交给普通申请方。CLI 退出码 0 表示本次完成；错误使用稳定 ASCII 标识符。期限耗尽时，stderr 的错误诊断可能不再输出，应以退出码判断失败。普通恢复入口仍必须逐项核验状态。
 

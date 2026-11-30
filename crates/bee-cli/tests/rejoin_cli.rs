@@ -118,8 +118,8 @@ fn prepare_issue(
     .unwrap();
     write(&dir.join("ticket"), &ticket.encode().unwrap());
     write(
-        &dir.join("issue.json"),
-        &serde_json::to_vec(&json!({
+        &dir.join("issue.toml"),
+        toml_edit::ser::to_string(&json!({
             "anchors": anchors,
             "state_file": dir.join("root.state"),
             "owner": root.id().to_vec(),
@@ -127,7 +127,8 @@ fn prepare_issue(
             "ticket_file": dir.join("ticket"),
             "request_file": dir.join("request.hex")
         }))
-        .unwrap(),
+        .unwrap()
+        .as_bytes(),
     );
     subject
 }
@@ -136,8 +137,30 @@ fn issuer(dir: &Path) -> Command {
     let mut command = bounded_bee("20s");
     command
         .arg("member-rejoin-issue")
-        .arg(dir.join("issue.json"));
+        .arg(dir.join("issue.toml"));
     command
+}
+
+#[test]
+fn rejoin_config_rejects_json_and_invalid_toml_before_any_exchange() {
+    let owned = OwnedDir::new("bee-cli-rejoin-invalid");
+    let dir = owned.path();
+    let cases: &[&[u8]] = &[
+        br#"{"anchors":{},"target":"/tmp/new"}"#,
+        b"target = \"/tmp/new\"\ntarget = \"/tmp/other\"\n",
+        b"target = 1\n[anchors]\nunknown = true\n",
+        &[0xff],
+    ];
+    for command in ["member-rejoin", "member-rejoin-issue"] {
+        for (index, bytes) in cases.iter().enumerate() {
+            let path = dir.join(format!("{command}-{index}.toml"));
+            write(&path, bytes);
+            let output = bounded_bee("10s").arg(command).arg(path).output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("REJOIN_BAD_PROOF"));
+        }
+    }
 }
 
 #[test]
@@ -146,13 +169,15 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
     let dir = owned.path();
     let (root, old, wall, anchors) = initialize(dir);
     write(
-        &dir.join("begin.json"),
-        &serde_json::to_vec(&json!({"anchors":anchors,"target":dir.join("new")})).unwrap(),
+        &dir.join("begin.toml"),
+        toml_edit::ser::to_string(&json!({"anchors":anchors,"target":dir.join("new")}))
+            .unwrap()
+            .as_bytes(),
     );
     let mut child = RejoinChild(
         Command::new(env!("CARGO_BIN_EXE_bee"))
             .arg("member-rejoin")
-            .arg(dir.join("begin.json"))
+            .arg(dir.join("begin.toml"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

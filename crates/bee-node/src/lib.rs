@@ -93,6 +93,7 @@ mod tcp;
 #[cfg(test)]
 mod tcp_tests;
 pub mod telemetry;
+pub mod toml_config;
 #[cfg(target_os = "linux")]
 pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};

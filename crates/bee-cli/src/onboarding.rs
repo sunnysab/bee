@@ -25,7 +25,7 @@ use std::{
 };
 
 /// 管理员文档的保护上限；未知字段和超长内容一律拒绝。
-const MAX_PROFILE: usize = 8 * 1024;
+const MAX_PROFILE: usize = 64 * 1024;
 /// 与成员配置的 `MAX_BIND_ADDRESSES` 一致。
 const MAX_BIND: usize = 4;
 /// 与成员配置的 `MAX_NEIGHBOR_ENDPOINTS` 一致。
