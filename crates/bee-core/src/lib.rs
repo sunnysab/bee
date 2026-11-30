@@ -17,6 +17,7 @@ pub mod native;
 pub mod packetizer;
 pub mod policy;
 mod replay;
+pub mod routing;
 pub mod service;
 pub mod session;
 pub mod topology;
