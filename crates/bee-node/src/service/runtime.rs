@@ -99,6 +99,8 @@ struct CommandInput {
     bytes: Vec<u8>,
     reply: Option<tokio::sync::oneshot::Sender<Value>>,
     admin: Option<super::control::AdminAccess>,
+    /// 本机订阅连接的内部动作；普通请求和外部 JSON 永远为 `None`。
+    subscription: Option<super::mgmt_api::Subscription>,
 }
 
 enum Inputs {
@@ -117,6 +119,7 @@ impl Inputs {
                         bytes,
                         reply: None,
                         admin: None,
+                        subscription: None,
                     })
                 }),
             Self::Control(server) => server.receiver.try_recv().map(|v| {
@@ -124,6 +127,7 @@ impl Inputs {
                     bytes: request.bytes,
                     reply: Some(request.reply),
                     admin: request.admin,
+                    subscription: request.subscription,
                 })
             }),
         }
@@ -140,6 +144,7 @@ impl Inputs {
                     bytes,
                     reply: None,
                     admin: None,
+                    subscription: None,
                 }),
             Self::Control(server) => {
                 server
@@ -151,6 +156,7 @@ impl Inputs {
                         bytes: request.bytes,
                         reply: Some(request.reply),
                         admin: request.admin,
+                        subscription: request.subscription,
                     })
             }
         }
@@ -1738,7 +1744,32 @@ async fn serve_config(
                         break;
                     }
                 };
-                let CommandInput { bytes, mut reply, admin } = input;
+                let CommandInput {
+                    bytes,
+                    mut reply,
+                    admin,
+                    mut subscription,
+                } = input;
+                // 订阅连接的内部动作先于 envelope 解析：它只由本机已认证连接构造，
+                // 外部 JSON 没有对应分支。已登记的后续拉取在这里消费；首帧登记继续走
+                // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
+                if matches!(
+                    &subscription,
+                    Some(super::mgmt_api::Subscription::Next { .. })
+                ) {
+                    let Some(
+                        next @ super::mgmt_api::Subscription::Next { number, .. },
+                    ) = subscription.take()
+                    else {
+                        continue;
+                    };
+                    if let Some(reply) = reply.take() {
+                        let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
+                            running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
+                        rpc.subscription(number, next, reply, &mut context);
+                    }
+                    continue;
+                }
                 if let Some(request) = reply.as_ref().and_then(|_| super::mgmt_api::parse(&bytes, admin.is_some())) {
                     let reply = reply.take().expect("socket request");
                     match request {
@@ -1746,7 +1777,7 @@ async fn serve_config(
                         Ok(request) => {
                             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                                 running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
-                            if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, &mut context) {
+                            if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, subscription, &mut context) {
                                 *stop_reply = Some((reply, Some((id, journal, key))));
                                 stop = true;
                                 break;
@@ -1886,7 +1917,12 @@ async fn serve_config(
                 }
                 if node.service_pending() {
                     if matches!(&command, Err(Error::Invalid("SERVICE_COMMIT_BUSY"))) {
-                        queued_command = Some(Some(CommandInput { bytes, reply, admin }));
+                        queued_command = Some(Some(CommandInput {
+                            bytes,
+                            reply,
+                            admin,
+                            subscription: None,
+                        }));
                     } else {
                         deferred_response = Some((command, reply));
                     }

@@ -33,6 +33,12 @@ const UNAVAILABLE: Error = Error::Invalid("MANAGEMENT_UNAVAILABLE");
 const DENIED: Error = Error::Invalid("PERMISSION_DENIED");
 const TOKEN_MS: u64 = 60_000;
 const PAGE_BYTES: usize = 224 * 1024;
+/// 订阅整体期限与连接层一致；到期清理等待中的 oneshot。
+const STREAM_MS: u64 = 60_000;
+/// 落后超过这个 seq 数就无法连续发放，订阅方从新 head 重连。
+const STREAM_LAG: u64 = 8;
+/// owner 同时只保留这么多等待下一条提交的 oneshot，与连接配额一致。
+pub(super) const MAX_STREAMS: usize = 2;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -386,6 +392,175 @@ pub(super) fn warn_observation(observed: Result<bool>) {
     }
 }
 
+/// 订阅连接的内部动作。`number` 是连接层分配的进程内编号，只用来关联同一条连接的
+/// 首帧与逐帧拉取；它不写入任何响应，所以不是公开的续订 ID。
+pub(super) enum Subscription {
+    /// 登记位置并立即发首帧。`alive` 是连接生命周期守卫的发送端：连接从任一出口离开时
+    /// 接收端随之丢弃，owner 据此清理这条位置和它可能持有的 oneshot。
+    Open {
+        number: u64,
+        alive: tokio::sync::oneshot::Sender<()>,
+    },
+    /// 上一帧已写完，等下一帧。`epoch`、`seq` 只取自该连接已收到的 owner 响应。
+    Next { number: u64, epoch: u64, seq: u64 },
+}
+
+/// `events.subscribe` 只接受固定事件名：未知字段与未知事件都在反序列化时拒绝。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Subscribe {
+    event: SubscribeEvent,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SubscribeEvent {
+    CommitPersisted,
+}
+
+/// 一条订阅：只有位置、至多一个等待下一条提交的 oneshot，以及连接生命周期守卫。
+/// `alive` 是 owner 侧的发送端，连接持有对应的接收端到结束；连接离开即 `is_closed`，
+/// 两侧都不发送消息。没有缓冲、队列或快照。
+struct Stream {
+    number: u64,
+    admin: AdminAccess,
+    id: Value,
+    subscribed: bool,
+    epoch: u64,
+    seq: u64,
+    deadline: u64,
+    alive: tokio::sync::oneshot::Sender<()>,
+    reply: Option<Sender<Value>>,
+}
+
+impl Stream {
+    /// 连接已离开时接收端被丢弃；owner 侧的发送端 `is_closed` 即为真。
+    fn alive(&self) -> bool {
+        !self.alive.is_closed()
+    }
+}
+
+/// 一次帧发放的前置条件结果。
+enum Emit {
+    /// 首帧：`epoch`、`seq` 与随帧返回的是同一个授权视图。
+    Subscribed {
+        epoch: u64,
+        seq: u64,
+        value: Value,
+    },
+    Frame {
+        next: u64,
+        value: Value,
+    },
+    Wait,
+    Close(Error),
+}
+
+/// 首帧与后续帧都先在这条路径上对当前全网 `DELEGATE_ADMIN` 重新鉴权。
+///
+/// “提交进行中暂不发”只适用于已经登记过的后续帧：首帧的初始授权不可用立即失败。
+fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Result<(), Emit> {
+    if let Err(err) = authorize(
+        "events.subscribe",
+        &subscribe_value(),
+        Some(stream.admin),
+        node,
+        wall,
+        false,
+        None,
+    ) {
+        let pause = stream.subscribed && node.management_pending();
+        return Err(match (pause, err) {
+            (
+                true,
+                Error::Invalid(
+                    "MANAGEMENT_UNAVAILABLE"
+                    | "MANAGEMENT_VIEW_UNAVAILABLE"
+                    | "MANAGEMENT_NOT_ENABLED"
+                    | "POLICY_UNAVAILABLE",
+                ),
+            ) => Emit::Wait,
+            (_, err) => Emit::Close(err),
+        });
+    }
+    Ok(())
+}
+
+fn subscribed(stream: &Stream, state: &State) -> Emit {
+    let (seq, head) = state.head();
+    Emit::Subscribed {
+        epoch: state.epoch(),
+        seq,
+        value: result(
+            stream.id.clone(),
+            json!({
+                "event": "subscribed",
+                "network": hex(&state.network()),
+                "epoch": state.epoch().to_string(),
+                "head_seq": seq.to_string(),
+                "head_id": hex(&head),
+            }),
+        ),
+    }
+}
+
+/// 每次帧发放前重新鉴权，并按 `seq` 取真实持久记录。
+///
+/// `Wait` 只在没有下一条提交，或治理写 worker 在途、当前视图暂不能授权时返回；
+/// 撤权、`epoch` 不同、缺记录或落后超过 `STREAM_LAG` 都以现有 `CURSOR_EXPIRED` 终止。
+fn stream_emit(stream: &Stream, node: &Node, wall: u64) -> Emit {
+    if let Err(emit) = stream_authorize(stream, node, wall) {
+        return emit;
+    }
+    let state = match authorized(node) {
+        Ok(state) => state,
+        Err(err) => return Emit::Close(err),
+    };
+    if !stream.subscribed {
+        return subscribed(stream, state);
+    }
+    if state.epoch() != stream.epoch {
+        return Emit::Close(Error::Invalid("CURSOR_EXPIRED"));
+    }
+    let next = stream.seq.saturating_add(1);
+    let (head, _) = state.head();
+    if next > head {
+        return Emit::Wait;
+    }
+    if head.saturating_sub(stream.seq) > STREAM_LAG {
+        return Emit::Close(Error::Invalid("CURSOR_EXPIRED"));
+    }
+    // 只取 `State::commits_from` 与 `State::commit_id` 里已经发布的记录，不把当前
+    // digest 或物化状态冒充历史条目。
+    let commit = state
+        .commits_from(next, 1)
+        .into_iter()
+        .next()
+        .filter(|commit| commit.seq == next);
+    let Some(commit) = commit else {
+        return Emit::Close(Error::Invalid("CURSOR_EXPIRED"));
+    };
+    let commit_id = match (state.commit_id(next), commit.id()) {
+        (Some(persisted), Ok(computed)) if persisted == computed => persisted,
+        _ => return Emit::Close(Error::Invalid("CURSOR_EXPIRED")),
+    };
+    Emit::Frame {
+        next,
+        value: json!({
+            "v":1,
+            "id":stream.id,
+            "event":"commit_persisted",
+            "network":hex(&state.network()),
+            "epoch":state.epoch().to_string(),
+            "seq":next.to_string(),
+            "commit_id":hex(&commit_id),
+        }),
+    }
+}
+
+/// `events.subscribe` 的唯一可接受参数；逐帧重鉴权也用同一形状。
+fn subscribe_value() -> Value {
+    json!({"event":"commit_persisted"})
+}
 struct Waiter {
     params: Wait,
     deadline: u64,
@@ -403,6 +578,7 @@ pub(super) struct Dispatcher {
     records: Option<Arc<BTreeMap<String, request_journal::Record>>>,
     pending: Option<Pending>,
     waiters: Vec<Waiter>,
+    streams: Vec<Stream>,
     reload: Option<Reload>,
     /// 本机静态 `exposure_enabled`：启动时读取，不是热更新项。
     exposure_enabled: bool,
@@ -518,6 +694,7 @@ impl Dispatcher {
             records: None,
             pending: None,
             waiters: Vec::new(),
+            streams: Vec::new(),
             reload,
             exposure_enabled,
         })
@@ -618,11 +795,13 @@ impl Dispatcher {
     }
 
     /// 停止请求的 intent 随日志一起交给 runtime，清理完成后持久化结果。
+    /// `subscription` 只由订阅连接给出，是进程内关联该连接的内部动作，不写入响应。
     pub fn handle(
         &mut self,
         request: Request,
         reply: Sender<Value>,
         admin: Option<AdminAccess>,
+        subscription: Option<Subscription>,
         context: &mut Context<'_>,
     ) -> Option<Stop> {
         if reply.is_closed() {
@@ -701,6 +880,21 @@ impl Dispatcher {
                 admin.expect("授权后等待必须有管理员身份"),
                 context.node,
                 context.now,
+            );
+            return None;
+        }
+        if method == "events.subscribe" {
+            let Some(subscription) = subscription else {
+                let _ = reply.send(failure(id, Error::Invalid("INVALID_ARGUMENT")));
+                return None;
+            };
+            self.subscribe(
+                params,
+                id,
+                reply,
+                admin.expect("订阅需要管理员身份"),
+                context,
+                subscription,
             );
             return None;
         }
@@ -1352,7 +1546,143 @@ impl Dispatcher {
         }
     }
 
+    /// 登记一条订阅位置并用本次授权视图发首帧。首帧与后续帧走同一个 `deliver`，在同一
+    /// 授权视图上鉴权并发帧。未知事件、未知字段和额外幂等 key 已在授权前被拒；这里不发
+    /// 新持久化，也不改治理。
+    ///
+    /// 首帧不适用“提交进行中暂不发”的规则：初始授权不可用立即失败。
+    fn subscribe(
+        &mut self,
+        params: Value,
+        id: Value,
+        reply: Sender<Value>,
+        admin: AdminAccess,
+        context: &mut Context<'_>,
+        subscription: Subscription,
+    ) {
+        let Ok(Subscribe {
+            event: SubscribeEvent::CommitPersisted,
+        }) = typed::<Subscribe>(params)
+        else {
+            let _ = reply.send(failure(id, BAD));
+            return;
+        };
+        let Subscription::Open { number, alive } = subscription else {
+            let _ = reply.send(failure(id, BAD));
+            return;
+        };
+        let now = context.now;
+        // 已离开、已完成或已到期的位置先清理，释放它们持有的 oneshot。
+        self.streams.retain(|stream| {
+            stream.alive()
+                && now < stream.deadline
+                && !stream.reply.as_ref().is_some_and(Sender::is_closed)
+        });
+        if self.streams.len() >= MAX_STREAMS {
+            let _ = reply.send(failure(id, Error::Invalid("RESOURCE_EXHAUSTED")));
+            return;
+        }
+        let index = self.streams.len();
+        self.streams.push(Stream {
+            number,
+            admin,
+            id,
+            subscribed: false,
+            epoch: 0,
+            seq: 0,
+            deadline: now.saturating_add(STREAM_MS),
+            alive,
+            reply: Some(reply),
+        });
+        let wall = management_wall(context.node, context.wall, now);
+        let _ = self.deliver(index, context.node, wall);
+    }
+
+    /// 处理连接层构造的后续拉取。外部 JSON 无法选到它。owner 不在这里等待客户端：
+    /// 没有下一条提交时只保留这条 oneshot，由 `tick` 在同一轮重新鉴权后交付。
+    pub fn subscription(
+        &mut self,
+        number: u64,
+        subscription: Subscription,
+        reply: Sender<Value>,
+        context: &mut Context<'_>,
+    ) {
+        let Some(index) = self
+            .streams
+            .iter()
+            .position(|stream| stream.number == number)
+        else {
+            // 位置已清理（到期、停机或已终止）：让连接自行结束，不留等待。
+            return;
+        };
+        if context.now >= self.streams[index].deadline {
+            self.streams.swap_remove(index);
+            return;
+        }
+        let Subscription::Next { epoch, seq, .. } = subscription else {
+            return;
+        };
+        // 位置与连接发来的上一次响应必须一致。
+        let matches = self.streams[index].epoch == epoch && self.streams[index].seq == seq;
+        let waiting = self.streams[index].reply.is_some();
+        if !matches {
+            let stream = self.streams.swap_remove(index);
+            let _ = reply.send(error(
+                stream.id,
+                "CURSOR_EXPIRED",
+                "List changed or cursor expired; start again",
+            ));
+            return;
+        }
+        if waiting {
+            return;
+        }
+        self.streams[index].reply = Some(reply);
+        let wall = management_wall(context.node, context.wall, context.now);
+        let _ = self.deliver(index, context.node, wall);
+    }
+
+    /// 对一条等待位置重新鉴权并交付首帧或下一帧，或者结束、保持等待。
+    /// 返回 `true` 表示该位置已被移除。
+    fn deliver(&mut self, index: usize, node: &Node, wall: u64) -> bool {
+        // 连接已离开：丢弃位置和它可能持有的 oneshot，不走到写侧。
+        if !self.streams[index].alive() {
+            drop(self.streams.swap_remove(index));
+            return true;
+        }
+        match stream_emit(&self.streams[index], node, wall) {
+            Emit::Wait => false,
+            Emit::Subscribed { epoch, seq, value } => {
+                let stream = &mut self.streams[index];
+                stream.subscribed = true;
+                stream.epoch = epoch;
+                stream.seq = seq;
+                if let Some(reply) = stream.reply.take() {
+                    let _ = reply.send(value);
+                }
+                false
+            }
+            Emit::Frame { next, value } => {
+                let stream = &mut self.streams[index];
+                stream.seq = next;
+                if let Some(reply) = stream.reply.take() {
+                    let _ = reply.send(value);
+                }
+                false
+            }
+            Emit::Close(err) => {
+                let stream = self.streams.swap_remove(index);
+                if let Some(reply) = stream.reply {
+                    let _ = reply.send(failure(stream.id, err));
+                }
+                true
+            }
+        }
+    }
+
     pub fn cancel_waiters(&mut self) {
+        // 停机时一并释放订阅位置：等待中的 oneshot 被丢弃，连接不会挂着。
+        self.streams.clear();
         for waiter in self.waiters.drain(..) {
             let _ = waiter
                 .reply
@@ -1384,6 +1714,28 @@ impl Dispatcher {
             } else if let Some(response) = wait_result(waiter, node, now) {
                 let _ = self.waiters.swap_remove(index).reply.send(response);
             } else {
+                index += 1;
+            }
+        }
+        // 同一轮对每条等待位置重新鉴权：撤权拒绝，有下一条持久记录则发放，到期则清理。
+        // 首帧未发出的位置也在这里首次发帧，因此首帧与后续帧走同一条鉴权路径。
+        let mut index = 0;
+        while index < self.streams.len() {
+            let expired = {
+                let stream = &self.streams[index];
+                !stream.alive()
+                    || now >= stream.deadline
+                    || stream.reply.as_ref().is_some_and(Sender::is_closed)
+            };
+            if expired {
+                self.streams.swap_remove(index);
+                continue;
+            }
+            if self.streams[index].reply.is_none() {
+                index += 1;
+                continue;
+            }
+            if !self.deliver(index, node, wall) {
                 index += 1;
             }
         }
@@ -2288,6 +2640,7 @@ fn authorize(
             | "services.list"
             | "services.candidates"
             | "audit.list"
+            | "events.subscribe"
             | "guest.grant"
             | "guest.revoke"
             | "guest.grant_status"
@@ -2453,6 +2806,8 @@ fn authorize(
         "services.list" => network(PUBLISH_SERVICES),
         // 审计摘要窗口只读 admin socket 的本机日志：逐页按当前状态要求全网 DELEGATE_ADMIN。
         "audit.list" => network(DELEGATE_ADMIN),
+        // 本机单类提交事件订阅：首帧与每帧发放都按当前全网 `DELEGATE_ADMIN` 鉴权。
+        "events.subscribe" => network(DELEGATE_ADMIN),
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
         "guest.grant_status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
         // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
