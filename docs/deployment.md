@@ -179,7 +179,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 sudo bee host-config /etc/bee/host.toml
 ```
 
-- 缺省 `member_config` 为 `/var/lib/bee/member.toml`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
+- 缺省 `member_config` 为 `/var/lib/bee/member.toml`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。这是宿主路由许可范围，不是地址分配配置；自管成员的自动 NodeIP 仍由协议在缺省的两段地址空间内派生。部署前检查它们与宿主现有路由（包括容器桥与 VPN）不重叠。
 - 前缀按 IP 与前缀长度解析，不要求固定的 IPv6 大小写或压缩写法；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内。例如 `172.29.1.0/16` 因带主机位报 `HOST_PREFIX_HOST_BITS`，`8.8.8.0/24` 报 `HOST_PREFIX_SCOPE`，重复前缀报 `HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso`，宿主入口因而走自动协商：内核支持读侧分段卸载时启用，不支持时回退到普通 TUN。要固定任一行为由管理员手写该字段。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘；输出文件的父目录必须由 root 所有、不是符号链接、组与其他用户不可写。已存在时返回 `HOST_CONFIG_EXISTS`，不覆盖、不留半份文件。
@@ -264,7 +264,7 @@ sudo systemctl enable --now bee.service
 - 成员入口启动时先校验自己确实已被降权：非 root 的 uid／euid／gid／egid、`NoNewPrivs` 为 1、五个能力集全为空，否则以 `HOST_CHILD_PRIVILEGED`、`HOST_CHILD_NO_NEW_PRIVS`、`HOST_CHILD_CAPABILITIES` 等码拒绝。`bee.service` 用 `User=` 及账户的主 GID，配合 `NoNewPrivileges=`、`CapabilityBoundingSet=` 满足这些条件；运行于用户命名空间并不自动拒绝，所以该入口只适合由单元启动，不要当作前台命令使用。
 - 失败重启受限频：`Restart=on-failure`、`RestartSec=2s`，`StartLimitIntervalSec=60s` 与 `StartLimitBurst=3` 生效后单元进入 failed 并停止重试。排查原因后执行 `sudo systemctl reset-failed bee.service`，再 `systemctl start bee.service`。
 - 停止时 `bee.service` 收 SIGTERM 走正常收尾，`TimeoutStopSec=30s`；宿主助手 `bee-host@.service` 的 `TimeoutStopSec=35s`，并用 `Before=bee.service` 在同一停机事务中先给成员机会完成路由和 TUN 收尾。
-- 宿主助手由 `bee-host.socket` 激活：`ListenSequentialPacket=/run/bee-host/helper.sock`、`SocketUser=bee`／`SocketGroup=bee`、`SocketMode=0600`、`DirectoryMode=0700`、`Accept=yes`、`MaxConnections=1`、`RemoveOnStop=yes`。socket 文件对 `bee` 私有，因此承载它的 `/run/bee-host` 目录同样是 0700，不向其它用户开放列表权限。已接受的连接不能重放，成员重连时由 socket 单元拉起新的 `bee-host@` 实例；`bee.service` 通过 `Requires=`、`After=` 依赖该 socket。
+- 宿主助手由 `bee-host.socket` 激活：`ListenSequentialPacket=/run/bee-host/helper.sock`、`SocketUser=bee`／`SocketGroup=bee`、`SocketMode=0600`、`DirectoryMode=0711`、`Accept=yes`、`MaxConnections=1`、`RemoveOnStop=yes`。`/run/bee-host` 由 root 所有；目录只开放路径查找，不对普通用户开放列表权限。socket 文件仍只有 `bee` 能连接（特权进程除外）。已接受的连接不能重放，成员重连时由 socket 单元拉起新的 `bee-host@` 实例；`bee.service` 通过 `Requires=`、`After=` 依赖该 socket。
 
 ### 6.1 首启失败后的重试
 
@@ -291,6 +291,17 @@ sudo systemctl start bee.service
 
 不要用 `initialize` 开关绕过这条检查：`initialize` 决定不了首次启动与恢复，只看 `service/.first-start`。这两条处理只适用于首启没有建立出完整状态的情形；服务一旦正常 `ready` 过，删除 `state/` 就是丢失序号与授权 floor，要按[运行、持久状态与恢复](operations.md)的核对与恢复流程处理。
 
+### 6.3 与 Tailscale 共存
+
+在已运行 Tailscale 的 Linux 宿主上，先确认 Bee 的监听地址只来自实际 LAN／WAN 接口。Tailscale 也可能把 `bee` 接口的地址选作自己的外层 UDP 端点；外层流量进入 Bee 后会受 MTU 和分片限制，原有 Tailscale 会话可能停顿。若 `ip rule` 显示本机确实用 `0x80000/0xff0000` 标记 Tailscale 外层流量，可在现有 Tailscale 规则之前仅对该标记禁止 Bee 前缀。以下使用缺省 Bee 前缀，要求优先级 `5200` 空闲，并在每台共存宿主上执行：
+
+```bash
+sudo ip -4 rule add pref 5200 fwmark 0x80000/0xff0000 to 172.29.0.0/16 prohibit
+sudo ip -6 rule add pref 5200 fwmark 0x80000/0xff0000 to fd42:6::/64 prohibit
+```
+
+这是宿主路由策略，不改 Bee 的配置或普通（未标记）流量。确认规则先于 Tailscale 的查找规则，随后用 `tailscale status` 和 `tailscale ping` 验证已连接对端未选用 Bee 地址。`ip rule add` 本身不跨重启；如需长期共存，用宿主网络管理器持久化并保证 Bee 启动前已生效。回滚时只删除这两条匹配规则，不刷新整张规则表。
+
 ## 7. 升级与回滚
 
 升级只替换二进制与三个单元（必要时还包括 `/usr/local/bin/bee` 包装脚本），不碰账户、`/etc/bee` 和 `/var/lib/bee`：
@@ -299,7 +310,7 @@ sudo systemctl start bee.service
 sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee --upgrade
 ```
 
-- 前置：`bee.service` 与 `bee-host.socket` 都不得处于运行状态，否则脚本列出仍在运行的单元并拒绝。先 `sudo systemctl stop bee.service bee-host.socket`。
+- 前置：`bee.service` 与 `bee-host.socket` 都不得处于运行状态，否则脚本列出仍在运行的单元并拒绝。先 `sudo systemctl stop bee.service bee-host.socket`。如果旧版留下 root 所有、权限 0700 的空 `/run/bee-host`，用 `sudo rmdir /run/bee-host` 删除空目录，让新版 socket 单元按 0711 重建。不要递归删除。
 - 前置：`/var/lib/bee` 必须已存在，并已存在 `bee` 账户；本脚本不创建账户或持久目录。
 - 备份：旧二进制备份为 `/usr/local/libexec/bee/bee.previous`，三个旧单元备份为同目录的 `<unit>.previous`。备份用 `ln -T` 独占创建，任一 `.previous` 已存在就拒绝整个升级，不会覆盖更早的可回滚版本。旧文件内容与本次发布一致时不建备份。
 - 替换：新文件先在目标目录内暂存，再用 `mv -T`（`rename(2)`）原子替换，失败时目标仍是旧内容。替换后执行 `systemctl daemon-reload`；`daemon-reload` 失败时脚本报错并给出回滚文件位置，不假装成功。

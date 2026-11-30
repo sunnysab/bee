@@ -7,8 +7,9 @@ SocketUser=bee
 # The `bee` account's primary group, stated explicitly instead of inherited.
 SocketGroup=bee
 SocketMode=0600
-# The socket is 0600 for `bee`, so the directory that holds it is private too.
-DirectoryMode=0700
+# systemd creates the parent as root. Let bee traverse it without allowing directory listing;
+# the socket itself still rejects every other unprivileged user.
+DirectoryMode=0711
 Accept=yes
 MaxConnections=1
 RemoveOnStop=yes
