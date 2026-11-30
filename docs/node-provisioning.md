@@ -89,7 +89,7 @@ bee ticket-issue --authority FILE --network HEX --subject HEX --out FILE \
 
 ## 4. 生成网络配置
 
-设备在 `join` 之前需要一份管理员维护的网络配置。`network-profile` 从 Authority 身份直接生成这份文档，不需要手写 JSON：
+设备在 `join` 之前需要一份管理员维护的网络配置。`network-profile` 从 Authority 身份直接生成这份文档，不需要手写 TOML：
 
 ```bash
 bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
@@ -103,7 +103,7 @@ bee network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
 - `--endpoint` 最多 4 项，`--dht-bootstrap` 最多 8 项；后者只接受 IPv4 字面 `地址:端口`。给了才写进文档。
 - 所有地址只按单播形状校验：公网、私网、共享地址空间与 loopback 都接受，通配、组播与端口 0 拒绝。
 - `--alias` 缺省为 `bee`。
-- network 由 Authority 公钥派生，不接受外部传入的 NetworkID；`authorities` 只写这一把签发公钥。文档不带 `scope` 字段；需要自动打开 DHT 公告时，在生成的文档里加 `"announce": true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
+- network 由 Authority 公钥派生，不接受外部传入的 NetworkID；`authorities` 只写这一把签发公钥。文档不带 `scope` 字段；需要自动打开 DHT 公告时，在生成的文档里加 `announce = true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
 - 生成前先用 `onboarding::Profile` 校验将要写出的字节，失败返回 `NETWORK_PROFILE_INVALID`，磁盘上不留文件。
 - 输出文件绝不覆盖：目标已存在时返回 `NETWORK_PROFILE_EXISTS`。输出文件的父目录必须由 root 或当前 euid 所有、不是符号链接、组与其他用户不可写，否则 `UNSAFE_PROVISION_CONFIG_FILE`。
 - 成功输出 `network_profile_created`，含 `network`、`alias`、`authorities`、`bootstrap`、`bootstrap_endpoints`（有 `--dht-bootstrap` 时还有 `dht_bootstrap`）、`path` 和下一步提示。

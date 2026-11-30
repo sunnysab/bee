@@ -141,12 +141,12 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
      --bootstrap-ticket /var/lib/bee/peer.ticket \
      --bind <本机地址>:<本机端口> \
      --endpoint <对端地址>:<对端端口> \
-     /root/bee-release/profiles/node-a.json
+     /root/bee-release/profiles/node-a.toml
    ```
 
    `--bind` 是本机监听地址，`--endpoint` 是对端 bootstrap 地址，两者不互相推导；`--endpoint` 至少给一个、最多四个，`--dht-bootstrap` 最多八个。生成的文档不带 `scope` 字段（旧文档里的标签仍被读取，但 `network-profile` 不再写它），`network` 与 `authorities` 都从 Authority 公钥派生。地址只按单播形状校验：公网、私网、共享地址空间与 loopback 都接受，通配、组播与端口 0 拒绝。`--bootstrap-ticket` 的字符串原样写进文档，因此要给目标机上的绝对路径（这里就是第 6 步分发的位置），签发机上不需要存在该文件。B 的 profile 用 A 的公钥、A 的票据路径、B 的地址，形状完全对称。
 
-   公网部署时把 `--bind` 写本机的公网地址、`--endpoint` 写对端的公网地址。要让 DHT 参与发现，再加 `--dht-bootstrap <公网 IPv4:6881>`；要让本机在公网公告自己的映射，先在 profile 里写 `"announce": true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
+   公网部署时把 `--bind` 写本机的公网地址、`--endpoint` 写对端的公网地址。要让 DHT 参与发现，再加 `--dht-bootstrap <公网 IPv4:6881>`；要让本机在公网公告自己的映射，先在 profile 里写 `announce = true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
 
    生成前这份字节会先过一遍 `onboarding::Profile` 校验，失败返回 `NETWORK_PROFILE_INVALID` 并且不留文件；目标已存在则返回 `NETWORK_PROFILE_EXISTS`，从不覆盖。没有指定 `--alias` 时写 `bee`。
 
@@ -155,7 +155,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
    ```bash
    sudo install -o bee -g "$(id -g bee)" -m 0600 /root/bee-release/tickets/node-a.ticket /var/lib/bee/device.ticket
    sudo install -o bee -g "$(id -g bee)" -m 0600 /root/bee-release/tickets/node-b.ticket /var/lib/bee/peer.ticket
-   sudo install -o bee -g "$(id -g bee)" -m 0600 /root/bee-release/profiles/node-a.json /var/lib/bee/network.json
+   sudo install -o bee -g "$(id -g bee)" -m 0600 /root/bee-release/profiles/node-a.toml /var/lib/bee/network.toml
    ```
 
    `bootstrap.ticket_file` 记录的是该台主机上的绝对路径。生成 profile 时就写目标机路径（`/var/lib/bee/peer.ticket`），而不是签发机的 `/root/bee-release/...`；生成出来的文档里保存的字符串就是该台机器上 `join` 去读的路径。
@@ -204,17 +204,17 @@ sudo bee host-config /etc/bee/host.toml
 
 ```bash
 sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
-  --network /var/lib/bee/network.json /var/lib/bee
+  --network /var/lib/bee/network.toml /var/lib/bee
 ```
 
 - 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.json` 都写在这里，`state_dir` 指向新建的 `/var/lib/bee/state`。
 - `--bootstrap HOST:PORT` 和 `--bind ADDR` 可选，分别替换配置里的候选地址和监听地址；不给就用 profile 里的值。
 - profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件并通过验签，主体还必须是钉住的公钥且未撤销，否则 `UNSAFE_TICKET_FILE` 或 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`；文件不存在时 `join` 跳过这项校验（profile 声明了 `dht_bootstrap` 时除外），`discovery` 则视为不满足条件。
-- `--announce` 与 profile 的 `"announce": true` 任一为真都会把 `connectivity.dht.announce` 写成 `true`；它只改公告开关，不改其它字段或检查。
+- `--announce` 与 profile 的 `announce = true` 任一为真都会把 `connectivity.dht.announce` 写成 `true`；它只改公告开关，不改其它字段或检查。
 - 返回结果里 `first_start` 提示：先让 `bee.service` 启动一次来建立状态，之后的启动只做恢复。
 - 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建 `member.json`，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap 用 `--replace-config`，见第 8 节；要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
 
-管理员网络配置是一份 JSON 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
+管理员网络配置是一份 TOML 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
 
 | 字段 | 取值 |
 | --- | --- |
@@ -229,14 +229,14 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 | `bootstrap_endpoints`（可选） | 1–4 项字面地址或域名；逐项解析后合并去重，最终必须恰好 1–4 个单播地址 |
 | `dht_bootstrap`（可选） | 1–8 个 IPv4 字面 `地址:端口`，端口非 0；公网与私网都接受，域名与 IPv6 一律拒绝 |
 
-网络配置本身还要满足受保护文件检查：root 或当前 euid 所有、权限恰好 0600、普通文件、不跟随符号链接、不超过 8 KiB，否则 `UNSAFE_NETWORK_PROFILE_FILE`。权限由操作系统判定，所以文件被 root 生成后必须 `chown bee:` 并保持 0600；root 所有的 0600 文件 `bee` 账户读不到。票据文件则必须由当前 euid 所有。
+网络配置本身还要满足受保护文件检查：root 或当前 euid 所有、权限恰好 0600、普通文件、不跟随符号链接、不超过 64 KiB，否则 `UNSAFE_NETWORK_PROFILE_FILE`。权限由操作系统判定，所以文件被 root 生成后必须 `chown bee:` 并保持 0600；root 所有的 0600 文件 `bee` 账户读不到。票据文件则必须由当前 euid 所有。
 
 常见错误码：
 
 | 错误码 | 含义 |
 | --- | --- |
 | `BAD_ONBOARDING_ARGUMENTS` | 参数缺失、重复、多余或顺序错误 |
-| `BAD_NETWORK_PROFILE` / `BAD_NETWORK_PROFILE_FIELD` | JSON 结构错误／出现未知字段 |
+| `BAD_NETWORK_PROFILE` / `BAD_NETWORK_PROFILE_FIELD` | TOML 结构错误／出现未知字段 |
 | `BAD_NETWORK_PROFILE_ALIAS`、`BAD_NETWORK_PROFILE_NETWORK`、`BAD_NETWORK_PROFILE_AUTHORITIES`、`BAD_NETWORK_PROFILE_BOOTSTRAP`、`BAD_NETWORK_PROFILE_SCOPE`、`BAD_NETWORK_PROFILE_BIND`、`BAD_NETWORK_PROFILE_ENDPOINTS`、`BAD_NETWORK_PROFILE_DHT` | 对应字段缺失、越界或取值非法 |
 | `UNSAFE_NETWORK_PROFILE_FILE` / `UNSAFE_TICKET_FILE` / `BAD_TICKET_LENGTH` | 配置或票据不是当前 euid 所有的 0600 普通文件，或票据长度不是 189 字节 |
 | `BAD_ONBOARDING_PATH` / `UNSAFE_STATE_DIRECTORY` | 路径不是绝对路径；状态目录不是当前 euid 所有的 0700 普通目录 |
@@ -319,10 +319,10 @@ sudo systemctl start bee.service
 改监听地址或固定 bootstrap 只走一条路径：改网络配置 → `bee join --replace-config` → 重启服务。这是地址变更唯一支持的路径，不需要重建身份。
 
 ```bash
-# 1. 改 /var/lib/bee/network.json 里的 bind / bootstrap_endpoints
+# 1. 改 /var/lib/bee/network.toml 里的 bind / bootstrap_endpoints
 # 2. 重新写出成员配置
 sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
-  --network /var/lib/bee/network.json --replace-config /var/lib/bee
+  --network /var/lib/bee/network.toml --replace-config /var/lib/bee
 # 3. 重启
 sudo systemctl restart bee.service
 ```
@@ -363,8 +363,8 @@ sudo -u bee bee stats --json
 先用同一份管理员网络配置建立材料。`--announce` 只表达公告意愿，材料内容不变：
 
 ```bash
-sudo -u bee bee discovery /var/lib/bee/network.json /var/lib/bee
-sudo -u bee bee discovery --announce /var/lib/bee/network.json /var/lib/bee   # 已存在则拒绝
+sudo -u bee bee discovery /var/lib/bee/network.toml /var/lib/bee
+sudo -u bee bee discovery --announce /var/lib/bee/network.toml /var/lib/bee   # 已存在则拒绝
 ```
 
 - 它建立两份文件：`discovery.secret`（该网络的发现密钥记录）和 `discovery.seeds`（只收录 profile 钉住的受信 bootstrap）。输出只给路径和网络，不打印密钥字节。
@@ -422,7 +422,7 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 - 停启同身份：`stop` 后 `start` 恢复同一身份，TUN 地址不变，首次启动标记仍在。
 - 卸载保留状态：执行卸载脚本后单元与 `bee` 命令被移除、`bee` 账户保留，而记录里列出的那几个持久文件（`state/service/m6.state`、`state/member.sequence`、`identity`）的 inode 与大小前后一致。这里核对的是「文件没有被重建、替换或删除」，**不是**逐字节比对。
 - **二进制升级与回滚**：两端都是在本文流程下装好并正常运行的主机；按 §7 先停 `bee.service` 与 `bee-host.socket`（升级脚本会拒绝在服务运行中升级），再用 `install-bee.sh --upgrade` 并 `daemon-reload`：二进制被替换，旧二进制落到 `bee.previous`；三个单元与包装脚本的哈希与本次发布一致，所以没有生成单元级 `.previous`（脚本只对内容不同的单元建备份，包装脚本本来就没有 `.previous`）。脚本不启动服务，也不碰账户与 `/var/lib/bee`。启动后两端 `ready`、同一 node 标识、同一 TUN 地址，外层仍只绑隧道接口，业务逐字节一致。随后按 §7 手工回滚：停服务、把 `.previous` 装回、`daemon-reload`、启动；`--version` 回到升级前的提交，两端再次 `ready`，身份与 TUN 地址不变，业务同样逐字节一致。
-- **升级不重建状态**：升级前、升级后、回滚后三次取同一组哈希与 inode，`identity`、`member.json`、`device.ticket`、`peer.ticket`、`network.json`、`state/service/m6.state`、`state/service/.first-start` 的哈希与 inode 都不变；`state/member.sequence` 与 `state/service/m6.sequence` 内容变、inode 与大小不变。单独的 stop/start 循环对照显示只有这两个序号文件会变，所以升级期间的变化与普通重启同源，是序号日志的合法追加，不是升级改写了状态。
+- **升级不重建状态**：升级前、升级后、回滚后三次取同一组哈希与 inode，`identity`、`member.json`、`device.ticket`、`peer.ticket`、`network.toml`、`state/service/m6.state`、`state/service/.first-start` 的哈希与 inode 都不变；`state/member.sequence` 与 `state/service/m6.sequence` 内容变、inode 与大小不变。单独的 stop/start 循环对照显示只有这两个序号文件会变，所以升级期间的变化与普通重启同源，是序号日志的合法追加，不是升级改写了状态。
 
 ### 12.2 尚未实测的部分
 

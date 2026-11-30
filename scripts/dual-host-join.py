@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from toml_config import dumps as config_toml
 
 DEADLINE = 600
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +50,12 @@ def checked(argv, timeout=90):
 def write_json(path, value, mode=0o600):
     with open(path, 'x', opener=lambda name, flags: os.open(name, flags, mode)) as out:
         json.dump(value, out)
+    os.chmod(path, mode)
+
+
+def write_toml(path, value, mode=0o600):
+    with open(path, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, mode)) as out:
+        out.write(config_toml(value))
     os.chmod(path, mode)
 
 
@@ -290,8 +297,8 @@ def fixture_plane():
         directory.mkdir(mode=0o700)
         shutil.copyfile(member['identity_file'], directory / 'identity')
         os.chmod(directory / 'identity', 0o600)
-        path = WORK / f'fixture-profile-{index}.json'
-        write_json(path, profile(public['network'], public['roots'],
+        path = WORK / f'fixture-profile-{index}.toml'
+        write_toml(path, profile(public['network'], public['roots'],
                                  members[1 - index]['public'], members[1 - index]['ticket_file'],
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
         result = run([str(BINARY), 'join', '--ticket', member['ticket_file'],
@@ -337,8 +344,8 @@ def onboarding_plane():
         directory.mkdir(mode=0o700)
         # init 只读 profile 的 network；bootstrap 公钥/票据要等另一台设备建好身份再定，
         # 所以 init 用一份一次性占位 profile，真正的 profile 在下面的 join 之前才写。
-        path = WORK / f'onboard-init-profile-{index}.json'
-        write_json(path, profile(network, roots, roots[0], str(WORK / 'absent.ticket'),
+        path = WORK / f'onboard-init-profile-{index}.toml'
+        write_toml(path, profile(network, roots, roots[0], str(WORK / 'absent.ticket'),
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
         first = run([str(BINARY), 'init', str(path), str(directory)])
         require(first.returncode == 0, f'INIT_FAILED:{first.stderr[:400]}')
@@ -373,8 +380,8 @@ def onboarding_plane():
 
     configs = []
     for index, device in enumerate(devices):
-        path = WORK / f'onboard-profile-{index}.json'
-        write_json(path, profile(network, roots, devices[1 - index]['public'],
+        path = WORK / f'onboard-profile-{index}.toml'
+        write_toml(path, profile(network, roots, devices[1 - index]['public'],
                                  str(WORK / f'onboard-node{1 - index}.ticket'),
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
         result = run([str(BINARY), 'join',
@@ -442,9 +449,9 @@ def dns_fixture(plane, public):
         directory.mkdir(mode=0o700)
         shutil.copyfile(WORK / f'fixture-node0/identity', directory / 'identity')
         os.chmod(directory / 'identity', 0o600)
-        path = WORK / f'dns-profile-{name}.json'
+        path = WORK / f'dns-profile-{name}.toml'
         members = public['members']
-        write_json(path, profile(public['network'], public['roots'], members[1]['public'],
+        write_toml(path, profile(public['network'], public['roots'], members[1]['public'],
                                  members[1]['ticket_file'], f'127.0.0.1:{plane.ports[0]}',
                                  endpoints))
         started = time.monotonic()

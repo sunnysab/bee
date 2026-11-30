@@ -631,7 +631,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         .encode()
         .unwrap(),
     );
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     let options = profile_options(
         &dir.join("authority"),
         &bootstrap,
@@ -667,6 +667,20 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         ]
     );
     let bytes = fs::read(&profile).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for comment in [
+        "# 管理员网络配置",
+        "# 网络配置别名",
+        "# Authority 公钥",
+        "# 受信任的 Authority",
+        "# 本机监听",
+        "# 钉住的引导",
+        "# 固定的引导",
+        "# 引导节点的公钥",
+        "# 引导节点票据",
+    ] {
+        assert!(text.contains(comment), "missing {comment}");
+    }
     assert_eq!(mode(&profile) & 0o077, 0);
     assert!(
         !fs::symlink_metadata(&profile)
@@ -674,7 +688,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
             .file_type()
             .is_symlink()
     );
-    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    let document: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
     // 字段名与既有的管理员文档一字不差，没有多余或改名的键。
     let mut keys: Vec<_> = document.as_object().unwrap().keys().cloned().collect();
     keys.sort();
@@ -779,7 +793,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
         .encode()
         .unwrap(),
     );
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     let mut options = profile_options(
         &dir.join("authority"),
         &bootstrap,
@@ -792,7 +806,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(created["event"], "network_profile_created");
     assert_eq!(created["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert!(created.get("scope").is_none());
-    let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bind"], json!([PUBLIC_BIND]));
     assert_eq!(document["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert_eq!(document["dht_bootstrap"], json!([PUBLIC_ENDPOINT]));
@@ -865,7 +879,7 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
         .unwrap(),
     );
     let hostname = "localhost:47818";
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     let options = profile_options(
         &dir.join("authority"),
         &bootstrap,
@@ -877,7 +891,7 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
     assert_eq!(created["event"], "network_profile_created");
     // 写出的文档保持操作员给出的写法，不替他们改成解析结果。
     assert_eq!(created["bootstrap_endpoints"], json!([hostname]));
-    let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bootstrap_endpoints"], json!([hostname]));
 
     // 一个解不出来的名字与一个根本不是地址的词都不是可用的 profile，且不留文件。
@@ -907,7 +921,7 @@ fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
     success(cli("identity-create", &dir.join("authority")));
     let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
-    let profile = dir.join("network.json");
+    let profile = dir.join("network.toml");
     // 通配、组播、广播和端口 0 名不到任何一个对端，因此不进入 profile；公网单播不在这个列表里。
     for bind in [
         "0.0.0.0:47817",

@@ -82,7 +82,7 @@ sudo systemctl start bee.service
 
 ```bash
 sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
-  --network /var/lib/bee/network.json --replace-config /var/lib/bee
+  --network /var/lib/bee/network.toml --replace-config /var/lib/bee
 sudo systemctl restart bee.service
 ```
 

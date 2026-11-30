@@ -455,8 +455,44 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     let signer = bee_node::identity::load(&request.authority)?;
     let public = signer.public();
     let network = network_id(&public);
-    let document = network_profile_document(network, public, &request);
-    let bytes = serde_json::to_vec(&document).map_err(|_| bad())?;
+    let source = network_profile_document(network, public, &request);
+    let mut document = toml_edit::ser::to_document(&source).map_err(|_| bad())?;
+    let bootstrap = std::mem::take(&mut document["bootstrap"])
+        .into_table()
+        .map_err(|_| bad())?;
+    document["bootstrap"] = toml_edit::Item::Table(bootstrap);
+    let first = document
+        .iter()
+        .find(|(_, item)| item.is_value())
+        .map(|(key, _)| key.to_owned())
+        .ok_or_else(bad)?;
+    for (key, comment) in [
+        ("alias", "网络配置别名，仅用于识别。"),
+        ("network", "Authority 公钥派生的网络标识。"),
+        ("authorities", "受信任的 Authority 公钥列表。"),
+        ("bind", "本机监听地址列表。"),
+        ("bootstrap_endpoints", "钉住的引导节点候选地址。"),
+        ("dht_bootstrap", "私有 DHT 受信引导节点地址。"),
+    ] {
+        if document.contains_key(key) {
+            let comment = if key == first {
+                format!(
+                    "管理员网络配置；请以 0600 权限保护此文件。\n可选 announce = true 开启 DHT 公告；未设置时关闭。\n{comment}"
+                )
+            } else {
+                comment.to_owned()
+            };
+            bee_node::toml_config::comment_field(document.as_table_mut(), key, &comment)
+                .map_err(|_| bad())?;
+        }
+    }
+    let bootstrap = document["bootstrap"].as_table_mut().ok_or_else(bad)?;
+    bee_node::toml_config::comment_section(bootstrap, "固定的引导节点身份和成员票据。");
+    bee_node::toml_config::comment_field(bootstrap, "public", "引导节点的公钥。")
+        .map_err(|_| bad())?;
+    bee_node::toml_config::comment_field(bootstrap, "ticket_file", "引导节点票据的绝对路径。")
+        .map_err(|_| bad())?;
+    let bytes = document.to_string().into_bytes();
     // Review the exact bytes before anything is created: a rejected profile leaves no file behind.
     crate::onboarding::Profile::parse(&bytes)
         .map_err(|_| Error::Invalid("NETWORK_PROFILE_INVALID"))?;

@@ -21,7 +21,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import traceback
+from toml_config import dumps as config_toml
 from pathlib import Path
 
 DEADLINE = 600
@@ -63,6 +65,12 @@ def checked(argv, timeout=90):
 def write_json(path, value, mode=0o600):
     with open(path, 'x', opener=lambda name, flags: os.open(name, flags, mode)) as out:
         json.dump(value, out)
+    os.chmod(path, mode)
+
+
+def write_toml(path, value, mode=0o600):
+    with open(path, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, mode)) as out:
+        out.write(config_toml(value))
     os.chmod(path, mode)
 
 
@@ -330,12 +338,12 @@ def prepare(public, bootstrap, ports):
         state = directory / 'state'
         state.mkdir(mode=0o700)
         os.chmod(state, 0o700)
-        path = WORK / f'profile-{index}.json'
-        write_json(path, profile(network, public['roots'], members[1 - index]['public'],
+        path = WORK / f'profile-{index}.toml'
+        write_toml(path, profile(network, public['roots'], members[1 - index]['public'],
                                  members[1 - index]['ticket_file'],
                                  f'127.0.0.1:{ports[index]}', bootstrap,
                                  f'dht-proc-node{index}'))
-        parsed = json.loads(path.read_text())
+        parsed = tomllib.loads(path.read_text(encoding='utf-8'))
         require('bootstrap_endpoints' not in parsed,
                 f'PROFILE_HAS_BOOTSTRAP_ENDPOINTS:{index}')
         require(parsed['bootstrap']['public'] == members[1 - index]['public'],

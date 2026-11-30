@@ -89,11 +89,11 @@ impl Lab {
         if let Some([endpoint]) = endpoints {
             value["bootstrap_endpoints"] = json!([endpoint]);
         }
-        let path = self.root().join("network.json");
+        let path = self.root().join("network.toml");
         if path.exists() {
             fs::remove_file(&path).unwrap();
         }
-        write(&path, &serde_json::to_vec(&value).unwrap());
+        write(&path, toml_edit::ser::to_string(&value).unwrap().as_bytes());
         path
     }
 
@@ -101,18 +101,18 @@ impl Lab {
     /// loopback 内，测试因此不需要命令行 `--bootstrap`。
     fn discovery_profile(&self, dht: Value) -> PathBuf {
         let mut value: Value =
-            serde_json::from_slice(&fs::read(self.profile(None)).unwrap()).unwrap();
+            bee_node::toml_config::value_tree(&fs::read(self.profile(None)).unwrap()).unwrap();
         value["bootstrap"] = json!({
             "public": hex(&self.bootstrap.public()),
             "ticket_file": self.root().join("bootstrap.ticket"),
         });
         value["bootstrap_endpoints"] = json!([BOOTSTRAP]);
         value["dht_bootstrap"] = dht;
-        let path = self.root().join("discovery.json");
+        let path = self.root().join("discovery.toml");
         if path.exists() {
             fs::remove_file(&path).unwrap();
         }
-        write(&path, &serde_json::to_vec(&value).unwrap());
+        write(&path, toml_edit::ser::to_string(&value).unwrap().as_bytes());
         path
     }
 
@@ -140,6 +140,30 @@ impl Lab {
 
 fn ticket(authority: &Identity, subject: [u8; 32], revoked: bool) -> Vec<u8> {
     common::onboarding::ticket(authority, NETWORK, subject, revoked)
+}
+
+#[test]
+fn profile_rejects_json_duplicates_unknowns_and_invalid_types() {
+    let lab = Lab::new("strict-profile");
+    let profile = lab.profile(None);
+    let valid = fs::read(&profile).unwrap();
+    let text = std::str::from_utf8(&valid).unwrap();
+    let unknown = format!("unexpected = true\n{text}");
+    let duplicate = format!("alias = \"other\"\n{text}");
+    let wrong_type = text.replace("alias = \"lab-home\"", "alias = true");
+    assert_ne!(wrong_type, text);
+    for bytes in [
+        &br#"{"alias":"lab-home"}"#[..],
+        unknown.as_bytes(),
+        duplicate.as_bytes(),
+        wrong_type.as_bytes(),
+        &[0xff],
+    ] {
+        rewrite(&profile, bytes);
+        let error = rejected(lab.join(&profile, &[]));
+        assert!(error.contains("BAD_NETWORK_PROFILE"), "{error}");
+        assert!(!lab.device.join("member.json").exists());
+    }
 }
 
 #[test]
@@ -297,9 +321,12 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
         &lab.device_ticket,
         &ticket(&lab.authority, identity.public(), false),
     );
-    let mut value: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+    let mut value: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     value["bootstrap"]["public"] = json!(hex(&lab.authority.public()));
-    rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     let error = rejected(lab.join(&profile, &[]));
     assert!(
         error.ends_with("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"),
@@ -309,7 +336,10 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
 
     // 撤销的自身票据同样不建立成员配置。
     value["bootstrap"]["public"] = json!(hex(&lab.home.public()));
-    rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+    rewrite(
+        &profile,
+        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+    );
     rewrite(
         &lab.device_ticket,
         &ticket(&lab.authority, identity.public(), true),
@@ -498,9 +528,13 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
         let lab = Lab::new(&format!("announce-{flag}-{profile_announce}"));
         let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
         if profile_announce {
-            let mut value: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+            let mut value: Value =
+                bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
             value["announce"] = json!(true);
-            rewrite(&profile, &serde_json::to_vec(&value).unwrap());
+            rewrite(
+                &profile,
+                toml_edit::ser::to_string(&value).unwrap().as_bytes(),
+            );
         }
         success(lab.discovery(&profile));
         let extra: Vec<&OsStr> = if flag {

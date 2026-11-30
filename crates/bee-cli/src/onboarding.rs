@@ -173,7 +173,7 @@ fn bounded(mut endpoints: Vec<SocketAddr>) -> std::result::Result<Vec<SocketAddr
     Ok(endpoints)
 }
 
-/// 读取一份写者独占的 JSON 文档：0600、不跟随符号链接、长度有界。
+/// 读取一份写者独占的 TOML 文档：0600、不跟随符号链接、长度有界。
 ///
 /// 网络配置允许 root 或当前 euid 持有，这样管理员可以用 root 安装的数据包，也可以由实际
 /// 运行 daemon 的账户自己维护。
@@ -251,14 +251,34 @@ addresses are validated by unicast shape only"
     /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
     /// 自己要写出的字节，因此不会留下校验不通过的文档。
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
-        let raw: RawProfile = serde_json::from_slice(bytes).map_err(|error| {
-            // 派生里的 `deny_unknown_fields` 用固定的前缀报告多出来的字段。
-            if error.to_string().starts_with("unknown field") {
-                Error::Invalid("BAD_NETWORK_PROFILE_FIELD")
-            } else {
-                Error::Invalid("BAD_NETWORK_PROFILE")
-            }
-        })?;
+        let tree = bee_node::toml_config::value_tree(bytes)
+            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE"))?;
+        let keys_allowed = |value: &Value, allowed: &[&str]| {
+            value
+                .as_object()
+                .is_none_or(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+        };
+        if !keys_allowed(
+            &tree,
+            &[
+                "alias",
+                "network",
+                "authorities",
+                "bootstrap",
+                "bind",
+                "scope",
+                "announce",
+                "bootstrap_endpoints",
+                "dht_bootstrap",
+            ],
+        ) || tree
+            .get("bootstrap")
+            .is_some_and(|value| !keys_allowed(value, &["public", "ticket_file"]))
+        {
+            return Err(Error::Invalid("BAD_NETWORK_PROFILE_FIELD"));
+        }
+        let raw: RawProfile = bee_node::toml_config::deserialize(bytes)
+            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE"))?;
         if raw.alias.is_empty()
             || raw.alias.len() > MAX_ALIAS
             || !raw
@@ -433,7 +453,7 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 /// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.json`；重复执行只会拒绝，不会覆盖或
 /// 重建任何既有状态。
 ///
-/// `announce` 是公告开关：`--announce` 或 profile 的 `"announce": true` 任一为真都允许公告，
+/// `announce` 是公告开关：`--announce` 或 profile 的 `announce = true` 任一为真都允许公告，
 /// 否则保持关闭。它只写进 `connectivity.dht`，不改变其它字段或检查。
 ///
 /// `replace_config` 是操作员改变监听地址或固定 bootstrap 的唯一入口：它先备份旧文档，再原子
@@ -576,7 +596,7 @@ pub fn join(
 /// 建立受信节点私有的 DHT 发现材料：一份 100 字节密钥记录和一份只含钉住 bootstrap 的种子列表。
 ///
 /// 成员只向 profile 钉住的受信 bootstrap 查询；公告是操作员的显式选择，`--announce` 或
-/// profile 里的 `"announce": true` 任一为真就允许公告，否则保持关闭。公告之后仍要由成员
+/// profile 里的 `announce = true` 任一为真就允许公告，否则保持关闭。公告之后仍要由成员
 /// 自己的公告路径比对 DHT 已确认的 WAN 元组。这一步只建立发现材料与 `join` 的配置接线，
 /// 不证明查询成功，也不证明两端可以互通。
 ///

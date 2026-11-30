@@ -53,9 +53,9 @@ bee ticket-issue --authority /root/bee/authority.identity \
 bee network-profile --authority /root/bee/authority.identity \
   --bootstrap-public <对端公钥> --bootstrap-ticket /srv/bee/peer.ticket \
   --bind <本机公网地址>:47817 --endpoint <对端公网地址>:47817 \
-  /srv/bee/network.json
-bee discovery /srv/bee/network.json /srv/bee           # profile 声明了 dht_bootstrap 时
-bee join --ticket /srv/bee/device.ticket --network /srv/bee/network.json /srv/bee
+  /srv/bee/network.toml
+bee discovery /srv/bee/network.toml /srv/bee           # profile 声明了 dht_bootstrap 时
+bee join --ticket /srv/bee/device.ticket --network /srv/bee/network.toml /srv/bee
 sudo bee host-config /etc/bee/host.toml                # 宿主 TUN 配置，需要 root 与 bee 服务账户
 sudo bee member-host /etc/bee/host.toml                # 需要 /dev/net/tun、CAP_NET_ADMIN 与 root
 ```
