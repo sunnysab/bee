@@ -345,26 +345,87 @@ struct ManagedExposure {
     plan: super::exposure::Plan,
 }
 
-/// 当前实际运行表的只读借用：本地 admin 的两个状态查询直接读这两个表。
+/// 当前实际运行表与本地入口事实的借用：本地 admin 的状态查询直接读代理与 Exposure 表，
+/// Exposure 启停从同一处借出运行表、退役队列和业务命名空间身份。
 ///
 /// 视图只包含运行项自身的字段与计数，不建立连接、不探测后端，也不表示该服务可连通。
 /// `guest` 是本机 Guest Host 的只读引用：未配置访客入口时为 `None`，同样不触发任何转发。
 pub(super) struct Running<'a> {
     proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
-    exposures: &'a std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+    exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+    retiring: &'a mut RetiringProxies,
     guest: Option<&'a super::guest::member::Member>,
+    pid: u32,
+    inode: u64,
+    daemon: bool,
 }
 impl<'a> Running<'a> {
     fn new(
         proxies: &'a std::collections::BTreeMap<[u8; 16], ManagedProxy>,
-        exposures: &'a std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+        exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+        retiring: &'a mut RetiringProxies,
         guest: Option<&'a super::guest::member::Member>,
+        pid: u32,
+        inode: u64,
+        daemon: bool,
     ) -> Self {
         Self {
             proxies,
             exposures,
+            retiring,
             guest,
+            pid,
+            inode,
+            daemon,
         }
+    }
+
+    /// 把一个已声明的 Exposure 加入运行表：容量、重复、监听冲突、plan、来源、期限、原生
+    /// permit 和失败关闭全部沿用既有 `expose` 路径。
+    ///
+    /// `scope` 只在 typed 入口给出，它是本次授权使用的精确服务；plan 从租约解析出的服务与之
+    /// 不同就拒绝，不为一个已授权的 ExposureID 绑定另一项服务的监听。legacy 入口传 `None`。
+    pub(super) fn bind_exposure(
+        &mut self,
+        node: &mut Node,
+        id: [u8; 16],
+        scope: Option<[u8; 16]>,
+        wall: u64,
+        now: u64,
+    ) -> Result<SocketAddr> {
+        if self.exposures.len() >= 16 || self.retiring.full() || self.exposures.contains_key(&id) {
+            return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));
+        }
+        let plan = node.exposure_plan(id, wall, now)?;
+        if scope.is_some_and(|scope| scope != plan.lease.service) {
+            return Err(Error::Invalid("EXPOSURE_VERSION_CHANGED"));
+        }
+        if self
+            .exposures
+            .values()
+            .any(|exposure| exposure.plan.lease.listen == plan.lease.listen)
+        {
+            return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));
+        }
+        let proxy = exposure_proxy(node, &plan, self.pid, self.inode)?;
+        let deadline = match exposure_deadline(&plan, now) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                self.retiring.retire(proxy, self.daemon);
+                return Err(error);
+            }
+        };
+        if let Err(error) = proxy.authorize(plan.backends.clone(), deadline) {
+            self.retiring.retire(proxy, self.daemon);
+            return Err(error.into());
+        }
+        let listen = plan.lease.listen;
+        self.exposures.insert(id, ManagedExposure { proxy, plan });
+        Ok(listen)
+    }
+    /// 把一项移出运行表；已经在表外时原样返回。
+    pub(super) fn stop_exposure(&mut self, id: [u8; 16]) {
+        retire_exposure(&mut *self.exposures, &mut *self.retiring, self.daemon, id);
     }
 
     /// 该服务资源当前本机已配置的转发绑定；没有访客入口时为空。
@@ -574,6 +635,22 @@ fn exposure_proxy(
     } else {
         super::tcp::Proxy::start_owned(listener, limits, pid, inode)?
     })
+}
+
+/// 把一项移出运行表并交给既有退役队列；已经在表外时不做任何事。
+fn retire_exposure(
+    exposures: &mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+    retiring: &mut RetiringProxies,
+    daemon: bool,
+    id: [u8; 16],
+) -> bool {
+    match exposures.remove(&id) {
+        Some(removed) => {
+            retiring.retire(removed.proxy, daemon);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Lowercase transport name for the status view, matching `path_metrics_transport_order`.
@@ -1470,7 +1547,7 @@ async fn serve_config(
             bridge.pump(&mut node, wall, now)?;
             rpc.tick(&mut node, wall, now).await;
             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                running: Running::new(&proxies, &exposures, guest.as_ref()) };
+                running: Running::new(&proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
                 *stop_reply = Some((reply, Some((id, journal, key))));
                 break;
@@ -1521,7 +1598,7 @@ async fn serve_config(
                         Err(response) => { let _ = reply.send(response); }
                         Ok(request) => {
                             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
-                                running: Running::new(&proxies, &exposures, guest.as_ref()) };
+                                running: Running::new(&proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, &mut context) {
                                 *stop_reply = Some((reply, Some((id, journal, key))));
                                 stop = true;
@@ -1638,17 +1715,12 @@ async fn serve_config(
                         keys(&v,&["op","exposure"])?;
                         if !exposure_enabled{return Err(Error::Invalid("EXPOSURE_DISABLED"));}
                         let id=decode::<16>(text(&v,"exposure")?)?;
-                        if exposures.len()>=16 || retiring.full() || exposures.contains_key(&id){return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));}
-                        let plan=node.exposure_plan(id,wall,now)?;
-                        if exposures.values().any(|e|e.plan.lease.listen==plan.lease.listen){return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));}
-                        let proxy=exposure_proxy(&node,&plan,pid,inode)?;
-                        let deadline=match exposure_deadline(&plan,now){Ok(deadline)=>deadline,Err(error)=>{retiring.retire(proxy,daemon);return Err(error);}};
-                        if let Err(error)=proxy.authorize(plan.backends.clone(),deadline){retiring.retire(proxy,daemon);return Err(error.into());}
-                        let listen=plan.lease.listen;exposures.insert(id,ManagedExposure {proxy,plan});
+                        let mut running=Running::new(&proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
+                        let listen=running.bind_exposure(&mut node,id,None,wall,now)?;
                         Ok(json!({"event":"exposed","exposure":hex(&id),"listen":listen}))
                     }
                     "exposure_status"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let entry=exposures.get(&id);Ok(match entry {Some(e)=>{let s=e.proxy.stats();json!({"event":"exposure_status","listening":true,"active":s.active,"accepted":s.accepted,"rejected":s.rejected,"bytes":s.bytes,"selections":s.backend_selections})},None=>json!({"event":"exposure_status","listening":false,"active":0})})}
-                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let removed=exposures.remove(&id).ok_or_else(bad)?;retiring.retire(removed.proxy,daemon);Ok(json!({"event":"exposure_stopped"}))}
+                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;if !retire_exposure(&mut exposures,&mut retiring,daemon,id){return Err(bad());}Ok(json!({"event":"exposure_stopped"}))}
                     "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
                     "bench_start"=>{
                         keys(&v,&["op","target","channel"])?;

@@ -243,7 +243,8 @@ pub(super) struct Context<'a> {
     pub connectivity: &'a mut connectivity::Config,
     pub wall: u64,
     pub now: u64,
-    /// 当前运行表的只读借用：只回答实际在跑的项，不建立连接。
+    /// 当前 owner 运行表与本地入口事实：状态查询只读实际在跑的项，Exposure 启停从同一处
+    /// 借出运行表、退役队列和业务命名空间身份；不建立连接，也不新建通道。
     pub running: runtime::Running<'a>,
 }
 
@@ -368,9 +369,10 @@ impl Dispatcher {
         })
     }
 
-    /// 租约声明是否可用：禁用时任何新请求和历史回读都得到 UNSUPPORTED。
+    /// Exposure 写入入口是否可用：禁用时租约声明和监听启动在授权、写 intent 之前就得到
+    /// UNSUPPORTED，包括历史结果回读。停止只移出运行表，不受这个开关限制。
     fn exposure_available(&self, method: &str) -> Result<()> {
-        if method == "exposure.lease" && !self.exposure_enabled {
+        if matches!(method, "exposure.lease" | "exposure.start") && !self.exposure_enabled {
             return Err(Error::Invalid("UNSUPPORTED"));
         }
         Ok(())
@@ -450,6 +452,8 @@ impl Dispatcher {
                     | "connectivity.dht_secret_rotate"
                     | "management.submit_op"
                     | "config.reload"
+                    | "exposure.start"
+                    | "exposure.stop"
             );
         if keyed != idempotency_key.is_some() {
             let _ = reply.send(error(
@@ -662,7 +666,9 @@ impl Dispatcher {
                         )
                 ) || (object_write_method(&method)
                     && matches!(&err, Error::Invalid("SERVICE_COMMIT_BUSY")));
-                let err = if method == "exposure.lease" {
+                // Exposure 启动与租约声明共用已知拒绝映射：容量是终态资源拒绝，退役以及
+                // 授权范围与 plan 解析出的服务不一致都是冲突。
+                let err = if matches!(method.as_str(), "exposure.lease" | "exposure.start") {
                     exposure_failure(err)
                 } else if matches!(
                     method.as_str(),
@@ -1213,6 +1219,24 @@ impl Dispatcher {
                     .collect::<Vec<_>>();
                 Ok(json!({"resource":hex(&resource),"bindings":bindings}))
             }
+            // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
+            // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
+            "exposure.start" => {
+                fields(&params, &["exposure"])?;
+                let id = key::<16>(&params, "exposure")?;
+                let service = exposure_service(&id, node, &context.running, wall)?;
+                context
+                    .running
+                    .bind_exposure(node, id, Some(service), wall, now)?;
+                Ok(json!({"exposure":hex(&id),"state":"started"}))
+            }
+            // 已知但不在运行表时原位返回同一结果；未知仍由第一道授权按既有状态语义拒绝。
+            "exposure.stop" => {
+                fields(&params, &["exposure"])?;
+                let id = key::<16>(&params, "exposure")?;
+                context.running.stop_exposure(id);
+                Ok(json!({"exposure":hex(&id),"state":"stopped"}))
+            }
             "services.list" | "services.candidates" => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
@@ -1626,11 +1650,14 @@ fn exposure_lease(params: &Value, node: &Node, wall: u64, recorded: bool) -> Res
     Ok((lease, expires))
 }
 
-/// Exposure 声明的已知拒绝：容量是终态资源拒绝，冲突和已撤销的租约 ID 是冲突。
+/// Exposure 声明的已知拒绝：容量是终态资源拒绝，已撤销的租约 ID 和授权范围与 plan 解析出的
+/// 服务不一致都是冲突。
 fn exposure_failure(err: Error) -> Error {
     match err {
         Error::Invalid("EXPOSURE_CAPACITY") => Error::Invalid("RESOURCE_EXHAUSTED"),
-        Error::Invalid("EXPOSURE_RETIRED") => Error::Invalid("CONFLICT"),
+        Error::Invalid("EXPOSURE_RETIRED" | "EXPOSURE_VERSION_CHANGED") => {
+            Error::Invalid("CONFLICT")
+        }
         other => other,
     }
 }
@@ -1760,6 +1787,8 @@ fn authorize(
             | "guest.revoke"
             | "guest.grant_status"
             | "exposure.lease"
+            | "exposure.start"
+            | "exposure.stop"
             | "proxy.status"
             | "exposure.status"
             | "guest.status"
@@ -1943,6 +1972,23 @@ fn authorize(
             let scope = Scope::Resource(lease.service);
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
+        }
+        // 启动要求管理员和实际本机成员签名者都在该 ExposureID 唯一可证明的服务资源上持有
+        // `PUBLISH_SERVICES`。映射与 `exposure.status` 相同：未知、过期和歧义与无权一致，
+        // 读取运行表和已验签租约索引都不推进时钟。
+        "exposure.start" => {
+            let running = running.ok_or(DENIED)?;
+            let service = exposure_service(&key::<16>(params, "exposure")?, node, running, wall)?;
+            let scope = Scope::Resource(service);
+            let signer = principal_id(&node.identity.public());
+            permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
+        }
+        // 停止只要求管理员在同一映射上持有 `PUBLISH_SERVICES`：不要求本机签名者，也没有
+        // `local_operator` 例外；治理视图不可用时整条请求不可用。
+        "exposure.stop" => {
+            let running = running.ok_or(DENIED)?;
+            let service = exposure_service(&key::<16>(params, "exposure")?, node, running, wall)?;
+            permits(PUBLISH_SERVICES, Scope::Resource(service))
         }
         "network.export" => [
             DELEGATE_ADMIN,
