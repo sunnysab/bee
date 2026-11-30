@@ -4,6 +4,8 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 
 ## 配置与启动
 
+`node.toml` 是本机成员配置：身份、票据、监听地址、bootstrap、STUN 和控制 socket 都只在本机使用，不随治理同步。旧文件名 `member.toml` 完全兼容，随包的 `bee.service` 仍读取旧路径。`network-<id>.toml` 是[网络治理声明](operations.md#网络治理声明)，不作为 `member-daemon` 的配置参数。
+
 先按[身份与成员票据](node-provisioning.md)准备本设备身份、票据和受信任 Authority。沿用已有成员配置中的身份、状态、监听地址、bootstrap、治理以及业务 namespace 字段，再做三处调整：
 
 1. 删除 `duration_seconds`；常驻配置禁止出现该字段。
@@ -13,10 +15,14 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 ```bash
 set -euo pipefail
 cargo build -p bee-cli --locked
-target/debug/bee member-daemon /absolute/device/member.toml
+target/debug/bee member-daemon /absolute/device/node.toml
 # 用一份受保护的主机策略文件收窄运输权限：
-target/debug/bee member-daemon --policy /absolute/device/host.policy.toml /absolute/device/member.toml
+target/debug/bee member-daemon --policy /absolute/device/host.policy.toml /absolute/device/node.toml
 ```
+
+常驻本机配置可选填 `admin_socket`，路径形状与 `control_socket` 相同（含文件名的绝对路径，不含 NUL）；目前只校验声明，不创建监听，也不取代 `control_socket`。
+
+本机和网络都可声明 `[[packet_acl]]`，两处各自校验：`rule` 为 32 位十六进制，`priority` 为无符号 32 位整数，`src` / `dst` 为 `"any"` 或无主机位的 CIDR。`proto` 支持 `"any"`、`"tcp"`、`"udp"`、`"icmp"`、`"icmpv6"`；两端明确指定 CIDR 时须同地址族，ICMP 协议也须与地址族相符。仅 TCP/UDP 可指定 `src_ports` / `dst_ports`：1–65535 的单个整数或 `"起始-结束"` 闭区间。`effect` 为 `"allow"` 或 `"deny"`；`valid_until` 省略时为 `"permanent"`。当前仅解析和校验这些规则，不安装过滤器；不要将它们用作生效的安全边界。
 
 它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，正常情况下看到 `ready` 即进入业务循环。stdout 只是日志与观测通道：读端关闭、管道断开或写满都不会让 `member-daemon` 退出，也不影响转发、命令执行和收尾；这类行直接丢弃，不重试，也不会延长或阻塞业务循环（既有的一次有界日志 writer 仍然存在）。`ready` 行本身也可能在这种情况下丢失，所以不要把 stdout 当作就绪或存活依据，判断进程状态与停止服务始终用控制 socket。查询和停止从另一个终端进行：
 
@@ -115,7 +121,7 @@ endpoints = ["10.203.0.2:47817"]
 宿主配置与成员配置分离：
 
 ```toml
-member_config = "/absolute/device/member.toml"
+member_config = "/absolute/device/node.toml"
 runtime_uid = 1000
 runtime_gid = 1000
 tun_name = "bee0"

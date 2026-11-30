@@ -8,7 +8,16 @@
 - `member-daemon-native`、`member-host-native`、`member-native`、`guest-native` 是同一条入口的历史别名：它们接受同一组参数并走同一段策略加载，`--policy FILE` 是唯一的区别来源。
 - 不带 `--policy` 时运输策略是 `DirectPolicy`：任何单播目标都可配置，只受第 6 节的共享速率上限约束。带 `--policy` 时改为那份受保护的主机策略文件，它只能收窄、不能放宽。`ready` 事件与 `show`／`stats` 里的 `"policy"` 取值是 `"direct"` 或 `"file"`。
 - 非常驻的 `member`、`guest`、`fixture` 入口仍可用。`member`／`guest` 的运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。这些入口不安装 SIGTERM 处理器，见第 7 节。
+- 本机成员配置是 `node.toml`，已有 `member.toml` 使用同一格式；随包的 systemd 服务保留旧路径。身份、票据、监听、bootstrap、STUN 和控制 socket 等字段不随治理同步，也不要复制到 `network-<id>.toml`。治理声明的使用见[下节](#网络治理声明)。
 - 本文不涉及查看或导出凭据、密钥文件内容，也不建议改动宿主网络配置。
+
+### 网络治理声明
+
+`network-<id>.toml` 按 `network`（64 位十六进制）和 `epoch` 区分治理上下文；`realm`（32 位十六进制）与 `description` 是可选文档元数据。它描述网络范围内的 `members`、`acl`、`ip_pools`、`ip_reservations`、`guest_policies` 和 `connectivity_policies`。有效期可写 `"permanent"`、Unix 秒整数或十进制字符串；超出 TOML 有符号整数范围的 `epoch` / `generation` 也用十进制字符串。ACL 必须指定 `rule`（32 位十六进制）或稳定的 `id`（1–128 位 ASCII 字母、数字、`_`、`-`、`.`），以及 `target_node` 或 `resource`，每组只能选一个。地址池 CIDR 不得含主机位。
+
+`bee_node::network_config` 可严格解析、从已确认状态导出，以及生成无副作用的差异计划。省略现有成员、ACL 或保留地址会计划移除；省略访客或连通性策略会恢复为禁用，省略地址池则保留（没有删除地址池的治理动作）。应用前应检查 `to_add`、`to_update`、`to_remove` 和 `unchanged`。计划不签名、不提交；只有根确认的签名提交才会同步。当前没有从文件自动加载或提交的 CLI，`join --network` 继续接收入网 profile（旧部署可能把它命名为 `network.toml`），不接收治理声明。
+
+`[[packet_acl]]` 的语法和限制见[本机成员配置](member-daemon.md#配置与启动)。网络声明在计划中单列为 `packet_acl_specs`，不转换成节点/资源 ACL，也不会被当前运行时执行。
 
 ## 2. 工作目录与编译缓存
 
@@ -78,7 +87,7 @@ sudo systemctl start bee.service
 
 ### 4.3 地址变更
 
-改监听地址或固定 bootstrap 只走一条路径：改管理员网络配置里的 `bind`／`bootstrap_endpoints`，用 `join --replace-config` 重写 `member.toml`，再重启服务。不需要重建身份。
+改监听地址或固定 bootstrap：改该主机的入网 profile 里的 `bind`／`bootstrap_endpoints`，用 `join --replace-config` 重写本机 `member.toml`，再重启服务。不需要重建身份或提交治理变更；自管入口使用 `node.toml` 时加 `--replace-config --node-config`，备份名为 `node.toml.previous`。
 
 ```bash
 sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
@@ -88,7 +97,7 @@ sudo systemctl restart bee.service
 
 - 默认行为仍是「`member.toml` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份为同目录的 `member.toml.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
 - 替换不碰 `state/`、身份、票据与发现材料；新文档的 `initialize` 仍写 `true`，是否初始化只看 `service/.first-start`。
-- 只改网络配置而不执行 `--replace-config`，`member.toml` 不会变，重启不会生效。
+- 只改入网 profile 而不执行 `--replace-config`，`member.toml` 不会变，重启不会生效。
 - 域名只在 `join` 读配置的那一次做有界解析，解析结果写进 `member.toml`。运行期不监视 DNS，没有 watcher：域名指向新地址后，仍要重做 `--replace-config` 并重启。
 
 完整步骤与诊断分层见[部署到一台 Linux 主机](deployment.md#8-地址变更)。

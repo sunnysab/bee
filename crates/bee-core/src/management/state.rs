@@ -245,7 +245,23 @@ impl State {
     /// One node's connectivity policy, only while that node is a currently valid member.
     /// Managed networks deny by default; a policy grants no membership, data, relay or admin.
     pub fn connectivity_policy(&self, node: &NodeId, at: u64) -> Option<ConnectivityPolicyView> {
-        if self.unavailable || !self.member_active(node, at) {
+        if !self.member_active(node, at) {
+            return None;
+        }
+        self.configured_connectivity_policy(node)
+    }
+
+    /// Committed policies, including those for nodes that are not currently members.
+    /// Use [`Self::connectivity_policy`] for authorization.
+    pub fn configured_connectivity_policies(&self) -> Vec<ConnectivityPolicyView> {
+        self.connectivity
+            .keys()
+            .filter_map(|node| self.configured_connectivity_policy(node))
+            .collect()
+    }
+
+    fn configured_connectivity_policy(&self, node: &NodeId) -> Option<ConnectivityPolicyView> {
+        if self.unavailable {
             return None;
         }
         let entry = self.connectivity.get(node)?;
@@ -398,11 +414,25 @@ impl State {
     }
 
     pub fn member(&self, node: &NodeId, at: u64) -> Option<MemberView> {
+        self.configured_member(node)
+            .filter(|member| at < member.expires)
+    }
+
+    /// Committed, non-removed membership declarations, including expired entries.
+    /// Use [`Self::member`] for authorization.
+    pub fn configured_members(&self) -> Vec<MemberView> {
+        self.members
+            .keys()
+            .filter_map(|node| self.configured_member(node))
+            .collect()
+    }
+
+    fn configured_member(&self, node: &NodeId) -> Option<MemberView> {
         if self.unavailable {
             return None;
         }
         let entry = self.members.get(node)?;
-        if entry.removed.is_some() || at >= entry.member.expires {
+        if entry.removed.is_some() {
             return None;
         }
         Some(MemberView {

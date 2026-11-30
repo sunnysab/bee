@@ -29,8 +29,8 @@ const COMMANDS: &[CommandHelp] = &[
     (
         "join",
         "bee join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR [--bind ADDR]...] \
-[--announce] [--replace-config] <state-dir>",
-        "Write the member configuration from a ticket and the trusted network profile",
+[--announce] [--replace-config] [--node-config] <state-dir>",
+        "Write local member.toml (or node.toml with --node-config) from a ticket and trusted join profile",
     ),
     (
         "discovery",
