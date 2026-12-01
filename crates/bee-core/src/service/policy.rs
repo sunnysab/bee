@@ -526,7 +526,7 @@ impl State {
             return Decision::Denied;
         }
 
-        let heads = self.frontier(key, members, self.wall, self.clock);
+        let heads = self.frontier(key, members, wall, now);
         if heads.is_empty() {
             return if self.entries.values().any(|e| e.event.key == key) {
                 Decision::Unresolved
@@ -540,7 +540,7 @@ impl State {
         {
             return Decision::Denied;
         }
-        if heads.iter().all(|id| self.entries[id].fact.expired) {
+        if heads.iter().all(|id| expired(&self.entries[id])) {
             return Decision::Expired;
         }
         if heads.len() != 1 {
@@ -552,13 +552,13 @@ impl State {
         // Eligibility belongs to the causal head. Resolve its expiry/membership before
         // treating an unrelated same-origin sequence as a conflict, so an expired or
         // issuer-invalid Allow reports that state instead of falling back or conflicting.
-        if head.fact.expired {
+        if expired(head) {
             return Decision::Expired;
         }
-        if !Self::current(r, members, self.wall, self.clock) {
+        if !Self::current(r, members, wall, now) {
             return Decision::IssuerInvalid;
         }
-        if r.check_time(self.wall).is_err() {
+        if r.check_time(wall).is_err() {
             return Decision::Unresolved;
         }
         if self.entries.values().any(|e| {
@@ -579,7 +579,7 @@ impl State {
             2 => 4,
             _ => return specific,
         };
-        let group = self.decision(
+        let group = self.decision_at(
             Key {
                 subject_kind: group_kind,
                 subject: [0; 32],

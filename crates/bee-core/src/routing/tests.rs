@@ -466,14 +466,14 @@ fn exit_lan_bypass_is_family_specific_and_cannot_override_denials() {
 }
 
 #[test]
-fn m8r1_wire_bytes_and_size_are_canonical() {
+fn route_advertisement_wire_bytes_and_size_are_canonical() {
     let mut v4 = ad("0.0.0.0", 0, 7, "A");
     v4.mode = AdvertiseMode::Exclusive;
     v4.masquerade = true;
     v4.metric = 0x1234;
     v4.sequence = 0x0102030405060708;
     v4.expires_at_ms = 0x1112131415161718;
-    let mut golden = b"M8R1\x04\x00\x03\x01\x12\x34\x01\x02\x03\x04\x05\x06\x07\x08\x11\x12\x13\x14\x15\x16\x17\x18".to_vec();
+    let mut golden = b"BRA1\x04\x00\x03\x01\x12\x34\x01\x02\x03\x04\x05\x06\x07\x08\x11\x12\x13\x14\x15\x16\x17\x18".to_vec();
     golden.extend([7; 32]);
     golden.extend(b"\x00\x00\x00\x00A");
     assert_eq!(v4.encode(), golden);
@@ -493,7 +493,7 @@ fn m8r1_wire_bytes_and_size_are_canonical() {
 }
 
 #[test]
-fn m8r1_rejects_bad_lengths_flags_families_and_noncanonical_values() {
+fn route_advertisement_rejects_bad_lengths_flags_families_and_noncanonical_values() {
     let bytes = ad("10.0.0.0", 24, 1, "site").encode();
     for len in 0..bytes.len() {
         assert!(RouteAdvertisement::decode(&bytes[..len]).is_err());

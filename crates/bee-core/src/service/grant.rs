@@ -1,4 +1,4 @@
-//! Typed bodies for `M6R1` GuestGrant, GuestConsent and Revocation.
+//! Typed service-object bodies for GuestGrant, GuestConsent and Revocation.
 //!
 //! These codecs validate bytes and structural invariants only. They do **not** verify
 //! signatures, issuer membership/revision, ACL or PolicyHead freshness, Grant/Consent

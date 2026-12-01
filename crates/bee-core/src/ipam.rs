@@ -36,13 +36,9 @@ const CLAIM_BODY: usize = CLAIM_LEN - 64;
 const CLAIM_MAGIC: [u8; 4] = *b"M8A1";
 /// The claim schema stays 1; the Guest change only reinterprets `authority_proof`.
 const SCHEMA: u16 = 1;
-/// The local image has its own magic and schema, so an M8I1 key is never reinterpreted.
-const STORE_MAGIC: [u8; 4] = *b"M8I2";
-const LEGACY_STORE_MAGIC: [u8; 4] = *b"M8I1";
-/// Current schema. A schema-2 image is still read so an upgrade never loses a floor,
-/// but only schema 3 can carry the signed-Grant bound of a proof-scoped Guest floor.
+/// Local image format; its schema includes the signed-Grant bound of a Guest floor.
+const STORE_MAGIC: [u8; 4] = *b"BPI2";
 const STORE_SCHEMA: u16 = 3;
-const LEGACY_STORE_SCHEMA: u16 = 2;
 const CLAIM_SIGN_DOMAIN: &[u8] = b"mesh-address-claim-v1\0";
 const CLAIM_ID_DOMAIN: &[u8] = b"mesh-address-claim-id-v1\0";
 const CANDIDATE_DOMAIN: &[u8] = b"mesh-address-candidate-v1\0";
@@ -1420,8 +1416,7 @@ impl State {
 
     /// Restores public rows and floors. Observation always restarts, terminal phases and
     /// replaced generations never revive, and every live row is re-authorized. A Guest row
-    /// stays without a lease until the caller re-verifies one locally; a floor restored
-    /// from the previous schema has no bound and is therefore never reclaimed.
+    /// stays without a lease until the caller re-verifies one locally.
     pub fn decode_store(
         bytes: &[u8],
         governance: &management::State,
@@ -1433,17 +1428,10 @@ impl State {
         if bytes.len() < 4 + 2 + 32 + 32 + 16 + 8 + 8 + 2 + 2 || bytes.len() > MAX_STORE {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
         }
-        if bytes[..4] == LEGACY_STORE_MAGIC {
-            // The M8I1 key had no Guest proof; rewriting it would drop per-cap floors.
-            return Err(Error::Invalid("MANAGEMENT_STORE_LEGACY"));
-        }
         if bytes[..4] != STORE_MAGIC {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE_MAGIC"));
         }
-        // The previous schema is still read so an upgrade never loses a floor; its floors
-        // have no bound and are therefore preserved forever.
-        let schema = u16::from_be_bytes(fixed(&bytes[4..6]));
-        if schema != STORE_SCHEMA && schema != LEGACY_STORE_SCHEMA {
+        if u16::from_be_bytes(fixed(&bytes[4..6])) != STORE_SCHEMA {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"));
         }
         let network: NetworkId = fixed(&bytes[6..38]);
@@ -1469,11 +1457,7 @@ impl State {
             let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             let id: ClaimId = fixed(take(bytes, &mut at, 32)?);
             let attempt = take(bytes, &mut at, 1)?[0];
-            let bound = if schema == STORE_SCHEMA {
-                u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?))
-            } else {
-                0
-            };
+            let bound = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             if key.node == [0; 32]
                 || key.pool == [0; 16]
                 || !matches!(key.family, 4 | 6)

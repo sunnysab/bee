@@ -1430,7 +1430,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
 }
 
 #[test]
-fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
+fn image_rejects_unknown_format_and_restores_proof_scoped_floors() {
     let lab = lab();
     let mut state = State::new(NET, host().id(), REALM).unwrap();
     let leases = || {
@@ -1459,17 +1459,19 @@ fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
     let image = state.encode_store().unwrap();
     assert_eq!(&image[..4], &b"M8I2"[..]);
     assert_eq!(u16::from_be_bytes([image[4], image[5]]), STORE_SCHEMA);
-    let mut unknown = image.clone();
-    unknown[5] = 9;
+    for schema in [2, 9] {
+        let mut unknown = image.clone();
+        unknown[5] = schema;
+        assert!(matches!(
+            State::decode_store(&unknown, &lab.gov, host().id(), REALM, NOW, 0),
+            Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"))
+        ));
+    }
+    let mut wrong_magic = image.clone();
+    wrong_magic[..4].copy_from_slice(b"BAD!");
     assert!(matches!(
-        State::decode_store(&unknown, &lab.gov, host().id(), REALM, NOW, 0),
-        Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"))
-    ));
-    let mut legacy = image.clone();
-    legacy[..4].copy_from_slice(b"M8I1");
-    assert!(matches!(
-        State::decode_store(&legacy, &lab.gov, host().id(), REALM, NOW, 0),
-        Err(Error::Invalid("MANAGEMENT_STORE_LEGACY"))
+        State::decode_store(&wrong_magic, &lab.gov, host().id(), REALM, NOW, 0),
+        Err(Error::Invalid("MANAGEMENT_BAD_STORE_MAGIC"))
     ));
     let mut restored = State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0).unwrap();
     assert_eq!(floor_proofs(&restored), expected);
@@ -1513,41 +1515,6 @@ fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
         .unwrap();
     assert_eq!((other.authority_proof, other.generation), (cap(1), 2));
     restored.ensure_successor(&state).unwrap();
-}
-
-/// The same state encoded with the previous M8I2 schema, whose floors carry no bound.
-fn schema2_image(state: &State) -> Vec<u8> {
-    let mut records: Vec<&Slot> = state
-        .claims
-        .values()
-        .filter(|slot| slot.source == Source::Signed)
-        .collect();
-    records.sort_by_key(|slot| slot.id);
-    let mut out = Vec::new();
-    out.extend_from_slice(&STORE_MAGIC);
-    out.extend_from_slice(&LEGACY_STORE_SCHEMA.to_be_bytes());
-    out.extend_from_slice(&state.network);
-    out.extend_from_slice(&state.owner);
-    out.extend_from_slice(&state.realm);
-    out.extend_from_slice(&state.wall.to_be_bytes());
-    out.extend_from_slice(&state.clock.to_be_bytes());
-    out.extend_from_slice(&(state.floors.len() as u16).to_be_bytes());
-    for (key, floor) in &state.floors {
-        out.extend_from_slice(&key.node);
-        out.extend_from_slice(&key.pool);
-        out.push(key.family);
-        out.extend_from_slice(&key.proof);
-        out.extend_from_slice(&floor.generation.to_be_bytes());
-        out.extend_from_slice(&floor.id);
-        out.push(floor.attempt);
-    }
-    out.extend_from_slice(&(records.len() as u16).to_be_bytes());
-    for slot in records {
-        out.extend_from_slice(&slot.claim.encode().unwrap());
-        out.push(slot.phase.code());
-        out.extend_from_slice(&slot.deadline.to_be_bytes());
-    }
-    out
 }
 
 #[test]
@@ -1696,65 +1663,6 @@ fn expired_guest_lease_reclaims_only_its_own_terminal_rows_and_floor() {
         .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
         .unwrap();
     assert!(state.leases.is_empty());
-}
-
-#[test]
-fn previous_store_schema_keeps_unbounded_guest_floors_forever() {
-    let lab = lab();
-    let mut state = State::new(NET, host().id(), REALM).unwrap();
-    state
-        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
-        .unwrap();
-    for pool in [POOL_GUEST, POOL_GUEST6] {
-        state
-            .propose(
-                &host(),
-                &lab.gov,
-                allocation(pool, cap(0)),
-                Some(guest().id()),
-                NOW,
-                0,
-            )
-            .unwrap();
-    }
-    let previous = schema2_image(&state);
-    assert_eq!(&previous[..4], &STORE_MAGIC[..]);
-    assert_eq!(
-        u16::from_be_bytes([previous[4], previous[5]]),
-        LEGACY_STORE_SCHEMA
-    );
-
-    let mut restored = State::decode_store(
-        &previous,
-        &lab.gov,
-        host().id(),
-        REALM,
-        NOW + 5000,
-        OBSERVE_MS,
-    )
-    .unwrap();
-    // A floor restored from the previous schema has no bound, so no clock reclaims it.
-    assert!(restored.floors.values().all(|floor| floor.bound == 0));
-    assert_eq!(restored.claims.len(), 2);
-    restored.tick(&lab.gov, NOW + 50_000, OBSERVE_MS).unwrap();
-    assert_eq!(restored.claims.len(), 2);
-    assert_eq!(restored.floors.len(), 2);
-
-    // Rewriting keeps those floors unbounded instead of inventing a reclaim bound.
-    let image = restored.encode_store().unwrap();
-    assert_eq!(u16::from_be_bytes([image[4], image[5]]), STORE_SCHEMA);
-    let again = State::decode_store(
-        &image,
-        &lab.gov,
-        host().id(),
-        REALM,
-        NOW + 100_000,
-        OBSERVE_MS,
-    )
-    .unwrap();
-    assert_eq!(again.claims.len(), 2);
-    assert_eq!(again.floors.len(), 2);
-    assert!(again.floors.values().all(|floor| floor.bound == 0));
 }
 
 #[test]

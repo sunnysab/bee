@@ -225,9 +225,9 @@ mod tests {
         let member = Identity::generate().unwrap();
         let network = [1; 32];
         let mut grant = vec![0; 643];
-        grant[..4].copy_from_slice(b"M6R1");
+        grant[..4].copy_from_slice(b"BSO1");
         let mut consent = vec![0; 281];
-        consent[..4].copy_from_slice(b"M6R1");
+        consent[..4].copy_from_slice(b"BSO1");
         let admission = Admission {
             grant,
             grant_id: [3; 32],

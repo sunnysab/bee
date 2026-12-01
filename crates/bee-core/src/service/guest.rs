@@ -168,19 +168,22 @@ impl State {
         target[..16].copy_from_slice(&id);
         self.unavailable || self.revoked(3, target)
     }
-    fn grant(&self, id: Id) -> Result<(Entry, Grant)> {
+    fn grant(&self, id: Id) -> Result<(&Entry, Grant)> {
         let e = self.facts.get(&id).ok_or(Error::Invalid("GRANT_UNKNOWN"))?;
         if e.fact.record.claims.kind != Kind::GuestGrant {
             return Err(Error::Invalid("NOT_GUEST_GRANT"));
         }
-        Ok((
-            e.clone(),
-            Grant::decode_body(&e.fact.record.body, self.network)?,
-        ))
+        Ok((e, Grant::decode_body(&e.fact.record.body, self.network)?))
     }
     pub(super) fn channel_descriptor(&self, id: Id) -> Result<(Record, Grant, u64)> {
         let (entry, grant) = self.grant(id)?;
-        Ok((entry.fact.record, grant, entry.deadline))
+        Ok((entry.fact.record.clone(), grant, entry.deadline))
+    }
+
+    /// Reads a signed Grant without changing expiry, policy, or admission state.
+    pub fn grant_record(&self, id: Id) -> Result<(&Record, Grant)> {
+        let (entry, grant) = self.grant(id)?;
+        Ok((&entry.fact.record, grant))
     }
     pub(super) fn channel_consent_record(&self, consent: &Consent) -> Result<(Record, u64)> {
         self.facts
@@ -199,10 +202,10 @@ impl State {
         if self.unavailable {
             return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
         }
-        if e.fact.expired || e.fact.record.check_time(self.wall).is_err() {
+        if e.fact.expired || now >= e.deadline || e.fact.record.check_time(wall).is_err() {
             return Err(Error::Invalid("GRANT_EXPIRED"));
         }
-        if !Self::current(&e.fact.record, m, self.wall, self.clock) {
+        if !Self::current(&e.fact.record, m, wall, now) {
             return Err(Error::Invalid("GRANT_ISSUER_NOT_CURRENT"));
         }
         if m.has_history(&node_id(&g.guest_public)) {
@@ -210,14 +213,6 @@ impl State {
         }
         if self.revoked(1, id) || self.revoked(2, g.guest_id) {
             return Err(Error::Invalid("GRANT_REVOKED"));
-        }
-        Ok(())
-    }
-    fn epoch(&self, g: &Grant, m: &Members, p: &mut Policy) -> Result<()> {
-        if p.authorize(Key::guest_epoch(), m, self.wall, self.clock)
-            != Decision::Allow(g.guest_epoch)
-        {
-            return Err(Error::Invalid("GUEST_EPOCH_NOT_CURRENT"));
         }
         Ok(())
     }
@@ -266,8 +261,8 @@ impl State {
             Kind::GuestConsent => {
                 let c = Consent::decode_body(&r.body)?;
                 let (e, g) = self.grant(c.grant)?;
-                self.member_base(c.grant, &e, &g, m)?;
-                Self::consent_scope(&r, &c, &e, &g, self.network)?;
+                self.member_base(c.grant, e, &g, m, (self.wall, self.clock))?;
+                Self::consent_scope(&r, &c, e, &g, self.network)?;
             }
             _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
         }
@@ -378,8 +373,11 @@ impl State {
     ) -> Result<Capability> {
         self.tick(wall, now);
         let (e, g) = self.grant(id)?;
-        self.member_base(id, &e, &g, m)?;
-        self.epoch(&g, m, p)?;
+        self.member_base(id, e, &g, m, clocks)?;
+        let epoch = authorize(Key::guest_epoch());
+        if epoch != Decision::Allow(g.guest_epoch) {
+            return Err(Error::Invalid("GUEST_EPOCH_NOT_CURRENT"));
+        }
         let mut live = 0;
         for (other_id, entry) in self
             .facts
@@ -419,10 +417,10 @@ impl State {
             action: cap.action,
             direction: cap.direction,
         };
-        if p.authorize(key, m, self.wall, self.clock) != Decision::Allow(cap.policy_head) {
+        if authorize(key) != Decision::Allow(cap.policy_head) {
             return Err(Error::Invalid("GUEST_CAP_POLICY_NOT_CURRENT"));
         }
-        self.managed(&e.fact.record, &g, &cap)?;
+        self.managed(&e.fact.record, &g, &cap, clocks.0)?;
         Ok(cap)
     }
     /// Mints the address-only management lease facts for one capability that already passed every service
@@ -469,12 +467,11 @@ impl State {
     /// MANAGE_ACL on this exact resource, a data-eligible allocator member and no explicit
     /// Guest deny. Root GuestPolicy already authorizes the Guest class, so the Guest never
     /// needs a FullMember or administrative role of its own.
-    fn managed(&self, record: &Record, grant: &Grant, cap: &Capability) -> Result<()> {
+    fn managed(&self, record: &Record, grant: &Grant, cap: &Capability, wall: u64) -> Result<()> {
         let Some(limit) = &self.management else {
             return Ok(());
         };
         let state = limit.current()?;
-        let wall = self.wall;
         let scope = Scope::Resource(cap.resource);
         let issuer = principal_id(&record.origin);
         if !state.permits(issuer, MANAGE_ACL, scope, wall) {
@@ -565,7 +562,7 @@ impl State {
                     }
                     let c = Consent::decode_body(&r.body)?;
                     let (e, g) = s.grant(c.grant)?;
-                    Self::consent_scope(r, &c, &e, &g, network)?;
+                    Self::consent_scope(r, &c, e, &g, network)?;
                 } else {
                     let ticket = row
                         .ticket

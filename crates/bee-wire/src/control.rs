@@ -32,6 +32,8 @@ pub const MEMBERSHIP_TICKET_LEN: usize = 189;
 /// service opaque signed objects; cryptographic and role checks belong to the receiver.
 pub const SERVICE_OBJECT_MIN: usize = 176;
 pub const SERVICE_OBJECT_MAX: usize = 800;
+/// Wire prefix of a Bee Service Object v1.
+pub const SERVICE_OBJECT_MAGIC: [u8; 4] = *b"BSO1";
 pub const SERVICE_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX;
 /// Management messages share the UDP CONTROL budget, including both length fields.
 pub const MANAGEMENT_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX;
@@ -176,7 +178,7 @@ pub enum Payload {
     Management {
         message: Vec<u8>,
     },
-    /// Carries untrusted M6R1 bytes, never evidence of membership or permission.
+    /// Carries untrusted service object bytes, never evidence of membership or permission.
     ServiceObject {
         record: Vec<u8>,
         historical_ticket: Option<Vec<u8>>,
@@ -992,7 +994,7 @@ impl Payload {
                     .as_ref()
                     .map_or(0, |_| 4 + MEMBERSHIP_TICKET_LEN);
                 if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&record.len())
-                    || !record.starts_with(b"M6R1")
+                    || !record.starts_with(&SERVICE_OBJECT_MAGIC)
                     || 4 + record.len() + ticket_len > SERVICE_PAYLOAD_MAX
                 {
                     return Err(invalid("service object length or magic"));

@@ -1,7 +1,7 @@
 //! Guest-only SIGNAL1 adjuncts. These opaque records do not establish authorization.
 //!
 //! Verify the original signed envelope bytes in core, never a reconstructed payload.
-use crate::control::{self, ControlError, Payload};
+use crate::control::{self, ControlError, Payload, SERVICE_OBJECT_MAGIC};
 use crate::envelope::{CONTROL_OVERHEAD, UDP_PAYLOAD_MAX};
 
 pub const GUEST_GRANT_TLV: u16 = 0x8007;
@@ -20,7 +20,7 @@ pub struct Admission {
 }
 
 fn grant_check(grant: &[u8]) -> Result<(), ControlError> {
-    if !(176..=800).contains(&grant.len()) || !grant.starts_with(b"M6R1") {
+    if !(176..=800).contains(&grant.len()) || !grant.starts_with(&SERVICE_OBJECT_MAGIC) {
         return Err(ControlError::Invalid("guest grant length or magic"));
     }
     Ok(())
@@ -35,7 +35,7 @@ fn binding_check(binding: &[u8]) -> Result<(), ControlError> {
         || binding[32] > 3
         || !matches!(len, 0 | CONSENT_LEN)
         || binding.len() != 35 + len
-        || (len != 0 && !binding[35..].starts_with(b"M6R1"))
+        || (len != 0 && !binding[35..].starts_with(&SERVICE_OBJECT_MAGIC))
     {
         return Err(ControlError::Invalid("guest binding fields"));
     }
@@ -85,7 +85,7 @@ fn encode_signal_payload(
         return Err(ControlError::Invalid("guest binding fields"));
     }
     if let Some(consent) = &admission.consent
-        && (consent.len() != CONSENT_LEN || !consent.starts_with(b"M6R1"))
+        && (consent.len() != CONSENT_LEN || !consent.starts_with(&SERVICE_OBJECT_MAGIC))
     {
         return Err(ControlError::Invalid("guest consent length or magic"));
     }
@@ -270,7 +270,7 @@ mod tests {
 
     fn record(len: usize) -> Vec<u8> {
         let mut bytes = vec![0; len];
-        bytes[..4].copy_from_slice(b"M6R1");
+        bytes[..4].copy_from_slice(&SERVICE_OBJECT_MAGIC);
         bytes
     }
 

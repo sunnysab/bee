@@ -105,7 +105,7 @@ impl Governance {
         self.next += 1;
         let op = Op::signed(
             &root(),
-            M8Claims {
+            GovernanceClaims {
                 network: NET,
                 epoch: EPOCH,
                 author_seq: self.next,

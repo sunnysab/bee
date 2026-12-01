@@ -1,13 +1,13 @@
 #![no_main]
 //! member public object parsing, Authority checks and signed topology admission.
-use libfuzzer_sys::fuzz_target;
 use bee_core::{
     membership::{Members, Ticket},
     topology::{Record, Topology},
 };
+use libfuzzer_sys::fuzz_target;
 const ROOT: [u8; 32] = [
-    218, 60, 13, 72, 168, 132, 69, 113, 146, 58, 163, 16, 197, 249, 13, 252, 82, 216, 43, 206, 64,
-    56, 160, 227, 221, 101, 145, 114, 147, 238, 6, 40,
+    200, 64, 105, 250, 34, 22, 198, 237, 193, 213, 44, 168, 58, 161, 28, 38, 125, 213, 68, 10, 250,
+    82, 96, 144, 202, 67, 235, 208, 202, 134, 169, 207,
 ];
 const WALL: u64 = 1_700_000_000;
 fuzz_target!(|data: &[u8]| {

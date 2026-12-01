@@ -1,4 +1,4 @@
-//! Signed service objects (`M6R1`): the byte and signature seam only.
+//! Signed service objects (`BSO1`): the byte and signature seam only.
 //!
 //! `decode` and `verify_signature` check bytes and the Ed25519 signature. They do not
 //! check FullMember eligibility, Proof of Possession, Guest grants, ACL/Policy
@@ -17,11 +17,12 @@ pub mod registry;
 
 use crate::identity::Identity;
 use crate::{Error, NetworkId, Result};
+use bee_wire::control::SERVICE_OBJECT_MAGIC;
 use ed25519_dalek::{Signature, VerifyingKey};
 
-const MAGIC: [u8; 4] = *b"M6R1";
-const SIGN_DOMAIN: &[u8] = b"mesh-m6-object-v1\0";
-const ID_DOMAIN: &[u8] = b"mesh-m6-object-id-v1\0";
+const SIGN_DOMAIN: &[u8] = b"mesh-service-object-v1\0";
+const ID_DOMAIN: &[u8] = b"mesh-service-object-id-v1\0";
+
 /// Bytes covered by the signature: magic..body length, body excluded.
 const PREFIX_LEN: usize = 111;
 const SIG_LEN: usize = 64;
@@ -163,7 +164,7 @@ impl Record {
         if bytes.len() < MIN_RECORD || bytes.len() > MAX_RECORD {
             return Err(Error::Invalid("BAD_RECORD_LENGTH"));
         }
-        if bytes[..4] != MAGIC {
+        if bytes[..4] != SERVICE_OBJECT_MAGIC {
             return Err(Error::Invalid("BAD_RECORD_MAGIC"));
         }
         let body_len = usize::from(u16::from_be_bytes(
@@ -226,10 +227,12 @@ impl Record {
     /// Object ID: BLAKE3 over the ID domain plus the full encoded bytes, signature
     /// included. Not a member or Guest identity.
     pub fn id(&self) -> Result<[u8; 32]> {
-        let bytes = self.encode()?;
+        self.validate()?;
         let mut hash = blake3::Hasher::new();
         hash.update(ID_DOMAIN);
-        hash.update(&bytes);
+        hash.update(&self.prefix());
+        hash.update(&self.body);
+        hash.update(&self.signature);
         Ok(*hash.finalize().as_bytes())
     }
 
@@ -263,7 +266,7 @@ impl Record {
 
     fn prefix(&self) -> [u8; PREFIX_LEN] {
         let mut out = [0; PREFIX_LEN];
-        out[..4].copy_from_slice(&MAGIC);
+        out[..4].copy_from_slice(&SERVICE_OBJECT_MAGIC);
         out[4] = self.claims.kind as u8;
         out[5..37].copy_from_slice(&self.claims.network);
         out[37..69].copy_from_slice(&self.origin);
@@ -387,9 +390,9 @@ mod tests {
         let record =
             Record::signed(&issuer(), claims(Kind::ServiceDefinition), vec![0xab; 4]).unwrap();
         let bytes = record.encode().unwrap();
-        // Frozen M6R1 record: 111-byte prefix + 4-byte body + 64-byte signature.
+        // Fixed layout: 111-byte prefix + 4-byte body + 64-byte signature.
         assert_eq!(bytes.len(), 179);
-        assert_eq!(&bytes[..4], b"M6R1");
+        assert_eq!(&bytes[..4], b"BSO1");
         assert_eq!(bytes[4], Kind::ServiceDefinition as u8);
         assert_eq!(&bytes[5..37], &NET);
         assert_eq!(&bytes[37..69], &issuer().public());
@@ -407,7 +410,7 @@ mod tests {
         let small = Record::signed(&issuer(), claims(Kind::ServiceInstance), vec![1]).unwrap();
         let small = small.encode().unwrap();
         assert_eq!(small.len(), 176);
-        // A zero-length body is not a valid M6R1 object.
+        // A zero-length body is not a valid service object.
         let mut empty = small.clone();
         empty[PREFIX_LEN - 2..PREFIX_LEN].copy_from_slice(&0u16.to_be_bytes());
         assert!(matches!(
