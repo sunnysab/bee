@@ -1690,11 +1690,15 @@ pub(crate) mod tests {
         let (permit, _, local) = fixture();
         std::fs::write(&path, toml_edit::ser::to_string(&permit).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        // The declaration names interface `eth0`, which this test process does not own, so the
-        // topology check is the predicate that refuses; the loader never falls back.
-        // The declared device does not exist here, so the kernel reports the index first; either
-        // way the loader refuses instead of falling back to an unverified policy.
-        assert_eq!(code(load(&path, [4; 32], local)), "NATIVE_OS_INDEX");
+        // The declaration names interface `eth0`. A build machine that happens to own an `eth0`
+        // refuses at the topology check; one without it refuses at the index lookup. Both are the
+        // loader refusing instead of falling back to an unverified policy, so the assertion names
+        // the shared property rather than one host's kernel layout.
+        let refused = code(load(&path, [4; 32], local));
+        assert!(
+            refused == "NATIVE_OS_INDEX" || refused == "NATIVE_OS_ADDRESS",
+            "unexpected refusal: {refused}"
+        );
         assert!(load_optional(Some(&path), [4; 32], local).is_err());
         assert!(load_optional(None, [4; 32], local).unwrap().is_none());
     }
