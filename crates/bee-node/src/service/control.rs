@@ -31,7 +31,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 
-const MAX_INPUT: usize = 64 * 1024;
+pub(super) const MAX_INPUT: usize = 64 * 1024;
 const ADMIN_PREFIX: usize = 129;
 const MAX_CHALLENGE: usize = 512;
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -405,7 +405,7 @@ async fn read_line(stream: &UnixStream, limit: usize) -> io::Result<Vec<u8>> {
             Ok(length) => {
                 if bytes.len().saturating_add(length) > limit {
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+                        io::ErrorKind::FileTooLarge,
                         "CONTROL_TOO_LARGE",
                     ));
                 }
@@ -477,8 +477,10 @@ async fn authenticate_admin(
         .await
         .map_err(|_| invalid("CONTROL_AUTH_FAILED"))??;
 
-    let verified = async {
-        let bytes = read_line(stream, MAX_INPUT + ADMIN_PREFIX).await.ok()?;
+    let line = timeout_at(deadline, read_line(stream, MAX_INPUT + ADMIN_PREFIX)).await;
+    let oversized = matches!(&line, Ok(Err(err)) if err.kind() == io::ErrorKind::FileTooLarge);
+    let verified = (|| {
+        let bytes = line.ok()?.ok()?;
         if bytes.len() <= ADMIN_PREFIX + 1
             || bytes[128] != b' '
             || bytes[ADMIN_PREFIX..].contains(&b'\r')
@@ -492,18 +494,26 @@ async fn authenticate_admin(
         let input = admin_input(&access.network, &nonce, request);
         bee_core::identity::verify_signature(&access.public, &input, &signature).ok()?;
         Some(bytes[ADMIN_PREFIX..].to_vec())
-    };
-    match timeout_at(deadline, verified).await {
-        Ok(Some(bytes)) => Ok(bytes),
-        _ => {
+    })();
+    match verified {
+        Some(bytes) => Ok(bytes),
+        None => {
             let _ = timeout_at(
                 deadline,
                 write_response(
                     stream,
                     super::mgmt_api::error(
                         Value::Null,
-                        "UNAUTHENTICATED",
-                        "Admin authentication failed",
+                        if oversized {
+                            "REQUEST_TOO_LARGE"
+                        } else {
+                            "UNAUTHENTICATED"
+                        },
+                        if oversized {
+                            "The request exceeds the admin frame limit"
+                        } else {
+                            "Admin authentication failed"
+                        },
                     ),
                 ),
             )
@@ -800,6 +810,9 @@ async fn client_inner(
     command: &str,
     identity: Option<&bee_core::identity::Identity>,
 ) -> Result<Value> {
+    if identity.is_some() && command.len() >= MAX_INPUT {
+        return Err(invalid("REQUEST_TOO_LARGE"));
+    }
     if command.len() >= MAX_INPUT || command.contains('\n') || command.contains('\r') {
         return Err(invalid("BAD_CONTROL_COMMAND"));
     }
@@ -1126,6 +1139,34 @@ mod tests {
             })
             .await
             .expect("oversized control input was not rejected within the original deadline");
+        });
+    }
+
+    #[test]
+    fn oversized_admin_frame_is_rejected_before_owner_dispatch() {
+        run(async {
+            let directory = Directory::new();
+            let member = directory.0.join("member.sock");
+            let path = directory.0.join("admin.sock");
+            let signer = bee_core::identity::Identity::generate().unwrap();
+            let access = AdminAccess {
+                network: [3; 32],
+                public: signer.public(),
+                local_operator: true,
+            };
+            let mut server = Server::bind_pair(&member, Some((&path, access))).unwrap();
+            let stream = UnixStream::connect(&path).await.unwrap();
+            let _: AdminChallenge =
+                serde_json::from_slice(&read_line(&stream, MAX_CHALLENGE).await.unwrap()).unwrap();
+            let mut bytes = vec![b' '; MAX_INPUT + ADMIN_PREFIX + 1];
+            *bytes.last_mut().unwrap() = b'\n';
+            write_all(&stream, &bytes).await.unwrap();
+            let response: Value =
+                serde_json::from_slice(&read_line(&stream, MAX_OUTPUT).await.unwrap()).unwrap();
+            assert_eq!(response["error"]["code"], "REQUEST_TOO_LARGE");
+            assert_eq!(response["id"], Value::Null);
+            assert!(server.receiver.try_recv().is_err());
+            server.close().await.unwrap();
         });
     }
 

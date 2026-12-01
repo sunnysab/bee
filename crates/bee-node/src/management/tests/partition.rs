@@ -29,7 +29,7 @@ const DROP_ALL: libc::sock_filter = libc::sock_filter {
     k: 0,
 };
 /// Distinct from every protocol frame; it only proves kernel ingress, it is never fed to a Node.
-const MARKER: &[u8] = b"M8PART";
+const MARKER: &[u8] = b"MESH-PARTITION";
 const PARTITION_MS: u64 = 300;
 
 /// Owns a duplicate of one Node socket that carries a "drop everything" ingress filter.

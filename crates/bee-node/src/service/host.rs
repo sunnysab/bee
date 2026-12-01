@@ -1,6 +1,6 @@
 //! 普通宿主入口：非特权成员使用 TUN，网络助手管理接口、地址、路由和管理员启用的共存规则。
 //!
-//! `member-host` 通过匿名 socketpair 启动并监督降权子进程。systemd 入口由系统服务管理器
+//! `bee member run --mode host` 通过匿名 socketpair 启动并监督降权子进程。systemd 入口由系统服务管理器
 //! 接受有名 SOCK_SEQPACKET 连接，成员与助手各自核验对端身份，然后走同一份协议与路由策略。
 //! 助手不打开成员身份、票据或持久状态；只有握手与有界地址/路由请求经过该通道。
 //!
@@ -75,7 +75,7 @@ const SIGNAL_GRACE: Duration = Duration::from_secs(5);
 const SERVICE_STOP_GRACE: Duration = Duration::from_secs(30);
 /// The child inherits no caller environment; only a fixed, absolute search path.
 const CHILD_PATH: &str = "/usr/bin:/bin";
-const CHILD_MODE: &str = "__member-host-child";
+const CHILD_MODE: &str = "__host-child";
 /// `CLOSE_RANGE_CLOEXEC` from `uapi/linux/close_range.h`.
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 /// `LINUX_CAPABILITY_VERSION_3` from `uapi/linux/capability.h`.

@@ -95,6 +95,9 @@ impl Reload {
         if let Some(management) = config.get_mut("management") {
             redact(management, "signer_file");
         }
+        if let Some(authority) = config.get_mut("admin_authority") {
+            redact(authority, "signer_file");
+        }
         if let Some(dht) = config
             .get_mut("connectivity")
             .and_then(|v| v.get_mut("dht"))
@@ -102,6 +105,14 @@ impl Reload {
             redact(dht, "secret_file");
         }
         json!({"generation":self.generation.to_string(),"source_format":"toml","config":config,"effective":self.effective()})
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn mapping_source_socket(&self) -> Option<u64> {
+        self.value["connectivity"]["mapping"]["source_socket"].as_u64()
     }
 
     fn effective(&self) -> Value {
@@ -177,6 +188,23 @@ impl Reload {
                             changes.push("connectivity.mapping");
                         }
                         "connectivity.dht" => {
+                            if !parent.contains_key("dht")
+                                && (value.is_null()
+                                    || value.as_object().is_some_and(|fields| {
+                                        fields.get("mode").and_then(Value::as_str) == Some("off")
+                                            && fields.iter().all(|(key, value)| {
+                                                key == "mode"
+                                                    || (key == "bootstrap"
+                                                        && value
+                                                            .as_array()
+                                                            .is_some_and(Vec::is_empty))
+                                            })
+                                    }))
+                            {
+                                fields.dht = true;
+                                changes.push("connectivity.dht");
+                                continue;
+                            }
                             let dht = table(parent, "dht")?;
                             if value.is_null() {
                                 *value = json!({"mode":"off"});
@@ -195,17 +223,34 @@ impl Reload {
                             changes.push("connectivity.dht");
                         }
                         _ => {
-                            let stored = match value {
-                                Value::Null | Value::String(_) => &*value,
-                                Value::Object(value) if value.len() == 1 => {
-                                    value.get("seeds_file").ok_or(BAD)?
+                            let dht = table(parent, "dht")?;
+                            if let Some(ids) = value
+                                .as_object()
+                                .filter(|v| v.len() == 1)
+                                .and_then(|v| v.get("seed_ids"))
+                            {
+                                // A selection may narrow pins in a protected file, never replace its trust source.
+                                if !ids.is_array()
+                                    || !dht.contains_key("seeds_file")
+                                    || dht.get("mode").and_then(Item::as_str) == Some("off")
+                                {
+                                    return Err(BAD);
                                 }
-                                _ => return Err(BAD),
-                            };
-                            if !(stored.is_null() || stored.is_string()) {
-                                return Err(BAD);
+                                replace(dht, "seed_ids", ids)?;
+                            } else {
+                                let stored = match value {
+                                    Value::Null | Value::String(_) => &*value,
+                                    Value::Object(value) if value.len() == 1 => {
+                                        value.get("seeds_file").ok_or(BAD)?
+                                    }
+                                    _ => return Err(BAD),
+                                };
+                                if !(stored.is_null() || stored.is_string()) {
+                                    return Err(BAD);
+                                }
+                                replace(dht, "seeds_file", stored)?;
+                                dht.remove("seed_ids");
                             }
-                            replace(table(parent, "dht")?, "seeds_file", stored)?;
                             fields.dht = true;
                             changes.push("connectivity.seeds");
                         }
@@ -221,7 +266,7 @@ impl Reload {
         let value = crate::toml_config::value_tree(rendered.as_bytes()).map_err(|_| BAD)?;
         let (acl, connectivity, bootstraps) =
             member_config::hot_options(&value, node, wall, reload_bootstraps)?;
-        connectivity.preflight_reload(node, fields.dht, fields.stun)?;
+        connectivity.preflight_reload(node, fields.dht, fields.stun, (wall, now))?;
         if let Some(pins) = &bootstraps {
             node.validate_bootstrap_reload(pins, wall, now)?;
         }
@@ -352,7 +397,12 @@ impl Reload {
         // 写盘期间策略可能变化；STUN 安装前重新检查当前节点的目标约束。
         if candidate
             .connectivity
-            .preflight_reload(context.node, false, candidate.fields.stun)
+            .preflight_reload(
+                context.node,
+                false,
+                candidate.fields.stun,
+                (context.wall, context.now),
+            )
             .is_err()
         {
             status["error"] = json!(reason.unwrap_or("CONNECTIVITY_ACTIVATION_FAILED"));

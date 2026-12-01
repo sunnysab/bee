@@ -401,10 +401,10 @@ mod tests {
             Self(path)
         }
         fn state(&self) -> PathBuf {
-            self.0.join("m6.state")
+            self.0.join("service.state")
         }
         fn sequence(&self) -> PathBuf {
-            self.0.join("m6.sequence")
+            self.0.join("service.sequence")
         }
     }
     impl Drop for Temp {

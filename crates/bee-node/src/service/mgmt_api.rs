@@ -1,5 +1,6 @@
 //! 本地管理 RPC 的逐操作授权与请求分派。
 use super::{
+    admin_artifacts::{self, Authority, Rejoin},
     audit, connectivity,
     control::{AdminAccess, MAX_WAITERS},
     reload::{self, Reload},
@@ -27,10 +28,10 @@ use std::{
 use tokio::{sync::oneshot::Sender, task::JoinHandle};
 
 type HmacSha256 = Hmac<Sha256>;
-const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
+pub(super) const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
 const INTERNAL: Error = Error::Invalid("INTERNAL");
-const UNAVAILABLE: Error = Error::Invalid("MANAGEMENT_UNAVAILABLE");
-const DENIED: Error = Error::Invalid("PERMISSION_DENIED");
+pub(super) const UNAVAILABLE: Error = Error::Invalid("MANAGEMENT_UNAVAILABLE");
+pub(super) const DENIED: Error = Error::Invalid("PERMISSION_DENIED");
 const TOKEN_MS: u64 = 60_000;
 const PAGE_BYTES: usize = 224 * 1024;
 /// 订阅整体期限与连接层一致；到期清理等待中的 oneshot。
@@ -127,10 +128,10 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
                     && (1..=128).contains(&request.id.len())
                     && request.method.len() <= 64
                     && request.params.0.is_object()
-                    && request.idempotency_key.as_ref().is_none_or(|key| {
-                        (16..=128).contains(&key.len())
-                            && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-                    })
+                    && request
+                        .idempotency_key
+                        .as_deref()
+                        .is_none_or(valid_request_key)
             })
             .ok_or_else(|| {
                 error(
@@ -144,11 +145,10 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
                 )
             })
             .and_then(|request| {
-                // `observability.statistics` 不接受幂等 key。`Option` 会丢掉显式 null 的
-                // 存在性，所以用原始 envelope 判定：显式 null 按参数错误拒绝，合法 key 仍
-                // 走既有的授权与 keyed 检查顺序，其它方法与 member socket 的白名单不变。
+                // An explicit null must not bypass the no-key contract on admin reads.
                 if typed_only
-                    && request.method == "observability.statistics"
+                    && known_method(&request.method)
+                    && audit::Method::parse(&request.method).is_none()
                     && envelope.get("idempotency_key").is_some_and(Value::is_null)
                 {
                     return Err(error(
@@ -180,6 +180,10 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
     )
 }
 
+fn valid_request_key(key: &str) -> bool {
+    (16..=128).contains(&key.len()) && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
 pub(super) fn error(id: Value, code: &'static str, message: &'static str) -> Value {
     json!({"v":1,"id":id,"error":{"code":code,"message":message,"retryable":matches!(code,"RESOURCE_EXHAUSTED"|"RATE_LIMITED"|"WAIT_TIMEOUT"|"CURSOR_EXPIRED"|"STALE_VERSION"|"MANAGEMENT_UNAVAILABLE"|"MISSING_DEPENDENCY")}})
 }
@@ -203,7 +207,10 @@ fn failure(id: Value, failure: Error) -> Value {
             | "UNSUPPORTED"
             | "PERMISSION_DENIED"
             | "SIGNER_UNAVAILABLE"
-            | "INTERNAL"),
+            | "INTERNAL"
+            | "REQUEST_TOO_LARGE"
+            | "RESULT_UNKNOWN"
+            | "REJOIN_PUBLISH_UNCERTAIN"),
         ) => code,
         Error::Invalid(
             "MANAGEMENT_NOT_ENABLED"
@@ -218,6 +225,51 @@ fn failure(id: Value, failure: Error) -> Value {
             "SIGNER_UNAVAILABLE"
         }
         Error::Invalid("SERVICE_COMMIT_BUSY") => "RESOURCE_EXHAUSTED",
+        Error::Invalid("BENCH_RUN_NOT_FOUND" | "DISCOVERY_SEED_NOT_PINNED") => "NOT_FOUND",
+        Error::Invalid(
+            "BENCH_MANAGED_IP_POLICY_REQUIRED"
+            | "BENCH_UNSUPPORTED"
+            | "CONNECTIVITY_DHT_FEATURE_DISABLED"
+            | "CONNECTIVITY_MAPPING_FEATURE_DISABLED",
+        ) => "UNSUPPORTED",
+        Error::Invalid("BENCH_NO_READY_PATH" | "BENCH_CHANNEL_UNAVAILABLE" | "BENCH_BUSY") => {
+            "CONFLICT"
+        }
+        Error::Invalid("DATA_DENIED" | "NOT_AUTHORIZED" | "LOCAL_MEMBER_REVOKED") => {
+            "PERMISSION_DENIED"
+        }
+        Error::Invalid("STALE_REVISION") => "STALE_VERSION",
+        Error::Invalid("REVISION_CONFLICT" | "REJOIN_TARGET_EXISTS" | "GUEST_GRANT_CONFLICT") => {
+            "CONFLICT"
+        }
+        Error::Invalid("REJOIN_SESSION_EXPIRED") => "NOT_FOUND",
+        Error::Invalid(
+            "REJOIN_BUSY" | "AUTHORIZATION_STORE_FULL" | "GUEST_PROOF_RESOURCE_LIMIT",
+        ) => "RESOURCE_EXHAUSTED",
+        Error::Invalid(
+            "GUEST_MANAGEMENT_UNAVAILABLE"
+            | "AUTHORIZATION_STORE_POISONED"
+            | "MEMBERSHIP_NOT_ENABLED",
+        ) => "MANAGEMENT_UNAVAILABLE",
+        Error::Invalid(
+            "BAD_TICKET_NETWORK"
+            | "UNKNOWN_AUTHORITY"
+            | "BAD_SIGNATURE"
+            | "BAD_PUBLIC_KEY"
+            | "TICKET_NOT_VALID_NOW"
+            | "GRANT_EXPIRED"
+            | "GRANT_REVOKED"
+            | "GRANT_ISSUER_NOT_CURRENT"
+            | "GUEST_KEY_HAS_MEMBER_HISTORY"
+            | "GUEST_EPOCH_NOT_CURRENT"
+            | "GUEST_CAP_MEMBER_NOT_DATA"
+            | "GUEST_CAP_POLICY_NOT_CURRENT"
+            | "GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"
+            | "GUEST_MANAGEMENT_POLICY_DISABLED"
+            | "GUEST_MANAGEMENT_LEASE_EXCEEDED"
+            | "GUEST_MANAGEMENT_MEMBER_NOT_DATA"
+            | "GUEST_MANAGEMENT_ACL_DENY",
+        ) => "PERMISSION_DENIED",
         Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
         Error::Invalid("MANAGEMENT_MISSING_DEPS") => "MISSING_DEPENDENCY",
         Error::Invalid(
@@ -239,6 +291,11 @@ fn failure(id: Value, failure: Error) -> Value {
             "MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY" | "MANAGEMENT_PROPOSAL_QUEUE_FULL",
         ) => "RESOURCE_EXHAUSTED",
         Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
+        Error::Invalid(
+            "DHT_BOOTSTRAP_NOT_PERMITTED"
+            | "DISCOVERY_POLICY_DENIED"
+            | "PORT_MAPPING_POLICY_DENIED",
+        ) => "PERMISSION_DENIED",
         Error::Invalid(_) => "INVALID_ARGUMENT",
         _ => "INTERNAL",
     };
@@ -248,6 +305,11 @@ fn failure(id: Value, failure: Error) -> Value {
         "CURSOR_EXPIRED" => "List changed or cursor expired; start again",
         "IDEMPOTENCY_CONFLICT" => "This key was used with different parameters",
         "RESTART_REQUIRED" => "This configuration field cannot be changed live",
+        "REQUEST_TOO_LARGE" => "The request exceeds the admin frame or package limit",
+        "REJOIN_PUBLISH_UNCERTAIN" => {
+            "The new identity may have been published; inspect existing state only"
+        }
+        "RESULT_UNKNOWN" => "The request outcome is unknown",
         "MANAGEMENT_UNAVAILABLE" => "No usable management view",
         "PERMISSION_DENIED" => "Invalid signature or insufficient governance permission",
         "INTERNAL" => "The operation could not be completed",
@@ -265,6 +327,7 @@ pub(super) struct Context<'a> {
     /// 当前 owner 运行表与本地入口事实：状态查询只读实际在跑的项，代理与 Exposure 启停从同一
     /// 处借出运行表、退役队列和业务命名空间身份；不建立连接，也不新建通道。
     pub running: runtime::Running<'a>,
+    pub bridge: &'a super::bridge::Bridge,
 }
 
 type Outcome = std::result::Result<Value, Error>;
@@ -359,6 +422,7 @@ fn audit_reason(code: &str) -> audit::Reason {
         "CONFLICT" => Reason::Conflict,
         "IDEMPOTENCY_CONFLICT" => Reason::IdempotencyConflict,
         "RATE_LIMITED" => Reason::RateLimited,
+        "REQUEST_TOO_LARGE" => Reason::RequestTooLarge,
         "RESOURCE_EXHAUSTED" => Reason::ResourceExhausted,
         "RESTART_REQUIRED" => Reason::RestartRequired,
         "SIGNER_UNAVAILABLE" => Reason::SignerUnavailable,
@@ -593,6 +657,8 @@ pub(super) struct Dispatcher {
     waiters: Vec<Waiter>,
     streams: Vec<Stream>,
     reload: Option<Reload>,
+    rejoin: Rejoin,
+    authority: Option<Authority>,
     /// 本机静态 `exposure_enabled`：启动时读取，不是热更新项。
     exposure_enabled: bool,
     /// 启动配置的统计模式（`off`、`builtin` 或 `otel`）：legacy `statistics` 与本机只读统计
@@ -632,6 +698,15 @@ enum Pending {
         id: Value,
         key: String,
     },
+    Artifact {
+        worker: JoinHandle<(Option<Authority>, Outcome)>,
+        method: String,
+        principal: [u8; 32],
+        attempt: Option<u64>,
+        reply: Sender<Value>,
+        id: Value,
+        key: String,
+    },
     Outcome {
         worker: JoinHandle<(Journal, Trail, Result<()>)>,
         reply: Sender<Value>,
@@ -655,6 +730,195 @@ struct Wait {
 struct Submit {
     op: OpDto,
     prepare_token: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberSubmit {
+    signed_op: OpDto,
+}
+
+fn proposal_method(method: &str) -> bool {
+    matches!(
+        method,
+        "management.submit_op" | "members.add" | "members.remove"
+    )
+}
+
+fn parse_submit(method: &str, params: Value) -> Result<(Op, Option<String>)> {
+    if method == "management.submit_op" {
+        let Submit { op, prepare_token } = typed(params)?;
+        return Ok((op.into(), prepare_token));
+    }
+    let MemberSubmit { signed_op } = typed(params)?;
+    let op: Op = signed_op.into();
+    match (method, &op.action) {
+        ("members.add", Action::AddMember(_)) | ("members.remove", Action::RemoveMember(_)) => {
+            Ok((op, None))
+        }
+        _ => Err(BAD),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestLookup {
+    method: String,
+    idempotency_key: String,
+    params: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MappingSet {
+    enabled: bool,
+    base_generation: Option<Decimal>,
+    local_addr: Option<std::net::IpAddr>,
+    gateway_addr: Option<std::net::IpAddr>,
+    interface: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DhtSet {
+    mode: DhtModeName,
+    bootstrap: Vec<String>,
+    base_generation: Option<Decimal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedsReplace {
+    seeds: Vec<Hex<32>>,
+    base_generation: Decimal,
+}
+
+fn connectivity_patch(method: &str, params: Value, reload: &Reload) -> Result<(u64, Value)> {
+    let (field, value, base) = match method {
+        "connectivity.mapping_set" => {
+            let p: MappingSet = typed(params)?;
+            let value = match (p.enabled, p.local_addr, p.gateway_addr, p.interface) {
+                (false, None, None, None) => Value::Null,
+                (true, Some(local), Some(gateway), Some(interface)) => {
+                    let mut value =
+                        json!({"local_addr":local,"gateway_addr":gateway,"interface":interface});
+                    if let Some(socket) = reload.mapping_source_socket() {
+                        value["source_socket"] = json!(socket);
+                    }
+                    value
+                }
+                _ => return Err(BAD),
+            };
+            if !cfg!(feature = "connectivity-mapping") {
+                return Err(Error::Invalid("UNSUPPORTED"));
+            }
+            ("connectivity.mapping", value, p.base_generation)
+        }
+        "connectivity.dht_set" => {
+            let p: DhtSet = typed(params)?;
+            if !cfg!(feature = "connectivity-dht") {
+                return Err(Error::Invalid("UNSUPPORTED"));
+            }
+            (
+                "connectivity.dht",
+                json!({"mode":p.mode,"bootstrap":p.bootstrap}),
+                p.base_generation,
+            )
+        }
+        "connectivity.seeds_replace" => {
+            let p: SeedsReplace = typed(params)?;
+            if !cfg!(feature = "connectivity-dht") {
+                return Err(Error::Invalid("UNSUPPORTED"));
+            }
+            (
+                "connectivity.seeds",
+                json!({"seed_ids":p.seeds}),
+                Some(p.base_generation),
+            )
+        }
+        _ => unreachable!("connectivity reload shortcut"),
+    };
+    Ok((
+        base.map_or_else(|| reload.generation(), |base| base.0),
+        json!({field:value}),
+    ))
+}
+
+fn reload_method(method: &str) -> bool {
+    method == "config.reload" || connectivity_reload_method(method)
+}
+
+fn connectivity_reload_method(method: &str) -> bool {
+    matches!(
+        method,
+        "connectivity.mapping_set" | "connectivity.dht_set" | "connectivity.seeds_replace"
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BenchChannel {
+    Udp4,
+    Udp6,
+    Tcp4,
+    Tcp6,
+}
+
+impl BenchChannel {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Udp4 => "udp4",
+            Self::Udp6 => "udp6",
+            Self::Tcp4 => "tcp4",
+            Self::Tcp6 => "tcp6",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BenchStart {
+    target: String,
+    channel: Option<BenchChannel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BenchStatus {
+    run_id: Hex<4>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestResource {
+    guest: Hex<32>,
+    local_service: Hex<16>,
+}
+
+fn guest_resource(params: &Value, network: [u8; 32]) -> Result<[u8; 16]> {
+    let p: GuestResource = typed(params.clone())?;
+    if p.guest.0 == [0; 32] || p.local_service.0 == [0; 16] {
+        return Err(BAD);
+    }
+    Ok(bee_core::service::grant::guest_service_id(
+        network,
+        &p.guest.0,
+        &p.local_service.0,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestBundle {
+    grant: Hex<32>,
+    index: u8,
+}
+
+fn guest_bundle(params: Value) -> Result<GuestBundle> {
+    let p: GuestBundle = typed(params)?;
+    if p.grant.0 == [0; 32] || p.index >= 4 {
+        return Err(BAD);
+    }
+    Ok(p)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -684,7 +948,7 @@ struct GrantStatusParams {
     limit: Option<u8>,
 }
 
-fn typed<T: de::DeserializeOwned>(value: Value) -> Result<T> {
+pub(super) fn typed<T: de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| BAD)
 }
 fn encode(value: impl serde::Serialize) -> Result<Value> {
@@ -705,6 +969,7 @@ impl Dispatcher {
         reload: Option<Reload>,
         exposure_enabled: bool,
         statistics_mode: &'static str,
+        directory: std::path::PathBuf,
     ) -> Result<Self> {
         Ok(Self {
             secret: bee_core::random()?,
@@ -716,9 +981,15 @@ impl Dispatcher {
             waiters: Vec::new(),
             streams: Vec::new(),
             reload,
+            rejoin: Rejoin::new(directory),
+            authority: None,
             exposure_enabled,
             statistics_mode,
         })
+    }
+
+    pub fn install_authority(&mut self, authority: Authority) {
+        self.authority = Some(authority);
     }
 
     /// Exposure 写入入口是否可用：禁用时租约声明和监听启动在授权、写 intent 之前就得到
@@ -780,18 +1051,30 @@ impl Dispatcher {
     fn observe_unknown(
         &mut self,
         journal: Option<Journal>,
-        mut trail: Trail,
+        trail: Trail,
         reply: Sender<Value>,
         id: Value,
         message: &'static str,
     ) {
         let Some(journal) = journal else {
-            self.audit = trail.audit.take();
+            self.audit = trail.audit;
             let _ = reply.send(error(id, "RESULT_UNKNOWN", message));
             return;
         };
         let wall = runtime::wall().unwrap_or(0);
         let response = error(id.clone(), "RESULT_UNKNOWN", message);
+        self.persist_unknown(journal, trail, reply, id, response, wall);
+    }
+
+    fn persist_unknown(
+        &mut self,
+        journal: Journal,
+        mut trail: Trail,
+        reply: Sender<Value>,
+        id: Value,
+        response: Value,
+        wall: u64,
+    ) {
         self.pending = Some(Pending::Outcome {
             worker: tokio::task::spawn_blocking(move || {
                 // 未知由审计的 durable unknown 与 RPC 的 RESULT_UNKNOWN 表达，不写日志；
@@ -850,7 +1133,7 @@ impl Dispatcher {
                 .map(|admin| request_journal::identity(&admin.network, &admin.public, &method, key))
         });
         let digest = identity.as_ref().map(|_| digest(&params));
-        let recorded = (method == "management.submit_op" || object_write_method(&method))
+        let recorded = (proposal_method(&method) || object_write_method(&method))
             && identity.as_ref().zip(digest).is_some_and(|(key, digest)| {
                 self.recorded(key, journal_wall)
                     .is_some_and(|record| record.digest == digest)
@@ -867,20 +1150,7 @@ impl Dispatcher {
             let _ = reply.send(failure(id, err));
             return None;
         }
-        let keyed = object_write_method(&method)
-            || matches!(
-                method.as_str(),
-                "node.disconnect"
-                    | "node.stop"
-                    | "connectivity.stun"
-                    | "connectivity.dht_secret_rotate"
-                    | "management.submit_op"
-                    | "config.reload"
-                    | "exposure.start"
-                    | "exposure.stop"
-                    | "proxy.start"
-                    | "proxy.stop"
-            );
+        let keyed = audit::Method::parse(&method).is_some();
         if keyed != idempotency_key.is_some() {
             let _ = reply.send(error(
                 id,
@@ -927,6 +1197,30 @@ impl Dispatcher {
                 failure(id, Error::Invalid("IDEMPOTENCY_CONFLICT"))
             } else if let Some(mut response) = cached.outcome.clone() {
                 response["id"] = id;
+                if method == "rejoin.prepare"
+                    && let Some(admin) = admin
+                    && let Some(rejoin_id) = response["result"]["rejoin_id"]
+                        .as_str()
+                        .and_then(|s| decode(s).ok())
+                    && let Some(encoded) = self
+                        .rejoin
+                        .request(rejoin_id, principal_id(&admin.public).0)
+                {
+                    response["result"]["request"] = json!(encoded);
+                }
+                if matches!(method.as_str(), "tickets.issue" | "tickets.revoke")
+                    && let Some(authority) = &self.authority
+                    && let Some(digest) = response["result"]["ticket_sha256"].as_str()
+                    && let Ok((reference, claims)) = admin_artifacts::issuance(
+                        params,
+                        method == "tickets.revoke",
+                        context.node.trust.network,
+                    )
+                    && let Some(ticket) =
+                        authority.recover(reference, &claims, digest, context.wall)
+                {
+                    response["result"]["ticket"] = json!(ticket);
+                }
                 response
             } else {
                 error(
@@ -1025,12 +1319,82 @@ impl Dispatcher {
             });
             return None;
         }
-        let response = match self.execute(&method, params, admin, context) {
+        let executed = if method == "requests.get" {
+            self.request_status(
+                params,
+                admin.expect("lookup requires admin"),
+                journal_wall,
+                context,
+            )
+        } else {
+            self.execute(&method, params, admin, context)
+        };
+        let response = match executed {
             Ok(value) => result(id.clone(), value),
             Err(err) => failure(id, err),
         };
         let _ = reply.send(response);
         None
+    }
+
+    fn request_status(
+        &self,
+        params: Value,
+        admin: AdminAccess,
+        journal_wall: u64,
+        context: &Context<'_>,
+    ) -> Outcome {
+        let RequestLookup {
+            method,
+            idempotency_key,
+            params,
+        } = typed(params)?;
+        if audit::Method::parse(&method).is_none()
+            || !valid_request_key(&idempotency_key)
+            || !params.is_object()
+        {
+            return Err(BAD);
+        }
+        self.exposure_available(&method)?;
+        let key =
+            request_journal::identity(&admin.network, &admin.public, &method, &idempotency_key);
+        let digest = digest(&params);
+        let entry = self.recorded(&key, journal_wall);
+        authorize(
+            &method,
+            &params,
+            Some(admin),
+            context.node,
+            context.wall,
+            entry.is_some_and(|entry| entry.digest == digest),
+            Some(&context.running),
+        )?;
+        let Some(entry) = entry else {
+            // A lost view cannot disprove persistence, nor can a snapshot preceding this intent.
+            let readable = self.journal.as_ref().is_some_and(Journal::healthy)
+                || (self.records.is_some()
+                    && (matches!(&self.pending, Some(Pending::Intent { request, .. }) if request.key != key)
+                        || matches!(&self.pending, Some(Pending::Outcome { .. }))));
+            return Err(if readable {
+                Error::Invalid("NOT_FOUND")
+            } else {
+                UNAVAILABLE
+            });
+        };
+        if entry.digest != digest {
+            return Err(Error::Invalid("IDEMPOTENCY_CONFLICT"));
+        }
+        if let Some(response) = &entry.outcome {
+            if let Some(value) = response.get("result") {
+                let mut outcome = json!({"state":"succeeded","result":value});
+                if let Some(op_id) = value.get("op_id") {
+                    outcome["op_id"] = op_id.clone();
+                }
+                return Ok(outcome);
+            }
+            return Ok(json!({"state":"failed","error":response["error"]}));
+        }
+        Ok(json!({"state":"unknown"}))
     }
 
     fn finish_intent(
@@ -1133,6 +1497,51 @@ impl Dispatcher {
             }
             return None;
         }
+        if authorization.is_ok()
+            && matches!(
+                method.as_str(),
+                "tickets.issue" | "tickets.revoke" | "rejoin.import"
+            )
+        {
+            let wall = context.wall;
+            let worker = if method == "rejoin.import" {
+                authorized(context.node)
+                    .and_then(|state| self.rejoin.import(params, state, principal, wall))
+                    .map(|publish| tokio::task::spawn_blocking(move || (None, publish())))
+            } else {
+                let network = context.node.trust.network;
+                admin_artifacts::issuance(params, method == "tickets.revoke", network).and_then(
+                    |(reference, claims)| {
+                        let mut authority = self
+                            .authority
+                            .take()
+                            .ok_or(Error::Invalid("SIGNER_UNAVAILABLE"))?;
+                        Ok(tokio::task::spawn_blocking(move || {
+                            let result = authority.sign(reference, claims, wall);
+                            (Some(authority), result)
+                        }))
+                    },
+                )
+            };
+            match worker {
+                Ok(worker) => {
+                    self.pending = Some(Pending::Artifact {
+                        worker,
+                        method,
+                        principal,
+                        attempt,
+                        reply,
+                        id,
+                        key,
+                    })
+                }
+                Err(error) => {
+                    let trail = self.trail(method, principal, attempt);
+                    self.finish_execution(trail, Err(error), reply, id, key, wall);
+                }
+            }
+            return None;
+        }
         let executed = authorization.and_then(|()| {
             if method == "config.reload" {
                 fields(&params, &["base_generation", "patch", "durable"])?;
@@ -1143,6 +1552,10 @@ impl Dispatcher {
                     context,
                 )?;
                 Ok(applied)
+            } else if connectivity_reload_method(&method) {
+                let reload = self.reload.as_mut().ok_or(INTERNAL)?;
+                let (generation, patch) = connectivity_patch(&method, params, reload)?;
+                reload.apply(generation, &patch, false, context)
             } else {
                 self.execute(&method, params, admin, context)
                     .map(reload::Apply::Complete)
@@ -1178,6 +1591,17 @@ impl Dispatcher {
         key: String,
         wall: u64,
     ) {
+        if matches!(
+            &executed,
+            Err(Error::Invalid(
+                "RESULT_UNKNOWN" | "REJOIN_PUBLISH_UNCERTAIN"
+            ))
+        ) {
+            let response = failure(id.clone(), executed.expect_err("uncertain operation"));
+            let journal = self.journal.take().expect("keyed request has journal");
+            self.persist_unknown(journal, trail, reply, id, response, wall);
+            return;
+        }
         let (response, retryable) = match executed {
             Ok(value) => (result(id.clone(), value), false),
             Err(err) => {
@@ -1185,13 +1609,13 @@ impl Dispatcher {
                 let retryable = matches!(
                     (trail.method.as_str(), &err),
                     ("connectivity.stun", Error::Invalid("STUN_RATE_LIMITED"))
-                        | ("config.reload", Error::Invalid("RELOAD_BUSY"))
-                        | (
-                            "management.submit_op",
-                            Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL")
-                        )
-                ) || (object_write_method(&trail.method)
-                    && matches!(&err, Error::Invalid("SERVICE_COMMIT_BUSY")));
+                        | ("rejoin.prepare", Error::Invalid("REJOIN_BUSY"))
+                ) || (reload_method(&trail.method)
+                    && matches!(&err, Error::Invalid("RELOAD_BUSY")))
+                    || (proposal_method(&trail.method)
+                        && matches!(&err, Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL")))
+                    || (object_write_method(&trail.method)
+                        && matches!(&err, Error::Invalid("SERVICE_COMMIT_BUSY")));
                 // Exposure 启动与租约声明共用已知拒绝映射：容量是终态资源拒绝，退役以及
                 // 授权范围与 plan 解析出的服务不一致都是冲突。
                 let err = if matches!(trail.method.as_str(), "exposure.lease" | "exposure.start") {
@@ -1238,6 +1662,17 @@ impl Dispatcher {
         let mut journal = self.journal.take().expect("写请求需要日志");
         let mut saved = response.clone();
         saved["id"] = Value::Null;
+        if let Some(value) = saved.get_mut("result").and_then(Value::as_object_mut) {
+            match trail.method.as_str() {
+                "tickets.issue" | "tickets.revoke" => {
+                    value.remove("ticket");
+                }
+                "rejoin.prepare" => {
+                    value.remove("request");
+                }
+                _ => {}
+            }
+        }
         let worker = tokio::task::spawn_blocking(move || {
             // 先持久审计终态；失败则不碰 journal intent，回读保持未知且 key 不被释放。
             // 未知与写失败只由 durable 记录、未终结 attempt 和 RPC 结果表达，不写日志。
@@ -1271,6 +1706,7 @@ impl Dispatcher {
                 worker.is_finished() && !context.node.service_pending()
             }
             Some(Pending::Reload { worker, .. }) => worker.is_finished(),
+            Some(Pending::Artifact { worker, .. }) => worker.is_finished(),
             Some(Pending::Service { .. }) => !context.node.service_pending(),
             Some(Pending::Outcome { worker, .. }) => worker.is_finished(),
             None => false,
@@ -1348,6 +1784,28 @@ impl Dispatcher {
                         }
                     }
                 }
+                None
+            }
+            Pending::Artifact {
+                worker,
+                method,
+                principal,
+                attempt,
+                reply,
+                id,
+                key,
+            } => {
+                let executed = match worker.await {
+                    Ok((authority, result)) => {
+                        if let Some(authority) = authority {
+                            self.authority = Some(authority);
+                        }
+                        result
+                    }
+                    Err(_) => Err(Error::Invalid("RESULT_UNKNOWN")),
+                };
+                let trail = self.trail(method, principal, attempt);
+                self.finish_execution(trail, executed, reply, id, key, context.wall);
                 None
             }
             Pending::Service {
@@ -1466,6 +1924,20 @@ impl Dispatcher {
                 let _ = worker.await;
                 self.reload.as_mut().expect("重载状态存在").unknown_write();
                 let trail = self.trail("config.reload".to_owned(), principal, attempt);
+                warn_observation(self.observe(trail, false).await);
+                let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
+            }
+            Some(Pending::Artifact {
+                worker,
+                method,
+                principal,
+                attempt,
+                reply,
+                id,
+                ..
+            }) => {
+                let _ = worker.await;
+                let trail = self.trail(method, principal, attempt);
                 warn_observation(self.observe(trail, false).await);
                 let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
             }
@@ -1712,6 +2184,7 @@ impl Dispatcher {
     }
 
     pub async fn tick(&mut self, node: &mut Node, wall: u64, now: u64) {
+        self.rejoin.expire();
         if let Some(reload) = &mut self.reload {
             reload.tick(node, now).await;
         }
@@ -1813,6 +2286,53 @@ impl Dispatcher {
                 )
             }
             "node.stop" => Err(BAD),
+            "node.bench_start" => {
+                let p: BenchStart = typed(params)?;
+                let peer = match p.target.parse::<std::net::IpAddr>() {
+                    Ok(address) if address.to_string() == p.target => {
+                        context.bridge.bench_resolve(node, address, now)?
+                    }
+                    Ok(_) => return Err(BAD),
+                    Err(_) => decode::<32>(&p.target).map_err(|_| BAD)?,
+                };
+                if peer == [0; 32] || peer == node.id() {
+                    return Err(BAD);
+                }
+                let started = node.bench_start(peer, p.channel.map(BenchChannel::name), now)?;
+                Ok(json!({"run_id":started["run_id"],"state":"started"}))
+            }
+            "node.bench_status" => {
+                let p: BenchStatus = typed(params)?;
+                let id = u32::from_be_bytes(p.run_id.0);
+                if id == 0 {
+                    return Err(BAD);
+                }
+                node.typed_bench_status(id)
+            }
+            "guest.resource" => {
+                Ok(json!({"resource_id":hex(&guest_resource(&params, node.trust.network)?)}))
+            }
+            "guest.bundle" => {
+                let p = guest_bundle(params)?;
+                let state = authorized(node)?;
+                let include_addresses = state.permits(
+                    principal_id(&admin.ok_or(DENIED)?.public),
+                    ALLOCATE_ADDRESSES,
+                    Scope::Network,
+                    wall,
+                );
+                Ok(
+                    json!({"bundle":node.guest_bundle_read(p.grant.0, usize::from(p.index), wall, now, include_addresses)?}),
+                )
+            }
+            "tickets.inspect" => admin_artifacts::inspect(params, node, wall),
+            "tickets.admit" => admin_artifacts::admit(params, node, wall, now),
+            "rejoin.prepare" => self.rejoin.prepare(
+                params,
+                node,
+                authorized(node)?,
+                principal_id(&admin.ok_or(DENIED)?.public).0,
+            ),
             "node.disconnect" => {
                 fields(&params, &["peer"])?;
                 let peer = key(&params, "peer")?;
@@ -1909,9 +2429,8 @@ impl Dispatcher {
                     "prepare_token":self.new_token(b"prepare", &Sha256::digest(&input), now, 0),
                     "expires_at":wall.saturating_add(TOKEN_MS/1000).to_string()}))
             }
-            "management.submit_op" => {
-                let Submit { op, prepare_token } = typed(params)?;
-                let op: Op = op.into();
+            "management.submit_op" | "members.add" | "members.remove" => {
+                let (op, prepare_token) = parse_submit(method, params)?;
                 let state = authorized(node)?;
                 let id = op.id()?;
                 if state.has_op(&id) {
@@ -2052,6 +2571,7 @@ impl Dispatcher {
             | "observability.paths"
             | "observability.neighbors"
             | "observability.topology"
+            | "observability.nodes"
             | "network.export" => self.list(method, params, admin.ok_or(DENIED)?, context),
             _ => Err(Error::Invalid("UNSUPPORTED")),
         }
@@ -2278,6 +2798,25 @@ impl Dispatcher {
                     .map(|(_, value)| value)
                     .collect(),
                 "observability.neighbors" => neighbor_values(node, wall, now),
+                "observability.nodes" => {
+                    let state = state.ok_or(UNAVAILABLE)?;
+                    let mut nodes = BTreeMap::new();
+                    nodes.insert(node.id(), json!({
+                        "node_id":hex(&node.id()), "network":view["network"], "epoch":view["epoch"],
+                        "head_seq":view["head_seq"], "head_id":view["head_id"], "digest":view["digest"],
+                        "ready":node.management_ready(), "business_materialized":node.managed_business_ready(),
+                        "source":"local"}));
+                    for member in state.configured_members() {
+                        if member.node != node.id() && state.member(&member.node, wall).is_some() {
+                            nodes.insert(member.node, json!({
+                                "node_id":hex(&member.node), "network":view["network"], "epoch":Value::Null,
+                                "head_seq":Value::Null, "head_id":Value::Null, "digest":Value::Null,
+                                "ready":Value::Null, "business_materialized":Value::Null,
+                                "source":"local_governance", "member":member_value(member)}));
+                        }
+                    }
+                    nodes.into_values().collect()
+                }
                 _ => topology_values(node, wall, now)?,
             }
         } else {
@@ -2628,23 +3167,20 @@ fn submit_object(method: &str, params: Value, context: &mut Context<'_>) -> Resu
     }
 }
 
-fn authorize(
-    method: &str,
-    params: &Value,
-    admin: Option<AdminAccess>,
-    node: &Node,
-    wall: u64,
-    recorded: bool,
-    running: Option<&runtime::Running<'_>>,
-) -> Result<()> {
-    let known = matches!(
+fn known_method(method: &str) -> bool {
+    matches!(
         method,
         "node.status"
             | "node.stop"
             | "node.disconnect"
+            | "node.bench_start"
+            | "node.bench_status"
             | "connectivity.status"
             | "connectivity.stun"
             | "connectivity.dht_secret_rotate"
+            | "connectivity.mapping_set"
+            | "connectivity.dht_set"
+            | "connectivity.seeds_replace"
             | "config.get"
             | "config.validate"
             | "config.reload"
@@ -2655,6 +3191,8 @@ fn authorize(
             | "management.submit_op"
             | "management.wait_commit"
             | "members.get"
+            | "members.add"
+            | "members.remove"
             | "acl.evaluate"
             | "management.commits"
             | "members.list"
@@ -2668,6 +3206,8 @@ fn authorize(
             | "observability.neighbors"
             | "observability.topology"
             | "observability.statistics"
+            | "observability.nodes"
+            | "requests.get"
             | "network.export"
             | "services.definition_put"
             | "services.instance_put"
@@ -2688,8 +3228,27 @@ fn authorize(
             | "proxy.stop"
             | "exposure.status"
             | "guest.status"
-    );
-    if !known {
+            | "guest.resource"
+            | "guest.bundle"
+            | "tickets.inspect"
+            | "tickets.admit"
+            | "tickets.issue"
+            | "tickets.revoke"
+            | "rejoin.prepare"
+            | "rejoin.import"
+    )
+}
+
+fn authorize(
+    method: &str,
+    params: &Value,
+    admin: Option<AdminAccess>,
+    node: &Node,
+    wall: u64,
+    recorded: bool,
+    running: Option<&runtime::Running<'_>>,
+) -> Result<()> {
+    if !known_method(method) {
         return Err(Error::Invalid("UNSUPPORTED"));
     }
     let Some(admin) = admin else {
@@ -2741,7 +3300,14 @@ fn authorize(
             Scope::Resource(node_resource(&key(params, "peer")?)),
         ),
         "connectivity.status" | "management.connectivity_policies" => network(MANAGE_PEERING),
-        "node.stop" | "connectivity.stun" | "connectivity.dht_secret_rotate" => {
+        "node.stop"
+        | "node.bench_start"
+        | "node.bench_status"
+        | "connectivity.stun"
+        | "connectivity.dht_secret_rotate"
+        | "connectivity.mapping_set"
+        | "connectivity.dht_set"
+        | "connectivity.seeds_replace" => {
             local()?;
             network(MANAGE_PEERING)
         }
@@ -2758,6 +3324,11 @@ fn authorize(
             !patch.contains_key("packet_acl") || network(MANAGE_ACL)
         }
         "members.get" | "members.list" => network(MANAGE_MEMBERS),
+        "tickets.inspect" | "tickets.issue" | "tickets.revoke" => network(MANAGE_MEMBERS),
+        "tickets.admit" | "rejoin.prepare" | "rejoin.import" => {
+            local()?;
+            network(MANAGE_MEMBERS)
+        }
         "acl.evaluate" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
         "acl.rules" => network(MANAGE_ACL),
         "ipam.pools" => network(MANAGE_IP_POOLS),
@@ -2782,29 +3353,41 @@ fn authorize(
                 false
             }
         }
-        "management.prepare_op" | "management.submit_op" => {
+        "management.prepare_op" | "management.submit_op" | "members.add" | "members.remove" => {
+            if matches!(method, "members.add" | "members.remove") && !network(MANAGE_MEMBERS) {
+                return Err(DENIED);
+            }
             let op = if method == "management.prepare_op" {
                 typed::<PrepareOp>(params.clone())?.into_unsigned()
             } else {
-                let submit: Submit = typed(params.clone())?;
-                submit.op.into()
+                parse_submit(method, params.clone())?.0
             };
             if op.author_public != admin.public {
                 return Err(DENIED);
             }
-            if method == "management.submit_op" && (recorded || state.has_op(&op.id()?)) {
+            if proposal_method(method) && (recorded || state.has_op(&op.id()?)) {
                 state
                     .recheck_recorded_proposal_authority(&op, wall)
                     .map_err(|_| DENIED)?;
             } else {
                 state
                     .check_unsigned_authorization(&op, wall)
-                    .map_err(|err| {
-                        if matches!(err, Error::Invalid("MANAGEMENT_MISSING_DEPS")) {
-                            err
-                        } else {
-                            DENIED
+                    .map_err(|err| match err {
+                        Error::Invalid("MANAGEMENT_MISSING_DEPS") => err,
+                        Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER")
+                            if method == "members.remove" =>
+                        {
+                            Error::Invalid("NOT_FOUND")
                         }
+                        Error::Invalid("MANAGEMENT_MEMBER_REMOVED")
+                            if method == "members.remove" =>
+                        {
+                            Error::Invalid("CONFLICT")
+                        }
+                        Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM") if method == "members.add" => {
+                            BAD
+                        }
+                        _ => DENIED,
                     })?;
             }
             true
@@ -2844,10 +3427,36 @@ fn authorize(
         "audit.list" => network(DELEGATE_ADMIN),
         // 本机单类提交事件订阅：首帧与每帧发放都按当前全网 `DELEGATE_ADMIN` 鉴权。
         "events.subscribe" => network(DELEGATE_ADMIN),
+        // The query performs the looked-up method's authorization before reading its outcome.
+        "requests.get" => true,
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
         "guest.grant_status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
         // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
         "guest.status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
+        "guest.resource" => permits(
+            MANAGE_ACL,
+            Scope::Resource(guest_resource(params, state.network())?),
+        ),
+        "guest.bundle" => {
+            let p = guest_bundle(params.clone())?;
+            let descriptor =
+                node.guest_bundle_descriptor(p.grant.0)
+                    .map_err(|error| match error {
+                        Error::Invalid("GRANT_UNKNOWN" | "NOT_GUEST_GRANT") => DENIED,
+                        other => other,
+                    })?;
+            if !descriptor
+                .capabilities
+                .iter()
+                .all(|cap| permits(MANAGE_ACL, Scope::Resource(cap.resource)))
+            {
+                return Err(DENIED);
+            }
+            if usize::from(p.index) >= descriptor.capabilities.len() {
+                return Err(BAD);
+            }
+            true
+        }
         "services.candidates" => {
             let p: CandidateParams = typed(params.clone())?;
             permits(PUBLISH_SERVICES, Scope::Resource(p.service.0))
@@ -2914,7 +3523,8 @@ fn authorize(
         | "observability.paths"
         | "observability.neighbors"
         | "observability.topology"
-        | "observability.statistics" => network(DELEGATE_ADMIN),
+        | "observability.statistics"
+        | "observability.nodes" => network(DELEGATE_ADMIN),
         _ => false,
     };
     if permitted { Ok(()) } else { Err(DENIED) }

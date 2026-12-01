@@ -1,4 +1,4 @@
-//! Bounded durable service fact store (`m6.state`); not an authorization verdict.
+//! Bounded durable service fact store (`service.state`); not an authorization verdict.
 //!
 //! The store persists already accepted public signed objects plus restore hints
 //! (observed expiry / historical parent). Typed service handling must still restore members,
@@ -28,7 +28,9 @@ const ROW: usize = 2 + RECORD_MAX + TICKET_LEN + 1;
 const SLOT: usize = 8 + 2 + 1 + CAPACITY * ROW + 32;
 const LENGTH: usize = PREFIX + 2 * SLOT;
 const MAX_AUTHORITIES: usize = 4;
-const DOMAIN: &[u8] = b"mesh-m6-state-store-v1\0";
+const MAGIC: [u8; 4] = *b"BSF1";
+const DOMAIN: &[u8] = b"mesh-service-fact-store-v1\0";
+
 const FLAG_ROW_EXPIRED: u8 = 1;
 const FLAG_ROW_HISTORICAL: u8 = 2;
 const FLAG_SLOT_UNAVAILABLE: u8 = 1;
@@ -275,7 +277,7 @@ impl Store {
             return Err(Error::Invalid("UNSAFE_SERVICE_STATE"));
         }
         let mut prefix = [0; PREFIX];
-        prefix[..4].copy_from_slice(b"M6F1");
+        prefix[..4].copy_from_slice(&MAGIC);
         prefix[4..36].copy_from_slice(&network);
         prefix[36..].copy_from_slice(&owner);
         if initialize {
@@ -296,6 +298,9 @@ impl Store {
         let mut bytes = vec![0; LENGTH];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut bytes)?;
+        if bytes[..4] != MAGIC {
+            return Err(Error::Invalid("SERVICE_STATE_FORMAT_INCOMPATIBLE"));
+        }
         if bytes[..PREFIX] != prefix {
             return Err(Error::Invalid("SERVICE_STATE_CONTEXT"));
         }
@@ -503,7 +508,7 @@ mod tests {
             Self(path)
         }
         fn path(&self) -> std::path::PathBuf {
-            self.0.join("m6.state")
+            self.0.join("service.state")
         }
     }
     impl Drop for Temp {
@@ -705,6 +710,22 @@ mod tests {
             Store::open(&link, NET, OWNER, vec![root.public()], false).is_err(),
             "O_NOFOLLOW must reject a symlinked state file"
         );
+    }
+
+    #[test]
+    fn an_unrecognized_store_format_is_not_reinitialized() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        drop(open(&temp, &root, true).unwrap());
+        let mut bytes = std::fs::read(temp.path()).unwrap();
+        assert_eq!(&bytes[..4], b"BSF1");
+        bytes[..4].copy_from_slice(b"BAD!");
+        std::fs::write(temp.path(), &bytes).unwrap();
+        assert!(matches!(
+            open(&temp, &root, false),
+            Err(Error::Invalid("SERVICE_STATE_FORMAT_INCOMPATIBLE"))
+        ));
+        assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
     }
 
     #[test]

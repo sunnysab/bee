@@ -36,6 +36,7 @@ enum MappingGateway {
 struct Dht {
     secret_file: std::path::PathBuf,
     seeds_file: Option<std::path::PathBuf>,
+    seed_ids: Option<Vec<crate::NodeId>>,
     bootstrap: Vec<std::net::SocketAddrV4>,
     bootstrap_names: Vec<String>,
     options: crate::connectivity::discovery::DhtOptions,
@@ -170,6 +171,7 @@ impl Config {
                         "mode",
                         "secret_file",
                         "seeds_file",
+                        "seed_ids",
                         "bootstrap",
                         "announce",
                         // Accepted for compatibility with existing member configs. Publishing is
@@ -207,6 +209,22 @@ impl Config {
                     }
                     seeds_file = Some(path);
                 }
+                let seed_ids = dht
+                    .get("seed_ids")
+                    .map(|ids| {
+                        let ids: Vec<crate::management_rpc::Hex<32>> =
+                            serde_json::from_value(ids.clone()).map_err(|_| bad())?;
+                        let ids: Vec<_> = ids.into_iter().map(|id| id.0).collect();
+                        if seeds_file.is_none()
+                            || !(1..=4).contains(&ids.len())
+                            || ids.contains(&[0; 32])
+                            || ids.windows(2).any(|pair| pair[0] >= pair[1])
+                        {
+                            return Err(bad());
+                        }
+                        Ok(ids)
+                    })
+                    .transpose()?;
                 use crate::connectivity::discovery::DhtOptions;
                 let read_only = dht
                     .get("read_only")
@@ -272,6 +290,9 @@ impl Config {
                 for entry in bootstrap {
                     let entry = entry.as_str().ok_or_else(bad)?;
                     if let Ok(address) = entry.parse::<std::net::SocketAddrV4>() {
+                        if !bee_core::transport::is_unicast_target(address.into()) {
+                            return Err(bad());
+                        }
                         literals.push(address);
                     } else {
                         let (host, port) = entry.rsplit_once(':').ok_or_else(bad)?;
@@ -293,6 +314,7 @@ impl Config {
                 config.dht = Some(Dht {
                     secret_file,
                     seeds_file,
+                    seed_ids,
                     bootstrap: literals,
                     bootstrap_names: names,
                     options,
@@ -309,6 +331,7 @@ impl Config {
         node: &Node,
         dht_changed: bool,
         stun_changed: bool,
+        clock: (u64, u64),
     ) -> Result<()> {
         if stun_changed {
             for &(socket, server) in &self.stun {
@@ -316,11 +339,18 @@ impl Config {
             }
         }
         #[cfg(feature = "connectivity-dht")]
-        if dht_changed && let Some(path) = self.dht.as_ref().and_then(|dht| dht.seeds_file.as_ref())
+        if dht_changed
+            && let Some(dht) = self.dht.as_ref()
+            && let Some(path) = dht.seeds_file.as_ref()
         {
-            crate::connectivity::DiscoverySeeds::load(path, node.trust.network, node.id())?;
+            let mut seeds =
+                crate::connectivity::DiscoverySeeds::load(path, node.trust.network, node.id())?;
+            if let Some(ids) = &dht.seed_ids {
+                seeds.select(ids)?;
+                node.preflight_discovery_seeds(&seeds, clock.0, clock.1)?;
+            }
         }
-        let _ = dht_changed;
+        let _ = (dht_changed, clock);
         Ok(())
     }
 
@@ -390,6 +420,7 @@ impl Config {
             let Dht {
                 secret_file,
                 seeds_file,
+                seed_ids,
                 bootstrap,
                 bootstrap_names,
                 options,
@@ -412,7 +443,10 @@ impl Config {
             match seeds_file {
                 // 声明了 `seeds_file`：钉子只来自文件，加载失败直接向上返回，不回退到全部成员。
                 Some(path) => {
-                    let seeds = DiscoverySeeds::load(&path, node.trust.network, node.id())?;
+                    let mut seeds = DiscoverySeeds::load(&path, node.trust.network, node.id())?;
+                    if let Some(ids) = seed_ids {
+                        seeds.select(&ids)?;
+                    }
                     let wall = crate::service::runtime::wall()?;
                     node.enable_discovery_with_seeds(seeds, config, &runtime, wall, now)?;
                 }

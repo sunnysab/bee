@@ -72,6 +72,27 @@ impl Session {
         self.complete_with(bundle, wall, target, |_, _| Ok(()))
     }
 
+    pub(crate) fn complete_after(
+        self,
+        bundle: &[u8],
+        wall: u64,
+        target: &Path,
+        (seq, id): (u64, [u8; 32]),
+    ) -> Result<(Published, (u64, [u8; 32]))> {
+        let verified = self.verify(bundle, wall)?;
+        let head = verified.state.head();
+        if head.0 < seq
+            || (head.0 == seq && head.1 != id)
+            || verified
+                .state
+                .commit_id(seq)
+                .is_some_and(|known| known != id)
+        {
+            return Err(Error::Invalid("STALE_VERSION"));
+        }
+        Ok((verified.publish(target, |_, _| Ok(()))?, head))
+    }
+
     pub(super) fn complete_with(
         self,
         bundle: &[u8],
@@ -79,7 +100,17 @@ impl Session {
         target: &Path,
         mut checkpoint: impl FnMut(&str, &Path) -> Result<()>,
     ) -> Result<Published> {
-        let verified = self.verify(bundle, wall)?;
+        self.verify(bundle, wall)?.publish(target, &mut checkpoint)
+    }
+}
+
+impl super::Verified {
+    fn publish(
+        self,
+        target: &Path,
+        mut checkpoint: impl FnMut(&str, &Path) -> Result<()>,
+    ) -> Result<Published> {
+        let verified = self;
         let leaf = target
             .as_os_str()
             .as_bytes()
@@ -122,7 +153,7 @@ impl Session {
         authorization.remember(verified.ticket.clone(), true, true, false)?;
 
         let mut management = management::Config {
-            state_file: target.join("m8.state"),
+            state_file: target.join("management.state"),
             governance_public: verified.context.governance_public,
             epoch: verified.context.epoch,
             realm: verified.context.realm,
@@ -132,7 +163,7 @@ impl Session {
         management::initialize_rejoin(&management, network, owner, verified.state.clone())?;
         checkpoint("binding", &target)?;
         management::mode::save(
-            &target.join("member.sequence.m8-mode"),
+            &target.join("member.sequence.management-mode"),
             &management,
             network,
             owner,

@@ -1,4 +1,4 @@
-//! M8A1 address claims and the bounded, pure IPAM view.
+//! BAC1 address claims and the bounded, pure IPAM view.
 //!
 //! What this is: the canonical Node-signed claim, its signature and authority checks, a
 //! pure observation/conflict/renumbering machine scoped to exactly one
@@ -33,7 +33,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const CLAIM_LEN: usize = 272;
 /// Bytes covered by the signature (everything before the signature).
 const CLAIM_BODY: usize = CLAIM_LEN - 64;
-const CLAIM_MAGIC: [u8; 4] = *b"M8A1";
+const CLAIM_MAGIC: [u8; 4] = *b"BAC1";
 /// The claim schema stays 1; the Guest change only reinterprets `authority_proof`.
 const SCHEMA: u16 = 1;
 /// Local image format; its schema includes the signed-Grant bound of a Guest floor.
@@ -88,7 +88,7 @@ pub struct ClaimFields {
     pub authority_proof: OpId,
 }
 
-/// One canonical `M8A1` address claim. Valid bytes and a valid signature are not authority.
+/// One canonical `BAC1` address claim. Valid bytes and a valid signature are not authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Claim {
     pub network: NetworkId,
@@ -1371,7 +1371,7 @@ impl State {
         Ok(claim)
     }
 
-    /// Local image (M8I2): complete signed claims, phases, observation deadlines and the
+    /// Local image (BPI2): complete signed claims, phases, observation deadlines and the
     /// proof-scoped safety floors with their signed-Grant bound. Private keys and
     /// unverified Guest leases are never encoded, so a restored Guest row is not usable
     /// until its lease is verified again, while its bounded floor can still be reclaimed

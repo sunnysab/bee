@@ -15,6 +15,8 @@ use std::{
 };
 const MAX_POLICIES: usize = 64;
 const MAX_TICKETS: usize = 32;
+const BUNDLE_FORMAT: &str = "bee-guest-bundle-v1";
+
 fn bad() -> Error {
     Error::Invalid("BAD_GUEST_BUNDLE")
 }
@@ -93,7 +95,7 @@ impl Proof {
                 "guest_addresses",
             ],
         )?;
-        if text(value, "format")? != "m6-guest-bundle-v1"
+        if text(value, "format")? != BUNDLE_FORMAT
             || decode::<32>(text(value, "network")?)? != network
         {
             return Err(bad());
@@ -229,17 +231,62 @@ impl Node {
         self.guest_capability(grant, index, wall, now)?;
         // Before the immutable plane borrow: a managed Member persists its own ACTIVE pair here.
         let addresses = self.guest_address_pair(grant, index, wall, now)?;
+        self.export_guest_bundle(grant, index, addresses)
+    }
+
+    pub(in crate::service) fn guest_bundle_descriptor(&self, grant: [u8; 32]) -> Result<Grant> {
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+        self.service_store_healthy()?;
+        if plane.guests.unavailable() || plane.policy.unavailable() {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        plane
+            .guests
+            .grant_record(grant)
+            .map(|(_, descriptor)| descriptor)
+    }
+
+    pub(in crate::service) fn guest_bundle_read(
+        &self,
+        grant: [u8; 32],
+        index: usize,
+        wall: u64,
+        now: u64,
+        include_addresses: bool,
+    ) -> Result<Value> {
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+        self.service_store_healthy()?;
+        self.check_member_lease(self.id(), now, false)?;
+        if plane.guests.unavailable() || plane.policy.unavailable() {
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+        }
+        let members = &self.enrollment.as_ref().ok_or_else(bad)?.members;
+        plane
+            .guests
+            .capability_read(grant, index, members, &plane.policy, wall, now)?;
+        let addresses = if include_addresses {
+            self.published_guest_address_pair(grant, index, wall)?
+        } else {
+            None
+        };
+        self.export_guest_bundle(grant, index, addresses)
+    }
+
+    fn export_guest_bundle(
+        &self,
+        grant: [u8; 32],
+        index: usize,
+        addresses: Option<(Ipv4Addr, Ipv6Addr)>,
+    ) -> Result<Value> {
         let plane = self.service_plane.as_ref().ok_or_else(bad)?;
         let members = &self.enrollment.as_ref().ok_or_else(bad)?.members;
-        let record = plane
-            .guests
-            .snapshot()
-            .into_iter()
-            .find(|r| r.record.id().is_ok_and(|id| id == grant))
-            .ok_or_else(bad)?
-            .record;
-        let descriptor = Grant::decode_body(&record.body, self.trust.network)?;
-        let snapshots = plane.policy.snapshot();
+        let (record, descriptor) = plane.guests.grant_record(grant)?;
         let mut selected = BTreeMap::new();
         let mut pending = vec![
             descriptor.guest_epoch,
@@ -252,10 +299,7 @@ impl Node {
             if selected.len() >= MAX_POLICIES {
                 return Err(Error::Invalid("GUEST_PROOF_RESOURCE_LIMIT"));
             }
-            let row = snapshots
-                .iter()
-                .find(|r| r.record.id().is_ok_and(|v| v == id))
-                .ok_or_else(bad)?;
+            let row = plane.policy.proof_row(&id).ok_or_else(bad)?;
             pending.extend(Event::decode_body(&row.record.body)?.parents);
             selected.insert(id, row);
         }
@@ -278,7 +322,7 @@ impl Node {
             })
             .collect::<Result<Vec<_>>>()?;
         let rows=selected.values().map(|r|Ok(json!({"record":hex(&r.record.encode()?),"ticket":hex(&r.ticket.encode()?),"expired":r.expired,"historical":r.historical}))).collect::<Result<Vec<Value>>>()?;
-        let mut bundle = json!({"format":"m6-guest-bundle-v1","network":hex(&self.trust.network),"grant":hex(&record.encode()?),"cap_index":index,"tickets":tickets,"policies":rows});
+        let mut bundle = json!({"format":BUNDLE_FORMAT,"network":hex(&self.trust.network),"grant":hex(&record.encode()?),"cap_index":index,"tickets":tickets,"policies":rows});
         if let Some((ipv4, ipv6)) = addresses {
             // Selection only: the signed closure above stays the single eligibility source.
             bundle["guest_addresses"] = json!({"ipv4":ipv4.to_string(),"ipv6":ipv6.to_string()});

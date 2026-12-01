@@ -1464,7 +1464,7 @@ fn session_ready_wire_versions_are_exact_and_resignable() -> Result<()> {
     Ok(())
 }
 
-/// N7: the exact `SessionReady` version gate, driven over real UDP between two permitted peers.
+/// The exact `SessionReady` version gate, exercised over UDP between two permitted peers.
 ///
 /// Three frames, each encoded by the same real sender: one legal v1 and two whose own version byte
 /// was set to two and re-signed by the same fixture identity. Every frame keeps its own message id
@@ -1632,7 +1632,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     Ok(())
 }
 
-/// N6: one permitted peer restarts from its own durable files, and the DATA frame it had already
+/// One permitted peer restarts from its durable files, and the DATA frame it had already
 /// delivered is refused by the fresh label table before being delivered again over a new Path.
 ///
 /// The first peer is never stopped: it is not dropped, rebound, faulted, reset, and it is not

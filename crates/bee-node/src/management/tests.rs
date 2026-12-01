@@ -1488,7 +1488,7 @@ fn managed_binding_requires_the_original_member_state_pair() {
     let snapshots: Vec<_> = [
         sequence.clone(),
         authorization.clone(),
-        lab.dir.join("0.m8-mode"),
+        lab.dir.join("0.management-mode"),
         state_file,
         lab.dir.join("pair.state.ipam"),
     ]
@@ -1571,7 +1571,7 @@ fn restoring_a_binding_never_creates_a_missing_file() {
     let lab = managed_lab(1);
     let state_file = lab.dir.join("binding-state");
     std::fs::write(&state_file, b"test-owned canonical path").unwrap();
-    let binding = lab.dir.join("missing.m8-mode");
+    let binding = lab.dir.join("missing.management-mode");
     let mut config = Config {
         state_file,
         governance_public: [1; 32],

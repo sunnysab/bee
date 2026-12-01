@@ -1,4 +1,4 @@
-//! B1 UDP lifecycle negatives: a replayed old tuple and a timed-out challenge.
+//! UDP rebinding refusals: a replayed old tuple and a timed-out challenge.
 //!
 //! Both scenarios drive real loopback UDP through the production `Node` entry points. "Source
 //! change" here always means a socket the test itself owns was moved or replayed from; no NAT

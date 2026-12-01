@@ -257,6 +257,10 @@ impl Journal {
         Arc::clone(&self.contents.records)
     }
 
+    pub fn healthy(&self) -> bool {
+        !self.poisoned
+    }
+
     pub fn get(&self, key: &str, wall: u64) -> Option<&Record> {
         Self::get_view(&self.contents.records, key, wall)
     }

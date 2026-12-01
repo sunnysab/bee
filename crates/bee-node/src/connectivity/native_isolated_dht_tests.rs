@@ -3282,7 +3282,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .is_some_and(|value| value.external == CHAIN_EXTERNAL_B);
             let generation = observed.as_ref().map_or(0, |value| value.generation);
             eprintln!(
-                "native_isolated_chain stage=mapping-changed switched={switched} \
+                "native_isolated_chain event=mapping-changed switched={switched} \
                  generation={generation} new_announces={announces_after}"
             );
             if walked.is_err() || !switched || announces_after == 0 {

@@ -22,7 +22,7 @@ impl Temp {
         Self(path)
     }
     fn path(&self) -> std::path::PathBuf {
-        self.0.join("m8.state")
+        self.0.join("management.state")
     }
 }
 impl Drop for Temp {

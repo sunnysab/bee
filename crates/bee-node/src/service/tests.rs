@@ -621,7 +621,7 @@ fn state_pairing_requires_explicit_initialization_without_reset() {
         .block_on(lab.nodes[0].shutdown_service())
         .unwrap();
     drop(lab.nodes[0].service_plane.take());
-    std::fs::remove_file(dir.join("m6.state")).unwrap();
+    std::fs::remove_file(dir.join("service.state")).unwrap();
     let enrollment = lab.nodes[0].enrollment.as_ref().unwrap();
     assert!(matches!(
         Plane::open(
@@ -684,10 +684,13 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
     let node = &mut lab.nodes[0];
 
     let snapshots = [
-        ("m6.state", std::fs::read(dir.join("m6.state")).unwrap()),
         (
-            "m6.sequence",
-            std::fs::read(dir.join("m6.sequence")).unwrap(),
+            "service.state",
+            std::fs::read(dir.join("service.state")).unwrap(),
+        ),
+        (
+            "service.sequence",
+            std::fs::read(dir.join("service.sequence")).unwrap(),
         ),
     ];
     assert_eq!(snapshots[1].1.len(), 164);
@@ -807,7 +810,7 @@ fn poisoned_service_state_preserves_member_traffic() {
         .as_mut()
         .unwrap()
         .store
-        .fail_writes_for_test(&dir.join("m6.state"))
+        .fail_writes_for_test(&dir.join("service.state"))
         .unwrap();
     assert!(
         crate::runtime::handle()
@@ -2188,7 +2191,7 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
     let network = lab.nodes[1].trust.network;
     let peer = "127.0.0.1:47823".parse().unwrap();
     let mut opaque = vec![0; 176];
-    opaque[..4].copy_from_slice(b"M6R1");
+    opaque[..4].copy_from_slice(b"BSO1");
     let admission = bee_wire::guest::Admission {
         grant: opaque,
         grant_id: [7; 32],
@@ -2593,7 +2596,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
         link.take_received(&mut env, &ctx, wall, now).unwrap(),
         Some(reply.clone())
     );
-    assert!(std::fs::read(&budget).unwrap().starts_with(b"M6B2"));
+    assert!(std::fs::read(&budget).unwrap().starts_with(b"BGB2"));
     assert!(
         std::fs::read(&budget).unwrap()[68..]
             .iter()

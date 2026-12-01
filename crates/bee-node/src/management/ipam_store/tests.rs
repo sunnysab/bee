@@ -17,7 +17,7 @@ impl Temp {
         Self(path)
     }
     fn path(&self) -> std::path::PathBuf {
-        self.0.join("m8.ipam")
+        self.0.join("management.ipam")
     }
 }
 impl Drop for Temp {

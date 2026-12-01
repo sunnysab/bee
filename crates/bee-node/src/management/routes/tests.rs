@@ -43,15 +43,15 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
         .unwrap()
         .parse()
         .unwrap();
-    let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "m8test0").unwrap();
-    let mut routes = Routes::new(pid, inode, "m8test0").unwrap();
+    let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "route_test0").unwrap();
+    let mut routes = Routes::new(pid, inode, "route_test0").unwrap();
     let inspect = || {
         in_owned_namespace(pid, inode, move || {
             let mut values = Vec::new();
             for args in [
-                vec!["-j", "address", "show", "dev", "m8test0"],
-                vec!["-j", "-4", "route", "show", "dev", "m8test0"],
-                vec!["-j", "-6", "route", "show", "dev", "m8test0"],
+                vec!["-j", "address", "show", "dev", "route_test0"],
+                vec!["-j", "-4", "route", "show", "dev", "route_test0"],
+                vec!["-j", "-6", "route", "show", "dev", "route_test0"],
             ] {
                 let output = Command::new("timeout")
                     .arg("5s")
@@ -141,7 +141,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
         .unwrap();
     assert_eq!(routes.version(), Some(2));
     assert!(
-        Routes::new(pid, inode + 1, "m8test0")
+        Routes::new(pid, inode + 1, "route_test0")
             .unwrap()
             .apply(&desired(1, &[], &[]))
             .is_err()
@@ -268,7 +268,7 @@ fn delta_withdraws_stale_entries_and_never_repeats_shared_ones() {
 
 #[test]
 fn an_unchanged_materialized_view_never_spawns_an_ip_command() {
-    let mut routes = Routes::new(0, 0, "m8test0").unwrap();
+    let mut routes = Routes::new(0, 0, "route_test0").unwrap();
     let view = desired(7, &["10.20.0.1"], &["10.20.0.2"]);
     routes.addresses = view.addresses.clone();
     routes.routes = view.routes.clone();
@@ -336,15 +336,15 @@ fn actual_owned_partial_route_withdrawal_keeps_the_other() {
         .unwrap()
         .parse()
         .unwrap();
-    let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "m8test0").unwrap();
-    let mut routes = Routes::new(pid, inode, "m8test0").unwrap();
+    let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "route_test0").unwrap();
+    let mut routes = Routes::new(pid, inode, "route_test0").unwrap();
     let inspect = || {
         in_owned_namespace(pid, inode, move || {
             let mut values = Vec::new();
             for args in [
-                vec!["-j", "address", "show", "dev", "m8test0"],
-                vec!["-j", "-4", "route", "show", "dev", "m8test0"],
-                vec!["-j", "-6", "route", "show", "dev", "m8test0"],
+                vec!["-j", "address", "show", "dev", "route_test0"],
+                vec!["-j", "-4", "route", "show", "dev", "route_test0"],
+                vec!["-j", "-6", "route", "show", "dev", "route_test0"],
             ] {
                 let output = Command::new("timeout")
                     .arg("5s")

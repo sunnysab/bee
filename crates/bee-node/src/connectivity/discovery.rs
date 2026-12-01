@@ -2802,18 +2802,12 @@ fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Node {
-    /// Applies operator-selected protected tickets, then uses the ordinary discovery entry point.
-    /// `DiscoverySeeds::load` must have run outside polling; this call reads no seed file.
-    /// All tickets are preflighted before admission. A durable admission failure can retain earlier
-    /// valid admissions, but never starts a worker or creates an endpoint, Session or Path.
-    pub fn enable_discovery_with_seeds(
-        &mut self,
-        seeds: DiscoverySeeds,
-        mut config: Config,
-        runtime: &tokio::runtime::Handle,
+    pub(crate) fn preflight_discovery_seeds(
+        &self,
+        seeds: &DiscoverySeeds,
         wall: u64,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<(bee_core::membership::Members, Vec<NodeId>)> {
         if seeds.network != self.trust.network || seeds.owner != self.id() {
             return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
         }
@@ -2837,20 +2831,35 @@ impl Node {
             staged.get(&id, wall, now)?;
             ids.push(id);
         }
-        config.seeds = ids;
-        // Managed permission must come from the current enforcing view, never diagnostics.
         if self.management_plane.is_some() || self.management_view.is_some() {
             let view = self.authorized_config()?;
             let at = self
                 .management_view
                 .as_ref()
                 .map_or(wall, |view| view.wall_at(Some(now)).max(wall));
-            for id in std::iter::once(self.id()).chain(config.seeds.iter().copied()) {
+            for id in std::iter::once(self.id()).chain(ids.iter().copied()) {
                 if view.member(&id, at).is_none() {
                     return Err(Error::Invalid("NOT_AUTHORIZED"));
                 }
             }
         }
+        Ok((staged, ids))
+    }
+
+    /// Applies operator-selected protected tickets, then uses the ordinary discovery entry point.
+    /// `DiscoverySeeds::load` must have run outside polling; this call reads no seed file.
+    /// All tickets are preflighted before admission. A durable admission failure can retain earlier
+    /// valid admissions, but never starts a worker or creates an endpoint, Session or Path.
+    pub fn enable_discovery_with_seeds(
+        &mut self,
+        seeds: DiscoverySeeds,
+        mut config: Config,
+        runtime: &tokio::runtime::Handle,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let (staged, ids) = self.preflight_discovery_seeds(&seeds, wall, now)?;
+        config.seeds = ids;
         self.reap_discovery();
         let (_, config, _) = self.validate_discovery_start(config, &staged.trust(wall, now))?;
         for ticket in seeds.tickets.iter().cloned() {

@@ -226,6 +226,18 @@ impl State {
         self.entries.get(id).map(|entry| entry.deadline)
     }
 
+    /// A specific persisted policy row, excluding Allows suppressed by overflow denies.
+    pub fn proof_row(&self, id: &Id) -> Option<&Snapshot> {
+        if let Some(entry) = self.entries.get(id)
+            && (entry.event.effect != Effect::Allow
+                || !self.denied_keys.contains_key(&entry.event.key))
+        {
+            return Some(&entry.fact);
+        }
+        self.denied_keys
+            .values()
+            .find_map(|(row_id, entry)| (row_id == id).then_some(&entry.fact))
+    }
     pub fn snapshot(&self) -> Vec<Snapshot> {
         if self.denied_keys.is_empty() {
             return self
@@ -519,6 +531,15 @@ impl State {
     /// Evaluates one exact key only; caller combines the specific/group keys as frozen in ADR §3a.
     pub fn decision(&mut self, key: Key, members: &Members, wall: u64, now: u64) -> Decision {
         self.tick(wall, now);
+        self.decision_at(key, members, self.wall, self.clock)
+    }
+
+    fn decision_at(&self, key: Key, members: &Members, wall: u64, now: u64) -> Decision {
+        let wall = wall.max(self.wall);
+        let now = now.max(self.clock);
+        let expired = |entry: &Entry| {
+            entry.fact.expired || now >= entry.deadline || wall >= entry.fact.record.claims.expires
+        };
         if self.unavailable {
             return Decision::Unavailable;
         }
@@ -573,7 +594,18 @@ impl State {
     }
     /// ACL-only specific/group lookup. An Allow is not a Grant, member role or Path permission.
     pub fn authorize(&mut self, key: Key, members: &Members, wall: u64, now: u64) -> Decision {
-        let specific = self.decision(key, members, wall, now);
+        self.tick(wall, now);
+        self.authorize_at(key, members, self.wall, self.clock)
+    }
+
+    pub(super) fn authorize_at(
+        &self,
+        key: Key,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Decision {
+        let specific = self.decision_at(key, members, wall, now);
         let group_kind = match key.subject_kind {
             1 => 3,
             2 => 4,

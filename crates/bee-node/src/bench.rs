@@ -348,7 +348,13 @@ impl Node {
 
     pub(crate) fn bench_status(&self, id: u32) -> Result<Value> {
         self.bench
-            .status(id)
+            .status(id, false)
+            .ok_or(Error::Invalid("BENCH_RUN_NOT_FOUND"))
+    }
+
+    pub(crate) fn typed_bench_status(&self, id: u32) -> Result<Value> {
+        self.bench
+            .status(id, true)
             .ok_or(Error::Invalid("BENCH_RUN_NOT_FOUND"))
     }
 
@@ -776,13 +782,18 @@ impl State {
         Some(channel)
     }
 
-    pub(crate) fn status(&self, id: u32) -> Option<Value> {
+    pub(crate) fn status(&self, id: u32, typed: bool) -> Option<Value> {
         let run = self.run.as_ref().filter(|run| run.id == id)?;
         let channels: Vec<Value> = run.channels.iter().map(|channel| {
             let mut value = json!({"path":hex(&channel.path.path),"transport":channel.transport,
                 "next_hop":hex(&channel.path.next_hop),
                 "route":if channel.path.next_hop == run.peer { "direct" } else { "relay" },
-                "status":if channel.phase == Phase::Done && channel.error.is_none() { "ok" } else { "failed" }});
+                "status":match channel.phase {
+                    Phase::Done if channel.error.is_none() => "ok",
+                    Phase::Done => "failed",
+                    _ if typed => "running",
+                    _ => "failed",
+                }});
             if let Some(error) = channel.error { value["error"] = json!(error); }
             if channel.phase == Phase::Done && let Some(completed) = channel.completed {
                 value["completed"] = json!(completed.code());
@@ -814,6 +825,18 @@ impl State {
             }
             value
         }).collect();
+        if typed {
+            let state = if run.current != run.channels.len() {
+                "running"
+            } else if run.channels.iter().all(|channel| channel.error.is_some()) {
+                "failed"
+            } else {
+                "completed"
+            };
+            return Some(
+                json!({"run_id":format!("{:08x}",run.id),"state":state,"measurements":channels}),
+            );
+        }
         Some(
             json!({"event":"bench_status","run_id":format!("{:08x}",run.id),"peer":hex(&run.peer),"done":run.current == run.channels.len(),"channels":channels}),
         )

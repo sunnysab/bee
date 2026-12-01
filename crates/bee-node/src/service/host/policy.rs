@@ -571,7 +571,7 @@ mod tests {
             "/etc/bee/member.toml",
             1000,
             1000,
-            "m6host0",
+            "host_test0",
             &["10.64.0.0/16", "fd00::/8"],
         )
     }
@@ -601,7 +601,7 @@ mod tests {
         let config = Config::parse(&standard()).expect("a complete document parses");
         assert_eq!(config.member_config, PathBuf::from("/etc/bee/member.toml"));
         assert_eq!((config.runtime_uid, config.runtime_gid), (1000, 1000));
-        assert_eq!(config.tun_name, "m6host0");
+        assert_eq!(config.tun_name, "host_test0");
         assert_eq!(config.allowed_prefixes.len(), 2);
         let v4 = "10.64.7.9".parse().unwrap();
         assert!(config.allowed_prefixes[0].contains(v4));

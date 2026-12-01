@@ -198,7 +198,14 @@ impl State {
             .ok_or(Error::Invalid("GUEST_LOCAL_CONSENT_REQUIRED"))
     }
 
-    fn member_base(&self, id: Id, e: &Entry, g: &Grant, m: &Members) -> Result<()> {
+    fn member_base(
+        &self,
+        id: Id,
+        e: &Entry,
+        g: &Grant,
+        m: &Members,
+        (wall, now): (u64, u64),
+    ) -> Result<()> {
         if self.unavailable {
             return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
         }
@@ -372,6 +379,36 @@ impl State {
         now: u64,
     ) -> Result<Capability> {
         self.tick(wall, now);
+        let (wall, now) = (self.wall, self.clock);
+        self.capability_at(id, index, m, (wall, now), |key| {
+            p.authorize(key, m, wall, now)
+        })
+    }
+
+    /// Evaluates the same capability against supplied clocks without advancing either store.
+    pub fn capability_read(
+        &self,
+        id: Id,
+        index: usize,
+        m: &Members,
+        p: &Policy,
+        wall: u64,
+        now: u64,
+    ) -> Result<Capability> {
+        let clocks = (wall.max(self.wall), now.max(self.clock));
+        self.capability_at(id, index, m, clocks, |key| {
+            p.authorize_at(key, m, clocks.0, clocks.1)
+        })
+    }
+
+    fn capability_at(
+        &self,
+        id: Id,
+        index: usize,
+        m: &Members,
+        clocks: (u64, u64),
+        mut authorize: impl FnMut(Key) -> Decision,
+    ) -> Result<Capability> {
         let (e, g) = self.grant(id)?;
         self.member_base(id, e, &g, m, clocks)?;
         let epoch = authorize(Key::guest_epoch());
@@ -386,8 +423,10 @@ impl State {
         {
             let other = Grant::decode_body(&entry.fact.record.body, self.network)?;
             if other.guest_id == g.guest_id
-                && self.member_base(*other_id, entry, &other, m).is_ok()
-                && self.epoch(&other, m, p).is_ok()
+                && self
+                    .member_base(*other_id, entry, &other, m, clocks)
+                    .is_ok()
+                && epoch == Decision::Allow(other.guest_epoch)
             {
                 live += 1;
             }
@@ -399,10 +438,7 @@ impl State {
             .capabilities
             .get(index)
             .ok_or(Error::Invalid("BAD_CAP_INDEX"))?;
-        if !m
-            .get(&cap.member, self.wall, self.clock)
-            .is_ok_and(|c| c.data)
-        {
+        if !m.get(&cap.member, clocks.0, clocks.1).is_ok_and(|c| c.data) {
             return Err(Error::Invalid("GUEST_CAP_MEMBER_NOT_DATA"));
         }
         let key = Key {

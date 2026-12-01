@@ -794,12 +794,12 @@ mod cleanup_tests {
     fn guest_config_is_strict_toml_but_bundle_keeps_its_shape() {
         let bytes = br#"
 network = "abc"
-capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "m6-guest-bundle-v1", tickets = ["one"] } }]
+capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "bee-guest-bundle-v1", tickets = ["one"] } }]
 "#;
         let config = parse_config(bytes).unwrap();
         assert_eq!(
             config["capabilities"][0]["bundle"]["format"],
-            "m6-guest-bundle-v1"
+            "bee-guest-bundle-v1"
         );
         assert_eq!(config["capabilities"][0]["bundle"]["tickets"][0], "one");
         for bytes in [

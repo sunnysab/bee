@@ -249,7 +249,7 @@ impl Node {
         let network = config.ticket.claims.network;
         config.ticket.verify(network, &config.authorities, wall)?;
         let mut binding = config.sequence_file.as_os_str().to_os_string();
-        binding.push(".m8-mode");
+        binding.push(".management-mode");
         let management_binding = PathBuf::from(binding);
         let managed = crate::management::mode::load(&management_binding, network, identity.id())?;
         // A management binding and any restore entry read only an existing journal, so a missing
@@ -1374,7 +1374,7 @@ mod tests {
             .unwrap();
         drop(file);
         crate::management::mode::save(
-            &temp.0.join("sequence.m8-mode"),
+            &temp.0.join("sequence.management-mode"),
             &crate::management::Config {
                 state_file: state_file.clone(),
                 governance_public: root.public(),

@@ -95,6 +95,10 @@ impl Session {
         &self.encoded_request
     }
 
+    pub(crate) fn expired(&self) -> bool {
+        self.started.elapsed() >= SESSION_LIMIT
+    }
+
     pub(crate) fn verify(self, bytes: &[u8], wall: u64) -> Result<Verified> {
         let received = Instant::now();
         if received.duration_since(self.started) >= SESSION_LIMIT {

@@ -117,6 +117,27 @@ impl Store {
         allow_create: bool,
         require_new: bool,
     ) -> Result<Self> {
+        Self::open_bound(path, network, owner, allow_create, require_new, b"MSF1")
+    }
+
+    /// A separate purpose-bound revision ledger for one locally provisioned signing role.
+    pub(crate) fn open_authority(
+        path: &Path,
+        network: NetworkId,
+        signer: NodeId,
+        allow_create: bool,
+    ) -> Result<Self> {
+        Self::open_bound(path, network, signer, allow_create, false, b"TAF1")
+    }
+
+    fn open_bound(
+        path: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        allow_create: bool,
+        require_new: bool,
+        magic: &[u8; 4],
+    ) -> Result<Self> {
         if network == [0; 32] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_AUTHORIZATION_CONTEXT"));
         }
@@ -162,7 +183,7 @@ impl Store {
             return Err(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"));
         }
         let mut prefix = [0; PREFIX];
-        prefix[..4].copy_from_slice(b"MSF1");
+        prefix[..4].copy_from_slice(magic);
         prefix[4..36].copy_from_slice(&network);
         prefix[36..].copy_from_slice(&owner);
         if created {

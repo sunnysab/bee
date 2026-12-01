@@ -98,7 +98,7 @@ impl State {
     /// Checkpoints do not expire and are not an online authorization heartbeat.
     pub fn signed_checkpoint(&self, root: &Identity) -> Result<Vec<u8>> {
         ensure(!self.unavailable && root.public() == self.root)?;
-        let mut out = b"M8K1".to_vec();
+        let mut out = b"BCP1".to_vec();
         out.extend(1u16.to_be_bytes());
         out.extend(self.network);
         out.extend(self.epoch.to_be_bytes());
@@ -109,7 +109,7 @@ impl State {
         Ok(out)
     }
     pub fn verify_checkpoint(&self, bytes: &[u8]) -> Result<(u64, CommitId, [u8; 32])> {
-        ensure(bytes.len() == 182 && &bytes[..4] == b"M8K1")?;
+        ensure(bytes.len() == 182 && &bytes[..4] == b"BCP1")?;
         verify_signature(&self.root, CHECKPOINT_DOMAIN, bytes)?;
         let mut r = Reader(&bytes[4..118]);
         ensure(r.array::<2>()? == 1u16.to_be_bytes())?;
@@ -123,7 +123,7 @@ impl State {
     pub fn compact(&mut self, root: &Identity) -> Result<Vec<u8>> {
         ensure(!self.unavailable && root.public() == self.root)?;
         let data = self.material_data()?;
-        let mut out = b"M8S1".to_vec();
+        let mut out = b"BSN1".to_vec();
         out.extend(1u16.to_be_bytes());
         out.extend(self.network);
         out.extend(self.epoch.to_be_bytes());
@@ -153,7 +153,7 @@ impl State {
         root: [u8; 32],
         epoch: u64,
     ) -> Result<Self> {
-        ensure((154..=MAX_SNAPSHOT).contains(&bytes.len()) && &bytes[..4] == b"M8S1")?;
+        ensure((154..=MAX_SNAPSHOT).contains(&bytes.len()) && &bytes[..4] == b"BSN1")?;
         verify_signature(&root, SNAPSHOT_DOMAIN, bytes)?;
         let mut r = Reader(&bytes[4..bytes.len() - 64]);
         ensure(r.array::<2>()? == 1u16.to_be_bytes())?;
@@ -300,7 +300,7 @@ impl State {
 
     /// Local image has no authority of its own: positive facts come from signed records.
     pub fn encode_store(&self) -> Result<Vec<u8>> {
-        let mut out = b"M8L1".to_vec();
+        let mut out = b"BGL1".to_vec();
         out.extend(self.network);
         out.extend(self.root);
         out.extend(self.epoch.to_be_bytes());
@@ -340,7 +340,7 @@ impl State {
     ) -> Result<Self> {
         ensure(bytes.len() <= MAX_IMAGE)?;
         let mut r = Reader(bytes);
-        ensure(r.take(4)? == b"M8L1")?;
+        ensure(r.take(4)? == b"BGL1")?;
         ensure(r.array::<32>()? == network && r.array::<32>()? == root && r.u64()? == epoch)?;
         let checkpoint = r.blob(MAX_SNAPSHOT)?;
         let mut state = if checkpoint.is_empty() {

@@ -1097,6 +1097,37 @@ impl Node {
             .guest_addresses(lease.proof(), lease.node(), principal, &plane.state, wall)
             .map(Some)
     }
+
+    /// Reads only the published, currently ACTIVE address pair for this exact capability.
+    pub(crate) fn published_guest_address_pair(
+        &self,
+        grant: [u8; 32],
+        index: usize,
+        wall: u64,
+    ) -> Result<Option<(std::net::Ipv4Addr, std::net::Ipv6Addr)>> {
+        let plane = self
+            .management_plane
+            .as_ref()
+            .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+        if plane.busy || plane.disabled || plane.owner != self.id() {
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+        }
+        let proof = ipam::guest_proof(self.trust.network, grant, index)?;
+        let principal = bee_core::management::principal_id(&self.identity.public());
+        let Some(lease) = plane.guest_leases.iter().find(|lease| {
+            lease.proof() == proof && lease.allocator() == principal && lease.expires() > wall
+        }) else {
+            return Ok(None);
+        };
+        match plane
+            .addresses
+            .guest_addresses(proof, lease.node(), principal, &plane.state, wall)
+        {
+            Ok(addresses) => Ok(Some(addresses)),
+            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     pub fn bind_guest_address_context(
         &mut self,
         context: &mut bee_core::service::channel::VerifiedGuestContext,

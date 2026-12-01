@@ -789,7 +789,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     assert_eq!(&fs::read(f.dir.join("old/member.sequence"))?[..4], b"MSQ2");
     let s0 = old_fingerprint(&f.dir.join("old"));
     let root_metadata = fs::symlink_metadata(f.dir.join("root.state"))?;
-    let old_management = &s0[Path::new("m8.state")];
+    let old_management = &s0[Path::new("management.state")];
     assert_ne!(
         (root_metadata.dev(), root_metadata.ino()),
         (old_management.device, old_management.inode),
@@ -816,7 +816,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     job.check()?;
     let current = f.state();
     let mut store = management::store::Store::open(
-        &f.dir.join("old/m8.state"),
+        &f.dir.join("old/management.state"),
         f.context.network,
         f.context.old_node,
         f.context.governance_public,
@@ -1124,7 +1124,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
                 }
             }
             if case == Case::MissingIpam {
-                absent(&old.join("m8.state.ipam"))?;
+                absent(&old.join("management.state.ipam"))?;
             }
             None
         }
@@ -1211,7 +1211,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
         root_issued
     );
     if case == Case::MissingIpam {
-        absent(&old.join("m8.state.ipam"))?;
+        absent(&old.join("management.state.ipam"))?;
     }
     let result = json!({"case": case, "head": issued.head, "new_node": new_id,
         "experiment_executed": true, "old_verdict": case.verdict()});

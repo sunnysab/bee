@@ -26,6 +26,10 @@ const TOMBS: usize = ACCOUNTS + CAPACITY * ROW;
 const SLOT: usize = TOMBS + TOMBSTONES * TOMBSTONE + HASH;
 const LENGTH: usize = PREFIX + 2 * SLOT;
 const CHUNK: u64 = 65_536;
+const MAGIC: [u8; 4] = *b"BGB2";
+const V1_MAGIC: [u8; 4] = *b"BGB1";
+const MIGRATION_SUFFIX: &str = ".migration";
+
 const DOMAIN: &[u8] = b"mesh-guest-budget-v2\0";
 const V1_DOMAIN: &[u8] = b"mesh-guest-budget-v1\0";
 const V1_SLOT: usize = V1_HEADER + CAPACITY * ROW + HASH;
@@ -198,7 +202,7 @@ fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
 }
 
 /// v1 has no tombstones; it is read only to seed a complete v2 file.
-fn decode_v1(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<Key, Account>)> {
+fn decode_v1(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
     let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
     if bytes.len() != V1_SLOT
         || checksum(V1_DOMAIN, prefix, &bytes[..V1_SLOT - HASH]) != bytes[V1_SLOT - HASH..]
@@ -214,7 +218,34 @@ fn decode_v1(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<Key, 
     if bytes[end..V1_SLOT - HASH].iter().any(|byte| *byte != 0) {
         return Err(corrupt());
     }
-    Ok((generation, parse_accounts(bytes, V1_HEADER, count)?))
+    Ok((
+        generation,
+        parse_accounts(bytes, V1_HEADER, count)?,
+        BTreeSet::new(),
+    ))
+}
+
+fn decode_pair(
+    bytes: &[u8],
+    slot_len: usize,
+    prefix: &[u8; PREFIX],
+    decode: fn(&[u8; PREFIX], &[u8]) -> Result<Slot>,
+) -> Result<(Slot, Slot)> {
+    if bytes[..4] != prefix[..4] {
+        return Err(Error::Invalid("GUEST_BUDGET_FORMAT_INCOMPATIBLE"));
+    }
+    if bytes[..PREFIX] != *prefix {
+        return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
+    }
+    let first = decode(prefix, &bytes[PREFIX..PREFIX + slot_len]);
+    let second = decode(prefix, &bytes[PREFIX + slot_len..]);
+    match (first, second) {
+        (Ok(first), Ok(second)) => Ok((first, second)),
+        // A single valid slot may be paired with the torn target of an interrupted
+        // reservation or reclamation. Never restore its credit or hide a tombstone.
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED")),
+        (Err(_), Err(_)) => Err(Error::Invalid("GUEST_BUDGET_CORRUPT")),
+    }
 }
 
 fn validate_succession(
@@ -275,7 +306,7 @@ impl Ledger {
     }
 
     /// The parent directory must already be trusted. Missing ledgers never reset implicitly.
-    /// A complete v1 pair is migrated through a locked temporary file and atomic rename.
+    /// A complete v1 pair upgrades only after both slots validate under the exclusive lock.
     pub(crate) fn open(
         path: &Path,
         network: [u8; 32],
@@ -304,7 +335,7 @@ impl Ledger {
         {
             return Err(Error::Invalid("UNSAFE_GUEST_BUDGET"));
         }
-        let prefix = encode_prefix(*b"M6B2", network, owner);
+        let prefix = encode_prefix(MAGIC, network, owner);
         file.try_lock()
             .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
         // Another opener may have held the old inode across the v1 rename. A lock on
@@ -333,87 +364,39 @@ impl Ledger {
             File::open(Self::parent(path))?.sync_all()?;
         }
         let length = ledger.file.metadata()?.len();
-        if length == V1_LENGTH as u64 {
-            let v1_prefix = encode_prefix(*b"M6B1", network, owner);
-            let mut bytes = vec![0; V1_LENGTH];
-            ledger.file.seek(SeekFrom::Start(0))?;
-            ledger.file.read_exact(&mut bytes)?;
-            if bytes[..PREFIX] != v1_prefix {
-                return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
-            }
-            let first = decode_v1(&v1_prefix, &bytes[PREFIX..PREFIX + V1_SLOT]);
-            let second = decode_v1(&v1_prefix, &bytes[PREFIX + V1_SLOT..]);
-            let (first, second) = match (first, second) {
-                (Ok(first), Ok(second)) => (first, second),
-                (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-                    return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
-                }
-                (Err(_), Err(_)) => return Err(Error::Invalid("GUEST_BUDGET_CORRUPT")),
-            };
-            let (active, generation, accounts) = if first.0 > second.0 {
-                (0, first.0, first.1.clone())
-            } else {
-                (1, second.0, second.1.clone())
-            };
-            let (older_generation, older_accounts) = if active == 0 {
-                (second.0, &second.1)
-            } else {
-                (first.0, &first.1)
-            };
-            let no_retired = BTreeSet::new();
-            validate_succession(
-                older_generation,
-                older_accounts,
-                &no_retired,
-                generation,
-                &accounts,
-                &no_retired,
-            )?;
-            let file = Self::migrate_v1(path, &prefix, &first, &second)?;
-            return Ok(Self {
-                file,
-                prefix,
-                generation,
-                active,
-                accounts,
-                retired: BTreeSet::new(),
-                health: Health::Healthy,
-                #[cfg(test)]
-                fault: None,
-            });
-        }
-        if length != LENGTH as u64 {
+        if length != V1_LENGTH as u64 && length != LENGTH as u64 {
             return Err(Error::Invalid("GUEST_BUDGET_CORRUPT"));
         }
-        let mut bytes = vec![0; LENGTH];
+        let mut bytes = vec![0; length as usize];
         ledger.file.seek(SeekFrom::Start(0))?;
         ledger.file.read_exact(&mut bytes)?;
-        if bytes[..PREFIX] != prefix {
-            return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
-        }
-        let first = decode(&prefix, &bytes[PREFIX..PREFIX + SLOT]);
-        let second = decode(&prefix, &bytes[PREFIX + SLOT..]);
-        let (first, second) = match (first, second) {
-            (Ok(first), Ok(second)) => (first, second),
-            // A single valid slot may be paired with the torn target of an interrupted
-            // reservation or reclamation. Resuming it could restore spent credit or
-            // hide a durable tombstone, so only a complete pair is unambiguous.
-            (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-                return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
-            }
-            (Err(_), Err(_)) => return Err(Error::Invalid("GUEST_BUDGET_CORRUPT")),
-        };
-        let (active, newer, older) = if first.0 > second.0 {
-            (0, first, second)
+        let (first, second) = if length == V1_LENGTH as u64 {
+            decode_pair(
+                &bytes,
+                V1_SLOT,
+                &encode_prefix(V1_MAGIC, network, owner),
+                decode_v1,
+            )?
         } else {
-            (1, second, first)
+            decode_pair(&bytes, SLOT, &prefix, decode)?
+        };
+        let active = usize::from(first.0 <= second.0);
+        let (newer, older) = if active == 0 {
+            (&first, &second)
+        } else {
+            (&second, &first)
         };
         validate_succession(older.0, &older.1, &older.2, newer.0, &newer.1, &newer.2)?;
-        ledger
-            .file
-            .sync_all()
-            .map_err(|_| Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))?;
-        File::open(Self::parent(path))?.sync_all()?;
+        if length == V1_LENGTH as u64 {
+            ledger.file = Self::rewrite(path, &prefix, &first, &second)?;
+        } else {
+            ledger
+                .file
+                .sync_all()
+                .map_err(|_| Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))?;
+            File::open(Self::parent(path))?.sync_all()?;
+        }
+        let newer = if active == 0 { first } else { second };
         ledger.generation = newer.0;
         ledger.active = active;
         ledger.accounts = newer.1;
@@ -421,17 +404,11 @@ impl Ledger {
         Ok(ledger)
     }
 
-    fn migrate_v1(
-        path: &Path,
-        prefix: &[u8; PREFIX],
-        first: &(u64, BTreeMap<Key, Account>),
-        second: &(u64, BTreeMap<Key, Account>),
-    ) -> Result<File> {
-        let none = BTreeSet::new();
-        let first = encode(prefix, first.0, &first.1, &none);
-        let second = encode(prefix, second.0, &second.1, &none);
+    fn rewrite(path: &Path, prefix: &[u8; PREFIX], first: &Slot, second: &Slot) -> Result<File> {
+        let first = encode(prefix, first.0, &first.1, &first.2);
+        let second = encode(prefix, second.0, &second.1, &second.2);
         let mut temporary = path.as_os_str().to_os_string();
-        temporary.push(".m6b2");
+        temporary.push(MIGRATION_SUFFIX);
         let temporary = PathBuf::from(temporary);
         match std::fs::remove_file(&temporary) {
             Ok(()) => {}
@@ -705,7 +682,7 @@ mod tests {
         second_generation: u64,
         second_accounts: &BTreeMap<Key, Account>,
     ) -> Vec<u8> {
-        let prefix = encode_prefix(*b"M6B1", NET, OWNER);
+        let prefix = encode_prefix(V1_MAGIC, NET, OWNER);
         let mut bytes = prefix.to_vec();
         bytes.extend(v1_slot(&prefix, first_generation, first_accounts));
         bytes.extend(v1_slot(&prefix, second_generation, second_accounts));
@@ -1036,7 +1013,8 @@ mod tests {
         assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
         assert!(ledger.retired.is_empty());
         assert_eq!(std::fs::metadata(temp.path()).unwrap().len(), LENGTH as u64);
-        assert!(!temp.0.join("budget.m6b2").exists());
+        assert!(!temp.0.join(format!("budget{MIGRATION_SUFFIX}")).exists());
+        assert!(std::fs::read(temp.path()).unwrap().starts_with(b"BGB2"));
         ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
         drop(ledger);
         let ledger = temp.open(false).unwrap();

@@ -1,5 +1,5 @@
-//! PERF-01 owned-lab fixture, never a production benchmark or a public-network gate.
-//! The D5 network matrix lives in its own ignored module and reuses this file's owner proof.
+//! Throughput fixture for an owned lab, not a production benchmark or a public-network gate.
+//! The connectivity matrix runs as ignored tests and reuses this module's namespace ownership check.
 #[cfg(feature = "connectivity-dht")]
 #[path = "network_tests.rs"]
 mod network;

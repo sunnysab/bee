@@ -1,4 +1,4 @@
-//! B1 rebinding races and pending-context isolation over real loopback UDP.
+//! Rebinding races and pending-context isolation over real loopback UDP.
 //!
 //! Every tuple change below is a *controlled source-port change of a socket the test itself
 //! owns*: no NAT device, port-allocation policy or external address is involved, so nothing here

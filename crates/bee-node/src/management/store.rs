@@ -1,5 +1,5 @@
-//! Bounded durable governance state (`m8.state`): two 8 MiB slots, one complete
-//! `M8L1` image each, committed as an inactive-slot transaction.
+//! Bounded durable governance state (`management.state`): two 8 MiB slots, one complete
+//! `BGL1` image each, committed as an inactive-slot transaction.
 //!
 //! The store never authorizes. It persists a state the core already validated and
 //! re-verifies both slots with [`State::decode_store`] on open, so a damaged or torn
@@ -167,7 +167,7 @@ impl Store {
             return Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"));
         }
         let mut prefix = [0; PREFIX];
-        prefix[..4].copy_from_slice(b"M8F1");
+        prefix[..4].copy_from_slice(b"BGF1");
         prefix[4..36].copy_from_slice(&network);
         prefix[36..68].copy_from_slice(&owner);
         prefix[68..100].copy_from_slice(&root);

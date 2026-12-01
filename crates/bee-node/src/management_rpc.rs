@@ -724,3 +724,43 @@ pub fn signing_input_base64(bytes: &[u8]) -> String {
     }
     output
 }
+
+/// Bounded RFC 4648 standard decoding with canonical padding and tail bits.
+pub(crate) fn decode_base64(text: &str, max: usize) -> Result<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.len() > max.div_ceil(3) * 4 || !bytes.len().is_multiple_of(4) {
+        return Err(BAD);
+    }
+    let digit = |byte| match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(BAD),
+    };
+    let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
+    let (groups, _) = bytes.as_chunks::<4>();
+    for (index, &[a, b, c, d]) in groups.iter().enumerate() {
+        let (a, b) = (digit(a)?, digit(b)?);
+        output.push((a << 2) | (b >> 4));
+        match (c, d) {
+            (b'=', b'=') if index + 1 == groups.len() && b & 15 == 0 => {}
+            (c, b'=') if index + 1 == groups.len() => {
+                let c = digit(c)?;
+                if c & 3 != 0 {
+                    return Err(BAD);
+                }
+                output.push((b << 4) | (c >> 2));
+            }
+            (c, d) => {
+                let (c, d) = (digit(c)?, digit(d)?);
+                output.extend_from_slice(&[(b << 4) | (c >> 2), (c << 6) | d]);
+            }
+        }
+    }
+    if output.len() > max {
+        return Err(BAD);
+    }
+    Ok(output)
+}

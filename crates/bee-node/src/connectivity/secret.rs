@@ -294,6 +294,17 @@ impl DiscoverySeeds {
             _lock: lock,
         })
     }
+
+    #[cfg(feature = "connectivity-dht")]
+    pub(crate) fn select(&mut self, ids: &[NodeId]) -> Result<()> {
+        self.tickets
+            .retain(|ticket| ids.binary_search(&node_id(&ticket.claims.subject)).is_ok());
+        if self.tickets.len() == ids.len() {
+            Ok(())
+        } else {
+            Err(Error::Invalid("DISCOVERY_SEED_NOT_PINNED"))
+        }
+    }
 }
 
 fn seeds_checksum(bytes: &[u8]) -> [u8; 32] {

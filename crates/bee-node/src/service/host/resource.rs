@@ -1,4 +1,4 @@
-//! Exact local TUN resource protection for the privileged `member-host` parent.
+//! Exact local TUN resource protection for the privileged host-mode parent.
 //!
 //! The parent keeps one device and no second descriptor: [`Resource::create`] subscribes to
 //! rtnetlink link notifications *before* the interface exists, creates one exclusive

@@ -53,7 +53,7 @@ fn read(path: &Path) -> Result<Option<Binding>> {
     Read::by_ref(&mut file)
         .take(MAX as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() < 40 || bytes.len() > MAX || &bytes[..4] != b"M8B2" {
+    if bytes.len() < 40 || bytes.len() > MAX || &bytes[..4] != b"BMB2" {
         return Err(bad());
     }
     let length = u32::from_be_bytes(bytes[4..8].try_into().expect("checked length")) as usize;
@@ -141,7 +141,7 @@ pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: Node
     if json.len() > MAX - 40 {
         return Err(bad());
     }
-    let mut bytes = b"M8B2".to_vec();
+    let mut bytes = b"BMB2".to_vec();
     bytes.extend((json.len() as u32).to_be_bytes());
     bytes.extend(json);
     bytes.extend(hash(&bytes));

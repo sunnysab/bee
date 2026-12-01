@@ -1016,7 +1016,7 @@ impl Node {
                     _ => self.port_mapping_stop(),
                 }
             }
-            // Always expose withdrawal, including D2 own frames, before the event early return.
+            // Withdraw the mapping from local announcements before returning on the event path.
             self.sync_mapping_publication(now);
             return;
         }

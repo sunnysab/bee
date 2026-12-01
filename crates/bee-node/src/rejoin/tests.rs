@@ -195,7 +195,7 @@ fn existing_context_published(context: &Context, target: &Path, owner: NodeId) -
         owner,
         authorities: context.authorities.clone(),
         management: management::Config {
-            state_file: target.join("m8.state"),
+            state_file: target.join("management.state"),
             governance_public: context.governance_public,
             epoch: context.epoch,
             realm: context.realm,
@@ -312,7 +312,7 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
     )
     .unwrap();
     management::mode::save(
-        &target.join("member.sequence.m8-mode"),
+        &target.join("member.sequence.management-mode"),
         &published.management,
         f.context.network,
         identity.id(),
@@ -386,14 +386,14 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
                 "identity",
                 "member.sequence",
                 "member.sequence.auth",
-                "member.sequence.m8-mode",
-                "m8.state",
-                "m8.state.ipam",
+                "member.sequence.management-mode",
+                "management.state",
+                "management.state.ipam",
                 "service",
                 "ticket",
             ][..],
         ),
-        ("service", &["m6.sequence", "m6.state"][..]),
+        ("service", &["service.sequence", "service.state"][..]),
     ] {
         let path = directory.join(relative);
         let metadata = std::fs::symlink_metadata(&path).unwrap();
@@ -574,7 +574,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     let frozen = old_fingerprint(&old_directory);
     let root_path = f.dir.join("root.state");
     let root_metadata = std::fs::symlink_metadata(&root_path).unwrap();
-    let old_management = &frozen[Path::new("m8.state")];
+    let old_management = &frozen[Path::new("management.state")];
     assert_ne!(
         (root_metadata.dev(), root_metadata.ino()),
         (old_management.device, old_management.inode)
@@ -880,11 +880,15 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
             );
             let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
             let (path, expected) = match defect {
-                "ipam" => (target.join("m8.state.ipam"), "IPAM_STATE_REQUIRED"),
-                "service_sequence" => {
-                    (target.join("service/m6.sequence"), "SERVICE_STATE_REQUIRED")
-                }
-                "service_state" => (target.join("service/m6.state"), "SERVICE_STATE_REQUIRED"),
+                "ipam" => (target.join("management.state.ipam"), "IPAM_STATE_REQUIRED"),
+                "service_sequence" => (
+                    target.join("service/service.sequence"),
+                    "SERVICE_STATE_REQUIRED",
+                ),
+                "service_state" => (
+                    target.join("service/service.state"),
+                    "SERVICE_STATE_REQUIRED",
+                ),
                 "authorization_owner" => (
                     target.join("member.sequence.auth"),
                     "AUTHORIZATION_STORE_CONTEXT",

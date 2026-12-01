@@ -1,5 +1,5 @@
-//! Bounded durable IPAM pool image (`m8.ipam`): two fixed 1 MiB slots, one complete
-//! `M8P1` image each, committed as an older-slot transaction.
+//! Bounded durable IPAM pool image (`management.ipam`): two fixed 1 MiB slots, one complete
+//! `BPF1` image each, committed as an older-slot transaction.
 //!
 //! This layer only guarantees byte integrity, file context binding and durability. It
 //! does not decode IPAM types: the caller decodes both slot images, verifies them against
@@ -47,7 +47,7 @@ pub(crate) struct Store {
 
 fn encode_prefix(context: &Context) -> [u8; PREFIX] {
     let mut prefix = [0; PREFIX];
-    prefix[..4].copy_from_slice(b"M8P1");
+    prefix[..4].copy_from_slice(b"BPF1");
     prefix[4..36].copy_from_slice(&context.network);
     prefix[36..68].copy_from_slice(&context.owner);
     prefix[68..100].copy_from_slice(&context.root);

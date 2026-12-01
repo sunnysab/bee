@@ -1,4 +1,4 @@
-//! D5 network matrix: ordinary-lab cases over real kernel namespaces.
+//! Connectivity matrix for the ordinary lab profile over real kernel namespaces.
 //!
 //! Every Node is a real `bind_member` Node bound inside an owned netns, the NAT hops are real
 //! kernel rules and the outside witness is a real Node. Nothing here is a public-network claim:
@@ -72,7 +72,7 @@ const DHT_WITNESS: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 2);
 /// On-link ULA of the IPv6 case; no namespace gets an IPv6 default route.
 const ULA_A: Ipv6Addr = Ipv6Addr::new(0xfd42, 0x77, 0, 0, 0, 0, 0, 1);
 const ULA_B: Ipv6Addr = Ipv6Addr::new(0xfd42, 0x77, 0, 0, 0, 0, 0, 3);
-/// Client-LAN address no host of this run binds: the only rendezvous of JOIN-03 never answers.
+/// Unbound client-LAN address so the only rendezvous never answers.
 const RENDEZVOUS: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 3);
 
 const PORT_A: u16 = 47881;
@@ -1108,7 +1108,7 @@ fn require_code(result: Result<()>, expected: &str, code: &'static str) -> Resul
     }
 }
 
-/// D5 UDP-blocked: a real kernel drop leaves only the already explicit TCP fallback.
+/// A real kernel UDP drop leaves only the explicitly configured TCP fallback.
 ///
 /// The drop is installed in the client namespace before any Node is asked to use UDP, and a local
 /// datagram proves it (refused with `EPERM`/`EACCES`, or sent and never received). The three
@@ -2507,7 +2507,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
     })
 }
 
-/// JOIN-03: a complete hard NAT with no reachable rendezvous must fail explicitly.
+/// A join behind hard NAT must fail explicitly if its only rendezvous is unreachable.
 ///
 /// A is the client behind this fixture's home NAT and never asks for a mapping, the one JOIN target
 /// is a real member on the carrier side (where the fixture has no inbound forward and no DNAT), and
@@ -2556,11 +2556,11 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
             // The seed ticket was really admitted, so a pass here is never "nothing to join".
             require(
                 nodes[0].member_count() == Some(2),
-                "NETWORK_JOIN03_SEED_NOT_ADMITTED",
+                "NETWORK_NO_RENDEZVOUS_SEED_NOT_ADMITTED",
             )?;
             require(
                 nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty(),
-                "NETWORK_JOIN03_ENABLE_CREATED_PEER",
+                "NETWORK_NO_RENDEZVOUS_ENABLE_CREATED_PEER",
             )?;
             // One completed cycle inside the existing discovery budget is all this case waits for.
             wait_batch(&mut nodes, 0, &mut now)
@@ -2611,7 +2611,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
             Value::Null
         } else {
             // The record itself names the missing fact; it never falls back to a pass.
-            json!("NETWORK_JOIN03_NOT_AN_EXPLICIT_FAILURE")
+            json!("NETWORK_NO_RENDEZVOUS_NOT_AN_EXPLICIT_FAILURE")
         };
         Ok(json!({
             "rendezvous": rendezvous.to_string(),
@@ -3225,7 +3225,7 @@ fn a_wait_only_moves_the_node_clock_forward() {
     assert!(second > first, "{second}");
 }
 
-/// D5 restart: an owner that disappears without a release leaves the next owner no mapping at all.
+/// Restarting after an owner disappears without releasing its lease starts with no local mapping.
 ///
 /// The restart is a real reload of the same private identity from disk and a rebind of the *same*
 /// local tuple; the dead owner is dropped instead of disabled, so no release is ever requested
@@ -3499,8 +3499,8 @@ fn owned_sigkill_child_holds_a_mapping_until_killed() -> Result<()> {
     })
 }
 
-/// D5 restart under a real `SIGKILL`: what the restarted owner holds is new, what the gateway
-/// answers is measured instead of assumed.
+/// After a real `SIGKILL`, the restarted owner has fresh state; the gateway's answer is
+/// measured instead of assumed.
 ///
 /// The child is this same test binary spawned with `--exact` into the role above, inside the
 /// harness's owned client namespace, and it is killed with `SIGKILL`, so none of its cleanup can

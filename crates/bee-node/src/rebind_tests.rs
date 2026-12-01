@@ -1,4 +1,4 @@
-//! B1 rebinding integration over real loopback UDP.
+//! Rebinding integration over real loopback UDP.
 //!
 //! This is a *controlled source-port change* of a socket the test itself owns, not an
 //! operator-observed NAT mapping: no NAT device, port-allocation policy or external address is
@@ -8,7 +8,7 @@ use bee_core::control::{Envelope, Payload};
 use bee_wire::{DataHeader, FrameKind, classify};
 use std::net::UdpSocket;
 
-const PAYLOAD: &[u8] = b"mesh B1 rebinding business frame";
+const PAYLOAD: &[u8] = b"mesh rebinding business frame";
 const AT: u64 = 1_000;
 
 fn drain(socket: &UdpSocket) -> usize {
@@ -329,7 +329,7 @@ fn rb01_source_port_migration() {
     );
     experiment::pump(&mut nodes, AT).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, next);
-    let reply = experiment::ipv4(b"mesh B1 reverse over the migrated tuple");
+    let reply = experiment::ipv4(b"mesh reply over the migrated tuple");
     nodes[2].send_ip(backward, &reply, 8, None, AT).unwrap();
     experiment::pump(&mut nodes, AT).unwrap();
     assert_eq!(nodes[0].receive_ip().unwrap().packet, reply);

@@ -1270,8 +1270,8 @@ pub fn control_admin(
     crate::runtime::handle().block_on(super::control::admin_client(socket, command, identity))
 }
 
-/// 恢复入口的只读前置检查：Service 目录与它必需的 `m6.sequence`、`m6.state` 必须已存在。
-/// 只判定必需文件缺失，不打开文件、不加锁、不建目录，也不证明整套状态的新鲜度。
+/// 恢复入口只检查服务目录、必需的 `service.sequence` 和 `service.state`。
+/// 不打开或重命名文件、不加锁、不建目录，也不证明整套状态的新鲜度。
 fn require_service_state(directory: &Path) -> Result<()> {
     super::check_state(&directory.join("service"), false)
 }
@@ -1285,7 +1285,7 @@ async fn serve(
     let cfg =
         member_config::Config::load(config_path, permit_path, signals.is_some(), host.is_some())?;
     let mut initialized = false;
-    // 一次性 member 与 member-daemon 都不建首次启动标记，`initialized` 只用来满足签名。
+    // 独立启动的 once 和 daemon 模式不建首次启动标记，`initialized` 只用来满足签名。
     serve_loaded(cfg, signals, host, &mut initialized).await
 }
 
@@ -1405,8 +1405,8 @@ async fn serve_config(
     let daemon = signals.is_some();
     let host_mode = host.is_some();
     let journal_enabled = cfg.admin_access.is_some();
-    // 常驻入口（member-daemon、含 native 的变体、降权后的宿主子进程）都把 stdout 当日志与
-    // 观测通道，只有控制 socket 决定业务与停止结果；一次性 member 仍把响应写出去当成交付条件。
+    // 常驻成员（daemon 模式及降权后的宿主子进程）把 stdout 当日志与观测通道，
+    // 由控制 socket 决定业务与停止结果；once 模式仍把响应写出作为交付条件。
     let log = move |value: Value| {
         if daemon {
             let _ = emit(value);
@@ -1435,6 +1435,7 @@ async fn serve_config(
         path_mode,
         aggregate,
         exposure_enabled,
+        authority,
         admin_audit,
         admin_audit_rotate_segments,
         admin_audit_dir,
@@ -1483,12 +1484,21 @@ async fn serve_config(
             .transpose()?,
         exposure_enabled,
         statistics_mode,
+        directory.clone(),
     )?;
     if journal_enabled {
         rpc.install_journal(super::request_journal::Journal::open(
             &directory,
             node.trust.network,
             node.id(),
+        )?);
+    }
+    if let Some((signer, initialize)) = authority {
+        rpc.install_authority(super::admin_artifacts::Authority::open(
+            &directory,
+            node.trust.network,
+            signer,
+            initialize,
         )?);
     }
     if admin_audit {
@@ -1630,7 +1640,7 @@ async fn serve_config(
         Some(address) => Some(super::guest::member::Member::open(
             &node,
             address,
-            &directory.join("service/m6.guest-budget"),
+            &directory.join("service").join(super::GUEST_BUDGET),
             initialize,
             pid,
             inode,
@@ -1713,6 +1723,7 @@ async fn serve_config(
             bridge.pump(&mut node, wall, now)?;
             rpc.tick(&mut node, wall, now).await;
             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
+                bridge: &bridge,
                 running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
                 *stop_reply = Some((reply, Some((id, journal, key))));
@@ -1778,6 +1789,7 @@ async fn serve_config(
                     };
                     if let Some(reply) = reply.take() {
                         let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
+                            bridge: &bridge,
                             running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
                         rpc.subscription(number, next, reply, &mut context);
                     }
@@ -1789,6 +1801,7 @@ async fn serve_config(
                         Err(response) => { let _ = reply.send(response); }
                         Ok(request) => {
                             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
+                                bridge: &bridge,
                                 running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, subscription, &mut context) {
                                 *stop_reply = Some((reply, Some((id, journal, key))));
@@ -2076,6 +2089,9 @@ async fn serve_config(
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "runtime_api_tests.rs"]
+mod api_tests;
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2463,7 +2479,6 @@ mod tests {
             "roots": [hex(&authority.public())],
             "state_dir": state,
             "bind": ["127.0.0.1:0"],
-            "scope": "native",
             "bootstraps": [],
             "business_pid": std::process::id(),
             "business_inode": 1,
@@ -2541,7 +2556,7 @@ mod tests {
                 run(&path),
                 Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
             ));
-            assert!(!state.join("member.sequence.m8-mode").exists());
+            assert!(!state.join("member.sequence.management-mode").exists());
             assert!(!state.join("service").exists());
             assert!(!state_file.exists());
             if existing {
@@ -2609,7 +2624,7 @@ mod tests {
         std::fs::create_dir(&governance).unwrap();
         write_protected(&state_file, b"test-owned canonical path");
         crate::management::mode::save(
-            &state.join("member.sequence.m8-mode"),
+            &state.join("member.sequence.management-mode"),
             &crate::management::Config {
                 state_file: state_file.clone(),
                 governance_public: authority.public(),
@@ -2722,11 +2737,11 @@ mod tests {
             Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
         ));
         assert!(!authorization.exists());
-        assert!(!state.join("member.sequence.m8-mode").exists());
+        assert!(!state.join("member.sequence.management-mode").exists());
         assert_eq!(std::fs::read(&sequence).unwrap(), pristine);
         assert!(!service.exists());
 
-        // 三到五、成员状态齐全，再分别缺 `service/` 目录、`m6.sequence` 与 `m6.state`。
+        // 成员状态齐全，分别测试缺少服务目录、序号日志或事实存储时的拒绝。
         // 先用 SDK 新建入口准备一套完整成员状态。
         drop(
             crate::Node::bind_member(
@@ -2768,8 +2783,8 @@ mod tests {
         assert_member_state_unchanged("缺 service 目录");
         std::fs::create_dir(&service).unwrap();
         std::fs::set_permissions(&service, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for present in ["m6.sequence", "m6.state"] {
-            for name in ["m6.sequence", "m6.state"] {
+        for present in ["service.sequence", "service.state"] {
+            for name in ["service.sequence", "service.state"] {
                 if name == present {
                     write_protected(&service.join(name), b"test-owned service file");
                 } else {
@@ -2869,7 +2884,6 @@ mod tests {
             "roots": [hex(&authority.public())],
             "state_dir": state,
             "bind": ["127.0.0.1:0"],
-            "scope": "loopback",
             "bootstraps": [],
             "business_pid": std::process::id(),
             "business_inode": 1,
@@ -2971,14 +2985,13 @@ mod tests {
             assert!(!dir.0.join("discovery.lock").exists());
         }
         let mut invalid = config;
-        invalid["scope"] = json!("isolated");
         invalid["bind"] = json!(["0.0.0.0:0"]);
         write_protected(
             &config_path,
             toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
         );
         let error = run_daemon(&config_path, None).unwrap_err().to_string();
-        // A wildcard bind is a shape refusal whatever the legacy label says.
+        // A wildcard is not a unicast bind, even without a loopback restriction.
         assert!(error.ends_with("BAD_BIND_ADDRESSES: $.bind[0]"), "{error}");
         assert!(!control_socket.exists());
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);

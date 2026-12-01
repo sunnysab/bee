@@ -85,7 +85,7 @@ impl Fixture {
 
     fn assert_no_binding(&self) {
         assert_eq!(
-            fs::symlink_metadata(self.directory.join("sequence.m8-mode"))
+            fs::symlink_metadata(self.directory.join("sequence.management-mode"))
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::NotFound
@@ -404,7 +404,7 @@ fn an_existing_legacy_managed_binding_restores_but_never_overrides_a_conflicting
     ));
     assert_eq!(fs::read(fixture.sequence()).unwrap(), before);
     assert_eq!(fs::read(fixture.authorization()).unwrap(), auth);
-    fs::remove_file(fixture.directory.join("sequence.m8-mode")).unwrap();
+    fs::remove_file(fixture.directory.join("sequence.management-mode")).unwrap();
     fixture.reject(None, "MEMBER_MODE_REQUIRED");
     fixture.reject(
         Some(LegacyMemberMode::Managed),

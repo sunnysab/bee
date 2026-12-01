@@ -21,7 +21,7 @@ const IP_LEN: usize = 20 + PAYLOAD_LEN;
 const HOP_AUTH_OVERHEAD: usize = 44;
 const DATA_FRAME_MAX: usize = IP_LEN + HOP_AUTH_OVERHEAD;
 const TTL: u8 = 8;
-const MARKER: [u8; 8] = *b"M7BASE01";
+const MARKER: [u8; 8] = *b"BEEBASE1";
 const FILLER: u8 = 0x5a;
 
 /// Run the fixed 1 s warmup / 2 s measurement / bounded drain baseline.

@@ -1,4 +1,5 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
+mod admin_artifacts;
 mod audit;
 pub mod bridge;
 mod connectivity;
@@ -42,7 +43,7 @@ use bee_core::{
 };
 use std::{
     collections::VecDeque,
-    fs::{self, DirBuilder},
+    fs::{self, DirBuilder, File},
     ops::Range,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -57,14 +58,12 @@ pub(crate) const MEMORY_BOUND: usize = 32 * 1024 * 1024;
 const QUEUE: usize = 64;
 const EXPIRY_LOOKAHEAD_MS: u64 = 250;
 
-/// Shared read-only check of the Service state: directory safety plus the required file pair.
-///
-/// It opens nothing, takes no lock and creates nothing, so `Plane::open` can run it immediately
-/// before its own opens and a member restore can run it while only the member journal and floor
-/// are open. `initialize` mode only judges an already existing directory; creating it and
-/// rejecting a half-existing pair stay with `Plane::open`. A restore reports a missing directory
-/// or a missing member of the pair as `SERVICE_STATE_REQUIRED`; any other I/O error is propagated
-/// unchanged. Missing required files only, not full-set atomicity or freshness.
+const SERVICE_SEQUENCE: &str = "service.sequence";
+const SERVICE_STATE: &str = "service.state";
+const GUEST_BUDGET: &str = "guest.budget";
+
+/// Read-only startup check: a restore must find both required files. It creates
+/// nothing and does not prove freshness or validate content.
 pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -87,14 +86,9 @@ pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
     {
         return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));
     }
-    if initialize {
-        return Ok(());
-    }
-    let existing = (
-        path.join("m6.sequence").try_exists()?,
-        path.join("m6.state").try_exists()?,
-    );
-    if existing != (true, true) {
+    if !initialize
+        && !(path.join(SERVICE_SEQUENCE).try_exists()? && path.join(SERVICE_STATE).try_exists()?)
+    {
         return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
     }
     Ok(())
@@ -108,15 +102,15 @@ pub(crate) fn initialize_rejoin(
     authorities: &[[u8; 32]],
 ) -> Result<()> {
     DirBuilder::new().mode(0o700).create(directory)?;
-    let _journal = Journal::open(&directory.join("m6.sequence"), network, owner)?;
+    let _journal = Journal::open(&directory.join(SERVICE_SEQUENCE), network, owner)?;
     let _store = store::Store::open(
-        &directory.join("m6.state"),
+        &directory.join(SERVICE_STATE),
         network,
         owner,
         authorities.to_vec(),
         true,
     )?;
-    std::fs::File::open(directory)?.sync_all()?;
+    File::open(directory)?.sync_all()?;
     Ok(())
 }
 /// Read-only management limit over the legacy service plane; never serialized into the service store.
@@ -224,13 +218,11 @@ impl Plane {
         if initialize && !path.exists() {
             DirBuilder::new().mode(0o700).create(path)?;
         }
-        // 目录安全与恢复时的必需文件对由同一只读判定承担；恢复路径随后不再重复
-        // `symlink_metadata`/属主/权限检查。
         check_state(path, initialize)?;
-        let seq = path.join("m6.sequence");
-        let state = path.join("m6.state");
+        let seq = path.join(SERVICE_SEQUENCE);
+        let state = path.join(SERVICE_STATE);
         // 创建模式在这里拒绝已存在的任一半，避免用旧的成对状态重新初始化。
-        if initialize && (seq.try_exists()?, state.try_exists()?) != (false, false) {
+        if initialize && (seq.try_exists()? || state.try_exists()?) {
             return Err(Error::Invalid("SERVICE_STATE_PAIR_MISMATCH"));
         }
         // 恢复只打开既有文件：即使它在共用检查之后消失，也绝不补建一个空日志。

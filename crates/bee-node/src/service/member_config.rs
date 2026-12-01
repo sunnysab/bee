@@ -687,6 +687,7 @@ pub(super) struct Config {
     pub control_socket: Option<PathBuf>,
     pub admin_socket: Option<PathBuf>,
     pub admin_access: Option<super::control::AdminAccess>,
+    pub authority: Option<(Identity, bool)>,
     /// 本机 keyed 管理写的审计日志开关；启动时读取，不从热重载更新。
     pub admin_audit: bool,
     /// 审计日志总段数（含活动段）；启动时读取，不从热重载更新。
@@ -746,6 +747,7 @@ impl Config {
             "admin_socket",
             "admin_public_key",
             "admin_local_operator",
+            "admin_authority",
             "admin_audit",
             "admin_audit_rotate_segments",
             "admin_audit_dir",
@@ -887,6 +889,25 @@ impl Config {
             .into_iter()
             .map(|field| field.decode::<32>())
             .collect::<Result<Vec<_>>>()?;
+        let authority = cfg
+            .optional("admin_authority")
+            .map(|field| {
+                field.keys(&["signer_file", "initialize"])?;
+                if admin_public.is_none() {
+                    return Err(field.invalid());
+                }
+                let signer = identity::load(&field.child("signer_file").file_path()?)?;
+                if !roots.contains(&signer.public()) {
+                    return Err(field.error("AUTHORITY_SIGNER_NOT_TRUSTED"));
+                }
+                let initialize = field
+                    .optional("initialize")
+                    .map(|value| value.flag())
+                    .transpose()?
+                    .unwrap_or(false);
+                Ok((signer, initialize))
+            })
+            .transpose()?;
         let bind_fields = cfg.child("bind").array(1..=MAX_BIND_ADDRESSES)?;
         let mut binds = Vec::with_capacity(bind_fields.len());
         for field in &bind_fields {
@@ -896,9 +917,8 @@ impl Config {
             }
             binds.push(address);
         }
-        // The legacy `scope` field is a backward-compatible label only. It never turns HopAuth
-        // off and never selects a transport: `"loopback"` still has to describe a loopback bind,
-        // and any other spelling is accepted and ignored.
+        // The legacy `scope` label never selects a transport or changes authentication.
+        // `loopback` restricts bootstrap endpoints and binds made without a native permit.
         let loopback_only = match cfg.optional("scope") {
             None => false,
             Some(field) => matches!(
@@ -931,7 +951,7 @@ impl Config {
         }
         let sequence_file = directory.join("member.sequence");
         let stored = crate::management::mode::load(
-            &directory.join("member.sequence.m8-mode"),
+            &directory.join("member.sequence.management-mode"),
             network,
             local,
         )?;
@@ -1061,6 +1081,7 @@ impl Config {
             source: (path.to_path_buf(), bytes),
             admin_socket,
             admin_access,
+            authority,
             admin_audit,
             admin_audit_rotate_segments,
             admin_audit_dir,
@@ -1198,9 +1219,12 @@ mod tests {
     #[test]
     fn toml_rejects_json_duplicate_conflicts_and_nonfinite_values() {
         for (bytes, expected) in [
-            (&br#"{"scope":"loopback"}"#[..], "BAD_MEMBER_CONFIG_TOML"),
             (
-                &b"scope = 'loopback'\nscope = 'native'\n"[..],
+                &br#"{"state_dir":"/var/lib/bee"}"#[..],
+                "BAD_MEMBER_CONFIG_TOML",
+            ),
+            (
+                &b"state_dir = '/var/lib/bee'\nstate_dir = '/var/lib/bee-alt'\n"[..],
                 "DUPLICATE_MEMBER_CONFIG_KEY",
             ),
             (
