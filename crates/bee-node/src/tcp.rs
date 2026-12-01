@@ -18,12 +18,19 @@ pub(crate) enum Carrier {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignalRole {
+    Initiator,
+    Responder,
+}
+
 /// Validation belongs to this stream, not to the UDP address used as its logical seat.
 pub(crate) struct Edge {
     pub(crate) peer: NodeId,
     pub(crate) carrier: Carrier,
     pub(crate) until: u64,
     pub(crate) ready: bool,
+    pub(crate) initial_signal_role: Option<SignalRole>,
 }
 impl Edge {
     pub(crate) fn new(peer: NodeId, carrier: Carrier) -> Self {
@@ -32,6 +39,7 @@ impl Edge {
             carrier,
             until: 0,
             ready: false,
+            initial_signal_role: None,
         }
     }
 }

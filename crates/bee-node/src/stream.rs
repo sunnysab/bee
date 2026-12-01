@@ -430,23 +430,38 @@ impl DirectTcpListener {
     }
 }
 
-/// Connects one direct Member carrier to `remote`.
+/// Connects one direct Member carrier from the exact configured `local` tuple to `remote`.
 ///
-/// Both endpoints are checked by the Node's transport policy before this runs; the timeout keeps a
-/// silent peer from holding the connect forever. `now` is the local monotonic millisecond clock
-/// that owns every lease and deadline of the returned carrier, so it is the caller's clock — the
-/// native counterpart already receives it — and never `0`.
-pub fn connect_direct(remote: SocketAddr, now: u64) -> io::Result<TcpFrames> {
-    if !bee_core::transport::is_unicast_target(remote) {
+/// The Node checks transport policy before calling this factory. The five-second timeout and
+/// cancellation of the future both close the socket; `now` is the caller's monotonic clock.
+pub async fn connect_direct(
+    local: SocketAddr,
+    remote: SocketAddr,
+    now: u64,
+) -> io::Result<TcpFrames> {
+    use bee_core::transport::is_unicast_target;
+    if !is_unicast_target(local)
+        || !is_unicast_target(remote)
+        || local.is_ipv6() != remote.is_ipv6()
+    {
         return Err(error(
             io::ErrorKind::InvalidInput,
             "SERVICE_TCP_BAD_ENDPOINT",
         ));
     }
-    let socket = TcpStream::connect_timeout(&remote, Duration::from_secs(5))?;
-    socket.set_nonblocking(true)?;
+    let socket = if local.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    // Match Native's bind behavior: retry an exact source after closing, without REUSEPORT.
+    socket.set_reuseaddr(true)?;
+    socket.bind(local)?;
+    let socket = tokio::time::timeout(Duration::from_secs(5), socket.connect(remote))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
     socket.set_nodelay(true)?;
-    Ok(Framed::from_stream(socket, now))
+    Ok(Framed::from_stream(socket.into_std()?, now))
 }
 
 /// A controlled real loopback TCP pair; authentication remains in the Mesh protocol.
@@ -553,7 +568,18 @@ mod native_tcp {
         remote: SocketAddr,
         now: u64,
     ) -> io::Result<NativeTcpFrames> {
-        let socket = GuardedTcp::connect(permit.clone(), local, peer, remote)?;
+        native_client_until(permit, local, peer, remote, now, || false)
+    }
+
+    pub(crate) fn native_client_until(
+        permit: &HostPermit,
+        local: SocketAddr,
+        peer: NodeId,
+        remote: SocketAddr,
+        now: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<NativeTcpFrames> {
+        let socket = GuardedTcp::connect(permit.clone(), local, peer, remote, cancelled)?;
         Ok(NativeTcpFrames::native(
             NativeTcpIo {
                 socket,

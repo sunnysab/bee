@@ -221,8 +221,17 @@ impl GuardedTcp {
         local: SocketAddr,
         peer: NodeId,
         remote: SocketAddr,
+        cancelled: impl Fn() -> bool,
     ) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(3);
+        let check_cancel = || {
+            if cancelled() {
+                Err(Failure::Carrier(io::ErrorKind::Interrupted.into()))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel().map_err(|failure| settle(&permit, failure))?;
         permit.check().map_err(denied)?;
         permit
             .core()
@@ -242,6 +251,7 @@ impl GuardedTcp {
         };
         (|| {
             check_local()?;
+            check_cancel()?;
             connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
             let address = Address::new(remote);
             let (pointer, length) = address.parts();
@@ -253,6 +263,7 @@ impl GuardedTcp {
                 }
                 loop {
                     check_local()?;
+                    check_cancel()?;
                     permit
                         .core()
                         .check_peer(Protocol::Tcp, peer, remote)
@@ -285,6 +296,8 @@ impl GuardedTcp {
                 }
             }
             connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
+            // Cancellation after readiness still drops only this connection and its lease.
+            check_cancel()?;
             connect_status(
                 option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)
                     .map_err(Failure::Carrier)?,

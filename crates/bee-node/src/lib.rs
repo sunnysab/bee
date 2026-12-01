@@ -15,7 +15,7 @@ use bee_core::{
     session::{E2ePayload, Handshake, Mode, NeighborSession, Session},
 };
 use bee_path::{Access, Effect, Installer};
-use bee_wire::{FrameKind, classify};
+use bee_wire::{DATA_FRAME_MIN, FrameKind, classify};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::ErrorKind,
@@ -128,6 +128,9 @@ const PEER_CONTROL_OUTPUT_BYTES: u64 = 1 << 20;
 const REBIND_CHALLENGE_TTL_MS: u64 = 5_000;
 /// Bound on destinations that are temporarily addressable for one charged probe.
 const REBIND_MAX_ENDPOINTS: usize = 8;
+const PMTU_SENT_LIMIT: usize = 128;
+const PMTU_QUOTE_TTL_MS: u64 = 3_000;
+const PMTU_ERRORS_PER_POLL: usize = 16;
 
 #[cfg(all(test, target_os = "linux"))]
 fn tuple_is_validated(
@@ -292,6 +295,27 @@ impl Endpoint {
             (true, true) => TransportKind::Tcp6,
         }
     }
+}
+
+/// Direction is always local egress: a measured UDP route says nothing about inbound DATA.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PmtuKey {
+    peer: NodeId,
+    endpoint: Endpoint,
+    socket_generation: u64,
+    hop_epoch: EpochId,
+}
+
+struct PmtuSent {
+    key: PmtuKey,
+    sent_at: u64,
+    len: usize,
+    quote: [u8; native::PMTU_QUOTE_LEN],
+}
+
+struct PmtuLimit {
+    key: PmtuKey,
+    limit: usize,
 }
 
 struct ControlArrival {
@@ -577,6 +601,8 @@ pub struct Node {
     require_hop_auth: bool,
     trusted_sockets: BTreeSet<usize>,
     neighbors: BTreeMap<NodeId, Neighbor>,
+    pmtu_egress: BTreeMap<(NodeId, Endpoint), PmtuLimit>,
+    pmtu_sent: VecDeque<PmtuSent>,
     routes: BTreeMap<NodeId, NodeId>,
     paths: Installer,
     path_metrics: BTreeMap<PathId, metrics::PathMetrics>,
@@ -772,6 +798,7 @@ impl Node {
                 None => UdpSocket::bind(address)?,
             };
             socket.set_nonblocking(true)?;
+            native::configure_mesh_pmtu(&socket)?;
             sockets.push(socket.into());
         }
         Ok(Self {
@@ -824,6 +851,8 @@ impl Node {
             host_guard: None,
             require_hop_auth,
             neighbors: BTreeMap::new(),
+            pmtu_egress: BTreeMap::new(),
+            pmtu_sent: VecDeque::new(),
             routes: BTreeMap::new(),
             paths,
             path_metrics: BTreeMap::new(),
@@ -967,6 +996,8 @@ impl Node {
             self.rebindings.invalidate_peer(self.trust.network, peer);
         }
         self.neighbors.clear();
+        self.pmtu_egress.clear();
+        self.pmtu_sent.clear();
         self.routes.clear();
         self.inbox.clear();
         self.challenges.clear();
@@ -1324,6 +1355,17 @@ impl Node {
     }
 
     fn ready_endpoint(&self, peer: NodeId, now: u64, ipv6: Option<bool>) -> Result<Endpoint> {
+        self.select_ready_endpoint(peer, now, ipv6, |_| true)
+            .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))
+    }
+
+    fn select_ready_endpoint(
+        &self,
+        peer: NodeId,
+        now: u64,
+        ipv6: Option<bool>,
+        allowed: impl Fn(Endpoint) -> bool,
+    ) -> Option<Endpoint> {
         self.ready_transports(peer, now)
             .filter(|(endpoint, _)| ipv6.is_none_or(|v| endpoint.address.is_ipv6() == v))
             .min_by_key(|(endpoint, _)| {
@@ -1333,7 +1375,6 @@ impl Node {
                 (!rebound, !endpoint.tcp, endpoint.address, endpoint.socket)
             })
             .map(|(endpoint, _)| endpoint)
-            .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))
     }
 
     fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {
@@ -1929,6 +1970,7 @@ impl Node {
         let until = now.saturating_add(60_000);
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         self.discovery_forget_transport(challenge.peer, Some(socket));
+        self.forget_udp_pmtu(|key| key.peer == challenge.peer && key.endpoint.socket == socket);
         let previous = self
             .rebind_selected
             .insert((challenge.peer, challenge.socket), challenge.remote_addr);
@@ -1981,6 +2023,7 @@ impl Node {
     /// outlive the context that authorized it. The generation watermark is reclaimed only when the
     /// state machine confirms the peer has no pending candidate and no Active seat left.
     fn rebind_drop_peer(&mut self, peer: NodeId) {
+        self.forget_udp_pmtu(|key| key.peer == peer);
         self.rebindings.invalidate_peer(self.trust.network, peer);
         self.rebind_selected.retain(|(owner, _), _| *owner != peer);
         self.rebind_prune();
@@ -2093,8 +2136,9 @@ impl Node {
         bytes: &[u8],
         now: u64,
         path: PathId,
+        mode: IngressMode,
     ) -> Result<()> {
-        self.transmit_on(next, endpoint, bytes, now, Some(path))
+        self.transmit_on_with_mode(next, endpoint, bytes, now, Some(path), Some(mode))
     }
     fn transmit_on(
         &mut self,
@@ -2126,7 +2170,8 @@ impl Node {
         self.trust.member(&self.id())?;
         self.trust.member(&next)?;
         let control_limit = self.control_carrier_limit(endpoint);
-        let publication = if classify(bytes) == FrameKind::Control {
+        let kind = classify(bytes);
+        let publication = if kind == FrameKind::Control {
             let frame = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
             if frame.network != &self.trust.network {
                 return Err(Error::Invalid("NETWORK_DENIED"));
@@ -2150,9 +2195,11 @@ impl Node {
         } else {
             None
         };
-        let budget = self.egress_budget(next, endpoint)?;
-        if classify(bytes) == FrameKind::Data && bytes.len() > budget {
-            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+        if kind == FrameKind::Data {
+            let budget = self.outbound_budget(next, endpoint, now)?;
+            if bytes.len() > budget {
+                return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+            }
         }
         let peer = self
             .neighbors
@@ -2197,8 +2244,45 @@ impl Node {
             }
             self.stats.tcp_sent_frames += 1;
         } else {
-            if self.send_udp_checked(endpoint.socket, Some(next), address, bytes)? != bytes.len() {
+            if kind != FrameKind::Data {
+                // A queued asynchronous error for an earlier destination must not abort a
+                // control transaction aimed at a fresh tuple on this unconnected socket.
+                self.drain_udp_errors(endpoint.socket, now, None);
+                if self
+                    .observed_udp_limit(next, endpoint, now)
+                    .is_some_and(|limit| bytes.len() > limit)
+                {
+                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                }
+            }
+            let key = match mode {
+                Some(IngressMode::HopAuth { epoch }) if kind == FrameKind::Data => self
+                    .udp_pmtu_key(next, endpoint, now)
+                    .filter(|key| key.hop_epoch == epoch),
+                _ => None,
+            };
+            let sent = match self.send_udp_checked(endpoint.socket, Some(next), address, bytes) {
+                Ok(sent) => sent,
+                Err(error) => {
+                    if let Error::Io(io) = &error
+                        && !matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                    {
+                        // The errno on an unconnected socket can belong to any earlier datagram.
+                        // Only a matching kernel-local failure or authenticated quotation can lower it.
+                        let emsgsize = io.raw_os_error() == Some(libc::EMSGSIZE);
+                        let failed = key.filter(|_| emsgsize).map(|key| (key, bytes.len()));
+                        if self.drain_udp_errors(endpoint.socket, now, failed) && !emsgsize {
+                            return Err(Error::Invalid("UDP_ASYNC_ERROR"));
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            if sent != bytes.len() {
                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+            }
+            if let Some(key) = key {
+                self.remember_udp_send(key, bytes, now);
             }
             self.stats.udp_sent_frames += 1;
         }
@@ -2264,7 +2348,7 @@ impl Node {
         }
         let target = match target {
             Some(target) => target,
-            None => self.ready_endpoint(next, now, None)?,
+            None => self.ready_control_endpoint(next, now)?,
         };
         #[cfg(test)]
         if let Payload::Request(request) = payload {
@@ -2399,7 +2483,7 @@ impl Node {
                     {
                         return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
                     }
-                    let target = self.ready_endpoint(next, now, None)?;
+                    let target = self.ready_control_endpoint(next, now)?;
                     let packet = Datagram {
                         next,
                         address: target.address,
@@ -2656,10 +2740,10 @@ impl Node {
             }
             target.socket = socket;
         }
-        let tcp_edge = self
-            .tcp
-            .get(&(target.socket, address))
-            .filter(|edge| edge.peer == next);
+        let tcp_edge = self.tcp.get(&(target.socket, address)).filter(|edge| {
+            edge.peer == next
+                && (mode != Mode::NeighborAuth || edge.allows_signal1(tcp::SignalRole::Initiator))
+        });
         target.tcp = tcp.unwrap_or_else(|| {
             tcp_edge.is_some_and(|edge| {
                 self.tcp_only
@@ -2891,14 +2975,8 @@ impl Node {
             .iter()
             .position(|id| *id == self.id())
             .ok_or(Error::Invalid("NOT_ON_PATH"))?;
-        let adjacent: Vec<_> = [
-            index.checked_sub(1),
-            (index + 1 < request.hops.len()).then_some(index + 1),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|index| request.hops[index])
-        .collect();
+        let previous = index.checked_sub(1).map(|index| request.hops[index]);
+        let next = request.hops.get(index + 1).copied();
         // Preserve the Installer's missing-adjacency semantics before considering MTU.
         let links = self.links(now);
         for peer in &adjacent {
@@ -2906,20 +2984,18 @@ impl Node {
                 return Err(Error::Invalid("NO_NEIGHBOR"));
             }
         }
-        let budgets = adjacent
-            .into_iter()
-            .map(|peer| {
-                let mut minimum = None;
-                for (endpoint, _) in self.ready_transports(peer, now) {
-                    let budget = self.egress_budget(peer, endpoint)?;
-                    minimum = Some(minimum.map_or(budget, |old: usize| old.min(budget)));
+        let budget = usize::from(request.frame_budget);
+        // Ingress retains the declared receive ceiling. Local outbound observations are not
+        // evidence about packets flowing to this Node on the preceding directed leg.
+        if let Some(peer) = previous {
+            for (endpoint, _) in self.ready_transports(peer, now) {
+                if self.egress_budget(peer, endpoint)? < budget {
+                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
                 }
-                minimum.ok_or(Error::Invalid("NO_NEIGHBOR"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if budgets
-            .into_iter()
-            .any(|budget| usize::from(request.frame_budget) > budget)
+            }
+        }
+        if let Some(peer) = next
+            && self.next_hop_budget(peer, now)? < budget
         {
             return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
         }
@@ -3001,12 +3077,11 @@ impl Node {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
         }
         let next = request.hops[1];
-        let endpoint = self.ready_endpoint(next, now, None)?;
+        let endpoint = self.ready_data_endpoint(next, now, None)?;
         if self.signer.remaining() == 0 {
             return Err(Error::Invalid("SEQUENCE_EXHAUSTED"));
         }
         let bytes = usize::from(self.control_frame_len(&Payload::Request(request.clone()))?);
-        self.egress_budget(next, endpoint)?;
         let peer = self
             .neighbors
             .get_mut(&next)
@@ -3076,7 +3151,7 @@ impl Node {
         if !self.sessions.contains_key(&(route.peer, route.epoch)) {
             return Err(Error::Invalid("SESSION_NOT_FOUND"));
         }
-        let endpoint = self.ready_endpoint(route.next, now, Some(ipv6))?;
+        let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;
         let until = self
             .validated_until(route.next, endpoint)
             .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))?;
@@ -3463,7 +3538,7 @@ impl Node {
                     .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
                 frame.extend(key.send.tag(path, route.generation, frame)?);
             }
-            self.transmit_on(route.next, endpoint, frame, now, Some(path))?;
+            self.transmit_data(route.next, endpoint, frame, now, path, route.mode)?;
             self.stats.sent_data += 1;
         }
         Ok(frames)
@@ -3529,6 +3604,7 @@ impl Node {
         }
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         self.discovery_forget_transport(peer, Some(endpoint.socket));
+        self.forget_udp_pmtu(|key| key.peer == peer && key.endpoint == endpoint);
         if let Some(neighbor) = self.neighbors.get_mut(&peer) {
             neighbor
                 .validated
@@ -3887,7 +3963,9 @@ impl Node {
             }
         }
         let mut buffer = [0u8; 65536];
+        self.expire_udp_pmtu(now);
         for socket_index in 0..if self.tcp_only { 0 } else { self.sockets.len() } {
+            self.drain_udp_errors(socket_index, now, None);
             for _ in 0..128 {
                 let (n, address) = match self.recv_udp_checked(socket_index, &mut buffer) {
                     Ok(v) => v,
@@ -4219,6 +4297,7 @@ impl Node {
                 } else {
                     let Payload::Signal {
                         id,
+                        mode,
                         step: 1,
                         cookie,
                         ref noise,
@@ -4227,6 +4306,15 @@ impl Node {
                     else {
                         return Err(Error::Invalid("COOKIE_REQUIRED"));
                     };
+                    if arrival.tcp
+                        && mode == Mode::NeighborAuth
+                        && self
+                            .tcp
+                            .get(&(socket_index, address))
+                            .is_some_and(|edge| !edge.allows_signal1(tcp::SignalRole::Responder))
+                    {
+                        return Err(Error::Invalid("TCP_SIGNAL1_ROLE"));
+                    }
                     if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
                         return Err(Error::Invalid("BAD_INITIAL_NOISE"));
                     }
@@ -4304,6 +4392,14 @@ impl Node {
                     return Err(Error::Invalid("INGRESS_FORBIDDEN"));
                 }
                 self.check_data_access(path, peer, binding.action, now)?;
+                let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
+                    bytes
+                        .len()
+                        .checked_sub(16)
+                        .ok_or(Error::Invalid("BAD_HOP_FRAME_LENGTH"))?
+                } else {
+                    bytes.len()
+                };
                 let target = match binding.action {
                     Action::Forward { next, mode, .. } => {
                         if let IngressMode::HopAuth { epoch } = mode
@@ -4325,14 +4421,6 @@ impl Node {
                         }
                         None
                     }
-                };
-                let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
-                    bytes
-                        .len()
-                        .checked_sub(16)
-                        .ok_or(Error::Invalid("BAD_HOP_FRAME_LENGTH"))?
-                } else {
-                    bytes.len()
                 };
                 let ingress = Ingress {
                     network: self.trust.network,
@@ -4380,11 +4468,11 @@ impl Node {
                                 let tag = key.send.tag(path, generation, &bytes[..data_len])?;
                                 if bytes.len() == data_len + 16 {
                                     bytes[data_len..].copy_from_slice(&tag);
-                                    self.transmit_data(next, target, bytes, now, path)?;
+                                    self.transmit_data(next, target, bytes, now, path, outbound)?;
                                 } else {
                                     let mut output = bytes[..data_len].to_vec();
                                     output.extend(tag);
-                                    self.transmit_data(next, target, &output, now, path)?;
+                                    self.transmit_data(next, target, &output, now, path, outbound)?;
                                 }
                             }
                         }
@@ -4851,7 +4939,7 @@ impl Node {
                 let mut deferred_ack = None;
                 let mut response_error = None;
                 if initial || solicited {
-                    self.validate_transport(peer, arrival, now.saturating_add(60_000))?;
+                    self.refresh_validated_transport(peer, arrival, now)?;
                     self.policy.live_neighbors.insert(peer);
                 }
                 if initial || completion {
@@ -5138,7 +5226,7 @@ impl Node {
                 let message_id = c.message_id;
                 self.pending.remove(&message_id);
                 self.challenges.remove(id);
-                self.validate_transport(ingress, endpoint, now.saturating_add(60_000))?;
+                self.refresh_validated_transport(ingress, endpoint, now)?;
                 if udp_arrival && let Ok(external) = socket_address(*family, *port, *ip) {
                     self.observe_bootstrap_address(ingress, endpoint, external, now);
                 }
@@ -5760,6 +5848,7 @@ impl Node {
                             && let Some(old) = self.hop_preferred.insert(e.origin, *epoch)
                             && old != *epoch
                         {
+                            self.forget_udp_pmtu(|key| key.peer == e.origin);
                             self.rebindings.invalidate_epoch(old);
                             self.rebind_prune();
                         }

@@ -1,10 +1,10 @@
-//! Opt-in native TCP fallback. TCP tuples never create Mesh discovery or identity.
+//! Opt-in TCP fallback. TCP tuples never create Mesh discovery or identity.
 //!
 //! 这里的三类事件（监听、附加成功、附加失败）都是观测：日志通道关闭只能丢掉这一行，
 //! 不能再被当成握手或重试的失败。
 use super::output::emit_best_effort;
 use super::runtime::{decode, keys, text};
-use crate::{Bucket, Node, permit::HostPermit, stream};
+use crate::{Bucket, Node, permit::HostPermit, stream, tcp::SignalRole};
 use bee_core::{Error, NodeId, Result, control::Payload, native::Protocol};
 use bee_wire::envelope::STREAM_MAX;
 use serde_json::{Value, json};
@@ -13,14 +13,42 @@ use tokio::task::{JoinError, JoinHandle};
 
 const WINDOW: u64 = 5_000;
 const BACKOFF: u64 = 5_000;
+const SIMULTANEOUS_WINDOW_SECS: u64 = WINDOW / 1_000;
 const MAX_PENDING: usize = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Dial {
     peer: NodeId,
     source: SocketAddr,
     endpoint: SocketAddr,
+    simultaneous: Option<SimultaneousOpen>,
 }
+impl Dial {
+    fn in_simultaneous_window(self, wall: u64) -> bool {
+        self.simultaneous
+            .is_some_and(|open| (open.at..open.end()).contains(&wall))
+    }
+
+    fn signal_role(self, local: NodeId) -> SignalRole {
+        if self.simultaneous.is_none() || local < self.peer {
+            SignalRole::Initiator
+        } else {
+            SignalRole::Responder
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimultaneousOpen {
+    at: u64,
+    started: bool,
+}
+impl SimultaneousOpen {
+    fn end(self) -> u64 {
+        self.at + SIMULTANEOUS_WINDOW_SECS
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Config {
     listen: Vec<SocketAddr>,
@@ -89,10 +117,12 @@ impl Config {
                 endpoint: address(dial.get("endpoint").ok_or_else(invalid)?)?,
             };
             if dial.source.is_ipv6() != dial.endpoint.is_ipv6()
-                || config
-                    .dial
-                    .iter()
-                    .any(|old| old.peer == dial.peer || old.source == dial.source)
+                || dial.source == dial.endpoint
+                || config.dial.iter().any(|old| {
+                    old.source == dial.source
+                        || (old.peer == dial.peer
+                            && old.simultaneous.is_some() == dial.simultaneous.is_some())
+                })
                 || config.listen.contains(&dial.source)
             {
                 return Err(invalid());
@@ -107,6 +137,24 @@ impl Config {
 struct Mapping {
     socket: usize,
     logical: SocketAddr,
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Accepted,
+    Connected,
+}
+
+struct Attachment {
+    peer: NodeId,
+    mapping: Mapping,
+    direction: Direction,
+    signal: SignalRole,
+}
+
+fn check_member(node: &Node, peer: NodeId, now: u64) -> Result<()> {
+    node.trust.member(&peer)?;
+    node.check_member_lease(peer, now, false)
 }
 
 // READY is independent of endpoint freshness: neither proof may be retired by a lookup hint.
@@ -146,12 +194,11 @@ fn mapping(
     node: &Node,
     peer: NodeId,
     local: SocketAddr,
-    outbound: bool,
+    direction: Direction,
     now: u64,
 ) -> Result<Mapping> {
     node.transport_policy().check_alive()?;
-    node.trust.member(&peer)?;
-    node.check_member_lease(peer, now, false)?;
+    check_member(node, peer, now)?;
     let interface = match &node.native {
         Some(permit) => {
             permit.core().check_identity(peer)?;
@@ -206,18 +253,22 @@ fn mapping(
     Err(invalid())
 }
 
-// Only the TCP dialer starts this stream's fresh SIGNAL1. UDP continues independently.
+// Socket authority and the Mesh SIGNAL1 role are independent. UDP continues independently.
 fn attach_candidate(
     node: &mut Node,
     peer: NodeId,
     mapping: Mapping,
-    outbound: bool,
+    signal: SignalRole,
     wall: u64,
     now: u64,
     install: impl FnOnce(&mut Node) -> Result<()>,
 ) -> Result<()> {
     install(node)?;
-    if outbound
+    node.tcp
+        .get_mut(&(mapping.socket, mapping.logical))
+        .expect("installed TCP carrier")
+        .initial_signal_role = Some(signal);
+    if matches!(signal, SignalRole::Initiator)
         && let Err(error) =
             node.begin_tcp_neighbor(peer, mapping.socket, mapping.logical, wall, now)
     {
@@ -319,6 +370,20 @@ struct Job {
     mapping: Mapping,
     thread: JoinHandle<io::Result<Carrier>>,
     completed: Option<std::result::Result<io::Result<Carrier>, JoinError>>,
+    // Direct jobs are abortable futures; a running Native worker checks this at its poll boundary.
+    native_cancel: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+    cancelled: bool,
+}
+
+impl Job {
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        if let Some(cancel) = &self.native_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.thread.abort();
+    }
 }
 struct Pending {
     frames: Carrier,
@@ -368,7 +433,7 @@ impl Transport {
                 .check_endpoint(Protocol::Tcp, dial.source)?;
             node.transport_policy()
                 .check_peer(Protocol::Tcp, dial.peer, dial.endpoint)?;
-            mapping(node, dial.peer, dial.source, true, 0)?;
+            mapping(node, dial.peer, dial.source, Direction::Connected, 0)?;
         }
         let permit = node.native.clone();
         let mut transport = Self {
@@ -407,7 +472,10 @@ impl Transport {
             .authenticating
             .iter()
             .filter_map(|(peer, expires)| {
-                (tcp_ready(node, *peer, now) || now >= *expires || !occupied(node, *peer))
+                (tcp_ready(node, *peer, now)
+                    || now >= *expires
+                    || !occupied(node, *peer)
+                    || check_member(node, *peer, now).is_err())
                     .then_some(*peer)
             })
             .collect();
@@ -478,8 +546,7 @@ impl Transport {
     fn attach(
         &mut self,
         node: &mut Node,
-        peer: NodeId,
-        expected: Option<Mapping>,
+        attachment: Attachment,
         mut frames: Carrier,
         wall: u64,
         now: u64,
@@ -489,26 +556,25 @@ impl Transport {
         }
         let local = frames.local_addr()?;
         let remote = frames.peer_addr()?;
-        // `expected_peer` is the dialer's own expectation, read before either attach consumes it.
-        let outbound = match &mut frames {
-            Carrier::Native(frames) => {
-                self.permit.as_ref().ok_or_else(invalid)?.check()?;
-                frames.check_live()?;
-                frames.expected_peer().is_some()
+        if let Carrier::Native(frames) = &mut frames {
+            self.permit.as_ref().ok_or_else(invalid)?.check()?;
+            frames.check_live()?;
+            let expected_peer = matches!(direction, Direction::Connected).then_some(peer);
+            if frames.expected_peer() != expected_peer {
+                return Err(invalid());
             }
-            Carrier::Direct(_) => expected.is_some(),
-        };
+        }
         node.check_host_endpoint(local.ip())?;
         node.check_host_endpoint(remote.ip())?;
-        let mapping = mapping(node, peer, local, outbound, now)?;
-        if expected.is_some_and(|expected| expected != mapping) {
+        let mapping = mapping(node, peer, local, direction, now)?;
+        if expected != mapping {
             return Err(invalid());
         }
         attach_candidate(
             node,
             peer,
             mapping,
-            outbound,
+            signal,
             wall,
             now,
             |node| match frames {
@@ -572,6 +638,9 @@ impl Transport {
             .collect();
         for peer in completed {
             let mut job = self.jobs.remove(&peer).expect("completed TCP job");
+            if job.cancelled {
+                continue;
+            }
             let joined = job.completed.take().unwrap_or_else(|| {
                 use std::future::Future;
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -601,12 +670,23 @@ impl Transport {
                     if !tuple_valid {
                         Err("tuple".into())
                     } else {
-                        self.attach(node, peer, Some(job.mapping), frames, wall, now)
-                            .map_err(|error| match error {
-                                Error::Invalid(code) => format!("attach:{code}"),
-                                Error::Io(io) => format!("attach:io:{:?}", io.raw_os_error()),
-                                _ => "attach:other".into(),
-                            })
+                        self.attach(
+                            node,
+                            Attachment {
+                                peer,
+                                mapping: job.mapping,
+                                direction: Direction::Connected,
+                                signal: job.dial.signal_role(node.id()),
+                            },
+                            frames,
+                            wall,
+                            now,
+                        )
+                        .map_err(|error| match error {
+                            Error::Invalid(code) => format!("attach:{code}"),
+                            Error::Io(io) => format!("attach:io:{:?}", io.raw_os_error()),
+                            _ => "attach:other".into(),
+                        })
                     }
                 }
             };
@@ -619,7 +699,8 @@ impl Transport {
                 self.attempts.entry(peer).or_default().retry(now);
             }
         }
-        for dial in &self.config.dial.clone() {
+        for index in 0..self.config.dial.len() {
+            let dial = self.config.dial[index];
             if self.jobs.contains_key(&dial.peer) || !self.eligible(node, dial.peer, now) {
                 continue;
             }
@@ -640,16 +721,20 @@ impl Transport {
                     requested.endpoint,
                     now,
                 )
-                .map(Carrier::Native),
-                None => stream::connect_direct(requested.endpoint, now).map(Carrier::Direct),
-            });
+            };
+            if let Some(open) = &mut self.config.dial[index].simultaneous {
+                open.started = true;
+            }
             self.jobs.insert(
                 dial.peer,
                 Job {
-                    dial: dial.clone(),
+                    dial,
                     mapping,
                     thread,
                     completed: None,
+                    native_cancel,
+                    deadline,
+                    cancelled: false,
                 },
             );
         }
@@ -699,15 +784,28 @@ impl Transport {
             let Ok(peer) = hint(node, &frames[0]) else {
                 continue;
             };
-            if !self.eligible(node, peer, now) {
+            if !self.eligible(node, peer, now)
+                || Self::owns_simultaneous_window(&self.config, peer, wall)
+            {
                 continue;
             }
             let local = candidate.frames.local_addr()?;
-            let Ok(mapping) = mapping(node, peer, local, false, now) else {
+            let Ok(mapping) = mapping(node, peer, local, Direction::Accepted, now) else {
                 continue;
             };
             if self
-                .attach(node, peer, Some(mapping), candidate.frames, wall, now)
+                .attach(
+                    node,
+                    Attachment {
+                        peer,
+                        mapping,
+                        direction: Direction::Accepted,
+                        signal: SignalRole::Responder,
+                    },
+                    candidate.frames,
+                    wall,
+                    now,
+                )
                 .is_err()
             {
                 continue;
@@ -733,11 +831,13 @@ impl Transport {
     }
 
     pub(super) async fn close_async(&mut self) {
-        let jobs = std::mem::take(&mut self.jobs);
+        let mut jobs = std::mem::take(&mut self.jobs);
         self.close();
+        for job in jobs.values_mut() {
+            job.cancel();
+        }
         for (_, job) in jobs {
             if job.completed.is_none() {
-                job.thread.abort();
                 let _ = job.thread.await;
             }
         }
@@ -749,9 +849,8 @@ impl Transport {
         }
         self.pending.clear();
         self.listeners.clear();
-        for (_, job) in std::mem::take(&mut self.jobs) {
-            // Started blocking connects recheck this closed capability every <=25 ms.
-            job.thread.abort();
+        for (_, mut job) in std::mem::take(&mut self.jobs) {
+            job.cancel();
         }
         self.authenticating.clear();
         self.attempts.clear();
@@ -1096,7 +1195,7 @@ mod tests {
             &mut nodes[0],
             peer,
             mapping,
-            true,
+            SignalRole::Initiator,
             crate::experiment::WALL,
             0,
             |node| {
@@ -1182,6 +1281,7 @@ mod tests {
                         peer,
                         source,
                         endpoint,
+                        simultaneous: None,
                     },
                     mapping: Mapping {
                         socket: 0,
@@ -1189,6 +1289,9 @@ mod tests {
                     },
                     thread,
                     completed: None,
+                    native_cancel: None,
+                    deadline: None,
+                    cancelled: false,
                 },
             );
             crate::runtime::handle().block_on(transport.close_async());
