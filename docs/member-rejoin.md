@@ -1,48 +1,27 @@
 # 使用新身份安全重新入网
 
-此入口用于受管成员丢失或损坏本地状态后的显式重新入网。它生成全新 NodeID，不读取旧私钥或旧目录，也不修复旧状态。正常、新鲜的备份继续按[运行、持久状态与恢复](operations.md)的 existing-only 流程恢复。
+受管成员无法证明原状态完整且新鲜时，用一套全新的 NodeID 和目录重新申请授权。此流程不读取或修复旧目录，也不继承旧权限。若仍有可证明新鲜的整套备份，应走[既有状态恢复](operations.md#备份与恢复)。
 
-## 环境与前提
+## 前提
 
-使用 Linux 和当前 workspace 构建的 `bee`，无需新依赖。治理方必须持有当前健康的管理状态和治理签名权限；其状态未整体回滚、没有分叉属于操作方必须确认的外部前提。网络、治理公钥、epoch、realm 和 Authority 集合来自可信外部配置。
+先停用并隔离旧实例。治理方应确认自己的状态未整体回滚、未分叉；从可信外部配置取得 NetworkID、治理公钥、epoch、realm 及 Authority 集合。向相关节点传播并确认旧身份的撤销，不能从新身份入网成功推定离线节点已撤销旧身份。Authority 与治理签名者各自授权，不向申请方交出私钥。
 
-先隔离旧实例。治理撤销不能保证离线节点立即拒绝永久旧票据；需要推动受影响节点持久接受撤销。重新入网成功不能作为旧身份已全网退役的证明。
+## 在同一活会话交换申请与证明
 
-## SDK 流程
-
-1. 用可信锚构建 `bee_node::rejoin::Context`，调用 `Session::begin`，取 `request()` 的公开 MRQ1 申请。会话不支持 Clone、Serialize 或磁盘恢复，不提前导出私钥。
-2. Authority 根据申请中的新公钥签发有限的新 `bee_core::membership::Ticket`，继续遵守 3600 秒上限。管理员核对申请后调用 `rejoin::issue`，明确指定现有治理状态、owner 和治理 Identity。不能把普通成员申请当作管理员授权。
-3. 在原活会话内调用 `session.complete(bundle, wall, new_directory)`。目标父目录必须可信且由调用方拥有，目标叶目录必须不存在。成功返回 `Published`：identity/ticket 路径、state_dir、network、owner、Authority 和 `initialize=false` 的管理配置。
-4. 用这些新文件正常 existing-only 启动，先管理、后 Service。地址、ACL、服务和 Guest 权限都按新 NodeID 重新申请。返回值不包含私钥或已运行的 Node。
-
-会话与证明最长 60 秒。错误、超时或退出消耗本次会话；再次申请必须生成另一身份并使用另一目录。治理提交后输出失败也不能复用该身份，因为它已在成员历史中登记。
-
-## CLI 交换
-
-两个一次性命令：
+Linux 上运行这两条一次性命令。由协调程序保持申请进程及其管道存活：
 
 ```bash
-set -euo pipefail
-bee member-rejoin begin.toml
-bee member-rejoin-issue issue.toml
+bee member rejoin begin /absolute/request/begin.toml
+bee member rejoin issue /absolute/admin/issue.toml
 ```
 
-`begin.toml` 有 `anchors` 与 `target` 两个字段。`anchors` 的字段为 `network`、`governance_public`、`epoch`、`realm`、`old_node`、`authorities`。32 字节值使用含 32 个整数的 TOML 数组，realm 使用 16 个整数；authorities 是公钥数组，最多四个，不接受零公钥或重复公钥。target 为可信父目录下的全新目录。配置及输入文件必须为调用方所有的普通文件，权限不开放给组或其他用户，不接受符号链接。
+1. `begin.toml` 含 `anchors`（`network`、`governance_public`、`epoch`、`realm`、`old_node`、`authorities`）和 `target`。32 字节值用 32 个 TOML 整数组成的数组，`realm` 用 16 个整数，`authorities` 为 1–4 个不同的非零公钥。`target` 是可信父目录下尚不存在的绝对目录。申请进程创建新密钥，只在 stdout 发出一行小写十六进制 `MRQ1`，随后等待证明。
+2. Authority 核对申请中的新公钥，为其签发最长 3600 秒的票据。管理员的 `issue.toml` 使用同样的 `anchors`，另有 `state_file`、`owner`（32 整数数组）、`governance_identity_file`、`ticket_file`、`request_file`。后二者分别为 189 字节票据和上述公开申请；签发命令输出一行小写十六进制 `MRB1`。配置与输入文件须由调用方所有，不向组或其他用户开放，不跟随符号链接。
+3. 通过可信运维渠道将 `MRB1` 送回**原申请进程** stdin；不要经有行长限制的终端粘贴。会话和证明最长 60 秒，申请、输出与输入共享时限。超时、出错或进程退出后不能恢复会话；重新申请须另生成身份、另选目录。治理已提交而输出失败时也不能复用已登记的身份。
+4. CLI 退出 0 后，以新目录及 `initialize = false` 启动；先管理后服务。重新分配地址、ACL、服务和 Guest 权限。旧主体的发布、票据 revision 和授权不随身份迁移。
 
-`member-rejoin` 的 stdout 只输出一行小写十六进制 MRQ1。上层协调程序应保留这个进程，通过管道取得公开申请，并在同一进程 stdin 送回一行小写十六进制 MRB1；不要把大 bundle 粘贴到存在行长限制的终端。输入、输出等待共用原 60 秒单调时限。该流程不创建 Node、业务 socket 或 TUN。
+SDK 对应路径为 `rejoin::Session::begin`、`request()`、治理方 `rejoin::issue`、原会话 `complete`；不支持克隆、序列化、恢复活会话或在完成前导出私钥。
 
-`issue.toml` 包含相同的 `anchors`，另有 `state_file`、`owner`、`governance_identity_file`、`ticket_file`、`request_file`。owner 同样为 32 整数数组；request_file 为上述十六进制申请，ticket_file 为 189 字节票据原文。签发使用现有 `Ticket::sign` API，不能直接复用旧 subject 的票据。签发命令只输出一行公开 MRB1，协调程序将其转交仍存活的申请进程。所有文件路径都应使用明确的绝对路径。
+## 发布不确定
 
-此版没有跨机器的自动管理协议。公开申请和 bundle 的传递方式由管理员安排，签发权限不交给普通申请方。CLI 退出码 0 表示本次完成；错误使用稳定 ASCII 标识符。期限耗尽时，stderr 的错误诊断可能不再输出，应以退出码判断失败。普通恢复入口仍必须逐项核验状态。
-
-## 持久化失败与恢复
-
-新目录先建立 MSQ2 managed 位、授权 floor、已验证的管理 snapshot、新 IPAM、管理绑定和空 Service 状态对，全部同步后才原子发布 identity。绑定使用最终绝对路径，因此不能整体重命名目录。发布前失败的目录不能正常启动，也不能补建或续写。
-
-`REJOIN_PUBLISH_UNCERTAIN` 表示私钥原子发布后目录同步失败，目录可能已经完整。只允许用原 existing-only 加载逐项检查，禁止重新初始化、补文件或重试构建。同步文件系统调用仍依赖内核和存储返回；60 秒约束会话有效性和管道等待，不承诺能中断挂起的磁盘系统调用。
-
-## 边界
-
-重新入网得到的是新 Subject：旧 ACL、能力、地址和 Guest 记录不会继承，旧服务发布得到 `MANAGEMENT_SERVICE_UNAUTHORIZED`。混合快照由 manifest 阻止旧 Node，fresh worker 仍按完整流程运行，这不代表产品能自动检测混用。
-
-前提是可信任且未整体回滚、未分叉的当前治理方。该入口不证明离线节点立即全网撤销，也不证明 SDK 已接入正式运行入口；它不覆盖主机策略文件生命周期、多网络真实环境验证和新的 DATA 投递。每个新目录都需要重新签发。
+发布前先同步成员序号、授权 floor、治理快照、IPAM、模式绑定与服务状态，最后原子发布身份。绑定记录绝对路径，不能整体重命名。发布前失败的目录不补建或续写。`REJOIN_PUBLISH_UNCERTAIN` 表示身份发布后的目录同步未确认：只按原绝对路径和 existing-only 规则核对，禁止重新初始化。磁盘操作依赖内核返回；会话期限不是磁盘硬超时。无论结果如何，申请本身不创建业务 socket 或 TUN。

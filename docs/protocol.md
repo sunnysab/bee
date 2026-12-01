@@ -1,112 +1,43 @@
-# 协议与兼容性
+# Bee 协议行为
 
-本文给出线上格式的组成、认证规则、配置入口和运行时限制，供实现和核对使用。逐字节编码、签名域与预算见[协议编码与认证域](protocol-encoding.md)。
+Bee 将**端到端业务保密、相邻跳认证、成员与资源授权**分开。地址、拓扑、加密会话和路径各有独立的证据与期限。本文说明何时可以推进状态；[协议编码](protocol-encoding.md)给出线格式、认证域、预算和持久格式。
 
-## 1. 12 字节 DATA Header
+## 身份与信任
 
-| 字节偏移 | 字段 | 当前规则 |
-|---|---|---|
-| 0 | Version/Type | `0x11` 为完整 IP 包或已协商的测速消息，`0x12` 为加密分片；没有增加头字节 |
-| 1 | TTL | 非零，中继转发前验证，逐跳递减 |
-| 2..4 | Label | 接收方本地非零 `u16`，大端；中继换成本跳出站 Label |
-| 4..12 | Counter | `u64` 大端线上编码，同一 Session/方向跨 Path 共用，不能回退 |
+NetworkID、Ed25519 成员公钥和签名的 X25519 Noise 静态密钥证书绑定；地址不参与身份派生。离线 Authority 签发成员票据；当前 revision、有效期、撤销、`data` 和 `relay` 控制资格。PoP 与持久接收 floor 都要成立：缓存签名票据或自签记录不等于证明持钥。写入新 revision、到期或撤销水位必须先持久化，才能发布信任变化；重启、随机 BootID 和回拨时钟都不能重获旧允许。[持久授权水位](adr/0012-durable-authorization-floors.md)说明取舍。
 
-Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag。完整包固定开销分别为 28B 和 44B；分片另有受 AEAD 保护的分片元数据，不能计作 DATA Header 的扩展。Nonce 中 Counter 使用小端，与 Header 的大端编码不同。
+未验证 UDP 来源只能走受限 SIGNAL1/Cookie 准入；Cookie 用真实源地址、端口与事务验证回程性，不授予成员权限。经过成员签名、Noise XX 和双方 READY 后，NeighborAuth 只发布 Hop keys，不建立业务 Session；EndToEnd 模式单独认证并要求两端 `data`。生产承载不关闭逐跳认证；显式 TrustedLab 只在编入测试入口的 loopback 使用。
 
-实现位置：[bee-wire](../crates/bee-wire/src/lib.rs)、[Session](../crates/bee-core/src/session.rs)、[HopAuth](../crates/bee-core/src/hop.rs)。
+## 邻接、候选与重绑定
 
-## 2. 身份、握手与包认证
+固定 bootstrap 与签名候选分开，候选续期、重排或空公告不延长原额度，也不删除钉住的配置地址。STUN/反射复用实际 Mesh socket，只提供本机观察；映射与 DHT 提示不具有成员授权。DHT 地址只与已受信种子配对。自治拓扑仅接受双方当前票据、已验签 Node Record、互相吻合的 BootID、承载与 Neighbor 握手摘要形成的双向 Link；一方公告不能替另一方认证，更不能免除路径逐跳检查。路由通告只在当前授权和分配范围内使用，并绑定发送人、世代和期限，不覆盖节点或地址的实际归属。
 
-- NetworkID、Ed25519 身份和签名的 X25519 静态密钥证书绑定；Noise XX 的 prologue 绑定双方、网络、握手 ID、版本与模式。
-- EndToEnd Session 与 NeighborAuth 分离。双方 READY 确认前不发布可用的 Hop keys；邻接认证不自动授予 DATA、Relay 或管理员权限。
-- Session 原子预留 Counter 区间；AEAD/MAC 成功前不提交 Replay。换密钥走新握手、新 Epoch、新 Path/Label，不原地覆盖旧密钥或重置 Counter。
-- HopAuth 覆盖完整逐跳帧与 network/path/generation/epoch；中继修改 TTL/Label 后重算出站 HopTag，不解密端到端 payload。
-- Cookie 只提供受限可达性证明，不是成员资格。仅在单元测试或启用 `--features lab` 的构建中提供 `bind_trusted_lab`，且只用于显式 loopback 实验，不能作为公网降级路径：它要求每个监听地址都是回环地址，否则在 `Node::bind_policy` 里以 `TRUSTED_LAB_REQUIRES_LOOPBACK` 拒绝。
+UDP Punch 用已授权控制路径交换两端签名公告的候选，直接探测绑定当前事务、代次、候选及实际 socket。阶段 0/1/4 经认证控制路径；阶段 2/3 先用已有事务和 tuple 做廉价筛选，再验签和去重。直发包不创建事务；只有匹配的 probe_ack 证明候选，随后仍走 Neighbor 认证。候选更新不补发额度，失效后拒迟到回复。格式见[CONTROL 对象](protocol-encoding.md#扩展-control-对象)。
 
-## 3. CONTROL 与消息类型
+轮次最长 24 秒；Directory 限 128 对端、每个四候选、每 tuple 每轮三次、每对端每轮十二次、同对端冷却两秒、全局八次/秒。退避为 2、4、8、16、30 秒。迟到的旧事务留短期墓碑；退避中的合法新请求只登记为待定，仍须等待本地公平尝试额度。候选按本地 socket/代次和远端地址区别，变动只撤回不再有效的候选对；本地 socket 或全局授权失效则撤销整代事务。
 
-25B CONTROL Header、签名信封、精确长度与有界严格 TLV 的基础定义在[协议编码与认证域](protocol-encoding.md)。线上注册消息为 `0x01..0x15`：`0x12` 为 Autonomy、`0x13` 为 ServiceObject、`0x14` 为 Management、`0x15` 为 Punch。Punch 的字段、阶段与准入约束见[成员间 UDP 打洞协调](member-connectivity.md#成员间-udp-打洞协调)。注册 codec 不等于启用功能或获得授权。
+已认证 UDP 的换址不是「新地址有正确 MAC 即切换」。先只读检查 Label、MAC、Replay 资格和策略，使用有界候选窗口及真实 socket 上的签名挑战；收到匹配的新 tuple 答复且代次、邻接与权限仍成立，唯一 Packet Owner 才原子发布。失败不提交 replay、不切路径。健康探测主动判断既有 tuple，有效性失去只退休对应承载；新的邻接认证、同身份新 BootID 与 E2E 退休不是同一事件，先确认新认证输入不重放，再退休旧业务上下文。[路径所有权](adr/0001-transport-path-ownership.md)与[自治控制面](adr/0009-autonomous-control-plane.md)解释原因。
 
-已注册的关键 TLV：
+启用自治健康调度时，已验证邻接每五秒用 nil-Path PROBE 检查，挑战期限五秒；未启用则为二十秒间隔、十秒挑战。重试原签名字节，不因单次 ACK 丢失立即退役，也不延长候选或票据。UDP `send` 返回不代表对端在线。
 
-| Type | 消息 | 作用 |
-|---|---|---|
-| `0x0001` | E2E SESSION_READY | 非关键测速能力；双方声明后可使用。旧端点可忽略 |
-| `0x8001` | READY | 对应 COMMIT/REFRESH 的 MessageID |
-| `0x8002` | SIGNAL | 绑定 SessionMode |
-| `0x8003` | OFFER | 绑定 IngressMode/HopKeyEpoch |
-| `0x8004` | E2E SESSION_READY | 分片能力与帧上限协商 |
-| `0x8005` | PATH_REQUEST | 路径帧预算 |
+## 路径与业务转发
 
-- 未知关键 TLV、错误版本/长度、重复或非规范顺序拒绝；未知非关键 TLV 在转发时保留原签名字节。
-- 验签、网络与时间检查前不执行业务状态转移。转发 helper 不是验签 API，调用方须先完成认证。
-- UDP CONTROL 以 1200B 为运行时上限；wire codec 支持 stream 长度，不代表运行时可收任意超长 CONTROL。
+路径由源签名发起 REQUEST，中间跳检查成员、Relay ACL 与实际邻接并提供 OFFER，COMMIT 原样逐跳推进，各跳本地激活后再转发，终点返回绑定具体请求的 READY。普通 ACK 只确认控制传输，不能作为安装或续租证明。源端租约从发出 COMMIT/REFRESH 的单调时间计算，迟到 READY 不延期。撤销、邻接或租约失效停止 DATA；退役的 Label 在隔离期保留，不被重复控制包复活。共享候选和路径容量按来源预留并公平争用；清理需同时保留必要的单调期限及签名墙钟防重放水位，不为新项驱逐活记录。
 
-### 规则来源
+收包先按真实承载和 source tuple 检查 Label、路径、租约及当前授权，再校验 HopTag 与该 Label 的 Replay。只有成功才提交窗口、更新计数；中继只改 TTL/Label 并重算出站 HopTag，不解密端到端数据。端点另校验 E2E AEAD、Session Replay 及内层包；密钥更新使用新 Epoch 和新路径，旧路径仅可受限排空，Counter 不回退。初始 E2E 同时发起时只消解未完成 Split 的碰撞，已经建立的 Session 不能被交叉初始握手随意覆盖。
 
-各协议主题的决策记录（`docs/adr/`）：
+同一 E2E Epoch 的多个 Path 共用一个 Counter 空间；自动验证第二个地址族不自动聚合或复制包。`failover`、`flow_balance` 和显式 TCP 五元组 `aggregate` 只选择已认证路径。纯 TCP 复用现有 Noise 与 Mesh 帧，不另叠 TLS/WSS；应用 TLS/SSH 自行终止。传输头部、签名控制消息及流量元数据并非全部隐蔽。见[多路径决策](adr/multipath.md)。
 
-| 范围 | 决策记录 |
-|---|---|
-| 自治成员、拓扑、双向 Link 与路径安装 | [自治控制面](adr/0009-autonomous-control-plane.md)、[路径退休](adr/0010-autonomous-path-retention.md)、[持久授权 floor](adr/0012-durable-authorization-floors.md) |
-| 服务、Guest 与纯 TCP 承载 | [服务与 Guest](adr/service-and-guest.md)、[Guest 运行时](adr/guest-runtime.md)、[纯 TCP 承载](adr/raw-tcp-transport.md) |
-| 管理操作与签名日志 | [管理配置编码](adr/management-config-encoding.md)、[同步与存储](adr/management-sync-storage.md)、[治理](adr/governance.md) |
-| 地址分配与 Guest 地址 | [IPAM](adr/ipam.md)、[Guest 地址](adr/guest-addressing.md) |
-| 映射与 DHT | [连通性约定](adr/connectivity-contracts.md)、[端口映射](adr/connectivity-portmapping.md)、[DHT 发现](adr/public-dht-discovery.md) |
-| 原生网络 UPnP 事务与账本 | [UPnP 事务](adr/native-upnp-transactions.md) |
-| 多路径 | [多路径](adr/multipath.md) |
-| 异步运行时、队列与关闭 | [Tokio 运行时](adr/tokio-runtime.md) |
+TUN MTU 保持 1280。超出已签预算时重新分片发送，不能让中继二次拆片、降低已签预算或依赖外层 IP 分片。只有双方按 Epoch 协商后可发 Type2；每片独立认证再进入有界重组，冲突片销毁该组，不完整组不交付，Overlay 不重传缺片。预算与各项上限见[编码](protocol-encoding.md)，设计取舍见[分片](adr/0006-overlay-fragmentation.md)。
 
-## 4. 包长、分片与承载
+## 服务和 Guest
 
-[分片决策](adr/0006-overlay-fragmentation.md)定义 `0x12` 分片、Counter 分配、有界重组与经签名 Path 预算校验。TUN MTU 保持 IPv6 的 1280B 下限，不能靠降到 1156B 规避问题。出口按 IPv4/IPv6 socket 和 remote 核算，超预算拒绝。预算来自可信隔离拓扑的静态值，不提供动态 PMTUD。
+定义由 ServiceID 对应所有者签发，只允许显式委派节点发布自己的端口实例；更新定义使旧引用不可选。注册或候选存在不说明健康、可达或授权。服务策略按资源、主体、动作和方向形成因果 DAG：完整且唯一有效的 ALLOW 才授予访问；缺父、冲突、过期或适用 DENY/REVOKE 拒绝，不回落到旧的允许祖先。Guest 和外部主体没有默认允许；成员 TCP 还需正常成员访问与服务检查。节点 L3 的 UDP/ICMP 不借用 TCP 服务端口授权。
 
-现行外层承载为 UDP 或纯 TCP 加既有 Noise（[决策](adr/raw-tcp-transport.md)）。Mesh 不提供 TLS/mTLS/WSS 承载；应用自身的 TLS/SSH 作为字节流透传，Mesh 不终止也不解析。
+Guest 证明与成员身份分离：私有双 Noise、专用 READY 和 deliver-only Label，不进入普通成员 Trust、Gossip、路径或管理。每项 capability 独立绑定资源、成员、端口、方向、当前策略头、地址对和额度。反向 Member→Guest 还须匹配 Guest 本机后端与签名 Consent；接纳及每次投递重验当前授权与额度，必须先持久预留字节再发送或交付。可靠承载的末段重传不扩大权限：仅在原窗口内处理完成状态的确认，撤销后关闭对应入口、流与专用 socket。Exposure 不提供 Mesh 身份，须有特定服务的租约、策略和本机许可；公网绑定仍需明确允许，后端负责应用认证。[服务与 Guest 决策](adr/service-and-guest.md)与[Guest 使用指南](guest-runtime.md)分别说明设计及操作。
 
-## 5. 配置入口
+## 治理、同步与 IPAM
 
-- 成员配置可选 `connectivity`（STUN、Mapping、DHT）。省略或空对象不启动后端；未知字段、类型错误、越界值或缺少编译 feature 明确拒绝，不回退到普通公网 IO。字段见[成员连通性](member-connectivity.md)。
-- Guest 配置包含身份、独立 pin 的网络与根、业务 namespace 句柄和签名证明包，见[Guest 运行时](guest-runtime.md)。
-- 管理配置使用独立 `ConfigOp` 与治理 seal：完整操作固定 201B，action 至多 256B、操作至多 800B；seal 额外 118B、至多 918B；`0x14` payload 1..985B，整帧不超过 1200B；能力位 `1<<17`。未知版本、kind、flags、非规范排序、重复父、尾随字节、零标识和超限长度全部拒绝。见[管理配置编码](adr/management-config-encoding.md)。
+管理员持钥与成员数据权解耦。作者签名提案、能力证明和因果父引用仍须校验；只有治理根连续确认、原子持久化并完整物化的视图才供 DATA/Relay、服务及 IPAM 使用。反熵以本机连续 head 推进，远端 Ack 或单方面 head 不算本机提交；待依赖对象只在有界表中保存。冲突根 seal、损坏槽或不匹配快照不能降级到旧允许。物化失败与提交失败要区分，不能把持久提交当成内核路由完成。[治理决策](adr/governance.md)说明 authority、作用域和失败策略。
 
-配置和签名字节只表达规则，不构成授权。执行仍需成员、ACL、租约与传输策略检查。
-
-## 6. 运行限制
-
-| 项目 | 值 |
-|---|---|
-| DATA 整帧 | ≤ 1472B，UDP 受路径签名预算和实际 MTU 限制 |
-| DATA 路径预算 | 默认 1200B；签名 Path 显式验证后最大 1472B（IPv6 underlay MTU1500 为 1452B） |
-| TUN MTU | 1280B，不降到 1156B |
-| 分片 | 12B 头；每组至多 64 片；单节点 32 组/256KiB；单源 4 组/64KiB；期限 5s |
-| CONTROL 帧 | 25B 头；成员 UDP 至多 1200B；成员 TCP 至多 65535B；Guest TCP 至多 1472B |
-| CONTROL 有效期 | 发送默认 60s；接收签发后至多 300s；未来签发至多容忍 300s |
-| MessageID 去重 | 至多 4096 个未过期条目，满时拒绝 |
-| HopLimit | 默认 8，范围 1..8 |
-| Path | hops 2..8；lease 5..600s；安装/READY 超时 10s；刷新 20s（短租约取 lease/3，至少 1s） |
-| Label 生命周期 | Draining 120s，Quarantine 120s，之后可复用 |
-| 重放窗口 | 端点 4096 位；Hop 入口每个 Label 独立窗口 |
-| Cookie | 42B MCK1；10s 时间片；密钥 60s 轮换，漏两个周期重建 |
-| Cookie Retry | 最多 1024 个来源、256 个前缀（IPv4 /24、IPv6 /64）；默认全局 64 次/秒，每 IP 4 次/秒，每前缀 16 次/秒；回复不超过入站 3 倍 |
-| Punch 轮次与额度 | 见[成员连通性](member-connectivity.md#成员间-udp-打洞协调) |
-| Node 默认状态容量 | 64 邻接、32 个半开握手（每 Peer 4 个）、128 Session、256 待发送控制事务、512 缓存应答、256 业务接收队列项、1024 路径／Label |
-| 传输策略上限 | `max_connections` ≤ 4096（默认 64）、`max_bytes_per_second` ≤ 1 GiB/s（默认 64 MiB/s）、`control_objects_per_second` ≤ 4096（默认 1024）；三者都是 `TransportPolicy` 的声明上限，无 permit 时取 `DirectPolicy` 默认值，要改就用 `--policy FILE` 写出 |
-| Node 默认保守内存预算 | 128 MiB 协议状态与临时工作，不是进程 RSS 上限 |
-| Guest 资源 | 见[Guest 运行时](guest-runtime.md) |
-
-运行时限制签名验证、握手工作和控制输出，以及路径、Session、重传、队列与内存占用；这些工作预算不限制已经认证的普通 DATA 吞吐。外层 IP 不再有通用包率桶。Guest 持久额度与传输策略上限仍然有效。
-
-## 7. 安全前置条件
-
-- `Node::bind`／`bind_with_limits` 默认 `require_hop_auth = true`，所以默认监听器要求 HopAuth。测试专用的 `bind_trusted_lab` 是唯一关闭它的构造函数，且只接受 loopback 监听与目标，不接受 wildcard、公网或私网地址。此编译门禁不改变 `IngressMode::TrustedLab` 的线上编码。
-- 未完成 Noise 身份校验、模式匹配与双方 READY 前，不发布 Hop keys、动态路由、Session 或可用于业务的 Label。
-- Cookie 只证明来源曾可收到挑战，不授予成员资格；资源耗尽时丢弃，不切换到 TrustedLab。
-- 收包顺序为已验证 source tuple、Label/ACL/租约、MAC 与 replay，之后才改 TTL/Label 并重算出站 HopTag。
-- 成员撤销或邻接失效时立即撤销包含该节点的本地路径，不等定时 tick；已释放事务不能靠重复包重新激活。
-- 运输策略默认是 `DirectPolicy`：任何单播目标都可配置，只受共享速率上限约束；带 `--policy FILE` 时由那份受保护声明收窄。两种模式都不放宽上面任何一条认证前置。
-- 公网 Relay 可用，但中继者必须持有带 `relay` 的票据；中继只转发带逐跳认证的密文，不能解密端到端业务数据。
-- 两个独立网络之间不提供联邦互联或路由导入。
-
-## 8. 验证边界
-
-固定向量、属性测试、loopback、自有命名空间与物理网络证据各自成立，不能互相替代。本实现的向量通过只说明格式回归，不是与独立实现的互通证明；互通与部署结论要看对应环境下的实测。
+动态地址与 Guest claim 还须验证池、角色、授权、地址形状、租期与世代；签名正确并不足够。可用业务地址只来自当前有效、无冲突并被宿主确认的路由视图。重合地址不任意选赢家，先撤路；确定性重选依赖可用池和治理。地址视图变更后复验队列项；地址不是 Session 身份，不因此重置 Epoch、Label 或 Counter。无全网在线仲裁，不承诺分区内即时撤销或严格全网唯一；两个独立网络不联邦、不互相导入地址或路由。

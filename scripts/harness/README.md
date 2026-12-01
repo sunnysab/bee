@@ -1,44 +1,39 @@
 # 集成测试工具
 
-本目录提供 NAT、直连、中继、故障切换、端口映射和 DHT 的测试网络、网关与观测工具。成员命令在 `crates/bee-cli/src/`，成员配置与日常使用见[文档索引](../../docs/README.md)。
+这些工具为 NAT、直连、中继、故障切换、端口映射、DHT 和 Guest 准备测试拓扑，不是部署组件。正式使用从 [Bee 首页](../../README.md)开始。涉及网络变更的入口须显式执行，只在有权操作的隔离主机或自有 user/network namespace 中运行；先读对应的 `--help`，检查角色、端口和回收范围。
 
-## 先确认工具本身可用
-
-从仓库根目录运行：
+## 无网络自检与 loopback
 
 ```bash
-bash scripts/check.sh
 python3 -B scripts/harness/native-mapping.py --selfcheck
+python3 -B scripts/guest-kernel-lab.py --self-test
+cargo run -p bee-cli --features lab --locked -- tools scenario direct
 ```
 
-前者运行默认功能检查，后者检查测试工具的输入、状态和收尾逻辑，不启动任何真实映射实验。只验证协议收发时用 `cargo run -p bee-cli --features lab --locked -- direct`，它只使用 loopback，不创建 TUN，也不改路由。
+前两条核对脚本逻辑，不操作网关；第三条验证 loopback 协议收发，不开 TUN，不改路由。[开发指南](../../docs/development.md)列出构建与功能组合。
 
-## 集成工具
+## 内核与连通性验证
 
 | 工具 | 用途 |
-|---|---|
-| `mesh-*-fixture.py` | 在自有网络命名空间中运行 NAT、直连、中继和故障切换场景 |
-| `native-mapping.py` | 端口映射、DHT 和进程生命周期；实际运行需要专用拓扑和显式执行参数 |
-| `connectivity-gateway/` | 网关测试程序，不是部署组件 |
-| `connectivity-public-dht/` | DHT 测试程序，不是部署组件 |
+| --- | --- |
+| [`member-daemon-check.py`](../member-daemon-check.py) | [本机隔离双成员](../../docs/two-member-quickstart.md)，检查双栈业务、控制与停止 |
+| [`dual-host-join.py`](../dual-host-join.py) | 在自建命名空间验证双成员的 provisioning、双栈业务与同身份恢复 |
+| [`guest-kernel-lab.py`](../guest-kernel-lab.py) | 验证受限 Guest 的真实内核 TCP 与清理；实际执行需 `--execute`、绝对二进制路径和全新输出目录 |
+| `mesh-*-fixture.py` | 在自有拓扑检查 NAT、直连、中继和故障切换 |
+| [`native-mapping.py`](native-mapping.py) | 在专用拓扑检查端口映射、DHT 和停止结果 |
+| [`connectivity-gateway/`](connectivity-gateway) | 网关测试程序 |
+| [公共 DHT 工具](connectivity-public-dht/README.md) | 受限只读查询；不验证公网业务或映射回收 |
 
-这些工具都会创建命名空间、地址、路由或网关状态。先读对应工具的参数与环境检查，只在为之准备的隔离环境运行，不要在已有业务命名空间中直接运行。运行所需权限、残留检查和结果判读写在各自脚本的说明中。
+按工具要求显式传递 `--run` 或 `--execute`、二进制路径及私有输出目录。隔离测试需要 `/dev/net/tun` 和适当的 user/network namespace 权限；宿主助手的用例另需初始 user namespace 的 root。不要为使测试通过而改变宿主 sysctl、DNS、默认路由或防火墙。
 
-需要 STUN 或真实进程参与的场景使用 Cargo example，成员命令不包含 `nat_*` 和 `tun-forwarding` 子命令。从仓库根目录构建测试程序：
+需要 STUN、NAT 拓扑或 TUN 的场景还可使用独立 example：
 
 ```bash
 cargo build -p bee-node --features lab --locked --example network-fixture
 target/debug/examples/network-fixture --help
-```
-
-NAT 测试工具默认从 `target/debug/examples/` 加载 `network-fixture`，也识别 `CARGO_TARGET_DIR`；命名空间和角色参数由测试工具传入，不用于成员部署。
-
-Linux 上，`tun-forwarding` 由同一个协调进程启动：两个保活进程和 example 是同级进程，共用一个自有用户命名空间，各自使用独立的网络命名空间。传入两个保活进程的 PID 和各自的网络命名空间 inode；默认用 UDP、外层 MTU 1280。TCP 载体或外层 MTU 1500 仅用于对照实验。
-
-```bash
 target/debug/examples/network-fixture tun-forwarding "$a_pid" "$a_inode" "$b_pid" "$b_inode"
 ```
 
-`BEE_TEST_NAT_DIAGNOSTICS=1` 只在启用了 Rust `debug_assertions` 的测试构建中让 durable 测试子进程输出周期快照；release 构建即使设置该变量也不会输出。
+`network-fixture` 默认从 `target/debug/examples/` 查找，可用 `CARGO_TARGET_DIR` 切换。`tun-forwarding` 由同一协调器启动 example 和两个业务 namespace keeper，三者同父、同一自有 user namespace；传入各 keeper 的 PID 和活动 netns inode。默认 UDP、外层 MTU 1280；TCP 与外层 MTU 1500 是可选测试参数。`BEE_TEST_NAT_DIAGNOSTICS=1` 只在开启 `debug_assertions` 的构建中输出 durable 子进程的周期快照。
 
-测试身份、策略文件、抓包和运行结果放在 `.artifacts/` 等本地忽略目录，不加入提交。
+成功只证明该拓扑内的结果。分别核查进程、监听、TUN、路由和网关租约；本地任务退出不能证明远端映射已删除。把日志、抓包及私有测试材料留在自选的未跟踪目录。

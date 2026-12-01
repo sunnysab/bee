@@ -1,0 +1,150 @@
+# 本地管理 API
+
+版本 1 为 Linux Unix socket 上的逐行 JSON RPC。成员配置见[成员本地控制](member-daemon.md#控制权限与结果)。此页只描述下列本机方法；不提供远程管理、多个配置公钥、强同 UID 隔离、事件历史重放或 Guest 私钥导出。
+
+## 连接与消息
+
+- `member.sock`（缺省 `/run/bee/member.sock`）由实际 Unix peer UID 限制。仅支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 这六项版本化读取。
+- `admin.sock`（缺省 `/run/bee/admin.sock`）还需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络和 CSPRNG nonce 各 32 字节，以十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[32] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；同 UID 和配置公钥均不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
+- 请求如 `{"v":1,"id":"check-1","method":"node.status","params":{}}`；需要幂等的请求另加 `idempotency_key`。`id` 为 1–128 UTF-8 字节，`method` 最多 64 字节；拒绝未知信封字段、重复键和不符合方法结构的参数。成功 `{"v":1,"id":"check-1","result":…}`；失败用 `error:{code,message,retryable}`，按 `code` 而不是消息文本判断，超长 ID 的错误回帧使用 `null`。
+- 普通连接一请求一响应，最多八个连接，普通期限 5 秒。输入 ≤64 KiB、输出 ≤256 KiB，不交付截断的 JSON。定长标识符用小写十六进制，秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
+- 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，成功结果写 JSON 到 stdout。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示已输出 JSON 但缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。
+
+## 方法与作用域
+
+记号 `page` 表示可选参数 `{cursor?,limit?}`，默认 50，范围 1–100；返回 `{items,next_cursor,view}`。每页重新授权，游标绑定网络、主体、方法、查询与视图（部分查询也绑定条目或窗口）。最多在同一进程内有效 60 秒；遇 `CURSOR_EXPIRED` 应重新查询，不拼接不同视图。全网列表不按资源授权逐行过滤。以下权限未注明资源时均为全网权限。
+
+| 方法 | 参数 | 使用 admin socket 所需权限及结果 |
+| --- | --- | --- |
+| `node.status` | `{}` | `DELEGATE_ADMIN`；节点、网络、监听、业务地址、治理与物化就绪状态 |
+| `connectivity.status` | `{}` | `MANAGE_PEERING`；本机发现、Mapping、STUN 与 Punch 观察，不证明可达 |
+| `management.head` | `{author_public?,capability_proof?}` | `DELEGATE_ADMIN`；本人查询可用当前有效的 `capability_proof`，返回 `next_author_seq`，不能查询他人的序号 |
+| `management.op_status` | `{op_id}` | `DELEGATE_ADMIN`；本机对指定治理操作的认识，排队、持久提交和物化是不同事实 |
+| `management.commits` | `page` | `DELEGATE_ADMIN`；本机保留的提交，不保证完整历史 |
+| `management.capabilities` | `page` | `DELEGATE_ADMIN`；能力授权、范围、有效性与撤销引用 |
+| `management.connectivity_policies` | `page` | `MANAGE_PEERING`；节点的映射与 DHT 治理开关 |
+| `members.get`、`members.list` | `{node}`；`page` | `MANAGE_MEMBERS`；分别读当前成员与配置表。`get` 无当前记录时 `NOT_FOUND` |
+| `acl.rules`、`acl.evaluate` | `page`；`{subject,resource}` | `MANAGE_ACL`；后者只需精确 resource，返回 `allow` / `deny` / `absent`，不代替连接或服务策略验证 |
+| `ipam.pools` | `page` | `MANAGE_IP_POOLS`；治理池 |
+| `ipam.claims`、`ipam.addresses` | `page` | `ALLOCATE_ADDRESSES`；分别读治理声明和本机地址视图，不代表全网状态或业务可用 |
+| `observability.statistics` | `{}` | `DELEGATE_ADMIN`；读本机已有遥测，不主动采样 |
+| `observability.paths`、`observability.neighbors`、`observability.topology` | `page` | `DELEGATE_ADMIN`；本机已有路径、邻接及公告，不能替代远端观测 |
+| `network.export` | `page` | `DELEGATE_ADMIN`、`MANAGE_MEMBERS`、`MANAGE_ACL`、`MANAGE_IP_POOLS`、`ALLOCATE_ADDRESSES`、`MANAGE_PEERING`；顺次拼接 `items[].toml`，得到治理声明，不是入网 profile |
+
+### 成员治理
+
+`members.add`、`members.remove` 都接收 `{signed_op}`，分别只接受 `add_member`、`remove_member` 的签名操作。要求全网 `MANAGE_MEMBERS`，操作签名者必须是当前认证管理员，治理状态仍校验签名、能力证明及操作约束。两者均需幂等 key；新受理返回 `{op_id,state:"queued",committed:false}`，已有提交则返回与 `management.op_status` 相同的状态。写入成功不等于业务已生效。
+
+`bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
+
+### 观测
+
+`observability.nodes`（`bee admin observability nodes [--limit N] [--cursor TOKEN]`）需全网 `DELEGATE_ADMIN`，只读一页，不发送 key。`items` 按 NodeID 排序，包括本机 `source:"local"` 与当前活跃的远端治理成员 `source:"local_governance"`。本机行报告 `node_id,network,epoch,head_seq,head_id,digest,ready,business_materialized`；远端只给 NodeID、网络和该 `member` 声明，epoch、head、digest、ready 与业务物化字段均为 `null`。不探测远端，也不报告远端健康。
+
+### Bench
+
+两个方法都需 `admin_local_operator` 和全网 `MANAGE_PEERING`。
+
+| 方法 | 参数及结果 |
+| --- | --- |
+| `node.bench_start` | `{target,channel?}`，需 key。`target` 是 32 字节 NodeID 或规范字面量 IP（经本机桥接解析为成员）；`channel` 可选 `udp4`、`udp6`、`tcp4`、`tcp6`，缺省选当前可用路径。已启动时返回 `{run_id,state:"started"}`；当前受管节点会拒绝启动（`BENCH_MANAGED_IP_POLICY_REQUIRED`）。CLI：`bee admin bench start TARGET`。 |
+| `node.bench_status` | `{run_id}`，4 字节非零小写十六进制；无 key。返回本机保留的 run 的 `{run_id,state,measurements}`，状态为 `running`、`completed` 或 `failed`；各路径只报告实际获得的发送、RTT、接收等指标。CLI：`bee admin bench status RUN_ID`。 |
+
+### 票据
+
+四个 `tickets.*` 方法都需全网 `MANAGE_MEMBERS`，`admit` 还需 `admin_local_operator`。票据用带标准填充的 Base64 传输原始 189 字节 `MTK1`。
+
+| 方法 | 参数及结果 |
+| --- | --- |
+| `tickets.inspect` | `{ticket}`，无 key。返回 `{subject,network,revision,valid_from,expires,revoked,verified}`；`verified` 是对本机网络、Authority 集合、签名及当前时间的验证，不读取或更新接纳 floor。CLI：`bee admin tickets inspect FILE`，输入二进制 MTK1。 |
+| `tickets.admit` | `{ticket,subject_proof}`，需 key。proof 是票据主体的 Ed25519 签名：`"bee-admin-ticket-admit-v1\0" \|\| receiving_node_id[32] \|\| SHA-256(ticket_bytes)[32]`，RPC 传 64 字节小写十六进制。接受当前治理成员的有效非撤销票据，更新本机接纳，返回 `{node,revision,state:"admitted_local"}`；不提交治理成员变更。CLI：`bee admin tickets admit FILE --subject-proof FILE`，proof 文件是 64 个原始签名字节。 |
+| `tickets.issue`、`tickets.revoke` | `{authority_ref,claims}`，需 key。`authority_ref` 是所选 Authority 的 32 字节公钥。`claims` 含 `network,subject,revision,valid_from,expires`；network 是本机网络，subject 是 32 字节公钥，后三项为十进制字符串，revision 非零、有效窗口覆盖当前时刻且不超过 3600 秒。`issue` 必须附布尔 `relay,data`（CLI 取 `--relay`、`--data`，缺省为 false），`revoke` 不得附这两项。返回 `{ticket,ticket_sha256,revision,state}`，`state` 为 `issued` 或 `revoked`。CLI：`bee admin tickets issue` 或 `bee admin tickets revoke`，各字段用同名横线选项。 |
+
+签发和撤销要求节点已配置受信的 `[admin_authority]`（`signer_file`，首次创建签发账本可显式设 `initialize = true`），不会修改接纳 floor。签发账本按主体记录 revision，不应把同一签发身份复制到多个独立签发节点。请求日志只存收据；同 key 回读只在票据还有效、账本仍持有该主体的相同正本时附带 `ticket`。`requests.get` 不返回正本。
+
+### Rejoin
+
+两个方法都需 `admin_local_operator` 和全网 `MANAGE_MEMBERS`，并带幂等 key。这里的活会话由运行中的节点持有，不是 [一次性 `bee member rejoin` 进程](member-rejoin.md)。
+
+- `rejoin.prepare {checkpoint_id?}`：可指定当前 32 字节治理 `checkpoint_id`；服务端生成新身份并持有单一活会话，返回 `{rejoin_id,request,state:"prepared",requirements}`。`rejoin_id` 为 16 字节，`request` 是标准 Base64 的公开签名 `MRQ1`；`requirements` 含 `input_format:"MRB1"`、`max_package_bytes:48576`、`live_seconds:60` 和起始 `checkpoint_id`。同 key 可回读收据，只有原会话仍存活时附带 `request`。CLI：`bee admin rejoin prepare [--checkpoint-id HEX]`。
+- `rejoin.import {rejoin_id,package}`：调用者须和准备者相同，传入仍存活的原会话 ID 和标准 Base64 的 `MRB1`；校验对请求的绑定、Authority 票据、治理快照与检查点。包原文至多 48,576 字节。成功返回 `{state:"published",owner,head:{seq,commit_id},directory}`，新状态独立发布在 `state_dir/rejoin-<rejoin_id>`，不切换当前运行身份。CLI：`bee admin rejoin import FILE --rejoin-id HEX`，FILE 是 `bee member rejoin issue` 输出的小写十六进制 MRB1 行。该签发命令读取小写十六进制 MRQ1 文件；先把 `prepare` 返回的 Base64 `request` 解码后转成单行十六进制。私钥不导出，会话不跨重启恢复。
+
+### 请求查询
+
+`requests.get {method,idempotency_key,params}` 仅查当前网络、认证管理员和原方法对应的请求日志；外层不带 key。`method` 必须是可带 key 的写方法，`params` 是原请求的完整 JSON 参数对象。查询按原方法重新授权；参数不符返回 `IDEMPOTENCY_CONFLICT`，可读日志中没有记录返回 `NOT_FOUND`，日志不可用不是未执行的证据。返回 `{state:"succeeded",result,op_id?}`、`{state:"failed",error}` 或 `{state:"unknown"}`；不会重放请求或重新装配票据和 rejoin 请求。CLI：`bee admin requests get --method METHOD --key KEY --params FILE`，FILE 只含参数对象，不含 RPC 信封。
+
+### 服务
+
+| 方法 | 参数及前置条件 |
+| --- | --- |
+| `services.list` | `page`；全网 `PUBLISH_SERVICES`；只列当前有效定义 |
+| `services.candidates` | `{service,cursor?,limit?}`；精确服务 `PUBLISH_SERVICES`；候选含 `node,port,definition,instance`，不说明健康或连接权 |
+| `services.definition_put` | `{definition}`，内含 `service,namespace,virtual_port,delegates,expires`；`delegates` 元素为 `{node,port}`，期限为 Unix 秒字符串。ID 按网络、本机公钥与 namespace 派生 |
+| `services.instance_put` | `{instance}`，内含 `service,id,definition,target,target_port,weight`；`target` 必须是本机，weight 为 1 |
+| `services.policy_put` | `{policy}`，内含 `resource_kind,resource_id,subject_kind,subject_id,action,direction,effect,parents,expires`；资源 kind 只接受整数 1，主体 kind、动作、方向为[规范 PolicyKey](protocol-encoding.md#服务与-guest-对象)整数；effect 是 `allow` / `deny` / `revoke`；父 ID 为最多 16 个严格升序非零 32 字节 ID，expires 为 Unix 秒字符串 |
+| `services.withdraw` | `{kind,target}`，kind 为 `definition` / `instance`，target 为 32 字节对象 ID；未知目标需全网权限，并在授权后返回 `NOT_FOUND` |
+
+四个服务写方法需幂等 key。定义、实例和撤销要求管理员及本机成员签名者分别有对应 `PUBLISH_SERVICES`；策略要求管理员同时有精确资源的 `PUBLISH_SERVICES` 与 `MANAGE_ACL`，本机成员签署 `allow` 也需相应 `MANAGE_ACL`。本机签名者始终需当前成员资格，所有权、版本和委派独立验证。`{object_id,state:"committed"}` 只证明健康的本机服务存储包含该记录，不是治理提交或对端已接收。服务策略没有专用读回；`acl.evaluate`、服务列表与候选均不能证明策略记录是否写入。
+
+### Guest
+
+- `guest.grant {grant}`：内含 `guest_public,guest_id,nonce,guest_epoch,connection_limit,rate_bytes_per_second,byte_budget,expires,flags,capabilities`。公钥、GuestID、epoch 各 32 字节，nonce 16 字节，byte_budget 与 expires 用规范十进制字符串，三项连接数、速率和 flags 为整数且 flags 为 0。1–4 条 capability，按规范字节严格升序、不重复；每项 `{resource_kind,resource_id,member_id,target_port,action,direction,policy_head}`，resource 16 字节，member/head 32 字节。管理员和签发成员均需每项精确 `MANAGE_ACL`，资源须启用 `guest_policy`；签发有效期受权限和策略窗口收窄。成功不创建会话、Consent、入口或地址。
+- `guest.revoke {kind,target}`：`grant` 或 `guest`，target 都是 32 字节 ID。撤销已知 Grant 要逐项精确授权，撤销整个 Guest 或未知 Grant 须全网 `MANAGE_ACL`；未知目标仍保存撤销。撤一条 Grant 不禁同一身份重新签发；撤整个身份则该 GuestID 退役。两项写操作都需幂等 key。
+- `guest.grant_status {resource,cursor?,limit?}`：在该精确的 16 字节服务资源上要求 `MANAGE_ACL`；每项含 `object_id,resource,expires,expired,revocation,revoked_by`。只读已保存声明与可证明的撤销，不提供凭据、地址或会话。缺条目不能否定原请求曾执行；本地持久声明不可读时不返回部分正常结果。
+- `guest.status {resource}`：同一权限，只读本机已安装的绑定 `{resource,bindings:[{object_id,index}]}`。未安装、无相应入口或已退役为空；管理/服务写在途不能形成当前快照时返回 `MANAGEMENT_UNAVAILABLE`。有绑定也不表示会话已建立或能使用。
+- `guest.resource {guest,local_service}`：分别为 32 字节 GuestID 和 16 字节 Guest 本地服务 ID，均非零。需派生资源上的精确 `MANAGE_ACL`；返回 `{resource_id}`，不创建资源。CLI：`bee admin guest resource --guest HEX --service HEX`。
+- `guest.bundle {grant,index}`：grant 为非零 32 字节 Grant 对象 ID，index 为 0 起始的能力索引（0–3）。必须有被披露的 **Grant 所有能力项**对应资源的 `MANAGE_ACL`。返回 `{bundle}`，包含供 Guest 验证的签名 Grant、相关票据和策略证明；仅额外有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时附地址，不分配地址，不创建会话。CLI：`bee admin guest bundle --grant HEX --index N [--output FILE]`；指定文件时，仅将 `bundle` 对象写入新的 0600 JSON 文件，不覆盖已有文件，stdout 返回文件路径对象。以上两个方法均只读，不发送 key。
+
+### 代理与 Exposure
+
+| 方法 | 参数及效果 |
+| --- | --- |
+| `proxy.start` | `{service,ipv6}`；`ipv6` 为必填布尔，监听与后端由代理方案派生，不配置地址/路由；返回 `{service,listen,state:"started"}` |
+| `proxy.stop` | `{service}`；移出运行表，交既有退役队列；已不在运行表也可返回 `stopped` |
+| `proxy.status` | `{service}`；只读本机运行表与已发布定义，返回 `running`，有运行项时另含本地监听、后端及计数 |
+| `exposure.lease` | `{lease}`，内含 `exposure_id,service_id,listen,sources,connection_limit,rate_bytes_per_second,policy_head,public_bind,expires`；listen 为 socket 文本，sources 为严格 CIDR 文本数组（不排序，不清主机位），public_bind 为布尔；持久保存声明，不打开监听 |
+| `exposure.start`、`exposure.stop` | `{exposure}`；按现有租约选择并启停本机运行项，回复 `{exposure,state}`；已知却未运行的项可返回 `stopped` |
+| `exposure.status` | `{exposure}`；只读运行表与验签的有效租约索引，返回对应 `service,running,listening`，运行项另给监听地址和计数 |
+
+服务和 Exposure ID 为 16 字节，policy_head 是 32 字节；expires 为 Unix 秒字符串。要求目标服务的精确 `PUBLISH_SERVICES`，Exposure 从已验证租约确定唯一服务，不按 ExposureID 授权；未知、过期、撤销或歧义返回 `PERMISSION_DENIED`。`exposure.lease` / `start` 另外检查本机成员签名者的对应权限，且要求静态 `exposure_enabled = true`；停止不受该开关限制。所有启停和保存租约均需幂等 key。启停只改本机运行表，不生成签名对象或服务序号。`started`、`running`、`listening` 不是端到端可用承诺，`stopped` 不证明端口已释放。代理监听地址随计划变化时须显式停止再启动；回读旧成功不重开监听。
+
+## 热重载
+
+| 方法 | 参数 | 行为 |
+| --- | --- | --- |
+| `config.get` | `{}` | 读当前声明、generation 与有效状态；受保护路径脱敏 |
+| `config.validate` | `{base_generation,patch}` | 验证 patch，不写文件 |
+| `config.reload` | `{base_generation,patch,durable?}`，需幂等 key | 默认更新运行期；`durable: true` 请求持久写入 |
+| `config.reload_status` | `{reload_id}` | 查询此次重载与后端激活状态 |
+
+这四项都需 `admin_local_operator` 和全网 `MANAGE_PEERING`；读配置、读重载状态或修改 `packet_acl` 还需全网 `MANAGE_ACL`。`base_generation` 为规范十进制字符串。patch 仅接受 `bootstraps`、`packet_acl`、`connectivity.stun`、`connectivity.mapping`、`connectivity.dht`（仅 `mode` / `bootstrap`）及 `connectivity.seeds`（受保护种子文件或该文件中的子集）；其余字段为 `RESTART_REQUIRED`。保留 pin 时更改其票据/端点或替换超出暂态容量时也需要重启。`base_generation` 和持久源文件均做 CAS，外部编辑不会被自动应用。
+
+写文件和同步在后台执行。`applying` 时声明可能仍是旧配置；返回顶层 `durable` 只说明该 patch 文件写入并确认目录同步，`effective.durable` 才表示整份有效配置与磁盘一致并已经激活。临时 overlay 不随别的持久 patch 写入文件。目录同步或后端激活失败时文件可能已变更；对照 `config.reload_status` 与实际文件再修正，重启会读盘。后端失败不自动恢复旧允许或重试，`degraded` 可能来自其他尚未恢复的组件。
+
+### 本地运行期连通性
+
+下列快捷写入要求 `admin_local_operator`、全网 `MANAGE_PEERING`、对应编译功能和幂等 key；只改本机运行期 overlay，不写配置文件，不替代 `bee admin connectivity list|set` 所操作的治理策略。
+
+| 方法 | 参数及 CLI |
+| --- | --- |
+| `connectivity.mapping_set` | `{enabled,base_generation?,local_addr?,gateway_addr?,interface?}`。启用时要求三个地址/接口参数；禁用时都不传。`bee admin connectivity mapping-set --enabled true\|false [--local-addr IP --gateway-addr IP --interface NAME] [--base-generation N]`。 |
+| `connectivity.dht_set` | `{mode,bootstrap,base_generation?}`。`mode` 为 `off`、`lookup`、`announce`；`bootstrap` 为至多八个 `host:port` 字符串（单播 IPv4 地址或可解析到 IPv4 的主机名）。`bee admin connectivity dht-set --mode MODE [--base-generation N] [BOOTSTRAP ...]`，省略地址传空数组。 |
+| `connectivity.seeds_replace` | `{seeds,base_generation}`。`seeds` 为 1–4 项非零、严格升序的 32 字节 NodeID，仅选择现有受保护种子文件里已经钉住的条目，不接收路径、票据或端点；要求已配置且未关闭 DHT。`bee admin connectivity seeds-replace --base-generation N NODE_ID ...`。 |
+
+`base_generation` 用十进制字符串；省略时由服务端使用执行时的配置代次。三项均返回热重载结果，含 `reload_id,generation,changes,durable,state,effective`；`applying` 与 `degraded` 不表示后端已激活，使用 `config.reload_status` 查询。
+
+## 幂等写入与审计
+
+每个写操作供调用方生成 16–128 个可打印 ASCII 字符作为 key。同网络、主体和方法的同 key 相同参数只回读已确认结果，不再执行；参数差异返回 `IDEMPOTENCY_CONFLICT`。受保护的 `state_dir/management-requests/records.json` 先同步 intent，再执行，已知 outcome 同步后回执。断开不取消已受理操作；重启不会重放未终结 intent，返回 `RESULT_UNKNOWN`。回读重新认证授权。日志最多 4096 项、10 MiB，终态保留 24 小时，未终结不逐出；同时间只处理一项带 key 的写。容量、暂态与可否复用 key 按 `retryable` 和可观察结果判定。结果未知时先核实资源、声明或监听，不能换 key 盲重试。
+
+本页新增的非治理写命令可用 `--key KEY` 指定原 key；省略时 CLI 生成 32 位十六进制 key。这些写不是治理提案，不使用 `--signer`、`--proof` 或 `--wait`；签名或证明按各 RPC 要求提供。所有只读命令均不产生信封幂等 key。
+
+静态 `admin_audit = true` 启用 keyed 写审计，需要管理 socket。`admin_audit_dir` 缺省 `/var/log/bee/management-audit`，是规范绝对目录，父目录必须预先存在并受保护；审计目录 0700，日志和锁 0600，不能跟随符号链接。`admin_audit_rotate_segments` 可选 2–8（含活动段）；每段 ≤16 MiB，轮转不删除、不覆盖，达到总容量拒绝新的审计写。启动校验网络、节点、段头、序号、结构和尾部；已有目录里的日志缺失或损坏会拒绝启动，不补建、不截断。应和节点状态整套保存。
+
+记录不含参数、签名和凭证；通过准入的新 keyed 请求先持久化 `attempt`，再记已知 `succeeded`、`failed`、`cancelled` 或 `unknown`，审计终态先于请求日志 outcome。`succeeded` 不等同结果送达或物化，只有 `cancelled` 证明没有交给 owner；缺终态不能断言未执行。`audit.list {cursor?,limit?,after_seq?}` 需全网 `DELEGATE_ADMIN`，只读本机最近持久化的 4096 条内存摘要。`after_seq` 是排他下界的规范十进制字符串；早于窗口返回 `CURSOR_EXPIRED`，关闭审计返回 `UNSUPPORTED`，审计不可读不以空窗口冒充正常。
+
+## 提交事件
+
+`events.subscribe {"event":"commit_persisted"}` 需全网 `DELEGATE_ADMIN`，不用 key，只在 admin socket。首帧用普通响应信封，`result` 为 `{event:"subscribed",network,epoch,head_seq,head_id}`；后续帧为顶层 `{v,id,event:"commit_persisted",network,epoch,seq,commit_id}`，seq 从 head 下一条连续递增。客户端保持连接、不再发送数据，也不半关闭写侧。两条独立订阅槽，最长 60 秒，每帧最多 5 秒；停止、超时或连接错误可以只看到 EOF。
+
+每次发放重新鉴权；撤权切断订阅，epoch 改变、对应记录不可得或落后超过八条提交返回 `CURSOR_EXPIRED`。事件只证明本机持久提交，不表示路由或应用物化。重连从当前 head 开始，不补旧事件；需要对账时查询 `management.commits`。

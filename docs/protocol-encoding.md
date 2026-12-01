@@ -1,10 +1,6 @@
 # 协议编码与认证域
 
-本文件定义报文的线上与落盘编码、认证域和有界预算。使用规则、运行限制与安全前置条件见[协议与兼容性](protocol.md)。所有整数为无符号大端，唯一例外是 DATA nonce 中的 Counter 使用小端；结构体内存布局不是 ABI。
-
-DATA 的 `0x11` 表示完整 IP 包或已协商的测速消息，`0x12` 表示加密分片。[分片规则](adr/0006-overlay-fragmentation.md)规定签名路径预算，最大 DATA 整帧为 1472B（UDP 还受实际路径 MTU 和签名预算限制）。成员 CONTROL 的整帧上限按承载区分：UDP 1200B、TCP 65535B；Guest TCP 的 DATA 与 CONTROL 均限 1472B。
-
-字节标记、签名域和持久文件名都是兼容性约定。标记中的历史前缀仅用于匹配既有格式，不能当作功能名，也不能在不迁移数据或协商协议版本的情况下改写。
+本参考描述当前线格式、认证域和持久编码。授权和状态转移见[协议行为](protocol.md)。除明确标注小端的 DATA nonce Counter 外，整数为无符号大端；结构体内存布局不是 ABI。只接受相应格式的已注册魔数、版本和类型，不根据相似布局猜测协议。
 
 ## 标识与证书
 
@@ -38,6 +34,8 @@ network[32] || ed25519_public[32] || noise_static[32]
 
 读取时校验魔数、校验和、长度与 Noise 公私钥配对，任一项不符即拒绝；不存在自动覆盖。
 
+`MTK1` 成员票据为 189 字节：`magic[4] || network[32] || issuer_public[32] || subject_public[32] || revision:u64 || not_before:u64 || expires:u64 || flags:u8 || signature[64]`。签名域为 `mesh-membership-v1\0`，覆盖前 125 字节。flags 的低三位依次是 `relay`、`data`、`revoked`，其余须为零；撤销不得同时携权。revision 非零，`not_before <= wall < expires`；有限票据最多 3600 秒，`u64::MAX` 显式长期有效。格式有效不替代受信 Authority 验签和持钥证明。
+
 ## Noise 握手
 
 套件固定为 `Noise_XX_25519_ChaChaPoly_BLAKE2s`。发起方明确指定角色，不按 NodeID 排序；本地与对端 NodeID 相同或 `handshake_id` 全 0 时拒绝。EndToEnd 模式还要求双方成员记录都有 data 权限。
@@ -67,6 +65,8 @@ EpochContextID = BLAKE3("mesh-epoch-ctx-v1\0" || h_final)[0..16]
 密钥以 zeroize 容器保管，RustCrypto 密码对象开启 zeroize。
 
 ## DATA 加密
+
+固定头 12 字节：`type:u8 || ttl:u8 || label:u16 || counter:u64`，之后依次为 AEAD 密文、16 字节 AEAD tag、生产路径上的 16 字节 HopTag。`type=0x11` 是完整 IP 包或已协商测速载荷，`0x12` 是加密分片。TTL 和 Label 非零；Label 为接收方本地值，中继可改写这两个字段，但不能改 Counter 或端到端密文。
 
 ```text
 AAD   = "mesh-data-v1\0" || type:u8 || network[32] || initiator[32]
@@ -102,6 +102,18 @@ Pong 回显 Ping 的 `run` 与 `seq`。Summary 只统计唯一 Chunk 序号和�
 
 ## CONTROL 信封
 
+```text
+Header[25] = "MCTL" || version:u8=1 || message_type:u8 || hop_limit:u8
+                    || body_len:u16 || message_id[16]
+Body = network[32] || origin_public[32] || recipient[32] || sequence:u64
+                   || issued:u64 || expires:u64 || payload_len:u16
+                   || payload[payload_len] || signature[64]
+SignatureInput = "mesh-control-v1\0" || version:u8 || message_type:u8
+                   || message_id[16] || BodyWithoutSignature
+```
+
+`body_len = 186 + payload_len`；广播仅用于 `0x0D`、`0x0E`、`0x10` 且 recipient 全零，其他类型为定向。HopLimit 不在签名域内；转发只减它。
+
 固定 25B header、186B 最小 signed body。进入解码器前按实际承载选择上限。先校验 25B 头、两层长度、总帧上限、已注册类型、HopLimit 1..8 与广播/定向 recipient 规则，再提供借用式签名字节视图；未知类型或格式不会先触发验签。core 对原始字节验签、核验成员与时间，然后解析 payload。
 
 - 发送默认有效期 60 秒；接收允许签发后至多 300 秒，未来签发时间最多容忍 300 秒，且不因此延长过期时间。
@@ -134,7 +146,7 @@ Pong 回显 Ping 的 `run` 与 `seq`。Summary 只统计唯一 Chunk 序号和�
 | 10 SERVICE_ANNOUNCE | service[16], instance[16], protocol:u8, port:u16, flags:u16, ttl:u32 |
 | 11 ERROR | message_id[16], path[16], reason:u16（1..10） |
 
-`0x12`..`0x15` 见[协议索引](protocol.md#3-control-与消息类型)；Punch 的字段与线上编码见[成员连通性](member-connectivity.md#punch-包格式)。未注册类型被拒绝，不降级为其它消息解析。
+`0x12`–`0x15` 见[扩展 CONTROL 对象](#扩展-control-对象)。未注册类型拒绝，不降级为其他消息。
 
 REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且每次重建取新随机值。同 PathID 的内容与 generation 不可变，旧世代不得替换已有事务。
 
@@ -145,9 +157,13 @@ REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且
 | `0x0001` | E2E SESSION_READY（非关键，可选） | `version:u8=1`（1B）；双方的已验签 READY 均携带时才启用测速 |
 | `0x8001` | READY | 对应 COMMIT/REFRESH 的 MessageID[16]，必须存在且非零 |
 | `0x8002` | SIGNAL（所有 Noise 步骤） | `SessionMode:u8`，1=EndToEnd、2=NeighborAuth，与 prologue 及已保存 HandshakeID 的模式一致 |
-| `0x8003` | OFFER | `IngressMode:u8 || HopKeyEpochID[16]`，1=TrustedLab 且 epoch 全 0；2=HopAuth 且 epoch 必须匹配已认证邻接 |
-| `0x8004` | E2E SESSION_READY（可选） | `version:u8=1 || max_inner:u16=65535 || max_frame:u16=1472`（5B）；缺失表示只支持 Type1 |
+| `0x8003` | OFFER | `IngressMode:u8 \|\| HopKeyEpochID[16]`，1=TrustedLab 且 epoch 全 0；2=HopAuth 且 epoch 必须匹配已认证邻接 |
+| `0x8004` | E2E SESSION_READY（可选） | `version:u8=1 \|\| max_inner:u16=65535 \|\| max_frame:u16=1472`（5B）；缺失表示只支持 Type1 |
 | `0x8005` | PATH_REQUEST（可选） | `frame_budget:u16`（2B），1200..1472；缺失表示 1200 策略 |
+| `0x8006` | 成员 SIGNAL1 | 189 字节 MTK1；Cookie 后验 Authority 和原信封签名 |
+| `0x8007` | Guest SIGNAL1 | 完整 BSO1 GuestGrant，与 `0x8009` 成对，与 `0x8006` 互斥 |
+| `0x8008` | `0x13` 历史 Policy 祖先 | 189 字节原 MTK1，仅证明当前已签子事件明确请求的祖先，不准入成员 |
+| `0x8009` | Guest SIGNAL1 | `grant_id[32] \|\| cap_index:u8 \|\| consent_len:u16 \|\| consent`；方向 2 长度 0，方向 3 长度 281，须匹配签名 Consent 和本地映射 |
 
 必填项缺失、出现未知值或长度错误、重复，或由错误消息类型携带，均拒绝。`0x8001` 把 READY 关联到具体 COMMIT/REFRESH；仅按 PathID 匹配不能延长租约。
 
@@ -192,7 +208,7 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 ## 分流与承载
 
 - `MCK1` 具有独立分类，但分类不代表合法 Cookie。STUN Binding Request/Indication 通过完整标准头与长度检查后识别；响应必须匹配调用方未完成事务，且调用方另验实际 UDP socket、代次与服务器地址。无事务时 `0x11` 仍按 DATA 处理。同一 STUN 事务复用请求字节和 TransactionID：初始 RTO 500 ms，按指数退避，5 秒或四次尝试封顶。
-- 外层为 UDP 或纯 TCP，两者复用同一 Noise 握手（[纯 TCP 承载](adr/raw-tcp-transport.md)）。TCP 只搬运有界帧；长度前缀为 2B，输出队列同时限 64 帧、120 KiB。部分帧期限 5 秒；空闲期限 45 秒，覆盖 20 秒的最长探测周期、一次错过的探测及 5 秒余量。成员 CONTROL 的身份与工作额度在验签消费端处理，不由 TCP 帧解析器判定。身份、机密性与重放保护来自 Noise、Counter/Replay、HopAuth 与 Path/Label。签名控制面和部分元数据仍可见。
+- UDP 或纯 TCP 复用 Noise 握手。TCP 长度前缀为 2 字节大端，计完整后续帧，不含前缀；输出队列同时限 64 帧、120 KiB，部分帧期限 5 秒，空闲期限 45 秒。TCP 解析不判身份，签名控制面和流量元数据并不隐蔽。承载选择见[多路径决策](adr/multipath.md)。
 
 ## 有界预算
 
@@ -209,8 +225,98 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 
 编码器在写长度前执行整帧上限检查。成员 TCP 的上限不放宽 UDP、DATA、Guest 或特定 CONTROL 消息的预算。建立业务路径后不再经过外层 IP 包率桶、全局/每 Peer DATA 字节桶或 Label 包率桶；队列、重组、表容量，以及签名 Guest 能力与传输策略上限仍然有效。
 
-## 设计参考与验证边界
+## 加密分片
 
-[RFC 8656 §3](https://www.rfc-editor.org/rfc/rfc8656.html#section-3) 的授权先行、[RFC 8489 §6](https://www.rfc-editor.org/rfc/rfc8489.html#section-6) 的 RTO，以及 [RFC 8838](https://www.rfc-editor.org/rfc/rfc8838.html)／[RFC 8445 §7.3](https://www.rfc-editor.org/rfc/rfc8445.html#section-7.3) 的增量候选与触发检查是设计参考；Mesh 承载、Punch 和权限模型不宣称实现 TURN 或 ICE，STUN 收集器也不宣称完整 RFC 8489 兼容。
+`FragmentID` 使用整组一次性预留的第一个 Counter，可为 0；各片各用独立 Counter。`TotalLen` 为完整 IP 长度（IPv4 最少 20，IPv6 最少 40，最大 65535），`Offset + ChunkLen` 不超过 TotalLen。生产路径每片最多 `frame_budget−56` 字节数据：12 字节 DATA 头、12 字节加密分片头、16 字节 AEAD tag、16 字节 HopTag。1200 字节预算下，一个 1280 字节内层包拆成 1144 和 136 字节，每帧分别为 1200、192 字节。默认签名预算 1200；IPv4/IPv6 基础 UDP/IP 开销分别为 28/48 字节，1500 MTU 上分别得 1472/1452 帧预算。其他外层隧道和选项须扣实际开销，无动态 PMTUD。
 
-固定向量、属性测试与 loopback 测试只说明本实现的格式与状态机回归，不是与独立实现的互通证明。Cookie 准入、HopAuth 与分片的回归结果不能外推为任意公网环境下的安全或可达性结论；公网部署的实测范围见[部署到一台 Linux 主机](deployment.md#12-已实测与未验收)。
+重组键为 `(authenticated source NodeID, E2E Epoch, FragmentID)`，与 Path/Label 无关；按声明 TotalLen 预留，5 秒从第一片使用单调时钟固定计算。完全相同的已认证重复片幂等，不同内容、TotalLen 或交叠使整组失效。完成后再校验内层包长度。Epoch 退役或成员撤销清理相关组。
+
+## 扩展 CONTROL 对象
+
+| code | payload（长度字段不计自身） |
+| --- | --- |
+| `0x12` Autonomy | `byte_len:u16 \|\| BTR1 或 MTK1 \|\| ExtensionsLen:u16=0`；原始内部签名，外层与实际直邻匹配 |
+| `0x13` ServiceObject | `byte_len:u16 \|\| BSO1 \|\| ExtensionsLen:u16 \|\| TLVs`；对象 176–800 字节，payload ≤989，能力位 `1<<16` |
+| `0x14` Management | `byte_len:u16 \|\| message \|\| ExtensionsLen:u16=0`；message 1–985 字节，能力位 `1<<17` |
+| `0x15` Punch | `id[16] \|\| generation:u64 \|\| announcement:u64 \|\| expires:u64 \|\| phase:u8 \|\| count:u8 \|\| Candidate[count] \|\| ExtensionsLen:u16 \|\| TLVs` |
+
+Punch phase：0 中继请求、1 中继确认、2 直发探测、3 直发应答、4 中继最终请求（只提交原已计费的最后一次重复探测）。`id/generation/announcement/expires` 非零，1–4 个 27 字节 UDP Candidate，候选 ID 与 tuple 各自唯一；无扩展时 payload `44+27N` 字节。要求 `now < expires <= now+24`（墙上秒），不发通用 ACK。各 phase 的运行衔接见[邻接与候选](protocol.md#邻接候选与重绑定)。
+
+## 自治拓扑与路由通告
+
+`BTR1 || kind:u8 || network[32] || origin_public[32] || sequence:u64 || issued:u64 || expires:u64 || payload_len:u16 || payload || signature[64]`，固定前缀 95 字节，总长 ≤800，签名域 `mesh-topology-v1\0` 加除签名外原字节。sequence 非零，最长 TTL 为 30 秒，未来倾斜 ≤5 秒。
+
+- kind 1（Node）：`noise_static[32] || boot_id[16] || features:u64 || relay:u8 || ticket[189] || hint_count:u8 || hints`。BootID 非零；Ticket subject 为签发公钥，relay 不超出票据。最多四个去重提示：`family:u8 || transport:u8 || port:u16 || ip[16] || priority:u16`（22 字节）。family 4/6，IPv4 前 12 字节为零；transport 1 UDP、2 TCP。
+- kind 2（Link）：`neighbor[32] || boot_id[16] || peer_boot_id[16] || neighbor_noise_hash[32] || status:u8 || transport:u8 || cost:u32`（102 字节）。Status 1 Up、2 Down，transport 1/2/3/4 为 UDP4/UDP6/TCP4/TCP6，cost 1–1000000。ID/hash 非零，不允许自环。
+- `BRA1` 路由通告：`magic || family:u8 || prefix_len:u8 || flags:u8 || group_len:u8 || metric:u16 || sequence:u64 || expires_at_ms:u64 || advertiser[32] || address[4 or 16] || ASCII group[group_len]`。flags bit0 独占、bit1 masquerade；认证归外层协议，编码自身不签名。
+
+## 服务与 Guest 对象
+
+`BSO1 || kind:u8 || network[32] || issuer_public[32] || membership_revision:u64 || sequence:u64 || issued:u64 || not_before:u64 || expires:u64 || body_len:u16 || body || signature[64]`。前缀 111 字节，body 1–625 字节；签名域 `mesh-service-object-v1\0` 连接除签名外的字节，ObjectID 为 BLAKE3(`mesh-service-object-id-v1\0` 连接完整对象)。只有 Consent 要求 membership_revision=0，其他对象须匹配原公开票据的非零 revision。期限与签发授权同时验证；重复不续期。
+
+| kind | Body（按字段顺序） |
+| --- | --- |
+| 1 Policy | `PolicyKey[52] \|\| effect:u8 \|\| parent_count:u8 \|\| parent_ids[count][32]`，effect 1/2/3 为 ALLOW/DENY/REVOKE，父至多 16 个、非零且严格排序 |
+| 2 Definition | `service_id[16] \|\| namespace[16] \|\| virtual_port:u16 \|\| count:u8 \|\| (publisher[32],target_port:u16)[count]`，委派 1–8 严格排序 |
+| 3 Instance | `service_id[16] \|\| instance_id[16] \|\| definition_id[32] \|\| target_node[32] \|\| target_port:u16 \|\| weight:u16=1`，100 字节 |
+| 4 GuestGrant | `guest_public[32] \|\| guest_id[32] \|\| nonce[16] \|\| guest_epoch[32] \|\| connection_limit:u16 \|\| rate:u32 \|\| byte_budget:u64 \|\| flags:u8=0 \|\| count:u8 \|\| cap[count]`；每 cap 85 字节 `resource_kind:u8 \|\| resource[16] \|\| member[32] \|\| target_port:u16 \|\| action:u8 \|\| direction:u8 \|\| policy_head[32]`，1–4 条且按完整字节严格排序 |
+| 5 Revocation | `target_kind:u8 \|\| target[32]`，1 Grant、2 Guest、3 Exposure（16 字节 ID + 16 零）、5 Instance、6 Definition；拒绝 4 |
+| 6 ExposureLease | `exposure_id[16] \|\| service_id[16] \|\| listen_family:u8 \|\| address[16] \|\| port:u16 \|\| count:u8 \|\| (family:u8,address[16],prefix_bits:u8)[count] \|\| connection_limit:u16 \|\| rate:u32 \|\| policy_head[32] \|\| flags:u8`，来源 0–4 个规范 CIDR，flag bit0 显式公网，bit1 强制关闭且必须置位 |
+| 7 GuestConsent | `grant_id[32] \|\| local_service_id[16] \|\| member_id[32] \|\| port:u16 \|\| consent_revision:u64 \|\| nonce[16]`，body 106 字节 |
+
+PolicyKey：`resource_kind:u8 || resource_id[16] || subject_kind:u8 || subject_id[32] || action:u8 || direction:u8`。资源 1 Service、2 GuestLocalService、3 Exposure、4 NetworkScope（ID 全零）；主体 1 Member、2 Guest、3 AllMembers、4 AllGuests、5 ExternalClients（组 ID 全零）；动作 1 CONNECT_TCP、2 EXPOSE_TCP、3 RECEIVE_TCP、4 ISSUE_GUEST_GRANT；方向 0 管理（仅 GuestEpoch 组合）、1 member→member、2 guest→member、3 member→guest、4 external→service。规范绑定见[服务决策 §3a](adr/service-and-guest.md#3a-规范-policykey-与绑定查找)。
+
+ServiceID 为 BLAKE3(`mesh-service-id-v1\0 || network || owner_public || namespace[16]`) 前 16 字节；GuestID 为 BLAKE3(`mesh-guest-id-v1\0 || network || guest_public`) 全 32 字节；GuestLocalResourceID 为 BLAKE3(`mesh-guest-service-id-v1\0 || network || guest_id || local_service[16]`) 前 16 字节。Guest 证明包为 `bee-guest-bundle-v1`，含 `format`、`network`、`grant`、`cap_index`、`tickets`（最多 32）、`policies`（最多 64），可带指定能力项的 `guest_addresses: {ipv4,ipv6}`。公开对象用小写十六进制，地址只供选择，不是授权；验证必须用独立配置的根。Guest 的可靠 TCP 不放宽普通成员 UDP 预算，不向成员 Gossip 注入 GuestConsent。
+
+## 治理与 IPAM 对象
+
+| 对象 | 规范字节 |
+| --- | --- |
+| `BGO1` ConfigOp | `magic \|\| schema:u16=1 \|\| network[32] \|\| epoch:u64 \|\| author_public[32] \|\| author_seq:u64 \|\| issued:u64 \|\| expires:u64 \|\| capability_proof[32] \|\| parent_count:u8 \|\| parents[count][32] \|\| action_len:u16 \|\| action \|\| signature[64]`；固定开销 201、action ≤256、最多四父、总硬上限 800 |
+| `BGC1` Commit | `magic \|\| op_len:u16 \|\| ConfigOp \|\| commit_seq:u64 \|\| previous_commit_id[32] \|\| committed_at:u64 \|\| root_signature[64]`；额外 118 字节，最多 918 |
+| `BCP1` Checkpoint | `magic \|\| schema:u16=1 \|\| network[32] \|\| epoch:u64 \|\| seq:u64 \|\| commit_id[32] \|\| state_digest[32] \|\| signature[64]`；182 字节 |
+| `BSN1` Snapshot | `magic \|\| schema:u16=1 \|\| network[32] \|\| epoch:u64 \|\| base_seq:u64 \|\| base_commit[32] \|\| state_len:u32 \|\| canonical_state \|\| signature[64]`；状态 ≤4 MiB |
+| `BAC1` AddressClaim | `magic \|\| schema:u16=1 \|\| network[32] \|\| realm[16] \|\| pool[16] \|\| node[32] \|\| address[17] \|\| kind:u8 \|\| policy_epoch:u64 \|\| generation:u64 \|\| valid_until:u64 \|\| authority_proof[32] \|\| author_public[32] \|\| signature[64]`；272 字节，只接受 Dynamic、Guest |
+
+签名域分别为 `mesh-config-op-v1\0`、`mesh-config-commit-v1\0`、`mesh-config-checkpoint-v1\0`、`mesh-config-snapshot-v1\0`、`mesh-address-claim-v1\0`，覆盖除末尾签名外的规范字节。相应 ID（Checkpoint 除外）用域里的 `-id-v1` 连接完整签名对象取 BLAKE3。ConfigOp epoch、seq 非零，父为非零且严格升序；root proof 为零，其他 proof 必须在父列表。提交从 seq 1 开始，首条 previous 全零，后续必须精确接续且时间不倒退。地址统一为 `family:u8 || address[16]`，IPv4 前 12 字节零；池前缀必须清主机位。
+
+Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network[32] || grant_id[32] || cap_index:u8`)，索引小于 4。Guest 编入本地地址键 `(node,pool,family,proof)`，普通 Dynamic 的附加键为零。持久 Guest 地址记录不能代替复验授权与本机租约。
+
+`ConfigOp.action` 首字节为 tag，后接固定字段；布尔只接受 0/1，作用域 `kind:u8 || resource[16]` 中 0 是全网（resource 必须全零）、1 是精确资源（非零）：
+
+| tag | 动作 | tag 后字段（按顺序） |
+| --- | --- | --- |
+| 1 | GrantCapability | `subject[32], mask:u16, scope[17], not_before:u64, expires:u64` |
+| 2 | RevokeCapability | `grant[32]` |
+| 3 | AddMember | `node[32], expires:u64, relay:u8, data:u8` |
+| 4 | RemoveMember | `node[32]` |
+| 5 | PutAclRule | `rule[16], subject[32], resource[16], effect:u8, valid_until:u64` |
+| 6 | RemoveAclRule | `rule[16], expected[32]` |
+| 7 | SetIpPool | `pool[16], realm[16], address[17], prefix_len:u8, kind:u8, lease_secs:u32`，kind 1 Member、2 Guest |
+| 8 | ReserveAddress | `claim[32], realm[16], pool[16], node[32], address[17], kind:u8, generation:u64, valid_until:u64`，kind 1 Static、2 Dynamic、3 Guest、4 Vip |
+| 9 | ReleaseAddress | `claim[32]` |
+| 10 | SetGuestPolicy | `resource[16], enabled:u8, max_lease_secs:u32`，禁用时期限为零 |
+| 11 | SetConnectivityPolicy | `node[32], mapping_allow:u8, dht_allow:u8`；DHT 0 Off、1 Lookup、2 Announce |
+| 12 | PutPacketAclRule | `rule[16], priority:u16, src[34], dst[34], proto[2], src_start:u16, src_end:u16, dst_start:u16, dst_end:u16, effect:u8, valid_until:u64` |
+| 13 | RemovePacketAclRule | `rule[16], expected[32]`（当前版本，须为父） |
+
+治理 ACL effect 1 Allow、2 Deny。包地址为 `0 || zero[33]`、`1 || node[32] || zero[1]` 或 `2 || family:u8 || address[16] || prefix:u8 || zero[15]`；协议两字节为 `(0,0)` Any、`(1,0)` TCP、`(2,0)` UDP、`(3,0)` ICMP、`(4,0)` ICMPv6、`(5,n)` Other(n)。端口 `(0,0)` 匹配任意，否则要求 TCP/UDP 且 `1 <= start <= end`。按 priority 升序，同优先级 Deny 胜出；无匹配不扩大既有授权。
+
+管理子消息共享 `type:u8 || schema:u16=1 || network[32] || epoch:u64 || round:u64`（51 字节）。类型 1 Hello、2 Diff、3 Fetch、4 Record、5 Ack、6 Checkpoint、7 Claim、8 Proposal、9 SnapshotManifest、10 SnapshotFetch、11 SnapshotChunk。Record 携带单个 `len:u16 || BGC1`；Fetch `start:u64 || count:u8`，批次 1–8；快照 manifest `snapshot_id[32] || total_len:u32`，fetch `snapshot_id[32] || index:u32`，chunk 再追加 `len:u16 || bytes`，每块 ≤896 字节。不在导入校验和持久提交前授权。
+
+## 持久文件
+
+| 格式 | 位置与精确边界 |
+| --- | --- |
+| `MSQ1` / `MSQ2` | 序号日志，固定前缀 `magic || network[32] || node[32]`；两槽分别为 `generation:u64 || next_reserved:u64` 加 SHA-256。MSQ2 每槽在摘要前额外含 managed 位 1 字节；总长分别 164、166 字节，域 `mesh-sequence-journal-v1\0` / `mesh-sequence-journal-v2\0`，哈希域、前缀及无摘要槽。成员使用 MSQ2，`service.sequence` 使用 MSQ1 |
+| `MSF1` | `member.sequence.auth`；前缀 `magic || network[32] || owner[32]`；两槽各 `generation:u64 || count:u16 || rows[512][190] || sha256[32]`，总长 194712；每行 MTK1 与 flags（member/proven/denied/cached 为 bit0–3），按派生 NodeID 排序，未使用行填零；域 `mesh-authorization-store-v1\0` |
+| `BSF1` | `service.state` 同样绑定 network/owner；两固定槽各 `generation:u64 || count:u16 || flags:u8 || rows[4096][992] || sha256[32]`，行包含 `record_len:u16`、800 字节对象区域、189 字节票据区域、1 字节 flags；域 `mesh-service-fact-store-v1\0` |
+| `BGB1` / `BGB2` | `guest.budget` 绑定 network/owner；两槽。BGB2 槽 `generation:u64 || account_count:u16 || tomb_count:u16 || accounts[1024][49] || tombs[4096][32] || sha256[32]`；行 `{grant[32],cap:u8,limit:u64,reserved:u64}`，BGB1 无 tomb_count 和墓碑区；域 `mesh-guest-budget-v1\0` / `mesh-guest-budget-v2\0`。完整 BGB1 可迁移至 BGB2，已用额度保留 |
+| `BMB2` | `.management-mode` 绑定：`magic || json_len:u32 || json || sha256[32]`；域 `mesh-management-binding-v2\0`，JSON 存 network、owner、root、epoch、realm、规范绝对 `state_file` |
+| `BGF1` / `BGL1` | `management.state` 等治理文件：108 字节前缀 `magic,network[32],owner[32],root[32],epoch:u64`，加两个 8 MiB 槽 `{generation:u64,image_len:u32,BGL1 image,zero_pad,sha256[32]}`；SHA-256 域 `mesh-management-store-v1\0`，覆盖前缀与不含摘要的槽。BGL1 前缀 `magic,network[32],root[32],epoch:u64` 后为 u32 长度及可空 BSN1、u16 条数及每条 u16 长度的 BGC1、unavailable:u8、u16 条数及隔离的 32 字节主体、u16 条数及诊断 `{kind:u8,subject[32]}` |
+| `BPF1` / `BPI2` | 治理文件追加 `.ipam`；BPF1 前缀 `magic || network[32] || owner[32] || root[32] || epoch:u64 || realm[16]`（124 字节），每槽 1 MiB：`generation:u64 || image_len:u32 || SHA256[32] || image || zero_pad`；哈希域 `mesh-ipam-slot-v1\0`，覆盖前缀、两个整数和 image。BPI2 schema 3 为 `magic, schema:u16,network[32],owner[32],realm[16],wall:u64,clock:u64,floor_count:u16,floors,claim_count:u16,claims`；floor 行 `{node[32],pool[16],family:u8,proof[32],generation:u64,id[32],attempt:u8,bound:u64}`，声明行 `{BAC1,phase:u8,deadline:u64}` 按 ID 排序 |
+| `MDS1`、`MST1` | `discovery.secret` 为 `magic || network[32] || secret[32] || sha256[32]`（100 字节）；`discovery.seeds` 为 `magic || network[32] || node[32] || count:u8 || tickets[count][189] || sha256[32]`，count 1–4、去重且不含自身。摘要域依次 `mesh-discovery-secret-v1\0`、`mesh-discovery-seeds-v1\0`，覆盖域与摘要前全部文件字节，不替代票据验签 |
+
+固定槽的未用空间不承载额外对象。存储先同步非当前槽再发布，恢复拒绝损坏槽或不相邻世代，不回退到旧允许。精确校验与存储长度从[服务状态](../crates/bee-node/src/service/store.rs)、[治理存储](../crates/bee-node/src/management/store.rs)、[IPAM 存储](../crates/bee-node/src/management/ipam_store.rs)和[发现材料](../crates/bee-node/src/connectivity/secret.rs)核对；文件配对与恢复操作见[运维](operations.md)。
+
+固定向量、属性测试与 loopback 测试只覆盖本实现格式与状态机，不证明独立实现互通或任意网络可达。[开发指南](development.md)说明验证入口。
