@@ -131,7 +131,7 @@ fn rejoin_import_forwards_the_original_session_and_exact_package() {
     let file = dir.path().join("package.hex");
     let id = "00112233445566778899aabbccddeeff";
     let key = "manual rejoin retry key";
-    let package = b"MRB1\0\x01\0\xfe\xab";
+    let package = b"RJNB\0\x01\0\xfe\xab";
     write(&file, format!("{}\n", common::hex(package)).as_bytes());
     let result = json!({"state":"published","directory":format!("rejoin-{id}")});
     let (output, request) = rpc(

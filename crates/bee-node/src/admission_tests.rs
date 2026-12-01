@@ -192,8 +192,8 @@ fn malformed_data_unknown_label_short_and_oversized_frames_are_silent() {
         vec![0x11],
         vec![0x11; 44],
         vec![0; 1201],
-        b"MCTL".to_vec(),
-        b"MCK1".to_vec(),
+        b"CTRL".to_vec(),
+        b"COOK".to_vec(),
         vec![0; 12],
     ] {
         assert!(node.datagram(address, &mut bytes, WALL, 0, true).is_err());

@@ -897,7 +897,7 @@ fn fact_json(fact: &SocketFact) -> Value {
 /// Fixed announcement so both processes compare the same object identity, not a name.
 fn announce(fact: &SocketFact) -> [u8; ANNOUNCEMENT] {
     let mut out = [0u8; ANNOUNCEMENT];
-    out[..4].copy_from_slice(b"JFD1");
+    out[..4].copy_from_slice(b"FDAN");
     out[4] = if fact.tuple.is_ipv6() { 6 } else { 4 };
     out[5] = fact.v6only;
     out[8..16].copy_from_slice(&fact.dev.to_be_bytes());
@@ -915,7 +915,7 @@ struct Announced {
     ip: [u8; 16],
 }
 fn decode_announcement(bytes: &[u8; ANNOUNCEMENT]) -> Result<Announced> {
-    require(&bytes[..4] == b"JFD1", "ANNOUNCEMENT_MAGIC")?;
+    require(&bytes[..4] == b"FDAN", "ANNOUNCEMENT_MAGIC")?;
     require(bytes[4] == 4 || bytes[4] == 6, "ANNOUNCEMENT_FAMILY")?;
     let ip: [u8; 16] = bytes[32..48].try_into().expect("fixed offsets");
     let canonical = if bytes[4] == 6 {
@@ -1139,7 +1139,7 @@ struct AckFact {
     readback: u16,
 }
 fn decode_ack(bytes: &[u8; ACK]) -> Result<AckFact> {
-    require(&bytes[..4] == b"JAK1", "ACK_MAGIC")?;
+    require(&bytes[..4] == b"FDAK", "ACK_MAGIC")?;
     Ok(AckFact {
         rc: i32::from_be_bytes(bytes[4..8].try_into().expect("fixed offsets")),
         errno: i32::from_be_bytes(bytes[8..12].try_into().expect("fixed offsets")),
@@ -1652,7 +1652,7 @@ fn fixture(args: &[String], start: Instant) -> Result<()> {
     // Close our duplicate before reporting, so the Actor is the only owner from this point on.
     drop(owned);
     let mut ack = [0u8; ACK];
-    ack[..4].copy_from_slice(b"JAK1");
+    ack[..4].copy_from_slice(b"FDAK");
     ack[4..8].copy_from_slice(&rc.to_be_bytes());
     ack[8..12].copy_from_slice(&errno.to_be_bytes());
     ack[12..14].copy_from_slice(&(readback.bytes.len() as u16).to_be_bytes());
@@ -2521,7 +2521,7 @@ mod tests {
         // The ack leg is a plain bounded message, not a descriptor transfer.
         let (left, right) = channel().unwrap();
         let mut ack = [0u8; ACK];
-        ack[..4].copy_from_slice(b"JAK1");
+        ack[..4].copy_from_slice(b"FDAK");
         message_send(left.as_raw_fd(), &ack).unwrap();
         let mut back = [0u8; ACK];
         message_recv(right.as_raw_fd(), &mut back).unwrap();

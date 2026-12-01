@@ -71,7 +71,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
     (root, old, wall, anchors)
 }
 
-/// Read the ticket subject from the public MRQ1 request. The production decoder is
+/// Read the ticket subject from the public RJNQ request. The production decoder is
 /// crate-private; the issuer still verifies the entire signed request in the child.
 fn request_subject(line: &str) -> [u8; 32] {
     let hex = line.strip_suffix('\n').expect("newline-terminated request");
@@ -82,7 +82,7 @@ fn request_subject(line: &str) -> [u8; 32] {
         .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect();
-    let fields = request.strip_prefix(b"MRQ1").expect("MRQ1 request");
+    let fields = request.strip_prefix(b"RJNQ").expect("RJNQ request");
     let (version, fields) = fields.split_first_chunk::<2>().unwrap();
     assert_eq!(u16::from_be_bytes(*version), 1);
     let (_network, fields) = fields.split_first_chunk::<32>().unwrap();

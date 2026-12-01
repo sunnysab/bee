@@ -167,10 +167,13 @@ fn tcp_fields(tcp: &Field<'_>) -> Result<()> {
         item.parse::<SocketAddr>()?;
     }
     for item in tcp.child("dial").array(0..=4)? {
-        item.keys(&["peer", "source", "endpoint"])?;
+        item.keys(&["peer", "source", "endpoint", "simultaneous_open_at"])?;
         item.child("peer").decode::<32>()?;
         item.child("source").parse::<SocketAddr>()?;
         item.child("endpoint").parse::<SocketAddr>()?;
+        if let Some(at) = item.optional("simultaneous_open_at") {
+            at.number()?;
+        }
     }
     Ok(())
 }
@@ -1198,6 +1201,27 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn tcp_diagnostics_accept_the_scheduled_open_key_before_reporting_an_invalid_endpoint() {
+        let value = serde_json::json!({
+            "listen": [],
+            "dial": [{
+                "peer": "11".repeat(32),
+                "source": "127.0.0.1:1",
+                "endpoint": "invalid",
+                "simultaneous_open_at": 1234,
+            }],
+        });
+        let error = tcp_fields(&Field {
+            value: &value,
+            path: "$.tcp".into(),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.ends_with("$.tcp.dial[0].endpoint"), "{error}");
+        assert!(!error.contains("UNKNOWN_MEMBER_CONFIG_FIELD"), "{error}");
     }
 
     #[cfg(feature = "connectivity-mapping")]

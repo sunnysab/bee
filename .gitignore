@@ -17,4 +17,7 @@ __pycache__/
 /docs/research/
 /research/
 /fuzz/artifacts/
-/fuzz/corpus/
+/fuzz/corpus/**
+!/fuzz/corpus/*/
+!/fuzz/corpus/control/ctrl_header.bin
+!/fuzz/corpus/dht_record/secr_record.bin

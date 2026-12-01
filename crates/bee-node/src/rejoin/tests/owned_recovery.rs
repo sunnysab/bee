@@ -786,7 +786,10 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     let node = load_at(old, clock.wall()?, clock.now()?)?;
     facts.s0_head = inspect_old(node, &facts, clock, true)?;
     assert_eq!(facts.s0_head, facts.s1_head);
-    assert_eq!(&fs::read(f.dir.join("old/member.sequence"))?[..4], b"MSQ2");
+    assert_eq!(
+        &fs::read(f.dir.join("old/member.sequence"))?[..6],
+        b"SEQJ\0\x02"
+    );
     let s0 = old_fingerprint(&f.dir.join("old"));
     let root_metadata = fs::symlink_metadata(f.dir.join("root.state"))?;
     let old_management = &s0[Path::new("management.state")];

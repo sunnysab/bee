@@ -25,7 +25,7 @@ def u16(data, offset):
 
 def cap_index(frame):
     """Untrusted public S1 adjunct classification only; never authorization."""
-    if not (211 <= len(frame) <= MAX_FRAME and frame[:6] == b'MCTL\x01\x01'
+    if not (211 <= len(frame) <= MAX_FRAME and frame[:6] == b'CTRL\x01\x01'
             and 1 <= frame[6] <= 8 and u16(frame, 7) == len(frame) - 25):
         return None
     body = frame[25:]
@@ -51,7 +51,7 @@ def cap_index(frame):
                 return None
             mode = True
         elif tag == 0x8007:
-            if not (176 <= size <= 800 and value[:4] == b'BSO1'):
+            if not (176 <= size <= 800 and value[:4] == b'SERV'):
                 return None
             grant = True
         elif tag == 0x8009:
@@ -60,7 +60,7 @@ def cap_index(frame):
             consent = u16(value, 33)
             if consent not in (0, 281) or size != 35 + consent:
                 return None
-            if consent and value[35:39] != b'BSO1':
+            if consent and value[35:39] != b'SERV':
                 return None
             binding = value[32]
         elif tag & 0x8000:
@@ -199,12 +199,12 @@ def pump_pair(p, readable, writable, now, wire, emit):
 def self_test():
     def tlv(tag, value):
         return struct.pack('>HH', tag, len(value)) + value
-    ext = (tlv(0x8002, b'\x02') + tlv(0x8007, b'BSO1' + bytes(172))
+    ext = (tlv(0x8002, b'\x02') + tlv(0x8007, b'SERV' + bytes(172))
            + tlv(0x8009, b'g' * 32 + b'\x00\x00\x00'))
     payload = b'h' * 16 + b'\x01' + bytes(16) + b'\x00\x20' + b'n' * 32
     payload += struct.pack('>H', len(ext)) + ext
     body = b'b' * 120 + struct.pack('>H', len(payload)) + payload + bytes(64)
-    frame = b'MCTL\x01\x01\x01' + struct.pack('>H', len(body)) + bytes(16) + body
+    frame = b'CTRL\x01\x01\x01' + struct.pack('>H', len(body)) + bytes(16) + body
     require(cap_index(frame) == 0, 'SELF_TEST_CAP')
     require(all(cap_index(frame[:n]) is None for n in range(len(frame))), 'SELF_TEST_TRUNCATION')
     bad = bytearray(frame)
@@ -217,7 +217,7 @@ def self_test():
     p['cap'] = 0
     require(decide(p, False, b'\x11' * 136, 2) == 'arm', 'SELF_TEST_ARM')
     require(decide(p, True, b'\x11' * 104, 2.1) == 'drop', 'SELF_TEST_DROP')
-    for control in (b'MCTL', b'MCK', b'\x12'):
+    for control in (b'CTRL', b'COO', b'\x12'):
         require(decide(p, True, control, 2.1) == 'forward', 'SELF_TEST_CONTROL')
     require(decide(p, False, b'\x11' * 104, 2.1) == 'forward', 'SELF_TEST_DIRECTION')
     require(decide(p, True, b'\x11' * 104, 3.2) == 'forward', 'SELF_TEST_DEADLINE')

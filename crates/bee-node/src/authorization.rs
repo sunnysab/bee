@@ -117,7 +117,7 @@ impl Store {
         allow_create: bool,
         require_new: bool,
     ) -> Result<Self> {
-        Self::open_bound(path, network, owner, allow_create, require_new, b"MSF1")
+        Self::open_bound(path, network, owner, allow_create, require_new, b"AUTH")
     }
 
     /// A separate purpose-bound revision ledger for one locally provisioned signing role.
@@ -127,7 +127,7 @@ impl Store {
         signer: NodeId,
         allow_create: bool,
     ) -> Result<Self> {
-        Self::open_bound(path, network, signer, allow_create, false, b"TAF1")
+        Self::open_bound(path, network, signer, allow_create, false, b"ISSR")
     }
 
     fn open_bound(
@@ -205,6 +205,9 @@ impl Store {
         let mut bytes = vec![0; LENGTH];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut bytes)?;
+        if !bytes.starts_with(magic) {
+            return Err(Error::Invalid("AUTHORIZATION_STORE_FORMAT_INCOMPATIBLE"));
+        }
         if bytes[..PREFIX] != prefix {
             return Err(Error::Invalid("AUTHORIZATION_STORE_CONTEXT"));
         }

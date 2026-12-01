@@ -21,7 +21,7 @@ Linux 成员运行在前台，不安装服务、不后台 fork。按业务 TUN �
 | `bind`、`bootstraps` | 1–4 个字面 Mesh UDP 监听地址；0–4 个 `{ticket_file,endpoints}`，每项 1–4 个字面候选地址。均要求单播、非通配、端口非零 |
 | `business_pid`、`business_inode` | `once` / `daemon` 必填；业务 namespace 的活 keeper 与成员进程必须同父、同 user namespace 与 UID 映射；宿主模式禁止 |
 | `guest_bind`、`exposure_enabled` | 默认不启用；前者用于[GuestHost](guest-runtime.md)，宿主模式禁止；Exposure 默认 `false`，静态开关 |
-| `tcp` | 可选纯 TCP 承载 `{listen,dial}`，要求 `--policy FILE`；两表分别最多 4 项。`dial` 的 `peer` 是 NodeID，`source` 和 `endpoint` 同族，`peer` 与 `source` 各自不重复，`source` 不得等于监听地址 |
+| `tcp` | 可选纯 TCP 承载 `{listen,dial}`；两表分别最多 4 项。`dial` 的 `peer` 是 NodeID，`source` 和 `endpoint` 同族且互不相同，各项 `source` 不重复且不得等于监听地址；同一 `peer` 可分别有一项普通拨号和一项同时打开。可选 `simultaneous_open_at` 为非零 Unix 秒整数，见[连通性说明](member-connectivity.md#tcp-同时打开)。 |
 | `connectivity` | STUN、映射、DHT；默认关闭，详见[连通性配置](member-connectivity.md#连通性配置) |
 | `path_mode`、`aggregate` | 默认 `failover`；另可选 `flow_balance`、`aggregate`。聚合需要明确 TCP 五元组（`source`、`destination`、`source_port`、`destination_port`、`protocol`）及两项数组 `capacity_bps`（位/秒）、`latency_us`（单向微秒），按 IPv4、IPv6 排列 |
 | `limits` | 可调表或内存项：`neighbors`、`handshakes`、`sessions`、`pending`、`responses`、`inbox`、`paths`、`labels`、`rebind_candidates`、`ip_entries`、`prefix_entries`、`max_memory_bytes`；运输连接上限另用 `max_connections` |
@@ -29,6 +29,8 @@ Linux 成员运行在前台，不安装服务、不后台 fork。按业务 TUN �
 | `statistics` | 默认 `{mode = "builtin"}`；`off` 关闭，`otel` 需对应 feature，端点仅允许无用户信息、查询或片段的 `http://` |
 
 `--policy FILE` 额外收窄外层运输。不给时使用 `DirectPolicy`，允许配置有效单播地址，仍受速率、连接和协议授权检查。策略文件是受保护 TOML，核对实际接口和 namespace；缺失不回退。`show` / `stats` 显示 `direct` 或 `file`。`neighbors` 范围 1–64，与 `max_connections`（默认 64，范围 1–4096）无关；默认 64 MiB/s 与 1024 控制对象/秒仅能用主机策略收窄或配置（上限 1 GiB/s 与 4096），不是成员 `limits` 键。
+
+Guest 使用独立配置，而非成员 TOML。其 `capabilities[]` 可选 `credential_pin`，填目标 Member 的 32 字节公钥小写十六进制；公钥派生的 NodeID 必须等于该能力的 Member。配置后 Guest 通过该 Member 的 Guest listener 拉取更新的凭证，并持久保存防回退状态。真实网络（使用 `--policy`）的能力还须指定精确的 `source` 和不同的 `credential_source` socket 地址；未配置 pin 时不得指定 `credential_source`。初始 bundle、信任根和业务 namespace 配置仍然必需，见 [Guest 运行时](guest-runtime.md)。
 
 `[[packet_acl]]` 的 `rule` 为 16 字节十六进制，`priority` 为无符号 32 位整数；`src` / `dst` 为 `"any"` 或无主机位的 CIDR，两侧明确地址族时须相同。`proto` 为 `any`、`tcp`、`udp`、`icmp` 或 `icmpv6`，仅 TCP/UDP 接受 `src_ports` / `dst_ports`（1–65535 整数或 `"起-止"`）。`effect` 为 `allow` / `deny`，`valid_until` 缺省 `"permanent"`。本机配置校验并安装本机规则；网络规则经治理确认，不由子节点自行加载。
 

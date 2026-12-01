@@ -750,8 +750,8 @@ fn unknown_tuples_keep_their_original_rejection_while_a_transaction_is_open() {
     let outsider: SocketAddr = "127.0.0.2:50000".parse().unwrap();
     for mut frame in [
         vec![0x11; 44],
-        b"MCTL".to_vec(),
-        b"MCK1".to_vec(),
+        b"CTRL".to_vec(),
+        b"COOK".to_vec(),
         wire_stun::binding_request(&[7; 12]).to_vec(),
     ] {
         assert!(

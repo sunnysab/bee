@@ -220,7 +220,7 @@ pub fn run(config: &Path, issuer: bool) -> Result<()> {
     result
 }
 
-/// Print MRQ1 as one hex line, accept one MRB1 line, and publish only a complete new state.
+/// Print RJNQ as one hex line, accept one RJNB line, and publish only a complete new state.
 fn begin(config: &Path, deadline: Instant) -> Result<()> {
     let cfg: BeginConfig =
         crate::toml_config::deserialize(&crate::service::runtime::protected(config, 65536)?)

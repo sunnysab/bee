@@ -226,7 +226,7 @@ static ROOT: Command = group(
                 ),
                 group(
                     "guest",
-                    "Read guest authorization and export proofs",
+                    "Manage guest authorization and export proofs",
                     &[
                         leaf(
                             "grants",
@@ -242,6 +242,26 @@ static ROOT: Command = group(
                             "resource",
                             "--guest HEX --service HEX",
                             "Derive a Guest local resource ID",
+                        ),
+                        leaf(
+                            "policy-put",
+                            "[--key KEY] <service|epoch|local> <FILE>",
+                            "Publish a service or guest policy from a JSON object",
+                        ),
+                        leaf(
+                            "grant",
+                            "[--key KEY] <FILE>",
+                            "Publish a guest grant from a JSON object",
+                        ),
+                        leaf(
+                            "revoke",
+                            "[--key KEY] <grant|guest> <TARGET>",
+                            "Revoke a guest grant or identity",
+                        ),
+                        leaf(
+                            "prepare-addresses",
+                            "--grant HEX --index N",
+                            "Prepare addresses for a guest capability",
                         ),
                         leaf(
                             "bundle",
@@ -366,12 +386,12 @@ static ROOT: Command = group(
                         leaf(
                             "inspect",
                             "<FILE>",
-                            "Inspect and verify a binary MTK1 ticket",
+                            "Inspect and verify a binary TCKT ticket",
                         ),
                         leaf(
                             "admit",
                             "<FILE> --subject-proof FILE [--key KEY]",
-                            "Admit a binary MTK1 ticket with its subject's 64-byte signature",
+                            "Admit a binary TCKT ticket with its subject's 64-byte signature",
                         ),
                         leaf(
                             "issue",
@@ -397,7 +417,7 @@ static ROOT: Command = group(
                         leaf(
                             "import",
                             "<FILE> --rejoin-id HEX [--key KEY]",
-                            "Import an MRB1 hex line into the original live rejoin session",
+                            "Import an RJNB hex line into the original live rejoin session",
                         ),
                     ],
                 ),

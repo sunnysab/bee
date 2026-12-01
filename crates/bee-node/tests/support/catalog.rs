@@ -1,7 +1,7 @@
 //! Offline catalogue of fake, publicly signed member test objects.
 //!
 //! Everything here is generated in the trusted parent process memory: one throwaway
-//! Authority-signed MTK1 ticket per fake Subject plus the Node/Link records a real
+//! Authority-signed TCKT ticket per fake Subject plus the Node/Link records a real
 //! receiver verifies. Nothing is written to disk, sent anywhere, or turned into a live
 //! adjacency, Path or Label; the Link proofs are fixed public test hashes, never keys.
 use bee_core::identity::Identity;
@@ -22,7 +22,7 @@ pub struct Catalog {
     wall: u64,
     expires: u64,
     identities: Vec<Identity>,
-    /// Encoded 189-byte MTK1 tickets, indexed like `identities`.
+    /// Encoded 189-byte TCKT tickets, indexed like `identities`.
     tickets: Vec<Vec<u8>>,
 }
 
@@ -224,7 +224,7 @@ mod tests {
         assert!(!relay);
         assert!(endpoints.is_empty());
         assert_eq!(ticket.as_slice(), catalog.ticket(7).unwrap());
-        assert_eq!(&ticket[..4], b"MTK1");
+        assert_eq!(&ticket[..4], b"TCKT");
         assert_eq!(ticket.len(), 189);
 
         let parsed = Ticket::decode(ticket).unwrap();

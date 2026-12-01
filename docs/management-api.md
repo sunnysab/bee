@@ -52,11 +52,11 @@
 
 ### 票据
 
-四个 `tickets.*` 方法都需全网 `MANAGE_MEMBERS`，`admit` 还需 `admin_local_operator`。票据用带标准填充的 Base64 传输原始 189 字节 `MTK1`。
+四个 `tickets.*` 方法都需全网 `MANAGE_MEMBERS`，`admit` 还需 `admin_local_operator`。票据用带标准填充的 Base64 传输原始 189 字节 `TCKT`。
 
 | 方法 | 参数及结果 |
 | --- | --- |
-| `tickets.inspect` | `{ticket}`，无 key。返回 `{subject,network,revision,valid_from,expires,revoked,verified}`；`verified` 是对本机网络、Authority 集合、签名及当前时间的验证，不读取或更新接纳 floor。CLI：`bee admin tickets inspect FILE`，输入二进制 MTK1。 |
+| `tickets.inspect` | `{ticket}`，无 key。返回 `{subject,network,revision,valid_from,expires,revoked,verified}`；`verified` 是对本机网络、Authority 集合、签名及当前时间的验证，不读取或更新接纳 floor。CLI：`bee admin tickets inspect FILE`，输入二进制 TCKT。 |
 | `tickets.admit` | `{ticket,subject_proof}`，需 key。proof 是票据主体的 Ed25519 签名：`"bee-admin-ticket-admit-v1\0" \|\| receiving_node_id[32] \|\| SHA-256(ticket_bytes)[32]`，RPC 传 64 字节小写十六进制。接受当前治理成员的有效非撤销票据，更新本机接纳，返回 `{node,revision,state:"admitted_local"}`；不提交治理成员变更。CLI：`bee admin tickets admit FILE --subject-proof FILE`，proof 文件是 64 个原始签名字节。 |
 | `tickets.issue`、`tickets.revoke` | `{authority_ref,claims}`，需 key。`authority_ref` 是所选 Authority 的 32 字节公钥。`claims` 含 `network,subject,revision,valid_from,expires`；network 是本机网络，subject 是 32 字节公钥，后三项为十进制字符串，revision 非零、有效窗口覆盖当前时刻且不超过 3600 秒。`issue` 必须附布尔 `relay,data`（CLI 取 `--relay`、`--data`，缺省为 false），`revoke` 不得附这两项。返回 `{ticket,ticket_sha256,revision,state}`，`state` 为 `issued` 或 `revoked`。CLI：`bee admin tickets issue` 或 `bee admin tickets revoke`，各字段用同名横线选项。 |
 
@@ -66,8 +66,8 @@
 
 两个方法都需 `admin_local_operator` 和全网 `MANAGE_MEMBERS`，并带幂等 key。这里的活会话由运行中的节点持有，不是 [一次性 `bee member rejoin` 进程](member-rejoin.md)。
 
-- `rejoin.prepare {checkpoint_id?}`：可指定当前 32 字节治理 `checkpoint_id`；服务端生成新身份并持有单一活会话，返回 `{rejoin_id,request,state:"prepared",requirements}`。`rejoin_id` 为 16 字节，`request` 是标准 Base64 的公开签名 `MRQ1`；`requirements` 含 `input_format:"MRB1"`、`max_package_bytes:48576`、`live_seconds:60` 和起始 `checkpoint_id`。同 key 可回读收据，只有原会话仍存活时附带 `request`。CLI：`bee admin rejoin prepare [--checkpoint-id HEX]`。
-- `rejoin.import {rejoin_id,package}`：调用者须和准备者相同，传入仍存活的原会话 ID 和标准 Base64 的 `MRB1`；校验对请求的绑定、Authority 票据、治理快照与检查点。包原文至多 48,576 字节。成功返回 `{state:"published",owner,head:{seq,commit_id},directory}`，新状态独立发布在 `state_dir/rejoin-<rejoin_id>`，不切换当前运行身份。CLI：`bee admin rejoin import FILE --rejoin-id HEX`，FILE 是 `bee member rejoin issue` 输出的小写十六进制 MRB1 行。该签发命令读取小写十六进制 MRQ1 文件；先把 `prepare` 返回的 Base64 `request` 解码后转成单行十六进制。私钥不导出，会话不跨重启恢复。
+- `rejoin.prepare {checkpoint_id?}`：可指定当前 32 字节治理 `checkpoint_id`；服务端生成新身份并持有单一活会话，返回 `{rejoin_id,request,state:"prepared",requirements}`。`rejoin_id` 为 16 字节，`request` 是标准 Base64 的公开签名 `RJNQ`；`requirements` 含 `input_format:"RJNB"`、`max_package_bytes:48576`、`live_seconds:60` 和起始 `checkpoint_id`。同 key 可回读收据，只有原会话仍存活时附带 `request`。CLI：`bee admin rejoin prepare [--checkpoint-id HEX]`。
+- `rejoin.import {rejoin_id,package}`：调用者须和准备者相同，传入仍存活的原会话 ID 和标准 Base64 的 `RJNB`；校验对请求的绑定、Authority 票据、治理快照与检查点。包原文至多 48,576 字节。成功返回 `{state:"published",owner,head:{seq,commit_id},directory}`，新状态独立发布在 `state_dir/rejoin-<rejoin_id>`，不切换当前运行身份。CLI：`bee admin rejoin import FILE --rejoin-id HEX`，FILE 是 `bee member rejoin issue` 输出的小写十六进制 RJNB 行。该签发命令读取小写十六进制 RJNQ 文件；先把 `prepare` 返回的 Base64 `request` 解码后转成单行十六进制。私钥不导出，会话不跨重启恢复。
 
 ### 请求查询
 
@@ -81,10 +81,10 @@
 | `services.candidates` | `{service,cursor?,limit?}`；精确服务 `PUBLISH_SERVICES`；候选含 `node,port,definition,instance`，不说明健康或连接权 |
 | `services.definition_put` | `{definition}`，内含 `service,namespace,virtual_port,delegates,expires`；`delegates` 元素为 `{node,port}`，期限为 Unix 秒字符串。ID 按网络、本机公钥与 namespace 派生 |
 | `services.instance_put` | `{instance}`，内含 `service,id,definition,target,target_port,weight`；`target` 必须是本机，weight 为 1 |
-| `services.policy_put` | `{policy}`，内含 `resource_kind,resource_id,subject_kind,subject_id,action,direction,effect,parents,expires`；资源 kind 只接受整数 1，主体 kind、动作、方向为[规范 PolicyKey](protocol-encoding.md#服务与-guest-对象)整数；effect 是 `allow` / `deny` / `revoke`；父 ID 为最多 16 个严格升序非零 32 字节 ID，expires 为 Unix 秒字符串 |
+| `services.policy_put` | 接受且只接受 `{policy}`、`{guest_epoch}`、`{guest_local_service}` 之一；三者内容均为 `resource_kind,resource_id,subject_kind,subject_id,action,direction,effect,parents,expires`。对应资源 kind 分别为 1（Service）、4（全网 GuestEpoch）、2（GuestLocalService）；其余规范组合见[PolicyKey](protocol-encoding.md#服务与-guest-对象)。effect 是 `allow` / `deny` / `revoke`；父 ID 为最多 16 个严格升序非零 32 字节 ID，expires 为 Unix 秒字符串。CLI：`bee admin guest policy-put service|epoch|local FILE`，FILE 是该策略对象 JSON。 |
 | `services.withdraw` | `{kind,target}`，kind 为 `definition` / `instance`，target 为 32 字节对象 ID；未知目标需全网权限，并在授权后返回 `NOT_FOUND` |
 
-四个服务写方法需幂等 key。定义、实例和撤销要求管理员及本机成员签名者分别有对应 `PUBLISH_SERVICES`；策略要求管理员同时有精确资源的 `PUBLISH_SERVICES` 与 `MANAGE_ACL`，本机成员签署 `allow` 也需相应 `MANAGE_ACL`。本机签名者始终需当前成员资格，所有权、版本和委派独立验证。`{object_id,state:"committed"}` 只证明健康的本机服务存储包含该记录，不是治理提交或对端已接收。服务策略没有专用读回；`acl.evaluate`、服务列表与候选均不能证明策略记录是否写入。
+四个服务写方法需幂等 key。定义、实例和撤销要求管理员及本机成员签名者分别有对应 `PUBLISH_SERVICES`；策略要求管理员在对应范围同时有 `PUBLISH_SERVICES` 与 `MANAGE_ACL`：GuestEpoch 为全网范围，其余为精确资源。本机成员签署 Service 的 `allow` 或任意 Guest 策略也需对应范围的 `MANAGE_ACL`。本机签名者始终需当前成员资格，所有权、版本和委派独立验证。`{object_id,state:"committed"}` 只证明健康的本机服务存储包含该记录，不是治理提交或对端已接收。服务策略没有专用读回；`acl.evaluate`、服务列表与候选均不能证明策略记录是否写入。
 
 ### Guest
 
@@ -93,7 +93,8 @@
 - `guest.grant_status {resource,cursor?,limit?}`：在该精确的 16 字节服务资源上要求 `MANAGE_ACL`；每项含 `object_id,resource,expires,expired,revocation,revoked_by`。只读已保存声明与可证明的撤销，不提供凭据、地址或会话。缺条目不能否定原请求曾执行；本地持久声明不可读时不返回部分正常结果。
 - `guest.status {resource}`：同一权限，只读本机已安装的绑定 `{resource,bindings:[{object_id,index}]}`。未安装、无相应入口或已退役为空；管理/服务写在途不能形成当前快照时返回 `MANAGEMENT_UNAVAILABLE`。有绑定也不表示会话已建立或能使用。
 - `guest.resource {guest,local_service}`：分别为 32 字节 GuestID 和 16 字节 Guest 本地服务 ID，均非零。需派生资源上的精确 `MANAGE_ACL`；返回 `{resource_id}`，不创建资源。CLI：`bee admin guest resource --guest HEX --service HEX`。
-- `guest.bundle {grant,index}`：grant 为非零 32 字节 Grant 对象 ID，index 为 0 起始的能力索引（0–3）。必须有被披露的 **Grant 所有能力项**对应资源的 `MANAGE_ACL`。返回 `{bundle}`，包含供 Guest 验证的签名 Grant、相关票据和策略证明；仅额外有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时附地址，不分配地址，不创建会话。CLI：`bee admin guest bundle --grant HEX --index N [--output FILE]`；指定文件时，仅将 `bundle` 对象写入新的 0600 JSON 文件，不覆盖已有文件，stdout 返回文件路径对象。以上两个方法均只读，不发送 key。
+- `guest.prepare_addresses {grant,index}`：使用与 `guest.bundle` 相同的 Grant ID 和能力索引；管理员需全网 `ALLOCATE_ADDRESSES` 及所选能力资源的精确 `MANAGE_ACL`，能力目标须为本机。为受管 Guest 的该能力准备 IPv4 和 IPv6 地址，返回 `{state:"pending"}` 或 `{state:"active"}`；`pending` 不代表地址已经可用。此调用不带幂等 key，可再次调用查询准备结果。CLI：`bee admin guest prepare-addresses --grant HEX --index N`。
+- `guest.bundle {grant,index}`：grant 为非零 32 字节 Grant 对象 ID，index 为 0 起始的能力索引（0–3）。必须有被披露的 **Grant 所有能力项**对应资源的 `MANAGE_ACL`。返回 `{bundle}`，包含供 Guest 验证的签名 Grant、相关票据和策略证明；仅额外有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时附地址，不分配地址，不创建会话。CLI：`bee admin guest bundle --grant HEX --index N [--output FILE]`；指定文件时，仅将 `bundle` 对象写入新的 0600 JSON 文件，不覆盖已有文件，stdout 返回文件路径对象。`guest.resource` 和 `guest.bundle` 只读，不发送 key。
 
 ### 代理与 Exposure
 

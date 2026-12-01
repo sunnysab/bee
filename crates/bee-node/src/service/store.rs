@@ -28,7 +28,7 @@ const ROW: usize = 2 + RECORD_MAX + TICKET_LEN + 1;
 const SLOT: usize = 8 + 2 + 1 + CAPACITY * ROW + 32;
 const LENGTH: usize = PREFIX + 2 * SLOT;
 const MAX_AUTHORITIES: usize = 4;
-const MAGIC: [u8; 4] = *b"BSF1";
+const MAGIC: [u8; 4] = *b"FACT";
 const DOMAIN: &[u8] = b"mesh-service-fact-store-v1\0";
 
 const FLAG_ROW_EXPIRED: u8 = 1;
@@ -718,7 +718,7 @@ mod tests {
         let root = Identity::generate().unwrap();
         drop(open(&temp, &root, true).unwrap());
         let mut bytes = std::fs::read(temp.path()).unwrap();
-        assert_eq!(&bytes[..4], b"BSF1");
+        assert_eq!(&bytes[..4], b"FACT");
         bytes[..4].copy_from_slice(b"BAD!");
         std::fs::write(temp.path(), &bytes).unwrap();
         assert!(matches!(

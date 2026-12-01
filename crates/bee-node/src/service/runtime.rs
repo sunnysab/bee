@@ -2582,7 +2582,7 @@ mod tests {
             run(&path),
             Err(Error::Invalid("MEMBER_MODE_CONFLICT"))
         ));
-        // Real MSQ2 managed history must reject before touching the invalid auth sentinel or
+        // Managed history in a schema 2 journal must reject before touching the invalid auth sentinel or
         // attempting the deliberately occupied member socket, even without management config.
         std::fs::remove_file(state.join("member.sequence")).unwrap();
         let mut journal = crate::journal::Journal::open_member(
@@ -2674,7 +2674,7 @@ mod tests {
     }
 
     /// 普通入口的 `initialize=false` 是恢复语义：成员日志、授权 floor 与 Service 必需的成对文件
-    /// 都只读既有文件，五类缺失均只拒绝且不造 MSQ2、不补 floor、不预留序号；真实 daemon 重启
+    /// 都只读既有文件，五类缺失均只拒绝且不造 schema 2 序号日志、不补 floor、不预留序号；真实 daemon 重启
     /// 由集成脚本覆盖。只判定必需文件缺失，不声称整套恢复原子性。
     #[test]
     fn restore_entry_never_creates_member_state_or_service_pair() {
@@ -2761,7 +2761,7 @@ mod tests {
         );
         let snapshot = std::fs::read(&sequence).unwrap();
         let floor = std::fs::read(&authorization).unwrap();
-        assert_eq!(&snapshot[..4], b"MSQ2");
+        assert_eq!(&snapshot[..6], b"SEQJ\0\x02");
         // 拒绝必须发生在授权 floor 重写与成员序号预留之前：两份字节都不变。
         let assert_member_state_unchanged = |case: &str| {
             assert_eq!(

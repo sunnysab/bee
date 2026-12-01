@@ -42,6 +42,14 @@ impl Edge {
             initial_signal_role: None,
         }
     }
+
+    /// Direction only governs the first handshake, not reauthentication of a READY carrier.
+    pub(crate) fn allows_signal1(&self, local_role: SignalRole) -> bool {
+        self.ready
+            || self
+                .initial_signal_role
+                .is_none_or(|role| role == local_role)
+    }
 }
 
 impl Carrier {

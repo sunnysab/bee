@@ -99,10 +99,10 @@ pub fn classify(frame: &[u8]) -> FrameKind {
 /// Only an outstanding transaction may take precedence over a colliding DATA prefix.
 /// The caller must also check the response source against its STUN server.
 pub fn classify_with_stun(frame: &[u8], expected_transaction: Option<&[u8; 12]>) -> FrameKind {
-    if frame.starts_with(b"MCTL") {
+    if frame.starts_with(b"CTRL") {
         return FrameKind::Control;
     }
-    if frame.starts_with(b"MCK1") {
+    if frame.starts_with(b"COOK") {
         return FrameKind::Cookie;
     }
     if frame.len() >= 20
@@ -205,7 +205,7 @@ mod demux_tests {
         assert_eq!(classify(&stun(0x0002)), FrameKind::Unknown);
         assert_eq!(classify(&stun(0x0001)), FrameKind::Stun);
         assert_eq!(classify(&stun(0x0011)), FrameKind::Stun);
-        assert_eq!(classify(b"MCK1"), FrameKind::Cookie);
+        assert_eq!(classify(b"COOK"), FrameKind::Cookie);
         assert_eq!(classify(b"MCK"), FrameKind::Unknown);
     }
 }

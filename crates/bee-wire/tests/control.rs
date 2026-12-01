@@ -29,7 +29,7 @@ fn candidate(id: u32) -> Candidate {
 
 fn service_object(size: usize) -> Vec<u8> {
     let mut record = vec![0; size];
-    record[..4].copy_from_slice(b"BSO1");
+    record[..4].copy_from_slice(b"SERV");
     record[4] = 1;
     record
 }
@@ -145,7 +145,7 @@ fn samples() -> Vec<Payload> {
             ttl: 900,
         },
         Payload::Autonomy {
-            record: b"BTR1".to_vec(),
+            record: b"TOPO".to_vec(),
         },
     ]
 }
@@ -1327,12 +1327,12 @@ fn tlvs_reject_duplicate_wrong_placement_and_truncated_capability() {
 #[test]
 fn record_carrier_is_bounded_unicast_and_never_requests_an_ack_storm() {
     let p = Payload::Autonomy {
-        record: b"BTR1".to_vec(),
+        record: b"TOPO".to_vec(),
     };
     assert_eq!(p.code(), 0x12);
     assert!(!p.needs_ack());
     assert!(p.path().is_none());
-    assert_eq!(p.encode().unwrap(), b"\0\x04BTR1\0\0");
+    assert_eq!(p.encode().unwrap(), b"\0\x04TOPO\0\0");
     assert_eq!(Payload::decode(0x12, &p.encode().unwrap()).unwrap(), p);
     assert!(Payload::Autonomy { record: Vec::new() }.encode().is_err());
     assert!(
@@ -1419,7 +1419,7 @@ fn service_objects_are_bounded_opaque_bytes_not_member_admission() {
     for size in [0, SERVICE_OBJECT_MIN - 1, SERVICE_OBJECT_MAX + 1] {
         let mut raw = vec![0; size];
         if size >= 4 {
-            raw[..4].copy_from_slice(b"BSO1");
+            raw[..4].copy_from_slice(b"SERV");
         }
         assert!(
             Payload::ServiceObject {
@@ -1448,7 +1448,7 @@ fn service_objects_are_bounded_opaque_bytes_not_member_admission() {
 #[test]
 fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
     let mut ticket = vec![0; MEMBERSHIP_TICKET_LEN];
-    ticket[..4].copy_from_slice(b"MTK1");
+    ticket[..4].copy_from_slice(b"TCKT");
     let p = Payload::ServiceObject {
         record: service_object(741),
         historical_ticket: Some(ticket.clone()),

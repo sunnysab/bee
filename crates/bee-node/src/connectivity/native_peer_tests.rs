@@ -29,7 +29,7 @@ use std::{
 
 const WALL: u64 = crate::experiment::WALL;
 
-/// Fixed `SessionReady` field offsets in one signed MCTL frame: the 25-byte header, 122 bytes of
+/// Fixed `SessionReady` field offsets in one signed CTRL frame: the 25-byte header, 122 bytes of
 /// unsigned body ahead of the payload, then id 16 + epoch 16 + hash 32.
 const DATA_VERSION: usize = HEADER + 122 + 64;
 const CONTROL_VERSION: usize = DATA_VERSION + 1;
@@ -446,7 +446,7 @@ fn resign_and_check(
 /// The structural facts a genuine `SessionReady` frame carries before either version byte means
 /// anything: exact CONTROL type, both declared lengths and the three fixed payload fields.
 fn assert_session_ready_frame(frame: &[u8], id: [u8; 16], epoch: [u8; 16], hash: [u8; 32]) {
-    assert_eq!(&frame[..4], &b"MCTL"[..]);
+    assert_eq!(&frame[..4], &b"CTRL"[..]);
     assert_eq!(frame[5], 2, "session ready message type");
     let body = usize::from(u16::from_be_bytes([frame[7], frame[8]]));
     assert_eq!(frame.len(), HEADER + body, "declared body length");
@@ -743,7 +743,7 @@ fn await_address_view(
 
 /// One fixed-size marked payload: 23 payload bytes, the 43-byte inner IPv4 packet the existing
 /// cases already send, and the 87-byte Native wire frame that carries them.
-const PERF_MARKER: [u8; 4] = *b"NPF1";
+const PERF_MARKER: [u8; 4] = *b"PERF";
 const PERF_FILLER: u8 = 0x5a;
 const PERF_PAYLOAD_LEN: usize = 23;
 const PERF_IP_LEN: usize = 20 + PERF_PAYLOAD_LEN;
@@ -1468,7 +1468,7 @@ fn session_ready_wire_versions_are_exact_and_resignable() -> Result<()> {
 ///
 /// Three frames, each encoded by the same real sender: one legal v1 and two whose own version byte
 /// was set to two and re-signed by the same fixture identity. Every frame keeps its own message id
-/// and is a genuine signed CONTROL encoding (`MCTL` plaintext, authenticated, not a Noise AEAD
+/// and is a genuine signed CONTROL encoding (`CTRL` plaintext, authenticated, not a Noise AEAD
 /// record), so a refusal cannot be a bad tag, a forged identity or a replayed nonce. The frames
 /// leave through `Node::transmit_bytes` -> `send_udp` -> `socket.send_to` and arrive through
 /// `Node::poll` -> `recv_udp` -> `socket.recv_from`; no injected datagram stands in for the wire.

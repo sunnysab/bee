@@ -21,7 +21,7 @@ const LEASE: u64 = 65_536;
 const LOW_WATER: u64 = 32_768;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Operator assertion for legacy MSQ1 state, which contains no management-history bit.
+/// Operator assertion for schema 1 sequence journal, which contains no management-history bit.
 pub enum LegacyMemberMode {
     Managed,
     Unmanaged,
@@ -31,7 +31,7 @@ pub struct Config {
     pub ticket: Ticket,
     pub authorities: Vec<[u8; 32]>,
     pub sequence_file: PathBuf,
-    /// Required for an old unbound MSQ1 member. This never migrates or repairs its state.
+    /// Required for an unbound schema 1 member. This never migrates or repairs its state.
     pub legacy_mode: Option<LegacyMemberMode>,
 }
 

@@ -920,7 +920,7 @@ mod tests {
         let scratch = Dir(dir);
         let dir = &scratch.0;
         let secret = dir.join("secret");
-        // `Config::start` 先加载 secret：这里必须是真实可加载的 MDS1 记录，否则失败原因不是 seeds。
+        // `Config::start` 先加载 secret：这里必须是真实可加载的 SECR 记录，否则失败原因不是 seeds。
         drop(DiscoverySecret::create(&secret, network).unwrap());
         drop(DiscoverySecret::load(&secret, network).unwrap());
         // 同一台主机上的一份合法票据文件，说明下面的负例失败于文件本身而不是平台或 secret。
@@ -950,9 +950,11 @@ mod tests {
         // secret 明知仍然可加载，所以上面的 NotFound 只可能来自 seeds 阶段，而不是 secret 阶段。
         assert!(secret.exists() && !dir.join("absent").exists());
         drop(DiscoverySecret::load(&secret, network).unwrap());
-        // 内容无效：512 字节随机数据在任何 `count` 字节上都对不上合法长度，稳定报长度错误。
+        // 保留合法魔数，再用不匹配任何 count 的长度稳定触发长度校验。
         let corrupt = dir.join("corrupt");
-        std::fs::write(&corrupt, bee_core::random::<512>().unwrap()).unwrap();
+        let mut bytes = [0; 512];
+        bytes[..4].copy_from_slice(b"SEED");
+        std::fs::write(&corrupt, bytes).unwrap();
         std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut broken = config(&corrupt);
         let error = broken.start(&mut lab.nodes[0], 0).unwrap_err();

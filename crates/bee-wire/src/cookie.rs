@@ -16,7 +16,7 @@ impl Retry {
             return Err(WireError::Invalid);
         }
         let mut out = [0; RETRY_LEN];
-        out[..6].copy_from_slice(b"MCK1\x01\x01");
+        out[..6].copy_from_slice(b"COOK\x01\x01");
         out[6..22].copy_from_slice(&self.handshake);
         out[22..26].copy_from_slice(&self.bucket.to_be_bytes());
         out[26..].copy_from_slice(&self.cookie);
@@ -27,7 +27,7 @@ impl Retry {
         if frame.len() != RETRY_LEN {
             return Err(WireError::Invalid);
         }
-        if &frame[..6] != b"MCK1\x01\x01" {
+        if &frame[..6] != b"COOK\x01\x01" {
             return Err(WireError::Type);
         }
         let retry = Self {
@@ -54,7 +54,7 @@ mod tests {
             cookie: [2; 16],
         };
         let frame = retry.encode().unwrap();
-        assert_eq!(&frame[..6], b"MCK1\x01\x01");
+        assert_eq!(&frame[..6], b"COOK\x01\x01");
         assert_eq!(&frame[22..26], &[0x0a, 0x21, 0xfe, 0x80]);
         assert_eq!(Retry::decode(&frame).unwrap(), retry);
         for n in 0..frame.len() {

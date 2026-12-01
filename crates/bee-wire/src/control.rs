@@ -1,7 +1,7 @@
 //! Bounded, deterministic v0.2 draft CONTROL payload codec.
 //!
 //! Only the message-specific Payload of the v0.2 addendum (§3–§5) is handled
-//! here: no `MCTL` envelope, no signature, no cookie and no runtime state. Every
+//! here: no `CTRL` envelope, no signature, no cookie and no runtime state. Every
 //! payload ends with `ExtensionsLen:u16_be` followed by its TLV bytes, even when
 //! there are none. UDP's payload budget is enforced by the Envelope assembler
 //! before it writes length fields; this codec supports stream payloads. This is not a frozen wire version.
@@ -33,7 +33,7 @@ pub const MEMBERSHIP_TICKET_LEN: usize = 189;
 pub const SERVICE_OBJECT_MIN: usize = 176;
 pub const SERVICE_OBJECT_MAX: usize = 800;
 /// Wire prefix of a Bee Service Object v1.
-pub const SERVICE_OBJECT_MAGIC: [u8; 4] = *b"BSO1";
+pub const SERVICE_OBJECT_MAGIC: [u8; 4] = *b"SERV";
 pub const SERVICE_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX;
 /// Management messages share the UDP CONTROL budget, including both length fields.
 pub const MANAGEMENT_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX;
@@ -1002,7 +1002,7 @@ impl Payload {
                 if let Some(ticket) = historical_ticket
                     && (record[4] != 1
                         || ticket.len() != MEMBERSHIP_TICKET_LEN
-                        || !ticket.starts_with(b"MTK1"))
+                        || !ticket.starts_with(b"TCKT"))
                 {
                     return Err(invalid("historical membership proof context or length"));
                 }

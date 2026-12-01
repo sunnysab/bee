@@ -44,7 +44,7 @@ PCP、NAT-PMP 和 UPnP 都走受控客户端，不回退到普通 I/O。PCP SDK 
 
 ### DHT 查询与公告
 
-默认构建含 `connectivity-dht`；无 feature 时显式配置会被拒绝。各成员使用同网络的受保护 MDS1 `secret_file`（必须已存在，绝对路径），可固定 `seeds_file`，来源见[部署](deployment.md#准备并接入两台设备)。`bootstrap` 显式列最多 8 个 IPv4 DHT 路由器；它们不是 Mesh bootstrap。`source_socket` 指本机 Mesh IPv4 socket 索引。私网路由器和公网路由器都可作为配置目标；公网目标必须确实是公网 IPv4。受管时，查询要求健康已提交的非 `Off` 策略，公告要求 `Announce`，局部配置不能放开这些权限。
+默认构建含 `connectivity-dht`；无 feature 时显式配置会被拒绝。各成员使用同网络的受保护 SECR `secret_file`（必须已存在，绝对路径），可固定 `seeds_file`，来源见[部署](deployment.md#准备并接入两台设备)。`bootstrap` 显式列最多 8 个 IPv4 DHT 路由器；它们不是 Mesh bootstrap。`source_socket` 指本机 Mesh IPv4 socket 索引。私网路由器和公网路由器都可作为配置目标；公网目标必须确实是公网 IPv4。受管时，查询要求健康已提交的非 `Off` 策略，公告要求 `Announce`，局部配置不能放开这些权限。
 
 `mode = "off" | "lookup" | "announce"` 显式选择关闭、查询或查询加公告；设置后优先于 `announce`。固定 `seeds_file` 后可用 `seed_ids` 收窄到其中 1–4 个非零、严格升序的 NodeID；无种子文件时从当前受信成员选择，不从公共 DHT 引入信任。
 
@@ -55,6 +55,16 @@ PCP、NAT-PMP 和 UPnP 都走受控客户端，不回退到普通 I/O。PCP SDK 
 | `listen_port`、`public_ip`、`public_endpoint` | 可选非零 DHT 端口、IPv4 自报地址或待核验的公网 Mesh tuple | 拒绝 |
 
 对等模式空 `bootstrap` 不自动使用公共路由器；从公共节点以动态端口加入时可先保持 Adaptive，证实可达再应答。应答模式不授予 Bee 自身的公告权。`announce` 缺省关闭。公告还要求当前成员、有效来源代次和本机可信的 Mesh tuple：映射是一个来源；DirectPolicy 也接受配置的 `public_endpoint` 经同 socket/generation 的 STUN 或 bootstrap 反射确认外部 IP，或该 tuple 就是本地字面公网绑定。未配置 endpoint 时，非映射路径需至少两个不同目标 IP 的 STUN 样本一致、外部端口等于本地端口，且无冲突反射。KRPC 投票不能单独授权公告。策略撤销、成员失效、socket 替换和观测过期停止后续发布；已经发出的请求不可撤回。
+
+### TCP 同时打开
+
+`tcp.dial[]` 可选 `simultaneous_open_at`，两端配置同一个非零 Unix 秒，以及各自专用的 `source` 和对端的 `source` 作为 `endpoint`。在该时刻起的五秒窗口各尝试一次同时打开；它不是周期重试计划。双方时钟需对齐，成功建立 TCP 后仍须完成认证；较小 NodeID 一侧发起 SIGNAL1。可为同一对端另配置普通拨号项，其 `source` 必须不同；同时打开不会保证 NAT 可穿透。
+
+### 外层 UDP MTU 降级
+
+内层 TUN MTU 仍为 1280。Linux 上，已验证邻接的 UDP 发送遇到可归因的本地 `EMSGSIZE`，或收到与近期已发送数据帧匹配的 Packet Too Big 报告时，会降低该出站 tuple 的帧预算；不能归因的错误不会降低预算。首次失败的发送仍返回错误，不计作成功；后续发送在已签路径预算和该本地上限之间取较小值，并在双方已协商分片时重新分片。预算低于协议最小值或未协商所需分片时发送失败，不依赖外层 IP 分片。
+
+该观察只作用于对应邻接、socket 代次和 Hop Epoch；邻接失效、socket 更换或 Epoch 改变后失效。自动路径控制器发现本地首跳上限低于已签预算时，会尝试建立较小预算的新路径，等新路径 READY 后才替换旧路径；中继不会修改已有路径的签名预算或二次分片。此机制只降级可验证的出站上限，不保证发现所有链路瓶颈或恢复后自动探测更大 MTU。
 
 ## 诊断顺序
 

@@ -481,6 +481,8 @@ pub fn lab_pair(now: u64) -> io::Result<(TcpFrames, TcpFrames)> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use native_tcp::native_client_until;
+#[cfg(target_os = "linux")]
 pub use native_tcp::{
     NativeTcpFrames, NativeTcpIo, NativeTcpListener, native_client, native_listener,
 };
@@ -1009,7 +1011,7 @@ mod tests {
     #[test]
     fn member_control_uses_the_stream_budget_while_data_and_guest_stay_bounded() {
         let mut control = vec![0u8; MAX_CONTROL_FRAME];
-        control[..4].copy_from_slice(b"MCTL");
+        control[..4].copy_from_slice(b"CTRL");
         let mut wire = (control.len() as u16).to_be_bytes().to_vec();
         wire.extend(&control);
         let mut framed = mock(wire, MAX_FRAME + 2);
@@ -1047,10 +1049,10 @@ mod tests {
     fn guest_carrier_keeps_control_and_data_inside_the_1472_budget() {
         let mut frames = mock(Vec::new(), MAX_FRAME + 2).into_guest();
         let mut control = vec![0u8; MAX_FRAME];
-        control[..4].copy_from_slice(b"MCTL");
+        control[..4].copy_from_slice(b"CTRL");
         frames.enqueue(&control).unwrap();
         assert_eq!(frames.queued_frames(), 1);
-        let mut oversized = vector_with_prefix(MAX_FRAME + 1, b"MCTL");
+        let mut oversized = vector_with_prefix(MAX_FRAME + 1, b"CTRL");
         assert_eq!(
             frames.enqueue(&oversized[2..]).unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -1061,7 +1063,7 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         // Incoming Guest lengths above the DATA budget fail as soon as the prefix arrives.
-        let mut framed = mock(vector_with_prefix(MAX_FRAME + 1, b"MCTL"), 1).into_guest();
+        let mut framed = mock(vector_with_prefix(MAX_FRAME + 1, b"CTRL"), 1).into_guest();
         assert_eq!(
             framed.poll(0).unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -1078,7 +1080,7 @@ mod tests {
     fn queued_wire_bytes_are_capped_independently_of_the_frame_count() {
         let mut frames = mock(Vec::new(), MAX_FRAME + 2);
         let mut control = vec![0u8; 5000];
-        control[..4].copy_from_slice(b"MCTL");
+        control[..4].copy_from_slice(b"CTRL");
         let mut queued = 0;
         while queued + control.len() + 2 <= MAX_QUEUE_BYTES {
             frames.enqueue(&control).unwrap();

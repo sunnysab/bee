@@ -65,7 +65,7 @@ impl NetworkProfile {
     }
 
     /// Load protected startup records outside `Node::poll` and submit the existing worker.
-    /// Success is not discovery or JOIN completion. The worker loads MDS1 asynchronously;
+    /// Success is not discovery or JOIN completion. The worker loads SECR asynchronously;
     /// journal and seed admission may persist partial progress on later failures.
     pub fn start(self, runtime: &tokio::runtime::Handle, wall: u64, now: u64) -> Result<Node> {
         let identity = identity::load(&self.identity_file)?;

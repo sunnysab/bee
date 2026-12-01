@@ -106,7 +106,7 @@ impl Session {
         }
         if bytes.len() < BUNDLE_PREFIX
             || bytes.len() > MAX_BUNDLE
-            || &bytes[..4] != b"MRB1"
+            || &bytes[..4] != b"RJNB"
             || bytes[4..6] != 1u16.to_be_bytes()
         {
             return Err(Error::Invalid("REJOIN_BAD_PROOF"));
@@ -249,7 +249,7 @@ impl Request {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != REQUEST_LEN || &bytes[..4] != b"MRQ1" {
+        if bytes.len() != REQUEST_LEN || &bytes[..4] != b"RJNQ" {
             return Err(Error::Invalid("REJOIN_BAD_PROOF"));
         }
         let request = Self::read_prefix(bytes)?;
@@ -269,7 +269,7 @@ impl Request {
             return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
         }
         let mut out = [0; REQUEST_LEN];
-        out[..4].copy_from_slice(b"MRQ1");
+        out[..4].copy_from_slice(b"RJNQ");
         self.write_prefix(&mut out);
         let signature = identity.sign(&signature_input(REQUEST_DOMAIN, &out[..REQUEST_PREFIX]));
         out[REQUEST_PREFIX..].copy_from_slice(&signature);
@@ -309,7 +309,7 @@ impl Proof {
     }
 
     pub(crate) fn decode(bytes: &[u8], root_public: [u8; 32]) -> Result<Self> {
-        if bytes.len() != PROOF_LEN || &bytes[..4] != b"MRA1" {
+        if bytes.len() != PROOF_LEN || &bytes[..4] != b"RJNP" {
             return Err(Error::Invalid("REJOIN_BAD_PROOF"));
         }
         let request = Request::read_prefix(bytes)?;
@@ -339,7 +339,7 @@ impl Proof {
     pub(crate) fn encode(&self, root: &Identity) -> Result<[u8; PROOF_LEN]> {
         self.validate()?;
         let mut out = [0; PROOF_LEN];
-        out[..4].copy_from_slice(b"MRA1");
+        out[..4].copy_from_slice(b"RJNP");
         self.request.write_prefix(&mut out);
         out[158..190].copy_from_slice(&self.ticket_hash);
         out[190..222].copy_from_slice(&self.snapshot_hash);
@@ -371,7 +371,7 @@ pub(crate) fn encode_bundle(
         return Err(Error::Invalid("REJOIN_BAD_PROOF"));
     }
     let mut out = Vec::with_capacity(BUNDLE_PREFIX + snapshot.len());
-    out.extend(b"MRB1");
+    out.extend(b"RJNB");
     out.extend(1u16.to_be_bytes());
     out.extend(proof.encode(root)?);
     out.extend(ticket);

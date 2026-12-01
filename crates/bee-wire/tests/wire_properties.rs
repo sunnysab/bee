@@ -99,15 +99,15 @@ proptest! {
         prop_assert_eq!(classify(&frame), FrameKind::Data);
     }
 
-    /// The MCTL prefix classifies as Control for any trailing bytes.
+    /// The CTRL prefix classifies as Control for any trailing bytes.
     #[test]
-    fn mctl_prefix_classifies_as_control(rest in prop::collection::vec(any::<u8>(), 0..=64)) {
-        let mut frame = b"MCTL".to_vec();
+    fn ctrl_prefix_classifies_as_control(rest in prop::collection::vec(any::<u8>(), 0..=64)) {
+        let mut frame = b"CTRL".to_vec();
         frame.extend(rest);
         prop_assert_eq!(classify(&frame), FrameKind::Control);
     }
 
-    /// Short frames that carry neither DATA nor MCTL prefix are Unknown.
+    /// Short frames that carry neither DATA nor CTRL prefix are Unknown.
     #[test]
     fn non_prefix_short_frames_unknown(
         prefix: u8,

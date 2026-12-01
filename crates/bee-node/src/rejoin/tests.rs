@@ -568,8 +568,8 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     // Freeze the whole owned tree only after explicit writer shutdown. It is never started again.
     // Ordinary Fixture cleanup at the end is not evidence of retained-backup protection.
     assert_eq!(
-        &std::fs::read(old_directory.join("member.sequence")).unwrap()[..4],
-        b"MSQ2"
+        &std::fs::read(old_directory.join("member.sequence")).unwrap()[..6],
+        b"SEQJ\0\x02"
     );
     let frozen = old_fingerprint(&old_directory);
     let root_path = f.dir.join("root.state");

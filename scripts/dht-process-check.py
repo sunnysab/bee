@@ -367,7 +367,7 @@ def prepare(public, bootstrap, ports):
     source_path = directories[0] / 'discovery.secret'
     secret = source_path.read_bytes()
     require(len(secret) == SECRET_LEN, 'DISCOVERY_SECRET_LENGTH')
-    require(secret[:4] == b'MDS1', 'DISCOVERY_SECRET_MAGIC')
+    require(secret[:4] == b'SECR', 'DISCOVERY_SECRET_MAGIC')
     require(secret[4:36] == bytes.fromhex(network), 'DISCOVERY_SECRET_NETWORK')
     copies = [directories[1] / 'discovery.secret', WORK / 'router.secret']
     for path in copies:
@@ -391,7 +391,7 @@ def prepare(public, bootstrap, ports):
         path = directory / 'discovery.seeds'
         raw = path.read_bytes()
         require(mode_of(path) == '0o600', f'SEEDS_MODE:{index}')
-        require(raw[:4] == b'MST1', f'SEEDS_MAGIC:{index}')
+        require(raw[:4] == b'SEED', f'SEEDS_MAGIC:{index}')
         require(raw[4:36] == bytes.fromhex(network), f'SEEDS_NETWORK:{index}')
         require(raw[36:68] == bytes.fromhex(member['node']), f'SEEDS_OWNER:{index}')
         require(raw[68] == 1, f'SEEDS_TICKET_COUNT:{index}')

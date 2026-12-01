@@ -23,7 +23,7 @@ pub mod fuzzing {
     use super::secret;
     use bee_core::{NetworkId, Result};
 
-    /// Parses one `MDS1` record from `bytes`; a shorter or longer input is rejected.
+    /// Parses one `SECR` record from `bytes`; a shorter or longer input is rejected.
     pub fn decode_discovery_record(bytes: &[u8], network: NetworkId) -> Result<()> {
         secret::read_record(&mut &bytes[..], network).map(drop)
     }

@@ -693,7 +693,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
             std::fs::read(dir.join("service.sequence")).unwrap(),
         ),
     ];
-    assert_eq!(snapshots[1].1.len(), 164);
+    assert_eq!(snapshots[1].1.len(), 166);
     for (case, missing) in [
         ("both", [true, true]),
         ("sequence_only", [false, true]),
@@ -2191,7 +2191,7 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
     let network = lab.nodes[1].trust.network;
     let peer = "127.0.0.1:47823".parse().unwrap();
     let mut opaque = vec![0; 176];
-    opaque[..4].copy_from_slice(b"BSO1");
+    opaque[..4].copy_from_slice(b"SERV");
     let admission = bee_wire::guest::Admission {
         grant: opaque,
         grant_id: [7; 32],
@@ -2596,12 +2596,9 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
         link.take_received(&mut env, &ctx, wall, now).unwrap(),
         Some(reply.clone())
     );
-    assert!(std::fs::read(&budget).unwrap().starts_with(b"BGB2"));
-    assert!(
-        std::fs::read(&budget).unwrap()[68..]
-            .iter()
-            .any(|byte| *byte != 0)
-    );
+    let ledger = std::fs::read(&budget).unwrap();
+    assert!(ledger.starts_with(b"BDGT\0\x02"));
+    assert!(ledger[70..].iter().any(|byte| *byte != 0));
     // Established DATA does not consume cookie response credits.
     for _ in 0..300 {
         link.send_ip(&mut env, &ctx, &syn, wall, now).unwrap();

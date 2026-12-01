@@ -500,11 +500,11 @@ fn discovery_creates_one_private_secret_and_seed_list_and_never_replaces_them() 
         assert!(!fs::symlink_metadata(path).unwrap().file_type().is_symlink());
     }
     assert_eq!(secret.len(), 100);
-    assert_eq!(&secret[..4], b"MDS1");
-    assert_eq!(&seeds[..4], b"MST1");
+    assert_eq!(&secret[..4], b"SECR");
+    assert_eq!(&seeds[..4], b"SEED");
     let encoded = serde_json::to_vec(&value).unwrap();
-    assert!(!encoded.windows(4).any(|window| window == b"MDS1"));
-    assert!(!encoded.windows(4).any(|window| window == b"MST1"));
+    assert!(!encoded.windows(4).any(|window| window == b"SECR"));
+    assert!(!encoded.windows(4).any(|window| window == b"SEED"));
 
     // 第二次 discovery 被拒绝，密钥文件一个字节都不改。
     let error = rejected(lab.discovery(&profile));

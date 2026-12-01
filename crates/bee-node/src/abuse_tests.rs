@@ -26,7 +26,7 @@ use std::{
 
 const ABUSE_PREFIX: &str = "ABUSE_TESTS=";
 const REQUESTS: u64 = 16;
-const MCK1_BYTES: usize = 42;
+const COOK_BYTES: usize = 42;
 /// A Cookie covers its own and the previous 10s wall bucket, so 25s of simulated
 /// wall time retires a captured Cookie without relying on a key rotation.
 const EXPIRY_WALL_DELTA_S: u64 = 25;
@@ -274,13 +274,13 @@ fn raw_cookie_admission_is_bounded() {
     );
     assert_eq!(
         node.stats.unverified_response_bytes,
-        (replies.len() * MCK1_BYTES) as u64,
-        "the listener answered with more than one 42B MCK1 per retry"
+        (replies.len() * COOK_BYTES) as u64,
+        "the listener answered with more than one 42B COOK per retry"
     );
     let mut old = None;
     for reply in &replies {
-        assert_eq!(reply.len(), MCK1_BYTES, "Cookie reply is not one 42B MCK1");
-        let retry = bee_wire::cookie::Retry::decode(reply).expect("MCK1 decode");
+        assert_eq!(reply.len(), COOK_BYTES, "Cookie reply is not one 42B COOK");
+        let retry = bee_wire::cookie::Retry::decode(reply).expect("COOK decode");
         assert!(
             ids.contains(&retry.handshake),
             "Cookie reply for a handshake nobody sent"
@@ -465,8 +465,8 @@ fn raw_cookie_admission_is_bounded() {
         "unverified_input_bytes": input_bytes,
         "cookie_replies_sent": node.stats.cookie_retries_sent,
         "victim_datagrams": replies.len(),
-        "victim_bytes": replies.len() * MCK1_BYTES,
-        "mck1_bytes": MCK1_BYTES,
+        "victim_bytes": replies.len() * COOK_BYTES,
+        "cook_bytes": COOK_BYTES,
         "source_retry_burst": reply_cap,
         "rate_limited_requests": REQUESTS - replies.len() as u64,
         "unverified_response_bytes": node.stats.unverified_response_bytes,
