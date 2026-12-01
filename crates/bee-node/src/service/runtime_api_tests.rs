@@ -1148,10 +1148,12 @@ fn managed_guest_cannot_export_a_contested_address_pair() {
         .await;
         assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
         for now in (NOW..NOW + 3_500).step_by(100) {
-            lab.nodes[0].management_tick(WALL, now).unwrap();
+            let wall = guest_wall(&lab.nodes[0], now);
+            lab.nodes[0].management_tick(wall, now).unwrap();
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let (_, _, phases, _) = lab.nodes[0].management_statistics(WALL);
+        let wall = guest_wall(&lab.nodes[0], NOW + 3_500);
+        let (_, _, phases, _) = lab.nodes[0].management_statistics(wall);
         assert_eq!(phases[4], 2, "both static claims must really conflict");
         assert!(
             phases[3] > 0,
