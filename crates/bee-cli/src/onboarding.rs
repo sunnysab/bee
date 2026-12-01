@@ -19,7 +19,10 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -427,6 +430,51 @@ fn checked_directory(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|_| Error::Invalid("UNSAFE_STATE_DIRECTORY"))
 }
 
+/// 校验 `--config-output` 的显式路径：书写即规范的绝对路径，文件名可用，直属目录是当前 euid
+/// 所有的真实目录且无组和其他访问。
+///
+/// 只做检查：不创建父链、不修改目录权限，也不跟随最终目录或文件的符号链接。路径必须已经
+/// 是规范写法，因此这里不回退到 `canonicalize`，不把符号链接解析成别的目录。
+///
+/// 目标已存在时只能是普通文件：后面的新建与改写都用 `O_NOFOLLOW` 打开，这里提前给它一个
+/// 确定的错误码，不让符号链接或目录走成一次普通的 IO 失败。
+fn checked_config_output(path: &Path) -> Result<()> {
+    // 规范写法：`/` 开头、不以分隔符结尾，每段非空且不是 `.` 或 `..`；重复的分隔符同样
+    // 留下空段，因此一并拒绝。
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.starts_with(b"/") || bytes.ends_with(b"/") {
+        return Err(Error::Invalid("BAD_CONFIG_OUTPUT_PATH"));
+    }
+    for segment in bytes.split(|byte| *byte == b'/').skip(1) {
+        if segment.is_empty() || segment == b"." || segment == b".." {
+            return Err(Error::Invalid("BAD_CONFIG_OUTPUT_PATH"));
+        }
+    }
+    // 文件名要能直接建立：`NAME_MAX` 是 255 字节，更长的名字只会得到一次 IO 错误。
+    if path.file_name().is_none_or(|name| name.len() > 255) {
+        return Err(Error::Invalid("BAD_CONFIG_OUTPUT_PATH"));
+    }
+    let parent = path
+        .parent()
+        .ok_or(Error::Invalid("BAD_CONFIG_OUTPUT_PATH"))?;
+    let metadata = fs::symlink_metadata(parent)
+        .map_err(|_| Error::Invalid("UNSAFE_CONFIG_OUTPUT_DIRECTORY"))?;
+    // SAFETY: geteuid 只读取本进程的有效用户 ID。
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(Error::Invalid("UNSAFE_CONFIG_OUTPUT_DIRECTORY"));
+    }
+    match fs::symlink_metadata(path) {
+        // 目标还不存在：首次创建由 `join` 用 `O_EXCL` 完成。
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+        _ => Err(Error::Invalid("UNSAFE_CONFIG_OUTPUT_FILE")),
+    }
+}
+
 /// 建立设备身份。已存在的身份文件绝不被替换，也不重新生成密钥。
 pub fn init(profile: &Path, directory: &Path) -> Result<Value> {
     let network = Profile::load(profile)?.network;
@@ -470,8 +518,19 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
     Ok(Some(pinned))
 }
 
-struct JoinOutput {
-    file_name: &'static str,
+/// `join` 写出成员配置的位置。
+#[derive(Clone, Copy)]
+enum JoinTarget<'a> {
+    /// 状态目录里的 `member.toml`，旧用法不变。
+    Member,
+    /// 状态目录里的 `node.toml`，由 `--node-config` 选择。
+    Node,
+    /// `--config-output` 给出的显式路径。
+    Path(&'a Path),
+}
+
+struct JoinOutput<'a> {
+    target: JoinTarget<'a>,
     replace: bool,
 }
 
@@ -489,6 +548,11 @@ struct JoinOutput {
 ///
 /// `replace_config` 是操作员改变监听地址或固定 bootstrap 的唯一入口：它先备份旧文档，再原子
 /// 替换；其余检查与首次 join 一字不变，`state/`、身份、票据与发现材料都不被触碰。
+///
+/// `output.target` 决定写出位置：默认是状态目录里的 `member.toml`，`--node-config` 换成同目录
+/// 的 `node.toml`，`--config-output` 则用操作员给出的绝对路径。显式路径只要求书写即规范、
+/// 文件名可用、直属目录是当前账号所有的真实目录且无组和其他访问；不创建父链、不修改目录
+/// 权限，也不代表打包的服务会自动读取它。
 fn join(
     ticket_path: &Path,
     profile: &Path,
@@ -496,11 +560,15 @@ fn join(
     bind: &[&str],
     // 只有 DHT 后端会把这个开关写进成员配置；没有它时该值不参与任何决定。
     #[cfg_attr(not(feature = "connectivity-dht"), allow(unused_variables))] announce: bool,
-    output: JoinOutput,
+    output: JoinOutput<'_>,
     directory: &Path,
 ) -> Result<Value> {
     let profile = Profile::load(profile)?;
     let directory = checked_directory(directory)?;
+    // 显式路径是输入的一部分：和其它输入一样先校验完，再读身份或票据。
+    if let JoinTarget::Path(path) = output.target {
+        checked_config_output(path)?;
+    }
     if !ticket_path.is_absolute() {
         return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
     }
@@ -575,7 +643,11 @@ fn join(
     }
     #[cfg(not(feature = "connectivity-dht"))]
     let dht: Option<Value> = None;
-    let config_path = directory.join(output.file_name);
+    let config_path = match output.target {
+        JoinTarget::Member => directory.join("member.toml"),
+        JoinTarget::Node => directory.join("node.toml"),
+        JoinTarget::Path(path) => path.to_path_buf(),
+    };
     let existing = fs::symlink_metadata(&config_path).is_ok();
     if existing && !output.replace {
         return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
@@ -618,11 +690,7 @@ fn join(
         "network": hex(&profile.network),
         "member_config": path_text(&config_path),
         "bootstraps": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
-        "first_start": if output.file_name == "node.toml" {
-            "point the member entry at this node.toml; the packaged bee.service still uses member.toml"
-        } else {
-            "run bee.service once to create state; later starts restore only"
-        },
+        "first_start": "start the member with the reported member_config path; join does not change service configuration",
     }))
 }
 
@@ -893,12 +961,13 @@ fn member_document(
     member
 }
 
-/// 显式改写既有本机配置：旧文档先备份成同目录的 `*.toml.previous`，新文档在
+/// 显式改写既有本机配置：旧文档先备份成同目录的 `<name>.previous`，新文档在
 /// 同目录里新建、`fsync` 后 `rename` 覆盖，最后 `fsync` 目录。
 ///
-/// 同一目录内的 `rename` 是原子的：读者要么看到旧文档，要么看到完整的新文档。备份用
-/// `create_new`，更早的备份存在时整个命令拒绝，不会覆盖上一份证据。`state/`、`identity`、
-/// 票据与发现材料都不在这里触碰。
+/// 同一目录内的 `rename` 是原子的：读者要么看到旧文档，要么看到完整的新文档。备份名在
+/// 原文件名后追加 `.previous`，不用 `with_extension`：显式路径的文件名可以不是 `.toml`，
+/// 换扩展名会让 `a.txt` 和 `a.toml` 抢同一份备份。备份用 `create_new`，更早的备份存在时
+/// 整个命令拒绝，不会覆盖上一份证据。`state/`、`identity`、票据与发现材料都不在这里触碰。
 ///
 /// 失败时是否删掉本次备份取决于替换是否已经生效：`rename` 生效后旧文档就不在了，备份是
 /// 唯一的回滚依据，因此即使后面的目录 `fsync` 失败也必须保留它；只有替换尚未生效时才清理。
@@ -907,7 +976,12 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let previous = path.with_extension("toml.previous");
+    let mut previous_name = path
+        .file_name()
+        .ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?
+        .to_os_string();
+    previous_name.push(".previous");
+    let previous = path.with_file_name(previous_name);
     let bytes = member_bytes(member)?;
     let mut backup = OpenOptions::new()
         .write(true)
@@ -967,7 +1041,8 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
 }
 
 /// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
-/// 1～4 个 `--bind`（可整体省略）、可选 `--announce`、`--replace-config`、`--node-config`，最后是状态目录。
+/// 1～4 个 `--bind`（可整体省略）、可选 `--announce`、`--replace-config`，然后是互斥的
+/// `--node-config` 或 `--config-output PATH`，最后是状态目录。
 /// 缺失、重复的地址、多余或顺序错全部拒绝。
 pub fn join_arguments(args: &[String]) -> Result<Value> {
     let (ticket, rest) = option(args, "--ticket")?;
@@ -987,9 +1062,20 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
     }
     let (rest, announce) = switch(rest, "--announce");
     let (rest, replace) = switch(rest, "--replace-config");
+    // `--node-config` 是裸开关，`--config-output` 带一个值；两者同时出现时拒绝，不静默
+    // 选定其中一个。写在对方位置上的选项会落到尾部的形状检查或路径校验里失败。
     let (rest, node_config) = switch(rest, "--node-config");
+    let (config_output, rest) = optional(rest, "--config-output")?;
+    if node_config && config_output.is_some() {
+        return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
+    }
     let [directory] = rest else {
         return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
+    };
+    let target = match config_output {
+        Some(path) => JoinTarget::Path(Path::new(path)),
+        None if node_config => JoinTarget::Node,
+        None => JoinTarget::Member,
     };
     join(
         Path::new(ticket),
@@ -997,14 +1083,7 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
         bootstrap,
         &binds,
         announce,
-        JoinOutput {
-            file_name: if node_config {
-                "node.toml"
-            } else {
-                "member.toml"
-            },
-            replace,
-        },
+        JoinOutput { target, replace },
         Path::new(directory),
     )
 }

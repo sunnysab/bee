@@ -243,7 +243,7 @@ fn join_writes_one_protected_member_configuration() {
     assert_eq!(value["bootstraps"], json!([BOOTSTRAP]));
     assert_eq!(
         value["first_start"],
-        "run bee.service once to create state; later starts restore only"
+        "start the member with the reported member_config path; join does not change service configuration"
     );
 
     let config_path = lab.device.join("member.toml");

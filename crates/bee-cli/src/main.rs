@@ -37,8 +37,9 @@ const COMMANDS: &[CommandHelp] = &[
     (
         "join",
         "bee join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR [--bind ADDR]...] \
-[--announce] [--replace-config] [--node-config] <state-dir>",
-        "Write local member.toml (or node.toml with --node-config) from a ticket and trusted join profile",
+[--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir>",
+        "Write local member.toml, node.toml, or an explicit path from a ticket and trusted join \
+profile",
     ),
     (
         "discovery",
@@ -179,6 +180,8 @@ const SHORT_PATHS: &[&str] = &[
     #[cfg(target_os = "linux")]
     "bee status",
     "bee init <profile> <state-dir>",
+    "bee join --ticket FILE --network PROFILE \
+--config-output /etc/bee/member/member.toml <state-dir>",
     "bee join --ticket FILE --network PROFILE <state-dir>",
     "bee member-daemon [--policy FILE] <config>",
     "bee show [--socket <path>]",
@@ -308,6 +311,10 @@ fn command_help(name: &str) -> Option<String> {
             ),
             #[cfg(feature = "lab")]
             "all" => (*usage, EXPERIMENT_OPTION),
+            "join" => (
+                *usage,
+                "  --replace-config       Replace an existing configuration in place; the previous\n                         document is kept next to it as <name>.previous\n  --node-config          Write node.toml inside the state directory instead of member.toml\n  --config-output PATH   Write to this absolute path instead, while the state directory still\n                         holds the state and identity. PATH must be canonical, name a file, and\n                         sit directly in a real directory owned by you with no group or other\n                         access. It is mutually exclusive with --node-config. It does not change the service configuration.\n",
+            ),
             _ => (*usage, ""),
         };
         return Some(format!(
@@ -574,7 +581,7 @@ fn main() -> std::process::ExitCode {
         .is_some_and(|mode| matches!(mode.as_str(), "init" | "join" | "discovery"))
     {
         use std::io::Write;
-        // 这些入口都只读本地配置与票据：不连网、不建状态，只写身份、成员配置或发现材料。
+        // 这些入口读取本地配置与票据，并写入身份、状态目录、成员配置或发现材料。
         let result = match args.as_slice() {
             [mode, profile, directory] if mode == "init" => onboarding::init(
                 std::path::Path::new(profile),
