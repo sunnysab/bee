@@ -63,22 +63,38 @@ fn member_cli_does_not_offer_network_fixture_modes() {
 /// Help resolves the full command path without opening a configuration, socket, or key.
 #[test]
 fn subcommand_help_exits_zero_before_reading_inputs() {
-    for name in [
-        "member",
-        "member-native",
-        "member-daemon",
-        "member-daemon-native",
-        "member-host",
-        "member-host-native",
-        "control",
-        "guest",
-        "guest-native",
-        "guest-key",
-        "identity-create",
-        "identity-show",
-        "ticket-issue",
-        "member-rejoin",
-        "member-rejoin-issue",
+    for (path, option) in [
+        (&["member", "run"][..], "--mode once|daemon|host"),
+        (&["member", "run"], "--policy"),
+        (&["member", "status"], "--admin-key"),
+        (&["member", "connectivity"], "--json"),
+        (&["member", "bench"], "--channel"),
+        (&["member", "join"], "--replace-config"),
+        (&["member", "rejoin", "begin"], "<config>"),
+        (&["member", "rejoin", "issue"], "<config>"),
+        (&["guest", "run"], "--policy"),
+        (&["ticket", "issue"], "--relay"),
+        (&["admin", "governance", "wait"], "--timeout"),
+        (&["admin", "guest", "bindings"], "--resource"),
+        (&["admin", "connectivity", "mapping-set"], "--enabled"),
+        (&["admin", "connectivity", "dht-set"], "--mode"),
+        (
+            &["admin", "connectivity", "seeds-replace"],
+            "--base-generation",
+        ),
+        (&["admin", "tickets", "inspect"], "<FILE>"),
+        (&["admin", "tickets", "admit"], "--subject-proof"),
+        (&["admin", "tickets", "issue"], "--authority-ref"),
+        (&["admin", "tickets", "revoke"], "--revision"),
+        (&["admin", "rejoin", "prepare"], "--checkpoint-id"),
+        (&["admin", "rejoin", "import"], "--rejoin-id"),
+        (&["admin", "requests", "get"], "--params"),
+        (&["admin", "guest", "resource"], "--service"),
+        (&["admin", "guest", "bundle"], "--output"),
+        (&["admin", "bench", "start"], "--channel"),
+        (&["admin", "bench", "status"], "<RUN_ID>"),
+        (&["admin", "observability", "nodes"], "--cursor"),
+        (&["tools", "control"], "<command-json>"),
         #[cfg(feature = "lab")]
         (&["tools", "fixture"], "<count>"),
         #[cfg(feature = "lab")]
@@ -96,6 +112,23 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
             assert!(help.contains(option), "{help}");
         }
     }
+    let output = run_in(
+        Path::new("/"),
+        &[
+            "admin",
+            "--admin-key",
+            "/nonexistent/key",
+            "node",
+            "peers",
+            "--help",
+        ],
+    );
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("bee admin node peers")
+    );
 }
 
 #[test]
@@ -108,32 +141,87 @@ fn no_arguments_print_top_level_help() {
 }
 
 #[test]
-fn production_help_and_dispatch_exclude_lab_commands() {
-    let run = |args: &[&str]| run_in(Path::new("/"), args);
-    let help = run(&["--help"]);
-    assert_eq!(help.status.code(), Some(0));
-    let help = String::from_utf8(help.stdout).unwrap();
-    assert!(!help.contains("machine-readable loopback results"));
-    assert!(help.contains("bee node status"));
-    for name in [
-        "fixture",
-        "all",
-        "direct",
-        "relay",
-        "multihop",
-        "dualstack",
-        "rekey",
-        "failover",
-        "faults",
-        "hopauth",
-        "hop_rekey",
+fn help_lists_only_immediate_commands() {
+    for (path, expected) in [
+        (
+            &[][..],
+            &[
+                "member", "guest", "network", "identity", "ticket", "admin", "tools",
+            ][..],
+        ),
+        (
+            &["member"][..],
+            &[
+                "run",
+                "status",
+                "stop",
+                "show",
+                "stats",
+                "bench",
+                "connectivity",
+                "init",
+                "discovery",
+                "join",
+                "host-config",
+                "rejoin",
+            ][..],
+        ),
+        (&["member", "rejoin"], &["begin", "issue"]),
+        (&["guest"], &["run", "key-create"]),
+        (&["network"], &["profile"]),
+        (&["identity"], &["create", "show"]),
+        (&["ticket"], &["issue"]),
+        (
+            &["admin"],
+            &[
+                "node",
+                "config",
+                "governance",
+                "member",
+                "guest",
+                "acl",
+                "ipam",
+                "connectivity",
+                "network",
+                "audit",
+                "tickets",
+                "rejoin",
+                "requests",
+                "bench",
+                "observability",
+            ],
+        ),
+        (
+            &["admin", "node"],
+            &["peers", "paths", "disconnect", "stop"],
+        ),
+        (&["admin", "member"], &["list", "add", "remove"]),
+        (&["admin", "network"], &["export", "plan", "apply"]),
+        (
+            &["tools"],
+            &[
+                "control",
+                #[cfg(feature = "lab")]
+                "fixture",
+                #[cfg(feature = "lab")]
+                "scenario",
+            ],
+        ),
     ] {
-        assert!(!help.contains(name), "{name}");
-        for args in [&[name][..], &[name, "--help"]] {
-            let output = run(args);
-            assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-            assert!(output.stdout.is_empty(), "{args:?}");
-        }
+        let mut args = path.to_vec();
+        args.push("--help");
+        let output = run_in(Path::new("/"), &args);
+        assert!(output.status.success(), "{args:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        let commands: Vec<_> = help
+            .split_once("Commands:\n")
+            .unwrap()
+            .1
+            .lines()
+            .take_while(|line| line.starts_with("  "))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(commands, expected, "{help}");
     }
 }
 
@@ -249,8 +337,18 @@ fn unknown_arguments_still_fail() {
         &["--json", "no-such-subcommand"],
         &["no-such-subcommand", "--help"],
         &["--version", "extra"],
-        #[cfg(feature = "lab")]
-        &["direct", "extra"],
+        &["member", "no-such-subcommand", "--help"],
+        &["member", "rejoin", "no-such-subcommand"],
+        &["admin", "node", "status", "--help"],
+        &["admin", "network", "status"],
+        &["admin", "member", "issue-rejoin", "--help"],
+        &[
+            "admin",
+            "--socket",
+            "/missing",
+            "node",
+            "no-such-subcommand",
+        ],
     ] {
         let output = run_in(Path::new("/"), args);
         assert!(!output.status.success(), "{args:?}");

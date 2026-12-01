@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod bench_cli;
+mod cli;
 #[cfg(target_os = "linux")]
 mod inspect;
 #[cfg(target_os = "linux")]

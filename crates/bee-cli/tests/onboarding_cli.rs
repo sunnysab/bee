@@ -118,6 +118,7 @@ impl Lab {
 
     fn discovery(&self, profile: &Path) -> Output {
         cli(&[
+            OsStr::new("member"),
             OsStr::new("discovery"),
             profile.as_os_str(),
             self.device.as_os_str(),
@@ -126,6 +127,7 @@ impl Lab {
 
     fn join(&self, profile: &Path, extra: &[&OsStr]) -> Output {
         let mut args = vec![
+            OsStr::new("member"),
             OsStr::new("join"),
             OsStr::new("--ticket"),
             self.device_ticket.as_os_str(),
@@ -172,6 +174,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     let profile = lab.profile(None);
     fs::remove_file(lab.device.join("identity")).unwrap();
     let output = cli(&[
+        OsStr::new("member"),
         OsStr::new("init"),
         profile.as_os_str(),
         lab.device.as_os_str(),
@@ -197,6 +200,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     // 第二次 init 不覆盖、不重新生成密钥，也不改动任何字节。
     let before = fs::read(lab.device.join("identity")).unwrap();
     let error = rejected(cli(&[
+        OsStr::new("member"),
         OsStr::new("init"),
         profile.as_os_str(),
         lab.device.as_os_str(),
@@ -213,6 +217,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     )
     .unwrap();
     let error = rejected(cli(&[
+        OsStr::new("member"),
         OsStr::new("init"),
         profile.as_os_str(),
         other.as_os_str(),
@@ -309,6 +314,7 @@ fn join_writes_one_protected_member_configuration() {
         &ticket(&lab.authority, identity.public(), false),
     );
     let output = cli(&[
+        OsStr::new("member"),
         OsStr::new("join"),
         OsStr::new("--ticket"),
         second_ticket.as_os_str(),
@@ -401,18 +407,31 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
     let ticket_path = lab.device_ticket.as_os_str();
     let profile_path = profile.as_os_str();
     for args in [
-        vec![OsStr::new("init")],
-        vec![OsStr::new("init"), profile_path],
-        vec![OsStr::new("init"), profile_path, device, device],
-        vec![OsStr::new("join")],
-        vec![OsStr::new("join"), OsStr::new("--ticket"), ticket_path],
+        vec![OsStr::new("member"), OsStr::new("init")],
+        vec![OsStr::new("member"), OsStr::new("init"), profile_path],
         vec![
+            OsStr::new("member"),
+            OsStr::new("init"),
+            profile_path,
+            device,
+            device,
+        ],
+        vec![OsStr::new("member"), OsStr::new("join")],
+        vec![
+            OsStr::new("member"),
+            OsStr::new("join"),
+            OsStr::new("--ticket"),
+            ticket_path,
+        ],
+        vec![
+            OsStr::new("member"),
             OsStr::new("join"),
             OsStr::new("--network"),
             profile_path,
             device,
         ],
         vec![
+            OsStr::new("member"),
             OsStr::new("join"),
             OsStr::new("--network"),
             profile_path,
@@ -421,6 +440,7 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
             device,
         ],
         vec![
+            OsStr::new("member"),
             OsStr::new("join"),
             OsStr::new("--ticket"),
             ticket_path,
@@ -428,6 +448,7 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
             profile_path,
         ],
         vec![
+            OsStr::new("member"),
             OsStr::new("join"),
             OsStr::new("--ticket"),
             ticket_path,
@@ -437,6 +458,7 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
             device,
         ],
         vec![
+            OsStr::new("member"),
             OsStr::new("join"),
             OsStr::new("--ticket"),
             ticket_path,
@@ -612,6 +634,7 @@ fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
     assert_eq!(seeds, fs::read(lab.device.join("discovery.seeds")).unwrap());
     // `--announce` 是合法形状，只是材料已存在所以仍然拒绝。
     let error = rejected(cli(&[
+        OsStr::new("member"),
         OsStr::new("discovery"),
         OsStr::new("--announce"),
         profile.as_os_str(),
@@ -668,6 +691,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     bee_node::identity::create(&destination.join("identity")).unwrap();
     let run = || {
         cli(&[
+            OsStr::new("member"),
             OsStr::new("discovery"),
             OsStr::new("--secret"),
             source.as_os_str(),
@@ -688,6 +712,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     assert!(source.exists());
     // Creating a fresh random secret also rolls back if the seeds already exist.
     let error = rejected(cli(&[
+        OsStr::new("member"),
         OsStr::new("discovery"),
         profile.as_os_str(),
         destination.as_os_str(),
@@ -699,6 +724,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     fs::remove_file(destination.join("discovery.seeds")).unwrap();
     let installed = destination.join("discovery.secret");
     success(cli(&[
+        OsStr::new("member"),
         OsStr::new("discovery"),
         OsStr::new("--secret"),
         installed.as_os_str(),

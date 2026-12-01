@@ -1,0 +1,335 @@
+//! Signed governance writes, including network apply.
+use super::{
+    Args, BAD, CliError, RESPONSE, Result, check_hex,
+    client::{Client, string},
+    number, timeout,
+};
+use bee_core::{
+    identity::Identity,
+    management::{Action, Claims, OpId, PERMANENT},
+};
+use bee_node::{
+    journal::Journal,
+    management_rpc::{ActionDto, OpDto, PrepareOp, decode, hex, signing_input_base64},
+    network_config::{Cidr, PacketAclSpec},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn term(value: Option<&str>) -> Result<u64> {
+    match value {
+        None | Some("permanent") => Ok(PERMANENT),
+        Some(value) => number(value),
+    }
+}
+struct SigningOptions<'a> {
+    signer: &'a str,
+    proof: [u8; 32],
+    wait: bool,
+    timeout: u32,
+}
+impl<'a> SigningOptions<'a> {
+    fn parse(args: &mut Args<'a>) -> Result<Self> {
+        let signer = args.get("--signer")?;
+        if args.take("--authority-root").is_some() {
+            return Err(BAD.into());
+        }
+        let proof = args
+            .take("--proof")
+            .map(decode)
+            .transpose()
+            .map_err(|_| BAD)?
+            .unwrap_or_default();
+        let wait = args.flag("--wait");
+        let timeout = timeout(args)?;
+        Ok(Self {
+            signer,
+            proof,
+            wait,
+            timeout,
+        })
+    }
+    fn open(self, client: &Client) -> Result<Writer> {
+        let author = bee_node::identity::load(Path::new(self.signer))?;
+        if client
+            .admin
+            .as_ref()
+            .is_some_and(|admin| admin.public() != author.public())
+        {
+            return Err("MANAGEMENT_SIGNER_ADMIN_MISMATCH".into());
+        }
+        let head = client.author_head(&author, &self.proof)?;
+        let network = decode(string(&head, "network")?)?;
+        let epoch = number(string(&head, "epoch")?)?;
+        if self.proof == [0; 32] && author.public() != decode(string(&head, "governance_public")?)?
+        {
+            return Err("Delegated signing requires --proof OP_ID".into());
+        }
+        let journal_path = format!("{}.bee-{}-{epoch}.sequence", self.signer, hex(&network));
+        let journal = Journal::open(Path::new(&journal_path), network, author.id())?;
+        Ok(Writer {
+            author,
+            head,
+            network,
+            epoch,
+            journal,
+            proof: self.proof,
+            wait: self.wait,
+            timeout: self.timeout,
+        })
+    }
+}
+struct Writer {
+    author: Identity,
+    head: Value,
+    network: [u8; 32],
+    epoch: u64,
+    journal: Journal,
+    proof: OpId,
+    wait: bool,
+    timeout: u32,
+}
+impl Writer {
+    fn submit(
+        &mut self,
+        client: &Client,
+        method: &str,
+        action: Action,
+        wait: bool,
+    ) -> Result<(String, Value)> {
+        let issued = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "CLOCK_UNAVAILABLE")?
+            .as_secs();
+        let mut parents = BTreeSet::new();
+        if self.proof != [0; 32] {
+            parents.insert(self.proof);
+        }
+        match &action {
+            Action::RemoveAclRule(remove) => {
+                parents.insert(remove.expected);
+            }
+            Action::RemovePacketAclRule(remove) => {
+                parents.insert(remove.expected);
+            }
+            _ => {}
+        }
+        let claims = Claims {
+            network: self.network,
+            epoch: self.epoch,
+            author_seq: self
+                .journal
+                .reserve_at_least(number(string(&self.head, "next_author_seq")?)?)?,
+            issued,
+            expires: PERMANENT,
+            capability_proof: self.proof,
+            parents: parents.into_iter().collect(),
+        };
+        let prepare = PrepareOp {
+            claims: claims.into(),
+            author_public: self.author.public().into(),
+            action: action.into(),
+        };
+        let prepared = if method == "management.submit_op" {
+            Some(client.call("management.prepare_op", json!(prepare))?)
+        } else {
+            None
+        };
+        let mut op = prepare.into_unsigned();
+        let input = op.signing_input()?;
+        if let Some(prepared) = &prepared
+            && string(prepared, "signing_input_base64")? != signing_input_base64(&input)
+        {
+            return Err("MANAGEMENT_SIGNING_INPUT_MISMATCH".into());
+        }
+        op.signature = self.author.sign(&input);
+        let id = hex(&op.id()?);
+        let signed_op = OpDto::from(op);
+        let params = match prepared {
+            Some(prepared) => {
+                json!({"op":signed_op,"prepare_token":string(&prepared,"prepare_token")?})
+            }
+            None => json!({"signed_op":signed_op}),
+        };
+        let mut result = client.write(method, params, None).map_err(|mut error| {
+            error.0.push_str(&format!(" (OpId {id})"));
+            error
+        })?;
+        if result["op_id"] != id {
+            return Err(CliError(format!("{RESPONSE} (OpId {id})"), 1));
+        }
+        if !self.has_root() && result["committed"] != true {
+            eprintln!("Proposal {id} queued; waiting on an external governance root to commit it.");
+            result["external_root_required"] = json!(true);
+        }
+        if wait {
+            result = client.wait(&id, self.timeout, false)?;
+        }
+        Ok((id, result))
+    }
+    fn has_root(&self) -> bool {
+        self.head["local_root"] == true
+    }
+}
+
+fn packet_action(args: &mut Args<'_>) -> Result<Action> {
+    let proto = args.get("--proto")?;
+    let proto = proto
+        .parse::<u8>()
+        .map_or_else(|_| json!(proto), |p| json!(p));
+    let mut spec = json!({ "rule":args.get("--rule")?,"priority":number::<u16>(args.get("--priority")?)?,
+        "src":args.get("--src")?,"dst":args.get("--dst")?,"proto":proto,"effect":args.get("--effect")?,
+        "valid_until":term(args.take("--valid-until"))?.to_string() });
+    for (flag, field) in [("--src-ports", "src_ports"), ("--dst-ports", "dst_ports")] {
+        if let Some(value) = args.take(flag) {
+            spec[field] = value
+                .parse::<u16>()
+                .map_or_else(|_| json!(value), |port| json!(port));
+        }
+    }
+    let spec: PacketAclSpec = serde_json::from_value(spec).map_err(|_| BAD)?;
+    Ok(Action::PutPacketAclRule((&spec).into()))
+}
+
+fn governance_action(
+    client: &Client,
+    args: &mut Args<'_>,
+    words: &[&str],
+    head: &Value,
+) -> Result<Action> {
+    let action = match words {
+        ["acl", "put"] => {
+            json!({"type":"put_acl_rule","rule":args.get("--rule")?,"subject":args.get("--subject")?,"resource":args.get("--resource")?,
+            "effect":args.get("--effect")?,"valid_until":term(args.take("--valid-until"))?.to_string()})
+        }
+        ["acl", "put-packet"] => return packet_action(args),
+        ["acl", action @ ("remove" | "remove-packet")] => {
+            let rule = args.get("--rule")?;
+            check_hex::<16>(rule)?;
+            let packet = *action == "remove-packet";
+            let op = match args.take("--expected") {
+                Some(id) => id.to_owned(),
+                None => {
+                    let list = client.all("acl.rules")?;
+                    let kind = if packet { "packet" } else { "node" };
+                    let row = list
+                        .items
+                        .iter()
+                        .find(|row| row["kind"] == kind && row["rule"] == rule)
+                        .ok_or("ACL_RULE_NOT_FOUND")?;
+                    string(row, "op")?.to_owned()
+                }
+            };
+            json!({"type":if packet {"remove_packet_acl_rule"} else {"remove_acl_rule"},"rule":rule,"expected":op})
+        }
+        ["ipam", "set-pool"] => {
+            let cidr: Cidr = number(args.get("--cidr")?)?;
+            let realm = args
+                .take("--realm")
+                .or_else(|| head["realm"].as_str())
+                .ok_or(BAD)?;
+            json!({"type":"set_ip_pool","pool":args.get("--pool")?,"realm":realm,"address":cidr.address(),"prefix_len":cidr.prefix_len(),
+                "kind":args.take("--kind").unwrap_or("member"),"lease_secs":number::<u32>(args.get("--lease-secs")?)?})
+        }
+        ["ipam", "reserve"] => {
+            let realm = args
+                .take("--realm")
+                .or_else(|| head["realm"].as_str())
+                .ok_or(BAD)?;
+            json!({"type":"reserve_address","claim":args.get("--claim")?,"realm":realm,"pool":args.get("--pool")?,"node":args.get("--node")?,
+                "address":args.get("--address")?,"kind":"static","generation":args.take("--generation").unwrap_or("1"),"valid_until":term(args.take("--valid-until"))?.to_string()})
+        }
+        ["ipam", "release"] => json!({"type":"release_address","claim":args.get("--claim")?}),
+        ["connectivity", "set", node] => {
+            json!({"type":"set_connectivity_policy","node":node,"mapping_allow":number::<bool>(args.get("--mapping")?)?,"dht_allow":args.get("--dht")?})
+        }
+        _ => return Err(BAD.into()),
+    };
+    decode_action(action)
+}
+
+fn decode_action(action: Value) -> Result<Action> {
+    Ok(serde_json::from_value::<ActionDto>(action)
+        .map_err(|_| BAD)?
+        .into())
+}
+
+pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) -> Result<()> {
+    let signing = SigningOptions::parse(args)?;
+    args.finish()?;
+    let (plan, view) = client.plan(Path::new(file))?;
+    if plan.actions.is_empty() {
+        return client.output(&json!({"state":"unchanged","operations":[],"summary":plan.summary}));
+    }
+    let mut writer = signing.open(client)?;
+    if writer.head["digest"] != view["digest"] || writer.head["commit_id"] != view["head_id"] {
+        return Err("STALE_VERSION".into());
+    }
+    if plan.actions.len() > 1 && !writer.has_root() && !writer.wait {
+        return Err("Multiple changes require --wait for an external root".into());
+    }
+    let mut outcomes = Vec::new();
+    let mut submitted = Vec::new();
+    let result = (|| {
+        let mut actions = plan.actions.into_iter().peekable();
+        while let Some(action) = actions.next() {
+            let more = actions.peek().is_some();
+            let wait = writer.wait || more;
+            let (id, result) = writer.submit(client, "management.submit_op", action, wait)?;
+            submitted.push(id);
+            if more {
+                let head = client.author_head(&writer.author, &writer.proof)?;
+                if head["commit_id"] != result["commit"]["commit_id"] {
+                    return Err(
+                        "STALE_VERSION: an intervening commit changed the plan; review and replan"
+                            .into(),
+                    );
+                }
+                writer.head = head;
+            }
+            outcomes.push(result);
+        }
+        client.output_mutation(&json!({"state":outcomes.last().and_then(|last|last["state"].as_str()),"operations":outcomes,"summary":plan.summary}))
+    })();
+    result.map_err(|mut error: CliError| {
+        if !submitted.is_empty() {
+            error.0.push_str(&format!(
+                "; submitted OpIds: {}; network apply is not atomic",
+                submitted.join(", ")
+            ));
+        }
+        error
+    })
+}
+
+pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Result<()> {
+    let signing = SigningOptions::parse(args)?;
+    let member = match words {
+        ["member", "add"] => Some((
+            "members.add",
+            json!({"type":"add_member","node":args.get("--node")?,"relay":args.flag("--relay"),"data":args.flag("--data"),"expires":term(args.take("--expires"))?.to_string()}),
+        )),
+        ["member", "remove"] => Some((
+            "members.remove",
+            json!({"type":"remove_member","node":args.get("--node")?}),
+        )),
+        _ => None,
+    };
+    let (mut writer, method, action) = if let Some((method, action)) = member {
+        let action = decode_action(action)?;
+        args.finish()?;
+        (signing.open(client)?, method, action)
+    } else {
+        let writer = signing.open(client)?;
+        let action = governance_action(client, args, words, &writer.head)?;
+        args.finish()?;
+        (writer, "management.submit_op", action)
+    };
+    let wait = writer.wait;
+    let (_, result) = writer.submit(client, method, action, wait)?;
+    client.output_mutation(&result)
+}

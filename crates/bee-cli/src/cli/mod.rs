@@ -1,0 +1,88 @@
+use std::process::ExitCode;
+
+#[cfg(target_os = "linux")]
+mod admin;
+#[cfg(target_os = "linux")]
+mod guest;
+mod help;
+#[cfg(target_os = "linux")]
+mod internal;
+#[cfg(target_os = "linux")]
+mod member;
+#[cfg(target_os = "linux")]
+mod provision;
+#[cfg(any(target_os = "linux", feature = "lab"))]
+mod tools;
+
+fn bad_arguments() -> ExitCode {
+    ExitCode::from(2)
+}
+#[cfg(target_os = "linux")]
+const MEMBER_SOCKET: &str = "/run/bee/member.sock";
+
+pub(crate) fn run(args: &[String]) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = internal::dispatch(args) {
+        return result;
+    }
+    if matches!(args, [version] if version == "--version") {
+        println!("{}", crate::version_line());
+        return ExitCode::SUCCESS;
+    }
+
+    let wants_help = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
+    let Some(command) = help::resolve(args, wants_help) else {
+        eprintln!("Unknown command. See 'bee --help'.");
+        return bad_arguments();
+    };
+    if wants_help || args.is_empty() {
+        help::print(&command);
+        return ExitCode::SUCCESS;
+    }
+    if !command.entry.children.is_empty() {
+        eprintln!("Missing subcommand. See '{} --help'.", command.path());
+        return bad_arguments();
+    }
+    let leaf = command.entry.name;
+    match command.domain {
+        #[cfg(target_os = "linux")]
+        "member" => member::dispatch(leaf, command.tail),
+        #[cfg(target_os = "linux")]
+        "guest" => guest::dispatch(leaf, command.tail),
+        #[cfg(target_os = "linux")]
+        "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
+        #[cfg(target_os = "linux")]
+        "admin" => admin::dispatch(&args[1..]),
+        #[cfg(any(target_os = "linux", feature = "lab"))]
+        "tools" => tools::dispatch(leaf, command.tail),
+        _ => unreachable!("leaf without a command domain"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error_prefix}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn json_result(error_prefix: &str, result: bee_core::Result<serde_json::Value>) -> ExitCode {
+    use std::io::Write;
+    match result {
+        Ok(value) => match writeln!(std::io::stdout().lock(), "{value}") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+        Err(error) => {
+            eprintln!("{error_prefix}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

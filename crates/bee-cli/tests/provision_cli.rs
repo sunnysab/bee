@@ -777,7 +777,12 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     );
     assert_eq!(created["bootstrap_endpoints"], json!([PROFILE_ENDPOINT]));
     assert_eq!(created["path"], json!(profile.to_string_lossy()));
-    assert!(created["next"].as_str().unwrap().contains("join"));
+    assert!(
+        created["next"]
+            .as_str()
+            .unwrap()
+            .contains("bee member join")
+    );
     // 输出里没有任何私钥材料：只是标识、地址与路径。键集合固定为这八项。
     let mut keys: Vec<_> = created.as_object().unwrap().keys().cloned().collect();
     keys.sort();
@@ -854,6 +859,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     issue.extend(["--out".into(), member_ticket.to_string_lossy().into_owned()]);
     success(argv(&argument_list(&issue)));
     let joined = success(argv(&[
+        OsStr::new("member"),
         OsStr::new("join"),
         OsStr::new("--ticket"),
         member_ticket.as_os_str(),
@@ -942,6 +948,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
 
     // 声明了私有 DHT bootstrap 时，`join` 要求发现材料已就位；这里先建立它。
     let ready = success(argv(&[
+        OsStr::new("member"),
         OsStr::new("discovery"),
         profile.as_os_str(),
         seed.as_os_str(),
@@ -955,6 +962,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     issue.extend(["--out".into(), member_ticket.to_string_lossy().into_owned()]);
     success(argv(&argument_list(&issue)));
     let joined = success(argv(&[
+        OsStr::new("member"),
         OsStr::new("join"),
         OsStr::new("--ticket"),
         member_ticket.as_os_str(),

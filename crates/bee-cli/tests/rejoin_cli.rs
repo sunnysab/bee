@@ -155,7 +155,11 @@ fn rejoin_config_rejects_json_and_invalid_toml_before_any_exchange() {
         for (index, bytes) in cases.iter().enumerate() {
             let path = dir.join(format!("{command}-{index}.toml"));
             write(&path, bytes);
-            let output = bounded_bee("10s").arg(command).arg(path).output().unwrap();
+            let output = bounded_bee("10s")
+                .args(["member", "rejoin", command])
+                .arg(path)
+                .output()
+                .unwrap();
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
             assert!(String::from_utf8_lossy(&output.stderr).contains("REJOIN_BAD_PROOF"));
@@ -224,7 +228,7 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
     );
     let new_node = node_id(&subject);
     let store = bee_node::management::store::Store::open(
-        &dir.join("new/m8.state"),
+        &dir.join("new/management.state"),
         [7; 32],
         new_node,
         root.public(),

@@ -161,6 +161,9 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
 fn bounded_bee(path: &[&str]) -> Command {
     let mut command = Command::new("timeout");
     command
+        .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee")])
+        .args(path);
+    command
 }
 
 #[test]
@@ -170,18 +173,27 @@ fn member_mode_is_selected_by_args_not_config() {
     for (index, path, cfg, error) in [
         (
             0,
-            "member-daemon",
-            json!({"duration_seconds": 1, "control_socket": directory.join("control.sock")}),
+            &["member", "run"][..],
+            json!({"duration_seconds": 1}),
+            "MEMBER_DAEMON_FAILED:",
         ),
         (
             1,
-            "member",
-            json!({"duration_seconds": 1, "control_socket": directory.join("control.sock")}),
+            &["member", "run", "--mode", "daemon"],
+            json!({"duration_seconds": 1, "control_socket": socket}),
+            "MEMBER_DAEMON_FAILED:",
+        ),
+        (
+            2,
+            &["member", "run", "--mode", "once"],
+            json!({"duration_seconds": 1, "control_socket": socket}),
+            "MEMBER_FAILED:",
         ),
         (
             3,
-            "member-daemon",
+            &["member", "run", "--mode", "daemon"],
             json!({"control_socket": "relative.sock"}),
+            "MEMBER_DAEMON_FAILED:",
         ),
     ] {
         let config = directory.join(format!("{index}.toml"));
@@ -195,6 +207,10 @@ fn member_mode_is_selected_by_args_not_config() {
         let result = bounded_bee(path).arg(&config).output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).starts_with(error),
+            "{path:?}: {result:?}"
+        );
         assert!(!directory.join("control.sock").exists());
     }
     fs::remove_dir_all(directory).unwrap();
@@ -221,23 +237,15 @@ fn every_run_entry_accepts_an_optional_policy_file() {
         (&["member", "run", "--mode", "host"], 1),
         (&["guest", "run"], 2),
     ] {
-        let mut shapes = vec![
-            vec![config.as_os_str()],
-            vec![
+        for args in [
+            &[config.as_os_str()][..],
+            &[
                 OsStr::new("--policy"),
                 missing.as_os_str(),
                 config.as_os_str(),
             ],
-        ];
-        if positional {
-            shapes.push(vec![config.as_os_str(), missing.as_os_str()]);
-        }
-        for args in shapes {
-            let output = Command::new("timeout")
-                .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
-                .args(&args)
-                .output()
-                .unwrap();
+        ] {
+            let output = bounded_bee(path).args(args).output().unwrap();
             // 参数本身被接受：失败只来自配置内容或策略文件，而不是形状检查。
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -247,28 +255,7 @@ fn every_run_entry_accepts_an_optional_policy_file() {
             // 形状错误会以此退出码收场；正常走到加载配置的入口不能报它。
             assert_ne!(output.status.code(), Some(2), "{path:?} {args:?}");
         }
-        // 生产名字拒绝位置式的第二个词：那个词会被当成配置后的多余参数。
-        if !positional {
-            let output = Command::new("timeout")
-                .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
-                .arg(&config)
-                .arg(&policy)
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(bad_exit), "{mode}: {output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("BAD_ARGUMENTS"), "{mode}: {stderr}");
-        }
-    }
-    // 多余的位置参数仍然被拒：形状检查没有放宽成一个自由列表。
-    for (mode, bad_exit) in [
-        ("member", 2),
-        ("member-native", 2),
-        ("guest", 2),
-        ("guest-native", 2),
-    ] {
-        let output = Command::new("timeout")
-            .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
+        let output = bounded_bee(path)
             .arg(&config)
             .arg(&policy)
             .output()
@@ -338,21 +325,17 @@ fn an_invalid_policy_file_fails_while_loading_it() {
         .create(directory.join("state"))
         .unwrap();
 
-    // `member` 与它的别名都真的读了那份文件：缺失与无效各有一个不同的代码。
-    for mode in ["member", "member-native"] {
-        for (policy, expected) in [(&invalid, "NATIVE_JSON"), (&missing, "NATIVE_FILE_OPEN")] {
-            let output = Command::new("timeout")
-                .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
-                .arg("--policy")
-                .arg(policy)
-                .arg(&member)
-                .output()
-                .unwrap();
-            // 不是形状错误：入口接受了这次调用，只是那份策略文件不能使用。
-            assert_ne!(output.status.code(), Some(2), "{mode} {policy:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains(expected), "{mode} {policy:?}: {stderr}");
-        }
+    // 缺失与无效各有一个不同的代码，不能把显式策略降级为默认策略。
+    for (policy, expected) in [(&invalid, "NATIVE_JSON"), (&missing, "NATIVE_FILE_OPEN")] {
+        let output = bounded_bee(&["member", "run", "--mode", "once"])
+            .arg("--policy")
+            .arg(policy)
+            .arg(&member)
+            .output()
+            .unwrap();
+        assert_ne!(output.status.code(), Some(2), "{policy:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{policy:?}: {stderr}");
     }
 
     for path in [

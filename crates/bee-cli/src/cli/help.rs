@@ -1,0 +1,589 @@
+use std::fmt::Write as _;
+
+pub(super) struct Command {
+    pub(super) name: &'static str,
+    pub(super) children: &'static [Command],
+    summary: &'static str,
+    arguments: &'static str,
+}
+
+const fn group(name: &'static str, summary: &'static str, children: &'static [Command]) -> Command {
+    Command {
+        name,
+        children,
+        summary,
+        arguments: "<command>",
+    }
+}
+
+const fn leaf(name: &'static str, arguments: &'static str, summary: &'static str) -> Command {
+    Command {
+        name,
+        children: &[],
+        summary,
+        arguments,
+    }
+}
+
+#[cfg(target_os = "linux")]
+const READ_ONLY: &str = "[--socket PATH] [--admin-key FILE] [--json]";
+
+static ROOT: Command = group(
+    "",
+    "Bee Mesh",
+    &[
+        #[cfg(target_os = "linux")]
+        group(
+            "member",
+            "Run, inspect and enroll a member",
+            &[
+                leaf(
+                    "run",
+                    "[--mode once|daemon|host] [--policy FILE] <config>",
+                    "Run a member (mode defaults to daemon)",
+                ),
+                leaf("status", READ_ONLY, "Read node status"),
+                leaf(
+                    "stop",
+                    "[--socket PATH]",
+                    "Stop a member through its local control socket",
+                ),
+                leaf(
+                    "show",
+                    "[--socket PATH]",
+                    "Show peers, routes and path traffic",
+                ),
+                leaf(
+                    "stats",
+                    "[--socket PATH] [--json]",
+                    "Print process-lifetime counters (bee.stats.v1 with --json)",
+                ),
+                leaf(
+                    "bench",
+                    "[--socket PATH] [--json] [--channel udp4|udp6|tcp4|tcp6] <NodeID|IPv4|IPv6>",
+                    "Measure throughput to one permitted member",
+                ),
+                leaf("connectivity", READ_ONLY, "Read local connectivity status"),
+                leaf(
+                    "init",
+                    "<profile> <state-dir>",
+                    "Create a device identity from a trusted network profile",
+                ),
+                leaf(
+                    "discovery",
+                    "[--announce] [--secret FILE] <profile> <state-dir>",
+                    "Create discovery material for the pinned bootstrap",
+                ),
+                leaf(
+                    "join",
+                    "--ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir>",
+                    "Write member configuration from a ticket and trusted profile",
+                ),
+                leaf(
+                    "host-config",
+                    "[--member-config PATH] [--tun-name NAME] [--prefix CIDR]... [--coexist-tailscale] [--coexist-fwmark MARK/MASK@PRIO]... <output>",
+                    "Write the root-owned host TUN configuration",
+                ),
+                group(
+                    "rejoin",
+                    "Renew the identity of a managed member offline",
+                    &[
+                        leaf(
+                            "begin",
+                            "<config>",
+                            "Request a fresh identity for a managed member",
+                        ),
+                        leaf(
+                            "issue",
+                            "<config>",
+                            "Authorize a managed member's rejoin request",
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        #[cfg(target_os = "linux")]
+        group(
+            "guest",
+            "Run a guest and create guest keys",
+            &[
+                leaf(
+                    "run",
+                    "[--policy FILE] <config>",
+                    "Run a guest from its configuration",
+                ),
+                leaf(
+                    "key-create",
+                    "<network-id> <path>",
+                    "Create a guest identity for a network",
+                ),
+            ],
+        ),
+        #[cfg(target_os = "linux")]
+        group(
+            "network",
+            "Provision a network profile",
+            &[leaf(
+                "profile",
+                "--authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind ADDR... --endpoint HOST:PORT... [--dht-bootstrap ROUTER]... [--alias NAME] <output>",
+                "Write a trusted network profile (up to 4 binds, 4 endpoints and 8 DHT routers)",
+            )],
+        ),
+        #[cfg(target_os = "linux")]
+        group(
+            "identity",
+            "Create and inspect identities",
+            &[
+                leaf(
+                    "create",
+                    "<path>",
+                    "Create a local identity without exporting its private key",
+                ),
+                leaf(
+                    "show",
+                    "<path>",
+                    "Show an identity's public key and identifiers",
+                ),
+            ],
+        ),
+        #[cfg(target_os = "linux")]
+        group(
+            "ticket",
+            "Issue membership tickets",
+            &[leaf(
+                "issue",
+                "<config.toml> | bee ticket issue --authority FILE --network HEX --subject HEX --out FILE [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]",
+                "Issue a membership ticket for a device's public key",
+            )],
+        ),
+        #[cfg(target_os = "linux")]
+        group(
+            "admin",
+            "Manage a running member and network governance",
+            &[
+                group(
+                    "node",
+                    "Inspect and control the local node",
+                    &[
+                        leaf("peers", "", "List local peers"),
+                        leaf("paths", "", "List active paths"),
+                        leaf("disconnect", "<NODE>", "Disconnect a peer"),
+                        leaf("stop", "", "Stop the node through typed management RPC"),
+                    ],
+                ),
+                group(
+                    "config",
+                    "Inspect and reload node configuration",
+                    &[
+                        leaf("get", "", "Read the current configuration"),
+                        leaf(
+                            "validate",
+                            "[--base-generation N] <PATCH>",
+                            "Validate a TOML configuration patch",
+                        ),
+                        leaf(
+                            "reload",
+                            "[--base-generation N] [--durable] <PATCH>",
+                            "Apply a TOML configuration patch",
+                        ),
+                        leaf(
+                            "reload-status",
+                            "<ID>",
+                            "Read the state of a configuration reload",
+                        ),
+                    ],
+                ),
+                group(
+                    "governance",
+                    "Inspect governance state and operations",
+                    &[
+                        leaf("head", "", "Read the current governance head"),
+                        leaf("commits", "", "List governance commits"),
+                        leaf(
+                            "op-status",
+                            "<OP_ID>",
+                            "Read the status of a governance operation",
+                        ),
+                        leaf(
+                            "wait",
+                            "[--timeout MS] [--require-materialized] <OP_ID>",
+                            "Wait for a governance operation to commit",
+                        ),
+                    ],
+                ),
+                group(
+                    "member",
+                    "List and manage member grants",
+                    &[
+                        leaf("list", "", "List members"),
+                        leaf(
+                            "add",
+                            "--node HEX [--relay] [--data] [--expires SECONDS]",
+                            "Grant membership",
+                        ),
+                        leaf("remove", "--node HEX", "Revoke membership"),
+                    ],
+                ),
+                group(
+                    "guest",
+                    "Read guest authorization and export proofs",
+                    &[
+                        leaf(
+                            "grants",
+                            "--resource HEX [--limit N] [--cursor TOKEN]",
+                            "Read one page of guest grant declarations; requires resource-level MANAGE_ACL",
+                        ),
+                        leaf(
+                            "bindings",
+                            "--resource HEX",
+                            "Read installed local guest bindings; requires resource-level MANAGE_ACL",
+                        ),
+                        leaf(
+                            "resource",
+                            "--guest HEX --service HEX",
+                            "Derive a Guest local resource ID",
+                        ),
+                        leaf(
+                            "bundle",
+                            "--grant HEX --index N [--output FILE]",
+                            "Read an existing capability proof without allocating addresses",
+                        ),
+                    ],
+                ),
+                group(
+                    "acl",
+                    "Inspect and manage access control rules",
+                    &[
+                        leaf("list", "", "List access control rules"),
+                        leaf(
+                            "evaluate",
+                            "<SUBJECT> <RESOURCE>",
+                            "Evaluate node access to a resource",
+                        ),
+                        leaf(
+                            "put",
+                            "--rule ID --subject HEX --resource ID --effect allow|deny",
+                            "Set a node access rule",
+                        ),
+                        leaf(
+                            "put-packet",
+                            "--rule ID --priority N --src SELECTOR --dst SELECTOR --proto PROTO --effect allow|deny [--src-ports RANGE] [--dst-ports RANGE]",
+                            "Set a packet access rule (selectors: any, a CIDR, or node:HEX)",
+                        ),
+                        leaf(
+                            "remove",
+                            "--rule ID [--expected OP_ID]",
+                            "Remove a node access rule",
+                        ),
+                        leaf(
+                            "remove-packet",
+                            "--rule ID [--expected OP_ID]",
+                            "Remove a packet access rule",
+                        ),
+                    ],
+                ),
+                group(
+                    "ipam",
+                    "Inspect and manage pools and address claims",
+                    &[
+                        leaf("pools", "", "List address pools"),
+                        leaf("addresses", "", "List addresses"),
+                        leaf("claims", "", "List address claims"),
+                        leaf(
+                            "set-pool",
+                            "--pool ID --cidr CIDR [--kind member|guest] --lease-secs N",
+                            "Set an address pool",
+                        ),
+                        leaf(
+                            "reserve",
+                            "--claim ID --pool ID --node HEX --address IP [--generation N]",
+                            "Reserve an address",
+                        ),
+                        leaf("release", "--claim ID", "Release an address claim"),
+                    ],
+                ),
+                group(
+                    "connectivity",
+                    "Manage governance policies and local connectivity settings",
+                    &[
+                        leaf("list", "", "List declared connectivity policies"),
+                        leaf(
+                            "set",
+                            "<NODE> --mapping true|false --dht off|lookup|announce",
+                            "Set a member's connectivity policy",
+                        ),
+                        leaf(
+                            "mapping-set",
+                            "--enabled true|false [--local-addr IP --gateway-addr IP --interface NAME] [--base-generation N] [--key KEY]",
+                            "Change this node's runtime port mapping",
+                        ),
+                        leaf(
+                            "dht-set",
+                            "--mode off|lookup|announce [--base-generation N] [--key KEY] [BOOTSTRAP ...]",
+                            "Replace this node's runtime DHT mode and host:port bootstrap list",
+                        ),
+                        leaf(
+                            "seeds-replace",
+                            "--base-generation N [--key KEY] NODE_ID ...",
+                            "Replace this node's runtime subset of pinned seeds",
+                        ),
+                    ],
+                ),
+                group(
+                    "network",
+                    "Export, plan and apply network declarations",
+                    &[
+                        leaf(
+                            "export",
+                            "[--output FILE]",
+                            "Export the current network declarations",
+                        ),
+                        leaf(
+                            "plan",
+                            "<FILE>",
+                            "Plan changes from desired network declarations",
+                        ),
+                        leaf(
+                            "apply",
+                            "<FILE>",
+                            "Apply changes from desired network declarations",
+                        ),
+                    ],
+                ),
+                group(
+                    "audit",
+                    "Inspect the management audit log",
+                    &[leaf(
+                        "list",
+                        "[--after-seq N] [--limit N] [--cursor TOKEN]",
+                        "Read one page of audit events; requires network-wide DELEGATE_ADMIN",
+                    )],
+                ),
+                group(
+                    "tickets",
+                    "Inspect, admit, sign and revoke membership tickets",
+                    &[
+                        leaf(
+                            "inspect",
+                            "<FILE>",
+                            "Inspect and verify a binary MTK1 ticket",
+                        ),
+                        leaf(
+                            "admit",
+                            "<FILE> --subject-proof FILE [--key KEY]",
+                            "Admit a binary MTK1 ticket with its subject's 64-byte signature",
+                        ),
+                        leaf(
+                            "issue",
+                            "--authority-ref HEX --network HEX --subject HEX --revision N --valid-from SECONDS --expires SECONDS [--relay] [--data] [--key KEY]",
+                            "Sign a ticket using the node's configured Authority",
+                        ),
+                        leaf(
+                            "revoke",
+                            "--authority-ref HEX --network HEX --subject HEX --revision N --valid-from SECONDS --expires SECONDS [--key KEY]",
+                            "Sign a revocation ticket using the node's configured Authority",
+                        ),
+                    ],
+                ),
+                group(
+                    "rejoin",
+                    "Start and complete a fresh-identity rejoin on the running member",
+                    &[
+                        leaf(
+                            "prepare",
+                            "[--checkpoint-id HEX] [--key KEY]",
+                            "Create a live rejoin session and return its signed request",
+                        ),
+                        leaf(
+                            "import",
+                            "<FILE> --rejoin-id HEX [--key KEY]",
+                            "Import an MRB1 hex line into the original live rejoin session",
+                        ),
+                    ],
+                ),
+                group(
+                    "requests",
+                    "Look up durable management write outcomes",
+                    &[leaf(
+                        "get",
+                        "--method METHOD --key KEY --params FILE",
+                        "Read a request outcome given its original JSON parameters",
+                    )],
+                ),
+                group(
+                    "bench",
+                    "Start and inspect a node-managed benchmark",
+                    &[
+                        leaf(
+                            "start",
+                            "<TARGET> [--channel udp4|udp6|tcp4|tcp6] [--key KEY]",
+                            "Request a benchmark for a NodeID or literal IP address",
+                        ),
+                        leaf("status", "<RUN_ID>", "Read one benchmark snapshot"),
+                    ],
+                ),
+                group(
+                    "observability",
+                    "Read local observations",
+                    &[leaf(
+                        "nodes",
+                        "[--limit N] [--cursor TOKEN]",
+                        "Read one page of locally known nodes",
+                    )],
+                ),
+            ],
+        ),
+        #[cfg(any(target_os = "linux", feature = "lab"))]
+        group(
+            "tools",
+            "Low-level commands and optional local lab tools",
+            &[
+                #[cfg(target_os = "linux")]
+                leaf(
+                    "control",
+                    "<socket> <command-json>",
+                    "Submit a local control command (exit 3 rejected, 4 result unknown)",
+                ),
+                #[cfg(all(target_os = "linux", feature = "lab"))]
+                leaf(
+                    "fixture",
+                    "<dir> <count>",
+                    "Create local test identities (2 to 4 nodes)",
+                ),
+                #[cfg(feature = "lab")]
+                leaf(
+                    "scenario",
+                    "[--json] <scenario|all>",
+                    "Run a local loopback scenario or all scenarios",
+                ),
+            ],
+        ),
+    ],
+);
+
+pub(super) struct Resolved<'a> {
+    pub(super) entry: &'static Command,
+    pub(super) domain: &'static str,
+    pub(super) tail: &'a [String],
+    parent: &'static str,
+}
+
+impl Resolved<'_> {
+    pub(super) fn path(&self) -> String {
+        let mut path = String::from("bee");
+        for part in [self.domain, self.parent, self.entry.name] {
+            if !part.is_empty() && (part != self.domain || path == "bee") {
+                let _ = write!(path, " {part}");
+            }
+        }
+        path
+    }
+}
+
+pub(super) fn resolve(mut args: &[String], wants_help: bool) -> Option<Resolved<'_>> {
+    let mut current = Resolved {
+        entry: &ROOT,
+        domain: "",
+        parent: "",
+        tail: args,
+    };
+    while !current.entry.children.is_empty() {
+        let Some((word, rest)) = args.split_first() else {
+            break;
+        };
+        if wants_help && matches!(word.as_str(), "-h" | "--help") {
+            args = rest;
+            continue;
+        }
+        // Only these connection options may precede the admin domain or action. Actual
+        // option validation is still performed by the typed management client.
+        if current.domain == "admin" {
+            match word.as_str() {
+                "--json" => {
+                    args = rest;
+                    continue;
+                }
+                "--socket" | "--admin-key" => {
+                    args = rest.get(1..)?;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let child = current
+            .entry
+            .children
+            .iter()
+            .find(|entry| entry.name == word)?;
+        if current.domain.is_empty() {
+            current.domain = child.name;
+        } else if current.entry.name != current.domain {
+            current.parent = current.entry.name;
+        }
+        current.entry = child;
+        args = rest;
+    }
+    current.tail = args;
+    Some(current)
+}
+
+pub(super) fn print(command: &Resolved<'_>) {
+    let Command {
+        name,
+        children,
+        summary,
+        arguments,
+    } = command.entry;
+    let path = command.path();
+    println!("Bee Mesh\n\nUsage:");
+    if arguments.is_empty() {
+        println!("  {path}");
+    } else {
+        println!("  {path} {arguments}");
+    }
+    if !name.is_empty() {
+        println!("\n{summary}.");
+    }
+    if !children.is_empty() {
+        println!("\nCommands:");
+        for child in *children {
+            println!("  {:<16} {}", child.name, child.summary);
+        }
+    }
+    println!("\nOptions:\n  -h, --help       Show help for this command");
+    if name.is_empty() {
+        println!("  --version        Show build version and source identity");
+    }
+    if command.domain == "admin"
+        || command.domain == "member" && matches!(*name, "status" | "connectivity")
+    {
+        println!(
+            "  --socket PATH    Socket override (defaults to /run/bee/admin.sock with\n                   --admin-key, /run/bee/member.sock otherwise)\n  --admin-key FILE Authenticate with this admin identity\n  --json           Emit machine-readable JSON"
+        );
+    }
+    if command.domain == "admin" {
+        println!(
+            "\nGovernance writes require --signer FILE, matching --admin-key if supplied.\nDelegated signers require --proof OP_ID. Use --wait [--timeout MS] to wait for a commit."
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if command.domain == "member" {
+        match *name {
+            "run" => println!(
+                "\nModes:\n  daemon  Run until a local stop command or SIGINT/SIGTERM.\n  once    Run for the configured 1..900 seconds with stdin control.\n  host    Run with an administrator-owned host TUN configuration; needs root."
+            ),
+            "join" => println!(
+                "  --replace-config       Save the old configuration as <name>.previous\n  --node-config          Write node.toml instead of member.toml\n  --config-output PATH   Write to this absolute, canonical file path instead; its parent\n                         must be a real directory owned by you with no group or other access.\n                         Mutually exclusive with --node-config; does not change service configuration."
+            ),
+            "bench" => print!("{}", crate::bench_cli::help_details()),
+            _ => {}
+        }
+    }
+    #[cfg(feature = "lab")]
+    if command.domain == "tools" && *name == "scenario" {
+        println!(
+            "\nScenarios: {}",
+            bee_node::experiment::SCENARIOS.join(", ")
+        );
+    }
+}

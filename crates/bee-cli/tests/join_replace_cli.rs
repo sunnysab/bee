@@ -88,6 +88,7 @@ impl Lab {
 
     fn join(&self, extra: &[&OsStr]) -> Output {
         let mut args = vec![
+            OsStr::new("member"),
             OsStr::new("join"),
             OsStr::new("--ticket"),
             self.device_ticket.as_os_str(),
