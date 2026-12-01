@@ -7,6 +7,7 @@ use bee_wire::control::PUNCH_FINAL_REQUEST;
 const MAX_PEERS: usize = 128;
 const WINDOW: u64 = 24_000;
 const REPEAT_SYNC_WAIT_MS: u64 = 2000;
+const MAX_PAIRS: usize = 4;
 const ANNOUNCEMENT_REJECTION_LIMIT: usize = 8;
 const DIRECT_PROBE_EVENT_LIMIT: usize = 4;
 const RELAY_PUNCH_EVENT_LIMIT: usize = 6;
@@ -45,6 +46,13 @@ struct LocalBinding {
     address: SocketAddr,
 }
 
+/// A Directory credit already spent on this exact pair, waiting for relay synchronization.
+#[derive(Clone, Copy)]
+struct PendingProbe {
+    pair: CandidatePairKey,
+    repeat_until: u64,
+}
+
 /// One deferred reverse check. It is only a local hint: every field is re-derived before sending.
 #[derive(Clone, Copy)]
 struct ReverseCheck {
@@ -78,7 +86,13 @@ struct Round {
     deadline: u64,
     requests: u8,
     acknowledged: bool,
-    last_probe: Option<(CandidatePairKey, u64)>,
+    pending_probe: Option<PendingProbe>,
+    // Rotate the starting binding across rounds so addressing more remotes in a later round
+    // does not always couple all of them to the same local socket.
+    first_socket: usize,
+    // Keep selection separate from wire evidence: a failed local submission must not pin
+    // subsequent Directory credits to the same socket, or admit an unsolicited phase 3.
+    attempted: Vec<CandidatePairKey>,
     remote_final: bool,
     replies: u8,
     sent: BTreeSet<CandidatePairKey>,
@@ -93,14 +107,23 @@ impl Round {
         self.acknowledged && self.remote.is_some()
     }
 
+    fn untried(&self, pair: &CandidatePairKey) -> bool {
+        !self.attempted.contains(pair) && !self.sent.contains(pair)
+    }
+
+    fn room_for_pair(&self) -> bool {
+        self.attempted.len() < MAX_PAIRS && self.sent.len() < MAX_PAIRS
+    }
+
     /// Retire only candidate state whose local socket generation disappeared. Round identity,
     /// counters and deadlines stay untouched for every unaffected pair.
     fn retire_candidates(&mut self, live: impl Fn(&CandidatePairKey) -> bool) {
         self.sent.retain(&live);
         self.proved.retain(&live);
         self.responses.retain(|pair, _| live(pair));
-        if self.last_probe.is_some_and(|(pair, _)| !live(&pair)) {
-            self.last_probe = None;
+        self.attempted.retain(&live);
+        if self.pending_probe.is_some_and(|work| !live(&work.pair)) {
+            self.pending_probe = None;
         }
     }
 }
@@ -229,6 +252,70 @@ impl Punches {
     fn pair_live(&self, pair: &CandidatePairKey) -> bool {
         pair_is_live(&self.bindings, pair)
     }
+
+    fn pairs(
+        &self,
+        address: SocketAddr,
+        start: usize,
+    ) -> impl Iterator<Item = CandidatePairKey> + '_ {
+        self.bindings
+            .range(start..)
+            .chain(self.bindings.range(..start))
+            .filter_map(move |(&socket, binding)| {
+                (binding.address.is_ipv6() == address.is_ipv6()).then_some(CandidatePairKey {
+                    local_socket: socket,
+                    generation: binding.generation,
+                    remote_address: address,
+                })
+            })
+    }
+
+    pub(super) fn has_alternate(
+        &self,
+        peer: NodeId,
+        address: SocketAddr,
+        count: u8,
+        now: u64,
+    ) -> bool {
+        self.rounds.get(&peer).is_some_and(|round| {
+            round.deadline > now
+                && round.room_for_pair()
+                && round
+                    .attempted
+                    .iter()
+                    .filter(|pair| pair.remote_address == address)
+                    .count()
+                    == usize::from(count)
+                && self
+                    .pairs(address, round.first_socket)
+                    .any(|pair| round.untried(&pair))
+        })
+    }
+
+    fn active_pair(&self, round: &Round, address: SocketAddr) -> Option<CandidatePairKey> {
+        if round.room_for_pair()
+            && let Some(pair) = self
+                .pairs(address, round.first_socket)
+                .find(|pair| round.untried(pair))
+        {
+            return Some(pair);
+        }
+        // If a new binding was just sampled, repeat it for the coordinated final probe.
+        round
+            .attempted
+            .iter()
+            .rev()
+            .find(|pair| pair.remote_address == address && round.sent.contains(pair))
+            .copied()
+            .or_else(|| {
+                self.pairs(address, round.first_socket)
+                    .find(|pair| round.sent.contains(pair))
+            })
+            .or_else(|| {
+                self.pairs(address, round.first_socket)
+                    .find(|pair| round.attempted.contains(pair))
+            })
+    }
     /// One authenticated, non-replayed phase 2 may ask for one reverse check on exactly the tuple
     /// that reached us. A retransmission, an already-sent pair or an already-proved pair adds none.
     fn defer_reverse_check(&mut self, peer: NodeId, pair: CandidatePairKey, now: u64) {
@@ -242,7 +329,7 @@ impl Punches {
         if round.deadline <= now
             || round.sent.contains(&pair)
             || round.proved.contains(&pair)
-            || round.sent.len() >= 4
+            || round.sent.len() >= MAX_PAIRS
         {
             return;
         }
@@ -620,7 +707,8 @@ impl Node {
             r.sent.clear();
             r.proved.clear();
             r.responses.clear();
-            r.last_probe = None;
+            r.pending_probe = None;
+            r.attempted.clear();
         }
     }
 
@@ -634,7 +722,6 @@ impl Node {
     ) -> Result<bool> {
         if !self.require_hop_auth
             || self.tcp_only
-            || self.punch_relay(peer, now).is_none()
             || self
                 .enrollment
                 .as_ref()
@@ -645,6 +732,9 @@ impl Node {
         {
             return Ok(false);
         }
+        let Some(relay) = self.punch_relay(peer, now) else {
+            return Ok(false);
+        };
         self.check_discovery_management(peer, wall, now)?;
         let new = self
             .enrollment
@@ -670,7 +760,11 @@ impl Node {
                     deadline: now.saturating_add(WINDOW),
                     requests: 0,
                     acknowledged: false,
-                    last_probe: None,
+                    pending_probe: None,
+                    first_socket: p.rounds.get(&peer).map_or(0, |round| {
+                        (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES
+                    }),
+                    attempted: Vec::new(),
                     remote_final: false,
                     replies: 0,
                     sent: BTreeSet::new(),
@@ -681,6 +775,10 @@ impl Node {
                 },
             );
         }
+        let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
+        let pair = p
+            .active_pair(&p.rounds[&peer], address)
+            .ok_or(Error::Invalid("NO_PUNCH_PAIR"))?;
         let (id, request) = {
             let r = self
                 .enrollment
@@ -695,36 +793,23 @@ impl Node {
             if request {
                 r.requests += 1;
             }
+            if !r.attempted.contains(&pair) && r.attempted.len() < MAX_PAIRS {
+                r.attempted.push(pair);
+            }
             (r.id, request)
         };
-        let endpoint = self.udp_endpoint(peer, address);
-        let pair = endpoint
-            .as_ref()
-            .ok()
-            .and_then(|endpoint| self.punch_pair(*endpoint));
         let r = &self.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         // Coordinate only a repeat already charged by Directory. The new request replaces the
         // ordinary final request, and can release the other side without counting received retries.
-        let last = request && r.requests == 3 && pair.is_some_and(|pair| r.sent.contains(&pair));
+        let last = request && r.requests == 3 && r.sent.contains(&pair);
         let synchronize = last && r.both_ready();
         let wait = last && (!r.both_ready() || !r.remote_final);
         if request {
             let phase = if synchronize { PUNCH_FINAL_REQUEST } else { 0 };
             let payload = self.punch_payload(peer, phase, id, wall, now, 4)?;
-            let next = self
-                .punch_relay(peer, now)
-                .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))?;
-            if self.send_new(next, peer, &payload, wall, now).is_ok() {
+            if self.send_new(relay, peer, &payload, wall, now).is_ok() {
                 self.punch_count(peer, true);
             }
-        }
-        let endpoint = endpoint?;
-        let pair = self
-            .punch_pair(endpoint)
-            .ok_or(Error::Invalid("NO_SOCKET"))?;
-        let r = &self.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
-        if !r.sent.contains(&pair) && r.sent.len() >= 4 {
-            return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
         }
         #[cfg(test)]
         let wait = wait
@@ -744,44 +829,43 @@ impl Node {
                 .rounds
                 .get_mut(&peer)
                 .unwrap()
-                .last_probe = Some((
+                .pending_probe = Some(PendingProbe {
                 pair,
-                if synchronize {
+                repeat_until: if synchronize {
                     now.saturating_add(REPEAT_SYNC_WAIT_MS)
                 } else {
                     now
                 },
-            ));
+            });
             return Ok(true);
         }
-        self.send_punch_probe(peer, endpoint, id, wall, now)?;
+        self.send_punch_probe(peer, pair, id, wall, now)?;
         Ok(true)
     }
 
     fn send_punch_probe(
         &mut self,
         peer: NodeId,
-        endpoint: Endpoint,
+        pair: CandidatePairKey,
         id: [u8; 16],
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let pair = self
-            .punch_pair(endpoint)
-            .ok_or(Error::Invalid("NO_SOCKET"))?;
+        if !self.punch_pair_permitted(peer, pair, wall, now) {
+            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+        }
         {
             let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
-            if !p.pair_live(&pair) {
-                return Err(Error::Invalid("PUNCH_UNSOLICITED"));
-            }
             let round = p
                 .rounds
                 .get(&peer)
+                .filter(|round| round.id == id && round.deadline > now)
                 .ok_or(Error::Invalid("PUNCH_CANCELLED"))?;
-            if !round.sent.contains(&pair) && round.sent.len() >= 4 {
+            if !round.sent.contains(&pair) && round.sent.len() >= MAX_PAIRS {
                 return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
             }
         }
+        let endpoint = pair.endpoint();
         self.reserve_discovery_tuple(peer, endpoint.address)?;
         let payload = self.punch_payload(peer, 2, id, wall, now, 1)?;
         let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(endpoint))?;
@@ -824,7 +908,7 @@ impl Node {
                     || round.deadline <= now
                     || round.sent.contains(&check.pair)
                     || round.proved.contains(&check.pair)
-                    || round.sent.len() >= 4
+                    || round.sent.len() >= MAX_PAIRS
                 {
                     continue;
                 }
@@ -837,17 +921,8 @@ impl Node {
             due
         };
         for check in due {
-            if !self.punch_pair_permitted(check.peer, check.pair, wall, now) {
-                continue;
-            }
             if self
-                .send_punch_probe(
-                    check.peer,
-                    check.pair.endpoint(),
-                    check.transaction,
-                    wall,
-                    now,
-                )
+                .send_punch_probe(check.peer, check.pair, check.transaction, wall, now)
                 .is_err()
             {
                 self.stats.control_errors += 1;
@@ -996,47 +1071,24 @@ impl Node {
             .rounds
             .iter_mut()
             .filter_map(|(&peer, r)| {
-                let (pair, repeat_until) = r.last_probe?;
-                if r.deadline <= now || !r.proved.is_empty() {
-                    r.last_probe = None;
+                let work = r.pending_probe?;
+                if r.deadline <= now
+                    || r.proved.iter().any(|pair| {
+                        pair.remote_address.is_ipv6() == work.pair.remote_address.is_ipv6()
+                    })
+                {
+                    r.pending_probe = None;
                     return None;
                 }
-                if !r.both_ready() || (now < repeat_until && !r.remote_final) {
+                if !r.both_ready() || (now < work.repeat_until && !r.remote_final) {
                     return None;
                 }
-                r.last_probe = None;
-                Some((peer, pair, r.id))
+                r.pending_probe = None;
+                Some((peer, work.pair, r.id))
             })
             .collect();
         for (peer, pair, id) in due {
-            if !self.require_hop_auth
-                || self.tcp_only
-                || self.punch_relay(peer, now).is_none()
-                || self.check_member_lease(peer, now, false).is_err()
-                || self.check_member_lease(self.id(), now, false).is_err()
-                || ![peer, self.id()]
-                    .iter()
-                    .all(|p| self.trust.member(p).is_ok_and(|m| m.data))
-                || self.check_discovery_management(peer, wall, now).is_err()
-                || !self.autonomy_udp_permitted(peer, pair.remote_address)
-                || !self
-                    .enrollment
-                    .as_ref()
-                    .unwrap()
-                    .autonomy
-                    .directory
-                    .current(&peer, now)
-                    .is_some_and(|(_, hints)| {
-                        hints.iter().any(|h| h.address == pair.remote_address)
-                    })
-                || self.udp_endpoint(peer, pair.remote_address).ok() != Some(pair.endpoint())
-            {
-                continue;
-            }
-            if self
-                .send_punch_probe(peer, pair.endpoint(), id, wall, now)
-                .is_err()
-            {
+            if self.send_punch_probe(peer, pair, id, wall, now).is_err() {
                 self.stats.control_errors += 1;
             }
         }
@@ -1189,7 +1241,11 @@ impl Node {
                     deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
                     requests: 0,
                     acknowledged: false,
-                    last_probe: None,
+                    pending_probe: None,
+                    first_socket: p.rounds.get(&e.origin).map_or(0, |round| {
+                        (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES
+                    }),
+                    attempted: Vec::new(),
                     remote_final: false,
                     replies: 0,
                     sent: BTreeSet::new(),
@@ -1680,7 +1736,7 @@ impl Node {
             return Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"));
         }
         *stage = "resource";
-        if !r.sent.contains(&pair) && r.sent.len() >= 4 {
+        if !r.sent.contains(&pair) && r.sent.len() >= MAX_PAIRS {
             return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
         }
         // One peer's unvalidated probe cannot consume unbounded public-key work.
@@ -2172,7 +2228,7 @@ mod tests {
         }
         let round = &receiver.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin];
         assert_eq!(round.remote, Some(([7; 16], 1)));
-        assert!(round.remote_final && round.last_probe.is_none());
+        assert!(round.remote_final && round.pending_probe.is_none());
         assert_eq!(round.requests, 0);
     }
 
@@ -3152,7 +3208,7 @@ mod tests {
             node.flush_last_probes(1000 + ready_at / 1000, ready_at);
             let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
             assert!(
-                round.last_probe.is_some(),
+                round.pending_probe.is_some(),
                 "one-sided readiness must not send"
             );
             assert_eq!(round.tx, 5);
@@ -3182,7 +3238,7 @@ mod tests {
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         assert_eq!(round.tx, 5);
         assert!(
-            round.last_probe.is_none(),
+            round.pending_probe.is_none(),
             "expiry discards the reserved probe"
         );
         assert_eq!(accepted, 3 - first_delivery / 2000);
@@ -3607,7 +3663,7 @@ mod tests {
     }
 
     fn probe_ack_frame(
-        sites: &mut Sites,
+        sites: &Sites,
         victim: usize,
         socket: usize,
     ) -> (Endpoint, CandidatePairKey, Vec<u8>, Payload) {
@@ -3621,6 +3677,10 @@ mod tests {
             address: round.sent.iter().next().unwrap().remote_address,
         };
         let pair = node.punch_pair(endpoint).expect("local socket");
+        assert!(
+            round.sent.contains(&pair),
+            "only an actually probed pair can be proved"
+        );
         let (announcement, _) = node
             .enrollment
             .as_ref()
@@ -3647,18 +3707,6 @@ mod tests {
                 1007,
             )
             .unwrap();
-        let node = &mut sites.lab.nodes[victim];
-        // The proof is admissible only on a tuple already probed on this binding.
-        node.enrollment
-            .as_mut()
-            .unwrap()
-            .autonomy
-            .punch
-            .rounds
-            .get_mut(&peer)
-            .unwrap()
-            .sent
-            .insert(pair);
         (endpoint, pair, bytes, payload)
     }
 
@@ -3681,11 +3729,7 @@ mod tests {
         } else {
             2
         };
-        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        socket.set_nonblocking(true).unwrap();
-        sites.lab.nodes[victim]
-            .sockets
-            .push(crate::runtime::Io::new(socket));
+        sites.bind_direct_socket(victim - 1);
         sites.pump(0, 7500);
         let endpoint = deliver_probe_ack(&mut sites, victim, 1);
         let peer = sites.lab.nodes[3 - victim].id();
@@ -4270,7 +4314,7 @@ mod tests {
             round.sent.clear();
             round.proved.clear();
             round.responses.clear();
-            round.last_probe = None;
+            round.pending_probe = None;
             round.remote = Some((id, generation));
             round.acknowledged = true;
         }
@@ -4334,7 +4378,7 @@ mod tests {
             2
         };
         let peer = sites.lab.nodes[3 - victim].id();
-        let (endpoint, pair, bytes, payload) = probe_ack_frame(&mut sites, victim, 0);
+        let (endpoint, pair, bytes, payload) = probe_ack_frame(&sites, victim, 0);
         let node = &mut sites.lab.nodes[victim];
         node.enrollment
             .as_mut()
@@ -4344,7 +4388,7 @@ mod tests {
             .rounds
             .get_mut(&peer)
             .unwrap()
-            .last_probe = None;
+            .pending_probe = None;
         let limit = node.limits.handshakes;
         node.limits.handshakes = 0;
         let tx = node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer].tx;

@@ -260,6 +260,40 @@ fn bound_endpoint_hints(addresses: impl IntoIterator<Item = SocketAddr>) -> Vec<
     endpoints
 }
 
+fn append_observed_hints(
+    endpoints: &mut Vec<EndpointHint>,
+    mut stun: impl Iterator<Item = SocketAddr>,
+    mapped: Option<SocketAddr>,
+    mut reflected: impl Iterator<Item = SocketAddr>,
+) {
+    // Keep the first observation from each source ahead of additional samples. When literal
+    // binds fill the record, replace only redundant ones without dropping a family or every bind.
+    let primary = [stun.next(), mapped, reflected.next()];
+    for address in primary.into_iter().flatten().chain(stun).chain(reflected) {
+        if endpoints.iter().any(|hint| hint.address == address) {
+            continue;
+        }
+        let hint = endpoint_hint(address, 0);
+        if endpoints.len() == MAX_HINTS {
+            if endpoints.iter().filter(|hint| hint.priority == 1).count() <= 1 {
+                break;
+            }
+            let Some((index, _)) = endpoints.iter().enumerate().rfind(|&(index, bound)| {
+                bound.priority == 1
+                    && !primary.contains(&Some(bound.address))
+                    && (bound.transport == hint.transport
+                        || endpoints.iter().enumerate().any(|(other_index, other)| {
+                            other_index != index && other.transport == bound.transport
+                        }))
+            }) else {
+                continue;
+            };
+            endpoints.remove(index);
+        }
+        endpoints.push(hint);
+    }
+}
+
 impl Node {
     fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
         #[cfg(feature = "connectivity-mapping")]
@@ -361,7 +395,7 @@ impl Node {
 
     fn local_node_endpoints(&mut self, now: u64) -> Result<Vec<EndpointHint>> {
         let mut endpoints = bound_endpoint_hints(self.addresses()?);
-        let mut observed = self
+        let observed = self
             .stun_observations(now)
             .into_iter()
             .filter(|o| o.expires_at > now)
@@ -369,23 +403,14 @@ impl Node {
         let mapped = self
             .local_mapping_fingerprint(now)
             .map(|m| SocketAddr::V4(m.external));
-        // Keep room for the mapping alongside STUN, then use any spare slots for more
-        // observations. These are signed hints, never dial targets or reachability proofs.
+        // These are signed hints, never dial targets or reachability proofs.
         let reflected = self.bootstrap_observations(now);
-        for address in observed
-            .next()
-            .into_iter()
-            .chain(mapped)
-            .chain(observed)
-            .chain(reflected.into_iter().map(|o| o.external_addr))
-        {
-            if endpoints.len() == MAX_HINTS {
-                break;
-            }
-            if !endpoints.iter().any(|h| h.address == address) {
-                endpoints.push(endpoint_hint(address, 0));
-            }
-        }
+        append_observed_hints(
+            &mut endpoints,
+            observed,
+            mapped,
+            reflected.into_iter().map(|o| o.external_addr),
+        );
         Ok(endpoints)
     }
 
@@ -836,7 +861,7 @@ impl Node {
         message_id: Option<[u8; 16]>,
     ) -> Result<()> {
         self.check_member_lease(ingress, now, false)?;
-        if bytes.starts_with(b"MTK1") {
+        if bytes.starts_with(b"TCKT") {
             return self.accept_authority_ticket(Ticket::decode(bytes)?, Some(ingress), wall, now);
         }
         let record = Record::decode(bytes)?;
@@ -1631,14 +1656,13 @@ impl Node {
         );
         for _ in 0..8 {
             self.check_native()?;
-            let Some((peer, address)) = self
-                .enrollment
-                .as_mut()
-                .expect("present")
-                .autonomy
-                .directory
-                .next_family_attempt(now, &excluded, &validated)
-            else {
+            let state = &mut self.enrollment.as_mut().expect("present").autonomy;
+            let Some((peer, address)) = state.directory.next_family_attempt_with_alternate(
+                now,
+                &excluded,
+                &validated,
+                |peer, address, count| state.punch.has_alternate(peer, address, count, now),
+            ) else {
                 break;
             };
             if self.check_member_lease(peer, now, false).is_err()
@@ -1770,6 +1794,35 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn four_binds_leave_signed_slots_for_external_observations() {
+        let bound = ["127.0.0.1:1", "127.0.0.2:2", "127.0.0.3:3", "[::1]:4"]
+            .map(|address| address.parse().unwrap());
+        let [stun, mapped, reflected, extra] = [
+            "198.51.100.1:1",
+            "198.51.100.2:2",
+            "198.51.100.3:3",
+            "198.51.100.4:4",
+        ]
+        .map(|address| address.parse().unwrap());
+        let mut endpoints = bound_endpoint_hints(bound);
+        append_observed_hints(
+            &mut endpoints,
+            [stun, extra].into_iter(),
+            Some(mapped),
+            [reflected].into_iter(),
+        );
+        assert_eq!(
+            endpoints,
+            vec![
+                endpoint_hint(bound[3], 1),
+                endpoint_hint(stun, 0),
+                endpoint_hint(mapped, 0),
+                endpoint_hint(reflected, 0),
+            ]
+        );
     }
 
     #[test]

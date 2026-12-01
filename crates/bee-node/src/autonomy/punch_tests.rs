@@ -20,6 +20,7 @@ pub(super) struct Sites<const N: usize = 2> {
     pub(super) lab: Lab,
     gateways: [UdpSocket; N],
     internal: [SocketAddr; N],
+    direct_internal: [SocketAddr; N],
     outbound_until: [[u64; N]; N],
     outbound_window_ms: u64,
     drop_first: [[bool; N]; N],
@@ -86,6 +87,7 @@ impl<const N: usize> Sites<N> {
             lab,
             gateways,
             internal,
+            direct_internal: internal,
             outbound_until: [[0; N]; N],
             outbound_window_ms: 3000,
             drop_first: [[true; N]; N],
@@ -96,6 +98,15 @@ impl<const N: usize> Sites<N> {
             rejected: 0,
             starts_at,
         }
+    }
+
+    pub(super) fn bind_direct_socket(&mut self, site: usize) -> SocketAddr {
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()));
+        self.direct_internal[site] = address;
+        self.lab.nodes[site + 1].sockets.push(Io::new(socket));
+        address
     }
 
     fn translate(&mut self, now: u64) {
@@ -121,7 +132,12 @@ impl<const N: usize> Sites<N> {
                     .internal
                     .iter()
                     .position(|&addr| addr == source)
+                    .or_else(|| self.direct_internal.iter().position(|&addr| addr == source))
                     .filter(|&sender| sender != gateway);
+                if cross.is_some_and(|sender| source != self.direct_internal[sender]) {
+                    deliver(gateway, source, &bytes[..length]);
+                    continue;
+                }
                 if let Some(sender) = cross {
                     // A datagram that leaves the site opens the outbound permission even if later lost.
                     self.outbound_until[sender][gateway] = now + self.outbound_window_ms;
@@ -151,7 +167,7 @@ impl<const N: usize> Sites<N> {
                             &self.gateways[sender]
                         };
                         source
-                            .send_to(&bytes[..length], self.internal[gateway])
+                            .send_to(&bytes[..length], self.direct_internal[gateway])
                             .unwrap();
                     } else {
                         self.rejected += 1;
@@ -405,6 +421,69 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
 }
 
 #[test]
+fn active_punch_reaches_ready_on_the_second_same_family_binding() {
+    use bee_core::control::Payload;
+    use bee_wire::envelope::SignedFrame;
+
+    let mut sites = Sites::new();
+    let primary = sites.internal[0];
+    let ipv6 = UdpSocket::bind("[::]:0").unwrap();
+    ipv6.set_nonblocking(true).unwrap();
+    sites.lab.nodes[1].sockets.push(Io::new(ipv6));
+    let alternate = sites.bind_direct_socket(0);
+    let remote = sites.gateways[1].local_addr().unwrap();
+    let [a, b] = [sites.lab.nodes[1].id(), sites.lab.nodes[2].id()];
+    sites.direct = true;
+    sites.drop_first = [[false; 2]; 2];
+    sites.lab.nodes[1].connect_mesh(b).unwrap();
+    sites.lab.nodes[2].connect_mesh(a).unwrap();
+
+    let mut attempts = Vec::new();
+    for now in (0..=14_000).step_by(25) {
+        for _ in 0..8 {
+            sites.translate_with(now, |gateway, source, bytes| {
+                if gateway == 1
+                    && (source == primary || source == alternate)
+                    && let Ok(frame) = SignedFrame::decode(bytes, 2048)
+                    && matches!(
+                        Payload::decode(frame.header.message_type, frame.payload),
+                        Ok(Payload::Punch { phase: 2, .. })
+                    )
+                {
+                    attempts.push((now, source));
+                }
+                true
+            });
+            for (index, node) in sites.lab.nodes.iter_mut().enumerate() {
+                if index == 0 || now >= sites.starts_at[index - 1] {
+                    node.poll(WALL + now / 1000, now).unwrap();
+                }
+            }
+        }
+    }
+    let [(first_at, first_source), (second_at, second_source), ..] = attempts.as_slice() else {
+        panic!("only {attempts:?} were sent");
+    };
+    assert_eq!((*first_source, *second_source), (primary, alternate));
+    assert_eq!(
+        second_at - first_at,
+        2000,
+        "each local socket uses a separate Directory credit"
+    );
+
+    let selected = sites.lab.nodes[1]
+        .ready_endpoint(b, 14_000, Some(false))
+        .unwrap();
+    assert_eq!((selected.socket, selected.address), (2, remote));
+    let epoch = sites.lab.nodes[1]
+        .neighbor_epoch(b)
+        .expect("actual NeighborAuth on the alternate");
+    assert_eq!(sites.lab.nodes[2].neighbor_epoch(a), Some(epoch));
+    assert_eq!(sites.business(1, 2, 14_000).next_hop, b);
+    assert_eq!(sites.business(2, 1, 14_500).next_hop, a);
+}
+
+#[test]
 fn target_dependent_source_tuples_do_not_become_direct_and_relay_stays_usable() {
     let mut sites = Sites::new();
     sites.dependent = true;
@@ -564,6 +643,36 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             status.received
         );
     }
+    // Even a valid phase 3 for the sent tuple cannot prove it on an unprobed local socket.
+    let bytes = ControlSender::default()
+        .encode(
+            &sites.lab.nodes[sender].identity,
+            sites.lab.nodes[sender].trust.network,
+            recipient,
+            &good,
+            WALL + 7,
+        )
+        .unwrap();
+    let node = &mut sites.lab.nodes[victim];
+    let extra = UdpSocket::bind("0.0.0.0:0").unwrap();
+    extra.set_nonblocking(true).unwrap();
+    node.sockets.push(Io::new(extra));
+    let checked = node.stats.signature_checks;
+    assert!(matches!(
+        node.punch_datagram(
+            crate::Endpoint {
+                tcp: false,
+                socket: 1,
+                address
+            },
+            &bytes,
+            WALL + 7,
+            7525
+        ),
+        Some(Err(bee_core::Error::Invalid("PUNCH_UNSOLICITED")))
+    ));
+    assert_eq!(node.stats.signature_checks, checked);
+    assert!(!node.handshakes.values().any(|h| h.peer == peer));
     // Revocation and replacement cancel the original transaction; a late valid signature cannot revive it.
     sites.lab.nodes[victim].revoke_member(peer, WALL + 7, 7525);
     assert!(
