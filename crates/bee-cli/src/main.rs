@@ -340,7 +340,7 @@ fn platform_help(name: &str) -> Option<String> {
             mgmt_cli::HELP
         )),
         "node" | "mgmt" | "network" | "acl" | "peers" | "peer" | "ls" | "paths" | "config"
-        | "ipam" | "policy" | "connectivity" => Some(mgmt_cli::HELP.to_owned()),
+        | "ipam" | "policy" | "connectivity" | "audit" => Some(mgmt_cli::HELP.to_owned()),
         _ => None,
     }
 }

@@ -40,7 +40,8 @@ impl From<std::io::Error> for CliError {
 }
 
 /// 顶层只给可粘贴的示例和分组名，完整 typed 选项见各命令的 `--help`。
-pub const USAGE: &str = "Management: node, peers, config, mgmt, member, acl, ipam, policy, network
+pub const USAGE: &str =
+    "Management: node, peers, config, mgmt, audit, member, acl, ipam, policy, network
   bee --admin-key FILE member list
   bee node status  same command as bee status
 ";
@@ -51,6 +52,7 @@ pub const HELP: &str = "Typed management (Linux):
   bee peers | bee peer ls | bee ls | bee paths
   bee config get|validate PATCH.toml|reload PATCH.toml [--durable]|reload-status ID
   bee mgmt head|commits|op-status ID|wait ID [--timeout MS] [--require-materialized]
+  bee --admin-key FILE audit list [--after-seq N] [--limit N] [--cursor TOKEN]
   bee --admin-key FILE member list|add --node HEX [--relay] [--data] [--expires SECONDS]|remove --node HEX
   bee acl list|evaluate SUBJECT RESOURCE
   bee acl put --rule ID --subject HEX --resource ID --effect allow|deny
@@ -65,6 +67,7 @@ pub const HELP: &str = "Typed management (Linux):
 Governance writes need --signer FILE; its public key must match the admin key when --admin-key is used.
 Optional governance arguments: --proof OP_ID, --wait.
 Packet selectors are any, a CIDR, or node:HEX; optional --src-ports and --dst-ports take a port or range.
+audit list requires network-wide DELEGATE_ADMIN and prints one page; --after-seq is canonical decimal, --limit is 1..=100, --cursor continues from next_cursor.
 With --admin-key the default socket is /run/bee/admin.sock; otherwise it is /run/bee/member.sock.
 The CLI does not select a governance root; --socket overrides the default.
 ";
@@ -83,7 +86,7 @@ pub fn requested(args: &[String]) -> bool {
             }
             "status" => return true,
             "node" | "peers" | "peer" | "ls" | "paths" | "config" | "mgmt" | "network" | "acl"
-            | "ipam" | "policy" | "connectivity" => return true,
+            | "ipam" | "policy" | "connectivity" | "audit" => return true,
             _ => return false,
         }
     }
@@ -801,6 +804,29 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             let materialized = args.flag("--require-materialized");
             args.finish()?;
             client.wait(id, timeout, materialized)?
+        }
+        ["audit", "list"] => {
+            let mut params = json!({});
+            // 三个可选参数都只在显式给出时按原值转发，缺省时不补默认值。
+            if let Some(value) = args.take("--after-seq") {
+                if number::<u64>(value)?.to_string() != value {
+                    return Err(BAD.into());
+                }
+                params["after_seq"] = json!(value);
+            }
+            if let Some(value) = args.take("--limit") {
+                let limit: u8 = number(value)?;
+                if !(1..=100).contains(&limit) {
+                    return Err(BAD.into());
+                }
+                params["limit"] = json!(limit);
+            }
+            if let Some(cursor) = args.take("--cursor") {
+                params["cursor"] = json!(cursor);
+            }
+            args.finish()?;
+            // 只取一页：原样打印 items、view 和 next_cursor，不续页。
+            client.call("audit.list", params)?
         }
         ["acl", "evaluate", subject, resource] => {
             check_hex::<32>(subject)?;
