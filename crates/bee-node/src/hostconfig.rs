@@ -13,8 +13,8 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
-/// 成员配置的默认位置，与 `bee.service` 的首次 `join` 写出位置一致。
-const DEFAULT_MEMBER_CONFIG: &str = "/var/lib/bee/member.toml";
+/// 成员配置的默认位置，与 `bee.service` 的配置路径一致。
+const DEFAULT_MEMBER_CONFIG: &str = "/etc/bee/member/member.toml";
 /// 接口名缺省值。
 const DEFAULT_TUN_NAME: &str = "bee";
 /// 成员 NodeIP 的派生段：IPv4 是 `172.29` 加 NodeID 低 2 字节，IPv6 是 `fd42:6::` 加低 8 字节。

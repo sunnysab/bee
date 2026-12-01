@@ -4,6 +4,9 @@
 # 需要 systemd 的 /usr/lib/systemd/system 布局和不可由其他用户或组写入的 /usr/local。
 # 默认只安装、不启动。--upgrade 只替换 bee、三个单元与 /usr/local/bin/bee，
 # 旧二进制和旧单元备份为 *.previous；不创建、不改动 bee 账户、/etc/bee 与 /var/lib/bee。
+# 升级要求已存在符合新安装布局的 /etc/bee/member。
+# /etc/bee 须由 root 所有、组和其他不可写，并且组和其他都有搜索权限（如 0755 或 0711）；
+# bee 服务账户要穿过它才能读取 /etc/bee/member，不符合时脚本报错，不改已有目录的权限和归属。
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
@@ -34,7 +37,7 @@ while (( $# )); do
 done
 [[ -n $binary_arg ]] || fail "缺少二进制定位参数。$usage"
 
-for tool in id systemd-sysusers nologin getent stat cmp install mktemp ln realpath mkdir rm timeout; do
+for tool in id systemd-sysusers nologin getent stat cmp install mktemp ln realpath mkdir chown rm timeout; do
     command -v "$tool" >/dev/null || fail "缺少命令：$tool"
 done
 if (( upgrade )); then
@@ -56,6 +59,7 @@ bin_dir=/usr/local/bin
 wrapper=$bin_dir/bee
 previous_binary=$exec_dir/bee.previous
 config_dir=/etc/bee
+member_dir=$config_dir/member
 state_dir=/var/lib/bee
 
 staged=
@@ -161,6 +165,20 @@ check_state_dir() {
         fail "持久目录必须为 bee 服务账户及其主组所有的 0700 普通目录：$state_dir"
 }
 
+check_member_dir() {
+    [[ -d $member_dir && ! -L $member_dir && $(stat -c '%u:%g:%a' -- "$member_dir") == "$uid:$gid:700" ]] ||
+        fail "成员配置目录必须为 bee 服务账户及其主组所有的 0700 普通目录：$member_dir"
+}
+
+# root_dir 只要求 root 所有且组和其他不可写，0700 的 root 目录同样合规；但 bee 服务账户
+# 读取 /etc/bee/member 时必须先穿过 /etc/bee，所以父目录还要对组和其他开放搜索权限。
+check_traversable_dir() {
+    local path=$1 mode
+    mode=$(stat -c %a -- "$path")
+    (( (8#$mode & 011) == 011 )) ||
+        fail "目录不允许 bee 服务账户穿过，需要组和其他都具备搜索权限（例如 0755 或 0711），本脚本不改动已有目录权限：$path（当前权限 $mode）"
+}
+
 # 账户检查保持只读；真正的创建放到所有前置校验之后。
 account_exists=0
 if getent passwd bee >/dev/null; then
@@ -180,6 +198,18 @@ if [[ -e $state_dir || -L $state_dir ]]; then
     fi
 fi
 
+member_exists=0
+if [[ -e $config_dir || -L $config_dir ]]; then
+    # 父目录已通过 root_dir，但服务账户还要能穿过它读取 member 目录。
+    check_traversable_dir "$config_dir"
+    # 只有在可信父目录下才检查子目录。
+    if [[ -e $member_dir || -L $member_dir ]]; then
+        member_exists=1
+        (( account_exists )) || fail "已有成员配置目录，但无法校验不存在的 bee 账户：$member_dir"
+        check_member_dir
+    fi
+fi
+
 previous_units=()
 for unit in "${unit_names[@]}"; do
     previous_units+=("$unit_dir/$unit.previous")
@@ -188,6 +218,9 @@ done
 if (( upgrade )); then
     if (( ! state_exists )); then
         fail "升级要求已存在持久目录：$state_dir；本脚本不创建、不修改持久状态。"
+    fi
+    if (( ! member_exists )); then
+        fail "升级要求已存在成员配置目录：$member_dir；本脚本不创建、不修改配置目录。"
     fi
     for path in "${install_dirs[@]}"; do
         # 升级不改目录归属，只确认它们已经是安装时约定的 root 独占目录。
@@ -368,6 +401,16 @@ for path in "${install_dirs[@]}"; do
     fi
     root_dir "$path"
 done
+# 父目录可能是刚由上面的 mkdir 按 umask 022 创建的 0755，也可能是已存在的 root 目录；
+# 在创建 member 目录之前统一确认服务账户能穿过去。
+check_traversable_dir "$config_dir"
+
+if (( ! member_exists )); then
+    # mkdir 独占创建；只修改本次创建的目录，不调整已有目录的归属或权限。
+    mkdir -m 0700 -- "$member_dir"
+    chown -- "$uid:$gid" "$member_dir"
+fi
+check_member_dir
 
 if (( upgrade )); then
     backup_file "$exec_dir/bee" "$previous_binary" 755 "$binary"
@@ -425,5 +468,5 @@ if (( upgrade )); then
 else
     printf '已安装 Bee，未启动或启用服务。\n服务账户：bee（UID %s，GID %s）。\n' "$uid" "$gid"
     printf '命令：bee 已在 PATH 中（%s），它执行 %s/bee。\n' "$wrapper" "$exec_dir"
-    printf '请准备 /etc/bee/host.toml、/var/lib/bee/member.toml 和已有成员状态，再执行 systemctl daemon-reload 并启动 bee.service。\n'
+    printf '请准备 /etc/bee/host.toml、/etc/bee/member/member.toml 和已有成员状态，再执行 systemctl daemon-reload 并启动 bee.service。\n'
 fi

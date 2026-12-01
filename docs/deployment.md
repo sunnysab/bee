@@ -13,6 +13,8 @@
 - `/usr`、`/usr/bin`、`/usr/lib`、`/usr/lib/systemd`、`/usr/lib/systemd/system`、`/usr/local`、`/usr/local/bin`、`/etc`、`/var`、`/var/lib` 都是 root 所有的目录，且组与其他用户不可写。安装脚本逐个检查这些路径。
 - 构建主机需要 Rust 1.99 或更新版本。目标主机只需要二进制和脚本，不需要 Rust 工具链。
 - 安装脚本用 `systemd-sysusers` 创建专用服务账户 `bee`：不可登录、非特权 UID 和主组、无额外组、主目录 `/var/lib/bee`。既有账户可使用任意有效主组名。
+- 宿主配置目录 `/etc/bee` 由 root 所有、组与其他用户不可写，并且 `bee` 必须能穿过它读到子目录：新建时脚本在 umask 022 下建为 0755。把 `/etc/bee` 收成 0700，`bee.service` 就读不到 `/etc/bee/member/member.toml`。
+- 成员配置目录 `/etc/bee/member` 属于 `bee` 及其主组、权限 0700，只装 `member.toml` 与 `--replace-config` 留下的 `member.toml.previous`。管理员在这一层新建的其他子目录同样要用明确的属主与私有权限（0700），不留给组或其他用户。
 - 两台的 wall clock 需要同步在约 1 秒内，否则会话证书校验会失败。要求见[运行、持久状态与恢复](operations.md)的时钟一节。
 
 ## 2. 构建与安装
@@ -58,12 +60,13 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
 - 脚本自身、二进制、它的各级父目录、`packaging/systemd` 及其各级父目录都必须由 root 所有、不是符号链接、组与其他用户不可写。
 - 二进制必须是可执行的普通文件；`bee.service`、`bee-host.socket`、`bee-host@.service` 必须是 root 所有的普通文件。
-- 宿主侧目录与 `/usr/bin/ip` 必须满足第 1 节的条件。
+- 宿主侧目录与 `/usr/bin/ip` 必须满足第 1 节那些 root 所有、组与其他用户不可写的条件；成员配置目录 `/etc/bee/member` 不在这些路径里，见下面两条。
 - 目标已存在同名文件时，要求类型、属主、权限都相符（`bee` 为 `0:0:755`，单元为 `0:0:644`）且字节完全相同（`cmp`），否则拒绝，不做覆盖。
 - 已存在的 `bee` 账户必须 UID 与主 GID 非 0、除主组外没有其它组、主目录为 `/var/lib/bee`、登录 shell 为 `nologin`。主组按 NSS 中的数字 GID 识别。
 - 持久目录 `/var/lib/bee`：不存在时以 `bee` 及其主组的身份、权限 0700 建立；已存在时必须是 `bee` 及其主组所有的 0700 普通目录。
+- 成员配置目录 `/etc/bee/member`：不存在时以 `bee` 及其主组的身份、权限 0700 建立；已存在时必须是 `bee` 及其主组所有的 0700 普通目录。它是 `join` 写 `member.toml` 的位置，脚本不写它的内容。
 
-发布方式是先在目标目录内用 `mktemp` 建临时文件，再用 `ln -T` 原子发布到目标名；发布失败直接报错，不会把别的进程写进去的文件当成本次安装结果。缺失的 `/usr/local/libexec`、`/usr/local/libexec/bee`、`/etc/bee` 由脚本以 root 建立。
+发布方式是先在目标目录内用 `mktemp` 建临时文件，再用 `ln -T` 原子发布到目标名；发布失败直接报错，不会把别的进程写进去的文件当成本次安装结果。缺失的 `/usr/local/libexec`、`/usr/local/libexec/bee`、`/etc/bee` 由脚本以 root 建立（`mkdir` 按 umask 022 得到 0755，因此 `bee` 能穿过 `/etc/bee`）；`/etc/bee/member` 与 `/var/lib/bee` 则以 `bee` 及其主组的身份、权限 0700 建立。
 
 安装写入的位置固定：
 
@@ -72,10 +75,11 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 | `/usr/local/libexec/bee/bee` | 成员二进制（root:root 0755） |
 | `/usr/lib/systemd/system/bee.service`、`bee-host.socket`、`bee-host@.service` | 三个单元（root:root 0644） |
 | `/usr/local/bin/bee` | 包装脚本，内容固定为 `#!/bin/sh` 加一行 `exec /usr/local/libexec/bee/bee "$@"`（root:root 0755） |
-| `/etc/bee` | 宿主配置目录，由脚本建立 |
+| `/etc/bee` | 宿主配置目录，由脚本以 root 建立（新建时 root:root 0755，`bee` 能穿过）；`host.toml` 在这里 |
+| `/etc/bee/member` | 成员配置目录，属主 `bee`、组为其主组、权限 0700 |
 | `/var/lib/bee` | 运行账户的持久目录，属主 `bee`、组为其主组、权限 0700 |
 
-安装结束时脚本明确报告：只安装，未启动、未启用服务，也没有入网。它不读也不改身份、成员配置和持久状态。重复执行安装是幂等的：内容一致的文件不会被重写。装完先执行 `sudo systemctl daemon-reload`。
+安装结束时脚本明确报告：只安装，未启动、未启用服务，也没有入网。它不读也不改身份、成员配置内容和持久状态；新建的 `/etc/bee/member` 只是个空目录，等待 `join` 写入。重复执行安装是幂等的：内容一致的文件不会被重写。装完先执行 `sudo systemctl daemon-reload`。
 
 `bee` 就是 `/usr/local/bin/bee`，脚本不修改任何 shell 配置；调用环境的 `PATH` 不含 `/usr/local/bin` 时用绝对路径 `/usr/local/bin/bee`。
 
@@ -148,7 +152,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
    `--bind` 是本机监听地址，`--endpoint` 是对端 bootstrap 地址，两者不互相推导；`--endpoint` 至少给一个、最多四个，`--dht-bootstrap` 最多八个。生成的文档不带 `scope` 字段（旧文档里的标签仍被读取，但 `network-profile` 不再写它），`network` 与 `authorities` 都从 Authority 公钥派生。地址只按单播形状校验：公网、私网、共享地址空间与 loopback 都接受，通配、组播与端口 0 拒绝。`--bootstrap-ticket` 的字符串原样写进文档，因此要给目标机上的绝对路径（这里就是第 6 步分发的位置），签发机上不需要存在该文件。B 的 profile 用 A 的公钥、A 的票据路径、B 的地址，形状完全对称。
 
-   公网部署时把 `--bind` 写本机的公网地址、`--endpoint` 写对端的公网地址。要让 DHT 参与发现，再加 `--dht-bootstrap <公网 IPv4:6881>`；要让本机在公网公告自己的映射，先在 profile 里写 `announce = true`，或用 `bee discovery --announce`／`bee join --announce` 逐次打开。
+   公网部署时把 `--bind` 写本机的公网地址、`--endpoint` 写对端的公网地址。要让 DHT 参与发现，再加 `--dht-bootstrap <公网 IPv4:6881>`；公告开关 `announce` 与 `--announce` 的语义见第 10 节。
 
    生成前这份字节会先过一遍 `onboarding::Profile` 校验，失败返回 `NETWORK_PROFILE_INVALID` 并且不留文件；目标已存在则返回 `NETWORK_PROFILE_EXISTS`，从不覆盖。没有指定 `--alias` 时写 `bee`。
 
@@ -162,11 +166,11 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
    `bootstrap.ticket_file` 记录的是该台主机上的绝对路径。生成 profile 时就写目标机路径（`/var/lib/bee/peer.ticket`），而不是签发机的 `/root/bee-release/...`；生成出来的文档里保存的字符串就是该台机器上 `join` 去读的路径。
 
-7. 各自执行 `join`（第 5 节）写出成员配置，然后启动 `bee.service`。
+7. profile 写了 `dht_bootstrap` 时，先按第 10 节在同一状态目录执行 `bee discovery`；缺这一步，`join` 以 `JOIN_DISCOVERY_REQUIRED` 拒绝。然后各自执行 `join`（第 5 节）写出成员配置（带 `--config-output /etc/bee/member/member.toml`），再启动 `bee.service`。
 
 ## 4. 本机配置与网络治理声明
 
-- `node.toml` 是每台主机独有的成员配置：监听地址、身份和票据路径、bootstrap、STUN、`control_socket` 等都只在本机使用，从不随治理同步。`member.toml` 是兼容文件名，格式相同；随包的 `bee.service` 仍固定读取 `/var/lib/bee/member.toml`。
+- 成员配置是每台主机独有的文档（随包安装用 `member.toml`，自管入口用 `--node-config` 写出的叫 `node.toml`，两者格式相同）：监听地址、身份和票据路径、bootstrap、STUN、`control_socket` 等都只在本机使用，从不随治理同步。随包的 `bee.service` 固定读取 `/etc/bee/member/member.toml`。
 - `network-<id>.toml` 声明整个网络的成员、ACL、地址池和保留地址、访客及连通性策略。它不接收本机路径或端点；只有根确认的签名治理提交才会同步，TOML 文件本身不会自动分发或由服务加载。当前支持库级解析、导出和差异规划，见[网络治理声明](operations.md#网络治理声明)。
 - 宿主 TUN 入口另外需要 `/etc/bee/host.toml`，由 `bee-host@.service` 的 root 助手读取。这是本机配置，不属于治理声明。
 
@@ -178,20 +182,20 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 sudo bee host-config /etc/bee/host.toml
 ```
 
-- 缺省 `member_config` 为 `/var/lib/bee/member.toml`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。这是宿主路由许可范围，不是地址分配配置；自管成员的自动 NodeIP 仍由协议在缺省的两段地址空间内派生。部署前检查它们与宿主现有路由（包括容器桥与 VPN）不重叠。
+- 缺省 `member_config` 为 `/etc/bee/member/member.toml`，与随包 `bee.service` 的 `ExecStart` 一致；TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。这是宿主路由许可范围，不是地址分配配置；自管成员的自动 NodeIP 仍由协议在缺省的两段地址空间内派生。部署前检查它们与宿主现有路由（包括容器桥与 VPN）不重叠。
 - 前缀按 IP 与前缀长度解析，不要求固定的 IPv6 大小写或压缩写法；不得包含主机位，且应落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内。例如 `172.29.1.0/16` 因带主机位报 `HOST_PREFIX_HOST_BITS`，`8.8.8.0/24` 报 `HOST_PREFIX_SCOPE`，重复前缀报 `HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso`，宿主入口因而走自动协商：内核支持读侧分段卸载时启用，不支持时回退到普通 TUN。要固定任一行为由管理员手写该字段。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘；输出文件的父目录必须由 root 所有、不是符号链接、组与其他用户不可写。已存在时返回 `HOST_CONFIG_EXISTS`，不覆盖、不留半份文件。
 - 账户缺失为 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或主 gid 为 0 时返回 `HOST_CONFIG_ACCOUNT_INVALID`。
 - 输出是一行 `host_config_created`，含实际写入的 `runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes`，以及 `tun_gso: "auto"`（说明该字段没有写进文档）。
 
-字段定义见[常驻成员的宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。生成的文档要求 root 所有、权限恰好 0600、普通文件、不超过 64 KiB；路径必须是绝对路径，且不含 `.`、`..`、空组件或结尾斜杠；每一级父目录必须 root 所有、不是符号链接、组与其他用户不可写。其中 `runtime_uid`／`runtime_gid` 必须等于本机 `bee` 账户和主组，root 助手按这两个值核对已接受连接的对端凭据，不符返回 `HOST_IPC_PEER_CREDENTIALS`；`member_config` 只做规范绝对路径校验，不会被打开，实际加载的成员配置由 `bee.service` 的 `ExecStart` 决定，把它写成 `/var/lib/bee/member.toml`。
+字段定义见[常驻成员的宿主 TUN 入口](member-daemon.md#宿主-tun-入口)。生成的文档要求 root 所有、权限恰好 0600、普通文件、不超过 64 KiB；路径必须是绝对路径，且不含 `.`、`..`、空组件或结尾斜杠；每一级父目录必须 root 所有、不是符号链接、组与其他用户不可写。宿主配置因此留在 `/etc/bee/host.toml`，不要放进 `/etc/bee/member`：那个子目录属主是 `bee`，`host-config` 会因为父目录不是 root 所有而拒绝。其中 `runtime_uid`／`runtime_gid` 必须等于本机 `bee` 账户和主组，root 助手按这两个值核对已接受连接的对端凭据，不符返回 `HOST_IPC_PEER_CREDENTIALS`；`member_config` 只做规范绝对路径校验，不会被打开，实际加载的成员配置由 `bee.service` 的 `ExecStart` 决定，把它写成 `/etc/bee/member/member.toml`。
 
 ### 4.2 成员配置由 `join` 写出
 
-`/var/lib/bee/member.toml` 由第 5 节的 `join` 写出，属主为运行用户 `bee`、组和其他位为空、普通文件、不跟随符号链接。字段定义见[常驻成员与本地控制](member-daemon.md)和[双节点快速开始](two-member-quickstart.md)的成员配置参考。
+随包安装的成员配置固定在 `/etc/bee/member/member.toml`：先由第 5 节的 `join` 写出；之后改监听地址或固定 bootstrap 时，按第 8 节选整份重写或只改涉及字段。写入满足属主为运行用户 `bee`、组和其他位为空、普通文件、不跟随符号链接。父目录 `/etc/bee` 由 root 管理，`bee` 只穿过它读子目录，`host.toml` 留在其中；子目录 `/etc/bee/member` 属主 `bee`、组为其主组、权限 0700。身份、票据、`state/` 与发现材料都留在 `/var/lib/bee`，日志与 socket 路径不变。字段定义见[常驻成员与本地控制](member-daemon.md)和[双节点快速开始](two-member-quickstart.md)的成员配置参考。
 
-`ExecStart` 固定把 `/var/lib/bee/member.toml` 交给成员入口，因此成员配置里的 `control_socket` 必须写成 `/run/bee/member.sock`；写成其它路径时服务入口在建立任何状态之前就返回 `HOST_SERVICE_CONTROL_SOCKET_PATH`。
+`ExecStart` 固定把 `/etc/bee/member/member.toml` 交给成员入口，因此成员配置里的 `control_socket` 必须写成 `/run/bee/member.sock`；写成其它路径时服务入口在建立任何状态之前就返回 `HOST_SERVICE_CONTROL_SOCKET_PATH`。随包单元在 `ProtectSystem=strict` 下用 `ReadWritePaths` 为该子目录留出写位，见第 6 节；第 8 节的两种改法都由操作员在单元外执行，不依赖这项授权。
 
 服务入口按宿主入口的规则加载成员配置，所以禁止出现 `business_pid`、`business_inode`、`duration_seconds`、`guest_bind`（`HOST_MEMBER_CONFIG_FORBIDDEN_FIELD`）。旧配置里的 `scope` 字段仍被读取：`"loopback"` 继续把监听与 bootstrap 地址约束在回环，`"isolated"`／`"native"` 被接受并忽略，未知拼写按 `BAD_MEMBER_SCOPE` 拒绝。它不关闭 HopAuth，也不选择运输；`bee join` 写出的成员配置不带该字段。
 
@@ -201,22 +205,26 @@ sudo bee host-config /etc/bee/host.toml
 
 ## 5. 首次入网
 
-`join` 用管理员签发的票据和该台的入网 profile 写出本机成员配置。历史部署把 profile 命名为 `network.toml`，它不是 `network-<id>.toml` 治理声明；新部署可命名为 `join-profile.toml` 以免混淆。`join` 不连接任何对端，也不发起入网；profile 里的域名候选地址会在本地做一次有界解析，但最终对端身份只由 profile 钉住的公钥决定。
+`join` 用管理员签发的票据和该台的入网 profile 写出本机成员配置。入网 profile 的文件名在本文示例里是 `network.toml`，它与 `network-<id>.toml` 治理声明无关。`join` 不连接任何对端、不发起入网、不启动也不重启 `bee.service`：它只写出成员配置，启动与重启由操作员执行 `systemctl`。profile 里的域名候选地址会在本地做一次有界解析，但最终对端身份只由 profile 钉住的公钥决定。
+
+profile 写了 `dht_bootstrap` 时，先在同一个状态目录执行第 10 节的 `bee discovery` 建立发现材料，再执行下面的 `join`。
 
 以服务账户执行，让生成的文件属于 `bee`：
 
 ```bash
 sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
-  --network /var/lib/bee/network.toml /var/lib/bee
+  --network /var/lib/bee/network.toml \
+  --config-output /etc/bee/member/member.toml /var/lib/bee
 ```
 
-- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；`identity` 与 `member.toml` 都在这里，`state_dir` 指向 `/var/lib/bee/state`。
-- 如果自管启动入口，在目录参数前加 `--node-config` 可写出 `node.toml`，然后让入口读取该文件。`--replace-config --node-config` 只替换 `node.toml`，旧文档备份为 `node.toml.previous`。使用随包 `bee.service` 时不要加 `--node-config`。
-- `--bootstrap HOST:PORT` 和 `--bind ADDR` 可选，分别替换配置里的候选地址和监听地址；不给就用 profile 里的值。
-- profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件并通过验签，主体还必须是钉住的公钥且未撤销，否则 `UNSAFE_TICKET_FILE` 或 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`；文件不存在时 `join` 跳过这项校验（profile 声明了 `dht_bootstrap` 时除外），`discovery` 则视为不满足条件。
-- `--announce` 与 profile 的 `announce = true` 任一为真都会把 `connectivity.dht.announce` 写成 `true`；它只改公告开关，不改其它字段或检查。
-- 返回结果里 `first_start` 提示：先让 `bee.service` 启动一次来建立状态，之后的启动只做恢复。
-- 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建 `member.toml`，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap 用 `--replace-config`，见第 8 节；要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
+- 状态目录参数是 `/var/lib/bee` 本身，必须是 `bee` 所有的 0700 普通目录；身份、票据、`state/` 与发现材料都在这里，`state_dir` 指向 `/var/lib/bee/state`。成员配置不写在这里。
+- `--config-output PATH` 决定成员配置写到哪里：它写在 `--replace-config` 之后、状态目录之前；取值必须是绝对路径。正式安装固定写 `/etc/bee/member/member.toml`，随包 `bee.service` 也只读这个路径；该目录在安装时已由脚本以 `bee` 及其主组的身份、权限 0700 建好。显式路径的三项检查见下面的错误码：路径本身必须已经写规范（`BAD_CONFIG_OUTPUT_PATH`），直属目录必须是当前 euid 所有的真实目录且组与其他位为空（`UNSAFE_CONFIG_OUTPUT_DIRECTORY`），已存在的目标必须是普通文件（`UNSAFE_CONFIG_OUTPUT_FILE`）。写出成功不代表随包服务会读这份文件：运行期加载哪份配置由入口参数和 `bee.service` 的 `ExecStart` 决定。
+- `--config-output` 与 `--node-config` 互斥，两者占据同一个位置。`--node-config` 是自管入口用的：把配置写成 `<state-dir>/node.toml`，再让入口读取该文件；`--replace-config --node-config` 只替换 `node.toml`，旧文档备份为 `node.toml.previous`。使用随包 `bee.service` 时不要加 `--node-config`。
+- `--bind ADDR` 可重复，最多 4 个，取值必须是字面 socket 地址；`--bootstrap HOST:PORT` 只给一个，解析后必须是 1–4 个单播地址。两者分别替换 profile 里的监听地址与候选地址，不给就用 profile 里的值；它们不互相推导：只给 `--bootstrap` 时监听仍取 profile 的 `bind`，只给 `--bind` 时候选仍取 profile 的 `bootstrap_endpoints`。
+- profile 里的 `bootstrap.ticket_file` 存在时，它必须同样是由当前 euid 所有的 0600 普通文件，主体必须是钉住的公钥且未撤销，并通过验签，否则 `UNSAFE_TICKET_FILE`、`JOIN_BOOTSTRAP_IDENTITY_MISMATCH` 或验签错误码（`BAD_TICKET_NETWORK`、`UNKNOWN_AUTHORITY`、`TICKET_NOT_VALID_NOW`、`BAD_SIGNATURE`）；文件不存在时 `join` 跳过这项校验（profile 声明了 `dht_bootstrap` 时除外，那时直接返回 `JOIN_BOOTSTRAP_IDENTITY_MISMATCH`），`discovery` 则一律视为不满足条件。
+- `--announce` 是公告开关，`join` 与 `discovery` 共用一个字段，取值规则统一见第 10 节。
+- `join` 不启动服务，也不修改服务单元。返回的 `member_config` 是实际写入的配置路径，`first_start` 提示用该路径启动成员。随包的 `bee.service` 始终读取 `/etc/bee/member/member.toml`。
+- 身份和成员配置都只建立一次：`join` 用 `O_EXCL` 建目标配置，重复执行返回 `JOIN_CONFIG_EXISTS`，不覆盖也不重建。要改监听地址或固定 bootstrap，可选两种做法：一是按第 8 节用 `--replace-config` 整份重写；二是停服务后只手工编辑 `member.toml` 里涉及的 `bind` 或 `bootstraps` 条目，保留 `bee` 属主、0600 权限及其余字段，再启动服务。要换身份不是重跑这些入口，而是按[使用新身份重新入网](member-rejoin.md)处理。
 
 管理员入网 profile 是一份 TOML 文档，字段固定，未知字段直接拒绝（`BAD_NETWORK_PROFILE_FIELD`）：
 
@@ -242,13 +250,16 @@ sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
 | `BAD_ONBOARDING_ARGUMENTS` | 参数缺失、重复、多余或顺序错误 |
 | `BAD_NETWORK_PROFILE` / `BAD_NETWORK_PROFILE_FIELD` | TOML 结构错误／出现未知字段 |
 | `BAD_NETWORK_PROFILE_ALIAS`、`BAD_NETWORK_PROFILE_NETWORK`、`BAD_NETWORK_PROFILE_AUTHORITIES`、`BAD_NETWORK_PROFILE_BOOTSTRAP`、`BAD_NETWORK_PROFILE_SCOPE`、`BAD_NETWORK_PROFILE_BIND`、`BAD_NETWORK_PROFILE_ENDPOINTS`、`BAD_NETWORK_PROFILE_DHT` | 对应字段缺失、越界或取值非法 |
-| `UNSAFE_NETWORK_PROFILE_FILE` / `UNSAFE_TICKET_FILE` / `BAD_TICKET_LENGTH` | 配置或票据不是当前 euid 所有的 0600 普通文件，或票据长度不是 189 字节 |
+| `UNSAFE_NETWORK_PROFILE_FILE` / `UNSAFE_TICKET_FILE` / `BAD_TICKET_LENGTH` | 网络配置或票据不是按规则保护的 0600 普通文件（网络配置可由 root 或当前 euid 所有，票据必须由当前 euid 所有），或票据长度不是 189 字节 |
 | `BAD_ONBOARDING_PATH` / `UNSAFE_STATE_DIRECTORY` | 路径不是绝对路径；状态目录不是当前 euid 所有的 0700 普通目录 |
+| `BAD_CONFIG_OUTPUT_PATH` | `--config-output` 路径不是绝对路径、以分隔符结尾、含空段或 `.`／`..`，或文件名超过 255 字节 |
+| `UNSAFE_CONFIG_OUTPUT_DIRECTORY` | `--config-output` 的直属目录不是当前 euid 所有的真实目录（不存在、是符号链接或属主不符），或组／其他位非 0 |
+| `UNSAFE_CONFIG_OUTPUT_FILE` | `--config-output` 目标已存在，但不是普通文件（目录、符号链接等）；`join` 只做检查，不创建父链也不改目录权限 |
 | `INIT_IDENTITY_EXISTS` / `JOIN_CONFIG_EXISTS` | 身份或成员配置已存在 |
 | `JOIN_IDENTITY_REQUIRED` / `JOIN_TICKET_MISMATCH` | 缺身份；票据主体、网络或撤销状态与设备身份不符 |
 | `BAD_TICKET_NETWORK`、`UNKNOWN_AUTHORITY`、`TICKET_NOT_VALID_NOW`、`BAD_SIGNATURE` | 票据验签失败 |
 | `JOIN_BIND_ADDRESS` / `JOIN_BOOTSTRAP_ADDRESS` | 命令行地址不是单播目标（或旧文档的 `scope: loopback` 不允许）或无法解析；配置没写 `bootstrap_endpoints` 又没给 `--bootstrap` 也是后者 |
-| `JOIN_BOOTSTRAP_IDENTITY_MISMATCH` | 票据文件存在，但主体不是配置钉住的公钥，或该票据已撤销、已过期，或钉住的就是本机 |
+| `JOIN_BOOTSTRAP_IDENTITY_MISMATCH` | 票据文件的主体不是配置钉住的公钥、该票据已撤销，或钉住的就是本机；票据过期不落到这个码，它在验签时以 `TICKET_NOT_VALID_NOW` 拒绝 |
 | `JOIN_DISCOVERY_REQUIRED` / `CONNECTIVITY_FEATURE_DISABLED` | 配置声明了 `dht_bootstrap`，但缺发现材料，或当前构建没有 `connectivity-dht` |
 
 ## 6. 启动、首启重试与恢复
@@ -258,11 +269,13 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now bee.service
 ```
 
+- `join` 不启动、不重启任何服务；每次启动都按入口自己的配置路径加载成员配置，随包 `bee.service` 固定读 `/etc/bee/member/member.toml`。
 - 首次启动与后续恢复靠状态目录里的 `service/.first-start` 区分。标记以 `create_new` 建立，本次允许初始化；标记已存在时，即使成员配置写着 `initialize: true`，服务入口也只恢复既有状态，不补建任何缺失文件。
 - 整份状态被删除时标记一并消失，才回到允许初始化的状态。只删标记会让下一次重新成为首次启动，这不是修复丢失状态的手段。
 - 标记位置不是普通文件（目录、符号链接、设备）时报 `UNSAFE_FIRST_START_MARKER`；`service` 目录被放宽权限报 `UNSAFE_SERVICE_DIRECTORY`。建立或校验标记失败统一回到 `HOST_SERVICE_RESTORE_REQUIRED`，不另开入口。
 - 恢复语义下缺成员序号日志、授权 floor 或成对的服务事实文件时，按[运行、持久状态与恢复](operations.md)列出的稳定错误码拒绝启动，不能用 `initialize: true` 补齐。
-- `RuntimeDirectory=bee`（模式 0700，`RuntimeDirectoryPreserve=no`）由 systemd 管理，控制 socket 固定为 `/run/bee/member.sock`。`StateDirectory=bee` 对应 `/var/lib/bee`。`LogsDirectory=bee`（`LogsDirectoryMode=0700`）由随包单元交给 systemd 在服务启动时建立，`/var/log/bee` 的属主与权限也由 systemd 管理；`ProtectSystem=strict` 下 `/var/log` 里只有该目录可写，Bee 的普通进程日志仍写 journald。
+- `bee.service` 的 `ExecStart` 只读 `/etc/bee/member/member.toml`；手工把成员入口指向别的文件时，重启随包单元会回到这个路径。第 8 节的两种改法也不由 `bee.service` 自己执行：`--replace-config` 是操作员手动跑 `join`，手工编辑则是停服务后用编辑器写回，两种都需要自己重启服务才能生效。
+- `RuntimeDirectory=bee`（模式 0700，`RuntimeDirectoryPreserve=no`）由 systemd 管理，控制 socket 固定为 `/run/bee/member.sock`。`StateDirectory=bee` 对应 `/var/lib/bee`。`LogsDirectory=bee`（`LogsDirectoryMode=0700`）由随包单元交给 systemd 在服务启动时建立，`/var/log/bee` 的属主与权限也由 systemd 管理；`ProtectSystem=strict` 下 `/var/log` 里只有该目录可写，Bee 的普通进程日志仍写 journald。`ProtectSystem=strict` 同样把 `/etc` 视为只读，随包单元只为成员配置子目录加一条 `ReadWritePaths=/etc/bee/member`。写权限只覆盖这个子目录：`/etc/bee` 自身与 `host.toml` 保持只读。
 - 成员入口启动时先校验自己确实已被降权：非 root 的 uid／euid／gid／egid、`NoNewPrivs` 为 1、五个能力集全为空，否则以 `HOST_CHILD_PRIVILEGED`、`HOST_CHILD_NO_NEW_PRIVS`、`HOST_CHILD_CAPABILITIES` 等码拒绝。`bee.service` 用 `User=` 及账户的主 GID，配合 `NoNewPrivileges=`、`CapabilityBoundingSet=` 满足这些条件；运行于用户命名空间并不自动拒绝，所以该入口只适合由单元启动，不要当作前台命令使用。
 - 失败重启受限频：`Restart=on-failure`、`RestartSec=2s`，`StartLimitIntervalSec=60s` 与 `StartLimitBurst=3` 生效后单元进入 failed 并停止重试。排查原因后执行 `sudo systemctl reset-failed bee.service`，再 `systemctl start bee.service`。
 - 停止时 `bee.service` 收 SIGTERM 走正常收尾，`TimeoutStopSec=30s`；宿主助手 `bee-host@.service` 的 `TimeoutStopSec=35s`，并用 `Before=bee.service` 在同一停机事务中先给成员机会完成路由和 TUN 收尾。
@@ -316,13 +329,13 @@ priority = 5200
 
 ## 7. 升级与回滚
 
-升级只替换二进制与三个单元（必要时还包括 `/usr/local/bin/bee` 包装脚本），不碰账户、`/etc/bee` 和 `/var/lib/bee`：
+升级只替换二进制与三个单元（必要时还包括 `/usr/local/bin/bee` 包装脚本），不碰账户、`/etc/bee`（含 `member/member.toml`）和 `/var/lib/bee`：
 
 ```bash
 sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee --upgrade
 ```
 
-- 前置：`bee.service` 与 `bee-host.socket` 都不得处于运行状态，否则脚本列出仍在运行的单元并拒绝。先 `sudo systemctl stop bee.service bee-host.socket`。如果旧版留下 root 所有、权限 0700 的空 `/run/bee-host`，用 `sudo rmdir /run/bee-host` 删除空目录，让新版 socket 单元按 0711 重建。不要递归删除。
+- 前置：`bee.service` 与 `bee-host.socket` 都不得处于运行状态，否则脚本列出仍在运行的单元并拒绝。先 `sudo systemctl stop bee.service bee-host.socket`。如果 `/run/bee-host` 已存在且不是 0711 的空目录，用 `sudo rmdir /run/bee-host` 删除空目录，让 socket 单元按 `DirectoryMode=0711` 重建。不要递归删除。
 - 前置：`/var/lib/bee` 必须已存在，并已存在 `bee` 账户；本脚本不创建账户或持久目录。
 - 备份：旧二进制备份为 `/usr/local/libexec/bee/bee.previous`，三个旧单元备份为同目录的 `<unit>.previous`。备份用 `ln -T` 独占创建，任一 `.previous` 已存在就拒绝整个升级，不会覆盖更早的可回滚版本。旧文件内容与本次发布一致时不建备份。
 - 替换：新文件先在目标目录内暂存，再用 `mv -T`（`rename(2)`）原子替换，失败时目标仍是旧内容。替换后执行 `systemctl daemon-reload`；`daemon-reload` 失败时脚本报错并给出回滚文件位置，不假装成功。
@@ -341,24 +354,32 @@ sudo systemctl start bee.service
 
 ## 8. 地址变更
 
-改监听地址或固定 bootstrap 只走一条路径：改网络配置 → `bee join --replace-config` → 重启服务。这是地址变更唯一支持的路径，不需要重建身份。
+改监听地址或固定 bootstrap 有两条路径，都不需要重建身份。两条的权限要求相同：目录与文件属主、`0600` 权限及其它字段保持原样。
+
+- 按第 3 节第 5 步用 `--bind`／`--endpoint` 重生成 profile（`network-profile` 不覆盖已有文件，旧文档要换到新路径或手工编辑那份 0600 文档），再 `bee join --replace-config` 整份写回。`--replace-config` 会按 profile 重写 `member.toml` 的全部字段（`identity_file`、`ticket_file`、`roots`、`state_dir`、`bind`、`bootstraps`、`connectivity.dht`、`initialize`、`control_socket`），不是只改地址的局部编辑。因此这份配置被手工定制过（例如改了 `control_socket`、补充了 `admin_audit` 或其它字段）时，就用第二条。
+- 已手工定制配置时，停服务后直接编辑 `/etc/bee/member/member.toml` 里涉及的 `bind` 或 `bootstraps` 条目，保留其余配置，并让文件仍归 `bee` 所有、权限 0600（服务以 `bee` 身份读它），然后再启动。
 
 ```bash
-# 1. 改 /var/lib/bee/network.toml 里的 bind / bootstrap_endpoints
-# 2. 重新写出成员配置
+# 路径一：按第 3 步用新版 profile 整份重写，再重启让新文档生效
 sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
-  --network /var/lib/bee/network.toml --replace-config /var/lib/bee
-# 3. 重启
+  --network /var/lib/bee/network.toml --replace-config \
+  --config-output /etc/bee/member/member.toml /var/lib/bee
 sudo systemctl restart bee.service
+
+# 路径二：停服务，以 bee 身份只改涉及的监听与固定 bootstrap 字段，再启动
+sudo systemctl stop bee.service
+sudo -u bee vi /etc/bee/member/member.toml   # 只改 bind 与 bootstraps 里的 endpoints／ticket_file
+stat -c '%U:%G %a' /etc/bee/member/member.toml   # 仍是 bee:<主组> 600，否则先改回再做下一步
+sudo systemctl start bee.service
 ```
 
-- 默认仍是「`member.toml` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份成同目录的 `member.toml.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
-- 替换不碰 `state/`、身份、票据与发现材料。新文档里的 `initialize` 仍写 `true`，是否初始化由 `service/.first-start` 决定。
-- 只改配置而不用 `--replace-config`，`member.toml` 不会变，重启也不会生效。
-- 不想改 profile 文件时，`join` 的 `--bind ADDR` 与 `--bootstrap HOST:PORT` 在这一次重写里同样生效，它们替换的是该次写入的取值；profile 仍是下次 `join` 的基准。
+- 默认仍是「`member.toml` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份成同目录的 `member.toml.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。同目录指 `--config-output` 给出的 `/etc/bee/member`。`.previous` 只是同目录里留下的一份旧文档：它既不是可长期保留的审计记录，也不是只修地址时用的依据——手工加进 `member.toml` 的 `[connectivity.mapping]`（端口映射）和其它字段都不会进入新文档，只在 `.previous` 里留一份旧副本；同一目录只会留下这一份，再次替换前必须人工移走它，否则整体拒绝。
+- `--replace-config` 会整份重生成成员配置，所以手工加进 `member.toml` 的字段不会保留。需要保留这些定制时，停服务后只改涉及字段（见上面的路径二）。`bee.service` 的 `ProtectSystem=strict` 与 `ReadWritePaths=/etc/bee/member` 只约束服务进程，本节两条路径都在单元外完成：路径二以 `bee` 身份用编辑器改原文件，属主与 0600 保持不变；路径一由 `join` 以 `bee` 身份在该目录内建暂存文件与 `.previous`。
+- 替换与手工编辑都不碰 `state/`、身份、票据与发现材料。新文档里的 `initialize` 仍写 `true`，是否初始化由 `service/.first-start` 决定。
+- 只改 profile 而不用 `--replace-config`、也不手工改 `member.toml` 时，`/etc/bee/member/member.toml` 不会变，重启也不会生效。
+- 不想改 profile 文件时，`join` 的 `--bind` 与 `--bootstrap` 在这一次重写里同样生效（含义见第 5 节），profile 仍是下次 `join` 的基准。
 - 域名只在读配置的那几次做有界解析：`network-profile` 校验自己写出的文档时一次，`join`（含 `--replace-config`）重写成员配置时再一次；结果写进 `member.toml`。运行期不监视 DNS，也不重新解析：把域名指向新地址后，运行中的旧进程仍用 `member.toml` 里的旧地址，实测窗口内没有出现新解析，外层报文也仍然只发向旧地址。那个窗口没有落盘的业务回显，能引用的只有抓包与 DNS 日志。
-- 所以地址变更的持久配置只有上面这一条路径：改网络配置，`--replace-config` 重写，再重启让新文档生效。
-- 运行期仍能通信不等于重新解析。实测对端换址后，未改配置的旧进程仍能在新地址上和对端收发；抓包只能证明继续收发，不能证明本端改写过保存的对端地址。这不改变上面三步的操作约定。
+- 运行期仍能通信不等于重新解析。实测对端换址后，未改配置的旧进程仍能在新地址上和对端收发；抓包只能证明继续收发，不能证明本端改写过保存的对端地址。这不改变上面两条路径的操作约定。
 
 ## 9. 观测与分层诊断
 
@@ -387,7 +408,7 @@ sudo -u bee bee stats --json
 
 成员配置的 `connectivity.dht.bootstrap` 和网络配置的 `dht_bootstrap` 可指定 `HOST:PORT`；后台只解析 IPv4，解析失败可在 DHT 诊断中查看。带 HostPermit 时仍要求字面地址；旧版 `scope = "loopback"` 的网络配置也只允许回环字面地址。可在其他节点使用 `bee discovery --secret <受保护的源文件> <profile> <state-dir>` 复制同一密钥并建立本机种子文件。参见[成员互联](member-connectivity.md)了解 DHT 对等节点的启动方式、公告限制、快照字段与 `dht_secret_rotate` 控制命令。
 
-先用同一份管理员网络配置建立材料。`--announce` 只表达公告意愿，材料内容不变：
+先用同一份管理员网络配置建立材料。这一步只建材料，`--announce` 也只表达公告意愿，材料内容不变；公告开关的取值在下面那一条统一说明：
 
 ```bash
 sudo -u bee bee discovery /var/lib/bee/network.toml /var/lib/bee
@@ -395,8 +416,9 @@ sudo -u bee bee discovery --announce /var/lib/bee/network.toml /var/lib/bee   # 
 ```
 
 - 它建立两份文件：`discovery.secret`（该网络的发现密钥记录）和 `discovery.seeds`（只收录 profile 钉住的受信 bootstrap）。输出只给路径和网络，不打印密钥字节。
-- 只有在成员配置声明了 `connectivity.dht` 时才接线。`join` 在这种情况下要求两份材料已经存在（`JOIN_DISCOVERY_REQUIRED`），并写出 `secret_file`、`seeds_file`、来自 `dht_bootstrap` 的 `bootstrap` 与 `announce`。成员启动时只把 `seeds_file` 列出的票据当作 DHT 种子。
-- `announce` 的取值来自 profile 的 `"announce"` 与 `--announce` 的并集，缺省 `false`。打开公告还不够：需要真实端口映射，或在 DirectPolicy 下使用经同 socket 的 STUN／bootstrap 反射核验的 `public_endpoint`，或一致 STUN 样本；字面公网绑定匹配 `public_endpoint` 也可。细节与发送时撤销约束见[成员互联](member-connectivity.md)。默认的 `DirectPolicy` 允许单播目标，因此公网 bootstrap 与私网 bootstrap 可在同一列表里混用。
+- 只有在成员配置声明了 `connectivity.dht` 时才接线。`join` 在这种情况下要求两份材料已经存在（`JOIN_DISCOVERY_REQUIRED`），并写出 `secret_file`、`seeds_file`、来自 `dht_bootstrap` 的 `bootstrap` 与公告开关。因此 profile 写了 `dht_bootstrap` 时，执行顺序固定为先 `discovery`、后 `join`（见第 3 节第 7 步与第 5 节）。成员启动时只把 `seeds_file` 列出的票据当作 DHT 种子。
+- `--announce` 在 `discovery` 和 `join` 里是同一个开关：它与 profile 的 `announce = true` 任一为真就得到 `true`，缺省 `false`；`join` 在写了 `dht` 时把它写进 `connectivity.dht.announce`，`discovery` 在自己的输出里报告同一个取值。它不改其它字段、不触发额外的检查，也不自己打开端口映射。
+- 打开公告还不够：需要真实端口映射，或在 DirectPolicy 下使用经同 socket 的 STUN／bootstrap 反射核验的 `public_endpoint`，或一致 STUN 样本；字面公网绑定匹配 `public_endpoint` 也可。细节与发送时撤销约束见[成员互联](member-connectivity.md)。默认的 `DirectPolicy` 允许单播目标，因此公网 bootstrap 与私网 bootstrap 可在同一列表里混用。
 - 缺少对应 feature 时，`discovery` 直接返回 `CONNECTIVITY_FEATURE_DISABLED`；`join` 遇到 `dht_bootstrap` 声明也以同一码拒绝。
 - profile 没写 `dht_bootstrap` 时为 `DISCOVERY_PROFILE_REQUIRED`；缺身份为 `DISCOVERY_IDENTITY_REQUIRED`；票据文件缺失或与钉住的公钥不符为 `DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH`；材料已存在为 `DISCOVERY_SECRET_EXISTS`／`DISCOVERY_SEEDS_EXISTS`。
 - 种子文件创建失败时撤销本次创建的密钥，已有导入源不受影响。这一步只建立材料与配置接线，不证明向 bootstrap 的查询成功，也不证明两端可以互通。
@@ -410,7 +432,7 @@ sudo bash /root/bee-release/scripts/uninstall-bee.sh
 ```
 
 - 脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，连带删除三个单元的 `*.previous`、`/usr/local/libexec/bee/bee` 与 `bee.previous`，以及 `/usr/local/bin/bee`；`/usr/local/libexec/bee` 变空时删除该目录，最后 `systemctl daemon-reload`。
-- 保留 `/var/lib/bee` 下全部内容（身份、`member.toml`、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`）和 `/etc/bee` 下的全部文件（含 `host.toml`）。重新安装后可直接沿用。
+- 保留 `/var/lib/bee` 下全部内容（身份、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`）和 `/etc/bee` 下的全部内容（`host.toml` 与 `member/member.toml`）。重新安装后可直接沿用。
 - 每一步都幂等：单元未安装、文件已不存在都算成功。未检出运行中的 systemd 时改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不删除任何文件。
 - 默认保留 `bee` 账户与组。只有显式加 `--remove-account` 才删除，且 `/var/lib/bee` 非空、`/etc/bee` 下有文件或 `/run/bee`、`/run/bee-host` 仍存在时拒绝并列出理由。
 - 单元或二进制存在但不是预期的 root 所有普通文件（符号链接、权限不符）时，脚本报出路径并拒绝，不做猜测性删除。
@@ -468,6 +490,16 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
   对端不动」没有做；对端迁址后的那个观察窗口里也只有一条 IPv4 UDP 回显，没有 TCP。
 - **不依赖隧道的裸网卡直连在 systemd 下**：裸网卡业务已经通过，但它走的是 `member-host` 前台
   入口，不是本文的 `bee.service`／`bee-host.socket`／`bee-host@.service`，见第 12.2.1 节。
+- **成员配置目录的权限与替换行为**：`/etc/bee/member` 的属主、主组与 0700，`--config-output` 写到
+  该路径，以及 `--replace-config` 在该目录内建 `member.toml.previous` 并 `rename(2)` 原子替换，都没有
+  在本章各项记录中出现。`bee.service` 在 `ProtectSystem=strict` 下靠 `ReadWritePaths=/etc/bee/member`
+  写这个目录，目前只有 `systemd-analyze verify` 这类静态核对。这条缺口只涉及该目录的权限与替换，
+  不影响本章各项网络与协议结论。
+- **`/etc/bee` 的穿过权限与手工编辑路径**：本文要求的 `/etc/bee` 由 root 所有、组与其他用户不可写，
+  并留出路径查找位（安装脚本建为 0755），服务账户 `bee` 因此能读到 `/etc/bee/member/member.toml`。
+  这条要求与第 8 节「停服后手工只改 `bind`／`bootstraps`」的路径一样，都还没有做过真实 systemd
+  实测：目前只按 `scripts/install-bee.sh` 的建目录行为与 `onboarding.rs` 的路径校验核对，不能
+  当作已验证。
 
 ### 12.2.1 前台 `member-host` 入口的独立实测
 
