@@ -52,6 +52,8 @@ pub const HELP: &str = "Typed management (Linux):
   bee peers | bee peer ls | bee ls | bee paths
   bee config get|validate PATCH.toml|reload PATCH.toml [--durable]|reload-status ID
   bee mgmt head|commits|op-status ID|wait ID [--timeout MS] [--require-materialized]
+  bee --admin-key FILE mgmt guest-grants --resource HEX [--limit N] [--cursor TOKEN]
+  bee --admin-key FILE mgmt guest-status --resource HEX
   bee --admin-key FILE audit list [--after-seq N] [--limit N] [--cursor TOKEN]
   bee --admin-key FILE member list|add --node HEX [--relay] [--data] [--expires SECONDS]|remove --node HEX
   bee acl list|evaluate SUBJECT RESOURCE
@@ -68,6 +70,8 @@ Governance writes need --signer FILE; its public key must match the admin key wh
 Optional governance arguments: --proof OP_ID, --wait.
 Packet selectors are any, a CIDR, or node:HEX; optional --src-ports and --dst-ports take a port or range.
 audit list requires network-wide DELEGATE_ADMIN and prints one page; --after-seq is canonical decimal, --limit is 1..=100, --cursor continues from next_cursor.
+guest-grants prints one page of guest grant declarations on that resource; guest-status prints the local bindings installed for it.
+Both need resource-level MANAGE_ACL, print no credentials, and mean neither a guest session nor connectivity.
 With --admin-key the default socket is /run/bee/admin.sock; otherwise it is /run/bee/member.sock.
 The CLI does not select a governance root; --socket overrides the default.
 ";
@@ -827,6 +831,31 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             args.finish()?;
             // 只取一页：原样打印 items、view 和 next_cursor，不续页。
             client.call("audit.list", params)?
+        }
+        ["mgmt", "guest-grants"] => {
+            let resource = args.get("--resource")?;
+            check_hex::<16>(resource)?;
+            let mut params = json!({"resource":resource});
+            // 与 audit list 相同：可选参数只在显式给出时按原值转发，缺省不补默认值。
+            if let Some(value) = args.take("--limit") {
+                let limit: u8 = number(value)?;
+                if !(1..=100).contains(&limit) {
+                    return Err(BAD.into());
+                }
+                params["limit"] = json!(limit);
+            }
+            if let Some(cursor) = args.take("--cursor") {
+                params["cursor"] = json!(cursor);
+            }
+            args.finish()?;
+            // 只取一页：原样打印 items、view 和 next_cursor，不续页。
+            client.call("guest.grant_status", params)?
+        }
+        ["mgmt", "guest-status"] => {
+            let resource = args.get("--resource")?;
+            check_hex::<16>(resource)?;
+            args.finish()?;
+            client.call("guest.status", json!({"resource":resource}))?
         }
         ["acl", "evaluate", subject, resource] => {
             check_hex::<32>(subject)?;
