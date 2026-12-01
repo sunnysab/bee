@@ -24,14 +24,23 @@ impl Managed {
     fn transport(&self, node: &Node, now: u64) -> Result<ReadyTransport> {
         match self.family {
             Some(ipv6) => node.path_transport(self.id, ipv6, now),
-            None => node
-                .path_transport(self.id, false, now)
-                .or_else(|_| node.path_transport(self.id, true, now)),
+            None => node.path_transport(self.id, false, now).or_else(|primary| {
+                node.path_transport(self.id, true, now)
+                    .map_err(|alternate| {
+                        if matches!(primary, Error::Invalid("MTU_TOO_SMALL")) {
+                            primary
+                        } else {
+                            alternate
+                        }
+                    })
+            }),
         }
     }
 }
 struct Target {
     paths: Vec<Managed>,
+    mtu_replacement: Option<(PathId, Managed)>,
+    next_mtu_attempt: u64,
     next_session_attempt: u64,
     next_path_attempt: u64,
     rekey_from: Option<EpochId>,
@@ -188,6 +197,8 @@ impl Node {
             peer,
             Target {
                 paths: Vec::new(),
+                mtu_replacement: None,
+                next_mtu_attempt: 0,
                 next_session_attempt: 0,
                 next_path_attempt: 0,
                 rekey_from: None,
@@ -216,7 +227,11 @@ impl Node {
         let Some(target) = e.controller.targets.remove(&peer) else {
             return Ok(());
         };
-        for path in target.paths {
+        for path in target
+            .paths
+            .into_iter()
+            .chain(target.mtu_replacement.map(|(_, path)| path))
+        {
             self.enrollment
                 .as_mut()
                 .expect("enabled")
@@ -232,7 +247,11 @@ impl Node {
         let s = &self.enrollment.as_ref()?.controller;
         Some(Resources {
             targets: s.targets.len(),
-            managed_paths: s.targets.values().map(|t| t.paths.len()).sum(),
+            managed_paths: s
+                .targets
+                .values()
+                .map(|t| t.paths.len() + usize::from(t.mtu_replacement.is_some()))
+                .sum(),
             ready_paths: s.manager.path_count(),
             flows: s.manager.flow_count(),
         })
@@ -276,6 +295,7 @@ impl Node {
         let epoch = self
             .session_epoch(peer)
             .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
+        let mut mtu_too_small = false;
         let stale: Vec<_> = self
             .enrollment
             .as_ref()
@@ -284,8 +304,11 @@ impl Node {
             .targets[&peer]
             .paths
             .iter()
-            .filter(|p| p.transport(self, now).is_err())
-            .map(|p| p.id)
+            .filter_map(|path| {
+                let error = path.transport(self, now).err()?;
+                mtu_too_small |= matches!(error, Error::Invalid("MTU_TOO_SMALL"));
+                Some(path.id)
+            })
             .collect();
         for id in stale {
             self.enrollment
@@ -319,10 +342,9 @@ impl Node {
                 }
                 let route = self.paths.route(path.id, now / 1000)?;
                 let ipv6 = view.kind == bee_core::transport::TransportKind::Udp6;
-                let address = self.endpoint(route.next, now, Some(ipv6))?;
-                let endpoint = self.udp_endpoint(route.next, address)?;
-                let budget =
-                    usize::from(route.frame_budget).min(self.egress_budget(route.next, endpoint)?);
+                let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;
+                let budget = usize::from(route.frame_budget)
+                    .min(self.outbound_budget(route.next, endpoint, now)?);
                 if packet.len() + 44 > budget
                     || !matches!(route.mode, bee_core::control::IngressMode::HopAuth { .. })
                 {
@@ -337,23 +359,31 @@ impl Node {
         } else {
             None
         };
-        let selected = self
+        let mut selected = self
             .enrollment
             .as_mut()
             .expect("enabled")
             .controller
             .manager
-            .select_packet(peer, flow, epoch, packet.len(), now)?;
+            .select_packet(peer, flow, epoch, packet.len(), now)
+            .map_err(|error| match error {
+                Error::Invalid("NO_VALIDATED_PATH") if mtu_too_small => {
+                    Error::Invalid("MTU_TOO_SMALL")
+                }
+                other => other,
+            })?;
         let ipv6 = self.enrollment.as_ref().unwrap().controller.targets[&peer]
             .paths
             .iter()
             .find(|managed| managed.id == selected.path)
             .and_then(|managed| managed.family)
             .unwrap_or_else(|| {
-                self.ready_endpoint(selected.next_hop, now, Some(false))
+                self.ready_data_endpoint(selected.next_hop, now, Some(false))
                     .is_err()
             });
-        let endpoint = self.ready_endpoint(selected.next_hop, now, Some(ipv6)).ok();
+        let endpoint = self
+            .ready_data_endpoint(selected.next_hop, now, Some(ipv6))
+            .ok();
         let result = self.send_packet(selected.path, packet, ttl, Some(ipv6), now);
         if let Err(error) = result {
             self.check_native()?;
@@ -377,6 +407,11 @@ impl Node {
                 .add(crate::telemetry::Counter::PathQualityMoves, 1);
         }
         self.record_path_use(peer, flow, selected.path, now);
+        if let Some(endpoint) = endpoint {
+            // A floor failure can select another verified carrier before the next refresh.
+            selected.kind = endpoint.kind();
+            selected.transport = endpoint.socket as u64 + 1;
+        }
         Ok(selected)
     }
 
@@ -557,7 +592,7 @@ impl Node {
                 && matches!(self.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
                 && (self.paths.phase(p.id)!=Some(Phase::Active) || self.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,bee_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
                 && (p.family.is_none() || self.paths.phase(p.id) != Some(Phase::Active)
-                    || p.transport(self, now).is_ok())
+                    || matches!(p.transport(self, now), Ok(_) | Err(Error::Invalid("MTU_TOO_SMALL"))))
                 && edges_present(&p.hops, edges);
             if !keep {
                 self.enrollment
@@ -573,6 +608,9 @@ impl Node {
             keep
         });
         if self.check_member_lease(peer, now, true).is_err() {
+            if let Some((_, replacement)) = target.mtu_replacement.take() {
+                let _ = self.release(replacement.id, wall, now);
+            }
             return Ok(());
         }
         let plans = Planner::new(self.trust.network)?.plan(graph, self.id(), peer)?;
@@ -619,35 +657,10 @@ impl Node {
         }
         let epoch = epoch.expect("checked");
         target.rekey_from = None;
+        self.reconcile_mtu_replacement(peer, target, epoch, wall, now)?;
         for p in &target.paths {
             if let Ok(view) = p.transport(self, now) {
-                let (rtt_us, loss_ppm) = self
-                    .path_metrics
-                    .get(&p.id)
-                    .map_or((None, None), |metrics| (metrics.rtt_us, metrics.loss_ppm));
-                let manager = &mut self
-                    .enrollment
-                    .as_mut()
-                    .expect("enabled")
-                    .controller
-                    .manager;
-                manager.ready(
-                    ReadyPath {
-                        path: p.id,
-                        peer,
-                        epoch,
-                        network: self.trust.network,
-                        transport: view.socket as u64 + 1,
-                        kind: view.kind,
-                        next_hop: view.next_hop,
-                        validated_at: now,
-                        expires_at: view.expires_at,
-                        rtt_us,
-                        loss_ppm,
-                    },
-                    now,
-                )?;
-                manager.prioritize(p.id, p.cost)?;
+                self.register_ready_path(peer, epoch, p, view, now)?;
             } else {
                 self.enrollment
                     .as_mut()
@@ -703,7 +716,7 @@ impl Node {
                             .iter()
                             .any(|relay| plan.hops[1..plan.hops.len() - 1].contains(relay))
                     }
-                }) || !self.links(now).contains_key(&plan.hops[1])
+                }) || self.ready_data_endpoint(plan.hops[1], now, family).is_err()
                 {
                     continue;
                 }
@@ -753,6 +766,139 @@ impl Node {
         }
         Ok(())
     }
+
+    fn register_ready_path(
+        &mut self,
+        peer: NodeId,
+        epoch: EpochId,
+        path: &Managed,
+        view: ReadyTransport,
+        now: u64,
+    ) -> Result<()> {
+        let (rtt_us, loss_ppm) = self
+            .path_metrics
+            .get(&path.id)
+            .map_or((None, None), |metrics| (metrics.rtt_us, metrics.loss_ppm));
+        let manager = &mut self
+            .enrollment
+            .as_mut()
+            .expect("enabled")
+            .controller
+            .manager;
+        manager.ready(
+            ReadyPath {
+                path: path.id,
+                peer,
+                epoch,
+                network: self.trust.network,
+                transport: view.socket as u64 + 1,
+                kind: view.kind,
+                next_hop: view.next_hop,
+                validated_at: now,
+                expires_at: view.expires_at,
+                rtt_us,
+                loss_ppm,
+            },
+            now,
+        )?;
+        manager.prioritize(path.id, path.cost)
+    }
+
+    fn reconcile_mtu_replacement(
+        &mut self,
+        peer: NodeId,
+        target: &mut Target,
+        epoch: EpochId,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if let Some((old_id, replacement)) = &target.mtu_replacement {
+            let old_slot = target
+                .paths
+                .iter()
+                .position(|p| p.id == *old_id)
+                .filter(|_| self.needs_mtu_replacement(*old_id, now));
+            match (
+                old_slot,
+                self.paths.phase(replacement.id),
+                replacement.epoch == epoch,
+            ) {
+                (Some(_), Some(Phase::Pending), true) => return Ok(()),
+                (Some(slot), Some(Phase::Active), true) => {
+                    if let Ok(view) = replacement.transport(self, now) {
+                        // Register READY before the old ID leaves the scheduler or Installer.
+                        self.register_ready_path(peer, epoch, replacement, view, now)?;
+                        let (old_id, ready) = target.mtu_replacement.take().expect("checked");
+                        target.paths[slot] = ready;
+                        self.enrollment
+                            .as_mut()
+                            .expect("enabled")
+                            .controller
+                            .manager
+                            .withdraw(old_id);
+                        let _ = self.release(old_id, wall, now);
+                        return self.check_native();
+                    }
+                }
+                _ => {}
+            }
+            let (_, abandoned) = target.mtu_replacement.take().expect("checked");
+            if matches!(
+                self.paths.phase(abandoned.id),
+                Some(Phase::Pending | Phase::Active)
+            ) {
+                let _ = self.release(abandoned.id, wall, now);
+                self.check_native()?;
+            }
+        }
+        if now < target.next_mtu_attempt {
+            return Ok(());
+        }
+        if let Some(old) = target
+            .paths
+            .iter()
+            .find(|path| self.needs_mtu_replacement(path.id, now))
+        {
+            target.next_mtu_attempt = now.saturating_add(2_000);
+            // The local first leg only knows its own ceiling. The floor cannot ask any
+            // remote hop to duplicate a locally measured larger budget.
+            let path = self.install_budgeted(
+                old.hops.clone(),
+                LEASE,
+                bee_wire::DATA_FRAME_MIN as u16,
+                wall,
+                now,
+            )?;
+            target.mtu_replacement = Some((
+                old.id,
+                Managed {
+                    id: path,
+                    hops: old.hops.clone(),
+                    epoch,
+                    cost: old.cost,
+                    family: old.family,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn needs_mtu_replacement(&self, path: PathId, now: u64) -> bool {
+        if self.pmtu_egress.is_empty() {
+            return false;
+        }
+        let Ok(route) = self.paths.route(path, now / 1000) else {
+            return false;
+        };
+        let signed = usize::from(route.frame_budget);
+        // A new alternate or a stale declaration is not evidence of an MTU change.
+        self.ready_transports(route.next, now).any(|(endpoint, _)| {
+            self.observed_udp_limit(route.next, endpoint, now)
+                .is_some_and(|limit| limit < signed)
+        }) && self
+            .next_hop_budget(route.next, now)
+            .is_ok_and(|budget| budget < signed)
+    }
 }
 fn local_send_error(error: &Error) -> bool {
     match error {
@@ -762,12 +908,16 @@ fn local_send_error(error: &Error) -> bool {
                 | "MTU_TOO_SMALL"
                 | "PATH_MTU_EXCEEDED"
                 | "FRAGMENTATION_NOT_NEGOTIATED"
+                | "UDP_ASYNC_ERROR"
                 | "PACKET_ACL_DENIED"
         ),
-        Error::Io(error) => matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-        ),
+        Error::Io(error) => {
+            error.raw_os_error() == Some(libc::EMSGSIZE)
+                || matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                )
+        }
         Error::Wire(_) => true,
         _ => false,
     }
@@ -867,6 +1017,109 @@ mod tests {
         let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
         assert_eq!(target.next_session_attempt, 7000);
         assert!((7000..=7750).contains(&target.next_path_attempt));
+    }
+
+    #[test]
+    fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
+        use crate::mtu_tests::{large_packet, limit_ipv6};
+
+        let mut lab = Lab::dual(2);
+        lab.pump(0, 4975);
+        let peer = lab.nodes[1].id();
+        let source = lab.nodes[0].id();
+        for (index, neighbor) in [(0, peer), (1, source)] {
+            let node = &mut lab.nodes[index];
+            let transports: Vec<_> = node
+                .ready_transports(neighbor, 4975)
+                .map(|(endpoint, _)| endpoint)
+                .collect();
+            assert_eq!(transports.len(), 2);
+            let profiles = &mut node.neighbors.get_mut(&neighbor).unwrap().mtus;
+            for endpoint in transports {
+                profiles.insert(endpoint, 1500);
+            }
+        }
+        lab.nodes[0].begin_session(peer, WALL + 5, 5000).unwrap();
+        lab.pump(5025, 5500);
+        let hops = vec![source, peer];
+        let old = lab.nodes[0]
+            .install_with_budget(hops.clone(), LEASE, 1452, WALL + 5, 5500)
+            .unwrap();
+        lab.pump(5525, 5750);
+
+        let node = &mut lab.nodes[0];
+        let epoch = node.session_epoch(peer).unwrap();
+        node.connect_mesh(peer).unwrap();
+        let target = node
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .controller
+            .targets
+            .get_mut(&peer)
+            .unwrap();
+        target.paths.push(Managed {
+            id: old,
+            hops,
+            epoch,
+            cost: 1,
+            family: Some(true),
+        });
+        // Drive reconciliation in isolation from unrelated automatic path discovery.
+        target.next_path_attempt = u64::MAX;
+        let quiet = node.signer.remaining();
+        node.controller_tick(WALL + 6, 6000).unwrap();
+        assert_eq!(
+            node.signer.remaining(),
+            quiet,
+            "unchanged MTU creates no control traffic"
+        );
+        assert_eq!(node.mesh_paths(peer, 6000), [old]);
+
+        let socket = node.path_transport(old, true, 6001).unwrap().socket;
+        limit_ipv6(&node.sockets[socket], 1280);
+        let packet = large_packet();
+        assert!(
+            matches!(node.send_mesh(peer, flow(), &packet, 8, 6001), Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EMSGSIZE))
+        );
+        assert_eq!(
+            node.send_mesh(peer, flow(), &packet, 8, 6002).unwrap().path,
+            old
+        );
+
+        node.controller_tick(WALL + 6, 6200).unwrap();
+        let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
+        let (_, replacing) = target.mtu_replacement.as_ref().unwrap();
+        let replacement = replacing.id;
+        assert_ne!(replacement, old);
+        assert_eq!(node.paths.phase(replacement), Some(Phase::Pending));
+        assert_eq!(
+            node.send_mesh(peer, flow(), &packet, 8, 6201).unwrap().path,
+            old
+        );
+        lab.pump(6225, 6400);
+
+        let node = &mut lab.nodes[0];
+        assert_eq!(node.mesh_paths(peer, 6400), [replacement]);
+        assert_eq!(node.paths.phase(old), Some(Phase::Draining));
+        let route = node.paths.route(replacement, 6).unwrap();
+        assert_eq!(usize::from(route.frame_budget), bee_wire::DATA_FRAME_MIN);
+        assert_eq!(route.epoch, epoch);
+        assert_eq!(
+            node.send_mesh(peer, flow(), &packet, 8, 6401).unwrap().path,
+            replacement
+        );
+        let quiet = node.signer.remaining();
+        node.controller_tick(WALL + 6, 6600).unwrap();
+        assert_eq!(
+            node.signer.remaining(),
+            quiet,
+            "settled MTU creates no new path proposal"
+        );
+        lab.pump(6625, 6625);
+        for _ in 0..3 {
+            assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+        }
     }
 
     #[test]
@@ -1266,6 +1519,8 @@ mod tests {
                     family: None,
                 })
                 .collect(),
+            mtu_replacement: None,
+            next_mtu_attempt: 0,
             next_session_attempt: 0,
             next_path_attempt: 0,
             rekey_from: None,

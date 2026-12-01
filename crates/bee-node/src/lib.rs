@@ -772,6 +772,12 @@ impl Node {
         let memory_bound = limits
             .validate(paths.labels.storage_bytes(), trust.members.len())?
             .checked_add(telemetry::MEMORY_BOUND)
+            .and_then(|n| {
+                n.checked_add(
+                    PMTU_SENT_LIMIT * size_of::<PmtuSent>()
+                        + limits.neighbors * MAX_NEIGHBOR_ENDPOINTS * 512,
+                )
+            })
             .ok_or(Error::Invalid("MEMORY_RESOURCE_LIMITED"))?;
         if memory_bound > limits.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
@@ -1367,7 +1373,9 @@ impl Node {
         allowed: impl Fn(Endpoint) -> bool,
     ) -> Option<Endpoint> {
         self.ready_transports(peer, now)
-            .filter(|(endpoint, _)| ipv6.is_none_or(|v| endpoint.address.is_ipv6() == v))
+            .filter(|(endpoint, _)| {
+                ipv6.is_none_or(|v| endpoint.address.is_ipv6() == v) && allowed(*endpoint)
+            })
             .min_by_key(|(endpoint, _)| {
                 let rebound = !endpoint.tcp
                     && self.rebind_selected.get(&(peer, endpoint.socket as u32))
@@ -1375,6 +1383,44 @@ impl Node {
                 (!rebound, !endpoint.tcp, endpoint.address, endpoint.socket)
             })
             .map(|(endpoint, _)| endpoint)
+    }
+
+    fn ready_data_endpoint(&self, peer: NodeId, now: u64, ipv6: Option<bool>) -> Result<Endpoint> {
+        let preferred = self.ready_endpoint(peer, now, ipv6)?;
+        let usable = |endpoint| {
+            self.observed_udp_limit(peer, endpoint, now)
+                .is_none_or(|limit| limit >= DATA_FRAME_MIN)
+        };
+        if usable(preferred) {
+            return Ok(preferred);
+        }
+        self.select_ready_endpoint(peer, now, ipv6, usable)
+            .ok_or(Error::Invalid("MTU_TOO_SMALL"))
+    }
+
+    fn ready_control_endpoint(&self, peer: NodeId, now: u64) -> Result<Endpoint> {
+        match self.ready_data_endpoint(peer, now, None) {
+            // Keep small controls, including recovery and teardown, possible on the last tuple.
+            Err(Error::Invalid("MTU_TOO_SMALL")) => self.ready_endpoint(peer, now, None),
+            endpoint => endpoint,
+        }
+    }
+
+    fn ready_forward_endpoint(&self, peer: NodeId, now: u64, len: usize) -> Result<Endpoint> {
+        let preferred = self.ready_data_endpoint(peer, now, None)?;
+        if self
+            .observed_udp_limit(peer, preferred, now)
+            .is_none_or(|limit| limit >= len)
+        {
+            return Ok(preferred);
+        }
+        self.select_ready_endpoint(peer, now, None, |endpoint| {
+            endpoint != preferred
+                && self
+                    .outbound_budget(peer, endpoint, now)
+                    .is_ok_and(|limit| limit >= len)
+        })
+        .ok_or(Error::Invalid("PATH_MTU_EXCEEDED"))
     }
 
     fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {
@@ -2147,6 +2193,24 @@ impl Node {
         bytes: &[u8],
         now: u64,
         path: Option<PathId>,
+    ) -> Result<()> {
+        let mode = path.and_then(|path| {
+            self.paths
+                .route(path, now / 1000)
+                .ok()
+                .map(|route| route.mode)
+        });
+        self.transmit_on_with_mode(next, endpoint, bytes, now, path, mode)
+    }
+
+    fn transmit_on_with_mode(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        bytes: &[u8],
+        now: u64,
+        path: Option<PathId>,
+        mode: Option<IngressMode>,
     ) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
@@ -2968,6 +3032,204 @@ impl Node {
         }
     }
 
+    fn udp_pmtu_key(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Option<PmtuKey> {
+        if endpoint.tcp || self.tcp_only || self.validated_until(peer, endpoint)? <= now {
+            return None;
+        }
+        Some(PmtuKey {
+            peer,
+            endpoint,
+            socket_generation: self.sockets.get(endpoint.socket)?.generation(),
+            hop_epoch: self.neighbor_epoch(peer)?,
+        })
+    }
+
+    fn observed_udp_limit(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Option<usize> {
+        let observation = self.pmtu_egress.get(&(peer, endpoint))?;
+        (self.udp_pmtu_key(peer, endpoint, now) == Some(observation.key))
+            .then_some(observation.limit)
+    }
+
+    fn outbound_budget(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Result<usize> {
+        let base = self.egress_budget(peer, endpoint)?;
+        match self.observed_udp_limit(peer, endpoint, now) {
+            Some(limit) if limit < DATA_FRAME_MIN => Err(Error::Invalid("MTU_TOO_SMALL")),
+            Some(limit) => Ok(base.min(limit)),
+            None => Ok(base),
+        }
+    }
+
+    fn next_hop_budget(&self, peer: NodeId, now: u64) -> Result<usize> {
+        let mut budget = None;
+        let mut too_small = false;
+        for (endpoint, _) in self.ready_transports(peer, now) {
+            match self.outbound_budget(peer, endpoint, now) {
+                Ok(value) => {
+                    budget = Some(budget.map_or(value, |minimum: usize| minimum.min(value)))
+                }
+                Err(Error::Invalid("MTU_TOO_SMALL")) => too_small = true,
+                Err(error) => return Err(error),
+            }
+        }
+        budget.ok_or(Error::Invalid(if too_small {
+            "MTU_TOO_SMALL"
+        } else {
+            "NO_NEIGHBOR"
+        }))
+    }
+
+    fn remember_udp_send(&mut self, key: PmtuKey, bytes: &[u8], now: u64) {
+        let Some(quote) = bytes.first_chunk::<{ native::PMTU_QUOTE_LEN }>() else {
+            return;
+        };
+        if self.pmtu_sent.len() == PMTU_SENT_LIMIT {
+            self.pmtu_sent.pop_front();
+        }
+        self.pmtu_sent.push_back(PmtuSent {
+            key,
+            sent_at: now,
+            len: bytes.len(),
+            quote: *quote,
+        });
+    }
+
+    fn forget_udp_pmtu(&mut self, matches: impl Fn(PmtuKey) -> bool) {
+        self.pmtu_egress.retain(|_, value| !matches(value.key));
+        self.pmtu_sent.retain(|sent| !matches(sent.key));
+    }
+
+    fn refresh_validated_transport(
+        &mut self,
+        peer: NodeId,
+        endpoint: Endpoint,
+        now: u64,
+    ) -> Result<()> {
+        if !endpoint.tcp
+            && self
+                .validated_until(peer, endpoint)
+                .is_none_or(|until| until <= now)
+        {
+            self.forget_udp_pmtu(|key| key.peer == peer && key.endpoint == endpoint);
+        }
+        self.validate_transport(peer, endpoint, now.saturating_add(60_000))
+    }
+
+    fn expire_udp_pmtu(&mut self, now: u64) {
+        let neighbors = &self.neighbors;
+        let sockets = &self.sockets;
+        let epochs = &self.hop_preferred;
+        self.pmtu_egress.retain(|_, value| {
+            let key = value.key;
+            sockets
+                .get(key.endpoint.socket)
+                .is_some_and(|socket| socket.generation() == key.socket_generation)
+                && epochs.get(&key.peer) == Some(&key.hop_epoch)
+                && neighbors
+                    .get(&key.peer)
+                    .and_then(|n| {
+                        n.validated
+                            .get(&(key.endpoint.socket, key.endpoint.address))
+                    })
+                    .is_some_and(|until| *until > now)
+        });
+        while self
+            .pmtu_sent
+            .front()
+            .is_some_and(|sent| now.saturating_sub(sent.sent_at) >= PMTU_QUOTE_TTL_MS)
+        {
+            self.pmtu_sent.pop_front();
+        }
+    }
+
+    fn lower_udp_pmtu(&mut self, key: PmtuKey, limit: usize, now: u64) {
+        if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key) {
+            return;
+        }
+        let Ok(base) = self.egress_budget(key.peer, key.endpoint) else {
+            return;
+        };
+        if base.min(
+            self.observed_udp_limit(key.peer, key.endpoint, now)
+                .unwrap_or(base),
+        ) <= limit
+        {
+            return;
+        }
+        // One live observation per already bounded validated pair. Expire obsolete entries before
+        // introducing a new one; never evict a live limit to accept an unrelated measurement.
+        if !self.pmtu_egress.contains_key(&(key.peer, key.endpoint)) {
+            self.expire_udp_pmtu(now);
+        }
+        self.pmtu_egress
+            .insert((key.peer, key.endpoint), PmtuLimit { key, limit });
+    }
+
+    fn apply_udp_error(
+        &mut self,
+        socket: usize,
+        error: native::MeshUdpError,
+        failed: Option<(PmtuKey, usize)>,
+        now: u64,
+    ) {
+        match error {
+            native::MeshUdpError::LocalMtu { remote, mtu } => {
+                if let Some((key, len)) = failed
+                    && key.endpoint.socket == socket
+                    && (key.endpoint.address == remote
+                        // Linux can report its synchronous IPv4 route check before filling in
+                        // UDP ports. The failing send's actual tuple supplies the missing port;
+                        // ICMP, in contrast, never gets this exception.
+                        || (remote.port() == 0 && remote.ip().to_canonical().is_ipv4()
+                            && key.endpoint.address.ip() == remote.ip()))
+                {
+                    let limit = if mtu == 0 {
+                        DATA_FRAME_MIN.min(len.saturating_sub(1))
+                    } else {
+                        bee_core::packetizer::udp_payload_limit(mtu, remote.is_ipv6())
+                    };
+                    if limit < len {
+                        self.lower_udp_pmtu(key, limit, now);
+                    }
+                }
+            }
+            native::MeshUdpError::PacketTooBig { remote, mtu, quote } => {
+                let limit = bee_core::packetizer::udp_payload_limit(mtu, remote.is_ipv6());
+                let Some(position) = self.pmtu_sent.iter().rposition(|sent| {
+                    sent.key.endpoint.socket == socket
+                        && sent.key.endpoint.address == remote
+                        && sent.quote == quote
+                        && limit < sent.len
+                        && sent.sent_at <= now
+                        && now - sent.sent_at < PMTU_QUOTE_TTL_MS
+                        && self.udp_pmtu_key(sent.key.peer, sent.key.endpoint, now)
+                            == Some(sent.key)
+                }) else {
+                    return;
+                };
+                let sent = self.pmtu_sent.remove(position).expect("matched datagram");
+                self.lower_udp_pmtu(sent.key, limit, now);
+            }
+            native::MeshUdpError::Other => {}
+        }
+    }
+
+    fn drain_udp_errors(
+        &mut self,
+        socket: usize,
+        now: u64,
+        failed: Option<(PmtuKey, usize)>,
+    ) -> bool {
+        let mut drained = false;
+        for _ in 0..PMTU_ERRORS_PER_POLL {
+            let Ok(Some(error)) = native::mesh_udp_error(&self.sockets[socket]) else {
+                break;
+            };
+            drained = true;
+            self.apply_udp_error(socket, error, failed, now);
+        }
+        drained
+    }
+
     fn check_path_budget(&self, request: &Request, now: u64) -> Result<()> {
         request.validate()?;
         let index = request
@@ -2979,10 +3241,12 @@ impl Node {
         let next = request.hops.get(index + 1).copied();
         // Preserve the Installer's missing-adjacency semantics before considering MTU.
         let links = self.links(now);
-        for peer in &adjacent {
-            if !self.neighbors.contains_key(peer) || !links.contains_key(peer) {
-                return Err(Error::Invalid("NO_NEIGHBOR"));
-            }
+        if [previous, next]
+            .into_iter()
+            .flatten()
+            .any(|peer| !links.contains_key(&peer))
+        {
+            return Err(Error::Invalid("NO_NEIGHBOR"));
         }
         let budget = usize::from(request.frame_budget);
         // Ingress retains the declared receive ceiling. Local outbound observations are not
@@ -3223,8 +3487,9 @@ impl Node {
         self.neighbors
             .get(&route.next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        let endpoint = self.ready_endpoint(route.next, now, ipv6)?;
-        let budget = usize::from(route.frame_budget).min(self.egress_budget(route.next, endpoint)?);
+        let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
+        let budget =
+            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
         if packet.len() + overhead > budget {
             return Err(Error::Invalid("MTU_TOO_SMALL"));
         }
@@ -3515,8 +3780,9 @@ impl Node {
         self.neighbors
             .get(&route.next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        let endpoint = self.ready_endpoint(route.next, now, ipv6)?;
-        let budget = usize::from(route.frame_budget).min(self.egress_budget(route.next, endpoint)?);
+        let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
+        let budget =
+            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
         let session = self
             .sessions
             .get(&(route.peer, route.epoch))
@@ -3970,6 +4236,12 @@ impl Node {
                 let (n, address) = match self.recv_udp_checked(socket_index, &mut buffer) {
                     Ok(v) => v,
                     Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(Error::Io(error))
+                        if self.drain_udp_errors(socket_index, now, None)
+                            || error.raw_os_error() == Some(libc::EMSGSIZE) =>
+                    {
+                        continue;
+                    }
                     Err(error) => {
                         // Both carriers refuse one datagram the same way, so neither can end
                         // the daemon loop: an unfillable bucket is a drop, not a shutdown.
@@ -4407,7 +4679,13 @@ impl Node {
                         {
                             return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
                         }
-                        Some(self.ready_endpoint(next, now, None)?)
+                        let len = data_len
+                            + if matches!(mode, IngressMode::HopAuth { .. }) {
+                                bee_wire::HOP_TAG_LEN
+                            } else {
+                                0
+                            };
+                        Some(self.ready_forward_endpoint(next, now, len)?)
                     }
                     Action::Deliver {
                         peer: source,
@@ -4457,9 +4735,14 @@ impl Node {
                     } => {
                         let target = target.expect("checked forward endpoint");
                         match outbound {
-                            IngressMode::TrustedLab => {
-                                self.transmit_data(next, target, &bytes[..data_len], now, path)?
-                            }
+                            IngressMode::TrustedLab => self.transmit_data(
+                                next,
+                                target,
+                                &bytes[..data_len],
+                                now,
+                                path,
+                                outbound,
+                            )?,
                             IngressMode::HopAuth { epoch } => {
                                 let key = self
                                     .hop_keys
@@ -6286,7 +6569,7 @@ impl Node {
             .expect("checked")
             .cookie_retries += 1;
         // Retry is not authentication: it only enables the expected signed Noise msg2.
-        // Do not revive an old live link or Hop epoch on an unauthenticated MCK1.
+        // Do not revive an old live link or Hop epoch on an unauthenticated COOK.
         Ok(())
     }
 

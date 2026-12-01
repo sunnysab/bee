@@ -407,6 +407,164 @@ pub(crate) fn recv_udp(
     Ok((n, remote))
 }
 
+/// Enable error attribution on the actual unconnected Mesh socket. PROBE keeps DF set but
+/// leaves acceptance of ICMP PMTU changes to Mesh instead of the kernel route cache.
+pub(crate) fn configure_mesh_pmtu(socket: &UdpSocket) -> io::Result<()> {
+    let ipv6 = socket.local_addr()?.is_ipv6();
+    // IPv6 sockets can also use the kernel's IPv4 route for IPv4-mapped peers.
+    let mut options = [(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_RECVERR)]
+        .into_iter()
+        .chain(ipv6.then_some((
+            libc::IPPROTO_IPV6,
+            libc::IPV6_MTU_DISCOVER,
+            libc::IPV6_RECVERR,
+        )))
+        .flat_map(|(level, discover, errors)| {
+            [
+                (level, discover, libc::IP_PMTUDISC_PROBE),
+                (level, errors, 1),
+            ]
+        });
+    options.try_for_each(|(level, option, value)| {
+        // SAFETY: the owned descriptor is live and value is one c_int of the exact option size.
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                std::ptr::from_ref(&value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+// The cleartext DATA header is not proof: require another 128 bits from the AEAD ciphertext/tag.
+pub(crate) const PMTU_QUOTE_LEN: usize = bee_wire::HEADER_LEN + 16;
+
+pub(crate) enum MeshUdpError {
+    LocalMtu {
+        remote: SocketAddr,
+        mtu: usize,
+    },
+    PacketTooBig {
+        remote: SocketAddr,
+        mtu: usize,
+        quote: [u8; PMTU_QUOTE_LEN],
+    },
+    Other,
+}
+
+/// Dequeue one kernel error. ICMP quotations that do not extend past the public header cannot
+/// affect Mesh; the Node checks the remaining quotation against its recent authenticated sends.
+pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpError>> {
+    let mut quote = [0u8; PMTU_QUOTE_LEN];
+    let mut iov = libc::iovec {
+        iov_base: quote.as_mut_ptr().cast(),
+        iov_len: quote.len(),
+    };
+    // SAFETY: zero initializes all fields of these C records, including unused padding.
+    let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    // The size_t array provides cmsghdr alignment and room for sock_extended_err + offender.
+    let mut control = [0usize; 96 / size_of::<usize>()];
+    msg.msg_name = std::ptr::from_mut(&mut name).cast();
+    msg.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = size_of_val(&control);
+    // SAFETY: every buffer in msg is live, writable and sized for its input length.
+    let len = unsafe {
+        libc::recvmsg(
+            socket.as_raw_fd(),
+            &mut msg,
+            libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT,
+        )
+    };
+    if len < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Ok(Some(MeshUdpError::Other));
+    }
+    let remote = match (i32::from(name.ss_family), msg.msg_namelen as usize) {
+        (libc::AF_INET, size) if size == size_of::<libc::sockaddr_in>() => {
+            // SAFETY: recvmsg returned an AF_INET address of exactly sockaddr_in size.
+            let addr = unsafe { std::ptr::from_ref(&name).cast::<libc::sockaddr_in>().read() };
+            SocketAddr::new(
+                std::net::Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()).into(),
+                u16::from_be(addr.sin_port),
+            )
+        }
+        (libc::AF_INET6, size) if size == size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: recvmsg returned an AF_INET6 address of exactly sockaddr_in6 size.
+            let addr = unsafe {
+                std::ptr::from_ref(&name)
+                    .cast::<libc::sockaddr_in6>()
+                    .read()
+            };
+            std::net::SocketAddrV6::new(
+                addr.sin6_addr.s6_addr.into(),
+                u16::from_be(addr.sin6_port),
+                0,
+                addr.sin6_scope_id,
+            )
+            .into()
+        }
+        _ => return Ok(Some(MeshUdpError::Other)),
+    };
+    let wire_is_ipv4 = remote.ip().to_canonical().is_ipv4();
+    // SAFETY: msg describes the aligned control buffer populated by recvmsg. The loop checks each
+    // cmsg's reported length and the end of the buffer before accessing the extended error.
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&msg);
+        while let Some(cmsg) = header.as_ref() {
+            let ipv4 = (cmsg.cmsg_level, cmsg.cmsg_type) == (libc::IPPROTO_IP, libc::IP_RECVERR);
+            let ipv6 =
+                (cmsg.cmsg_level, cmsg.cmsg_type) == (libc::IPPROTO_IPV6, libc::IPV6_RECVERR);
+            let needed = libc::CMSG_LEN(size_of::<libc::sock_extended_err>() as u32) as usize;
+            let remaining = control.as_ptr().addr() + msg.msg_controllen - header.addr();
+            if cmsg.cmsg_len > remaining || cmsg.cmsg_len < size_of::<libc::cmsghdr>() {
+                break;
+            }
+            if (ipv4 || ipv6) && cmsg.cmsg_len >= needed {
+                let error = libc::CMSG_DATA(header)
+                    .cast::<libc::sock_extended_err>()
+                    .read_unaligned();
+                if error.ee_errno == libc::EMSGSIZE as u32 {
+                    let mtu = error.ee_info as usize;
+                    if error.ee_origin == libc::SO_EE_ORIGIN_LOCAL && len == 0 {
+                        return Ok(Some(MeshUdpError::LocalMtu { remote, mtu }));
+                    }
+                    let ptb = (wire_is_ipv4
+                        && (error.ee_origin, error.ee_type, error.ee_code)
+                            == (libc::SO_EE_ORIGIN_ICMP, 3, 4))
+                        || (ipv6
+                            && !wire_is_ipv4
+                            && (error.ee_origin, error.ee_type, error.ee_code)
+                                == (libc::SO_EE_ORIGIN_ICMP6, 2, 0));
+                    if ptb && mtu != 0 && len as usize == quote.len() {
+                        return Ok(Some(MeshUdpError::PacketTooBig { remote, mtu, quote }));
+                    }
+                }
+            }
+            header = libc::CMSG_NXTHDR(&msg, header);
+        }
+    }
+    Ok(Some(MeshUdpError::Other))
+}
+
 #[cfg(test)]
 pub(crate) mod socket_test {
     use super::*;
