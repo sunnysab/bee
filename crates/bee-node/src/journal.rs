@@ -9,7 +9,10 @@ use std::{
     path::Path,
 };
 
-const PREFIX: usize = 68;
+const MAGIC: &[u8; 4] = b"SEQJ";
+const SERVICE_SCHEMA: u16 = 1;
+const MEMBER_SCHEMA: u16 = 2;
+const PREFIX: usize = 4 + 2 + 32 + 32;
 const SLOT: usize = 48;
 const LENGTH: usize = PREFIX + 2 * SLOT;
 const MEMBER_SLOT: usize = 49;
@@ -149,10 +152,16 @@ impl Journal {
             return Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"));
         }
         let mut prefix = [0; PREFIX];
-        prefix[..4].copy_from_slice(if member { b"MSQ2" } else { b"MSQ1" });
-        prefix[4..36].copy_from_slice(&network);
-        prefix[36..].copy_from_slice(&owner);
         if created {
+            prefix[..4].copy_from_slice(MAGIC);
+            let schema = if member {
+                MEMBER_SCHEMA
+            } else {
+                SERVICE_SCHEMA
+            };
+            prefix[4..6].copy_from_slice(&schema.to_be_bytes());
+            prefix[6..38].copy_from_slice(&network);
+            prefix[38..].copy_from_slice(&owner);
             file.write_all(&prefix)?;
             if member {
                 file.write_all(&member_slot(&prefix, 1, 1, false))?;
@@ -170,25 +179,29 @@ impl Journal {
             .sync_all()?;
         }
         let length = file.metadata()?.len();
-        if length != LENGTH as u64 && length != MEMBER_LENGTH as u64 {
+        if length < PREFIX as u64 {
             return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
         }
-        let mut bytes = vec![0; length as usize];
         file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut bytes)?;
-        let stored_member = match &bytes[..4] {
-            b"MSQ1" => false,
-            b"MSQ2" => true,
-            _ => return Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT")),
-        };
-        prefix[..4].copy_from_slice(&bytes[..4]);
-        if bytes[..PREFIX] != prefix {
+        file.read_exact(&mut prefix)?;
+        if !prefix.starts_with(MAGIC) {
+            return Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"));
+        }
+        let (stored_member, expected_length, slot_len) =
+            match u16::from_be_bytes([prefix[4], prefix[5]]) {
+                SERVICE_SCHEMA => (false, LENGTH, SLOT),
+                MEMBER_SCHEMA => (true, MEMBER_LENGTH, MEMBER_SLOT),
+                _ => return Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE")),
+            };
+        if length != expected_length as u64 {
+            return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
+        }
+        if prefix[6..38] != network || prefix[38..] != owner {
             return Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"));
         }
-        let slot_len = if stored_member { MEMBER_SLOT } else { SLOT };
-        if bytes.len() != PREFIX + 2 * slot_len {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
-        }
+        let mut slots = [0; 2 * MEMBER_SLOT];
+        let bytes = &mut slots[..2 * slot_len];
+        file.read_exact(bytes)?;
         let read_slot = |bytes: &[u8]| -> Result<(u64, u64, Option<bool>)> {
             if stored_member {
                 let (generation, next, managed) = decode_member(&prefix, bytes)?;
@@ -198,8 +211,8 @@ impl Journal {
                 Ok((generation, next, None))
             }
         };
-        let a = read_slot(&bytes[PREFIX..PREFIX + slot_len])?;
-        let b = read_slot(&bytes[PREFIX + slot_len..])?;
+        let a = read_slot(&bytes[..slot_len])?;
+        let b = read_slot(&bytes[slot_len..])?;
         let (active, newer, older) = if a.0 > b.0 { (0, a, b) } else { (1, b, a) };
         let initial = newer.0 == 1
             && older.0 == 0
@@ -466,7 +479,7 @@ mod tests {
         journal.require_management().unwrap();
         assert_eq!(journal.management_mode(), Some(true));
         let promoted = std::fs::read(&path).unwrap();
-        assert_eq!(&promoted[..4], b"MSQ2");
+        assert_eq!(&promoted[..6], b"SEQJ\0\x02");
         assert_eq!(promoted.len(), MEMBER_LENGTH);
         journal.require_management().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), promoted);
@@ -527,7 +540,7 @@ mod tests {
         assert_eq!(journal.reserve(7).unwrap(), 101..108);
         drop(journal);
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..4], b"MSQ1");
+        assert_eq!(&bytes[..6], b"SEQJ\0\x01");
         assert_eq!(bytes.len(), LENGTH);
     }
 
@@ -599,12 +612,21 @@ mod tests {
             ));
         }
         let mut bytes = original;
-        bytes[..4].copy_from_slice(b"MSQ1");
-        std::fs::write(&path, bytes).unwrap();
+        bytes[4..6].copy_from_slice(&1u16.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
         assert!(matches!(
             Journal::open_member(&path, [1; 32], [2; 32], false),
             Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
         ));
+        for header in [b"SEQJ\0\x03", b"BAD!\0\x02"] {
+            bytes[..6].copy_from_slice(header);
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(matches!(
+                Journal::open_member(&path, [1; 32], [2; 32], false),
+                Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

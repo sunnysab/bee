@@ -124,7 +124,7 @@ mod tests {
             .retry([0x11; 32], source, [1; 16], 1_700_000_000)
             .unwrap();
         let expected =
-            "4d434b310101010101010101010101010101010101010a21fe80f161bc41b6809f0421aa2550f3d0f35f";
+            "434f4f4b0101010101010101010101010101010101010a21fe80f161bc41b6809f0421aa2550f3d0f35f";
         let frame = retry.encode().unwrap();
         for (index, byte) in frame.iter().enumerate() {
             assert_eq!(

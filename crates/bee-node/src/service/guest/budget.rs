@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PREFIX: usize = 68;
+const PREFIX: usize = 4 + 2 + 32 + 32;
 const CAPACITY: usize = 1024;
 const ROW: usize = 49;
 const TOMBSTONES: usize = 4096;
@@ -26,8 +26,9 @@ const TOMBS: usize = ACCOUNTS + CAPACITY * ROW;
 const SLOT: usize = TOMBS + TOMBSTONES * TOMBSTONE + HASH;
 const LENGTH: usize = PREFIX + 2 * SLOT;
 const CHUNK: u64 = 65_536;
-const MAGIC: [u8; 4] = *b"BGB2";
-const V1_MAGIC: [u8; 4] = *b"BGB1";
+const MAGIC: &[u8; 4] = b"BDGT";
+const V1_SCHEMA: u16 = 1;
+const SCHEMA: u16 = 2;
 const MIGRATION_SUFFIX: &str = ".migration";
 
 const DOMAIN: &[u8] = b"mesh-guest-budget-v2\0";
@@ -36,6 +37,7 @@ const V1_SLOT: usize = V1_HEADER + CAPACITY * ROW + HASH;
 const V1_LENGTH: usize = PREFIX + 2 * V1_SLOT;
 type Key = ([u8; 32], u8);
 type Slot = (u64, BTreeMap<Key, Account>, BTreeSet<[u8; 32]>);
+type SlotDecoder = fn(&[u8; PREFIX], &[u8]) -> Result<Slot>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Health {
@@ -91,11 +93,12 @@ fn checksum(domain: &[u8], prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn encode_prefix(magic: [u8; 4], network: [u8; 32], owner: [u8; 32]) -> [u8; PREFIX] {
+fn encode_prefix(schema: u16, network: [u8; 32], owner: [u8; 32]) -> [u8; PREFIX] {
     let mut prefix = [0; PREFIX];
-    prefix[..4].copy_from_slice(&magic);
-    prefix[4..36].copy_from_slice(&network);
-    prefix[36..].copy_from_slice(&owner);
+    prefix[..4].copy_from_slice(MAGIC);
+    prefix[4..6].copy_from_slice(&schema.to_be_bytes());
+    prefix[6..38].copy_from_slice(&network);
+    prefix[38..].copy_from_slice(&owner);
     prefix
 }
 
@@ -229,16 +232,10 @@ fn decode_pair(
     bytes: &[u8],
     slot_len: usize,
     prefix: &[u8; PREFIX],
-    decode: fn(&[u8; PREFIX], &[u8]) -> Result<Slot>,
+    decode: SlotDecoder,
 ) -> Result<(Slot, Slot)> {
-    if bytes[..4] != prefix[..4] {
-        return Err(Error::Invalid("GUEST_BUDGET_FORMAT_INCOMPATIBLE"));
-    }
-    if bytes[..PREFIX] != *prefix {
-        return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
-    }
-    let first = decode(prefix, &bytes[PREFIX..PREFIX + slot_len]);
-    let second = decode(prefix, &bytes[PREFIX + slot_len..]);
+    let first = decode(prefix, &bytes[..slot_len]);
+    let second = decode(prefix, &bytes[slot_len..]);
     match (first, second) {
         (Ok(first), Ok(second)) => Ok((first, second)),
         // A single valid slot may be paired with the torn target of an interrupted
@@ -335,7 +332,7 @@ impl Ledger {
         {
             return Err(Error::Invalid("UNSAFE_GUEST_BUDGET"));
         }
-        let prefix = encode_prefix(MAGIC, network, owner);
+        let prefix = encode_prefix(SCHEMA, network, owner);
         file.try_lock()
             .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
         // Another opener may have held the old inode across the v1 rename. A lock on
@@ -364,22 +361,30 @@ impl Ledger {
             File::open(Self::parent(path))?.sync_all()?;
         }
         let length = ledger.file.metadata()?.len();
-        if length != V1_LENGTH as u64 && length != LENGTH as u64 {
+        if length < PREFIX as u64 {
             return Err(Error::Invalid("GUEST_BUDGET_CORRUPT"));
         }
-        let mut bytes = vec![0; length as usize];
+        let mut stored = [0; PREFIX];
         ledger.file.seek(SeekFrom::Start(0))?;
-        ledger.file.read_exact(&mut bytes)?;
-        let (first, second) = if length == V1_LENGTH as u64 {
-            decode_pair(
-                &bytes,
-                V1_SLOT,
-                &encode_prefix(V1_MAGIC, network, owner),
-                decode_v1,
-            )?
-        } else {
-            decode_pair(&bytes, SLOT, &prefix, decode)?
+        ledger.file.read_exact(&mut stored)?;
+        if !stored.starts_with(MAGIC) {
+            return Err(Error::Invalid("GUEST_BUDGET_FORMAT_INCOMPATIBLE"));
+        }
+        let schema = u16::from_be_bytes([stored[4], stored[5]]);
+        let (expected_length, slot_len, decode_slot): (_, _, SlotDecoder) = match schema {
+            V1_SCHEMA => (V1_LENGTH, V1_SLOT, decode_v1),
+            SCHEMA => (LENGTH, SLOT, decode),
+            _ => return Err(Error::Invalid("GUEST_BUDGET_FORMAT_INCOMPATIBLE")),
         };
+        if length != expected_length as u64 {
+            return Err(Error::Invalid("GUEST_BUDGET_CORRUPT"));
+        }
+        if stored[6..] != prefix[6..] {
+            return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
+        }
+        let mut slots = vec![0; 2 * slot_len];
+        ledger.file.read_exact(&mut slots)?;
+        let (first, second) = decode_pair(&slots, slot_len, &stored, decode_slot)?;
         let active = usize::from(first.0 <= second.0);
         let (newer, older) = if active == 0 {
             (&first, &second)
@@ -387,7 +392,7 @@ impl Ledger {
             (&second, &first)
         };
         validate_succession(older.0, &older.1, &older.2, newer.0, &newer.1, &newer.2)?;
-        if length == V1_LENGTH as u64 {
+        if schema == V1_SCHEMA {
             ledger.file = Self::rewrite(path, &prefix, &first, &second)?;
         } else {
             ledger
@@ -576,6 +581,64 @@ impl Ledger {
         Ok(())
     }
 
+    /// Preserve bytes reserved by pre-renewal builds that used a signed Grant ID directly.
+    /// Transfer only upward and persist both the successor account and migration markers.
+    pub(crate) fn bind_lineage(&mut self, lineage: [u8; 32], versions: &[[u8; 32]]) -> Result<()> {
+        self.ensure_healthy()?;
+        if self.retired.contains(&lineage) {
+            return Err(Error::Invalid("GUEST_BUDGET_RETIRED"));
+        }
+        let marker = |old: &[u8; 32]| {
+            let mut hash = Sha256::new();
+            hash.update(b"mesh-guest-budget-lineage-transfer-v1\0");
+            hash.update(lineage);
+            hash.update(old);
+            let tag: [u8; 32] = hash.finalize().into();
+            tag
+        };
+        let mut transfer = false;
+        for old in versions {
+            if self.retired.contains(old) && !self.retired.contains(&marker(old)) {
+                // An earlier build discarded spend for this signed version. Do not guess
+                // that it had no usage or let reissue turn that lost account into credit.
+                return Err(Error::Invalid("GUEST_BUDGET_RETIRED"));
+            }
+            transfer |= self.accounts.range((*old, 0)..=(*old, 3)).next().is_some();
+        }
+        if !transfer {
+            return Ok(());
+        }
+        let mut accounts = self.accounts.clone();
+        let mut retired = self.retired.clone();
+        for &old in versions {
+            let mut moved = false;
+            for index in 0..4 {
+                let Some(old_account) = accounts.remove(&(old, index)) else {
+                    continue;
+                };
+                let account = accounts.entry((lineage, index)).or_insert(Account {
+                    limit: old_account.limit,
+                    reserved: 0,
+                    credit: 0,
+                });
+                if account.limit != old_account.limit {
+                    return Err(Error::Invalid("GUEST_BUDGET_LIMIT_MISMATCH"));
+                }
+                account.reserved = account
+                    .reserved
+                    .saturating_add(old_account.reserved)
+                    .min(account.limit);
+                account.credit = 0;
+                moved = true;
+            }
+            if moved {
+                retired.insert(old);
+                retired.insert(marker(&old));
+            }
+        }
+        self.replace_accounts(accounts, retired)
+    }
+
     /// The caller supplies retirement facts from its committed service view only.
     /// Persist the tombstones and account removals as a single slot transaction.
     pub(crate) fn reclaim(&mut self, grants: &BTreeSet<[u8; 32]>) -> Result<()> {
@@ -593,6 +656,14 @@ impl Ledger {
         if retired == self.retired {
             return Ok(());
         }
+        self.replace_accounts(accounts, retired)
+    }
+
+    fn replace_accounts(
+        &mut self,
+        accounts: BTreeMap<Key, Account>,
+        retired: BTreeSet<[u8; 32]>,
+    ) -> Result<()> {
         if retired.len() > TOMBSTONES {
             return Err(Error::Invalid("GUEST_BUDGET_TOMBSTONES_FULL"));
         }
@@ -649,6 +720,29 @@ mod tests {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
     }
+
+    #[test]
+    fn guest_renewal_carries_legacy_spend_across_restart() {
+        let temp = Temp::new();
+        let lineage = [10; 32];
+        let successor = [11; 32];
+        let limit = CHUNK + 20;
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, limit, 500).unwrap();
+        ledger.bind_lineage(lineage, &[GRANT, successor]).unwrap();
+        drop(ledger);
+        let mut ledger = temp.open(false).unwrap();
+        ledger.bind_lineage(lineage, &[GRANT, successor]).unwrap();
+        assert!(matches!(
+            ledger.charge(lineage, 0, limit, 21),
+            Err(Error::Invalid("GUEST_BUDGET_EXHAUSTED"))
+        ));
+        ledger.charge(lineage, 0, limit, 20).unwrap();
+        assert!(matches!(
+            ledger.charge(lineage, 0, limit, 1),
+            Err(Error::Invalid("GUEST_BUDGET_EXHAUSTED"))
+        ));
+    }
     fn reseal(bytes: &mut [u8], slot: usize) {
         let prefix = bytes[..PREFIX].try_into().unwrap();
         let start = PREFIX + slot * SLOT;
@@ -682,7 +776,7 @@ mod tests {
         second_generation: u64,
         second_accounts: &BTreeMap<Key, Account>,
     ) -> Vec<u8> {
-        let prefix = encode_prefix(V1_MAGIC, NET, OWNER);
+        let prefix = encode_prefix(V1_SCHEMA, NET, OWNER);
         let mut bytes = prefix.to_vec();
         bytes.extend(v1_slot(&prefix, first_generation, first_accounts));
         bytes.extend(v1_slot(&prefix, second_generation, second_accounts));
@@ -691,7 +785,7 @@ mod tests {
 
     #[test]
     fn reservations_credit_and_crash_burn() {
-        assert_eq!(LENGTH, 362_652);
+        assert_eq!(LENGTH, 362_654);
         let temp = Temp::new();
         let mut ledger = temp.open(true).unwrap();
         ledger.charge(GRANT, 0, 2 * CHUNK, 1280).unwrap();
@@ -868,6 +962,17 @@ mod tests {
             temp.open(false),
             Err(Error::Invalid("GUEST_BUDGET_CORRUPT"))
         ));
+        oversized.truncate(LENGTH);
+        for (header, error) in [
+            (b"BDGT\0\x01", "GUEST_BUDGET_CORRUPT"),
+            (b"BDGT\0\x03", "GUEST_BUDGET_FORMAT_INCOMPATIBLE"),
+            (b"BAD!\0\x02", "GUEST_BUDGET_FORMAT_INCOMPATIBLE"),
+        ] {
+            oversized[..6].copy_from_slice(header);
+            temp.replace(&oversized);
+            assert!(matches!(temp.open(false), Err(Error::Invalid(code)) if code == error));
+            assert_eq!(std::fs::read(temp.path()).unwrap(), oversized);
+        }
     }
 
     #[test]
@@ -1014,7 +1119,8 @@ mod tests {
         assert!(ledger.retired.is_empty());
         assert_eq!(std::fs::metadata(temp.path()).unwrap().len(), LENGTH as u64);
         assert!(!temp.0.join(format!("budget{MIGRATION_SUFFIX}")).exists());
-        assert!(std::fs::read(temp.path()).unwrap().starts_with(b"BGB2"));
+        let upgraded = std::fs::read(temp.path()).unwrap();
+        assert_eq!(&upgraded[..6], b"BDGT\0\x02");
         ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
         drop(ledger);
         let ledger = temp.open(false).unwrap();

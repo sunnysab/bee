@@ -53,8 +53,11 @@ fn read(path: &Path) -> Result<Option<Binding>> {
     Read::by_ref(&mut file)
         .take(MAX as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() < 40 || bytes.len() > MAX || &bytes[..4] != b"BMB2" {
+    if bytes.len() < 40 || bytes.len() > MAX {
         return Err(bad());
+    }
+    if !bytes.starts_with(b"BIND") {
+        return Err(Error::Invalid("MANAGEMENT_BINDING_FORMAT_INCOMPATIBLE"));
     }
     let length = u32::from_be_bytes(bytes[4..8].try_into().expect("checked length")) as usize;
     if length != bytes.len() - 40 || hash(&bytes[..bytes.len() - 32]) != bytes[bytes.len() - 32..] {
@@ -141,7 +144,7 @@ pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: Node
     if json.len() > MAX - 40 {
         return Err(bad());
     }
-    let mut bytes = b"BMB2".to_vec();
+    let mut bytes = b"BIND".to_vec();
     bytes.extend((json.len() as u32).to_be_bytes());
     bytes.extend(json);
     bytes.extend(hash(&bytes));

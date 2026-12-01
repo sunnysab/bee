@@ -19,7 +19,7 @@ use crate::{Error, NetworkId, NodeId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::BTreeMap;
 
-const MAGIC: [u8; 4] = *b"BTR1";
+const MAGIC: [u8; 4] = *b"TOPO";
 const DOMAIN: &[u8] = b"mesh-topology-v1\0";
 const KIND_NODE: u8 = 1;
 const KIND_LINK: u8 = 2;

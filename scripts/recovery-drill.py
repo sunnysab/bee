@@ -165,7 +165,7 @@ def validate_entries(entries, expected=None, allow_missing_ipam=False):
                 'MANIFEST_UNSAFE_FILE')
         require(row['size'] > 0 and re.fullmatch('[0-9a-f]{64}', row['sha256']),
                 'MANIFEST_INVALID_ENTRY')
-    for name, size in (('state/member.sequence', 166), ('state/service/service.sequence', 164)):
+    for name, size in (('state/member.sequence', 168), ('state/service/service.sequence', 166)):
         require(entries[name]['size'] == size, 'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     if expected is not None:
         require(entries == expected, 'MANIFEST_CONTENT_MISMATCH')
@@ -269,13 +269,13 @@ def verdict(ready, head, external_head):
 def selfcheck():
     # Pure synthetic metadata: no processes, namespaces, sockets or filesystem writes.
     good = {name: {'kind': 'regular', 'uid': os.geteuid(), 'mode': 0o600,
-                   'nlink': 1, 'size': 164, 'sha256': 'a' * 64} for name in REQUIRED_FILES}
-    good['state/member.sequence']['size'] = 166
+                   'nlink': 1, 'size': 166, 'sha256': 'a' * 64} for name in REQUIRED_FILES}
+    good['state/member.sequence']['size'] = 168
     validate_entries(good, good)
     tests = ['exact_set_and_hash']
     for name, key, size in (
-        ('member_legacy_size', 'state/member.sequence', 164),
-        ('service_member_size', 'state/service/service.sequence', 166),
+        ('member_legacy_size', 'state/member.sequence', 166),
+        ('service_member_size', 'state/service/service.sequence', 168),
     ):
         rows = {key: dict(value) for key, value in good.items()}
         rows[key]['size'] = size

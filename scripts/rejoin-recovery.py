@@ -204,8 +204,8 @@ def validate_entries(rows, expected=None, missing=False):
                 'MANIFEST_UNSAFE_FILE')
         require(type(row['size']) is int and 0 < row['size'] <= 32 * 1024 * 1024
                 and hex_hash(row['sha256']), 'MANIFEST_INVALID_ENTRY')
-    require(rows['member.sequence']['size'] == 166
-            and rows['service/service.sequence']['size'] == 164,
+    require(rows['member.sequence']['size'] == 168
+            and rows['service/service.sequence']['size'] == 166,
             'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     if expected is not None:
         require(rows == expected, 'MANIFEST_CONTENT_MISMATCH')
@@ -945,14 +945,14 @@ def selfcheck():
         tests.append(name + '_rejected')
 
     rows = {name: {'kind': 'regular', 'uid': os.geteuid(), 'mode': 0o600,
-                   'nlink': 1, 'size': 164, 'sha256': 'a' * 64} for name in FILES}
-    rows['member.sequence']['size'] = 166
+                   'nlink': 1, 'size': 166, 'sha256': 'a' * 64} for name in FILES}
+    rows['member.sequence']['size'] = 168
     validate_entries(rows, rows)
     tests.append('exact_nine_files')
     rejected('unknown_case', lambda: validate_injection('fresh_s1', rows, rows, rows),
              'UNKNOWN_CASE')
     for name, key, value, code in (
-        ('member_legacy_size', 'size', 164, 'MANIFEST_SEQUENCE_SIZE_MISMATCH'),
+        ('member_legacy_size', 'size', 166, 'MANIFEST_SEQUENCE_SIZE_MISMATCH'),
         ('symlink', 'kind', 'symlink', 'MANIFEST_UNSAFE_FILE'),
         ('owner', 'uid', os.geteuid() + 1, 'MANIFEST_UNSAFE_FILE'),
         ('mode', 'mode', 0o644, 'MANIFEST_UNSAFE_FILE'),
@@ -963,7 +963,7 @@ def selfcheck():
         bad['member.sequence'][key] = value
         rejected(name, lambda: validate_entries(bad), code)
     bad = {name: dict(row) for name, row in rows.items()}
-    bad['service/service.sequence']['size'] = 166
+    bad['service/service.sequence']['size'] = 168
     rejected('service_member_size', lambda: validate_entries(bad),
              'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     rejected('missing', lambda: validate_entries({k: v for k, v in rows.items()

@@ -1,5 +1,5 @@
 //! Bounded durable IPAM pool image (`management.ipam`): two fixed 1 MiB slots, one complete
-//! `BPF1` image each, committed as an older-slot transaction.
+//! `IPAF` image each, committed as an older-slot transaction.
 //!
 //! This layer only guarantees byte integrity, file context binding and durability. It
 //! does not decode IPAM types: the caller decodes both slot images, verifies them against
@@ -47,7 +47,7 @@ pub(crate) struct Store {
 
 fn encode_prefix(context: &Context) -> [u8; PREFIX] {
     let mut prefix = [0; PREFIX];
-    prefix[..4].copy_from_slice(b"BPF1");
+    prefix[..4].copy_from_slice(b"IPAF");
     prefix[4..36].copy_from_slice(&context.network);
     prefix[36..68].copy_from_slice(&context.owner);
     prefix[68..100].copy_from_slice(&context.root);
@@ -198,6 +198,9 @@ impl Store {
         let mut stored = [0; PREFIX];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut stored)?;
+        if stored[..4] != prefix[..4] {
+            return Err(Error::Invalid("IPAM_FORMAT_INCOMPATIBLE"));
+        }
         if stored != prefix {
             return Err(Error::Invalid("IPAM_CONTEXT"));
         }

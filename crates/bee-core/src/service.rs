@@ -1,4 +1,4 @@
-//! Signed service objects (`BSO1`): the byte and signature seam only.
+//! Signed service objects (`SERV`): the byte and signature seam only.
 //!
 //! `decode` and `verify_signature` check bytes and the Ed25519 signature. They do not
 //! check FullMember eligibility, Proof of Possession, Guest grants, ACL/Policy
@@ -392,7 +392,7 @@ mod tests {
         let bytes = record.encode().unwrap();
         // Fixed layout: 111-byte prefix + 4-byte body + 64-byte signature.
         assert_eq!(bytes.len(), 179);
-        assert_eq!(&bytes[..4], b"BSO1");
+        assert_eq!(&bytes[..4], b"SERV");
         assert_eq!(bytes[4], Kind::ServiceDefinition as u8);
         assert_eq!(&bytes[5..37], &NET);
         assert_eq!(&bytes[37..69], &issuer().public());

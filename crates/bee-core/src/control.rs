@@ -208,7 +208,7 @@ fn encode_body(
         return Err(Error::Invalid("CONTROL_TOO_LARGE"));
     }
     let body_len = BODY_MIN + p.len();
-    let mut out = b"MCTL".to_vec();
+    let mut out = b"CTRL".to_vec();
     out.extend([1, code, 8]);
     out.extend((body_len as u16).to_be_bytes());
     out.extend(id);
@@ -404,7 +404,7 @@ mod tests {
             generation: 7,
         };
         let frame = encode(&a, t.network, [2; 32], &p, 100, [4; 16], 1).unwrap();
-        assert_eq!(&frame[..9], &[b'M', b'C', b'T', b'L', 1, 8, 8, 0, 208]);
+        assert_eq!(&frame[..9], b"CTRL\x01\x08\x08\0\xd0");
         assert_eq!(
             &frame[25 + 122..25 + 142],
             &[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 7]
@@ -668,7 +668,7 @@ mod envelope_vectors {
 
     #[test]
     fn published_ack_signature_uses_exact_received_bytes() {
-        let hex = "4d43544c010f0800cd000102030405060708090a0b0c0d0e0f111111111111111111111111111111111111111111111111111111111111111103a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b822222222222222222222222222222222222222222222222222222222222222220000000000000001000000006553f100000000006553f22c0013aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000daabe166e67c3835ff67d648ed6692c03b5289a06fc7cbd678615b8742c746dc8b4321339f4fdfe6e64c18b6d22f7bb71dd4ec2b9a08fd186930f84a5c8c0109";
+        let hex = "4354524c010f0800cd000102030405060708090a0b0c0d0e0f111111111111111111111111111111111111111111111111111111111111111103a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b822222222222222222222222222222222222222222222222222222222222222220000000000000001000000006553f100000000006553f22c0013aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000daabe166e67c3835ff67d648ed6692c03b5289a06fc7cbd678615b8742c746dc8b4321339f4fdfe6e64c18b6d22f7bb71dd4ec2b9a08fd186930f84a5c8c0109";
         let bytes: Vec<u8> = (0..hex.len())
             .step_by(2)
             .map(|n| u8::from_str_radix(&hex[n..n + 2], 16).unwrap())

@@ -59,7 +59,7 @@ impl Identity {
     /// Writes secret material only to a caller-owned protected sink; never log this stream.
     pub fn write_private(&self, writer: &mut impl Write) -> Result<()> {
         let mut bytes = Zeroizing::new([0u8; 132]);
-        bytes[..4].copy_from_slice(b"MKI1");
+        bytes[..4].copy_from_slice(b"KEYS");
         let seed = Zeroizing::new(self.signing.to_bytes());
         bytes[4..36].copy_from_slice(&seed[..]);
         bytes[36..68].copy_from_slice(&self.private);
@@ -79,10 +79,13 @@ impl Identity {
         if reader.read(&mut extra)? != 0 {
             return Err(Error::Invalid("BAD_IDENTITY_LENGTH"));
         }
+        if &bytes[..4] != b"KEYS" {
+            return Err(Error::Invalid("BAD_IDENTITY_MAGIC"));
+        }
         let mut hash = Sha256::new();
         hash.update(b"mesh-private-identity-v1\0");
         hash.update(&bytes[..100]);
-        if &bytes[..4] != b"MKI1" || hash.finalize()[..] != bytes[100..] {
+        if hash.finalize()[..] != bytes[100..] {
             return Err(Error::Invalid("CORRUPT_IDENTITY"));
         }
         use snow::resolvers::{CryptoResolver, DefaultResolver};

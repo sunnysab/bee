@@ -14,7 +14,7 @@ pub const MAX_MEMBERS: usize = 256;
 pub const MAX_MEMBER_SLOTS: usize = 2 * MAX_MEMBERS;
 /// Bytes covered by the signature: magic..flags, signature excluded.
 const PREFIX_LEN: usize = 125;
-const MAGIC: &[u8; 4] = b"MTK1";
+const MAGIC: &[u8; 4] = b"TCKT";
 const DOMAIN: &[u8] = b"mesh-membership-v1\0";
 const MAX_AUTHORITIES: usize = 4;
 const TICKET_TTL_MAX: u64 = 3600;
@@ -671,7 +671,7 @@ mod tests {
         let ticket = Ticket::sign(claims([9; 32], 7), &root).unwrap();
         let bytes = ticket.encode().unwrap();
         assert_eq!(bytes.len(), TICKET_LEN);
-        assert_eq!(&bytes[..4], b"MTK1");
+        assert_eq!(&bytes[..4], b"TCKT");
         assert_eq!(&bytes[4..36], &NET);
         assert_eq!(&bytes[36..68], &root.public());
         assert_eq!(&bytes[68..100], &[9u8; 32]);

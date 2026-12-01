@@ -33,7 +33,7 @@ impl Header {
     pub fn encode(&self) -> Result<[u8; HEADER_LEN], WireError> {
         self.validate()?;
         let mut bytes = [0; HEADER_LEN];
-        bytes[..4].copy_from_slice(b"MCTL");
+        bytes[..4].copy_from_slice(b"CTRL");
         bytes[4..7].copy_from_slice(&[1, self.message_type, self.hop_limit]);
         bytes[7..9].copy_from_slice(&self.body_len.to_be_bytes());
         bytes[9..].copy_from_slice(&self.message_id);
@@ -63,7 +63,7 @@ impl<'a> SignedFrame<'a> {
         if frame.len() > limit.min(STREAM_MAX) {
             return Err(WireError::TooLong);
         }
-        if !frame.starts_with(b"MCTL") || frame[4] != 1 {
+        if !frame.starts_with(b"CTRL") || frame[4] != 1 {
             return Err(WireError::Type);
         }
         let header = Header {
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(
             header.encode().unwrap(),
             [
-                0x4d, 0x43, 0x54, 0x4c, 1, 6, 8, 0, 0xca, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                0x43, 0x54, 0x52, 0x4c, 1, 6, 8, 0, 0xca, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
                 13, 14, 15
             ]
         );

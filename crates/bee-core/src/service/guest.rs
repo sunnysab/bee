@@ -23,6 +23,19 @@ const MAX_GRANTS: usize = 256;
 const MAX_REVOKES: usize = 1024;
 const MAX_CONSENTS: usize = 1024;
 pub type Id = [u8; 32];
+
+/// Member Authority revision first, then the issuer's durable service sequence.
+pub fn credential_version(record: &Record) -> [u64; 2] {
+    [record.claims.issuer_revision, record.claims.sequence]
+}
+
+/// A version can be replaced by another signed Grant; an identity revocation cannot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialRevocation {
+    Grant,
+    Guest,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub record: Record,
@@ -95,6 +108,27 @@ impl State {
     pub fn snapshot(&self) -> Vec<Snapshot> {
         self.facts.values().map(|e| e.fact.clone()).collect()
     }
+    /// Managed ledgers keep the same account across expiry, Grant revocation and reissue.
+    /// Only a GuestID revocation makes all versions in its billing lineage permanently unusable.
+    pub fn retired_budget_accounts(&self) -> Result<BTreeSet<Id>> {
+        if self.management.is_none() {
+            return Ok(self.retired_grants());
+        }
+        let mut retired = BTreeSet::new();
+        for entry in self
+            .facts
+            .values()
+            .filter(|entry| entry.fact.record.claims.kind == Kind::GuestGrant)
+        {
+            let record = &entry.fact.record;
+            let grant = Grant::decode_body(&record.body, self.network)?;
+            if self.revoked(2, grant.guest_id) {
+                retired.insert(grant.lineage(self.network, &record.origin));
+            }
+        }
+        Ok(retired)
+    }
+
     /// Grants whose persisted expiry or revoke rows are irreversible. Admission denials that
     /// depend on current policy, membership or Consent are deliberately not retirement proofs.
     pub fn retired_grants(&self) -> BTreeSet<Id> {
@@ -184,6 +218,98 @@ impl State {
     pub fn grant_record(&self, id: Id) -> Result<(&Record, Grant)> {
         let (entry, grant) = self.grant(id)?;
         Ok((&entry.fact.record, grant))
+    }
+
+    /// Verifies lookup scope before finding the most recent compatible credential or tombstone.
+    pub fn credential_head(
+        &self,
+        id: Id,
+        index: usize,
+        public: [u8; 32],
+        member: Id,
+    ) -> Result<(Id, Option<CredentialRevocation>)> {
+        if self.unavailable {
+            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+        }
+        let (anchor, grant) = self
+            .grant(id)
+            .map_err(|_| Error::Invalid("GUEST_CREDENTIAL_SCOPE"))?;
+        if grant.guest_public != public
+            || grant
+                .capabilities
+                .get(index)
+                .is_none_or(|cap| cap.member != member)
+        {
+            return Err(Error::Invalid("GUEST_CREDENTIAL_SCOPE"));
+        }
+        self.lineage_head(id, &anchor.fact.record, &grant)
+    }
+
+    fn lineage_head(
+        &self,
+        id: Id,
+        anchor: &Record,
+        grant: &Grant,
+    ) -> Result<(Id, Option<CredentialRevocation>)> {
+        let key = grant.lineage(self.network, &anchor.origin);
+        let mut found = (id, credential_version(anchor));
+        let mut conflict = false;
+        for result in self.lineage_records(key, &grant.guest_public) {
+            let (other, record) = result?;
+            let version = credential_version(record);
+            if version > found.1 {
+                found = (other, version);
+                conflict = false;
+            } else if version == found.1 && other != found.0 {
+                conflict = true;
+            }
+        }
+        let guest_revoked = self.revoked(2, grant.guest_id);
+        if conflict && !guest_revoked {
+            return Err(Error::Invalid("GUEST_GRANT_CONFLICT"));
+        }
+        let revoked = if guest_revoked {
+            Some(CredentialRevocation::Guest)
+        } else if self.revoked(1, found.0) {
+            Some(CredentialRevocation::Grant)
+        } else {
+            None
+        };
+        Ok((found.0, revoked))
+    }
+
+    /// Gives the stable billing ID and legacy Grant IDs for a managed lineage.
+    pub fn billing_scope(&self, id: Id) -> Result<(Id, Vec<Id>)> {
+        let (entry, grant) = self.grant(id)?;
+        if self.management.is_none() {
+            return Ok((id, Vec::new()));
+        }
+        let key = grant.lineage(self.network, &entry.fact.record.origin);
+        let versions = self
+            .lineage_records(key, &grant.guest_public)
+            .map(|record| record.map(|(id, _)| id))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((key, versions))
+    }
+
+    fn lineage_records<'a>(
+        &'a self,
+        key: Id,
+        guest: &'a [u8; 32],
+    ) -> impl Iterator<Item = Result<(Id, &'a Record)>> + 'a {
+        self.facts.iter().filter_map(move |(&id, entry)| {
+            let record = &entry.fact.record;
+            if record.claims.kind != Kind::GuestGrant || !record.body.starts_with(guest) {
+                return None;
+            }
+            match Grant::decode_body(&record.body, self.network) {
+                Ok(grant) if grant.lineage(self.network, &record.origin) == key => {
+                    Some(Ok((id, record)))
+                }
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
     }
     pub(super) fn channel_consent_record(&self, consent: &Consent) -> Result<(Record, u64)> {
         self.facts
@@ -415,19 +541,43 @@ impl State {
         if epoch != Decision::Allow(g.guest_epoch) {
             return Err(Error::Invalid("GUEST_EPOCH_NOT_CURRENT"));
         }
+        let lineage = self
+            .management
+            .as_ref()
+            .map(|_| g.lineage(self.network, &e.fact.record.origin));
         let mut live = 0;
         for (other_id, entry) in self
             .facts
             .iter()
             .filter(|(_, e)| e.fact.record.claims.kind == Kind::GuestGrant)
         {
+            if !entry.fact.record.body.starts_with(&g.guest_public) {
+                continue;
+            }
             let other = Grant::decode_body(&entry.fact.record.body, self.network)?;
+            if *other_id != id
+                && lineage.is_some_and(|lineage| {
+                    other.lineage(self.network, &entry.fact.record.origin) == lineage
+                })
+            {
+                if credential_version(&entry.fact.record) >= credential_version(&e.fact.record) {
+                    return Err(Error::Invalid("GUEST_GRANT_SUPERSEDED"));
+                }
+                continue;
+            }
             if other.guest_id == g.guest_id
                 && self
                     .member_base(*other_id, entry, &other, m, clocks)
                     .is_ok()
                 && epoch == Decision::Allow(other.guest_epoch)
             {
+                if lineage.is_some() && *other_id != id {
+                    let (head, revoked) =
+                        self.lineage_head(*other_id, &entry.fact.record, &other)?;
+                    if revoked.is_some() || head != *other_id {
+                        continue;
+                    }
+                }
                 live += 1;
             }
         }

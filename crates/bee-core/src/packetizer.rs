@@ -15,17 +15,22 @@ use std::net::SocketAddr;
 const IPV4_UDP_OVERHEAD: usize = 28;
 const IPV6_UDP_OVERHEAD: usize = 48;
 
-/// UDP payload budget for a verified link MTU, excluding outer UDP/IP overhead.
-///
-/// The underlay address family must be stated by the caller; the inner packet
-/// family is never inferred from it.
-pub fn udp_budget(mtu: usize, ipv6: bool) -> Result<usize> {
+/// Maximum Mesh UDP payload implied by an outer IP MTU, even below the DATA floor.
+pub fn udp_payload_limit(mtu: usize, ipv6: bool) -> usize {
     let overhead = if ipv6 {
         IPV6_UDP_OVERHEAD
     } else {
         IPV4_UDP_OVERHEAD
     };
-    let budget = mtu.saturating_sub(overhead).min(DATA_FRAME_MAX);
+    mtu.saturating_sub(overhead).min(DATA_FRAME_MAX)
+}
+
+/// UDP payload budget for a verified link MTU, excluding outer UDP/IP overhead.
+///
+/// The underlay address family must be stated by the caller; the inner packet
+/// family is never inferred from it.
+pub fn udp_budget(mtu: usize, ipv6: bool) -> Result<usize> {
+    let budget = udp_payload_limit(mtu, ipv6);
     if budget < DATA_FRAME_MIN {
         return Err(Error::Invalid("MTU_TOO_SMALL"));
     }

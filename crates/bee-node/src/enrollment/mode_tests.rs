@@ -111,8 +111,8 @@ fn an_unmanaged_v2_member_restarts_without_a_legacy_declaration() {
     let used = node.next_record_sequence().unwrap();
     drop(node);
     let before = fs::read(fixture.sequence()).unwrap();
-    assert_eq!(&before[..4], b"MSQ2");
-    assert_eq!(before.len(), 166);
+    assert_eq!(&before[..6], b"SEQJ\0\x02");
+    assert_eq!(before.len(), 168);
     let mut restored = fixture.bind(None).unwrap();
     assert_eq!(restored.id(), fixture.owner);
     assert!(restored.management_state().is_none());
@@ -128,7 +128,7 @@ fn an_unmanaged_v2_member_restarts_without_a_legacy_declaration() {
     assert!(restored.next_record_sequence().unwrap() > used);
     drop(restored);
     let after = fs::read(fixture.sequence()).unwrap();
-    assert_eq!(&after[..4], b"MSQ2");
+    assert_eq!(&after[..6], b"SEQJ\0\x02");
     assert_eq!(after.len(), before.len());
     fixture.assert_no_binding();
 }
@@ -188,8 +188,8 @@ fn an_explicit_legacy_unmanaged_restore_keeps_its_format_and_burns_old_ranges() 
     let used = node.next_record_sequence().unwrap();
     drop(node);
     let before = fs::read(fixture.sequence()).unwrap();
-    assert_eq!(&before[..4], b"MSQ1");
-    assert_eq!(before.len(), 164);
+    assert_eq!(&before[..6], b"SEQJ\0\x01");
+    assert_eq!(before.len(), 166);
 
     let mut restored = fixture.bind(Some(LegacyMemberMode::Unmanaged)).unwrap();
     assert_eq!(restored.id(), fixture.owner);
@@ -206,9 +206,9 @@ fn an_explicit_legacy_unmanaged_restore_keeps_its_format_and_burns_old_ranges() 
     assert!(restored.next_record_sequence().unwrap() > used);
     drop(restored);
     let after = fs::read(fixture.sequence()).unwrap();
-    // Successful restore must persist fresh reservations; it must not convert MSQ1 to MSQ2.
+    // Successful restore persists fresh reservations without changing the schema.
     assert_ne!(after, before);
-    assert_eq!(&after[..4], b"MSQ1");
+    assert_eq!(&after[..6], b"SEQJ\0\x01");
     assert_eq!(after.len(), before.len());
     fixture.assert_no_binding();
 }
@@ -373,7 +373,7 @@ fn an_existing_legacy_managed_binding_restores_but_never_overrides_a_conflicting
     // Construct a test-owned legacy fixture with the same already-burned upper bound.
     // This is not a production downgrade/migration path.
     let bytes = fs::read(fixture.sequence()).unwrap();
-    let next = [68 + 8, 68 + 49 + 8]
+    let next = [70 + 8, 70 + 49 + 8]
         .map(|offset| u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap()))
         .into_iter()
         .max()

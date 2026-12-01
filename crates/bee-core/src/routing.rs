@@ -109,13 +109,13 @@ pub struct RouteAdvertisement {
     pub expires_at_ms: u64,
 }
 
-const ADV_MAGIC: &[u8; 4] = b"BRA1";
+const ADV_MAGIC: &[u8; 4] = b"ROUT";
 const ADV_HEADER_BYTES: usize = 58;
 /// Maximum size of one canonical advertisement (IPv6 with a full-length group name).
 pub const MAX_ADV_BYTES: usize = ADV_HEADER_BYTES + 16 + MAX_GROUP_BYTES;
 
 impl RouteAdvertisement {
-    /// Canonical `BRA1` layout: magic, family (4/6), prefix length, flags (exclusive in
+    /// Canonical `ROUT` layout: magic, family (4/6), prefix length, flags (exclusive in
     /// bit 0, masquerade in bit 1), group length, metric (u16), sequence and expiration
     /// (u64 each), advertiser (32 bytes), address (4/16 bytes), then the ASCII group.
     /// Integers use big-endian order. Authentication belongs to the enclosing protocol.

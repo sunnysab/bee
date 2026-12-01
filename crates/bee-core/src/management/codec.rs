@@ -11,8 +11,8 @@ use crate::{Error, NetworkId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-const OP_MAGIC: [u8; 4] = *b"BGO1";
-const COMMIT_MAGIC: [u8; 4] = *b"BGC1";
+const OP_MAGIC: [u8; 4] = *b"OPER";
+const COMMIT_MAGIC: [u8; 4] = *b"CMIT";
 const OP_SIGN_DOMAIN: &[u8] = b"mesh-config-op-v1\0";
 const OP_ID_DOMAIN: &[u8] = b"mesh-config-op-id-v1\0";
 const COMMIT_SIGN_DOMAIN: &[u8] = b"mesh-config-commit-v1\0";

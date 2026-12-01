@@ -477,7 +477,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
     let op = Op::signed(&author, claims(3, NOW, [0; 32], vec![]), policy).unwrap();
     let bytes = op.encode().unwrap();
     assert_eq!(bytes.len(), 223);
-    assert_eq!(&bytes[..4], b"BGO1");
+    assert_eq!(&bytes[..4], b"OPER");
     assert_eq!(&bytes[4..6], &1u16.to_be_bytes());
     assert_eq!(&bytes[6..38], &NET);
     assert_eq!(&bytes[38..46], &EPOCH.to_be_bytes());
@@ -506,7 +506,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
     .unwrap();
     let seal_bytes = commit.encode().unwrap();
     assert_eq!(seal_bytes.len(), 118 + commit.op.encode().unwrap().len());
-    assert_eq!(&seal_bytes[..4], b"BGC1");
+    assert_eq!(&seal_bytes[..4], b"CMIT");
     assert_eq!(Commit::decode(&seal_bytes).unwrap(), commit);
     assert_eq!(
         commit.id().unwrap(),

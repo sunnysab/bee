@@ -3,9 +3,9 @@
 //! A Bench message replaces the whole decrypted payload. The 12-byte DATA
 //! header, TTL/Label/Counter accounting, AEAD tag and any HopTag stay exactly as
 //! for an IP packet, so relays forward and drops behave unchanged. The first
-//! plaintext byte is `0xbe`, which no legal IPv4 (`0x4*`) or IPv6 (`0x6*`)
-//! packet can start with; a Bench payload therefore cannot be confused with
-//! inner traffic and never reaches the TUN device.
+//! plaintext byte is `B` (`0x42`): its IPv4 IHL is below the minimum and
+//! its version is not IPv6. Bench therefore cannot be confused with inner
+//! traffic and never reaches the TUN device.
 //!
 //! These helpers neither authenticate nor authorize. Decode only plaintext that
 //! `Session::decrypt_e2e` returned, and let the daemon own time, traffic,
@@ -28,7 +28,7 @@
 use crate::{DATA_FRAME_MIN, HOP_TAG_LEN, TAG_LEN, WireError};
 use std::collections::BTreeSet;
 
-pub const MAGIC: [u8; 4] = [0xbe, b'N', b'C', b'H'];
+pub const MAGIC: [u8; 4] = *b"BNCH";
 pub const VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 6;
 /// `run | seq` prefix in bytes; the rest of a Chunk is payload.

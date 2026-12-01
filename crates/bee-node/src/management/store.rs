@@ -1,5 +1,5 @@
 //! Bounded durable governance state (`management.state`): two 8 MiB slots, one complete
-//! `BGL1` image each, committed as an inactive-slot transaction.
+//! `GOVL` image each, committed as an inactive-slot transaction.
 //!
 //! The store never authorizes. It persists a state the core already validated and
 //! re-verifies both slots with [`State::decode_store`] on open, so a damaged or torn
@@ -167,7 +167,7 @@ impl Store {
             return Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"));
         }
         let mut prefix = [0; PREFIX];
-        prefix[..4].copy_from_slice(b"BGF1");
+        prefix[..4].copy_from_slice(b"GOVS");
         prefix[4..36].copy_from_slice(&network);
         prefix[36..68].copy_from_slice(&owner);
         prefix[68..100].copy_from_slice(&root);
@@ -192,6 +192,9 @@ impl Store {
         let mut stored = [0; PREFIX];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut stored)?;
+        if stored[..4] != prefix[..4] {
+            return Err(Error::Invalid("MANAGEMENT_STATE_FORMAT_INCOMPATIBLE"));
+        }
         if stored != prefix {
             return Err(Error::Invalid("MANAGEMENT_STATE_CONTEXT"));
         }

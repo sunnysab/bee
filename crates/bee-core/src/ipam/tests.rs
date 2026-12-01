@@ -1457,7 +1457,7 @@ fn image_rejects_unknown_format_and_restores_proof_scoped_floors() {
     assert_eq!(floor_proofs(&state), expected);
 
     let image = state.encode_store().unwrap();
-    assert_eq!(&image[..4], &b"BPI2"[..]);
+    assert_eq!(&image[..4], &b"IPAM"[..]);
     assert_eq!(u16::from_be_bytes([image[4], image[5]]), STORE_SCHEMA);
     for schema in [2, 9] {
         let mut unknown = image.clone();

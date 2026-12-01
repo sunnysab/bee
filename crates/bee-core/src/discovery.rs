@@ -16,7 +16,7 @@ const TTL_MAX: u64 = 30;
 /// At most 128 candidate peers with at most 4 hints each.
 const MAX_PEERS: usize = 128;
 const MAX_HINTS: usize = 4;
-/// At most 3 automatic attempts per tuple in a locally timed round.
+/// Normally at most 3 automatic attempts per tuple in a locally timed round.
 const HINT_ATTEMPTS: u8 = 3;
 const ROUND_MS: u64 = 24_000;
 const BACKOFF_MS: [u64; 5] = [2_000, 4_000, 8_000, 16_000, 30_000];
@@ -168,10 +168,17 @@ struct Peer {
     last_attempt: Option<u64>,
 }
 
+impl Peer {
+    fn backoff(&self) -> u64 {
+        BACKOFF_MS[self.round.min(BACKOFF_MS.len() - 1)]
+    }
+}
+
 /// Best pending dial target during one `next_attempt` scan.
 struct Probe {
     count: u8,
     last_attempt: Option<u64>,
+    alternate: bool,
     priority: u16,
     address: SocketAddr,
     peer: NodeId,
@@ -341,6 +348,20 @@ impl Directory {
         excluded: &BTreeSet<NodeId>,
         validated: &BTreeSet<(NodeId, bool)>,
     ) -> Option<(NodeId, SocketAddr)> {
+        self.next_family_attempt_with_alternate(now, excluded, validated, |_, _, _| false)
+    }
+
+    /// Prefer one alternate local binding after a tuple's first attempt, then prioritize wider
+    /// remote coverage in the next two rounds. A fourth distinct local binding may earn one extra
+    /// tuple attempt without changing peer or global limits. The owner reports only eligible,
+    /// untried pairs via `has_alternate`.
+    pub fn next_family_attempt_with_alternate(
+        &mut self,
+        now: u64,
+        excluded: &BTreeSet<NodeId>,
+        validated: &BTreeSet<(NodeId, bool)>,
+        has_alternate: impl Fn(NodeId, SocketAddr, u8) -> bool,
+    ) -> Option<(NodeId, SocketAddr)> {
         self.check_native().ok()?;
         let now = now.max(self.clock);
         self.clock = now;
@@ -361,12 +382,12 @@ impl Directory {
             if let Some(start) = peer.round_start {
                 let ready = start
                     .saturating_add(ROUND_MS)
-                    .saturating_add(BACKOFF_MS[peer.round]);
+                    .saturating_add(peer.backoff());
                 if now >= ready {
                     peer.history.clear();
                     peer.used = 0;
                     peer.round_start = None;
-                    peer.round = (peer.round + 1).min(BACKOFF_MS.len() - 1);
+                    peer.round = peer.round.saturating_add(1);
                 } else if now >= start.saturating_add(ROUND_MS) {
                     continue;
                 }
@@ -388,7 +409,6 @@ impl Directory {
                     })
                     .map_or(0, |(_, _, count)| *count);
                 if validated.contains(&(*id, hint.address.is_ipv6()))
-                    || count >= HINT_ATTEMPTS
                     || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
                     || self
                         .native
@@ -397,16 +417,32 @@ impl Directory {
                 {
                     continue;
                 }
+                let alternate = match count {
+                    1 if peer.round.is_multiple_of(3) => has_alternate(*id, hint.address, count),
+                    HINT_ATTEMPTS => has_alternate(*id, hint.address, count),
+                    _ => false,
+                };
+                if count >= HINT_ATTEMPTS && !alternate {
+                    continue;
+                }
+                let alternate = count == 1 && alternate;
                 let better = match &best {
                     Some(probe) => {
-                        (peer.last_attempt, count, hint.priority, hint.address, *id)
-                            < (
-                                probe.last_attempt,
-                                probe.count,
-                                probe.priority,
-                                probe.address,
-                                probe.peer,
-                            )
+                        (
+                            peer.last_attempt,
+                            !alternate,
+                            count,
+                            hint.priority,
+                            hint.address,
+                            *id,
+                        ) < (
+                            probe.last_attempt,
+                            !probe.alternate,
+                            probe.count,
+                            probe.priority,
+                            probe.address,
+                            probe.peer,
+                        )
                     }
                     None => true,
                 };
@@ -414,6 +450,7 @@ impl Directory {
                     best = Some(Probe {
                         count,
                         last_attempt: peer.last_attempt,
+                        alternate,
                         priority: hint.priority,
                         address: hint.address,
                         peer: *id,
@@ -485,7 +522,7 @@ impl Directory {
             let retain = peer.round_start.is_some_and(|start| {
                 now < start
                     .saturating_add(ROUND_MS)
-                    .saturating_add(BACKOFF_MS[peer.round])
+                    .saturating_add(peer.backoff())
             });
             if !retain {
                 self.peers.remove(id);
@@ -561,6 +598,89 @@ mod tests {
             sequence,
             expires: 1030,
             hints,
+        }
+    }
+
+    #[test]
+    fn alternate_bindings_require_individual_directory_attempts() {
+        let (members, peer) = join([9; 32]);
+        let target = hint("127.0.0.1:9000", TransportKind::Udp4, 0);
+        let other = hint("[::1]:9000", TransportKind::Udp6, 1);
+        let mut directory = Directory::new();
+        directory
+            .update(
+                update(peer, 1, vec![target.clone(), other.clone()]),
+                &members,
+                1000,
+                0,
+            )
+            .unwrap();
+        let excluded = BTreeSet::new();
+        let mut validated = BTreeSet::new();
+        let has_alternate = |_, address, _| address == target.address;
+        for (now, expected) in [
+            (0, target.address),
+            (2000, target.address),
+            (4000, other.address),
+        ] {
+            assert_eq!(
+                directory.next_family_attempt_with_alternate(
+                    now,
+                    &excluded,
+                    &validated,
+                    has_alternate
+                ),
+                Some((peer, expected))
+            );
+            assert_eq!(
+                directory.next_family_attempt_with_alternate(
+                    now + 1999,
+                    &excluded,
+                    &validated,
+                    has_alternate
+                ),
+                None
+            );
+        }
+        validated.insert((peer, true));
+        assert_eq!(
+            directory.next_family_attempt(6000, &excluded, &validated),
+            Some((peer, target.address))
+        );
+        assert_eq!(
+            directory.next_family_attempt(8000, &excluded, &validated),
+            None
+        );
+        assert_eq!(
+            directory.next_family_attempt_with_alternate(
+                8000,
+                &excluded,
+                &validated,
+                has_alternate
+            ),
+            Some((peer, target.address))
+        );
+        assert_eq!(
+            directory.next_family_attempt_with_alternate(
+                10_000,
+                &excluded,
+                &validated,
+                has_alternate
+            ),
+            None
+        );
+        validated.clear();
+        for (now, expected) in [(26_000, target.address), (28_000, other.address)] {
+            assert_eq!(
+                directory.next_family_attempt_with_alternate(
+                    now,
+                    &excluded,
+                    &validated,
+                    has_alternate
+                ),
+                Some((peer, expected)),
+                "after backoff a different remote is tried before another local binding"
+            );
         }
     }
 

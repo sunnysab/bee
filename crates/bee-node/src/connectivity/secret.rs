@@ -18,11 +18,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// `MDS1 || raw NetworkId || secret || SHA256(record domain || first 68B)`.
+/// `SECR || raw NetworkId || secret || SHA256(record domain || first 68B)`.
 pub const RECORD_BYTES: usize = 100;
 /// Longest window in which a rotated-out key may still be published (ADR C4).
 pub const DISCOVERY_OVERLAP_MS_MAX: u64 = 600_000;
-const MAGIC: [u8; 4] = *b"MDS1";
+const MAGIC: [u8; 4] = *b"SECR";
 const RECORD_DOMAIN: &[u8] = b"mesh-discovery-secret-v1\0";
 const KEY_DOMAIN: &[u8] = b"mesh-mainline-discovery-v1\0";
 const KEY_BYTES: usize = 20;
@@ -198,7 +198,7 @@ pub struct DiscoverySeeds {
     _lock: File,
 }
 
-/// `MST1 || raw NetworkId || host NodeId || count:u8 || count * MTK1 || checksum`.
+/// `SEED || raw NetworkId || host NodeId || count:u8 || count * TCKT || checksum`.
 /// Tickets retain their existing exact 189-byte encoding; no variable-sized fields exist.
 const SEEDS_PREFIX: usize = 69;
 const SEEDS_MAX: usize = 4;
@@ -216,7 +216,7 @@ impl DiscoverySeeds {
     ) -> Result<Self> {
         check_seeds(network, owner, tickets)?;
         let mut bytes = Vec::with_capacity(SEEDS_MAX_BYTES);
-        bytes.extend_from_slice(b"MST1");
+        bytes.extend_from_slice(b"SEED");
         bytes.extend_from_slice(&network);
         bytes.extend_from_slice(&owner);
         bytes.push(tickets.len() as u8);
@@ -264,6 +264,9 @@ impl DiscoverySeeds {
         if bytes.len() < SEEDS_PREFIX + TICKET_LEN + 32 || bytes.len() > SEEDS_MAX_BYTES {
             return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH"));
         }
+        if !bytes.starts_with(b"SEED") {
+            return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_MAGIC"));
+        }
         let count = usize::from(bytes[68]);
         if !(1..=SEEDS_MAX).contains(&count)
             || bytes.len() != SEEDS_PREFIX + count * TICKET_LEN + 32
@@ -271,7 +274,7 @@ impl DiscoverySeeds {
             return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH"));
         }
         let end = bytes.len() - 32;
-        if &bytes[..4] != b"MST1" || seeds_checksum(&bytes[..end])[..] != bytes[end..] {
+        if seeds_checksum(&bytes[..end])[..] != bytes[end..] {
             return Err(Error::Invalid("CORRUPT_DISCOVERY_SEEDS"));
         }
         if bytes[4..36] != network || bytes[36..68] != owner {
@@ -456,7 +459,10 @@ pub(super) fn read_record(
     if reader.read(&mut extra)? != 0 {
         return Err(Error::Invalid("BAD_DISCOVERY_SECRET_LENGTH"));
     }
-    if bytes[..4] != MAGIC || checksum(&bytes[..68])[..] != bytes[68..] {
+    if bytes[..4] != MAGIC {
+        return Err(Error::Invalid("BAD_DISCOVERY_SECRET_MAGIC"));
+    }
+    if checksum(&bytes[..68])[..] != bytes[68..] {
         return Err(Error::Invalid("CORRUPT_DISCOVERY_SECRET"));
     }
     if bytes[4..36] != network[..] {

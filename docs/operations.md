@@ -16,14 +16,16 @@
 
 | 文件 | 作用及上限 |
 | --- | --- |
-| `member.sequence` 及相邻 `.auth` | CONTROL 序号预留与接收授权 floor；MSQ2 成员日志保存不可降级 managed 位，floor 最多 512 项，满时不驱逐 |
+| `member.sequence` 及相邻 `.auth` | CONTROL 序号预留与接收授权 floor；`SEQJ` schema 2 成员日志保存不可降级 managed 位，floor 最多 512 项，满时不驱逐 |
 | `state_dir/service/service.state` 与 `state_dir/service/service.sequence` | 服务事实与签发序号成对；服务事实每槽最多 4096 行，满或持久状态不可用时不接受新事实 |
 | `state_dir/service/guest.budget` | Guest 字节预留账本；重启不返还已预留字节，不能单独重建 |
 | `member.sequence.management-mode` | 不可变管理绑定，记治理公钥、epoch、realm 与原 `state_file` 绝对路径 |
 | `management.state_file` 指向的文件（如 `management.state`）与追加 `.ipam` 的文件 | 治理状态双槽，每槽 8 MiB（镜像最多 8,388,564 字节）；地址状态独立双槽，每槽 1 MiB |
 | `state_dir/management-requests/` 和可配置的审计目录 | 持久请求日志及可选审计；恢复时也要核对绑定、权限与锁，见[管理 API](management-api.md#幂等写入与审计) |
 
-双槽更新不靠恢复旧槽修复。槽损坏、末尾多余字节、generation 关系不符或跨上下文绑定都拒绝；部分写入或目录同步不确定时，保留原文件并独占重开校验，不能通过删除或重算校验恢复。管理绑定不是双槽，存在与否须与 MSQ2 的 managed 位一致。缺绑定、缺成员序号、缺 floor 或缺服务状态对时，分别检查 `MANAGEMENT_BINDING_REQUIRED`、`SEQUENCE_JOURNAL_REQUIRED`、`AUTHORIZATION_STORE_REQUIRED`、`SERVICE_STATE_REQUIRED`，不要补建。受管时先打开管理状态，再创建 Service / Guest / Exposure；SDK 已开服务时不能首次开启管理，持久提升途中失败则应销毁该 Node 并核对磁盘。
+双槽更新不靠恢复旧槽修复。槽损坏、末尾多余字节、generation 关系不符或跨上下文绑定都拒绝；部分写入或目录同步不确定时，保留原文件并独占重开校验，不能通过删除或重算校验恢复。管理绑定不是双槽，存在与否须与 `SEQJ` schema 2 的 managed 位一致。缺绑定、缺成员序号、缺 floor 或缺服务状态对时，分别检查 `MANAGEMENT_BINDING_REQUIRED`、`SEQUENCE_JOURNAL_REQUIRED`、`AUTHORIZATION_STORE_REQUIRED`、`SERVICE_STATE_REQUIRED`，不要补建。受管时先打开管理状态，再创建 Service / Guest / Exposure；SDK 已开服务时不能首次开启管理，持久提升途中失败则应销毁该 Node 并核对磁盘。
+
+旧魔数的持久文件不支持原地迁移。遇到 `*_FORMAT_INCOMPATIBLE` 或 `BAD_*_MAGIC` 时保留原文件；不要改文件头、重算摘要、重建序号日志或清空账本。`BDGT` schema 1 到 schema 2 的迁移仅适用于带新魔数且完整校验通过的双槽文件，不是旧文件的迁移入口。
 
 Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到不可用边界时状态不可清除。存储 generation 耗尽或 `*_CORRUPT`、`*_CONTEXT`、`*_POISONED` 时停止写入、保留字节。降低负载不能消除粘滞的不可用状态。诊断优先走本地 socket；离线仅核对副本大小、权限、哈希和对应上下文，不编辑原件。
 

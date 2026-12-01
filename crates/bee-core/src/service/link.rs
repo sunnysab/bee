@@ -5,7 +5,7 @@
 //! Cookie (including source/transport tuple), source/prefix/signature budgets, the
 //! outer signature, and full current Grant/Consent authorization. `accept` is not an
 //! admission gate and must never be called from the ordinary Member admission path.
-//! The host verifies MCK1 Retry outside this engine before calling `apply_retry`.
+//! The host verifies COOK Retry outside this engine before calling `apply_retry`.
 //!
 //! Both roles own only one cap. The Guest initiates both independent Noise exchanges,
 //! including for member-to-guest business permission. Replies are not new business
@@ -423,7 +423,7 @@ impl Link {
         Ok(())
     }
 
-    /// The parent has already authenticated MCK1 Retry and its transport tuple.
+    /// The parent has already authenticated COOK Retry and its transport tuple.
     /// Re-signs the cached S1 with a fresh outer ID/sequence, never writes Noise twice.
     pub fn apply_retry(
         &mut self,

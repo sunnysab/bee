@@ -124,6 +124,27 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// A renewal may replace expiry, epoch and policy evidence, never the indexed authority
+    /// or its budget. Reusing the same nonce with another issuer is not a renewal.
+    pub fn lineage(&self, network: NetworkId, issuer: &[u8; 32]) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"mesh-guest-grant-lineage-v1\0");
+        hash.update(&network);
+        hash.update(issuer);
+        hash.update(&self.guest_id);
+        hash.update(&self.nonce);
+        hash.update(&self.connection_limit.to_be_bytes());
+        hash.update(&self.rate.to_be_bytes());
+        hash.update(&self.byte_budget.to_be_bytes());
+        for cap in &self.capabilities {
+            hash.update(&[cap.resource_kind, cap.action, cap.direction]);
+            hash.update(&cap.resource);
+            hash.update(&cap.member);
+            hash.update(&cap.port.to_be_bytes());
+        }
+        *hash.finalize().as_bytes()
+    }
+
     /// Encodes and validates structure, including the `network`-bound GuestID.
     /// Not a signature, epoch/head freshness or authorization check.
     pub fn encode_body(&self, network: NetworkId) -> Result<Vec<u8>> {
