@@ -18,13 +18,19 @@ guest_bind = "127.0.0.1:47823"
 bee guest key-create NETWORK_ID /absolute/private/guest.id
 ```
 
-只交付公开密钥与 GuestID。一个 Guest 身份同时只允许一个当前 Grant，含 1–4 个唯一的 capability。管理员为每项资源和方向取得授权后签发，可用[本地管理 RPC](management-api.md#guest)操作。签发后，在管理 socket 上按 Grant 对象 ID 与能力索引导出公开证明包：
+只交付公开密钥与 GuestID。一个 Guest 身份同时只允许一个当前 Grant，含 1–4 个唯一的 capability。管理员为每项资源和方向取得授权后签发，可用[本地管理 RPC](management-api.md#guest)操作。签发不会准备地址；受管 Guest 在目标成员上先为所选能力显式准备地址：
+
+```bash
+bee admin --admin-key /absolute/private/admin.id guest prepare-addresses --grant GRANT_ID --index 0
+```
+
+管理员需要全网 `ALLOCATE_ADDRESSES` 和该能力资源的精确 `MANAGE_ACL`；目标成员还须有两个地址族对应 Guest 地址池的分配权限。返回 `pending` 表示尚未就绪，返回 `active` 后可在管理 socket 上按相同 Grant 对象 ID 与能力索引导出公开证明包：
 
 ```bash
 bee admin --admin-key /absolute/private/admin.id guest bundle --grant GRANT_ID --index 0 --output bundle.json
 ```
 
-将 `bundle.json` 中的证明对象（`bee-guest-bundle-v1`）交给 Guest；不指定 `--output` 时取 stdout 的 `bundle` 字段。此操作只读，不分配地址，仅在管理员有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时附带地址。证明包含所需签名、票据和策略祖先；通过可信渠道交付，不写标准日志。Guest 的网络和受信 Authority 必须独立配置，不信任证明包自报的根。
+将 `bundle.json` 中的证明对象（`bee-guest-bundle-v1`）交给 Guest；不指定 `--output` 时取 stdout 的 `bundle` 字段。此操作只读，不分配地址；未显式准备地址时不含 `guest_addresses`，只有管理员有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时才附带。证明包含所需签名、票据和策略祖先；通过可信渠道交付，不写标准日志。Guest 的网络和受信 Authority 必须独立配置，不信任证明包自报的根。
 
 ## 启动和查看
 
@@ -42,10 +48,14 @@ bee guest run [--policy FILE] <config>
 | `duration_seconds` | 一次性运行的服务期限，1–900 秒 |
 | `capabilities` | 1–4 项，每项含 `endpoint`（指定 Member 的 Guest listener）和 `bundle`（导出 JSON 字段转换为 TOML 表，`format = "bee-guest-bundle-v1"`） |
 | `capabilities[].local_service`、`capabilities[].backend` | 仅 Member→Guest 方向：Guest 本地显式服务 ID（16 字节小写十六进制）和 loopback 后端；端口等于签名的 TargetPort |
+| `capabilities[].credential_pin` | 可选的目标 Member Ed25519 公钥，32 字节小写十六进制；其派生 NodeID 必须等于该能力的 `member`。配置后从目标成员拉取凭证续期 |
+| `capabilities[].credential_source` | 使用主机策略的原生模式下，配置 `credential_pin` 时必填的凭证拉取本地 socket 地址；须为非零端口的精确地址，且不同于数据连接的 `source` |
 
 Guest stdin 接受逐行 JSON：`{"op":"status"}`、`{"op":"stop_cap","index":0}`、`{"op":"stop"}`。`status` 给出 `member4/member6`、`guest4/guest6` 和签名端口；Guest→Member 访问该 cap 的 Member leaf 与端口，Member→Guest 仅由授权 Member 连接对应 Guest leaf 与端口。反向需要 Guest 明确配置后端并创建 Consent；缺映射时不产生 Consent。`stop_cap` 只停对应项，不授予反向权利。
 
-受管模式需为 Guest 配置可分配的 IPv4 与 IPv6 ULA 地址池；缺任一族时等待分配，不回退到普通成员地址。地址是已授权 capability 的专用事实，重启或重分配后应重新取得对应证明包，不复用失效 tuple。
+配置 `credential_pin` 后，同一 Grant 的凭证变化可就地更新；同 lineage 的后续 Grant 沿用额度，不因续期重置。Grant 撤销关闭对应能力，Guest 撤销关闭该身份的能力并退役 GuestID。拉取只由已准备好 ACTIVE 地址对的受管目标成员提供；协议见[Guest 凭证拉取](protocol-encoding.md#guest-凭证拉取)。
+
+受管模式需为 Guest 配置可分配的 IPv4 与 IPv6 ULA 地址池；缺任一族时无法准备地址，不回退到普通成员地址。地址是已授权 capability 的专用事实，重启或重分配后应重新取得对应证明包，不复用失效 tuple。
 
 ## 限额与回收
 

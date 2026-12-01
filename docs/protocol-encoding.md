@@ -268,7 +268,11 @@ Punch phase：0 中继请求、1 中继确认、2 直发探测、3 直发应答�
 
 PolicyKey：`resource_kind:u8 || resource_id[16] || subject_kind:u8 || subject_id[32] || action:u8 || direction:u8`。资源 1 Service、2 GuestLocalService、3 Exposure、4 NetworkScope（ID 全零）；主体 1 Member、2 Guest、3 AllMembers、4 AllGuests、5 ExternalClients（组 ID 全零）；动作 1 CONNECT_TCP、2 EXPOSE_TCP、3 RECEIVE_TCP、4 ISSUE_GUEST_GRANT；方向 0 管理（仅 GuestEpoch 组合）、1 member→member、2 guest→member、3 member→guest、4 external→service。规范绑定见[服务决策 §3a](adr/service-and-guest.md#3a-规范-policykey-与绑定查找)。
 
-ServiceID 为 BLAKE3(`mesh-service-id-v1\0 || network || owner_public || namespace[16]`) 前 16 字节；GuestID 为 BLAKE3(`mesh-guest-id-v1\0 || network || guest_public`) 全 32 字节；GuestLocalResourceID 为 BLAKE3(`mesh-guest-service-id-v1\0 || network || guest_id || local_service[16]`) 前 16 字节。Guest 证明包为 `bee-guest-bundle-v1`，含 `format`、`network`、`grant`、`cap_index`、`tickets`（最多 32）、`policies`（最多 64），可带指定能力项的 `guest_addresses: {ipv4,ipv6}`。公开对象用小写十六进制，地址只供选择，不是授权；验证必须用独立配置的根。Guest 的可靠 TCP 不放宽普通成员 UDP 预算，不向成员 Gossip 注入 GuestConsent。
+ServiceID 为 BLAKE3(`mesh-service-id-v1\0 || network || owner_public || namespace[16]`) 前 16 字节；GuestID 为 BLAKE3(`mesh-guest-id-v1\0 || network || guest_public`) 全 32 字节；GuestLocalResourceID 为 BLAKE3(`mesh-guest-service-id-v1\0 || network || guest_id || local_service[16]`) 前 16 字节。Guest 证明包为 `bee-guest-bundle-v1`，含 `format`、`network`、`grant`、`cap_index`、`tickets`（最多 32）、`policies`（最多 64）；仅在指定能力项的地址经显式准备并为 ACTIVE 时可带 `guest_addresses: {ipv4,ipv6}`，管理 API 导出还要求全网 `ALLOCATE_ADDRESSES`。公开对象用小写十六进制，地址只供选择，不是授权；验证必须用独立配置的根。Guest 的可靠 TCP 不放宽普通成员 UDP 预算，不向成员 Gossip 注入 GuestConsent。
+
+### Guest 凭证拉取
+
+Guest 与目标 Member 使用独立的 Noise TCP 凭证拉取，不使用 Mesh 信封。承载帧以 `0x00 || kind:u8` 开头，kind 依次为 `1` HELLO、`2` CHALLENGE、`3` QUERY、`4` REPLY、`5` CHUNK。签名回复的有效期为 1–30 秒，当前凭证回复还受 Grant 期限限制；回复可表示当前凭证、未变化、Grant 撤销或 Guest 撤销。
 
 ## 治理与 IPAM 对象
 

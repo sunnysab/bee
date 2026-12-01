@@ -19,6 +19,7 @@
 | `member.sequence` 及相邻 `.auth` | CONTROL 序号预留与接收授权 floor；`SEQJ` schema 2 成员日志保存不可降级 managed 位，floor 最多 512 项，满时不驱逐 |
 | `state_dir/service/service.state` 与 `state_dir/service/service.sequence` | 服务事实与签发序号成对；服务事实每槽最多 4096 行，满或持久状态不可用时不接受新事实 |
 | `state_dir/service/guest.budget` | Guest 字节预留账本；重启不返还已预留字节，不能单独重建 |
+| Guest `sequence_file` 附加 `.credential-<index>` | 各能力凭证拉取的持久 floor，防止已接受的凭证版本和撤销状态回退；须与 Guest 身份及序号文件一起保存，不能单独重建 |
 | `member.sequence.management-mode` | 不可变管理绑定，记治理公钥、epoch、realm 与原 `state_file` 绝对路径 |
 | `management.state_file` 指向的文件（如 `management.state`）与追加 `.ipam` 的文件 | 治理状态双槽，每槽 8 MiB（镜像最多 8,388,564 字节）；地址状态独立双槽，每槽 1 MiB |
 | `state_dir/management-requests/` 和可配置的审计目录 | 持久请求日志及可选审计；恢复时也要核对绑定、权限与锁，见[管理 API](management-api.md#幂等写入与审计) |
