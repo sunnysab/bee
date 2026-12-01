@@ -3,7 +3,11 @@ use super::super::{
     runtime::{commands, decode, emit, hex, keys, number, protected, text, wait, wall},
     tcp,
 };
-use super::{bundle::Proof, mapping, network::Network};
+use super::{
+    bundle::{self, Proof, refresh as credentials},
+    mapping,
+    network::Network,
+};
 use crate::{identity, journal::Journal, stream::Framed, tcp::Carrier, tun::Tun};
 use bee_core::{
     Error, Result,
@@ -13,8 +17,10 @@ use bee_core::{
     service::{
         Claims, Kind, Record,
         channel::VerifiedGuestContext,
-        grant::{Consent, guest_id},
+        grant::{Capability, Consent, guest_id},
+        guest::credential_version,
         guest_control,
+        guest_control::refresh::{LIFETIME, Status},
         leaf::{Endpoint, Mapping},
         link::{Env, Link},
     },
@@ -24,6 +30,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr, TcpStream},
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 // Keep every unvisited/current cap owned by final cleanup when one operation fails.
@@ -50,12 +57,229 @@ fn bad() -> Error {
 /// A stale snapshot is recoverable only while a remint still lands soon: past this window the
 /// authority itself is unreachable and the cap reports its original error instead of spinning.
 const REAUTHORIZE_GRACE_MS: u64 = 2_000;
-struct Cap {
-    proof: Proof,
-    link: Link,
-    io: Option<Carrier>,
+
+const PULL_INTERVAL_MS: u64 = 10_000;
+const PULL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct Dial {
+    endpoint: SocketAddr,
+    source: Option<SocketAddr>,
+    peer: [u8; 32],
     #[cfg(target_os = "linux")]
     permit: Option<crate::permit::HostPermit>,
+}
+
+impl Dial {
+    fn connect(self, now: u64) -> Result<Carrier> {
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = self.permit {
+            let mut frames = crate::stream::native_client(
+                &permit,
+                self.source.ok_or_else(bad)?,
+                self.peer,
+                self.endpoint,
+                now,
+            )?
+            .into_guest();
+            let local = frames.local_addr()?;
+            let remote = frames.peer_addr()?;
+            return Ok(Carrier::Native {
+                frames,
+                local,
+                remote,
+            });
+        }
+        let _ = (self.source, self.peer);
+        let socket = TcpStream::connect_timeout(&self.endpoint, Duration::from_secs(2))?;
+        Ok(Carrier::Lab(Framed::guest(socket, now)?))
+    }
+
+    fn open(self, mapping: Mapping, (pid, inode): (u32, u64), now: u64) -> ConnectJob {
+        crate::runtime::handle().spawn_blocking(move || {
+            let carrier = self.connect(now)?;
+            let network = Network::open(pid, inode, mapping, Endpoint::Guest)?;
+            Ok((network, carrier))
+        })
+    }
+}
+
+type ConnectJob = tokio::task::JoinHandle<Result<(Network, Carrier)>>;
+
+#[derive(Default)]
+struct Freshness {
+    expires: u64,
+    deadline: u64,
+}
+
+impl Freshness {
+    fn active(&self, wall: u64, now: u64) -> bool {
+        wall < self.expires && now < self.deadline
+    }
+}
+
+struct Managed {
+    scope: credentials::Scope,
+    floor: credentials::Floor,
+    lineage: [u8; 32],
+    minimum: [u64; 2],
+    dial: Dial,
+    known: [u8; 32],
+    freshness: Freshness,
+    next: u64,
+    job: Option<tokio::task::JoinHandle<Result<credentials::Update>>>,
+}
+
+impl Drop for Managed {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.abort();
+        }
+    }
+}
+
+impl Managed {
+    fn proof(
+        &self,
+        update: &credentials::Update,
+        roots: &[[u8; 32]],
+        (wall, now): (u64, u64),
+    ) -> Result<Proof> {
+        let value = serde_json::from_slice(&update.bundle).map_err(|_| bad())?;
+        let proof = Proof::read(
+            &value,
+            self.scope.network,
+            roots.to_vec(),
+            self.scope.guest,
+            wall,
+            now,
+        )?;
+        let version = credential_version(&proof.grant);
+        if version < self.minimum
+            || version != update.reply.version
+            || proof.index != usize::from(self.scope.index)
+            || proof
+                .descriptor
+                .lineage(self.scope.network, &proof.grant.origin)
+                != self.lineage
+        {
+            return Err(Error::Invalid("GUEST_CREDENTIAL_SCOPE"));
+        }
+        Ok(proof)
+    }
+
+    async fn poll(
+        &mut self,
+        identity: &Arc<Identity>,
+        start: Instant,
+        now: u64,
+    ) -> Option<credentials::Update> {
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            return self.job.take()?.await.ok()?.ok();
+        }
+        if self.job.is_none() && now >= self.next {
+            let identity = Arc::clone(identity);
+            let dial = self.dial.clone();
+            let (scope, known) = (self.scope, self.known);
+            self.next = now.saturating_add(PULL_INTERVAL_MS);
+            self.job = Some(crate::runtime::handle().spawn(async move {
+                tokio::time::timeout(PULL_TIMEOUT, async move {
+                    let carrier = tokio::task::spawn_blocking(move || dial.connect(now))
+                        .await
+                        .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))??;
+                    credentials::fetch(carrier, &identity, scope, known, start, now).await
+                })
+                .await
+                .map_err(|_| Error::Invalid("GUEST_CREDENTIAL_DEADLINE"))?
+            }));
+        }
+        None
+    }
+}
+
+struct GuestRun<'a> {
+    identity: &'a Arc<Identity>,
+    roots: &'a [[u8; 32]],
+    namespace: (u32, u64),
+    start: Instant,
+}
+
+struct Waiting {
+    dial: Dial,
+    managed: Managed,
+    backend: Option<LocalBackend>,
+}
+
+#[derive(Clone, Copy)]
+struct LocalBackend {
+    id: [u8; 16],
+    address: SocketAddr,
+}
+
+impl LocalBackend {
+    fn read(value: &Value, cap: Capability) -> Result<Option<Self>> {
+        if cap.direction != 3 {
+            if value.get("local_service").is_some() || value.get("backend").is_some() {
+                return Err(bad());
+            }
+            return Ok(None);
+        }
+        let id = decode::<16>(text(value, "local_service")?)?;
+        let address: SocketAddr = text(value, "backend")?.parse().map_err(|_| bad())?;
+        if !address.ip().is_loopback() || address.port() != cap.port {
+            return Err(Error::Invalid("GUEST_EXPLICIT_LOCAL_MAPPING_REQUIRED"));
+        }
+        Ok(Some(Self { id, address }))
+    }
+}
+
+fn consent(
+    proof: &mut Proof,
+    local: [u8; 16],
+    identity: &Identity,
+    journal: &mut Journal,
+    (wall, now): (u64, u64),
+) -> Result<()> {
+    let capability = proof.descriptor.capabilities[proof.index];
+    let sequence = journal.reserve(1)?.start;
+    let consent = Consent {
+        grant: proof.grant.id()?,
+        local_service: local,
+        member: capability.member,
+        port: capability.port,
+        revision: sequence,
+        mapping_nonce: bee_core::random()?,
+    };
+    let record = Record::signed(
+        identity,
+        Claims {
+            kind: Kind::GuestConsent,
+            network: proof.grant.claims.network,
+            issuer_revision: 0,
+            sequence,
+            issued: wall,
+            not_before: wall,
+            expires: proof.grant.claims.expires,
+        },
+        consent.encode_body()?,
+    )?;
+    proof.admit_consent(record, local, wall, now)
+}
+
+fn update_freshness(update: &credentials::Update, wall: u64, now: u64) -> Result<Freshness> {
+    let expires = update.reply.expires;
+    let deadline = update.requested_at.saturating_add(LIFETIME * 1000);
+    let freshness = Freshness { expires, deadline };
+    if !freshness.active(wall, now) {
+        return Err(Error::Invalid("GUEST_CREDENTIAL_EXPIRED"));
+    }
+    Ok(freshness)
+}
+
+struct Cap {
+    proof: Proof,
+    link: Option<Link>,
+    io: Option<Carrier>,
     ctx: VerifiedGuestContext,
     mapping: Mapping,
     handshake: [u8; 16],
@@ -68,6 +292,10 @@ struct Cap {
     proxies: BTreeMap<bool, tcp::Proxy>,
     network: Option<Network>,
     backpressure_drops: u64,
+    dial: Dial,
+    managed: Option<Managed>,
+    connecting: Option<(Mapping, ConnectJob)>,
+    next_connect: u64,
 }
 fn env<'a>(
     identity: &'a Identity,
@@ -81,12 +309,209 @@ fn env<'a>(
     }
 }
 impl Cap {
+    fn staged(
+        proof: Proof,
+        ctx: VerifiedGuestContext,
+        mapping: Mapping,
+        dial: Dial,
+        backend: Option<LocalBackend>,
+        managed: Option<Managed>,
+    ) -> Self {
+        Self {
+            proof,
+            ctx,
+            mapping,
+            dial,
+            managed,
+            backend: backend.map(|backend| backend.address),
+            link: None,
+            io: None,
+            handshake: [0; 16],
+            retry: 0,
+            reauth_since: None,
+            ready: false,
+            started: 0,
+            proxies: BTreeMap::new(),
+            network: None,
+            backpressure_drops: 0,
+            connecting: None,
+            next_connect: 0,
+        }
+    }
+
+    fn attach(
+        &mut self,
+        env: &mut Env<'_>,
+        (network, io): (Network, Carrier),
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.link = Some(Link::initiate(
+            env,
+            &self.ctx,
+            self.proof.admission()?,
+            wall,
+            now,
+        )?);
+        self.io = Some(io);
+        self.network = Some(network);
+        self.initial_frames(env, wall, now)
+    }
+
+    fn initial_frames(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
+        let frames = self
+            .link
+            .as_mut()
+            .expect("new link")
+            .drain_outgoing(env, &self.ctx, wall, now)?;
+        let first = frames.first().ok_or_else(bad)?;
+        let parsed = bee_wire::envelope::SignedFrame::decode(first, guest_control::FRAME_MAX)?;
+        let (signal, _) =
+            bee_wire::guest::decode_signal_with_limit(parsed.payload, guest_control::FRAME_MAX)?;
+        let Payload::Signal { id: handshake, .. } = signal else {
+            return Err(bad());
+        };
+        self.handshake = handshake;
+        self.retry = 0;
+        self.reauth_since = None;
+        self.started = now;
+        let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
+        for frame in frames {
+            io.charge_control()?;
+            io.enqueue(&frame)?;
+        }
+        Ok(())
+    }
+
+    fn apply_update(
+        &mut self,
+        managed: &mut Managed,
+        update: credentials::Update,
+        run: &GuestRun<'_>,
+        (env, journal): (&mut Env<'_>, &mut Journal),
+        (wall, now): (u64, u64),
+        occupied: &[Option<Mapping>; 4],
+    ) -> Result<()> {
+        let reply = update.reply;
+        if reply.status.withdrawn() {
+            let persisted = managed.floor.accept(reply, [0; 32]);
+            if matches!(persisted, Err(Error::Invalid("GUEST_CREDENTIAL_ROLLBACK"))) {
+                return persisted;
+            }
+            managed.freshness = Freshness::default();
+            return self.close(env, wall, now).and(persisted);
+        }
+        let freshness = update_freshness(&update, wall, now)?;
+        if reply.status == Status::Current {
+            let mut proof = managed.proof(&update, run.roots, (wall, now))?;
+            let grant = proof.grant.id()?;
+            let new_grant = grant != self.ctx.grant_id();
+            if let Some(local) = self.proof.local {
+                if new_grant {
+                    // Exact same lineage and cap were verified before signing replacement Consent.
+                    consent(&mut proof, local, run.identity, journal, (wall, now))?;
+                } else if let Some(record) = &self.proof.consent {
+                    proof.admit_consent(record.clone(), local, wall, now)?;
+                }
+            }
+            let ctx = proof.context(wall, now)?;
+            if ctx.guest_addresses().is_none() {
+                return Err(Error::Invalid("GUEST_CREDENTIAL_NO_ADDRESSES"));
+            }
+            let mapping = Mapping::new(&ctx)?;
+            if mapping != self.mapping
+                && occupied.iter().enumerate().any(|(index, other)| {
+                    index != proof.index && other.is_some_and(|other| collide(other, mapping))
+                })
+            {
+                return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
+            }
+            managed.floor.accept(reply, grant)?;
+            if new_grant || mapping != self.mapping {
+                // The old carrier and routes retire as a unit before staging the new mapping.
+                self.close(env, wall, now)?;
+                self.mapping = mapping;
+            }
+            self.ctx = ctx;
+            self.proof = proof;
+            managed.known = reply.digest;
+        } else {
+            if reply.version != credential_version(&self.proof.grant) {
+                return Err(Error::Invalid("GUEST_CREDENTIAL_SCOPE"));
+            }
+            managed.floor.accept(reply, self.ctx.grant_id())?;
+        }
+        managed.freshness = freshness;
+        Ok(())
+    }
+
+    async fn managed_tick(
+        &mut self,
+        run: &GuestRun<'_>,
+        env: &mut Env<'_>,
+        journal: &mut Journal,
+        (wall, now): (u64, u64),
+        occupied: &[Option<Mapping>; 4],
+    ) -> Result<()> {
+        let Some(mut managed) = self.managed.take() else {
+            return Ok(());
+        };
+        let result: Result<()> = async {
+            if let Some(update) = managed.poll(run.identity, run.start, now).await {
+                // Failure retains at most the old proof's deadline; a signed revocation already
+                // cleared the local lease before any failing disk write.
+                self.apply_update(
+                    &mut managed,
+                    update,
+                    run,
+                    (env, journal),
+                    (wall, now),
+                    occupied,
+                )?;
+            }
+            if managed.floor.terminal() {
+                return Ok(());
+            }
+            let fresh = managed.freshness.active(wall, now);
+            if !fresh && self.io.is_some() {
+                self.close(env, wall, now)?;
+            }
+            if self
+                .connecting
+                .as_ref()
+                .is_some_and(|(_, job)| job.is_finished())
+            {
+                let (mapping, job) = self.connecting.take().expect("finished connect");
+                if let Ok(Ok((network, io))) = job.await
+                    && fresh
+                    && mapping == self.mapping
+                {
+                    self.reauthorize(wall, now)?;
+                    self.attach(env, (network, io), wall, now)?;
+                }
+            }
+            if fresh && self.io.is_none() && self.connecting.is_none() && now >= self.next_connect {
+                self.next_connect = now.saturating_add(2_000);
+                self.connecting = Some((
+                    self.mapping,
+                    self.dial.clone().open(self.mapping, run.namespace, now),
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        self.managed = Some(managed);
+        result
+    }
+
     fn close(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         for proxy in self.proxies.values() {
             proxy.cancel();
         }
         self.proxies.clear();
-        let _ = self.link.close(env, &self.ctx, wall, now);
+        if let Some(mut link) = self.link.take() {
+            let _ = link.close(env, &self.ctx, wall, now);
+        }
         self.io.take();
         self.ready = false;
         let result = self
@@ -101,7 +526,7 @@ impl Cap {
     fn check_carrier(&mut self) -> Result<()> {
         let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
         #[cfg(target_os = "linux")]
-        if let Some(permit) = &self.permit {
+        if let Some(permit) = &self.dial.permit {
             let Carrier::Native { frames, .. } = io else {
                 return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
             };
@@ -115,7 +540,8 @@ impl Cap {
     }
     fn drain(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         self.check_carrier()?;
-        for frame in self.link.drain_outgoing(env, &self.ctx, wall, now)? {
+        let link = self.link.as_mut().expect("open carrier has a link");
+        for frame in link.drain_outgoing(env, &self.ctx, wall, now)? {
             let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
             if bee_wire::classify(&frame) == bee_wire::FrameKind::Control {
                 io.charge_control()?;
@@ -138,8 +564,9 @@ impl Cap {
     fn refresh(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         self.check_carrier()?;
         self.reauthorize(wall, now)?;
-        self.link.tick(env, &self.ctx, wall, now)?;
-        self.ready = self.link.ready(env, &self.ctx, wall, now)?;
+        let link = self.link.as_mut().expect("open carrier has a link");
+        link.tick(env, &self.ctx, wall, now)?;
+        self.ready = link.ready(env, &self.ctx, wall, now)?;
         Ok(())
     }
     /// Runs one operation that needs current authority. `Ok(())` also covers a round paused by a
@@ -175,10 +602,11 @@ impl Cap {
         mut write: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<bool> {
         self.check_carrier()?;
-        while let Some(packet) = self.link.peek_received(env, &self.ctx, wall, now)? {
+        let link = self.link.as_mut().expect("open carrier has a link");
+        while let Some(packet) = link.peek_received(env, &self.ctx, wall, now)? {
             match write(packet) {
                 Ok(()) => {
-                    self.link.take_received(env, &self.ctx, wall, now)?;
+                    link.take_received(env, &self.ctx, wall, now)?;
                 }
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     return Ok(false);
@@ -206,6 +634,7 @@ impl Cap {
         if !self.deliver(env, wall, now, |packet| tun.write_packet(packet))? {
             return Ok(());
         }
+        let link = self.link.as_mut().expect("open carrier has a link");
         for frame in self
             .io
             .as_mut()
@@ -224,12 +653,11 @@ impl Cap {
                         return Err(Error::Invalid("GUEST_BAD_RETRY"));
                     }
                     self.retry += 1;
-                    self.link
-                        .apply_retry(env, &self.ctx, retry.cookie, wall, now)?;
+                    link.apply_retry(env, &self.ctx, retry.cookie, wall, now)?;
                 }
                 bee_wire::FrameKind::Control => {
                     let io = self.io.as_ref().expect("carrier checked");
-                    self.link.handle_control_if(
+                    link.handle_control_if(
                         env,
                         &self.ctx,
                         &frame,
@@ -239,13 +667,11 @@ impl Cap {
                         || io.charge_control(),
                     )?;
                 }
-                bee_wire::FrameKind::Data => {
-                    self.link.handle_data(env, &self.ctx, &frame, wall, now)?
-                }
+                bee_wire::FrameKind::Data => link.handle_data(env, &self.ctx, &frame, wall, now)?,
                 _ => return Err(Error::Invalid("GUEST_FRAME_NOT_ALLOWED")),
             }
         }
-        self.ready = self.link.ready(env, &self.ctx, wall, now)?;
+        self.ready = link.ready(env, &self.ctx, wall, now)?;
         // The authoritative Member ledger charged these bytes before placing them on the carrier.
         self.deliver(env, wall, now, |packet| tun.write_packet(packet))?;
         self.drain(env, wall, now)
@@ -327,12 +753,29 @@ pub fn create_key(network: &str, file: &Path) -> Result<()> {
 }
 fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
     if !native {
-        keys(value, &["bundle", "endpoint", "local_service", "backend"])?;
+        keys(
+            value,
+            &[
+                "bundle",
+                "endpoint",
+                "local_service",
+                "backend",
+                "credential_pin",
+            ],
+        )?;
         return Ok(None);
     }
     keys(
         value,
-        &["bundle", "endpoint", "source", "local_service", "backend"],
+        &[
+            "bundle",
+            "endpoint",
+            "source",
+            "local_service",
+            "backend",
+            "credential_pin",
+            "credential_source",
+        ],
     )?;
     let source: SocketAddr = text(value, "source")?.parse().map_err(|_| bad())?;
     if source.ip().is_unspecified() || source.port() == 0 {
@@ -384,7 +827,7 @@ fn parse_config(bytes: &[u8]) -> Result<Value> {
 
 async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg = parse_config(&protected(path, 64 * 1024)?)?;
-    let identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
+    let identity = Arc::new(identity::load(Path::new(text(&cfg, "identity_file")?))?);
     let network = decode::<32>(text(&cfg, "network")?)?;
     #[cfg(target_os = "linux")]
     let permit = permit_path
@@ -424,6 +867,12 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     if !(1..=900).contains(&duration) {
         return Err(bad());
     }
+    let run = GuestRun {
+        identity: &identity,
+        roots: &roots,
+        namespace: (pid, inode),
+        start,
+    };
     let mut tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
     let values = cfg
         .get("capabilities")
@@ -431,136 +880,139 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         .filter(|v| !v.is_empty() && v.len() <= 4)
         .ok_or_else(bad)?;
     let mut caps = Vec::new();
+    let mut waiting = Vec::new();
     let mut indices = BTreeSet::new();
     let mut current = None;
     for value in values {
-        let result: Result<Cap> = async {
+        let result: Result<Option<Cap>> = async {
             let source = cap_source(value, permit_path.is_some())?;
-            let mut proof = Proof::read(
-                value.get("bundle").ok_or_else(bad)?,
-                network,
-                roots.clone(),
-                identity.public(),
-                initial,
-                0,
-            )?;
-            let id = proof.grant.id()?;
-            if current.is_some_and(|old| old != id) || !indices.insert(proof.index) {
+            let seed = value.get("bundle").ok_or_else(bad)?;
+            let (record, descriptor, index) = bundle::descriptor(seed, network, identity.public())?;
+            let id = record.id()?;
+            if current.is_some_and(|old| old != id) || !indices.insert(index) {
                 return Err(Error::Invalid("GUEST_GRANT_OR_CAP_CONFLICT"));
             }
             current = Some(id);
-            let capability = proof.descriptor.capabilities[proof.index];
-            let backend = if capability.direction == 3 {
-                let local = decode::<16>(text(value, "local_service")?)?;
-                let backend: SocketAddr = text(value, "backend")?.parse().map_err(|_| bad())?;
-                if !backend.ip().is_loopback()
-                    || backend.port() != capability.port
-                    || backend.port() == 0
-                {
-                    return Err(Error::Invalid("GUEST_EXPLICIT_LOCAL_MAPPING_REQUIRED"));
-                }
-                let sequence = journal.reserve(1)?.start;
-                let consent = Consent {
-                    grant: id,
-                    local_service: local,
-                    member: capability.member,
-                    port: capability.port,
-                    revision: sequence,
-                    mapping_nonce: bee_core::random()?,
-                };
-                let record = Record::signed(
-                    &identity,
-                    Claims {
-                        kind: Kind::GuestConsent,
-                        network,
-                        issuer_revision: 0,
-                        sequence,
-                        issued: initial,
-                        not_before: initial,
-                        expires: proof.grant.claims.expires,
-                    },
-                    consent.encode_body()?,
-                )?;
-                proof.admit_consent(record, local, initial, 0)?;
-                Some(backend)
-            } else {
-                if value.get("local_service").is_some() || value.get("backend").is_some() {
-                    return Err(bad());
-                }
-                None
-            };
-            let ctx = proof.context(initial, 0)?;
-            let mapping = Mapping::new(&ctx)?;
-            if caps.iter().any(|cap: &Cap| collide(cap.mapping, mapping)) {
-                return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
-            }
+            let capability = descriptor.capabilities[index];
+            let backend = LocalBackend::read(value, capability)?;
             let endpoint: SocketAddr = text(value, "endpoint")?.parse().map_err(|_| bad())?;
             if endpoint.port() == 0 || (permit_path.is_none() && !endpoint.ip().is_loopback()) {
                 return Err(Error::Invalid("SERVICE_GUEST_REAL_NETWORK_PERMIT_REQUIRED"));
             }
-            #[cfg(target_os = "linux")]
-            let connecting_permit = permit.clone();
-            let peer = ctx.member_id();
-            let connect_now = start.elapsed().as_millis() as u64;
-            // Bounded setup runs off-thread so live caps keep their original deadlines.
-            let connecting =
-                crate::runtime::handle().spawn_blocking(move || -> Result<(Network, Carrier)> {
-                    let network = Network::open(pid, inode, mapping, Endpoint::Guest)?;
-                    #[cfg(target_os = "linux")]
-                    if let Some(permit) = connecting_permit {
-                        let mut frames = crate::stream::native_client(
-                            &permit,
-                            source.ok_or_else(bad)?,
-                            peer,
-                            endpoint,
-                            connect_now,
-                        )?;
-                        frames = frames.into_guest();
-                        let local = frames.local_addr()?;
-                        let remote = frames.peer_addr()?;
-                        return Ok((
-                            network,
-                            Carrier::Native {
-                                frames,
-                                local,
-                                remote,
-                            },
-                        ));
-                    }
-                    let _ = (source, peer);
-                    let socket = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2))?;
-                    Ok((network, Carrier::Lab(Framed::guest(socket, connect_now)?)))
-                });
-            let progress: Result<()> = async {
-                while !connecting.is_finished() {
-                    let now = start.elapsed().as_millis() as u64;
-                    let wall = wall()?;
-                    poll_caps(&mut caps, |cap| {
-                        if cap
-                            .poll(
-                                &mut env(&identity, &mut sender, &mut labels),
-                                &mut tun,
-                                wall,
-                                now,
-                            )
-                            .is_err()
-                        {
-                            cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
-                            return Ok(false);
-                        }
-                        Ok(true)
-                    })?;
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+            let dial = Dial {
+                endpoint,
+                source,
+                peer: capability.member,
+                #[cfg(target_os = "linux")]
+                permit: permit.clone(),
+            };
+            if let Some(pin) = value.get("credential_pin") {
+                record.verify_signature(network)?;
+                let pin = decode::<32>(pin.as_str().ok_or_else(bad)?)?;
+                if bee_core::identity::node_id(&pin) != capability.member {
+                    return Err(Error::Invalid("GUEST_CREDENTIAL_PIN_SCOPE"));
                 }
-                Ok(())
+                let pull_source = if let Some(data_source) = source {
+                    let pull: SocketAddr = text(value, "credential_source")?
+                        .parse()
+                        .map_err(|_| bad())?;
+                    if pull.ip().is_unspecified() || pull.port() == 0 || pull == data_source {
+                        return Err(Error::Invalid("GUEST_EXACT_NATIVE_SOURCE_REQUIRED"));
+                    }
+                    Some(pull)
+                } else {
+                    None
+                };
+                let scope = credentials::Scope {
+                    network,
+                    guest: identity.public(),
+                    pin,
+                    grant: id,
+                    index: index as u8,
+                };
+                let floor = credentials::Floor::open(sequence, scope, initialize)?;
+                if floor.terminal() {
+                    return Err(Error::Invalid("GUEST_ID_REVOKED"));
+                }
+                waiting.push(Waiting {
+                    managed: Managed {
+                        scope,
+                        floor,
+                        lineage: descriptor.lineage(network, &record.origin),
+                        minimum: credential_version(&record),
+                        dial: Dial {
+                            source: pull_source,
+                            ..dial.clone()
+                        },
+                        known: [0; 32],
+                        freshness: Freshness::default(),
+                        next: 0,
+                        job: None,
+                    },
+                    backend,
+                    dial,
+                });
+                // Unlike business authorization, a bootstrap lookup can outlive this Grant.
+                return Ok(None);
             }
-            .await;
-            // Await even after a live cap fails, so setup cannot leave a namespace job behind.
-            let connected = connecting
-                .await
-                .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))?;
-            progress?;
-            let (network, io) = connected?;
+            if value.get("credential_source").is_some() {
+                return Err(bad());
+            }
+            let mut proof =
+                Proof::read(seed, network, roots.clone(), identity.public(), initial, 0)?;
+            if let Some(backend) = backend {
+                consent(
+                    &mut proof,
+                    backend.id,
+                    &identity,
+                    &mut journal,
+                    (initial, 0),
+                )?;
+            }
+            let mapping = Mapping::new(&proof.context(initial, 0)?)?;
+            if caps.iter().any(|cap: &Cap| collide(cap.mapping, mapping)) {
+                return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
+            }
+            let (network, io) = {
+                let connecting =
+                    dial.clone()
+                        .open(mapping, run.namespace, start.elapsed().as_millis() as u64);
+                let progress: Result<()> = async {
+                    while !connecting.is_finished() {
+                        let now = start.elapsed().as_millis() as u64;
+                        let wall = wall()?;
+                        poll_caps(&mut caps, |cap| {
+                            if cap.io.is_some()
+                                && cap
+                                    .poll(
+                                        &mut env(&identity, &mut sender, &mut labels),
+                                        &mut tun,
+                                        wall,
+                                        now,
+                                    )
+                                    .is_err()
+                            {
+                                cap.close(
+                                    &mut env(&identity, &mut sender, &mut labels),
+                                    wall,
+                                    now,
+                                )?;
+                                return Ok(false);
+                            }
+                            Ok(true)
+                        })?;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(())
+                }
+                .await;
+                // Await even after a live cap fails: setup cannot leave a namespace job behind.
+                let connected = connecting
+                    .await
+                    .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))?;
+                progress?;
+                connected?
+            };
             let now = start.elapsed().as_millis() as u64;
             let current_wall = wall()?;
             let ctx = proof.context(current_wall, now)?;
@@ -569,57 +1021,13 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             if Mapping::new(&ctx)? != mapping {
                 return Err(Error::Invalid("GUEST_MAPPING_CHANGED"));
             }
-            let link = Link::initiate(
+            let mut cap = Cap::staged(proof, ctx, mapping, dial, backend, None);
+            if let Err(error) = cap.attach(
                 &mut env(&identity, &mut sender, &mut labels),
-                &ctx,
-                proof.admission()?,
+                (network, io),
                 current_wall,
                 now,
-            )?;
-            let mut cap = Cap {
-                proof,
-                link,
-                io: Some(io),
-                #[cfg(target_os = "linux")]
-                permit: permit.clone(),
-                ctx,
-                mapping,
-                handshake: [0; 16],
-                retry: 0,
-                reauth_since: None,
-                ready: false,
-                started: now,
-                backend,
-                proxies: BTreeMap::new(),
-                network: Some(network),
-                backpressure_drops: 0,
-            };
-            let initialized = (|| -> Result<()> {
-                let frames = cap.link.drain_outgoing(
-                    &mut env(&identity, &mut sender, &mut labels),
-                    &cap.ctx,
-                    current_wall,
-                    now,
-                )?;
-                let first = frames.first().ok_or_else(bad)?;
-                let parsed =
-                    bee_wire::envelope::SignedFrame::decode(first, guest_control::FRAME_MAX)?;
-                let (signal, _) = bee_wire::guest::decode_signal_with_limit(
-                    parsed.payload,
-                    guest_control::FRAME_MAX,
-                )?;
-                let Payload::Signal { id: handshake, .. } = signal else {
-                    return Err(bad());
-                };
-                cap.handshake = handshake;
-                for frame in frames {
-                    let io = cap.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
-                    io.charge_control()?;
-                    io.enqueue(&frame)?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = initialized {
+            ) {
                 cap.close(
                     &mut env(&identity, &mut sender, &mut labels),
                     current_wall,
@@ -627,26 +1035,101 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 )?;
                 return Err(error);
             }
-            Ok(cap)
+            Ok(Some(cap))
         }
         .await;
         match result {
-            Ok(cap) => caps.push(cap),
+            Ok(Some(cap)) => caps.push(cap),
+            Ok(None) => {}
             Err(error) => emit(json!({"event":"guest_cap_error","reason":error.to_string()}))?,
         }
     }
     emit(
-        json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"bee-guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len()}),
+        json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"bee-guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len(),"pending_credentials":waiting.len()}),
     )?;
     let mut input = commands();
     let mut queued_command = None;
     let mut stop = false;
     let mut next_proxy = 0;
+    let mut retiring_jobs = Vec::new();
     let result: Result<()> = async {
         while !stop && start.elapsed() < Duration::from_secs(duration) {
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
+            let mut occupied = [None; 4];
+            for cap in &caps {
+                occupied[cap.proof.index] = Some(cap.mapping);
+            }
+            let mut at = 0;
+            while at < waiting.len() {
+                let entry = &mut waiting[at];
+                let Some(update) = entry.managed.poll(&identity, start, now).await else {
+                    at += 1;
+                    continue;
+                };
+                let index = entry.managed.scope.index;
+                if update.reply.status.withdrawn() {
+                    let persisted = entry.managed.floor.accept(update.reply, [0; 32]);
+                    if entry.managed.floor.terminal() {
+                        waiting.swap_remove(at);
+                    } else {
+                        at += 1;
+                    }
+                    emit(json!({"event":"guest_cap_closed","index":index,"reason":persisted.err().map_or_else(|| "GRANT_REVOKED".into(), |error| error.to_string())}))?;
+                    continue;
+                }
+                let staged = (|| -> Result<_> {
+                    let freshness = update_freshness(&update, wall, now)?;
+                    let mut proof = entry.managed.proof(&update, &roots, (wall, now))?;
+                    if let Some(backend) = entry.backend {
+                        consent(&mut proof, backend.id, &identity, &mut journal, (wall, now))?;
+                    }
+                    let ctx = proof.context(wall, now)?;
+                    if ctx.guest_addresses().is_none() {
+                        return Err(Error::Invalid("GUEST_CREDENTIAL_NO_ADDRESSES"));
+                    }
+                    let mapping = Mapping::new(&ctx)?;
+                    if occupied.iter().flatten().any(|other| collide(*other, mapping)) {
+                        return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
+                    }
+                    entry.managed.floor.accept(update.reply, ctx.grant_id())?;
+                    entry.managed.freshness = freshness;
+                    entry.managed.known = update.reply.digest;
+                    Ok((proof, ctx, mapping))
+                })();
+                match staged {
+                    Ok((proof, ctx, mapping)) => {
+                        let Waiting { dial, managed, backend } = waiting.swap_remove(at);
+                        occupied[proof.index] = Some(mapping);
+                        caps.push(Cap::staged(proof, ctx, mapping, dial, backend, Some(managed)));
+                    }
+                    Err(error) => {
+                        emit(json!({"event":"guest_credential_rejected","index":index,"reason":error.to_string()}))?;
+                        at += 1;
+                    }
+                }
+            }
+            for cap in &mut caps {
+                if let Err(error) = cap.managed_tick(&run, &mut env(&identity, &mut sender, &mut labels), &mut journal, (wall, now), &occupied).await {
+                    let fresh = cap.managed.as_ref().is_some_and(|managed| managed.freshness.active(wall, now));
+                    if !fresh || !cap.ready {
+                        cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
+                    }
+                    emit(json!({"event":"guest_credential_rejected","index":cap.proof.index,"reason":error.to_string()}))?;
+                }
+                occupied[cap.proof.index] = Some(cap.mapping);
+            }
             poll_caps(&mut caps, |cap| {
+                if cap.managed.as_ref().is_some_and(|managed| managed.floor.terminal()) {
+                    if let Some((_, job)) = cap.connecting.take() {
+                        retiring_jobs.push(job);
+                    }
+                    emit(json!({"event":"guest_cap_closed","index":cap.proof.index,"reason":"GUEST_ID_REVOKED"}))?;
+                    return Ok(false);
+                }
+                if cap.io.is_none() && cap.managed.is_some() {
+                    return Ok(true);
+                }
                 match cap.poll(
                     &mut env(&identity, &mut sender, &mut labels),
                     &mut tun,
@@ -659,7 +1142,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         emit(
                             json!({"event":"guest_cap_closed","index":cap.proof.index,"reason":error.to_string()}),
                         )?;
-                        Ok(false)
+                        Ok(cap.managed.is_some())
                     }
                 }
             })?;
@@ -681,7 +1164,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     }
                     let result = cap.retriable(now, |cap| {
                         cap.refresh(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
-                        cap.link.send_ip(
+                        cap.link.as_mut().expect("ready carrier has a link").send_ip(
                             &mut env(&identity, &mut sender, &mut labels),
                             &cap.ctx,
                             &packet,
@@ -725,18 +1208,25 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         "status" => {
                             keys(&value, &["op"])?;
                             Ok(
-                                json!({"event":"guest_status","ordinary_member_node_created":false,"caps":caps.iter().map(|cap|json!({"index":cap.proof.index,"grant":hex(&cap.ctx.grant_id()),"ready":cap.ready,"direction":cap.ctx.capability().direction,"port":cap.mapping.target_port(),"guest4":cap.mapping.guest4(),"member4":cap.mapping.member4(),"guest6":cap.mapping.guest6(),"member6":cap.mapping.member6(),"proxies":cap.proxies.len(),"healthy_backends":cap.proxies.values().map(|p|p.stats().healthy_backends).sum::<usize>(),"backpressure_drops":cap.backpressure_drops,"consent":cap.ctx.consent_id().map(|id|hex(&id))})).collect::<Vec<_>>()}),
+                                json!({"event":"guest_status","ordinary_member_node_created":false,"pending_credentials":waiting.iter().map(|cap| cap.managed.scope.index).collect::<Vec<_>>(),"caps":caps.iter().map(|cap|json!({"index":cap.proof.index,"grant":hex(&cap.ctx.grant_id()),"ready":cap.ready,"direction":cap.ctx.capability().direction,"port":cap.mapping.target_port(),"guest4":cap.mapping.guest4(),"member4":cap.mapping.member4(),"guest6":cap.mapping.guest6(),"member6":cap.mapping.member6(),"proxies":cap.proxies.len(),"healthy_backends":cap.proxies.values().map(|p|p.stats().healthy_backends).sum::<usize>(),"backpressure_drops":cap.backpressure_drops,"consent":cap.ctx.consent_id().map(|id|hex(&id))})).collect::<Vec<_>>()})
                             )
                         }
                         "stop_cap" => {
                             keys(&value, &["op", "index"])?;
                             let index =
                                 usize::try_from(number(&value, "index")?).map_err(|_| bad())?;
+                            if let Some(at) = waiting.iter().position(|cap| usize::from(cap.managed.scope.index) == index) {
+                                waiting.swap_remove(at);
+                                return Ok(json!({"event":"guest_cap_stopped","index":index}));
+                            }
                             let at = caps
                                 .iter()
                                 .position(|cap| cap.proof.index == index)
                                 .ok_or_else(bad)?;
                             let mut cap = caps.remove(at);
+                            if let Some((_, job)) = cap.connecting.take() {
+                                retiring_jobs.push(job);
+                            }
                             cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                             Ok(json!({"event":"guest_cap_stopped","index":index}))
                         }
@@ -767,9 +1257,13 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         }
         Ok(())
     }.await;
+    waiting.clear();
     let now = start.elapsed().as_millis() as u64;
     let mut cleanup_error = None;
     for cap in &mut caps {
+        if let Some((_, job)) = cap.connecting.take() {
+            retiring_jobs.push(job);
+        }
         if let Err(error) = cap.close(
             &mut env(&identity, &mut sender, &mut labels),
             wall().unwrap_or(initial),
@@ -778,6 +1272,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             eprintln!("GUEST_SOCKET_CLEANUP_FAILED:{error}");
             cleanup_error.get_or_insert(error);
         }
+    }
+    // A started blocking setup may already have installed routes; its returned Network owns
+    // withdrawal. Join before dropping the TUN instead of detaching that cleanup.
+    for job in retiring_jobs {
+        drop(job.await);
     }
     result?;
     if let Some(error) = cleanup_error {
@@ -867,4 +1366,26 @@ capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "bee-guest-bundl
         let guest_stopped = result.is_ok();
         assert!(!guest_stopped);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn guest_credential_lease_cannot_survive_lost_contact_or_a_backwards_wall_clock() {
+    use bee_core::service::guest_control::refresh::Reply;
+    let update = credentials::Update {
+        reply: Reply {
+            status: Status::Unchanged,
+            issued: 120,
+            expires: 150,
+            version: [1, 7],
+            digest: [1; 32],
+            len: 0,
+        },
+        bundle: Vec::new(),
+        requested_at: 1_000,
+    };
+    let freshness = update_freshness(&update, 120, 2_000).unwrap();
+    assert!(freshness.active(149, 30_999));
+    assert!(!freshness.active(100, 31_000));
+    assert!(!freshness.active(150, 3_000));
 }

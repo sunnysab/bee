@@ -1078,7 +1078,6 @@ impl Node {
         if owners.len() >= ipam::MAX_ACTIVE_GUEST && !owners.contains(&lease.node()) {
             return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
         }
-        plane.guest_requests.insert(lease.proof());
         if !plane
             .guest_leases
             .iter()
@@ -1089,6 +1088,7 @@ impl Node {
             }
             plane.guest_leases.push(lease);
         }
+        plane.guest_requests.insert(lease.proof());
         if plane.busy {
             return Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"));
         }
@@ -1096,6 +1096,45 @@ impl Node {
             .addresses
             .guest_addresses(lease.proof(), lease.node(), principal, &plane.state, wall)
             .map(Some)
+    }
+
+    /// Queues the target Member's existing claim worker for this exact verified cap.
+    /// `false` means only an address intent was accepted; read `guest.bundle` for confirmation.
+    pub(crate) fn prepare_guest_addresses(
+        &mut self,
+        grant: [u8; 32],
+        index: usize,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        let plane = self
+            .management_plane
+            .as_ref()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        let signer = bee_core::management::principal_id(&self.identity.public());
+        let mut families = [false; 2];
+        for pool in plane.state.pools() {
+            if pool.realm == plane.addresses.realm()
+                && pool.kind == bee_core::management::PoolKind::Guest
+                && plane.state.permits(
+                    signer,
+                    bee_core::management::ALLOCATE_ADDRESSES,
+                    bee_core::management::Scope::Resource(pool.pool),
+                    wall,
+                )
+            {
+                families[usize::from(pool.address.is_ipv6())] = true;
+            }
+        }
+        if families != [true; 2] {
+            return Err(Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED"));
+        }
+        match self.guest_address_pair(grant, index, wall, now) {
+            Ok(Some(_)) => Ok(true),
+            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")) => Ok(false),
+            Err(error) => Err(error),
+            Ok(None) => Err(Error::Invalid("MANAGEMENT_NOT_ENABLED")),
+        }
     }
 
     /// Reads only the published, currently ACTIVE address pair for this exact capability.

@@ -1,15 +1,17 @@
 //! Guest TCP consumer. Call `close` before dropping the host so owned labels retire.
-use super::budget::Ledger;
+use super::{budget::Ledger, bundle::refresh as credentials};
 use crate::{Bucket, Node, service::guest_admission::Initial, stream::Framed, tcp::Carrier};
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     service::{
         channel::VerifiedGuestContext,
         grant::Capability,
+        guest_control::refresh::{Channel, Handshake},
         leaf::Mapping,
         link::{Env, Link},
     },
 };
+use bee_wire::guest::refresh as credential_wire;
 use bee_wire::{FrameKind, classify};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -22,6 +24,8 @@ const CLIENTS: usize = 32;
 const FLOWS: usize = 64;
 const ACCOUNTS: usize = 1024;
 const DEADLINE: u64 = 10_000;
+const PULL_CLIENTS: usize = 4;
+const PULL_DEADLINE: u64 = 5_000;
 type Key = ([u8; 32], usize);
 
 #[derive(Clone)]
@@ -43,6 +47,7 @@ struct Active {
     flows: usize,
     ready: bool,
     started: u64,
+    billing: [u8; 32],
 }
 impl Active {
     fn key(&self) -> Key {
@@ -98,6 +103,16 @@ struct Staged {
     admission: bee_wire::guest::Admission,
 }
 
+enum Pull {
+    Challenge(Box<Handshake>),
+    Reply {
+        channel: Channel,
+        bytes: Vec<u8>,
+        offset: usize,
+    },
+    Done,
+}
+
 struct Client {
     io: Carrier,
     peer: SocketAddr,
@@ -105,6 +120,7 @@ struct Client {
     active: Option<Active>,
     staged: Option<Staged>,
     pending_initial: Option<Vec<u8>>,
+    pull: Option<Pull>,
 }
 struct Rate {
     share: u32,
@@ -128,6 +144,7 @@ pub(crate) struct Host {
     received: VecDeque<(Key, Vec<u8>)>,
     closed: bool,
     rejected: u64,
+    pull_rate: Bucket,
     last_error: Option<String>,
 }
 
@@ -297,6 +314,7 @@ impl Host {
             received: VecDeque::new(),
             closed: false,
             rejected: 0,
+            pull_rate: Bucket::new(8, 4),
             last_error: None,
         })
     }
@@ -337,7 +355,7 @@ impl Host {
     }
 
     fn rate(&mut self, active: &Active, bytes: usize, now: u64) -> Result<bool> {
-        let key = active.key();
+        let key = (active.billing, active.binding.index);
         let share = active.context.rate_share();
         if !self.rates.contains_key(&key) {
             if self.rates.len() >= ACCOUNTS {
@@ -360,7 +378,7 @@ impl Host {
 
     fn charge(&mut self, active: &Active, bytes: usize) -> Result<()> {
         self.budget.charge(
-            active.binding.grant,
+            active.billing,
             active.binding.index as u8,
             active.context.byte_share(),
             bytes as u64,
@@ -432,8 +450,14 @@ impl Host {
             connections: context.connection_share(),
             rate: context.rate_share(),
         };
+        let (billing, versions) = node
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?
+            .guests
+            .billing_scope(binding.grant)?;
         let same_cap = |a: &Active| {
-            a.binding.grant == binding.grant
+            a.billing == billing
                 && a.binding.index == binding.index
                 && a.binding.guest == binding.guest
         };
@@ -445,6 +469,7 @@ impl Host {
         {
             return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
         }
+        self.budget.bind_lineage(billing, &versions)?;
         let mut i = 0;
         while i < self.clients.len() {
             if self.clients[i].active.as_ref().is_some_and(same_cap) {
@@ -460,6 +485,7 @@ impl Host {
             context,
             local_service,
             binding,
+            billing,
             flows: 0,
             ready: false,
             started: now,
@@ -468,6 +494,83 @@ impl Host {
         active.update(node, wall, now)?;
         active.drain(node, &mut client.io, wall, now)?;
         client.active = Some(active);
+        Ok(())
+    }
+
+    fn start_pull(
+        &mut self,
+        client: &mut Client,
+        node: &Node,
+        frame: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        client.pull = Some(Pull::Done);
+        if self
+            .clients
+            .iter()
+            .filter(|client| client.pull.is_some())
+            .count()
+            >= PULL_CLIENTS
+            || !self.pull_rate.take(1, now)
+            || node.management_view.is_none()
+        {
+            return Err(Error::Invalid("GUEST_CREDENTIAL_UNAVAILABLE"));
+        }
+        client.io.charge_control()?;
+        let (handshake, reply) =
+            Handshake::respond(&node.identity, node.trust.network, frame, wall)?;
+        client.io.enqueue(&reply)?;
+        client.pull = Some(Pull::Challenge(Box::new(handshake)));
+        Ok(())
+    }
+
+    fn poll_pull(client: &mut Client, node: &Node, wall: u64, now: u64) -> Result<()> {
+        if now.saturating_sub(client.accepted) >= PULL_DEADLINE {
+            return Err(Error::Invalid("GUEST_CREDENTIAL_DEADLINE"));
+        }
+        let mut frames = client.io.poll(now)?.into_iter();
+        let Some(first) = frames.next() else {
+            match client.pull.as_mut() {
+                Some(Pull::Reply {
+                    channel,
+                    bytes,
+                    offset,
+                }) => {
+                    for _ in 0..4 {
+                        if *offset >= bytes.len() || client.io.queued_frames() >= 8 {
+                            break;
+                        }
+                        let end = (*offset + credential_wire::CHUNK_BYTES).min(bytes.len());
+                        client.io.enqueue(&channel.chunk(&bytes[*offset..end])?)?;
+                        *offset = end;
+                    }
+                    if *offset == bytes.len() {
+                        client.pull = Some(Pull::Done);
+                    }
+                }
+                Some(Pull::Done) if client.io.queued_frames() == 0 => {
+                    return Err(Error::Invalid("GUEST_CREDENTIAL_DONE"));
+                }
+                _ => {}
+            }
+            return Ok(());
+        };
+        if frames.next().is_some() {
+            return Err(Error::Invalid("GUEST_CREDENTIAL_PIPELINED"));
+        }
+        let Some(Pull::Challenge(handshake)) = client.pull.replace(Pull::Done) else {
+            return Err(Error::Invalid("GUEST_CREDENTIAL_PIPELINED"));
+        };
+        client.io.charge_control()?;
+        let (mut channel, guest, query) = handshake.accept(node.trust.network, &first, wall)?;
+        let (reply, bytes) = credentials::answer(node, guest, query, wall, now)?;
+        client.io.enqueue(&channel.reply(&node.identity, reply)?)?;
+        client.pull = Some(Pull::Reply {
+            channel,
+            bytes,
+            offset: 0,
+        });
         Ok(())
     }
 
@@ -500,6 +603,9 @@ impl Host {
                     }
                     result => return result,
                 }
+            }
+            if credential_wire::kind(frame) == Some(credential_wire::HELLO) {
+                return self.start_pull(client, node, frame, wall, now);
             }
             return self.initial(client, node, frame, wall, now);
         };
@@ -552,7 +658,7 @@ impl Host {
         };
         let generation = plane.store.generation()?;
         if self.reclaimed_generation != Some(generation) {
-            let retired = plane.guests.retired_grants();
+            let retired = plane.guests.retired_budget_accounts()?;
             self.budget.reclaim(&retired)?;
             self.rates.retain(|(grant, _), _| !retired.contains(grant));
             self.reclaimed_generation = Some(generation);
@@ -638,6 +744,7 @@ impl Host {
                     active: None,
                     staged: None,
                     pending_initial: None,
+                    pull: None,
                 }),
                 Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(Error::Io(error))
@@ -720,6 +827,9 @@ impl Host {
         now: u64,
     ) -> Result<()> {
         self.check_client(client)?;
+        if client.pull.is_some() {
+            return Self::poll_pull(client, node, wall, now);
+        }
         if client.staged.is_some() && now.saturating_sub(client.accepted) >= DEADLINE {
             return Err(Error::Invalid("GUEST_INITIAL_DEADLINE"));
         }
@@ -749,6 +859,9 @@ impl Host {
             }
         }
         for frame in client.io.poll(now)? {
+            if client.pull.is_some() {
+                return Err(Error::Invalid("GUEST_CREDENTIAL_PIPELINED"));
+            }
             if client.pending_initial.is_some() {
                 return Err(Error::Invalid("GUEST_INITIAL_PIPELINED"));
             }
@@ -776,6 +889,7 @@ impl Host {
             let mut client = self.clients.remove(index);
             match operation(self, &mut client, node, wall, now) {
                 Ok(()) | Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => self.clients.push(client),
+                Err(_) if client.pull.is_some() => {}
                 Err(error) => {
                     self.failure(&error);
                     self.retire(&mut client, node, wall, now);
@@ -969,6 +1083,7 @@ mod tests {
                 active: None,
                 staged: None,
                 pending_initial: None,
+                pull: None,
             });
         }
         host.received.push_back((([1; 32], 0), vec![1; 20]));
@@ -1189,6 +1304,7 @@ mod tests {
             active: None,
             staged: None,
             pending_initial: None,
+            pull: None,
         };
         let mut sender = bee_core::control::ControlSender::default();
         let mut build_initial = |cookie| {

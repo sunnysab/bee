@@ -7,6 +7,32 @@ use crate::envelope::{CONTROL_OVERHEAD, UDP_PAYLOAD_MAX};
 pub const GUEST_GRANT_TLV: u16 = 0x8007;
 pub const GUEST_BINDING_TLV: u16 = 0x8009;
 
+/// Guest-only TCP credential pulls use a zero prefix and a kind byte, outside Mesh envelopes.
+/// The carrier owns frame lengths; these bounds additionally cap the reassembled reply.
+pub mod refresh {
+    pub const HELLO: u8 = 1;
+    pub const CHALLENGE: u8 = 2;
+    pub const QUERY: u8 = 3;
+    pub const REPLY: u8 = 4;
+    pub const CHUNK: u8 = 5;
+    pub const CHUNK_BYTES: usize = 1024;
+    pub const MAX_BUNDLE: usize = 64 * CHUNK_BYTES;
+
+    pub fn kind(frame: &[u8]) -> Option<u8> {
+        match frame {
+            [0, kind @ HELLO..=CHUNK, ..] => Some(*kind),
+            _ => None,
+        }
+    }
+
+    pub fn body(frame: &[u8], expected: u8) -> Result<&[u8], super::ControlError> {
+        if kind(frame) != Some(expected) {
+            return Err(super::ControlError::Invalid("guest credential frame"));
+        }
+        Ok(&frame[2..])
+    }
+}
+
 const NOISE_LEN: usize = 32;
 const EXT_OFFSET: usize = 35 + NOISE_LEN;
 const CONSENT_LEN: usize = 281;

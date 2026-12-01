@@ -111,11 +111,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             let key = request_key(args.get("--key")?)?;
             let file = args.get("--params")?;
             args.finish()?;
-            let bytes = read_bounded(Path::new(file), REQUEST_LIMIT)?;
-            let Unique(params) = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
-            if !params.is_object() {
-                return Err(BAD.into());
-            }
+            let params = request_params(file)?;
             client.call(
                 "requests.get",
                 json!({"method":method,"idempotency_key":key,"params":params}),
@@ -131,6 +127,51 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
                 "guest.resource",
                 json!({"guest":guest,"local_service":service}),
             )?
+        }
+        [
+            "guest",
+            "policy-put",
+            scope @ ("epoch" | "local" | "service"),
+            file,
+        ] => {
+            let field = match *scope {
+                "epoch" => "guest_epoch",
+                "local" => "guest_local_service",
+                _ => "policy",
+            };
+            let mut params = Map::new();
+            params.insert(field.into(), request_params(file)?);
+            return write(
+                client,
+                args,
+                "services.policy_put",
+                Value::Object(params),
+                None,
+            );
+        }
+        ["guest", "grant", file] => {
+            return write(
+                client,
+                args,
+                "guest.grant",
+                json!({"grant":request_params(file)?}),
+                None,
+            );
+        }
+        ["guest", "revoke", kind @ ("grant" | "guest"), target] => {
+            nonzero_hex::<32>(target)?;
+            return write(
+                client,
+                args,
+                "guest.revoke",
+                json!({"kind":kind,"target":target}),
+                None,
+            );
+        }
+        ["guest", "prepare-addresses"] => {
+            let params = guest_selection(args)?;
+            args.finish()?;
+            client.call("guest.prepare_addresses", params)?
         }
         ["guest", "bundle"] => return guest_bundle(client, args),
         ["bench", "start", target] => {
@@ -270,7 +311,7 @@ fn rejoin_package(file: &str) -> Result<String> {
     let text = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     if text.len() > MAX_REJOIN_BYTES * 2
         || !text.len().is_multiple_of(2)
-        || !text.starts_with(b"4d5242310001")
+        || !text.starts_with(b"524a4e420001")
     {
         return Err(BAD.into());
     }
@@ -288,16 +329,21 @@ fn rejoin_package(file: &str) -> Result<String> {
     Ok(signing_input_base64(&package))
 }
 
-fn guest_bundle(client: &Client, args: &mut Args<'_>) -> Result<()> {
+fn guest_selection(args: &mut Args<'_>) -> Result<Value> {
     let grant = args.get("--grant")?;
     nonzero_hex::<32>(grant)?;
     let index: u8 = number(args.get("--index")?)?;
     if index >= 4 {
         return Err(BAD.into());
     }
+    Ok(json!({"grant":grant,"index":index}))
+}
+
+fn guest_bundle(client: &Client, args: &mut Args<'_>) -> Result<()> {
+    let params = guest_selection(args)?;
     let output = args.take("--output");
     args.finish()?;
-    let result = client.call("guest.bundle", json!({"grant":grant,"index":index}))?;
+    let result = client.call("guest.bundle", params)?;
     let bundle = result["bundle"].as_object().ok_or(RESPONSE)?;
     if let Some(path) = output {
         let mut file = OpenOptions::new()
@@ -339,6 +385,15 @@ fn bench_status(client: &Client, args: &mut Args<'_>, id: &str) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn request_params(path: &str) -> Result<Value> {
+    let bytes = read_bounded(Path::new(path), REQUEST_LIMIT)?;
+    let Unique(params) = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
+    if !params.is_object() {
+        return Err(BAD.into());
+    }
+    Ok(params)
 }
 
 // Preserve the server's duplicate-key rejection: an ordinary Value would silently merge keys

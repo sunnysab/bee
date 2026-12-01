@@ -243,6 +243,9 @@ async fn call(
             result = &mut client => break result.unwrap(),
             _ = tokio::time::sleep(Duration::from_millis(1)) => {
                 rpc.tick(context.node,WALL,NOW).await;
+                if context.node.service_pending() {
+                    context.node.flush_service().await.unwrap();
+                }
                 assert!(rpc.poll_journal(&mut context).await.is_none());
             }
         }
@@ -879,5 +882,642 @@ fn request_lookup_rechecks_resource_scope_after_governance_revocation() {
             .await,
             "PERMISSION_DENIED",
         );
+    });
+}
+
+#[derive(Clone, Copy)]
+enum GuestPools {
+    Dual,
+    NoIpv6,
+    Contested,
+}
+
+async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, Value) {
+    use crate::management_rpc::Decimal;
+    use bee_core::service::grant::{guest_id, guest_service_id};
+
+    let mut lab = make_lab();
+    let guest = Identity::generate().unwrap();
+    let guest_id = guest_id(NET, &guest.public());
+    let local = [61; 16];
+    let resource = guest_service_id(NET, &guest_id, &local);
+    let target = lab.nodes[0].id();
+    let mut actions = vec![
+        Action::GrantCapability(gov::GrantCapability {
+            subject: gov::principal_id(&lab.nodes[0].identity.public()),
+            mask: gov::MANAGE_ACL | gov::ALLOCATE_ADDRESSES,
+            scope: gov::Scope::Network,
+            not_before: WALL,
+            expires: PERMANENT,
+        }),
+        Action::GrantCapability(gov::GrantCapability {
+            subject: gov::principal_id(&lab.nodes[1].identity.public()),
+            mask: gov::MANAGE_ACL,
+            scope: gov::Scope::Resource(resource),
+            not_before: WALL,
+            expires: PERMANENT,
+        }),
+        Action::SetGuestPolicy(gov::SetGuestPolicy {
+            resource,
+            enabled: true,
+            max_lease_secs: 300,
+        }),
+    ];
+    let v4 = if matches!(pools, GuestPools::Contested) {
+        ([71; 16], "10.90.0.1", 32)
+    } else {
+        ([71; 16], "10.90.0.0", 24)
+    };
+    for (id, address, prefix_len) in [v4, ([72; 16], "fd90::", 64)] {
+        if matches!(pools, GuestPools::NoIpv6) && prefix_len == 64 {
+            break;
+        }
+        actions.push(Action::SetIpPool(gov::SetIpPool {
+            pool: id,
+            realm: [1; 16],
+            address: address.parse().unwrap(),
+            prefix_len,
+            kind: gov::PoolKind::Guest,
+            lease_secs: 300,
+        }));
+    }
+    if matches!(pools, GuestPools::Contested) {
+        for (claim, node) in [([81; 32], target), ([82; 32], lab.nodes[1].id())] {
+            actions.push(Action::ReserveAddress(gov::ReserveAddress {
+                claim,
+                realm: [1; 16],
+                pool: [71; 16],
+                node,
+                address: "10.90.0.1".parse().unwrap(),
+                kind: gov::ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }));
+        }
+    }
+    managed(&mut lab, 0, &actions, false);
+    lab.nodes[0]
+        .enable_service_plane(&lab.dir.join("typed-guest-service"), true, WALL, NOW)
+        .unwrap();
+    let mut rpc = dispatcher(&lab, 0, "");
+    rpc.install_audit(
+        super::super::audit::Audit::open(&lab.dir, "guest-audit".as_ref(), NET, target, None)
+            .unwrap(),
+    );
+    let epoch = json!({
+        "resource_kind":4,"resource_id":Hex([0;16]),"subject_kind":4,"subject_id":Hex([0;32]),
+        "action":4,"direction":0,"effect":"allow","parents":[],"expires":Decimal(WALL+240),
+    });
+    check_error(
+        &root(
+            &mut lab,
+            &mut rpc,
+            "services.policy_put",
+            json!({"policy":epoch}),
+            Some("reject-generic-epoch"),
+        )
+        .await,
+        "INVALID_ARGUMENT",
+    );
+    let epoch = root(
+        &mut lab,
+        &mut rpc,
+        "services.policy_put",
+        json!({"guest_epoch":epoch}),
+        Some("managed-guest-epoch"),
+    )
+    .await;
+    assert_eq!(epoch["result"]["state"], "committed", "{epoch}");
+    let reverse = json!({
+        "resource_kind":2,"resource_id":Hex(resource),"subject_kind":1,"subject_id":Hex(target),
+        "action":1,"direction":3,"effect":"allow","parents":[],"expires":Decimal(WALL+240),
+    });
+    let reverse = root(
+        &mut lab,
+        &mut rpc,
+        "services.policy_put",
+        json!({"guest_local_service":reverse}),
+        Some("managed-reverse-policy"),
+    )
+    .await;
+    assert_eq!(reverse["result"]["state"], "committed", "{reverse}");
+    let params = json!({"grant":{
+        "guest_public":Hex(guest.public()),"guest_id":Hex(guest_id),"nonce":Hex([15;16]),
+        "guest_epoch":epoch["result"]["object_id"],"connection_limit":4,"rate_bytes_per_second":64_000,
+        "byte_budget":Decimal(1 << 20),"flags":0,"expires":Decimal(WALL+120),
+        "capabilities":[{"resource_kind":2,"resource_id":Hex(resource),"member_id":Hex(target),"target_port":8080,"action":1,"direction":3,"policy_head":reverse["result"]["object_id"]}],
+    }});
+    let first = root(
+        &mut lab,
+        &mut rpc,
+        "guest.grant",
+        params.clone(),
+        Some("managed-guest-original"),
+    )
+    .await;
+    assert_eq!(first["result"]["state"], "committed", "{first}");
+    let selected = json!({"grant":first["result"]["object_id"],"index":0});
+    (lab, rpc, guest, params, selected)
+}
+
+async fn active_guest_pair(node: &mut Node, grant: [u8; 32], from: u64) -> u64 {
+    for now in (from..from + 6_000).step_by(100) {
+        node.management_tick(WALL, now).unwrap();
+        if node
+            .published_guest_address_pair(grant, 0, WALL)
+            .is_ok_and(|pair| pair.is_some())
+        {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("managed address pair never became ACTIVE")
+}
+
+fn pull_test_credential(
+    host: &mut crate::service::guest::host::Host,
+    node: &mut Node,
+    guest: &Identity,
+    query: bee_core::service::guest_control::refresh::Query,
+    now: u64,
+) -> Result<(bee_core::service::guest_control::refresh::Reply, Vec<u8>)> {
+    use bee_core::service::guest_control::refresh::{self, Handshake};
+    use bee_wire::guest::refresh as wire;
+    let socket = std::net::TcpStream::connect_timeout(&host.address()?, Duration::from_secs(1))?;
+    let mut io = crate::stream::Framed::guest(socket, now)?;
+    let (handshake, hello) = Handshake::initiate(guest, NET)?;
+    let mut handshake = Some(handshake);
+    let mut channel = None;
+    let mut reply = None;
+    let mut bundle = Vec::new();
+    io.enqueue(&hello)?;
+    let pin = node.identity.public();
+    for tick in now..now + 256 {
+        host.poll(node, WALL, tick)?;
+        for frame in io.poll(tick)? {
+            match wire::kind(&frame) {
+                Some(wire::CHALLENGE) => {
+                    let (state, request) = handshake
+                        .take()
+                        .unwrap()
+                        .query(guest, NET, pin, &frame, query, WALL)?;
+                    channel = Some(state);
+                    io.enqueue(&request)?;
+                }
+                Some(wire::REPLY) => {
+                    reply = Some(channel.as_mut().unwrap().read_reply(pin, &frame, WALL)?)
+                }
+                Some(wire::CHUNK) => {
+                    let remaining = reply.unwrap().len - bundle.len();
+                    channel
+                        .as_mut()
+                        .unwrap()
+                        .read_chunk(&frame, remaining, &mut bundle)?;
+                }
+                _ => panic!("unexpected query response"),
+            }
+        }
+        if let Some(reply) = reply
+            && bundle.len() == reply.len
+        {
+            if reply.len != 0 {
+                assert_eq!(refresh::digest(&bundle), reply.digest);
+            }
+            return Ok((reply, bundle));
+        }
+    }
+    Err(Error::Invalid("TEST_GUEST_PULL_NOT_COMPLETED"))
+}
+
+#[test]
+fn managed_guest_prepare_refuses_missing_ipv6_and_unauthorized_admin() {
+    crate::runtime::handle().block_on(async {
+        let (mut lab, mut rpc, _, _, selected) = signed_guest(GuestPools::NoIpv6).await;
+        let outsider = Identity::generate().unwrap();
+        check_error(
+            &call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                Some(&outsider),
+                false,
+                envelope("guest.prepare_addresses", selected.clone(), None),
+            )
+            .await,
+            "PERMISSION_DENIED",
+        );
+        check_error(
+            &root(
+                &mut lab,
+                &mut rpc,
+                "guest.prepare_addresses",
+                selected.clone(),
+                None,
+            )
+            .await,
+            "CONFLICT",
+        );
+        assert_eq!(lab.nodes[0].management_statistics(WALL).1, 0);
+        let exported = root(&mut lab, &mut rpc, "guest.bundle", selected, None).await;
+        assert!(
+            exported["result"]["bundle"]
+                .get("guest_addresses")
+                .is_none(),
+            "{exported}"
+        );
+    });
+}
+
+#[test]
+fn managed_guest_cannot_export_a_contested_address_pair() {
+    crate::runtime::handle().block_on(async {
+        let (mut lab, mut rpc, _, _, selected) = signed_guest(GuestPools::Contested).await;
+        let prepared = root(
+            &mut lab,
+            &mut rpc,
+            "guest.prepare_addresses",
+            selected.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
+        for now in (NOW..NOW + 3_500).step_by(100) {
+            lab.nodes[0].management_tick(WALL, now).unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (_, _, phases, _) = lab.nodes[0].management_statistics(WALL);
+        assert_eq!(phases[4], 2, "both static claims must really conflict");
+        assert!(
+            phases[3] > 0,
+            "IPv6 confirmation alone must not authorize the cap"
+        );
+        let exported = root(&mut lab, &mut rpc, "guest.bundle", selected, None).await;
+        assert!(exported["result"]["bundle"].is_object(), "{exported}");
+        assert!(
+            exported["result"]["bundle"]
+                .get("guest_addresses")
+                .is_none(),
+            "{exported}"
+        );
+    });
+}
+
+async fn connect_test_guest(
+    host: &mut crate::service::guest::host::Host,
+    node: &mut Node,
+    guest: &Identity,
+    mut proof: crate::service::guest::bundle::Proof,
+    from: u64,
+) -> crate::stream::TcpFrames {
+    use bee_core::{
+        control::ControlSender,
+        label::Labels,
+        service::{
+            Claims, Kind, Record,
+            grant::Consent,
+            link::{Env, Link},
+        },
+    };
+    let grant = proof.grant.id().unwrap();
+    let cap = proof.descriptor.capabilities[proof.index];
+    let local = [61; 16];
+    let consent = Consent {
+        grant,
+        local_service: local,
+        member: cap.member,
+        port: cap.port,
+        revision: from,
+        mapping_nonce: [1; 16],
+    };
+    let record = Record::signed(
+        guest,
+        Claims {
+            kind: Kind::GuestConsent,
+            network: NET,
+            issuer_revision: 0,
+            sequence: from,
+            issued: WALL,
+            not_before: WALL,
+            expires: proof.grant.claims.expires,
+        },
+        consent.encode_body().unwrap(),
+    )
+    .unwrap();
+    proof.admit_consent(record, local, WALL, from).unwrap();
+    let ctx = proof.context(WALL, from).unwrap();
+    let socket =
+        std::net::TcpStream::connect_timeout(&host.address().unwrap(), Duration::from_secs(1))
+            .unwrap();
+    let mut io = crate::stream::Framed::guest(socket, from).unwrap();
+    let mut sender = ControlSender::default();
+    let mut labels = Labels::default();
+    let mut env = Env {
+        identity: guest,
+        sender: &mut sender,
+        labels: &mut labels,
+    };
+    let mut link = Link::initiate(&mut env, &ctx, proof.admission().unwrap(), WALL, from).unwrap();
+    for now in from..from + 400 {
+        if node.service_pending() {
+            node.flush_service().await.unwrap();
+        }
+        host.poll(node, WALL, now).unwrap();
+        let ctx = proof.context(WALL, now).unwrap();
+        for frame in link.drain_outgoing(&mut env, &ctx, WALL, now).unwrap() {
+            io.enqueue(&frame).unwrap();
+        }
+        for frame in io.poll(now).unwrap() {
+            match bee_wire::classify(&frame) {
+                bee_wire::FrameKind::Cookie => {
+                    let retry = bee_wire::cookie::Retry::decode(&frame).unwrap();
+                    link.apply_retry(&mut env, &ctx, retry.cookie, WALL, now)
+                        .unwrap();
+                }
+                bee_wire::FrameKind::Control => link
+                    .handle_control(&mut env, &ctx, &frame, WALL, now)
+                    .unwrap(),
+                _ => panic!("unexpected business initial frame"),
+            }
+        }
+        if link.ready(&mut env, &ctx, WALL, now).unwrap()
+            && host.bindings().iter().any(|binding| binding.grant == grant)
+        {
+            return io;
+        }
+    }
+    panic!(
+        "prepared Guest cap was not admitted: {:?}",
+        host.diagnostics()
+    );
+}
+
+#[test]
+fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
+    use crate::{
+        management_rpc::Decimal,
+        service::guest::{bundle::Proof, host::Host},
+    };
+    use bee_core::service::guest_control::refresh::{Query, Status};
+
+    crate::runtime::handle().block_on(async {
+        let (mut lab, mut rpc, guest, mut params, selected) = signed_guest(GuestPools::Dual).await;
+        let grant = decode::<32>(selected["grant"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            lab.nodes[0].management_statistics(WALL).1,
+            0,
+            "issuance must not prepare"
+        );
+        let exported = root(&mut lab, &mut rpc, "guest.bundle", selected.clone(), None).await;
+        assert!(
+            exported["result"]["bundle"]
+                .get("guest_addresses")
+                .is_none(),
+            "{exported}"
+        );
+        assert_eq!(
+            lab.nodes[0].management_statistics(WALL).1,
+            0,
+            "export must not prepare"
+        );
+        let prepared = root(
+            &mut lab,
+            &mut rpc,
+            "guest.prepare_addresses",
+            selected.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
+        let now = active_guest_pair(&mut lab.nodes[0], grant, NOW).await;
+        let operator = copy_key(&lab.nodes[1].identity);
+        check_error(
+            &call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                Some(&operator),
+                false,
+                envelope("guest.prepare_addresses", selected.clone(), None),
+            )
+            .await,
+            "PERMISSION_DENIED",
+        );
+        let proof_only = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            Some(&operator),
+            false,
+            envelope("guest.bundle", selected.clone(), None),
+        )
+        .await;
+        assert!(proof_only["result"]["bundle"].is_object(), "{proof_only}");
+        assert!(
+            proof_only["result"]["bundle"]
+                .get("guest_addresses")
+                .is_none(),
+            "{proof_only}"
+        );
+        let exported = root(&mut lab, &mut rpc, "guest.bundle", selected, None).await;
+        assert!(
+            exported["result"]["bundle"]["guest_addresses"].is_object(),
+            "{exported}"
+        );
+
+        let target = lab.nodes[0].id();
+        let mut host = Host::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &lab.dir.join("guest-refresh-budget"),
+            NET,
+            target,
+            true,
+        )
+        .unwrap();
+        let query = Query {
+            grant,
+            index: 0,
+            known: [0; 32],
+        };
+        let head = lab.nodes[0].management_state().unwrap().head();
+        let generation = lab.nodes[0]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .store
+            .generation()
+            .unwrap();
+        let journal = lab.dir.join("management-requests/records.json");
+        let audit = lab.dir.join("guest-audit/audit.ndjson");
+        let before = (
+            std::fs::read(&journal).unwrap(),
+            std::fs::read(&audit).unwrap(),
+        );
+        let (first, bytes) =
+            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now).unwrap();
+        assert_eq!(first.status, Status::Current);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            exported["result"]["bundle"]
+        );
+        let known = Query {
+            known: first.digest,
+            ..query
+        };
+        let (unchanged, empty) =
+            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, known, now + 300).unwrap();
+        assert_eq!(unchanged.status, Status::Unchanged);
+        assert!(empty.is_empty());
+        let other = Identity::generate().unwrap();
+        assert!(
+            pull_test_credential(&mut host, &mut lab.nodes[0], &other, query, now + 600).is_err()
+        );
+        assert!(
+            pull_test_credential(
+                &mut host,
+                &mut lab.nodes[0],
+                &guest,
+                Query { index: 1, ..query },
+                now + 900
+            )
+            .is_err()
+        );
+        assert_eq!(lab.nodes[0].management_state().unwrap().head(), head);
+        assert_eq!(
+            lab.nodes[0]
+                .service_plane
+                .as_ref()
+                .unwrap()
+                .store
+                .generation()
+                .unwrap(),
+            generation
+        );
+        assert_eq!(
+            (
+                std::fs::read(&journal).unwrap(),
+                std::fs::read(&audit).unwrap()
+            ),
+            before
+        );
+        let roots = lab.nodes[0].enrollment.as_ref().unwrap().roots.clone();
+        let original = Proof::read(
+            &exported["result"]["bundle"],
+            NET,
+            roots.clone(),
+            guest.public(),
+            WALL,
+            now,
+        )
+        .unwrap();
+        let _original_carrier =
+            connect_test_guest(&mut host, &mut lab.nodes[0], &guest, original, now + 1_200).await;
+
+        params["grant"]["expires"] = json!(Decimal(WALL + 180));
+        let renewed = root(
+            &mut lab,
+            &mut rpc,
+            "guest.grant",
+            params,
+            Some("managed-guest-renewal"),
+        )
+        .await;
+        assert_eq!(renewed["result"]["state"], "committed", "{renewed}");
+        let new = decode::<32>(renewed["result"]["object_id"].as_str().unwrap()).unwrap();
+        let prepared = root(
+            &mut lab,
+            &mut rpc,
+            "guest.prepare_addresses",
+            json!({"grant":Hex(new),"index":0}),
+            None,
+        )
+        .await;
+        assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
+        let now = active_guest_pair(&mut lab.nodes[0], new, now + 1_800).await;
+        let (next, bytes) =
+            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, known, now).unwrap();
+        assert_eq!(next.status, Status::Current);
+        assert!(next.version > first.version);
+        let proof = Proof::read(
+            &serde_json::from_slice(&bytes).unwrap(),
+            NET,
+            roots,
+            guest.public(),
+            WALL,
+            now,
+        )
+        .unwrap();
+        assert_eq!(proof.grant.id().unwrap(), new);
+        let (catch_up, _) =
+            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 300).unwrap();
+        assert_eq!(
+            catch_up.version, next.version,
+            "a disconnected Guest starts from its old anchor"
+        );
+        assert!(lab.nodes[0].guest_capability(grant, 0, WALL, now).is_err());
+        let _renewed_carrier =
+            connect_test_guest(&mut host, &mut lab.nodes[0], &guest, proof, now + 600).await;
+        assert!(host.bindings().iter().all(|binding| binding.grant != grant));
+        let retired_predecessor = root(
+            &mut lab,
+            &mut rpc,
+            "guest.revoke",
+            json!({"kind":"grant","target":Hex(grant)}),
+            Some("managed-guest-old-version-withdrawal"),
+        )
+        .await;
+        assert_eq!(
+            retired_predecessor["result"]["state"], "committed",
+            "{retired_predecessor}"
+        );
+        let (current, _) = pull_test_credential(
+            &mut host,
+            &mut lab.nodes[0],
+            &guest,
+            Query {
+                known: next.digest,
+                ..query
+            },
+            now + 1_200,
+        )
+        .unwrap();
+        assert_eq!(
+            (current.status, current.version),
+            (Status::Unchanged, next.version)
+        );
+        assert!(host.bindings().iter().any(|binding| binding.grant == new));
+
+        let revoke = root(
+            &mut lab,
+            &mut rpc,
+            "guest.revoke",
+            json!({"kind":"grant","target":Hex(new)}),
+            Some("managed-guest-withdrawal"),
+        )
+        .await;
+        assert_eq!(revoke["result"]["state"], "committed", "{revoke}");
+        let (withdrawn, empty) =
+            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 1_500).unwrap();
+        assert_eq!(withdrawn.status, Status::Revoked);
+        assert!(empty.is_empty());
+        assert_eq!(lab.nodes[0].management_state().unwrap().head(), head);
+        assert!(host.bindings().is_empty());
+        let guest_id = bee_core::service::grant::guest_id(NET, &guest.public());
+        let revoke_guest = root(
+            &mut lab,
+            &mut rpc,
+            "guest.revoke",
+            json!({"kind":"guest","target":Hex(guest_id)}),
+            Some("managed-guest-identity-withdrawal"),
+        )
+        .await;
+        assert_eq!(
+            revoke_guest["result"]["state"], "committed",
+            "{revoke_guest}"
+        );
+        let (terminal, empty) =
+            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 1_800).unwrap();
+        assert_eq!(terminal.status, Status::GuestRevoked);
+        assert!(empty.is_empty());
+        host.close(&mut lab.nodes[0], WALL, now + 2_100);
     });
 }

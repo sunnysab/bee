@@ -402,6 +402,39 @@ pub struct ServicePolicyPut {
     pub policy: ServicePolicyDto,
 }
 
+/// Explicit Guest policy selectors; the ordinary `policy` variant remains Service-only.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PolicyPut {
+    #[serde(rename = "policy")]
+    Service(ServicePolicyDto),
+    #[serde(rename = "guest_epoch")]
+    GuestEpoch(ServicePolicyDto),
+    #[serde(rename = "guest_local_service")]
+    GuestLocalService(ServicePolicyDto),
+}
+
+impl PolicyPut {
+    pub(crate) fn into_scoped_parts(self) -> Result<(policy::Event, u64, Scope)> {
+        let (expected, dto) = match self {
+            Self::Service(dto) => (1, dto),
+            Self::GuestEpoch(dto) => (4, dto),
+            Self::GuestLocalService(dto) => (2, dto),
+        };
+        let (event, expires) = dto.into_parts();
+        event.encode_body().map_err(|_| BAD)?;
+        if event.key.resource_kind != expected {
+            return Err(BAD);
+        }
+        let scope = if expected == 4 {
+            Scope::Network
+        } else {
+            Scope::Resource(event.key.resource)
+        };
+        Ok((event, expires, scope))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDelegateDto {

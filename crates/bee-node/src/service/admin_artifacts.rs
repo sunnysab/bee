@@ -319,7 +319,7 @@ impl Rejoin {
         });
         Ok(
             json!({"rejoin_id":Hex(id),"request":request,"state":"prepared","requirements":{
-            "input_format":"MRB1","max_package_bytes":MAX_REJOIN_BYTES,"live_seconds":60,
+            "input_format":"RJNB","max_package_bytes":MAX_REJOIN_BYTES,"live_seconds":60,
             "checkpoint_id":Hex(checkpoint.1)}}),
         )
     }

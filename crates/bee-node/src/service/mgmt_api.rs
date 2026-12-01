@@ -221,6 +221,9 @@ fn failure(id: Value, failure: Error) -> Value {
             | "SERVICE_COMMIT_STOPPED"
             | "POLICY_UNAVAILABLE",
         ) => "MANAGEMENT_UNAVAILABLE",
+        Error::Invalid("MANAGEMENT_GUEST_CAPACITY") => "RESOURCE_EXHAUSTED",
+        Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED") => "CONFLICT",
+        Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT") => "PERMISSION_DENIED",
         Error::Invalid("SERVICE_NOT_ENABLED" | "SERVICE_REQUIRES_ENROLLMENT") => {
             "SIGNER_UNAVAILABLE"
         }
@@ -238,7 +241,7 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid("DATA_DENIED" | "NOT_AUTHORIZED" | "LOCAL_MEMBER_REVOKED") => {
             "PERMISSION_DENIED"
         }
-        Error::Invalid("STALE_REVISION") => "STALE_VERSION",
+        Error::Invalid("STALE_REVISION" | "GUEST_GRANT_SUPERSEDED") => "STALE_VERSION",
         Error::Invalid("REVISION_CONFLICT" | "REJOIN_TARGET_EXISTS" | "GUEST_GRANT_CONFLICT") => {
             "CONFLICT"
         }
@@ -2325,6 +2328,12 @@ impl Dispatcher {
                     json!({"bundle":node.guest_bundle_read(p.grant.0, usize::from(p.index), wall, now, include_addresses)?}),
                 )
             }
+            "guest.prepare_addresses" => {
+                let p = guest_bundle(params)?;
+                let prepared =
+                    node.prepare_guest_addresses(p.grant.0, usize::from(p.index), wall, now)?;
+                Ok(json!({"state":if prepared { "active" } else { "pending" }}))
+            }
             "tickets.inspect" => admin_artifacts::inspect(params, node, wall),
             "tickets.admit" => admin_artifacts::admit(params, node, wall, now),
             "rejoin.prepare" => self.rejoin.prepare(
@@ -3010,15 +3019,6 @@ fn service_scope(
             }
             Ok(Scope::Resource(instance.service))
         }
-        "services.policy_put" => {
-            let dto: ServicePolicyPut = typed(params.clone())?;
-            let (event, expires) = dto.policy.into_parts();
-            event.encode_body().map_err(|_| BAD)?;
-            if event.key.resource_kind != 1 || (!recorded && expires <= wall) {
-                return Err(BAD);
-            }
-            Ok(Scope::Resource(event.key.resource))
-        }
         "services.withdraw" => {
             let dto: ServiceWithdraw = typed(params.clone())?;
             let revoke: bee_core::service::grant::Revocation = dto.into();
@@ -3153,8 +3153,8 @@ fn submit_object(method: &str, params: Value, context: &mut Context<'_>) -> Resu
                 .submit_service_instance(dto.instance.into(), wall, now)
         }
         "services.policy_put" => {
-            let dto: ServicePolicyPut = typed(params)?;
-            let (event, expires) = dto.policy.into_parts();
+            let (event, expires, _) =
+                typed::<crate::management_rpc::PolicyPut>(params)?.into_scoped_parts()?;
             context.node.submit_policy(event, expires, wall, now)
         }
         "services.withdraw" => {
@@ -3230,6 +3230,7 @@ fn known_method(method: &str) -> bool {
             | "guest.status"
             | "guest.resource"
             | "guest.bundle"
+            | "guest.prepare_addresses"
             | "tickets.inspect"
             | "tickets.admit"
             | "tickets.issue"
@@ -3398,13 +3399,16 @@ fn authorize(
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
         }
         "services.policy_put" => {
-            let scope = service_scope(method, params, node, wall, recorded)?;
-            let dto: ServicePolicyPut = typed(params.clone())?;
-            let (event, _) = dto.policy.into_parts();
+            node.service_store_healthy()?;
+            let (event, expires, scope) =
+                typed::<crate::management_rpc::PolicyPut>(params.clone())?.into_scoped_parts()?;
+            if !recorded && expires <= wall {
+                return Err(BAD);
+            }
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope)
                 && permits(MANAGE_ACL, scope)
-                && (event.effect != policy::Effect::Allow
+                && ((event.key.resource_kind == 1 && event.effect != policy::Effect::Allow)
                     || state.permits(signer, MANAGE_ACL, scope, wall))
         }
         // 两个只读运行状态：授权只看治理 `PUBLISH_SERVICES` 的精确服务范围，未知与无权一致。
@@ -3456,6 +3460,24 @@ fn authorize(
                 return Err(BAD);
             }
             true
+        }
+        "guest.prepare_addresses" => {
+            let p = guest_bundle(params.clone())?;
+            if !network(ALLOCATE_ADDRESSES) {
+                return Err(DENIED);
+            }
+            let descriptor =
+                node.guest_bundle_descriptor(p.grant.0)
+                    .map_err(|error| match error {
+                        Error::Invalid("GRANT_UNKNOWN" | "NOT_GUEST_GRANT") => DENIED,
+                        other => other,
+                    })?;
+            descriptor
+                .capabilities
+                .get(usize::from(p.index))
+                .is_some_and(|cap| {
+                    cap.member == node.id() && permits(MANAGE_ACL, Scope::Resource(cap.resource))
+                })
         }
         "services.candidates" => {
             let p: CandidateParams = typed(params.clone())?;

@@ -17,6 +17,9 @@ const MAX_POLICIES: usize = 64;
 const MAX_TICKETS: usize = 32;
 const BUNDLE_FORMAT: &str = "bee-guest-bundle-v1";
 
+#[path = "refresh.rs"]
+pub(super) mod refresh;
+
 fn bad() -> Error {
     Error::Invalid("BAD_GUEST_BUNDLE")
 }
@@ -60,6 +63,30 @@ fn addresses(value: &Value) -> Result<(Ipv4Addr, Ipv6Addr)> {
     }
     Ok((ipv4, ipv6))
 }
+/// The protected bootstrap pins identity and scope even after its authorization expires.
+/// This never makes the returned Grant current; only `Proof::read` can do that.
+pub(super) fn descriptor(
+    value: &Value,
+    network: [u8; 32],
+    guest: [u8; 32],
+) -> Result<(Record, Grant, usize)> {
+    if text(value, "format")? != BUNDLE_FORMAT || decode::<32>(text(value, "network")?)? != network
+    {
+        return Err(bad());
+    }
+    let grant = Record::decode(&bytes(text(value, "grant")?, 800)?)?;
+    let descriptor = Grant::decode_body(&grant.body, network)?;
+    let index = usize::try_from(number(value, "cap_index")?).map_err(|_| bad())?;
+    if grant.claims.network != network
+        || grant.claims.kind != Kind::GuestGrant
+        || descriptor.guest_public != guest
+        || index >= descriptor.capabilities.len()
+    {
+        return Err(bad());
+    }
+    Ok((grant, descriptor, index))
+}
+
 /// Local verification data only. There is no ordinary Node, listener, route or membership grant.
 pub(in crate::service) struct Proof {
     pub grant: Record,
@@ -95,21 +122,8 @@ impl Proof {
                 "guest_addresses",
             ],
         )?;
-        if text(value, "format")? != BUNDLE_FORMAT
-            || decode::<32>(text(value, "network")?)? != network
-        {
-            return Err(bad());
-        }
         let addresses = value.get("guest_addresses").map(addresses).transpose()?;
-        let grant = Record::decode(&bytes(text(value, "grant")?, 800)?)?;
-        let descriptor = Grant::decode_body(&grant.body, network)?;
-        let index = usize::try_from(number(value, "cap_index")?).map_err(|_| bad())?;
-        if grant.claims.kind != Kind::GuestGrant
-            || descriptor.guest_public != guest
-            || index >= descriptor.capabilities.len()
-        {
-            return Err(bad());
-        }
+        let (grant, descriptor, index) = descriptor(value, network, guest)?;
         let mut members = Members::new(network, roots)?;
         let mut ids = BTreeSet::new();
         for value in list(value, "tickets", MAX_TICKETS)? {
@@ -327,7 +341,7 @@ impl Node {
             // Selection only: the signed closure above stays the single eligibility source.
             bundle["guest_addresses"] = json!({"ipv4":ipv4.to_string(),"ipv6":ipv6.to_string()});
         }
-        if bundle.to_string().len() > 64 * 1024 {
+        if bundle.to_string().len() > bee_wire::guest::refresh::MAX_BUNDLE {
             return Err(Error::Invalid("GUEST_PROOF_RESOURCE_LIMIT"));
         }
         Ok(bundle)
