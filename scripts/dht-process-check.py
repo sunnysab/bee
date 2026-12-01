@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bee 私有 DHT 进程发现与数据面验收。
 
-只在本脚本自建的单个 user+network namespace 内运行：两个真实 `member-daemon` 进程共用该
+只在本脚本自建的单个 user+network namespace 内运行：两个真实 `bee member run` 进程共用该
 namespace 的 127.0.0.1 underlay，DHT bootstrap 是同一 namespace 里的 router fixture。这不是
 物理双机，也不证明公网可达。
 
@@ -156,7 +156,7 @@ def apply_business_netns(row, own, peer, extra=()):
 
 
 class Plane:
-    """两个 keeper netns 里的两个 member-daemon；只为这一条工作线服务。"""
+    """两个 keeper netns 里的两个 daemon 模式成员；只为这一条工作线服务。"""
 
     def __init__(self, public, bootstrap, ports, directories):
         self.public = public
@@ -203,7 +203,7 @@ class Plane:
     def start(self, index):
         path = self.directories[index] / 'member.toml'
         actor = BASE.Actor(['sh', '-c', 'exec "$@" </dev/null', 'dht-process-check',
-                            str(BINARY), 'member-daemon', str(path)],
+                            str(BINARY), 'member', 'run', str(path)],
                            WORK, f'dht-daemon-{index}')
         ACTORS.append(actor)
         # 与 systemd 一样，stdin 关闭；daemon 必须照常运行。
@@ -222,7 +222,7 @@ class Plane:
 
     def control(self, index, command, event=None):
         socket_path = self.configs[index]['control_socket']
-        result = run([str(BINARY), 'control', socket_path, json.dumps(command)])
+        result = run([str(BINARY), 'tools', 'control', socket_path, json.dumps(command)])
         require(result.returncode in (0, 3),
                 f'CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
         value = json.loads(result.stdout)
@@ -249,7 +249,7 @@ class Plane:
     def stats(self, index):
         """一条 `stats --json`；返回文档、需要的计数器与那一行原文。"""
         socket_path = self.configs[index]['control_socket']
-        raw = checked([str(BINARY), 'stats', '--json', '--socket', socket_path])
+        raw = checked([str(BINARY), 'member', 'stats', '--json', '--socket', socket_path])
         lines = [line for line in raw.splitlines() if line.strip()]
         require(len(lines) == 1, f'STATS_NOT_SINGLE_LINE:{index}')
         document = json.loads(lines[0])
@@ -282,7 +282,7 @@ class Plane:
 
     def inspect(self, index):
         socket_path = self.configs[index]['control_socket']
-        text = checked([str(BINARY), 'show', '--socket', socket_path])
+        text = checked([str(BINARY), 'member', 'show', '--socket', socket_path])
         route_lines = [line.strip() for line in text.splitlines()
                        if line.strip().startswith('route:')]
         require(route_lines, f'SHOW_WITHOUT_ROUTE:{index}')
@@ -313,7 +313,7 @@ class Plane:
 
 def fixture():
     directory = WORK / 'fixture'
-    checked([str(BINARY), 'fixture', str(directory), '2'])
+    checked([str(BINARY), 'tools', 'fixture', str(directory), '2'])
     public = json.loads((directory / 'public.json').read_text())
     require(public['authority_private_exported'] is False, 'FIXTURE_EXPORTED_AUTHORITY')
     require(len(public['members']) == 2, 'FIXTURE_MEMBER_COUNT')
@@ -349,7 +349,7 @@ def prepare(public, bootstrap, ports):
         require(parsed['bootstrap']['public'] == members[1 - index]['public'],
                 f'PROFILE_BOOTSTRAP_PUBLIC:{index}')
         require(mode_of(path) == '0o600', f'PROFILE_MODE:{index}')
-        discovered = json.loads(checked([str(BINARY), 'discovery', str(path),
+        discovered = json.loads(checked([str(BINARY), 'member', 'discovery', str(path),
                                          str(directory)]))
         require(discovered['event'] == 'discovery_ready', f'DISCOVERY_EVENT:{index}')
         require(discovered['network'] == network, f'DISCOVERY_NETWORK:{index}')
@@ -552,7 +552,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
     os.chmod(WORK, 0o700)
     report = {
         'scope': 'owned user+network namespace with one loopback underlay for two '
-                 'member-daemon processes; the DHT router is a local fixture; not a physical '
+                 'member daemon processes; the DHT router is a local fixture; not a physical '
                  'dual-host deployment and not the public internet',
         'namespace': {
             'uid_map': Path('/proc/self/uid_map').read_text().split(),

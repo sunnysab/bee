@@ -522,7 +522,11 @@ class Actor:
 
 
 def requires_graceful_exit(args):
-    return isinstance(args, (list, tuple)) and len(args) >= 2 and args[1] in ('member', 'guest')
+    if not isinstance(args, (list, tuple)) or len(args) < 3 or args[2] != 'run':
+        return False
+    return args[1] == 'guest' or (
+        args[1] == 'member' and len(args) >= 5 and args[3] == '--mode' and args[4] == 'once'
+    )
 
 
 def cleanup(actors, fixture, work, output, report):
@@ -653,7 +657,7 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
     signal.signal(signal.SIGALRM, interrupted)
     signal.alarm(DEADLINE)
     try:
-        checked([str(binary), 'fixture', str(fixture), '3'])
+        checked([str(binary), 'tools', 'fixture', str(fixture), '3'])
         public = json.loads((fixture / 'public.json').read_text())
         members = public['members']
         address_key = 'ipv6' if ipv6 else 'ipv4'
@@ -709,7 +713,7 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
             path.write_text(config_toml(config), encoding='utf-8')
             path.chmod(0o600)
             member_actor = Actor(
-                [str(binary), 'member', str(path)], output, f'member-{index}'
+                [str(binary), 'member', 'run', '--mode', 'once', str(path)], output, f'member-{index}'
             )
             actors.append(member_actor)
             ready = member_actor.wait('ready')
@@ -1197,17 +1201,20 @@ def self_test():
             def stop(self):
                 return -15
 
-        for role in ('member', 'backend'):
+        for role, args, expected in (
+            ('once', ['/tmp/bee', 'member', 'run', '--mode', 'once', 'config'], 'FAIL_CLEANUP'),
+            ('daemon', ['/tmp/bee', 'member', 'run', 'config'], 'PASS_TEST'),
+            ('guest', ['/tmp/bee', 'guest', 'run', 'config'], 'FAIL_CLEANUP'),
+            ('backend', ['python3', '-B', 'backend.py'], 'PASS_TEST'),
+        ):
             role_work = parent / (role + '-work')
             role_fixture = role_work / 'fixture'
             role_fixture.mkdir(parents=True)
             role_output = parent / (role + '-output')
             role_output.mkdir()
-            args = ['/tmp/bee', 'member', 'config'] if role == 'member' else ['python3', '-B', 'backend.py']
             role_report = {'status': 'PASS_TEST', 'cleanup': []}
             cleanup([ExitFake(args)], role_fixture, role_work, role_output, role_report)
-            require(role_report['status'] == ('FAIL_CLEANUP' if role == 'member' else 'PASS_TEST'),
-                    'RUST_EXIT_AND_BACKEND_TERM_CONFUSED')
+            require(role_report['status'] == expected, 'WRONG_GRACEFUL_EXIT_POLICY:' + role)
     # The owned Member is the one role whose closing `stopped` row is both its largest output and
     # the only receipt of a clean shutdown. These synthetic children prove exactly one such row
     # survives the ordinary retained-output budget, and that every other overflow is an

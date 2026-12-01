@@ -49,7 +49,7 @@ REMAINING = 37
 LINE_MAX = 64 << 10
 PORT = 47777
 WAN = '192.168.170.0/24'
-BRIDGE = 'm3wan0'
+BRIDGE = 'hiddenwan0'
 SIDES = {
     'A': {'nat': 'NA', 'client': '10.77.0.2', 'lan': '10.77.0.1',
           'public': '192.168.170.2', 'servers': ('192.168.170.10', '192.168.170.11'),

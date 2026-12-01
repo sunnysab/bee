@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Bee 双机数据面隔离验收。
 
-只在本脚本自建的 user+network namespace 内运行，两个 `member-daemon` 共用这一个 owned
+只在本脚本自建的 user+network namespace 内运行，两个 `bee member run` 共用这一个 owned
 netns 的 127.0.0.1 underlay。这不是物理双机，也不证明公网可用。
 
 两条 provisioning 路径各跑一遍数据面：
-  fixture：`bee fixture` 的 Authority 签票，身份与票据都来自 fixture。
-  onboarding：`identity-create` 建 Authority → 管理员 profile → `init` 建两台设备身份 →
-             `ticket-issue` 逐台签票 → `join` 写成员配置。
+  fixture：`bee tools fixture` 的 Authority 签票，身份与票据都来自 fixture。
+  onboarding：`identity create` 建 Authority → 管理员 profile → `member init` 建两台设备身份 →
+             `ticket issue` 逐台签票 → `member join` 写成员配置。
 """
 import argparse
 import importlib.util
@@ -119,7 +119,7 @@ def apply_business_netns(row, own, peer, extra=()):
 
 
 class Plane:
-    """一套双成员数据面：两个 keeper netns 里的两个 member-daemon。"""
+    """一套双成员数据面：两个 keeper netns 里的两个 daemon 模式成员。"""
 
     def __init__(self, tag, member_configs, ports):
         self.tag = tag
@@ -147,7 +147,7 @@ class Plane:
     def start(self, index, initialize=False, name='run'):
         config, path = self.write_config(index, initialize, name)
         actor = BASE.Actor(['sh', '-c', 'exec "$@" </dev/null', self.tag, str(BINARY),
-                            'member-daemon', str(path)], WORK, f'{self.tag}-daemon-{index}-{name}')
+                            'member', 'run', str(path)], WORK, f'{self.tag}-daemon-{index}-{name}')
         ACTORS.append(actor)
         # 与 systemd 一样，stdin 关闭；daemon 必须照常运行。
         actor.process.stdin.close()
@@ -162,7 +162,7 @@ class Plane:
 
     def control(self, index, command, event=None):
         socket_path = self.configs[index]['control_socket']
-        result = run([str(BINARY), 'control', socket_path, json.dumps(command)])
+        result = run([str(BINARY), 'tools', 'control', socket_path, json.dumps(command)])
         require(result.returncode in (0, 3),
                 f'CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
         value = json.loads(result.stdout)
@@ -243,11 +243,11 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
         rows = {}
         for index in range(2):
             socket_path = self.configs[index]['control_socket']
-            text = checked([str(BINARY), 'show', '--socket', socket_path])
+            text = checked([str(BINARY), 'member', 'show', '--socket', socket_path])
             route_lines = [line.strip() for line in text.splitlines()
                            if line.strip().startswith('route:')]
             require(route_lines, 'SHOW_WITHOUT_ROUTE')
-            raw = checked([str(BINARY), 'stats', '--json', '--socket', socket_path])
+            raw = checked([str(BINARY), 'member', 'stats', '--json', '--socket', socket_path])
             lines = [line for line in raw.splitlines() if line.strip()]
             require(len(lines) == 1, 'STATS_NOT_SINGLE_LINE')
             document = json.loads(lines[0])
@@ -285,7 +285,7 @@ BINARY = None
 def fixture_plane():
     """fixture 身份与票据 + `join` 写配置。"""
     fixture = WORK / 'fixture'
-    checked([str(BINARY), 'fixture', str(fixture), '2'])
+    checked([str(BINARY), 'tools', 'fixture', str(fixture), '2'])
     public = json.loads((fixture / 'public.json').read_text())
     require(public['authority_private_exported'] is False, 'FIXTURE_EXPORTED_AUTHORITY')
     members = public['members']
@@ -302,7 +302,7 @@ def fixture_plane():
         write_toml(path, profile(public['network'], public['roots'],
                                  members[1 - index]['public'], members[1 - index]['ticket_file'],
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
-        result = run([str(BINARY), 'join', '--ticket', member['ticket_file'],
+        result = run([str(BINARY), 'member', 'join', '--ticket', member['ticket_file'],
                       '--network', str(path), '--bootstrap', f'127.0.0.1:{ports[1 - index]}',
                       '--bind', f'127.0.0.1:{ports[index]}', str(directory)])
         require(result.returncode == 0, f'JOIN_FAILED:{result.stderr[:400]}')
@@ -330,9 +330,9 @@ def fixture_plane():
 
 
 def onboarding_plane():
-    """identity-create 自建 Authority → profile → init ×2 → ticket-issue ×2 → join ×2。"""
+    """identity create 自建 Authority → profile → member init ×2 → ticket issue ×2 → member join ×2。"""
     authority_file = WORK / 'onboard-authority.id'
-    created = json.loads(checked([str(BINARY), 'identity-create', str(authority_file)]))
+    created = json.loads(checked([str(BINARY), 'identity', 'create', str(authority_file)]))
     require(created['event'] == 'identity_created', 'AUTHORITY_CREATE_EVENT')
     network = created['network']
     roots = [created['public']]
@@ -348,7 +348,7 @@ def onboarding_plane():
         path = WORK / f'onboard-init-profile-{index}.toml'
         write_toml(path, profile(network, roots, roots[0], str(WORK / 'absent.ticket'),
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
-        first = run([str(BINARY), 'init', str(path), str(directory)])
+        first = run([str(BINARY), 'member', 'init', str(path), str(directory)])
         require(first.returncode == 0, f'INIT_FAILED:{first.stderr[:400]}')
         initialized = json.loads(first.stdout)
         require(initialized['event'] == 'initialized', 'INIT_EVENT')
@@ -357,7 +357,7 @@ def onboarding_plane():
         require(identity.is_file() and identity.stat().st_size == 132, 'INIT_IDENTITY_SIZE')
         require(identity.stat().st_mode & 0o777 == 0o600, 'INIT_IDENTITY_MODE')
         # 不替换既有身份，也不在 init 阶段引入任何 bootstrap 信任。
-        again = run([str(BINARY), 'init', str(path), str(directory)])
+        again = run([str(BINARY), 'member', 'init', str(path), str(directory)])
         require(again.returncode != 0, 'INIT_REPLACED_IDENTITY')
         require('INIT_IDENTITY_EXISTS' in again.stderr, 'INIT_WRONG_REFUSAL')
         require(not (directory / 'member.toml').exists(), 'INIT_WROTE_MEMBER_CONFIG')
@@ -370,7 +370,7 @@ def onboarding_plane():
     # 逐台签票：只有持有 Authority 私钥的一方能签。
     for index, device in enumerate(devices):
         issued = json.loads(checked([
-            str(BINARY), 'ticket-issue', '--authority', str(authority_file),
+            str(BINARY), 'ticket', 'issue', '--authority', str(authority_file),
             '--network', network, '--subject', device['public'],
             '--out', str(WORK / f'onboard-node{index}.ticket'),
             '--valid-seconds', '3599', '--relay',
@@ -385,7 +385,7 @@ def onboarding_plane():
         write_toml(path, profile(network, roots, devices[1 - index]['public'],
                                  str(WORK / f'onboard-node{1 - index}.ticket'),
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
-        result = run([str(BINARY), 'join',
+        result = run([str(BINARY), 'member', 'join',
                       '--ticket', str(WORK / f'onboard-node{index}.ticket'),
                       '--network', str(path),
                       '--bootstrap', f'127.0.0.1:{ports[1 - index]}',
@@ -401,7 +401,7 @@ def onboarding_plane():
                 'ONBOARD_TICKET_FILE')
         configs.append(config)
     CASES['init_new_identity'] = {
-        'authority': 'identity-create (offline, key never exported)',
+        'authority': 'identity create (offline, key never exported)',
         'network': network,
         'devices': [{'node': d['node'], 'public': d['public'],
                      'identity_size': 132, 'identity_mode': '0600',
@@ -456,7 +456,7 @@ def dns_fixture(plane, public):
                                  members[1]['ticket_file'], f'127.0.0.1:{plane.ports[0]}',
                                  endpoints))
         started = time.monotonic()
-        result = run([str(BINARY), 'join', '--ticket', members[0]['ticket_file'],
+        result = run([str(BINARY), 'member', 'join', '--ticket', members[0]['ticket_file'],
                       '--network', str(path), *extra, str(directory)])
         elapsed = time.monotonic() - started
         require(result.returncode != 0, f'DNS_BOOTSTRAP_ACCEPTED:{name}')
@@ -508,7 +508,7 @@ def route_conflict(plane):
         'host_route_conflict_reported': False,
         'active_paths_during_hijack': during,
         'tcp_after_harness_restored_route': recovered,
-        'note': 'member-daemon 不接管业务命名空间路由；overlay 路由由 harness 安装，'
+        'note': 'daemon 模式成员不接管业务命名空间路由；overlay 路由由 harness 安装，'
                 'hijack 只打断业务流量，underlay 路径与 daemon 生命周期不受影响',
     }
 
@@ -552,8 +552,8 @@ def interruption(plane):
     except RuntimeError:
         detected = False
     # 归零后 daemon 仍必须能用只读入口自述：show 应写 route: none，stats 仍单行可解析。
-    final_show = run([str(BINARY), 'show', '--socket', plane.configs[peer]['control_socket']])
-    final_stats = run([str(BINARY), 'stats', '--json', '--socket',
+    final_show = run([str(BINARY), 'member', 'show', '--socket', plane.configs[peer]['control_socket']])
+    final_stats = run([str(BINARY), 'member', 'stats', '--json', '--socket',
                        plane.configs[peer]['control_socket']])
     final_lines = [line for line in final_stats.stdout.splitlines() if line.strip()]
     require(final_show.returncode == 0, 'SHOW_FAILED_AFTER_PEER_LOSS')

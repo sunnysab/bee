@@ -1,4 +1,4 @@
-//! Two real `member-daemon` processes that can only meet through a private DHT.
+//! Two real daemon-mode member processes that can only meet through a private DHT.
 //!
 //! Each cell runs inside one owned user/network namespace. The two daemons may use local Testnet
 //! routers or bootstrap directly from one another. The NAT-PMP fixture stays in this process, and
@@ -623,7 +623,7 @@ impl Member {
     /// client itself is bounded, so a hung daemon cannot hold the test open.
     fn control_or(&self, command: Value) -> Value {
         let child = match Command::new(env!("CARGO_BIN_EXE_bee"))
-            .arg("control")
+            .args(["tools", "control"])
             .arg(&self.socket)
             .arg(command.to_string())
             .stdin(Stdio::null())
@@ -919,14 +919,14 @@ impl Cell {
             .expect("known role");
         let stderr = fs::File::create(&member.stderr).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_bee"))
-            .arg("member-daemon")
+            .args(["member", "run"])
             .arg(&member.config)
             // A service manager gives the daemon no stdin at all.
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr))
             .spawn()
-            .expect("member-daemon");
+            .expect("member daemon");
         member.daemon = Some(child);
     }
 
@@ -1197,7 +1197,7 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
         "DHT_PROCESS_EVIDENCE {}",
         json!({
             "status": "PASS",
-            "topology": "two real member-daemon processes in one owned user/network namespace",
+            "topology": "two real member daemons in one owned user/network namespace",
             "private_dht_bootstrap": cell.bootstrap,
             "configured_bootstraps": [],
             "seeds_per_owner": true,

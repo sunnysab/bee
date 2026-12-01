@@ -43,14 +43,15 @@ for unit in bee.service bee-host.socket bee-host@.service unrelated.service; do
 done
 printf 'state:member.sequence\n' > "$state_dir/member.sequence"
 printf 'state:auth\n' > "$state_dir/.auth"
-printf 'state:m6.state\n' > "$state_dir/service/m6.state"
-printf 'state:m6.sequence\n' > "$state_dir/service/m6.sequence"
+printf 'state:service.state\n' > "$state_dir/service/service.state"
+printf 'state:service.sequence\n' > "$state_dir/service/service.sequence"
+printf 'state:guest.budget\n' > "$state_dir/service/guest.budget"
 printf 'state:discovery.secret\n' > "$state_dir/discovery.secret"
 printf 'state:discovery.seeds\n' > "$state_dir/discovery.seeds"
 printf 'node = "host"\n' > "$config_dir/host.toml"
 printf 'member = "x"\n' > "$config_dir/member.toml"
 chmod 0600 -- "$state_dir/member.sequence" "$state_dir/.auth" \
-    "$state_dir/service/m6.state" "$state_dir/service/m6.sequence" \
+    "$state_dir/service/service.state" "$state_dir/service/service.sequence" "$state_dir/service/guest.budget" \
     "$state_dir/discovery.secret" "$state_dir/discovery.seeds"
 
 make_binary() {
@@ -77,7 +78,7 @@ make_previous() {
     done
 }
 
-state_files=(member.sequence .auth service/m6.state service/m6.sequence discovery.secret discovery.seeds)
+state_files=(member.sequence .auth service/service.state service/service.sequence service/guest.budget discovery.secret discovery.seeds)
 snapshot() {
     local f
     for f in "${state_files[@]}"; do

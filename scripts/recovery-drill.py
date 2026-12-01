@@ -626,7 +626,7 @@ def start_member(runner, binary, private, plan, initialize, label):
     }
     config_path = runner.private / (label + '-config.toml')
     save_config(config_path, config)
-    member = runner.actor([str(binary), 'member', str(config_path)], label + '-member')
+    member = runner.actor([str(binary), 'member', 'run', '--mode', 'once', str(config_path)], label + '-member')
     return member, keeper, info
 
 
@@ -895,7 +895,7 @@ def execute(args):
         pins = {'member': pinned(args.binary, args.binary_sha256),
                 'fixture': pinned(args.fixture_binary, args.fixture_sha256)}
         report.update({'source_sha256': source, 'binary_sha256': pins,
-                       'binary_argv': {'member_prefix': [str(args.binary), 'member'],
+                       'binary_argv': {'member_prefix': [str(args.binary), 'member', 'run', '--mode', 'once'],
                                        'fixture': [str(args.fixture_binary), '--exact',
                                                    'prepare_recovery_fixture', '--nocapture']}})
         ns = namespace_facts(runner)

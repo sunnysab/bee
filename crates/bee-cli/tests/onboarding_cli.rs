@@ -185,7 +185,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     );
     assert_eq!(
         value["next"],
-        "request a ticket for this public key, then run bee join"
+        "request a ticket for this public key, then run bee member join"
     );
     assert_eq!(value.as_object().unwrap().len(), 6);
     let identity = bee_node::identity::load(&lab.device.join("identity")).unwrap();

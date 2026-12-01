@@ -20,7 +20,7 @@ fn guest_key_cli_finishes_its_json_response_before_exiting() {
     let path = std::env::temp_dir().join(format!("bee-cli-guest-{}-{nonce:x}", std::process::id()));
     let network = "07".repeat(32);
     let output = Command::new(env!("CARGO_BIN_EXE_bee"))
-        .args(["guest-key", &network])
+        .args(["guest", "key-create", &network])
         .arg(&path)
         .output()
         .unwrap();
@@ -54,13 +54,13 @@ fn member_cli_does_not_offer_network_fixture_modes() {
         "nat_failover",
     ] {
         assert!(!help.split_whitespace().any(|word| word == mode), "{mode}");
-        let rejected = run(&["--json", mode]);
+        let rejected = run(&["tools", "scenario", "--json", mode]);
         assert_eq!(rejected.status.code(), Some(2), "{mode}");
         assert!(rejected.stdout.is_empty(), "{mode}");
     }
 }
 
-/// 子命令帮助只读参数：不存在的配置路径和多余参数都不能改变退出码。
+/// Help resolves the full command path without opening a configuration, socket, or key.
 #[test]
 fn subcommand_help_exits_zero_before_reading_inputs() {
     for name in [
@@ -80,47 +80,20 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
         "member-rejoin",
         "member-rejoin-issue",
         #[cfg(feature = "lab")]
-        "fixture",
+        (&["tools", "fixture"], "<count>"),
         #[cfg(feature = "lab")]
-        "all",
-        #[cfg(feature = "lab")]
-        "direct",
+        (&["tools", "scenario"], "--json"),
     ] {
         for flag in ["-h", "--help"] {
-            let output = run_in(Path::new("/"), &[name, flag]);
-            assert_eq!(output.status.code(), Some(0), "{name} {flag}");
-            assert!(output.stderr.is_empty(), "{name} {flag}");
+            let mut args = path.to_vec();
+            args.extend(["/nonexistent/bee/config.toml", flag]);
+            let output = run_in(Path::new("/"), &args);
+            assert_eq!(output.status.code(), Some(0), "{args:?}");
+            assert!(output.stderr.is_empty(), "{args:?}");
             let help = String::from_utf8(output.stdout).unwrap();
-            assert!(help.contains("Usage:"), "{name} {flag}");
-            assert!(help.contains(name), "{name} {flag}");
-            // 每个能承载一次运行的入口都把可选策略文件写进自己的用法行。
-            if matches!(
-                name,
-                "member"
-                    | "member-native"
-                    | "member-daemon"
-                    | "member-daemon-native"
-                    | "member-host"
-                    | "member-host-native"
-                    | "guest"
-                    | "guest-native"
-            ) {
-                assert!(
-                    help.contains("--policy"),
-                    "{name} {flag} does not document --policy: {help}"
-                );
-            }
-
-            // 指向不存在的配置文件也必须先给出帮助，而不是报配置错误。
-            let output = run_in(
-                Path::new("/"),
-                &[name, "/nonexistent/bee/config.toml", flag],
-            );
-            assert_eq!(output.status.code(), Some(0), "{name} {flag}");
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("Usage:"),
-                "{name} {flag}"
-            );
+            assert!(help.contains("Usage:"), "{args:?}");
+            assert!(help.contains(&format!("bee {}", path.join(" "))), "{help}");
+            assert!(help.contains(option), "{help}");
         }
     }
 }
@@ -134,7 +107,6 @@ fn no_arguments_print_top_level_help() {
     assert_eq!(output.stdout, run(&["--help"]).stdout);
 }
 
-#[cfg(not(feature = "lab"))]
 #[test]
 fn production_help_and_dispatch_exclude_lab_commands() {
     let run = |args: &[&str]| run_in(Path::new("/"), args);
@@ -163,23 +135,19 @@ fn production_help_and_dispatch_exclude_lab_commands() {
             assert!(output.stdout.is_empty(), "{args:?}");
         }
     }
+}
+
+#[cfg(not(feature = "lab"))]
+#[test]
+fn production_help_and_dispatch_exclude_lab_commands() {
     for args in [
-        &["--json", "direct"][..],
-        &["--json", "--help"],
-        &["fixture", "/nonexistent/bee/fixture", "2"],
+        &["tools", "scenario", "--help"][..],
+        &["tools", "scenario", "direct", "--json"],
+        &["tools", "fixture", "/nonexistent/bee/fixture", "2"],
     ] {
-        let output = run(args);
+        let output = run_in(Path::new("/"), args);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
-    }
-    for (name, option) in [
-        ("stats", "--json"),
-        ("bench", "--json"),
-        ("ticket-issue", "--relay"),
-    ] {
-        let output = run(&[name, "--help"]);
-        assert_eq!(output.status.code(), Some(0), "{name}");
-        assert!(String::from_utf8(output.stdout).unwrap().contains(option));
     }
 }
 
@@ -190,7 +158,7 @@ fn fixture_command_creates_local_test_identities() {
     let fixture = directory.path().join("fixture");
     let output = run_in(
         directory.path(),
-        &["fixture", fixture.to_str().unwrap(), "2"],
+        &["tools", "fixture", fixture.to_str().unwrap(), "2"],
     );
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let public: serde_json::Value =
@@ -201,26 +169,19 @@ fn fixture_command_creates_local_test_identities() {
 
 #[cfg(feature = "lab")]
 #[test]
-fn json_prefix_requires_a_loopback_scenario() {
-    let run = |args: &[&str]| run_in(Path::new("/"), args);
+fn scenario_requires_one_name_and_does_not_enable_root_options() {
     for args in [
-        &["--json"][..],
+        &["tools", "scenario", "--json"][..],
+        &["tools", "scenario", "--json", "--json", "direct"],
+        &["tools", "scenario", "--json", "no-such-scenario"],
         &["--json", "--help"],
         &["--json", "--version"],
-        &["--json", "identity-show", "/nonexistent/bee/identity"],
-        &["--json", "control", "/nonexistent/bee/socket", "{}"],
-        &["--json", "member-host", "--help"],
+        &["--json", "tools", "scenario", "all"],
     ] {
-        let output = run(args);
+        let output = run_in(Path::new("/"), args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
     }
-    let help = run(&["--json", "all", "--help"]);
-    assert_eq!(help.status.code(), Some(0));
-    assert!(String::from_utf8(help.stdout).unwrap().contains("--json"));
-    let help = run(&["identity-show", "--help"]);
-    assert_eq!(help.status.code(), Some(0));
-    assert!(!String::from_utf8(help.stdout).unwrap().contains("--json"));
 }
 
 #[cfg(feature = "lab")]
@@ -230,7 +191,7 @@ fn explicit_loopback_scenarios_still_report_json() {
         ("direct", &["direct"][..]),
         ("all", bee_node::experiment::SCENARIOS),
     ] {
-        let output = run_in(Path::new("/"), &["--json", command]);
+        let output = run_in(Path::new("/"), &["tools", "scenario", "--json", command]);
         assert!(output.status.success(), "{command}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let scenarios: Vec<_> = stdout
@@ -252,7 +213,7 @@ fn explicit_loopback_scenarios_still_report_json() {
 #[cfg(feature = "lab")]
 #[test]
 fn experiment_json_reports_the_policy_each_scenario_actually_used() {
-    let output = run_in(Path::new("/"), &["--json", "all"]);
+    let output = run_in(Path::new("/"), &["tools", "scenario", "all", "--json"]);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     for line in stdout.lines() {

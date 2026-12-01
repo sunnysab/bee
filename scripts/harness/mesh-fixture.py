@@ -321,7 +321,7 @@ def stderr_tail(process):
 
 
 def holder_argv(lifetime=HOLDER_LIFETIME, *, case_budget=None):
-    """Prefer stdlib unshare; only the explicit D1 lease case gets a longer bounded holder."""
+    """Prefer stdlib unshare; only gateway lease testing can request a longer bounded holder."""
     if case_budget not in (None, 'd1-port-mapping'):
         raise ValueError('UNKNOWN_HOLDER_CASE_BUDGET')
     maximum = 360 if case_budget == 'd1-port-mapping' else 120
@@ -621,7 +621,7 @@ def self_test():
         else:
             failures.append('an invalid holder lifetime was accepted')
     if holder_argv(360, case_budget='d1-port-mapping')[-1] != '360':
-        failures.append('the explicit D1 holder budget was rejected')
+        failures.append('the explicit port-mapping holder budget was rejected')
     for lifetime, budget in ((361, 'd1-port-mapping'), (360, None), (120, 'other'),
                              (True, 'd1-port-mapping')):
         try:

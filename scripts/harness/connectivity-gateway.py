@@ -1,4 +1,4 @@
-"""D1: real Node UDP mappings, renewal, router restart and refusals on an owned miniupnpd fixture.
+"""Real Node UDP mappings, renewal, router restart and refusals on an owned miniupnpd fixture.
 
 The legacy entry creates two anonymous child netns, a veth pair, a dummy WAN, one client-only
 default route for the current SDK kernel binding and the nft jumps miniupnpd 2.3.11 needs. The separate owned-witness entry uses three netns and a private WAN veth.
@@ -132,7 +132,7 @@ ROUNDS = 10  # fixed fault-recovery rounds, each one real daemon restart
 MIN_LIFETIME_SECONDS = 120  # stock miniupnpd clamps PCP minima below 120
 MAX_LEASE_SECONDS = 180  # stock max must be strictly greater than min; real grants still checked
 RENEWAL_MARGIN_SECONDS = 0.5
-HOLDER_LIFETIME = 360  # explicit D1-only helper opt-in; legacy default/cap remain unchanged
+HOLDER_LIFETIME = 360  # larger bound only for the explicit gateway lease fixture
 READY_BOUND_SECONDS = 4
 MAPPING_BOUND_SECONDS = 20
 STAGED_BOUND_SECONDS = MAX_LEASE_SECONDS + 90
@@ -639,7 +639,7 @@ def legacy_setup(f, client_holder, router):
 
 
 def owned_setup_commands(witness):
-    """D1-only /29 and real WAN veth; no default or LAN route exists at the witness.
+    """Private /29 and real WAN veth; no default or LAN route exists at the witness.
 
     The veth move names this driver's held witness descriptor, never a CLI PID; `0` is the
     dry-plan token used for static plan inspection.
@@ -1758,7 +1758,7 @@ def owned_witness_main():
               'generations': [], 'failures': [], 'mapped_verified': False,
               'missing_required_cases': ['two_node_same_nonzero_wire_suggestion',
                                          'gateway_interface_change_events'],
-              'scope': 'private isolated NAT WAN ingress, not public deployment or D4 JOIN'}
+              'scope': 'private isolated NAT WAN ingress; no public deployment or enrollment'}
     try:
         with open_log('owned-daemon.log') as log:
             for first_stop in ('a', 'b'):

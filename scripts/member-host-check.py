@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Validate the root `mesh-lab member-host` entry with a real UID split.
+"""Validate the root `bee member run --mode host` entry with a real UID split.
 
 The coordinator runs as PID 1 inside a fresh mount/pid/net namespace created by
 `unshare`, so the original host namespace is never entered. Two owned child network
-namespaces join over one private veth pair; each owns one ordinary member-host
+namespaces join over one private veth pair; each owns one ordinary host-mode member
 instance whose protocol child is permanently demoted to uid/gid 1000. Nothing here
 changes host routing, sysctl, firewall, DNS, NAT or /dev objects, and the default
 invocation performs no action at all. A PASS is an owned-namespace permission result,
@@ -749,7 +749,7 @@ def coordinator(binary, expected_sha256, outer_fd):
 
         fixture = work / 'fixture'
         # The fixture is created by a permanently demoted process, never by root.
-        checked(demoted(str(product), 'fixture', str(fixture), '2'), cwd=work)
+        checked(demoted(str(product), 'tools', 'fixture', str(fixture), '2'), cwd=work)
         public = json.loads((fixture / 'public.json').read_text())
         members = public['members']
         require(len(members) == 2, 'FIXTURE_MEMBER_COUNT')
@@ -876,7 +876,7 @@ def coordinator(binary, expected_sha256, outer_fd):
             require(not host_policy_ok(value), 'SCRIPT_POLICY_DID_NOT_CLASSIFY:' + name)
             path = box / f'host-reject-{name}.toml'
             write_toml(path, value, 0o600, 0, 0)
-            result = expect_failure(ns(negative_ns, str(product), 'member-host',
+            result = expect_failure(ns(negative_ns, str(product), 'member', 'run', '--mode', 'host',
                                        str(path)))
             require(result['exit'] != 0, 'INVALID_HOST_CONFIG_ACCEPTED:' + name)
             require(expected in result['detail'], 'WRONG_HOST_CONFIG_REJECTION:' + name)
@@ -885,7 +885,7 @@ def coordinator(binary, expected_sha256, outer_fd):
         wide = box / 'host-wide.toml'
         write_toml(wide, dict(hosts[0]['value'], tun_name='bhwide'), 0o600, 0, 0)
         os.chmod(wide, 0o644)
-        result = expect_failure(ns(negative_ns, str(product), 'member-host', str(wide)))
+        result = expect_failure(ns(negative_ns, str(product), 'member', 'run', '--mode', 'host', str(wide)))
         require(result['exit'] != 0, 'WIDE_HOST_CONFIG_ACCEPTED')
         require('HOST_CONFIG_MODE' in result['detail'], 'WRONG_HOST_CONFIG_MODE_REJECTION')
         rejections.append({'case': 'wide_host_config', 'exit': result['exit']})
@@ -901,7 +901,7 @@ def coordinator(binary, expected_sha256, outer_fd):
         checked(ns(negative_ns, program('ip'), 'link', 'add', NEGATIVE_TUN, 'type',
                    'veth', 'peer', 'name', 'bhneg1'))
         before = interface_state(negative_ns, NEGATIVE_TUN)
-        result = expect_failure(ns(negative_ns, str(product), 'member-host',
+        result = expect_failure(ns(negative_ns, str(product), 'member', 'run', '--mode', 'host',
                                    str(plain['path'])))
         require(result['exit'] != 0, 'EXISTING_INTERFACE_ACCEPTED')
         after = interface_state(negative_ns, NEGATIVE_TUN)
@@ -920,7 +920,7 @@ def coordinator(binary, expected_sha256, outer_fd):
         holder.wait('tun_ready')
         before = interface_state(existing_ns, NEGATIVE_TUN)
         require(before is not None, 'TUN_HOLDER_NOT_VISIBLE')
-        result = expect_failure(ns(existing_ns, str(product), 'member-host',
+        result = expect_failure(ns(existing_ns, str(product), 'member', 'run', '--mode', 'host',
                                    str(tuned['path'])))
         require(result['exit'] != 0, 'EXISTING_TUN_ACCEPTED')
         after = interface_state(existing_ns, NEGATIVE_TUN)
@@ -936,7 +936,7 @@ def coordinator(binary, expected_sha256, outer_fd):
         forbidden = negative_host('forbidden', forbidden_member['path'], FORBIDDEN_TUN)
         before = netns_objects(negative_ns)
         require(FORBIDDEN_TUN not in before['links'], 'FORBIDDEN_TUN_ALREADY_EXISTS')
-        result = expect_failure(ns(negative_ns, str(product), 'member-host',
+        result = expect_failure(ns(negative_ns, str(product), 'member', 'run', '--mode', 'host',
                                   str(forbidden['path'])))
         after = netns_objects(negative_ns)
         report['cases']['member_field_rejection'] = {'exit': result['exit'],
@@ -955,7 +955,7 @@ def coordinator(binary, expected_sha256, outer_fd):
             config = dict(configs[index]['value'], initialize=initialize)
             write_toml(configs[index]['path'], config, 0o600, UID, GID, exclusive=False)
             actor = spawn(actors, base, ns(keepers[index]['pid'], str(product),
-                                          'member-host', str(hosts[index]['path'])),
+                                          'member', 'run', '--mode', 'host', str(hosts[index]['path'])),
                           logs, f'member-host-{index}')
             ready = actor.wait('ready', timeout=20)
             require(os.stat(f'/proc/{actor.process.pid}/ns/net').st_ino
@@ -1016,7 +1016,7 @@ def coordinator(binary, expected_sha256, outer_fd):
 
         def control(index, command):
             return json.loads(checked(
-                as_member(index, str(product), 'control',
+                as_member(index, str(product), 'tools', 'control',
                           configs[index]['value']['control_socket'], json.dumps(command))))
 
         def reachable():

@@ -56,7 +56,7 @@ def inner(binary, outer_netns_fd):
         work = Path(temporary)
         try:
             fixture = work / 'fixture'
-            checked([binary, 'fixture', str(fixture), '2'])
+            checked([binary, 'tools', 'fixture', str(fixture), '2'])
             public = json.loads((fixture / 'public.json').read_text())
             members = public['members']
             keepers = []
@@ -90,19 +90,20 @@ def inner(binary, outer_netns_fd):
                 holder.close()
 
             serial = 0
-            def start(index, config=None, ready=True, mode='member-daemon'):
+            def start(index, config=None, ready=True, mode='daemon'):
                 nonlocal serial
                 serial += 1
                 config = configs[index] if config is None else config
                 path = work / f'config-{serial}.toml'
                 write(path, config)
                 actor = base.Actor(['sh', '-c', 'exec "$@" </dev/null', 'bee-daemon-check',
-                                    binary, mode, str(path)], work, f'member-{serial}')
+                                    binary, 'member', 'run', '--mode', mode, str(path)],
+                                   work, f'member-{serial}')
                 actors.append(actor)
                 # The daemon must work with the same closed stdin as a service manager.
                 actor.process.stdin.close()
                 event = actor.wait('ready') if ready else None
-                if ready and mode == 'member-daemon':
+                if ready and mode == 'daemon':
                     require(actor.process.poll() is None, 'DAEMON_EXITED_WITH_STDIN_EOF')
                     require(os.readlink(f'/proc/{actor.process.pid}/fd/0') == '/dev/null',
                             'DAEMON_STDIN_NOT_DEVNULL')
@@ -124,7 +125,7 @@ def inner(binary, outer_netns_fd):
                           'os.execv(sys.argv[2],sys.argv[2:])')
                 try:
                     actor = base.Actor([sys.executable, '-B', '-c', driver, str(write_end),
-                                        binary, 'member-daemon', str(path)],
+                                        binary, 'member', 'run', str(path)],
                                        work, f'member-{serial}', pass_fds=(write_end,))
                     actors.append(actor)
                     actor.process.stdin.close()
@@ -134,7 +135,7 @@ def inner(binary, outer_netns_fd):
                 return actor
 
             def control(index, command, event=None):
-                result = subprocess.run([binary, 'control', configs[index]['control_socket'],
+                result = subprocess.run([binary, 'tools', 'control', configs[index]['control_socket'],
                                          json.dumps(command)], capture_output=True, text=True,
                                         timeout=20, stdin=subprocess.DEVNULL)
                 # 退出码必须跟着交付的 JSON：拒绝为 3，其余为 0。
@@ -400,15 +401,15 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
 
             legacy = dict(configs[0], duration_seconds=1)
             del legacy['control_socket']
-            old, _ = start(0, legacy, mode='member')
+            old, _ = start(0, legacy, mode='once')
             require(old.process.wait(timeout=10) == 0, 'LEGACY_EOF_CHANGED')
             cases['legacy_member_eof'] = True
             managed_fixture = work / 'managed-fixture'
-            checked([binary, 'fixture', str(managed_fixture), '2'])
+            checked([binary, 'tools', 'fixture', str(managed_fixture), '2'])
             managed_public = json.loads((managed_fixture / 'public.json').read_text())
             managed_member = managed_public['members'][0]
             governance_file = work / 'governance.identity'
-            governance = json.loads(checked([binary, 'identity-create', str(governance_file)]))
+            governance = json.loads(checked([binary, 'identity', 'create', str(governance_file)]))
             managed_state = work / 'managed-state'
             managed_state.mkdir(mode=0o700)
             managed_config = dict(configs[0], initialize=True,

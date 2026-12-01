@@ -232,7 +232,7 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     // 首次接入留下的状态：这里写两份稳定内容，改写后核对字节与 mtime 都不变。
     let state = lab.device.join("state");
     write(&state.join(".first-start"), b"first\n");
-    write(&state.join("m6.sequence"), b"sequence\n");
+    write(&state.join("member.sequence"), b"sequence\n");
     let before_state = state_snapshot(&state);
     let old = fs::read(&config_path).unwrap();
     let mut expected: Value = bee_node::toml_config::value_tree(&old).unwrap();

@@ -803,7 +803,7 @@ def self_check():
     if STAGED_BOUND_SECONDS <= MAX_LEASE_SECONDS + ROUND_BOUND_SECONDS + 10:
         failures.append('the staged process budget cannot cover a confirmed grant')
     if HOLDER_LIFETIME <= STAGED_BOUND_SECONDS + 30:
-        failures.append('the D1 holder budget cannot cover a staged process and cleanup')
+        failures.append('the gateway holder budget cannot cover child execution and cleanup')
     legacy_plan = legacy_setup_commands()
     legacy_default = ['ip', 'route', 'add', 'default', 'via', '10.77.0.2',
                       'dev', fixture_module.IF_A]

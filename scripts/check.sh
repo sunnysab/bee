@@ -58,10 +58,15 @@ cargo test -p bee-node --all-features --locked --test '*'
 echo '== verify (production release CLI)'
 cargo build -p bee-cli --bin bee --release --features connectivity,connectivity-dht,connectivity-mapping --locked
 bee="${CARGO_TARGET_DIR:-target}/release/bee"
-help=$("$bee" --help)
-# 管理命令也使用 --json 和 --relay；这里只检查实验命令和全局实验选项。
-if grep -E -- '^  (bee (\[--json\] )?)?(fixture|all|direct|relay|multihop|dualstack|rekey|failover|faults|hopauth|hop_rekey)( |$)|^  --json[[:space:]]|^  bee \[--json\] <scenario>$|^Scenarios:$' <<< "$help"; then
-    echo 'Production help exposes lab commands or options' >&2
+commands() {
+    awk '/^Commands:$/ {list = 1; next} list && /^  / {print $1; next} list {exit}'
+}
+if [[ $("$bee" --help | commands) != $'member\nguest\nnetwork\nidentity\nticket\nadmin\ntools' ]]; then
+    echo 'Production help does not list exactly the seven command domains' >&2
+    exit 1
+fi
+if [[ $("$bee" tools --help | commands) != control ]]; then
+    echo 'Production tools help must list only control' >&2
     exit 1
 fi
 
@@ -73,10 +78,9 @@ assert_rejected() {
         exit 1
     fi
 }
-assert_rejected direct
-assert_rejected all
-assert_rejected --json direct
+assert_rejected tools scenario --help
+assert_rejected tools scenario --json direct
 # Give fixture a valid argument shape but a destination that already exists.
-assert_rejected fixture "$bee" 2
+assert_rejected tools fixture "$bee" 2
 
 echo 'check.sh: PASS'

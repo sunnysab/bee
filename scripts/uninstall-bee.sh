@@ -166,7 +166,7 @@ if (( ${#removed[@]} )); then
 else
     printf '没有需要移除的单元、二进制或包装脚本（此前已卸载）。\n'
 fi
-printf '保留的持久状态：%s（身份、member.sequence、.auth、service/m6.state、service/m6.sequence、discovery.secret、discovery.seeds、.first-start）\n' "$state_dir"
+printf '保留的持久状态：%s（身份、member.sequence、.auth、service/service.state、service/service.sequence、service/guest.budget、discovery.secret、discovery.seeds、.first-start）\n' "$state_dir"
 printf '保留的配置：%s（host.toml、member.toml 等全部文件）\n' "$config_dir"
 if getent passwd bee >/dev/null; then
     printf 'bee 账户与组：保留（本次未删除）。\n'

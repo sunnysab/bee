@@ -1,13 +1,30 @@
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::{OwnedDir, bee_command, mode, set_mode, write};
+use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::Path,
     process::Command,
+    sync::mpsc,
+    time::Duration,
 };
 
 #[test]
-fn status_command_uses_versioned_request_and_json_result() {
+fn status_and_admin_stop_use_versioned_requests_and_json_results() {
+    for (command, method) in [
+        (&["member", "status"][..], "node.status"),
+        (&["member", "connectivity"], "connectivity.status"),
+        (&["admin", "node", "stop"], "node.stop"),
+    ] {
+        typed_request(command, method);
+    }
+}
+
+fn typed_request(command: &[&str], method: &'static str) {
     let unique = u64::from_be_bytes(bee_core::random().unwrap());
     let directory =
         std::env::temp_dir().join(format!("bee-mgmt-cli-{}-{unique:x}", std::process::id()));
@@ -47,6 +64,7 @@ fn status_command_uses_versioned_request_and_json_result() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    server.join().unwrap();
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result, serde_json::json!({"node_id":"test"}));
     std::fs::remove_file(path).unwrap();

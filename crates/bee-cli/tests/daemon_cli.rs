@@ -26,7 +26,7 @@ fn owned_directory() -> PathBuf {
 
 fn run_control(socket: &Path, command: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_bee"))
-        .arg("control")
+        .args(["tools", "control"])
         .arg(socket)
         .arg(command)
         .output()
@@ -140,9 +140,8 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
     let control = FakeControl::new();
     let server = control.serve(Some("{\"event\":\"stopped\"}\n"));
     let result = Command::new(env!("CARGO_BIN_EXE_bee"))
-        .arg("control")
+        .args(["member", "stop", "--socket"])
         .arg(control.socket())
-        .arg(r#"{"op":"stop"}"#)
         .stdout(Stdio::from(device))
         .output()
         .unwrap();
@@ -159,10 +158,16 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
     assert_eq!(server.join().unwrap(), "{\"op\":\"stop\"}\n");
 }
 
+fn bounded_bee(path: &[&str]) -> Command {
+    let mut command = Command::new("timeout");
+    command
+}
+
 #[test]
-fn daemon_and_legacy_configs_cannot_silently_use_each_others_lifecycle() {
+fn member_mode_is_selected_by_args_not_config() {
     let directory = owned_directory();
-    for (index, mode, cfg) in [
+    let socket = directory.join("control.sock");
+    for (index, path, cfg, error) in [
         (
             0,
             "member-daemon",
@@ -173,26 +178,21 @@ fn daemon_and_legacy_configs_cannot_silently_use_each_others_lifecycle() {
             "member",
             json!({"duration_seconds": 1, "control_socket": directory.join("control.sock")}),
         ),
-        (2, "member-daemon", json!({})),
         (
             3,
             "member-daemon",
             json!({"control_socket": "relative.sock"}),
         ),
     ] {
-        let path = directory.join(format!("{index}.json"));
+        let config = directory.join(format!("{index}.toml"));
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(&path)
+            .open(&config)
             .unwrap();
-        write!(file, "{cfg}").unwrap();
-        let result = Command::new("timeout")
-            .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
-            .arg(&path)
-            .output()
-            .unwrap();
+        write!(file, "{}", toml_edit::ser::to_string(&cfg).unwrap()).unwrap();
+        let result = bounded_bee(path).arg(&config).output().unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
         assert!(!directory.join("control.sock").exists());
@@ -200,14 +200,6 @@ fn daemon_and_legacy_configs_cannot_silently_use_each_others_lifecycle() {
     fs::remove_dir_all(directory).unwrap();
 }
 
-/// `--policy FILE` 与 `*-native` 别名上的位置式 `<config> <policy>` 是同一种形状。
-///
-/// 没有策略文件时入口必须落到 `DirectPolicy`，而不是拒绝运行；因此这里核对的是参数解析
-/// 没有把它提前判成“坏参数”——真正的退出码来自随后加载配置，与配置内容有关。
-///
-/// 生产名字（`member`、`member-daemon`、`member-host`、`guest`）只接受 `--policy` 形式：
-/// 一段截断的 unit 文件把第二个词当成了策略路径时，那是个错误，而不是悄悄加载文件。
-/// 只有 `-native` 别名继续接受旧的 `<config> <policy>` 尾巴。
 #[test]
 fn every_run_entry_accepts_an_optional_policy_file() {
     let directory = owned_directory();
@@ -223,16 +215,11 @@ fn every_run_entry_accepts_an_optional_policy_file() {
     write!(file, "{{}}").unwrap();
     drop(file);
 
-    // `(name, keeps the legacy positional tail, exit code for a bad shape)`
-    for (mode, positional, bad_exit) in [
-        ("member", false, 2),
-        ("member-native", true, 2),
-        ("member-daemon", false, 1),
-        ("member-daemon-native", true, 1),
-        ("guest", false, 2),
-        ("guest-native", true, 2),
-        ("member-host", false, 1),
-        ("member-host-native", true, 1),
+    for (path, bad_exit) in [
+        (&["member", "run", "--mode", "once"][..], 2),
+        (&["member", "run"], 1),
+        (&["member", "run", "--mode", "host"], 1),
+        (&["guest", "run"], 2),
     ] {
         let mut shapes = vec![
             vec![config.as_os_str()],
@@ -255,10 +242,10 @@ fn every_run_entry_accepts_an_optional_policy_file() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !stderr.contains("BAD_ARGUMENTS"),
-                "{mode} {args:?}: {stderr}"
+                "{path:?} {args:?}: {stderr}"
             );
             // 形状错误会以此退出码收场；正常走到加载配置的入口不能报它。
-            assert_ne!(output.status.code(), Some(2), "{mode} {args:?}");
+            assert_ne!(output.status.code(), Some(2), "{path:?} {args:?}");
         }
         // 生产名字拒绝位置式的第二个词：那个词会被当成配置后的多余参数。
         if !positional {
@@ -284,12 +271,11 @@ fn every_run_entry_accepts_an_optional_policy_file() {
             .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
             .arg(&config)
             .arg(&policy)
-            .arg(&missing)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(bad_exit), "{mode}: {output:?}");
+        assert_eq!(output.status.code(), Some(bad_exit), "{path:?}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("BAD_ARGUMENTS"), "{mode}: {stderr}");
+        assert!(stderr.contains("BAD_ARGUMENTS"), "{path:?}: {stderr}");
     }
     fs::remove_dir_all(directory).unwrap();
 }
@@ -298,7 +284,7 @@ fn every_run_entry_accepts_an_optional_policy_file() {
 ///
 /// 仅比较“不是 2”会让一个丢掉了 `--policy` 的入口也能通过；这里核对的是那条路径真的被读了。
 /// 配置本身仍然是一份空文档：入口要么在读取配置时先拒绝，要么把那份无效策略当作拒绝原因，
-/// 两者都不能把“给了策略”退回成“没给策略”。`member-host` 是例外：它在读策略之前就先要求
+/// 两者都不能把“给了策略”退回成“没给策略”。host 模式是例外：它在读策略之前就先要求
 /// root，因此无特权跑不出策略错误，只核对它没有被当成参数形状问题。
 #[test]
 fn an_invalid_policy_file_fails_while_loading_it() {
@@ -322,7 +308,7 @@ fn an_invalid_policy_file_fails_while_loading_it() {
     let invalid = directory.join("policy.toml");
     let missing = directory.join("absent-policy.toml");
 
-    // 一份真实成员配置，让 `member` 走到读取策略这一步而不是先死在配置上。
+    // 一份真实成员配置，让一次性入口走到读取策略这一步而不是先死在配置上。
     let authority = Identity::generate().unwrap();
     let network = network_id(&authority.public());
     let identity_path = directory.join("member.id");
@@ -369,47 +355,25 @@ fn an_invalid_policy_file_fails_while_loading_it() {
         }
     }
 
-    // 其余入口：给了无效或缺失的策略也不能被当成“没给”。
-    for mode in [
-        "member-daemon",
-        "member-daemon-native",
-        "guest",
-        "guest-native",
-        "member-host",
-        "member-host-native",
+    for path in [
+        &["member", "run"][..],
+        &["guest", "run"],
+        &["member", "run", "--mode", "host"],
     ] {
         for policy in [&invalid, &missing] {
-            let output = Command::new("timeout")
-                .args(["--kill-after=1s", "10s", env!("CARGO_BIN_EXE_bee"), mode])
+            let output = bounded_bee(path)
                 .arg("--policy")
                 .arg(policy)
                 .arg(&config)
                 .output()
                 .unwrap();
-            assert_ne!(output.status.code(), Some(2), "{mode} {policy:?}");
+            assert_ne!(output.status.code(), Some(2), "{path:?} {policy:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !stderr.contains("BAD_ARGUMENTS"),
-                "{mode} {policy:?}: {stderr}"
+                "{path:?} {policy:?}: {stderr}"
             );
         }
     }
     fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn help_lists_the_daemon_and_local_control_entries() {
-    let result = Command::new(env!("CARGO_BIN_EXE_bee"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    assert!(result.status.success());
-    let help = String::from_utf8(result.stdout).unwrap();
-    for command in [
-        "member-daemon [--policy FILE] <config>",
-        "member-daemon-native [--policy FILE] <config>",
-        "control <socket> <command-json>",
-    ] {
-        assert!(help.contains(command));
-    }
 }

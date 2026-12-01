@@ -111,7 +111,7 @@ def scenario(ctx, faults=False):
     base_script = str(Path(base.__file__).resolve())
     key_path = work / 'guest.id'
     key = json.loads(base.checked([
-        str(ctx['binary']), 'guest-key', public['network'], str(key_path)
+        str(ctx['binary']), 'guest', 'key-create', public['network'], str(key_path)
     ]))
     guest = key['guest']
     resource = running[0].command({
@@ -198,7 +198,7 @@ def scenario(ctx, faults=False):
     path = work / 'guest.toml'
     path.write_text(config_toml(config), encoding='utf-8')
     path.chmod(0o600)
-    actor = base.Actor([str(ctx['binary']), 'guest', str(path)], output, 'guest')
+    actor = base.Actor([str(ctx['binary']), 'guest', 'run', str(path)], output, 'guest')
     actors.append(actor)
     cases['guest_process'] = actor.wait('guest_ready')
 

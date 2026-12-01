@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PERF-01: two fresh test processes in one explicitly owned, isolated lab pair."""
+"""Throughput runner for two fresh test processes in an owned, isolated lab pair."""
 import argparse
 import hashlib
 import importlib.util

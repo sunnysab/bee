@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build/destroy a two-sided NAT topology for E1 (docs/design/network-v0.1.md §15.1).
+# Build or tear down a two-sided NAT topology for local connectivity testing.
 #
 #   nsA 10.201.1.2 --(natA 192.168.150.2)--\
 #                                          br0 192.168.150.1   <-- "internet"

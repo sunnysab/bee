@@ -221,7 +221,7 @@ def scenario(ctx):
         nonlocal serial
         serial += 1
         g = guests[name]
-        g['actor'] = spawn([str(ctx['binary']), 'guest', str(g['config'])],
+        g['actor'] = spawn([str(ctx['binary']), 'guest', 'run', str(g['config'])],
                            name + '-role-' + str(serial))
         g['actor'].wait('guest_ready')
 
@@ -248,7 +248,7 @@ def scenario(ctx):
     epoch = publish(epoch_body)
     for name in ('A', 'B'):
         key_path = work / (name + '.id')
-        key = json.loads(base.checked([str(ctx['binary']), 'guest-key', public['network'], str(key_path)]))
+        key = json.loads(base.checked([str(ctx['binary']), 'guest', 'key-create', public['network'], str(key_path)]))
         resource = running[0].command({'op': 'guest_resource', 'guest': key['guest'],
                                       'local_service': guest.LOCAL}, 'guest_resource')['id']
         bodies = [epoch_body, guest.policy(public['service']['id'], key['guest'], 2),
@@ -575,8 +575,9 @@ def self_test():
     require(negative_result(b'', unreachable) is None
             and negative_result(b'', unreachable, retired=True) == 'retired_route_absent',
             'ONLY_AUTHORITATIVELY_RETIRED_ROUTE_IS_EXPECTED')
-    require(base.requires_graceful_exit(['/tmp/bee', 'guest', 'cfg'])
-            and base.requires_graceful_exit(['/tmp/bee', 'member', 'cfg'])
+    require(base.requires_graceful_exit(['/tmp/bee', 'guest', 'run', 'cfg'])
+            and base.requires_graceful_exit(['/tmp/bee', 'member', 'run', '--mode', 'once', 'cfg'])
+            and not base.requires_graceful_exit(['/tmp/bee', 'member', 'run', 'cfg'])
             and not base.requires_graceful_exit(['python3', '-B', 'backend.py']),
             'ROLE_EXIT_FAILURE_CANNOT_PASS_CLEANUP')
     print('SELF_TEST PASS; network NOT_EXECUTED; acceptance NOT_COMPLETE')

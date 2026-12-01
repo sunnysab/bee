@@ -65,24 +65,6 @@ impl fmt::Display for Failure {
     }
 }
 
-/// `bench` 是第一个参数，或出现在前置的 `--socket <path>` / `--json` 之后。
-///
-/// `show`/`stats` 也用同样的 `--socket` 前置形式；它们的参数里没有 `bench`，仍由原来的分派
-/// 处理。遇到其它参数一律不抢，交给原来的分派报参数错误。
-pub fn requested(args: &[String]) -> bool {
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            // 带值选项的参数也要跳过，免得把叫 bench 的路径当成命令。
-            "--socket" | "--channel" => index += 2,
-            "--json" => index += 1,
-            "bench" => return true,
-            _ => return false,
-        }
-    }
-    false
-}
-
 pub fn run(args: &[String]) -> Result<(), Failure> {
     let args = arguments(args)?;
     let started = start(&args)?;
@@ -162,7 +144,7 @@ fn arguments(args: &[String]) -> Result<Args, Failure> {
     let mut socket = None;
     let mut channel = None;
     let mut json = false;
-    let mut positionals = Vec::new();
+    let mut target = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -185,15 +167,11 @@ fn arguments(args: &[String]) -> Result<Args, Failure> {
                 None => return Err(Failure::new("BENCH_BAD_ARGUMENTS")),
             },
             value if value.starts_with('-') => return Err(Failure::new("BENCH_BAD_ARGUMENTS")),
-            value => positionals.push(value),
+            value if target.is_none() => target = Some(value),
+            _ => return Err(Failure::new("BENCH_BAD_ARGUMENTS")),
         }
     }
-    let [command, target] = positionals.as_slice() else {
-        return Err(Failure::new("BENCH_BAD_ARGUMENTS"));
-    };
-    if *command != "bench" {
-        return Err(Failure::new("BENCH_BAD_ARGUMENTS"));
-    }
+    let target = target.ok_or_else(|| Failure::new("BENCH_BAD_ARGUMENTS"))?;
     // 只接受真正的全 Node ID 或字面量 IP：不做名字解析，也不接受部分 ID。
     let target = parse_target(target).ok_or_else(|| Failure::new("BENCH_BAD_TARGET"))?;
     Ok(Args {
@@ -779,13 +757,11 @@ fn write_json(args: &Args, report: &Report, out: &mut impl Write) -> std::io::Re
     writeln!(out, "{line}")
 }
 
-/// 子命令帮助：用法与 `COMMANDS` 里同一项一致，退出码与这里的分档一致。
-pub fn help_text() -> String {
+pub(crate) fn help_details() -> String {
     format!(
-        "Bee Mesh
-
-Usage:
-  bee bench [--channel udp4|udp6|tcp4|tcp6] [--json] [--socket <path>] <NodeID|IPv4|IPv6>
+        "  --channel NAME         Measure only one transport: udp4, udp6, tcp4 or tcp6
+  --json                 Print one {SCHEMA} document on a single line
+  --socket PATH          Local control socket (default {DEFAULT_SOCKET})
 
 Measure how one permitted member answers over the paths this member already installed.
 The target is a full node ID or a literal IPv4/IPv6 address; names are not resolved.
@@ -813,13 +789,6 @@ What the report means:
 Both rates cover one short window (at most 1 MiB in up to 1024 blocks). Treat them
 as repeatable numbers for this pair and path, not as a steady-state ceiling and not
 as link capacity; a run that finishes in under a millisecond reports no rate.
-
-Options:
-  --channel NAME         Measure only one transport: udp4, udp6, tcp4 or tcp6
-  --json                 Print one {SCHEMA} document on a single line
-  --socket PATH          Local control socket (default {DEFAULT_SOCKET})
-  -h, --help             Show help for this command or subcommand
-  --version              Show build version and source identity
 
 Exit status:
   0  measured and complete

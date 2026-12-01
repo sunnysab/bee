@@ -36,6 +36,7 @@ fn cli(arguments: &[&OsStr]) -> Output {
             "--kill-after=1s",
             "10s",
             env!("CARGO_BIN_EXE_bee"),
+            "member",
             "host-config",
         ])
         .args(arguments)

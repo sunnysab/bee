@@ -1,11 +1,11 @@
 //! Explicit offline identity creation and Authority ticket issuance.
 //!
-//! Two operator-facing shapes share the same checks: `ticket-issue <config>` reads one TOML
-//! document, and `ticket-issue --authority … --network … --subject … --out …` takes the same
+//! Two operator-facing shapes share the same checks: `ticket issue <config>` reads one TOML
+//! document, and `ticket issue --authority … --network … --subject … --out …` takes the same
 //! fields as options, so a ticket can be signed without writing a TOML file by hand. Both build
 //! one `TicketClaims`, then sign, self-verify and publish through the same code.
 //!
-//! `network-profile` writes the administrator document a device needs before `join`. It pins the
+//! `network profile` writes the administrator document a device needs before `member join`. It pins the
 //! signing identity itself as the Authority, derives the NetworkID from that public key, and
 //! refuses to publish anything the existing `onboarding::Profile` checks would reject.
 use crate::onboarding::{MAX_BIND, Profile, bind_addresses, resolve_bootstrap};
@@ -205,7 +205,7 @@ fn publish_ticket(path: &Path, bytes: &[u8]) -> Result<()> {
     publish(path, bytes, "bee-ticket")
 }
 
-/// The one claim-to-ticket path both `ticket-issue` shapes share.
+/// The one claim-to-ticket path both `ticket issue` shapes share.
 fn issue_claims(authority_file: &Path, output_file: &Path, claims: TicketClaims) -> Result<Value> {
     absolute(authority_file)?;
     absolute(output_file)?;
@@ -250,7 +250,7 @@ fn issue(path: &Path) -> Result<Value> {
     )
 }
 
-/// `ticket-issue --authority FILE --network HEX --subject HEX --out FILE`
+/// `ticket issue --authority FILE --network HEX --subject HEX --out FILE`
 /// `[--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]`.
 ///
 /// The four required options are positional; every optional one may follow in any order, and a
@@ -339,7 +339,7 @@ struct NetworkProfile {
 /// The same rule applied to a `HOST:PORT` that may name a literal address or a domain.
 ///
 /// `onboarding::resolve` already accepts both when it reads a profile back, and the operator
-/// documentation calls `--endpoint` a `HOST:PORT`, so `network-profile` resolves here too rather
+/// documentation calls `--endpoint` a `HOST:PORT`, so `network profile` resolves here too rather
 /// than rejecting a name the loader would accept. A name that does not resolve is still an
 /// invalid profile: the document has to name a peer this build can dial.
 fn usable_endpoint(text: &str) -> bool {
@@ -394,7 +394,7 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// `network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE`
+/// `network profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE`
 /// `--bind ADDR [--bind ADDR]… --endpoint HOST:PORT [--endpoint HOST:PORT]…`
 /// `[--dht-bootstrap IP:PORT]… [--alias NAME] <output>`.
 ///
@@ -419,7 +419,7 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     }
     // `--bind` names a local tuple this host will own, so it has to be a literal address;
     // each `--endpoint` names the bootstrap and may be written `HOST:PORT`, exactly as the
-    // `join` loader reads it back. A wildcard, group or zero-port address is refused before any
+    // `member join` loader reads it back. A wildcard, group or zero-port address is refused before any
     // file is created.
     bind_addresses(bind.iter().copied(), false, "NETWORK_PROFILE_INVALID")?;
     if !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
@@ -447,7 +447,7 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     absolute(&request.authority)?;
     absolute(&request.output)?;
     // The signing identity is this network's only Authority, so the NetworkID cannot be supplied
-    // from outside: it is derived from that public key exactly as `join` will derive it.
+    // from outside: it is derived from that public key exactly as `member join` will derive it.
     let signer = bee_node::identity::load(&request.authority)?;
     let public = signer.public();
     let network = network_id(&public);
@@ -503,7 +503,7 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
         },
         "bootstrap_endpoints": request.endpoints,
         "path": request.output.to_string_lossy(),
-        "next": "hand this profile and its bootstrap ticket to the device, then run bee join",
+        "next": "hand this profile and its bootstrap ticket to the device, then run bee member join",
     }))
 }
 
@@ -551,12 +551,12 @@ fn repeated<'a>(
 
 pub(super) fn run(mode: &str, path: &Path) -> Result<Value> {
     absolute(path)?;
-    if mode == "ticket-issue" {
+    if mode == "issue" {
         return issue(path);
     }
     let (identity, event) = match mode {
-        "identity-create" => (bee_node::identity::create(path)?, "identity_created"),
-        "identity-show" => (bee_node::identity::load(path)?, "identity_info"),
+        "create" => (bee_node::identity::create(path)?, "identity_created"),
+        "show" => (bee_node::identity::load(path)?, "identity_info"),
         _ => return Err(bad()),
     };
     let public = identity.public();
@@ -570,8 +570,8 @@ pub(super) fn run(mode: &str, path: &Path) -> Result<Value> {
 
 pub(super) fn arguments(mode: &str, arguments: &[String]) -> Result<Value> {
     match mode {
-        "ticket-issue" => issue_arguments(arguments),
-        "network-profile" => network_profile(arguments),
+        "issue" => issue_arguments(arguments),
+        "profile" => network_profile(arguments),
         _ => Err(bad_arguments()),
     }
 }

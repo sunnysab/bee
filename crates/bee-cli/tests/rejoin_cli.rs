@@ -136,7 +136,7 @@ fn prepare_issue(
 fn issuer(dir: &Path) -> Command {
     let mut command = bounded_bee("20s");
     command
-        .arg("member-rejoin-issue")
+        .args(["member", "rejoin", "issue"])
         .arg(dir.join("issue.toml"));
     command
 }
@@ -151,7 +151,7 @@ fn rejoin_config_rejects_json_and_invalid_toml_before_any_exchange() {
         b"target = 1\n[anchors]\nunknown = true\n",
         &[0xff],
     ];
-    for command in ["member-rejoin", "member-rejoin-issue"] {
+    for command in ["begin", "issue"] {
         for (index, bytes) in cases.iter().enumerate() {
             let path = dir.join(format!("{command}-{index}.toml"));
             write(&path, bytes);
@@ -176,7 +176,7 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
     );
     let mut child = RejoinChild(
         Command::new(env!("CARGO_BIN_EXE_bee"))
-            .arg("member-rejoin")
+            .args(["member", "rejoin", "begin"])
             .arg(dir.join("begin.toml"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

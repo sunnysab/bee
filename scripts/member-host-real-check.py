@@ -3,7 +3,7 @@
 
 Only --run performs work. A private mount/PID namespace bounds descendants without
 unsharing the host network. The legacy peer owns a separate user/business namespace;
-only member-host itself creates host addresses/routes. No Native, firewall, default
+only the host-mode member creates host addresses/routes. No Native, firewall, default
 route, DNS or router change is performed. Existing helpers retain their own checks.
 """
 import argparse
@@ -87,7 +87,7 @@ def peer(config_path, anchor):
                      duration_seconds=140)
         path = directory / 'member.toml'
         h.write_toml(path, value, 0o600, 0, 0)
-        member = h.spawn(actors, base, [config['binary'], 'member', str(path)], directory, 'member')
+        member = h.spawn(actors, base, [config['binary'], 'member', 'run', '--mode', 'once', str(path)], directory, 'member')
         ready = member.wait('ready')
         h.require((ready['node_ipv4'], ready['node_ipv6']) == tuple(config['own']), 'PEER_NODE_IP')
         ip = h.program('ip')
@@ -189,7 +189,7 @@ def inner(binary, digest, anchor):
         os.chdir(work)
         product, _ = h.copy_product(box, binary, digest)
         fixture = work / 'fixture'
-        h.checked(h.demoted(str(product), 'fixture', str(fixture), '2'), cwd=work, timeout=10)
+        h.checked(h.demoted(str(product), 'tools', 'fixture', str(fixture), '2'), cwd=work, timeout=10)
         public = json.loads((fixture / 'public.json').read_text())
         members = public['members']
         own, other = [h.derive_addresses(member['node']) for member in members]
@@ -229,7 +229,7 @@ def inner(binary, digest, anchor):
         host = None
 
         def start_host():
-            actor = h.spawn(actors, base, [str(product), 'member-host', str(policy_path)], logs, 'host')
+            actor = h.spawn(actors, base, [str(product), 'member', 'run', '--mode', 'host', str(policy_path)], logs, 'host')
             ready = actor.wait('ready', timeout=25)
             h.require(ready['tun'] == NAME and ready['business_pid'] is None, 'HOST_READY_SHAPE')
             base.wait_until(lambda: complete_host_view(h.interface_state(os.getpid(), NAME),
@@ -247,7 +247,7 @@ def inner(binary, digest, anchor):
             return actor, child
 
         def control(command, event):
-            row = h.checked_json(h.demoted(str(product), 'control', str(control_path), json.dumps(command)), timeout=10)
+            row = h.checked_json(h.demoted(str(product), 'tools', 'control', str(control_path), json.dumps(command)), timeout=10)
             h.require(row['event'] == event, 'HOST_CONTROL_REPLY:' + str(row))
             return row
 
@@ -295,7 +295,7 @@ def inner(binary, digest, anchor):
         gone()
         stale = control_path.lstat()
         h.require(stat.S_ISSOCK(stale.st_mode) and stale.st_uid == h.UID, 'OWNED_STALE_SOCKET')
-        refused = h.expect_failure([str(product), 'member-host', str(policy_path)], timeout=10)
+        refused = h.expect_failure([str(product), 'member', 'run', '--mode', 'host', str(policy_path)], timeout=10)
         report['cases']['stale_socket_refusal'] = refused
         h.require(refused['exit'] != 0 and 'CONTROL_SOCKET_EXISTS' in refused['detail'],
                   'WRONG_STALE_SOCKET_REFUSAL')

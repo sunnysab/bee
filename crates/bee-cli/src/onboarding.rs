@@ -1,4 +1,4 @@
-//! 固定入口 `bee init` / `bee join`：设备身份与成员配置的首次建立。
+//! `bee member init` and `bee member join` create a device identity and member configuration.
 //!
 //! 管理员维护的网络配置钉住 Authority 与 bootstrap 身份。这两个入口只读取该文档、设备身份
 //! 和一张 Authority 签发的票据，写出身份与成员配置；不建立成员连接或 TUN。profile 里的域名
@@ -90,7 +90,7 @@ struct RawBootstrap {
 /// 可以出现在 profile 里的目标。`loopback_only` 只服务旧版 `"scope": "loopback"` 文档，
 /// 让既有配置保持它自己声明的约束。
 ///
-/// `announce` 只在启用 DHT 后端时可读：没有该后端时 `join`／`discovery` 不会写出公告字段，
+/// `announce` 只在启用 DHT 后端时可读：没有该后端时 `member join`／`member discovery` 不会写出公告字段，
 /// 因此这里也保留字段却无人读取。`cfg_attr` 让 `--no-default-features` 构建，无需为一条
 /// 只在缺失特性下才出现的路径放宽任何 lint。
 pub(crate) struct Profile {
@@ -179,7 +179,7 @@ fn resolve(text: &str, loopback_only: bool) -> std::result::Result<Vec<SocketAdd
     }
 }
 
-/// 同一套解析规则，公开给 `network-profile`：它写的 `--endpoint` 就是 `join` 稍后读回的同一个
+/// 同一套解析规则，公开给 `network profile`：它写的 `--endpoint` 就是 `member join` 稍后读回的同一个
 /// `HOST:PORT` 字段，两边不能各有一份“什么算地址”的判定。返回全部候选地址，调用方决定是
 /// 否接受多个答案。
 pub(crate) fn resolve_bootstrap(text: &str) -> Option<Vec<SocketAddr>> {
@@ -468,7 +468,7 @@ fn checked_config_output(path: &Path) -> Result<()> {
         return Err(Error::Invalid("UNSAFE_CONFIG_OUTPUT_DIRECTORY"));
     }
     match fs::symlink_metadata(path) {
-        // 目标还不存在：首次创建由 `join` 用 `O_EXCL` 完成。
+        // 目标还不存在：首次创建由 `member join` 用 `O_EXCL` 完成。
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Ok(metadata) if metadata.file_type().is_file() => Ok(()),
         _ => Err(Error::Invalid("UNSAFE_CONFIG_OUTPUT_FILE")),
@@ -495,14 +495,14 @@ pub fn init(profile: &Path, directory: &Path) -> Result<Value> {
         "public": hex(&device.public()),
         "network": hex(&network),
         "identity_file": path_text(&path),
-        "next": "request a ticket for this public key, then run bee join",
+        "next": "request a ticket for this public key, then run bee member join",
     }))
 }
 
 /// 钉住的 bootstrap 身份只来自 profile：票据文件存在时用它证明该公钥仍由 Authority 授权。
 ///
-/// 票据文件不存在时返回 `Ok(None)`。需要可核验票据的入口自己把 `None` 判成错误：`discovery`
-/// 总是如此，`join` 只在 profile 声明了受信的私有发现时如此。错误码与 `join` 保持同一个。
+/// 票据文件不存在时返回 `Ok(None)`。需要可核验票据的入口自己把 `None` 判成错误：`member discovery`
+/// 总是如此，`member join` 只在 profile 声明了受信的私有发现时如此。错误码与 `member join` 保持同一个。
 fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticket>> {
     if !profile.bootstrap_ticket.try_exists()? {
         return Ok(None);
@@ -518,7 +518,7 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
     Ok(Some(pinned))
 }
 
-/// `join` 写出成员配置的位置。
+/// `member join` 写出成员配置的位置。
 #[derive(Clone, Copy)]
 enum JoinTarget<'a> {
     /// 状态目录里的 `member.toml`，旧用法不变。
@@ -536,7 +536,7 @@ struct JoinOutput<'a> {
 
 /// 从既有身份、Authority 票据和管理员钉住的配置写出成员配置。
 ///
-/// profile 声明了私有 DHT bootstrap 时，成员配置只接线到 `discovery` 已经建立的密钥与种子：
+/// profile 声明了私有 DHT bootstrap 时，成员配置只接线到 `member discovery` 已经建立的密钥与种子：
 /// 只向钉住的受信 bootstrap 查询，`announce` 取 profile 的声明。这里不证明查询成功，
 /// 也不证明两端可以互通。
 ///
@@ -624,7 +624,7 @@ fn join(
         let seeds_file = directory.join("discovery.seeds");
         DiscoverySeeds::load(&seeds_file, profile.network, device.id())
             .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
-        // 公告开关来自 profile：`join` 不替操作员打开 DHT 公告，但也不会把它写成固定值。
+        // 公告开关来自 profile：`member join` 不替操作员打开 DHT 公告，但也不会把它写成固定值。
         // 已退役的 `allow_unverified_announce` 不再写出：公告路径自己比对 DHT 已确认的
         // WAN 元组，成员配置里留一个兼容用的死键只会让读者以为它还管着什么。
         Some(json!({
@@ -698,7 +698,7 @@ fn join(
 ///
 /// 成员只向 profile 钉住的受信 bootstrap 查询；公告是操作员的显式选择，`--announce` 或
 /// profile 里的 `announce = true` 任一为真就允许公告，否则保持关闭。公告之后仍要由成员
-/// 自己的公告路径比对 DHT 已确认的 WAN 元组。这一步只建立发现材料与 `join` 的配置接线，
+/// 自己的公告路径比对 DHT 已确认的 WAN 元组。这一步只建立发现材料与 `member join` 的配置接线，
 /// 不证明查询成功，也不证明两端可以互通。
 ///
 /// 失败时撤销本次创建的密钥；外部导入源和已有密钥从不删除。
@@ -916,7 +916,7 @@ fn write_config(path: &Path, member: &Value) -> Result<()> {
     Ok(())
 }
 
-/// 首次 `join` 与显式改写的唯一构造点：两条路径写出同一份字段和取值。
+/// 首次 `member join` 与显式改写的唯一构造点：两条路径写出同一份字段和取值。
 ///
 /// `initialize` 仍写 `true`：恢复与否由 `service/.first-start` 决定，不由这份文档里的开关决定。
 fn member_document(
@@ -1040,7 +1040,7 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
     }
 }
 
-/// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
+/// 解析 `member join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
 /// 1～4 个 `--bind`（可整体省略）、可选 `--announce`、`--replace-config`，然后是互斥的
 /// `--node-config` 或 `--config-output PATH`，最后是状态目录。
 /// 缺失、重复的地址、多余或顺序错全部拒绝。

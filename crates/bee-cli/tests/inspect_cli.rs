@@ -249,7 +249,7 @@ impl FakeControl {
 
 fn show(socket: &Path) -> Output {
     bee_command()
-        .arg("show")
+        .args(["member", "show"])
         .arg("--socket")
         .arg(socket)
         .output()
@@ -258,7 +258,7 @@ fn show(socket: &Path) -> Output {
 
 fn stats(socket: &Path, json: bool) -> Output {
     let mut command = bee_command();
-    command.arg("stats");
+    command.args(["member", "stats"]);
     if json {
         command.arg("--json");
     }
@@ -585,16 +585,16 @@ fn statistics_unavailable_still_delivers_the_status_part() {
 }
 
 #[test]
-fn socket_option_may_precede_the_command() {
+fn stats_options_are_order_independent() {
     let control = FakeControl::new();
     let server = control.serve(vec![line(&json!({
         "event": "command_error",
         "reason": "MANAGEMENT_NOT_ENABLED",
     }))]);
     let output = bee_command()
-        .arg("--socket")
+        .args(["member", "stats", "--socket"])
         .arg(control.socket())
-        .arg("show")
+        .arg("--json")
         .output()
         .unwrap();
     // 位置不影响解析：被拒绝仍然是 3，不会退化成参数错误 2。
@@ -602,16 +602,15 @@ fn socket_option_may_precede_the_command() {
     server.join().unwrap();
 }
 
-/// 只有第一个参数是 `show`／`stats`／`--socket` 时才是这两个命令；别的子命令带着同名参数
-/// 仍然走自己的入口，不会被提前判成 `SHOW_STATS_BAD_ARGUMENTS`。
+/// File and directory names that look like other commands still belong to the selected leaf.
 #[test]
 fn show_and_stats_arguments_do_not_capture_other_subcommands() {
     for args in [
-        &["identity-create", "show"][..],
-        &["identity-show", "stats"][..],
-        &["member-rejoin", "show"][..],
+        &["identity", "create", "show"][..],
+        &["identity", "show", "stats"][..],
+        &["member", "rejoin", "begin", "show"][..],
         #[cfg(feature = "lab")]
-        &["fixture", "show", "2"][..],
+        &["tools", "fixture", "show", "2"][..],
     ] {
         let output = cli(args);
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

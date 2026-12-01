@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D5 network matrix: seven owned-namespace cases, one fresh lifecycle per case.
+"""Connectivity matrix: seven owned-namespace cases, one fresh lifecycle per case.
 
 Every case is a real kernel topology in its own owned namespace set, and every Mesh participant is
 a real `bind_member` Node bound inside it. This source is not evidence: nothing here is a public

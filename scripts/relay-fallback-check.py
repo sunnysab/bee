@@ -2,7 +2,7 @@
 """隔离三节点 Relay 回退检查。
 
 在脚本自己新建的 user+network namespace 内，用真实内核网络、真实 TUN 和三个真实
-`member-daemon` 验证：
+`bee member run` 验证：
 
   1. a↔b 的外层 UDP 被丢弃时，a↔b 的业务仍经 home 中继逐字节交付；
   2. 恢复 a↔b 的外层 UDP 后，路径自动升级为直连；
@@ -290,7 +290,7 @@ def inner(binary, deadline, outer_netns_fd):
 
         def control(index, command, event=None):
             result = subprocess.run(
-                [binary, 'control', configs[index]['control_socket'], json.dumps(command)],
+                [binary, 'tools', 'control', configs[index]['control_socket'], json.dumps(command)],
                 capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
             require(result.returncode in (0, 3),
                     f'RELAY_FALLBACK:CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
@@ -546,7 +546,7 @@ def inner(binary, deadline, outer_netns_fd):
         failure = None
         try:
             fixture = work / 'fixture'
-            checked([binary, 'fixture', str(fixture), '3'], timeout=60)
+            checked([binary, 'tools', 'fixture', str(fixture), '3'], timeout=60)
             public = json.loads((fixture / 'public.json').read_text())
             members = public['members']
             require(public.get('authority_private_exported') is False,
@@ -598,7 +598,7 @@ def inner(binary, deadline, outer_netns_fd):
                     'control_socket': str(work / f'control-{index}.sock'),
                 })
 
-            # 阻断在三次 daemon 启动之前生效，第一个观测阶段就是中继状态。
+            # 启动 daemon 前先阻断直连 UDP，只能经中继通信。
             blocker = Blocker(ports[A], ports[B])
             blocker.start()
             print(json.dumps({'status': 'blocked_outer_udp', 'tool': blocker.tool,
@@ -611,7 +611,7 @@ def inner(binary, deadline, outer_netns_fd):
                 path = work / f'config-{index}.toml'
                 write_toml(path, configs[index])
                 actor = base.Actor(['sh', '-c', 'exec "$@" </dev/null', 'relay-fallback',
-                                    binary, 'member-daemon', str(path)], work, f'member-{index}')
+                                    binary, 'member', 'run', str(path)], work, f'member-{index}')
                 actors.append(actor)
                 daemons[index] = actor
                 # 与 systemd 一样 stdin 关闭；daemon 必须照常运行。

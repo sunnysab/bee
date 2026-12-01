@@ -15,8 +15,8 @@ fn stderr(output: &Output) -> String {
         .to_owned()
 }
 
-fn cli(command: &str, path: &Path) -> Output {
-    argv(&[OsStr::new(command), path.as_os_str()])
+fn cli(command: &[&str], path: &Path) -> Output {
+    bee_command().args(command).arg(path).output().unwrap()
 }
 fn success(output: Output) -> Value {
     assert!(
@@ -68,7 +68,7 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
         ),
     ] {
         let output = bee_command()
-            .arg("host-config")
+            .args(["member", "host-config"])
             .args(flags)
             .arg(&file)
             .output()
@@ -89,7 +89,7 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
 fn host_config_writes_coexist_toml_only_when_requested() {
     let owned = OwnedDir::new("bee-host-config");
     let default = owned.path().join("default.toml");
-    success(cli("host-config", &default));
+    success(cli(&["member", "host-config"], &default));
     let text = fs::read_to_string(&default).unwrap();
     let document: toml_edit::DocumentMut = text.parse().unwrap();
     assert!(!document.contains_key("coexist"));
@@ -98,6 +98,7 @@ fn host_config_writes_coexist_toml_only_when_requested() {
     let event = success(
         bee_command()
             .args([
+                "member",
                 "host-config",
                 "--coexist-tailscale",
                 "--coexist-fwmark",
@@ -132,9 +133,9 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     for name in ["device-a", "device-b"] {
         directory(dir, name);
     }
-    let authority = success(cli("identity-create", &dir.join("authority")));
-    let a = success(cli("identity-create", &dir.join("device-a/identity")));
-    let b = success(cli("identity-create", &dir.join("device-b/identity")));
+    let authority = success(cli(&["identity", "create"], &dir.join("authority")));
+    let a = success(cli(&["identity", "create"], &dir.join("device-a/identity")));
+    let b = success(cli(&["identity", "create"], &dir.join("device-b/identity")));
     assert_ne!(a["public"], b["public"]);
     for (path, created) in [
         (dir.join("authority"), &authority),
@@ -142,7 +143,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
         (dir.join("device-b/identity"), &b),
     ] {
         let before = fs::read(&path).unwrap();
-        let shown = success(cli("identity-show", &path));
+        let shown = success(cli(&["identity", "show"], &path));
         assert_eq!(shown["event"], "identity_info");
         assert_eq!(shown.as_object().unwrap().len(), 4);
         for key in ["public", "node", "network"] {
@@ -153,7 +154,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     }
     let cfg = config(dir, &a);
     write(&dir.join("issue.toml"), &toml_config(&cfg));
-    let issued = success(cli("ticket-issue", &dir.join("issue.toml")));
+    let issued = success(cli(&["ticket", "issue"], &dir.join("issue.toml")));
     assert_eq!(issued["event"], "ticket_issued");
     assert_eq!(issued["node"], a["node"]);
     assert_eq!(issued["public"], a["public"]);
@@ -216,7 +217,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     assert_eq!(ticket.claims.expires, u64::MAX);
     assert!(!ticket.claims.relay);
     assert_eq!(mode(&dir.join("member.ticket")) & 0o077, 0);
-    rejected(cli("ticket-issue", &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
     assert_eq!(bytes, fs::read(dir.join("member.ticket")).unwrap());
 }
 
@@ -224,12 +225,12 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
 fn omitted_expiry_is_a_long_lived_ticket() {
     let owned = OwnedDir::new("bee-provision-expiry");
     let dir = owned.path();
-    let public = success(cli("identity-create", &dir.join("authority")));
+    let public = success(cli(&["identity", "create"], &dir.join("authority")));
     let mut cfg = config(dir, &public);
     cfg.as_object_mut().unwrap().remove("expires");
     let path = dir.join("issue.toml");
     write(&path, &toml_config(&cfg));
-    success(cli("ticket-issue", &path));
+    success(cli(&["ticket", "issue"], &path));
     let ticket = Ticket::decode(&fs::read(dir.join("member.ticket")).unwrap()).unwrap();
     assert_eq!(ticket.claims.expires, u64::MAX);
 }
@@ -238,7 +239,7 @@ fn omitted_expiry_is_a_long_lived_ticket() {
 fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let public = success(cli("identity-create", &dir.join("authority")));
+    let public = success(cli(&["identity", "create"], &dir.join("authority")));
     let original = fs::read(dir.join("authority")).unwrap();
     let base = config(dir, &public);
     let mut cases = Vec::new();
@@ -289,7 +290,7 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
     for (index, bytes) in cases.into_iter().enumerate() {
         let path = dir.join(format!("invalid-{index}.toml"));
         write(&path, &bytes);
-        rejected(cli("ticket-issue", &path));
+        rejected(cli(&["ticket", "issue"], &path));
         assert!(!dir.join("member.ticket").exists());
         assert_eq!(original, fs::read(dir.join("authority")).unwrap());
     }
@@ -306,24 +307,24 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
 fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let public = success(cli("identity-create", &dir.join("authority")));
+    let public = success(cli(&["identity", "create"], &dir.join("authority")));
     let original = fs::read(dir.join("authority")).unwrap();
-    rejected(cli("identity-create", &dir.join("authority")));
+    rejected(cli(&["identity", "create"], &dir.join("authority")));
     symlink(dir.join("authority"), dir.join("identity-link")).unwrap();
-    rejected(cli("identity-show", &dir.join("identity-link")));
-    rejected(cli("identity-create", &dir.join("identity-link")));
+    rejected(cli(&["identity", "show"], &dir.join("identity-link")));
+    rejected(cli(&["identity", "create"], &dir.join("identity-link")));
     set_mode(dir.join("authority"), 0o644);
-    rejected(cli("identity-show", &dir.join("authority")));
+    rejected(cli(&["identity", "show"], &dir.join("authority")));
     set_mode(dir.join("authority"), 0o600);
     let cfg = config(dir, &public);
     write(&dir.join("issue.toml"), &toml_config(&cfg));
     symlink(dir.join("issue.toml"), dir.join("config-link")).unwrap();
-    rejected(cli("ticket-issue", &dir.join("config-link")));
+    rejected(cli(&["ticket", "issue"], &dir.join("config-link")));
     set_mode(dir.join("issue.toml"), 0o644);
-    rejected(cli("ticket-issue", &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
     set_mode(dir.join("issue.toml"), 0o600);
     symlink(dir.join("authority"), dir.join("member.ticket")).unwrap();
-    rejected(cli("ticket-issue", &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
     assert_eq!(original, fs::read(dir.join("authority")).unwrap());
     assert!(
         fs::symlink_metadata(dir.join("member.ticket"))
@@ -333,7 +334,7 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     );
     fs::remove_file(dir.join("member.ticket")).unwrap();
     directory(dir, "member.ticket");
-    rejected(cli("ticket-issue", &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
     assert!(dir.join("member.ticket").is_dir());
 }
 
@@ -341,7 +342,7 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
 fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let public = success(cli("identity-create", &dir.join("authority")));
+    let public = success(cli(&["identity", "create"], &dir.join("authority")));
     for revoked in [false, true] {
         let mut cfg = config(dir, &public);
         cfg["expires"] = json!(cfg["not_before"].as_u64().unwrap() + 3600);
@@ -352,7 +353,7 @@ fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
         cfg["output_file"] = json!(target);
         let path = dir.join(format!("config-{revoked}.toml"));
         write(&path, &toml_config(&cfg));
-        success(cli("ticket-issue", &path));
+        success(cli(&["ticket", "issue"], &path));
         let ticket = Ticket::decode(&fs::read(target).unwrap()).unwrap();
         let now = wall();
         let mut members = bee_core::membership::Members::new(
@@ -383,7 +384,7 @@ fn issue_options(authority: &Path, network: &str, subject: &Value) -> Vec<String
 }
 
 fn argument_list(values: &[String]) -> Vec<&OsStr> {
-    let mut arguments = vec![OsStr::new("ticket-issue")];
+    let mut arguments = vec![OsStr::new("ticket"), OsStr::new("issue")];
     arguments.extend(values.iter().map(OsStr::new));
     arguments
 }
@@ -396,8 +397,8 @@ fn network_id(public: &Value) -> [u8; 32] {
 fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli("identity-create", &dir.join("authority")));
-    let device = success(cli("identity-create", &dir.join("device")));
+    let authority = success(cli(&["identity", "create"], &dir.join("authority")));
+    let device = success(cli(&["identity", "create"], &dir.join("device")));
     let network = "07".repeat(32);
     let target = dir.join("member.ticket");
     let mut options = issue_options(&dir.join("authority"), &network, &device);
@@ -444,8 +445,8 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
 fn the_option_form_honours_every_default_and_switch() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    success(cli("identity-create", &dir.join("authority")));
-    let device = success(cli("identity-create", &dir.join("device")));
+    success(cli(&["identity", "create"], &dir.join("authority")));
+    let device = success(cli(&["identity", "create"], &dir.join("device")));
     let authority = dir.join("authority");
     let network = "07".repeat(32);
     let now = wall();
@@ -548,8 +549,8 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
     let authority = dir.join("authority");
-    success(cli("identity-create", &authority));
-    let device = success(cli("identity-create", &dir.join("device")));
+    success(cli(&["identity", "create"], &authority));
+    let device = success(cli(&["identity", "create"], &dir.join("device")));
     let network = "07".repeat(32);
     let target = dir.join("member.ticket");
     let second = dir.join("second.ticket");
@@ -642,7 +643,7 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
     }
 }
 
-/// `network-profile` 的固定选项：签名身份、钉住的 bootstrap 与自己的监听地址。
+/// `network profile` 的固定选项：签名身份、钉住的 bootstrap 与自己的监听地址。
 /// `--endpoint` 是对端 bootstrap 的地址，与 `--bind` 不是同一个值。
 fn profile_options(
     authority: &Path,
@@ -668,7 +669,7 @@ fn profile_options(
 }
 
 fn profile_arguments<'a>(options: &'a [String], output: &'a Path) -> Vec<&'a OsStr> {
-    let mut arguments = vec![OsStr::new("network-profile")];
+    let mut arguments = vec![OsStr::new("network"), OsStr::new("profile")];
     arguments.extend(options.iter().map(OsStr::new));
     arguments.push(output.as_os_str());
     arguments
@@ -676,7 +677,7 @@ fn profile_arguments<'a>(options: &'a [String], output: &'a Path) -> Vec<&'a OsS
 
 const PROFILE_BIND: &str = "172.29.0.1:47817";
 const PROFILE_ENDPOINT: &str = "172.29.0.2:47818";
-/// A public unicast pair: `network-profile` and `join` accept it exactly like a private one.
+/// A public unicast pair: `network profile` and `join` accept it exactly like a private one.
 const PUBLIC_BIND: &str = "203.0.113.7:47817";
 const PUBLIC_ENDPOINT: &str = "198.51.100.9:6881";
 
@@ -685,8 +686,8 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
     let owned = OwnedDir::new("bee-provision-multi-bind");
     let dir = owned.path();
     let authority = dir.join("authority");
-    success(cli("identity-create", &authority));
-    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    success(cli(&["identity", "create"], &authority));
+    let bootstrap = success(cli(&["identity", "create"], &dir.join("bootstrap")));
     let ticket = dir.join("bootstrap.ticket");
     let binds = [
         PROFILE_BIND,
@@ -731,13 +732,13 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
 fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli("identity-create", &dir.join("authority")));
-    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    let authority = success(cli(&["identity", "create"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let network = network_id(&authority["public"]);
     let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
     let seed = directory(dir, "device");
-    let device = success(cli("identity-create", &seed.join("identity")));
+    let device = success(cli(&["identity", "create"], &seed.join("identity")));
     // bootstrap 票据必须真实可验：`join` 会用它证明钉住的身份仍由 Authority 授权。
     write(
         &bootstrap_ticket,
@@ -888,19 +889,19 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     assert_eq!(member.as_object().unwrap().len(), 8);
 }
 
-/// 公网单播地址与 loopback / 私网地址走同一条路径：`network-profile` 只拒绝通配、组播、广播
+/// 公网单播地址与 loopback / 私网地址走同一条路径：`network profile` 只拒绝通配、组播、广播
 /// 和端口 0，`join` 随后接受同一份文档。
 #[test]
 fn a_network_profile_and_join_accept_public_unicast_addresses() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli("identity-create", &dir.join("authority")));
-    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    let authority = success(cli(&["identity", "create"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let network = network_id(&authority["public"]);
     let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
     let seed = directory(dir, "device");
-    let device = success(cli("identity-create", &seed.join("identity")));
+    let device = success(cli(&["identity", "create"], &seed.join("identity")));
     write(
         &bootstrap_ticket,
         &Ticket::sign(
@@ -982,8 +983,8 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
 fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli("identity-create", &dir.join("authority")));
-    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    let authority = success(cli(&["identity", "create"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
     write(
@@ -1045,8 +1046,8 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
 fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    success(cli("identity-create", &dir.join("authority")));
-    let bootstrap = success(cli("identity-create", &dir.join("bootstrap")));
+    success(cli(&["identity", "create"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let profile = dir.join("network.toml");
     // 通配、组播、广播和端口 0 名不到任何一个对端，因此不进入 profile；公网单播不在这个列表里。
