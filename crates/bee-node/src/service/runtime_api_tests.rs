@@ -892,6 +892,10 @@ enum GuestPools {
     Contested,
 }
 
+fn guest_wall(node: &Node, now: u64) -> u64 {
+    WALL.max(node.management_view.as_ref().unwrap().wall_at(Some(now)))
+}
+
 async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, Value) {
     use crate::management_rpc::Decimal;
     use bee_core::service::grant::{guest_id, guest_service_id};
@@ -966,7 +970,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
     );
     let epoch = json!({
         "resource_kind":4,"resource_id":Hex([0;16]),"subject_kind":4,"subject_id":Hex([0;32]),
-        "action":4,"direction":0,"effect":"allow","parents":[],"expires":Decimal(WALL+240),
+        "action":4,"direction":0,"effect":"allow","parents":[],"expires":Decimal(guest_wall(&lab.nodes[0], NOW)+240),
     });
     check_error(
         &root(
@@ -990,7 +994,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
     assert_eq!(epoch["result"]["state"], "committed", "{epoch}");
     let reverse = json!({
         "resource_kind":2,"resource_id":Hex(resource),"subject_kind":1,"subject_id":Hex(target),
-        "action":1,"direction":3,"effect":"allow","parents":[],"expires":Decimal(WALL+240),
+        "action":1,"direction":3,"effect":"allow","parents":[],"expires":Decimal(guest_wall(&lab.nodes[0], NOW)+240),
     });
     let reverse = root(
         &mut lab,
@@ -1004,7 +1008,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
     let params = json!({"grant":{
         "guest_public":Hex(guest.public()),"guest_id":Hex(guest_id),"nonce":Hex([15;16]),
         "guest_epoch":epoch["result"]["object_id"],"connection_limit":4,"rate_bytes_per_second":64_000,
-        "byte_budget":Decimal(1 << 20),"flags":0,"expires":Decimal(WALL+120),
+        "byte_budget":Decimal(1 << 20),"flags":0,"expires":Decimal(guest_wall(&lab.nodes[0], NOW)+120),
         "capabilities":[{"resource_kind":2,"resource_id":Hex(resource),"member_id":Hex(target),"target_port":8080,"action":1,"direction":3,"policy_head":reverse["result"]["object_id"]}],
     }});
     let first = root(
@@ -1022,9 +1026,10 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
 
 async fn active_guest_pair(node: &mut Node, grant: [u8; 32], from: u64) -> u64 {
     for now in (from..from + 6_000).step_by(100) {
-        node.management_tick(WALL, now).unwrap();
+        let wall = guest_wall(node, now);
+        node.management_tick(wall, now).unwrap();
         if node
-            .published_guest_address_pair(grant, 0, WALL)
+            .published_guest_address_pair(grant, 0, wall)
             .is_ok_and(|pair| pair.is_some())
         {
             return now;
@@ -1053,19 +1058,20 @@ fn pull_test_credential(
     io.enqueue(&hello)?;
     let pin = node.identity.public();
     for tick in now..now + 256 {
-        host.poll(node, WALL, tick)?;
+        let wall = guest_wall(node, tick);
+        host.poll(node, wall, tick)?;
         for frame in io.poll(tick)? {
             match wire::kind(&frame) {
                 Some(wire::CHALLENGE) => {
                     let (state, request) = handshake
                         .take()
                         .unwrap()
-                        .query(guest, NET, pin, &frame, query, WALL)?;
+                        .query(guest, NET, pin, &frame, query, wall)?;
                     channel = Some(state);
                     io.enqueue(&request)?;
                 }
                 Some(wire::REPLY) => {
-                    reply = Some(channel.as_mut().unwrap().read_reply(pin, &frame, WALL)?)
+                    reply = Some(channel.as_mut().unwrap().read_reply(pin, &frame, wall)?)
                 }
                 Some(wire::CHUNK) => {
                     let remaining = reply.unwrap().len - bundle.len();
@@ -1178,6 +1184,7 @@ async fn connect_test_guest(
             link::{Env, Link},
         },
     };
+    let wall = guest_wall(node, from);
     let grant = proof.grant.id().unwrap();
     let cap = proof.descriptor.capabilities[proof.index];
     let local = [61; 16];
@@ -1196,15 +1203,15 @@ async fn connect_test_guest(
             network: NET,
             issuer_revision: 0,
             sequence: from,
-            issued: WALL,
-            not_before: WALL,
+            issued: wall,
+            not_before: wall,
             expires: proof.grant.claims.expires,
         },
         consent.encode_body().unwrap(),
     )
     .unwrap();
-    proof.admit_consent(record, local, WALL, from).unwrap();
-    let ctx = proof.context(WALL, from).unwrap();
+    proof.admit_consent(record, local, wall, from).unwrap();
+    let ctx = proof.context(wall, from).unwrap();
     let socket =
         std::net::TcpStream::connect_timeout(&host.address().unwrap(), Duration::from_secs(1))
             .unwrap();
@@ -1216,30 +1223,31 @@ async fn connect_test_guest(
         sender: &mut sender,
         labels: &mut labels,
     };
-    let mut link = Link::initiate(&mut env, &ctx, proof.admission().unwrap(), WALL, from).unwrap();
+    let mut link = Link::initiate(&mut env, &ctx, proof.admission().unwrap(), wall, from).unwrap();
     for now in from..from + 400 {
         if node.service_pending() {
             node.flush_service().await.unwrap();
         }
-        host.poll(node, WALL, now).unwrap();
-        let ctx = proof.context(WALL, now).unwrap();
-        for frame in link.drain_outgoing(&mut env, &ctx, WALL, now).unwrap() {
+        let wall = guest_wall(node, now);
+        host.poll(node, wall, now).unwrap();
+        let ctx = proof.context(wall, now).unwrap();
+        for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
             io.enqueue(&frame).unwrap();
         }
         for frame in io.poll(now).unwrap() {
             match bee_wire::classify(&frame) {
                 bee_wire::FrameKind::Cookie => {
                     let retry = bee_wire::cookie::Retry::decode(&frame).unwrap();
-                    link.apply_retry(&mut env, &ctx, retry.cookie, WALL, now)
+                    link.apply_retry(&mut env, &ctx, retry.cookie, wall, now)
                         .unwrap();
                 }
                 bee_wire::FrameKind::Control => link
-                    .handle_control(&mut env, &ctx, &frame, WALL, now)
+                    .handle_control(&mut env, &ctx, &frame, wall, now)
                     .unwrap(),
                 _ => panic!("unexpected business initial frame"),
             }
         }
-        if link.ready(&mut env, &ctx, WALL, now).unwrap()
+        if link.ready(&mut env, &ctx, wall, now).unwrap()
             && host.bindings().iter().any(|binding| binding.grant == grant)
         {
             return io;
@@ -1263,7 +1271,9 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         let (mut lab, mut rpc, guest, mut params, selected) = signed_guest(GuestPools::Dual).await;
         let grant = decode::<32>(selected["grant"].as_str().unwrap()).unwrap();
         assert_eq!(
-            lab.nodes[0].management_statistics(WALL).1,
+            lab.nodes[0]
+                .management_statistics(guest_wall(&lab.nodes[0], NOW))
+                .1,
             0,
             "issuance must not prepare"
         );
@@ -1275,7 +1285,9 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             "{exported}"
         );
         assert_eq!(
-            lab.nodes[0].management_statistics(WALL).1,
+            lab.nodes[0]
+                .management_statistics(guest_wall(&lab.nodes[0], NOW))
+                .1,
             0,
             "export must not prepare"
         );
@@ -1405,14 +1417,14 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             NET,
             roots.clone(),
             guest.public(),
-            WALL,
+            guest_wall(&lab.nodes[0], now),
             now,
         )
         .unwrap();
         let _original_carrier =
             connect_test_guest(&mut host, &mut lab.nodes[0], &guest, original, now + 1_200).await;
 
-        params["grant"]["expires"] = json!(Decimal(WALL + 180));
+        params["grant"]["expires"] = json!(Decimal(guest_wall(&lab.nodes[0], NOW) + 180));
         let renewed = root(
             &mut lab,
             &mut rpc,
@@ -1442,7 +1454,7 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             NET,
             roots,
             guest.public(),
-            WALL,
+            guest_wall(&lab.nodes[0], now),
             now,
         )
         .unwrap();
@@ -1453,7 +1465,8 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             catch_up.version, next.version,
             "a disconnected Guest starts from its old anchor"
         );
-        assert!(lab.nodes[0].guest_capability(grant, 0, WALL, now).is_err());
+        let wall = guest_wall(&lab.nodes[0], now);
+        assert!(lab.nodes[0].guest_capability(grant, 0, wall, now).is_err());
         let _renewed_carrier =
             connect_test_guest(&mut host, &mut lab.nodes[0], &guest, proof, now + 600).await;
         assert!(host.bindings().iter().all(|binding| binding.grant != grant));
@@ -1518,6 +1531,7 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 1_800).unwrap();
         assert_eq!(terminal.status, Status::GuestRevoked);
         assert!(empty.is_empty());
-        host.close(&mut lab.nodes[0], WALL, now + 2_100);
+        let wall = guest_wall(&lab.nodes[0], now + 2_100);
+        host.close(&mut lab.nodes[0], wall, now + 2_100);
     });
 }
