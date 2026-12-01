@@ -756,7 +756,7 @@ def matrix(run):
 def owned_main(descriptors):
     report = {'mode': 'owned-protocol-availability', 'status': 'FAIL',
               'scope': 'availability_filtered', 'rounds_required': ROUNDS,
-              'complete_d1': False, 'complete_d5': False, 'results': [],
+              'complete_gateway_matrix': False, 'complete_connectivity_matrix': False, 'results': [],
               'mapping_verified': False}
     try:
         report['namespace_proof'] = namespace_proof(descriptors)
@@ -1135,7 +1135,7 @@ def self_check():
             pass
         else:
             raise AssertionError('INVALID_PROFILE_ACCEPTED')
-    for args in ([], ['--allow-owned-protocols', '--profile', 'pcp-only'], ['--allow-d1-long-lease'],
+    for args in ([], ['--allow-owned-protocols', '--profile', 'pcp-only'], ['--allow-gateway-long-lease'],
                  ['--owned-child', '1', '2', '3'], ['--owned-child', '3', '3', '4'],
                  ['--allow-owned-protocols', '--owned-child', '3', '3', '4'],
                  ['--allow-owned-protocols', '--owned-child', '3', '4', 'not-an-fd']):

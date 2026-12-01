@@ -139,7 +139,7 @@ def scenario(ctx):
                   unsupported_cases=UNSUPPORTED)
     script = str(Path(__file__).resolve())
     member = public['members'][1]
-    state = work / 'state-1' / 'service' / 'm6.state'
+    state = work / 'state-1' / 'service' / 'service.state'
     serial = 0
     guests = {}
 
@@ -335,7 +335,7 @@ def scenario(ctx):
     ordinary()
     guests['B']['actor'].stop()
     revocation_body = b'\x01' + bytes.fromhex(guests['B']['grant'])
-    issuer_state = work / 'state-0' / 'service' / 'm6.state'
+    issuer_state = work / 'state-0' / 'service' / 'service.state'
     base.wait_until(lambda: revocation_body in issuer_state.read_bytes(), 'issuer learns old Grant revocation before replacement')
     body = bounded_grant(guests['B']['key']['public'], guests['B']['key']['guest'],
                          epoch, guests['B']['caps'], budget=4096)

@@ -807,7 +807,7 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
             'definition',
         )['id']
         for index in (1, 2):
-            state = work / f'state-{index}' / 'service' / 'm6.state'
+            state = work / f'state-{index}' / 'service' / 'service.state'
             wait_until(
                 lambda state=state: body in state.read_bytes(),
                 'signed definition gossip',

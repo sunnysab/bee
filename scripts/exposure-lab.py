@@ -390,7 +390,7 @@ def run(ctx):
         return row['id'], body
 
     def gossip(body, index):
-        state = ctx['work'] / f'state-{index}' / 'service' / 'm6.state'
+        state = ctx['work'] / f'state-{index}' / 'service' / 'service.state'
         base.wait_until(
             lambda: body in state.read_bytes(), 'signed policy gossip', timeout=5
         )

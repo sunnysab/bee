@@ -198,7 +198,7 @@ def inner(binary, outer_netns_fd):
             require(not control_socket.exists(), 'FAILED_START_SOCKET_LEAK')
             require((state / 'member.sequence').is_file()
                     and (state / 'member.sequence.auth').is_file()
-                    and (state / 'service/m6.state').is_file(), 'LATE_FAILURE_STATE_NOT_PRESERVED')
+                    and (state / 'service/service.state').is_file(), 'LATE_FAILURE_STATE_NOT_PRESERVED')
             links = json.loads(checked(base.ns_command(keepers[0], 'ip', '-j', 'link', 'show')))
             require(all(link['ifname'] != 'bee0' for link in links), 'FAILED_START_TUN_LEAK')
             configs[0]['initialize'] = False
@@ -286,13 +286,13 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
             body = base.definition_body(service, members)
             definition = control(0, {'op': 'definition', 'body': body.hex(),
                                      'expires': int(time.time()) + 150}, 'definition')
-            require(body in (work / 'state-0/service/m6.state').read_bytes(),
+            require(body in (work / 'state-0/service/service.state').read_bytes(),
                     'SUCCESS_BEFORE_DURABLE_DEFINITION')
-            base.wait_until(lambda: body in (work / 'state-1/service/m6.state').read_bytes(),
+            base.wait_until(lambda: body in (work / 'state-1/service/service.state').read_bytes(),
                             'durable definition gossip')
             instance = base.instance_body(service, members[1], 1, definition['id'])
             control(1, {'op': 'instance', 'body': instance.hex()}, 'instance')
-            require(instance in (work / 'state-1/service/m6.state').read_bytes(),
+            require(instance in (work / 'state-1/service/service.state').read_bytes(),
                     'SUCCESS_BEFORE_DURABLE_INSTANCE')
             cases['durable_commands'] = True
 
@@ -384,7 +384,7 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
                 with stopping.makefile('rb') as response:
                     stopped = json.loads(response.readline(256 * 1024 + 1))
                 require(stopped['event'] == 'stopped', 'CONCURRENT_STOP_NOT_COMPLETE')
-                persisted = next_instance in (work / 'state-1/service/m6.state').read_bytes()
+                persisted = next_instance in (work / 'state-1/service/service.state').read_bytes()
                 if changed['event'] == 'instance':
                     require(persisted, 'CONCURRENT_SUCCESS_NOT_DURABLE')
                 elif changed['event'] != 'result_unknown':
@@ -417,7 +417,7 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
                                   ticket_file=managed_member['ticket_file'],
                                   roots=managed_public['roots'], state_dir=str(managed_state),
                                   bootstraps=[], management={
-                                      'state_file': str(managed_state / 'm8.state'),
+                                      'state_file': str(managed_state / 'management.state'),
                                       'root': governance['public'], 'epoch': 1,
                                       'realm': '01' * 16, 'signer_file': str(governance_file)})
             a, _ = start(0, managed_config)

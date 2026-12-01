@@ -1093,7 +1093,7 @@ def self_check():
                 failures.append(f'artifact accepted {argv!r} instead of {marker}')
             if 'mapping_obtained' in output:
                 failures.append(f'artifact {argv!r} produced a mapping answer')
-    report = {'mode': 'd1-self-check', 'status': 'PASS' if not failures else 'FAIL',
+    report = {'mode': 'gateway-mapping-self-check', 'status': 'PASS' if not failures else 'FAIL',
               'failures': failures, 'rounds_required': ROUNDS,
               'gateway_min_lifetime_seconds': MIN_LIFETIME_SECONDS,
               'gateway_max_lifetime_seconds': MAX_LEASE_SECONDS, 'namespaces_created': False,

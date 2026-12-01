@@ -427,7 +427,7 @@ def dataplane(plane, label, public):
         'tun': [plane.readies[0]['tun'], plane.readies[1]['tun']],
         'policy': [plane.readies[0].get('policy'), plane.readies[1].get('policy')],
         'state_files': {str(index): [
-            name for name in ('member.sequence', 'member.sequence.auth', 'service/m6.state')
+            name for name in ('member.sequence', 'member.sequence.auth', 'service/service.state')
             if (Path(plane.configs[index]['state_dir']) / name).is_file()]
             for index in range(2)},
     }
@@ -617,7 +617,7 @@ def interruption(plane):
     CASES['sigkill_restart_recovery'] = {
         'initialize': False,
         'restored_after_seconds': elapsed,
-        'state_files_kept': 'member.sequence / member.sequence.auth / service/m6.state',
+        'state_files_kept': 'member.sequence / member.sequence.auth / service/service.state',
         'tun_recreated': tun_present,
         'peer_active_paths_after_restart': recovered,
         'tcp_after_restart': traffic,

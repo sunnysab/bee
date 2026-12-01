@@ -33,8 +33,8 @@ SOURCES = (
 )
 REQUIRED_FILES = frozenset((
     'state/member.sequence', 'state/member.sequence.auth',
-    'state/member.sequence.m8-mode', 'state/service/m6.state',
-    'state/service/m6.sequence', 'management.state', 'management.state.ipam',
+    'state/member.sequence.management-mode', 'state/service/service.state',
+    'state/service/service.sequence', 'management.state', 'management.state.ipam',
 ))
 DIRECTORIES = frozenset(('.', 'state', 'state/service'))
 # Management store.rs: PREFIX=108, slot HEADER=12; byte 120 is inside the
@@ -48,7 +48,7 @@ INJECTIONS = {
                          'flip_slot_checksum_byte', 84),
     'corrupt_floor': ('state/member.sequence.auth', 'AUTHORIZATION_STORE_CORRUPT',
                       'append_byte_case_copy', None),
-    'corrupt_service': ('state/service/m6.state', 'SERVICE_STATE_CORRUPT', 'flip_slot_byte', 68),
+    'corrupt_service': ('state/service/service.state', 'SERVICE_STATE_CORRUPT', 'flip_slot_byte', 68),
 }
 IO_DEADLINE = None
 ENV = {**os.environ, 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
@@ -165,7 +165,7 @@ def validate_entries(entries, expected=None, allow_missing_ipam=False):
                 'MANIFEST_UNSAFE_FILE')
         require(row['size'] > 0 and re.fullmatch('[0-9a-f]{64}', row['sha256']),
                 'MANIFEST_INVALID_ENTRY')
-    for name, size in (('state/member.sequence', 166), ('state/service/m6.sequence', 164)):
+    for name, size in (('state/member.sequence', 166), ('state/service/service.sequence', 164)):
         require(entries[name]['size'] == size, 'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     if expected is not None:
         require(entries == expected, 'MANIFEST_CONTENT_MISMATCH')
@@ -275,7 +275,7 @@ def selfcheck():
     tests = ['exact_set_and_hash']
     for name, key, size in (
         ('member_legacy_size', 'state/member.sequence', 164),
-        ('service_member_size', 'state/service/m6.sequence', 166),
+        ('service_member_size', 'state/service/service.sequence', 166),
     ):
         rows = {key: dict(value) for key, value in good.items()}
         rows[key]['size'] = size
@@ -291,7 +291,7 @@ def selfcheck():
     variants = {}
     for name in ('missing', 'extra', 'symlink', 'hash', 'mixed', 'mode', 'owner', 'hardlink'):
         rows = {key: dict(value) for key, value in good.items()}
-        key = 'state/service/m6.state' if name == 'hash' else 'state/member.sequence'
+        key = 'state/service/service.state' if name == 'hash' else 'state/member.sequence'
         if name == 'missing':
             rows.pop(key)
         elif name == 'extra':

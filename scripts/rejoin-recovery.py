@@ -32,8 +32,8 @@ MAX_BUNDLE = 4_195_031
 CASES = ('stale_s0', 'missing_ipam', 'corrupt_management', 'mixed')
 FILES = frozenset((
     'identity', 'ticket', 'member.sequence', 'member.sequence.auth',
-    'member.sequence.m8-mode', 'm8.state', 'm8.state.ipam',
-    'service/m6.sequence', 'service/m6.state',
+    'member.sequence.management-mode', 'management.state', 'management.state.ipam',
+    'service/service.sequence', 'service/service.state',
 ))
 SOURCES = (
     'scripts/rejoin-recovery.py', 'scripts/recovery-drill.py', 'scripts/netns-tcp-lab.py',
@@ -193,7 +193,7 @@ def make_job(private, role, case, ns, work, cleanup, case_end=None):
 
 
 def validate_entries(rows, expected=None, missing=False):
-    require(type(rows) is dict and set(rows) == FILES - ({'m8.state.ipam'} if missing else set()),
+    require(type(rows) is dict and set(rows) == FILES - ({'management.state.ipam'} if missing else set()),
             'MANIFEST_FILE_SET_MISMATCH')
     for row in rows.values():
         exact(row, ('kind', 'uid', 'mode', 'nlink', 'size', 'sha256'),
@@ -205,7 +205,7 @@ def validate_entries(rows, expected=None, missing=False):
         require(type(row['size']) is int and 0 < row['size'] <= 32 * 1024 * 1024
                 and hex_hash(row['sha256']), 'MANIFEST_INVALID_ENTRY')
     require(rows['member.sequence']['size'] == 166
-            and rows['service/m6.sequence']['size'] == 164,
+            and rows['service/service.sequence']['size'] == 164,
             'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     if expected is not None:
         require(rows == expected, 'MANIFEST_CONTENT_MISMATCH')
@@ -224,12 +224,12 @@ def manifest(directory, expected=None, missing=False):
                 require(len(names) < 9, 'MANIFEST_ENTRY_LIMIT')
                 names.add(child.name)
         wanted = ({'identity', 'ticket', 'member.sequence', 'member.sequence.auth',
-                   'member.sequence.m8-mode', 'm8.state', 'm8.state.ipam', 'service'}
-                  if relative == '.' else {'m6.sequence', 'm6.state'})
+                   'member.sequence.management-mode', 'management.state', 'management.state.ipam', 'service'}
+                  if relative == '.' else {'service.sequence', 'service.state'})
         if missing and relative == '.':
-            wanted = wanted - {'m8.state.ipam'}
+            wanted = wanted - {'management.state.ipam'}
         require(names == wanted, 'MANIFEST_DIRECTORY_SET_MISMATCH')
-    for name in sorted(FILES - ({'m8.state.ipam'} if missing else set())):
+    for name in sorted(FILES - ({'management.state.ipam'} if missing else set())):
         path = directory / name
         meta = protected(path)
         require(0 < meta.st_size <= 32 * 1024 * 1024, 'MANIFEST_FILE_SIZE_LIMIT')
@@ -271,7 +271,7 @@ def validate_injection(case, rows, expected, s0):
     require(type(case) is str and case in CASES, 'UNKNOWN_CASE')
     missing = case == 'missing_ipam'
     validate_entries(rows, missing=missing)
-    target = {'missing_ipam': 'm8.state.ipam', 'corrupt_management': 'm8.state',
+    target = {'missing_ipam': 'management.state.ipam', 'corrupt_management': 'management.state',
               'mixed': 'member.sequence'}.get(case)
     for name, row in rows.items():
         if name != target:
@@ -320,9 +320,9 @@ def prepare_copy(private, case, expected):
     live = case_dir / 'live'
     copy_snapshot(private / 'snapshots' / snapshot, live, expected[snapshot])
     if case == 'missing_ipam':
-        (live / 'm8.state.ipam').unlink()
+        (live / 'management.state.ipam').unlink()
     elif case == 'corrupt_management':
-        with (live / 'm8.state').open('r+b') as stream:
+        with (live / 'management.state').open('r+b') as stream:
             stream.seek(120)
             byte = stream.read(1)
             require(len(byte) == 1, 'INJECTION_TARGET_EMPTY')
@@ -339,7 +339,7 @@ def prepare_copy(private, case, expected):
     rows = manifest(live, missing=case == 'missing_ipam')
     validate_injection(case, rows, expected[snapshot], expected['S0'])
     if case == 'corrupt_management':
-        verify_corruption(live / 'm8.state', private / 'snapshots/S1/m8.state')
+        verify_corruption(live / 'management.state', private / 'snapshots/S1/management.state')
     return case_dir
 
 
@@ -600,7 +600,7 @@ def case_child(job_path):
         rows = manifest(live, missing=case == 'missing_ipam')
         validate_injection(case, rows, expected[snapshot], expected['S0'])
         if case == 'corrupt_management':
-            verify_corruption(live / 'm8.state', private / 'snapshots/S1/m8.state')
+            verify_corruption(live / 'management.state', private / 'snapshots/S1/management.state')
         for name in rows:
             A.validate_copy_identity((live / name).lstat(), (original / name).lstat())
         runner.run(['mount', '--bind', str(live), str(original)], 'bind-case-copy')
@@ -626,7 +626,7 @@ def case_child(job_path):
         no_extra_case_command()
         validate_worker_result(read_json(case_dir / 'worker-result.json'), done, old)
         if case == 'missing_ipam':
-            require(not os.path.lexists(live / 'm8.state.ipam'), 'MISSING_IPAM_RECREATED')
+            require(not os.path.lexists(live / 'management.state.ipam'), 'MISSING_IPAM_RECREATED')
         result.update({'status': 'EXPECTED', 'old_checked': old, 'request_ready': request,
                        'case_done': done, 'worker_exit': 0})
         deadline(end)
@@ -963,7 +963,7 @@ def selfcheck():
         bad['member.sequence'][key] = value
         rejected(name, lambda: validate_entries(bad), code)
     bad = {name: dict(row) for name, row in rows.items()}
-    bad['service/m6.sequence']['size'] = 166
+    bad['service/service.sequence']['size'] = 166
     rejected('service_member_size', lambda: validate_entries(bad),
              'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     rejected('missing', lambda: validate_entries({k: v for k, v in rows.items()
@@ -981,7 +981,7 @@ def selfcheck():
     mutated['ticket']['sha256'] = 'c' * 64
     rejected('mixed_unintended_mutation',
              lambda: validate_injection('mixed', mutated, rows, s0), 'UNINTENDED_CASE_MUTATION')
-    missing = {key: value for key, value in rows.items() if key != 'm8.state.ipam'}
+    missing = {key: value for key, value in rows.items() if key != 'management.state.ipam'}
     validate_injection('missing_ipam', missing, rows, s0)
     rejected('missing_rebuilt', lambda: validate_injection('missing_ipam', rows, rows, s0),
              'MANIFEST_FILE_SET_MISMATCH')

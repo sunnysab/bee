@@ -51,7 +51,7 @@ def cap_index(frame):
                 return None
             mode = True
         elif tag == 0x8007:
-            if not (176 <= size <= 800 and value[:4] == b'M6R1'):
+            if not (176 <= size <= 800 and value[:4] == b'BSO1'):
                 return None
             grant = True
         elif tag == 0x8009:
@@ -60,7 +60,7 @@ def cap_index(frame):
             consent = u16(value, 33)
             if consent not in (0, 281) or size != 35 + consent:
                 return None
-            if consent and value[35:39] != b'M6R1':
+            if consent and value[35:39] != b'BSO1':
                 return None
             binding = value[32]
         elif tag & 0x8000:
@@ -199,7 +199,7 @@ def pump_pair(p, readable, writable, now, wire, emit):
 def self_test():
     def tlv(tag, value):
         return struct.pack('>HH', tag, len(value)) + value
-    ext = (tlv(0x8002, b'\x02') + tlv(0x8007, b'M6R1' + bytes(172))
+    ext = (tlv(0x8002, b'\x02') + tlv(0x8007, b'BSO1' + bytes(172))
            + tlv(0x8009, b'g' * 32 + b'\x00\x00\x00'))
     payload = b'h' * 16 + b'\x01' + bytes(16) + b'\x00\x20' + b'n' * 32
     payload += struct.pack('>H', len(ext)) + ext

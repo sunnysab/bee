@@ -136,7 +136,7 @@ def scenario(ctx, faults=False):
     grant_id = running[0].command({
         'op': 'guest_grant', 'body': body.hex(), 'expires': int(time.time()) + 120
     }, 'guest_grant')['id']
-    state = work / 'state-1' / 'service' / 'm6.state'
+    state = work / 'state-1' / 'service' / 'service.state'
     base.wait_until(lambda: all(
         part in state.read_bytes() for part in (epoch_body, forward_body, reverse_body, body)
     ), 'Guest signed grant and ACL gossip')

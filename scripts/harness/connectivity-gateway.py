@@ -6,7 +6,7 @@ Only real Node-bound UDP sockets are mapped; stock legal PCP lifetimes and actua
 renewal/recovery waits. Mapping observations stay MAPPED/unknown, never VERIFIED. Only the new
 entry attempts authenticated Mesh DATA from a real WAN-side Node; public deployment stays closed.
 
-Entry: `python3 scripts/harness/connectivity-gateway.py --allow-d1-long-lease` runs the fixed
+Entry: `python3 scripts/harness/connectivity-gateway.py --allow-gateway-long-lease` runs the fixed
 10 fault-recovery rounds and prints one JSON report; `--self-check` validates the pure gates and
 the artifact's argument refusals without creating a namespace.
 """
@@ -1328,7 +1328,7 @@ def owned_stage(f, holder, router, witness, log, first_stop):
               'mapped_verified': False, 'data_verified': False}
     fixture = f.Fixture()
     started = time.monotonic()
-    print(f'D1_OWNED_START stop={first_stop} bound={OWNED_CASE_BOUND_SECONDS}s',
+    print(f'OWNED_WAN_START stop={first_stop} bound={OWNED_CASE_BOUND_SECONDS}s',
           file=sys.stderr, flush=True)
     try:
         write_config(OWNED_CLIENTS[0], True, False, clients=OWNED_CLIENTS)
@@ -1441,7 +1441,7 @@ def owned_stage(f, holder, router, witness, log, first_stop):
         record['cleanup'] = f.cleanup(fixture, None)
         if not record['cleanup']['reaped']:
             record['failures'].append('CLEANUP_NOT_REAPED')
-        print(f'D1_OWNED_END stop={first_stop} status={record.get("status", "INTERRUPTED")}',
+        print(f'OWNED_WAN_END stop={first_stop} status={record.get("status", "INTERRUPTED")}',
               file=sys.stderr, flush=True)
         if record['cleanup'].get('interrupted_during_cleanup'):
             raise KeyboardInterrupt
@@ -1482,7 +1482,7 @@ def preferred_stage(f, holder, router, witness, log, holder_deadline):
     fixture = f.Fixture()
     gateway_scope = None
     record['scenario'] = 'stock_restart_plus_case_owned_kernel_mapping_loss'
-    print(f'D1_PREFERRED_START bound={PREFERRED_CASE_BOUND_SECONDS}s', file=sys.stderr, flush=True)
+    print(f'PREFERRED_PORT_START bound={PREFERRED_CASE_BOUND_SECONDS}s', file=sys.stderr, flush=True)
     try:
         if holder_deadline - started < PREFERRED_CASE_BOUND_SECONDS:
             raise RuntimeError('PREFERRED_HOLDER_BUDGET_TOO_SMALL')
@@ -1746,7 +1746,7 @@ def preferred_stage(f, holder, router, witness, log, holder_deadline):
         if not record['cleanup']['reaped']:
             record['failures'].append('CLEANUP_NOT_REAPED')
             record['status'] = 'FAIL_PREFERRED_RENEWAL_CONFLICT_COMPONENT'
-        print(f'D1_PREFERRED_END status={record.get("status", "INTERRUPTED")}', file=sys.stderr, flush=True)
+        print(f'PREFERRED_PORT_END status={record.get("status", "INTERRUPTED")}', file=sys.stderr, flush=True)
         if record['cleanup'].get('interrupted_during_cleanup'):
             raise KeyboardInterrupt
     return record
@@ -1754,7 +1754,7 @@ def preferred_stage(f, holder, router, witness, log, holder_deadline):
 
 def owned_witness_main():
     start_run()
-    report = {'mode': 'd1-owned-two-node-wan', 'status': 'INCOMPLETE', 'complete_d1': False,
+    report = {'mode': 'owned-two-node-wan', 'status': 'INCOMPLETE', 'complete_gateway_matrix': False,
               'generations': [], 'failures': [], 'mapped_verified': False,
               'missing_required_cases': ['two_node_same_nonzero_wire_suggestion',
                                          'gateway_interface_change_events'],
@@ -1787,7 +1787,7 @@ def owned_witness_main():
         for generation in report['generations'])
     report['strict_case_acceptance'] = 'UNVALIDATED_SOURCE_REQUIRES_SEPARATE_EXECUTION_AND_REVIEW'
     report['component_passed'] = not report['failures']
-    report['failures'].extend('INCOMPLETE_D1:' + case for case in report['missing_required_cases'])
+    report['failures'].extend('INCOMPLETE_GATEWAY_MATRIX:' + case for case in report['missing_required_cases'])
     report['data_verified'] = report['component_passed']
     print(json.dumps(finish_run(report), indent=2, sort_keys=True))
     return 1  # Keep strict acceptance pending real execution/review; automatic events remain missing.
@@ -1809,13 +1809,13 @@ def run_generation(f, log, body, *, owned_witness=False):
         parent = f.netns_inode('self')
         holder_started = time.monotonic()
         client_holder = f.start_netns(fixture, parent, HOLDER_LIFETIME,
-                                     case_budget='d1-port-mapping')
+                                     case_budget='port-mapping')
         router = f.start_netns(fixture, parent, HOLDER_LIFETIME,
-                              case_budget='d1-port-mapping')
+                              case_budget='port-mapping')
         f.setup(client_holder, router)
         if owned_witness:
             witness = f.start_netns(fixture, parent, HOLDER_LIFETIME,
-                                   case_budget='d1-port-mapping')
+                                   case_budget='port-mapping')
             if len({parent, client_holder['inode'], router['inode'], witness['inode']}) != 4:
                 raise RuntimeError('THREE_DISTINCT_OWNED_NAMESPACES_REQUIRED')
             holders = {'client': client_holder, 'router': router, 'witness': witness}
@@ -1907,15 +1907,15 @@ def main():
         return self_check()
     if sys.argv[1:] == ['--owned-pcp-observer']:
         return owned_pcp_observer()
-    if sys.argv[1:] == ['--allow-d1-owned-witness']:
+    if sys.argv[1:] == ['--allow-owned-wan-witness']:
         return owned_witness_main()
-    if sys.argv[1:] != ['--allow-d1-long-lease']:
-        raise SystemExit('D1_LONG_LEASE_OPT_IN_REQUIRED' if not sys.argv[1:] else 'UNKNOWN_ARGUMENT')
+    if sys.argv[1:] != ['--allow-gateway-long-lease']:
+        raise SystemExit('GATEWAY_LONG_LEASE_OPT_IN_REQUIRED' if not sys.argv[1:] else 'UNKNOWN_ARGUMENT')
     start_run()
     f = fixture_module
     report = {
         'status': 'FAIL',
-        'mode': 'd1-port-mapping-fault-recovery',
+        'mode': 'port-mapping-fault-recovery',
         'artifact': str(ARTIFACT),
         'rounds_required': ROUNDS,
         'gateway_min_lifetime_seconds': MIN_LIFETIME_SECONDS,
@@ -1933,7 +1933,7 @@ def main():
     }
     missing = ['two_node_same_suggested_external_port', 'gateway_interface_change_events']
     report['missing_required_cases'] = missing
-    report['complete_d1'] = False
+    report['complete_gateway_matrix'] = False
     report['scope_limits'] = {
         'two_node_same_suggested_external_port':
             'The owned-witness component covers same nonzero localport allocation and ownership, '
@@ -1944,7 +1944,7 @@ def main():
             'prevents cross-WAN fallback but does not withdraw an existing observation immediately.',
     }
     failures = report['failures']
-    failures.extend(f'INCOMPLETE_D1:{case}' for case in missing)
+    failures.extend(f'INCOMPLETE_GATEWAY_MATRIX:{case}' for case in missing)
     rounds = []
 
     def save_stage(generation, name, record):
