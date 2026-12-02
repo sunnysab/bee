@@ -57,6 +57,8 @@ mod fixture_packet;
 #[cfg(test)]
 mod fragment_tests;
 #[cfg(target_os = "linux")]
+pub mod fs;
+#[cfg(target_os = "linux")]
 pub mod hostconfig;
 #[cfg(target_os = "linux")]
 pub mod identity;
@@ -115,7 +117,7 @@ pub use stun::StunObservation;
 #[cfg(target_os = "linux")]
 pub use stun::{MappingSample, MappingSummary};
 
-pub(crate) const MAX_BIND_ADDRESSES: usize = 4;
+pub(crate) const MAX_BIND_ADDRESSES: usize = 8;
 pub(crate) const MAX_NEIGHBOR_ENDPOINTS: usize = 4;
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
@@ -549,6 +551,8 @@ impl ManagementView {
 }
 
 pub struct Node {
+    #[cfg(target_os = "linux")]
+    alias: String,
     #[cfg(all(
         target_os = "linux",
         any(feature = "connectivity-dht", feature = "connectivity-mapping")
@@ -815,6 +819,8 @@ impl Node {
             sockets.push(socket.into());
         }
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            alias: "bee".to_owned(),
             #[cfg(all(
                 target_os = "linux",
                 any(feature = "connectivity-dht", feature = "connectivity-mapping")

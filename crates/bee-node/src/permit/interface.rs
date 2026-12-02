@@ -22,7 +22,7 @@ fn request(name: &str) -> libc::ifreq {
 fn index(fd: &OwnedFd, name: &str, expected: u32) -> Result<u32> {
     let mut req = request(name);
     // SAFETY: fd is live and req is a writable Linux ifreq with a terminated interface name.
-    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFINDEX, &mut req) };
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFINDEX as _, &mut req) };
     require(result == 0, "NATIVE_OS_INDEX")?;
     // SAFETY: a successful SIOCGIFINDEX initializes the ifru_ifindex union member.
     let value = unsafe { req.ifr_ifru.ifru_ifindex };
@@ -33,7 +33,7 @@ fn index(fd: &OwnedFd, name: &str, expected: u32) -> Result<u32> {
 fn flags(fd: &OwnedFd, name: &str) -> Result<i32> {
     let mut req = request(name);
     // SAFETY: fd is live and req is a writable Linux ifreq with a terminated interface name.
-    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS, &mut req) };
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut req) };
     require(result == 0, ADDRESSES)?;
     // SAFETY: a successful SIOCGIFFLAGS initializes the ifru_flags union member.
     Ok(i32::from(unsafe { req.ifr_ifru.ifru_flags } as u16))
@@ -75,7 +75,7 @@ fn ipv4(fd: &OwnedFd, name: &str, addresses: &mut BTreeSet<IpAddr>) -> Result<()
     let mut conf: libc::ifconf = unsafe { std::mem::zeroed() };
     // SAFETY: fd is live; conf is writable and its null buffer requests the required size.
     require(
-        unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFCONF, &mut conf) } == 0,
+        unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFCONF as _, &mut conf) } == 0,
         ADDRESSES,
     )?;
     let capacity = ifconf_size(conf.ifc_len)?;
@@ -88,7 +88,7 @@ fn ipv4(fd: &OwnedFd, name: &str, addresses: &mut BTreeSet<IpAddr>) -> Result<()
     conf.ifc_ifcu.ifcu_buf = entries.as_mut_ptr().cast();
     // SAFETY: conf points to capacity bytes of writable, aligned ifreq storage for this call.
     require(
-        unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFCONF, &mut conf) } == 0,
+        unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFCONF as _, &mut conf) } == 0,
         ADDRESSES,
     )?;
     let count = ifconf_returned(conf.ifc_len, capacity)?;

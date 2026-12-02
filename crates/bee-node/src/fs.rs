@@ -1,0 +1,89 @@
+//! Linux filesystem operations shared by the node and CLI.
+use std::{ffi::CStr, io};
+
+/// Atomically renames a path without replacing an existing destination.
+///
+/// Relative paths are resolved against their corresponding directory descriptors; use
+/// `libc::AT_FDCWD` to resolve them against the current working directory.
+pub fn rename_noreplace(
+    olddirfd: libc::c_int,
+    oldpath: &CStr,
+    newdirfd: libc::c_int,
+    newpath: &CStr,
+) -> io::Result<()> {
+    // SAFETY: both NUL-terminated paths remain live for the call, which writes no pointers.
+    // Calling the syscall directly avoids a dependency on glibc's renameat2 symbol.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2 as libc::c_long,
+            olddirfd as libc::c_long,
+            oldpath.as_ptr(),
+            newdirfd as libc::c_long,
+            newpath.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_long,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rename_noreplace;
+    use std::{
+        ffi::CString,
+        fs::{self, File},
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+        path::PathBuf,
+    };
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn rename_noreplace_publishes_and_preserves_existing_destination() {
+        let path = std::env::temp_dir().join(format!(
+            "bee-rename-noreplace-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(bee_core::random().unwrap()),
+        ));
+        fs::create_dir(&path).unwrap();
+        let directory = TempDir(path);
+        let dir = File::open(&directory.0).unwrap();
+
+        for dirfd in [libc::AT_FDCWD, dir.as_raw_fd()] {
+            let source = directory.0.join("source");
+            let destination = directory.0.join("destination");
+            let (oldpath, newpath) = if dirfd == libc::AT_FDCWD {
+                (
+                    CString::new(source.as_os_str().as_bytes()).unwrap(),
+                    CString::new(destination.as_os_str().as_bytes()).unwrap(),
+                )
+            } else {
+                (
+                    CString::new("source").unwrap(),
+                    CString::new("destination").unwrap(),
+                )
+            };
+
+            fs::write(&source, b"published").unwrap();
+            rename_noreplace(dirfd, &oldpath, dirfd, &newpath).unwrap();
+            assert!(!source.exists());
+            assert_eq!(fs::read(&destination).unwrap(), b"published");
+
+            fs::write(&source, b"replacement").unwrap();
+            let error = rename_noreplace(dirfd, &oldpath, dirfd, &newpath).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+            assert_eq!(fs::read(&source).unwrap(), b"replacement");
+            assert_eq!(fs::read(&destination).unwrap(), b"published");
+            fs::remove_file(&destination).unwrap();
+        }
+    }
+}

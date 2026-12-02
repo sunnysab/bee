@@ -462,6 +462,7 @@ pub(crate) enum MeshUdpError {
 
 /// Dequeue one kernel error. ICMP quotations that do not extend past the public header cannot
 /// affect Mesh; the Node checks the remaining quotation against its recent authenticated sends.
+#[allow(clippy::unnecessary_cast)] // libc uses different length types on glibc and musl.
 pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpError>> {
     let mut quote = [0u8; PMTU_QUOTE_LEN];
     let mut iov = libc::iovec {
@@ -478,7 +479,8 @@ pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpErr
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = size_of_val(&control);
+    // The fixed 96-byte control buffer fits in socklen_t on both libc implementations.
+    msg.msg_controllen = size_of_val(&control) as _;
     // SAFETY: every buffer in msg is live, writable and sized for its input length.
     let len = unsafe {
         libc::recvmsg(
@@ -534,11 +536,12 @@ pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpErr
             let ipv6 =
                 (cmsg.cmsg_level, cmsg.cmsg_type) == (libc::IPPROTO_IPV6, libc::IPV6_RECVERR);
             let needed = libc::CMSG_LEN(size_of::<libc::sock_extended_err>() as u32) as usize;
-            let remaining = control.as_ptr().addr() + msg.msg_controllen - header.addr();
-            if cmsg.cmsg_len > remaining || cmsg.cmsg_len < size_of::<libc::cmsghdr>() {
+            let remaining = control.as_ptr().addr() + msg.msg_controllen as usize - header.addr();
+            let cmsg_len = cmsg.cmsg_len as usize;
+            if cmsg_len > remaining || cmsg_len < size_of::<libc::cmsghdr>() {
                 break;
             }
-            if (ipv4 || ipv6) && cmsg.cmsg_len >= needed {
+            if (ipv4 || ipv6) && cmsg_len >= needed {
                 let error = libc::CMSG_DATA(header)
                     .cast::<libc::sock_extended_err>()
                     .read_unaligned();

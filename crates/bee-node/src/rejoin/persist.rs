@@ -46,19 +46,7 @@ fn publish_noreplace(source: &Path, destination: &Path) -> Result<()> {
         .map_err(|_| Error::Invalid("REJOIN_TARGET_EXISTS"))?;
     let destination = CString::new(destination.as_os_str().as_bytes())
         .map_err(|_| Error::Invalid("REJOIN_TARGET_EXISTS"))?;
-    // SAFETY: both C strings remain live for the call, and renameat2 takes no output pointers.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    crate::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &destination)?;
     Ok(())
 }
 

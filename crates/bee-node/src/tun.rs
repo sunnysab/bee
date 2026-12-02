@@ -635,7 +635,7 @@ fn set_mtu(name: &str) -> std::io::Result<()> {
         request.ifr_ifru.ifru_mtu = MTU as libc::c_int;
         libc::ioctl(
             fd.as_raw_fd(),
-            libc::SIOCSIFMTU,
+            libc::SIOCSIFMTU as _,
             &mut request as *mut libc::ifreq,
         )
     };

@@ -648,19 +648,12 @@ impl Audit {
         self.file.sync_all()?;
         let source = CString::new(FILE).map_err(|_| CORRUPT)?;
         let destination = CString::new(segment_name(self.segment)).map_err(|_| CORRUPT)?;
-        // SAFETY: 描述符与两个 C 字符串在调用期间有效，renameat2 不写入指针。
-        let result = unsafe {
-            libc::renameat2(
-                self.dir.as_raw_fd(),
-                source.as_ptr(),
-                self.dir.as_raw_fd(),
-                destination.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        crate::fs::rename_noreplace(
+            self.dir.as_raw_fd(),
+            &source,
+            self.dir.as_raw_fd(),
+            &destination,
+        )?;
         self.dir.sync_all()?;
         let path = PathBuf::from(format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), FILE));
         self.file = OpenOptions::new()

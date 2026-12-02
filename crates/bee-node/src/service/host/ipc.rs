@@ -194,10 +194,10 @@ impl Channel {
         // SAFETY: `msghdr` is plain old data and all zero is a valid empty message.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
         message.msg_iov = iovec.as_mut_ptr();
-        message.msg_iovlen = iovec.len();
+        message.msg_iovlen = iovec.len() as _;
         if let Some(fd) = fd {
             message.msg_control = control.0.as_mut_ptr().cast();
-            message.msg_controllen = write_descriptor(&mut control, fd)?;
+            message.msg_controllen = write_descriptor(&mut control, fd)? as _;
         }
         let total = HEADER + body.len();
         loop {
@@ -257,9 +257,10 @@ impl Channel {
             // on every attempt because `recvmsg` rewrites both lengths.
             let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
             message.msg_iov = iovec.as_mut_ptr();
-            message.msg_iovlen = iovec.len();
+            message.msg_iovlen = iovec.len() as _;
             message.msg_control = control.0.as_mut_ptr().cast();
-            message.msg_controllen = CONTROL_BYTES;
+            // The fixed control buffer fits in socklen_t on both libc implementations.
+            message.msg_controllen = CONTROL_BYTES as _;
             wait(self.socket.as_raw_fd(), libc::POLLIN, deadline)?;
             // SAFETY: the message describes live writable buffers, and `MSG_CMSG_CLOEXEC` makes
             // every descriptor the kernel installs close-on-exec before it is visible here. The
@@ -285,7 +286,7 @@ impl Channel {
         };
         // Descriptors are taken first so that every refusal below drops them: an error must not
         // leak the descriptor a hostile or broken peer attached to a refused frame.
-        let (mut descriptors, malformed) = parse_control(&control, control_length);
+        let (mut descriptors, malformed) = parse_control(&control, control_length as _);
         // Truncation is reported before any structural complaint: a truncated control area can end
         // in a partial header, which is a consequence of the truncation rather than a second fault.
         if flags & libc::MSG_CTRUNC != 0 {
@@ -629,7 +630,8 @@ fn write_descriptor(control: &mut Control, fd: RawFd) -> Result<usize> {
     // SAFETY: `cmsghdr` is plain old data, so all zero is valid; the three members used below are
     // set explicitly and any padding stays zero.
     let mut header: libc::cmsghdr = unsafe { std::mem::zeroed() };
-    header.cmsg_len = size_of::<libc::cmsghdr>() + payload;
+    // This header and single descriptor fit in socklen_t on both libc implementations.
+    header.cmsg_len = (size_of::<libc::cmsghdr>() + payload) as _;
     header.cmsg_level = libc::SOL_SOCKET;
     header.cmsg_type = libc::SCM_RIGHTS;
     // SAFETY: the control buffer is zeroed, aligned for `cmsghdr` and large enough for one header
@@ -653,6 +655,7 @@ fn write_descriptor(control: &mut Control, fd: RawFd) -> Result<usize> {
 /// the descriptors adopted up to that point are returned together with the verdict — the caller
 /// closes them either way, so a malformed area cannot leak one. A descriptor number that is not
 /// open is treated the same way, without closing a number that was never handed over.
+#[allow(clippy::unnecessary_cast)] // libc uses different control length types on glibc and musl.
 fn parse_control(control: &Control, controllen: usize) -> (Vec<OwnedFd>, bool) {
     let mut descriptors = Vec::new();
     // The kernel never reports more control bytes than the buffer it was given. A larger length is
@@ -667,7 +670,7 @@ fn parse_control(control: &Control, controllen: usize) -> (Vec<OwnedFd>, bool) {
         // SAFETY: any complete header lies inside the control buffer and `read_unaligned` accepts
         // any alignment, so no reference is created here.
         let header = unsafe { std::ptr::read_unaligned(base.add(offset).cast::<libc::cmsghdr>()) };
-        let length = header.cmsg_len;
+        let length = header.cmsg_len as usize;
         if length < size_of::<libc::cmsghdr>()
             || length > controllen - offset
             || header.cmsg_level != libc::SOL_SOCKET
@@ -772,7 +775,7 @@ mod tests {
         if !descriptors.is_empty() {
             // SAFETY: `cmsghdr` is plain old data; the three members used are set explicitly.
             let mut header: libc::cmsghdr = unsafe { std::mem::zeroed() };
-            header.cmsg_len = size_of::<libc::cmsghdr>() + payload;
+            header.cmsg_len = (size_of::<libc::cmsghdr>() + payload) as _;
             header.cmsg_level = libc::SOL_SOCKET;
             header.cmsg_type = libc::SCM_RIGHTS;
             // SAFETY: the control buffer is aligned, zeroed and large enough for the header and the
@@ -798,10 +801,10 @@ mod tests {
         // SAFETY: `msghdr` is plain old data and all zero is a valid empty message.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
         message.msg_iov = iovec.as_mut_ptr();
-        message.msg_iovlen = iovec.len();
+        message.msg_iovlen = iovec.len() as _;
         if !descriptors.is_empty() {
             message.msg_control = control.0.as_mut_ptr().cast();
-            message.msg_controllen = cmsg_align(size_of::<libc::cmsghdr>() + payload);
+            message.msg_controllen = cmsg_align(size_of::<libc::cmsghdr>() + payload) as _;
         }
         // SAFETY: live buffers for the call; `MSG_NOSIGNAL` keeps a vanished peer from raising
         // `SIGPIPE` in the test process.
@@ -1308,7 +1311,7 @@ mod tests {
         fn write(control: &mut Control, length: usize, level: libc::c_int, kind: libc::c_int) {
             // SAFETY: `cmsghdr` is plain old data; the three members used are set explicitly.
             let mut header: libc::cmsghdr = unsafe { std::mem::zeroed() };
-            header.cmsg_len = length;
+            header.cmsg_len = length as _;
             header.cmsg_level = level;
             header.cmsg_type = kind;
             // SAFETY: the header fits in the aligned control buffer, which is zeroed.
@@ -1370,7 +1373,7 @@ mod tests {
         // A descriptor number that is not open is refused; nothing is closed on that path.
         // SAFETY: `cmsghdr` is plain old data; the three members used are set explicitly.
         let mut header: libc::cmsghdr = unsafe { std::mem::zeroed() };
-        header.cmsg_len = whole;
+        header.cmsg_len = whole as _;
         header.cmsg_level = libc::SOL_SOCKET;
         header.cmsg_type = libc::SCM_RIGHTS;
         for fd in [-1, libc::c_int::MAX] {

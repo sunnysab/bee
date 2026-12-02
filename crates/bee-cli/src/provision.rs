@@ -175,20 +175,7 @@ fn publish(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
         file.sync_all()?;
         let source = CString::new(temporary.as_os_str().as_bytes()).map_err(|_| bad())?;
         let target = CString::new(destination.as_os_str().as_bytes()).map_err(|_| bad())?;
-        // SAFETY: both NUL-terminated paths remain live for renameat2. NOREPLACE
-        // makes a concurrent destination creation an error instead of an overwrite.
-        let renamed = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                target.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if renamed != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        bee_node::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &target)?;
         published = true;
         File::open(&parent)
             .and_then(|directory| directory.sync_all())
@@ -395,7 +382,7 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// `network profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE`
-/// `--bind ADDR [--bind ADDR]… --endpoint HOST:PORT [--endpoint HOST:PORT]…`
+/// `--bind IP:PORT|IFACE:PORT [--bind IP:PORT|IFACE:PORT]… --endpoint HOST:PORT …`
 /// `[--dht-bootstrap IP:PORT]… [--alias NAME] <output>`.
 ///
 /// `--bind` is this device's own listening address, while `--endpoint` is the pinned bootstrap's
@@ -417,11 +404,12 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
         // A profile needs at least one local bind and one pinned bootstrap endpoint.
         return Err(bad_arguments());
     }
-    // `--bind` names a local tuple this host will own, so it has to be a literal address;
-    // each `--endpoint` names the bootstrap and may be written `HOST:PORT`, exactly as the
-    // `member join` loader reads it back. A wildcard, group or zero-port address is refused before any
-    // file is created.
-    bind_addresses(bind.iter().copied(), false, "NETWORK_PROFILE_INVALID")?;
+    // Binds describe local listeners, not the bootstrap's remote endpoints. Interface names
+    // remain unresolved until the member starts, possibly on a different host.
+    bind_addresses(bind.iter().copied(), false).map_err(|index| {
+        eprintln!("invalid --bind entry {}: {:?}", index + 1, bind[index]);
+        Error::Invalid("NETWORK_PROFILE_INVALID")
+    })?;
     if !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
         || !dht_bootstrap.iter().all(|dht| {
             dht.parse::<std::net::SocketAddrV4>()
@@ -463,10 +451,10 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
         .map(|(key, _)| key.to_owned())
         .ok_or_else(bad)?;
     for (key, comment) in [
-        ("alias", "网络配置别名，仅用于识别。"),
+        ("alias", "网络配置别名；写入成员本机配置。"),
         ("network", "Authority 公钥派生的网络标识。"),
         ("authorities", "受信任的 Authority 公钥列表。"),
-        ("bind", "本机监听地址列表。"),
+        ("bind", "本机监听地址或接口与端口列表。"),
         ("bootstrap_endpoints", "钉住的引导节点候选地址。"),
         ("dht_bootstrap", "私有 DHT 受信引导节点地址。"),
     ] {
