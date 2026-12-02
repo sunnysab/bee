@@ -49,11 +49,34 @@ echo '== test (bee-node lab targets)'
 cargo test -p bee-node --features lab --locked --test recovery --example network-fixture
 
 # `bee-node` integration tests with all features exercise the connectivity backends end to end.
-# The all-features *library* suite is deliberately not run here: its fixture-namespace cases need
-# an owned network namespace and a live public testnet, neither of which a plain checkout has.
-# `.github/workflows/rust.yml` runs that suite in an isolated loopback namespace instead.
 echo '== test (bee-node integration, all features)'
 cargo test -p bee-node --all-features --locked --test '*'
+
+# The all-features *library* suite needs a network namespace of its own, so it runs inside a
+# private user and network namespace with only loopback up. It is the same suite the CI
+# `isolated-tests` job runs; running it here keeps a green local gate from hiding a red CI run.
+# Set BEE_SKIP_ISOLATED=1 only when the host cannot create that namespace, and say so.
+if [[ ${BEE_SKIP_ISOLATED:-0} != 1 ]]; then
+    echo '== test (bee-node library, all features, isolated loopback)'
+    # The test process must keep the caller's unprivileged identity: a user namespace that maps
+    # it to root would let permission-denial cases succeed. Only the network is new, and sudo is
+    # used to create it so no UID mapping is involved.
+    if sudo -n unshare --net -- true 2>/dev/null; then
+        sudo -n unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --init-groups \
+              --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
+              env HOME="$3" PATH="$4" CARGO_HOME="$5" RUSTUP_HOME="$6" \
+              "$7" test -p bee-node --all-features --locked --offline --lib -- --test-threads=4
+        ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "${CARGO_HOME:-$HOME/.cargo}" \
+            "${RUSTUP_HOME:-$HOME/.rustup}" "$(command -v cargo)"
+    else
+        echo 'check.sh: sudo -n unshare --net unavailable; the isolated library suite was skipped' >&2
+        echo 'check.sh: run it the way CI does, or accept that this gate does not cover it' >&2
+        exit 1
+    fi
+fi
 
 echo '== verify (production release CLI)'
 cargo build -p bee-cli --bin bee --release --features connectivity,connectivity-dht,connectivity-mapping --locked

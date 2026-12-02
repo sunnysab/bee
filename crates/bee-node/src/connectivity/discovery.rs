@@ -4083,8 +4083,11 @@ mod wait_tests {
         use bee_core::native::{Endpoint, Listener, Protocol};
         use std::{net::UdpSocket, os::fd::AsRawFd};
 
-        let mut lab = crate::autonomy::tests::Lab::new(1);
-        let node = &mut lab.nodes[0];
+        // This socket-selection test deliberately has no enrollment or management view.
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new(bee_core::identity::network_id(&identity.public()));
+        trust.add(identity.public(), true, true);
+        let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
         for address in ["127.0.0.2:0", "[::1]:0"] {
             let socket = UdpSocket::bind(address).unwrap();
             socket.set_nonblocking(true).unwrap();
@@ -4100,7 +4103,7 @@ mod wait_tests {
             )
         });
         crate::permit::tests::with_synthetic_native_spec(
-            node,
+            &mut node,
             &[],
             |spec| {
                 spec.public_dht = true;

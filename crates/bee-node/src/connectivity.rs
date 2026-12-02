@@ -50,6 +50,8 @@ mod discovery_tests;
 mod join_tests;
 #[cfg(all(test, feature = "connectivity-dht"))]
 mod rotation_tests;
+#[cfg(all(test, feature = "connectivity", feature = "connectivity-dht"))]
+mod test_fixtures;
 #[cfg(all(
     test,
     feature = "connectivity-dht",

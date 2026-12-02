@@ -2038,6 +2038,11 @@ pub(crate) mod tests {
                     relay: true,
                     data: i != 0 || relay_data,
                 }));
+                apply(Action::SetConnectivityPolicy(gov::SetConnectivityPolicy {
+                    node: identity.id(),
+                    mapping_allow: true,
+                    dht_allow: gov::DhtMode::Announce,
+                }));
                 apply(Action::GrantCapability(gov::GrantCapability {
                     subject: gov::principal_id(&identity.public()),
                     mask: gov::PUBLISH_SERVICES | gov::MANAGE_ACL | gov::ALLOCATE_ADDRESSES,

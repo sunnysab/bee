@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     Limits,
-    connectivity::{DiscoverySeeds, NetworkProfile, discovery::Config},
+    connectivity::{DiscoverySeeds, NetworkProfile, discovery::Config, test_fixtures},
 };
 use bee_core::membership::{Ticket, TicketClaims};
 use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, time::Instant};
@@ -48,6 +48,18 @@ impl Fixture {
                 .open(dir.0.join("ticket"))?
                 .write_all(&ticket.encode()?)?;
         }
+        let state = test_fixtures::management_state(
+            &root,
+            network,
+            &[
+                (ai.id(), Ipv4Addr::new(10, 0, 0, 1)),
+                (bi.id(), Ipv4Addr::new(10, 0, 0, 2)),
+            ],
+            false,
+        )?;
+        for (dir, owner) in [(&a, ai.id()), (&b, bi.id())] {
+            test_fixtures::management_config(&state, owner, dir.0.join("management"))?;
+        }
         drop(DiscoverySeeds::create(
             &a.0.join("seeds"),
             network,
@@ -79,7 +91,7 @@ impl Fixture {
             governance_public: self.root.public(),
             epoch: 1,
             realm: [1; 16],
-            initialize: true,
+            initialize: false,
         }
     }
     fn profile(&self, alias: &str, bootstrap: Vec<SocketAddrV4>) -> NetworkProfile {
@@ -186,9 +198,10 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     assert!(nodes[0].neighbors[&f.b_id].configured.is_empty());
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
+    let now = test_fixtures::activate_addresses(&mut nodes)?;
     let packet = ipv4(b"local profile to authenticated DATA");
-    nodes[0].send_ip(route, &packet, 8, None, 0)?;
-    pump(&mut nodes, 0)?;
+    nodes[0].send_ip(route, &packet, 8, None, now)?;
+    pump(&mut nodes, now)?;
     assert_eq!(
         nodes[1].receive_ip().map(|received| received.packet),
         Some(packet)

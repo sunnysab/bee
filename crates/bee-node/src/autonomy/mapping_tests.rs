@@ -488,7 +488,8 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
             .add_bootstrap(ticket, vec![address], WALL, 0)
             .unwrap();
     }
-    lab.pump(0, 1500);
+    // Allow IPAM's 2000ms observation window before sending managed packets.
+    lab.pump(0, 3500);
     for (source, destination) in [(0, 1), (1, 2)] {
         let epoch = lab.nodes[source].neighbor_epoch(ids[destination]);
         assert!(
@@ -498,27 +499,29 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
         assert_eq!(epoch, lab.nodes[destination].neighbor_epoch(ids[source]));
     }
     let target = ids[2];
-    lab.nodes[0].begin_session(target, WALL + 1, 1550).unwrap();
-    lab.pump(1550, 1700);
+    lab.nodes[0].begin_session(target, WALL + 3, 3550).unwrap();
+    lab.pump(3550, 3700);
     let path = lab.nodes[0]
-        .install(ids.to_vec(), 60, WALL + 1, 1700)
+        .install(ids.to_vec(), 60, WALL + 3, 3700)
         .unwrap();
-    lab.pump(1700, 1900);
+    lab.pump(3700, 3900);
     assert!(
-        lab.nodes[0].is_active(path, 1900),
-        "route at 1900ms: {:?}",
-        lab.nodes[0].paths.route(path, 1900 / 1000),
+        lab.nodes[0].is_active(path, 3900),
+        "route at 3900ms: {:?}",
+        lab.nodes[0].paths.route(path, 3900 / 1000),
     );
     assert_eq!(
-        lab.nodes[0].path_transport(path, true, 1900).unwrap().kind,
+        lab.nodes[0].path_transport(path, true, 3900).unwrap().kind,
         TransportKind::Udp6
     );
     let epoch = lab.nodes[0].session_epoch(target);
-    let packet = crate::experiment::ipv6(b"IPv6 relay survives mapping withdrawal");
+    let mut packet = crate::experiment::ipv6(b"IPv6 relay survives mapping withdrawal");
+    // management_state reserves fd00::1 for node 0 and fd00::3 for node 2.
+    packet[39] = 3;
     let first = lab.nodes[0]
-        .send_ip(path, &packet, 8, Some(true), 1900)
+        .send_ip(path, &packet, 8, Some(true), 3900)
         .unwrap();
-    lab.pump(1900, 1950);
+    lab.pump(3900, 3950);
     let received = lab.nodes[2].receive_ip().unwrap();
     assert_eq!((received.ingress, received.socket), (ids[1], 0));
     assert_eq!(received.packet, packet);
@@ -529,26 +532,26 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
     let answer = injected_watch(&mut lab.nodes[0], &runtime);
     let external = "127.0.0.8:40000".parse().unwrap();
     announced(&answer, local, external, Some(Duration::from_millis(500)));
-    tick(&mut lab.nodes[0], 1950);
-    assert!(has_mapping(&lab.nodes[0], external, 1950));
-    tick(&mut lab.nodes[0], 2450);
-    assert!(!has_mapping(&lab.nodes[0], external, 2450));
+    tick(&mut lab.nodes[0], 3950);
+    assert!(has_mapping(&lab.nodes[0], external, 3950));
+    tick(&mut lab.nodes[0], 4450);
+    assert!(!has_mapping(&lab.nodes[0], external, 4450));
     runtime
         .block_on(lab.nodes[0].disable_port_mapping())
         .unwrap();
     assert_eq!(lab.nodes[0].session_epoch(target), epoch);
     assert_eq!(
-        lab.nodes[0].path_transport(path, true, 2450).unwrap().kind,
+        lab.nodes[0].path_transport(path, true, 4450).unwrap().kind,
         TransportKind::Udp6
     );
     let second = lab.nodes[0]
-        .send_ip(path, &packet, 8, Some(true), 2450)
+        .send_ip(path, &packet, 8, Some(true), 4450)
         .unwrap();
     let first = DataHeader::decode(&first).unwrap();
     let second = DataHeader::decode(&second).unwrap();
     assert_eq!(second.counter, first.counter + 1);
     assert_eq!(second.label, first.label);
-    lab.pump(2450, 2500);
+    lab.pump(4450, 4500);
     let received = lab.nodes[2].receive_ip().unwrap();
     assert_eq!((received.ingress, received.socket), (ids[1], 0));
     assert_eq!(received.packet, packet);
@@ -658,44 +661,45 @@ fn drain_tcp_records(
 fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replacement() {
     let runtime = test_runtime();
     let mut lab = Lab::new(2);
-    lab.pump(0, 1000);
+    // Allow IPAM's 2000ms observation window before sending managed packets.
+    lab.pump(0, 3000);
     let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
     let addresses: Vec<_> = lab
         .nodes
         .iter()
         .map(|n| n.addresses().unwrap()[0])
         .collect();
-    let (left, right) = crate::stream::lab_pair(1000).unwrap();
+    let (left, right) = crate::stream::lab_pair(3000).unwrap();
     lab.nodes[0]
-        .attach_tcp(ids[1], 0, addresses[1], left, WALL + 1, 1000)
+        .attach_tcp(ids[1], 0, addresses[1], left, WALL + 3, 3000)
         .unwrap();
     lab.nodes[1]
-        .attach_tcp(ids[0], 0, addresses[0], right, WALL + 1, 1000)
+        .attach_tcp(ids[0], 0, addresses[0], right, WALL + 3, 3000)
         .unwrap();
-    lab.nodes[0].begin_neighbor(ids[1], WALL + 1, 1000).unwrap();
-    lab.pump(1000, 1200);
+    lab.nodes[0].begin_neighbor(ids[1], WALL + 3, 3000).unwrap();
+    lab.pump(3000, 3200);
     assert!(lab.nodes[0].neighbor_epoch(ids[1]).is_some());
     assert_eq!(
         lab.nodes[0].neighbor_epoch(ids[1]),
         lab.nodes[1].neighbor_epoch(ids[0])
     );
-    lab.nodes[0].begin_session(ids[1], WALL + 1, 1200).unwrap();
-    lab.pump(1200, 1300);
+    lab.nodes[0].begin_session(ids[1], WALL + 3, 3200).unwrap();
+    lab.pump(3200, 3300);
     let path = lab.nodes[0]
-        .install(ids.clone(), 60, WALL + 1, 1300)
+        .install(ids.clone(), 60, WALL + 3, 3300)
         .unwrap();
-    lab.pump(1300, 1400);
-    assert!(lab.nodes[0].is_active(path, 1400));
+    lab.pump(3300, 3400);
+    assert!(lab.nodes[0].is_active(path, 3400));
     assert!(matches!(
-        lab.nodes[0].path_transport(path, false, 1400).unwrap().kind,
+        lab.nodes[0].path_transport(path, false, 3400).unwrap().kind,
         TransportKind::Tcp4 | TransportKind::Tcp6
     ));
     let epoch = lab.nodes[0].session_epoch(ids[1]);
     assert!(epoch.is_some());
     let hop = lab.nodes[0].neighbor_epoch(ids[1]);
-    let packet = crate::experiment::ipv4(b"enrolled TCP survives local hint withdrawal");
-    let first = lab.nodes[0].send_ip(path, &packet, 8, None, 1400).unwrap();
-    lab.pump(1400, 1500);
+    let packet = Lab::ipv4(0, 1, b"enrolled TCP survives local hint withdrawal");
+    let first = lab.nodes[0].send_ip(path, &packet, 8, None, 3400).unwrap();
+    lab.pump(3400, 3500);
     assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
     let local = local(&lab.nodes[0]);
     let external: SocketAddrV4 = "127.0.0.8:40000".parse().unwrap();
@@ -705,18 +709,18 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
     let answer = injected_watch(&mut lab.nodes[0], &runtime);
     announced(&answer, local, external, None);
     // Autonomy enqueues into a real TCP carrier, but no carrier poll may write it yet.
-    tick(&mut lab.nodes[0], 1500);
-    let old = own_record(&lab.nodes[0], 1500);
-    old.verify_origin(lab.nodes[0].trust.network, WALL + 1)
+    tick(&mut lab.nodes[0], 3500);
+    let old = own_record(&lab.nodes[0], 3500);
+    old.verify_origin(lab.nodes[0].trust.network, WALL + 3)
         .unwrap();
-    assert!(has_mapping(&lab.nodes[0], external, 1500));
+    assert!(has_mapping(&lab.nodes[0], external, 3500));
     let foreign = lab.nodes[0]
         .enrollment
         .as_ref()
         .unwrap()
         .autonomy
         .topology
-        .records(WALL + 1, 1500)
+        .records(WALL + 3, 3500)
         .into_iter()
         .find(|r| record_key(r) == Key::Node(ids[1]))
         .unwrap();
@@ -727,8 +731,8 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
             &Payload::Autonomy {
                 record: foreign.encode().unwrap(),
             },
-            WALL + 1,
-            1500,
+            WALL + 3,
+            3500,
         )
         .unwrap();
     let queued = lab.nodes[0].tcp[&(0, addresses[1])].carrier.queued_frames();
@@ -743,16 +747,16 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
         "withdraw only unstarted own publications"
     );
     let expires = lab.nodes[0].enrollment.as_ref().unwrap().own.claims.expires;
-    lab.nodes[0].enrollment.as_mut().unwrap().own.claims.expires = WALL + 1;
+    lab.nodes[0].enrollment.as_mut().unwrap().own.claims.expires = WALL + 3;
     let errors = lab.nodes[0].stats.control_errors;
-    lab.nodes[0].autonomy_tick(WALL + 1, 1510).unwrap();
+    lab.nodes[0].autonomy_tick(WALL + 3, 3510).unwrap();
     assert!(
         lab.nodes[0].stats.control_errors > errors,
         "replacement signing actually failed"
     );
-    assert_eq!(own_record(&lab.nodes[0], 1510).sequence, old.sequence);
-    lab.nodes[0].poll(WALL + 1, 1510).unwrap();
-    let delivered = drain_tcp_records(&mut lab, 1, 0, 1510, &foreign);
+    assert_eq!(own_record(&lab.nodes[0], 3510).sequence, old.sequence);
+    lab.nodes[0].poll(WALL + 3, 3510).unwrap();
+    let delivered = drain_tcp_records(&mut lab, 1, 0, 3510, &foreign);
     assert!(
         delivered.iter().any(|r| r == &foreign),
         "the carrier really flushed unrelated control"
@@ -768,7 +772,7 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
         .unwrap()
         .autonomy
         .topology
-        .records(WALL + 1, 1510);
+        .records(WALL + 3, 3510);
     assert!(
         !remote
             .iter()
@@ -777,32 +781,32 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
 
     lab.nodes[0].enrollment.as_mut().unwrap().own.claims.expires = expires;
     // Retry at the original bounded refresh deadline, not via a per-poll signing bypass.
-    tick(&mut lab.nodes[0], 11_510);
-    let replacement = own_record(&lab.nodes[0], 11_510);
+    tick(&mut lab.nodes[0], 13_510);
+    let replacement = own_record(&lab.nodes[0], 13_510);
     assert!(replacement.sequence > old.sequence);
     assert!(
         !endpoints(&replacement)
             .iter()
             .any(|h| h.address == SocketAddr::V4(external))
     );
-    lab.nodes[0].poll(WALL + 11, 11_510).unwrap();
-    let delivered = drain_tcp_records(&mut lab, 1, 0, 11_510, &replacement);
+    lab.nodes[0].poll(WALL + 13, 13_510).unwrap();
+    let delivered = drain_tcp_records(&mut lab, 1, 0, 13_510, &replacement);
     assert!(
         delivered.iter().any(|r| r == &replacement),
         "a fresh signed version still traverses TCP"
     );
     assert_eq!(lab.nodes[0].session_epoch(ids[1]), epoch);
     assert_eq!(lab.nodes[0].neighbor_epoch(ids[1]), hop);
-    assert!(lab.nodes[0].is_active(path, 11_510));
+    assert!(lab.nodes[0].is_active(path, 13_510));
     assert_eq!(lab.nodes[0].tcp.len(), 1);
     let second = lab.nodes[0]
-        .send_ip(path, &packet, 8, None, 11_510)
+        .send_ip(path, &packet, 8, None, 13_510)
         .unwrap();
     let first = DataHeader::decode(&first).unwrap();
     let second = DataHeader::decode(&second).unwrap();
     assert_eq!(second.counter, first.counter + 1);
     assert_eq!(second.label, first.label);
-    lab.pump(11_510, 11_600);
+    lab.pump(13_510, 13_600);
     assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
     runtime.block_on(closing).unwrap();
 }
