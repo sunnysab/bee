@@ -1284,7 +1284,11 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
     for (wave, legs) in waves.into_iter().enumerate() {
         for round in 0..4 {
             let frames = legs.map(|(from, to)| {
-                Lab::ipv4(from, to, &[(wave * 64 + round * 16 + from * 4 + to) as u8; 512])
+                Lab::ipv4(
+                    from,
+                    to,
+                    &[(wave * 64 + round * 16 + from * 4 + to) as u8; 512],
+                )
             });
             let before = sites
                 .lab
@@ -1382,8 +1386,11 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
         for (target, incoming) in expected.iter_mut().enumerate() {
             let peer = sites.lab.nodes[target].id();
             for source in (0..4).filter(|&source| source != target) {
-                let packet =
-                    Lab::ipv4(source, target, &[round * 16 + (source * 4 + target) as u8; 512]);
+                let packet = Lab::ipv4(
+                    source,
+                    target,
+                    &[round * 16 + (source * 4 + target) as u8; 512],
+                );
                 let node = &mut sites.lab.nodes[source];
                 let selected = node
                     .send_mesh(peer, FLOW, &packet, 8, now)

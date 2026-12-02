@@ -302,7 +302,7 @@ pub(crate) fn discover() -> Result<Interfaces> {
             .map_err(|_| failed())?;
         let interface = interfaces
             .entry(name.to_owned())
-            .or_insert_with(Interface::default);
+            .or_default();
         interface.flags = entry.ifa_flags;
         // SAFETY: ifa_name remains NUL-terminated and owned by the live list.
         let index = unsafe { libc::if_nametoindex(entry.ifa_name) };

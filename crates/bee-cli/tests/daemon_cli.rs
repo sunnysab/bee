@@ -315,6 +315,12 @@ fn an_invalid_policy_file_fails_while_loading_it() {
             "bootstraps": [],
             "duration_seconds": 1,
             "initialize": true,
+            "management": {
+                "state_file": directory.join("management"),
+                "root": common::hex(&authority.public()),
+                "epoch": 1,
+                "realm": "01".repeat(16),
+            },
         }))
         .unwrap(),
     )
