@@ -39,11 +39,7 @@
     feature = "connectivity-mapping"
 ))]
 
-use bee_core::{
-    NodeId,
-    identity::{Identity, network_id},
-    membership::{Ticket, TicketClaims},
-};
+use bee_core::{NodeId, membership::Ticket};
 use mainline::Testnet;
 use serde_json::{Value, json};
 use std::{
@@ -62,7 +58,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 /// Explicit opt-in; no cell runs without it.
@@ -80,13 +76,6 @@ const READY: Duration = Duration::from_secs(30);
 const COMMAND: Duration = Duration::from_secs(20);
 /// A backend or client that prints one line and then serves one connection.
 const PEER: Duration = Duration::from_secs(90);
-
-fn wall() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -398,6 +387,8 @@ struct NodeFiles {
     identity: PathBuf,
     ticket: PathBuf,
     grant: Ticket,
+    management: Value,
+    ipv4: String,
 }
 
 struct Fixture {
@@ -407,44 +398,36 @@ struct Fixture {
 }
 
 fn fixture(dir: &Path) -> Fixture {
-    let root = Identity::generate().unwrap();
-    let network = network_id(&root.public());
-    let now = wall();
-    let nodes = ["a", "b"]
+    let generated = dir.join("managed-fixture");
+    bee_node::service::fixture::create(&generated, 2).unwrap();
+    let public: Value =
+        serde_json::from_slice(&fs::read(generated.join("public.json")).unwrap()).unwrap();
+    let nodes: Vec<_> = ["a", "b"]
         .into_iter()
-        .map(|role| {
-            let base = dir.join(role);
-            directory(&base);
-            let identity_path = base.join("identity");
-            let identity = bee_node::identity::create(&identity_path).unwrap();
-            let grant = Ticket::sign(
-                TicketClaims {
-                    network,
-                    subject: identity.public(),
-                    revision: 1,
-                    not_before: now.saturating_sub(1),
-                    expires: now + 3599,
-                    relay: true,
-                    data: true,
-                    revoked: false,
-                },
-                &root,
-            )
-            .unwrap();
-            let ticket = base.join("member.ticket");
-            private(&ticket, &grant.encode().unwrap());
+        .enumerate()
+        .map(|(index, role)| {
+            directory(&dir.join(role));
+            let member = &public["members"][index];
+            let identity = PathBuf::from(member["identity_file"].as_str().unwrap());
+            let ticket = PathBuf::from(member["ticket_file"].as_str().unwrap());
             NodeFiles {
                 role,
-                id: identity.id(),
-                identity: identity_path,
+                id: bee_node::identity::load(&identity).unwrap().id(),
+                grant: Ticket::decode(&fs::read(&ticket).unwrap()).unwrap(),
+                identity,
                 ticket,
-                grant,
+                management: member["management"].clone(),
+                ipv4: member["ipv4"].as_str().unwrap().to_owned(),
             }
         })
         .collect();
+    let root = public["roots"][0].as_str().unwrap();
+    let authority: Vec<_> = (0..32)
+        .map(|index| u8::from_str_radix(&root[index * 2..index * 2 + 2], 16).unwrap())
+        .collect();
     Fixture {
-        network,
-        authority: root.public(),
+        network: nodes[0].grant.claims.network,
+        authority: authority.try_into().unwrap(),
         nodes,
     }
 }
@@ -854,7 +837,6 @@ impl Cell {
                         "seeds_file": base.join("discovery.seeds").to_str().unwrap(),
                         "bootstrap": bootstrap,
                         "announce": node.role == "b" && publisher,
-                        "allow_unverified_announce": node.role == "b" && publisher,
                     },
                 });
                 if let Some(first) = first {
@@ -878,6 +860,7 @@ impl Cell {
                     "ticket_file": node.ticket.to_str().unwrap(),
                     "roots": [hex(&fixture.authority)],
                     "state_dir": member.state.to_str().unwrap(),
+                    "management": node.management,
                     "bind": [format!("127.0.0.1:{mesh}")],
                     // No configured peer endpoint exists at all: only a DHT record can name one.
                     "bootstraps": [],
@@ -974,47 +957,13 @@ impl Cell {
             .cloned()
     }
 
-    /// The overlay addresses both keepers carry on their own TUN device, in the same shape the
-    /// existing daemon check uses. The routes are the test's own business-network setup, not a
-    /// host or product route.
-    fn overlay(&self) {
-        for (member, peer) in [
-            (self.member("a"), &self.fixture.nodes[1]),
-            (self.member("b"), &self.fixture.nodes[0]),
-        ] {
-            let (own4, own6) = bee_node::service::bridge::node_ips(member.id);
-            let (peer4, peer6) = bee_node::service::bridge::node_ips(peer.id);
-            let ns = member.keeper.ns.clone();
-            let own4 = format!("{own4}/32");
-            let peer4 = format!("{peer4}/32");
-            let own6 = format!("{own6}/128");
-            let peer6 = format!("{peer6}/128");
-            ip(Some(&ns), &["address", "add", &own4, "dev", "bee0"]);
-            ip(
-                Some(&ns),
-                &["-6", "address", "add", &own6, "dev", "bee0", "nodad"],
-            );
-            ip(Some(&ns), &["link", "set", "bee0", "up"]);
-            ip(
-                Some(&ns),
-                &["route", "add", &peer4, "dev", "bee0", "advmss", "1096"],
-            );
-            ip(
-                Some(&ns),
-                &[
-                    "-6", "route", "add", &peer6, "dev", "bee0", "advmss", "1096",
-                ],
-            );
-        }
-    }
-
     /// Real business bytes: this member writes a payload into its own TUN, the peer's backend
     /// echoes it across the authenticated mesh path. Both children are guarded, so every path —
     /// including a backend that never becomes ready, a reply that cannot be read and a reap that
     /// runs out of budget — still kills and reaps them before the failure surfaces.
     fn tcp_round_trip(&self, bytes: usize) -> (usize, bool) {
         let (a, b) = (self.member("a"), self.member("b"));
-        let (b4, _) = bee_node::service::bridge::node_ips(b.id);
+        let b4 = &self.fixture.nodes[1].ipv4;
         let mut backend = Guarded::new(spawn_in(
             Some(&b.keeper.ns),
             "python3",
@@ -1181,7 +1130,6 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
     // Real business bytes over the path this cell authenticated; the reverse direction is waited
     // for with its own bounded deadline because it needs the peer's own path install.
     phase.enter("overlay and business bytes");
-    cell.overlay();
     let left = phase.left("b path back to a");
     wait_until("b path back to a", left.min(CYCLE), || {
         cell.active_paths("b", a_id) >= 1

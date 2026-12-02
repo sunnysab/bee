@@ -180,6 +180,13 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
         array32(b["public"].as_str().unwrap())
     );
     let wrong_sequence = dir.join("device-b/wrong-member.sequence");
+    let management = bee_node::management::Config {
+        state_file: dir.join("device-a/management"),
+        governance_public: root,
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    };
     assert!(matches!(
         bee_node::Node::bind_member(
             bee_node::identity::load(&dir.join("device-b/identity")).unwrap(),
@@ -187,7 +194,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
                 ticket: ticket.clone(),
                 authorities: vec![root],
                 sequence_file: wrong_sequence.clone(),
-                legacy_mode: None,
+                management: management.clone(),
             },
             &["127.0.0.1:0".parse().unwrap()],
             bee_node::Limits::default(),
@@ -204,7 +211,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
             ticket: ticket.clone(),
             authorities: vec![root],
             sequence_file: dir.join("device-a/member.sequence"),
-            legacy_mode: None,
+            management,
         },
         &["127.0.0.1:0".parse().unwrap()],
         bee_node::Limits::default(),
