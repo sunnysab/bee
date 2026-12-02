@@ -63,6 +63,7 @@ pub(crate) fn valid_dht_name(value: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawProfile {
+    #[serde(default = "default_alias")]
     alias: String,
     network: String,
     authorities: Vec<String>,
@@ -74,6 +75,10 @@ struct RawProfile {
     announce: Option<bool>,
     bootstrap_endpoints: Option<Vec<String>>,
     dht_bootstrap: Option<Vec<String>>,
+}
+
+fn default_alias() -> String {
+    "bee".to_owned()
 }
 
 /// bootstrap 只来自管理员钉住的这份声明：公钥和它对应的票据文件。
@@ -94,11 +99,12 @@ struct RawBootstrap {
 /// 因此这里也保留字段却无人读取。`cfg_attr` 让 `--no-default-features` 构建，无需为一条
 /// 只在缺失特性下才出现的路径放宽任何 lint。
 pub(crate) struct Profile {
+    alias: String,
     network: [u8; 32],
     authorities: Vec<[u8; 32]>,
     bootstrap_public: [u8; 32],
     bootstrap_ticket: PathBuf,
-    bind: Vec<SocketAddr>,
+    bind: Vec<String>,
     loopback_only: bool,
     #[cfg_attr(not(feature = "connectivity-dht"), allow(dead_code))]
     announce: bool,
@@ -146,28 +152,57 @@ fn unicast(address: SocketAddr, loopback_only: bool) -> std::result::Result<Sock
     Ok(address)
 }
 
-fn address(text: &str, loopback_only: bool) -> std::result::Result<SocketAddr, ()> {
-    let address = text.parse::<SocketAddr>().map_err(|_| ())?;
-    unicast(address, loopback_only)
+#[derive(PartialEq, Eq)]
+enum BindEntry<'a> {
+    Address(SocketAddr),
+    Interface(&'a str),
+}
+
+fn bind_entry(text: &str, loopback_only: bool) -> std::result::Result<BindEntry<'_>, ()> {
+    if let Ok(socket) = text.parse::<SocketAddr>() {
+        return unicast(socket, loopback_only).map(BindEntry::Address);
+    }
+    let (name, port) = text.rsplit_once(':').ok_or(())?;
+    if loopback_only
+        || !(1..=15).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        || !port.parse::<u16>().is_ok_and(|port| port != 0)
+    {
+        return Err(());
+    }
+    Ok(BindEntry::Interface(text))
 }
 
 pub(crate) fn bind_addresses<'a>(
     values: impl ExactSizeIterator<Item = &'a str>,
     loopback_only: bool,
-    error: &'static str,
-) -> Result<Vec<SocketAddr>> {
+) -> std::result::Result<Vec<String>, usize> {
     if !(1..=MAX_BIND).contains(&values.len()) {
-        return Err(Error::Invalid(error));
+        return Err(0);
     }
-    let mut binds = Vec::with_capacity(values.len());
-    for text in values {
-        let bind = address(text, loopback_only).map_err(|_| Error::Invalid(error))?;
-        if binds.contains(&bind) {
-            return Err(Error::Invalid(error));
+    let mut entries = Vec::with_capacity(values.len());
+    for (index, text) in values.enumerate() {
+        if loopback_only && matches!(bind_entry(text, false), Ok(BindEntry::Interface(_))) {
+            eprintln!(
+                "loopback scope only accepts loopback addresses; interface form is unavailable"
+            );
+            return Err(index);
         }
-        binds.push(bind);
+        let entry = bind_entry(text, loopback_only).map_err(|()| index)?;
+        if entries.contains(&entry) {
+            return Err(index);
+        }
+        entries.push(entry);
     }
-    Ok(binds)
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            BindEntry::Address(address) => address.to_string(),
+            BindEntry::Interface(text) => text.to_owned(),
+        })
+        .collect())
 }
 
 /// `--bootstrap` 与 `bootstrap_endpoints` 的共用入口：字面地址只做策略校验，只有真正的域名
@@ -266,6 +301,9 @@ fn ticket_file(path: &Path) -> Result<Ticket> {
 impl Profile {
     /// 读取并校验管理员文档。任何失败都不写文件、不建目录。
     fn load(path: &Path) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+        }
         let profile = Self::parse(&protected(
             path,
             MAX_PROFILE,
@@ -353,11 +391,8 @@ addresses are validated by unicast shape only"
             Some(_) => return Err(Error::Invalid("BAD_NETWORK_PROFILE_SCOPE")),
         };
         let announce = raw.announce.unwrap_or(announce);
-        let bind = bind_addresses(
-            raw.bind.iter().map(String::as_str),
-            loopback_only,
-            "BAD_NETWORK_PROFILE_BIND",
-        )?;
+        let bind = bind_addresses(raw.bind.iter().map(String::as_str), loopback_only)
+            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_BIND"))?;
         let endpoints = match raw.bootstrap_endpoints.as_deref() {
             None => Vec::new(),
             Some(values) => {
@@ -398,6 +433,7 @@ addresses are validated by unicast shape only"
             }
         };
         Ok(Self {
+            alias: raw.alias,
             network,
             authorities,
             bootstrap_public,
@@ -598,11 +634,8 @@ fn join(
     let binds = if bind.is_empty() {
         profile.bind.clone()
     } else {
-        bind_addresses(
-            bind.iter().copied(),
-            profile.loopback_only,
-            "JOIN_BIND_ADDRESS",
-        )?
+        bind_addresses(bind.iter().copied(), profile.loopback_only)
+            .map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?
     };
     let endpoints = match bootstrap {
         Some(text) => resolve(text, profile.loopback_only)
@@ -838,6 +871,7 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
         .map(|(key, _)| key.to_owned())
         .ok_or_else(bad)?;
     for (key, comment) in [
+        ("alias", "本成员的本地别名。"),
         ("identity_file", "成员私钥文件的绝对路径。"),
         ("ticket_file", "本成员票据文件的绝对路径。"),
         ("roots", "受信任的 Authority 公钥列表。"),
@@ -924,11 +958,12 @@ fn member_document(
     identity_path: &Path,
     ticket_path: &Path,
     state: &Path,
-    binds: &[SocketAddr],
+    binds: &[String],
     endpoints: &[SocketAddr],
     dht: Option<Value>,
 ) -> Map<String, Value> {
     let mut member = Map::new();
+    member.insert("alias".into(), json!(profile.alias));
     member.insert("identity_file".into(), json!(path_text(identity_path)));
     member.insert("ticket_file".into(), json!(path_text(ticket_path)));
     member.insert(
@@ -942,10 +977,7 @@ fn member_document(
         ),
     );
     member.insert("state_dir".into(), json!(path_text(state)));
-    member.insert(
-        "bind".into(),
-        json!(binds.iter().map(SocketAddr::to_string).collect::<Vec<_>>()),
-    );
+    member.insert("bind".into(), json!(binds));
     member.insert(
         "bootstraps".into(),
         json!([{
@@ -1107,5 +1139,62 @@ fn optional<'a>(args: &'a [String], name: &str) -> Result<(Option<&'a str>, &'a 
     match args {
         [flag, value, rest @ ..] if flag.as_str() == name => Ok((Some(value), rest)),
         _ => Ok((None, args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_entries_validate_addresses_and_interface_names() {
+        for valid in [
+            "192.0.2.1:47817",
+            "[2001:db8::1]:47817",
+            "eno1:47817",
+            "en_1.2-3:1",
+            "abcdefghijklmno:65535",
+        ] {
+            assert!(bind_entry(valid, false).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "bad/name:47817",
+            ":47817",
+            "é:47817",
+            "eno1:0",
+            "192.0.2.1:0",
+            "abcdefghijklmnop:47817",
+            "eno1:65536",
+        ] {
+            assert!(bind_entry(invalid, false).is_err(), "{invalid}");
+        }
+        assert!(bind_entry("eno1:47817", true).is_err());
+    }
+
+    #[test]
+    fn member_document_preserves_profile_alias_and_bind() {
+        let source = format!(
+            "alias = \"lab-home\"\nnetwork = \"{}\"\nauthorities = [\"{}\"]\nbind = [\"eno1:47817\"]\n[bootstrap]\npublic = \"{}\"\nticket_file = \"/bootstrap.ticket\"\n",
+            "01".repeat(32),
+            "02".repeat(32),
+            "03".repeat(32),
+        );
+        let profile = Profile::parse(source.as_bytes()).unwrap();
+        let member = Value::Object(member_document(
+            &profile,
+            Path::new("/identity"),
+            Path::new("/ticket"),
+            Path::new("/state"),
+            &profile.bind,
+            &["127.0.0.1:47818".parse().unwrap()],
+            None,
+        ));
+        let bytes = member_bytes(&member).unwrap();
+        let parsed = bee_node::toml_config::value_tree(&bytes).unwrap();
+        assert_eq!(parsed["alias"], "lab-home");
+        assert_eq!(parsed["bind"], json!(["eno1:47817"]));
+        let default_profile =
+            Profile::parse(source.split_once('\n').unwrap().1.as_bytes()).unwrap();
+        assert_eq!(default_profile.alias, "bee");
     }
 }

@@ -18,7 +18,9 @@ Linux 成员运行在前台，不安装服务、不后台 fork。按业务 TUN �
 | --- | --- |
 | `identity_file`、`ticket_file`、`roots` | 本机身份、189 字节票据、1–4 个受信 Authority 公钥（32 字节小写十六进制），必须含本机签发者 |
 | `state_dir`、`initialize` | 预先准备的状态目录；首次创建才用 `true`，其他情况严格 existing-only，见[备份与恢复](operations.md#备份与恢复) |
-| `bind`、`bootstraps` | 1–4 个字面 Mesh UDP 监听地址；0–4 个 `{ticket_file,endpoints}`，每项 1–4 个字面候选地址。均要求单播、非通配、端口非零 |
+| `alias` | 本机别名，缺省 `bee`；1–128 字节 ASCII 字母、数字或 `_-.`。`status` 输出该值 |
+| `bind`、`bootstraps` | 1–4 个 Mesh UDP 监听条目，可用 `IP:PORT` 或 `IFACE:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。启动时接口展开为其当时所有全局单播 IPv4 和 IPv6 地址，含私网 IPv4 与 IPv6 ULA，不含回环、链路本地和组播；按声明顺序、接口内地址排序并去重，展开后最多 8 个地址。接口没有合适地址返回 `BIND_INTERFACE_EMPTY`，展开过多返回 `TOO_MANY_BIND_ADDRESSES`。0–4 个 bootstrap `{ticket_file,endpoints}`，每项 1–4 个字面候选地址。字面地址要求单播、非通配，端口均非零 |
+| `[auto_claim]` | 可选的自动成员地址申请策略，仅受管成员可配置：`enabled` 默认 `true`；`prefer_v4`、`prefer_v6` 可选非未指定的首选 IPv4、IPv6 地址；`strict_preferred` 默认 `false`，控制首选地址不可用时是否拒绝回退。详见[地址分配](member-connectivity.md) |
 | `business_pid`、`business_inode` | `once` / `daemon` 必填；业务 namespace 的活 keeper 与成员进程必须同父、同 user namespace 与 UID 映射；宿主模式禁止 |
 | `guest_bind`、`exposure_enabled` | 默认不启用；前者用于[GuestHost](guest-runtime.md)，宿主模式禁止；Exposure 默认 `false`，静态开关 |
 | `tcp` | 可选纯 TCP 承载 `{listen,dial}`；两表分别最多 4 项。`dial` 的 `peer` 是 NodeID，`source` 和 `endpoint` 同族且互不相同，各项 `source` 不重复且不得等于监听地址；同一 `peer` 可分别有一项普通拨号和一项同时打开。可选 `simultaneous_open_at` 为非零 Unix 秒整数，见[连通性说明](member-connectivity.md#tcp-同时打开)。 |

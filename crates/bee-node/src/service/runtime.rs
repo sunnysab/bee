@@ -1419,6 +1419,8 @@ async fn serve_config(
         source,
         packet_acl,
         identity,
+        alias,
+        auto_claim,
         enrollment,
         binds,
         access,
@@ -1477,6 +1479,7 @@ async fn serve_config(
         },
         startup,
     )?;
+    node.alias = alias;
     node.set_local_packet_acl(packet_acl.iter().map(Into::into).collect());
     let mut rpc = super::mgmt_api::Dispatcher::new(
         daemon
@@ -1545,6 +1548,11 @@ async fn serve_config(
     if let Some(config) = management {
         if node.management_state().is_none() {
             node.enable_management(config, None, initial, 0)?;
+        }
+        // Management publishes its governance view during enable_management; set the local
+        // policy before the first poll can propose or renew an address claim.
+        if let Some(policy) = auto_claim {
+            node.set_auto_claim_policy(policy)?;
         }
         if let Some(signer) = signer {
             node.attach_management_signer(signer)?;
@@ -1818,6 +1826,7 @@ async fn serve_config(
                         keys(&v,&["op"])?;
                         Ok(json!({
                             "event":"status",
+                            "alias":node.alias,
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),

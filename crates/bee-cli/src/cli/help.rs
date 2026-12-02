@@ -76,7 +76,7 @@ static ROOT: Command = group(
                 ),
                 leaf(
                     "join",
-                    "--ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir>",
+                    "--ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind IP:PORT|IFACE:PORT]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir> (1–4 bind entries)",
                     "Write member configuration from a ticket and trusted profile",
                 ),
                 leaf(
@@ -125,8 +125,8 @@ static ROOT: Command = group(
             "Provision a network profile",
             &[leaf(
                 "profile",
-                "--authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind ADDR... --endpoint HOST:PORT... [--dht-bootstrap ROUTER]... [--alias NAME] <output>",
-                "Write a trusted network profile (up to 4 binds, 4 endpoints and 8 DHT routers)",
+                "--authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind IP:PORT|IFACE:PORT... --endpoint HOST:PORT... [--dht-bootstrap ROUTER]... [--alias NAME] <output>",
+                "Write a trusted network profile (1–4 binds, IP:PORT or IFACE:PORT; up to 4 endpoints and 8 DHT routers)",
             )],
         ),
         #[cfg(target_os = "linux")]
@@ -199,6 +199,16 @@ static ROOT: Command = group(
                     &[
                         leaf("head", "", "Read the current governance head"),
                         leaf("commits", "", "List governance commits"),
+                        leaf(
+                            "grant-capability",
+                            "--signer FILE --subject HEX --mask N (--scope-network | --scope-resource HEX) [--not-before SECS] [--expires SECS|never] [--proof OP_ID] [--wait [--timeout MS]]",
+                            "Grant a principal a capability",
+                        ),
+                        leaf(
+                            "revoke-capability",
+                            "--signer FILE --capability HEX [--proof OP_ID] [--wait [--timeout MS]]",
+                            "Revoke a capability by grant OpId",
+                        ),
                         leaf(
                             "op-status",
                             "<OP_ID>",
@@ -584,6 +594,16 @@ pub(super) fn print(command: &Resolved<'_>) {
     if command.domain == "admin" {
         println!(
             "\nGovernance writes require --signer FILE, matching --admin-key if supplied.\nDelegated signers require --proof OP_ID. Use --wait [--timeout MS] to wait for a commit."
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if command.domain == "admin" && *name == "grant-capability" {
+        use bee_core::management::{
+            ALLOCATE_ADDRESSES, DELEGATE_ADMIN, MANAGE_ACL, MANAGE_IP_POOLS, MANAGE_MEMBERS,
+            MANAGE_PEERING, PUBLISH_SERVICES,
+        };
+        println!(
+            "\nSubject is a principal ID, not a NodeID. Times are Unix seconds; not-before defaults to now, expires to never.\nMask bits (combine by addition or bitwise OR):\n  MANAGE_MEMBERS {MANAGE_MEMBERS}\n  MANAGE_ACL {MANAGE_ACL}\n  ALLOCATE_ADDRESSES {ALLOCATE_ADDRESSES}\n  MANAGE_IP_POOLS {MANAGE_IP_POOLS}\n  PUBLISH_SERVICES {PUBLISH_SERVICES}\n  MANAGE_PEERING {MANAGE_PEERING}\n  DELEGATE_ADMIN {DELEGATE_ADMIN}"
         );
     }
     #[cfg(target_os = "linux")]

@@ -2282,7 +2282,7 @@ impl Dispatcher {
             "node.status" => {
                 fields(&params, &[])?;
                 Ok(
-                    json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"ready":true,
+                    json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,
                     "management_ready":node.management_ready(),"business_materialized":node.managed_business_ready(),
                     "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),
                     "bind":node.addresses()?,"connectivity_summary":connectivity::status(node,now)}),

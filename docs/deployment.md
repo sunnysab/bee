@@ -32,6 +32,19 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
    `join` 不启动服务，也不提交治理；若使用受管网络，先确保有健康的治理状态、签名成员、ACL 和地址分配。`host.toml` 仅供宿主助手；监听、bootstrap 与控制配置属于成员 TOML。
 
+   受管网络可在治理节点的管理 socket 上先声明池，再为要自动分配地址的成员授权，最后查看本机地址视图。`PRINCIPAL` 是成员的 principal ID：BLAKE3(`mesh-principal-v1\0` || 成员 Ed25519 公钥)，不是 NodeID；`POOL` 是非零 16 字节池 ID。预先将这两个变量替换为对应的小写十六进制值，`ADMIN` 指配置的管理公钥对应的治理根身份文件：
+
+   ```bash
+   ADMIN=/secure/root.identity
+   PRINCIPAL=member-principal-id-hex
+   POOL=pool-id-hex
+   bee admin ipam set-pool --admin-key "$ADMIN" --signer "$ADMIN" --pool "$POOL" --cidr 10.88.0.0/24 --kind member --lease-secs 3600 --wait
+   bee admin governance grant-capability --admin-key "$ADMIN" --signer "$ADMIN" --subject "$PRINCIPAL" --mask 4 --scope-network --wait
+   bee admin ipam addresses --admin-key "$ADMIN" --json
+   ```
+
+   `4` 为 `ALLOCATE_ADDRESSES`，其他位和委派 proof 见 `bee admin governance grant-capability --help`。成员还需有效的 data 成员资格；提交完成不保证地址已物化。管理 socket 不在默认路径时加 `--socket PATH`，授权及撤销细节见[本地管理 API](management-api.md#能力授权与地址池)。
+
 ## 启动、检查与停止
 
 ```bash

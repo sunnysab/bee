@@ -10,7 +10,9 @@ use bee_core::{
 };
 use bee_node::{
     journal::Journal,
-    management_rpc::{ActionDto, OpDto, PrepareOp, decode, hex, signing_input_base64},
+    management_rpc::{
+        ActionDto, Decimal, Hex, OpDto, PrepareOp, ScopeDto, decode, hex, signing_input_base64,
+    },
     network_config::{Cidr, PacketAclSpec},
 };
 use serde_json::{Value, json};
@@ -110,6 +112,9 @@ impl Writer {
             parents.insert(self.proof);
         }
         match &action {
+            Action::RevokeCapability(revoke) => {
+                parents.insert(revoke.grant);
+            }
             Action::RemoveAclRule(remove) => {
                 parents.insert(remove.expected);
             }
@@ -193,6 +198,47 @@ fn packet_action(args: &mut Args<'_>) -> Result<Action> {
     }
     let spec: PacketAclSpec = serde_json::from_value(spec).map_err(|_| BAD)?;
     Ok(Action::PutPacketAclRule((&spec).into()))
+}
+
+fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
+    let action = if grant {
+        let subject = Hex(decode(args.get("--subject")?).map_err(|_| BAD)?);
+        let mask = number(args.get("--mask")?)?;
+        let network = args.flag("--scope-network");
+        let resource = args.take("--scope-resource");
+        let scope = match (network, resource) {
+            (true, None) => ScopeDto::Network,
+            (false, Some(resource)) => ScopeDto::Resource {
+                resource_id: Hex(decode(resource).map_err(|_| BAD)?),
+            },
+            _ => return Err(BAD.into()),
+        };
+        let not_before = match args.take("--not-before") {
+            Some(value) => number(value)?,
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "CLOCK_UNAVAILABLE")?
+                .as_secs(),
+        };
+        let expires = match args.take("--expires") {
+            None | Some("never") => PERMANENT,
+            Some(value) => number(value)?,
+        };
+        ActionDto::GrantCapability {
+            subject,
+            mask,
+            scope,
+            not_before: Decimal(not_before),
+            expires: Decimal(expires),
+        }
+    } else {
+        ActionDto::RevokeCapability {
+            grant: Hex(decode(args.get("--capability")?).map_err(|_| BAD)?),
+        }
+    };
+    let action: Action = action.into();
+    action.encode().map_err(|_| BAD)?;
+    Ok(action)
 }
 
 fn governance_action(
@@ -308,6 +354,11 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
 
 pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Result<()> {
     let signing = SigningOptions::parse(args)?;
+    let capability = match words {
+        ["governance", "grant-capability"] => Some(capability_action(args, true)?),
+        ["governance", "revoke-capability"] => Some(capability_action(args, false)?),
+        _ => None,
+    };
     let member = match words {
         ["member", "add"] => Some((
             "members.add",
@@ -319,7 +370,10 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         )),
         _ => None,
     };
-    let (mut writer, method, action) = if let Some((method, action)) = member {
+    let (mut writer, method, action) = if let Some(action) = capability {
+        args.finish()?;
+        (signing.open(client)?, "management.submit_op", action)
+    } else if let Some((method, action)) = member {
         let action = decode_action(action)?;
         args.finish()?;
         (signing.open(client)?, method, action)

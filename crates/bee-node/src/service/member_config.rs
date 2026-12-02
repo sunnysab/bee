@@ -16,7 +16,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -491,6 +491,208 @@ fn management_config(
     Ok((Some(config), signer))
 }
 
+fn auto_claim_config(
+    value: Option<Field<'_>>,
+    managed: bool,
+) -> Result<Option<crate::management::AutoClaimPolicy>> {
+    let Some(value) = value else { return Ok(None) };
+    if !managed {
+        return Err(value.error("AUTO_CLAIM_REQUIRES_MANAGEMENT"));
+    }
+    value.keys(&["enabled", "prefer_v4", "prefer_v6", "strict_preferred"])?;
+    let mut policy = crate::management::AutoClaimPolicy::default();
+    if let Some(field) = value.optional("enabled") {
+        policy.enabled = field.flag()?;
+    }
+    if let Some(field) = value.optional("strict_preferred") {
+        policy.strict_preferred = field.flag()?;
+    }
+    if let Some(field) = value.optional("prefer_v4") {
+        let address: Ipv4Addr = field.parse()?;
+        if address.is_unspecified() {
+            return Err(field.invalid());
+        }
+        policy.prefer_v4 = Some(address);
+    }
+    if let Some(field) = value.optional("prefer_v6") {
+        let address: Ipv6Addr = field.parse()?;
+        if address.is_unspecified() {
+            return Err(field.invalid());
+        }
+        policy.prefer_v6 = Some(address);
+    }
+    Ok(Some(policy))
+}
+
+fn alias_config(value: Option<Field<'_>>) -> Result<String> {
+    let Some(field) = value else {
+        return Ok("bee".to_owned());
+    };
+    let alias = field.text()?;
+    if alias.is_empty()
+        || alias.len() > 128
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(field.invalid());
+    }
+    Ok(alias.to_owned())
+}
+
+enum BindDeclaration<'a> {
+    Address(SocketAddr),
+    Interface(&'a str, u16),
+}
+
+fn bind_declaration(text: &str) -> Option<BindDeclaration<'_>> {
+    if let Ok(address) = text.parse() {
+        return Some(BindDeclaration::Address(address));
+    }
+    let (name, port) = text.rsplit_once(':')?;
+    if name.is_empty()
+        || name.len() > 15
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    Some(BindDeclaration::Interface(name, port))
+}
+
+// Scope-global addresses include private IPv4 and IPv6 ULA, but not link-local.
+fn global_unicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && ip.octets()[0] != 0
+                && ip.octets()[0] < 224
+        }
+        IpAddr::V6(ip) => {
+            (ip.segments()[0] & 0xe000) == 0x2000 || (ip.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn interface_addresses() -> Result<Vec<(String, Vec<IpAddr>)>> {
+    let mut head = std::ptr::null_mut();
+    // SAFETY: getifaddrs initializes head on success; the returned list is released below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    struct Addresses(*mut libc::ifaddrs);
+    impl Drop for Addresses {
+        fn drop(&mut self) {
+            // SAFETY: this is the original successful getifaddrs result, freed once.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let list = Addresses(head);
+    let mut result: Vec<(String, Vec<IpAddr>)> = Vec::new();
+    let mut cursor = list.0;
+    while !cursor.is_null() {
+        // SAFETY: cursor follows the live getifaddrs linked list until null.
+        let entry = unsafe { &*cursor };
+        if !entry.ifa_addr.is_null() && !entry.ifa_name.is_null() {
+            // SAFETY: ifa_name is a NUL-terminated interface name owned by the list.
+            let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
+                .to_str()
+                .ok();
+            // SAFETY: ifa_addr points to a sockaddr with the indicated address family.
+            let ip = unsafe {
+                match (*entry.ifa_addr).sa_family as i32 {
+                    libc::AF_INET => Some(IpAddr::V4(Ipv4Addr::from(
+                        (*entry.ifa_addr.cast::<libc::sockaddr_in>())
+                            .sin_addr
+                            .s_addr
+                            .to_ne_bytes(),
+                    ))),
+                    libc::AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(
+                        (*entry.ifa_addr.cast::<libc::sockaddr_in6>())
+                            .sin6_addr
+                            .s6_addr,
+                    ))),
+                    _ => None,
+                }
+            };
+            if let (Some(name), Some(ip)) = (name, ip) {
+                if let Some((_, addresses)) =
+                    result.iter_mut().find(|(existing, _)| existing == name)
+                {
+                    addresses.push(ip);
+                } else {
+                    result.push((name.to_owned(), vec![ip]));
+                }
+            }
+        }
+        cursor = entry.ifa_next;
+    }
+    Ok(result)
+}
+
+fn expand_interface(name: &str, port: u16, table: &[(String, Vec<IpAddr>)]) -> Vec<SocketAddr> {
+    let mut addresses: Vec<_> = table
+        .iter()
+        .filter(|(interface, _)| interface == name)
+        .flat_map(|(_, addresses)| addresses.iter().copied())
+        .filter(|ip| global_unicast(*ip))
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+fn expand_binds<'a, 'b>(
+    fields: &'a [Field<'b>],
+    mut lookup: impl FnMut() -> Result<Vec<(String, Vec<IpAddr>)>>,
+) -> Result<(Vec<SocketAddr>, Vec<&'a Field<'b>>)> {
+    let mut binds = Vec::with_capacity(fields.len());
+    let mut origins = Vec::with_capacity(fields.len());
+    let mut literals = Vec::with_capacity(fields.len());
+    let mut interfaces = None;
+    for field in fields {
+        match bind_declaration(field.text()?).ok_or_else(|| field.invalid())? {
+            BindDeclaration::Address(address) => {
+                if literals.contains(&address) {
+                    return Err(field.error("BAD_BIND_ADDRESSES"));
+                }
+                literals.push(address);
+                if !binds.contains(&address) {
+                    binds.push(address);
+                    origins.push(field);
+                }
+            }
+            BindDeclaration::Interface(name, port) => {
+                if interfaces.is_none() {
+                    interfaces = Some(lookup()?);
+                }
+                let expanded =
+                    expand_interface(name, port, interfaces.as_deref().unwrap_or_default());
+                if expanded.is_empty() {
+                    return Err(field.error("BIND_INTERFACE_EMPTY"));
+                }
+                for address in expanded {
+                    if !binds.contains(&address) {
+                        binds.push(address);
+                        origins.push(field);
+                    }
+                }
+            }
+        }
+        if binds.len() > MAX_BIND_ADDRESSES {
+            return Err(field.error("TOO_MANY_BIND_ADDRESSES"));
+        }
+    }
+    Ok((binds, origins))
+}
+
 /// Same declaration syntax as network packet ACLs, but scoped to this process's config.
 pub(super) type LocalPacketAclSpec = PacketAclSpec;
 
@@ -677,6 +879,8 @@ pub(super) struct Config {
     pub source: (PathBuf, Vec<u8>),
     pub identity: Identity,
     pub enrollment: enrollment::Config,
+    pub alias: String,
+    pub auto_claim: Option<crate::management::AutoClaimPolicy>,
     pub binds: Vec<SocketAddr>,
     pub limits: crate::Limits,
     pub access: std::sync::Arc<dyn TransportPolicy>,
@@ -738,6 +942,8 @@ impl Config {
             "ticket_file",
             "roots",
             "state_dir",
+            "alias",
+            "auto_claim",
             "bind",
             "scope",
             "limits",
@@ -911,15 +1117,8 @@ impl Config {
                 Ok((signer, initialize))
             })
             .transpose()?;
-        let bind_fields = cfg.child("bind").array(1..=MAX_BIND_ADDRESSES)?;
-        let mut binds = Vec::with_capacity(bind_fields.len());
-        for field in &bind_fields {
-            let address = field.parse::<SocketAddr>()?;
-            if binds.contains(&address) {
-                return Err(field.error("BAD_BIND_ADDRESSES"));
-            }
-            binds.push(address);
-        }
+        let bind_fields = cfg.child("bind").array(1..=4)?;
+        let (binds, bind_origins) = expand_binds(&bind_fields, interface_addresses)?;
         // The legacy `scope` label never selects a transport or changes authentication.
         // `loopback` restricts bootstrap endpoints and binds made without a native permit.
         let loopback_only = match cfg.optional("scope") {
@@ -949,6 +1148,8 @@ impl Config {
             },
         };
         let (requested, signer_file) = management_config(cfg.optional("management"), initialize)?;
+        let auto_claim = auto_claim_config(cfg.optional("auto_claim"), requested.is_some())?;
+        let alias = alias_config(cfg.optional("alias"))?;
         if requested.is_some() && legacy_mode == Some(enrollment::LegacyMemberMode::Unmanaged) {
             return Err(Error::Invalid("MEMBER_MODE_CONFLICT"));
         }
@@ -989,7 +1190,7 @@ impl Config {
             return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
         }
         ticket.verify(network, &roots, initial)?;
-        for (field, address) in bind_fields.iter().zip(&binds) {
+        for (field, address) in bind_origins.iter().zip(&binds) {
             match &permit {
                 Some(permit) => {
                     permit
@@ -1065,6 +1266,8 @@ impl Config {
         let management = requested.or(stored);
         let dns = dns_config(cfg.optional("dns"), daemon, management.is_some())?;
         Ok(Self {
+            alias,
+            auto_claim,
             identity,
             enrollment: enrollment::Config {
                 ticket,
@@ -1109,6 +1312,160 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interfaces_expand_stably_and_reject_empty_or_missing() {
+        let table = vec![
+            ("v4".to_owned(), vec!["10.0.0.2".parse().unwrap()]),
+            (
+                "dual".to_owned(),
+                vec![
+                    "fd20:1::5".parse().unwrap(),
+                    "10.0.0.3".parse().unwrap(),
+                    "10.0.0.1".parse().unwrap(),
+                    "10.0.0.3".parse().unwrap(),
+                    "fe80::1".parse().unwrap(),
+                    "127.0.0.1".parse().unwrap(),
+                ],
+            ),
+            ("empty".to_owned(), vec!["::1".parse().unwrap()]),
+        ];
+        let expand = |values: Value| {
+            let root = Field {
+                value: &values,
+                path: "$.bind".into(),
+            };
+            let fields = root.array(1..=4)?;
+            expand_binds(&fields, || Ok(table.clone())).map(|(addresses, _)| addresses)
+        };
+        assert_eq!(
+            expand(serde_json::json!(["v4:42"])).unwrap(),
+            vec!["10.0.0.2:42".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            expand(serde_json::json!(["dual:42"])).unwrap(),
+            vec![
+                "10.0.0.1:42".parse::<SocketAddr>().unwrap(),
+                "10.0.0.3:42".parse::<SocketAddr>().unwrap(),
+                "[fd20:1::5]:42".parse::<SocketAddr>().unwrap()
+            ]
+        );
+        for name in ["empty:42", "missing:42"] {
+            assert!(
+                expand(serde_json::json!([name]))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("BIND_INTERFACE_EMPTY: $.bind[0]")
+            );
+        }
+        assert_eq!(
+            expand(serde_json::json!(["10.0.0.1:42", "dual:42"]))
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            expand(serde_json::json!(["dual:42", "10.0.0.1:42"]))
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            expand(serde_json::json!(["10.0.0.1:42", "10.0.0.1:42"]))
+                .unwrap_err()
+                .to_string()
+                .contains("BAD_BIND_ADDRESSES")
+        );
+        assert!(expand(serde_json::json!(["dual:0"])).is_err());
+        for invalid in [":42", "a:0", "a/b:42", "abcdefghijklmnop:42", "eth0:65536"] {
+            assert!(expand(serde_json::json!([invalid])).is_err(), "{invalid}");
+        }
+        let many: Vec<IpAddr> = (1..=9)
+            .map(|n| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)))
+            .collect();
+        let values = serde_json::json!(["multi:42"]);
+        let fields = Field {
+            value: &values,
+            path: "$.bind".into(),
+        }
+        .array(1..=4)
+        .unwrap();
+        let error = expand_binds(&fields, || Ok(vec![("multi".to_owned(), many.clone())]))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("TOO_MANY_BIND_ADDRESSES"));
+    }
+
+    #[test]
+    fn auto_claim_is_managed_and_field_validated() {
+        let parse = |value: &Value, managed| {
+            auto_claim_config(
+                Some(Field {
+                    value,
+                    path: "$.auto_claim".into(),
+                }),
+                managed,
+            )
+        };
+        assert_eq!(
+            parse(&serde_json::json!({}), true).unwrap(),
+            Some(crate::management::AutoClaimPolicy::default())
+        );
+        let policy = parse(&serde_json::json!({"enabled":false,"strict_preferred":true,"prefer_v4":"10.20.0.5","prefer_v6":"fd20:1::5"}), true).unwrap().unwrap();
+        assert!(!policy.enabled && policy.strict_preferred);
+        assert_eq!(policy.prefer_v4, Some("10.20.0.5".parse().unwrap()));
+        assert_eq!(policy.prefer_v6, Some("fd20:1::5".parse().unwrap()));
+        assert!(
+            parse(&serde_json::json!({}), false)
+                .unwrap_err()
+                .to_string()
+                .contains("AUTO_CLAIM_REQUIRES_MANAGEMENT")
+        );
+        for (value, field) in [
+            (serde_json::json!({"prefer_v4":"::1"}), "prefer_v4"),
+            (serde_json::json!({"prefer_v4":"0.0.0.0"}), "prefer_v4"),
+            (serde_json::json!({"prefer_v6":"::"}), "prefer_v6"),
+            (serde_json::json!({"prefer_v6":"10.0.0.1"}), "prefer_v6"),
+            (serde_json::json!({"unknown":true}), "unknown"),
+        ] {
+            assert!(
+                parse(&value, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&format!("$.auto_claim.{field}"))
+            );
+        }
+    }
+
+    #[test]
+    fn member_alias_has_a_bounded_ascii_name_and_default() {
+        assert_eq!(alias_config(None).unwrap(), "bee");
+        for name in ["home", "A_1-x.y"] {
+            let value = serde_json::json!(name);
+            assert_eq!(
+                alias_config(Some(Field {
+                    value: &value,
+                    path: "$.alias".into()
+                }))
+                .unwrap(),
+                name
+            );
+        }
+        for name in [
+            "".to_owned(),
+            "é".to_owned(),
+            "a b".to_owned(),
+            "x".repeat(129),
+        ] {
+            let value = serde_json::json!(name);
+            let error = alias_config(Some(Field {
+                value: &value,
+                path: "$.alias".into(),
+            }))
+            .unwrap_err();
+            assert!(error.to_string().contains("$.alias"));
+        }
+    }
 
     #[test]
     fn local_admin_socket_has_the_same_path_constraints_as_control_socket() {

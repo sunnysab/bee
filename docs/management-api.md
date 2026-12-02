@@ -37,6 +37,25 @@
 
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 
+### 能力授权与地址池
+
+`bee admin governance grant-capability` 和 `revoke-capability` 使用现有 `management.prepare_op` / `management.submit_op`：前者编码 `grant_capability`，后者以 `--capability` 指定原授权的 OpId。两者沿用 `--signer`、`--admin-key`、`--socket`、委派签名的 `--proof OP_ID`、生成的幂等 key、`--wait [--timeout MS]` 和 `--json`。返回的 `op_id` 与 `committed` / `state` 表示提案状态；等待提交不代表地址已经物化。撤销只允许治理根或满足范围、祖先约束的委派签名者。
+
+`--subject` 是 32 字节 principal ID，即 BLAKE3(`mesh-principal-v1\0` || Ed25519 公钥)，不是 NodeID，也不是公钥。`--mask` 是权限位的十进制组合，详见 `grant-capability --help`；例如 `ALLOCATE_ADDRESSES` 是 4。范围必须在 `--scope-network` 和 `--scope-resource`（16 字节资源 ID）中选一个。`--not-before` 和 `--expires` 是 Unix 秒，默认分别为当前时间和 `never`；委派授权不得超出 proof 的权限、范围和期限。
+
+例如，在受管网络的管理 socket 所在主机，准备好治理根身份文件、目标成员公钥派生的 principal ID 和非零 16 字节池 ID；管理员身份必须与节点配置的管理公钥匹配。以下变量替换成实际值：
+
+```bash
+ADMIN=/secure/root.identity
+PRINCIPAL=member-principal-id-hex
+POOL=pool-id-hex
+bee admin ipam set-pool --admin-key "$ADMIN" --signer "$ADMIN" --pool "$POOL" --cidr 10.88.0.0/24 --kind member --lease-secs 3600 --wait
+bee admin governance grant-capability --admin-key "$ADMIN" --signer "$ADMIN" --subject "$PRINCIPAL" --mask 4 --scope-network --wait
+bee admin ipam addresses --admin-key "$ADMIN" --json
+```
+
+地址自动分配还要求目标是具备 data 权限的有效治理成员，以及运行节点具备相应条件；列表只反映本机地址视图。若管理 socket 使用其他路径，所有命令加 `--socket PATH`。需要撤销时，以授权结果的 `op_id` 执行 `bee admin governance revoke-capability --admin-key "$ADMIN" --signer "$ADMIN" --capability "$GRANT_OP_ID" --wait`。
+
 ### 观测
 
 `observability.nodes`（`bee admin observability nodes [--limit N] [--cursor TOKEN]`）需全网 `DELEGATE_ADMIN`，只读一页，不发送 key。`items` 按 NodeID 排序，包括本机 `source:"local"` 与当前活跃的远端治理成员 `source:"local_governance"`。本机行报告 `node_id,network,epoch,head_seq,head_id,digest,ready,business_materialized`；远端只给 NodeID、网络和该 `member` 声明，epoch、head、digest、ready 与业务物化字段均为 `null`。不探测远端，也不报告远端健康。

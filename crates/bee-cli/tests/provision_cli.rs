@@ -723,7 +723,17 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
     ] {
         let output = argv(&profile_arguments(&options(binds), &path));
         assert_eq!(output.status.code(), Some(1));
-        assert_eq!(stderr(&output), format!("PROVISION_FAILED: {error}"));
+        let message = stderr(&output);
+        assert!(
+            message.ends_with(&format!("PROVISION_FAILED: {error}")),
+            "{message}"
+        );
+        if error == "NETWORK_PROFILE_INVALID" {
+            assert!(
+                message.contains(&format!("{:?}", binds.last().unwrap())),
+                "{message}"
+            );
+        }
         assert!(!path.exists());
     }
 }
@@ -892,7 +902,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         json!(seed.join("state").to_string_lossy())
     );
     assert_eq!(member["initialize"], true);
-    assert_eq!(member.as_object().unwrap().len(), 8);
+    assert_eq!(member["alias"], "bee");
 }
 
 /// 公网单播地址与 loopback / 私网地址走同一条路径：`network profile` 只拒绝通配、组播、广播
@@ -1076,11 +1086,12 @@ fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
         );
         let output = argv(&profile_arguments(&options, &profile));
         assert_eq!(output.status.code(), Some(1), "{bind}");
-        assert_eq!(
-            stderr(&output),
-            "PROVISION_FAILED: NETWORK_PROFILE_INVALID",
-            "{bind}"
+        let message = stderr(&output);
+        assert!(
+            message.ends_with("PROVISION_FAILED: NETWORK_PROFILE_INVALID"),
+            "{bind}: {message}"
         );
+        assert!(message.contains(&format!("{bind:?}")), "{bind}: {message}");
         assert!(!profile.exists(), "{bind}");
     }
     // 钉住了 bootstrap 就必须给它的地址：缺 `--endpoint` 只报参数错误。

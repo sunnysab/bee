@@ -56,6 +56,7 @@ impl<'a> Args<'a> {
             match word {
                 "--json"
                 | "--wait"
+                | "--scope-network"
                 | "--relay"
                 | "--data"
                 | "--durable"
@@ -308,6 +309,9 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             json!({"view":view,"summary":plan.summary,"actions":plan.actions.into_iter().map(ActionDto::from).collect::<Vec<_>>()})
         }
         ["network", "apply", file] => return governance::write_network(client, &mut args, file),
+        ["governance", "grant-capability" | "revoke-capability"] => {
+            return governance::mutate(client, &mut args, &words);
+        }
         ["member", "add" | "remove"]
         | ["acl", "put" | "remove" | "put-packet" | "remove-packet"]
         | ["ipam", "set-pool" | "reserve" | "release"]

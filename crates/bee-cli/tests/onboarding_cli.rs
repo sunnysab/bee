@@ -277,7 +277,7 @@ fn join_writes_one_protected_member_configuration() {
         assert!(text.contains(comment), "missing {comment}");
     }
     let config: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
-    assert_eq!(config.as_object().unwrap().len(), 8);
+    assert_eq!(config["alias"], "lab-home");
     assert_eq!(config["initialize"], json!(true));
     assert_eq!(config["control_socket"], json!("/run/bee/member.sock"));
     // 成员配置不再携带 `scope`：地址合法性由传输策略判断，不由部署范围标签判断。
@@ -539,7 +539,7 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
     }
     let config: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
     let dht = &config["connectivity"]["dht"];
-    assert_eq!(config.as_object().unwrap().len(), 9);
+    assert_eq!(config["alias"], "lab-home");
     assert_eq!(dht["announce"], json!(false));
     // 已退役的 `allow_unverified_announce` 不再写出：公告路径自己比对 DHT 已确认的 WAN。
     assert!(dht.get("allow_unverified_announce").is_none(), "{dht:?}");
@@ -610,7 +610,7 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
         // 公告开关只碰这一个字段：其它接线原样不变。
         assert_eq!(config["bind"], json!([BIND]), "{flag}/{profile_announce}");
         assert!(config.get("scope").is_none());
-        assert_eq!(config.as_object().unwrap().len(), 9);
+        assert_eq!(config["alias"], "lab-home");
     }
 }
 
@@ -651,7 +651,7 @@ fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configurati
         bee_node::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
             .unwrap();
     assert!(config.get("connectivity").is_none());
-    assert_eq!(config.as_object().unwrap().len(), 8);
+    assert_eq!(config["alias"], "lab-home");
 }
 
 #[test]
