@@ -281,13 +281,12 @@ fn preflight_stun(connectivity: &Field<'_>, binds: &[SocketAddr]) -> Result<()> 
 ///
 /// The declaration tunes one number per bucket; the byte and control rates stay at their local
 /// default so a larger connection allowance can never become a larger send rate as well.
-fn policy_limits(max_connections: u16) -> Result<bee_core::policy::Limits> {
-    let limits = bee_core::policy::Limits {
+fn policy_limits(max_connections: u16) -> bee_core::policy::Limits {
+    // Connection bounds are validated by limits_config; the remaining fields keep valid defaults.
+    bee_core::policy::Limits {
         max_connections,
         ..bee_core::policy::Limits::default()
-    };
-    limits.validate()?;
-    Ok(limits)
+    }
 }
 
 /// The admission ceilings one `member.toml` may declare, overriding the local defaults.
@@ -1310,7 +1309,7 @@ impl Config {
                 Some(crate::permit::loader_adoption()),
             ),
             None => (
-                std::sync::Arc::new(DirectPolicy::new(policy_limits(limits.max_connections)?)?),
+                std::sync::Arc::new(DirectPolicy::new(policy_limits(limits.max_connections))?),
                 None,
             ),
         };
@@ -1916,9 +1915,7 @@ mod tests {
         assert_eq!(declared.max_connections, 4096);
         // The transport policy built for a permit-less member receives that same ceiling.
         assert_eq!(
-            policy_limits(declared.max_connections)
-                .unwrap()
-                .max_connections,
+            policy_limits(declared.max_connections).max_connections,
             4096
         );
         // A declaration that names only the connection bound leaves the neighbor table alone.

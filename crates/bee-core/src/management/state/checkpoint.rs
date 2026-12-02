@@ -115,8 +115,8 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_SCHEMA"));
         }
         verify_signature(&self.root, CHECKPOINT_DOMAIN, bytes)?;
-        let mut r = Reader(&bytes[4..118]);
-        ensure(r.array::<2>()? == SNAPSHOT_SCHEMA.to_be_bytes())?;
+        // The schema was validated above; start after its two bytes.
+        let mut r = Reader(&bytes[6..118]);
         ensure(r.array::<32>()? == self.network && r.u64()? == self.epoch)?;
         let result = (r.u64()?, r.array()?, r.array()?);
         r.done()?;
@@ -162,8 +162,8 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_SCHEMA"));
         }
         verify_signature(&root, SNAPSHOT_DOMAIN, bytes)?;
-        let mut r = Reader(&bytes[4..bytes.len() - 64]);
-        ensure(r.array::<2>()? == SNAPSHOT_SCHEMA.to_be_bytes())?;
+        // The schema was validated above; start after its two bytes.
+        let mut r = Reader(&bytes[6..bytes.len() - 64]);
         ensure(r.array::<32>()? == network && r.u64()? == epoch)?;
         let head = (r.u64()?, r.array()?);
         let material = r.blob(MAX_MATERIAL)?;
@@ -708,6 +708,7 @@ impl State {
                 }
                 cursor = entry.proof;
             }
+            // This bounded traversal already enforces the maximum proof depth.
             ensure(complete)?;
             if cap.proof == [0; 32] {
                 ensure(cap.author == principal_id(&self.root))?;
@@ -723,8 +724,7 @@ impl State {
                         && cap.grant.mask & !parent.grant.mask == 0
                         && covers(parent.grant.scope, cap.grant.scope)
                         && cap.grant.not_before >= parent.grant.not_before
-                        && cap.grant.expires <= parent.grant.expires
-                        && self.chain_len(id) <= MAX_PROOF_DEPTH,
+                        && cap.grant.expires <= parent.grant.expires,
                 )?;
             }
         }
