@@ -13,9 +13,9 @@ install=bee.install
 source=('bee.sysusers' 'bee.service' 'bee-host.socket'
         'bee-host@.service' 'LICENSE')
 sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
-source_x86_64=("$url/releases/download/v$pkgver/bee")
+source_x86_64=('bee')
 sha256sums_x86_64=('6fccea771c7c964f1df009a1af50ecfce219b912cb54a1785ef82b7db11961ee')
-source_aarch64=("$url/releases/download/v$pkgver/bee-aarch64")
+source_aarch64=('bee-aarch64')
 sha256sums_aarch64=('57417d1c2bfd5972484fb11992f278ba3ac1f2af9fb5a023262fd8f990d39eaf')
 
 package() {

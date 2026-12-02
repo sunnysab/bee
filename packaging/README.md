@@ -1,59 +1,60 @@
 # 原生软件包
 
-这两套配方使用 GitHub Release 的 v0.1.0 预编译二进制，不编译 Rust：x86_64（Debian 称为 amd64）使用 `bee`，动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）使用 `bee-aarch64`，以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 和可执行的 `/usr/bin/ip`。Debian 将 `iproute2` 列为推荐依赖，但实际运行时必须安装。更多网络与主机要求见[部署指南](../docs/deployment.md)。
+这两套配方使用 v0.1.0 预编译二进制，不编译 Rust：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 和可执行的 `/usr/bin/ip`。Debian 将 `iproute2` 列为推荐依赖，但实际运行时必须安装。更多网络与主机要求见[部署指南](../docs/deployment.md)。
 
 这两个包均不启用、不启动服务，也不在升级时主动重启已经运行的服务。安装钩子运行 `systemd-sysusers` 创建 `bee` 系统账户并执行 `systemctl daemon-reload`；需要运行中的 systemd。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
+## 下载发布包
+
+发布资产位于私有仓库 `sunnysab/bee`，需要有仓库访问权限的 GitHub 凭据：先执行 `gh auth login`，或设置 `GH_TOKEN` 环境变量。下载可用的软件包：
+
+```sh
+gh release download v0.1.0 -R sunnysab/bee -p '*.deb' -p '*.pkg.tar.zst'
+```
+
+v0.1.0 只提供软件包，不再提供裸二进制资产；重打包时从对应架构的软件包中提取并校验二进制。arm64 Debian 包由 musl 静态二进制和 Debian 软件包文件手工组装，尚未在 arm64 上安装验证。
+
 ## Arch Linux
 
-前置：x86_64 或 aarch64 Arch Linux，已安装 `base-devel`、`systemd`、`iproute2` 和 GitHub CLI（`gh`）；x86_64 还需要 glibc 2.39 以上。发布资产位于私有仓库 `sunnysab/bee`，下载需要有仓库访问权限的 GitHub 凭据：先执行 `gh auth login`，或设置 `GH_TOKEN` 环境变量。匿名下载会得到 404；若由 `makepkg` 调用 `curl` 下载，必须确保下载请求能带上有效凭据，`gh` 的登录状态不会自动传给 `curl`。推荐使用下面的 `gh` 命令预先下载。PKGBUILD 使用本目录中的 systemd 单元和 GPL 第 3 版许可证副本，避免 source 路径跨出构建目录。修改 `packaging/systemd/` 中的单元或仓库根目录的 `LICENSE` 后，须同步副本：
+前置：x86_64 或 aarch64 Arch Linux，已安装 `base-devel`、`systemd` 和 `iproute2`；x86_64 还需要 glibc 2.39 以上。PKGBUILD 使用本目录中的 systemd 单元和 GPL 第 3 版许可证副本，避免 source 路径跨出构建目录。修改 `packaging/systemd/` 中的单元或仓库根目录的 `LICENSE` 后，须同步副本：
 
 ```sh
 install -m644 packaging/systemd/bee.service packaging/systemd/bee-host.socket \
   packaging/systemd/bee-host@.service LICENSE packaging/arch/
 ```
 
-在普通用户下从 `packaging/arch` 运行 `makepkg`。PKGBUILD 使用固定的 SHA-256 校验预编译二进制，本地单元、sysusers 声明和许可证不校验散列。推荐在仓库根目录执行以下命令，使用 `gh` 的认证获取发布资产，再构建：
+在普通用户下从 `packaging/arch` 运行 `makepkg`。PKGBUILD 只使用本地输入并校验预编译二进制的固定 SHA-256，不依赖裸二进制发布资产；本地单元、sysusers 声明和许可证不校验散列。例如先下载对应的 Arch 包，在仓库根目录提取二进制：
 
 ```sh
+case "$(uname -m)" in
+  x86_64) arch=x86_64; binary=bee ;;
+  aarch64) arch=aarch64; binary=bee-aarch64 ;;
+  *) echo '不支持的架构' >&2; exit 1 ;;
+esac
+bsdtar -xOf "bee-0.1.0-1-$arch.pkg.tar.zst" usr/local/libexec/bee/bee > "packaging/arch/$binary"
 cd packaging/arch
-# x86_64 使用 bee；aarch64 改为 bee-aarch64。
-gh release download v0.1.0 -R sunnysab/bee -p bee -D .
 makepkg
 ```
 
-如果网络下载失败，可先按上述方式将对应资产下载到 `packaging/arch/`，保持资产原名 `bee` 或 `bee-aarch64`；`makepkg` 会直接使用同名本地源文件并校验 SHA-256，不再发起该资产的网络下载。x86_64 的此用法已验证可构建成功。
-
-本机已使用以下命令成功构建并检查 x86_64 包内容，其中 `--nodeps` 跳过依赖检查，不替代正常构建时的依赖准备：
-
-```sh
-install -m755 target/release/bee packaging/arch/bee
-cd packaging/arch
-makepkg -f --nodeps --noconfirm
-```
-
-本机使用的 `target/release/bee` 与 x86_64 发布资产的 SHA-256 相同；makepkg 校验通过，包内容与包内二进制的 SHA-256 均已核对。aarch64 二进制已在真实 aarch64 主机上验证 `--version`、`--help` 和 `member show --help`，Arch aarch64 包尚未实际构建。这些检查不涵盖安装后服务运行。确认生成的包与来源后，用系统包管理器手动安装；安装行为不会自动启动 Bee。
+`makepkg --nodeps` 可在已确认依赖的构建环境中跳过依赖检查，但不替代目标系统的依赖准备。包只重用预编译二进制，不能从 Rust 源码独立重建它；确认来源后用系统包管理器手动安装，安装行为不会自动启动 Bee。
 
 ## Debian / Ubuntu
 
-前置：amd64 或 arm64，`dpkg-dev`、`debhelper`（提供 debhelper compat 13）、`make`、GitHub CLI（`gh`）、`sha256sum`；目标机需 systemd，amd64 还需 glibc 2.39 以上。发布资产位于私有仓库 `sunnysab/bee`，下载需要有仓库访问权限的 GitHub 凭据：先执行 `gh auth login`，或设置 `GH_TOKEN` 环境变量。匿名下载会得到 404；若改用 `curl`，须显式在下载请求中带上有效凭据，`gh` 的登录状态不会自动传给 `curl`。使用完整、匹配发布版本的仓库，在仓库根目录运行；不要覆盖已有下载文件、`bee-prebuilt-amd64`、`bee-prebuilt-arm64` 或根目录 `debian/`。
-
-根据目标架构下载并校验对应资产；规则按 `DEB_HOST_ARCH` 选择 `bee-prebuilt-amd64` 或 `bee-prebuilt-arm64`：
+前置：amd64 或 arm64，`dpkg-dev`、`debhelper`（提供 debhelper compat 13）和 `make`；目标机需 systemd，amd64 还需 glibc 2.39 以上。使用完整、匹配发布版本的仓库，在仓库根目录运行；不要覆盖已有的 `bee-prebuilt-amd64`、`bee-prebuilt-arm64` 或根目录 `debian/`。如需重打包，从已下载的对应 `.deb` 提取并校验二进制；规则按 `DEB_HOST_ARCH` 选择 `bee-prebuilt-amd64` 或 `bee-prebuilt-arm64`：
 
 ```sh
 case "$(dpkg-architecture -qDEB_HOST_ARCH)" in
-  amd64) asset=bee; hash=6fccea771c7c964f1df009a1af50ecfce219b912cb54a1785ef82b7db11961ee; arch=amd64 ;;
-  arm64) asset=bee-aarch64; hash=57417d1c2bfd5972484fb11992f278ba3ac1f2af9fb5a023262fd8f990d39eaf; arch=arm64 ;;
+  amd64) hash=6fccea771c7c964f1df009a1af50ecfce219b912cb54a1785ef82b7db11961ee; arch=amd64 ;;
+  arm64) hash=57417d1c2bfd5972484fb11992f278ba3ac1f2af9fb5a023262fd8f990d39eaf; arch=arm64 ;;
   *) echo '不支持的架构' >&2; exit 1 ;;
 esac
-gh release download v0.1.0 -R sunnysab/bee -p "$asset" -D .
-printf '%s  %s\n' "$hash" "$asset" | sha256sum -c - || exit 1
-mv "$asset" "bee-prebuilt-$arch"
+dpkg-deb --fsys-tarfile "bee_0.1.0_$arch.deb" | tar -xO ./usr/lib/bee/bee > "bee-prebuilt-$arch"
+printf '%s  %s\n' "$hash" "bee-prebuilt-$arch" | sha256sum -c - || exit 1
 cp -a packaging/debian debian
 dpkg-buildpackage -b -us -uc
 ```
 
-生成的 `.deb` 在仓库的父目录，确认后用系统包管理器手动安装。此配方只面向二进制包构建，发布二进制与匹配版本的仓库单元必须由构建者提供，不生成可独立重建的 Debian 源码包。已在 Debian 13 amd64 上实际构建，并核对包元数据、文件清单、服务单元路径和包内二进制的 SHA-256；arm64 二进制已在真实主机冒烟，但 Debian arm64 包尚未实际构建。未安装软件包，也未验证安装后服务运行。
+生成的 `.deb` 在仓库的父目录。此配方只面向二进制包构建，预编译二进制与匹配版本的仓库单元必须由构建者提供，不生成可独立重建的 Debian 源码包。确认后用系统包管理器手动安装；这些检查不涵盖安装后服务运行。
 
 Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/usr/bin/bee`；两个服务单元的可执行路径也在构建时改为 `/usr/lib/bee/bee`。Arch 包与脚本使用 `/usr/local/libexec/bee/bee` 和 `/usr/local/bin/bee`。三个 systemd 单元均位于 `/usr/lib/systemd/system`，配置与状态路径不变。不要把软件包与 `scripts/install-bee.sh` 当作可互换的覆盖升级方式：脚本只识别自己的 `/usr/local` 布局和受保护路径。
 
