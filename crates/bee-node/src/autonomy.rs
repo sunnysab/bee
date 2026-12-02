@@ -2166,6 +2166,25 @@ pub(crate) mod tests {
             }
             Self { nodes, root, dir }
         }
+        pub(crate) fn ipv4(source: usize, target: usize, payload: &[u8]) -> Vec<u8> {
+            // These are the per-member static reservations signed by management_state.
+            let mut packet = crate::experiment::ipv4(payload);
+            packet[15] = u8::try_from(source + 1).unwrap();
+            packet[19] = u8::try_from(target + 1).unwrap();
+            packet[10..12].fill(0);
+            let mut sum: u32 = packet[..20]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|word| u32::from(u16::from_be_bytes(*word)))
+                .sum();
+            while sum > u32::from(u16::MAX) {
+                sum = (sum & u32::from(u16::MAX)) + (sum >> 16);
+            }
+            packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+            packet
+        }
+
         pub(crate) fn pump(&mut self, start: u64, end: u64) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             for now in (start..=end).step_by(25) {
@@ -3547,10 +3566,30 @@ pub(crate) mod tests {
 
     #[test]
     fn colliding_private_tuple_is_not_identity_and_never_becomes_a_local_dial_target() {
-        let mut lab = Lab::new(2);
+        let stranger = Identity::generate().unwrap();
+        let mut lab = Lab::with_prepared_management(
+            2,
+            true,
+            Limits::default(),
+            |root, identities, dir| {
+                let state = Lab::management_state(
+                    root,
+                    identities,
+                    true,
+                    [bee_core::management::Action::AddMember(
+                        bee_core::management::AddMember {
+                            node: stranger.id(),
+                            expires: bee_core::management::PERMANENT,
+                            relay: true,
+                            data: true,
+                        },
+                    )],
+                );
+                Lab::management_configs(root, identities, dir, &state)
+            },
+        );
         lab.pump(0, 1000);
         let ingress = lab.nodes[1].id();
-        let stranger = Identity::generate().unwrap();
         let ticket = grant(&lab.root, stranger.public(), 1, false);
         let own = lab.nodes[0].addresses().unwrap()[0];
         let record = Record::sign(

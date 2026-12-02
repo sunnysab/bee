@@ -571,7 +571,8 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
                 NET, &[9; 32], &[10; 16]
             )))
         );
-        let bench = json!({"target":"127.0.0.1","channel":"udp4"});
+        // A managed target must pass the business ACL; benchmarking is not a bypass.
+        let bench = json!({"target":Hex(peer),"channel":"udp4"});
         check_error(
             &root(
                 &mut lab,
@@ -581,13 +582,13 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
                 Some(KEY),
             )
             .await,
-            "UNSUPPORTED",
+            "PERMISSION_DENIED",
         );
         drop(rpc);
         let mut rpc = dispatcher(&lab, 0, "");
         check_error(
             &root(&mut lab, &mut rpc, "node.bench_start", bench, Some(KEY)).await,
-            "UNSUPPORTED",
+            "PERMISSION_DENIED",
         );
         check_error(
             &root(
@@ -698,10 +699,14 @@ fn seed_selection_only_narrows_preflighted_protected_pins_and_reports_activation
 
 #[test]
 fn guest_bundle_is_read_only_and_reuses_the_exact_signed_proof_closure() {
-    let (mut lab, guest, grant, _) = crate::service::tests::guest_carrier_fixture();
+    let (mut lab, guest, grant, _) = crate::service::tests::guest_carrier_fixture_unallocated();
     crate::runtime::handle().block_on(async {
         let mut rpc = dispatcher(&lab, 1, "");
         let stored = lab.nodes[1].service_record_count().unwrap();
+        assert!(lab.nodes[1]
+            .published_guest_address_pair(grant, 0, WALL)
+            .unwrap()
+            .is_none());
         let params = json!({"grant":Hex(grant),"index":0});
         let result = call(
             &mut rpc,
@@ -729,6 +734,12 @@ fn guest_bundle_is_read_only_and_reuses_the_exact_signed_proof_closure() {
         assert!(proof.context(WALL, NOW).is_ok());
         assert_eq!(lab.nodes[1].service_record_count().unwrap(), stored);
     });
+    // A read must not queue address allocation that appears only on later ticks.
+    lab.pump(NOW, NOW + 2500);
+    assert!(lab.nodes[1]
+        .published_guest_address_pair(grant, 0, WALL + 3)
+        .unwrap()
+        .is_none());
 }
 
 #[test]

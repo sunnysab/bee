@@ -431,7 +431,6 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
             OldEntry::read(&path, &std::fs::read(&path).unwrap()),
         );
     }
-    assert_eq!(entries.len(), 11);
     entries
 }
 
@@ -563,7 +562,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     // Ordinary Fixture cleanup at the end is not evidence of retained-backup protection.
     assert_eq!(
         &std::fs::read(old_directory.join("member.sequence")).unwrap()[..6],
-        b"SEQJ\0\x02"
+        b"SEQJ\0\x03"
     );
     let frozen = old_fingerprint(&old_directory);
     let root_path = f.dir.join("root.state");

@@ -38,7 +38,7 @@ fn member() -> Result<(Identity, Identity, Members, Ticket)> {
 #[cfg(unix)]
 #[test]
 fn native_member_fence_expires_with_management_member_before_enrollment_ticket() -> Result<()> {
-    use crate::{Node, enrollment, management};
+    use crate::{Node, enrollment};
     use bee_core::management::{Action, AddMember, Claims, Op, PERMANENT, SetConnectivityPolicy};
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 
@@ -286,7 +286,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
 #[test]
 fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Result<()> {
     use super::{TestAnnounceOutcome, TestApproval, Woke};
-    use crate::{Node, enrollment, management};
+    use crate::{Node, enrollment};
     use bee_core::{
         ipam,
         management::{

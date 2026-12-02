@@ -1520,10 +1520,7 @@ mod tests {
     use crate::telemetry::Counter;
     const WALL: u64 = 1000;
     fn packet() -> Vec<u8> {
-        let mut p = vec![0; 24];
-        p[0] = 0x45;
-        p[2..4].copy_from_slice(&24u16.to_be_bytes());
-        p
+        Lab::ipv4(0, 1, &[0; 4])
     }
     fn flow() -> FlowKey {
         FlowKey {
@@ -1917,7 +1914,9 @@ mod tests {
 
         let socket = node.path_transport(old, true, 6001).unwrap().socket;
         limit_ipv6(&node.sockets[socket], 1280);
-        let packet = large_packet();
+        let mut packet = large_packet();
+        packet[8..24].copy_from_slice(&"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        packet[24..40].copy_from_slice(&"fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
         assert!(
             matches!(node.send_mesh(peer, flow(), &packet, 8, 6001), Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EMSGSIZE))
         );
@@ -2240,8 +2239,9 @@ mod tests {
             0,
             "relay has no E2E business keys"
         );
+        let packet = Lab::ipv4(1, 2, &[0; 4]);
         let selected = lab.nodes[1]
-            .send_mesh(b, flow(), &packet(), 8, 10_000)
+            .send_mesh(b, flow(), &packet, 8, 10_000)
             .unwrap();
         assert_eq!(
             selected.next_hop, b,
@@ -2249,14 +2249,14 @@ mod tests {
         );
         lab.pump(10_025, 10_200);
         let got = lab.nodes[2].receive_ip().unwrap();
-        assert_eq!(got.packet, packet());
+        assert_eq!(got.packet, packet);
         let epoch = got.epoch;
         let source_epoch = lab.nodes[1].session_epoch(b).unwrap();
         assert_eq!(epoch, source_epoch);
         // A local direct-link loss must not revoke the target identity or the relayed standby.
         lab.nodes[1].mark_down(b, WALL + 10, 10_200);
         let standby = lab.nodes[1]
-            .send_mesh(b, flow(), &packet(), 8, 10_200)
+            .send_mesh(b, flow(), &packet, 8, 10_200)
             .unwrap();
         assert_eq!(standby.next_hop, r);
         lab.pump(10_225, 10_400);
@@ -2291,8 +2291,9 @@ mod tests {
         lab.pump(0, 10_000);
         // The relayed standby completed too, but only the single-hop path is a direct success.
         assert_eq!(counter(&lab.nodes[1], Counter::DirectSuccess, 10_000), 1);
+        let packet = Lab::ipv4(1, 2, &[0; 4]);
         let selected = lab.nodes[1]
-            .send_mesh(b, flow(), &packet(), 8, 10_000)
+            .send_mesh(b, flow(), &packet, 8, 10_000)
             .unwrap();
         assert_eq!(selected.next_hop, b);
         assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_000), 0);
@@ -2300,14 +2301,14 @@ mod tests {
         lab.pump(10_025, 10_200);
         lab.nodes[1].mark_down(b, WALL + 10, 10_200);
         let standby = lab.nodes[1]
-            .send_mesh(b, flow(), &packet(), 8, 10_200)
+            .send_mesh(b, flow(), &packet, 8, 10_200)
             .unwrap();
         assert_eq!(standby.next_hop, r);
         assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_200), 1);
         assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_200), 1);
         lab.pump(10_225, 10_400);
         let again = lab.nodes[1]
-            .send_mesh(b, flow(), &packet(), 8, 10_400)
+            .send_mesh(b, flow(), &packet, 8, 10_400)
             .unwrap();
         assert_eq!(again.next_hop, r);
         // Staying on the relayed path is not a second switch and not a second fallback.

@@ -131,7 +131,10 @@ fn pump_until(
     }
     panic!(
         "timed out at {end}ms waiting for {waiting_for}; service resources: {:?}",
-        lab.nodes.iter().map(Node::service_resources).collect::<Vec<_>>()
+        lab.nodes
+            .iter()
+            .map(Node::service_resources)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -274,10 +277,7 @@ fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
     crate::runtime::handle()
         .block_on(node.flush_service())
         .unwrap();
-    assert_eq!(
-        member_policy(node, wall, 2200).unwrap(),
-        Decision::Expired
-    );
+    assert_eq!(member_policy(node, wall, 2200).unwrap(), Decision::Expired);
     assert!(node.service_plane.as_ref().unwrap().store.rows().unwrap()[0].expired);
 }
 
@@ -806,10 +806,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
         .claims
         .sequence;
     assert!(sequence >= original_lease_end);
-    assert_eq!(
-        member_policy(node, WALL, 0).unwrap(),
-        Decision::Denied
-    );
+    assert_eq!(member_policy(node, WALL, 0).unwrap(), Decision::Denied);
     assert!(node.service_resources().unwrap().healthy);
     crate::runtime::handle()
         .block_on(node.shutdown_service())
@@ -1252,10 +1249,7 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
         .unwrap();
     lab.pump(2000, 3500);
     for n in &mut lab.nodes {
-        assert_eq!(
-            member_policy(n, WALL + 3, 3500).unwrap(),
-            Decision::Denied
-        );
+        assert_eq!(member_policy(n, WALL + 3, 3500).unwrap(), Decision::Denied);
         assert_eq!(n.policy_frontier(key(), WALL + 3, 3500).unwrap().len(), 2);
     }
     let old = lab.nodes[0]
@@ -2315,12 +2309,17 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
 }
 
 pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
-    guest_carrier_fixture_with_guest(Identity::generate().unwrap(), &[])
+    guest_carrier_fixture_with_guest(Identity::generate().unwrap(), &[], true)
+}
+
+pub(super) fn guest_carrier_fixture_unallocated() -> (Lab, Identity, [u8; 32], Key) {
+    guest_carrier_fixture_with_guest(Identity::generate().unwrap(), &[], false)
 }
 
 fn guest_carrier_fixture_with_guest(
     guest: Identity,
     extra_resources: &[[u8; 16]],
+    prepare_addresses: bool,
 ) -> (Lab, Identity, [u8; 32], Key) {
     use bee_core::management::{Action, PoolKind, SetIpPool};
     let lab = Lab::with_prepared_management(
@@ -2328,8 +2327,11 @@ fn guest_carrier_fixture_with_guest(
         false,
         crate::Limits::default(),
         |root, identities, dir| {
-            let resource =
-                bee_core::service::registry::service_id([7; 32], &identities[0].public(), &[0x91; 16]);
+            let resource = bee_core::service::registry::service_id(
+                [7; 32],
+                &identities[0].public(),
+                &[0x91; 16],
+            );
             let pools = [([0xa3; 16], "10.0.1.0", 24), ([0xa4; 16], "fd00:1::", 64)]
                 .into_iter()
                 .map(|(pool, address, prefix_len)| {
@@ -2352,10 +2354,14 @@ fn guest_carrier_fixture_with_guest(
             Lab::management_configs(root, identities, dir, &state)
         },
     );
-    guest_carrier_from_lab(lab, guest)
+    guest_carrier_from_lab(lab, guest, prepare_addresses)
 }
 
-fn guest_carrier_from_lab(mut lab: Lab, guest: Identity) -> (Lab, Identity, [u8; 32], Key) {
+fn guest_carrier_from_lab(
+    mut lab: Lab,
+    guest: Identity,
+    prepare_addresses: bool,
+) -> (Lab, Identity, [u8; 32], Key) {
     use bee_core::service::{
         grant::{Capability, Grant, guest_id},
         registry::{Definition, Delegate, Instance, service_id},
@@ -2471,17 +2477,21 @@ fn guest_carrier_from_lab(mut lab: Lab, guest: Identity) -> (Lab, Identity, [u8;
         .block_on(lab.nodes[0].publish_guest_grant(grant, WALL + 60, WALL + 1, 1100))
         .unwrap();
     lab.pump(1100, 1250);
-    let now = pump_until(
-        &mut lab,
-        1250,
-        3500,
-        "active guest address pair",
-        |lab, wall, now| {
-            lab.nodes[1]
-                .prepare_guest_addresses(id, 0, wall, now)
-                .unwrap()
-        },
-    );
+    let now = if prepare_addresses {
+        pump_until(
+            &mut lab,
+            1250,
+            3500,
+            "active guest address pair",
+            |lab, wall, now| {
+                lab.nodes[1]
+                    .prepare_guest_addresses(id, 0, wall, now)
+                    .unwrap()
+            },
+        )
+    } else {
+        1250
+    };
     lab.pump(now, 3500);
     (lab, guest, id, key)
 }
@@ -3091,7 +3101,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     let net = [7; 32];
     let local = [0x73; 16];
     let resource = guest_service_id(net, &guest_id(net, &guest.public()), &local);
-    let (mut lab, guest, old_grant, _) = guest_carrier_fixture_with_guest(guest, &[resource]);
+    let (mut lab, guest, old_grant, _) = guest_carrier_fixture_with_guest(guest, &[resource], true);
     let member = lab.nodes[1].id();
     let old = lab.nodes[0]
         .service_plane

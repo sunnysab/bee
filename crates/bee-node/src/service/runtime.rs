@@ -2493,6 +2493,10 @@ mod tests {
             "business_inode": 1,
             "initialize": true,
             "duration_seconds": 1,
+            "management": {
+                "state_file": state.join("management.state"),
+                "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16]),
+            },
         });
         write_protected(
             &dir.0.join("member.toml"),
@@ -2765,6 +2769,10 @@ mod tests {
             "business_inode": 1,
             "initialize": true,
             "control_socket": control_socket,
+            "management": {
+                "state_file": state.join("management.state"),
+                "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16]),
+            },
         });
         #[cfg(feature = "connectivity-dht")]
         let config = {
@@ -2776,8 +2784,12 @@ mod tests {
             config
         };
         for (key, value, field) in [
-            // A legacy label outside the known set is still refused with its own location.
-            ("scope", json!("private invalid scope"), "BAD_MEMBER_SCOPE"),
+            // Removed legacy keys are rejected rather than selecting an unmanaged mode.
+            (
+                "scope",
+                json!("private invalid scope"),
+                "UNKNOWN_MEMBER_CONFIG_FIELD: $.scope",
+            ),
             (
                 // One more than the largest declared bind set, so the count rule is the refusal.
                 "bind",

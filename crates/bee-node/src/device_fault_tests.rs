@@ -167,17 +167,15 @@ fn pending_refresh(node: &mut Node, path: PathId, wall: u64, now: u64) {
     assert!(!node.pending.is_empty());
 }
 
-fn positive(node: &mut Node, state: &Rc<RefCell<State>>, path: PathId, now: u64) -> Vec<u8> {
+fn positive(
+    node: &mut Node,
+    state: &Rc<RefCell<State>>,
+    path: PathId,
+    now: u64,
+    packet: &[u8],
+) -> Vec<u8> {
     let route = node.paths.route(path, now / 1000).unwrap();
-    let frame = node
-        .send_ip(
-            path,
-            &experiment::ipv4(b"memory syscall positive control"),
-            2,
-            None,
-            now,
-        )
-        .unwrap();
+    let frame = node.send_ip(path, packet, 2, None, now).unwrap();
     let remote = node.endpoint(route.next, now, None).unwrap();
     state.borrow_mut().queue.push_back((frame.clone(), remote));
     let mut buffer = [0; 2048];
@@ -365,7 +363,13 @@ fn a01_ready_device_loss_retires_ready_paths() {
         assert!(before["active_paths"].as_u64().unwrap() > 0);
         assert!(node.path_transport(paths[0], false, 0).is_ok());
         assert!(node.path_transport(paths[1], false, 0).is_ok());
-        positive(node, &state, paths[0], 0);
+        positive(
+            node,
+            &state,
+            paths[0],
+            0,
+            &experiment::ipv4(b"memory syscall positive control"),
+        );
         let control = state.borrow().io;
         let before = snapshot(node);
         let shared = node.native.as_ref().unwrap().clone();
@@ -401,7 +405,13 @@ fn a02_send_fails_before_sendto_and_closes_shared_permit() {
     let fds = fds(node);
     let record = synthetic(node, &publics, |node, state| {
         assert!(before["active_paths"].as_u64().unwrap() > 0);
-        positive(node, &state, paths[0], 0);
+        positive(
+            node,
+            &state,
+            paths[0],
+            0,
+            &experiment::ipv4(b"memory syscall positive control"),
+        );
         let control = state.borrow().io;
         let before = snapshot(node);
         let shared = node.native.as_ref().unwrap().clone();
@@ -458,7 +468,13 @@ fn a03_cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
     let record = synthetic(node, &publics, |node, state| {
         assert!(before["inbox"].as_u64().unwrap() > 0);
         assert!(before["reassembly_groups"].as_u64().unwrap() > 0);
-        let frame = positive(node, &state, paths[0], 0);
+        let frame = positive(
+            node,
+            &state,
+            paths[0],
+            0,
+            &experiment::ipv4(b"memory syscall positive control"),
+        );
         let remote = node
             .endpoint(node.paths.route(paths[0], 0).unwrap().next, 0, None)
             .unwrap();
@@ -646,7 +662,13 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
     let trust = node.trust.clone();
     let mut record = synthetic(node, &publics, |node, state| {
         assert!(before["active_paths"].as_u64().unwrap() > 0);
-        positive(node, &state, paths[0], 0);
+        positive(
+            node,
+            &state,
+            paths[0],
+            0,
+            &experiment::ipv4(b"memory syscall positive control"),
+        );
         let control = state.borrow().io;
         let mut before = snapshot(node);
         before["journal"] = json!({"reserved_start": reserved.start, "reserved_end": reserved.end,
@@ -784,7 +806,13 @@ fn a07_device_name_fault_after_request_signing_retires_the_failed_install() {
     let node = &mut f.nodes[0];
     let descriptors = fds(node);
     let record = synthetic(node, &publics, |node, state| {
-        positive(node, &state, paths[0], 0);
+        positive(
+            node,
+            &state,
+            paths[0],
+            0,
+            &experiment::ipv4(b"memory syscall positive control"),
+        );
         let control = state.borrow().io;
         let before = snapshot(node);
         let remaining = node.signer.remaining();
@@ -974,11 +1002,17 @@ fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
             first_route.next, second_route.next,
             "primary and standby must use different next hops"
         );
-        let primary_frame = positive(node, &state, paths[0], 10_000);
+        let primary_frame = positive(
+            node,
+            &state,
+            paths[0],
+            10_000,
+            &autonomy::tests::Lab::ipv4(1, 2, b"memory syscall positive control"),
+        );
         let standby_frame = node
             .send_ip(
                 paths[1],
-                &experiment::ipv4(b"standby memory syscall positive control"),
+                &autonomy::tests::Lab::ipv4(1, 2, b"standby memory syscall positive control"),
                 2,
                 None,
                 10_000,

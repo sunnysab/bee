@@ -204,7 +204,7 @@ impl<const N: usize> Sites<N> {
                 self.lab.nodes[source].send_mesh(
                     peer,
                     FLOW,
-                    &crate::experiment::ipv4(b"demand"),
+                    &Lab::ipv4(source, target, b"demand"),
                     8,
                     now
                 ),
@@ -215,7 +215,7 @@ impl<const N: usize> Sites<N> {
 
     fn business(&mut self, source: usize, target: usize, now: u64) -> crate::ReadyTransport {
         let peer = self.lab.nodes[target].id();
-        let packet = crate::experiment::ipv4(b"bootstrap-only encrypted member DATA");
+        let packet = Lab::ipv4(source, target, b"bootstrap-only encrypted member DATA");
         let selected = self.lab.nodes[source]
             .send_mesh(peer, FLOW, &packet, 8, now)
             .unwrap_or_else(|error| {
@@ -291,7 +291,8 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
         let mut acknowledged = false;
         sites.lab.nodes[1].connect_mesh(b).unwrap();
         sites.lab.nodes[2].connect_mesh(a).unwrap();
-        let packet = crate::experiment::ipv4(&[0x57; 512]);
+        let packet = Lab::ipv4(1, 2, &[0x57; 512]);
+        let reply = Lab::ipv4(2, 1, &[0x57; 512]);
         let relay = sites.lab.nodes[0].id();
         let direct = hold_last && !lose_first;
         let hop = |peer| if direct { peer } else { relay };
@@ -394,11 +395,11 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
             if let Some(rx) = sites.lab.nodes[2].receive_ip() {
                 assert_eq!((rx.peer, rx.ingress), (a, hop(a)));
                 assert_eq!(rx.packet, packet);
-                send(&mut sites.lab.nodes[2], a, &rx.packet, now);
+                send(&mut sites.lab.nodes[2], a, &reply, now);
             }
             if let Some(rx) = sites.lab.nodes[1].receive_ip() {
                 assert_eq!((rx.peer, rx.ingress), (b, hop(b)));
-                assert_eq!(rx.packet, packet);
+                assert_eq!(rx.packet, reply);
                 assert!(!received_echo, "unexpected duplicate echo");
                 received_echo = true;
             }
@@ -1283,7 +1284,7 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
     for (wave, legs) in waves.into_iter().enumerate() {
         for round in 0..4 {
             let frames = legs.map(|(from, to)| {
-                crate::experiment::ipv4(&[(wave * 64 + round * 16 + from * 4 + to) as u8; 512])
+                Lab::ipv4(from, to, &[(wave * 64 + round * 16 + from * 4 + to) as u8; 512])
             });
             let before = sites
                 .lab
@@ -1304,7 +1305,8 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                     (sender, sender, frame)
                 );
                 assert!(node.receive_ip().is_none());
-                send(sites, to, from, &packet.packet, now + 25);
+                let reply = Lab::ipv4(to, from, &packet.packet[20..]);
+                send(sites, to, from, &reply, now + 25);
             }
             sites.pump(now + 25, now + 50);
             for ((from, to), frame) in legs.into_iter().zip(&frames) {
@@ -1313,7 +1315,7 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                 let packet = node.receive_ip().expect("direct echo");
                 assert_eq!(
                     (packet.peer, packet.ingress, &packet.packet),
-                    (responder, responder, frame)
+                    (responder, responder, &Lab::ipv4(to, from, &frame[20..]))
                 );
                 assert!(node.receive_ip().is_none());
                 exchanges += 1;
@@ -1381,7 +1383,7 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
             let peer = sites.lab.nodes[target].id();
             for source in (0..4).filter(|&source| source != target) {
                 let packet =
-                    crate::experiment::ipv4(&[round * 16 + (source * 4 + target) as u8; 512]);
+                    Lab::ipv4(source, target, &[round * 16 + (source * 4 + target) as u8; 512]);
                 let node = &mut sites.lab.nodes[source];
                 let selected = node
                     .send_mesh(peer, FLOW, &packet, 8, now)

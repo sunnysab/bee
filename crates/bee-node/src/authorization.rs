@@ -601,8 +601,8 @@ mod tests {
             .unwrap();
         lab.pump(5000, 5000);
         assert!(lab.nodes[1].is_active(path, 5000));
-        let first = crate::experiment::ipv4(b"positive control");
-        let second = crate::experiment::ipv4(b"queued before persistence failure");
+        let first = crate::autonomy::tests::Lab::ipv4(1, 0, b"positive control");
+        let second = crate::autonomy::tests::Lab::ipv4(1, 0, b"queued before persistence failure");
         lab.nodes[1]
             .send_packet(path, &first, 8, None, 5000)
             .unwrap();
