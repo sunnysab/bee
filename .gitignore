@@ -21,3 +21,8 @@ __pycache__/
 !/fuzz/corpus/*/
 !/fuzz/corpus/control/ctrl_header.bin
 !/fuzz/corpus/dht_record/secr_record.bin
+
+# makepkg working directories
+/packaging/arch/pkg/
+/packaging/arch/src/
+/packaging/arch/*.pkg.tar.zst

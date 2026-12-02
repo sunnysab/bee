@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    systemd-sysusers /usr/lib/sysusers.d/bee.conf
+    systemctl daemon-reload
+    echo 'Bee is installed but not enabled or started.'
+    echo 'Prepare the bee state and member configuration, then create an identity; see the packaging documentation.'
+fi
+
+#DEBHELPER#

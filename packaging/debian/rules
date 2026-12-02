@@ -1,0 +1,28 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	:
+
+override_dh_auto_install:
+	install -Dm755 bee-prebuilt debian/bee/usr/lib/bee/bee
+	install -d debian/bee/usr/bin debian/bee/usr/lib/systemd/system
+	ln -s /usr/lib/bee/bee debian/bee/usr/bin/bee
+	for unit in bee.service bee-host.socket bee-host@.service; do \
+		sed 's|/usr/local/libexec/bee/bee|/usr/lib/bee/bee|g' packaging/systemd/$$unit > debian/bee/usr/lib/systemd/system/$$unit; \
+	done
+	install -Dm644 debian/bee.sysusers debian/bee/usr/lib/sysusers.d/bee.conf
+
+# Preserve the prebuilt release binary byte for byte.
+override_dh_strip:
+	:
+
+# Units are installed directly; do not add automatic enable/start hooks.
+override_dh_installsystemd:
+	:
+
+# The account is declared and installed above; bee.postinst invokes sysusers.
+override_dh_installsysusers:
+	:

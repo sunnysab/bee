@@ -1,0 +1,28 @@
+# Maintainer: Bee Mesh contributors
+pkgname=bee
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Bee Mesh member and host network helper'
+# The v0.1.0 release has no aarch64 binary yet.
+arch=('x86_64')
+url='https://github.com/sunnysab/bee'
+license=('GPL-3.0-only')
+depends=('glibc' 'systemd' 'iproute2')
+options=('!strip')
+install=bee.install
+source=('bee.sysusers' 'bee.service' 'bee-host.socket'
+        'bee-host@.service' 'LICENSE')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+source_x86_64=("$url/releases/download/v$pkgver/bee")
+sha256sums_x86_64=('6fccea771c7c964f1df009a1af50ecfce219b912cb54a1785ef82b7db11961ee')
+
+package() {
+    install -Dm755 "$srcdir/bee" "$pkgdir/usr/local/libexec/bee/bee"
+    install -dm755 "$pkgdir/usr/local/bin"
+    ln -s /usr/local/libexec/bee/bee "$pkgdir/usr/local/bin/bee"
+    install -Dm644 "$srcdir/bee.sysusers" "$pkgdir/usr/lib/sysusers.d/bee.conf"
+    for unit in bee.service bee-host.socket bee-host@.service; do
+        install -Dm644 "$srcdir/$unit" "$pkgdir/usr/lib/systemd/system/$unit"
+    done
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

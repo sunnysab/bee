@@ -1,0 +1,15 @@
+Source: bee
+Section: net
+Priority: optional
+Maintainer: Bee Mesh contributors <bee@localhost>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/sunnysab/bee
+
+Package: bee
+Architecture: amd64
+Depends: libc6 (>= 2.34), systemd, ${misc:Depends}
+Recommends: iproute2
+Description: Bee Mesh member and host network helper
+ Bee provides a Linux mesh member and a socket-activated host network helper.

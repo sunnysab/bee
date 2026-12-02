@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: bee
+Source: https://github.com/sunnysab/bee
+
+Files: *
+Copyright: Bee Mesh contributors
+License: GPL-3
+ This program is free software under GNU GPL version 3 only.
+ See /usr/share/common-licenses/GPL-3 for the complete text.
