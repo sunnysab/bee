@@ -1,6 +1,8 @@
 //! Foreground member runtime: existing host transport plus owned business namespace/TUN.
 use super::{bridge::Bridge, member_config, *};
-use crate::{Limits, tun::Tun};
+#[cfg(test)]
+use crate::Limits;
+use crate::tun::Tun;
 use bee_core::NodeId;
 use serde_json::{Value, json};
 use std::{

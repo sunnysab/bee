@@ -541,11 +541,7 @@ mod tests {
         };
         use std::time::Instant;
 
-        let mut lab = crate::autonomy::tests::Lab::with_limits(
-            1,
-            true,
-            crate::Limits::default(),
-        );
+        let mut lab = crate::autonomy::tests::Lab::with_limits(1, true, crate::Limits::default());
         let node = &mut lab.nodes[0];
         let (wall, now) = (1002, 2000);
         let network = node.trust.network;
