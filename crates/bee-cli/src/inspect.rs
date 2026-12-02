@@ -908,6 +908,10 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
         count(&view.mesh, "delivered"),
         count(&view.mesh, "dropped"),
     )?;
+    let frames_too_small = count(&view.mesh["drop_reasons"], "MTU_TOO_SMALL");
+    if frames_too_small > 0 {
+        writeln!(out, "  mtu: frames_too_small={frames_too_small}")?;
+    }
     writeln!(out, "  native capability: {}", view.capability())?;
     writeln!(out, "  transport policy: {}", view.policy_line())?;
     show_connectivity(&status, out)?;

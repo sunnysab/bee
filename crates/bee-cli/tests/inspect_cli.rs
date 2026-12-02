@@ -83,7 +83,8 @@ fn status(monotonic: u64, policy: &'static str) -> Value {
         },
         "mesh": {
             "sent_data": 7, "delivered": 8, "wire_sent_data": 9, "dropped": 0,
-            "drop_reasons": {}, "udp_sent_frames": 1, "tcp_sent_frames": 0,
+            "drop_reasons": {"MTU_TOO_SMALL": 2, "IO_ERROR": 11},
+            "udp_sent_frames": 1, "tcp_sent_frames": 0,
             "tcp_sent_frames_semantics": "legacy_enqueued_frames",
             "tcp_received_frames": 0, "control_errors": 0,
             "stun_requests": 0, "stun_replies": 0, "stun_rejected": 0,
@@ -440,6 +441,10 @@ fn show_prints_one_block_per_peer_without_secrets() {
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(text.contains("interface: bee"), "{text}");
+    assert!(
+        text.contains("  mesh: sent_data=7 delivered=8 dropped=0\n  mtu: frames_too_small=2\n"),
+        "{text}"
+    );
     // 每个对端一个块：假服务只给了两个 reachable 成员。
     assert_eq!(text.matches("\npeer: ").count(), 2, "{text}");
     let direct_block = format!("peer: {}\n", node(0xa1));
@@ -475,6 +480,24 @@ fn show_prints_one_block_per_peer_without_secrets() {
     assert!(!text.contains("identity_file"), "{text}");
     assert!(!text.contains("session_key"), "{text}");
     assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn show_omits_mtu_when_counter_is_zero_or_missing() {
+    for drop_reasons in [
+        json!({"MTU_TOO_SMALL": 0, "IO_ERROR": 11}),
+        json!({"IO_ERROR": 11}),
+    ] {
+        let control = FakeControl::new();
+        let mut current = status(5_000, "direct");
+        current["mesh"]["drop_reasons"] = drop_reasons;
+        let server = control.serve(vec![line(&current), line(&statistics(5_000, 0, &[], 0))]);
+        let output = show(control.socket());
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("  mtu: frames_too_small="), "{text}");
+        server.join().unwrap();
+    }
 }
 
 #[test]
