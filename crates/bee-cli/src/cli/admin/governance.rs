@@ -387,3 +387,142 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
     let (_, result) = writer.submit(client, method, action, wait)?;
     client.output_mutation(&result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(arguments: &[&str], grant: bool) -> Result<Value> {
+        let arguments: Vec<String> = arguments.iter().map(|arg| (*arg).to_owned()).collect();
+        let (_, mut args) = Args::parse(&arguments)?;
+        let action = capability_action(&mut args, grant)?;
+        args.finish()?;
+        Ok(serde_json::to_value(ActionDto::from(action)).unwrap())
+    }
+
+    #[test]
+    fn capability_actions_use_existing_wire_shapes() {
+        let subject = "11".repeat(32);
+        let resource = "22".repeat(16);
+        let grant = action(
+            &[
+                "--subject",
+                &subject,
+                "--mask",
+                "4",
+                "--scope-resource",
+                &resource,
+                "--not-before",
+                "100",
+                "--expires",
+                "200",
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            grant,
+            json!({"type":"grant_capability", "subject":subject,
+                "mask":4, "scope":{"kind":"resource", "resource_id":resource},
+                "not_before":"100", "expires":"200"})
+        );
+        let grant_id = "33".repeat(32);
+        assert_eq!(
+            action(&["--capability", &grant_id], false).unwrap(),
+            json!({"type":"revoke_capability", "grant":grant_id})
+        );
+    }
+
+    #[test]
+    fn prepared_and_signed_capability_keep_proof_and_wire_fields() {
+        let subject = "11".repeat(32);
+        let arguments = [
+            "--signer".to_owned(),
+            "identity".to_owned(),
+            "--proof".to_owned(),
+            "33".repeat(32),
+            "--wait".to_owned(),
+            "--timeout".to_owned(),
+            "500".to_owned(),
+            "--json".to_owned(),
+            "--subject".to_owned(),
+            subject.clone(),
+            "--mask".to_owned(),
+            "4".to_owned(),
+            "--scope-network".to_owned(),
+            "--not-before".to_owned(),
+            "100".to_owned(),
+            "--expires".to_owned(),
+            "200".to_owned(),
+        ];
+        let (client, mut args) = Args::parse(&arguments).unwrap();
+        assert!(client.json);
+        let signing = SigningOptions::parse(&mut args).unwrap();
+        assert!(signing.wait);
+        assert_eq!(signing.timeout, 500);
+        let action = capability_action(&mut args, true).unwrap();
+        args.finish().unwrap();
+        let prepare = PrepareOp {
+            claims: Claims {
+                network: [1; 32],
+                epoch: 2,
+                author_seq: 3,
+                issued: 100,
+                expires: PERMANENT,
+                capability_proof: signing.proof,
+                parents: vec![signing.proof],
+            }
+            .into(),
+            author_public: [2; 32].into(),
+            action: action.into(),
+        };
+        let expected = json!({
+            "claims": {
+                "network": "01".repeat(32), "epoch": "2", "author_seq": "3",
+                "issued": "100", "expires": PERMANENT.to_string(),
+                "capability_proof": "33".repeat(32), "parents": ["33".repeat(32)]
+            },
+            "author_public": "02".repeat(32),
+            "action": {"type": "grant_capability", "subject": subject, "mask": 4,
+                "scope": {"kind": "network"}, "not_before": "100", "expires": "200"}
+        });
+        assert_eq!(serde_json::to_value(&prepare).unwrap(), expected);
+        let mut signed = expected;
+        signed["signature"] = json!("00".repeat(64));
+        assert_eq!(
+            serde_json::to_value(OpDto::from(prepare.into_unsigned())).unwrap(),
+            signed
+        );
+    }
+
+    #[test]
+    fn grant_requires_exactly_one_scope_and_valid_values() {
+        let subject = "11".repeat(32);
+        let resource = "22".repeat(16);
+        let base = ["--subject", &subject, "--mask", "4", "--not-before", "100"];
+        assert!(action(&base, true).is_err());
+        let mut args = base.to_vec();
+        args.extend(["--scope-network", "--scope-resource", &resource]);
+        assert!(action(&args, true).is_err());
+        let mut args = base.to_vec();
+        args.extend(["--scope-network", "--expires", "never"]);
+        let value = action(&args, true).unwrap();
+        assert_eq!(value["scope"], json!({"kind":"network"}));
+        assert_eq!(value["expires"], PERMANENT.to_string());
+        assert!(
+            action(
+                &["--subject", &subject, "--mask", "0", "--scope-network"],
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            action(
+                &["--subject", "bad", "--mask", "4", "--scope-network"],
+                true
+            )
+            .is_err()
+        );
+        assert!(action(&["--capability", "bad"], false).is_err());
+    }
+}
