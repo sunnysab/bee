@@ -703,10 +703,12 @@ fn guest_bundle_is_read_only_and_reuses_the_exact_signed_proof_closure() {
     crate::runtime::handle().block_on(async {
         let mut rpc = dispatcher(&lab, 1, "");
         let stored = lab.nodes[1].service_record_count().unwrap();
-        assert!(lab.nodes[1]
-            .published_guest_address_pair(grant, 0, WALL)
-            .unwrap()
-            .is_none());
+        assert!(
+            lab.nodes[1]
+                .published_guest_address_pair(grant, 0, WALL)
+                .unwrap()
+                .is_none()
+        );
         let params = json!({"grant":Hex(grant),"index":0});
         let result = call(
             &mut rpc,
@@ -736,10 +738,12 @@ fn guest_bundle_is_read_only_and_reuses_the_exact_signed_proof_closure() {
     });
     // A read must not queue address allocation that appears only on later ticks.
     lab.pump(NOW, NOW + 2500);
-    assert!(lab.nodes[1]
-        .published_guest_address_pair(grant, 0, WALL + 3)
-        .unwrap()
-        .is_none());
+    assert!(
+        lab.nodes[1]
+            .published_guest_address_pair(grant, 0, WALL + 3)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

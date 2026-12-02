@@ -3567,11 +3567,8 @@ pub(crate) mod tests {
     #[test]
     fn colliding_private_tuple_is_not_identity_and_never_becomes_a_local_dial_target() {
         let stranger = Identity::generate().unwrap();
-        let mut lab = Lab::with_prepared_management(
-            2,
-            true,
-            Limits::default(),
-            |root, identities, dir| {
+        let mut lab =
+            Lab::with_prepared_management(2, true, Limits::default(), |root, identities, dir| {
                 let state = Lab::management_state(
                     root,
                     identities,
@@ -3586,8 +3583,7 @@ pub(crate) mod tests {
                     )],
                 );
                 Lab::management_configs(root, identities, dir, &state)
-            },
-        );
+            });
         lab.pump(0, 1000);
         let ingress = lab.nodes[1].id();
         let ticket = grant(&lab.root, stranger.public(), 1, false);
