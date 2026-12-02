@@ -347,10 +347,9 @@ impl Drop for Temporary {
         }) {
             let fixture = self.path.join("fixture");
             if fs::symlink_metadata(&fixture).is_ok_and(|metadata| metadata.is_dir()) {
-                for name in FILES {
-                    let _ = fs::remove_file(fixture.join(name));
-                }
-                let _ = fs::remove_dir(fixture);
+                // The fixture also creates governance and IPAM state beside FILES, so
+                // removal walks the directory instead of naming each entry.
+                let _ = fs::remove_dir_all(&fixture);
             }
             let _ = fs::remove_dir(&self.path);
         }
