@@ -79,8 +79,9 @@ def inner(binary, outer_netns_fd):
                 state.mkdir(mode=0o700)
                 configs.append({
                     'identity_file': member['identity_file'], 'ticket_file': member['ticket_file'],
-                    'roots': public['roots'], 'state_dir': str(state), 'scope': 'loopback',
+                    'roots': public['roots'], 'state_dir': str(state),
                     'bind': [f'127.0.0.1:{ports[index]}'], 'initialize': True,
+                    'management': member['management'],
                     'business_pid': info['pid'], 'business_inode': info['inode'],
                     'bootstraps': [{'ticket_file': members[1-index]['ticket_file'],
                                     'endpoints': [f'127.0.0.1:{ports[1-index]}']}],
@@ -210,26 +211,17 @@ def inner(binary, outer_netns_fd):
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 operations = ['status', 'statistics', 'guest_status', 'status', 'statistics', 'config_status']
                 replies = list(pool.map(lambda op: control(0, {'op': op}), operations))
-            expected = ['status', 'statistics', 'guest_host_status', 'status', 'statistics', 'command_error']
+            expected = ['status', 'statistics', 'guest_host_status', 'status', 'statistics', 'config_status']
             require([r['event'] for r in replies] == expected, 'REPLIES_CROSSED')
-            require(replies[-1]['reason'] == 'MANAGEMENT_NOT_ENABLED', 'MANAGEMENT_AUTHORIZATION_CHANGED')
             cases['concurrent_cli_reply_ownership'] = True
 
             def reachable():
                 row = control(0, {'op': 'status'}, 'status')
                 return any(item['active_paths'] for item in row['diagnostics']['reachable'])
             base.wait_until(reachable, 'authenticated daemon path', timeout=20)
-            for index, ready in enumerate([ready_a, ready_b]):
+            for index in range(len(keepers)):
                 for argv in [
                     ['ip', 'link', 'set', 'lo', 'up'],
-                    ['ip', 'address', 'add', ready['node_ipv4'] + '/32', 'dev', 'bee0'],
-                    ['ip', '-6', 'address', 'add', members[index]['ipv6'] + '/128',
-                     'dev', 'bee0', 'nodad'],
-                    ['ip', 'link', 'set', 'bee0', 'up'],
-                    ['ip', 'route', 'add', members[1-index]['ipv4'] + '/32', 'dev', 'bee0',
-                     'advmss', '1096'],
-                    ['ip', '-6', 'route', 'add', members[1-index]['ipv6'] + '/128',
-                     'dev', 'bee0', 'advmss', '1096'],
                 ]:
                     checked(base.ns_command(keepers[index], *argv))
             backend = base.Actor(base.ns_command(keepers[1], sys.executable, '-B', str(script),
@@ -408,18 +400,13 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
             checked([binary, 'tools', 'fixture', str(managed_fixture), '2'])
             managed_public = json.loads((managed_fixture / 'public.json').read_text())
             managed_member = managed_public['members'][0]
-            governance_file = work / 'governance.identity'
-            governance = json.loads(checked([binary, 'identity', 'create', str(governance_file)]))
             managed_state = work / 'managed-state'
             managed_state.mkdir(mode=0o700)
             managed_config = dict(configs[0], initialize=True,
                                   identity_file=managed_member['identity_file'],
                                   ticket_file=managed_member['ticket_file'],
                                   roots=managed_public['roots'], state_dir=str(managed_state),
-                                  bootstraps=[], management={
-                                      'state_file': str(managed_state / 'management.state'),
-                                      'root': governance['public'], 'epoch': 1,
-                                      'realm': '01' * 16, 'signer_file': str(governance_file)})
+                                  bootstraps=[], management=managed_member['management'])
             a, _ = start(0, managed_config)
             control(0, {'op': 'config_status'}, 'config_status')
             clean_exit(a, 0, 'stop')

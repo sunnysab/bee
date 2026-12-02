@@ -25,12 +25,14 @@ Linux 成员运行在前台，不安装服务、不后台 fork。按业务 TUN �
 | `guest_bind`、`exposure_enabled` | 默认不启用；前者用于[GuestHost](guest-runtime.md)，宿主模式禁止；Exposure 默认 `false`，静态开关 |
 | `tcp` | 可选纯 TCP 承载 `{listen,dial}`；两表分别最多 4 项。`dial` 的 `peer` 是 NodeID，`source` 和 `endpoint` 同族且互不相同，各项 `source` 不重复且不得等于监听地址；同一 `peer` 可分别有一项普通拨号和一项同时打开。可选 `simultaneous_open_at` 为非零 Unix 秒整数，见[连通性说明](member-connectivity.md#tcp-同时打开)。 |
 | `connectivity` | STUN、映射、DHT；默认关闭，详见[连通性配置](member-connectivity.md#连通性配置) |
-| `path_mode`、`aggregate` | 默认 `failover`；另可选 `flow_balance`、`aggregate`。聚合需要明确 TCP 五元组（`source`、`destination`、`source_port`、`destination_port`、`protocol`）及两项数组 `capacity_bps`（位/秒）、`latency_us`（单向微秒），按 IPv4、IPv6 排列 |
-| `limits` | 可调表或内存项：`neighbors`、`handshakes`、`sessions`、`pending`、`responses`、`inbox`、`paths`、`labels`、`rebind_candidates`、`ip_entries`、`prefix_entries`、`max_memory_bytes`；运输连接上限另用 `max_connections` |
-| `management` | 可选 `{state_file, root, epoch, realm, signer_file}`；前四项必填，路径绝对，`root` 32 字节、`realm` 16 字节十六进制。授权与地址仍来自治理状态 |
+| `path_mode`、`aggregate` | 默认 `failover`；另可选 `flow_balance`、`aggregate`。仅支持 TCP 聚合，协议固定为 6；需要明确 `source`、`destination`、`source_port`、`destination_port` 及两项数组 `capacity_bps`（位/秒）、`latency_us`（单向微秒），按 IPv4、IPv6 排列 |
+| `limits` | 可调容量项：`neighbors`、`handshakes`、`sessions`、`pending`、`responses`、`inbox`、`paths`、`labels`、`rebind_candidates`、`ip_entries`、`prefix_entries`；运输连接上限另用 `max_connections` |
+| `management` | 必填 `{state_file, root, epoch, realm, signer_file, initialize}`；前四项必填，路径绝对，`root` 32 字节、`realm` 16 字节十六进制。授权与地址来自治理状态。`initialize` 可省略，默认沿用顶层值；显式设置后只控制治理存储的创建或恢复，顶层 `initialize` 独立控制成员日志等状态。治理已预置、成员日志尚未创建时，可用顶层 `true` 与 `[management].initialize = false` |
 | `statistics` | 默认 `{mode = "builtin"}`；`off` 关闭，`otel` 需对应 feature，端点仅允许无用户信息、查询或片段的 `http://` |
 
 `--policy FILE` 额外收窄外层运输。不给时使用 `DirectPolicy`，允许配置有效单播地址，仍受速率、连接和协议授权检查。策略文件是受保护 TOML，核对实际接口和 namespace；缺失不回退。`show` / `stats` 显示 `direct` 或 `file`。`neighbors` 范围 1–64，与 `max_connections`（默认 64，范围 1–4096）无关；默认 64 MiB/s 与 1024 控制对象/秒仅能用主机策略收窄或配置（上限 1 GiB/s 与 4096），不是成员 `limits` 键。
+
+`limits` 只校验协议容量与速率参数，不估算总内存，也不限制进程 RSS。需要进程内存隔离时，请配置 systemd `MemoryMax` 或 cgroup 内存上限。
 
 Guest 使用独立配置，而非成员 TOML。其 `capabilities[]` 可选 `credential_pin`，填目标 Member 的 32 字节公钥小写十六进制；公钥派生的 NodeID 必须等于该能力的 Member。配置后 Guest 通过该 Member 的 Guest listener 拉取更新的凭证，并持久保存防回退状态。真实网络（使用 `--policy`）的能力还须指定精确的 `source` 和不同的 `credential_source` socket 地址；未配置 pin 时不得指定 `credential_source`。初始 bundle、信任根和业务 namespace 配置仍然必需，见 [Guest 运行时](guest-runtime.md)。
 

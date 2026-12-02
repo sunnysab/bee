@@ -47,9 +47,9 @@ PROGRAM_DIRS = ('/usr/bin', '/bin', '/usr/sbin', '/sbin')
 HOST_KEYS = {'member_config', 'runtime_uid', 'runtime_gid', 'tun_name', 'allowed_prefixes'}
 MEMBER_FORBIDDEN = {'business_pid', 'business_inode', 'duration_seconds', 'guest_bind'}
 MEMBER_KEYS = {
-    'identity_file', 'ticket_file', 'roots', 'state_dir', 'bind', 'scope', 'bootstraps',
+    'identity_file', 'ticket_file', 'roots', 'state_dir', 'bind', 'bootstraps',
     'initialize', 'control_socket', 'exposure_enabled', 'tcp', 'path_mode', 'aggregate',
-    'management', 'legacy_management_mode', 'statistics',
+    'management', 'statistics',
 } | MEMBER_FORBIDDEN
 
 UDP_SERVER = """
@@ -191,10 +191,6 @@ def member_config_ok(value):
     if not isinstance(value, dict) or set(value) - MEMBER_KEYS:
         return False
     if MEMBER_FORBIDDEN & set(value):
-        return False
-    # `scope` is a legacy optional label. When present it must be one this build accepts; an
-    # absent one is the normal shape, because address legality is a transport-policy decision.
-    if 'scope' in value and value['scope'] not in ('isolated', 'loopback', 'native'):
         return False
     for key in ('identity_file', 'ticket_file', 'state_dir', 'control_socket'):
         if not isinstance(value.get(key), str) or not value[key].startswith('/'):
@@ -343,16 +339,6 @@ def copy_product(box, source, expected_sha256, owner=0):
     require(digest == expected_sha256.lower(), 'BINARY_SHA256_MISMATCH')
     return target, digest
 
-
-def derive_addresses(node_hex):
-    """Ordinary member business addresses: 172.29.a.b and fd42:6::<low 64 bits>."""
-    if not isinstance(node_hex, str) or len(node_hex) != 64:
-        raise RuntimeError('NODE_ID_LENGTH')
-    raw = bytes.fromhex(node_hex)
-    ipv4 = ipaddress.IPv4Address(int.from_bytes(bytes((172, 29, raw[30], raw[31])), 'big'))
-    ipv6 = ipaddress.IPv6Address(int(ipaddress.IPv6Address('fd42:6::'))
-                                 | int.from_bytes(raw[24:], 'big'))
-    return str(ipv4), str(ipv6)
 
 
 def status_fields(pid):
@@ -755,17 +741,6 @@ def coordinator(binary, expected_sha256, outer_fd):
         require(len(members) == 2, 'FIXTURE_MEMBER_COUNT')
         report['cases']['fixture_generated_unprivileged'] = {'directory_uid': UID,
                                                             'members': len(members)}
-        derived = [derive_addresses(member['node']) for member in members]
-        report['cases']['node_address_derivation'] = {
-            'fixture': [[member['ipv4'], member['ipv6']] for member in members],
-            'derived': [list(row) for row in derived],
-            'fixture_derived_agree': all(
-                derived[index] == (member['ipv4'], member['ipv6'])
-                for index, member in enumerate(members)),
-        }
-
-        require(report['cases']['node_address_derivation']['fixture_derived_agree'],
-                'FIXTURE_NODE_ADDRESS_DERIVATION_MISMATCH')
         member_root = box / 'member'
         owned_directory(member_root, 0o711, 0, 0)
         configs = []
@@ -778,6 +753,7 @@ def coordinator(binary, expected_sha256, outer_fd):
                 'ticket_file': member['ticket_file'],
                 'roots': public['roots'],
                 'state_dir': str(directory),
+                'management': member['management'],
                 'bind': [f'10.203.0.{index + 1}:{UDP_PORT}'],
                 'bootstraps': [{
                     'ticket_file': members[1 - index]['ticket_file'],
@@ -1333,17 +1309,6 @@ def self_test():
     else:
         raise AssertionError('missing program accepted')
 
-    # 6. Address derivation follows the ordinary member scheme, not a fixture echo.
-    assert derive_addresses('11' * 32) == ('172.29.17.17',
-                                          'fd42:6::1111:1111:1111:1111')
-    for invalid in ('11', '1' * 63, None, 'zz' * 32):
-        try:
-            derive_addresses(invalid)
-        except (RuntimeError, ValueError) as error:
-            assert type(error).__name__ in ('RuntimeError', 'ValueError'), error
-        else:
-            raise AssertionError('invalid node id accepted')
-
     # 7. Policies this round rejects are classified before the product is invoked.
     valid = {'allowed_prefixes': list(POLICY_PREFIXES), 'runtime_uid': 1000,
              'runtime_gid': 1000, 'tun_name': 'bh0tun',
@@ -1367,11 +1332,6 @@ def self_test():
     assert member_config_ok(member)
     for field in sorted(MEMBER_FORBIDDEN):
         assert not member_config_ok(dict(member, **{field: 1})), field
-    # The legacy label is accepted only in the spellings this build reads.
-    for label in ('lingering', 'public', ''):
-        assert not member_config_ok(dict(member, scope=label)), label
-    for label in ('isolated', 'loopback', 'native'):
-        assert member_config_ok(dict(member, scope=label)), label
     assert not member_config_ok(dict(member, extra_field=1))
     assert not member_config_ok(dict(member, control_socket='c.sock'))
     # The granted prefixes never cover the Service VIP range.

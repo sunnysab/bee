@@ -690,8 +690,8 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
                 'ticket_file': member['ticket_file'],
                 'roots': public['roots'],
                 'state_dir': str(directory),
+                'management': member['management'],
                 'bind': [f'127.0.0.1:{(47817, 47819, 47821)[index]}'],
-                'scope': 'loopback',
                 'business_pid': info['pid'],
                 'business_inode': info['inode'],
                 'initialize': True,
@@ -722,48 +722,9 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
             running.append(member_actor)
             for command in (
                 ['link', 'set', 'lo', 'up'],
-                ['address', 'add', member['ipv4'] + '/32', 'dev', 'bee0'],
-                [
-                    '-6',
-                    'address',
-                    'add',
-                    member['ipv6'] + '/128',
-                    'dev',
-                    'bee0',
-                    'nodad',
-                ],
                 ['link', 'set', 'bee0', 'up'],
             ):
                 checked(ns_command(info, 'ip', *command))
-            for peer in members:
-                if peer['node'] != member['node']:
-                    checked(
-                        ns_command(
-                            info,
-                            'ip',
-                            'route',
-                            'add',
-                            peer['ipv4'] + '/32',
-                            'dev',
-                            'bee0',
-                            'advmss',
-                            '1096',
-                        )
-                    )
-                    checked(
-                        ns_command(
-                            info,
-                            'ip',
-                            '-6',
-                            'route',
-                            'add',
-                            peer['ipv6'] + '/128',
-                            'dev',
-                            'bee0',
-                            'advmss',
-                            '1096',
-                        )
-                    )
         for keeper in keepers:
             checked(ns_command(keeper, 'ip', '-j', 'route', 'show'))
             checked(ns_command(keeper, 'ip', '-6', '-j', 'route', 'show'))
