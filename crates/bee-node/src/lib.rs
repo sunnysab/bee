@@ -505,10 +505,17 @@ pub(crate) struct ManagementView {
     pub(crate) wall: u64,
     pub(crate) now: u64,
     pub(crate) observed: std::time::Instant,
+    // Deterministic tests can advance the management clock without real elapsed time.
+    #[cfg(test)]
+    pub(crate) simulated_clock: bool,
 }
 impl ManagementView {
     pub(crate) fn wall_at(&self, now: Option<u64>) -> u64 {
         let elapsed = now.unwrap_or(self.now).saturating_sub(self.now) / 1000;
+        #[cfg(test)]
+        if self.simulated_clock {
+            return self.wall.saturating_add(elapsed);
+        }
         self.wall
             .saturating_add(elapsed.max(self.observed.elapsed().as_secs()))
     }

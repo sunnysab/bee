@@ -906,6 +906,7 @@ mod tests {
             wall: WALL,
             now: 0,
             observed: std::time::Instant::now(),
+            simulated_clock: false,
         });
         bridge.pump(receiver, WALL, 0).unwrap();
         assert_eq!(bridge.stats.writes, 32);

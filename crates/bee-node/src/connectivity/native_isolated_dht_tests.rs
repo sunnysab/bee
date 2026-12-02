@@ -1810,6 +1810,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
         wall: WALL,
         now: 0,
         observed: Instant::now(),
+        simulated_clock: false,
     };
     assert!(view.active());
     assert!(view.addresses.entries().is_empty());

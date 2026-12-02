@@ -1825,6 +1825,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
         wall: WALL,
         now: 0,
         observed: Instant::now(),
+        simulated_clock: false,
     });
     let received = || crate::Received {
         socket: 0,

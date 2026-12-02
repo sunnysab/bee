@@ -69,6 +69,7 @@ fn view(node: &Node, state: State, ready: bool, wall: u64) -> ManagementView {
         wall,
         now: 0,
         observed: std::time::Instant::now(),
+        simulated_clock: false,
     }
 }
 

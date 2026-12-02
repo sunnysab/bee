@@ -634,6 +634,7 @@ mod tests {
             wall,
             now,
             observed: Instant::now(),
+            simulated_clock: false,
         });
         node.enable_service_plane(&lab.dir.join("exposure-ipam"), true, wall, now)
             .unwrap();

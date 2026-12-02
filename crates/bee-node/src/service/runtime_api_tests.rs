@@ -893,7 +893,8 @@ enum GuestPools {
 }
 
 fn guest_wall(node: &Node, now: u64) -> u64 {
-    WALL.max(node.management_view.as_ref().unwrap().wall_at(Some(now)))
+    (WALL + now.saturating_sub(NOW) / 1000)
+        .max(node.management_view.as_ref().unwrap().wall_at(Some(now)))
 }
 
 async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, Value) {
@@ -960,6 +961,11 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
         }
     }
     managed(&mut lab, 0, &actions, false);
+    let view = lab.nodes[0].management_view.as_mut().unwrap();
+    view.simulated_clock = true;
+    // Simulate a long scheduling pause: elapsed real time must not expire the grant.
+    view.observed = std::time::Instant::now() - Duration::from_secs(600);
+    assert_eq!(view.wall_at(Some(NOW)), WALL);
     lab.nodes[0]
         .enable_service_plane(&lab.dir.join("typed-guest-service"), true, WALL, NOW)
         .unwrap();
@@ -1025,18 +1031,39 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
 }
 
 async fn active_guest_pair(node: &mut Node, grant: [u8; 32], from: u64) -> u64 {
-    for now in (from..from + 6_000).step_by(100) {
-        let wall = guest_wall(node, now);
-        node.management_tick(wall, now).unwrap();
-        if node
-            .published_guest_address_pair(grant, 0, wall)
-            .is_ok_and(|pair| pair.is_some())
-        {
-            return now;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for now in (from..from + 6_000).step_by(100) {
+            loop {
+                let wall = guest_wall(node, now);
+                node.management_tick(wall, now).unwrap();
+                if node
+                    .published_guest_address_pair(grant, 0, wall)
+                    .is_ok_and(|pair| pair.is_some())
+                {
+                    return now;
+                }
+                // A durable update must finish before simulated time moves on.
+                if node
+                    .management_view
+                    .as_ref()
+                    .unwrap()
+                    .ready
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    panic!("managed address pair never became ACTIVE")
+        let wall = guest_wall(node, from + 5_900);
+        panic!(
+            "managed address pair never became ACTIVE: wall={wall}, now={}, statistics={:?}",
+            from + 5_900,
+            node.management_statistics(wall)
+        )
+    })
+    .await
+    .expect("management persistence did not complete")
 }
 
 fn pull_test_credential(

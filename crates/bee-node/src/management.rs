@@ -928,6 +928,8 @@ impl Node {
             wall,
             now,
             observed: Instant::now(),
+            #[cfg(test)]
+            simulated_clock: false,
         });
         self.management_plane = Some(plane);
         self.management_failed = false;
