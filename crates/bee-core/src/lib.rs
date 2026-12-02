@@ -15,6 +15,7 @@ pub mod management;
 pub mod membership;
 pub mod native;
 pub mod packetizer;
+pub mod path_policy;
 pub mod policy;
 mod replay;
 pub mod routing;

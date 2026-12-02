@@ -204,6 +204,13 @@ impl Scope {
     }
 }
 
+pub(super) fn validate_path_pair(node: &NodeId, peer: &NodeId) -> Result<()> {
+    if *node == [0; 32] || *peer == [0; 32] || node == peer {
+        return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY"));
+    }
+    Ok(())
+}
+
 impl Action {
     /// Canonical action bytes. A trusted host's Rust value is validated by the same
     /// decoder the wire uses, so the local signer cannot seal an illegal object.
@@ -399,6 +406,43 @@ impl Action {
                     expected: nonzero(fixed(&body[16..48]), "MANAGEMENT_ZERO_EXPECTED")?,
                 }))
             }
+            14 | 15 => {
+                exact(body.len(), if *tag == 14 { 99 } else { 96 })?;
+                let node = fixed(&body[..32]);
+                let peer = fixed(&body[32..64]);
+                validate_path_pair(&node, &peer)?;
+                let expected_op = fixed(&body[64..96]);
+                if *tag == 15 {
+                    return Ok(Self::RemovePathPolicy(RemovePathPolicy {
+                        node,
+                        peer,
+                        expected_op,
+                    }));
+                }
+                Ok(Self::PutPathPolicy(PutPathPolicy {
+                    node,
+                    peer,
+                    expected_op,
+                    enforcement: match body[96] {
+                        0 => Enforcement::Advisory,
+                        1 => Enforcement::Guarded,
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY")),
+                    },
+                    route: match body[97] {
+                        0 => RoutePolicy::PreferDirect,
+                        1 => RoutePolicy::PreferRelay,
+                        2 => RoutePolicy::DirectOnly,
+                        3 => RoutePolicy::RelayOnly,
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY")),
+                    },
+                    family: match body[98] {
+                        0 => PathFamily::Any,
+                        1 => PathFamily::Ipv4Only,
+                        2 => PathFamily::Ipv6Only,
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY")),
+                    },
+                }))
+            }
             _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
@@ -496,6 +540,33 @@ impl Action {
                 out.extend_from_slice(&policy.node);
                 out.push(u8::from(policy.mapping_allow));
                 out.push(policy.dht_allow as u8);
+            }
+            Self::PutPathPolicy(policy) => {
+                out.push(14);
+                out.extend_from_slice(&policy.node);
+                out.extend_from_slice(&policy.peer);
+                out.extend_from_slice(&policy.expected_op);
+                out.push(match policy.enforcement {
+                    Enforcement::Advisory => 0,
+                    Enforcement::Guarded => 1,
+                });
+                out.push(match policy.route {
+                    RoutePolicy::PreferDirect => 0,
+                    RoutePolicy::PreferRelay => 1,
+                    RoutePolicy::DirectOnly => 2,
+                    RoutePolicy::RelayOnly => 3,
+                });
+                out.push(match policy.family {
+                    PathFamily::Any => 0,
+                    PathFamily::Ipv4Only => 1,
+                    PathFamily::Ipv6Only => 2,
+                });
+            }
+            Self::RemovePathPolicy(remove) => {
+                out.push(15);
+                out.extend_from_slice(&remove.node);
+                out.extend_from_slice(&remove.peer);
+                out.extend_from_slice(&remove.expected_op);
             }
         }
         out

@@ -18,6 +18,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+use crate::path_policy::{Enforcement, PathFamily, RoutePolicy};
 use crate::{NetworkId, NodeId};
 use std::net::IpAddr;
 
@@ -53,6 +54,8 @@ pub const MAX_CLAIMS: usize = 1024;
 pub const MAX_GUEST_POLICIES: usize = 64;
 /// One connectivity policy per node, never more nodes than members.
 pub const MAX_CONNECTIVITY_POLICIES: usize = MAX_MEMBERS;
+/// Directed path-policy keys, including deletion history retained for CAS.
+pub const MAX_PATH_POLICIES: usize = 1024;
 pub const MAX_REVOCATIONS: usize = 512;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
@@ -228,7 +231,40 @@ pub struct SetConnectivityPolicy {
     pub dht_allow: DhtMode,
 }
 
-/// Frozen action tags 1 through 13; no opaque bytes and no arbitrary JSON.
+/// Create or replace one directed path policy using its current operation ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutPathPolicy {
+    pub node: NodeId,
+    pub peer: NodeId,
+    /// Zero only for a previously unseen key; otherwise the latest put or remove.
+    pub expected_op: OpId,
+    pub enforcement: Enforcement,
+    pub route: RoutePolicy,
+    pub family: PathFamily,
+}
+
+/// Remove the exact current version of a directed path policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovePathPolicy {
+    pub node: NodeId,
+    pub peer: NodeId,
+    pub expected_op: OpId,
+}
+
+/// Committed policy for one directed node/peer pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathPolicyEntry {
+    pub node: NodeId,
+    pub peer: NodeId,
+    pub enforcement: Enforcement,
+    pub route: RoutePolicy,
+    pub family: PathFamily,
+    pub op: OpId,
+    expected_op: OpId,
+    deleted: Option<OpId>,
+}
+
+/// Frozen action tags 1 through 15; no opaque bytes and no arbitrary JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     GrantCapability(GrantCapability),
@@ -244,6 +280,8 @@ pub enum Action {
     SetConnectivityPolicy(SetConnectivityPolicy),
     PutPacketAclRule(PutPacketAclRule),
     RemovePacketAclRule(RemovePacketAclRule),
+    PutPathPolicy(PutPathPolicy),
+    RemovePathPolicy(RemovePathPolicy),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

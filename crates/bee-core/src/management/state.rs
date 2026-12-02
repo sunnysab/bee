@@ -13,6 +13,8 @@ use crate::{Error, NetworkId, NodeId, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checkpoint;
+#[cfg(test)]
+mod path_policy_tests;
 
 #[derive(Clone)]
 struct Capability {
@@ -93,6 +95,7 @@ pub struct State {
     claims: BTreeMap<ClaimId, ClaimEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
     connectivity: BTreeMap<NodeId, ConnectivityEntry>,
+    path_policies: BTreeMap<(NodeId, NodeId), PathPolicyEntry>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -129,6 +132,7 @@ impl State {
             claims: BTreeMap::new(),
             guests: BTreeMap::new(),
             connectivity: BTreeMap::new(),
+            path_policies: BTreeMap::new(),
             diagnostics: Vec::new(),
         })
     }
@@ -148,6 +152,16 @@ impl State {
     }
     pub fn op_sequence(&self, id: &OpId) -> Option<u64> {
         self.ops.get(id).copied()
+    }
+
+    /// Current directed policy; removed entries are retained internally for CAS only.
+    pub fn path_policy(&self, node: &NodeId, peer: &NodeId) -> Option<&PathPolicyEntry> {
+        if self.unavailable {
+            return None;
+        }
+        self.path_policies
+            .get(&(*node, *peer))
+            .filter(|entry| entry.deleted.is_none())
     }
 
     /// Includes expired and removed members retained by signed snapshots.
@@ -1004,6 +1018,34 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
+            Action::PutPathPolicy(policy) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+                super::codec::validate_path_pair(&policy.node, &policy.peer)?;
+                let current = self.path_policies.get(&(policy.node, policy.peer));
+                let expected = current.map_or([0; 32], |entry| entry.deleted.unwrap_or(entry.op));
+                if policy.expected_op != expected {
+                    return Err(Error::Invalid("PATH_POLICY_VERSION_CONFLICT"));
+                }
+                if current.is_none() && self.path_policies.len() >= MAX_PATH_POLICIES {
+                    return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+                }
+            }
+            Action::RemovePathPolicy(remove) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+                super::codec::validate_path_pair(&remove.node, &remove.peer)?;
+                if !self
+                    .path_policy(&remove.node, &remove.peer)
+                    .is_some_and(|entry| entry.op == remove.expected_op)
+                {
+                    return Err(Error::Invalid("PATH_POLICY_VERSION_CONFLICT"));
+                }
+            }
         }
         Ok(())
     }
@@ -1065,6 +1107,8 @@ impl State {
             Action::RemoveMember(_)
             | Action::RemoveAclRule(_)
             | Action::RemovePacketAclRule(_)
+            | Action::PutPathPolicy(_)
+            | Action::RemovePathPolicy(_)
             | Action::ReleaseAddress(_) => (0, usize::MAX, true),
         };
         if !present && len >= limit {
@@ -1178,6 +1222,26 @@ impl State {
                         op: id,
                     },
                 );
+            }
+            Action::PutPathPolicy(policy) => {
+                self.path_policies.insert(
+                    (policy.node, policy.peer),
+                    PathPolicyEntry {
+                        node: policy.node,
+                        peer: policy.peer,
+                        enforcement: policy.enforcement,
+                        route: policy.route,
+                        family: policy.family,
+                        op: id,
+                        expected_op: policy.expected_op,
+                        deleted: None,
+                    },
+                );
+            }
+            Action::RemovePathPolicy(remove) => {
+                if let Some(entry) = self.path_policies.get_mut(&(remove.node, remove.peer)) {
+                    entry.deleted = Some(id);
+                }
             }
         }
     }

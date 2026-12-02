@@ -464,7 +464,11 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             dht_allow: DhtMode::Lookup,
         }),
     ];
-    for action in &actions {
+    let lengths = [68, 33, 43, 33, 74, 49, 56, 131, 33, 22, 35];
+    for (index, action) in actions.iter().enumerate() {
+        let encoded = action.encode().unwrap();
+        assert_eq!(encoded[0], index as u8 + 1);
+        assert_eq!(encoded.len(), lengths[index]);
         let op = Op::signed(&author, claims(1, NOW, [0; 32], vec![]), action.clone()).unwrap();
         let bytes = op.encode().unwrap();
         assert_eq!(Op::decode(&bytes).unwrap(), op);
@@ -617,7 +621,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
         (38, &[0; 8], Some("MANAGEMENT_ZERO_EPOCH")),
         // Author sequences start at one.
         (78, &[0; 8], Some("MANAGEMENT_ZERO_AUTHOR_SEQ")),
-        (action_at, &[14], Some("MANAGEMENT_BAD_ACTION_TAG")),
+        (action_at, &[16], Some("MANAGEMENT_BAD_ACTION_TAG")),
         (action_at - 1, &[0], Some("MANAGEMENT_BAD_ACTION_LENGTH")),
     ] {
         let mut malformed = bytes.clone();

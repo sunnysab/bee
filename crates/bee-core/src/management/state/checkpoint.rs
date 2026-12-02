@@ -7,6 +7,7 @@ const MAX_MATERIAL: usize = MAX_SNAPSHOT - 154;
 const MAX_IMAGE: usize = 8 * 1024 * 1024 - 44;
 const SNAPSHOT_DOMAIN: &[u8] = b"mesh-config-snapshot-v1\0";
 const CHECKPOINT_DOMAIN: &[u8] = b"mesh-config-checkpoint-v1\0";
+const SNAPSHOT_SCHEMA: u16 = 2;
 
 fn ensure(condition: bool) -> Result<()> {
     if condition {
@@ -99,7 +100,7 @@ impl State {
     pub fn signed_checkpoint(&self, root: &Identity) -> Result<Vec<u8>> {
         ensure(!self.unavailable && root.public() == self.root)?;
         let mut out = b"CKPT".to_vec();
-        out.extend(1u16.to_be_bytes());
+        out.extend(SNAPSHOT_SCHEMA.to_be_bytes());
         out.extend(self.network);
         out.extend(self.epoch.to_be_bytes());
         out.extend(self.head.0.to_be_bytes());
@@ -110,9 +111,12 @@ impl State {
     }
     pub fn verify_checkpoint(&self, bytes: &[u8]) -> Result<(u64, CommitId, [u8; 32])> {
         ensure(bytes.len() == 182 && &bytes[..4] == b"CKPT")?;
+        if bytes[4..6] != SNAPSHOT_SCHEMA.to_be_bytes() {
+            return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_SCHEMA"));
+        }
         verify_signature(&self.root, CHECKPOINT_DOMAIN, bytes)?;
         let mut r = Reader(&bytes[4..118]);
-        ensure(r.array::<2>()? == 1u16.to_be_bytes())?;
+        ensure(r.array::<2>()? == SNAPSHOT_SCHEMA.to_be_bytes())?;
         ensure(r.array::<32>()? == self.network && r.u64()? == self.epoch)?;
         let result = (r.u64()?, r.array()?, r.array()?);
         r.done()?;
@@ -124,7 +128,7 @@ impl State {
         ensure(!self.unavailable && root.public() == self.root)?;
         let data = self.material_data()?;
         let mut out = b"SNAP".to_vec();
-        out.extend(1u16.to_be_bytes());
+        out.extend(SNAPSHOT_SCHEMA.to_be_bytes());
         out.extend(self.network);
         out.extend(self.epoch.to_be_bytes());
         out.extend(self.head.0.to_be_bytes());
@@ -154,9 +158,12 @@ impl State {
         epoch: u64,
     ) -> Result<Self> {
         ensure((154..=MAX_SNAPSHOT).contains(&bytes.len()) && &bytes[..4] == b"SNAP")?;
+        if bytes[4..6] != SNAPSHOT_SCHEMA.to_be_bytes() {
+            return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_SCHEMA"));
+        }
         verify_signature(&root, SNAPSHOT_DOMAIN, bytes)?;
         let mut r = Reader(&bytes[4..bytes.len() - 64]);
-        ensure(r.array::<2>()? == 1u16.to_be_bytes())?;
+        ensure(r.array::<2>()? == SNAPSHOT_SCHEMA.to_be_bytes())?;
         ensure(r.array::<32>()? == network && r.u64()? == epoch)?;
         let head = (r.u64()?, r.array()?);
         let material = r.blob(MAX_MATERIAL)?;
@@ -277,6 +284,24 @@ impl State {
                 .get(id)
                 .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
+        }
+        for (key, old) in &previous.path_policies {
+            let new = self
+                .path_policies
+                .get(key)
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+            self.latest(
+                old.op,
+                old.deleted,
+                new.op,
+                new.deleted,
+                old.node == new.node
+                    && old.peer == new.peer
+                    && old.enforcement == new.enforcement
+                    && old.route == new.route
+                    && old.family == new.family
+                    && old.expected_op == new.expected_op,
+            )?;
         }
         if self.head.0 == previous.head.0 {
             ensure(self.material_data()? == previous.material_data()?)?;
@@ -519,6 +544,33 @@ impl State {
                 [0; 32],
             )?;
         }
+        for entry in self.path_policies.values() {
+            add(
+                entry.op,
+                Action::PutPathPolicy(PutPathPolicy {
+                    node: entry.node,
+                    peer: entry.peer,
+                    expected_op: entry.expected_op,
+                    enforcement: entry.enforcement,
+                    route: entry.route,
+                    family: entry.family,
+                }),
+                zero,
+                [0; 32],
+            )?;
+            if let Some(id) = entry.deleted {
+                add(
+                    id,
+                    Action::RemovePathPolicy(RemovePathPolicy {
+                        node: entry.node,
+                        peer: entry.peer,
+                        expected_op: entry.op,
+                    }),
+                    zero,
+                    [0; 32],
+                )?;
+            }
+        }
         count(&mut out, facts.len())?;
         for (_, (id, action, author, proof)) in facts {
             out.extend(id);
@@ -633,7 +685,8 @@ impl State {
                 && self.pools.len() <= MAX_POOLS
                 && self.claims.len() <= MAX_CLAIMS
                 && self.guests.len() <= MAX_GUEST_POLICIES
-                && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES,
+                && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES
+                && self.path_policies.len() <= MAX_PATH_POLICIES,
         )?;
         for (id, cap) in &self.capabilities {
             ensure(cap.revoked == self.revocations.get(id).copied())?;
@@ -680,6 +733,17 @@ impl State {
                 self.capabilities.contains_key(grant)
                     && self.ops.get(revoked) > self.ops.get(grant),
             )?;
+        }
+        for entry in self.path_policies.values() {
+            if entry.expected_op != [0; 32] {
+                ensure(
+                    self.ops.contains_key(&entry.expected_op)
+                        && self.ops.get(&entry.expected_op) < self.ops.get(&entry.op),
+                )?;
+            }
+            if let Some(deleted) = entry.deleted {
+                ensure(self.ops.get(&deleted) > self.ops.get(&entry.op))?;
+            }
         }
         Ok(())
     }
