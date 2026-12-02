@@ -34,7 +34,9 @@ pub(super) fn actor_probe(packet: &[u8]) -> Option<u32> {
         || packet[0] != 0x45
         || packet[1] != 0
         || packet[2..4] != 24u16.to_be_bytes()
-        || packet[4..20].iter().any(|byte| *byte != 0)
+        || packet[4..12].iter().any(|byte| *byte != 0)
+        || packet[12..16] != [10, 0, 0, 2]
+        || packet[16..20] != [10, 0, 0, 1]
     {
         return None;
     }
@@ -127,12 +129,129 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
 }
 
 fn management(dir: &std::path::Path, name: &str, root: [u8; 32]) -> bee_node::management::Config {
+    let state_file = dir.join(format!("{name}.management"));
+    // A restart binds the same governance store the first process created, so
+    // creation is only requested while the file is still absent.
+    let initialize = !state_file.exists();
     bee_node::management::Config {
-        state_file: dir.join(format!("{name}.management")),
+        state_file,
         governance_public: root,
         epoch: 1,
         realm: [1; 16],
-        initialize: true,
+        initialize,
+    }
+}
+
+pub(super) fn prepare_management(
+    dir: &Path,
+    root: &Identity,
+    identities: [Identity; 2],
+    wall: u64,
+) {
+    use bee_core::management::{self as gov, Action, Claims, Op, PERMANENT, State};
+
+    // Minimal durable counterpart of autonomy::tests::Lab::management_state:
+    // keep its network, realm, pools and per-index addresses, without service capabilities.
+    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    let mut apply = |action| {
+        let op = Op::signed(
+            root,
+            Claims {
+                network: [7; 32],
+                epoch: 1,
+                author_seq: state.next_root_sequence().unwrap(),
+                issued: wall,
+                expires: wall + 3600,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            action,
+        )
+        .unwrap();
+        let commit = state.prepare(op, root, wall).unwrap();
+        state.accept(commit).unwrap();
+    };
+    for (pool, address, prefix_len) in [([0xa1; 16], "10.0.0.0", 24), ([0xa2; 16], "fd00::", 64)] {
+        apply(Action::SetIpPool(gov::SetIpPool {
+            pool,
+            realm: [1; 16],
+            address: address.parse().unwrap(),
+            prefix_len,
+            kind: gov::PoolKind::Member,
+            lease_secs: 3600,
+        }));
+    }
+    for (i, identity) in identities.iter().enumerate() {
+        apply(Action::AddMember(gov::AddMember {
+            node: identity.id(),
+            expires: PERMANENT,
+            relay: true,
+            data: true,
+        }));
+        let peer = &identities[1 - i];
+        apply(Action::PutAclRule(gov::PutAclRule {
+            rule: [i as u8 + 1; 16],
+            subject: identity.id(),
+            resource: gov::node_resource(&peer.id()),
+            effect: gov::Effect::Allow,
+            valid_until: PERMANENT,
+        }));
+        for (family, pool, address) in [
+            (4, [0xa1; 16], format!("10.0.0.{}", i + 1)),
+            (6, [0xa2; 16], format!("fd00::{:x}", i + 1)),
+        ] {
+            let mut claim = [family; 32];
+            claim[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            apply(Action::ReserveAddress(gov::ReserveAddress {
+                claim,
+                realm: [1; 16],
+                pool,
+                node: identity.id(),
+                address: address.parse().unwrap(),
+                kind: gov::ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }));
+        }
+    }
+    for ((role, identity), state) in ["a", "b"]
+        .into_iter()
+        .zip(identities)
+        .zip([state.clone(), state])
+    {
+        let owner = identity.id();
+        // Production SDK first startup also accepts empty governance with a valid ticket.
+        // Successful binding does not authorize communication: governance still fails closed
+        // on business handshakes and packets until membership, ACL and claims are present.
+        // Bind only to initialize the real governance/IPAM stores, without polling or peers;
+        // close their locks before committing the signed state for the child to reopen.
+        drop(
+            Node::bind_member(
+                identity,
+                Config {
+                    ticket: ticket(dir, role),
+                    authorities: vec![root.public()],
+                    sequence_file: dir.join(format!("{role}.sequence")),
+                    management: management(dir, role, root.public()),
+                },
+                &["127.0.0.1:0".parse().unwrap()],
+                Limits::default(),
+                wall,
+                0,
+            )
+            .unwrap(),
+        );
+        bee_node::management::store::Store::open(
+            &dir.join(format!("{role}.management")),
+            [7; 32],
+            owner,
+            root.public(),
+            1,
+            false,
+        )
+        .unwrap()
+        .commit(state)
+        .unwrap();
     }
 }
 
@@ -201,9 +320,37 @@ pub(super) fn run() {
         n.connect_mesh(peer).unwrap();
     }
     n.poll(wall(), 0).unwrap();
+    // For data actors, `ready` also promises ACTIVE local and peer IPv4 claims, not
+    // just a successful bind: restored static reservations must observe conflicts first.
+    if matches!(role.as_str(), "a" | "b") {
+        loop {
+            let now = start.elapsed().as_millis() as u64;
+            n.poll(wall(), now).unwrap();
+            let view = n.address_view();
+            if view.as_ref().is_some_and(|view| {
+                [n.id(), peer].into_iter().all(|node| {
+                    view.entries
+                        .iter()
+                        .any(|entry| entry.node == node && entry.address.is_ipv4())
+                })
+            }) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "ADDRESS_NOT_ACTIVE: role={role}, own={}, peer={}, active_view={view:?}, \
+                 signed_reservations={:?} (unpublished claim phases are not exposed by address_view)",
+                hex(&n.id()),
+                hex(&peer),
+                n.management_state().map(|state| state.claims()),
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let ready_now = start.elapsed().as_millis() as u64;
     let sequence = n.next_record_sequence().unwrap();
     emit(
-        json!({"event":"ready","pid":std::process::id(),"id":n.id(),"address":n.addresses().unwrap()[0].to_string(),"sequence":sequence,"boot":n.mesh_topology(wall(),0).and_then(|g|g.nodes.get(&n.id()).map(|v|v.boot))}),
+        json!({"event":"ready","pid":std::process::id(),"id":n.id(),"address":n.addresses().unwrap()[0].to_string(),"sequence":sequence,"boot":n.mesh_topology(wall(),ready_now).and_then(|g|g.nodes.get(&n.id()).map(|v|v.boot))}),
     );
     let (tx, rx) = mpsc::sync_channel(8);
     std::thread::spawn(move || {
@@ -283,16 +430,18 @@ pub(super) fn run() {
             && await_path.is_none_or(|old| !n.mesh_paths(peer, now).contains(&old))
             && await_epoch.is_none_or(|old| n.session_epoch(peer) != Some(old))
         {
-            let mut packet = vec![0; 24];
+            let mut packet = [0; 24];
             packet[0] = 0x45;
             packet[2..4].copy_from_slice(&24u16.to_be_bytes());
+            packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+            packet[16..20].copy_from_slice(&[10, 0, 0, 1]);
             let probe = completed_probes
                 .checked_add(1)
                 .expect("bounded actor probe count");
             packet[20..24].copy_from_slice(&probe.to_be_bytes());
             let flow = FlowKey {
-                source: "10.0.0.1".parse().unwrap(),
-                destination: "10.0.0.2".parse().unwrap(),
+                source: "10.0.0.2".parse().unwrap(),
+                destination: "10.0.0.1".parse().unwrap(),
                 source_port: 42,
                 destination_port: 80,
                 protocol: 17,

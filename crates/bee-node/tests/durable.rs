@@ -162,8 +162,9 @@ fn fixture() -> (Temp, Identity) {
     let root = Identity::generate().unwrap();
     fs::write(dir.join("root.pub"), root.public()).unwrap();
     let now = wall();
-    for role in ["a", "b"] {
-        let identity = bee_node::identity::create(&dir.join(format!("{role}.id"))).unwrap();
+    let identities =
+        ["a", "b"].map(|role| bee_node::identity::create(&dir.join(format!("{role}.id"))).unwrap());
+    for (role, identity) in ["a", "b"].into_iter().zip(&identities) {
         let t = Ticket::sign(
             TicketClaims {
                 network: [7; 32],
@@ -180,6 +181,7 @@ fn fixture() -> (Temp, Identity) {
         .unwrap();
         fs::write(dir.join(format!("{role}.ticket")), t.encode().unwrap()).unwrap();
     }
+    actor::prepare_management(dir, &root, identities, now);
     (temp, root)
 }
 
