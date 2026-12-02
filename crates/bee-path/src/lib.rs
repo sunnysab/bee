@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Install and wait-for-READY budget in local monotonic seconds.
 pub const INSTALL_TIMEOUT: u64 = 10;
 pub mod routing;
+pub use routing::{PlanConstraints, PlannedRoute, Planner};
 /// Refresh interval cap; short leases refresh every `lease / 3`.
 pub const REFRESH_CAP: u16 = 20;
 /// Bound on live-plus-tombstone path entries per node.
@@ -132,6 +133,18 @@ pub struct Installer {
 }
 
 impl Installer {
+    /// Every tracked path, including relay/destination paths and retained tombstones.
+    /// Callers use `phase` and `hops` to decide which live paths need retirement.
+    pub fn path_ids(&self) -> impl Iterator<Item = PathId> + '_ {
+        self.paths.keys().copied()
+    }
+
+    /// Immediately revoke one path at any role and notify its adjacent hops.
+    /// Unlike graceful source release, existing labels stop accepting DATA now.
+    pub fn retire_path(&mut self, path: PathId, now: u64) -> Vec<Effect> {
+        self.abort_path(path, now, REASON_REVOKED)
+    }
+
     pub fn new(local: NodeId, network: NetworkId) -> Self {
         Self {
             local,

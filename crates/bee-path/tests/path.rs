@@ -299,6 +299,48 @@ fn retire_all_keeps_tombstones_and_rejects_late_activation_at_every_hop() {
 }
 
 #[test]
+fn retiring_one_path_revokes_immediately_at_every_role_without_retiring_other_paths() {
+    for at in 0..3 {
+        let mut sim = Sim::new(3);
+        sim.chain(&[0, 1, 2]);
+        let retired = pid(83);
+        let kept = pid(84);
+        sim.run(&[0, 1, 2], retired, 60, 0);
+        sim.run(&[0, 1, 2], kept, 60, 0);
+
+        let effects = sim.inst[at].retire_path(retired, 1);
+        assert_eq!(sim.inst[at].phase(retired), Some(bee_path::Phase::Dead));
+        assert_eq!(sim.inst[at].active_count(), 1);
+        for (_, binding) in sim.inst[at].labels.bindings() {
+            if binding.path == retired {
+                assert_eq!(binding.state, State::Draining);
+                assert_eq!(
+                    binding.lease_until, 1,
+                    "revocation must not preserve the old lease"
+                );
+            } else {
+                assert_eq!(binding.path, kept);
+                assert_eq!(binding.state, State::Active);
+                assert_eq!(binding.lease_until, 60);
+            }
+        }
+        assert!(sim.inst[at].retire_path(retired, 1).is_empty());
+        sim.deliver(at, effects, None, 1);
+        for installer in &sim.inst {
+            assert_eq!(installer.phase(retired), Some(bee_path::Phase::Dead));
+            assert_eq!(installer.active_count(), 1);
+            for (_, binding) in installer.labels.bindings() {
+                if binding.path == retired {
+                    assert_eq!(binding.lease_until, 1);
+                }
+            }
+        }
+        assert!(sim.inst[0].route(retired, 1).is_err());
+        assert!(sim.inst[0].route(kept, 1).is_ok());
+    }
+}
+
+#[test]
 fn multi_hop_install() {
     for (chain, path, lease) in [(&[0, 1][..], pid(1), 60), (&[0, 1, 2, 3], pid(3), 120)] {
         let mut sim = Sim::new(chain.len());

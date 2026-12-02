@@ -10,6 +10,7 @@
 //! the runtime must still install it through the existing PATH state machine and let
 //! each hop confirm its own local adjacency, ACL, HopAuth epoch and READY. The first-hop
 //! transport list is a per-hop preference set, never a claim of aggregated bandwidth.
+use bee_core::path_policy::{Family, Origin, PathFamily, RoutePolicy, allows_family};
 use bee_core::topology::GraphSnapshot;
 use bee_core::{Error, NetworkId, NodeId, Result, transport::TransportKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +26,59 @@ pub const MAX_ROUTES: usize = 2;
 /// Upper bound the signed Link record ABI allows for one link cost.
 pub const MAX_LINK_COST: u32 = 1_000_000;
 
+/// Constraints for one planning decision, independent of READY-path scheduling.
+/// `None` means no route rule, preserving historical cost-based primary and standby selection.
+/// This differs from `Some(PreferDirect)`, which returns only direct routes when available
+/// and otherwise returns relay routes with `DIRECT_PREFERENCE_FALLBACK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanConstraints {
+    pub route: Option<RoutePolicy>,
+    pub family: PathFamily,
+    pub rule_origin: Origin,
+    /// Explicit local ordering, ahead of interface and governance preferences.
+    pub local_preference: Option<RoutePolicy>,
+    /// Soft preference on both endpoint transports; `Any` means no preference.
+    pub interface_preference: PathFamily,
+    pub governance_preference: Option<RoutePolicy>,
+}
+
+impl Default for PlanConstraints {
+    fn default() -> Self {
+        Self {
+            route: None,
+            family: PathFamily::Any,
+            rule_origin: Origin::Local,
+            local_preference: None,
+            interface_preference: PathFamily::Any,
+            governance_preference: None,
+        }
+    }
+}
+
+impl PlanConstraints {
+    fn preferences(self) -> (Option<RoutePolicy>, Option<RoutePolicy>) {
+        let soft = self
+            .route
+            .filter(|route| matches!(route, RoutePolicy::PreferDirect | RoutePolicy::PreferRelay));
+        match self.rule_origin {
+            Origin::Local | Origin::LocalAndGovernance => {
+                (self.local_preference.or(soft), self.governance_preference)
+            }
+            Origin::Governance | Origin::GovernanceDowngraded => {
+                (self.local_preference, self.governance_preference.or(soft))
+            }
+        }
+    }
+
+    fn no_path(self) -> Result<Vec<PlannedRoute>> {
+        match self.route {
+            Some(RoutePolicy::DirectOnly) => Err(Error::Invalid("POLICY_NO_DIRECT_PATH")),
+            Some(RoutePolicy::RelayOnly) => Err(Error::Invalid("POLICY_NO_RELAY_PATH")),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
 /// One route the runtime may hand to the existing PATH installer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedRoute {
@@ -32,11 +86,13 @@ pub struct PlannedRoute {
     pub hops: Vec<NodeId>,
     /// Sum of the per-hop costs used for selection; not a latency prediction.
     pub cost: u64,
-    /// Transports the topology declared for the first hop, deduplicated and in enum order.
-    ///
-    /// Both address families are kept as alternatives; this is not a multipath or
-    /// bandwidth-aggregation claim, and later hops carry no transport claim at all.
+    /// Allowed first-hop transports, deduplicated and in enum order.
+    /// Hard family constraints filter this list; middle-hop families remain unrestricted.
     pub first_transports: Vec<TransportKind>,
+    pub rule_origin: Origin,
+    pub fallback_reason: Option<&'static str>,
+    /// Selected first-hop family. Hard family rules also constrain the final hop.
+    pub selected_family: Family,
 }
 
 /// Pure planner for one NetworkID. It holds no graph and no protocol state.
@@ -56,13 +112,14 @@ impl Planner {
 
     /// Primary route plus, when it exists, a standby that shares no internal relay.
     ///
-    /// Returns an empty vector when no authorized route fits the hop budget; the caller
-    /// must treat that as "keep looking / stay uninstalled", not as an error.
+    /// No route yields an empty vector unless a hard route rule applies, in which case
+    /// `POLICY_NO_DIRECT_PATH` or `POLICY_NO_RELAY_PATH` explains the failed constraint.
     pub fn plan(
         &self,
         graph: &GraphSnapshot,
         source: NodeId,
         target: NodeId,
+        constraints: PlanConstraints,
     ) -> Result<Vec<PlannedRoute>> {
         if graph.network != self.network {
             return Err(Error::Invalid("NETWORK_DENIED"));
@@ -84,31 +141,52 @@ impl Planner {
             }
         }
         let Some(source_view) = graph.nodes.get(&source) else {
-            return Ok(Vec::new());
+            return constraints.no_path();
         };
         let Some(target_view) = graph.nodes.get(&target) else {
-            return Ok(Vec::new());
+            return constraints.no_path();
         };
         if !source_view.data || !target_view.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
 
-        let adjacency = Adjacency::build(graph, source, target)?;
+        let adjacency = Adjacency::build(graph, source, target, constraints.family)?;
+        let search = Search {
+            adjacency: &adjacency,
+            source,
+            target,
+            constraints,
+        };
         let no_bans = BTreeSet::new();
-        let Some(primary) = shortest(&adjacency, source, target, &no_bans, false) else {
-            return Ok(Vec::new());
+        let Some(primary) = search.best(&no_bans, None) else {
+            return constraints.no_path();
         };
         let mut routes = Vec::with_capacity(MAX_ROUTES);
-        // A direct primary leaves no internal relay to exclude, so its standby must skip
-        // the primary edge itself, or the same single-hop route would be returned twice.
-        let skip_direct = primary.hops.len() == 2;
-        let banned: BTreeSet<NodeId> = primary.hops[1..primary.hops.len() - 1]
+        let direct = primary.prefix.hops.len() == 2;
+        let (local, governance) = constraints.preferences();
+        let preferred = local.or(governance);
+        let fallback = preferred.filter(|route| route_penalty(Some(*route), direct) != 0);
+        let fallback_reason = fallback.map(|route| match route {
+            RoutePolicy::PreferDirect | RoutePolicy::DirectOnly => "DIRECT_PREFERENCE_FALLBACK",
+            RoutePolicy::PreferRelay | RoutePolicy::RelayOnly => "RELAY_PREFERENCE_FALLBACK",
+        });
+        let banned: BTreeSet<NodeId> = primary.prefix.hops[1..primary.prefix.hops.len() - 1]
             .iter()
             .copied()
             .collect();
-        routes.push(adjacency.route(primary));
-        if let Some(standby) = shortest(&adjacency, source, target, &banned, skip_direct) {
-            routes.push(adjacency.route(standby));
+        // Once a preference selects a route class, backups must not silently defeat it.
+        let standby_class = if preferred.is_some() {
+            Some(direct)
+        } else if direct {
+            Some(false)
+        } else {
+            None
+        };
+        routes.push(adjacency.route(primary, constraints, fallback_reason));
+        if (!direct || standby_class != Some(true))
+            && let Some(standby) = search.best(&banned, standby_class)
+        {
+            routes.push(adjacency.route(standby, constraints, fallback_reason));
         }
         Ok(routes)
     }
@@ -131,7 +209,12 @@ struct Adjacency {
 }
 
 impl Adjacency {
-    fn build(graph: &GraphSnapshot, source: NodeId, target: NodeId) -> Result<Self> {
+    fn build(
+        graph: &GraphSnapshot,
+        source: NodeId,
+        target: NodeId,
+        family: PathFamily,
+    ) -> Result<Self> {
         let mut edges = Edges::new();
         for link in &graph.links {
             if link.a == [0; 32]
@@ -156,6 +239,11 @@ impl Adjacency {
             {
                 continue;
             }
+            if (a.id == source || b.id == source || a.id == target || b.id == target)
+                && !family_allows(family, link.transport)
+            {
+                continue;
+            }
             insert(&mut edges, a.id, b.id, link.transport, link.cost);
             // The topology library only publishes edges both ends confirmed as Up.
             insert(&mut edges, b.id, a.id, link.transport, link.cost);
@@ -163,18 +251,31 @@ impl Adjacency {
         Ok(Self { edges })
     }
 
-    fn route(&self, prefix: Prefix) -> PlannedRoute {
-        let Prefix { cost, hops } = prefix;
+    fn route(
+        &self,
+        candidate: Candidate,
+        constraints: PlanConstraints,
+        fallback_reason: Option<&'static str>,
+    ) -> PlannedRoute {
+        let Prefix { cost, hops } = candidate.prefix;
         let first_transports = self
             .edges
             .get(&hops[0])
             .and_then(|next| next.get(&hops[1]))
             .map(|edge| edge.transports.iter().copied().collect::<Vec<_>>())
             .unwrap_or_default();
+        let selected_family = match candidate.family {
+            PathFamily::Ipv4Only => Family::Ipv4,
+            PathFamily::Ipv6Only => Family::Ipv6,
+            PathFamily::Any => transport_family(first_transports[0]),
+        };
         PlannedRoute {
             hops,
             cost,
             first_transports,
+            rule_origin: constraints.rule_origin,
+            fallback_reason,
+            selected_family,
         }
     }
 }
@@ -203,6 +304,92 @@ impl Prefix {
     }
 }
 
+fn transport_family(transport: TransportKind) -> Family {
+    match transport {
+        TransportKind::Udp4 | TransportKind::Tcp4 => Family::Ipv4,
+        TransportKind::Udp6 | TransportKind::Tcp6 => Family::Ipv6,
+    }
+}
+
+fn family_allows(family: PathFamily, transport: TransportKind) -> bool {
+    allows_family(family, transport_family(transport))
+}
+
+fn route_penalty(preference: Option<RoutePolicy>, direct: bool) -> u8 {
+    match preference {
+        Some(RoutePolicy::PreferDirect | RoutePolicy::DirectOnly) => u8::from(!direct),
+        Some(RoutePolicy::PreferRelay | RoutePolicy::RelayOnly) => u8::from(direct),
+        None => 0,
+    }
+}
+
+struct Candidate {
+    prefix: Prefix,
+    family: PathFamily,
+    rank: (u8, u8, u8),
+}
+
+struct Search<'a> {
+    adjacency: &'a Adjacency,
+    source: NodeId,
+    target: NodeId,
+    constraints: PlanConstraints,
+}
+
+impl Search<'_> {
+    fn best(&self, banned: &BTreeSet<NodeId>, class: Option<bool>) -> Option<Candidate> {
+        let (local, governance) = self.constraints.preferences();
+        let mut best: Option<Candidate> = None;
+        for direct in [true, false] {
+            if class.is_some_and(|required| required != direct)
+                || matches!(self.constraints.route, Some(RoutePolicy::DirectOnly)) && !direct
+                || matches!(self.constraints.route, Some(RoutePolicy::RelayOnly)) && direct
+            {
+                continue;
+            }
+            // Separate bounded searches preserve the cheapest prefix for each family
+            // preference instead of discarding it behind a cheaper wrong-family prefix.
+            for preferred in [true, false] {
+                let family = if preferred {
+                    self.constraints.interface_preference
+                } else {
+                    PathFamily::Any
+                };
+                if preferred && family == PathFamily::Any {
+                    continue;
+                }
+                let Some(prefix) = shortest(self, banned, direct, family) else {
+                    continue;
+                };
+                let candidate = Candidate {
+                    prefix,
+                    family,
+                    rank: (
+                        route_penalty(local, direct),
+                        u8::from(
+                            !preferred && self.constraints.interface_preference != PathFamily::Any,
+                        ),
+                        route_penalty(governance, direct),
+                    ),
+                };
+                if best.as_ref().is_none_or(|kept| {
+                    (
+                        candidate.rank,
+                        candidate.prefix.cost,
+                        &candidate.prefix.hops,
+                    ) < (kept.rank, kept.prefix.cost, &kept.prefix.hops)
+                }) {
+                    best = Some(candidate);
+                }
+                // A preferred-family candidate dominates the unrestricted candidate
+                // within this route class regardless of cost.
+                break;
+            }
+        }
+        best
+    }
+}
+
 /// Cheapest route within the hop budget, ties broken by the NodeID sequence.
 ///
 /// Layered by hop count instead of one global shortest path: a global optimum that needs
@@ -212,12 +399,28 @@ impl Prefix {
 /// walk across all allowed layers cannot contain a cycle: removing it would yield a
 /// strictly cheaper allowed walk. No path-dependent visited-set pruning is needed.
 fn shortest(
-    adjacency: &Adjacency,
-    source: NodeId,
-    target: NodeId,
+    search: &Search<'_>,
     banned: &BTreeSet<NodeId>,
-    skip_direct: bool,
+    direct: bool,
+    family: PathFamily,
 ) -> Option<Prefix> {
+    let Search {
+        adjacency,
+        source,
+        target,
+        ..
+    } = *search;
+    if direct {
+        let edge = adjacency.edges.get(&source)?.get(&target)?;
+        return edge
+            .transports
+            .iter()
+            .any(|kind| family_allows(family, *kind))
+            .then(|| Prefix {
+                cost: u64::from(edge.cost),
+                hops: vec![source, target],
+            });
+    }
     // Layer 0 holds only the source; every later layer holds one cheap prefix per node.
     let mut layer: BTreeMap<NodeId, Prefix> = BTreeMap::from([(
         source,
@@ -238,8 +441,14 @@ fn shortest(
                 continue;
             };
             for (neighbor, edge) in neighbors {
-                if banned.contains(neighbor)
-                    || (skip_direct && *node == source && *neighbor == target)
+                if *neighbor == source
+                    || banned.contains(neighbor)
+                    || (!direct && *node == source && *neighbor == target)
+                    || ((*node == source || *neighbor == target)
+                        && !edge
+                            .transports
+                            .iter()
+                            .any(|kind| family_allows(family, *kind)))
                 {
                     continue;
                 }
@@ -325,7 +534,9 @@ mod tests {
     }
 
     fn plan(g: &GraphSnapshot, source: u8, target: u8) -> Vec<PlannedRoute> {
-        planner().plan(g, id(source), id(target)).unwrap()
+        planner()
+            .plan(g, id(source), id(target), PlanConstraints::default())
+            .unwrap()
     }
 
     #[test]
@@ -465,12 +676,12 @@ mod tests {
             links: vec![link(1, 2, TransportKind::Udp4, 1)],
         };
         assert!(matches!(
-            planner().plan(&revoked, id(1), id(2)),
+            planner().plan(&revoked, id(1), id(2), PlanConstraints::default()),
             Err(Error::Invalid("DATA_DENIED"))
         ));
         // A revoked source is refused the same way, even with a reachable target.
         assert!(matches!(
-            planner().plan(&revoked, id(2), id(1)),
+            planner().plan(&revoked, id(2), id(1), PlanConstraints::default()),
             Err(Error::Invalid("DATA_DENIED"))
         ));
         // A source that is not in the snapshot cannot be routed from.
@@ -485,16 +696,16 @@ mod tests {
         let mut g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         g.network = [8; 32];
         assert!(matches!(
-            planner().plan(&g, id(1), id(2)),
+            planner().plan(&g, id(1), id(2), PlanConstraints::default()),
             Err(Error::Invalid("NETWORK_DENIED"))
         ));
         let g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         assert!(matches!(
-            planner().plan(&g, [0; 32], id(2)),
+            planner().plan(&g, [0; 32], id(2), PlanConstraints::default()),
             Err(Error::Invalid("BAD_ENDPOINT"))
         ));
         assert!(matches!(
-            planner().plan(&g, id(1), id(1)),
+            planner().plan(&g, id(1), id(1), PlanConstraints::default()),
             Err(Error::Invalid("SELF_PATH"))
         ));
     }
@@ -565,7 +776,7 @@ mod tests {
         for bad in [0, MAX_LINK_COST + 1] {
             let g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, bad)]);
             assert!(matches!(
-                planner().plan(&g, id(1), id(2)),
+                planner().plan(&g, id(1), id(2), PlanConstraints::default()),
                 Err(Error::Invalid("BAD_GRAPH"))
             ));
         }
@@ -643,7 +854,7 @@ mod tests {
             vec![link(1, 9, TransportKind::Udp4, 1)],
         ] {
             assert!(matches!(
-                planner().plan(&base(links), id(1), id(2)),
+                planner().plan(&base(links), id(1), id(2), PlanConstraints::default()),
                 Err(Error::Invalid("BAD_GRAPH"))
             ));
         }
@@ -656,7 +867,7 @@ mod tests {
             links: Vec::new(),
         };
         assert!(matches!(
-            planner().plan(&mismatched, id(1), id(2)),
+            planner().plan(&mismatched, id(1), id(2), PlanConstraints::default()),
             Err(Error::Invalid("BAD_GRAPH"))
         ));
     }
@@ -673,7 +884,7 @@ mod tests {
         let extra = view(max_nodes + 1, true, true);
         oversized.nodes.insert(extra.id, extra);
         assert!(matches!(
-            planner().plan(&oversized, id(1), id(2)),
+            planner().plan(&oversized, id(1), id(2), PlanConstraints::default()),
             Err(Error::Invalid("RESOURCE_LIMITED"))
         ));
         // Exactly MAX_LINKS parallel records stay within budget and collapse to one edge.
@@ -692,9 +903,358 @@ mod tests {
                 .collect(),
         );
         assert!(matches!(
-            planner().plan(&too_many, id(1), id(2)),
+            planner().plan(&too_many, id(1), id(2), PlanConstraints::default()),
             Err(Error::Invalid("RESOURCE_LIMITED"))
         ));
+    }
+
+    fn constrained(g: &GraphSnapshot, route: RoutePolicy) -> Result<Vec<PlannedRoute>> {
+        planner().plan(
+            g,
+            id(1),
+            id(2),
+            PlanConstraints {
+                route: Some(route),
+                ..PlanConstraints::default()
+            },
+        )
+    }
+
+    #[test]
+    fn route_rules_choose_only_the_requested_class_and_explain_fallbacks() {
+        let both = graph(
+            &[1, 2, 3, 4],
+            1,
+            2,
+            vec![
+                link(1, 2, TransportKind::Udp4, 1),
+                link(1, 3, TransportKind::Udp4, 1),
+                link(3, 2, TransportKind::Udp4, 1),
+                link(1, 4, TransportKind::Udp4, 2),
+                link(4, 2, TransportKind::Udp4, 2),
+            ],
+        );
+        for rule in [RoutePolicy::PreferDirect, RoutePolicy::DirectOnly] {
+            let routes = constrained(&both, rule).unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].hops, hops(&[1, 2]));
+            assert_eq!(routes[0].fallback_reason, None);
+        }
+        for rule in [RoutePolicy::PreferRelay, RoutePolicy::RelayOnly] {
+            let routes = constrained(&both, rule).unwrap();
+            assert_eq!(
+                routes.iter().map(|r| r.hops.clone()).collect::<Vec<_>>(),
+                vec![hops(&[1, 3, 2]), hops(&[1, 4, 2])]
+            );
+            assert!(routes.iter().all(|r| r.fallback_reason.is_none()));
+        }
+        let mut relay_only = both.clone();
+        relay_only.links.remove(0);
+        let routes = constrained(&relay_only, RoutePolicy::PreferDirect).unwrap();
+        assert_eq!(routes.len(), 2);
+        assert!(
+            routes
+                .iter()
+                .all(|r| r.hops.len() >= 3
+                    && r.fallback_reason == Some("DIRECT_PREFERENCE_FALLBACK"))
+        );
+        assert!(matches!(
+            constrained(&relay_only, RoutePolicy::DirectOnly),
+            Err(Error::Invalid("POLICY_NO_DIRECT_PATH"))
+        ));
+        let direct_only = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
+        let routes = constrained(&direct_only, RoutePolicy::PreferRelay).unwrap();
+        assert_eq!(routes[0].hops, hops(&[1, 2]));
+        assert_eq!(routes[0].fallback_reason, Some("RELAY_PREFERENCE_FALLBACK"));
+        assert!(matches!(
+            constrained(&direct_only, RoutePolicy::RelayOnly),
+            Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+        ));
+        let empty = graph(&[1, 2], 1, 2, vec![]);
+        for rule in [RoutePolicy::PreferDirect, RoutePolicy::PreferRelay] {
+            assert!(constrained(&empty, rule).unwrap().is_empty());
+        }
+        for g in [empty, graph(&[1], 1, 2, vec![])] {
+            assert!(matches!(
+                constrained(&g, RoutePolicy::DirectOnly),
+                Err(Error::Invalid("POLICY_NO_DIRECT_PATH"))
+            ));
+            assert!(matches!(
+                constrained(&g, RoutePolicy::RelayOnly),
+                Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+            ));
+        }
+    }
+
+    #[test]
+    fn hard_families_filter_both_endpoints_but_not_middle_hops() {
+        for (family, outer, middle, selected) in [
+            (
+                PathFamily::Ipv4Only,
+                TransportKind::Tcp4,
+                TransportKind::Udp6,
+                Family::Ipv4,
+            ),
+            (
+                PathFamily::Ipv6Only,
+                TransportKind::Tcp6,
+                TransportKind::Udp4,
+                Family::Ipv6,
+            ),
+        ] {
+            let mut g = graph(
+                &[1, 2, 3, 4],
+                1,
+                2,
+                vec![
+                    link(1, 3, outer, 10),
+                    link(3, 4, middle, 1),
+                    link(4, 2, outer, 10),
+                    link(1, 3, middle, 1),
+                    link(4, 2, middle, 1),
+                ],
+            );
+            let constraints = PlanConstraints {
+                route: Some(RoutePolicy::RelayOnly),
+                family,
+                ..PlanConstraints::default()
+            };
+            let routes = planner().plan(&g, id(1), id(2), constraints).unwrap();
+            assert_eq!(routes[0].hops, hops(&[1, 3, 4, 2]));
+            assert_eq!(routes[0].cost, 21);
+            assert_eq!(routes[0].first_transports, vec![outer]);
+            assert_eq!(routes[0].selected_family, selected);
+            for endpoint in [0, 2] {
+                let removed = g.links.remove(endpoint);
+                assert!(matches!(
+                    planner().plan(&g, id(1), id(2), constraints),
+                    Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+                ));
+                g.links.insert(endpoint, removed);
+            }
+            let any = planner()
+                .plan(&g, id(1), id(2), PlanConstraints::default())
+                .unwrap();
+            assert_eq!(any[0].cost, 3);
+        }
+    }
+
+    #[test]
+    fn family_filtering_precedes_route_preferences() {
+        let g = graph(
+            &[1, 2, 3],
+            1,
+            2,
+            vec![
+                link(1, 2, TransportKind::Udp6, 1),
+                link(1, 3, TransportKind::Udp4, 1),
+                link(3, 2, TransportKind::Udp4, 1),
+            ],
+        );
+        let constraints = PlanConstraints {
+            route: Some(RoutePolicy::PreferDirect),
+            family: PathFamily::Ipv4Only,
+            ..PlanConstraints::default()
+        };
+        let routes = planner().plan(&g, id(1), id(2), constraints).unwrap();
+        assert_eq!(routes[0].hops, hops(&[1, 3, 2]));
+        assert_eq!(
+            routes[0].fallback_reason,
+            Some("DIRECT_PREFERENCE_FALLBACK")
+        );
+        assert_eq!(routes[0].selected_family, Family::Ipv4);
+        assert!(matches!(
+            planner().plan(
+                &g,
+                id(1),
+                id(2),
+                PlanConstraints {
+                    route: Some(RoutePolicy::DirectOnly),
+                    ..constraints
+                }
+            ),
+            Err(Error::Invalid("POLICY_NO_DIRECT_PATH"))
+        ));
+    }
+
+    #[test]
+    fn ranking_is_local_then_interface_then_governance_then_cost() {
+        let g = graph(
+            &[1, 2, 3, 4],
+            1,
+            2,
+            vec![
+                link(1, 2, TransportKind::Udp4, 50),
+                link(1, 3, TransportKind::Udp6, 10),
+                link(3, 2, TransportKind::Udp6, 10),
+                link(1, 4, TransportKind::Udp4, 1),
+                link(4, 2, TransportKind::Udp4, 1),
+            ],
+        );
+        let mut constraints = PlanConstraints {
+            local_preference: Some(RoutePolicy::PreferDirect),
+            interface_preference: PathFamily::Ipv6Only,
+            governance_preference: Some(RoutePolicy::PreferRelay),
+            rule_origin: Origin::LocalAndGovernance,
+            ..PlanConstraints::default()
+        };
+        let routes = planner().plan(&g, id(1), id(2), constraints).unwrap();
+        assert_eq!(routes[0].hops, hops(&[1, 2]));
+        assert_eq!(routes[0].rule_origin, Origin::LocalAndGovernance);
+        constraints.local_preference = None;
+        constraints.governance_preference = Some(RoutePolicy::PreferDirect);
+        let routes = planner().plan(&g, id(1), id(2), constraints).unwrap();
+        assert_eq!(routes[0].hops, hops(&[1, 3, 2]));
+        assert_eq!(routes[0].selected_family, Family::Ipv6);
+        constraints.interface_preference = PathFamily::Any;
+        assert_eq!(
+            planner().plan(&g, id(1), id(2), constraints).unwrap()[0].hops,
+            hops(&[1, 2])
+        );
+        constraints.governance_preference = None;
+        assert_eq!(
+            planner().plan(&g, id(1), id(2), constraints).unwrap()[0].hops,
+            hops(&[1, 4, 2])
+        );
+        constraints.route = Some(RoutePolicy::DirectOnly);
+        constraints.local_preference = Some(RoutePolicy::PreferRelay);
+        assert_eq!(
+            planner().plan(&g, id(1), id(2), constraints).unwrap()[0].hops,
+            hops(&[1, 2])
+        );
+    }
+
+    #[test]
+    fn governance_route_preferences_follow_interface_preferences() {
+        let g = graph(
+            &[1, 2, 3],
+            1,
+            2,
+            vec![
+                link(1, 2, TransportKind::Udp4, 1),
+                link(1, 3, TransportKind::Udp6, 1),
+                link(3, 2, TransportKind::Udp6, 1),
+            ],
+        );
+        for origin in [Origin::Governance, Origin::GovernanceDowngraded] {
+            let routes = planner()
+                .plan(
+                    &g,
+                    id(1),
+                    id(2),
+                    PlanConstraints {
+                        route: Some(RoutePolicy::PreferDirect),
+                        rule_origin: origin,
+                        interface_preference: PathFamily::Ipv6Only,
+                        ..PlanConstraints::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(routes[0].hops, hops(&[1, 3, 2]));
+            assert_eq!(routes[0].rule_origin, origin);
+        }
+    }
+
+    #[test]
+    fn default_preserves_frozen_cost_tie_and_unit_cost_primary_and_standby() {
+        for (direct_cost, expected) in [
+            (2, vec![(hops(&[1, 3, 5]), 2), (hops(&[1, 5]), 2)]),
+            (1, vec![(hops(&[1, 5]), 1), (hops(&[1, 3, 5]), 2)]),
+        ] {
+            let g = graph(
+                &[1, 3, 5],
+                1,
+                5,
+                vec![
+                    link(1, 5, TransportKind::Udp4, direct_cost),
+                    link(1, 3, TransportKind::Udp4, 1),
+                    link(3, 5, TransportKind::Udp4, 1),
+                ],
+            );
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(hops, cost)| PlannedRoute {
+                    hops,
+                    cost,
+                    first_transports: vec![TransportKind::Udp4],
+                    rule_origin: Origin::Local,
+                    fallback_reason: None,
+                    selected_family: Family::Ipv4,
+                })
+                .collect();
+            assert_eq!(plan(&g, 1, 5), expected);
+            let preferred = planner()
+                .plan(
+                    &g,
+                    id(1),
+                    id(5),
+                    PlanConstraints {
+                        route: Some(RoutePolicy::PreferDirect),
+                        ..PlanConstraints::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(preferred.len(), 1);
+            assert_eq!(preferred[0].hops, hops(&[1, 5]));
+            assert_eq!(preferred[0].fallback_reason, None);
+        }
+    }
+
+    #[test]
+    fn a_cycle_back_to_the_source_is_not_a_relay_path() {
+        let g = graph(
+            &[1, 2, 3],
+            1,
+            2,
+            vec![
+                link(1, 2, TransportKind::Udp4, 1),
+                link(1, 3, TransportKind::Udp4, 1),
+            ],
+        );
+        assert!(matches!(
+            constrained(&g, RoutePolicy::RelayOnly),
+            Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+        ));
+        let routes = constrained(&g, RoutePolicy::PreferRelay).unwrap();
+        assert_eq!(routes[0].hops, hops(&[1, 2]));
+        assert_eq!(routes[0].fallback_reason, Some("RELAY_PREFERENCE_FALLBACK"));
+    }
+
+    #[test]
+    fn interface_preference_requires_both_endpoints_and_yields_to_hard_family() {
+        let g = graph(
+            &[1, 2, 3, 4],
+            1,
+            2,
+            vec![
+                link(1, 3, TransportKind::Udp6, 1),
+                link(3, 2, TransportKind::Udp4, 1),
+                link(1, 4, TransportKind::Udp6, 10),
+                link(4, 2, TransportKind::Udp6, 10),
+                link(1, 2, TransportKind::Udp4, 30),
+            ],
+        );
+        let constraints = PlanConstraints {
+            interface_preference: PathFamily::Ipv6Only,
+            ..PlanConstraints::default()
+        };
+        let routes = planner().plan(&g, id(1), id(2), constraints).unwrap();
+        assert_eq!(routes[0].hops, hops(&[1, 4, 2]));
+        assert_eq!(routes[0].selected_family, Family::Ipv6);
+        let routes = planner()
+            .plan(
+                &g,
+                id(1),
+                id(2),
+                PlanConstraints {
+                    family: PathFamily::Ipv4Only,
+                    ..constraints
+                },
+            )
+            .unwrap();
+        assert_eq!(routes[0].hops, hops(&[1, 2]));
+        assert_eq!(routes[0].selected_family, Family::Ipv4);
+        assert_eq!(routes[0].first_transports, vec![TransportKind::Udp4]);
     }
 }
 
@@ -791,7 +1351,7 @@ mod model_tests {
             };
             let expected = exhaustive(&graph, id(1), id(10));
             let actual = planner
-                .plan(&graph, id(1), id(10))
+                .plan(&graph, id(1), id(10), PlanConstraints::default())
                 .unwrap()
                 .first()
                 .map(|r| (r.cost, r.hops.clone()));

@@ -6,9 +6,11 @@
 //! a selection is only a hint the caller must still confirm with `Installer::route`.
 //! Failures and quality moves are both rate limited by [`COOLDOWN_MS`], while a dead,
 //! expired or released path is dropped from every flow at once.
+use crate::routing::{MAX_ROUTE_NODES, PlanConstraints};
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
     native::NativePermit,
+    path_policy::{Family, allows_family, allows_hop_count},
     transport::{TransportKind, TransportPathId},
 };
 use std::{collections::BTreeMap, net::IpAddr};
@@ -139,6 +141,16 @@ pub struct Manager {
 }
 
 impl Manager {
+    /// Recheck hard constraints before installing a plan or switching its transport.
+    /// `hops` counts links, not nodes; preferences never reject a usable fallback.
+    pub fn admits(&self, constraints: PlanConstraints, hops: usize, family: Family) -> bool {
+        (1..MAX_ROUTE_NODES).contains(&hops)
+            && constraints
+                .route
+                .is_none_or(|route| allows_hop_count(route, hops))
+            && allows_family(constraints.family, family)
+    }
+
     /// Selector without an allowlist: the caller has already proved every view it installs,
     /// so this constructor adds no transport authority of its own.
     pub fn new(network: NetworkId) -> Result<Self> {
@@ -819,7 +831,45 @@ fn cost(view: &ReadyPath) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bee_core::path_policy::{PathFamily, RoutePolicy};
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn admission_checks_hard_bounds_without_turning_preferences_into_bans() {
+        let m = manager();
+        for route in [
+            RoutePolicy::PreferDirect,
+            RoutePolicy::PreferRelay,
+            RoutePolicy::DirectOnly,
+            RoutePolicy::RelayOnly,
+        ] {
+            let constraints = PlanConstraints {
+                route: Some(route),
+                family: PathFamily::Ipv6Only,
+                ..PlanConstraints::default()
+            };
+            assert_eq!(
+                m.admits(constraints, 1, Family::Ipv6),
+                route != RoutePolicy::RelayOnly
+            );
+            assert_eq!(
+                m.admits(constraints, 2, Family::Ipv6),
+                route != RoutePolicy::DirectOnly
+            );
+            assert!(!m.admits(constraints, 1, Family::Ipv4));
+            assert!(!m.admits(constraints, 2, Family::Ipv4));
+            assert!(!m.admits(constraints, 0, Family::Ipv6));
+            assert!(!m.admits(constraints, MAX_ROUTE_NODES, Family::Ipv6));
+        }
+        assert!(m.admits(PlanConstraints::default(), 1, Family::Ipv4));
+        assert!(m.admits(PlanConstraints::default(), 7, Family::Ipv6));
+        let ipv4 = PlanConstraints {
+            family: PathFamily::Ipv4Only,
+            ..PlanConstraints::default()
+        };
+        assert!(m.admits(ipv4, 2, Family::Ipv4));
+        assert!(!m.admits(ipv4, 2, Family::Ipv6));
+    }
 
     const NET: NetworkId = [7; 32];
     const PEER: NodeId = [2; 32];
