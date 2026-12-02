@@ -2,6 +2,9 @@
 //!
 //! Rebinding only republishes the validated `(local socket, remote)` pair of one Neighbor; the
 //! end-to-end Session, Counter, Path, Label and Hop keys stay exactly where they were.
+use bee_core::path_policy::{
+    CompiledPathPolicy, Effective, PathFamily, PolicyAuthority, RoutePolicy,
+};
 use bee_core::transport::{PathChallenge, TransportKind, TransportPathId};
 use bee_core::{
     EpochId, Error, NodeId, PathId, Result,
@@ -33,6 +36,8 @@ mod authorization;
 pub mod autonomy;
 #[cfg(target_os = "linux")]
 mod bench;
+#[cfg(target_os = "linux")]
+pub mod bind;
 #[cfg(all(
     target_os = "linux",
     any(feature = "connectivity", feature = "connectivity-dht")
@@ -489,7 +494,6 @@ pub struct Resources {
     pub stun_observations: usize,
     pub label_limiters: usize,
     pub retained_packet_bytes: usize,
-    pub memory_bound: usize,
     pub tcp_connections: usize,
     pub tcp_queued_frames: usize,
     pub reassembly_groups: usize,
@@ -550,6 +554,32 @@ impl ManagementView {
     }
 }
 
+struct PathPolicyRuntime {
+    local: CompiledPathPolicy,
+    authority: PolicyAuthority,
+    governed: BTreeMap<NodeId, Effective>,
+    generation: u64,
+    blocked: BTreeSet<NodeId>,
+    fallback_count: u64,
+    fallback_paths: BTreeSet<PathId>,
+    bind_stale: bool,
+}
+
+impl Default for PathPolicyRuntime {
+    fn default() -> Self {
+        Self {
+            local: CompiledPathPolicy::default(),
+            authority: PolicyAuthority::Off,
+            governed: BTreeMap::new(),
+            generation: 0,
+            blocked: BTreeSet::new(),
+            fallback_count: 0,
+            fallback_paths: BTreeSet::new(),
+            bind_stale: false,
+        }
+    }
+}
+
 pub struct Node {
     #[cfg(target_os = "linux")]
     alias: String,
@@ -590,7 +620,6 @@ pub struct Node {
     identity: Identity,
     trust: Trust,
     limits: Limits,
-    memory_bound: usize,
     admission: Admission,
     cookies: CookieKeys,
     cookie_rotated: u64,
@@ -648,12 +677,143 @@ pub struct Node {
     last_maintenance: Option<u64>,
     output: Bucket,
     policy: RelayPolicy,
+    path_policy: PathPolicyRuntime,
+    #[cfg(target_os = "linux")]
+    family_preferences: Vec<bind::FamilyPreference>,
     pub stats: Stats,
     telemetry: std::sync::Arc<telemetry::Registry>,
     telemetry_at: u64,
     telemetry_pending_since: Option<u64>,
 }
 impl Node {
+    fn endpoint_family_rank(&self, endpoint: Endpoint) -> u8 {
+        #[cfg(target_os = "linux")]
+        {
+            let preferred = self
+                .family_preferences
+                .get(endpoint.socket)
+                .copied()
+                .unwrap_or_default();
+            u8::from(matches!(
+                (preferred, endpoint.address.is_ipv6()),
+                (bind::FamilyPreference::PreferIpv4, true)
+                    | (bind::FamilyPreference::PreferIpv6, false)
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoint;
+            0
+        }
+    }
+
+    fn effective_path_rule(&self, peer: NodeId) -> Option<Effective> {
+        self.path_policy.governed.get(&peer).copied().or_else(|| {
+            bee_core::path_policy::effective(
+                self.path_policy
+                    .local
+                    .rule_for(&peer)
+                    .map(|(rule, _, _)| rule),
+                None,
+                self.path_policy.authority,
+            )
+        })
+    }
+
+    fn check_policy_distance(&self, peer: NodeId, distance: usize) -> Result<()> {
+        match self.effective_path_rule(peer) {
+            Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
+            Some(Effective::Rule { route, .. })
+                if !bee_core::path_policy::allows_hop_count(route, distance) =>
+            {
+                Err(Error::Invalid(match route {
+                    RoutePolicy::RelayOnly => "POLICY_NO_RELAY_PATH",
+                    _ => "POLICY_DIRECT_ONLY",
+                }))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_neighbor_policy(&self, peer: NodeId) -> Result<()> {
+        self.check_policy_distance(peer, 1)
+    }
+
+    fn check_policy_family(&self, peer: NodeId, ipv6: bool) -> Result<()> {
+        match self.effective_path_rule(peer) {
+            Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
+            Some(Effective::Rule { family, .. })
+                if matches!(
+                    (family, ipv6),
+                    (PathFamily::Ipv4Only, true) | (PathFamily::Ipv6Only, false)
+                ) =>
+            {
+                Err(Error::Invalid("POLICY_FAMILY_DENIED"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_path_policy_hops(&self, hops: &[NodeId]) -> Result<()> {
+        if self.path_policy.local.is_empty() && self.path_policy.governed.is_empty() {
+            return Ok(());
+        }
+        let at = hops
+            .iter()
+            .position(|peer| *peer == self.id())
+            .ok_or(Error::Invalid("NOT_ON_PATH"))?;
+        for (index, peer) in hops.iter().enumerate() {
+            if index != at {
+                self.check_policy_distance(*peer, at.abs_diff(index))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn path_policy_family(&self, path: PathId, requested: Option<bool>) -> Result<Option<bool>> {
+        if self.path_policy.local.is_empty() && self.path_policy.governed.is_empty() {
+            return Ok(requested);
+        }
+        let hops = self
+            .paths
+            .hops(path)
+            .ok_or(Error::Invalid("UNKNOWN_PATH"))?;
+        self.hops_policy_family(hops, requested)
+    }
+
+    fn hops_policy_family(&self, hops: &[NodeId], requested: Option<bool>) -> Result<Option<bool>> {
+        if self.path_policy.local.is_empty() && self.path_policy.governed.is_empty() {
+            return Ok(requested);
+        }
+        self.check_path_policy_hops(hops)?;
+        let mut required = requested;
+        for peer in hops.iter().filter(|peer| **peer != self.id()) {
+            if let Some(Effective::Rule { family, .. }) = self.effective_path_rule(*peer) {
+                let family = match family {
+                    PathFamily::Any => continue,
+                    PathFamily::Ipv4Only => false,
+                    PathFamily::Ipv6Only => true,
+                };
+                if required.is_some_and(|value| value != family) {
+                    return Err(Error::Invalid("POLICY_FAMILY_DENIED"));
+                }
+                required = Some(family);
+            }
+        }
+        Ok(required)
+    }
+
+    fn policy_control_family(&self, payload: &Payload) -> Result<Option<bool>> {
+        if matches!(payload, Payload::Release { .. } | Payload::Abort { .. }) {
+            return Ok(None);
+        }
+        let hops = match payload {
+            Payload::Request(request) => Some(request.hops.as_slice()),
+            _ => payload.path().and_then(|(path, _)| self.paths.hops(path)),
+        };
+        hops.map_or(Ok(None), |hops| self.hops_policy_family(hops, None))
+    }
+
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
     #[cfg(any(test, feature = "lab"))]
     pub fn require_tcp(&mut self) {
@@ -780,19 +940,7 @@ impl Node {
         let allow_relay = trust.member(&identity.id())?.relay;
         let mut paths = Installer::new(identity.id(), trust.network);
         paths.labels = bee_core::label::Labels::with_start(u16::from_be_bytes(random()?));
-        let memory_bound = limits
-            .validate(paths.labels.storage_bytes(), trust.members.len())?
-            .checked_add(telemetry::MEMORY_BOUND)
-            .and_then(|n| {
-                n.checked_add(
-                    PMTU_SENT_LIMIT * size_of::<PmtuSent>()
-                        + limits.neighbors * MAX_NEIGHBOR_ENDPOINTS * 512,
-                )
-            })
-            .ok_or(Error::Invalid("MEMORY_RESOURCE_LIMITED"))?;
-        if memory_bound > limits.memory_bytes {
-            return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
-        }
+        limits.validate(trust.members.len())?;
         let rebind_config = RebindConfig {
             max_candidates: limits.rebind_candidates,
             max_per_peer: limits.rebind_per_peer,
@@ -829,6 +977,9 @@ impl Node {
             management_view: None,
             local_packet_acl: Vec::new(),
             management_failed: false,
+            path_policy: PathPolicyRuntime::default(),
+            #[cfg(target_os = "linux")]
+            family_preferences: Vec::new(),
             #[cfg(target_os = "linux")]
             management_plane: None,
             #[cfg(target_os = "linux")]
@@ -851,7 +1002,6 @@ impl Node {
             trust,
             admission: Admission::new(&limits),
             limits,
-            memory_bound,
             cookies: CookieKeys::new()?,
             cookie_rotated: 0,
             label_rates: BTreeMap::new(),
@@ -1393,7 +1543,13 @@ impl Node {
                 let rebound = !endpoint.tcp
                     && self.rebind_selected.get(&(peer, endpoint.socket as u32))
                         == Some(&endpoint.address);
-                (!rebound, !endpoint.tcp, endpoint.address, endpoint.socket)
+                (
+                    self.endpoint_family_rank(*endpoint),
+                    !rebound,
+                    !endpoint.tcp,
+                    endpoint.address,
+                    endpoint.socket,
+                )
             })
             .map(|(endpoint, _)| endpoint)
     }
@@ -1419,15 +1575,21 @@ impl Node {
         }
     }
 
-    fn ready_forward_endpoint(&self, peer: NodeId, now: u64, len: usize) -> Result<Endpoint> {
-        let preferred = self.ready_data_endpoint(peer, now, None)?;
+    fn ready_forward_endpoint(
+        &self,
+        peer: NodeId,
+        now: u64,
+        len: usize,
+        ipv6: Option<bool>,
+    ) -> Result<Endpoint> {
+        let preferred = self.ready_data_endpoint(peer, now, ipv6)?;
         if self
             .observed_udp_limit(peer, preferred, now)
             .is_none_or(|limit| limit >= len)
         {
             return Ok(preferred);
         }
-        self.select_ready_endpoint(peer, now, None, |endpoint| {
+        self.select_ready_endpoint(peer, now, ipv6, |endpoint| {
             endpoint != preferred
                 && self
                     .outbound_budget(peer, endpoint, now)
@@ -2197,6 +2359,7 @@ impl Node {
         path: PathId,
         mode: IngressMode,
     ) -> Result<()> {
+        self.path_policy_family(path, Some(endpoint.address.is_ipv6()))?;
         self.transmit_on_with_mode(next, endpoint, bytes, now, Some(path), Some(mode))
     }
     fn transmit_on(
@@ -2423,9 +2586,13 @@ impl Node {
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
         }
+        let family = self.policy_control_family(payload)?;
         let target = match target {
             Some(target) => target,
-            None => self.ready_control_endpoint(next, now)?,
+            None => match family {
+                Some(ipv6) => self.ready_data_endpoint(next, now, Some(ipv6))?,
+                None => self.ready_control_endpoint(next, now)?,
+            },
         };
         #[cfg(test)]
         if let Payload::Request(request) = payload {
@@ -2560,7 +2727,22 @@ impl Node {
                     {
                         return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
                     }
-                    let target = self.ready_control_endpoint(next, now)?;
+                    let family = if self.path_policy.local.is_empty()
+                        && self.path_policy.governed.is_empty()
+                    {
+                        None
+                    } else {
+                        let raw = bee_wire::envelope::SignedFrame::decode(
+                            &bytes,
+                            bee_wire::envelope::STREAM_MAX,
+                        )?;
+                        let payload = Payload::decode(raw.header.message_type, raw.payload)?;
+                        self.policy_control_family(&payload)?
+                    };
+                    let target = match family {
+                        Some(ipv6) => self.ready_data_endpoint(next, now, Some(ipv6))?,
+                        None => self.ready_control_endpoint(next, now)?,
+                    };
                     let packet = Datagram {
                         next,
                         address: target.address,
@@ -2764,6 +2946,12 @@ impl Node {
         (address, socket, tcp): (Option<SocketAddr>, Option<usize>, Option<bool>),
     ) -> Result<PathId> {
         self.check_native()?;
+        if mode == Mode::NeighborAuth {
+            self.check_neighbor_policy(peer)?;
+            if let Some(address) = address {
+                self.check_policy_family(peer, address.is_ipv6())?;
+            }
+        }
         #[cfg(target_os = "linux")]
         self.check_member_lease(peer, now, mode == Mode::EndToEnd)?;
         if self.handshakes.len() >= self.limits.handshakes
@@ -3245,6 +3433,7 @@ impl Node {
 
     fn check_path_budget(&self, request: &Request, now: u64) -> Result<()> {
         request.validate()?;
+        self.check_path_policy_hops(&request.hops)?;
         let index = request
             .hops
             .iter()
@@ -3408,6 +3597,12 @@ impl Node {
     }
     /// Resolve an ACTIVE path to a current, actually validated transport without refreshing it.
     pub fn path_transport(&self, path: PathId, ipv6: bool, now: u64) -> Result<ReadyTransport> {
+        self.path_policy_family(path, Some(ipv6))?;
+        self.path_transport_ready(path, ipv6, now)
+    }
+
+    // Readiness only: candidate activation must inspect a different family before publication.
+    fn path_transport_ready(&self, path: PathId, ipv6: bool, now: u64) -> Result<ReadyTransport> {
         let route = self.paths.route(path, now / 1000)?;
         if !self.trust.member(&self.id())?.data || !self.trust.member(&route.peer)?.data {
             return Err(Error::Invalid("DATA_DENIED"));
@@ -3492,6 +3687,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
+        let ipv6 = self.path_policy_family(path, ipv6)?;
         let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
             44
         } else {
@@ -3546,6 +3742,9 @@ impl Node {
         self.trust.member(&self.id())?;
         self.check_member_lease(ingress, now, false)?;
         let hops = self.paths.hops(path);
+        if let Some(hops) = hops {
+            self.check_path_policy_hops(hops)?;
+        }
         if self.management_view.is_some() {
             self.check_management_hops(
                 hops.ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
@@ -3767,6 +3966,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
+        let ipv6 = self.path_policy_family(path, ipv6)?;
         self.check_management_access(route.peer, true, Some(now))?;
         self.check_management_packet(route.peer, true, packet, Some(now))?;
         if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
@@ -3838,6 +4038,24 @@ impl Node {
             #[cfg(target_os = "linux")]
             node.check_native_sockets()?;
             while let Some(packet) = node.inbox.pop_front() {
+                let allowed = node
+                    .check_policy_distance(
+                        packet.peer,
+                        if packet.peer == packet.ingress { 1 } else { 2 },
+                    )
+                    .and_then(|()| {
+                        let ipv6 = node
+                            .sockets
+                            .get(packet.socket)
+                            .ok_or(Error::Invalid("NO_SOCKET"))?
+                            .local_addr()?
+                            .is_ipv6();
+                        node.check_policy_family(packet.peer, ipv6)
+                    });
+                if let Err(error) = allowed {
+                    node.record_drop(error);
+                    continue;
+                }
                 #[cfg(target_os = "linux")]
                 {
                     let now = node
@@ -4677,6 +4895,7 @@ impl Node {
                     return Err(Error::Invalid("INGRESS_FORBIDDEN"));
                 }
                 self.check_data_access(path, peer, binding.action, now)?;
+                self.path_policy_family(path, Some(address.is_ipv6()))?;
                 let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
                     bytes
                         .len()
@@ -4698,7 +4917,9 @@ impl Node {
                             } else {
                                 0
                             };
-                        Some(self.ready_forward_endpoint(next, now, len)?)
+                        let family = self.path_policy_family(path, None)?;
+                        let endpoint = self.ready_forward_endpoint(next, now, len, family)?;
+                        Some(endpoint)
                     }
                     Action::Deliver {
                         peer: source,
@@ -4997,6 +5218,22 @@ impl Node {
                             return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
                         }
                     }
+                }
+                if matches!(
+                    envelope.payload,
+                    Payload::Signal {
+                        mode: Mode::NeighborAuth,
+                        ..
+                    }
+                ) {
+                    self.check_neighbor_policy(envelope.origin)?;
+                    self.check_policy_family(envelope.origin, address.is_ipv6())?;
+                }
+                if self
+                    .policy_control_family(&envelope.payload)?
+                    .is_some_and(|ipv6| ipv6 != address.is_ipv6())
+                {
+                    return Err(Error::Invalid("POLICY_FAMILY_DENIED"));
                 }
                 if !self.replay.check(&envelope, bytes, wall)? {
                     let outputs = self
@@ -5590,6 +5827,13 @@ impl Node {
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
                     self.check_path_budget(request, now)?;
+                    self.hops_policy_family(&request.hops, Some(address.is_ipv6()))?;
+                }
+                if !matches!(p, Payload::Release { .. } | Payload::Abort { .. })
+                    && let Some(hops) = p.path().and_then(|(path, _)| self.paths.hops(path))
+                {
+                    self.check_path_policy_hops(hops)?;
+                    self.hops_policy_family(hops, Some(address.is_ipv6()))?;
                 }
                 // The source-side READY is the one transition that makes a path usable.
                 let established = match p {
@@ -5894,6 +6138,13 @@ impl Node {
                                     }
                                     Mode::NeighborAuth => {
                                         let session = state.finish_neighbor()?;
+                                        self.check_neighbor_policy(e.origin)?;
+                                        if let Some(endpoint) = address {
+                                            self.check_policy_family(
+                                                e.origin,
+                                                endpoint.address.is_ipv6(),
+                                            )?;
+                                        }
                                         let (epoch, hash) = (session.send.epoch(), session.hash);
                                         (NoiseKeys::Neighbor(session), epoch, hash)
                                     }
@@ -6031,6 +6282,12 @@ impl Node {
                     return Err(Error::Invalid("BAD_SESSION_READY"));
                 }
                 let mode = h.mode;
+                if mode == Mode::NeighborAuth {
+                    self.check_neighbor_policy(e.origin)?;
+                    if let Some(endpoint) = address {
+                        self.check_policy_family(e.origin, endpoint.address.is_ipv6())?;
+                    }
+                }
                 let publish_route = self.neighbors.get(&e.origin).is_some_and(|n| n.dynamic)
                     && !self.routes.contains_key(&e.origin);
                 if publish_route && self.routes.len() >= 4096 {
@@ -6478,7 +6735,6 @@ impl Node {
                     .values()
                     .map(|probe| probe.packet.bytes.capacity())
                     .sum::<usize>(),
-            memory_bound: self.memory_bound,
             tcp_connections: self.tcp.len(),
             tcp_queued_frames: self
                 .tcp
@@ -6792,14 +7048,7 @@ mod node_flow_tests {
         use crate::management::sync::{Message, Packet};
 
         const WALL: u64 = 1000;
-        let mut lab = crate::autonomy::tests::Lab::with_limits(
-            2,
-            true,
-            Limits {
-                memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-                ..Limits::default()
-            },
-        );
+        let mut lab = crate::autonomy::tests::Lab::with_limits(2, true, Limits::default());
         let [receiver, sender] = lab.nodes.as_mut_slice() else {
             unreachable!()
         };
@@ -6810,20 +7059,6 @@ mod node_flow_tests {
         let ticket = sender.enrollment.as_ref().unwrap().own.clone();
         receiver
             .add_bootstrap(ticket, vec![b_addr], WALL, 0)
-            .unwrap();
-        receiver
-            .enable_management(
-                crate::management::Config {
-                    state_file: lab.dir.join("tcp-management.state"),
-                    governance_public: lab.root.public(),
-                    epoch: 1,
-                    realm: [1; 16],
-                    initialize: true,
-                },
-                None,
-                WALL,
-                0,
-            )
             .unwrap();
         let (left, right) = stream::lab_pair(0).unwrap();
         receiver.require_tcp();

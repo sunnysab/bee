@@ -15,24 +15,14 @@ use std::{
     sync::Arc,
 };
 
-const MEMORY_BOUND: usize =
-    (1280 << 10) + crate::autonomy::MEMORY_BOUND + crate::controller::MEMORY_BOUND;
 const LEASE: u64 = 65_536;
 const LOW_WATER: u64 = 32_768;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Operator assertion for schema 1 sequence journal, which contains no management-history bit.
-pub enum LegacyMemberMode {
-    Managed,
-    Unmanaged,
-}
 
 pub struct Config {
     pub ticket: Ticket,
     pub authorities: Vec<[u8; 32]>,
     pub sequence_file: PathBuf,
-    /// Required for an unbound schema 1 member. This never migrates or repairs its state.
-    pub legacy_mode: Option<LegacyMemberMode>,
+    pub management: crate::management::Config,
 }
 
 /// 创建许可与一个可选的只读启动检查，两者总是一起决定同一个成员入口。
@@ -45,7 +35,7 @@ pub(crate) struct Startup {
     pub(crate) check: Option<fn(&Path) -> Result<()>>,
 }
 pub(crate) struct Enrollment {
-    pub(crate) management_binding: PathBuf,
+    pub(crate) management_config: crate::management::Config,
     pub(crate) members: Members,
     pub(crate) authorization: crate::authorization::Store,
     pub(crate) roots: Vec<[u8; 32]>,
@@ -70,20 +60,6 @@ impl Enrollment {
         if now > self.current_now() {
             self.clock = (now, std::time::Instant::now());
         }
-    }
-
-    pub(crate) fn require_management(&mut self) -> Result<()> {
-        if self.journal.management_mode().is_none()
-            && crate::management::mode::load(
-                &self.management_binding,
-                self.own.claims.network,
-                bee_core::identity::node_id(&self.own.claims.subject),
-            )?
-            .is_some()
-        {
-            return Ok(());
-        }
-        self.journal.require_management()
     }
 
     /// Admission's side-effect-free checks, also used to stage a complete local seed batch.
@@ -248,31 +224,15 @@ impl Node {
         }
         let network = config.ticket.claims.network;
         config.ticket.verify(network, &config.authorities, wall)?;
-        let mut binding = config.sequence_file.as_os_str().to_os_string();
-        binding.push(".management-mode");
-        let management_binding = PathBuf::from(binding);
-        let managed = crate::management::mode::load(&management_binding, network, identity.id())?;
-        // A management binding and any restore entry read only an existing journal, so a missing
-        // one is refused before a file, a reservation or a member socket is created.
-        let allow_create = startup.initialize && managed.is_none();
-        let mut journal =
-            Journal::open_member(&config.sequence_file, network, identity.id(), allow_create)?;
-        match (
-            journal.management_mode(),
-            managed.is_some(),
-            config.legacy_mode,
-        ) {
-            (Some(true), false, _) | (None, false, Some(LegacyMemberMode::Managed)) => {
-                return Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"));
-            }
-            (Some(false), true, _)
-            | (_, true, Some(LegacyMemberMode::Unmanaged))
-            | (Some(false), _, Some(LegacyMemberMode::Managed)) => {
-                return Err(Error::Invalid("MEMBER_MODE_CONFLICT"));
-            }
-            (None, false, None) => return Err(Error::Invalid("MEMBER_MODE_REQUIRED")),
-            _ => {}
-        }
+        let management = crate::management::mode::normalize(&config.management)?;
+        let allow_create = startup.initialize;
+        let mut journal = Journal::open_member(
+            &config.sequence_file,
+            network,
+            identity.id(),
+            allow_create,
+            &management,
+        )?;
         let mut authorization_path = config.sequence_file.as_os_str().to_os_string();
         authorization_path.push(".auth");
         let mut authorization = crate::authorization::Store::open(
@@ -311,13 +271,6 @@ impl Node {
         members.get(&identity.id(), wall, now)?;
         let trust = members.trust(wall, now);
         let mut node = Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?;
-        let bound = node
-            .memory_bound
-            .checked_add(MEMORY_BOUND)
-            .ok_or(Error::Invalid("MEMORY_RESOURCE_LIMITED"))?;
-        if bound > node.limits.memory_bytes {
-            return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
-        }
         let mut autonomy = match &node.native {
             Some(permit) => crate::autonomy::State::new_native(network, permit.core().clone())?,
             None => crate::autonomy::State::new(network)?,
@@ -332,7 +285,7 @@ impl Node {
         node.signer = ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
         let records = journal.reserve(LEASE)?;
         node.enrollment = Some(Enrollment {
-            management_binding,
+            management_config: management.clone(),
             members,
             authorization,
             roots: config.authorities,
@@ -346,10 +299,7 @@ impl Node {
         });
         node.paths.enable_churn_policy(64)?;
         node.paths.observe_time(wall, now / 1000);
-        node.memory_bound = bound;
-        if let Some(config) = managed {
-            node.enable_management(config, None, wall, now)?;
-        }
+        node.enable_management(management, None, wall, now)?;
         Ok(node)
     }
 
@@ -637,14 +587,23 @@ mod tests {
         )
         .unwrap()
     }
+    fn management(root: &Identity, sequence: &Path) -> crate::management::Config {
+        crate::management::Config {
+            state_file: sequence.with_extension("management"),
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: !sequence.with_extension("management").exists(),
+        }
+    }
     fn node(root: &Identity, identity: Identity, ticket: Ticket, path: PathBuf) -> Node {
         Node::bind_member(
             identity,
             Config {
                 ticket,
                 authorities: vec![root.public()],
+                management: management(root, &path),
                 sequence_file: path,
-                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             Limits::default(),
@@ -653,11 +612,123 @@ mod tests {
         )
         .unwrap()
     }
+    fn prepare_pair(root: &Identity, temp: &Temp, tickets: [&Ticket; 2]) {
+        use bee_core::management::{
+            Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
+            ReserveAddress, SetIpPool, State, node_resource,
+        };
+        let ids = tickets.map(|ticket| bee_core::identity::node_id(&ticket.claims.subject));
+        let mut actions = vec![Action::SetIpPool(SetIpPool {
+            pool: [1; 16],
+            realm: [1; 16],
+            address: "10.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 3600,
+        })];
+        for (index, id) in ids.iter().enumerate() {
+            actions.push(Action::AddMember(AddMember {
+                node: *id,
+                expires: PERMANENT,
+                relay: true,
+                data: true,
+            }));
+            actions.push(Action::PutAclRule(PutAclRule {
+                rule: [index as u8 + 1; 16],
+                subject: *id,
+                resource: node_resource(&ids[1 - index]),
+                effect: Effect::Allow,
+                valid_until: PERMANENT,
+            }));
+            actions.push(Action::ReserveAddress(ReserveAddress {
+                claim: [index as u8 + 1; 32],
+                realm: [1; 16],
+                pool: [1; 16],
+                node: *id,
+                address: std::net::Ipv4Addr::new(10, 0, 0, index as u8 + 1).into(),
+                kind: ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }));
+        }
+        let mut state = State::new([7; 32], root.public(), 1).unwrap();
+        for (index, action) in actions.into_iter().enumerate() {
+            let op = Op::signed(
+                root,
+                Claims {
+                    network: [7; 32],
+                    epoch: 1,
+                    author_seq: index as u64 + 1,
+                    issued: WALL,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: Vec::new(),
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, root, WALL).unwrap();
+            state.accept(commit).unwrap();
+        }
+        for (name, owner) in ["a", "r"].into_iter().zip(ids) {
+            crate::management::initialize_rejoin(
+                &management(root, &temp.0.join(name)),
+                [7; 32],
+                owner,
+                state.clone(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn activate_addresses(nodes: &mut [Node]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            pump(nodes, bee_core::ipam::OBSERVE_MS);
+            if nodes.iter().all(|node| {
+                node.address_view()
+                    .is_some_and(|view| view.entries.len() == 2)
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "managed addresses did not activate"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn packet(sender: usize, payload: &[u8]) -> Vec<u8> {
+        let mut packet = crate::experiment::ipv4(payload);
+        packet[12..16].copy_from_slice(&[10, 0, 0, sender as u8 + 1]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, (1 - sender) as u8 + 1]);
+        packet
+    }
+
+    #[test]
+    fn fresh_member_journal_can_restore_prepared_governance() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let identity = Identity::generate().unwrap();
+        let ticket = grant(&root, identity.public(), 1, WALL + 60);
+        let sequence = temp.0.join("prepared");
+        let config = management(&root, &sequence);
+        let state = bee_core::management::State::new([7; 32], root.public(), 1).unwrap();
+        crate::management::initialize_rejoin(&config, [7; 32], identity.id(), state).unwrap();
+        assert!(!sequence.exists());
+        let node = node(&root, identity, ticket, sequence.clone());
+        assert!(sequence.exists());
+        assert_eq!(node.management_state().unwrap().root(), root.public());
+        assert!(node.management_ready());
+    }
+
     fn pair(root: &Identity, temp: &Temp, expires: u64) -> (Vec<Node>, Ticket) {
         let a = Identity::generate().unwrap();
         let r = Identity::generate().unwrap();
         let at = grant(root, a.public(), 1, expires);
         let rt = grant(root, r.public(), 1, WALL + 60);
+        prepare_pair(root, temp, [&at, &rt]);
         (
             vec![
                 node(root, a, at, temp.0.join("a")),
@@ -964,11 +1035,12 @@ mod tests {
         // Manual Path here validates the join seam only; it is not the automatic path validation.
         let path = nodes[0].install(vec![a, r], 30, WALL, 0).unwrap();
         pump(&mut nodes, 0);
-        let mut packet = vec![0; 24];
-        packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&24u16.to_be_bytes());
-        nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
-        pump(&mut nodes, 0);
+        activate_addresses(&mut nodes);
+        let packet = packet(0, b"joined member");
+        nodes[0]
+            .send_packet(path, &packet, 8, None, bee_core::ipam::OBSERVE_MS)
+            .unwrap();
+        pump(&mut nodes, bee_core::ipam::OBSERVE_MS);
         assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     }
     #[test]
@@ -1163,13 +1235,16 @@ mod tests {
             .unwrap();
         pump(&mut nodes, 0);
         assert!(nodes[sender].is_active(path, 0));
-        let first = crate::experiment::ipv4(b"positive control");
-        let second = crate::experiment::ipv4(b"queued before expiry");
-        nodes[sender].send_packet(path, &first, 8, None, 0).unwrap();
+        activate_addresses(&mut nodes);
+        let first = packet(sender, b"positive control");
+        let second = packet(sender, b"queued before expiry");
         nodes[sender]
-            .send_packet(path, &second, 8, None, 0)
+            .send_packet(path, &first, 8, None, bee_core::ipam::OBSERVE_MS)
             .unwrap();
-        pump(&mut nodes, 0);
+        nodes[sender]
+            .send_packet(path, &second, 8, None, bee_core::ipam::OBSERVE_MS)
+            .unwrap();
+        pump(&mut nodes, bee_core::ipam::OBSERVE_MS);
         assert_eq!(nodes[receiver].resources().inbox, 2);
         let received = nodes[receiver].receive_ip().unwrap();
         assert_eq!(received.peer, sender_id);
@@ -1245,9 +1320,11 @@ mod tests {
         let Node {
             identity,
             enrollment,
+            management_plane,
             ..
         } = first;
         drop(enrollment);
+        drop(management_plane);
         let mut second = node(&root, identity, ticket, path);
         assert_eq!(second.id(), id);
         assert!(second.next_record_sequence().unwrap() > prior);
@@ -1359,11 +1436,13 @@ mod tests {
         let ticket = grant(&root, identity.public(), 1, WALL + 60);
         let temp = Temp::new();
         let sequence = temp.0.join("sequence");
-        let journal = Journal::open(&sequence, [7; 32], identity.id()).unwrap();
+        let config = management(&root, &sequence);
+        let journal =
+            Journal::open_member(&sequence, [7; 32], identity.id(), true, &config).unwrap();
         assert!(journal.is_pristine());
         drop(journal);
         let before = std::fs::read(&sequence).unwrap();
-        let state_file = temp.0.join("governance.state");
+        let state_file = config.state_file.clone();
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1373,34 +1452,28 @@ mod tests {
         file.write_all(b"must not open governance before the authorization floor")
             .unwrap();
         drop(file);
-        crate::management::mode::save(
-            &temp.0.join("sequence.management-mode"),
-            &crate::management::Config {
-                state_file: state_file.clone(),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            [7; 32],
-            identity.id(),
-        )
-        .unwrap();
-        let result = Node::bind_member(
+        let result = Node::bind_member_policy(
             identity,
             Config {
                 ticket,
                 authorities: vec![root.public()],
                 sequence_file: sequence.clone(),
-                legacy_mode: None,
+                management: crate::management::Config {
+                    initialize: false,
+                    ..config
+                },
             },
             &["127.0.0.1:0".parse().unwrap()],
-            Limits {
-                memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-                ..Default::default()
+            Limits::default(),
+            (WALL, 0),
+            Access {
+                policy: Arc::new(DirectPolicy::default()),
+                adoption: None,
             },
-            WALL,
-            0,
+            Startup {
+                initialize: false,
+                check: None,
+            },
         );
         assert!(matches!(
             result,
@@ -1425,17 +1498,19 @@ mod tests {
         let Node {
             identity,
             enrollment,
+            management_plane,
             ..
         } = first;
         drop(enrollment);
+        drop(management_plane);
         std::fs::remove_file(temp.0.join("sequence.auth")).unwrap();
         let result = Node::bind_member(
             identity,
             Config {
                 ticket,
                 authorities: vec![root.public()],
+                management: management(&root, &path),
                 sequence_file: path,
-                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             Limits::default(),
@@ -1463,9 +1538,11 @@ mod tests {
         let Node {
             identity,
             enrollment,
+            management_plane,
             ..
         } = old;
         drop(enrollment);
+        drop(management_plane);
         let mut receiver = node(&root, identity, own, temp.0.join("r"));
         assert!(receiver.trust.member(&a).is_err());
         assert!(matches!(
@@ -1491,6 +1568,7 @@ mod tests {
             let second = Identity::generate().unwrap();
             let first_ticket = grant(&root, first.public(), 1, WALL + 3600);
             let ticket = grant(&root, second.public(), 1, WALL + 3600);
+            prepare_pair(&root, &temp, [&first_ticket, &ticket]);
             let mut nodes = vec![
                 node(&root, first, first_ticket, temp.0.join("a")),
                 node(&root, second, ticket.clone(), temp.0.join("r")),
@@ -1568,17 +1646,19 @@ mod tests {
                 identity,
                 enrollment,
                 sockets,
+                management_plane,
                 ..
             } = old;
             drop(enrollment);
             drop(sockets);
+            drop(management_plane);
             let mut restarted = Node::bind_member(
                 identity,
                 Config {
                     ticket: own,
                     authorities: vec![root.public()],
                     sequence_file: temp.0.join("r"),
-                    legacy_mode: None,
+                    management: management(&root, &temp.0.join("r")),
                 },
                 &[address],
                 Limits::default(),
@@ -1715,6 +1795,3 @@ mod tests {
         }
     }
 }
-
-#[cfg(test)]
-mod mode_tests;

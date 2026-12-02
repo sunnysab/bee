@@ -1,4 +1,5 @@
 //! Exact local selection of operator-provisioned lab discovery records.
+//! `start` requires caller-supplied governance context; the profile does not carry it.
 use super::{DiscoverySeeds, discovery};
 use crate::{Limits, Node, enrollment, identity, service::runtime::protected};
 use bee_core::{
@@ -67,7 +68,13 @@ impl NetworkProfile {
     /// Load protected startup records outside `Node::poll` and submit the existing worker.
     /// Success is not discovery or JOIN completion. The worker loads SECR asynchronously;
     /// journal and seed admission may persist partial progress on later failures.
-    pub fn start(self, runtime: &tokio::runtime::Handle, wall: u64, now: u64) -> Result<Node> {
+    pub fn start(
+        self,
+        runtime: &tokio::runtime::Handle,
+        management: crate::management::Config,
+        wall: u64,
+        now: u64,
+    ) -> Result<Node> {
         let identity = identity::load(&self.identity_file)?;
         let ticket = Ticket::decode(&protected(&self.ticket_file, TICKET_LEN)?)?;
         if ticket.claims.subject != identity.public() || ticket.claims.revoked {
@@ -82,7 +89,7 @@ impl NetworkProfile {
                 ticket,
                 authorities: self.authorities,
                 sequence_file: self.sequence_file,
-                legacy_mode: None,
+                management,
             },
             &self.bind_addresses,
             self.limits,

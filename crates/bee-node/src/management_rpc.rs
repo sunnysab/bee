@@ -2,6 +2,7 @@
 use bee_core::{
     Error, Result,
     management::*,
+    path_policy::{Enforcement, PathFamily, RoutePolicy},
     service::{
         exposure::{Lease, Source},
         grant::{Capability, Grant, Revocation},
@@ -159,6 +160,24 @@ names!(
         Announce
     }
 );
+names!(EnforcementName, Enforcement { Advisory, Guarded });
+names!(
+    RoutePolicyName,
+    RoutePolicy {
+        PreferDirect,
+        PreferRelay,
+        DirectOnly,
+        RelayOnly
+    }
+);
+names!(
+    PathFamilyName,
+    PathFamily {
+        Any,
+        Ipv4Only,
+        Ipv6Only
+    }
+);
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -236,6 +255,8 @@ actions! {
     PutPacketAclRule => PacketFilterRule { rule: Hex<16>, priority: u16, src: Selector, dst: Selector, proto: PacketProtocol,
         src_port_start: u16, src_port_end: u16, dst_port_start: u16, dst_port_end: u16, effect: EffectName, valid_until: Decimal },
     RemovePacketAclRule => RemovePacketAclRule { rule: Hex<16>, expected: Hex<32> },
+    PutPathPolicy => PutPathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32>, enforcement: EnforcementName, route: RoutePolicyName, family: PathFamilyName },
+    RemovePathPolicy => RemovePathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32> },
 }
 
 #[derive(Clone, Serialize, Deserialize)]

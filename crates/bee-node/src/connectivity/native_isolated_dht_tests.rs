@@ -751,7 +751,7 @@ fn seated(
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
-            legacy_mode: None,
+            management: management_config(scratch.0.join("management"), root.public()),
         },
         &[SocketAddr::V4(MESH)],
         test_support::member_limits(),
@@ -760,18 +760,7 @@ fn seated(
         0,
     )?;
     eprintln!("native_isolated_dht stage=bind");
-    node.enable_management(
-        crate::management::Config {
-            state_file: scratch.0.join("management"),
-            governance_public: root.public(),
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        Some(root),
-        wall,
-        0,
-    )?;
+    node.attach_management_signer(root)?;
     eprintln!("native_isolated_dht stage=config");
     for (index, op) in ops.into_iter().enumerate() {
         node.submit_config(op, wall, 0)?;
@@ -2282,13 +2271,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
-            legacy_mode: None,
+            management: management_config(scratch.0.join("management"), root.public()),
         },
         &[SocketAddr::V4(MESH)],
-        crate::Limits {
-            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-            ..Default::default()
-        },
+        crate::Limits::default(),
         permit.clone(),
         wall,
         0,
@@ -2315,18 +2301,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         ticket_data_deadline: ticket_data.then_some(deadline),
     };
     let result = (|| -> Result<()> {
-        node.enable_management(
-            crate::management::Config {
-                state_file: scratch.0.join("management"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            Some(root),
-            wall,
-            0,
-        )?;
+        node.attach_management_signer(root)?;
         for (index, op) in ops.into_iter().enumerate() {
             commits.submit_setup_op(&mut node, index, || Ok(op), "NATIVE_CHAIN_COMMIT")?;
         }
@@ -3467,37 +3442,22 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             },
         )?;
         let [identity_b, _b1, _b2] = ids_b;
+        let root_b = crate::identity::load(&scratch.0.join("governance-key"))?;
         let mut node_b = Node::bind_native_member(
             identity_b,
             crate::enrollment::Config {
                 ticket: ticket_b,
                 authorities: vec![authority.public()],
                 sequence_file: scratch.0.join("sequence-peer"),
-                legacy_mode: None,
+                management: management_config(scratch.0.join("management-peer"), root_b.public()),
             },
             &[SocketAddr::V4(MESH_B)],
-            crate::Limits {
-                memory_bytes: crate::Limits::default().memory_bytes
-                    + crate::management::MEMORY_BOUND,
-                ..Default::default()
-            },
+            crate::Limits::default(),
             permit_b,
             wall,
             0,
         )?;
-        let root_b = crate::identity::load(&scratch.0.join("governance-key"))?;
-        node_b.enable_management(
-            crate::management::Config {
-                state_file: scratch.0.join("management-peer"),
-                governance_public: root_b.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            Some(root_b),
-            wall,
-            0,
-        )?;
+        node_b.attach_management_signer(root_b)?;
         let actions_b = [
             Action::AddMember(AddMember {
                 node: local,
@@ -4207,4 +4167,17 @@ fn chain_body(mode: ChainMode) -> Result<()> {
          source={SOURCE}"
     );
     Ok(())
+}
+
+fn management_config(
+    state_file: std::path::PathBuf,
+    governance_public: [u8; 32],
+) -> crate::management::Config {
+    crate::management::Config {
+        state_file,
+        governance_public,
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    }
 }

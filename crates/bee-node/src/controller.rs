@@ -1,5 +1,8 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
 use crate::{Node, ReadyTransport};
+use bee_core::path_policy::{
+    CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
+};
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
     topology::GraphSnapshot,
@@ -7,10 +10,9 @@ use bee_core::{
 use bee_path::{
     Phase,
     manager::{AggregateConfig, FlowKey, MAX_FLOWS, Manager, ReadyPath, ScheduleMode, Selected},
-    routing::Planner,
+    routing::{PlanConstraints, Planner},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-pub(crate) const MEMORY_BOUND: usize = 1 << 20;
 const MAX_TARGETS: usize = 32;
 const LEASE: u16 = 60;
 struct Managed {
@@ -24,16 +26,12 @@ impl Managed {
     fn transport(&self, node: &Node, now: u64) -> Result<ReadyTransport> {
         match self.family {
             Some(ipv6) => node.path_transport(self.id, ipv6, now),
-            None => node.path_transport(self.id, false, now).or_else(|primary| {
-                node.path_transport(self.id, true, now)
-                    .map_err(|alternate| {
-                        if matches!(primary, Error::Invalid("MTU_TOO_SMALL")) {
-                            primary
-                        } else {
-                            alternate
-                        }
-                    })
-            }),
+            None => {
+                let route = node.paths.route(self.id, now / 1000)?;
+                let family = node.path_policy_family(self.id, None)?;
+                let endpoint = node.ready_data_endpoint(route.next, now, family)?;
+                node.path_transport(self.id, endpoint.address.is_ipv6(), now)
+            }
         }
     }
 }
@@ -52,6 +50,7 @@ pub(crate) struct State {
     manager: Manager,
     routes: BTreeMap<NodeId, NodeId>,
     next_tick: u64,
+    prepared: BTreeMap<NodeId, Vec<Managed>>,
 }
 impl State {
     pub(crate) fn new(network: [u8; 32]) -> Result<Self> {
@@ -66,6 +65,7 @@ impl State {
             manager,
             routes: BTreeMap::new(),
             next_tick: 0,
+            prepared: BTreeMap::new(),
         }
     }
 }
@@ -77,6 +77,470 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
+    fn interface_constraints(&self, mut constraints: PlanConstraints) -> PlanConstraints {
+        if let Some(preference) = self.family_preferences.first()
+            && self
+                .family_preferences
+                .iter()
+                .all(|other| other == preference)
+        {
+            constraints.interface_preference = match preference {
+                crate::bind::FamilyPreference::Auto => PathFamily::Any,
+                crate::bind::FamilyPreference::PreferIpv4 => PathFamily::Ipv4Only,
+                crate::bind::FamilyPreference::PreferIpv6 => PathFamily::Ipv6Only,
+            };
+        }
+        constraints
+    }
+
+    /// Set the local declaration before authentication or path installation starts.
+    pub fn set_initial_path_policy(
+        &mut self,
+        policy: CompiledPathPolicy,
+        authority: PolicyAuthority,
+    ) -> Result<()> {
+        if !self.hop_keys.is_empty() || !self.handshakes.is_empty() || self.paths.path_count() != 0
+        {
+            return Err(Error::Invalid("POLICY_ALREADY_STARTED"));
+        }
+        self.path_policy.local = policy;
+        self.path_policy.authority = authority;
+        self.path_policy.generation = self.path_policy.generation.saturating_add(1);
+        Ok(())
+    }
+
+    fn governed_path_rules(
+        &self,
+        policy: &CompiledPathPolicy,
+        authority: PolicyAuthority,
+    ) -> BTreeMap<NodeId, Effective> {
+        if authority == PolicyAuthority::Off {
+            return BTreeMap::new();
+        }
+        let Some(view) = &self.management_view else {
+            return BTreeMap::new();
+        };
+        self.trust
+            .members
+            .keys()
+            .filter_map(|peer| {
+                let rule = view.state.path_policy(&self.id(), peer)?;
+                let effective = bee_core::path_policy::effective(
+                    policy.rule_for(peer).map(|(rule, _, _)| rule),
+                    Some((rule.enforcement, rule.route, rule.family)),
+                    authority,
+                )?;
+                Some((*peer, effective))
+            })
+            .collect()
+    }
+
+    /// Prepare compliant paths without changing the active declaration. A failed activation
+    /// leaves these ordinary pending paths available for a subsequent explicit reload.
+    pub fn set_path_policy(
+        &mut self,
+        policy: CompiledPathPolicy,
+        authority: PolicyAuthority,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.native_operation(|node| {
+            node.check_native()?;
+            let governed = node.governed_path_rules(&policy, authority);
+            node.activate_path_policy(policy, authority, governed, wall, now)
+        })
+    }
+
+    pub(crate) fn preflight_path_policy(
+        &mut self,
+        policy: &CompiledPathPolicy,
+        authority: PolicyAuthority,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_native()?;
+        let governed = self.governed_path_rules(policy, authority);
+        self.check_policy_activation(policy, authority, &governed, wall, now)
+    }
+
+    fn check_policy_activation(
+        &mut self,
+        policy: &CompiledPathPolicy,
+        authority: PolicyAuthority,
+        governed: &BTreeMap<NodeId, Effective>,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let candidate = |peer: NodeId| {
+            governed.get(&peer).copied().or_else(|| {
+                bee_core::path_policy::effective(
+                    policy.rule_for(&peer).map(|(rule, _, _)| rule),
+                    None,
+                    authority,
+                )
+            })
+        };
+        let mut affected: BTreeSet<_> = self
+            .trust
+            .members
+            .keys()
+            .copied()
+            .filter(|peer| *peer != self.id())
+            .filter(|peer| {
+                let new = candidate(*peer);
+                new != self.effective_path_rule(*peer)
+                    && (hard_rule(new) || authority == PolicyAuthority::Guarded)
+            })
+            .collect();
+        let guarded_peers = affected.clone();
+        for path in self.paths.path_ids().filter(|path| {
+            matches!(
+                self.paths.phase(*path),
+                Some(Phase::Pending | Phase::Active)
+            )
+        }) {
+            let Some(hops) = self.paths.hops(path) else {
+                continue;
+            };
+            let Some(at) = hops.iter().position(|peer| *peer == self.id()) else {
+                continue;
+            };
+            let allowed = [false, true].into_iter().any(|ipv6| {
+                hops.iter().enumerate().all(|(index, peer)| {
+                    index == at || rule_allows(candidate(*peer), at.abs_diff(index), ipv6)
+                })
+            });
+            if !allowed {
+                for peer in [hops.first(), hops.last()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|peer| **peer != self.id())
+                {
+                    affected.insert(*peer);
+                }
+            }
+        }
+        let surviving: BTreeSet<_> = self
+            .hop_preferred
+            .keys()
+            .copied()
+            .filter(|peer| {
+                self.ready_transports(*peer, now).any(|(endpoint, _)| {
+                    rule_allows(candidate(*peer), 1, endpoint.address.is_ipv6())
+                })
+            })
+            .collect();
+        let mut blocked = BTreeSet::new();
+        let mut unready = BTreeSet::new();
+        for peer in &affected {
+            let ready = self.source_paths.iter().any(|path| {
+                let Some(hops) = self
+                    .paths
+                    .hops(*path)
+                    .filter(|hops| hops.last() == Some(peer))
+                else {
+                    return false;
+                };
+                surviving.contains(&hops[1])
+                    && [false, true].into_iter().any(|ipv6| {
+                        self.path_transport_ready(*path, ipv6, now).is_ok()
+                            && hops.iter().enumerate().skip(1).all(|(distance, peer)| {
+                                rule_allows(candidate(*peer), distance, ipv6)
+                            })
+                    })
+            });
+            if !ready {
+                unready.insert(*peer);
+            }
+            if !ready
+                || (authority == PolicyAuthority::Guarded
+                    && guarded_peers.contains(peer)
+                    && !surviving.iter().any(|other| other != peer))
+            {
+                blocked.insert(*peer);
+            }
+        }
+        if !blocked.is_empty() {
+            self.path_policy.blocked = blocked;
+            self.prepare_policy_paths(&unready, policy, governed, authority, wall, now);
+            return Err(Error::Invalid("POLICY_WOULD_ISOLATE"));
+        }
+        Ok(())
+    }
+
+    fn activate_path_policy(
+        &mut self,
+        policy: CompiledPathPolicy,
+        authority: PolicyAuthority,
+        governed: BTreeMap<NodeId, Effective>,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_policy_activation(&policy, authority, &governed, wall, now)?;
+        // Single-owner runtime: this is the publication point. No fallible work follows it.
+        self.path_policy.local = policy;
+        self.path_policy.authority = authority;
+        self.path_policy.governed = governed;
+        self.path_policy.generation = self.path_policy.generation.saturating_add(1);
+        self.path_policy.blocked.clear();
+        let forbidden: Vec<_> = self
+            .paths
+            .path_ids()
+            .filter(|path| {
+                matches!(
+                    self.paths.phase(*path),
+                    Some(Phase::Pending | Phase::Active)
+                ) && self
+                    .paths
+                    .hops(*path)
+                    .is_some_and(|hops| self.hops_policy_family(hops, None).is_err())
+            })
+            .collect();
+        for path in forbidden {
+            if let Some(state) = self.enrollment.as_mut() {
+                state.controller.manager.invalidate(path, now);
+            }
+            self.paths.observe_time(wall, now / 1000);
+            let effects = self.paths.retire_path(path, now / 1000);
+            self.source_paths.remove(&path);
+            let _ = self.effects(effects, None, wall, now);
+        }
+        let neighbors: Vec<_> = self
+            .hop_preferred
+            .keys()
+            .copied()
+            .filter(|peer| self.check_neighbor_policy(*peer).is_err())
+            .collect();
+        for peer in neighbors {
+            self.mark_down(peer, wall, now);
+        }
+        if let Some(state) = self.enrollment.as_mut() {
+            let prepared = std::mem::take(&mut state.controller.prepared);
+            for (peer, paths) in prepared {
+                if let Some(target) = state.controller.targets.get_mut(&peer) {
+                    target.paths.extend(paths);
+                    target.next_path_attempt = 0;
+                }
+            }
+            state.controller.next_tick = 0;
+            let peers: Vec<_> = state.controller.targets.keys().copied().collect();
+            for peer in peers {
+                let mut target = self
+                    .enrollment
+                    .as_mut()
+                    .expect("enabled")
+                    .controller
+                    .targets
+                    .remove(&peer)
+                    .expect("listed");
+                for path in &mut target.paths {
+                    if let Ok(Some(family)) = self.path_policy_family(path.id, None) {
+                        path.family = Some(family);
+                    }
+                }
+                target.paths.retain(|path| {
+                    let keep = path.transport(self, now).is_ok();
+                    if !keep {
+                        self.enrollment
+                            .as_mut()
+                            .expect("enabled")
+                            .controller
+                            .manager
+                            .invalidate(path.id, now);
+                    }
+                    keep
+                });
+                for path in &target.paths {
+                    if let Ok(view) = path.transport(self, now) {
+                        let _ = self.register_ready_path(peer, path.epoch, path, view, now);
+                    }
+                }
+                self.enrollment
+                    .as_mut()
+                    .expect("enabled")
+                    .controller
+                    .targets
+                    .insert(peer, target);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_policy_paths(
+        &mut self,
+        peers: &BTreeSet<NodeId>,
+        policy: &CompiledPathPolicy,
+        governed: &BTreeMap<NodeId, Effective>,
+        authority: PolicyAuthority,
+        wall: u64,
+        now: u64,
+    ) {
+        let Some(graph) = self.mesh_topology(wall, now) else {
+            return;
+        };
+        let Ok(planner) = Planner::new(self.trust.network) else {
+            return;
+        };
+        for peer in peers {
+            let rule = governed.get(peer).copied().or_else(|| {
+                bee_core::path_policy::effective(
+                    policy.rule_for(peer).map(|(rule, _, _)| rule),
+                    None,
+                    authority,
+                )
+            });
+            let Ok(constraints) = plan_constraints(rule) else {
+                continue;
+            };
+            let constraints = self.interface_constraints(constraints);
+            if self.connect_mesh(*peer).is_err() {
+                continue;
+            }
+            let Some(epoch) = self.session_epoch(*peer) else {
+                continue;
+            };
+            let Ok(plans) = planner.plan(&graph, self.id(), *peer, constraints) else {
+                continue;
+            };
+            self.enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .prepared
+                .entry(*peer)
+                .or_default()
+                .retain(|path| {
+                    matches!(
+                        self.paths.phase(path.id),
+                        Some(Phase::Pending | Phase::Active)
+                    )
+                });
+            for plan in plans {
+                let existing = self
+                    .enrollment
+                    .as_ref()
+                    .expect("enabled")
+                    .controller
+                    .prepared
+                    .get(peer);
+                if existing.is_some_and(|paths| {
+                    paths.iter().any(|path| {
+                        path.hops == plan.hops
+                            && matches!(
+                                self.paths.phase(path.id),
+                                Some(Phase::Active | Phase::Pending)
+                            )
+                    })
+                }) {
+                    continue;
+                }
+                if existing.is_some_and(|paths| paths.len() >= 2) {
+                    break;
+                }
+                let family = required_family(constraints.family);
+                if self.ready_data_endpoint(plan.hops[1], now, family).is_err() {
+                    continue;
+                }
+                let Ok(id) = self.install(plan.hops.clone(), LEASE, wall, now) else {
+                    continue;
+                };
+                self.enrollment
+                    .as_mut()
+                    .expect("enabled")
+                    .controller
+                    .prepared
+                    .entry(*peer)
+                    .or_default()
+                    .push(Managed {
+                        id,
+                        hops: plan.hops,
+                        epoch,
+                        cost: plan.cost,
+                        family,
+                    });
+            }
+        }
+    }
+
+    pub(crate) fn policy_status(&self) -> (u64, &'static str, &BTreeSet<NodeId>, u64, bool) {
+        let policy = &self.path_policy;
+        let state = if !policy.blocked.is_empty() {
+            "blocked"
+        } else {
+            match policy.authority {
+                PolicyAuthority::Off => "off",
+                PolicyAuthority::Advisory => "advisory",
+                PolicyAuthority::Guarded => "guarded",
+            }
+        };
+        (
+            policy.generation,
+            state,
+            &policy.blocked,
+            policy.fallback_count,
+            policy.bind_stale,
+        )
+    }
+
+    fn has_ready_relay(&self, peer: NodeId, now: u64) -> bool {
+        self.enrollment
+            .as_ref()
+            .and_then(|state| state.controller.targets.get(&peer))
+            .is_some_and(|target| {
+                target
+                    .paths
+                    .iter()
+                    .any(|path| path.hops.len() > 2 && path.transport(self, now).is_ok())
+            })
+    }
+
+    pub(crate) fn path_policy_status(
+        &self,
+        view: &ReadyTransport,
+        now: u64,
+    ) -> (
+        Option<&'static str>,
+        Option<&'static str>,
+        &'static str,
+        Option<&'static str>,
+    ) {
+        let Some(Effective::Rule {
+            route,
+            family,
+            origin,
+        }) = self.effective_path_rule(view.peer)
+        else {
+            return (None, None, "any", None);
+        };
+        let origin = match origin {
+            Origin::Local => "local",
+            Origin::Governance => "governance",
+            Origin::GovernanceDowngraded => "governance_downgraded",
+            Origin::LocalAndGovernance => "local_and_governance",
+        };
+        let name = match route {
+            RoutePolicy::PreferDirect => "prefer_direct",
+            RoutePolicy::PreferRelay => "prefer_relay",
+            RoutePolicy::DirectOnly => "direct_only",
+            RoutePolicy::RelayOnly => "relay_only",
+        };
+        let family = match family {
+            PathFamily::Any => "any",
+            PathFamily::Ipv4Only => "ipv4_only",
+            PathFamily::Ipv6Only => "ipv6_only",
+        };
+        let fallback = (route == RoutePolicy::PreferRelay
+            && view.next_hop == view.peer
+            && !self.has_ready_relay(view.peer, now))
+        .then_some("RELAY_PREFERENCE_FALLBACK");
+        (Some(origin), Some(name), family, fallback)
+    }
+
+    /// A changed bind declaration is reported until the owning runtime rebinds its sockets.
+    pub fn set_bind_stale(&mut self, stale: bool) {
+        self.path_policy.bind_stale = stale;
+    }
+
     /// Change local selection policy without withdrawing registered targets or paths.
     pub fn set_path_mode(&mut self, mode: ScheduleMode) -> Result<()> {
         self.native_operation(|node| {
@@ -93,10 +557,12 @@ impl Node {
     pub fn configure_aggregate(&mut self, config: AggregateConfig) -> Result<()> {
         self.native_operation(|node| {
             node.check_native()?;
-            let local = crate::service::bridge::node_ips(node.id());
-            if (config.flow.source != local.0 && config.flow.source != local.1)
-                || config.flow.destination == config.flow.source
-            {
+            let owns_source = node.address_view().is_some_and(|view| {
+                view.entries
+                    .iter()
+                    .any(|entry| entry.node == node.id() && entry.address == config.flow.source)
+            });
+            if !owns_source || config.flow.destination == config.flow.source {
                 return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
             }
             let state = &mut node
@@ -289,6 +755,17 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<Selected> {
+        if matches!(
+            self.effective_path_rule(peer),
+            Some(Effective::Rule {
+                route: RoutePolicy::RelayOnly,
+                ..
+            })
+        ) && !self.has_ready_relay(peer, now)
+        {
+            self.connect_mesh(peer)?;
+            return Err(Error::Invalid("POLICY_NO_RELAY_PATH"));
+        }
         bee_core::session::validate_ip(packet)?;
         self.connect_mesh(peer)?;
         self.check_member_lease(peer, now, true)?;
@@ -377,9 +854,10 @@ impl Node {
             .iter()
             .find(|managed| managed.id == selected.path)
             .and_then(|managed| managed.family)
+            .or(self.path_policy_family(selected.path, None)?)
             .unwrap_or_else(|| {
-                self.ready_data_endpoint(selected.next_hop, now, Some(false))
-                    .is_err()
+                self.ready_data_endpoint(selected.next_hop, now, None)
+                    .is_ok_and(|endpoint| endpoint.address.is_ipv6())
             });
         let endpoint = self
             .ready_data_endpoint(selected.next_hop, now, Some(ipv6))
@@ -407,6 +885,18 @@ impl Node {
                 .add(crate::telemetry::Counter::PathQualityMoves, 1);
         }
         self.record_path_use(peer, flow, selected.path, now);
+        if matches!(
+            self.effective_path_rule(peer),
+            Some(Effective::Rule {
+                route: RoutePolicy::PreferRelay,
+                ..
+            })
+        ) && selected.next_hop == peer
+            && !self.has_ready_relay(peer, now)
+            && self.path_policy.fallback_paths.insert(selected.path)
+        {
+            self.path_policy.fallback_count = self.path_policy.fallback_count.saturating_add(1);
+        }
         if let Some(endpoint) = endpoint {
             // A floor failure can select another verified carrier before the next refresh.
             selected.kind = endpoint.kind();
@@ -493,6 +983,22 @@ impl Node {
         }
         e.controller.next_tick = now.saturating_add(200);
         let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        self.path_policy.fallback_paths.retain(|path| {
+            matches!(
+                self.paths.phase(*path),
+                Some(Phase::Pending | Phase::Active)
+            )
+        });
+        let governed =
+            self.governed_path_rules(&self.path_policy.local, self.path_policy.authority);
+        if governed != self.path_policy.governed {
+            let policy = self.path_policy.local.clone();
+            if let Err(error) =
+                self.activate_path_policy(policy, self.path_policy.authority, governed, wall, now)
+            {
+                self.record_drop(error);
+            }
+        }
         self.project_management_graph(&mut graph, wall, now);
         self.control_routes(&graph, now);
         let edges: BTreeSet<_> = graph
@@ -588,6 +1094,7 @@ impl Node {
         let epoch = self.session_epoch(peer);
         target.paths.retain(|p| {
             let keep = self.check_member_lease(peer, now, true).is_ok()
+                && self.check_path_policy_hops(&p.hops).is_ok()
                 && epoch == Some(p.epoch)
                 && matches!(self.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
                 && (self.paths.phase(p.id)!=Some(Phase::Active) || self.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,bee_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
@@ -613,7 +1120,9 @@ impl Node {
             }
             return Ok(());
         }
-        let plans = Planner::new(self.trust.network)?.plan(graph, self.id(), peer)?;
+        let constraints =
+            self.interface_constraints(plan_constraints(self.effective_path_rule(peer))?);
+        let plans = Planner::new(self.trust.network)?.plan(graph, self.id(), peer, constraints)?;
         if plans.is_empty() {
             return Ok(());
         }
@@ -682,7 +1191,9 @@ impl Node {
             .manager
             .mode();
         'plans: for plan in plans {
-            let families: BTreeSet<_> = if mode == ScheduleMode::Failover {
+            let families: BTreeSet<_> = if let Some(family) = required_family(constraints.family) {
+                BTreeSet::from([Some(family)])
+            } else if mode == ScheduleMode::Failover {
                 BTreeSet::from([None])
             } else {
                 plan.first_transports
@@ -701,6 +1212,7 @@ impl Node {
                 let replace_relay = target.paths.len() >= 2
                     && family.is_none()
                     && plan.hops.len() == 2
+                    && constraints.route != Some(RoutePolicy::PreferRelay)
                     && target.paths.iter().all(|p| p.hops.len() > 2);
                 if target.paths.len() >= 2 && !replace_relay {
                     break 'plans;
@@ -775,6 +1287,33 @@ impl Node {
         view: ReadyTransport,
         now: u64,
     ) -> Result<()> {
+        let route_penalty = match self.effective_path_rule(peer) {
+            Some(Effective::Rule { route, origin, .. })
+                if matches!(
+                    (route, path.hops.len() == 2),
+                    (RoutePolicy::PreferRelay, true) | (RoutePolicy::PreferDirect, false)
+                ) =>
+            {
+                if matches!(origin, Origin::Local | Origin::LocalAndGovernance) {
+                    1 << 48
+                } else {
+                    1 << 32
+                }
+            }
+            _ => 0,
+        };
+        let family_penalty = u64::from(self.endpoint_family_rank(crate::Endpoint {
+            address: view.remote_addr,
+            socket: view.socket,
+            tcp: matches!(
+                view.kind,
+                bee_core::transport::TransportKind::Tcp4 | bee_core::transport::TransportKind::Tcp6
+            ),
+        })) << 40;
+        let priority = path
+            .cost
+            .saturating_add(route_penalty)
+            .saturating_add(family_penalty);
         let (rtt_us, loss_ppm) = self
             .path_metrics
             .get(&path.id)
@@ -801,7 +1340,7 @@ impl Node {
             },
             now,
         )?;
-        manager.prioritize(path.id, path.cost)
+        manager.prioritize(path.id, priority)
     }
 
     fn reconcile_mtu_replacement(
@@ -900,6 +1439,53 @@ impl Node {
             .is_ok_and(|budget| budget < signed)
     }
 }
+fn required_family(family: PathFamily) -> Option<bool> {
+    match family {
+        PathFamily::Any => None,
+        PathFamily::Ipv4Only => Some(false),
+        PathFamily::Ipv6Only => Some(true),
+    }
+}
+
+fn hard_rule(rule: Option<Effective>) -> bool {
+    match rule {
+        Some(Effective::Conflict) => true,
+        Some(Effective::Rule { route, family, .. }) => {
+            matches!(route, RoutePolicy::DirectOnly | RoutePolicy::RelayOnly)
+                || family != PathFamily::Any
+        }
+        None => false,
+    }
+}
+
+fn rule_allows(rule: Option<Effective>, distance: usize, ipv6: bool) -> bool {
+    match rule {
+        Some(Effective::Conflict) => false,
+        Some(Effective::Rule { route, family, .. }) => {
+            bee_core::path_policy::allows_hop_count(route, distance)
+                && required_family(family).is_none_or(|required| required == ipv6)
+        }
+        None => true,
+    }
+}
+
+fn plan_constraints(rule: Option<Effective>) -> Result<PlanConstraints> {
+    match rule {
+        Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
+        Some(Effective::Rule {
+            route,
+            family,
+            origin,
+        }) => Ok(PlanConstraints {
+            route: Some(route),
+            family,
+            rule_origin: origin,
+            ..PlanConstraints::default()
+        }),
+        None => Ok(PlanConstraints::default()),
+    }
+}
+
 fn local_send_error(error: &Error) -> bool {
     match error {
         Error::Invalid(reason) => matches!(
@@ -947,6 +1533,259 @@ mod tests {
             destination_port: 80,
             protocol: 17,
         }
+    }
+
+    fn policy(peer: NodeId, route: RoutePolicy, family: PathFamily) -> CompiledPathPolicy {
+        bee_core::path_policy::PathPolicy {
+            rules: vec![bee_core::path_policy::PathRule {
+                peers: vec![peer],
+                route,
+                family,
+            }],
+        }
+        .compile()
+        .unwrap()
+    }
+
+    #[test]
+    fn path_policy_relay_only_refuses_authenticated_neighbor_and_keeps_listener() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        let sockets = lab.nodes[0].addresses().unwrap();
+        lab.nodes[0]
+            .set_initial_path_policy(
+                policy(peer, RoutePolicy::RelayOnly, PathFamily::Any),
+                PolicyAuthority::Off,
+            )
+            .unwrap();
+        lab.pump(0, 1_000);
+        assert!(lab.nodes[0].neighbor_epoch(peer).is_none());
+        assert_eq!(lab.nodes[0].addresses().unwrap(), sockets);
+        assert!(matches!(
+            lab.nodes[0].send_mesh(peer, flow(), &packet(), 8, 1_001),
+            Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+        ));
+    }
+
+    #[test]
+    fn path_policy_failed_reload_preserves_generation_neighbor_and_ready_path() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5_000);
+        let node = &mut lab.nodes[0];
+        let old = node.mesh_paths(peer, 5_000);
+        assert!(!old.is_empty());
+        let epoch = node.neighbor_epoch(peer);
+        let generation = node.policy_status().0;
+        let result = node.set_path_policy(
+            policy(peer, RoutePolicy::RelayOnly, PathFamily::Any),
+            PolicyAuthority::Guarded,
+            WALL + 5,
+            5_001,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Invalid("POLICY_WOULD_ISOLATE"))
+        ));
+        assert_eq!(node.policy_status().0, generation);
+        assert_eq!(node.policy_status().1, "blocked");
+        assert!(node.policy_status().2.contains(&peer));
+        assert_eq!(node.neighbor_epoch(peer), epoch);
+        assert_eq!(node.mesh_paths(peer, 5_001), old);
+        assert!(node.effective_path_rule(peer).is_none());
+        assert!(matches!(
+            node.set_path_policy(
+                policy(peer, RoutePolicy::DirectOnly, PathFamily::Any),
+                PolicyAuthority::Guarded,
+                WALL + 5,
+                5_002
+            ),
+            Err(Error::Invalid("POLICY_WOULD_ISOLATE"))
+        ));
+        assert_eq!(node.policy_status().0, generation);
+        assert_eq!(node.neighbor_epoch(peer), epoch);
+    }
+
+    #[test]
+    fn path_policy_direct_only_rejects_source_relay_install() {
+        let mut lab = Lab::new(3);
+        let source = lab.nodes[0].id();
+        let peer = lab.nodes[1].id();
+        let relay = lab.nodes[2].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5_000);
+        let node = &mut lab.nodes[0];
+        node.set_path_policy(
+            policy(peer, RoutePolicy::DirectOnly, PathFamily::Any),
+            PolicyAuthority::Off,
+            WALL + 5,
+            5_001,
+        )
+        .unwrap();
+        assert!(matches!(
+            node.install(vec![source, relay, peer], LEASE, WALL + 5, 5_002),
+            Err(Error::Invalid("POLICY_DIRECT_ONLY"))
+        ));
+        assert!(
+            node.mesh_path_views(5_002)
+                .iter()
+                .any(|path| path.peer == peer && path.next_hop == peer)
+        );
+    }
+
+    #[test]
+    fn path_policy_family_constraint_applies_to_failover_and_explicit_transport() {
+        let mut lab = Lab::dual(2);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5_000);
+        let node = &mut lab.nodes[0];
+        node.set_path_policy(
+            policy(peer, RoutePolicy::PreferDirect, PathFamily::Ipv6Only),
+            PolicyAuthority::Off,
+            WALL + 5,
+            5_001,
+        )
+        .unwrap();
+        let paths = node.mesh_path_views(5_001);
+        let path = paths.iter().find(|path| path.peer == peer).unwrap();
+        assert!(path.remote_addr.is_ipv6());
+        assert!(matches!(
+            node.path_transport(path.path, false, 5_001),
+            Err(Error::Invalid("POLICY_FAMILY_DENIED"))
+        ));
+        assert!(node.path_transport(path.path, true, 5_001).is_ok());
+    }
+
+    #[test]
+    fn path_policy_relay_preference_reports_direct_fallback_without_hard_denial() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0]
+            .set_path_policy(
+                policy(peer, RoutePolicy::PreferRelay, PathFamily::Any),
+                PolicyAuthority::Off,
+                WALL,
+                0,
+            )
+            .unwrap();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5_000);
+        let node = &mut lab.nodes[0];
+        let paths = node.mesh_path_views(5_000);
+        let path = paths.iter().find(|path| path.peer == peer).unwrap();
+        assert_eq!(path.next_hop, peer);
+        assert_eq!(
+            node.path_policy_status(path, 5_000).3,
+            Some("RELAY_PREFERENCE_FALLBACK")
+        );
+        let mut payload = packet();
+        let std::net::IpAddr::V4(source) = node.business_ip(node.id(), false, WALL + 5).unwrap()
+        else {
+            panic!("fixture IPv4")
+        };
+        let std::net::IpAddr::V4(destination) = node.business_ip(peer, false, WALL + 5).unwrap()
+        else {
+            panic!("fixture IPv4")
+        };
+        payload[12..16].copy_from_slice(&source.octets());
+        payload[16..20].copy_from_slice(&destination.octets());
+        node.send_mesh(peer, flow(), &payload, 8, 5_001).unwrap();
+        assert_eq!(node.policy_status().3, 1);
+        lab.pump(5_025, 5_100);
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, payload);
+    }
+
+    #[test]
+    fn path_policy_relay_reload_retires_both_direct_labels_only_after_relay_ready() {
+        let mut lab = Lab::new(3);
+        let source = lab.nodes[0].id();
+        let peer = lab.nodes[1].id();
+        let relay = lab.nodes[2].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.nodes[1].connect_mesh(source).unwrap();
+        lab.pump(0, 5_000);
+        let relayed: Vec<_> = lab.nodes[0]
+            .mesh_path_views(5_000)
+            .into_iter()
+            .filter(|path| path.peer == peer && path.next_hop != peer)
+            .map(|path| path.path)
+            .collect();
+        for path in relayed {
+            lab.nodes[0].release(path, WALL + 5, 5_001).unwrap();
+        }
+        lab.nodes[0]
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .controller
+            .targets
+            .get_mut(&peer)
+            .unwrap()
+            .next_path_attempt = u64::MAX;
+        assert!(matches!(
+            lab.nodes[0].set_path_policy(
+                policy(peer, RoutePolicy::RelayOnly, PathFamily::Any),
+                PolicyAuthority::Off,
+                WALL + 5,
+                5_002
+            ),
+            Err(Error::Invalid("POLICY_WOULD_ISOLATE"))
+        ));
+        assert!(lab.nodes[0].neighbor_epoch(peer).is_some());
+        assert!(lab.nodes[0].effective_path_rule(peer).is_none());
+        lab.pump(5_025, 5_500);
+        let relay_path = lab.nodes[0]
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .controller
+            .prepared[&peer]
+            .iter()
+            .find(|path| lab.nodes[0].is_active(path.id, 5_500))
+            .unwrap()
+            .id;
+        assert!(lab.nodes[0].is_active(relay_path, 5_500));
+        let direct: Vec<_> = lab.nodes[0]
+            .paths
+            .path_ids()
+            .filter(|path| {
+                lab.nodes[0]
+                    .paths
+                    .hops(*path)
+                    .is_some_and(|hops| hops.len() == 2 && hops.contains(&peer))
+                    && lab.nodes[0].paths.phase(*path) == Some(Phase::Active)
+            })
+            .collect();
+        assert!(
+            direct
+                .iter()
+                .any(|path| lab.nodes[0].paths.hops(*path).unwrap()[0] == peer)
+        );
+        lab.nodes[0]
+            .set_path_policy(
+                policy(peer, RoutePolicy::RelayOnly, PathFamily::Any),
+                PolicyAuthority::Off,
+                WALL + 5,
+                5_501,
+            )
+            .unwrap();
+        assert!(lab.nodes[0].neighbor_epoch(peer).is_none());
+        assert!(lab.nodes[0].neighbor_epoch(relay).is_some());
+        assert!(lab.nodes[0].is_active(relay_path, 5_501));
+        for path in direct {
+            assert_eq!(lab.nodes[0].paths.phase(path), Some(Phase::Dead));
+            assert!(
+                lab.nodes[0]
+                    .send_packet(path, &packet(), 8, None, 5_502)
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            lab.nodes[0].install(vec![source, peer], LEASE, WALL + 5, 5_502),
+            Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+        ));
     }
     // Synthetic TCP segments test the SDK selector; the owned-kernel driver tests real TCP.
     fn tcp_business(port: u16) -> (FlowKey, Vec<u8>) {
@@ -1172,16 +2011,9 @@ mod tests {
         let node = &mut lab.nodes[0];
         let bindings = node.mesh_flow_bindings();
         node.set_path_mode(ScheduleMode::Failover).unwrap();
-        let (local, _) = crate::service::bridge::node_ips(source);
-        let (remote, _) = crate::service::bridge::node_ips(peer);
+        let (flow, _) = tcp_business(50_000);
         node.configure_aggregate(AggregateConfig {
-            flow: FlowKey {
-                source: local,
-                destination: remote,
-                source_port: 50_000,
-                destination_port: 443,
-                protocol: 6,
-            },
+            flow,
             capacity_bps: [1_000_000; 2],
             latency_us: [0; 2],
         })
@@ -2172,17 +3004,19 @@ mod tests {
         let Node {
             identity,
             enrollment,
+            management_plane,
             sockets,
             ..
         } = old;
-        drop(enrollment);
+        let management = enrollment.as_ref().unwrap().management_config.clone();
+        drop((enrollment, management_plane));
         let mut fresh = Node::bind_member(
             identity,
             crate::enrollment::Config {
                 ticket,
                 authorities: vec![lab.root.public()],
                 sequence_file: lab.dir.join("2"),
-                legacy_mode: None,
+                management,
             },
             &["127.0.0.1:0".parse().unwrap()],
             crate::Limits::default(),
@@ -2216,8 +3050,39 @@ mod tests {
             lab.nodes[0].stats,
             lab.nodes[2].stats
         );
+        let source = lab.nodes[1].business_ip(a, false, WALL + 14).unwrap();
+        let destination = lab.nodes[1].business_ip(b, false, WALL + 14).unwrap();
+        let (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) = (source, destination) else {
+            panic!("IPv4 business addresses required");
+        };
+        let mut packet = crate::fixture_packet::ipv4(&[1, 2, 3, 4]);
+        packet[12..16].copy_from_slice(&src.octets());
+        packet[16..20].copy_from_slice(&dst.octets());
+        packet[10..12].fill(0);
+        let mut sum: u32 = packet[..20]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|word| u16::from_be_bytes(*word) as u32)
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
         lab.nodes[1]
-            .send_mesh(b, flow(), &packet(), 8, 14_000)
+            .send_mesh(
+                b,
+                FlowKey {
+                    source,
+                    destination,
+                    source_port: 0,
+                    destination_port: 0,
+                    protocol: 253,
+                },
+                &packet,
+                8,
+                14_000,
+            )
             .unwrap();
         lab.pump(14_025, 14_200);
         let got = lab.nodes[2].receive_ip().unwrap();

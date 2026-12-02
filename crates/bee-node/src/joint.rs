@@ -1213,6 +1213,15 @@ impl Context {
             gateway_mapping: None,
         }
     }
+    fn management(&self, role: usize) -> crate::management::Config {
+        crate::management::Config {
+            state_file: self.work.join(format!("management-{}", ROLES[role])),
+            governance_public: self.root,
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        }
+    }
     fn node(
         &self,
         role: usize,
@@ -1229,7 +1238,7 @@ impl Context {
             ticket,
             authorities: vec![self.root],
             sequence_file: self.work.join(format!("journal-{}", ROLES[role])),
-            legacy_mode: None,
+            management: self.management(role),
         };
         Node::bind_native_member(
             identity,
@@ -1317,7 +1326,6 @@ fn resources_json(resources: &crate::Resources) -> Value {
         "autonomy": resources.autonomy.is_some(),
         "tcp_connections": resources.tcp_connections,
         "retained_packet_bytes": resources.retained_packet_bytes,
-        "memory_bound": resources.memory_bound,
         "paths_include_tombstones": true,
     })
 }
@@ -2259,13 +2267,21 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     )?;
     let journal_path = context.work.join(format!("journal-{}", ROLES[1]));
     let before_journal = fs::read(&journal_path)?;
-    let range = Journal::open(&journal_path, network, ids[1])?.reserve(1)?;
+    let management = context.management(1);
+    let range =
+        Journal::open_member(&journal_path, network, ids[1], false, &management)?.reserve(1)?;
     require(
         range.start > last_signed_sequence,
         "JOURNAL_SEQUENCE_REUSED",
     )?;
     let after_journal = fs::read(&journal_path)?;
-    drop(Journal::open(&journal_path, network, ids[1])?);
+    drop(Journal::open_member(
+        &journal_path,
+        network,
+        ids[1],
+        false,
+        &management,
+    )?);
     require(
         before_journal != after_journal,
         "JOURNAL_GENERATION_UNCHANGED",
@@ -2276,7 +2292,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
             ticket: tickets[1].clone(),
             authorities: vec![context.root],
             sequence_file: journal_path.clone(),
-            legacy_mode: None,
+            management,
         },
         &[family.socket(PORTS[1])],
         Limits::default(),

@@ -1241,7 +1241,6 @@ mod tests {
             stun_observations: 0,
             label_limiters: 2,
             retained_packet_bytes: 0,
-            memory_bound: 1 << 20,
         }
     }
 

@@ -318,7 +318,6 @@ fn rb04_candidate_races() {
         admitted + 1,
         "the configured tuple plus exactly the tabled candidates, nothing per port"
     );
-    assert!(resources.retained_packet_bytes <= resources.memory_bound);
     assert_eq!(nodes[0].session_epoch(sink), Some(epoch_a));
     assert_eq!(nodes[2].session_epoch(source), Some(epoch_b));
     assert_eq!(nodes[0].session_count(), 1);

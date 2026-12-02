@@ -29,7 +29,6 @@ use std::{
 use sync::{Effects, Message, Packet};
 
 pub(crate) const FEATURE: u64 = 1 << 17;
-pub(crate) const MEMORY_BOUND: usize = 32 << 20;
 const QUEUE: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -855,7 +854,7 @@ impl Drop for Plane {
 }
 
 impl Node {
-    /// Restoring management requires the existing immutable mode binding and matching context.
+    /// Opens management only for the immutable context bound into the member journal.
     pub fn enable_management(
         &mut self,
         config: Config,
@@ -874,30 +873,11 @@ impl Node {
         if self.enrollment.is_none() {
             return Err(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"));
         }
-        if !config.initialize {
-            let stored = mode::load(
-                &self
-                    .enrollment
-                    .as_ref()
-                    .expect("checked")
-                    .management_binding,
-                self.trust.network,
-                self.id(),
-            )?;
-            mode::check_config(&config, stored.as_ref())?;
-        }
-        let bound = self
-            .memory_bound
-            .checked_add(MEMORY_BOUND)
-            .ok_or(Error::Invalid("MEMORY_RESOURCE_LIMITED"))?;
-        if bound > self.limits.memory_bytes {
-            return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
-        }
+        mode::check_config(
+            &config,
+            &self.enrollment.as_ref().expect("checked").management_config,
+        )?;
         self.management_failed = true;
-        self.enrollment
-            .as_mut()
-            .expect("checked")
-            .require_management()?;
         let plane = Plane::open(
             config.clone(),
             self.trust.network,
@@ -906,16 +886,6 @@ impl Node {
             wall,
             now,
             self.telemetry.clone(),
-        )?;
-        mode::save(
-            &self
-                .enrollment
-                .as_ref()
-                .expect("checked")
-                .management_binding,
-            &config,
-            self.trust.network,
-            self.id(),
         )?;
         self.management_view = Some(ManagementView {
             state: plane.state.clone(),
@@ -933,7 +903,6 @@ impl Node {
         });
         self.management_plane = Some(plane);
         self.management_failed = false;
-        self.memory_bound = bound;
         self.inbox.clear();
         self.enrollment
             .as_mut()
@@ -1332,10 +1301,7 @@ impl Node {
         ipv6: bool,
         wall: u64,
     ) -> Option<std::net::IpAddr> {
-        let Some(view) = &self.management_view else {
-            let pair = crate::service::bridge::node_ips(peer);
-            return Some(if ipv6 { pair.1 } else { pair.0 });
-        };
+        let view = self.management_view.as_ref()?;
         view.address_for(peer, ipv6, wall)
     }
     pub(crate) fn management_service_allowed(

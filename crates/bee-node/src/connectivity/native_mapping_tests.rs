@@ -715,7 +715,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("member-sequence"),
-            legacy_mode: None,
+            management: management_config(scratch.0.join("management"), root_public),
         },
         &[MESH.into()],
         test_support::member_limits(),
@@ -731,18 +731,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         .then(|| Igd::start(*GATEWAY.ip(), GATEWAY_HTTP_PORT, Schema::AddAny))
         .transpose()?;
     let scenario = (|| -> Result<(u64, u64, u64, SocketAddrV4)> {
-        node.enable_management(
-            crate::management::Config {
-                state_file: scratch.0.join("management"),
-                governance_public: root_public,
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            Some(root),
-            at,
-            0,
-        )?;
+        node.attach_management_signer(root)?;
         for (i, op) in ops[..4].iter().enumerate() {
             node.submit_config(op.clone(), wall()?, started.elapsed().as_millis() as u64)?;
             drive(&runtime, &mut node, started, deadline, |node| {
@@ -1244,7 +1233,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("member-sequence"),
-            legacy_mode: None,
+            management: management_config(scratch.0.join("management"), root_public),
         },
         &[MESH.into()],
         test_support::member_limits(),
@@ -1253,18 +1242,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         0,
     )?;
     let mut igd = Igd::start(*GATEWAY.ip(), GATEWAY_HTTP_PORT, Schema::AddAny)?;
-    node.enable_management(
-        crate::management::Config {
-            state_file: scratch.0.join("management"),
-            governance_public: root_public,
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        Some(root),
-        at,
-        0,
-    )?;
+    node.attach_management_signer(root)?;
     for (i, op) in ops[..4].iter().enumerate() {
         node.submit_config(op.clone(), wall()?, started.elapsed().as_millis() as u64)?;
         drive(&runtime, &mut node, started, deadline, |node| {
@@ -2642,4 +2620,17 @@ fn igd_table_refuses_new_entries_past_its_bound() {
         ledger.entry(TABLE_CAP as u32).map(|entry| entry.external),
         None
     );
+}
+
+fn management_config(
+    state_file: std::path::PathBuf,
+    governance_public: [u8; 32],
+) -> crate::management::Config {
+    crate::management::Config {
+        state_file,
+        governance_public,
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    }
 }

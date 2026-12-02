@@ -72,17 +72,15 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
         },
         &authority,
     )?;
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + management::MEMORY_BOUND,
-        ..Default::default()
-    };
+    let limits = crate::Limits::default();
+    let root = Identity::generate()?;
     let mut node = Node::bind_member(
         subject,
         enrollment::Config {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
-            legacy_mode: None,
+            management: management_config(scratch.0.join("management"), root.public()),
         },
         &["127.0.0.1:0".parse().unwrap()],
         limits,
@@ -91,7 +89,6 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
     )?;
     assert!(node.native_member_fence(0, 0).is_err());
     assert!(node.native_member_anchor.lock().unwrap().fence.is_none());
-    let root = Identity::generate()?;
     let operations = [
         Action::AddMember(AddMember {
             node: id,
@@ -129,18 +126,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
         )
     })
     .collect::<Result<Vec<_>>>()?;
-    node.enable_management(
-        management::Config {
-            state_file: scratch.0.join("management"),
-            governance_public: root.public(),
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        Some(root),
-        WALL,
-        0,
-    )?;
+    node.attach_management_signer(root)?;
     let mut operations = operations.into_iter();
     for (index, op) in operations.by_ref().take(2).enumerate() {
         node.submit_config(op, WALL, 0)?;
@@ -344,23 +330,20 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         },
         &authority,
     )?;
+    let root = Identity::generate()?;
     let mut node = Node::bind_member(
         subject,
         enrollment::Config {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
-            legacy_mode: None,
+            management: management_config(scratch.0.join("management"), root.public()),
         },
         &["127.0.0.1:0".parse().unwrap()],
-        crate::Limits {
-            memory_bytes: crate::Limits::default().memory_bytes + management::MEMORY_BOUND,
-            ..Default::default()
-        },
+        crate::Limits::default(),
         WALL,
         0,
     )?;
-    let root = Identity::generate()?;
     let operations = [
         Action::AddMember(AddMember {
             node: id,
@@ -411,18 +394,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
     })
     .collect::<Result<Vec<_>>>()?;
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        node.enable_management(
-            management::Config {
-                state_file: scratch.0.join("management"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            Some(root),
-            WALL,
-            0,
-        )?;
+        node.attach_management_signer(root)?;
         for (index, op) in operations.into_iter().enumerate() {
             node.submit_config(op, WALL, 0)?;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1034,5 +1006,18 @@ fn worker_member_lock_poison_and_contention_withdraw() {
         }
         assert!(!discovery.allowed.load(Ordering::Acquire));
         assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
+    }
+}
+
+fn management_config(
+    state_file: std::path::PathBuf,
+    governance_public: [u8; 32],
+) -> crate::management::Config {
+    crate::management::Config {
+        state_file,
+        governance_public,
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
     }
 }

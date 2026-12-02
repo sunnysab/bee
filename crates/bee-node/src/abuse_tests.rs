@@ -1014,7 +1014,6 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
                 "paths": resources.paths,
                 "labels": resources.labels,
                 "hop_epochs": resources.hop_epochs,
-                "memory_bound": resources.memory_bound,
             },
         "limits": {
                 "ip_entries": limits.ip_entries,
@@ -1027,7 +1026,6 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
                 "paths": limits.paths,
                 "labels": limits.labels,
                 "sessions": limits.sessions,
-                "memory_bytes": limits.memory_bytes,
             }
         })
         .as_object()
@@ -1159,11 +1157,6 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
         "response cache over its limit"
     );
     assert!(max_inbox <= limits.inbox, "inbox over its limit");
-    assert!(
-        max_retained <= resources.memory_bound,
-        "retained bytes over the bound"
-    );
-    assert!(resources.retained_packet_bytes <= resources.memory_bound);
     assert!(
         after.stats.cookie_key_rotations >= 16,
         "the simulated span must actually rotate Cookie keys: {}",

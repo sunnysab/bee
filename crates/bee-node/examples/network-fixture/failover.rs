@@ -3435,7 +3435,6 @@ mod tests {
             stun_observations: 4,
             label_limiters: 3,
             retained_packet_bytes: 0,
-            memory_bound: 1 << 20,
         });
         measured
     }
@@ -3683,7 +3682,6 @@ mod tests {
                 stun_observations: 4,
                 label_limiters: 0,
                 retained_packet_bytes: 0,
-                memory_bound: 1 << 20,
             }),
             ..Default::default()
         };
@@ -3743,7 +3741,6 @@ mod tests {
                 stun_observations: 4,
                 label_limiters: 0,
                 retained_packet_bytes: 0,
-                memory_bound: 1 << 20,
             }),
             ..Default::default()
         };

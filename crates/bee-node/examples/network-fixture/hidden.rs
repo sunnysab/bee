@@ -3180,7 +3180,6 @@ mod tests {
             stun_observations: SERVERS_PER_ROLE,
             label_limiters: 2,
             retained_packet_bytes: 0,
-            memory_bound: 1 << 20,
         }
     }
 
@@ -3217,7 +3216,6 @@ mod tests {
             stun_observations: SERVERS_PER_ROLE,
             label_limiters: 2,
             retained_packet_bytes: 0,
-            memory_bound: 1 << 20,
         }
     }
 

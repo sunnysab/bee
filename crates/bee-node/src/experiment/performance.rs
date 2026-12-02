@@ -575,7 +575,6 @@ fn resource_json(resources: &crate::Resources) -> Value {
         "routes": resources.routes,
         "label_limiters": resources.label_limiters,
         "retained_packet_bytes": resources.retained_packet_bytes,
-        "memory_bound": resources.memory_bound,
         "tcp_connections": resources.tcp_connections,
         "tcp_queued_frames": resources.tcp_queued_frames,
         "reassembly_groups": resources.reassembly_groups,

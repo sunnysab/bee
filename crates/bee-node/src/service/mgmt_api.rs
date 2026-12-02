@@ -3657,9 +3657,12 @@ fn acl_values(state: &State) -> Result<Vec<Value>> {
 fn path_values(node: &Node, now: u64) -> BTreeMap<bee_core::PathId, (NodeId, Value)> {
     let metrics: BTreeMap<_, _> = node.path_metrics().into_iter().collect();
     node.mesh_path_views(now).into_iter().map(|path| {
+        let (origin, route, family, fallback) = node.path_policy_status(&path, now);
         (path.path, (path.peer, json!({"path":hex(&path.path),"peer":hex(&path.peer),"next_hop":hex(&path.next_hop),
             "kind":if path.next_hop == path.peer {"direct"} else {"relay"},"transport":runtime::transport_name(path.kind),
             "scheduler_mode":node.path_mode().map(|mode|mode.as_str()),"local":path.local_addr,"remote":path.remote_addr,
+            "rule_origin":origin,"route_constraint":route,"family_constraint":family,
+            "outer_family":if path.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },"fallback_reason":fallback,
             "generation":path.generation,"expires_at_ms":path.expires_at,"rtt_us":metrics.get(&path.path).and_then(|m|m.rtt_us)})))
     }).collect()
 }

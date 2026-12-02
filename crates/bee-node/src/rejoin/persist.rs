@@ -123,12 +123,17 @@ impl super::Verified {
 
         let network = verified.context.network;
         let owner = verified.identity.id();
+        let mut management = management::Config {
+            state_file: target.join("management.state"),
+            governance_public: verified.context.governance_public,
+            epoch: verified.context.epoch,
+            realm: verified.context.realm,
+            initialize: true,
+        };
         let sequence = target.join("member.sequence");
         // Retain this exclusive journal lock until identity publication has fully finished.
         checkpoint("journal", &target)?;
-        let mut journal = Journal::open_member(&sequence, network, owner, true)?;
-        checkpoint("managed", &target)?;
-        journal.require_management()?;
+        let _journal = Journal::open_member(&sequence, network, owner, true, &management)?;
         checkpoint("authorization", &target)?;
         let mut authorization = authorization::Store::open(
             &target.join("member.sequence.auth"),
@@ -140,22 +145,8 @@ impl super::Verified {
         checkpoint("authorization_remember", &target)?;
         authorization.remember(verified.ticket.clone(), true, true, false)?;
 
-        let mut management = management::Config {
-            state_file: target.join("management.state"),
-            governance_public: verified.context.governance_public,
-            epoch: verified.context.epoch,
-            realm: verified.context.realm,
-            initialize: true,
-        };
         checkpoint("management", &target)?;
         management::initialize_rejoin(&management, network, owner, verified.state.clone())?;
-        checkpoint("binding", &target)?;
-        management::mode::save(
-            &target.join("member.sequence.management-mode"),
-            &management,
-            network,
-            owner,
-        )?;
         checkpoint("service", &target)?;
         crate::service::initialize_rejoin(
             &target.join("service"),

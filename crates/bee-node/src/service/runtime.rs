@@ -992,8 +992,12 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
 fn scheduler_status(node: &Node, now: u64) -> Value {
     let paths = node.mesh_path_views(now);
     let flows = node.mesh_flow_bindings();
+    let (generation, state, blocked, fallback_count, bind_stale) = node.policy_status();
     json!({
         "mode":node.path_mode().map(|mode|mode.as_str()),
+        "policy_generation":generation,"policy_state":state,
+        "blocked_peers":blocked.iter().map(|peer|hex(peer)).collect::<Vec<_>>(),
+        "fallback_count":fallback_count,"bind_stale":bind_stale,
         "aggregate":node.aggregate_config().map(|config|json!({
             "flow":{"source":config.flow.source,"destination":config.flow.destination,
                 "source_port":config.flow.source_port,"destination_port":config.flow.destination_port,"protocol":config.flow.protocol},
@@ -1003,12 +1007,17 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
         "aggregate_queue":node.aggregate_queue(now).into_iter().map(|(path,wait)|json!({"path":hex(&path),"estimated_wait_us":wait})).collect::<Vec<_>>(),
         "paths_total":paths.len(),"path_report_limit":64,
         "flows_total":flows.len(),"flow_report_limit":128,
-        "paths":paths.iter().take(64).map(|view|json!({
+        "paths":paths.iter().take(64).map(|view| {
+            let (origin, route, family, fallback) = node.path_policy_status(view, now);
+            json!({
             "path":hex(&view.path),"peer":hex(&view.peer),"epoch":hex(&view.epoch),
             "next_hop":hex(&view.next_hop),"kind":format!("{:?}",view.kind),
             "label":view.label,"generation":view.generation,"socket":view.socket,
             "local":view.local_addr,"remote":view.remote_addr,"expires_at_ms":view.expires_at,
-        })).collect::<Vec<_>>(),
+            "rule_origin":origin,"route_constraint":route,"family_constraint":family,
+            "outer_family":if view.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },
+            "fallback_reason":fallback,
+        })}).collect::<Vec<_>>(),
         "flows":flows.iter().take(128).map(|(flow,path)|json!({
             "source":flow.source,"destination":flow.destination,"source_port":flow.source_port,
             "destination_port":flow.destination_port,"protocol":flow.protocol,"path":hex(path),
@@ -1423,6 +1432,9 @@ async fn serve_config(
         auto_claim,
         enrollment,
         binds,
+        family_preference,
+        interfaces,
+        bind_interfaces,
         access,
         adoption,
         limits: declared_limits,
@@ -1435,6 +1447,8 @@ async fn serve_config(
         statistics_mode,
         statistics_endpoint,
         path_mode,
+        path_policy,
+        governance,
         aggregate,
         exposure_enabled,
         authority,
@@ -1449,18 +1463,6 @@ async fn serve_config(
         dns: dns_bind,
         ..
     } = cfg;
-    // The declaration tunes the admission bounds; the runtime still adds the memory its own
-    // planes reserve, so a declared ceiling always covers the state this entry point creates.
-    let limits = Limits {
-        memory_bytes: declared_limits.memory_bytes
-            + MEMORY_BOUND
-            + if management.is_some() {
-                crate::management::MEMORY_BOUND
-            } else {
-                0
-            },
-        ..declared_limits
-    };
     // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
     // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
     let startup = crate::enrollment::Startup {
@@ -1471,7 +1473,7 @@ async fn serve_config(
         identity,
         enrollment,
         &binds,
-        limits,
+        declared_limits,
         (initial, 0),
         crate::enrollment::Access {
             policy: access,
@@ -1479,6 +1481,16 @@ async fn serve_config(
         },
         startup,
     )?;
+    node.set_initial_path_policy(path_policy.unwrap_or_default(), governance)?;
+    node.family_preferences = bind_interfaces
+        .iter()
+        .map(|name| {
+            name.as_ref()
+                .and_then(|name| interfaces.get(name))
+                .copied()
+                .unwrap_or(family_preference)
+        })
+        .collect();
     node.alias = alias;
     node.set_local_packet_acl(packet_acl.iter().map(Into::into).collect());
     let mut rpc = super::mgmt_api::Dispatcher::new(
@@ -1545,20 +1557,16 @@ async fn serve_config(
         .transpose()?;
     #[cfg(not(feature = "otel"))]
     let _ = statistics_endpoint;
-    if let Some(config) = management {
-        if node.management_state().is_none() {
-            node.enable_management(config, None, initial, 0)?;
-        }
-        // Management publishes its governance view during enable_management; set the local
-        // policy before the first poll can propose or renew an address claim.
-        if let Some(policy) = auto_claim {
-            node.set_auto_claim_policy(policy)?;
-        }
-        if let Some(signer) = signer {
-            node.attach_management_signer(signer)?;
-        }
-        node.require_address_routes()?;
+    if node.management_state().is_none() {
+        node.enable_management(management, None, initial, 0)?;
     }
+    if let Some(policy) = auto_claim {
+        node.set_auto_claim_policy(policy)?;
+    }
+    if let Some(signer) = signer {
+        node.attach_management_signer(signer)?;
+    }
+    node.require_address_routes()?;
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;
     }
@@ -1668,6 +1676,7 @@ async fn serve_config(
     let mut retiring = RetiringProxies::default();
     let mut establishing = EstablishState::default();
     let mut next_proxy_refresh = 0;
+    let mut next_bind_refresh = 0;
     let mut stop = false;
     let mut transport = match tcp_config {
         None => None,
@@ -1703,6 +1712,18 @@ async fn serve_config(
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
+            if now >= next_bind_refresh && bind_interfaces.iter().any(Option::is_some) {
+                next_bind_refresh = now.saturating_add(1_000);
+                let stale = crate::bind::discover().map_or(true, |current| {
+                    binds.iter().zip(&bind_interfaces).any(|(address, interface)| {
+                        interface.as_ref().is_some_and(|name| {
+                            crate::bind::select(&current, Some(name), address.port(), None)
+                                .map_or(true, |addresses| !addresses.iter().any(|(_, live)| live == address))
+                        })
+                    })
+                });
+                node.set_bind_stale(stale);
+            }
             // A probe with no answer must not block the next attempt forever: the lab controller
             // expires half-open handshakes itself, and a native loop has no other mechanism.
             if node.expire_initial_handshakes(now) > 0 {
@@ -1831,7 +1852,7 @@ async fn serve_config(
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
                             "members":node.trust.members.len(),
-                            "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced,"address_conflicts":bridge.address_conflicts()},
+                            "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
@@ -2104,9 +2125,7 @@ mod api_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        member_config::{
-            ScopeHint, legacy_scope_label, parse_aggregate, parse_path_mode, statistics_config,
-        },
+        member_config::{parse_aggregate, parse_path_mode, statistics_config},
         *,
     };
     use crate::identity;
@@ -2347,27 +2366,6 @@ mod tests {
         );
     }
     #[test]
-    fn the_legacy_scope_label_is_an_address_hint_not_a_transport_switch() {
-        // `"loopback"` still constrains the bind addresses; every other known spelling is an
-        // accepted label that selects nothing, and none of them can turn HopAuth off.
-        for (label, accepted) in [
-            ("loopback", true),
-            ("isolated", true),
-            ("native", true),
-            ("real", false),
-            ("", true),
-        ] {
-            assert_eq!(legacy_scope_label(label).is_ok(), accepted, "{}", label);
-        }
-        assert!(matches!(
-            legacy_scope_label("loopback"),
-            Ok(Some(ScopeHint::Loopback))
-        ));
-        for ignored in ["isolated", "native"] {
-            assert!(matches!(legacy_scope_label(ignored), Ok(None)), "{ignored}");
-        }
-    }
-    #[test]
     fn exposure_rejects_lab_public_and_mismatched_native_context_before_io() {
         use bee_core::service::exposure::Lease;
         let mut nodes = crate::experiment::setup_hop(2, &[], false).unwrap();
@@ -2511,179 +2509,9 @@ mod tests {
         assert!(!state.join("member.sequence.auth").exists());
         assert!(!state.join("service").exists());
     }
-    #[test]
-    fn explicit_management_restore_requires_binding_before_member_artifacts() {
-        let dir = Dir::new();
-        let local = identity::create(&dir.0.join("node.id")).unwrap();
-        let authority = Identity::generate().unwrap();
-        let now = wall().unwrap();
-        let ticket = Ticket::sign(
-            TicketClaims {
-                network: [7; 32],
-                subject: local.public(),
-                revision: 1,
-                not_before: now.saturating_sub(1),
-                expires: now.saturating_add(3599),
-                relay: true,
-                data: true,
-                revoked: false,
-            },
-            &authority,
-        )
-        .unwrap();
-        write_protected(&dir.0.join("node.ticket"), &ticket.encode().unwrap());
-        let state = dir.0.join("state");
-        std::fs::create_dir(&state).unwrap();
-        let governance = dir.0.join("governance");
-        let state_file = governance.join("state");
-        let config = json!({
-            "identity_file": dir.0.join("node.id"),
-            "ticket_file": dir.0.join("node.ticket"),
-            "roots": [hex(&authority.public())],
-            "state_dir": state,
-            "bind": ["127.0.0.1:0"],
-            "scope": "loopback",
-            "bootstraps": [],
-            "business_pid": std::process::id(),
-            "business_inode": 1,
-            "initialize": false,
-            "duration_seconds": 1,
-            "management": {"state_file": state_file,
-                "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16])},
-        });
-        let path = dir.0.join("member.toml");
-        write_protected(
-            &path,
-            toml_edit::ser::to_string(&config).unwrap().as_bytes(),
-        );
-        for existing in [false, true] {
-            if existing {
-                write_protected(&state.join("member.sequence"), b"unchanged journal");
-                write_protected(&state.join("member.sequence.auth"), b"unchanged floor");
-            }
-            assert!(matches!(
-                run(&path),
-                Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
-            ));
-            assert!(!state.join("member.sequence.management-mode").exists());
-            assert!(!state.join("service").exists());
-            assert!(!state_file.exists());
-            if existing {
-                assert_eq!(
-                    std::fs::read(state.join("member.sequence")).unwrap(),
-                    b"unchanged journal"
-                );
-                assert_eq!(
-                    std::fs::read(state.join("member.sequence.auth")).unwrap(),
-                    b"unchanged floor"
-                );
-            } else {
-                assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
-            }
-        }
-        let mut conflicting = config.clone();
-        conflicting["legacy_management_mode"] = json!("unmanaged");
-        write_protected(
-            &path,
-            toml_edit::ser::to_string(&conflicting).unwrap().as_bytes(),
-        );
-        assert!(matches!(
-            run(&path),
-            Err(Error::Invalid("MEMBER_MODE_CONFLICT"))
-        ));
-        // Managed history in a schema 2 journal must reject before touching the invalid auth sentinel or
-        // attempting the deliberately occupied member socket, even without management config.
-        std::fs::remove_file(state.join("member.sequence")).unwrap();
-        let mut journal = crate::journal::Journal::open_member(
-            &state.join("member.sequence"),
-            [7; 32],
-            local.id(),
-            true,
-        )
-        .unwrap();
-        journal.require_management().unwrap();
-        drop(journal);
-        let sequence_before = std::fs::read(state.join("member.sequence")).unwrap();
-        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut automatic = config.clone();
-        automatic.as_object_mut().unwrap().remove("management");
-        automatic["bind"] = json!([occupied.local_addr().unwrap().to_string()]);
-        write_protected(
-            &path,
-            toml_edit::ser::to_string(&automatic).unwrap().as_bytes(),
-        );
-        assert!(matches!(
-            run(&path),
-            Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
-        ));
-        assert_eq!(
-            std::fs::read(state.join("member.sequence")).unwrap(),
-            sequence_before
-        );
-        assert_eq!(
-            std::fs::read(state.join("member.sequence.auth")).unwrap(),
-            b"unchanged floor"
-        );
-        assert!(!state.join("service").exists());
-        write_protected(&state.join("member.sequence"), b"unchanged journal");
-        write_protected(
-            &path,
-            toml_edit::ser::to_string(&config).unwrap().as_bytes(),
-        );
-        std::fs::create_dir(&governance).unwrap();
-        write_protected(&state_file, b"test-owned canonical path");
-        crate::management::mode::save(
-            &state.join("member.sequence.management-mode"),
-            &crate::management::Config {
-                state_file: state_file.clone(),
-                governance_public: authority.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            [7; 32],
-            local.id(),
-        )
-        .unwrap();
-        std::fs::remove_file(&state_file).unwrap();
-        // Existing CLI recovery checked the state path before touching member persistence.
-        let result = run(&path);
-        assert!(
-            matches!(&result, Err(Error::Io(error))
-            if error.kind() == std::io::ErrorKind::NotFound),
-            "{result:?}"
-        );
-        assert_eq!(
-            std::fs::read(state.join("member.sequence")).unwrap(),
-            b"unchanged journal"
-        );
-        assert_eq!(
-            std::fs::read(state.join("member.sequence.auth")).unwrap(),
-            b"unchanged floor"
-        );
-        assert!(!state.join("service").exists());
-        write_protected(&state_file, b"test-owned relocated path");
-        let relocated = dir.0.join("relocated-governance");
-        std::fs::rename(&governance, &relocated).unwrap();
-        std::os::unix::fs::symlink(&relocated, &governance).unwrap();
-        let result = run(&path);
-        assert!(
-            matches!(result, Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))),
-            "{result:?}"
-        );
-        assert_eq!(
-            std::fs::read(state.join("member.sequence")).unwrap(),
-            b"unchanged journal"
-        );
-        assert_eq!(
-            std::fs::read(state.join("member.sequence.auth")).unwrap(),
-            b"unchanged floor"
-        );
-        assert!(!state.join("service").exists());
-    }
 
     /// 普通入口的 `initialize=false` 是恢复语义：成员日志、授权 floor 与 Service 必需的成对文件
-    /// 都只读既有文件，五类缺失均只拒绝且不造 schema 2 序号日志、不补 floor、不预留序号；真实 daemon 重启
+    /// 都只读既有文件，五类缺失均只拒绝且不造序号日志、不补 floor、不预留序号；真实 daemon 重启
     /// 由集成脚本覆盖。只判定必需文件缺失，不声称整套恢复原子性。
     #[test]
     fn restore_entry_never_creates_member_state_or_service_pair() {
@@ -2709,18 +2537,26 @@ mod tests {
         let state = dir.0.join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let management = crate::management::Config {
+            state_file: dir.0.join("management.state"),
+            governance_public: authority.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        };
         let config = json!({
             "identity_file": dir.0.join("node.id"),
             "ticket_file": dir.0.join("node.ticket"),
             "roots": [hex(&authority.public())],
             "state_dir": state,
             "bind": ["127.0.0.1:0"],
-            "scope": "loopback",
             "bootstraps": [],
             "business_pid": std::process::id(),
             "business_inode": 1,
             "initialize": false,
             "duration_seconds": 1,
+            "management": {"state_file": management.state_file,
+                "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16])},
         });
         let path = dir.0.join("member.toml");
         write_protected(
@@ -2739,14 +2575,16 @@ mod tests {
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
 
         // 二、只有 pristine 序号日志：仍需拒绝，且不补造授权 floor、不预留序号。
-        drop(crate::journal::Journal::open_member(&sequence, [7; 32], local.id(), true).unwrap());
+        drop(
+            crate::journal::Journal::open_member(&sequence, [7; 32], local.id(), true, &management)
+                .unwrap(),
+        );
         let pristine = std::fs::read(&sequence).unwrap();
         assert!(matches!(
             run(&path),
             Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
         ));
         assert!(!authorization.exists());
-        assert!(!state.join("member.sequence.management-mode").exists());
         assert_eq!(std::fs::read(&sequence).unwrap(), pristine);
         assert!(!service.exists());
 
@@ -2759,7 +2597,7 @@ mod tests {
                     ticket,
                     authorities: vec![authority.public()],
                     sequence_file: sequence.clone(),
-                    legacy_mode: None,
+                    management,
                 },
                 &["127.0.0.1:0".parse().unwrap()],
                 Limits::default(),
@@ -2770,7 +2608,6 @@ mod tests {
         );
         let snapshot = std::fs::read(&sequence).unwrap();
         let floor = std::fs::read(&authorization).unwrap();
-        assert_eq!(&snapshot[..6], b"SEQJ\0\x02");
         // 拒绝必须发生在授权 floor 重写与成员序号预留之前：两份字节都不变。
         let assert_member_state_unchanged = |case: &str| {
             assert_eq!(
@@ -2842,6 +2679,34 @@ mod tests {
             let error = run(&path).unwrap_err().to_string();
             assert!(error.ends_with(field), "{error}");
             assert!(!error.contains("private value"));
+            assert!(!dir.0.join("member.sequence").exists());
+            assert!(!dir.0.join("service").exists());
+        }
+    }
+
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
+    fn dht_diagnostics_accept_mode_and_seed_ids_before_reporting_invalid_fields() {
+        let dir = Dir::new();
+        let path = dir.0.join("member.toml");
+        let seed_id = "11".repeat(32);
+        for (invalid, expected) in [
+            (
+                "read_only = 'private value'",
+                "BAD_SERVICE_CONFIG_OR_COMMAND: $.connectivity.dht.read_only",
+            ),
+            (
+                "zzz_unknown = true",
+                "UNKNOWN_MEMBER_CONFIG_FIELD: $.connectivity.dht.zzz_unknown",
+            ),
+        ] {
+            let config = format!(
+                "[connectivity.dht]\nmode = 'lookup'\nseed_ids = ['{seed_id}']\nsecret_file = '/tmp/discovery'\nseeds_file = '/tmp/seeds'\nbootstrap = []\n{invalid}\n"
+            );
+            write_protected(&path, config.as_bytes());
+            let error = run(&path).unwrap_err().to_string();
+            assert!(error.ends_with(expected), "{error}");
+            assert!(!error.contains("private value"), "{error}");
             assert!(!dir.0.join("member.sequence").exists());
             assert!(!dir.0.join("service").exists());
         }

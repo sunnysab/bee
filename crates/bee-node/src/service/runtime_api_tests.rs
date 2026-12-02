@@ -114,54 +114,59 @@ fn ticket(root: &Identity, subject: [u8; 32], revision: u64) -> Ticket {
     .unwrap()
 }
 
-fn make_lab() -> Lab {
-    let defaults = crate::Limits::default();
-    Lab::with_limits(
-        2,
-        true,
-        crate::Limits {
-            memory_bytes: defaults.memory_bytes
-                + crate::management::MEMORY_BOUND
-                + crate::service::MEMORY_BOUND,
-            ..defaults
-        },
-    )
-}
-
-fn managed(lab: &mut Lab, local: usize, extra: &[Action], delegate: bool) -> State {
-    let root = &lab.root;
-    let owner = lab.nodes[local].id();
+fn prepared_configs(
+    root: &Identity,
+    identities: &[Identity],
+    dir: &Path,
+    extra: &[Action],
+) -> (Vec<crate::management::Config>, State) {
     let mut state = State::new(NET, root.public(), 1).unwrap();
-    for peer in &lab.nodes {
+    for peer in identities {
         seal(&mut state, root, add(peer.id()));
     }
     for action in extra {
         seal(&mut state, root, action.clone());
     }
-    let mut config = crate::management::Config {
-        state_file: lab.dir.join("mgmt.state"),
-        governance_public: root.public(),
-        epoch: 1,
-        realm: [1; 16],
-        initialize: true,
-    };
-    crate::management::initialize_rejoin(&config, NET, owner, state.clone()).unwrap();
-    crate::management::mode::save(
-        &lab.nodes[local]
-            .enrollment
-            .as_ref()
-            .unwrap()
-            .management_binding,
-        &config,
-        NET,
-        owner,
-    )
-    .unwrap();
-    config.initialize = false;
-    lab.nodes[local]
-        .enable_management(config, delegate.then(|| copy_key(root)), WALL, NOW)
-        .unwrap();
-    state
+    let configs = Lab::management_configs(root, identities, dir, &state);
+    (configs, state)
+}
+
+fn managed_with(extra: impl FnOnce(&[Identity]) -> Vec<Action>, delegate: bool) -> (Lab, State) {
+    let mut prepared = None;
+    let mut lab = Lab::with_prepared_management(
+        2,
+        true,
+        crate::Limits::default(),
+        |root, identities, dir| {
+            let (configs, state) = prepared_configs(root, identities, dir, &extra(identities));
+            prepared = Some(state);
+            configs
+        },
+    );
+    for (i, node) in lab.nodes.iter().enumerate() {
+        let config = &node.enrollment.as_ref().unwrap().management_config;
+        let view = node.management_view.as_ref().unwrap();
+        assert!(!view.state.is_unavailable());
+        assert!(view.ready.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(config.state_file, lab.dir.join(format!("{i}.management")));
+        assert_eq!(config.epoch, view.state.epoch());
+        assert_eq!(config.realm, [1; 16]);
+        assert_eq!(config.governance_public, view.state.root());
+    }
+    if delegate {
+        lab.nodes[0]
+            .attach_management_signer(copy_key(&lab.root))
+            .unwrap();
+    }
+    (lab, prepared.unwrap())
+}
+
+fn managed(extra: &[Action], delegate: bool) -> (Lab, State) {
+    managed_with(|_| extra.to_vec(), delegate)
+}
+
+fn make_lab() -> Lab {
+    managed(&[], false).0
 }
 
 fn dispatcher(lab: &Lab, local: usize, declaration: &str) -> Dispatcher {
@@ -273,45 +278,9 @@ async fn root(
 }
 
 #[test]
-fn new_typed_methods_never_cross_legacy_or_unavailable_managed_view() {
-    crate::runtime::handle().block_on(async {
-        let mut lab = make_lab();
-        let mut rpc = dispatcher(&lab, 0, "");
-        for (method, keyed) in METHODS {
-            let command = envelope(method, json!({}), keyed.then_some(KEY));
-            check_error(
-                &call(
-                    &mut rpc,
-                    &mut lab.nodes[0],
-                    &lab.dir,
-                    None,
-                    false,
-                    command.clone(),
-                )
-                .await,
-                "UNSUPPORTED",
-            );
-            check_error(
-                &call(
-                    &mut rpc,
-                    &mut lab.nodes[0],
-                    &lab.dir,
-                    Some(&lab.root),
-                    true,
-                    command,
-                )
-                .await,
-                "MANAGEMENT_UNAVAILABLE",
-            );
-        }
-    });
-}
-
-#[test]
 fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
-        managed(&mut lab,0,&[],false);
         lab.nodes[0].enable_service_plane(&lab.dir.join("service"),true,WALL,NOW).unwrap();
         let mut rpc = dispatcher(&lab,0,"");
         let stranger = Identity::generate().unwrap();
@@ -338,8 +307,7 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
 #[test]
 fn member_proposals_and_authorized_lookup_keep_durable_distinct_method_results() {
     crate::runtime::handle().block_on(async {
-        let mut lab = make_lab();
-        managed(&mut lab,0,&[],true);
+        let (mut lab, _) = managed(&[], true);
         let former = lab.nodes[1].id();
         let admin_peer = Identity::generate().unwrap();
         let added = add(admin_peer.id());
@@ -370,9 +338,8 @@ fn member_proposals_and_authorized_lookup_keep_durable_distinct_method_results()
 #[test]
 fn verified_ticket_admission_and_authority_issuance_are_separate_and_durable() {
     crate::runtime::handle().block_on(async {
-        let mut lab = make_lab();
         let subject = Identity::generate().unwrap();
-        managed(&mut lab,0,&[add(subject.id())],false);
+        let (mut lab, _) = managed(&[add(subject.id())], false);
         let mut rpc = dispatcher(&lab,0,"");
         let claims = json!({"network":Hex(NET),"subject":Hex(subject.public()),"revision":"1",
             "valid_from":(WALL-1).to_string(),"expires":(WALL+600).to_string(),"relay":true,"data":true});
@@ -419,8 +386,7 @@ fn verified_ticket_admission_and_authority_issuance_are_separate_and_durable() {
 #[test]
 fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
     crate::runtime::handle().block_on(async {
-        let mut lab = make_lab();
-        let state = managed(&mut lab, 0, &[], false);
+        let (mut lab, state) = managed(&[], false);
         let old = lab.nodes[0].id();
         let mut rpc = dispatcher(&lab, 0, "");
         let prepared = root(
@@ -565,7 +531,6 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
 fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
-        managed(&mut lab, 0, &[], false);
         let peer = lab.nodes[1].id();
         let mut rpc = dispatcher(&lab, 0, "");
         let first = root(
@@ -681,7 +646,6 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
 fn reload_shortcuts_use_config_generations_and_do_not_reapply_after_restart() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
-        managed(&mut lab,0,&[],false);
         let mut rpc = dispatcher(&lab,0,"");
         let mapping = json!({"enabled":false});
         let dht = json!({"mode":"off","bootstrap":[]});
@@ -709,7 +673,6 @@ fn reload_shortcuts_use_config_generations_and_do_not_reapply_after_restart() {
 fn seed_selection_only_narrows_preflighted_protected_pins_and_reports_activation_failure() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
-        managed(&mut lab,0,&[],false);
         std::fs::set_permissions(&lab.dir,std::fs::Permissions::from_mode(0o700)).unwrap();
         let peer = lab.nodes[1].id();
         let link = lab.nodes[1].enrollment.as_ref().unwrap().own.clone();
@@ -735,33 +698,8 @@ fn seed_selection_only_narrows_preflighted_protected_pins_and_reports_activation
 
 #[test]
 fn guest_bundle_is_read_only_and_reuses_the_exact_signed_proof_closure() {
-    let (mut lab, guest, grant, resource) = crate::service::tests::guest_carrier_fixture();
+    let (mut lab, guest, grant, _) = crate::service::tests::guest_carrier_fixture();
     crate::runtime::handle().block_on(async {
-        let issuer = gov::principal_id(&lab.nodes[0].identity.public());
-        let mut service = lab.nodes[1].service_plane.take().unwrap();
-        lab.nodes[1].limits.memory_bytes += crate::management::MEMORY_BOUND;
-        managed(
-            &mut lab,
-            1,
-            &[
-                Action::GrantCapability(gov::GrantCapability {
-                    subject: issuer,
-                    mask: gov::MANAGE_ACL,
-                    scope: gov::Scope::Resource(resource.resource),
-                    not_before: WALL,
-                    expires: PERMANENT,
-                }),
-                Action::SetGuestPolicy(gov::SetGuestPolicy {
-                    resource: resource.resource,
-                    enabled: true,
-                    max_lease_secs: 600,
-                }),
-            ],
-            false,
-        );
-        let view = lab.nodes[1].management_view.as_ref().unwrap();
-        service.set_management_limit(view.state.clone(), view.ready.clone(), view.version.clone());
-        lab.nodes[1].service_plane = Some(service);
         let mut rpc = dispatcher(&lab, 1, "");
         let stored = lab.nodes[1].service_record_count().unwrap();
         let params = json!({"grant":Hex(grant),"index":0});
@@ -796,7 +734,6 @@ fn guest_bundle_is_read_only_and_reuses_the_exact_signed_proof_closure() {
 #[test]
 fn request_lookup_rechecks_resource_scope_after_governance_revocation() {
     crate::runtime::handle().block_on(async {
-        let mut lab = make_lab();
         let actor = Identity::generate().unwrap();
         let service = [19; 16];
         let grant = Action::GrantCapability(gov::GrantCapability {
@@ -806,7 +743,7 @@ fn request_lookup_rechecks_resource_scope_after_governance_revocation() {
             not_before: WALL,
             expires: PERMANENT,
         });
-        let state = managed(&mut lab, 0, &[grant], true);
+        let (mut lab, state) = managed(&[grant], true);
         let proof = state.configured_capabilities().next().unwrap().0;
         let mut rpc = dispatcher(&lab, 0, "");
         let params = json!({"service":Hex(service)});
@@ -901,66 +838,71 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
     use crate::management_rpc::Decimal;
     use bee_core::service::grant::{guest_id, guest_service_id};
 
-    let mut lab = make_lab();
     let guest = Identity::generate().unwrap();
     let guest_id = guest_id(NET, &guest.public());
     let local = [61; 16];
     let resource = guest_service_id(NET, &guest_id, &local);
+    let (mut lab, _) = managed_with(
+        |identities| {
+            let target = identities[0].id();
+            let mut actions = vec![
+                Action::GrantCapability(gov::GrantCapability {
+                    subject: gov::principal_id(&identities[0].public()),
+                    mask: gov::MANAGE_ACL | gov::ALLOCATE_ADDRESSES,
+                    scope: gov::Scope::Network,
+                    not_before: WALL,
+                    expires: PERMANENT,
+                }),
+                Action::GrantCapability(gov::GrantCapability {
+                    subject: gov::principal_id(&identities[1].public()),
+                    mask: gov::MANAGE_ACL,
+                    scope: gov::Scope::Resource(resource),
+                    not_before: WALL,
+                    expires: PERMANENT,
+                }),
+                Action::SetGuestPolicy(gov::SetGuestPolicy {
+                    resource,
+                    enabled: true,
+                    max_lease_secs: 300,
+                }),
+            ];
+            let v4 = if matches!(pools, GuestPools::Contested) {
+                ([71; 16], "10.90.0.1", 32)
+            } else {
+                ([71; 16], "10.90.0.0", 24)
+            };
+            for (id, address, prefix_len) in [v4, ([72; 16], "fd90::", 64)] {
+                if matches!(pools, GuestPools::NoIpv6) && prefix_len == 64 {
+                    break;
+                }
+                actions.push(Action::SetIpPool(gov::SetIpPool {
+                    pool: id,
+                    realm: [1; 16],
+                    address: address.parse().unwrap(),
+                    prefix_len,
+                    kind: gov::PoolKind::Guest,
+                    lease_secs: 300,
+                }));
+            }
+            if matches!(pools, GuestPools::Contested) {
+                for (claim, node) in [([81; 32], target), ([82; 32], identities[1].id())] {
+                    actions.push(Action::ReserveAddress(gov::ReserveAddress {
+                        claim,
+                        realm: [1; 16],
+                        pool: [71; 16],
+                        node,
+                        address: "10.90.0.1".parse().unwrap(),
+                        kind: gov::ClaimKind::Static,
+                        generation: 1,
+                        valid_until: PERMANENT,
+                    }));
+                }
+            }
+            actions
+        },
+        false,
+    );
     let target = lab.nodes[0].id();
-    let mut actions = vec![
-        Action::GrantCapability(gov::GrantCapability {
-            subject: gov::principal_id(&lab.nodes[0].identity.public()),
-            mask: gov::MANAGE_ACL | gov::ALLOCATE_ADDRESSES,
-            scope: gov::Scope::Network,
-            not_before: WALL,
-            expires: PERMANENT,
-        }),
-        Action::GrantCapability(gov::GrantCapability {
-            subject: gov::principal_id(&lab.nodes[1].identity.public()),
-            mask: gov::MANAGE_ACL,
-            scope: gov::Scope::Resource(resource),
-            not_before: WALL,
-            expires: PERMANENT,
-        }),
-        Action::SetGuestPolicy(gov::SetGuestPolicy {
-            resource,
-            enabled: true,
-            max_lease_secs: 300,
-        }),
-    ];
-    let v4 = if matches!(pools, GuestPools::Contested) {
-        ([71; 16], "10.90.0.1", 32)
-    } else {
-        ([71; 16], "10.90.0.0", 24)
-    };
-    for (id, address, prefix_len) in [v4, ([72; 16], "fd90::", 64)] {
-        if matches!(pools, GuestPools::NoIpv6) && prefix_len == 64 {
-            break;
-        }
-        actions.push(Action::SetIpPool(gov::SetIpPool {
-            pool: id,
-            realm: [1; 16],
-            address: address.parse().unwrap(),
-            prefix_len,
-            kind: gov::PoolKind::Guest,
-            lease_secs: 300,
-        }));
-    }
-    if matches!(pools, GuestPools::Contested) {
-        for (claim, node) in [([81; 32], target), ([82; 32], lab.nodes[1].id())] {
-            actions.push(Action::ReserveAddress(gov::ReserveAddress {
-                claim,
-                realm: [1; 16],
-                pool: [71; 16],
-                node,
-                address: "10.90.0.1".parse().unwrap(),
-                kind: gov::ClaimKind::Static,
-                generation: 1,
-                valid_until: PERMANENT,
-            }));
-        }
-    }
-    managed(&mut lab, 0, &actions, false);
     let view = lab.nodes[0].management_view.as_mut().unwrap();
     view.simulated_clock = true;
     // Simulate a long scheduling pause: elapsed real time must not expire the grant.

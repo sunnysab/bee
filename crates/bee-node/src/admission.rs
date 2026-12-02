@@ -6,8 +6,6 @@ use std::{collections::BTreeMap, net::IpAddr};
 
 const MAX_MEMBERS: usize = 4096;
 pub(crate) const MAX_OUTPUTS: usize = 8;
-/// Fixed conservative reserve for the bounded STUN pending/observation tables.
-const STUN_BOUND: usize = 16 << 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
@@ -40,9 +38,6 @@ pub struct Limits {
     pub rebind_per_peer: usize,
     pub ip_entries: usize,
     pub prefix_entries: usize,
-    /// Conservative bound on retained protocol state plus bounded temporary work;
-    /// not a process RSS limit or a bound on the caller's other allocations.
-    pub memory_bytes: usize,
     pub signatures: Rate,
     pub retries: Rate,
     pub source_retries: Rate,
@@ -68,7 +63,6 @@ impl Default for Limits {
             rebind_per_peer: 4,
             ip_entries: 1024,
             prefix_entries: 256,
-            memory_bytes: 128 << 20,
             signatures: Rate {
                 burst: 256,
                 per_second: 256,
@@ -101,7 +95,7 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    pub(crate) fn validate(&self, label_storage: usize, members: usize) -> Result<usize> {
+    pub(crate) fn validate(&self, members: usize) -> Result<()> {
         for (value, maximum) in [
             (self.neighbors, 64),
             (
@@ -145,30 +139,7 @@ impl Limits {
         if members > MAX_MEMBERS {
             return Err(Error::Invalid("MEMBER_RESOURCE_LIMITED"));
         }
-        // Includes tree-node/Vec spare capacity, replay maps, candidate/probe tables,
-        // bounded crypto scratch, transient effects, and the fixed 65536-label array.
-        let bound = 2 * label_storage
-            + (8 << 20)
-            + MAX_MEMBERS * 512
-            + bee_core::control::MAX_CACHE * 512
-            + self.paths * (8192 + 2 * std::mem::size_of::<crate::metrics::PathMetrics>() + 256)
-            + self.labels * 4096
-            + self.rebind_candidates * 4096
-            + self.neighbors * crate::MAX_BIND_ADDRESSES * 512 // rebind seats
-            + self.handshakes * 65536
-            + self.sessions * 8192
-            + self.pending * 4096
-            + self.responses * (2048 + MAX_OUTPUTS * 4096)
-            + self.inbox * 65536
-            + (512 << 10)
-            + self.neighbors * 2 * (192 << 10)
-            + self.neighbors * 4 * 128
-            + (self.ip_entries + self.prefix_entries) * 1024
-            + STUN_BOUND;
-        if bound > self.memory_bytes {
-            return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
-        }
-        Ok(bound)
+        Ok(())
     }
 }
 

@@ -230,19 +230,8 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             )
         })
         .collect::<Result<_>>()?;
-    for (i, signer) in [root_a, root_b].into_iter().enumerate() {
-        nodes[i].enable_management(
-            crate::management::Config {
-                state_file: scratch.0.join(format!("management-{i}")),
-                governance_public: root_public,
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            Some(signer),
-            WALL,
-            0,
-        )?;
+    for (node, signer) in nodes.iter_mut().zip([root_a, root_b]) {
+        node.attach_management_signer(signer)?;
     }
     let deadline = Instant::now() + Duration::from_secs(25);
     for (index, op) in operations.iter().enumerate() {
@@ -540,6 +529,20 @@ fn peer_ticket(network: NetworkId, subject: [u8; 32], authority: &Identity) -> R
     test_support::member_ticket(network, subject, authority, WALL, WALL + 3600)
 }
 
+fn peer_management(scratch: &Scratch, sequence: &str) -> Result<crate::management::Config> {
+    let root = crate::identity::load(&scratch.0.join("governance-key"))?;
+    Ok(crate::management::Config {
+        state_file: scratch.0.join(format!(
+            "management-{}",
+            sequence.trim_end_matches("-sequence")
+        )),
+        governance_public: root.public(),
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    })
+}
+
 /// The real Native member constructor of the fixture: one declared tuple, the fixed logical start
 /// and the shared memory bound.
 fn bind_peer(
@@ -557,7 +560,7 @@ fn bind_peer(
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join(sequence),
-            legacy_mode: None,
+            management: peer_management(scratch, sequence)?,
         },
         &[address],
         member_limits(),
@@ -1488,6 +1491,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     );
     let a_mesh: SocketAddr = "11.0.0.1:47817".parse().unwrap();
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
+    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     let bind = |identity, ticket, address, permit, sequence| {
         bind_peer(
             &scratch, &authority, sequence, identity, ticket, address, permit,
@@ -1510,19 +1514,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
         let epoch = nodes[0].neighbor_epoch(b_id);
         Ok((epoch.is_some() && epoch == nodes[1].neighbor_epoch(a_id)).then_some(()))
     })?;
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
-    nodes[1].enable_management(
-        crate::management::Config {
-            state_file: scratch.0.join("management-b"),
-            governance_public: root.public(),
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        Some(root),
-        WALL,
-        0,
-    )?;
+    nodes[1].attach_management_signer(root)?;
     // One real poll drains whatever the NeighborAuth pump left unread, so every baseline below
     // describes only the three frames this case sends; no count is widened or retried.
     nodes[1].poll(WALL, 0)?;
@@ -1670,6 +1662,8 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let a_mesh: SocketAddr = "11.0.0.1:47817".parse().unwrap();
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
     let sequence_b = scratch.0.join("b-sequence");
+    let key_path = scratch.0.join("governance-key");
+    let root = crate::identity::create(&key_path)?;
     let mut nodes = vec![
         bind_peer(
             &scratch,
@@ -1708,23 +1702,9 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     // The smallest committed state that makes real DATA pass both directions: members, one member
     // pool, both static addresses and the two ACL rules. No connectivity policy is committed here,
     // because this case starts neither the DHT nor a mapping role.
-    let key_path = scratch.0.join("governance-key");
-    let root = crate::identity::create(&key_path)?;
-    let root_public = root.public();
     let operations = data_operations(&root, network, a_id, b_id)?;
     let (wall, now) = rounds.poll(&mut nodes, 0)?;
-    nodes[1].enable_management(
-        crate::management::Config {
-            state_file: scratch.0.join("management-b"),
-            governance_public: root_public,
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        Some(root),
-        wall,
-        now,
-    )?;
+    nodes[1].attach_management_signer(root)?;
     commit_operations(&mut nodes, 1, &operations, wall, now)?;
     await_address_view(
         &mut nodes,
@@ -1799,7 +1779,9 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     }
     // The same journal continues instead of restarting: its next reservation can never be 1 again.
     let journal_next = {
-        let mut journal = crate::journal::Journal::open(&sequence_b, network, b_id)?;
+        let management = peer_management(&scratch, "b-sequence")?;
+        let mut journal =
+            crate::journal::Journal::open_member(&sequence_b, network, b_id, false, &management)?;
         let reserved = journal.reserve(1)?;
         assert!(
             reserved.start > 1,
@@ -1819,7 +1801,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
             ticket: ticket_b.clone(),
             authorities: vec![authority.public()],
             sequence_file: sequence_b.clone(),
-            legacy_mode: None,
+            management: peer_management(&scratch, "b-sequence")?,
         },
         &[b_mesh],
         limits.clone(),
@@ -2066,6 +2048,7 @@ fn owned_native_peer_rate_ladder_exact() -> Result<()> {
     );
     let a_mesh: SocketAddr = "11.0.0.1:47817".parse().unwrap();
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
+    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     let mut nodes = vec![
         bind_peer(
             &scratch,
@@ -2111,22 +2094,9 @@ fn owned_native_peer_rate_ladder_exact() -> Result<()> {
         UdpSocket::bind(b_mesh).is_err(),
         "the peer tuple must stay bound"
     );
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
-    let root_public = root.public();
     let operations = data_operations(&root, network, a_id, b_id)?;
     let (wall, now) = rounds.poll(&mut nodes, 0)?;
-    nodes[1].enable_management(
-        crate::management::Config {
-            state_file: scratch.0.join("management-b"),
-            governance_public: root_public,
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        Some(root),
-        wall,
-        now,
-    )?;
+    nodes[1].attach_management_signer(root)?;
     commit_operations(&mut nodes, 1, &operations, wall, now)?;
     await_address_view(
         &mut nodes,

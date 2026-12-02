@@ -72,6 +72,16 @@ impl Fixture {
             key,
         })
     }
+    fn management(&self, alias: &str) -> crate::management::Config {
+        let dir = if alias == "a" { &self.a } else { &self.b };
+        crate::management::Config {
+            state_file: dir.0.join("management"),
+            governance_public: self.root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        }
+    }
     fn profile(&self, alias: &str, bootstrap: Vec<SocketAddrV4>) -> NetworkProfile {
         let dir = if alias == "a" { &self.a } else { &self.b };
         NetworkProfile {
@@ -140,6 +150,7 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     let (_testnet, bootstrap) = testnet();
     let b = NetworkProfile::select("b", f.profiles(bootstrap.clone()))?.start(
         runtime.handle(),
+        f.management("b"),
         WALL,
         0,
     )?;
@@ -150,7 +161,12 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     let _wan = announcer.lookup(f.key)?;
     announcer.announce(f.key, mesh)?;
     announcer.close()?;
-    let a = NetworkProfile::select("a", f.profiles(bootstrap))?.start(runtime.handle(), WALL, 0)?;
+    let a = NetworkProfile::select("a", f.profiles(bootstrap))?.start(
+        runtime.handle(),
+        f.management("a"),
+        WALL,
+        0,
+    )?;
     assert_eq!(a.id(), f.a_id);
     let mut nodes = vec![a, b];
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -217,7 +233,7 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
         }
         assert!(
             NetworkProfile::select("a", vec![p])?
-                .start(runtime.handle(), WALL, 0)
+                .start(runtime.handle(), f.management("a"), WALL, 0)
                 .is_err()
         );
     }
@@ -232,7 +248,7 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))?;
         assert!(
             NetworkProfile::select("a", vec![p])?
-                .start(runtime.handle(), WALL, 0)
+                .start(runtime.handle(), f.management("a"), WALL, 0)
                 .is_err()
         );
         let path = match field {
@@ -256,7 +272,7 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
         let started = Instant::now();
         assert!(
             NetworkProfile::select("a", vec![p])?
-                .start(runtime.handle(), WALL, 0)
+                .start(runtime.handle(), f.management("a"), WALL, 0)
                 .is_err()
         );
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -287,7 +303,7 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
     let mut p = f.profile("a", vec![]);
     p.seeds_file = foreign.0.join("seeds");
     assert!(matches!(
-        NetworkProfile::select("a", vec![p])?.start(runtime.handle(), WALL, 0),
+        NetworkProfile::select("a", vec![p])?.start(runtime.handle(), f.management("a"), WALL, 0),
         Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"))
     ));
     Ok(())
@@ -301,7 +317,12 @@ fn bad_secret_reports_asynchronously_and_cleans_up() -> Result<()> {
     let f = Fixture::new()?;
     let mut p = f.profile("a", vec![]);
     p.discovery.secret = f.a.0.join("missing-secret");
-    let mut node = NetworkProfile::select("a", vec![p])?.start(runtime.handle(), WALL, 0)?;
+    let mut node = NetworkProfile::select("a", vec![p])?.start(
+        runtime.handle(),
+        f.management("a"),
+        WALL,
+        0,
+    )?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline
         && !node

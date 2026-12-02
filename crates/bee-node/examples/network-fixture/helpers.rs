@@ -138,7 +138,6 @@ pub(super) fn resources_json(resources: &Resources, fields: ResourceFields) -> V
     report["admission_source_ips"] = json!(resources.source_ips);
     report["admission_prefixes"] = json!(resources.prefixes);
     report["retained_packet_bytes"] = json!(resources.retained_packet_bytes);
-    report["memory_bound"] = json!(resources.memory_bound);
     report
 }
 

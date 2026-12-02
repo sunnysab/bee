@@ -4,10 +4,9 @@ use crate::{Node, tun::Tun};
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_path::manager::FlowKey;
 use flow::ip_flow;
-use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
 };
 
 /// A controlled aggregate flow may retain at most this many plaintext IP packets.
@@ -17,13 +16,6 @@ const MAX_QUEUED_BYTES: usize = 128 * 1024;
 /// Reserved room for one next TUN read, so a full queue stops reading instead of dropping.
 const MAX_TUN_PACKET: usize = 65_535;
 
-pub fn node_ips(id: NodeId) -> (IpAddr, IpAddr) {
-    let v4 = Ipv4Addr::new(172, 29, id[30], id[31]);
-    let mut v6 = [0; 16];
-    v6[..4].copy_from_slice(&[0xfd, 0x42, 0, 6]);
-    v6[8..].copy_from_slice(&id[24..]);
-    (v4.into(), Ipv6Addr::from(v6).into())
-}
 pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
     flow::tcp_flow(packet)
 }
@@ -135,138 +127,6 @@ impl SendQueue {
     }
 }
 
-/// 唯一声明地址直接占表格；只有真发生重合的地址才分配这份短表。
-type AddressConflicts = BTreeMap<IpAddr, Vec<NodeId>>;
-
-/// 一次物化得到的派生地址视图，以及其中被拒绝的地址。
-struct DerivedAddresses {
-    local: Vec<IpAddr>,
-    addresses: BTreeMap<IpAddr, NodeId>,
-    conflicts: AddressConflicts,
-}
-
-/// 当前可作为业务对端的数据成员，本机除外。
-fn eligible_members(node: &Node, now: u64) -> impl Iterator<Item = NodeId> + '_ {
-    node.trust
-        .members
-        .iter()
-        .filter(move |(id, member)| {
-            **id != node.id() && member.data && node.check_member_lease(**id, now, true).is_ok()
-        })
-        .map(|(id, _)| *id)
-}
-
-/// 按 NodeID 派生业务地址，同一地址的多声明者一律拒绝。
-///
-/// 未重合地址只占唯一地址表一格；第一次重合时把该地址移出地址表并另存两份声明，
-/// 后续声明者只追加到这份短表。IPv4（末两字节）与 IPv6（低 8 字节）用同一判定。
-fn derived_addresses(own: NodeId, members: impl IntoIterator<Item = NodeId>) -> DerivedAddresses {
-    let mut addresses = BTreeMap::<IpAddr, NodeId>::new();
-    let mut conflicts = AddressConflicts::new();
-    for id in std::iter::once(own).chain(members) {
-        let (v4, v6) = node_ips(id);
-        for address in [v4, v6] {
-            if let Some(claimants) = conflicts.get_mut(&address) {
-                claimants.push(id);
-                continue;
-            }
-            // 同一成员重复声明确认的地址保留原主，不算歧义。
-            match addresses.insert(address, id) {
-                Some(previous) if previous != id => {
-                    addresses.remove(&address);
-                    conflicts.insert(address, vec![previous, id]);
-                }
-                _ => {}
-            }
-        }
-    }
-    let local = addresses
-        .iter()
-        .filter(|(_, owner)| **owner == own)
-        .map(|(address, _)| *address)
-        .collect();
-    DerivedAddresses {
-        local,
-        addresses,
-        conflicts,
-    }
-}
-
-/// 冲突的只读投影，不改变任何状态。
-fn conflict_list(conflicts: &AddressConflicts) -> Value {
-    Value::Array(
-        conflicts
-            .iter()
-            .map(|(address, claimants)| {
-                json!({
-                    "address": address.to_string(),
-                    "nodes": claimants
-                        .iter()
-                        .map(|id| super::runtime::hex(id))
-                        .collect::<Vec<_>>(),
-                })
-            })
-            .collect(),
-    )
-}
-
-/// 等待确认时把最近安全视图收缩到与本次申请一致（地址与 owner 都相等）的条目。
-/// 只删不加：中间一次申请撤掉地址、最终申请又恢复它，也不会在精确确认前重新放行。
-fn shrink_to_requested(
-    forward: &mut BTreeMap<IpAddr, NodeId>,
-    requested: &BTreeMap<IpAddr, NodeId>,
-) {
-    forward.retain(|address, owner| requested.get(address) == Some(owner));
-}
-
-/// 隔离地址不参与任何方向：先从本轮视图里滤掉，队列、新包与接收再共用同一张图。
-fn without_quarantine(
-    local: &mut Vec<IpAddr>,
-    addresses: &mut BTreeMap<IpAddr, NodeId>,
-    quarantine: &BTreeSet<IpAddr>,
-) {
-    if quarantine.is_empty() {
-        return;
-    }
-    local.retain(|address| !quarantine.contains(address));
-    addresses.retain(|address, _| !quarantine.contains(address));
-}
-
-/// 观测到歧义就把该地址加入隔离；队列暂时读空也不遗忘。
-fn note_conflicts(quarantine: &mut BTreeSet<IpAddr>, conflicts: &AddressConflicts) {
-    quarantine.extend(conflicts.keys().copied());
-}
-
-/// 记录每个地址最近一次的唯一归属，返回本轮发生的归属变更。
-/// 中间可以有暂时无归属的间隔（如租约到期后重建），因此历史不随视图消失而清空。
-fn note_reassignments(
-    last: &mut BTreeMap<IpAddr, NodeId>,
-    addresses: &BTreeMap<IpAddr, NodeId>,
-) -> BTreeSet<IpAddr> {
-    let mut changed = BTreeSet::new();
-    for (address, owner) in addresses {
-        if last
-            .insert(*address, *owner)
-            .is_some_and(|previous| previous != *owner)
-        {
-            changed.insert(*address);
-        }
-    }
-    changed
-}
-
-/// 只有视图可用（无未确认视图），并且一次真实的非阻塞读已读到空，才解除不再歧义的地址。
-fn release_quarantine(
-    quarantine: &mut BTreeSet<IpAddr>,
-    conflicts: &AddressConflicts,
-    usable: bool,
-    drained: bool,
-) {
-    if usable && drained {
-        quarantine.retain(|address| conflicts.contains_key(address));
-    }
-}
-
 type AddressView = (Vec<IpAddr>, BTreeMap<IpAddr, NodeId>);
 
 pub struct Bridge {
@@ -276,18 +136,6 @@ pub struct Bridge {
     queue: SendQueue,
     routes: Option<crate::management::routes::Routes>,
     host: Option<super::host::Client>,
-    host_version: u64,
-    host_desired: Option<(BTreeSet<IpAddr>, BTreeSet<IpAddr>)>,
-    /// 非受管宿主的最近安全转发视图；等待确认时只收缩不恢复，其他模式不使用。
-    host_forward: BTreeMap<IpAddr, NodeId>,
-    /// 宿主非受管且当前视图尚未被精确确认；为真时不得解除隔离。
-    host_unconfirmed: bool,
-    /// 已观测到歧义、仍在隔离的地址；读空且无未确认视图后才解除。
-    quarantine: BTreeSet<IpAddr>,
-    /// 每个派生地址最近一次的唯一归属，跨暂时无归属保留，用于识别静默换手。
-    last_unique: BTreeMap<IpAddr, NodeId>,
-    /// 上次物化时因多个声明者被拒绝的派生地址；为空时不多占任何记录。
-    conflicts: AddressConflicts,
     pub stats: Stats,
 }
 impl Bridge {
@@ -299,13 +147,6 @@ impl Bridge {
             queue: SendQueue::default(),
             routes: None,
             host: None,
-            host_version: 0,
-            host_desired: None,
-            host_forward: BTreeMap::new(),
-            host_unconfirmed: false,
-            quarantine: BTreeSet::new(),
-            last_unique: BTreeMap::new(),
-            conflicts: AddressConflicts::new(),
             stats: Stats::default(),
         }
     }
@@ -322,31 +163,19 @@ impl Bridge {
         bridge
     }
 
-    /// 非受管派生地址中因多个声明者被拒绝的条目，按地址升序；受管视图不使用派生地址，因此为空。
-    pub(super) fn address_conflicts(&self) -> Value {
-        conflict_list(&self.conflicts)
-    }
-
     pub(super) fn bench_resolve(&self, node: &Node, address: IpAddr, now: u64) -> Result<NodeId> {
         node.check_host_routes()?;
-        if node.management_state().is_some() {
-            return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
-        }
-        if self.host_unconfirmed {
-            return Err(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"));
-        }
-        if self.quarantine.contains(&address) {
-            return Err(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"));
-        }
-        let peer = if self.host.is_some() {
-            self.host_forward.get(&address).copied()
-        } else {
-            derived_addresses(node.id(), eligible_members(node, now))
-                .addresses
-                .get(&address)
-                .copied()
-        }
-        .ok_or(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"))?;
+        let view = node
+            .address_view()
+            .ok_or(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"))?;
+        let peer = view
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.address == address && entry.kind != bee_core::management::ClaimKind::Guest
+            })
+            .map(|entry| entry.node)
+            .ok_or(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"))?;
         if peer == node.id() {
             return Err(Error::Invalid("BAD_ENDPOINT"));
         }
@@ -356,8 +185,8 @@ impl Bridge {
     }
 
     /// Startup materialization must never consume or forward a business packet.
-    pub(crate) fn prepare(&mut self, node: &mut Node, now: u64) -> Result<bool> {
-        Ok(Self::startup_ready(self.materialize(node, now)?))
+    pub(crate) fn prepare(&mut self, node: &mut Node, _now: u64) -> Result<bool> {
+        Ok(Self::startup_ready(self.materialize(node)?))
     }
 
     fn startup_ready(materialized: Option<AddressView>) -> bool {
@@ -477,113 +306,55 @@ impl Bridge {
             self.sync_queue_stats();
         }
     }
-    fn materialize(&mut self, node: &mut Node, now: u64) -> Result<Option<AddressView>> {
-        // 派生地址的重合只在当前视图内成立，每次重新计算；受管视图不使用派生地址。
-        self.conflicts.clear();
-        // 宿主的未确认状态与视图在一起重评，避免上一轮残留阻止解除隔离。
-        self.host_unconfirmed = false;
-        let (local, addresses) = if node.management_state().is_some() {
-            // 受管分支保持原语义：等待确认即全停并清空队列。
-            let Some(view) = node.address_view() else {
-                if let Some(host) = &mut self.host {
-                    if host.fence()? {
-                        node.protect_host_routes(BTreeSet::new(), false)?;
-                    }
-                } else if let Some(routes) = &mut self.routes {
-                    routes.fence()?;
+    fn materialize(&mut self, node: &mut Node) -> Result<Option<AddressView>> {
+        let Some(view) = node.address_view() else {
+            if let Some(host) = &mut self.host {
+                if host.fence()? {
+                    node.protect_host_routes(BTreeSet::new(), false)?;
                 }
+            } else if let Some(routes) = &mut self.routes {
+                routes.fence()?;
+            }
+            self.discard_queue();
+            return Ok(None);
+        };
+        let mut local = Vec::new();
+        let mut addresses = BTreeMap::new();
+        for entry in view
+            .entries
+            .into_iter()
+            .filter(|entry| entry.kind != bee_core::management::ClaimKind::Guest)
+        {
+            addresses.insert(entry.address, entry.node);
+            if entry.node == node.id() {
+                local.push(entry.address);
+            }
+        }
+        let desired = crate::management::routes::Desired {
+            version: view.version,
+            addresses: local.iter().copied().collect(),
+            routes: addresses
+                .iter()
+                .filter(|(_, owner)| **owner != node.id())
+                .map(|(ip, _)| *ip)
+                .collect(),
+        };
+        if self.host.is_some() {
+            if !self.materialize_host(node, &desired)? {
                 self.discard_queue();
                 return Ok(None);
-            };
-            let mut local = Vec::new();
-            let mut addresses = BTreeMap::new();
-            for entry in view
-                .entries
-                .into_iter()
-                .filter(|entry| entry.kind != bee_core::management::ClaimKind::Guest)
-            {
-                addresses.insert(entry.address, entry.node);
-                if entry.node == node.id() {
-                    local.push(entry.address);
-                }
             }
-            let desired = crate::management::routes::Desired {
-                version: view.version,
-                addresses: local.iter().copied().collect(),
-                routes: addresses
-                    .iter()
-                    .filter(|(_, owner)| **owner != node.id())
-                    .map(|(ip, _)| *ip)
-                    .collect(),
-            };
-            if self.host.is_some() {
-                if !self.materialize_host(node, &desired)? {
-                    self.discard_queue();
-                    return Ok(None);
-                }
-            } else {
-                let routes = self
-                    .routes
-                    .as_mut()
-                    .ok_or(Error::Invalid("MANAGEMENT_OWNED_ROUTES_REQUIRED"))?;
-                routes.apply(&desired)?;
-                if routes.version() != Some(view.version) {
-                    return Err(Error::Invalid("MANAGEMENT_ROUTES_NOT_MATERIALIZED"));
-                }
-            }
-            node.confirm_address_routes(view.version)?;
-            (local, addresses)
         } else {
-            let local_id = node.id();
-            let derived = derived_addresses(local_id, eligible_members(node, now));
-            // 静默换手（A → 无 → B，不必同时冲突）与真歧义走同一条隔离路径。
-            let reassigned = note_reassignments(&mut self.last_unique, &derived.addresses);
-            self.quarantine.extend(reassigned);
-            // 歧义地址立即进入隔离；解除前不接受切换前写入 TUN 的旧包。
-            note_conflicts(&mut self.quarantine, &derived.conflicts);
-            self.conflicts = derived.conflicts;
-            let (local, addresses) = (derived.local, derived.addresses);
-            if self.host.is_some() {
-                let own: BTreeSet<_> = local.iter().copied().collect();
-                let remote: BTreeSet<_> = addresses
-                    .iter()
-                    .filter(|(_, id)| **id != local_id)
-                    .map(|(ip, _)| *ip)
-                    .collect();
-                if self.host_desired.as_ref() != Some(&(own.clone(), remote.clone())) {
-                    self.host_version = self
-                        .host_version
-                        .checked_add(1)
-                        .ok_or(Error::Invalid("HOST_ROUTES_VERSION_EXHAUSTED"))?;
-                    self.host_desired = Some((own.clone(), remote.clone()));
-                }
-                let desired = crate::management::routes::Desired {
-                    version: self.host_version,
-                    addresses: own,
-                    routes: remote,
-                };
-                if self.materialize_host(node, &desired)? {
-                    // 精确确认后才恢复完整视图；内容未变则直接使用本轮计算的结果。
-                    if self.host_forward != addresses {
-                        self.host_forward = addresses.clone();
-                    }
-                    (local, addresses)
-                } else {
-                    // 等待确认：收缩到与本次申请一致的条目，不停桥也不丢无关队列。
-                    shrink_to_requested(&mut self.host_forward, &addresses);
-                    self.host_unconfirmed = true;
-                    let local = self
-                        .host_forward
-                        .iter()
-                        .filter(|(_, owner)| **owner == local_id)
-                        .map(|(address, _)| *address)
-                        .collect();
-                    (local, self.host_forward.clone())
-                }
-            } else {
-                (local, addresses)
+            let routes = self
+                .routes
+                .as_mut()
+                .ok_or(Error::Invalid("MANAGEMENT_OWNED_ROUTES_REQUIRED"))?;
+            routes.apply(&desired)?;
+            if routes.version() != Some(view.version) {
+                return Err(Error::Invalid("MANAGEMENT_ROUTES_NOT_MATERIALIZED"));
             }
-        };
+        }
+        node.confirm_address_routes(view.version)?;
         Ok(Some((local, addresses)))
     }
 
@@ -616,28 +387,20 @@ impl Bridge {
         self.reading = false;
         self.delivery_pending = false;
         node.check_host_routes()?;
-        let Some((mut local, mut addresses)) = self.materialize(node, now)? else {
+        let Some((local, addresses)) = self.materialize(node)? else {
             return Ok(());
         };
-        // 先滤掉隔离地址：队列、新包与接收随后共用同一张图，不再逐个 contains。
-        without_quarantine(&mut local, &mut addresses, &self.quarantine);
         node.check_member_lease(node.id(), now, true)?;
         self.reading = true;
         self.flush(node, &addresses, &local, now);
-        // 本轮是否真的读到空：只有这一事实才能解除隔离。
-        let mut drained = false;
         for _ in 0..16 {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.
             if !self.queue.can_read() {
                 break;
             }
             let Some(packet) = self.tun.read_packet()? else {
-                // A refused device frame also reports `Ok(None)`, and it must not pass for an empty
-                // queue: only a read that consumed nothing at all releases the quarantined
-                // addresses. Both flags are taken after the read, so they describe exactly this
-                // call, and a refused frame is still counted as a drop.
+                // Refused frames still count as drops even when no packet is delivered.
                 self.stats.dropped += self.tun.take_rejected();
-                drained = !self.tun.take_progress();
                 break;
             };
             // A call that both refused frames and handed out a packet still reports the refusals.
@@ -650,7 +413,6 @@ impl Bridge {
                     continue;
                 }
             };
-            // 隔离地址已从本图滤除，因此旧包仍被有界读走并丢弃，不交给刚恢复的 owner。
             if !local.contains(&flow.source) {
                 self.stats.dropped += 1;
                 continue;
@@ -745,13 +507,6 @@ impl Bridge {
         }
         // 用户态接收队列里的包不会再触发底层 socket 就绪。
         self.delivery_pending = !node.inbox.is_empty();
-        // 无未确认视图且 TUN 已读空，才释放已不再歧义的地址；读预算不扩大。
-        release_quarantine(
-            &mut self.quarantine,
-            &self.conflicts,
-            !self.host_unconfirmed,
-            drained,
-        );
         Ok(())
     }
 }
@@ -785,267 +540,6 @@ mod tests {
         payload[2..4].copy_from_slice(&destination.to_be_bytes());
         payload[4..6].copy_from_slice(&8u16.to_be_bytes());
         payload
-    }
-
-    #[test]
-    fn receive_tcp_fails_closed_and_counts_a_busy_service_store_separately() {
-        let mut lab = crate::autonomy::tests::Lab::with_limits(
-            2,
-            true,
-            crate::Limits {
-                memory_bytes: crate::Limits::default().memory_bytes + super::super::MEMORY_BOUND,
-                ..Default::default()
-            },
-        );
-        lab.pump(0, 2000);
-        let peer = lab.nodes[1].id();
-        let node = &mut lab.nodes[0];
-        let (wall, now) = (1002, 2000);
-        node.enable_service_plane(&lab.dir.join("bridge-service"), true, wall, now)
-            .unwrap();
-        let (IpAddr::V6(source), IpAddr::V6(destination)) =
-            (node_ips(peer).1, node_ips(node.id()).1)
-        else {
-            unreachable!();
-        };
-        let mut tcp = [0; 20];
-        tcp[..2].copy_from_slice(&1234u16.to_be_bytes());
-        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
-        tcp[12] = 5 << 4;
-        let mut packet = member_packet(false, 6, &tcp);
-        packet[8..24].copy_from_slice(&source.octets());
-        packet[24..40].copy_from_slice(&destination.octets());
-        let received = || crate::Received {
-            socket: 0,
-            ingress: peer,
-            peer,
-            epoch: [0; 16],
-            packet: packet.clone(),
-        };
-        let (tun, _wire) = Tun::test_pair().unwrap();
-        let mut bridge = Bridge::new(tun);
-        assert!(node.service_tcp_allowed(peer, 443, wall, now).unwrap());
-
-        let store = &mut node.service_plane.as_mut().unwrap().store;
-        store.pause_for_test();
-        store.reserve(1).unwrap();
-        node.inbox.push_back(received());
-        let result = bridge.pump(node, wall, now);
-        node.service_plane
-            .as_ref()
-            .unwrap()
-            .store
-            .release_for_test();
-        result.unwrap();
-        assert_eq!(bridge.stats.writes, 0);
-        assert_eq!(bridge.stats.dropped, 1);
-        assert_eq!(node.stats.drop_reasons.get("SERVICE_COMMIT_BUSY"), Some(&1));
-        assert!(!node.stats.drop_reasons.contains_key("SERVICE_ACL_DENIED"));
-
-        crate::runtime::handle()
-            .block_on(node.flush_service())
-            .unwrap();
-        node.inbox.push_back(received());
-        bridge.pump(node, wall, now).unwrap();
-        assert_eq!(bridge.stats.writes, 1);
-    }
-
-    #[tokio::test]
-    async fn received_batch_continues_without_socket_readiness() {
-        use crate::experiment::{WALL, path, session, setup_hop};
-        use std::task::{Context, Poll, Waker};
-
-        let mut nodes = (0..8)
-            .map(|_| setup_hop(2, &[(0, 1)], false).unwrap())
-            .find(|nodes| node_ips(nodes[0].id()).0 != node_ips(nodes[1].id()).0)
-            .expect("distinct derived IPv4 addresses");
-        session(&mut nodes, 0, 1, 0).unwrap();
-        let path = path(&mut nodes, &[0, 1], 0).unwrap();
-        let (IpAddr::V4(source), IpAddr::V4(destination)) =
-            (node_ips(nodes[0].id()).0, node_ips(nodes[1].id()).0)
-        else {
-            unreachable!();
-        };
-        let (tun, wire) = Tun::test_pair().unwrap();
-        let mut bridge = Bridge::new(tun);
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut packet = member_packet(true, 17, &udp_payload(1234, 443));
-        packet[12..16].copy_from_slice(&source.octets());
-        packet[16..20].copy_from_slice(&destination.octets());
-        for sequence in 0..33 {
-            packet[4] = sequence;
-            nodes[0].send_ip(path, &packet, 8, None, 0).unwrap();
-        }
-        let receiver = &mut nodes[1];
-        receiver.poll(WALL, 0).unwrap();
-        assert_eq!(receiver.resources().inbox, 33);
-        bridge.pump(receiver, WALL, 0).unwrap();
-        assert_eq!(bridge.stats.writes, 32);
-        assert_eq!(receiver.resources().inbox, 1);
-        let mut received = [0; 128];
-        for sequence in 0..32 {
-            assert_eq!(wire.recv(&mut received).unwrap(), packet.len());
-            assert_eq!(received[4], sequence);
-        }
-        assert!(matches!(bridge.poll_ready(&mut cx), Poll::Ready(Ok(()))));
-
-        // 模拟受管配置正在提交，地址视图尚不可用。
-        let network = receiver.trust.network;
-        receiver.management_view = Some(crate::ManagementView {
-            state: bee_core::management::State::new(network, [1; 32], 1)
-                .unwrap()
-                .into(),
-            ready: Default::default(),
-            version: Default::default(),
-            addresses: bee_core::ipam::State::new(network, receiver.id(), [1; 16])
-                .unwrap()
-                .into(),
-            routes_required: true,
-            routes_version: 0,
-            transport_version: 0,
-            wall: WALL,
-            now: 0,
-            observed: std::time::Instant::now(),
-            simulated_clock: false,
-        });
-        bridge.pump(receiver, WALL, 0).unwrap();
-        assert_eq!(bridge.stats.writes, 32);
-        assert_eq!(receiver.resources().inbox, 1);
-        assert!(bridge.poll_ready(&mut cx).is_pending());
-        assert!(!bridge.delivery_pending);
-        receiver.management_view = None;
-
-        bridge.pump(receiver, WALL, 0).unwrap();
-        assert_eq!(wire.recv(&mut received).unwrap(), packet.len());
-        assert_eq!(received[4], 32);
-        assert_eq!(receiver.resources().inbox, 0);
-        assert_eq!(bridge.stats.dropped, 0);
-        assert!(bridge.poll_ready(&mut cx).is_pending());
-    }
-
-    #[test]
-    fn packet_acl_rejects_tun_egress_without_retiring_the_path() {
-        use bee_core::management::{
-            Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto,
-        };
-        let mut lab = crate::autonomy::tests::Lab::new(2);
-        lab.pump(0, 2000);
-        let peer = lab.nodes[1].id();
-        lab.nodes[0].connect_mesh(peer).unwrap();
-        lab.pump(2025, 8000);
-        assert!(!lab.nodes[0].mesh_paths(peer, 8000).is_empty());
-        let (IpAddr::V6(source), IpAddr::V6(destination)) =
-            (node_ips(lab.nodes[0].id()).1, node_ips(peer).1)
-        else {
-            unreachable!()
-        };
-        let (tun, wire) = Tun::test_pair().unwrap();
-        let mut bridge = Bridge::new(tun);
-        lab.nodes[0].set_statistics_enabled(true);
-        for (index, (protocol, proto)) in [
-            (17, PacketProto::Udp),
-            (6, PacketProto::Tcp),
-            (58, PacketProto::Icmpv6),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let payload = match protocol {
-                17 => udp_payload(1234, 443),
-                6 => {
-                    let mut p = vec![0; 20];
-                    p[..2].copy_from_slice(&1234u16.to_be_bytes());
-                    p[2..4].copy_from_slice(&443u16.to_be_bytes());
-                    p[12] = 0x50;
-                    p
-                }
-                _ => {
-                    let mut p = vec![0; 8];
-                    p[0] = 128;
-                    p
-                }
-            };
-            let mut packet = member_packet(false, protocol, &payload);
-            packet[8..24].copy_from_slice(&source.octets());
-            packet[24..40].copy_from_slice(&destination.octets());
-            lab.nodes[0].set_local_packet_acl(vec![PacketFilterRule {
-                rule: [1; 16],
-                priority: 1,
-                src: PacketAddrMatch::Any,
-                dst: PacketAddrMatch::Any,
-                proto,
-                src_port_start: 0,
-                src_port_end: 0,
-                dst_port_start: 0,
-                dst_port_end: 0,
-                effect: Effect::Deny,
-                valid_until: PERMANENT,
-            }]);
-            wire.send(&packet).unwrap();
-            bridge.pump(&mut lab.nodes[0], 1008, 8000).unwrap();
-            assert_eq!(
-                lab.nodes[0].statistics_snapshot(1008, 8000).drops
-                    [crate::telemetry::DropReason::PacketAclDenied as usize],
-                index as u64 + 1
-            );
-            assert!(!lab.nodes[0].mesh_paths(peer, 8000).is_empty());
-        }
-        assert_eq!(bridge.stats.dropped, 3);
-    }
-
-    #[test]
-    fn packet_acl_blocks_real_mesh_delivery_to_tun() {
-        use crate::experiment::{WALL, path, pump, session, setup_hop};
-        use bee_core::management::{
-            Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto,
-        };
-        let mut nodes = (0..8)
-            .map(|_| setup_hop(2, &[(0, 1)], false).unwrap())
-            .find(|nodes| node_ips(nodes[0].id()).0 != node_ips(nodes[1].id()).0)
-            .unwrap();
-        session(&mut nodes, 0, 1, 0).unwrap();
-        let path = path(&mut nodes, &[0, 1], 0).unwrap();
-        let (IpAddr::V4(source), IpAddr::V4(destination)) =
-            (node_ips(nodes[0].id()).0, node_ips(nodes[1].id()).0)
-        else {
-            unreachable!()
-        };
-        let mut packet = member_packet(true, 17, &udp_payload(1234, 443));
-        packet[12..16].copy_from_slice(&source.octets());
-        packet[16..20].copy_from_slice(&destination.octets());
-        let (tun, wire) = Tun::test_pair().unwrap();
-        let mut bridge = Bridge::new(tun);
-        nodes[1].set_statistics_enabled(true);
-        nodes[1].set_local_packet_acl(vec![PacketFilterRule {
-            rule: [1; 16],
-            priority: 1,
-            src: PacketAddrMatch::Any,
-            dst: PacketAddrMatch::Any,
-            proto: PacketProto::Udp,
-            src_port_start: 0,
-            src_port_end: 0,
-            dst_port_start: 443,
-            dst_port_end: 443,
-            effect: Effect::Deny,
-            valid_until: PERMANENT,
-        }]);
-        nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
-        pump(&mut nodes, 0).unwrap();
-        bridge.pump(&mut nodes[1], WALL, 0).unwrap();
-        assert_eq!(bridge.stats.writes, 0);
-        assert_eq!(
-            nodes[1].statistics_snapshot(WALL, 0).drops
-                [crate::telemetry::DropReason::PacketAclDenied as usize],
-            1
-        );
-        nodes[1].set_local_packet_acl(vec![]);
-        nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
-        pump(&mut nodes, 0).unwrap();
-        bridge.pump(&mut nodes[1], WALL, 0).unwrap();
-        assert_eq!(bridge.stats.writes, 1);
-        let mut buffer = [0; 128];
-        let received = wire.recv(&mut buffer).unwrap();
-        assert_eq!(&buffer[..received], packet.as_slice());
     }
 
     #[test]
@@ -1210,13 +704,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn node_and_service_prefixes_are_distinct_and_deterministic() {
-        let (a, b) = node_ips([1; 32]);
-        assert_eq!(a.to_string(), "172.29.1.1");
-        assert!(b.to_string().starts_with("fd42:6:"));
-        assert_ne!(a, IpAddr::V4(bee_core::service::registry::vip4(&[1; 16])));
-    }
     fn entry(packet: Vec<u8>) -> Queued {
         Queued::new(
             [1; 32],
@@ -1308,10 +795,10 @@ mod tests {
     }
     #[test]
     fn changed_epoch_lost_eligibility_or_mapping_makes_a_queued_packet_stale() {
-        let (local, _) = node_ips([1; 32]);
+        let local: IpAddr = "172.29.1.1".parse().unwrap();
         let peer = [3; 32];
         let queued = Queued::new(peer, tcp_flow(&packet()).unwrap(), Some([9; 16]), packet());
-        let local = &[local, node_ips([1; 32]).1];
+        let local = &[local, "fd42:6::1".parse().unwrap()];
         assert!(queued.live(Some([9; 16]), true, local, Some(peer), true, [4; 32]));
         assert!(!queued.live(Some([10; 16]), true, local, Some(peer), true, [4; 32]));
         assert!(!queued.live(Some([9; 16]), false, local, Some(peer), true, [4; 32]));
@@ -1324,8 +811,7 @@ mod tests {
         assert_eq!(queue.discard_stale(|_| false), 1);
         assert_eq!((queue.len(), queue.retained), (0, 0));
         let mut queue = SendQueue::default();
-        let (local, _) = node_ips([1; 32]);
-        let local = &[local, node_ips([1; 32]).1];
+        let local = &["172.29.1.1".parse().unwrap(), "fd42:6::1".parse().unwrap()];
         assert!(queue.push(Queued::new(
             peer,
             tcp_flow(&packet()).unwrap(),
@@ -1361,211 +847,5 @@ mod tests {
             )),
             1
         );
-    }
-
-    /// 固定 synthetic NodeID：前缀字节区分成员，末两字节控制派生 IPv4。
-    fn synthetic_id(prefix: u8, ipv4: [u8; 2]) -> NodeId {
-        let mut id = [prefix; 32];
-        id[30..].copy_from_slice(&ipv4);
-        id
-    }
-
-    /// 本机与另一成员派生出同一 IPv4 时，整个地址被拒绝，双方 IPv6 继续可用。
-    #[test]
-    fn an_own_derived_ipv4_collision_rejects_only_that_address() {
-        let own = synthetic_id(0x10, [1, 1]);
-        let peer = synthetic_id(0x21, [1, 1]);
-        let derived = derived_addresses(own, [peer]);
-        let shared: IpAddr = "172.29.1.1".parse().unwrap();
-        let own_v6 = node_ips(own).1;
-        let peer_v6 = node_ips(peer).1;
-        assert_ne!(own_v6, peer_v6);
-        // 冲突地址只记在短表里，不静默保留其中一方。
-        assert_eq!(
-            derived.conflicts,
-            AddressConflicts::from([(shared, vec![own, peer])])
-        );
-        assert_eq!(derived.addresses.get(&shared), None);
-        assert_eq!(derived.local, vec![own_v6]);
-        assert_eq!(derived.addresses.get(&own_v6), Some(&own));
-        assert_eq!(derived.addresses.get(&peer_v6), Some(&peer));
-    }
-
-    /// 三个以上成员声明同一 IPv4 时整体拒绝；声明者减少后仍是冲突，恢复唯一声明后才可用。
-    #[test]
-    fn more_claimants_are_rejected_until_only_one_remains() {
-        let own = synthetic_id(0x10, [1, 1]);
-        let own_ips = node_ips(own);
-        let peers = [
-            synthetic_id(0x31, [9, 9]),
-            synthetic_id(0x42, [9, 9]),
-            synthetic_id(0x53, [9, 9]),
-        ];
-        let shared: IpAddr = "172.29.9.9".parse().unwrap();
-        let derived = derived_addresses(own, peers);
-        assert_eq!(
-            derived.conflicts,
-            AddressConflicts::from([(shared, peers.to_vec())])
-        );
-        assert_eq!(derived.addresses.get(&shared), None);
-        assert_eq!(derived.local, vec![own_ips.0, own_ips.1]);
-        for peer in peers {
-            assert_eq!(derived.addresses.get(&node_ips(peer).1), Some(&peer));
-            assert_eq!(derived.addresses.get(&node_ips(peer).0), None);
-        }
-        // 减到两个声明者仍是冲突，不退回给任何存活方，也不影响本机自己的地址。
-        let derived = derived_addresses(own, [peers[0], peers[1]]);
-        assert_eq!(
-            derived.conflicts.get(&shared),
-            Some(&vec![peers[0], peers[1]])
-        );
-        assert_eq!(derived.addresses.get(&shared), None);
-        assert_eq!(derived.local, vec![own_ips.0, own_ips.1]);
-        // 只剩一个非本机声明者时，地址恢复为该唯一对端。
-        let derived = derived_addresses(own, [peers[0]]);
-        assert!(derived.conflicts.is_empty());
-        assert_eq!(derived.addresses.get(&shared), Some(&peers[0]));
-        assert_eq!(derived.local, vec![own_ips.0, own_ips.1]);
-        let unrelated = synthetic_id(0x21, [5, 6]);
-        let derived = derived_addresses(own, [unrelated]);
-        assert!(derived.conflicts.is_empty());
-        assert_eq!(
-            derived.addresses.get(&node_ips(unrelated).0),
-            Some(&unrelated)
-        );
-        assert_eq!(derived.local, vec![own_ips.0, own_ips.1]);
-    }
-
-    /// 投影只含本地事实，不新增线上字段；空表与带冲突表都直接是数组。
-    #[test]
-    fn conflicts_are_projected_as_a_plain_status_array() {
-        assert_eq!(conflict_list(&AddressConflicts::new()), json!([]));
-        let own = synthetic_id(0x10, [1, 1]);
-        let peer = synthetic_id(0x21, [1, 1]);
-        let conflicts = derived_addresses(own, [peer]).conflicts;
-        assert_eq!(
-            conflict_list(&conflicts),
-            json!([{
-                "address": "172.29.1.1",
-                "nodes": [
-                    crate::service::runtime::hex(&own),
-                    crate::service::runtime::hex(&peer),
-                ],
-            }])
-        );
-    }
-
-    fn forwarding(pairs: &[(IpAddr, NodeId)]) -> BTreeMap<IpAddr, NodeId> {
-        pairs.iter().copied().collect()
-    }
-
-    /// 中间一次申请撤掉地址、最终申请恰好恢复它，也不能在确认前重新放行；确认后恢复完整图。
-    #[test]
-    fn pending_forward_keeps_shrinking_even_when_a_later_request_restores_the_address() {
-        let own = synthetic_id(0x10, [1, 1]);
-        let peer = synthetic_id(0x21, [5, 6]);
-        let kept = node_ips(peer).0;
-        let removed: IpAddr = "172.29.9.9".parse().unwrap();
-        let full = forwarding(&[(node_ips(own).0, own), (kept, peer), (removed, peer)]);
-        let mut forward = full.clone();
-        // 第一次申请移除 removed，只保留原归属不变的地址。
-        let kept_view = forwarding(&[(node_ips(own).0, own), (kept, peer)]);
-        shrink_to_requested(&mut forward, &kept_view);
-        assert_eq!(forward, kept_view);
-        // 确认之前，即使后续申请恢复 removed，也不能重新放行。
-        shrink_to_requested(&mut forward, &full);
-        assert_eq!(forward, kept_view);
-        // 同一地址的归属变了，也要停止转发。
-        shrink_to_requested(&mut forward, &forwarding(&[(kept, own)]));
-        assert!(forward.is_empty());
-    }
-
-    /// 同一派生 IPv4 的唯一归属从 A 换成 B（中间可暂时无归属）也要隔离，无关地址不受影响。
-    #[test]
-    fn a_unique_owner_change_is_quarantined_across_a_gap() {
-        let own = synthetic_id(0x10, [1, 1]);
-        // A、B 的 NodeID 不同（字节 0 不同），但派生 IPv4 相同。
-        let a = synthetic_id(0x31, [9, 9]);
-        let b = synthetic_id(0x42, [9, 9]);
-        let unrelated = synthetic_id(0x53, [5, 6]);
-        assert_ne!(a, b);
-        assert_eq!(node_ips(a).0, node_ips(b).0);
-        assert_ne!(node_ips(a).1, node_ips(b).1);
-        let shared = node_ips(a).0;
-
-        let mut last = BTreeMap::new();
-        let mut quarantine = BTreeSet::new();
-        // A 首次唯一持有：不算变更。
-        let first = derived_addresses(own, [a]);
-        quarantine.extend(note_reassignments(&mut last, &first.addresses));
-        assert!(first.conflicts.is_empty());
-        assert_eq!(first.addresses.get(&shared), Some(&a));
-        assert!(quarantine.is_empty());
-
-        // 暂时无归属：视图里没了，也仍在当前可用集合之外，但不丢历史。
-        let gap = derived_addresses(own, []);
-        assert_eq!(gap.addresses.get(&shared), None);
-        assert!(note_reassignments(&mut last, &gap.addresses).is_empty());
-
-        // B 接手同一个地址：即使从未同时看到 A 与 B，也进入隔离。
-        let taken = derived_addresses(own, [b, unrelated]);
-        let changed = note_reassignments(&mut last, &taken.addresses);
-        assert_eq!(changed, BTreeSet::from([shared]));
-        quarantine.extend(changed);
-        assert!(taken.conflicts.is_empty());
-        assert_eq!(taken.addresses.get(&shared), Some(&b));
-
-        // 隔离只滤掉换手地址，无关对端与本机地址继续可用。
-        let mut local = taken.local.clone();
-        let mut map = taken.addresses.clone();
-        without_quarantine(&mut local, &mut map, &quarantine);
-        assert_eq!(map.get(&shared), None);
-        assert_eq!(map.get(&node_ips(unrelated).0), Some(&unrelated));
-        assert_eq!(map.get(&node_ips(own).0), Some(&own));
-        assert!(local.contains(&node_ips(own).0));
-
-        // 无冲突且读空后可解除，与原有条件一致。
-        release_quarantine(&mut quarantine, &taken.conflicts, true, true);
-        assert!(quarantine.is_empty());
-
-        // 再次变回 A 也是变更；同 owner 重复确认不算。
-        assert_eq!(
-            note_reassignments(&mut last, &derived_addresses(own, [a]).addresses),
-            BTreeSet::from([shared])
-        );
-        assert!(note_reassignments(&mut last, &derived_addresses(own, [a]).addresses).is_empty());
-    }
-
-    /// 解冲突后、TUN 读空之前，旧包仍被丢弃；读空且无未确认视图后才放行。
-    #[test]
-    fn a_resolved_address_stays_quarantined_until_the_tun_is_empty() {
-        let own = synthetic_id(0x10, [1, 1]);
-        let peer = synthetic_id(0x21, [1, 1]);
-        let shared: IpAddr = "172.29.1.1".parse().unwrap();
-        let conflicting = derived_addresses(own, [peer]).conflicts;
-        assert_eq!(conflicting.get(&shared), Some(&vec![own, peer]));
-        let resolved = derived_addresses(own, [synthetic_id(0x32, [9, 9])]);
-        assert!(resolved.conflicts.is_empty());
-        let mut quarantine = BTreeSet::new();
-        // 队列暂空不能提前遗忘仍在冲突的地址。
-        note_conflicts(&mut quarantine, &conflicting);
-        release_quarantine(&mut quarantine, &conflicting, true, true);
-        assert_eq!(quarantine, BTreeSet::from([shared]));
-        // 不再歧义，但还没读到空：继续隔离。
-        release_quarantine(&mut quarantine, &resolved.conflicts, true, false);
-        assert_eq!(quarantine, BTreeSet::from([shared]));
-        // 宿主非受管仍待确认时，即使读到空也不解除。
-        release_quarantine(&mut quarantine, &resolved.conflicts, false, true);
-        assert_eq!(quarantine, BTreeSet::from([shared]));
-        // 读到空且无未确认视图：解除。
-        release_quarantine(&mut quarantine, &resolved.conflicts, true, true);
-        assert!(quarantine.is_empty());
-        // 隔离地址从本轮图上滤除，两个方向都不再匹配。
-        note_conflicts(&mut quarantine, &conflicting);
-        let mut local = vec![shared, node_ips(own).1];
-        let mut map = forwarding(&[(shared, peer), (node_ips(peer).1, peer)]);
-        without_quarantine(&mut local, &mut map, &quarantine);
-        assert_eq!(local, vec![node_ips(own).1]);
-        assert_eq!(map, forwarding(&[(node_ips(peer).1, peer)]));
     }
 }

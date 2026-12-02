@@ -126,6 +126,16 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
     })
 }
 
+fn management(dir: &std::path::Path, name: &str, root: [u8; 32]) -> bee_node::management::Config {
+    bee_node::management::Config {
+        state_file: dir.join(format!("{name}.management")),
+        governance_public: root,
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    }
+}
+
 // An entry point for owned subprocesses; its ordinary invocation only checks the public gates.
 pub(super) fn run() {
     let Ok(role) = std::env::var("BEE_TEST_DURABLE_CHILD") else {
@@ -151,7 +161,7 @@ pub(super) fn run() {
             ticket: own,
             authorities: vec![root],
             sequence_file: dir.join(format!("{role}.sequence")),
-            legacy_mode: None,
+            management: management(&dir, &role, root),
         },
         &[std::env::var("BEE_TEST_DURABLE_BIND")
             .unwrap_or_else(|_| "127.0.0.1:0".into())
@@ -359,7 +369,7 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: directory.0.join("self.sequence"),
-            legacy_mode: None,
+            management: management(&directory.0, "self", authority.public()),
         },
         &["127.0.0.1:0".parse().unwrap()],
         Limits::default(),

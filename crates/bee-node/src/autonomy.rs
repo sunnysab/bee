@@ -22,10 +22,6 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 
-// Conservative maximum, including tree/Vec slack, the directory, queue, and a temporary graph.
-// 128 Node slots*2KiB + 2048 Link slots*1KiB + 128*4 hints*256B +
-// 64 queued objects*(1KiB object + 64 targets*64B) + scratch < 4MiB.
-pub(crate) const MEMORY_BOUND: usize = 4 << 20;
 const QUEUE: usize = 64;
 const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
@@ -1636,6 +1632,7 @@ impl Node {
             // Filter before Directory charges an attempt. The lower ID dials first
             // to avoid simultaneous Noise handshakes; bootstrap has no such wait.
             endpoint_only
+                || self.check_neighbor_policy(*peer).is_err()
                 || self.check_member_lease(*peer, now, false).is_err()
                 || waiting_for_initiator
         }));
@@ -1666,6 +1663,7 @@ impl Node {
                 break;
             };
             if self.check_member_lease(peer, now, false).is_err()
+                || self.check_policy_family(peer, address.is_ipv6()).is_err()
                 || !self.autonomy_udp_permitted(peer, address)
             {
                 continue;
@@ -1913,6 +1911,36 @@ pub(crate) mod tests {
         pub(crate) fn dual(count: usize) -> Self {
             Self::with_families(count, true, true)
         }
+        pub(crate) fn with_management(
+            count: usize,
+            seed: bool,
+            limits: Limits,
+            config: impl Fn(usize, &std::path::Path) -> crate::management::Config,
+        ) -> Self {
+            Self::with_prepared_management(count, seed, limits, |_, identities, dir| {
+                (0..identities.len()).map(|i| config(i, dir)).collect()
+            })
+        }
+
+        pub(crate) fn with_prepared_management(
+            count: usize,
+            seed: bool,
+            limits: Limits,
+            prepare: impl FnOnce(
+                &Identity,
+                &[Identity],
+                &std::path::Path,
+            ) -> Vec<crate::management::Config>,
+        ) -> Self {
+            Self::with_prepared_bindings(
+                (0..count).map(|_| Identity::generate().unwrap()).collect(),
+                seed,
+                limits,
+                |_| vec!["127.0.0.1:0".parse().unwrap()],
+                prepare,
+            )
+        }
+
         pub(crate) fn with_limits(count: usize, relay_data: bool, limits: Limits) -> Self {
             Self::with_families_and_limits(count, relay_data, false, limits)
         }
@@ -1953,12 +1981,155 @@ pub(crate) mod tests {
             limits: Limits,
             addresses: impl Fn(usize) -> Vec<SocketAddr>,
         ) -> Self {
+            Self::with_prepared_bindings(
+                identities.into_iter().collect(),
+                relay_data,
+                limits,
+                addresses,
+                |root, identities, dir| {
+                    let state = Self::management_state(root, identities, relay_data, []);
+                    Self::management_configs(root, identities, dir, &state)
+                },
+            )
+        }
+
+        pub(crate) fn management_state(
+            root: &Identity,
+            identities: &[Identity],
+            relay_data: bool,
+            extra: impl IntoIterator<Item = bee_core::management::Action>,
+        ) -> bee_core::management::State {
+            use bee_core::management::{self as gov, Action, Claims, Op, PERMANENT, State};
+            let mut state = State::new([7; 32], root.public(), 1).unwrap();
+            let mut apply = |action| {
+                let op = Op::signed(
+                    root,
+                    Claims {
+                        network: [7; 32],
+                        epoch: 1,
+                        author_seq: state.next_root_sequence().unwrap(),
+                        issued: WALL,
+                        expires: WALL + 3600,
+                        capability_proof: [0; 32],
+                        parents: vec![],
+                    },
+                    action,
+                )
+                .unwrap();
+                let commit = state.prepare(op, root, WALL).unwrap();
+                state.accept(commit).unwrap();
+            };
+            for (pool, address, prefix_len) in
+                [([0xa1; 16], "10.0.0.0", 24), ([0xa2; 16], "fd00::", 64)]
+            {
+                apply(Action::SetIpPool(gov::SetIpPool {
+                    pool,
+                    realm: [1; 16],
+                    address: address.parse().unwrap(),
+                    prefix_len,
+                    kind: gov::PoolKind::Member,
+                    lease_secs: 3600,
+                }));
+            }
+            for (i, identity) in identities.iter().enumerate() {
+                apply(Action::AddMember(gov::AddMember {
+                    node: identity.id(),
+                    expires: PERMANENT,
+                    relay: true,
+                    data: i != 0 || relay_data,
+                }));
+                apply(Action::GrantCapability(gov::GrantCapability {
+                    subject: gov::principal_id(&identity.public()),
+                    mask: gov::PUBLISH_SERVICES | gov::MANAGE_ACL | gov::ALLOCATE_ADDRESSES,
+                    scope: gov::Scope::Network,
+                    not_before: WALL,
+                    expires: PERMANENT,
+                }));
+                for (j, peer) in identities.iter().enumerate() {
+                    let mut rule = [0; 16];
+                    rule[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                    rule[8..].copy_from_slice(&(j as u64 + 1).to_be_bytes());
+                    apply(Action::PutAclRule(gov::PutAclRule {
+                        rule,
+                        subject: identity.id(),
+                        resource: gov::node_resource(&peer.id()),
+                        effect: gov::Effect::Allow,
+                        valid_until: PERMANENT,
+                    }));
+                }
+                for (family, pool, address) in [
+                    (4, [0xa1; 16], format!("10.0.0.{}", i + 1)),
+                    (6, [0xa2; 16], format!("fd00::{:x}", i + 1)),
+                ] {
+                    let mut claim = [family; 32];
+                    claim[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                    apply(Action::ReserveAddress(gov::ReserveAddress {
+                        claim,
+                        realm: [1; 16],
+                        pool,
+                        node: identity.id(),
+                        address: address.parse().unwrap(),
+                        kind: gov::ClaimKind::Static,
+                        generation: 1,
+                        valid_until: PERMANENT,
+                    }));
+                }
+            }
+            for action in extra {
+                apply(action);
+            }
+            state
+        }
+
+        pub(crate) fn management_configs(
+            root: &Identity,
+            identities: &[Identity],
+            dir: &std::path::Path,
+            state: &bee_core::management::State,
+        ) -> Vec<crate::management::Config> {
+            identities
+                .iter()
+                .enumerate()
+                .map(|(i, identity)| {
+                    let mut config = crate::management::Config {
+                        state_file: dir.join(format!("{i}.management")),
+                        governance_public: root.public(),
+                        epoch: 1,
+                        realm: [1; 16],
+                        initialize: true,
+                    };
+                    crate::management::initialize_rejoin(
+                        &config,
+                        [7; 32],
+                        identity.id(),
+                        state.clone(),
+                    )
+                    .unwrap();
+                    config.initialize = false;
+                    config
+                })
+                .collect()
+        }
+
+        fn with_prepared_bindings(
+            identities: Vec<Identity>,
+            relay_data: bool,
+            limits: Limits,
+            addresses: impl Fn(usize) -> Vec<SocketAddr>,
+            prepare: impl FnOnce(
+                &Identity,
+                &[Identity],
+                &std::path::Path,
+            ) -> Vec<crate::management::Config>,
+        ) -> Self {
             let root = Identity::generate().unwrap();
             let n = u64::from_be_bytes(bee_core::random().unwrap());
             let dir = std::env::temp_dir().join(format!("bee-live-{}-{n:x}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
+            let configs = prepare(&root, &identities, &dir);
+            assert_eq!(configs.len(), identities.len());
             let mut nodes = Vec::new();
-            for (i, identity) in identities.into_iter().enumerate() {
+            for (i, (identity, management)) in identities.into_iter().zip(configs).enumerate() {
                 let mut ticket = grant(&root, identity.public(), 1, false);
                 if i == 0 && !relay_data {
                     let mut claims = ticket.claims;
@@ -1972,7 +2143,7 @@ pub(crate) mod tests {
                             ticket,
                             authorities: vec![root.public()],
                             sequence_file: dir.join(i.to_string()),
-                            legacy_mode: None,
+                            management,
                         },
                         &addresses(i),
                         limits.clone(),
@@ -1996,6 +2167,7 @@ pub(crate) mod tests {
             Self { nodes, root, dir }
         }
         pub(crate) fn pump(&mut self, start: u64, end: u64) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             for now in (start..=end).step_by(25) {
                 for _ in 0..4 {
                     for n in &mut self.nodes {
@@ -2004,6 +2176,16 @@ pub(crate) mod tests {
                             crate::runtime::handle()
                                 .block_on(n.flush_service())
                                 .unwrap();
+                        }
+                        // Drain signed management/IPAM publication just like service commits;
+                        // otherwise the next simulated tick can race the real disk worker.
+                        while n.management_pending() {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "management commit stalled"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            n.management_tick(WALL + now / 1000, now).unwrap();
                         }
                     }
                 }
@@ -3258,16 +3440,18 @@ pub(crate) mod tests {
         let Node {
             identity,
             enrollment,
+            management_plane,
             ..
         } = old;
-        drop(enrollment);
+        let management = enrollment.as_ref().unwrap().management_config.clone();
+        drop((enrollment, management_plane));
         let mut reopened = Node::bind_member(
             identity,
             Config {
                 ticket: own,
                 authorities: vec![lab.root.public()],
                 sequence_file: lab.dir.join("0"),
-                legacy_mode: None,
+                management,
             },
             &["127.0.0.1:0".parse().unwrap()],
             Limits::default(),

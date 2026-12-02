@@ -174,10 +174,6 @@ impl Config {
                         "seed_ids",
                         "bootstrap",
                         "announce",
-                        // Accepted for compatibility with existing member configs. Publishing is
-                        // no longer gated on an inbound reachability proof here: the announcement
-                        // path itself compares the tuple with the WAN the DHT confirmed.
-                        "allow_unverified_announce",
                         "source_socket",
                         "read_only",
                         "listen_port",

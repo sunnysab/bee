@@ -544,10 +544,7 @@ mod tests {
         let mut lab = crate::autonomy::tests::Lab::with_limits(
             1,
             true,
-            crate::Limits {
-                memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
-                ..Default::default()
-            },
+            crate::Limits::default(),
         );
         let node = &mut lab.nodes[0];
         let (wall, now) = (1002, 2000);

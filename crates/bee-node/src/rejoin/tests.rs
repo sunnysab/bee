@@ -209,23 +209,25 @@ fn load(p: Published) -> Result<Node> {
 }
 
 fn load_at(p: Published, wall: u64, now: u64) -> Result<Node> {
-    let mut node = Node::bind_member(
+    let mut node = Node::bind_member_policy(
         crate::identity::load(&p.identity_file)?,
         enrollment::Config {
             ticket: Ticket::decode(&std::fs::read(p.ticket_file)?)?,
             authorities: p.authorities,
             sequence_file: p.state_dir.join("member.sequence"),
-            legacy_mode: None,
+            management: p.management,
         },
         &["127.0.0.1:0".parse().unwrap()],
-        Limits {
-            memory_bytes: Limits::default().memory_bytes
-                + management::MEMORY_BOUND
-                + crate::service::MEMORY_BOUND,
-            ..Limits::default()
+        Limits::default(),
+        (wall, now),
+        enrollment::Access {
+            policy: std::sync::Arc::new(bee_core::policy::DirectPolicy::default()),
+            adoption: None,
         },
-        wall,
-        now,
+        enrollment::Startup {
+            initialize: false,
+            check: None,
+        },
     )?;
     if let Err(error) = node.enable_service_plane(&p.state_dir.join("service"), false, wall, now) {
         // Attempt both writer shutdowns before inspecting either outcome.
@@ -284,14 +286,14 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
 
     // First construction at the final canonical path, using the same initializers as persist.
     // The signed governance state comes from the independent current root, not an old backup.
-    let mut journal = crate::journal::Journal::open_member(
+    let _journal = crate::journal::Journal::open_member(
         &target.join("member.sequence"),
         f.context.network,
         identity.id(),
         true,
+        &published.management,
     )
     .unwrap();
-    journal.require_management().unwrap();
     let mut authorization = crate::authorization::Store::open(
         &target.join("member.sequence.auth"),
         f.context.network,
@@ -309,13 +311,6 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
         f.context.network,
         identity.id(),
         f.state(),
-    )
-    .unwrap();
-    management::mode::save(
-        &target.join("member.sequence.management-mode"),
-        &published.management,
-        f.context.network,
-        identity.id(),
     )
     .unwrap();
     crate::service::initialize_rejoin(
@@ -386,7 +381,6 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
                 "identity",
                 "member.sequence",
                 "member.sequence.auth",
-                "member.sequence.management-mode",
                 "management.state",
                 "management.state.ipam",
                 "service",
@@ -1204,11 +1198,9 @@ fn every_persistence_cutoff_prevents_startup_and_disallows_directory_reuse() {
     std::fs::write(old.join("sentinel"), old_bytes).unwrap();
     for stage in [
         "journal",
-        "managed",
         "authorization",
         "authorization_remember",
         "management",
-        "binding",
         "service",
         "ticket",
         "directory_sync",

@@ -337,10 +337,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
         .collect::<Result<Vec<_>>>()?;
     let mesh: SocketAddrV4 = "11.0.0.1:47817".parse().unwrap();
     let source: SocketAddrV4 = "11.0.0.1:47821".parse().unwrap();
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-        ..Default::default()
-    };
+    let limits = crate::Limits::default();
     let started = Instant::now();
     let mut node = Node::bind_native_member(
         own,
@@ -348,7 +345,13 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
             ticket: own_ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
-            legacy_mode: None,
+            management: crate::management::Config {
+                state_file: scratch.0.join("management"),
+                governance_public: governance.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
         },
         &[SocketAddr::V4(mesh)],
         limits,
@@ -358,18 +361,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     )?;
     assert!(permit.shares_state(node.native.as_ref().unwrap()));
     assert!(node.addresses()? == vec![SocketAddr::V4(mesh)]);
-    node.enable_management(
-        crate::management::Config {
-            state_file: scratch.0.join("management"),
-            governance_public: governance.public(),
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        Some(governance),
-        WALL,
-        0,
-    )?;
+    node.attach_management_signer(governance)?;
     for operation in operations {
         node.submit_config(operation, WALL, 0)?;
     }

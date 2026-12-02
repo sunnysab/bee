@@ -5,79 +5,57 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::Path,
 };
 
 const MAGIC: &[u8; 4] = b"SEQJ";
 const SERVICE_SCHEMA: u16 = 1;
-const MEMBER_SCHEMA: u16 = 2;
+const MEMBER_SCHEMA: u16 = 3;
 const PREFIX: usize = 4 + 2 + 32 + 32;
 const SLOT: usize = 48;
+#[cfg(test)]
 const LENGTH: usize = PREFIX + 2 * SLOT;
-const MEMBER_SLOT: usize = 49;
-const MEMBER_LENGTH: usize = PREFIX + 2 * MEMBER_SLOT;
+const MAX_STATE_PATH: usize = 4096;
+const MEMBER_CONTEXT: usize = 32 + 8 + 16 + 2;
 const MAX_RESERVATION: u64 = 65_536;
 const DOMAIN: &[u8] = b"mesh-sequence-journal-v1\0";
-const MEMBER_DOMAIN: &[u8] = b"mesh-sequence-journal-v2\0";
+const MEMBER_DOMAIN: &[u8] = b"mesh-sequence-journal-v3\0";
 
 pub struct Journal {
     file: File,
-    prefix: [u8; PREFIX],
+    prefix: Vec<u8>,
     generation: u64,
     next: u64,
     active: usize,
     poisoned: bool,
     created: bool,
-    managed: Option<bool>,
 }
-fn slot(prefix: &[u8; PREFIX], generation: u64, next: u64) -> [u8; SLOT] {
+fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
     let mut bytes = [0; SLOT];
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
     bytes[8..16].copy_from_slice(&next.to_be_bytes());
     let mut hash = Sha256::new();
-    hash.update(DOMAIN);
+    hash.update(if prefix[4..6] == MEMBER_SCHEMA.to_be_bytes() {
+        MEMBER_DOMAIN
+    } else {
+        DOMAIN
+    });
     hash.update(prefix);
     hash.update(&bytes[..16]);
     bytes[16..].copy_from_slice(&hash.finalize());
     bytes
 }
-fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, u64)> {
+fn decode(prefix: &[u8], bytes: &[u8]) -> Result<(u64, u64)> {
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
     let next = u64::from_be_bytes(bytes[8..16].try_into().expect("fixed slot"));
     if next == 0 || slot(prefix, generation, next) != bytes {
         return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
     }
     Ok((generation, next))
-}
-fn member_slot(
-    prefix: &[u8; PREFIX],
-    generation: u64,
-    next: u64,
-    managed: bool,
-) -> [u8; MEMBER_SLOT] {
-    let mut bytes = [0; MEMBER_SLOT];
-    bytes[..8].copy_from_slice(&generation.to_be_bytes());
-    bytes[8..16].copy_from_slice(&next.to_be_bytes());
-    bytes[16] = u8::from(managed);
-    let mut hash = Sha256::new();
-    hash.update(MEMBER_DOMAIN);
-    hash.update(prefix);
-    hash.update(&bytes[..17]);
-    bytes[17..].copy_from_slice(&hash.finalize());
-    bytes
-}
-fn decode_member(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, u64, bool)> {
-    if bytes.len() != MEMBER_SLOT || bytes[16] > 1 {
-        return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
-    }
-    let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
-    let next = u64::from_be_bytes(bytes[8..16].try_into().expect("fixed slot"));
-    let managed = bytes[16] == 1;
-    if next == 0 || member_slot(prefix, generation, next, managed) != bytes {
-        return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
-    }
-    Ok((generation, next, managed))
 }
 impl Journal {
     #[cfg(test)]
@@ -87,22 +65,23 @@ impl Journal {
 
     /// The caller supplies an owned, trusted directory. No private key is read or stored here.
     pub fn open(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
-        Self::open_inner(path, network, owner, true, false)
+        Self::open_inner(path, network, owner, true, None)
     }
 
     /// Opens an existing journal without initializing a missing store.
     pub(crate) fn open_existing(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
-        Self::open_inner(path, network, owner, false, false)
+        Self::open_inner(path, network, owner, false, None)
     }
 
-    /// New member journals retain management history; existing journals are never rewritten.
+    /// Member journals bind every sequence reservation to one immutable governance context.
     pub(crate) fn open_member(
         path: &Path,
         network: NetworkId,
         owner: NodeId,
         allow_create: bool,
+        management: &crate::management::Config,
     ) -> Result<Self> {
-        Self::open_inner(path, network, owner, allow_create, true)
+        Self::open_inner(path, network, owner, allow_create, Some(management))
     }
 
     fn open_inner(
@@ -110,10 +89,36 @@ impl Journal {
         network: NetworkId,
         owner: NodeId,
         allow_create: bool,
-        member: bool,
+        management: Option<&crate::management::Config>,
     ) -> Result<Self> {
         if network == [0; 32] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SEQUENCE_CONTEXT"));
+        }
+        let member = management.is_some();
+        let mut expected = Vec::with_capacity(PREFIX);
+        expected.extend_from_slice(MAGIC);
+        expected.extend_from_slice(
+            &if member {
+                MEMBER_SCHEMA
+            } else {
+                SERVICE_SCHEMA
+            }
+            .to_be_bytes(),
+        );
+        expected.extend_from_slice(&network);
+        expected.extend_from_slice(&owner);
+        if let Some(config) = management {
+            let config = crate::management::mode::normalize(config)?;
+            let path = config.state_file.as_os_str().as_bytes();
+            if path.len() > MAX_STATE_PATH {
+                return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
+            }
+            expected.reserve(MEMBER_CONTEXT + path.len());
+            expected.extend_from_slice(&config.governance_public);
+            expected.extend_from_slice(&config.epoch.to_be_bytes());
+            expected.extend_from_slice(&config.realm);
+            expected.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            expected.extend_from_slice(path);
         }
         let options = || {
             let mut o = OpenOptions::new();
@@ -151,25 +156,10 @@ impl Journal {
         {
             return Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"));
         }
-        let mut prefix = [0; PREFIX];
         if created {
-            prefix[..4].copy_from_slice(MAGIC);
-            let schema = if member {
-                MEMBER_SCHEMA
-            } else {
-                SERVICE_SCHEMA
-            };
-            prefix[4..6].copy_from_slice(&schema.to_be_bytes());
-            prefix[6..38].copy_from_slice(&network);
-            prefix[38..].copy_from_slice(&owner);
-            file.write_all(&prefix)?;
-            if member {
-                file.write_all(&member_slot(&prefix, 1, 1, false))?;
-                file.write_all(&member_slot(&prefix, 0, 1, false))?;
-            } else {
-                file.write_all(&slot(&prefix, 1, 1))?;
-                file.write_all(&slot(&prefix, 0, 1))?;
-            }
+            file.write_all(&expected)?;
+            file.write_all(&slot(&expected, 1, 1))?;
+            file.write_all(&slot(&expected, 0, 1))?;
             file.sync_all()?;
             File::open(
                 path.parent()
@@ -179,52 +169,40 @@ impl Journal {
             .sync_all()?;
         }
         let length = file.metadata()?.len();
-        if length < PREFIX as u64 {
+        if length < 6 {
             return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
         }
         file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut prefix)?;
-        if !prefix.starts_with(MAGIC) {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"));
+        let mut header = [0; 6];
+        file.read_exact(&mut header)?;
+        if header != expected[..6] {
+            return Err(Error::Invalid(if member {
+                "MEMBER_STATE_FORMAT_INCOMPATIBLE"
+            } else {
+                "SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"
+            }));
         }
-        let (stored_member, expected_length, slot_len) =
-            match u16::from_be_bytes([prefix[4], prefix[5]]) {
-                SERVICE_SCHEMA => (false, LENGTH, SLOT),
-                MEMBER_SCHEMA => (true, MEMBER_LENGTH, MEMBER_SLOT),
-                _ => return Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE")),
-            };
-        if length != expected_length as u64 {
+        if length != (expected.len() + 2 * SLOT) as u64 {
             return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
         }
-        if prefix[6..38] != network || prefix[38..] != owner {
+        let mut prefix = vec![0; expected.len()];
+        prefix[..6].copy_from_slice(&header);
+        file.read_exact(&mut prefix[6..])?;
+        if prefix[6..PREFIX] != expected[6..PREFIX] {
             return Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"));
         }
-        let mut slots = [0; 2 * MEMBER_SLOT];
-        let bytes = &mut slots[..2 * slot_len];
-        file.read_exact(bytes)?;
-        let read_slot = |bytes: &[u8]| -> Result<(u64, u64, Option<bool>)> {
-            if stored_member {
-                let (generation, next, managed) = decode_member(&prefix, bytes)?;
-                Ok((generation, next, Some(managed)))
-            } else {
-                let (generation, next) = decode(&prefix, bytes)?;
-                Ok((generation, next, None))
-            }
-        };
-        let a = read_slot(&bytes[..slot_len])?;
-        let b = read_slot(&bytes[slot_len..])?;
+        if prefix[PREFIX..] != expected[PREFIX..] {
+            return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
+        }
+        let mut bytes = [0; 2 * SLOT];
+        file.read_exact(&mut bytes)?;
+        let a = decode(&prefix, &bytes[..SLOT])?;
+        let b = decode(&prefix, &bytes[SLOT..])?;
         let (active, newer, older) = if a.0 > b.0 { (0, a, b) } else { (1, b, a) };
-        let initial = newer.0 == 1
-            && older.0 == 0
-            && newer.1 == 1
-            && older.1 == 1
-            && newer.2 == older.2
-            && newer.2 != Some(true);
-        let promotion = newer.2 == Some(true) && older.2 == Some(false);
+        let initial = newer == (1, 1) && older == (0, 1);
         if older.0.checked_add(1) != Some(newer.0)
             || newer.1 < older.1
-            || (older.2 == Some(true) && newer.2 != Some(true))
-            || (newer.1 == older.1 && !initial && !promotion)
+            || (newer.1 == older.1 && !initial)
         {
             return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
         }
@@ -236,7 +214,6 @@ impl Journal {
             active,
             poisoned: false,
             created,
-            managed: newer.2,
         })
     }
     pub(crate) fn was_created(&self) -> bool {
@@ -244,22 +221,6 @@ impl Journal {
     }
     pub(crate) fn is_pristine(&self) -> bool {
         self.generation == 1 && self.next == 1
-    }
-
-    pub(crate) fn management_mode(&self) -> Option<bool> {
-        self.managed
-    }
-
-    /// Persist the irreversible member-mode requirement without releasing a sequence range.
-    pub(crate) fn require_management(&mut self) -> Result<()> {
-        if self.poisoned {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"));
-        }
-        match self.managed {
-            None => Err(Error::Invalid("MEMBER_MODE_MIGRATION_REQUIRED")),
-            Some(true) => Ok(()),
-            Some(false) => self.persist(self.next, Some(true)),
-        }
     }
 
     /// Persists a new upper bound before releasing the range. Failed/unused leases never rewind.
@@ -275,7 +236,7 @@ impl Journal {
             .checked_add(count)
             .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
         let range = self.next..end;
-        self.persist(end, self.managed)?;
+        self.persist(end)?;
         Ok(range)
     }
 
@@ -289,31 +250,26 @@ impl Journal {
             sequence
                 .checked_add(1)
                 .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?,
-            self.managed,
         )?;
         Ok(sequence)
     }
 
-    fn persist(&mut self, next: u64, managed: Option<bool>) -> Result<()> {
+    fn persist(&mut self, next: u64) -> Result<()> {
         let generation = self
             .generation
             .checked_add(1)
             .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
         let inactive = 1 - self.active;
-        let bytes = if let Some(managed) = managed {
-            member_slot(&self.prefix, generation, next, managed).to_vec()
-        } else {
-            slot(&self.prefix, generation, next).to_vec()
-        };
+        let bytes = slot(&self.prefix, generation, next);
         self.poisoned = true;
-        self.file
-            .seek(SeekFrom::Start((PREFIX + inactive * bytes.len()) as u64))?;
+        self.file.seek(SeekFrom::Start(
+            (self.prefix.len() + inactive * SLOT) as u64,
+        ))?;
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.generation = generation;
         self.next = next;
         self.active = inactive;
-        self.managed = managed;
         self.poisoned = false;
         Ok(())
     }
@@ -467,201 +423,106 @@ mod tests {
         std::fs::write(&path, &original[..LENGTH - 1]).unwrap();
         assert!(Journal::open(&path, [1; 32], [2; 32]).is_err());
     }
-    #[test]
-    fn member_management_history_survives_reservations_and_every_open_entry() {
-        let t = Temp::new();
-        let path = t.path();
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true).unwrap();
-        assert!(journal.was_created());
-        assert!(journal.is_pristine());
-        assert_eq!(journal.management_mode(), Some(false));
-        assert_eq!(journal.reserve(100).unwrap(), 1..101);
-        journal.require_management().unwrap();
-        assert_eq!(journal.management_mode(), Some(true));
-        let promoted = std::fs::read(&path).unwrap();
-        assert_eq!(&promoted[..6], b"SEQJ\0\x02");
-        assert_eq!(promoted.len(), MEMBER_LENGTH);
-        journal.require_management().unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), promoted);
-        assert_eq!(journal.reserve(7).unwrap(), 101..108);
-        drop(journal);
-        // Generic callers must preserve an existing format rather than downgrade its history.
-        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
-        assert!(!journal.was_created());
-        assert_eq!(journal.management_mode(), Some(true));
-        assert_eq!(journal.reserve(2).unwrap(), 108..110);
-        drop(journal);
-        let mut journal = Journal::open_existing(&path, [1; 32], [2; 32]).unwrap();
-        assert_eq!(journal.management_mode(), Some(true));
-        assert_eq!(journal.reserve(1).unwrap(), 110..111);
-        drop(journal);
-        let journal = Journal::open_member(&path, [1; 32], [2; 32], false).unwrap();
-        assert_eq!(journal.management_mode(), Some(true));
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            MEMBER_LENGTH as u64
-        );
-    }
 
-    #[test]
-    fn pristine_member_promotion_is_durable_without_spending_a_sequence() {
-        let t = Temp::new();
-        let path = t.path();
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true).unwrap();
-        journal.require_management().unwrap();
-        drop(journal);
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], false).unwrap();
-        assert_eq!(journal.management_mode(), Some(true));
-        assert!(!journal.is_pristine());
-        assert_eq!(journal.reserve(1).unwrap(), 1..2);
-    }
-
-    #[test]
-    fn member_open_keeps_legacy_journals_unchanged_and_cannot_promote_them() {
-        let t = Temp::new();
-        let path = t.path();
-        assert!(matches!(
-            Journal::open_member(&path, [1; 32], [2; 32], false),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
-        ));
-        assert!(!path.exists());
-        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
-        assert_eq!(journal.reserve(100).unwrap(), 1..101);
-        drop(journal);
-        let original = std::fs::read(&path).unwrap();
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true).unwrap();
-        assert_eq!(journal.management_mode(), None);
-        assert!(!journal.was_created());
-        assert!(matches!(
-            journal.require_management(),
-            Err(Error::Invalid("MEMBER_MODE_MIGRATION_REQUIRED"))
-        ));
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-        assert_eq!(journal.reserve(7).unwrap(), 101..108);
-        drop(journal);
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..6], b"SEQJ\0\x01");
-        assert_eq!(bytes.len(), LENGTH);
-    }
-
-    #[test]
-    fn member_slots_reject_validly_checksummed_mode_and_sequence_regressions() {
-        let t = Temp::new();
-        let path = t.path();
-        drop(Journal::open_member(&path, [1; 32], [2; 32], true).unwrap());
-        let original = std::fs::read(&path).unwrap();
-        let prefix: [u8; PREFIX] = original[..PREFIX].try_into().unwrap();
-        // Tuples are the newer and older slot respectively. Every checksum is valid.
-        for (newer, older) in [
-            ((3, 12, false), (2, 11, true)),
-            ((3, 11, false), (2, 11, false)),
-            ((3, 11, true), (2, 11, true)),
-            ((3, 10, true), (2, 11, false)),
-            ((4, 12, true), (2, 11, false)),
-            ((1, 1, true), (0, 1, true)),
-        ] {
-            let mut bytes = prefix.to_vec();
-            bytes.extend(member_slot(&prefix, newer.0, newer.1, newer.2));
-            bytes.extend(member_slot(&prefix, older.0, older.1, older.2));
-            std::fs::write(&path, bytes).unwrap();
-            assert!(matches!(
-                Journal::open_member(&path, [1; 32], [2; 32], false),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
-            ));
+    fn management(t: &Temp) -> crate::management::Config {
+        crate::management::Config {
+            state_file: t.0.join("governance.state"),
+            governance_public: [3; 32],
+            epoch: 7,
+            realm: [4; 16],
+            initialize: true,
         }
-        // An unknown flag remains invalid even with a checksum over its exact bytes.
-        let mut bytes = original.clone();
-        bytes[PREFIX + 16] = 2;
-        let mut hash = Sha256::new();
-        hash.update(MEMBER_DOMAIN);
-        hash.update(prefix);
-        hash.update(&bytes[PREFIX..PREFIX + 17]);
-        bytes[PREFIX + 17..PREFIX + MEMBER_SLOT].copy_from_slice(&hash.finalize());
-        std::fs::write(&path, bytes).unwrap();
-        assert!(matches!(
-            Journal::open_member(&path, [1; 32], [2; 32], false),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
-        ));
-        // A fresh format can be validly unmanaged; no implicit promotion occurs on open.
-        std::fs::write(&path, &original).unwrap();
-        let journal = Journal::open_member(&path, [1; 32], [2; 32], false).unwrap();
-        assert_eq!(journal.management_mode(), Some(false));
-        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[test]
-    fn member_slot_damage_and_format_length_mismatch_fail_closed() {
+    fn old_member_schemas_are_rejected_without_rewriting_any_bytes() {
         let t = Temp::new();
         let path = t.path();
-        drop(Journal::open_member(&path, [1; 32], [2; 32], true).unwrap());
+        let config = management(&t);
+        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        journal.reserve(100).unwrap();
+        drop(journal);
         let original = std::fs::read(&path).unwrap();
-        for index in [PREFIX, PREFIX + 16, PREFIX + 17, PREFIX + MEMBER_SLOT + 8] {
+        for schema in [1u16, 2] {
             let mut bytes = original.clone();
-            bytes[index] ^= 1;
-            std::fs::write(&path, bytes).unwrap();
-            assert!(matches!(
-                Journal::open_member(&path, [1; 32], [2; 32], false),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
-            ));
-        }
-        for length in [0, MEMBER_LENGTH - 1, LENGTH] {
-            std::fs::write(&path, &original[..length]).unwrap();
-            assert!(matches!(
-                Journal::open_member(&path, [1; 32], [2; 32], false),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
-            ));
-        }
-        let mut bytes = original;
-        bytes[4..6].copy_from_slice(&1u16.to_be_bytes());
-        std::fs::write(&path, &bytes).unwrap();
-        assert!(matches!(
-            Journal::open_member(&path, [1; 32], [2; 32], false),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
-        ));
-        for header in [b"SEQJ\0\x03", b"BAD!\0\x02"] {
-            bytes[..6].copy_from_slice(header);
+            bytes[4..6].copy_from_slice(&schema.to_be_bytes());
             std::fs::write(&path, &bytes).unwrap();
             assert!(matches!(
-                Journal::open_member(&path, [1; 32], [2; 32], false),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"))
+                Journal::open_member(&path, [1; 32], [2; 32], true, &config),
+                Err(Error::Invalid("MEMBER_STATE_FORMAT_INCOMPATIBLE"))
             ));
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
     }
 
     #[test]
-    fn failed_member_promotion_or_reservation_poison_the_live_journal() {
-        for reserve in [false, true] {
-            let t = Temp::new();
-            let path = t.path();
-            let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true).unwrap();
-            if reserve {
-                journal.require_management().unwrap();
+    fn managed_context_and_sequence_floors_survive_restart() {
+        let t = Temp::new();
+        let path = t.path();
+        let config = management(&t);
+        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config).unwrap();
+        assert_eq!(journal.reserve(100).unwrap(), 1..101);
+        drop(journal);
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(&original[..6], b"SEQJ\0\x03");
+        for field in 0..4 {
+            let mut other = config.clone();
+            match field {
+                0 => other.governance_public = [5; 32],
+                1 => other.epoch += 1,
+                2 => other.realm = [6; 16],
+                _ => other.state_file = t.0.join("differentx.state"),
             }
-            let original = std::fs::read(&path).unwrap();
-            // This fixture owns the file. A real read-only descriptor causes write_all to fail,
-            // without manipulating another process's FD or synthesizing a syscall result.
-            journal.file = File::open(&path).unwrap();
-            let result = if reserve {
-                journal.reserve(1).map(|_| ())
-            } else {
-                journal.require_management()
-            };
-            assert!(matches!(result, Err(Error::Io(_))));
-            assert!(matches!(
-                journal.reserve(1),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"))
-            ));
-            assert!(matches!(
-                journal.require_management(),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"))
-            ));
+            assert!(Journal::open_member(&path, [1; 32], [2; 32], false, &other).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), original);
-            drop(journal);
-            let mut journal = Journal::open_member(&path, [1; 32], [2; 32], false).unwrap();
-            assert_eq!(journal.management_mode(), Some(reserve));
-            assert_eq!(journal.reserve(1).unwrap(), 1..2);
         }
+        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], false, &config).unwrap();
+        assert_eq!(journal.reserve(7).unwrap(), 101..108);
+    }
+
+    #[test]
+    fn managed_slots_fail_closed_on_torn_writes_and_sequence_regression() {
+        let t = Temp::new();
+        let path = t.path();
+        let config = management(&t);
+        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config).unwrap();
+        journal.reserve(10).unwrap();
+        let prefix = journal.prefix.clone();
+        drop(journal);
+        let original = std::fs::read(&path).unwrap();
+        for index in [prefix.len(), prefix.len() + 16, prefix.len() + SLOT + 8] {
+            let mut bytes = original.clone();
+            bytes[index] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                Journal::open_member(&path, [1; 32], [2; 32], false, &config),
+                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+            ));
+        }
+        for (newer, older) in [((3, 11), (2, 11)), ((3, 10), (2, 11)), ((4, 12), (2, 11))] {
+            let mut bytes = prefix.clone();
+            bytes.extend(slot(&prefix, newer.0, newer.1));
+            bytes.extend(slot(&prefix, older.0, older.1));
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                Journal::open_member(&path, [1; 32], [2; 32], false, &config),
+                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_member_reservation_poisons_the_live_journal() {
+        let t = Temp::new();
+        let path = t.path();
+        let config = management(&t);
+        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config).unwrap();
+        journal.use_read_only_descriptor_for_test(&path);
+        assert!(matches!(journal.reserve(1), Err(Error::Io(_))));
+        assert!(matches!(
+            journal.reserve(1),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"))
+        ));
     }
 
     #[test]

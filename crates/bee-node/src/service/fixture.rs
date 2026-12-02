@@ -3,6 +3,11 @@ use crate::identity;
 use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
+    management::{
+        Action, AddMember, ClaimKind, Claims, DhtMode, Effect, GrantCapability, Op, PERMANENT,
+        PERMISSIONS, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
+        SetGuestPolicy, SetIpPool, State, node_resource, principal_id,
+    },
     membership::{Ticket, TicketClaims},
 };
 use serde_json::json;
@@ -31,6 +36,9 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
     DirBuilder::new().mode(0o700).create(directory)?;
     let authority = Identity::generate()?;
     let network = network_id(&authority.public());
+    let signer_file = directory.join("governance.id");
+    let governance = identity::create(&signer_file)?;
+    let mut identities = Vec::new();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))?
@@ -59,8 +67,10 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
             &directory.join(format!("node{index}.ticket")),
             &ticket.encode()?,
         )?;
-        let ips = super::bridge::node_ips(id.id());
-        members.push(json!({"role":format!("node{index}"),"node":hex(&id.id()),"public":hex(&id.public()),"ipv4":ips.0,"ipv6":ips.1,"identity_file":directory.join(format!("node{index}.id")),"ticket_file":directory.join(format!("node{index}.ticket"))}));
+        let ipv4 = std::net::Ipv4Addr::new(172, 29, 0, index as u8 + 1);
+        let ipv6 = std::net::Ipv6Addr::new(0xfd42, 6, 0, 0, 0, 0, 0, index as u16 + 1);
+        identities.push((id.id(), id.public(), ipv4, ipv6));
+        members.push(json!({"role":format!("node{index}"),"node":hex(&id.id()),"public":hex(&id.public()),"ipv4":ipv4,"ipv6":ipv6,"identity_file":directory.join(format!("node{index}.id")),"ticket_file":directory.join(format!("node{index}.ticket")),"management":{"state_file":directory.join(format!("node{index}.management")),"root":hex(&governance.public()),"epoch":1,"realm":hex(&[1;16]),"signer_file":signer_file,"initialize":false}}));
     }
     let namespace = [0x6d; 16];
     let service = bee_core::service::registry::service_id(
@@ -68,6 +78,112 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         &owner_public.expect("nonempty fixture"),
         &namespace,
     );
+    let mut actions = Vec::new();
+    for (pool, address, prefix_len, kind) in [
+        ([1; 16], "172.29.0.0", 24, PoolKind::Member),
+        ([2; 16], "fd42:6::", 64, PoolKind::Member),
+        ([3; 16], "172.29.1.0", 24, PoolKind::Guest),
+        ([4; 16], "fd42:6:0:1::", 64, PoolKind::Guest),
+    ] {
+        actions.push(Action::SetIpPool(SetIpPool {
+            pool,
+            realm: [1; 16],
+            address: address.parse().expect("fixture pool"),
+            prefix_len,
+            kind,
+            lease_secs: 3600,
+        }));
+    }
+    actions.push(Action::SetGuestPolicy(SetGuestPolicy {
+        resource: service,
+        enabled: true,
+        max_lease_secs: 3600,
+    }));
+    for (index, (node, public, ipv4, ipv6)) in identities.iter().enumerate() {
+        actions.push(Action::AddMember(AddMember {
+            node: *node,
+            expires: PERMANENT,
+            relay: true,
+            data: true,
+        }));
+        actions.push(Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: *node,
+            mapping_allow: true,
+            dht_allow: DhtMode::Announce,
+        }));
+        actions.push(Action::GrantCapability(GrantCapability {
+            subject: principal_id(public),
+            mask: PERMISSIONS,
+            scope: Scope::Network,
+            not_before: now,
+            expires: PERMANENT,
+        }));
+        for (family, pool, address) in [(0, [1; 16], (*ipv4).into()), (1, [2; 16], (*ipv6).into())]
+        {
+            actions.push(Action::ReserveAddress(ReserveAddress {
+                claim: [1 + 2 * index as u8 + family; 32],
+                realm: [1; 16],
+                pool,
+                node: *node,
+                address,
+                kind: ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }));
+        }
+        for (other, _, _, _) in &identities {
+            let mut rule = [0; 16];
+            rule[..8].copy_from_slice(&(actions.len() as u64).to_be_bytes());
+            actions.push(Action::PutAclRule(PutAclRule {
+                rule,
+                subject: *node,
+                resource: node_resource(other),
+                effect: Effect::Allow,
+                valid_until: PERMANENT,
+            }));
+        }
+        let mut rule = [0; 16];
+        rule[..8].copy_from_slice(&(actions.len() as u64).to_be_bytes());
+        actions.push(Action::PutAclRule(PutAclRule {
+            rule,
+            subject: *node,
+            resource: service,
+            effect: Effect::Allow,
+            valid_until: PERMANENT,
+        }));
+    }
+    let mut state = State::new(network, governance.public(), 1)?;
+    for (index, action) in actions.into_iter().enumerate() {
+        let operation = Op::signed(
+            &governance,
+            Claims {
+                network,
+                epoch: 1,
+                author_seq: index as u64 + 1,
+                issued: now,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: Vec::new(),
+            },
+            action,
+        )?;
+        let commit = state.prepare(operation, &governance, now)?;
+        state.accept(commit)?;
+    }
+    for (index, (owner, _, _, _)) in identities.iter().enumerate() {
+        crate::management::initialize_rejoin(
+            &crate::management::Config {
+                state_file: directory.join(format!("node{index}.management")),
+                governance_public: governance.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            network,
+            *owner,
+            state.clone(),
+        )?;
+    }
     write(&directory.join("public.json"),&(json!({"scope":"fresh local test fixture, not cross-host validation","network":hex(&network),"roots":[hex(&authority.public())],"members":members,"service":{"namespace":hex(&namespace),"id":hex(&service),"vip4":bee_core::service::registry::vip4(&service),"vip6":bee_core::service::registry::vip6(&service),"port":8443},"authority_private_exported":false}).to_string()+"\n").into_bytes())?;
     fs::File::open(directory)?.sync_all()?;
     Ok(())
@@ -91,7 +207,6 @@ mod tests {
         let public: serde_json::Value =
             serde_json::from_slice(&fs::read(path.join("public.json")).unwrap()).unwrap();
         assert_eq!(public["authority_private_exported"], false);
-        assert_eq!(fs::read_dir(&path).unwrap().count(), 5);
         for index in 0..2 {
             assert!(identity::load(&path.join(format!("node{index}.id"))).is_ok());
         }

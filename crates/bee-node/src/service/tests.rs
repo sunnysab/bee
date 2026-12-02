@@ -7,25 +7,80 @@ fn key() -> Key {
     Key {
         resource_kind: 1,
         resource: [0x41; 16],
-        subject_kind: 4,
+        subject_kind: 3, // AllMembers; requests below use a concrete Member.
         subject: [0; 32],
         action: 1,
-        direction: 2,
+        direction: 1,
     }
 }
 fn configured(count: usize) -> Lab {
-    let defaults = crate::Limits::default();
-    Lab::with_limits(
+    configured_with_data(count, count == 1)
+}
+
+fn configured_with_data(count: usize, seed_data: bool) -> Lab {
+    Lab::with_prepared_management(
         count,
-        false,
-        crate::Limits {
-            memory_bytes: defaults.memory_bytes + MEMORY_BOUND,
-            ..defaults
+        seed_data,
+        crate::Limits::default(),
+        |root, identities, dir| {
+            let state = service_management_state(root, identities, seed_data, []);
+            Lab::management_configs(root, identities, dir, &state)
         },
     )
 }
+
+fn service_management_state(
+    root: &Identity,
+    identities: &[Identity],
+    seed_data: bool,
+    extra: impl IntoIterator<Item = bee_core::management::Action>,
+) -> bee_core::management::State {
+    use bee_core::management::{Action, Effect, PERMANENT, PutAclRule};
+    let resources = [
+        key().resource,
+        bee_core::service::registry::service_id([7; 32], &identities[0].public(), &[0x68; 16]),
+        bee_core::service::registry::service_id([7; 32], &identities[0].public(), &[0x7b; 16]),
+    ];
+    let acl = identities.iter().enumerate().flat_map(|(i, identity)| {
+        resources.into_iter().enumerate().map(move |(j, resource)| {
+            let mut rule = [0x53; 16];
+            rule[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            rule[8..12].copy_from_slice(&(j as u32 + 1).to_be_bytes());
+            Action::PutAclRule(PutAclRule {
+                rule,
+                subject: identity.id(),
+                resource,
+                effect: Effect::Allow,
+                valid_until: PERMANENT,
+            })
+        })
+    });
+    Lab::management_state(root, identities, seed_data, acl.chain(extra))
+}
+
+fn member_policy(node: &mut Node, wall: u64, now: u64) -> Result<Decision> {
+    let subject = *node
+        .trust
+        .members
+        .iter()
+        .find(|(_, member)| member.data)
+        .expect("fixture has a data member")
+        .0;
+    node.service_policy(
+        Key {
+            subject_kind: 1,
+            subject,
+            ..key()
+        },
+        wall,
+        now,
+    )
+}
 pub(super) fn enabled() -> Lab {
-    let mut lab = configured(2);
+    enable(configured(2))
+}
+
+fn enable(mut lab: Lab) -> Lab {
     lab.pump(0, 1000);
     for i in 0..lab.nodes.len() {
         lab.nodes[i]
@@ -74,7 +129,10 @@ fn pump_until(
             return now;
         }
     }
-    panic!("timed out at {end}ms waiting for {waiting_for}");
+    panic!(
+        "timed out at {end}ms waiting for {waiting_for}; service resources: {:?}",
+        lab.nodes.iter().map(Node::service_resources).collect::<Vec<_>>()
+    );
 }
 
 #[track_caller]
@@ -110,19 +168,7 @@ fn reopen_service(node: &mut Node, dir: &Path, wall: u64, now: u64) {
         .block_on(node.shutdown_service())
         .unwrap();
     drop(node.service_plane.take());
-    let e = node.enrollment.as_ref().unwrap();
-    node.service_plane = Some(
-        Plane::open(
-            dir,
-            &e.members,
-            node.id(),
-            e.roots.clone(),
-            false,
-            wall,
-            now,
-        )
-        .unwrap(),
-    );
+    node.enable_service_plane(dir, false, wall, now).unwrap();
 }
 
 #[test]
@@ -145,7 +191,7 @@ fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
         .unwrap();
     assert!(node.service_pending());
     assert!(matches!(
-        node.service_policy(key(), WALL + 2, 2000),
+        member_policy(node, WALL + 2, 2000),
         Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
     ));
     let address = node.addresses().unwrap()[0];
@@ -173,7 +219,7 @@ fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
         .block_on(node.flush_service())
         .unwrap();
     assert_eq!(
-        node.service_policy(key(), WALL + 2, 2000).unwrap(),
+        member_policy(node, WALL + 2, 2000).unwrap(),
         Decision::Allow(id)
     );
 }
@@ -197,13 +243,13 @@ fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
         .unwrap();
 
     assert_eq!(
-        node.service_policy(key(), wall, 2100).unwrap(),
+        member_policy(node, wall, 2100).unwrap(),
         Decision::Allow(id)
     );
     let through = node.service_plane.as_ref().unwrap().checked_expiry_through;
     assert!(through.is_some_and(|(_, deadline)| deadline >= 2200));
     assert_eq!(
-        node.service_policy(key(), wall, 2200).unwrap(),
+        member_policy(node, wall, 2200).unwrap(),
         Decision::Allow(id)
     );
     assert_eq!(
@@ -212,13 +258,13 @@ fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
     );
     // Lookahead crosses expiry here, but no speculative expiry is published.
     assert_eq!(
-        node.service_policy(key(), wall, 2900).unwrap(),
+        member_policy(node, wall, 2900).unwrap(),
         Decision::Allow(id)
     );
 
     node.service_plane.as_ref().unwrap().store.pause_for_test();
     // The monotonic deadline is observed despite the unchanged wall clock.
-    let result = node.service_policy(key(), wall, 3000);
+    let result = member_policy(node, wall, 3000);
     node.service_plane
         .as_ref()
         .unwrap()
@@ -229,7 +275,7 @@ fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
         .block_on(node.flush_service())
         .unwrap();
     assert_eq!(
-        node.service_policy(key(), wall, 2200).unwrap(),
+        member_policy(node, wall, 2200).unwrap(),
         Decision::Expired
     );
     assert!(node.service_plane.as_ref().unwrap().store.rows().unwrap()[0].expired);
@@ -283,7 +329,7 @@ fn records_received_during_commit_are_bounded_and_revalidated_before_publication
     assert_eq!(node.service_plane.as_ref().unwrap().incoming.len(), 1);
     assert!(node.service_plane.as_ref().unwrap().queue.is_empty());
     assert!(matches!(
-        node.service_policy(key(), WALL + 2, 2000),
+        member_policy(node, WALL + 2, 2000),
         Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
     ));
     node.service_plane
@@ -293,7 +339,7 @@ fn records_received_during_commit_are_bounded_and_revalidated_before_publication
         .release_for_test();
     lab.pump(2000, 2500);
     assert_eq!(
-        lab.nodes[1].service_policy(key(), WALL + 2, 2500).unwrap(),
+        member_policy(&mut lab.nodes[1], WALL + 2, 2500).unwrap(),
         Decision::Denied
     );
     assert_eq!(
@@ -325,8 +371,7 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
         3000,
         "remote policy allow",
         |lab, wall, now| {
-            lab.nodes[1]
-                .service_policy(key(), wall, now)
+            member_policy(&mut lab.nodes[1], wall, now)
                 .is_ok_and(|decision| decision == Decision::Allow(allow))
         },
     );
@@ -356,7 +401,7 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
     );
     for n in &mut lab.nodes {
         assert_eq!(
-            n.service_policy(key(), WALL + now / 1000, now).unwrap(),
+            member_policy(n, WALL + now / 1000, now).unwrap(),
             Decision::Denied
         );
         assert!(n.service_resources().unwrap().sent > 0);
@@ -394,7 +439,7 @@ fn guest_signed_identical_policy_is_rejected_without_admission_or_saved_rows() {
     let member_count = lab.nodes[1].trust.members.len();
     assert!(matches!(
         lab.nodes[1].receive_service_record(ingress, &raw, None, WALL + 2, 2000),
-        Err(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"))
+        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
     ));
     assert_eq!(
         lab.nodes[1].service_resources().unwrap().policy_events,
@@ -438,7 +483,7 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
         2000,
     );
     assert_eq!(
-        lab.nodes[0].service_policy(key(), WALL + 2, 2000).unwrap(),
+        member_policy(&mut lab.nodes[0], WALL + 2, 2000).unwrap(),
         Decision::Denied
     );
     let next = crate::runtime::handle()
@@ -468,7 +513,7 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
         .sequence;
     assert!(after > before + 1);
     assert_eq!(
-        lab.nodes[0].service_policy(key(), WALL + 2, 2000).unwrap(),
+        member_policy(&mut lab.nodes[0], WALL + 2, 2000).unwrap(),
         Decision::Allow(next)
     );
 }
@@ -476,14 +521,15 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
 fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_allow() {
     use bee_core::service::policy::{MAX_EVENTS, MAX_KEY_EVENTS};
 
-    let mut lab = configured(1);
+    let mut lab = configured_with_data(2, true);
+    lab.pump(0, 2000);
     let dir = lab.dir.join("service-policy-saturation");
     let node = &mut lab.nodes[0];
     let (wall, now) = (WALL + 2, 2000);
     node.enable_service_plane(&dir, true, wall, now).unwrap();
     let specific = Key {
-        subject_kind: 2,
-        subject: [9; 32],
+        subject_kind: 1,
+        subject: *node.trust.members.keys().next_back().unwrap(),
         ..key()
     };
     let event = |key, sequence, effect, parents, expires| {
@@ -570,7 +616,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
         Decision::Denied
     );
     assert_eq!(
-        node.service_policy(key(), wall, now).unwrap(),
+        member_policy(node, wall, now).unwrap(),
         Decision::Allow(group_id)
     );
 
@@ -599,7 +645,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
         Decision::Denied
     );
     assert_eq!(
-        node.service_policy(key(), wall, now).unwrap(),
+        member_policy(node, wall, now).unwrap(),
         Decision::Allow(group_id)
     );
     assert!(!node.service_resources().unwrap().unavailable);
@@ -656,6 +702,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
     node.identity.write_private(&mut file).unwrap();
     drop(file);
     let ticket = node.enrollment.as_ref().unwrap().own.clone();
+    let management = node.enrollment.as_ref().unwrap().management_config.clone();
     crate::runtime::handle()
         .block_on(node.shutdown_service())
         .unwrap();
@@ -669,13 +716,10 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
                 ticket,
                 authorities: vec![lab.root.public()],
                 sequence_file: lab.dir.join("0"),
-                legacy_mode: None,
+                management,
             },
             &["127.0.0.1:0".parse().unwrap()],
-            crate::Limits {
-                memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
-                ..Default::default()
-            },
+            crate::Limits::default(),
             WALL,
             0,
         )
@@ -763,7 +807,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
         .sequence;
     assert!(sequence >= original_lease_end);
     assert_eq!(
-        node.service_policy(key(), WALL, 0).unwrap(),
+        member_policy(node, WALL, 0).unwrap(),
         Decision::Denied
     );
     assert!(node.service_resources().unwrap().healthy);
@@ -774,28 +818,8 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
 }
 
 #[test]
-fn explicit_service_reservation_does_not_raise_an_operators_memory_limit() {
-    let mut lab = Lab::new(1);
-    let path = lab.dir.join("over-budget");
-    assert!(matches!(
-        lab.nodes[0].enable_service_plane(&path, true, WALL, 0),
-        Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"))
-    ));
-    assert!(lab.nodes[0].service_plane.is_none());
-    assert!(!path.exists());
-}
-
-#[test]
 fn poisoned_service_state_preserves_member_traffic() {
-    let defaults = crate::Limits::default();
-    let mut lab = Lab::with_limits(
-        2,
-        true,
-        crate::Limits {
-            memory_bytes: defaults.memory_bytes + MEMORY_BOUND,
-            ..defaults
-        },
-    );
+    let mut lab = configured_with_data(2, true);
     let peer = lab.nodes[1].id();
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(0, 1000);
@@ -826,7 +850,7 @@ fn poisoned_service_state_preserves_member_traffic() {
             ))
             .is_err()
     );
-    assert!(lab.nodes[0].service_policy(key(), WALL + 6, 6000).is_err());
+    assert!(member_policy(&mut lab.nodes[0], WALL + 6, 6000).is_err());
     assert!(lab.nodes[0].policy_frontier(key(), WALL + 6, 6000).is_err());
     // This is the regression: service-store poison must not abort the ordinary Node loop.
     lab.nodes[0].poll(WALL + 6, 6000).unwrap();
@@ -844,17 +868,38 @@ fn poisoned_service_state_preserves_member_traffic() {
     lab.pump(6000, 6200);
     let received = lab.nodes[1].receive_ip().unwrap();
     assert_eq!(received.packet, packet);
-    assert!(lab.nodes[0].service_policy(key(), WALL + 6, 6200).is_err());
+    assert!(member_policy(&mut lab.nodes[0], WALL + 6, 6200).is_err());
     assert!(!lab.nodes[0].service_resources().unwrap().healthy);
+}
+
+fn guest_policies(
+    resources: impl IntoIterator<Item = [u8; 16]>,
+) -> impl Iterator<Item = bee_core::management::Action> {
+    resources.into_iter().map(|resource| {
+        bee_core::management::Action::SetGuestPolicy(bee_core::management::SetGuestPolicy {
+            resource,
+            enabled: true,
+            max_lease_secs: 3600,
+        })
+    })
 }
 
 #[test]
 fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
     use bee_core::service::grant::{Capability, Grant, Revocation, guest_id, guest_service_id};
-    let mut lab = enabled();
     let guest = Identity::generate().unwrap();
-    let net = lab.nodes[0].trust.network;
+    let net = [7; 32];
     let gid = guest_id(net, &guest.public());
+    let mut lab = enable(Lab::with_prepared_management(
+        2,
+        false,
+        crate::Limits::default(),
+        |root, identities, dir| {
+            let resources = [[0x69; 16], guest_service_id(net, &gid, &[0x73; 16])];
+            let state = Lab::management_state(root, identities, false, guest_policies(resources));
+            Lab::management_configs(root, identities, dir, &state)
+        },
+    ));
     let member = lab.nodes[1].id();
     let service = [0x69; 16];
     let local = [0x73; 16];
@@ -1136,7 +1181,7 @@ fn global_unavailable_closes_frontier_queries_and_is_reported_even_without_polic
         lab.nodes[0].policy_frontier(key(), WALL + 2, 2000),
         Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))
     ));
-    assert!(lab.nodes[0].service_policy(key(), WALL + 2, 2000).is_err());
+    assert!(member_policy(&mut lab.nodes[0], WALL + 2, 2000).is_err());
 }
 #[test]
 fn an_expired_negative_remains_denied_and_the_witness_preserves_its_effect() {
@@ -1156,7 +1201,7 @@ fn an_expired_negative_remains_denied_and_the_witness_preserves_its_effect() {
     lab.pump(2000, 4500);
     for node in &mut lab.nodes {
         assert_eq!(
-            node.service_policy(key(), WALL + 4, 4500).unwrap(),
+            member_policy(node, WALL + 4, 4500).unwrap(),
             Decision::Denied
         );
     }
@@ -1208,7 +1253,7 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
     lab.pump(2000, 3500);
     for n in &mut lab.nodes {
         assert_eq!(
-            n.service_policy(key(), WALL + 3, 3500).unwrap(),
+            member_policy(n, WALL + 3, 3500).unwrap(),
             Decision::Denied
         );
         assert_eq!(n.policy_frontier(key(), WALL + 3, 3500).unwrap().len(), 2);
@@ -1241,7 +1286,7 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
         .unwrap();
     lab.pump(3500, 3750);
     assert_eq!(
-        lab.nodes[1].service_policy(key(), WALL + 3, 3750).unwrap(),
+        member_policy(&mut lab.nodes[1], WALL + 3, 3750).unwrap(),
         Decision::Denied
     );
     let parents = lab.nodes[0].policy_frontier(key(), WALL + 3, 3750).unwrap();
@@ -1260,7 +1305,7 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
     lab.pump(3750, 4750);
     for n in &mut lab.nodes {
         assert_eq!(
-            n.service_policy(key(), WALL + 4, 4750).unwrap(),
+            member_policy(n, WALL + 4, 4750).unwrap(),
             Decision::Allow(merged)
         );
     }
@@ -2030,12 +2075,11 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
     assert_eq!(plan.object, object);
     assert_eq!(plan.backends.len(), 1);
     // Local backends use the business namespace directly, never a self Mesh path.
-    let addresses = super::bridge::node_ips(target);
     for ipv6 in [false, true] {
         let plan = lab.nodes[2]
             .service_proxy_plan(service, ipv6, WALL + 4, 4500)
             .unwrap();
-        let address = if ipv6 { addresses.1 } else { addresses.0 };
+        let address = lab.nodes[2].business_ip(target, ipv6, WALL + 4).unwrap();
         assert_eq!(
             plan.backends,
             vec![std::net::SocketAddr::new(address, 8080)]
@@ -2271,19 +2315,57 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
 }
 
 pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
+    guest_carrier_fixture_with_guest(Identity::generate().unwrap(), &[])
+}
+
+fn guest_carrier_fixture_with_guest(
+    guest: Identity,
+    extra_resources: &[[u8; 16]],
+) -> (Lab, Identity, [u8; 32], Key) {
+    use bee_core::management::{Action, PoolKind, SetIpPool};
+    let lab = Lab::with_prepared_management(
+        3,
+        false,
+        crate::Limits::default(),
+        |root, identities, dir| {
+            let resource =
+                bee_core::service::registry::service_id([7; 32], &identities[0].public(), &[0x91; 16]);
+            let pools = [([0xa3; 16], "10.0.1.0", 24), ([0xa4; 16], "fd00:1::", 64)]
+                .into_iter()
+                .map(|(pool, address, prefix_len)| {
+                    Action::SetIpPool(SetIpPool {
+                        pool,
+                        realm: [1; 16],
+                        address: address.parse().unwrap(),
+                        prefix_len,
+                        kind: PoolKind::Guest,
+                        lease_secs: 3600,
+                    })
+                });
+            let resources = std::iter::once(resource).chain(extra_resources.iter().copied());
+            let state = service_management_state(
+                root,
+                identities,
+                false,
+                guest_policies(resources).chain(pools),
+            );
+            Lab::management_configs(root, identities, dir, &state)
+        },
+    );
+    guest_carrier_from_lab(lab, guest)
+}
+
+fn guest_carrier_from_lab(mut lab: Lab, guest: Identity) -> (Lab, Identity, [u8; 32], Key) {
     use bee_core::service::{
         grant::{Capability, Grant, guest_id},
         registry::{Definition, Delegate, Instance, service_id},
     };
-    let mut lab = configured(3);
-    lab.pump(0, 1000);
     for i in 0..3 {
         lab.nodes[i]
-            .enable_service_plane(&lab.dir.join(format!("service-{i}")), true, WALL + 1, 1000)
+            .enable_service_plane(&lab.dir.join(format!("service-{i}")), true, WALL, 0)
             .unwrap();
     }
-    lab.pump(1000, 2000);
-    let guest = Identity::generate().unwrap();
+    lab.pump(0, 1000);
     let net = lab.nodes[0].trust.network;
     let target = lab.nodes[1].id();
     let namespace = [0x91; 16];
@@ -2300,11 +2382,11 @@ pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
                 }],
             },
             WALL + 600,
-            WALL + 2,
-            2000,
+            WALL + 1,
+            1000,
         ))
         .unwrap();
-    lab.pump(2000, 2500);
+    lab.pump(1000, 1100);
     crate::runtime::handle()
         .block_on(lab.nodes[1].publish_service_instance(
             Instance {
@@ -2315,8 +2397,8 @@ pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
                 target_port: 8080,
                 weight: 1,
             },
-            WALL + 2,
-            2500,
+            WALL + 1,
+            1100,
         ))
         .unwrap();
     let epoch = crate::runtime::handle()
@@ -2327,8 +2409,8 @@ pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
                 parents: vec![],
             },
             u64::MAX,
-            WALL + 2,
-            2500,
+            WALL + 1,
+            1100,
         ))
         .unwrap();
     let key = Key {
@@ -2347,8 +2429,8 @@ pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
                 parents: vec![],
             },
             u64::MAX,
-            WALL + 2,
-            2500,
+            WALL + 1,
+            1100,
         ))
         .unwrap();
     let unrelated = Key {
@@ -2363,8 +2445,8 @@ pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
                 parents: vec![],
             },
             u64::MAX,
-            WALL + 2,
-            2500,
+            WALL + 1,
+            1100,
         ))
         .unwrap();
     let grant = Grant {
@@ -2386,9 +2468,21 @@ pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
         }],
     };
     let id = crate::runtime::handle()
-        .block_on(lab.nodes[0].publish_guest_grant(grant, WALL + 60, WALL + 2, 2500))
+        .block_on(lab.nodes[0].publish_guest_grant(grant, WALL + 60, WALL + 1, 1100))
         .unwrap();
-    lab.pump(2500, 3500);
+    lab.pump(1100, 1250);
+    let now = pump_until(
+        &mut lab,
+        1250,
+        3500,
+        "active guest address pair",
+        |lab, wall, now| {
+            lab.nodes[1]
+                .prepare_guest_addresses(id, 0, wall, now)
+                .unwrap()
+        },
+    );
+    lab.pump(now, 3500);
     (lab, guest, id, key)
 }
 #[test]
@@ -2640,7 +2734,15 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     data_fin[24..28].copy_from_slice(&100u32.to_be_bytes());
     data_fin[28..32].copy_from_slice(&1u32.to_be_bytes());
     data_fin[33] = 0x11;
-    let saved = std::mem::replace(host.test_rate(grant, 0), crate::Bucket::new(0, 0));
+    let billing = lab.nodes[1]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .guests
+        .billing_scope(grant)
+        .unwrap()
+        .0;
+    let saved = std::mem::replace(host.test_rate(billing, 0), crate::Bucket::new(0, 0));
     assert!(link.send_ip(&mut env, &ctx, &data_fin, wall, now).unwrap());
     for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
         io.enqueue(&frame).unwrap();
@@ -2650,7 +2752,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     assert_eq!(host.take_received(), None);
     assert_eq!(host.total_flows(), 1);
     assert_eq!(host.bindings().len(), 1);
-    *host.test_rate(grant, 0) = saved;
+    *host.test_rate(billing, 0) = saved;
     assert!(link.send_ip(&mut env, &ctx, &data_fin, wall, now).unwrap());
     for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
         io.enqueue(&frame).unwrap();
@@ -2856,7 +2958,7 @@ fn granted_guest_signed_ordinary_udp_admin_gossip_route_and_path_controls_never_
     assert_eq!(after.routes, before.routes);
     assert_eq!(after.neighbors, before.neighbors);
     assert_eq!(
-        lab.nodes[1].service_policy(key(), WALL + 3, 3500).unwrap(),
+        member_policy(&mut lab.nodes[1], WALL + 3, 3500).unwrap(),
         Decision::Absent
     );
 }
@@ -2985,12 +3087,12 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     use bee_core::service::grant::{
         Capability, Consent, Grant, Revocation, guest_id, guest_service_id,
     };
-    let (mut lab, guest, old_grant, _) = guest_carrier_fixture();
-    let net = lab.nodes[1].trust.network;
-    let member = lab.nodes[1].id();
+    let guest = Identity::generate().unwrap();
+    let net = [7; 32];
     let local = [0x73; 16];
-    let now = 4500;
-    let wall = WALL + 4;
+    let resource = guest_service_id(net, &guest_id(net, &guest.public()), &local);
+    let (mut lab, guest, old_grant, _) = guest_carrier_fixture_with_guest(guest, &[resource]);
+    let member = lab.nodes[1].id();
     let old = lab.nodes[0]
         .service_plane
         .as_ref()
@@ -3002,7 +3104,6 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         .unwrap()
         .record;
     let mut descriptor = Grant::decode_body(&old.body, net).unwrap();
-    let resource = guest_service_id(net, &guest_id(net, &guest.public()), &local);
     let reverse = crate::runtime::handle()
         .block_on(lab.nodes[0].publish_policy(
             Event {
@@ -3046,7 +3147,19 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     let grant = crate::runtime::handle()
         .block_on(lab.nodes[0].publish_guest_grant(descriptor, WALL + 60, WALL + 3, 3500))
         .unwrap();
-    lab.pump(3500, now);
+    lab.pump(3500, 3750);
+    let now = pump_until(
+        &mut lab,
+        3750,
+        6500,
+        "active reverse guest address pair",
+        |lab, wall, now| {
+            lab.nodes[1]
+                .prepare_guest_addresses(grant, 1, wall, now)
+                .unwrap()
+        },
+    );
+    let wall = WALL + now / 1000;
     let grant_bytes = lab.nodes[1]
         .service_plane
         .as_ref()
@@ -3210,22 +3323,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
         Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"))
     ));
-    crate::runtime::handle()
-        .block_on(lab.nodes[1].shutdown_service())
-        .unwrap();
-    lab.nodes[1].service_plane = None;
-    let enrollment = lab.nodes[1].enrollment.as_ref().unwrap();
-    let reopened = Plane::open(
-        &lab.dir.join("service-1"),
-        &enrollment.members,
-        lab.nodes[1].id(),
-        enrollment.roots.clone(),
-        false,
-        wall,
-        now,
-    )
-    .unwrap();
-    lab.nodes[1].service_plane = Some(reopened);
+    reopen_service(&mut lab.nodes[1], &lab.dir.join("service-1"), wall, now);
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
         Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"))

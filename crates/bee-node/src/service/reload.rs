@@ -26,6 +26,10 @@ struct Candidate {
     acl: Vec<bee_core::management::PacketFilterRule>,
     bootstraps: Option<member_config::Bootstraps>,
     connectivity: connectivity::Config,
+    path_policy: Option<(
+        bee_core::path_policy::CompiledPathPolicy,
+        bee_core::path_policy::PolicyAuthority,
+    )>,
 }
 
 struct Activation {
@@ -171,6 +175,20 @@ impl Reload {
                     replace(document.as_table_mut(), "packet_acl", value)?;
                     changes.push("packet_acl");
                 }
+                "path_policy" => {
+                    replace(document.as_table_mut(), "path_policy", value)?;
+                    changes.push("path_policy");
+                }
+                "path_policy.governance" | "path_policy.rules" => {
+                    let parent = table(document.as_table_mut(), "path_policy")?;
+                    let key = field
+                        .strip_prefix("path_policy.")
+                        .expect("matched policy field");
+                    replace(parent, key, value)?;
+                    if !changes.contains(&"path_policy") {
+                        changes.push("path_policy");
+                    }
+                }
                 "connectivity.stun"
                 | "connectivity.mapping"
                 | "connectivity.dht"
@@ -270,6 +288,12 @@ impl Reload {
         if let Some(pins) = &bootstraps {
             node.validate_bootstrap_reload(pins, wall, now)?;
         }
+        let path_policy = if changes.contains(&"path_policy") {
+            let (policy, authority) = member_config::path_policy_options(&value, node.id())?;
+            Some((policy.unwrap_or_default(), authority))
+        } else {
+            None
+        };
         Ok(Candidate {
             document,
             value,
@@ -278,6 +302,7 @@ impl Reload {
             acl: acl.iter().map(Into::into).collect(),
             bootstraps,
             connectivity,
+            path_policy,
         })
     }
 
@@ -308,6 +333,11 @@ impl Reload {
             context.wall,
             context.now,
         )?;
+        if let Some((policy, authority)) = &candidate.path_policy {
+            context
+                .node
+                .preflight_path_policy(policy, *authority, context.wall, context.now)?;
+        }
         let generation = self
             .generation
             .checked_add(1)
@@ -328,6 +358,22 @@ impl Reload {
             let path = self.path.clone();
             let expected = self.disk.clone();
             let output = bytes.clone();
+            if candidate.path_policy.is_some() {
+                // Keep readiness validation, disk CAS and policy publication in one owner turn.
+                // The ordinary asynchronous writer remains unchanged for other reloads.
+                let synced = replace_file(&path, &expected, &output)?;
+                self.disk_synced = synced;
+                self.source_changed = false;
+                self.disk = bytes;
+                return Ok(Apply::Complete(self.activate(
+                    candidate,
+                    generation,
+                    reload_id,
+                    true,
+                    (!synced).then_some("CONFIG_DIRECTORY_SYNC_FAILED"),
+                    context,
+                )));
+            }
             let worker =
                 tokio::task::spawn_blocking(move || replace_file(&path, &expected, &output));
             self.writing = true;
@@ -417,6 +463,19 @@ impl Reload {
             return status;
         }
         let node = &mut *context.node;
+        if let Some((policy, authority)) = candidate.path_policy.take()
+            && let Err(error) = node.set_path_policy(policy, authority, context.wall, context.now)
+        {
+            status["state"] = json!("blocked");
+            status["error"] = json!(error.to_string());
+            status["generation"] = json!(self.generation.to_string());
+            status["effective"] = self.effective();
+            if self.status.len() == HISTORY {
+                self.status.pop_front();
+            }
+            self.status.push_back(status.clone());
+            return status;
+        }
         node.set_local_packet_acl(candidate.acl);
         if let Some(pins) = candidate.bootstraps {
             self.failed_bootstraps = node
@@ -528,10 +587,10 @@ fn redact(config: &mut Value, key: &str) {
 pub(super) fn flatten(patch: &Value) -> Result<BTreeMap<String, Value>> {
     let mut fields = BTreeMap::new();
     for (key, value) in patch.as_object().ok_or(BAD)? {
-        if key == "connectivity" {
-            for (key, value) in value.as_object().ok_or(BAD)? {
+        if key == "connectivity" || (key == "path_policy" && value.is_object()) {
+            for (field, value) in value.as_object().ok_or(BAD)? {
                 if fields
-                    .insert(format!("connectivity.{key}"), value.clone())
+                    .insert(format!("{key}.{field}"), value.clone())
                     .is_some()
                 {
                     return Err(BAD);
@@ -547,6 +606,9 @@ pub(super) fn flatten(patch: &Value) -> Result<BTreeMap<String, Value>> {
             key.as_str(),
             "bootstraps"
                 | "packet_acl"
+                | "path_policy"
+                | "path_policy.governance"
+                | "path_policy.rules"
                 | "connectivity.stun"
                 | "connectivity.mapping"
                 | "connectivity.dht"

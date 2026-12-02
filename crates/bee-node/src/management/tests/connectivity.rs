@@ -61,10 +61,10 @@ fn signed(lab: &Lab, sequence: u64, action: Action) -> Op {
 
 #[test]
 fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_final() {
-    let mut lab = managed_lab(2);
-    lab.pump(0, 1500);
     let root = Identity::generate().unwrap();
     let public = root.public();
+    let mut lab = governed_lab(2, public, crate::Limits::default());
+    lab.pump(0, 1500);
     let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
     let mut operations = vec![
         op(&root, 1, member(ids[0]), vec![]),
@@ -83,22 +83,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
         }),
         vec![],
     ));
-    let mut signer = Some(root);
-    for (i, node) in lab.nodes.iter_mut().enumerate() {
-        node.enable_management(
-            Config {
-                state_file: lab.dir.join(format!("management-mapping-{i}.state")),
-                governance_public: public,
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            if i == 0 { signer.take() } else { None },
-            WALL + 1,
-            1500,
-        )
-        .unwrap();
-    }
+    lab.nodes[0].attach_management_signer(root).unwrap();
     for operation in operations {
         lab.nodes[0]
             .submit_config(operation, WALL + 1, 1500)
@@ -267,12 +252,11 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
 #[test]
 fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbing_data() {
     let runtime = test_runtime();
-    let mut lab = managed_lab(2);
-    std::fs::set_permissions(&lab.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    lab.pump(0, 1500);
-
     let root = Identity::generate().unwrap();
     let public = root.public();
+    let mut lab = governed_lab(2, public, crate::Limits::default());
+    std::fs::set_permissions(&lab.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    lab.pump(0, 1500);
     let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
     let mut actions = vec![
         member(ids[0]),
@@ -297,22 +281,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
         .enumerate()
         .map(|(index, action)| op(&root, index as u64 + 1, action, vec![]))
         .collect();
-    let mut signer = Some(root);
-    for (index, node) in lab.nodes.iter_mut().enumerate() {
-        node.enable_management(
-            Config {
-                state_file: lab.dir.join(format!("management-dht-{index}.state")),
-                governance_public: public,
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            if index == 0 { signer.take() } else { None },
-            WALL + 1,
-            1500,
-        )
-        .unwrap();
-    }
+    lab.nodes[0].attach_management_signer(root).unwrap();
     let mut operations = operations.into_iter();
     for operation in operations.by_ref().take(5) {
         lab.nodes[0]

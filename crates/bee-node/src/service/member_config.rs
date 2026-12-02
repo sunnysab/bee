@@ -1,22 +1,25 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
 use crate::{
-    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, enrollment, identity,
+    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment, identity,
     network_config::{self, PacketAclSpec},
 };
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
+    path_policy::{
+        CompiledPathPolicy, PathFamily, PathPolicy, PathRule, PolicyAuthority, RoutePolicy,
+    },
     policy::{DirectPolicy, TransportPolicy},
 };
 use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -213,14 +216,15 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
     }
     #[cfg(feature = "connectivity-dht")]
     if let Some(dht) = connectivity.optional("dht") {
-        // `source_socket` is accepted here as well: the backend parser owns its semantics, and a
-        // pre-flight that rejected a documented field would name the wrong failure.
+        // Keep these keys in sync with service/connectivity.rs: the backend owns their semantics,
+        // and rejecting a known field here would hide the actual configuration failure.
         dht.keys(&[
+            "mode",
             "secret_file",
             "seeds_file",
+            "seed_ids",
             "bootstrap",
             "announce",
-            "allow_unverified_announce",
             "source_socket",
             "read_only",
             "listen_port",
@@ -234,7 +238,7 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
         {
             item.text()?;
         }
-        for key in ["announce", "allow_unverified_announce", "read_only"] {
+        for key in ["announce", "read_only"] {
             if let Some(flag) = dht.optional(key) {
                 flag.flag()?;
             }
@@ -273,28 +277,6 @@ fn preflight_stun(connectivity: &Field<'_>, binds: &[SocketAddr]) -> Result<()> 
     Ok(())
 }
 
-/// What a legacy `scope` string still constrains, if anything.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ScopeHint {
-    /// `"loopback"` keeps every bind and bootstrap address on loopback.
-    Loopback,
-}
-
-/// Reads the legacy `scope` field, if the deployment still carries one.
-///
-/// The field never selects a transport and never disables per-hop authentication: it is kept so an
-/// existing configuration keeps its `"loopback"` address constraint, and every other known spelling
-/// states only the deployment's own name for its topology. An unknown spelling is still refused,
-/// because silently ignoring a typo in a security-adjacent field hides it.
-pub(super) fn legacy_scope_label(value: &str) -> Result<Option<ScopeHint>> {
-    match value.trim() {
-        "" => Ok(None),
-        "loopback" => Ok(Some(ScopeHint::Loopback)),
-        "isolated" | "native" => Ok(None),
-        _ => Err(Error::Invalid("BAD_MEMBER_SCOPE")),
-    }
-}
-
 /// The transport ceilings implied by one declared connection bound.
 ///
 /// The declaration tunes one number per bucket; the byte and control rates stay at their local
@@ -315,9 +297,8 @@ fn policy_limits(max_connections: u16) -> Result<bee_core::policy::Limits> {
 /// declaration can never widen a ceiling it omitted.
 ///
 /// `neighbors` and `max_connections` are distinct bounds: the first sizes the neighbor table and
-/// the TCP carrier cap, the second is the transport policy's connection ceiling. The spellings
-/// `max_sessions` and `max_paths` stay aliases of `sessions` and `paths`.
-const LIMIT_FIELDS: [&str; 15] = [
+/// the TCP carrier cap, the second is the transport policy's connection ceiling.
+const LIMIT_FIELDS: [&str; 12] = [
     "neighbors",
     "handshakes",
     "sessions",
@@ -330,9 +311,6 @@ const LIMIT_FIELDS: [&str; 15] = [
     "ip_entries",
     "prefix_entries",
     "max_connections",
-    "max_sessions",
-    "max_paths",
-    "max_memory_bytes",
 ];
 
 pub(super) fn limits_config(value: Option<&Value>, base: &crate::Limits) -> Result<crate::Limits> {
@@ -356,21 +334,20 @@ pub(super) fn limits_config(value: Option<&Value>, base: &crate::Limits) -> Resu
                 limits.max_connections = count.try_into().map_err(|_| item.invalid())?
             }
             "handshakes" => limits.handshakes = count,
-            "sessions" | "max_sessions" => limits.sessions = count,
+            "sessions" => limits.sessions = count,
             "pending" => limits.pending = count,
             "responses" => limits.responses = count,
             "inbox" => limits.inbox = count,
-            "paths" | "max_paths" => limits.paths = count,
+            "paths" => limits.paths = count,
             "labels" => limits.labels = count,
             "rebind_candidates" => limits.rebind_candidates = count,
             "ip_entries" => limits.ip_entries = count,
             "prefix_entries" => limits.prefix_entries = count,
-            "max_memory_bytes" => limits.memory_bytes = count,
             _ => return Err(item.invalid()),
         }
     }
     // The same validator the runtime applies decides whether the declaration is admissible.
-    limits.validate(0, 0)?;
+    limits.validate(0)?;
     Ok(limits)
 }
 
@@ -472,33 +449,38 @@ pub(super) fn statistics_config(value: Option<&Value>) -> Result<(&'static str, 
 fn management_config(
     value: Option<Field<'_>>,
     initialize: bool,
-) -> Result<(Option<crate::management::Config>, Option<PathBuf>)> {
-    let Some(value) = value else {
-        return Ok((None, None));
-    };
-    value.keys(&["state_file", "root", "epoch", "realm", "signer_file"])?;
+) -> Result<(crate::management::Config, Option<PathBuf>)> {
+    let value = value.ok_or(Error::Invalid("MANAGEMENT_REQUIRED"))?;
+    value.keys(&[
+        "state_file",
+        "root",
+        "epoch",
+        "realm",
+        "signer_file",
+        "initialize",
+    ])?;
     let config = crate::management::Config {
         state_file: value.child("state_file").absolute_path()?,
         governance_public: value.child("root").decode()?,
         epoch: value.child("epoch").number()?,
         realm: value.child("realm").decode()?,
-        initialize,
+        initialize: value
+            .optional("initialize")
+            .map(|field| field.flag())
+            .transpose()?
+            .unwrap_or(initialize),
     };
     let signer = value
         .optional("signer_file")
         .map(|field| field.absolute_path())
         .transpose()?;
-    Ok((Some(config), signer))
+    Ok((config, signer))
 }
 
 fn auto_claim_config(
     value: Option<Field<'_>>,
-    managed: bool,
 ) -> Result<Option<crate::management::AutoClaimPolicy>> {
     let Some(value) = value else { return Ok(None) };
-    if !managed {
-        return Err(value.error("AUTO_CLAIM_REQUIRES_MANAGEMENT"));
-    }
     value.keys(&["enabled", "prefer_v4", "prefer_v6", "strict_preferred"])?;
     let mut policy = crate::management::AutoClaimPolicy::default();
     if let Some(field) = value.optional("enabled") {
@@ -545,11 +527,17 @@ enum BindDeclaration<'a> {
     Interface(&'a str, u16),
 }
 
-fn bind_declaration(text: &str) -> Option<BindDeclaration<'_>> {
+fn bind_declaration(text: &str, listen_port: u16) -> Option<BindDeclaration<'_>> {
     if let Ok(address) = text.parse() {
         return Some(BindDeclaration::Address(address));
     }
-    let (name, port) = text.rsplit_once(':')?;
+    if text.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let (name, port) = match text.rsplit_once(':') {
+        Some((name, port)) => (name, port.parse::<u16>().ok().filter(|port| *port != 0)?),
+        None => (text, listen_port),
+    };
     if name.is_empty()
         || name.len() > 15
         || !name
@@ -558,139 +546,250 @@ fn bind_declaration(text: &str) -> Option<BindDeclaration<'_>> {
     {
         return None;
     }
-    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
     Some(BindDeclaration::Interface(name, port))
 }
 
-// Scope-global addresses include private IPv4 and IPv6 ULA, but not link-local.
-fn global_unicast(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_unspecified()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && ip.octets()[0] != 0
-                && ip.octets()[0] < 224
-        }
-        IpAddr::V6(ip) => {
-            (ip.segments()[0] & 0xe000) == 0x2000 || (ip.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
+fn listen_port(cfg: &Field<'_>) -> Result<u16> {
+    cfg.optional("listen_port")
+        .map(|field| {
+            field
+                .value
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .ok_or_else(|| field.error("BAD_LISTEN_PORT"))
+        })
+        .transpose()
+        .map(|port| port.unwrap_or(bind::DEFAULT_LISTEN_PORT))
 }
 
-fn interface_addresses() -> Result<Vec<(String, Vec<IpAddr>)>> {
-    let mut head = std::ptr::null_mut();
-    // SAFETY: getifaddrs initializes head on success; the returned list is released below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    struct Addresses(*mut libc::ifaddrs);
-    impl Drop for Addresses {
-        fn drop(&mut self) {
-            // SAFETY: this is the original successful getifaddrs result, freed once.
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-    let list = Addresses(head);
-    let mut result: Vec<(String, Vec<IpAddr>)> = Vec::new();
-    let mut cursor = list.0;
-    while !cursor.is_null() {
-        // SAFETY: cursor follows the live getifaddrs linked list until null.
-        let entry = unsafe { &*cursor };
-        if !entry.ifa_addr.is_null() && !entry.ifa_name.is_null() {
-            // SAFETY: ifa_name is a NUL-terminated interface name owned by the list.
-            let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
-                .to_str()
-                .ok();
-            // SAFETY: ifa_addr points to a sockaddr with the indicated address family.
-            let ip = unsafe {
-                match (*entry.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => Some(IpAddr::V4(Ipv4Addr::from(
-                        (*entry.ifa_addr.cast::<libc::sockaddr_in>())
-                            .sin_addr
-                            .s_addr
-                            .to_ne_bytes(),
-                    ))),
-                    libc::AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(
-                        (*entry.ifa_addr.cast::<libc::sockaddr_in6>())
-                            .sin6_addr
-                            .s6_addr,
-                    ))),
-                    _ => None,
-                }
-            };
-            if let (Some(name), Some(ip)) = (name, ip) {
-                if let Some((_, addresses)) =
-                    result.iter_mut().find(|(existing, _)| existing == name)
-                {
-                    addresses.push(ip);
-                } else {
-                    result.push((name.to_owned(), vec![ip]));
-                }
-            }
-        }
-        cursor = entry.ifa_next;
-    }
-    Ok(result)
+fn family_preference(cfg: &Field<'_>) -> Result<bind::FamilyPreference> {
+    cfg.optional("family_preference")
+        .map(|field| {
+            field
+                .value
+                .as_str()
+                .and_then(bind::FamilyPreference::parse)
+                .ok_or_else(|| field.error("BAD_FAMILY_PREFERENCE"))
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
-fn expand_interface(name: &str, port: u16, table: &[(String, Vec<IpAddr>)]) -> Vec<SocketAddr> {
-    let mut addresses: Vec<_> = table
+fn interface_policies(
+    cfg: &Field<'_>,
+    expanded: &[Option<String>],
+) -> Result<BTreeMap<String, bind::FamilyPreference>> {
+    let Some(field) = cfg.optional("interfaces") else {
+        return Ok(BTreeMap::new());
+    };
+    let values = field
+        .value
+        .as_object()
+        .filter(|values| values.len() <= bind::MAX_BIND_INTERFACES)
+        .ok_or_else(|| field.error("BAD_INTERFACE_POLICY"))?;
+    values
         .iter()
-        .filter(|(interface, _)| interface == name)
-        .flat_map(|(_, addresses)| addresses.iter().copied())
-        .filter(|ip| global_unicast(*ip))
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect();
-    addresses.sort_unstable();
-    addresses.dedup();
-    addresses
+        .map(|(name, value)| {
+            let path = key_path(&field.path, name);
+            let preference = value
+                .as_str()
+                .and_then(bind::FamilyPreference::parse)
+                .ok_or_else(|| diagnostic("BAD_INTERFACE_POLICY", &path))?;
+            if !expanded
+                .iter()
+                .any(|interface| interface.as_deref() == Some(name))
+            {
+                return Err(diagnostic("UNUSED_INTERFACE_POLICY", &path));
+            }
+            Ok((name.clone(), preference))
+        })
+        .collect()
 }
 
-fn expand_binds<'a, 'b>(
-    fields: &'a [Field<'b>],
-    mut lookup: impl FnMut() -> Result<Vec<(String, Vec<IpAddr>)>>,
-) -> Result<(Vec<SocketAddr>, Vec<&'a Field<'b>>)> {
-    let mut binds = Vec::with_capacity(fields.len());
-    let mut origins = Vec::with_capacity(fields.len());
-    let mut literals = Vec::with_capacity(fields.len());
-    let mut interfaces = None;
-    for field in fields {
-        match bind_declaration(field.text()?).ok_or_else(|| field.invalid())? {
+pub(super) fn path_policy_options(
+    value: &Value,
+    local: bee_core::NodeId,
+) -> Result<(Option<CompiledPathPolicy>, PolicyAuthority)> {
+    path_policy_config(
+        Field {
+            value,
+            path: "$".into(),
+        }
+        .optional("path_policy"),
+        local,
+    )
+}
+
+fn path_policy_config(
+    value: Option<Field<'_>>,
+    local: bee_core::NodeId,
+) -> Result<(Option<CompiledPathPolicy>, PolicyAuthority)> {
+    let Some(field) = value else {
+        return Ok((None, PolicyAuthority::Advisory));
+    };
+    field.keys(&["governance", "rules"])?;
+    let governance = match field.optional("governance") {
+        None => PolicyAuthority::Advisory,
+        Some(value) => match value.value.as_str() {
+            Some("off") => PolicyAuthority::Off,
+            Some("advisory") => PolicyAuthority::Advisory,
+            Some("guarded") => PolicyAuthority::Guarded,
+            _ => return Err(value.error("BAD_PATH_GOVERNANCE")),
+        },
+    };
+    let mut policy = PathPolicy::default();
+    let mut count = 0;
+    if let Some(rules) = field.optional("rules") {
+        for rule in rules.array(0..=usize::MAX)? {
+            rule.keys(&["peers", "route", "family"])?;
+            let route = match rule.child("route").value.as_str() {
+                Some("prefer_direct") => RoutePolicy::PreferDirect,
+                Some("prefer_relay") => RoutePolicy::PreferRelay,
+                Some("direct_only") => RoutePolicy::DirectOnly,
+                Some("relay_only") => RoutePolicy::RelayOnly,
+                _ => return Err(rule.child("route").error("BAD_PATH_ROUTE")),
+            };
+            let family = match rule.child("family").value.as_str() {
+                Some("any") => PathFamily::Any,
+                Some("ipv4_only") => PathFamily::Ipv4Only,
+                Some("ipv6_only") => PathFamily::Ipv6Only,
+                _ => return Err(rule.child("family").error("BAD_PATH_FAMILY")),
+            };
+            let peers_field = rule.child("peers");
+            let values = peers_field
+                .array(1..=usize::MAX)
+                .map_err(|_| peers_field.error("BAD_PATH_PEERS"))?;
+            count += values.len();
+            if count > bee_core::path_policy::MAX_PATH_PEERS {
+                return Err(peers_field.error("TOO_MANY_PATH_PEERS"));
+            }
+            let peers = values
+                .into_iter()
+                .map(|peer| {
+                    let id = peer
+                        .decode::<32>()
+                        .map_err(|_| peer.error("BAD_PATH_PEER"))?;
+                    if id == local {
+                        return Err(peer.error("SELF_POLICY_PEER"));
+                    }
+                    Ok(id)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            policy.rules.push(PathRule {
+                peers,
+                route,
+                family,
+            });
+        }
+    }
+    let compiled = policy.compile().map_err(|error| match error {
+        Error::Invalid(code) => field.error(code),
+        other => other,
+    })?;
+    Ok((Some(compiled), governance))
+}
+
+#[derive(Debug)]
+struct ExpandedBinds {
+    addresses: Vec<SocketAddr>,
+    interfaces: Vec<Option<String>>,
+    origins: Vec<String>,
+    automatic: bool,
+}
+
+fn expand_binds(
+    cfg: &Field<'_>,
+    listen_port: u16,
+    mut lookup: impl FnMut() -> Result<bind::Interfaces>,
+) -> Result<ExpandedBinds> {
+    let mut result = ExpandedBinds {
+        addresses: Vec::new(),
+        interfaces: Vec::new(),
+        origins: Vec::new(),
+        automatic: cfg.optional("bind").is_none(),
+    };
+    let mut push = |address, interface, path: &str| {
+        if let Some(index) = result
+            .addresses
+            .iter()
+            .position(|existing| *existing == address)
+        {
+            if result.interfaces[index].is_none() {
+                result.interfaces[index] = interface;
+            }
+        } else {
+            result.addresses.push(address);
+            result.interfaces.push(interface);
+            result.origins.push(path.to_owned());
+        }
+    };
+    let Some(field) = cfg.optional("bind") else {
+        for (name, address) in bind::select(&lookup()?, None, listen_port, None)? {
+            push(address, Some(name), "$.bind");
+        }
+        return Ok(result);
+    };
+    let fields = field.array(1..=bind::MAX_BIND_INTERFACES)?;
+    let mut literals = Vec::new();
+    let mut table = None;
+    for field in &fields {
+        match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
             BindDeclaration::Address(address) => {
                 if literals.contains(&address) {
                     return Err(field.error("BAD_BIND_ADDRESSES"));
                 }
                 literals.push(address);
-                if !binds.contains(&address) {
-                    binds.push(address);
-                    origins.push(field);
-                }
+                push(address, None, &field.path);
             }
             BindDeclaration::Interface(name, port) => {
-                if interfaces.is_none() {
-                    interfaces = Some(lookup()?);
+                if table.is_none() {
+                    table = Some(lookup()?);
                 }
-                let expanded =
-                    expand_interface(name, port, interfaces.as_deref().unwrap_or_default());
-                if expanded.is_empty() {
-                    return Err(field.error("BIND_INTERFACE_EMPTY"));
-                }
-                for address in expanded {
-                    if !binds.contains(&address) {
-                        binds.push(address);
-                        origins.push(field);
-                    }
+                for (name, address) in bind::select(
+                    table.as_ref().expect("loaded above"),
+                    Some(name),
+                    port,
+                    None,
+                )
+                .map_err(|error| match error {
+                    Error::Invalid(code) => field.error(code),
+                    other => other,
+                })? {
+                    push(address, Some(name), &field.path);
                 }
             }
         }
-        if binds.len() > MAX_BIND_ADDRESSES {
-            return Err(field.error("TOO_MANY_BIND_ADDRESSES"));
+    }
+    if result.addresses.len() > MAX_BIND_ADDRESSES {
+        return Err(field.error("TOO_MANY_BIND_ADDRESSES"));
+    }
+    Ok(result)
+}
+
+fn permit_binds(
+    expanded: &mut ExpandedBinds,
+    mut check: impl FnMut(SocketAddr) -> Result<()>,
+) -> Result<()> {
+    let mut index = 0;
+    while index < expanded.addresses.len() {
+        let address = expanded.addresses[index];
+        if check(address).is_err() {
+            if !expanded.automatic {
+                return Err(diagnostic("BIND_NOT_PERMITTED", &expanded.origins[index]));
+            }
+            eprintln!("BIND_NOT_PERMITTED: automatic bind excluded {address}");
+            expanded.addresses.remove(index);
+            expanded.interfaces.remove(index);
+            expanded.origins.remove(index);
+        } else {
+            index += 1;
         }
     }
-    Ok((binds, origins))
+    if expanded.addresses.is_empty() {
+        return Err(Error::Invalid("BIND_AUTO_EMPTY"));
+    }
+    Ok(())
 }
 
 /// Same declaration syntax as network packet ACLs, but scoped to this process's config.
@@ -698,15 +797,10 @@ pub(super) type LocalPacketAclSpec = PacketAclSpec;
 
 /// The member-only DNS listener inside the owned business namespace.
 ///
-/// Only a managed member daemon owns a namespace to answer from: the host entry rejects the
-/// field before this point, a one-shot member is refused here, and an unmanaged member has no
-/// view to publish from. The port must be fixed and the address must be loopback inside that
-/// owned namespace.
-fn dns_config(
-    value: Option<Field<'_>>,
-    daemon: bool,
-    management: bool,
-) -> Result<Option<SocketAddr>> {
+/// Only a member daemon owns a namespace to answer from: the host entry rejects the
+/// field before this point, and a one-shot member is refused here. The port must be
+/// fixed and the address must be loopback inside that owned namespace.
+fn dns_config(value: Option<Field<'_>>, daemon: bool) -> Result<Option<SocketAddr>> {
     let Some(field) = value else {
         return Ok(None);
     };
@@ -718,9 +812,6 @@ fn dns_config(
     let address = listen.parse::<SocketAddr>()?;
     if address.port() == 0 || !address.ip().is_loopback() {
         return Err(listen.error("BAD_DNS_LISTEN"));
-    }
-    if !management {
-        return Err(Error::Invalid("DNS_REQUIRES_MANAGEMENT"));
     }
     Ok(Some(address))
 }
@@ -806,18 +897,12 @@ pub(super) fn hot_options(
             .enrollment
             .as_ref()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
-        let loopback = matches!(
-            cfg.optional("scope")
-                .and_then(|scope| legacy_scope_label(scope.text().ok()?).ok().flatten()),
-            Some(ScopeHint::Loopback)
-        );
         Some(bootstraps(
             &cfg,
             node.trust.network,
             node.id(),
             &enrollment.roots,
             &binds,
-            loopback,
             wall,
         )?)
     } else {
@@ -832,7 +917,6 @@ fn bootstraps(
     local: bee_core::NodeId,
     roots: &[[u8; 32]],
     binds: &[SocketAddr],
-    loopback_only: bool,
     wall: u64,
 ) -> Result<Bootstraps> {
     let mut bootstraps = Vec::new();
@@ -854,7 +938,7 @@ fn bootstraps(
             if binds.contains(&address) {
                 return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
             }
-            if (loopback_only && !address.ip().is_loopback()) || !lab_endpoints.insert(address) {
+            if !lab_endpoints.insert(address) {
                 return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
             }
             endpoints.push(address);
@@ -882,6 +966,12 @@ pub(super) struct Config {
     pub alias: String,
     pub auto_claim: Option<crate::management::AutoClaimPolicy>,
     pub binds: Vec<SocketAddr>,
+    pub family_preference: bind::FamilyPreference,
+    pub interfaces: BTreeMap<String, bind::FamilyPreference>,
+    /// Device provenance aligned with `binds`; IP literals have no device declaration.
+    pub bind_interfaces: Vec<Option<String>>,
+    pub path_policy: Option<CompiledPathPolicy>,
+    pub governance: PolicyAuthority,
     pub limits: crate::Limits,
     pub access: std::sync::Arc<dyn TransportPolicy>,
     /// Proof that `access` came from this crate's own permit loader, so the member entry may
@@ -910,7 +1000,7 @@ pub(super) struct Config {
     pub path_mode: ScheduleMode,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
-    pub management: Option<crate::management::Config>,
+    pub management: crate::management::Config,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
     pub business: Option<(u32, u64)>,
@@ -945,7 +1035,10 @@ impl Config {
             "alias",
             "auto_claim",
             "bind",
-            "scope",
+            "listen_port",
+            "family_preference",
+            "interfaces",
+            "path_policy",
             "limits",
             "bootstraps",
             "business_pid",
@@ -969,7 +1062,6 @@ impl Config {
             "path_mode",
             "aggregate",
             "management",
-            "legacy_management_mode",
             "statistics",
         ])?;
         if host
@@ -1117,17 +1209,10 @@ impl Config {
                 Ok((signer, initialize))
             })
             .transpose()?;
-        let bind_fields = cfg.child("bind").array(1..=4)?;
-        let (binds, bind_origins) = expand_binds(&bind_fields, interface_addresses)?;
-        // The legacy `scope` label never selects a transport or changes authentication.
-        // `loopback` restricts bootstrap endpoints and binds made without a native permit.
-        let loopback_only = match cfg.optional("scope") {
-            None => false,
-            Some(field) => matches!(
-                legacy_scope_label(field.text()?)?,
-                Some(ScopeHint::Loopback)
-            ),
-        };
+        let listen_port = listen_port(&cfg)?;
+        let family_preference = family_preference(&cfg)?;
+        let mut expanded = expand_binds(&cfg, listen_port, bind::discover)?;
+        let (path_policy, governance) = path_policy_options(&value, identity.id())?;
         let limits = limits_config(value.get("limits"), &crate::Limits::default())?;
         let initialize = cfg.child("initialize").flag()?;
         let directory = cfg.child("state_dir").absolute_path()?;
@@ -1139,47 +1224,14 @@ impl Config {
             local_operator: admin_local_operator,
         });
         let local = identity.id();
-        let mut legacy_mode = match cfg.optional("legacy_management_mode") {
-            None => None,
-            Some(field) => match field.text()? {
-                "managed" => Some(enrollment::LegacyMemberMode::Managed),
-                "unmanaged" => Some(enrollment::LegacyMemberMode::Unmanaged),
-                _ => return Err(field.invalid()),
-            },
-        };
-        let (requested, signer_file) = management_config(cfg.optional("management"), initialize)?;
-        let auto_claim = auto_claim_config(cfg.optional("auto_claim"), requested.is_some())?;
+        let (management, signer_file) = management_config(cfg.optional("management"), initialize)?;
+        let auto_claim = auto_claim_config(cfg.optional("auto_claim"))?;
         let alias = alias_config(cfg.optional("alias"))?;
-        if requested.is_some() && legacy_mode == Some(enrollment::LegacyMemberMode::Unmanaged) {
-            return Err(Error::Invalid("MEMBER_MODE_CONFLICT"));
-        }
         let sequence_file = directory.join("member.sequence");
-        let stored = crate::management::mode::load(
-            &directory.join("member.sequence.management-mode"),
-            network,
-            local,
-        )?;
-        if let Some(requested) = &requested {
-            crate::management::mode::check_config(requested, stored.as_ref())?;
-            if let Some(stored) = &stored
-                && std::fs::canonicalize(&requested.state_file)? != stored.state_file
-            {
-                return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
-            }
-        }
         // 原生授权与本机票据仍优先于创建状态；绑定入口会再次检查这些约束。
         let permit = permit_path
             .map(|path| crate::permit::load(path, network, local))
             .transpose()?;
-        if requested.is_some() && legacy_mode.is_none() {
-            match crate::journal::Journal::open_existing(&sequence_file, network, local) {
-                Ok(journal) if journal.management_mode().is_none() => {
-                    legacy_mode = Some(enrollment::LegacyMemberMode::Managed);
-                }
-                Ok(_) | Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) => {}
-                Err(error) => return Err(error),
-            }
-        }
         if let Some(permit) = &permit {
             permit.check()?;
             if permit.network_id() != network || permit.local_node_id() != local {
@@ -1190,24 +1242,23 @@ impl Config {
             return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
         }
         ticket.verify(network, &roots, initial)?;
-        for (field, address) in bind_origins.iter().zip(&binds) {
-            match &permit {
-                Some(permit) => {
-                    permit
-                        .core()
-                        .check_bind(bee_core::native::Protocol::Udp, *address)?;
-                }
-                None => {
-                    // Port 0 lets the OS choose; only the address shape is a precondition.
-                    if !bee_core::transport::is_unicast_ip(address.ip()) {
-                        return Err(field.error("BAD_BIND_ADDRESSES"));
-                    }
-                    if loopback_only && !address.ip().is_loopback() {
-                        return Err(field.error("BAD_BIND_ADDRESSES"));
-                    }
+        if let Some(permit) = &permit {
+            permit_binds(&mut expanded, |address| {
+                permit
+                    .core()
+                    .check_bind(bee_core::native::Protocol::Udp, address)
+                    .map(|_| ())
+            })?;
+        } else {
+            for (path, address) in expanded.origins.iter().zip(&expanded.addresses) {
+                if !bee_core::transport::is_unicast_ip(address.ip()) {
+                    return Err(diagnostic("BAD_BIND_ADDRESSES", path));
                 }
             }
         }
+        let interfaces = interface_policies(&cfg, &expanded.interfaces)?;
+        let binds = expanded.addresses;
+        let bind_interfaces = expanded.interfaces;
         preflight_stun(&cfg.child("connectivity"), &binds)?;
         // 实际打开 DHT 密钥会创建锁，只能由后端启动负责。这里仅校验路径格式。
         #[cfg(feature = "connectivity-dht")]
@@ -1215,7 +1266,7 @@ impl Config {
             dht_seeds_path(&dht)?;
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
-        let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, loopback_only, initial)?;
+        let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, initial)?;
         let business = if host {
             None
         } else {
@@ -1263,8 +1314,7 @@ impl Config {
                 None,
             ),
         };
-        let management = requested.or(stored);
-        let dns = dns_config(cfg.optional("dns"), daemon, management.is_some())?;
+        let dns = dns_config(cfg.optional("dns"), daemon)?;
         Ok(Self {
             alias,
             auto_claim,
@@ -1273,9 +1323,14 @@ impl Config {
                 ticket,
                 authorities: roots,
                 sequence_file,
-                legacy_mode,
+                management: management.clone(),
             },
             binds,
+            family_preference,
+            interfaces,
+            bind_interfaces,
+            path_policy,
+            governance,
             limits,
             access,
             adoption,
@@ -1314,113 +1369,339 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interfaces_expand_stably_and_reject_empty_or_missing() {
-        let table = vec![
-            ("v4".to_owned(), vec!["10.0.0.2".parse().unwrap()]),
-            (
-                "dual".to_owned(),
-                vec![
-                    "fd20:1::5".parse().unwrap(),
-                    "10.0.0.3".parse().unwrap(),
-                    "10.0.0.1".parse().unwrap(),
-                    "10.0.0.3".parse().unwrap(),
-                    "fe80::1".parse().unwrap(),
-                    "127.0.0.1".parse().unwrap(),
-                ],
-            ),
-            ("empty".to_owned(), vec!["::1".parse().unwrap()]),
-        ];
-        let expand = |values: Value| {
-            let root = Field {
-                value: &values,
-                path: "$.bind".into(),
-            };
-            let fields = root.array(1..=4)?;
-            expand_binds(&fields, || Ok(table.clone())).map(|(addresses, _)| addresses)
-        };
-        assert_eq!(
-            expand(serde_json::json!(["v4:42"])).unwrap(),
-            vec!["10.0.0.2:42".parse::<SocketAddr>().unwrap()]
+    fn peer_policy_parsing_compiles_exact_constraints() {
+        let parse =
+            |value: &Value| path_policy_options(&serde_json::json!({"path_policy":value}), [0; 32]);
+        assert!(
+            path_policy_options(&serde_json::json!({}), [0; 32])
+                .unwrap()
+                .0
+                .is_none()
         );
-        assert_eq!(
-            expand(serde_json::json!(["dual:42"])).unwrap(),
-            vec![
-                "10.0.0.1:42".parse::<SocketAddr>().unwrap(),
-                "10.0.0.3:42".parse::<SocketAddr>().unwrap(),
-                "[fd20:1::5]:42".parse::<SocketAddr>().unwrap()
-            ]
-        );
-        for name in ["empty:42", "missing:42"] {
-            assert!(
-                expand(serde_json::json!([name]))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("BIND_INTERFACE_EMPTY: $.bind[0]")
+        for (route, expected) in [
+            ("prefer_direct", RoutePolicy::PreferDirect),
+            ("prefer_relay", RoutePolicy::PreferRelay),
+            ("direct_only", RoutePolicy::DirectOnly),
+            ("relay_only", RoutePolicy::RelayOnly),
+        ] {
+            for (family, constraint) in [
+                ("any", PathFamily::Any),
+                ("ipv4_only", PathFamily::Ipv4Only),
+                ("ipv6_only", PathFamily::Ipv6Only),
+            ] {
+                let value = serde_json::json!({"rules":[{"peers":["01".repeat(32)],"route":route,"family":family}]});
+                let (policy, governance) = parse(&value).unwrap();
+                assert_eq!(governance, PolicyAuthority::Advisory);
+                let (_, actual_route, actual_family) =
+                    policy.as_ref().unwrap().rule_for(&[1; 32]).unwrap();
+                assert_eq!((actual_route, actual_family), (expected, constraint));
+            }
+        }
+        for (label, expected) in [
+            ("off", PolicyAuthority::Off),
+            ("advisory", PolicyAuthority::Advisory),
+            ("guarded", PolicyAuthority::Guarded),
+        ] {
+            assert_eq!(
+                parse(&serde_json::json!({"governance":label})).unwrap().1,
+                expected
             );
         }
-        assert_eq!(
-            expand(serde_json::json!(["10.0.0.1:42", "dual:42"]))
-                .unwrap()
-                .len(),
-            3
-        );
-        assert_eq!(
-            expand(serde_json::json!(["dual:42", "10.0.0.1:42"]))
-                .unwrap()
-                .len(),
-            3
-        );
+        let rule =
+            serde_json::json!({"peers":["01".repeat(32)], "route":"prefer_direct", "family":"any"});
+        for (value, code) in [
+            (
+                serde_json::json!({"governance":"auto"}),
+                "BAD_PATH_GOVERNANCE",
+            ),
+            (
+                serde_json::json!({"rules":[rule.clone(),rule.clone()]}),
+                "DUPLICATE_POLICY_PEER",
+            ),
+            (
+                serde_json::json!({"unknown":true}),
+                "UNKNOWN_MEMBER_CONFIG_FIELD",
+            ),
+        ] {
+            assert!(parse(&value).unwrap_err().to_string().contains(code));
+        }
+        for (key, bad, code) in [
+            ("route", serde_json::json!("auto"), "BAD_PATH_ROUTE"),
+            (
+                "family",
+                serde_json::json!("prefer_ipv4"),
+                "BAD_PATH_FAMILY",
+            ),
+            ("peers", serde_json::json!([]), "BAD_PATH_PEERS"),
+            (
+                "peers",
+                serde_json::json!(["00".repeat(32)]),
+                "SELF_POLICY_PEER",
+            ),
+            ("peers", serde_json::json!(["x"]), "BAD_PATH_PEER"),
+        ] {
+            let mut invalid = rule.clone();
+            invalid[key] = bad;
+            assert!(
+                parse(&serde_json::json!({"rules":[invalid]}))
+                    .unwrap_err()
+                    .to_string()
+                    .contains(code)
+            );
+        }
+        let peers: Vec<String> = (1u8..=129).map(|n| format!("{n:02x}").repeat(32)).collect();
+        let mut oversized = rule;
+        oversized["peers"] = serde_json::json!(peers);
         assert!(
-            expand(serde_json::json!(["10.0.0.1:42", "10.0.0.1:42"]))
+            parse(&serde_json::json!({"rules":[oversized]}))
                 .unwrap_err()
                 .to_string()
-                .contains("BAD_BIND_ADDRESSES")
+                .contains("TOO_MANY_PATH_PEERS")
         );
-        assert!(expand(serde_json::json!(["dual:0"])).is_err());
-        for invalid in [":42", "a:0", "a/b:42", "abcdefghijklmnop:42", "eth0:65536"] {
-            assert!(expand(serde_json::json!([invalid])).is_err(), "{invalid}");
-        }
-        let many: Vec<IpAddr> = (1..=9)
-            .map(|n| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)))
-            .collect();
-        let values = serde_json::json!(["multi:42"]);
-        let fields = Field {
-            value: &values,
-            path: "$.bind".into(),
-        }
-        .array(1..=4)
-        .unwrap();
-        let error = expand_binds(&fields, || Ok(vec![("multi".to_owned(), many.clone())]))
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("TOO_MANY_BIND_ADDRESSES"));
+    }
+
+    fn table() -> bind::Interfaces {
+        [
+            ("v4", &["10.0.0.2"][..]),
+            (
+                "dual",
+                &["fd20:1::5", "10.0.0.3", "10.0.0.1", "10.0.0.3", "fe80::1"][..],
+            ),
+            ("empty", &["::1"][..]),
+        ]
+        .into_iter()
+        .map(|(name, ips)| {
+            (
+                name.to_owned(),
+                bind::Interface {
+                    flags: libc::IFF_UP as u32,
+                    hardware_type: libc::ARPHRD_ETHER,
+                    kind: None,
+                    addresses: ips
+                        .iter()
+                        .map(|ip| bind::Address {
+                            ip: ip.parse().unwrap(),
+                            flags: 0,
+                        })
+                        .collect(),
+                },
+            )
+        })
+        .collect()
+    }
+
+    fn expand(value: &Value) -> Result<ExpandedBinds> {
+        let cfg = Field {
+            value,
+            path: "$".into(),
+        };
+        expand_binds(&cfg, listen_port(&cfg)?, || Ok(table()))
     }
 
     #[test]
-    fn auto_claim_is_managed_and_field_validated() {
-        let parse = |value: &Value, managed| {
-            auto_claim_config(
-                Some(Field {
-                    value,
-                    path: "$.auto_claim".into(),
-                }),
-                managed,
-            )
+    fn interfaces_expand_stably_and_reject_empty_or_missing() {
+        assert_eq!(
+            expand(&serde_json::json!({"bind":["v4"]}))
+                .unwrap()
+                .addresses,
+            vec!["10.0.0.2:51830".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            expand(&serde_json::json!({"listen_port":42,"bind":["v4"]}))
+                .unwrap()
+                .addresses,
+            vec!["10.0.0.2:42".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            expand(&serde_json::json!({"bind":["dual:42"]}))
+                .unwrap()
+                .addresses,
+            vec![
+                "10.0.0.1:42".parse::<SocketAddr>().unwrap(),
+                "10.0.0.3:42".parse().unwrap(),
+                "[fd20:1::5]:42".parse().unwrap()
+            ]
+        );
+        for (name, code) in [
+            ("empty", "BIND_INTERFACE_EMPTY"),
+            ("missing", "BIND_INTERFACE_NOT_FOUND"),
+        ] {
+            assert!(
+                expand(&serde_json::json!({"bind":[name]}))
+                    .unwrap_err()
+                    .to_string()
+                    .contains(code)
+            );
+        }
+        for entries in [
+            serde_json::json!(["10.0.0.1:42", "dual:42"]),
+            serde_json::json!(["dual:42", "10.0.0.1:42"]),
+        ] {
+            let expanded = expand(&serde_json::json!({"bind":entries})).unwrap();
+            assert_eq!(expanded.addresses.len(), 3);
+            assert!(
+                expanded
+                    .interfaces
+                    .iter()
+                    .all(|name| name.as_deref() == Some("dual"))
+            );
+        }
+        for entries in [
+            serde_json::json!([]),
+            serde_json::json!(["v4", "v4", "v4", "v4", "v4"]),
+            serde_json::json!(["10.0.0.1:42", "10.0.0.1:42"]),
+        ] {
+            assert!(expand(&serde_json::json!({"bind":entries})).is_err());
+        }
+        for invalid in [
+            ":42",
+            "a:0",
+            "a/b:42",
+            "abcdefghijklmnop:42",
+            "eth0:65536",
+            "10.0.0.1",
+            "fd00::1",
+        ] {
+            assert!(
+                expand(&serde_json::json!({"bind":[invalid]})).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_bind_and_permit_filter_keep_device_provenance() {
+        let mut expanded = expand(&serde_json::json!({})).unwrap();
+        permit_binds(&mut expanded, |address| {
+            if address.is_ipv4() {
+                Ok(())
+            } else {
+                Err(Error::Invalid("NATIVE_BIND"))
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            expanded.addresses,
+            vec![
+                "10.0.0.1:51830".parse::<SocketAddr>().unwrap(),
+                "10.0.0.3:51830".parse().unwrap(),
+                "10.0.0.2:51830".parse().unwrap()
+            ]
+        );
+        assert_eq!(
+            expanded.interfaces,
+            vec![Some("dual".into()), Some("dual".into()), Some("v4".into())]
+        );
+        assert!(matches!(
+            permit_binds(&mut expanded, |_| Err(Error::Invalid("NATIVE_BIND"))),
+            Err(Error::Invalid("BIND_AUTO_EMPTY"))
+        ));
+        let mut explicit = expand(&serde_json::json!({"bind":["v4"]})).unwrap();
+        assert!(
+            permit_binds(&mut explicit, |_| Err(Error::Invalid("NATIVE_BIND")))
+                .unwrap_err()
+                .to_string()
+                .contains("BIND_NOT_PERMITTED: $.bind[0]")
+        );
+    }
+
+    #[test]
+    fn listening_and_interface_preferences_are_strict() {
+        for port in [
+            serde_json::json!(0),
+            serde_json::json!(65536),
+            serde_json::json!(-1),
+            serde_json::json!("42"),
+            serde_json::json!(1.5),
+        ] {
+            assert!(
+                expand(&serde_json::json!({"listen_port":port}))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("BAD_LISTEN_PORT")
+            );
+        }
+        for (text, expected) in [
+            ("auto", bind::FamilyPreference::Auto),
+            ("prefer_ipv4", bind::FamilyPreference::PreferIpv4),
+            ("prefer_ipv6", bind::FamilyPreference::PreferIpv6),
+        ] {
+            let value = serde_json::json!({"family_preference":text, "interfaces":{"dual":text}});
+            let cfg = Field {
+                value: &value,
+                path: "$".into(),
+            };
+            assert_eq!(family_preference(&cfg).unwrap(), expected);
+            assert_eq!(
+                interface_policies(&cfg, &[Some("dual".into())]).unwrap()["dual"],
+                expected
+            );
+        }
+        for bad in [
+            serde_json::json!("ipv4"),
+            serde_json::json!(42),
+            serde_json::json!(null),
+        ] {
+            let value = serde_json::json!({"family_preference":bad, "interfaces":{"dual":bad}});
+            let cfg = Field {
+                value: &value,
+                path: "$".into(),
+            };
+            assert!(
+                family_preference(&cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("BAD_FAMILY_PREFERENCE")
+            );
+            assert!(
+                interface_policies(&cfg, &[Some("dual".into())])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("BAD_INTERFACE_POLICY")
+            );
+        }
+        for (value, code) in [
+            (
+                serde_json::json!({"interfaces":{"missing":"auto"}}),
+                "UNUSED_INTERFACE_POLICY",
+            ),
+            (
+                serde_json::json!({"interfaces":{"a":"auto","b":"auto","c":"auto","d":"auto","e":"auto"}}),
+                "BAD_INTERFACE_POLICY",
+            ),
+            (serde_json::json!({"interfaces":[]}), "BAD_INTERFACE_POLICY"),
+        ] {
+            assert!(
+                interface_policies(
+                    &Field {
+                        value: &value,
+                        path: "$".into()
+                    },
+                    &[None]
+                )
+                .unwrap_err()
+                .to_string()
+                .contains(code)
+            );
+        }
+    }
+
+    #[test]
+    fn auto_claim_is_field_validated() {
+        let parse = |value: &Value| {
+            auto_claim_config(Some(Field {
+                value,
+                path: "$.auto_claim".into(),
+            }))
         };
         assert_eq!(
-            parse(&serde_json::json!({}), true).unwrap(),
+            parse(&serde_json::json!({})).unwrap(),
             Some(crate::management::AutoClaimPolicy::default())
         );
-        let policy = parse(&serde_json::json!({"enabled":false,"strict_preferred":true,"prefer_v4":"10.20.0.5","prefer_v6":"fd20:1::5"}), true).unwrap().unwrap();
+        let policy = parse(&serde_json::json!({"enabled":false,"strict_preferred":true,"prefer_v4":"10.20.0.5","prefer_v6":"fd20:1::5"})).unwrap().unwrap();
         assert!(!policy.enabled && policy.strict_preferred);
         assert_eq!(policy.prefer_v4, Some("10.20.0.5".parse().unwrap()));
         assert_eq!(policy.prefer_v6, Some("fd20:1::5".parse().unwrap()));
-        assert!(
-            parse(&serde_json::json!({}), false)
-                .unwrap_err()
-                .to_string()
-                .contains("AUTO_CLAIM_REQUIRES_MANAGEMENT")
-        );
         for (value, field) in [
             (serde_json::json!({"prefer_v4":"::1"}), "prefer_v4"),
             (serde_json::json!({"prefer_v4":"0.0.0.0"}), "prefer_v4"),
@@ -1429,7 +1710,7 @@ mod tests {
             (serde_json::json!({"unknown":true}), "unknown"),
         ] {
             assert!(
-                parse(&value, true)
+                parse(&value)
                     .unwrap_err()
                     .to_string()
                     .contains(&format!("$.auto_claim.{field}"))
@@ -1737,5 +2018,77 @@ mod tests {
             }))
             .is_err()
         );
+    }
+    #[test]
+    fn management_restore_is_independent_of_fresh_member_initialization() {
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "bee-managed-config-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(bee_core::random().unwrap())
+        ));
+        crate::service::fixture::create(&path, 2).unwrap();
+        let temp = Temp(path);
+        let public: Value =
+            serde_json::from_slice(&std::fs::read(temp.0.join("public.json")).unwrap()).unwrap();
+        let member = &public["members"][0];
+        let value = &member["management"];
+        let (management, _) = management_config(
+            Some(Field {
+                value,
+                path: "$.management".into(),
+            }),
+            true,
+        )
+        .unwrap();
+        assert!(!management.initialize);
+        let authority = Field {
+            value: &public["roots"][0],
+            path: "$.roots[0]".into(),
+        }
+        .decode()
+        .unwrap();
+        let bind = |management, name: &str| {
+            crate::Node::bind_member(
+                identity::load(Path::new(member["identity_file"].as_str().unwrap())).unwrap(),
+                enrollment::Config {
+                    ticket: Ticket::decode(
+                        &std::fs::read(member["ticket_file"].as_str().unwrap()).unwrap(),
+                    )
+                    .unwrap(),
+                    authorities: vec![authority],
+                    sequence_file: temp.0.join(name),
+                    management,
+                },
+                &["127.0.0.1:0".parse().unwrap()],
+                crate::Limits::default(),
+                runtime::wall().unwrap(),
+                0,
+            )
+        };
+        let node = bind(management.clone(), "fresh.sequence").unwrap();
+        assert!(node.management_ready());
+        assert_eq!(
+            node.management_state().unwrap().root(),
+            management.governance_public
+        );
+        drop(node);
+        let missing = crate::management::Config {
+            state_file: temp.0.join("missing.state"),
+            ..management
+        };
+        assert!(matches!(
+            bind(missing, "other.sequence"),
+            Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"))
+        ));
+        assert!(matches!(
+            management_config(None, true),
+            Err(Error::Invalid("MANAGEMENT_REQUIRED"))
+        ));
     }
 }

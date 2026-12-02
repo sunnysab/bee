@@ -793,6 +793,7 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
     let mut address = home.addresses().unwrap()[0];
     address.set_ip("127.0.0.1".parse().unwrap());
     let ticket = home.enrollment.as_ref().unwrap().own.clone();
+    let management = home.enrollment.as_ref().unwrap().management_config.clone();
     let identity = std::mem::replace(
         &mut home.identity,
         bee_core::identity::Identity::generate().unwrap(),
@@ -805,7 +806,7 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
             ticket,
             authorities: vec![sites.lab.root.public()],
             sequence_file: sites.lab.dir.join("0"),
-            legacy_mode: None,
+            management,
         },
         &[address],
         limits,
@@ -1394,7 +1395,12 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
                     let graph = node.mesh_topology(WALL + now / 1000, now).unwrap();
                     let plans = bee_path::routing::Planner::new(graph.network)
                         .unwrap()
-                        .plan(&graph, node.id(), peer)
+                        .plan(
+                            &graph,
+                            node.id(),
+                            peer,
+                            bee_path::routing::PlanConstraints::default(),
+                        )
                         .unwrap();
                     panic!(
                         "round {round}, {source}->{target}, home {home:?}, members {members:?}, plans {plans:?}, paths {views:?}, punches {:?}, drops {:?}",

@@ -8,6 +8,16 @@ use bee_core::membership::{TICKET_LEN, Ticket, TicketClaims};
 use sha2::Digest;
 use std::time::Instant;
 
+fn management(root: &Identity, scratch: &Scratch, name: &str) -> crate::management::Config {
+    crate::management::Config {
+        state_file: scratch.0.join(format!("{name}.management")),
+        governance_public: root.public(),
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    }
+}
+
 pub(super) fn member(root: &Identity, scratch: &Scratch, name: &str) -> Result<(Node, Ticket)> {
     member_with_limits(root, scratch, name, Limits::default())
 }
@@ -38,7 +48,7 @@ fn member_with_limits(
             ticket: ticket.clone(),
             authorities: vec![root.public()],
             sequence_file: scratch.0.join(name),
-            legacy_mode: None,
+            management: management(root, scratch, name),
         },
         &[SocketAddr::from(([127, 0, 0, 1], 0))],
         limits,
@@ -76,7 +86,7 @@ fn member_of_network(
             ticket: ticket.clone(),
             authorities: vec![root.public()],
             sequence_file: scratch.0.join(name),
-            legacy_mode: None,
+            management: management(root, scratch, name),
         },
         &[SocketAddr::from(([127, 0, 0, 1], 0))],
         Limits::default(),
@@ -323,26 +333,11 @@ fn protected_seed_tickets_do_not_grant_managed_membership() -> Result<()> {
         .build()?;
     let scratch = Scratch::new()?;
     let root = Identity::generate()?;
-    let limits = Limits {
-        memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-        ..Default::default()
-    };
+    let limits = Limits::default();
     let (mut node, _) = member_with_limits(&root, &scratch, "a", limits)?;
     let (_, ticket) = member(&root, &scratch, "b")?;
     let remote = bee_core::identity::node_id(&ticket.claims.subject);
     let path_on_disk = seed_file(&scratch, &node, &[ticket])?;
-    node.enable_management(
-        crate::management::Config {
-            state_file: scratch.0.join("management"),
-            governance_public: root.public(),
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        None,
-        WALL,
-        0,
-    )?;
     // A healthy but empty committed view is not management authorization for local tickets.
     assert!(node.authorized_config()?.member(&remote, WALL).is_none());
     let loaded = DiscoverySeeds::load(&path_on_disk, node.trust.network, node.id())?;
@@ -744,10 +739,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     let stranger_scratch = Scratch::new()?;
     let root = Identity::generate()?;
     let other = Identity::generate()?;
-    let managed = Limits {
-        memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-        ..Default::default()
-    };
+    let managed = Limits::default();
     let (owner, _) = member_with_limits(&root, &scratch, "owner", managed)?;
     let (a, a_ticket) = member(&root, &scratch, "a")?;
     let (relay, relay_ticket) = member(&root, &scratch, "relay")?;

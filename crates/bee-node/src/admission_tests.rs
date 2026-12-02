@@ -541,24 +541,13 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
 }
 
 #[test]
-fn invalid_and_overcommitted_memory_configuration_is_rejected() {
-    let limits = Limits {
-        memory_bytes: 1024,
-        ..Limits::default()
-    };
-    let id = Identity::generate().unwrap();
-    let mut trust = Trust::new([1; 32]);
-    trust.add(id.public(), true, true);
-    assert!(matches!(
-        Node::bind_with_limits(id, trust, &["127.0.0.1:0".parse().unwrap()], limits),
-        Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"))
-    ));
+fn invalid_resource_and_rate_configuration_is_rejected() {
     assert!(
         Limits {
             ip_entries: 0,
             ..Limits::default()
         }
-        .validate(0, 1)
+        .validate(1)
         .is_err()
     );
     assert!(
@@ -569,7 +558,7 @@ fn invalid_and_overcommitted_memory_configuration_is_rejected() {
             },
             ..Limits::default()
         }
-        .validate(0, 1)
+        .validate(1)
         .is_err()
     );
 }
@@ -629,7 +618,7 @@ fn admission_under_pressure() {
     assert!(node.stats.unverified_response_bytes <= 3 * node.stats.unverified_input_bytes);
     println!(
         "ADMISSION_PRESSURE={}",
-        json!({"packets":100000,"clock":"simulated_monotonic_ms","duration_ms":1000000,"cookie_key_rotations":node.stats.cookie_key_rotations,"source_injection":"in_process_loopback_only_not_raw_ip_spoofing","unverified_input_bytes":node.stats.unverified_input_bytes,"unverified_response_bytes":node.stats.unverified_response_bytes,"max_source_entries":max_ips,"max_prefix_entries":max_prefixes,"source_limit":node.limits.ip_entries,"prefix_limit":node.limits.prefix_entries,"signature_checks":node.stats.signature_checks,"noise_started":node.stats.noise_started,"persistent_neighbors":node.neighbors.len(),"handshakes":node.handshakes.len(),"queued_packet_bytes":node.resources().retained_packet_bytes,"memory_bound_bytes":node.memory_bound,"memory_budget_bytes":node.limits.memory_bytes,"midpoint_rss_bytes":midpoint_rss,"final_rss_bytes":rss()})
+        json!({"packets":100000,"clock":"simulated_monotonic_ms","duration_ms":1000000,"cookie_key_rotations":node.stats.cookie_key_rotations,"source_injection":"in_process_loopback_only_not_raw_ip_spoofing","unverified_input_bytes":node.stats.unverified_input_bytes,"unverified_response_bytes":node.stats.unverified_response_bytes,"max_source_entries":max_ips,"max_prefix_entries":max_prefixes,"source_limit":node.limits.ip_entries,"prefix_limit":node.limits.prefix_entries,"signature_checks":node.stats.signature_checks,"noise_started":node.stats.noise_started,"persistent_neighbors":node.neighbors.len(),"handshakes":node.handshakes.len(),"queued_packet_bytes":node.resources().retained_packet_bytes,"midpoint_rss_bytes":midpoint_rss,"final_rss_bytes":rss()})
     );
 }
 

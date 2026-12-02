@@ -15,34 +15,32 @@ use pump_until as drive;
 const WALL: u64 = 1000;
 
 fn managed_lab(count: usize) -> Lab {
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
-        ..Default::default()
-    };
-    Lab::with_limits(count, true, limits)
+    Lab::with_limits(count, true, crate::Limits::default())
+}
+
+fn governed_lab(count: usize, public: [u8; 32], limits: crate::Limits) -> Lab {
+    Lab::with_management(count, true, limits, |index, directory| Config {
+        state_file: directory.join(format!("management-{index}.state")),
+        governance_public: public,
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    })
 }
 
 #[test]
 fn daemon_shutdown_waits_for_an_accepted_management_commit_and_releases_the_store() {
-    let mut lab = managed_lab(1);
     let root = Identity::generate().unwrap();
     let public = root.public();
+    let mut lab = governed_lab(1, public, crate::Limits::default());
     let owner = lab.nodes[0].id();
-    let path = lab.dir.join("daemon-management.state");
-    lab.nodes[0]
-        .enable_management(
-            Config {
-                state_file: path.clone(),
-                governance_public: public,
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0,
-        )
-        .unwrap();
+    let path = lab.nodes[0]
+        .enrollment
+        .as_ref()
+        .unwrap()
+        .management_config
+        .state_file
+        .clone();
     let operation = op(&root, 1, member(owner), vec![]);
     let id = operation.id().unwrap();
     let plane = lab.nodes[0].management_plane.as_mut().unwrap();
@@ -298,179 +296,6 @@ fn snapshot_fetch_uses_the_replacement_checkpoint_at_the_same_base() {
     assert_eq!(fetch(&second, &replacement).len(), 1);
 }
 
-#[test]
-fn service_first_management_is_rejected_before_persisting_the_mode() {
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes
-            + MEMORY_BOUND
-            + crate::service::MEMORY_BOUND,
-        ..Default::default()
-    };
-    let mut lab = Lab::with_limits(1, true, limits);
-    lab.nodes[0]
-        .enable_service_plane(&lab.dir.join("service-first"), true, WALL, 0)
-        .unwrap();
-    let sequence = lab.dir.join("0");
-    let before = std::fs::read(&sequence).unwrap();
-    let root = Identity::generate().unwrap();
-    let result = lab.nodes[0].enable_management(
-        Config {
-            state_file: lab.dir.join("must-not-create"),
-            governance_public: root.public(),
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        },
-        None,
-        WALL,
-        0,
-    );
-    assert!(matches!(
-        result,
-        Err(Error::Invalid("MANAGEMENT_ENABLE_REQUIRES_SERVICE_STOPPED"))
-    ));
-    assert_eq!(std::fs::read(sequence).unwrap(), before);
-    assert!(!lab.dir.join("must-not-create").exists());
-    assert!(!lab.nodes[0].management_failed);
-    lab.nodes[0].poll(WALL, 0).unwrap();
-}
-
-#[test]
-fn failed_management_open_or_binding_save_permanently_blocks_live_business() {
-    for fail_binding in [false, true] {
-        let mut lab = managed_lab(2);
-        let receiver = lab.nodes[0].id();
-        lab.nodes[1].connect_mesh(receiver).unwrap();
-        lab.pump(0, 5000);
-        let flow = bee_path::manager::FlowKey {
-            source: "10.0.0.1".parse().unwrap(),
-            destination: "10.0.0.2".parse().unwrap(),
-            source_port: 42,
-            destination_port: 80,
-            protocol: 17,
-        };
-        let mut packet = vec![0; 24];
-        packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&24u16.to_be_bytes());
-        lab.nodes[1]
-            .send_mesh(receiver, flow, &packet, 64, 5000)
-            .unwrap();
-        lab.nodes[0].poll(WALL + 5, 5000).unwrap();
-        assert_eq!(lab.nodes[0].inbox.len(), 1);
-        let delivered = lab.nodes[0].stats.delivered;
-        let peer = lab.nodes[1].id();
-        let peer_public = lab.nodes[1].identity.public();
-        let root = Identity::generate().unwrap();
-        let binding = lab.nodes[0]
-            .enrollment
-            .as_ref()
-            .unwrap()
-            .management_binding
-            .clone();
-        let state_file = if fail_binding {
-            // A directory at the exact binding path forces a real save failure.
-            std::fs::create_dir(&binding).unwrap();
-            lab.dir.join("state")
-        } else {
-            lab.dir.join("missing-parent/state")
-        };
-        let config = Config {
-            state_file,
-            governance_public: root.public(),
-            epoch: 1,
-            realm: [1; 16],
-            initialize: true,
-        };
-        let node = &mut lab.nodes[0];
-        assert!(
-            node.enable_management(config.clone(), None, WALL + 5, 5000)
-                .is_err()
-        );
-        assert!(node.management_failed);
-        let before = (
-            node.stats.udp_sent_frames,
-            node.stats.tcp_sent_frames,
-            node.pending.len(),
-        );
-        assert!(matches!(
-            node.enable_management(config, None, WALL + 5, 5000),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert!(matches!(
-            node.install(vec![peer], 60, WALL + 5, 5000),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert!(matches!(
-            node.send_ip([0; 16], &[0; 24], 64, None, 5000),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        let flow = bee_path::manager::FlowKey {
-            source: "10.0.0.1".parse().unwrap(),
-            destination: "10.0.0.2".parse().unwrap(),
-            source_port: 42,
-            destination_port: 80,
-            protocol: 17,
-        };
-        assert!(matches!(
-            node.send_mesh(peer, flow, &[0; 24], 64, 5000),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert!(matches!(
-            node.poll(WALL + 5, 5000),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert!(node.receive_ip().is_none());
-        assert_eq!(node.inbox.len(), 1);
-        assert_eq!(node.stats.delivered, delivered);
-        let own_ticket = node.enrollment.as_ref().unwrap().own.clone();
-        let auth_path = lab.dir.join("0.auth");
-        let auth_before = std::fs::read(&auth_path).unwrap();
-        assert!(matches!(
-            node.admit_member_ticket(own_ticket.clone(), WALL + 5, 5000),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert!(matches!(
-            node.add_bootstrap(own_ticket, vec![], WALL + 5, 5000),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert_eq!(std::fs::read(auth_path).unwrap(), auth_before);
-        assert!(matches!(
-            node.next_record_sequence(),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert!(matches!(
-            node.enable_service_plane(&lab.dir.join("service"), true, WALL, 0),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert!(matches!(
-            crate::runtime::handle().block_on(node.flush_service()),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
-        ));
-        assert_eq!(
-            (
-                node.stats.udp_sent_frames,
-                node.stats.tcp_sent_frames,
-                node.pending.len()
-            ),
-            before
-        );
-        assert!(!lab.dir.join("service").exists());
-        crate::permit::tests::with_synthetic_native(node, &[peer_public], |node| {
-            node.native.as_ref().unwrap().close();
-            assert!(matches!(
-                node.poll(WALL + 5, 5000),
-                Err(Error::Invalid("NATIVE_CLOSED"))
-            ));
-        });
-        let own = node.id();
-        lab.nodes.clear();
-        let journal =
-            crate::journal::Journal::open_member(&lab.dir.join("0"), [7; 32], own, false).unwrap();
-        assert_eq!(journal.management_mode(), Some(true));
-        drop(journal);
-    }
-}
-
 fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) -> Op {
     Op::signed(
         root,
@@ -680,10 +505,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[test]
 fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
-    let mut lab = managed_lab(3);
-    lab.pump(0, 1500);
     let root = Identity::generate().unwrap();
     let public = root.public();
+    let mut lab = governed_lab(3, public, crate::Limits::default());
+    lab.pump(0, 1500);
     let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
     let mut operations: Vec<_> = ids
         .iter()
@@ -730,22 +555,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         }),
         vec![allowed],
     );
-    let mut signer = Some(root);
-    for (i, node) in lab.nodes.iter_mut().enumerate() {
-        node.enable_management(
-            Config {
-                state_file: lab.dir.join(format!("management-{i}.state")),
-                governance_public: public,
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            if i == 0 { signer.take() } else { None },
-            WALL + 1,
-            1500,
-        )
-        .unwrap();
-    }
+    lab.nodes[0].attach_management_signer(root).unwrap();
     let started = Instant::now();
     let now =
         submit_propagate_observe(&mut lab, started, &[0, 1, 2], 1500, operations, 6, |_| true);
@@ -1059,15 +869,10 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         grant::{Capability, Grant, guest_id},
         policy::{Effect as LegacyEffect, Event, Key},
     };
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes
-            + MEMORY_BOUND
-            + crate::service::MEMORY_BOUND,
-        ..Default::default()
-    };
-    let mut lab = Lab::with_limits(1, true, limits);
-    lab.pump(0, 1500);
+    let limits = crate::Limits::default();
     let root = Identity::generate().unwrap();
+    let mut lab = governed_lab(1, root.public(), limits);
+    lab.pump(0, 1500);
     let guest = Identity::generate().unwrap();
     let own = lab.nodes[0].id();
     let resources = [[51; 16], [52; 16]];
@@ -1130,20 +935,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         }),
         vec![],
     );
-    lab.nodes[0]
-        .enable_management(
-            Config {
-                state_file: lab.dir.join("cap-bundle.state"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            Some(root),
-            WALL + 1,
-            1500,
-        )
-        .unwrap();
+    lab.nodes[0].attach_management_signer(root).unwrap();
     let started = Instant::now();
     let now = submit_propagate_observe(&mut lab, started, &[0], 1500, operations, 7, |_| true);
     lab.nodes[0]
@@ -1312,148 +1104,6 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
 }
 
 #[test]
-fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut lab = managed_lab(1);
-    let root = Identity::generate().unwrap();
-    let key = lab.dir.join("member.key");
-    let state_file = lab.dir.join("restart.state");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&key)
-        .unwrap();
-    lab.nodes[0].identity.write_private(&mut file).unwrap();
-    drop(file);
-    let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
-    lab.nodes[0]
-        .enable_management(
-            Config {
-                state_file: state_file.clone(),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0,
-        )
-        .unwrap();
-    let binding = lab.nodes[0]
-        .enrollment
-        .as_ref()
-        .unwrap()
-        .management_binding
-        .clone();
-    for node in &mut lab.nodes {
-        crate::runtime::handle()
-            .block_on(node.shutdown_service())
-            .unwrap();
-    }
-    lab.nodes.clear();
-    let restore = |limits| {
-        Node::bind_member(
-            crate::identity::load(&key).unwrap(),
-            crate::enrollment::Config {
-                ticket: ticket.clone(),
-                authorities: vec![lab.root.public()],
-                sequence_file: lab.dir.join("0"),
-                legacy_mode: None,
-            },
-            &["127.0.0.1:0".parse().unwrap()],
-            limits,
-            WALL,
-            0,
-        )
-    };
-    assert!(matches!(
-        restore(crate::Limits::default()),
-        Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"))
-    ));
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
-        ..Default::default()
-    };
-    let node = restore(limits.clone()).unwrap();
-    assert!(node.management_ready());
-    assert_eq!(node.management_state().unwrap().root(), root.public());
-    drop(node);
-    let original = std::fs::read(&binding).unwrap();
-    let binding_permissions = std::fs::metadata(&binding).unwrap().permissions();
-    let mut bad = original.clone();
-    let last = bad.len() - 1;
-    bad[last] ^= 1;
-    std::fs::write(&binding, bad).unwrap();
-    assert!(matches!(
-        restore(limits.clone()),
-        Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"))
-    ));
-    std::fs::write(&binding, &original).unwrap();
-    std::fs::remove_file(&binding).unwrap();
-    assert!(matches!(
-        restore(limits.clone()),
-        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
-    ));
-    std::fs::write(&binding, &original).unwrap();
-    std::fs::set_permissions(&binding, binding_permissions.clone()).unwrap();
-    let mut unmanaged = restore(limits.clone()).unwrap();
-    // Remove only the live management attachment to exercise explicit restore preflight.
-    // The durable managed journal and original binding are preserved.
-    unmanaged.management_view = None;
-    unmanaged.management_plane = None;
-    unmanaged.memory_bound -= MEMORY_BOUND;
-    std::fs::remove_file(&binding).unwrap();
-    let before = std::fs::read(&state_file).unwrap();
-    assert!(matches!(
-        unmanaged.enable_management(
-            Config {
-                state_file: state_file.clone(),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: false,
-            },
-            None,
-            WALL,
-            0,
-        ),
-        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
-    ));
-    assert!(unmanaged.management_state().is_none());
-    assert!(!binding.exists());
-    assert_eq!(std::fs::read(&state_file).unwrap(), before);
-    std::fs::write(&binding, &original).unwrap();
-    std::fs::set_permissions(&binding, binding_permissions).unwrap();
-    let mut config = Config {
-        state_file: state_file.clone(),
-        governance_public: root.public(),
-        epoch: 2,
-        realm: [1; 16],
-        initialize: false,
-    };
-    let mismatch = unmanaged.enable_management(config.clone(), None, WALL, 0);
-    assert!(
-        matches!(mismatch, Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))),
-        "{mismatch:?}"
-    );
-    assert!(unmanaged.management_state().is_none());
-    assert_eq!(std::fs::read(&state_file).unwrap(), before);
-    config.epoch = 1;
-    unmanaged.enable_management(config, None, WALL, 0).unwrap();
-    assert!(unmanaged.management_ready());
-    assert_eq!(unmanaged.management_state().unwrap().root(), root.public());
-    drop(unmanaged);
-    std::fs::write(&binding, original).unwrap();
-    std::fs::remove_file(state_file).unwrap();
-    assert!(matches!(
-        restore(limits),
-        Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"))
-    ));
-}
-
-#[test]
 fn managed_binding_requires_the_original_member_state_pair() {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let mut lab = managed_lab(1);
@@ -1467,30 +1117,24 @@ fn managed_binding_requires_the_original_member_state_pair() {
     lab.nodes[0].identity.write_private(&mut file).unwrap();
     drop(file);
     let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
-    let state_file = lab.dir.join("pair.state");
-    lab.nodes[0]
-        .enable_management(
-            Config {
-                state_file: state_file.clone(),
-                governance_public: lab.root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0,
-        )
-        .unwrap();
+    let mut management = lab.nodes[0]
+        .enrollment
+        .as_ref()
+        .unwrap()
+        .management_config
+        .clone();
+    management.initialize = false;
+    let state_file = management.state_file.clone();
+    let mut ipam_file = state_file.as_os_str().to_os_string();
+    ipam_file.push(".ipam");
     lab.nodes.clear();
     let sequence = lab.dir.join("0");
     let authorization = lab.dir.join("0.auth");
     let snapshots: Vec<_> = [
         sequence.clone(),
         authorization.clone(),
-        lab.dir.join("0.management-mode"),
         state_file,
-        lab.dir.join("pair.state.ipam"),
+        std::path::PathBuf::from(ipam_file),
     ]
     .into_iter()
     .map(|path| {
@@ -1499,21 +1143,25 @@ fn managed_binding_requires_the_original_member_state_pair() {
     })
     .collect();
     let restore = || {
-        Node::bind_member(
+        Node::bind_member_policy(
             crate::identity::load(&key).unwrap(),
             crate::enrollment::Config {
                 ticket: ticket.clone(),
                 authorities: vec![lab.root.public()],
                 sequence_file: sequence.clone(),
-                legacy_mode: None,
+                management: management.clone(),
             },
             &["127.0.0.1:0".parse().unwrap()],
-            crate::Limits {
-                memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
-                ..Default::default()
+            crate::Limits::default(),
+            (WALL, 0),
+            crate::enrollment::Access {
+                policy: Arc::new(bee_core::policy::DirectPolicy::default()),
+                adoption: None,
             },
-            WALL,
-            0,
+            crate::enrollment::Startup {
+                initialize: false,
+                check: None,
+            },
         )
     };
     for (missing_sequence, missing_authorization) in [(true, true), (true, false), (false, true)] {
@@ -1567,79 +1215,9 @@ fn managed_binding_requires_the_original_member_state_pair() {
 }
 
 #[test]
-fn restoring_a_binding_never_creates_a_missing_file() {
-    let lab = managed_lab(1);
-    let state_file = lab.dir.join("binding-state");
-    std::fs::write(&state_file, b"test-owned canonical path").unwrap();
-    let binding = lab.dir.join("missing.management-mode");
-    let mut config = Config {
-        state_file,
-        governance_public: [1; 32],
-        epoch: 1,
-        realm: [1; 16],
-        initialize: false,
-    };
-    assert!(matches!(
-        mode::save(&binding, &config, [7; 32], lab.nodes[0].id()),
-        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
-    ));
-    assert!(!binding.exists());
-    config.initialize = true;
-    mode::save(&binding, &config, [7; 32], lab.nodes[0].id()).unwrap();
-    config.initialize = false;
-    mode::save(&binding, &config, [7; 32], lab.nodes[0].id()).unwrap();
-    let stored = mode::load(&binding, [7; 32], lab.nodes[0].id())
-        .unwrap()
-        .unwrap();
-    mode::check_config(&config, Some(&stored)).unwrap();
-    config.initialize = true;
-    mode::check_config(&config, None).unwrap();
-    config.initialize = false;
-    assert!(matches!(
-        mode::check_config(&config, None),
-        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
-    ));
-    let other_path = lab.dir.join("other-binding-state");
-    std::fs::write(&other_path, b"different canonical path").unwrap();
-    for field in 0..4 {
-        let mut other = config.clone();
-        match field {
-            0 => other.governance_public = [2; 32],
-            1 => other.epoch += 1,
-            2 => other.realm = [2; 16],
-            _ => other.state_file = other_path.clone(),
-        }
-        assert!(matches!(
-            mode::check_config(&other, Some(&stored)),
-            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
-        ));
-    }
-    std::fs::rename(&config.state_file, &other_path).unwrap();
-    std::os::unix::fs::symlink(&other_path, &config.state_file).unwrap();
-    assert!(matches!(
-        mode::check_config(&config, Some(&stored)),
-        Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
-    ));
-}
-
-#[test]
 fn runtime_failures_do_not_swallow_retries_or_reopen_a_dead_worker() {
-    let mut lab = managed_lab(1);
     let root = Identity::generate().unwrap();
-    lab.nodes[0]
-        .enable_management(
-            Config {
-                state_file: lab.dir.join("failure.state"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0,
-        )
-        .unwrap();
+    let mut lab = governed_lab(1, root.public(), crate::Limits::default());
     let mut plane = lab.nodes[0].management_plane.take().unwrap();
     let operation = op(&root, 1, member(lab.nodes[0].id()), vec![]);
     plane.submit(operation.clone(), &[], WALL).unwrap();
@@ -1691,61 +1269,10 @@ fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
 #[test]
 fn managed_service_coexistence_never_restores_all_member_administration() {
     let root = Identity::generate().unwrap();
-    let mut default = Lab::new(1);
-    assert!(matches!(
-        default.nodes[0].enable_management(
-            Config {
-                state_file: default.dir.join("insufficient.state"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0
-        ),
-        Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"))
-    ));
-    assert!(!default.dir.join("insufficient.state").exists());
-    drop(default);
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes
-            + MEMORY_BOUND
-            + crate::service::MEMORY_BOUND,
-        ..Default::default()
-    };
-    let mut lab = Lab::with_limits(2, true, limits);
-    lab.nodes[0]
-        .enable_management(
-            Config {
-                state_file: lab.dir.join("managed.state"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0,
-        )
-        .unwrap();
+    let limits = crate::Limits::default();
+    let mut lab = governed_lab(2, root.public(), limits);
     lab.nodes[0]
         .enable_service_plane(&lab.dir.join("legacy-a"), true, WALL, 0)
-        .unwrap();
-    lab.nodes[1]
-        .enable_management(
-            Config {
-                state_file: lab.dir.join("managed-b.state"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0,
-        )
         .unwrap();
     lab.nodes[1]
         .enable_service_plane(&lab.dir.join("legacy-b"), true, WALL, 0)

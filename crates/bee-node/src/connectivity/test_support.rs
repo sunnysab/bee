@@ -88,10 +88,7 @@ pub(super) fn member_ticket(
 }
 
 pub(super) fn member_limits() -> crate::Limits {
-    crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-        ..Default::default()
-    }
+    crate::Limits::default()
 }
 
 pub(super) fn loopback(ip: IpAddr, error: &'static str) -> Result<Interface> {

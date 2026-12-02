@@ -236,13 +236,13 @@ fn acl_op(admin: &Identity, sequence: u64, grant: OpId, rule: u8, subject: NodeI
 #[test]
 #[ignore = "explicit fixed ten-round kernel UDP partition evidence"]
 fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
-    let mut lab = managed_lab(3);
+    let governance_root = Identity::generate().unwrap();
+    let governance = governance_root.public();
+    let mut lab = governed_lab(3, governance, crate::Limits::default());
     // Real authenticated UDP neighbors first: management control traffic only uses validated direct tuples.
     lab.pump(0, 1500);
     let started = Instant::now();
     let nodes: Vec<_> = lab.nodes.iter().map(Node::id).collect();
-    let governance_root = Identity::generate().unwrap();
-    let governance = governance_root.public();
     let admins: Vec<_> = (0..3).map(|_| Identity::generate().unwrap()).collect();
     let mut initial: Vec<_> = nodes
         .iter()
@@ -267,23 +267,9 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         .iter()
         .map(|grant| grant.id().unwrap())
         .collect();
-    let mut signer = Some(governance_root);
-    for index in 0..lab.nodes.len() {
-        lab.nodes[index]
-            .enable_management(
-                Config {
-                    state_file: lab.dir.join(format!("partition-{index}.state")),
-                    governance_public: governance,
-                    epoch: 1,
-                    realm: [1; 16],
-                    initialize: true,
-                },
-                if index == 0 { signer.take() } else { None },
-                WALL + 1,
-                1500,
-            )
-            .unwrap();
-    }
+    lab.nodes[0]
+        .attach_management_signer(governance_root)
+        .unwrap();
     for operation in initial {
         lab.nodes[0]
             .submit_config(operation, WALL + 1, 1500)
@@ -515,12 +501,6 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
                 "round {}: node {index} durable head disagrees with its view",
                 round + 1
             );
-            let resources = node.resources();
-            assert!(
-                resources.retained_packet_bytes <= resources.memory_bound,
-                "round {}: node {index} exceeded its retained-byte bound",
-                round + 1
-            );
             let autonomy = node.autonomy_resources().unwrap();
             assert!(
                 autonomy.queued_objects <= 64,
@@ -652,10 +632,16 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         .map(|index| lab.dir.join(index.to_string()))
         .collect();
     let authorities = vec![lab.root.public()];
-    let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
-        ..Default::default()
-    };
+    let limits = crate::Limits::default();
+    let management: Vec<_> = lab
+        .nodes
+        .iter()
+        .map(|node| {
+            let mut config = node.enrollment.as_ref().unwrap().management_config.clone();
+            config.initialize = false;
+            config
+        })
+        .collect();
     // Drop every Node first so the persist worker and the durable file locks are released.
     lab.nodes.clear();
     let (wall, now) = clock(started);
@@ -667,7 +653,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
                     ticket: tickets[index].clone(),
                     authorities: authorities.clone(),
                     sequence_file: sequence_files[index].clone(),
-                    legacy_mode: None,
+                    management: management[index].clone(),
                 },
                 &["127.0.0.1:0".parse().unwrap()],
                 limits.clone(),

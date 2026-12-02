@@ -140,14 +140,12 @@ impl Node {
             }) {
                 continue;
             }
-            let address = if let Some(view) = &self.management_view {
-                let Some(address) = view.address_for(candidate.target, ipv6, wall) else {
-                    continue;
-                };
-                address
-            } else {
-                let pair = super::bridge::node_ips(candidate.target);
-                if ipv6 { pair.1 } else { pair.0 }
+            let Some(address) = self
+                .management_view
+                .as_ref()
+                .and_then(|view| view.address_for(candidate.target, ipv6, wall))
+            else {
+                continue;
             };
             if address == vip
                 || targets

@@ -54,7 +54,6 @@ use std::{
 };
 
 pub const FEATURE: u64 = 1 << 16;
-pub(crate) const MEMORY_BOUND: usize = 32 * 1024 * 1024;
 const QUEUE: usize = 64;
 const EXPIRY_LOOKAHEAD_MS: u64 = 250;
 
@@ -914,13 +913,6 @@ impl Node {
             .enrollment
             .as_ref()
             .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
-        let bound = self
-            .memory_bound
-            .checked_add(MEMORY_BOUND)
-            .ok_or(Error::Invalid("MEMORY_RESOURCE_LIMITED"))?;
-        if bound > self.limits.memory_bytes {
-            return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
-        }
         let mut p = Plane::open(
             path,
             &e.members,
@@ -934,7 +926,6 @@ impl Node {
             p.set_management_limit(view.state.clone(), view.ready.clone(), view.version.clone());
         }
         self.service_plane = Some(p);
-        self.memory_bound = bound;
         self.enrollment
             .as_mut()
             .expect("checked")

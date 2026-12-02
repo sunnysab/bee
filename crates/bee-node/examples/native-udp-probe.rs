@@ -624,7 +624,13 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
         ticket: ticket.clone(),
         authorities: vec![root.public()],
         sequence_file: Path::new(&args[5]).to_path_buf(),
-        legacy_mode: None,
+        management: bee_node::management::Config {
+            state_file: Path::new(&args[5]).with_extension("management"),
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        },
     };
     let (wall, mono) = clock.now()?;
     let mut node = Node::bind_native_member(

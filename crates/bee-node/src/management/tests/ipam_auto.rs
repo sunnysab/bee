@@ -10,8 +10,8 @@ const FAVORITE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 42);
 const FAVORITE6: Ipv6Addr = Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 42);
 
 fn setup(count: usize, dual_stack: bool) -> Lab {
-    let mut lab = managed_lab(count);
     let root = Identity::generate().unwrap();
+    let mut lab = governed_lab(count, root.public(), crate::Limits::default());
     let mut state = State::new([7; 32], root.public(), 1).unwrap();
     let mut actions = address_actions(&[]);
     if dual_stack {
@@ -42,20 +42,7 @@ fn setup(count: usize, dual_stack: bool) -> Lab {
             .accept(state.prepare(op, &root, WALL).unwrap())
             .unwrap();
     }
-    for (index, node) in lab.nodes.iter_mut().enumerate() {
-        node.enable_management(
-            Config {
-                state_file: lab.dir.join(format!("auto-ipam-{index}.state")),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            None,
-            WALL,
-            0,
-        )
-        .unwrap();
+    for node in &mut lab.nodes {
         node.management_plane
             .as_mut()
             .unwrap()
