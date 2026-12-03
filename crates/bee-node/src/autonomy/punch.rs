@@ -2112,6 +2112,43 @@ impl Node {
             .is_some_and(Round::both_ready)
     }
 
+    #[cfg(test)]
+    pub(super) fn diagnostic_punch_round(
+        &self,
+        peer: NodeId,
+    ) -> Option<(u8, u64, bool, bool, bool)> {
+        self.enrollment
+            .as_ref()?
+            .autonomy
+            .punch
+            .rounds
+            .get(&peer)
+            .map(|round| {
+                (
+                    round.requests,
+                    round.deadline,
+                    round.acknowledged,
+                    round.remote_final,
+                    round.pending_probe.is_some(),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn diagnostic_punch_sent(&self, peer: NodeId) -> Vec<(usize, u64, SocketAddr)> {
+        self.enrollment
+            .as_ref()
+            .and_then(|e| e.autonomy.punch.rounds.get(&peer))
+            .map(|round| {
+                round
+                    .sent
+                    .iter()
+                    .map(|pair| (pair.local_socket, pair.generation, pair.remote_address))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn punch_status(&self, now: u64) -> Vec<PunchStatus> {
         let Some(e) = &self.enrollment else {
             return Vec::new();

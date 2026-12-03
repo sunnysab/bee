@@ -299,6 +299,10 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
             .punch
             .immediate_last_probe = !(reciprocal && hold_last);
         let mut requests = 0;
+        let mut request_times = Vec::new();
+        let mut round_request_changes = Vec::new();
+        let mut round_deadline = None;
+        let mut last_sent_pairs = Vec::new();
         let mut third_after_ack = false;
         let mut request: Option<Vec<u8>> = None;
         let mut transaction = None;
@@ -331,6 +335,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
         let mut stage = "third request";
         let mut completed = Vec::new();
         let mut stage_started = std::time::Instant::now();
+        let test_started = std::time::Instant::now();
         loop {
             loop {
                 let before = (
@@ -365,6 +370,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                     match (gateway, source, phase) {
                         (0, s, 0) if s == sender => {
                             assert_eq!(*transaction.get_or_insert(id), id);
+                            request_times.push(now);
                             requests += 1;
                             if requests == 3 {
                                 release_at = Some(now + 450);
@@ -426,6 +432,20 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                     break;
                 }
             }
+            let round = sites.lab.nodes[1].diagnostic_punch_round(b);
+            if let Some((count, deadline, ..)) = round {
+                round_deadline.get_or_insert(deadline);
+                if round_request_changes
+                    .last()
+                    .is_none_or(|&(_, previous)| previous != count)
+                {
+                    round_request_changes.push((now, count));
+                }
+            }
+            let sent_pairs = sites.lab.nodes[1].diagnostic_punch_sent(b);
+            if !sent_pairs.is_empty() {
+                last_sent_pairs = sent_pairs;
+            }
             if now >= 19_000
                 && !sent_packet
                 && requests == 3
@@ -483,13 +503,31 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                 stage = next_stage;
                 stage_started = std::time::Instant::now();
             }
+            let timeout_kind = match round {
+                Some((count, ..)) if count >= 3 && requests < 3 => {
+                    "third request submitted or attempted but not observed: send failure or packet loss"
+                }
+                Some((count, ..)) if count < 3 => {
+                    "fewer than three punch requests: candidate credit or round timing"
+                }
+                Some((count, ..)) if count >= 3 && probes < 3 => {
+                    "three punch requests attempted but later probe stage incomplete"
+                }
+                _ => "punch or echo stage incomplete",
+            };
             assert!(
                 stage_started.elapsed() < std::time::Duration::from_secs(5),
-                "waiting for {stage} at simulated {now}ms; completed={completed:?}; \
+                "waiting for {stage} at simulated {now}ms; elapsed={:?}, stage_elapsed={:?}; \
+                 {timeout_kind}; completed={completed:?}; request_times={request_times:?}, \
+                 round_request_changes={round_request_changes:?}, \
+                 round=(requests, deadline, ack, remote_final, pending_probe)={round:?}, \
+                 last_sent_pairs={last_sent_pairs:?}, \
                  requests={requests}, probes={probes}, acknowledged={acknowledged}, \
                  release_at={release_at:?}, third_time={third_time:?}, \
                  last_reverse={last_reverse:?}, response_time={response_time:?}, \
                  gateway_received={:?}, gateway_sent={:?}, node_udp_sent={:?}, rounds={:?}",
+                test_started.elapsed(),
+                stage_started.elapsed(),
                 sites.gateway_received,
                 sites.gateway_sent,
                 sites
@@ -505,10 +543,18 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                     .map(|node| node.punch_status(now))
                     .collect::<Vec<_>>(),
             );
-            if now == 20_000 && received_echo {
+            if now >= 20_000 && received_echo {
                 break;
             }
-            now = (now + 25).min(20_000);
+            // The deadline belongs to the actual punch round, not the start of the fixture.
+            // Hold at the deadline while real socket delivery catches up.
+            let deadline = round_deadline.unwrap_or(20_000);
+            let limit = if requests < 3 {
+                deadline
+            } else {
+                deadline.max(20_000)
+            };
+            now = (now + 25).min(limit);
             std::thread::yield_now();
         }
         assert_eq!((requests, probes), (3, 3));

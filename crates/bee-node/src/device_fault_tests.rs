@@ -994,30 +994,65 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
         node.mesh_controller_resources()
             .is_some_and(|c| c.managed_paths == 2 && c.ready_paths == 2)
     };
-    for now in (0..=10_000).step_by(200) {
-        for _ in 0..4 {
+    let mut last_now = 0;
+    'ticks: for now in (0..=10_000).step_by(200) {
+        last_now = now;
+        let tick_started = Instant::now();
+        loop {
             for node in &mut lab.nodes {
                 node.poll(1000 + now / 1000, now).unwrap();
                 poll_calls += 1;
             }
-        }
-        if lab.nodes[1].mesh_paths(b, now).len() == 2
-            && lab.nodes[2].mesh_paths(a, now).len() == 2
-            && managed_ready(&lab.nodes[1])
-            && lab.nodes[1]
-                .path_runtime
-                .paths
-                .labels
-                .bindings()
-                .any(|(_, binding)| binding.state == LabelState::Active)
-        {
-            ready_at = Some(now);
-            break;
+            if lab.nodes[1].mesh_paths(b, now).len() == 2
+                && lab.nodes[2].mesh_paths(a, now).len() == 2
+                && managed_ready(&lab.nodes[1])
+                && lab.nodes[1]
+                    .path_runtime
+                    .paths
+                    .labels
+                    .bindings()
+                    .any(|(_, binding)| binding.state == LabelState::Active)
+            {
+                ready_at = Some(now);
+                break 'ticks;
+            }
+            if tick_started.elapsed() >= std::time::Duration::from_millis(10) {
+                break;
+            }
+            std::thread::yield_now();
         }
     }
     assert!(
         ready_at.is_some(),
-        "real managed primary/standby setup must converge"
+        "real managed primary/standby setup must converge: simulated={last_now}ms, \
+         elapsed={:?}, poll_calls={poll_calls}, paths=({:?}, {:?}), controllers={:?}, \
+         sessions={:?}, handshakes={:?}, active_labels={:?}, stats={:?}",
+        start.elapsed(),
+        lab.nodes[1].mesh_paths(b, last_now),
+        lab.nodes[2].mesh_paths(a, last_now),
+        lab.nodes
+            .iter()
+            .map(Node::mesh_controller_resources)
+            .collect::<Vec<_>>(),
+        lab.nodes
+            .iter()
+            .map(|node| node.session_engine.sessions.len())
+            .collect::<Vec<_>>(),
+        lab.nodes
+            .iter()
+            .map(|node| node.session_engine.handshakes.len())
+            .collect::<Vec<_>>(),
+        lab.nodes
+            .iter()
+            .map(|node| node
+                .path_runtime
+                .paths
+                .labels
+                .bindings()
+                .filter(|(_, binding)| binding.state == LabelState::Active)
+                .count())
+            .collect::<Vec<_>>(),
+        lab.nodes.iter().map(|node| &node.stats).collect::<Vec<_>>(),
     );
     let ready_ms = start.elapsed().as_millis();
     let publics = [
