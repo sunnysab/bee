@@ -1,0 +1,143 @@
+/* Apiary 设计 token：16px 根字号、4px 网格、oklch 颜色、中性相位 90。
+   亮/暗两套值只切换原生变量；Tailwind 侧通过 @theme inline 引用，运行时生效。 */
+
+:root {
+  color-scheme: light;
+
+  --bg: oklch(97.8% 0.003 90);
+  --fg: oklch(22% 0.01 90);
+  --panel: oklch(100% 0 0);
+  --surface: oklch(94.6% 0.005 90);
+  --muted-fg: oklch(50% 0.01 90);
+  --subtle-fg: oklch(62% 0.008 90);
+  --border: oklch(90% 0.006 90);
+  --border-strong: oklch(84% 0.008 90);
+  --hover: oklch(94.4% 0.008 90);
+  --selected: oklch(92.6% 0.012 90);
+  --primary: oklch(22% 0.01 90);
+  --primary-fg: oklch(98% 0.002 90);
+  --honey: oklch(74% 0.155 72);
+  --honey-text: oklch(46% 0.115 62);
+  --success: oklch(55% 0.135 158);
+  --success-text: oklch(41% 0.1 158);
+  --warning: oklch(68% 0.165 62);
+  --warning-text: oklch(45% 0.11 52);
+  --destructive: oklch(56% 0.225 26);
+  --destructive-text: oklch(48% 0.195 26);
+  --idle: oklch(76% 0.008 90);
+  --data-1: oklch(52% 0.145 250);
+  --data-2: oklch(66% 0.145 60);
+  --overlay-shadow: 0 10px 30px -12px rgb(0 0 0 / 0.22);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: oklch(15% 0.006 90);
+  --fg: oklch(95.5% 0.004 90);
+  --panel: oklch(18.5% 0.007 90);
+  --surface: oklch(23% 0.009 90);
+  --muted-fg: oklch(70% 0.008 90);
+  --subtle-fg: oklch(58% 0.008 90);
+  --border: oklch(27% 0.009 90);
+  --border-strong: oklch(33% 0.011 90);
+  --hover: oklch(23.5% 0.01 90);
+  --selected: oklch(26.5% 0.012 90);
+  --primary: oklch(95.5% 0.004 90);
+  --primary-fg: oklch(17% 0.008 90);
+  --honey: oklch(80% 0.145 76);
+  --honey-text: oklch(84% 0.14 76);
+  --success: oklch(74% 0.16 162);
+  --success-text: oklch(84% 0.14 162);
+  --warning: oklch(82% 0.16 82);
+  --warning-text: oklch(86% 0.15 82);
+  --destructive: oklch(68% 0.185 24);
+  --destructive-text: oklch(78% 0.15 24);
+  --idle: oklch(52% 0.008 90);
+  --data-1: oklch(70% 0.125 250);
+  --data-2: oklch(74% 0.125 62);
+  --overlay-shadow: 0 12px 34px -12px rgb(0 0 0 / 0.55);
+}
+
+/* 未显式设置语言之外的主题来源：跟随系统。 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+
+    --bg: oklch(15% 0.006 90);
+    --fg: oklch(95.5% 0.004 90);
+    --panel: oklch(18.5% 0.007 90);
+    --surface: oklch(23% 0.009 90);
+    --muted-fg: oklch(70% 0.008 90);
+    --subtle-fg: oklch(58% 0.008 90);
+    --border: oklch(27% 0.009 90);
+    --border-strong: oklch(33% 0.011 90);
+    --hover: oklch(23.5% 0.01 90);
+    --selected: oklch(26.5% 0.012 90);
+    --primary: oklch(95.5% 0.004 90);
+    --primary-fg: oklch(17% 0.008 90);
+    --honey: oklch(80% 0.145 76);
+    --honey-text: oklch(84% 0.14 76);
+    --success: oklch(74% 0.16 162);
+    --success-text: oklch(84% 0.14 162);
+    --warning: oklch(82% 0.16 82);
+    --warning-text: oklch(86% 0.15 82);
+    --destructive: oklch(68% 0.185 24);
+    --destructive-text: oklch(78% 0.15 24);
+    --idle: oklch(52% 0.008 90);
+    --data-1: oklch(70% 0.125 250);
+    --data-2: oklch(74% 0.125 62);
+    --overlay-shadow: 0 12px 34px -12px rgb(0 0 0 / 0.55);
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-fg: var(--fg);
+  --color-panel: var(--panel);
+  --color-surface: var(--surface);
+  --color-muted-fg: var(--muted-fg);
+  --color-subtle-fg: var(--subtle-fg);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-hover: var(--hover);
+  --color-selected: var(--selected);
+  --color-primary: var(--primary);
+  --color-primary-fg: var(--primary-fg);
+  --color-honey: var(--honey);
+  --color-honey-text: var(--honey-text);
+  --color-success: var(--success);
+  --color-success-text: var(--success-text);
+  --color-warning: var(--warning);
+  --color-warning-text: var(--warning-text);
+  --color-destructive: var(--destructive);
+  --color-destructive-text: var(--destructive-text);
+  --color-idle: var(--idle);
+  --color-data-1: var(--data-1);
+  --color-data-2: var(--data-2);
+
+  --font-ui: system-ui, -apple-system, 'Segoe UI', 'Noto Sans CJK SC', sans-serif;
+  --font-mono: ui-monospace, 'JetBrains Mono', 'SF Mono', Menlo, monospace;
+
+  --text-metric: 1.75rem;
+  --text-metric--line-height: 1.05;
+  --text-metric--font-weight: 600;
+  --text-title: 0.9375rem;
+  --text-title--line-height: 1.35;
+  --text-title--font-weight: 600;
+  --text-body: 0.8125rem;
+  --text-body--line-height: 1.5;
+  --text-body--font-weight: 400;
+  --text-label: 0.6875rem;
+  --text-label--line-height: 1.45;
+  --text-label--font-weight: 500;
+  --text-code: 0.71875rem;
+  --text-code--line-height: 1.45;
+
+  --radius-control: 6px;
+  --radius-group: 8px;
+  --radius-overlay: 10px;
+
+  --shadow-overlay: var(--overlay-shadow);
+  --ease-apiary: cubic-bezier(0.22, 0.8, 0.24, 1);
+}

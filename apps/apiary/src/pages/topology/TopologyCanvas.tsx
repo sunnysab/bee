@@ -1,0 +1,236 @@
+import {
+  BaseEdge,
+  Handle,
+  Position,
+  ReactFlow,
+  type Edge,
+  type EdgeProps,
+  type Node,
+  type NodeProps,
+} from '@xyflow/react'
+import '@xyflow/react/dist/style.css'
+import { useMemo, useState } from 'react'
+import type { PathRecord, TopologyItem } from '../../api/types'
+import { buildTopologyGraph, edgeGeometry } from './layout'
+import { cn } from '../../lib/cn'
+
+export interface TopoNodeData extends Record<string, unknown> {
+  label: string
+  sublabel: string
+  kind: 'local' | 'direct' | 'relay' | 'remote'
+  nodeWidth: number
+  nodeHeight: number
+  dimmed: boolean
+  active: boolean
+}
+
+type TopoFlowNode = Node<TopoNodeData, 'apiary'>
+
+function TopoNodeView({ data }: NodeProps<TopoFlowNode>) {
+  const local = data.kind === 'local'
+  return (
+    <div
+      style={{ width: data.nodeWidth, height: data.nodeHeight }}
+      className={cn(
+        'flex items-center gap-2 rounded-[var(--radius-control)] border bg-[var(--panel)] px-2 text-left transition-opacity duration-150',
+        local
+          ? 'border-[var(--honey)] [border-width:1.5px]'
+          : data.active
+            ? 'border-[var(--border-strong)]'
+            : 'border-[var(--border)]',
+        data.dimmed ? 'opacity-60' : 'opacity-100',
+      )}
+    >
+      <span className="size-1.5 shrink-0 rounded-full bg-[var(--success)]" aria-hidden />
+      <span className="flex min-w-0 flex-col leading-tight">
+        <span className="truncate text-[12px] font-medium">{data.label}</span>
+        <span className="truncate text-[11px] text-[var(--muted-fg)]">{data.sublabel}</span>
+      </span>
+      <Handle id="left" type="source" position={Position.Left} className="topo-handle" />
+      <Handle id="right" type="source" position={Position.Right} className="topo-handle" />
+      <Handle id="in" type="target" position={Position.Left} className="topo-handle" />
+    </div>
+  )
+}
+
+const NODE_TYPES = { apiary: TopoNodeView }
+
+function TopoEdgeView({
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  data,
+}: EdgeProps) {
+  const dimmed = data?.dimmed === true
+  const thickness = data?.active === true ? 1.5 : 1
+  const kind = data?.kind === 'relay' ? 'relay' : 'direct'
+  const { path, arrow } = useMemo(
+    () => edgeGeometry({ x: sourceX, y: sourceY }, { x: targetX, y: targetY }),
+    [sourceX, sourceY, targetX, targetY],
+  )
+  const stroke = kind === 'relay' ? 'var(--data-2)' : 'var(--border-strong)'
+
+  return (
+    <g style={{ opacity: dimmed ? 0.4 : 1 }}>
+      <BaseEdge
+        path={path}
+        style={{
+          stroke,
+          strokeWidth: thickness,
+          strokeDasharray: kind === 'relay' ? '4 3' : undefined,
+        }}
+      />
+      <polygon
+        points="0,-3.2 6,0 0,3.2"
+        transform={`translate(${arrow.x} ${arrow.y}) rotate(${arrow.angle})`}
+        fill={stroke}
+      />
+    </g>
+  )
+}
+
+const EDGE_TYPES = { apiary: TopoEdgeView }
+
+export type TopologyFilter = 'all' | 'direct' | 'relay'
+
+interface TopologyCanvasProps {
+  items: readonly TopologyItem[]
+  paths: readonly PathRecord[]
+  localId: string | null
+  localLabel: string
+  localSublabel: string
+  filter?: TopologyFilter
+  compact?: boolean
+  heightClass?: string
+  selectedId?: string | null
+  onSelect?: (id: string | null) => void
+  className?: string
+}
+
+/**
+ * 拓扑画布：节点位置由本机视角的分层布局确定，边是三次贝塞尔曲线并带方向箭头。
+ * 画布本身不画点阵/网格背景，也不显示 minimap。
+ */
+export function TopologyCanvas({
+  items,
+  paths,
+  localId,
+  localLabel,
+  localSublabel,
+  filter = 'all',
+  compact = false,
+  heightClass = 'h-[280px]',
+  selectedId = null,
+  onSelect,
+  className,
+}: TopologyCanvasProps) {
+  const nodeWidth = compact ? 112 : 132
+  const nodeHeight = compact ? 36 : 40
+  const graph = useMemo(
+    () =>
+      buildTopologyGraph({
+        items,
+        paths,
+        localId,
+        localLabel,
+        localSublabel,
+        width: 1180,
+        height: compact ? 300 : 560,
+        nodeWidth,
+        nodeHeight,
+      }),
+    [items, paths, localId, localLabel, localSublabel, compact, nodeWidth, nodeHeight],
+  )
+
+  const [hovered, setHovered] = useState<string | null>(null)
+
+  const connected = useMemo(() => {
+    if (!selectedId) return null
+    const set = new Set<string>([selectedId])
+    for (const edge of graph.edges) {
+      if (edge.source === selectedId) set.add(edge.target)
+      if (edge.target === selectedId) set.add(edge.source)
+    }
+    return set
+  }, [graph.edges, selectedId])
+
+  const nodes = useMemo<TopoFlowNode[]>(
+    () =>
+      graph.nodes.map((node) => {
+        const highlighted = hovered === node.id || selectedId === node.id
+        return {
+          id: node.id,
+          type: 'apiary' as const,
+          position: { x: node.x, y: node.y },
+          data: {
+            label: node.label,
+            sublabel: node.sublabel,
+            kind: node.kind,
+            nodeWidth,
+            nodeHeight,
+            dimmed: connected !== null && !connected.has(node.id),
+            active: highlighted,
+          },
+          draggable: false,
+          selectable: false,
+          connectable: false,
+          focusable: false,
+        }
+      }),
+    [graph.nodes, connected, hovered, nodeHeight, nodeWidth, selectedId],
+  )
+
+  const edges = useMemo<Edge[]>(
+    () =>
+      graph.edges
+        .filter((edge) => filter === 'all' || edge.kind === filter)
+        .map((edge) => {
+          const source = graph.nodes.find((node) => node.id === edge.source)
+          const target = graph.nodes.find((node) => node.id === edge.target)
+          const sourceHandle =
+            source && target && target.x < source.x ? 'left' : 'right'
+          const isActive =
+            selectedId !== null && (edge.source === selectedId || edge.target === selectedId)
+          return {
+            id: edge.id,
+            source: edge.source,
+            target: edge.target,
+            sourceHandle,
+            targetHandle: 'in',
+            type: 'apiary',
+            data: {
+              kind: edge.kind,
+              dimmed: connected !== null && !isActive,
+              active: isActive,
+            },
+          }
+        }),
+    [connected, filter, graph.edges, graph.nodes, selectedId],
+  )
+
+  return (
+    <div className={cn('relative w-full overflow-hidden', heightClass, className)}>
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={NODE_TYPES}
+        edgeTypes={EDGE_TYPES}
+        fitView
+        fitViewOptions={{ padding: 0.06, minZoom: 0.55, maxZoom: 1 }}
+        panOnDrag={false}
+        zoomOnScroll={false}
+        zoomOnPinch={false}
+        zoomOnDoubleClick={false}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        elementsSelectable={false}
+        proOptions={{ hideAttribution: true }}
+        onNodeClick={(_, node) => onSelect?.(node.id === selectedId ? null : node.id)}
+        onNodeMouseEnter={(_, node) => setHovered(node.id)}
+        onNodeMouseLeave={() => setHovered(null)}
+        onPaneClick={() => onSelect?.(null)}
+      />
+    </div>
+  )
+}

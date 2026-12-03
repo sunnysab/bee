@@ -1,0 +1,388 @@
+/**
+ * 管理 RPC 返回值的 TS 形状，字段名与 docs/management-api.md 中的 JSON 一致。
+ * 所有十六进制标识符都是小写十六进制字符串；秒与序号是规范十进制字符串。
+ */
+
+export type Hex32 = string
+export type Hex16 = string
+export type Decimal = string
+
+export interface Head {
+  seq: Decimal
+  commit_id: Hex32
+}
+
+export interface PageView {
+  network: Hex32
+  epoch: Decimal
+  head_seq: Decimal
+  head_id: Hex32
+  digest: Hex32
+  observed_at?: Decimal
+}
+
+export interface Page<T> {
+  items: T[]
+  next_cursor: string | null
+  view: PageView | null
+}
+
+export interface ConnectivitySummary {
+  [field: string]: unknown
+}
+
+export interface NodeStatus {
+  node_id: Hex32
+  network_id: Hex32
+  alias: string | null
+  ready: boolean
+  management_ready: boolean
+  business_materialized: boolean
+  head: Head | null
+  node_ipv4: string | null
+  node_ipv6: string | null
+  bind: string[]
+  connectivity_summary: ConnectivitySummary
+}
+
+export interface DiscoveryView {
+  enabled: boolean
+  feature_available?: boolean
+  read_only?: boolean
+  cleanup_pending?: boolean
+  local?: string | null
+  announce_enabled?: boolean
+  sequence?: number | null
+  generation?: number | null
+  hints_count?: number | null
+  last_error?: string | null
+  last_announce_error?: string | null
+}
+
+export interface MappingFact {
+  socket: number
+  local: string
+  external: string
+  generation: number
+  observed_at: number
+  expires_at: number
+  public_reachability_proven: boolean
+}
+
+export interface MappingSample {
+  [field: string]: unknown
+}
+
+export interface PunchCandidate {
+  address: string
+  socket: number
+  generation: number
+  proved: boolean
+}
+
+export interface PunchStatus {
+  peer: Hex32
+  generation: number
+  transaction: string
+  announcement: number | null
+  candidates: PunchCandidate[]
+  state: string
+  reason: string
+  sent: number
+  received: number
+  deadline_ms: number
+}
+
+export interface StunObservation {
+  socket: number
+  generation: number
+  local: string
+  server: string
+  external: string
+  observed_at: number
+  expires_at: number
+}
+
+export interface ConnectivityStatus {
+  dht: DiscoveryView
+  mapping: MappingFact | null
+  mapping_samples: MappingSample[]
+  punch: PunchStatus[]
+  punch_announcement_rejections: number
+  direct_probe_events: string[]
+  stun: StunObservation[]
+}
+
+export interface HistogramSnapshot {
+  buckets: number[]
+  count: number
+  sum_us: number
+}
+
+export interface TransportSnapshot {
+  tx_packets: number
+  tx_bytes: number
+  rx_packets: number
+  rx_bytes: number
+}
+
+export interface StatisticsSnapshot {
+  enabled: boolean
+  event_time: number
+  monotonic_ms: number
+  counters: number[]
+  gauges: number[]
+  drops: number[]
+  mapping_failures: number[]
+  lookup_results: number[]
+  claims: number[]
+  histograms: HistogramSnapshot[]
+  transports: TransportSnapshot[]
+}
+
+export interface StatisticsView {
+  mode: string
+  snapshot: StatisticsSnapshot
+  counter_names: string[]
+  gauge_names: string[]
+  histogram_bounds_us: number[]
+  transport_order: string[]
+}
+
+export type PathKind = 'direct' | 'relay'
+
+export interface PathRecord {
+  path: Hex32
+  peer: Hex32
+  next_hop: Hex32
+  kind: PathKind
+  transport: string
+  scheduler_mode: string | null
+  local: string
+  remote: string
+  rule_origin: string | null
+  route_constraint: string | null
+  family_constraint: string
+  outer_family: string
+  fallback_reason: string | null
+  generation: number
+  expires_at_ms: number
+  rtt_us: number | null
+}
+
+export interface NeighborRecord {
+  node: Hex32
+  alias: string | null
+  node_ipv4: string | null
+  node_ipv6: string | null
+  endpoints: string[]
+  neighbor: boolean
+  active_paths: PathRecord[]
+}
+
+export interface ObservabilityNode {
+  node_id: Hex32
+  network: Hex32
+  epoch: Decimal | null
+  head_seq: Decimal | null
+  head_id: Hex32 | null
+  digest: Hex32 | null
+  ready: boolean | null
+  business_materialized: boolean | null
+  source: 'local' | 'local_governance'
+  member?: MemberRecord
+}
+
+export interface TopologyNodeItem {
+  kind: 'node'
+  node: Hex32
+  relay: boolean
+}
+
+export interface TopologyLinkItem {
+  kind: 'link'
+  a: Hex32
+  b: Hex32
+  transport: string
+}
+
+export interface TopologyRouteItem {
+  kind: 'route'
+  peer: Hex32
+  next: Hex32
+}
+
+export type TopologyItem = TopologyNodeItem | TopologyLinkItem | TopologyRouteItem
+
+export interface MemberRecord {
+  node: Hex32
+  expires: Decimal
+  relay: boolean
+  data: boolean
+  op: Hex32
+}
+
+export interface AclRule {
+  kind: 'node' | 'packet'
+  rule: Hex16
+  subject: Hex32
+  resource: Hex16
+  effect: string
+  valid_until: Decimal
+  op: Hex32
+}
+
+export type AclVerdict = 'allow' | 'deny' | 'absent'
+
+export interface AclEvaluateResult {
+  head: Head
+  verdict: AclVerdict
+}
+
+export interface IpamPool {
+  pool: Hex16
+  realm: Hex16
+  address: string
+  prefix_len: number
+  kind: string
+  lease_secs: number
+  op: Hex32
+}
+
+export interface IpamClaim {
+  claim: Hex32
+  realm: Hex16
+  pool: Hex16
+  node: Hex32
+  address: string
+  kind: string
+  generation: Decimal
+  valid_until: Decimal
+  op: Hex32
+}
+
+export interface IpamAddress {
+  claim: Hex32
+  node: Hex32
+  pool: Hex16
+  address: string
+  kind: string
+  phase: string
+  valid_until: Decimal
+  proof: Hex32
+}
+
+export interface ActionDto {
+  type: string
+  [field: string]: unknown
+}
+
+export interface CommitOp {
+  claims: {
+    network: Hex32
+    epoch: Decimal
+    parents: Hex32[]
+  }
+  author_public: Hex32
+  action: ActionDto
+  signature: string
+}
+
+export interface ManagementCommit {
+  op: CommitOp
+  seq: Decimal
+  previous: Hex32
+  committed_at: Decimal
+  signature: string
+  commit_id: Hex32
+}
+
+export interface CapabilityGrant {
+  grant: Hex32
+  subject: Hex32
+  mask: number
+  scope: { kind: 'network' } | { kind: 'resource'; resource_id: Hex16 }
+  not_before: Decimal
+  expires: Decimal
+  revoked_by: Hex32 | null
+  active: boolean
+}
+
+export interface AuditRecord {
+  seq: Decimal
+  wall: Decimal
+  principal: Hex32
+  method: string
+  outcome: string
+  attempt: Decimal | null
+  reason: string | null
+}
+
+export interface ConfigEffective {
+  durable: boolean
+  source_changed: boolean
+  state: 'active' | 'applying' | 'degraded'
+}
+
+export interface ConfigView {
+  generation: Decimal
+  source_format: 'toml'
+  config: Record<string, unknown>
+  effective: ConfigEffective
+  head: Head | null
+}
+
+export interface ConfigValidateResult {
+  valid: boolean
+  changes: string[]
+  warnings: string[]
+}
+
+export interface ConfigReloadResult {
+  reload_id: string
+  generation: Decimal
+  changes: string[]
+  durable: boolean
+  state: string
+  effective?: ConfigEffective
+  error?: string
+}
+
+export interface TicketInspect {
+  subject: Hex32
+  network: Hex32
+  revision: Decimal
+  valid_from: Decimal
+  expires: Decimal
+  revoked: boolean
+  verified: boolean
+}
+
+export interface PrepareOpParams {
+  claims: { network: Hex32; epoch: Decimal; parents: Hex32[] }
+  author_public: Hex32
+  action: ActionDto
+}
+
+export interface PrepareOpResult {
+  signing_input_base64: string
+  prepare_token: string
+  expires_at: Decimal
+}
+
+export interface TicketClaims {
+  network: Hex32
+  subject: Hex32
+  revision: Decimal
+  valid_from: Decimal
+  expires: Decimal
+  relay?: boolean
+  data?: boolean
+}
+
+export interface TicketIssueResult {
+  ticket: string
+  ticket_sha256: string
+  revision: Decimal
+  state: string
+}
