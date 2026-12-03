@@ -40,6 +40,57 @@ impl Sites<2> {
     }
 }
 
+#[track_caller]
+pub(super) fn pump_until<const N: usize>(
+    sites: &mut Sites<N>,
+    start: u64,
+    name: &str,
+    mut ready: impl FnMut(&mut Sites<N>, u64) -> bool,
+) -> u64 {
+    let started = std::time::Instant::now();
+    let mut now = start;
+    loop {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "waiting for {name} at {now}ms after {:?}; nodes=(index, round_keys, (peer, punch_relay, attempted), bootstrap_observations) {:?}",
+            started.elapsed(),
+            (0..=N)
+                .map(|index| {
+                    let node = &sites.lab.nodes[index];
+                    let state = &node.enrollment.as_ref().unwrap().autonomy;
+                    (
+                        index,
+                        node.punch_status(now)
+                            .iter()
+                            .map(|round| round.peer)
+                            .collect::<Vec<_>>(),
+                        sites
+                            .lab
+                            .nodes
+                            .iter()
+                            .filter(|peer| peer.id() != node.id())
+                            .map(|peer| {
+                                let id = peer.id();
+                                (
+                                    id,
+                                    node.punch_relay(id, now),
+                                    state.directory.attempted(&id),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        node.bootstrap_observations(now).len(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        if ready(sites, now) {
+            return now;
+        }
+        now += 25;
+        sites.pump(now, now);
+    }
+}
+
 impl<const N: usize> Sites<N> {
     fn with_leaves() -> Self {
         Self::with_lab(
@@ -855,8 +906,20 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
     let sender = 3 - victim;
     let peer = sites.lab.nodes[sender].id();
     let recipient = sites.lab.nodes[victim].id();
+    let mut now = pump_until(
+        &mut sites,
+        7500,
+        "forged probe ACK victim round",
+        |sites, now| {
+            sites.lab.nodes[victim]
+                .punch_status(now)
+                .iter()
+                .any(|s| s.peer == peer)
+        },
+    );
+    let wall = WALL + now / 1000;
     let status = sites.lab.nodes[victim]
-        .punch_status(7500)
+        .punch_status(now)
         .into_iter()
         .find(|s| s.peer == peer)
         .unwrap();
@@ -866,7 +929,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         .unwrap()
         .autonomy
         .directory
-        .current(&peer, 7500)
+        .current(&peer, now)
         .unwrap();
     let address = sites.gateways[sender - 1].local_addr().unwrap();
     let (family, port, ip) = crate::address_fields(address);
@@ -874,7 +937,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         id: status.transaction,
         generation: 1,
         announcement,
-        expires: WALL + 20,
+        expires: wall + 13,
         phase: 3,
         entries: vec![Candidate {
             id: 1,
@@ -898,7 +961,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         {
             match fault {
                 0 => *id = [0xff; 16],
-                1 => *expires = WALL + 7,
+                1 => *expires = WALL + now / 1000,
                 2 => entries[0].port = if port == 65535 { 65534 } else { port + 1 },
                 _ => {}
             }
@@ -922,7 +985,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
                     recipient
                 },
                 &payload,
-                WALL + 7,
+                WALL + now / 1000,
             )
             .unwrap();
         if fault == 5 {
@@ -938,8 +1001,8 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
                         address
                     },
                     &bytes,
-                    WALL + 7,
-                    7500
+                    WALL + now / 1000,
+                    now
                 )
                 .unwrap()
                 .is_err()
@@ -954,7 +1017,8 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             &sites.gateways[sender - 1]
         };
         socket.send_to(&bytes, sites.internal[victim - 1]).unwrap();
-        sites.pump(7500, 7525);
+        now += 25;
+        sites.pump(now, now);
         let node = &sites.lab.nodes[victim];
         assert!(
             !node.session_engine.hop_preferred.contains_key(&peer),
@@ -969,7 +1033,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             "fault {fault}"
         );
         assert_eq!(
-            node.punch_status(7525)
+            node.punch_status(now)
                 .into_iter()
                 .find(|s| s.peer == peer)
                 .unwrap()
@@ -984,7 +1048,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             sites.lab.nodes[sender].trust.network,
             recipient,
             &good,
-            WALL + 7,
+            WALL + now / 1000,
         )
         .unwrap();
     let node = &mut sites.lab.nodes[victim];
@@ -1000,8 +1064,8 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
                 address
             },
             &bytes,
-            WALL + 7,
-            7525
+            WALL + now / 1000,
+            now
         ),
         Some(Err(bee_core::Error::Invalid("PUNCH_UNSOLICITED")))
     ));
@@ -1014,10 +1078,10 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             .any(|h| h.peer == peer)
     );
     // Revocation and replacement cancel the original transaction; a late valid signature cannot revive it.
-    sites.lab.nodes[victim].revoke_member(peer, WALL + 7, 7525);
+    sites.lab.nodes[victim].revoke_member(peer, WALL + now / 1000, now);
     assert!(
         sites.lab.nodes[victim]
-            .punch_status(7525)
+            .punch_status(now)
             .iter()
             .all(|s| s.peer != peer)
     );
@@ -1027,16 +1091,17 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             sites.lab.nodes[sender].trust.network,
             recipient,
             &good,
-            WALL + 7,
+            WALL + now / 1000,
         )
         .unwrap();
     sites.gateways[sender - 1]
         .send_to(&bytes, sites.internal[victim - 1])
         .unwrap();
-    sites.pump(7525, 7550);
+    now += 25;
+    sites.pump(now, now);
     assert!(
         sites.lab.nodes[victim]
-            .punch_status(7550)
+            .punch_status(now)
             .iter()
             .all(|s| s.peer != peer)
     );
@@ -1102,8 +1167,14 @@ fn closed_native_permission_cancels_punches_without_new_io_or_sequences() {
 fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple() {
     let mut sites = Sites::new();
     sites.pump(0, 7500);
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "socket replacement active transaction",
+        |sites, now| !sites.lab.nodes[1].punch_status(now).is_empty(),
+    );
     let node = &mut sites.lab.nodes[1];
-    let before = node.punch_status(7500);
+    let before = node.punch_status(now);
     assert!(!before.is_empty());
     let old_punch_generation = node
         .enrollment
@@ -1114,7 +1185,7 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
         .generation();
     let detached = node.transports.sockets.pop().unwrap();
     assert!(
-        node.punch_status(7500)
+        node.punch_status(now)
             .iter()
             .all(|s| s.candidates.is_empty())
     );
@@ -1130,8 +1201,8 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
     socket.set_nonblocking(true).unwrap();
     node.transports.sockets[0] = Io::new(socket);
     assert_ne!(node.transports.sockets[0].generation(), old_generation);
-    node.sync_punches(7500);
-    assert!(node.punch_status(7500).is_empty());
+    node.sync_punches(now);
+    assert!(node.punch_status(now).is_empty());
     assert!(
         node.enrollment
             .as_ref()
@@ -1143,7 +1214,7 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
         "a socket replacement is an explicit invalidating restart"
     );
     assert_eq!(node.autonomy_resources().unwrap().punch_peers, 0);
-    assert!(node.bootstrap_observations(7500).is_empty());
+    assert!(node.bootstrap_observations(now).is_empty());
 }
 
 #[test]
@@ -1152,9 +1223,20 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
     sites.pump(0, 6500);
     sites.demand(6500, 1);
     sites.pump(6500, 7500);
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "both rounds before home restart",
+        |sites, now| {
+            sites.lab.nodes[1..]
+                .iter()
+                .all(|node| !node.punch_status(now).is_empty())
+        },
+    );
+    let shift = now - 7500;
     let old: Vec<_> = sites.lab.nodes[1..]
         .iter()
-        .map(|n| n.punch_status(7500))
+        .map(|n| n.punch_status(now))
         .collect();
     assert!(old.iter().all(|rows| !rows.is_empty()));
     let mut home = sites.lab.nodes.remove(0);
@@ -1178,8 +1260,8 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
         },
         &[address],
         limits,
-        WALL + 7,
-        7500,
+        WALL + now / 1000,
+        now,
     )
     .unwrap();
     // Keep the public bootstrap translators; replace the private home backend.
@@ -1187,27 +1269,27 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
     socket.set_nonblocking(true).unwrap();
     home.transports.sockets[0] = Io::new(socket);
     let home_id = home.id();
-    assert!(home.punch_status(7500).is_empty());
+    assert!(home.punch_status(now).is_empty());
     sites.lab.nodes.insert(0, home);
-    sites.pump(7500, 40_000);
-    assert_eq!(sites.business(1, 2, 40_000).next_hop, home_id);
-    assert_eq!(sites.business(2, 1, 40_500).next_hop, home_id);
+    sites.pump(now, 40_000 + shift);
+    assert_eq!(sites.business(1, 2, 40_000 + shift).next_hop, home_id);
+    assert_eq!(sites.business(2, 1, 40_500 + shift).next_hop, home_id);
     sites.direct = true;
-    sites.pump(41_000, 80_000);
+    sites.pump(41_000 + shift, 80_000 + shift);
     let before = sites.lab.nodes[0].stats.wire_sent_data;
     assert_eq!(
-        sites.business(1, 2, 80_000).next_hop,
+        sites.business(1, 2, 80_000 + shift).next_hop,
         sites.lab.nodes[2].id()
     );
     assert_eq!(
-        sites.business(2, 1, 80_500).next_hop,
+        sites.business(2, 1, 80_500 + shift).next_hop,
         sites.lab.nodes[1].id()
     );
     assert_eq!(sites.lab.nodes[0].stats.wire_sent_data, before);
     for (index, previous) in old.iter().enumerate() {
         assert!(
             sites.lab.nodes[index + 1]
-                .punch_status(81_000)
+                .punch_status(81_000 + shift)
                 .iter()
                 .all(|current| previous
                     .iter()
@@ -1223,31 +1305,49 @@ fn bootstrap_only_members_punch_and_upgrade_from_relay_without_manual_paths() {
     let a = sites.lab.nodes[1].id();
     let b = sites.lab.nodes[2].id();
     sites.pump(0, 6500);
+    let now = pump_until(
+        &mut sites,
+        6500,
+        "both reflected gateway observations",
+        |sites, now| {
+            sites
+                .gateways
+                .iter()
+                .zip(&sites.lab.nodes[1..])
+                .all(|(gateway, node)| {
+                    let external = gateway.local_addr().unwrap();
+                    node.bootstrap_observations(now)
+                        .iter()
+                        .any(|fact| fact.external_addr == external)
+                })
+        },
+    );
+    let shift = now - 6500;
     for index in 0..2 {
         let external = sites.gateways[index].local_addr().unwrap();
         assert!(
             sites.lab.nodes[index + 1]
-                .bootstrap_observations(6500)
+                .bootstrap_observations(now)
                 .iter()
                 .any(|fact| fact.external_addr == external)
         );
     }
     // Only ordinary business traffic requests connectivity; no explicit connection API.
-    sites.demand(6500, 1);
-    sites.pump(6500, 12_000);
+    sites.demand(now, 1);
+    sites.pump(now, 12_000 + shift);
     let before = sites.lab.nodes[0].stats.wire_sent_data;
-    assert_eq!(sites.business(1, 2, 12_000).next_hop, home);
+    assert_eq!(sites.business(1, 2, 12_000 + shift).next_hop, home);
     assert!(sites.lab.nodes[0].stats.wire_sent_data > before);
-    assert_eq!(sites.business(2, 1, 12_500).next_hop, home);
+    assert_eq!(sites.business(2, 1, 12_500 + shift).next_hop, home);
     assert!(sites.rejected > 0);
 
     sites.direct = true;
     // Three first-round attempts were lost. Recovery must wait for the local 24s round
     // plus 2s backoff; a fresh signed announcement is not extra attempt credit.
-    sites.pump(13_000, 40_000);
+    sites.pump(13_000 + shift, 40_000 + shift);
     let before = sites.lab.nodes[0].stats.wire_sent_data;
-    let forward = sites.business(1, 2, 40_000);
-    let reverse = sites.business(2, 1, 40_500);
+    let forward = sites.business(1, 2, 40_000 + shift);
+    let reverse = sites.business(2, 1, 40_500 + shift);
     assert_eq!(forward.next_hop, b);
     assert_eq!(reverse.next_hop, a);
     assert_eq!(forward.remote_addr, sites.gateways[1].local_addr().unwrap());
@@ -1266,18 +1366,18 @@ fn bootstrap_only_members_punch_and_upgrade_from_relay_without_manual_paths() {
 
     sites.direct = false;
     sites.outbound_until = [[0; 2]; 2];
-    sites.pump(41_000, 56_000);
+    sites.pump(41_000 + shift, 56_000 + shift);
     let before = sites.lab.nodes[0].stats.wire_sent_data;
-    assert_eq!(sites.business(1, 2, 56_000).next_hop, home);
-    assert_eq!(sites.business(2, 1, 56_500).next_hop, home);
+    assert_eq!(sites.business(1, 2, 56_000 + shift).next_hop, home);
+    assert_eq!(sites.business(2, 1, 56_500 + shift).next_hop, home);
     assert!(sites.lab.nodes[0].stats.wire_sent_data > before);
 
     sites.direct = true;
     sites.outbound_until = [[0; 2]; 2];
-    sites.pump(57_000, 80_000);
+    sites.pump(57_000 + shift, 80_000 + shift);
     let before = sites.lab.nodes[0].stats.wire_sent_data;
-    assert_eq!(sites.business(1, 2, 80_000).next_hop, b);
-    assert_eq!(sites.business(2, 1, 80_500).next_hop, a);
+    assert_eq!(sites.business(1, 2, 80_000 + shift).next_hop, b);
+    assert_eq!(sites.business(2, 1, 80_500 + shift).next_hop, a);
     assert_eq!(sites.lab.nodes[0].stats.wire_sent_data, before);
     assert!(sites.outbound_until[0][1] > 0 && sites.outbound_until[1][0] > 0);
 }
@@ -2024,16 +2124,34 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
     let mut sites = Sites::<3>::with_lab(lab, [0, 250, 500]);
     sites.direct = true;
     sites.pump(0, 6500);
+    let now = pump_until(
+        &mut sites,
+        6500,
+        "all four-member gateway observations",
+        |sites, now| {
+            sites
+                .gateways
+                .iter()
+                .zip(&sites.lab.nodes[1..])
+                .all(|(gateway, node)| {
+                    let external = gateway.local_addr().unwrap();
+                    node.bootstrap_observations(now)
+                        .iter()
+                        .any(|fact| fact.external_addr == external)
+                })
+        },
+    );
+    let shift = now - 6500;
     for (gateway, node) in sites.gateways.iter().zip(&sites.lab.nodes[1..]) {
         let external = gateway.local_addr().unwrap();
         assert!(
-            node.bootstrap_observations(6500)
+            node.bootstrap_observations(now)
                 .iter()
                 .any(|fact| fact.external_addr == external)
         );
     }
-    sites.demand(6500, 0);
-    sites.pump(6500, 40_000);
+    sites.demand(now, 0);
+    sites.pump(now, 40_000 + shift);
 
     let home = sites.lab.nodes[0].id();
     let members: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
@@ -2048,7 +2166,7 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
         .map(|node| node.stats.wire_sent_data)
         .collect();
     for round in 0..4 {
-        let now = 40_000 + u64::from(round) * 500;
+        let now = 40_000 + shift + u64::from(round) * 500;
         let mut expected: [_; 4] = std::array::from_fn(|_| Vec::new());
         // Send in all twelve directions before polling any node or translator.
         for (target, incoming) in expected.iter_mut().enumerate() {

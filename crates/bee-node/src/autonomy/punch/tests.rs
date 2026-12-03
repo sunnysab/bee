@@ -1,5 +1,8 @@
 use super::*;
-use crate::autonomy::{punch_tests::Sites, tests::Lab};
+use crate::autonomy::{
+    punch_tests::{Sites, pump_until},
+    tests::Lab,
+};
 
 #[test]
 fn final_request_needs_the_already_installed_remote_transaction() {
@@ -314,8 +317,13 @@ fn multi_socket_offer_matches_public_hints_and_tracks_each_fd() {
 fn still_valid_bootstrap_offer_survives_identical_signed_refresh_only() {
     let mut sites = Sites::new();
     sites.pump(0, 6500);
+    let now = pump_until(&mut sites, 6500, "signed reflected offer", |sites, now| {
+        sites.lab.nodes[1]
+            .offer_reference(1000 + now / 1000, now)
+            .is_some()
+    });
     let node = &mut sites.lab.nodes[1];
-    let (wall, now) = (1006, 6500);
+    let wall = 1000 + now / 1000;
     let prior = node
         .offer_reference(wall, now)
         .expect("signed reflected offer");
@@ -1229,7 +1237,6 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
 fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_credit() {
     let mut sites = Sites::new();
     sites.pump(0, 7500);
-    let (wall, now) = (1007, 7500);
     let victim = if sites.lab.nodes[1].id() < sites.lab.nodes[2].id() {
         1
     } else {
@@ -1238,6 +1245,32 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     let sender = 3 - victim;
     let home = sites.lab.nodes[0].id();
     let peer = sites.lab.nodes[sender].id();
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "signed gateway candidate and home endpoint",
+        |sites, now| {
+            let publisher = &sites.lab.nodes[sender];
+            let observations = publisher.bootstrap_observations(now);
+            let signed_gateway = publisher
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .node_record(&peer, 1000 + now / 1000, now)
+                .is_some_and(|record| match &record.body {
+                    Body::Node { endpoints, .. } => endpoints.iter().any(|hint| {
+                        observations.iter().any(|fact| {
+                            fact.bootstrap == home && fact.external_addr == hint.address
+                        })
+                    }),
+                    _ => false,
+                });
+            signed_gateway && sites.lab.nodes[victim].endpoint(home, now, None).is_ok()
+        },
+    );
+    let wall = 1000 + now / 1000;
     // Wildcard fixture bindings normally hide this case. Keep a real local alias visible
     // to receive_autonomy without changing the translator or omitting the offered entry.
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1590,6 +1623,21 @@ fn deliver_probe_ack(sites: &mut Sites, victim: usize, socket: usize, now: u64) 
     endpoint
 }
 
+fn probe_ready(sites: &Sites, victim: usize) -> bool {
+    let peer = sites.lab.nodes[3 - victim].id();
+    let node = &sites.lab.nodes[victim];
+    node.enrollment
+        .as_ref()
+        .unwrap()
+        .autonomy
+        .punch
+        .rounds
+        .get(&peer)
+        .is_some_and(|round| {
+            round.remote.is_some() && round.sent.iter().any(|pair| pair.local_socket == 0)
+        })
+}
+
 fn assert_proved_second_socket_starts_neighbor_authentication(lower_id: bool) {
     let mut sites = Sites::new();
     let victim = if (sites.lab.nodes[1].id() < sites.lab.nodes[2].id()) == lower_id {
@@ -1661,9 +1709,15 @@ fn higher_id_with_the_only_proof_starts_neighbor_authentication() {
 fn crossed_proofs_converge_on_one_neighbor_epoch() {
     let mut sites = Sites::new();
     sites.pump(0, 7500);
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "crossed proofs on both peers",
+        |sites, _| probe_ready(sites, 1) && probe_ready(sites, 2),
+    );
     // Both endpoints have started the real handshake before either receives the other's INIT.
     for (local, remote) in [(1, 2), (2, 1)] {
-        deliver_probe_ack(&mut sites, local, 0, 7500);
+        deliver_probe_ack(&mut sites, local, 0, now);
         let peer = sites.lab.nodes[remote].id();
         assert!(
             sites.lab.nodes[local]
@@ -1674,7 +1728,7 @@ fn crossed_proofs_converge_on_one_neighbor_epoch() {
         );
     }
     sites.direct = true;
-    sites.pump(7525, 15_000);
+    sites.pump(now + 25, now + 7500);
     let [a, b] = [sites.lab.nodes[1].id(), sites.lab.nodes[2].id()];
     let epoch = sites.lab.nodes[1]
         .neighbor_epoch(b)
@@ -1707,7 +1761,13 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     let sender = 3 - victim;
     let peer = sites.lab.nodes[sender].id();
     let local = sites.lab.nodes[victim].id();
-    let (now, wall) = (7500, 1007);
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "authenticated validation probe",
+        |sites, _| probe_ready(sites, victim),
+    );
+    let wall = 1000 + now / 1000;
     let later = now + 25;
     let (id, remote_generation, round_sent) = {
         let round = &sites.lab.nodes[victim]
@@ -2106,8 +2166,23 @@ fn candidate_set_diff_retains_unaffected_round_and_generation() {
         2
     };
     let peer = sites.lab.nodes[3 - victim].id();
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "candidate diff charged round",
+        |sites, _| {
+            let node = &sites.lab.nodes[victim];
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .get(&peer)
+                .is_some_and(|round| !round.sent.is_empty())
+        },
+    );
     let node = &mut sites.lab.nodes[victim];
-    let now = 7500;
     node.sync_punches(now);
     let (generation, id, deadline, tx, rx, pair) = {
         let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
@@ -2209,7 +2284,26 @@ fn authenticated_phase_two_enqueues_one_deduplicated_reverse_check() {
     let sender = 3 - victim;
     let peer = sites.lab.nodes[sender].id();
     let local = sites.lab.nodes[victim].id();
-    let (wall, now) = (1007, 7500);
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "phase two sender and victim rounds",
+        |sites, _| {
+            [(victim, peer), (sender, local)]
+                .into_iter()
+                .all(|(index, other)| {
+                    sites.lab.nodes[index]
+                        .enrollment
+                        .as_ref()
+                        .unwrap()
+                        .autonomy
+                        .punch
+                        .rounds
+                        .contains_key(&other)
+                })
+        },
+    );
+    let wall = 1000 + now / 1000;
     let (id, generation, announcement, entries, endpoint) = {
         let node = &sites.lab.nodes[sender];
         let state = &node.enrollment.as_ref().unwrap().autonomy;
@@ -2331,7 +2425,14 @@ fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
         2
     };
     let peer = sites.lab.nodes[3 - victim].id();
-    let (endpoint, pair, bytes, payload) = probe_ack_frame(&sites, victim, 0, 7500);
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "retryable phase three probe",
+        |sites, _| probe_ready(sites, victim),
+    );
+    let wall = 1000 + now / 1000;
+    let (endpoint, pair, bytes, payload) = probe_ack_frame(&sites, victim, 0, now);
     let node = &mut sites.lab.nodes[victim];
     node.enrollment
         .as_mut()
@@ -2345,7 +2446,7 @@ fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
     let limit = node.limits.handshakes;
     node.limits.handshakes = 0;
     let tx = node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer].tx;
-    node.punch_direct(endpoint, &bytes, &payload, 1007, 7500, &mut "round")
+    node.punch_direct(endpoint, &bytes, &payload, wall, now, &mut "round")
         .expect("proof must commit even when NeighborAuth setup is temporarily refused");
     {
         let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
@@ -2357,7 +2458,7 @@ fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
     }
     assert!(node.session_engine.handshakes.is_empty());
     node.limits.handshakes = limit;
-    node.flush_last_probes(1007, 7500 + EGRESS_RETRY_MS);
+    node.flush_last_probes(wall, now + EGRESS_RETRY_MS);
     assert!(
         node.session_engine
             .handshakes
