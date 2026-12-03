@@ -207,8 +207,8 @@ pub async fn apiary_rpc(
 
 /// 读取桥的身份；链路不可用时先尝试重连一次。
 ///
-/// 前端每两秒用这个命令探测一次，它同时充当「重新检测」的入口：桥启动后不必重启
-/// 应用，下一次探测就会接上。
+/// 前端用这个命令做探测与手动「重新检测」：桥启动后不必重启应用，下一次探测
+/// 就会接上。探测失败时错误体里的 message 就是界面要展示的可读原因。
 #[tauri::command]
 pub async fn apiary_info(state: State<'_, AppState>) -> Result<Info, ApiaryError> {
     match state.link().info().await {
