@@ -45,7 +45,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
       actionType: string
       actionParams: Record<string, unknown>
     }) => {
-      if (!head.data) throw new Error('治理 head 不可用')
+      if (!head.data) throw new Error('配置同步 head 不可用')
       return api.prepareOp({
         claims: { network: head.data.network, epoch: head.data.epoch, parents: [] },
         author_public: input.authorPublic,
@@ -213,7 +213,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
       </Section>
 
       <Caption>
-        权限位固定为 7 个；授权与撤销走治理提交，地址池与票据仍需各自权限。
+        权限位固定为 7 个；授权与撤销走配置提交，地址池与票据仍需各自权限。
       </Caption>
     </>
   )
@@ -253,7 +253,7 @@ function describePermission(name: string): string {
     case 'MANAGE_PEERING':
       return '连通性与路径策略'
     case 'DELEGATE_ADMIN':
-      return '读取治理与提交'
+      return '读取配置同步与提交'
     default:
       return ''
   }

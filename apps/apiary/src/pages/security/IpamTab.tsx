@@ -59,7 +59,7 @@ const claimColumns: ReadonlyArray<ApiColumn<IpamClaim>> = [
         variant="text"
         size="sm"
         disabled
-        title={`释放需要签名治理操作：${row.original.claim}`}
+        title={`释放需要签名配置变更：${row.original.claim}`}
       >
         释放
       </Button>
@@ -82,7 +82,7 @@ export function IpamTab({ pools }: { pools: readonly IpamPool[] }) {
     <>
       <Section title="地址池">
         {pools.length === 0 ? (
-          <Empty>没有治理地址池。</Empty>
+          <Empty>没有地址池。</Empty>
         ) : (
           <ul className="flex flex-col">
             {pools.map((pool) => {
@@ -107,7 +107,7 @@ export function IpamTab({ pools }: { pools: readonly IpamPool[] }) {
                     />
                   </span>
                   <span className="text-[11px] text-[var(--muted-fg)]">{pool.kind}</span>
-                  <Button variant="text" size="sm" disabled title="地址池编辑需要签名治理操作">
+                  <Button variant="text" size="sm" disabled title="地址池编辑需要签名配置变更">
                     编辑
                   </Button>
                 </li>
@@ -130,7 +130,7 @@ export function IpamTab({ pools }: { pools: readonly IpamPool[] }) {
         )}
       </Section>
 
-      <Caption>地址池上限与槽位见成员配置 · 释放需要签名治理操作。</Caption>
+      <Caption>地址池上限与槽位见成员配置 · 释放需要签名配置变更。</Caption>
     </>
   )
 }

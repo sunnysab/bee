@@ -107,7 +107,7 @@ export function CommitsTab({ epoch, network }: { epoch: string | null; network: 
     <>
       <MetricRow>
         <MetricCell>
-          <Metric label="epoch" value={epoch ?? '—'} sub={network ? shortHex(network) : '本机治理'} />
+          <Metric label="epoch" value={epoch ?? '—'} sub={network ? shortHex(network) : '本机配置同步'} />
         </MetricCell>
         <MetricCell>
           <Metric label="保留提交" value={items.length} sub="本机保留，不保证完整" />

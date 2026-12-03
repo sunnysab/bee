@@ -1,7 +1,7 @@
 /** 网格与格式工具：只做展示，不读取数据源。 */
 
-/** 长十六进制标识符的短码：前 4 后 4，中间省略号。 */
-export function shortHex(hex: string | null | undefined, head = 4, tail = 4): string {
+/** 长十六进制标识符的短码：默认前 6 后 6，中间省略号。NodeId 是 256 位哈希，4+4 只有 32 位可见，节点多时会出现同码。 */
+export function shortHex(hex: string | null | undefined, head = 6, tail = 6): string {
   if (!hex) return '—'
   if (hex.length <= head + tail + 1) return hex
   return `${hex.slice(0, head)}…${hex.slice(-tail)}`

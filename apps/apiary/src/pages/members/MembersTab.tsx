@@ -123,7 +123,7 @@ export function MembersTab({
   return (
     <>
       <div className="flex flex-wrap items-center justify-end gap-3">
-        <span className="t-label text-[var(--muted-fg)]">成员上限与槽位见本机治理配置</span>
+        <span className="t-label text-[var(--muted-fg)]">成员上限与槽位见本机配置同步配置</span>
         <Button variant="secondary" size="sm" onClick={() => setAddOpen(true)}>
           提交成员变更
         </Button>
@@ -198,7 +198,7 @@ export function MembersTab({
         }
       >
         <p className="mb-2 text-[12px] text-[var(--muted-fg)]">
-          治理写操作需要管理员签名；本页不持有私钥，只转发由外部签名器产出的
+          配置变更需要管理员签名；本页不持有私钥，只转发由外部签名器产出的
           <span className="font-mono"> signed_op</span>。
         </p>
         <textarea

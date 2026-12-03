@@ -65,7 +65,7 @@ export function useAttention(): { items: AttentionItem[]; loading: boolean } {
       result.push({
         id: 'management-unready',
         tone: 'destructive',
-        text: '治理状态未就绪，写操作不可用',
+        text: '配置同步未就绪，写操作不可用',
         to: '/config-sync',
         tab: 'commits',
       })

@@ -172,7 +172,7 @@ export function NodeTable({ rows }: { rows: readonly NodeRow[] }) {
           selected && !selected.isLocal ? (
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] text-[var(--subtle-fg)]">
-                断开只影响本机运行期，不改变治理成员。
+                断开只影响本机运行期，不改变成员身份。
               </span>
               <Button
                 variant="secondary"
