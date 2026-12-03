@@ -125,7 +125,7 @@ export function OverviewPage() {
                 <span>本机视角</span>
                 <span aria-hidden>·</span>
                 <Dot tone={managedReady ? 'success' : 'warning'} />
-                <span>{managedReady ? '配置同步就绪' : '配置同步未就绪'}</span>
+                <span>{managedReady ? '配置已同步' : '配置未同步'}</span>
                 <span aria-hidden>·</span>
                 <Dot tone={businessReady ? 'success' : 'idle'} />
                 <span>{businessReady ? '业务已物化' : '业务未物化'}</span>
@@ -200,7 +200,7 @@ export function OverviewPage() {
                 {head ? `head ${head.seq} · ${shortHex(head.commit_id)}` : 'head 未知'}
               </span>
               <Dot tone={managedReady ? 'success' : 'warning'} />
-              <span>{managedReady ? '配置同步可用' : '配置同步未就绪'}</span>
+              <span>{managedReady ? '配置已同步' : '配置未同步'}</span>
               <span className="ml-auto flex items-center gap-2">
                 {counterTotal(telemetry.data, ['config_submit_accepted_total']) === null ? null : (
                   <span className="text-[var(--muted-fg)]">

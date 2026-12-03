@@ -12,7 +12,7 @@ const TABS = [
   { value: 'tickets' as const, label: '票据' },
 ]
 
-/** 成员：成员 / 票据两个 tab，共用 members.list 与本机配置同步 head。 */
+/** 成员：成员 / 票据两个 tab，共用 members.list 与本机配置版本。 */
 export function MembersPage() {
   const search = useSearch({ from: '/members' }) as { tab?: string }
   const navigate = useNavigate()

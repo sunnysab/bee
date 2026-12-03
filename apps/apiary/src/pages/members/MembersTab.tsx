@@ -123,7 +123,7 @@ export function MembersTab({
   return (
     <>
       <div className="flex flex-wrap items-center justify-end gap-3">
-        <span className="t-label text-[var(--muted-fg)]">成员上限与槽位见本机配置同步配置</span>
+        <span className="t-label text-[var(--muted-fg)]">成员上限与槽位见成员配置</span>
         <Button variant="secondary" size="sm" onClick={() => setAddOpen(true)}>
           提交成员变更
         </Button>

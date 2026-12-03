@@ -45,7 +45,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
       actionType: string
       actionParams: Record<string, unknown>
     }) => {
-      if (!head.data) throw new Error('配置同步 head 不可用')
+      if (!head.data) throw new Error('读不到网络配置版本')
       return api.prepareOp({
         claims: { network: head.data.network, epoch: head.data.epoch, parents: [] },
         author_public: input.authorPublic,
@@ -253,7 +253,7 @@ function describePermission(name: string): string {
     case 'MANAGE_PEERING':
       return '连通性与路径策略'
     case 'DELEGATE_ADMIN':
-      return '读取配置同步与提交'
+      return '读取配置与提交'
     default:
       return ''
   }
