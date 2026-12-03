@@ -1,0 +1,610 @@
+//! Local authorization, version ordering and forwarding decisions, without OS routing.
+use super::*;
+use crate::autonomy::tests::Lab;
+use bee_core::{
+    control::Envelope,
+    identity::{Identity, Trust},
+    routing::{AdvertiseMode, RouteRecord},
+};
+
+const WALL: u64 = 1_800_000_000;
+const NET: NetworkId = [7; 32];
+
+fn group(name: &str) -> AdvertiseGroup {
+    AdvertiseGroup::new(name).unwrap()
+}
+
+fn prefix(address: &str, len: u8) -> CidrPrefix {
+    CidrPrefix::new(address.parse().unwrap(), len).unwrap()
+}
+
+fn identity() -> Identity {
+    Identity::generate().unwrap()
+}
+
+/// One member set where every named identity is a full member.
+fn trust(identities: &[&Identity]) -> Trust {
+    let mut trust = Trust::new(NET);
+    for identity in identities {
+        trust.add(identity.public(), true, true);
+    }
+    trust
+}
+
+fn grant_for(advertiser: &Identity, name: &str, prefix: CidrPrefix) -> PrefixGrant {
+    PrefixGrant {
+        advertiser: advertiser.id(),
+        group: group(name),
+        prefix,
+    }
+}
+
+fn config(grants: Vec<PrefixGrant>) -> Config {
+    Config {
+        accept: AcceptPolicy {
+            accept_subnets: true,
+            ..AcceptPolicy::default()
+        },
+        grants,
+        publish: Vec::new(),
+        interval_ms: 1_000,
+    }
+}
+
+fn advertisement(
+    advertiser: &Identity,
+    name: &str,
+    prefix: CidrPrefix,
+    sequence: u64,
+    now: u64,
+    ttl_secs: u64,
+) -> RouteAdvertisement {
+    RouteAdvertisement {
+        prefix,
+        advertiser: advertiser.id(),
+        group: group(name),
+        mode: AdvertiseMode::Failover,
+        metric: 10,
+        masquerade: false,
+        sequence,
+        expires_at_ms: now.saturating_add(ttl_secs.saturating_mul(1_000)),
+    }
+}
+
+fn record(
+    advertiser: &Identity,
+    advertisement: RouteAdvertisement,
+    issued: u64,
+    expires: u64,
+) -> Vec<u8> {
+    RouteRecord::sign(advertisement, advertiser, NET, [3; 16], issued, expires)
+        .unwrap()
+        .encode()
+        .unwrap()
+}
+
+fn health(identities: &[&Identity]) -> Vec<PeerHealth> {
+    identities
+        .iter()
+        .map(|identity| PeerHealth {
+            node: identity.id(),
+            reachable: true,
+            rtt_us: Some(10),
+        })
+        .collect()
+}
+
+fn router(grants: Vec<PrefixGrant>, now: u64) -> Routes {
+    Routes::new(config(grants), NET, [3; 16], now).unwrap()
+}
+
+#[test]
+fn signature_membership_prefix_and_network_are_all_required() {
+    let local = identity();
+    let peer = identity();
+    let stranger = identity();
+    let mut routes = router(vec![grant_for(&peer, "site", prefix("10.0.0.0", 24))], 0);
+    let signed = |advertisement: RouteAdvertisement, wall: u64| {
+        RouteRecord::sign(advertisement, &peer, NET, [3; 16], wall, wall + 60)
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    let good = signed(advertisement(&peer, "site", prefix("10.0.0.0", 24), 1, 0, 60), WALL);
+
+    // 一份签名正确但未获成员资格的记录不得被接受。
+    assert!(matches!(
+        routes.receive(&good, &trust(&[&local]), WALL, 0),
+        Err(Error::Invalid("ROUTE_UNAUTHORIZED_ADVERTISER"))
+    ));
+    // 成员身份不授予前缀；未出现在授权表中的前缀被拒。
+    let members = trust(&[&local, &peer, &stranger]);
+    assert!(matches!(
+        routes.receive(
+            &signed(
+                advertisement(&peer, "site", prefix("10.9.0.0", 24), 1, 0, 60),
+                WALL
+            ),
+            &members,
+            WALL,
+            0
+        ),
+        Err(Error::Invalid("ROUTE_UNAUTHORIZED_PREFIX"))
+    ));
+    // 同一前缀但另一 group 同样是另一项授权。
+    assert!(matches!(
+        routes.receive(
+            &signed(
+                advertisement(&peer, "other", prefix("10.0.0.0", 24), 1, 0, 60),
+                WALL
+            ),
+            &members,
+            WALL,
+            0
+        ),
+        Err(Error::Invalid("ROUTE_UNAUTHORIZED_PREFIX"))
+    ));
+    // 跨网络的记录即使签名正确也不能进入本网络视图。
+    let foreign = RouteRecord::sign(
+        advertisement(&peer, "site", prefix("10.0.0.0", 24), 1, 0, 60),
+        &peer,
+        [9; 32],
+        [3; 16],
+        WALL,
+        WALL + 60,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        routes.receive(&foreign, &members, WALL, 0),
+        Err(Error::Invalid("ROUTE_BAD_NETWORK"))
+    ));
+    // 被篡改的签名字节必须被拒，且不能留下任何已接受状态。
+    let mut corrupted = good.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        routes.receive(&corrupted, &members, WALL, 0),
+        Err(Error::Invalid("ROUTE_BAD_SIGNATURE"))
+    ));
+    assert!(routes.observation().candidates.is_empty());
+    // 伪造广告者：以自己的身份签下他人署名，签名阶段就必须失败。
+    let forged = RouteRecord::sign(
+        advertisement(&local, "site", prefix("10.0.0.0", 24), 1, 0, 60),
+        &peer,
+        NET,
+        [3; 16],
+        WALL,
+        WALL + 60,
+    );
+    assert!(matches!(forged, Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"))));
+    routes.receive(&good, &members, WALL, 0).unwrap();
+    assert_eq!(routes.observation().candidates.len(), 1);
+}
+
+#[test]
+fn versions_order_expiry_withdrawal_and_restart_replay() {
+    let peer = identity();
+    let members = trust(&[&peer]);
+    let key = (prefix("10.1.0.0", 24), group("site"), peer.id());
+    let mut routes = router(vec![grant_for(&peer, "site", prefix("10.1.0.0", 24))], 0);
+    let at = |sequence: u64, ttl: u64, metric: u16, now: u64| {
+        let mut advertisement = advertisement(&peer, "site", prefix("10.1.0.0", 24), sequence, now, ttl);
+        advertisement.metric = metric;
+        advertisement
+    };
+    let first = record(&peer, at(1, 60, 10, 0), WALL, WALL + 60);
+    routes.receive(&first, &members, WALL, 0).unwrap();
+    // 同序号的等价重放是幂等的。
+    routes.receive(&first, &members, WALL, 0).unwrap();
+    // 同序号而异内容属于矛盾，不得覆盖已接受的最新版本。
+    let equivocation = record(&peer, at(1, 60, 11, 0), WALL, WALL + 60);
+    assert!(matches!(
+        routes.receive(&equivocation, &members, WALL, 0),
+        Err(Error::Invalid("ROUTE_SEQUENCE_CONFLICT"))
+    ));
+    // 撤销必须是更新的版本；撤销后重放旧版本被拒。
+    let withdrawal = RouteRecord::withdraw(
+        at(2, 1, 10, 0),
+        &peer,
+        NET,
+        [3; 16],
+        WALL,
+        WALL + 60,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    routes.receive(&withdrawal, &members, WALL, 0).unwrap();
+    assert!(routes.observation().candidates.is_empty());
+    assert!(matches!(
+        routes.receive(&first, &members, WALL, 0),
+        Err(Error::Invalid("ROUTE_STALE_SEQUENCE"))
+    ));
+    // 更新版本过期删除后，旧版本仍不能复活：版本下限独立于过期。
+    let newer = record(&peer, at(3, 1, 10, 0), WALL, WALL + 1);
+    routes.receive(&newer, &members, WALL, 0).unwrap();
+    routes.expire(WALL + 1, 0).unwrap();
+    assert!(routes.accepted.is_empty());
+    assert!(matches!(
+        routes.receive(&first, &members, WALL + 1, 0),
+        Err(Error::Invalid("ROUTE_STALE_SEQUENCE"))
+    ));
+    // 跨重启：版本下限持久化后，新进程同样拒绝旧版本重放。
+    let rows: Vec<_> = routes.floors().collect();
+    assert_eq!(
+        routes.floors.get(&key).map(|floor| floor.sequence),
+        Some(3)
+    );
+    drop(routes);
+    let mut restarted = router(vec![grant_for(&peer, "site", prefix("10.1.0.0", 24))], 0);
+    restarted.restore_floors(rows);
+    assert!(matches!(
+        restarted.receive(&first, &members, WALL + 1, 0),
+        Err(Error::Invalid("ROUTE_STALE_SEQUENCE"))
+    ));
+    // 与下限同序号的记录在新进程里没有已接受内容，因此不是幂等重放。
+    assert!(matches!(
+        restarted.receive(
+            &record(&peer, at(3, 60, 10, WALL + 1), WALL + 1, WALL + 61),
+            &members,
+            WALL + 1,
+            0
+        ),
+        Err(Error::Invalid("ROUTE_SEQUENCE_CONFLICT"))
+    ));
+}
+
+#[test]
+fn longest_prefix_members_and_conflicts_decide_together() {
+    let a = identity();
+    let b = identity();
+    let exit = identity();
+    let mut accept = AcceptPolicy {
+        accept_subnets: true,
+        exit_node: Some(exit.id()),
+        ..AcceptPolicy::default()
+    };
+    accept.blocked_prefixes.push(prefix("192.168.0.0", 16));
+    let mut routes = Routes::new(
+        Config {
+            accept,
+            grants: vec![
+                grant_for(&a, "site", prefix("10.0.0.0", 8)),
+                grant_for(&b, "site", prefix("10.0.0.0", 8)),
+                grant_for(&exit, "wan", prefix("0.0.0.0", 0)),
+            ],
+            publish: Vec::new(),
+            interval_ms: 1_000,
+        },
+        NET,
+        [3; 16],
+        0,
+    )
+    .unwrap();
+    let members = trust(&[&a, &b, &exit]);
+    let mut wide = advertisement(&a, "site", prefix("10.0.0.0", 8), 1, 0, 60);
+    wide.metric = 20;
+    routes
+        .receive(&record(&a, wide.clone(), WALL, WALL + 60), &members, WALL, 0)
+        .unwrap();
+    let mut narrow = advertisement(&a, "site", prefix("10.1.0.0", 24), 1, 0, 60);
+    narrow.metric = 30;
+    routes
+        .receive(&record(&a, narrow.clone(), WALL, WALL + 60), &members, WALL, 0)
+        .unwrap();
+    let mut default = advertisement(&exit, "wan", prefix("0.0.0.0", 0), 1, 0, 60);
+    default.metric = 1;
+    routes
+        .receive(&record(&exit, default, WALL, WALL + 60), &members, WALL, 0)
+        .unwrap();
+    let members_seen = BTreeMap::from([("10.1.0.9".parse().unwrap(), b.id())]);
+    routes.observe(
+        members_seen.clone(),
+        health(&[&a, &b, &exit]),
+        0,
+    );
+    // 成员精确地址优先于任何前缀，包括更长的前缀。
+    assert_eq!(
+        routes.lookup("10.1.0.9".parse().unwrap()),
+        ForwardingDecision::Member(b.id())
+    );
+    // 最长前缀匹配：更具体的公告胜出。
+    assert_eq!(
+        routes.lookup("10.1.0.10".parse().unwrap()),
+        ForwardingDecision::Subnet(&narrow)
+    );
+    assert_eq!(
+        routes.lookup("10.2.0.1".parse().unwrap()),
+        ForwardingDecision::Subnet(&wide)
+    );
+    // 被阻断的本地前缀不会被出口默认路由接收。
+    assert_eq!(
+        routes.lookup("192.168.1.1".parse().unwrap()),
+        ForwardingDecision::Rejected
+    );
+    assert_eq!(
+        routes.lookup("8.8.8.8".parse().unwrap()),
+        ForwardingDecision::ExitNode(
+            &routes
+                .observation()
+                .routes
+                .iter()
+                .find(|route| route.advertisement.prefix.is_default())
+                .unwrap()
+                .advertisement
+        )
+    );
+    // 同一 group 的两条排他公告在重叠处失败关闭，并且不得落回出口默认路由。
+    let mut exclusive = advertisement(&b, "site", prefix("10.1.0.0", 24), 1, 0, 60);
+    exclusive.mode = AdvertiseMode::Exclusive;
+    routes
+        .receive(&record(&b, exclusive, WALL, WALL + 60), &members, WALL, 0)
+        .unwrap();
+    routes.observe(members_seen, health(&[&a, &b, &exit]), 0);
+    let observation = routes.observation();
+    assert!(
+        observation
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.prefix == prefix("10.1.0.0", 24))
+    );
+    assert_eq!(
+        routes.lookup("10.1.0.10".parse().unwrap()),
+        ForwardingDecision::Rejected
+    );
+    assert_eq!(
+        routes.lookup("8.8.8.8".parse().unwrap()),
+        ForwardingDecision::ExitNode(
+            &observation
+                .routes
+                .iter()
+                .find(|route| route.advertisement.prefix.is_default())
+                .unwrap()
+                .advertisement
+        )
+    );
+}
+
+#[test]
+fn subnet_and_exit_returns_need_the_advertising_deliverer() {
+    let exit = identity();
+    let origin = identity();
+    let mut routes = Routes::new(
+        Config {
+            accept: AcceptPolicy {
+                accept_subnets: true,
+                exit_node: Some(exit.id()),
+                ..AcceptPolicy::default()
+            },
+            grants: vec![
+                grant_for(&origin, "lan", prefix("10.7.0.0", 24)),
+                grant_for(&exit, "wan", prefix("0.0.0.0", 0)),
+            ],
+            publish: Vec::new(),
+            interval_ms: 1_000,
+        },
+        NET,
+        [3; 16],
+        0,
+    )
+    .unwrap();
+    let members = trust(&[&exit, &origin]);
+    for (advertiser, advertisement) in [
+        (
+            &origin,
+            advertisement(&origin, "lan", prefix("10.7.0.0", 24), 1, 0, 60),
+        ),
+        (
+            &exit,
+            advertisement(&exit, "wan", prefix("0.0.0.0", 0), 1, 0, 60),
+        ),
+    ] {
+        routes
+            .receive(
+                &record(advertiser, advertisement, WALL, WALL + 60),
+                &members,
+                WALL,
+                0,
+            )
+            .unwrap();
+    }
+    routes.observe(
+        BTreeMap::new(),
+        health(&[&origin, &exit]),
+        0,
+    );
+    let destination: IpAddr = "10.7.0.5".parse().unwrap();
+    let public: IpAddr = "8.8.4.4".parse().unwrap();
+    // 未发出的包没有期待回程；出口不能凭空注入公网源地址。
+    assert!(!routes.returns(exit.id(), public, destination, 100));
+    routes.note_return(destination, public, exit.id(), 100);
+    assert!(routes.returns(exit.id(), public, destination, 100));
+    assert!(!routes.returns(exit.id(), public, destination, 100 + RETURN_WINDOW_MS));
+    routes.note_return(destination, public, exit.id(), 200);
+    // 只有公告该路由的那个邻居才能交付回程。
+    assert!(routes.authorizes_return(exit.id(), public, destination, 200));
+    assert!(!routes.authorizes_return(origin.id(), public, destination, 200));
+    assert!(!routes.authorizes_return(exit.id(), public, "1.1.1.1".parse().unwrap(), 200));
+    // 撤销后即使用同一个邻居也不再授权。
+    routes.prune(&trust(&[&origin]), 200);
+    assert!(!routes.authorizes_return(exit.id(), public, destination, 200));
+    routes.observe(
+        BTreeMap::new(),
+        health(&[&origin]),
+        200,
+    );
+    assert_eq!(routes.lookup(public), ForwardingDecision::NoRoute);
+}
+
+#[test]
+fn every_resolution_input_moves_the_version_queues_recheck() {
+    let peer = identity();
+    let mut routes = router(vec![grant_for(&peer, "site", prefix("10.2.0.0", 24))], 0);
+    let members = trust(&[&peer]);
+    let advertisement = advertisement(&peer, "site", prefix("10.2.0.0", 24), 1, 0, 60);
+    routes
+        .receive(
+            &record(&peer, advertisement, WALL, WALL + 60),
+            &members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    routes.observe(BTreeMap::new(), health(&[&peer]), 0);
+    let installed = routes.version();
+    assert_eq!(routes.next_hop("10.2.0.5".parse().unwrap()),
+        Some(RoutingNextHop::Peer(peer.id())));
+    // 失联：同一份公告不再可达，表必须更换版本。
+    routes.observe(
+        BTreeMap::new(),
+        vec![PeerHealth {
+            node: peer.id(),
+            reachable: false,
+            rtt_us: None,
+        }],
+        0,
+    );
+    assert_ne!(routes.version(), installed);
+    assert_eq!(routes.next_hop("10.2.0.5".parse().unwrap()), None);
+    let unreachable = routes.version();
+    // 撤权：成员资格消失，公告被清除，版本再次推进。
+    routes.prune(&trust(&[]), 0);
+    assert_ne!(routes.version(), unreachable);
+    // 新版本的已安装结果可能变化；旧版本号不再匹配，排队包据此重验。
+    assert!(!routes.returns(
+        peer.id(),
+        "10.2.0.5".parse().unwrap(),
+        "10.2.0.1".parse().unwrap(),
+        0
+    ));
+}
+
+#[test]
+fn version_floors_round_trip_through_the_store() {
+    let peer = identity();
+    let key = (prefix("10.3.0.0", 24), group("site"), peer.id());
+    let mut routes = router(vec![grant_for(&peer, "site", prefix("10.3.0.0", 24))], 0);
+    let members = trust(&[&peer]);
+    routes
+        .receive(
+            &record(
+                &peer,
+                advertisement(&peer, "site", prefix("10.3.0.0", 24), 7, 0, 60),
+                WALL,
+                WALL + 60,
+            ),
+            &members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "bee-routing-floors-{}-{:x}",
+        std::process::id(),
+        u64::from_be_bytes(peer.public()[..8].try_into().unwrap())
+    ));
+    let store = Store::open(&path).unwrap();
+    assert!(store.load().unwrap().is_empty());
+    store.save(routes.floors()).unwrap();
+    let rows = store.load().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, key);
+    assert_eq!(rows[0].1, 7);
+    let mut restarted = router(vec![grant_for(&peer, "site", prefix("10.3.0.0", 24))], 0);
+    restarted.restore_floors(rows);
+    assert_eq!(
+        restarted.floors.get(&key).map(|floor| floor.sequence),
+        Some(7)
+    );
+    // 存档本身不可被截断或篡改：任何长度不符都失败关闭。
+    std::fs::write(&path, b"RTFL\x01\x00\x00\x00\x01").unwrap();
+    assert!(matches!(
+        store.load(),
+        Err(Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"))
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("tmp"));
+}
+
+#[test]
+fn a_route_payload_reaches_its_own_branch_not_the_unsupported_fallback() {
+    let mut lab = Lab::new(2);
+    lab.pump(0, 1_500);
+    let peer = lab.nodes[0].id();
+    let target = lab.nodes[1].id();
+    let network = lab.nodes[1].trust.network;
+    let boot = lab.nodes[0].boot_id();
+    let bytes = RouteRecord::sign(
+        advertisement(
+            &lab.nodes[0].identity,
+            "site",
+            prefix("10.4.0.0", 24),
+            1,
+            1_500,
+            60,
+        ),
+        &lab.nodes[0].identity,
+        network,
+        boot,
+        WALL,
+        WALL + 60,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    lab.nodes[1]
+        .enable_routing(
+            Config {
+                accept: AcceptPolicy {
+                    accept_subnets: true,
+                    ..AcceptPolicy::default()
+                },
+                grants: vec![PrefixGrant {
+                    advertiser: peer,
+                    group: group("site"),
+                    prefix: prefix("10.4.0.0", 24),
+                }],
+                publish: Vec::new(),
+                interval_ms: 1_000,
+            },
+            None,
+            1_500,
+        )
+        .unwrap();
+    let endpoint = lab.nodes[1]
+        .udp_endpoint(peer, lab.nodes[0].addresses().unwrap()[0])
+        .unwrap();
+    let envelope = Envelope {
+        id: [1; 16],
+        origin: peer,
+        recipient: target,
+        sequence: 1,
+        issued: WALL,
+        expires: WALL + 30,
+        hop_limit: 8,
+        payload: Payload::Route {
+            record: bytes.clone(),
+        },
+    };
+    let result = lab.nodes[1].control_at(&envelope, peer, (endpoint, false), &[], WALL + 1, 1_500);
+    assert!(
+        !matches!(result, Err(Error::Invalid("UNSUPPORTED_CONTROL"))),
+        "Payload::Route must not fall through the unsupported-control fallback"
+    );
+    // 记录本身合法，因此这条分支真正执行到了接收与重算。
+    result.unwrap();
+    assert_eq!(
+        lab.nodes[1]
+            .routing_observation()
+            .unwrap()
+            .candidates
+            .len(),
+        1
+    );
+    // 直连邻居校验：同一份记录换个 ingress 投递仍被拒，且不依赖兜底。
+    assert!(matches!(
+        lab.nodes[1].control_at(&envelope, target, (endpoint, false), &[], WALL + 1, 1_500),
+        Err(Error::Invalid("ROUTE_REQUIRES_DIRECT_NEIGHBOR"))
+    ));
+}

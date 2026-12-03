@@ -476,6 +476,128 @@ fn management_config(
     Ok((config, signer))
 }
 
+/// 解析一个 `addr/len` 前缀；`/0` 是唯一的缺省路由声明方式。
+fn routing_prefix(field: &Field<'_>) -> Result<bee_core::routing::CidrPrefix> {
+    let text = field.text()?;
+    let (address, length) = text.rsplit_once('/').ok_or_else(|| field.invalid())?;
+    let address: std::net::IpAddr = address.parse().map_err(|_| field.invalid())?;
+    let length: u8 = length.parse().map_err(|_| field.invalid())?;
+    bee_core::routing::CidrPrefix::new(address, length).map_err(|_| field.invalid())
+}
+
+/// 声明本机发布、接收与授权规则。任何未知字段都会在各自层级被拒绝。
+fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
+    value.keys(&[
+        "interval_ms",
+        "accept_subnets",
+        "accepted_groups",
+        "blocked_prefixes",
+        "exit_node",
+        "exit_allow_lan",
+        "grants",
+        "publish",
+    ])?;
+    let interval_ms = match value.optional("interval_ms") {
+        Some(field) => field.number()?,
+        None => 10_000,
+    };
+    let mut accept = bee_core::routing::AcceptPolicy {
+        accept_subnets: value
+            .optional("accept_subnets")
+            .map(|field| field.flag())
+            .transpose()?
+            .unwrap_or(false),
+        ..bee_core::routing::AcceptPolicy::default()
+    };
+    if let Some(field) = value.optional("accepted_groups") {
+        for item in field.array(1..=64)? {
+            accept
+                .accepted_groups
+                .insert(bee_core::routing::AdvertiseGroup::new(item.text()?).map_err(|_| item.invalid())?);
+        }
+    }
+    if let Some(field) = value.optional("blocked_prefixes") {
+        for item in field.array(0..=64)? {
+            accept.blocked_prefixes.push(routing_prefix(&item)?);
+        }
+    }
+    if let Some(field) = value.optional("exit_node") {
+        accept.exit_node = Some(field.decode::<32>()?);
+        if accept.exit_node == Some([0; 32]) {
+            return Err(field.invalid());
+        }
+    }
+    if let Some(field) = value.optional("exit_allow_lan") {
+        accept.exit_allow_lan = field.flag()?;
+    }
+    let grants = value
+        .optional("grants")
+        .map(|field| {
+            field
+                .array(0..=256)?
+                .iter()
+                .map(|item| {
+                    item.keys(&["advertiser", "group", "prefix"])?;
+                    Ok(crate::routing::PrefixGrant {
+                        advertiser: item.child("advertiser").decode::<32>()?,
+                        group: bee_core::routing::AdvertiseGroup::new(item.child("group").text()?)
+                            .map_err(|_| item.child("group").invalid())?,
+                        prefix: routing_prefix(&item.child("prefix"))?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let publish = value
+        .optional("publish")
+        .map(|field| {
+            field
+                .array(0..=32)?
+                .iter()
+                .map(|item| {
+                    item.keys(&["prefix", "group", "mode", "metric", "masquerade", "ttl_secs"])?;
+                    let mode = match item.child("mode").text()? {
+                        "failover" => bee_core::routing::AdvertiseMode::Failover,
+                        "exclusive" => bee_core::routing::AdvertiseMode::Exclusive,
+                        _ => return Err(item.child("mode").invalid()),
+                    };
+                    Ok(crate::routing::Published {
+                        prefix: routing_prefix(&item.child("prefix"))?,
+                        group: bee_core::routing::AdvertiseGroup::new(item.child("group").text()?)
+                            .map_err(|_| item.child("group").invalid())?,
+                        mode,
+                        metric: item
+                            .optional("metric")
+                            .map(|field| u16::try_from(field.number()?).map_err(|_| field.invalid()))
+                            .transpose()?
+                            .unwrap_or(0),
+                        masquerade: item
+                            .optional("masquerade")
+                            .map(|field| field.flag())
+                            .transpose()?
+                            .unwrap_or(false),
+                        ttl_secs: item
+                            .optional("ttl_secs")
+                            .map(|field| field.number())
+                            .transpose()?
+                            .unwrap_or(120),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let config = crate::routing::Config {
+        accept,
+        grants,
+        publish,
+        interval_ms,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
 fn auto_claim_config(
     value: Option<Field<'_>>,
 ) -> Result<Option<crate::management::AutoClaimPolicy>> {
@@ -1000,6 +1122,8 @@ pub(super) struct Config {
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
     pub management: crate::management::Config,
+    /// Route advertisement declaration; absent keeps the whole feature off.
+    pub routing: Option<crate::routing::Config>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
     pub business: Option<(u32, u64)>,
@@ -1062,6 +1186,7 @@ impl Config {
             "aggregate",
             "management",
             "statistics",
+            "routing",
         ])?;
         if host
             && [
@@ -1173,6 +1298,11 @@ impl Config {
                 Some(audit_directory(&field)?)
             }
         };
+        // 路由广告只在显式声明后启用；缺省时不创建任何状态文件，也不改变节点行为。
+        let routing = value
+            .get("routing")
+            .map(|_| routing_config(cfg.child("routing")))
+            .transpose()?;
         let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
@@ -1354,12 +1484,86 @@ impl Config {
             aggregate,
             exposure_enabled,
             management,
+            routing,
             signer,
             bootstraps,
             business,
             guest_bind,
             dns,
         })
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    fn routing(value: serde_json::Value) -> Result<crate::routing::Config> {
+        routing_config(Field {
+            value: &value,
+            path: "$.routing".into(),
+        })
+    }
+
+    #[test]
+    fn routing_section_parses_and_stays_strict() {
+        let valid = serde_json::json!({
+            "interval_ms": 20_000,
+            "accept_subnets": true,
+            "accepted_groups": ["campus"],
+            "blocked_prefixes": ["192.168.0.0/16"],
+            "exit_node": "0101010101010101010101010101010101010101010101010101010101010101",
+            "exit_allow_lan": true,
+            "grants": [{
+                "advertiser": "0202020202020202020202020202020202020202020202020202020202020202",
+                "group": "campus",
+                "prefix": "10.9.0.0/16",
+            }],
+            "publish": [{
+                "prefix": "10.10.0.0/16",
+                "group": "campus",
+                "mode": "failover",
+                "metric": 5,
+                "masquerade": false,
+                "ttl_secs": 60,
+            }],
+        });
+        let parsed = routing(valid.clone()).unwrap();
+        assert_eq!(parsed.interval_ms, 20_000);
+        assert!(parsed.accept.accept_subnets);
+        assert_eq!(parsed.grants.len(), 1);
+        assert_eq!(parsed.publish.len(), 1);
+        // 未知字段、非法前缀与矛盾组合都必须被拒。
+        let mut unknown = valid.clone();
+        unknown["unknown"] = serde_json::json!(1);
+        assert!(routing(unknown).is_err());
+        let mut bad_prefix = valid.clone();
+        bad_prefix["publish"][0]["prefix"] = serde_json::json!("10.10.0.1/16");
+        assert!(routing(bad_prefix).is_err());
+        let mut duplicate = valid.clone();
+        duplicate["publish"] = serde_json::json!([
+            {"prefix": "10.10.0.0/16", "group": "campus", "mode": "failover"},
+            {"prefix": "10.10.0.0/16", "group": "campus", "mode": "exclusive"},
+        ]);
+        assert!(routing(duplicate).is_err());
+        let mut blocked = valid.clone();
+        blocked["publish"][0]["prefix"] = serde_json::json!("192.168.1.0/24");
+        assert!(routing(blocked).is_err());
+        let mut bad_mode = valid;
+        bad_mode["publish"][0]["mode"] = serde_json::json!("balanced");
+        assert!(routing(bad_mode).is_err());
+    }
+
+    #[test]
+    fn a_routing_patch_requires_a_restart_instead_of_being_ignored() {
+        // `routing` 是已知字段，但不在热重载白名单里；patch 必须显式要求重启。
+        let patch = serde_json::json!({"routing": {"accept_subnets": true}});
+        assert!(matches!(
+            crate::service::reload::flatten(&patch),
+            Err(Error::Invalid("RESTART_REQUIRED"))
+        ));
+        // 白名单字段仍然可热重载，说明拒绝来自字段表而不是整个 patch 被拒。
+        assert!(crate::service::reload::flatten(&serde_json::json!({"packet_acl": []})).is_ok());
     }
 }
 

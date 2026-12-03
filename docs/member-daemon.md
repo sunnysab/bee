@@ -29,6 +29,7 @@ Linux 成员运行在前台，不安装服务、不后台 fork。按业务 TUN �
 | `limits` | 可调容量项：`neighbors`、`handshakes`、`sessions`、`pending`、`responses`、`inbox`、`paths`、`labels`、`rebind_candidates`、`ip_entries`、`prefix_entries`；运输连接上限另用 `max_connections` |
 | `management` | 必填 `{state_file, root, epoch, realm, signer_file, initialize}`；前四项必填，路径绝对，`root` 32 字节、`realm` 16 字节十六进制。授权与地址来自治理状态。`initialize` 可省略，默认沿用顶层值；显式设置后只控制治理存储的创建或恢复，顶层 `initialize` 独立控制成员日志等状态。治理已预置、成员日志尚未创建时，可用顶层 `true` 与 `[management].initialize = false` |
 | `statistics` | 默认 `{mode = "builtin"}`；`off` 关闭，`otel` 需对应 feature，端点仅允许无用户信息、查询或片段的 `http://` |
+| `[routing]` | 可选路由广告声明；缺省时整项关闭，不创建状态文件也不改变数据面。`interval_ms` 默认 10000；`accept_subnets` 默认 `false`；`accepted_groups` 为空表示不按 group 过滤；`blocked_prefixes` 拒绝经过默认路由的网段；`exit_node` 是本机授权的出口成员，`exit_allow_lan` 控制私网/ULA 是否走出口；`grants` 声明“哪个成员可以代表哪个 group 发布哪个前缀”，`publish` 声明本机发布的 `{prefix,group,mode,metric,masquerade,ttl_secs}`。路由广告与授权在启动时读取，不支持热重载；`config.reload` 遇到 `routing` patch 返回 `RESTART_REQUIRED`。本版本只做内核转发判定，不改写系统路由，也不做地址伪装 |
 
 `--policy FILE` 额外收窄外层运输。不给时使用 `DirectPolicy`，允许配置有效单播地址，仍受速率、连接和协议授权检查。策略文件是受保护 TOML，核对实际接口和 namespace；缺失不回退。`show` / `stats` 显示 `direct` 或 `file`。`neighbors` 范围 1–64，与 `max_connections`（默认 64，范围 1–4096）无关；默认 64 MiB/s 与 1024 控制对象/秒仅能用主机策略收窄或配置（上限 1 GiB/s 与 4096），不是成员 `limits` 键。
 

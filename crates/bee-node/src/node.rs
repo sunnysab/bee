@@ -253,6 +253,10 @@ pub struct Node {
     pub(crate) enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
     pub(crate) service_plane: Option<service::Plane>,
+    #[cfg(target_os = "linux")]
+    pub(crate) routing: Option<routing::Routes>,
+    #[cfg(target_os = "linux")]
+    pub(crate) routing_store: Option<routing::Store>,
     #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
     pub(crate) port_mapping: Option<connectivity::mapping::PortMapping>,
     /// Monotonic generation source of this Node's mapping slots; a new enable never reuses one.
@@ -472,6 +476,10 @@ impl Node {
             enrollment: None,
             #[cfg(target_os = "linux")]
             service_plane: None,
+            #[cfg(target_os = "linux")]
+            routing: None,
+            #[cfg(target_os = "linux")]
+            routing_store: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             port_mapping: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
@@ -2372,8 +2380,18 @@ impl Node {
         packet: &[u8],
         now: Option<u64>,
     ) -> Result<()> {
-        self.access_gate
+        match self
+            .access_gate
             .check_management_packet(self.id(), peer, outgoing, packet, now)
+        {
+            // 直连成员地址的伪造仍然被原检查拒绝；只有经授权的子网/出口转发可以例外。
+            Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+                if self.routing_authorizes_packet(peer, outgoing, packet, now) =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Replace the local packet policy. Local rules can only restrict access.
@@ -2524,22 +2542,32 @@ impl Node {
                     node.record_drop(error);
                     continue;
                 }
+                // 入队之后、交付之前的最后一次授权：路由表、成员租约与策略都可能已经变化。
                 #[cfg(target_os = "linux")]
-                {
-                    let now = node
-                        .enrollment
+                let queued_at = Some(
+                    node.enrollment
                         .as_ref()
-                        .map_or(0, |state| state.current_now());
-                    if node.check_member_lease(packet.peer, now, true).is_err() {
-                        node.stats.dropped += 1;
-                        node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
-                        continue;
-                    }
+                        .map_or(0, |state| state.current_now()),
+                );
+                #[cfg(not(target_os = "linux"))]
+                let queued_at: Option<u64> = None;
+                #[cfg(target_os = "linux")]
+                if queued_at.is_some_and(|now| {
+                    node.check_member_lease(packet.peer, now, true).is_err()
+                }) {
+                    node.stats.dropped += 1;
+                    node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
+                    continue;
                 }
                 if node
-                    .check_management_access(packet.peer, false, None)
+                    .check_management_access(packet.peer, false, queued_at)
                     .and_then(|()| {
-                        node.check_management_packet(packet.peer, false, &packet.packet, None)
+                        node.check_management_packet(
+                            packet.peer,
+                            false,
+                            &packet.packet,
+                            queued_at,
+                        )
                     })
                     .is_err()
                 {
@@ -2994,6 +3022,12 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.autonomy_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        // 本机发布与过期清理；未配置路由时是一次常量检查。
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.routing_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
@@ -3648,6 +3682,7 @@ impl Node {
                 let autonomy = matches!(
                     envelope.payload,
                     Payload::Autonomy { .. }
+                        | Payload::Route { .. }
                         | Payload::ServiceObject { .. }
                         | Payload::Management { .. }
                 );
@@ -4092,6 +4127,20 @@ impl Node {
                     return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
                 }
                 self.receive_autonomy_message(ingress, record, wall, now, Some(e.id))?;
+                Ok(Vec::new())
+            }
+            #[cfg(target_os = "linux")]
+            Payload::Route { record } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self
+                        .validated_until(ingress, endpoint)
+                        .is_some_and(|until| until > now)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("ROUTE_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_route_record(ingress, record, wall, now)?;
                 Ok(Vec::new())
             }
             #[cfg(target_os = "linux")]
