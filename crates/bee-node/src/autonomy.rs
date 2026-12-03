@@ -2209,26 +2209,96 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn pump(&mut self, start: u64, end: u64) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            fn socket_pending(node: &Node) -> bool {
+                !node.transports.tcp_only
+                    && node.transports.sockets.iter().any(|socket| {
+                        match socket.peek_from(&mut [0; 1]) {
+                            Ok(_) => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                                true
+                            }
+                            Err(error) => panic!("lab socket peek: {error}"),
+                        }
+                    })
+            }
+
+            let started = std::time::Instant::now();
+            let deadline = started + std::time::Duration::from_secs(5);
             for now in (start..=end).step_by(25) {
-                for _ in 0..4 {
-                    for n in &mut self.nodes {
+                loop {
+                    let mut worked = false;
+                    for index in 0..self.nodes.len() {
+                        let n = &mut self.nodes[index];
+                        let pending = socket_pending(n);
+                        let before = (
+                            n.stats.udp_sent_frames,
+                            n.stats.tcp_sent_frames,
+                            n.stats.tcp_received_frames,
+                            n.stats.stun_requests,
+                        );
                         n.poll(WALL + now / 1000, now).unwrap();
+                        worked |= pending
+                            || before
+                                != (
+                                    n.stats.udp_sent_frames,
+                                    n.stats.tcp_sent_frames,
+                                    n.stats.tcp_received_frames,
+                                    n.stats.stun_requests,
+                                );
                         if n.service_pending() {
-                            crate::runtime::handle()
-                                .block_on(n.flush_service())
-                                .unwrap();
+                            worked = true;
+                            let result = crate::runtime::handle().block_on(async {
+                                tokio::time::timeout_at(
+                                    tokio::time::Instant::from_std(deadline),
+                                    n.flush_service(),
+                                )
+                                .await
+                            });
+                            if let Ok(result) = result {
+                                result.unwrap();
+                            }
                         }
                         // Drain signed management/IPAM publication just like service commits;
                         // otherwise the next simulated tick can race the real disk worker.
-                        while n.management_pending() {
-                            assert!(
-                                std::time::Instant::now() < deadline,
-                                "management commit stalled"
-                            );
+                        while self.nodes[index].management_pending()
+                            && std::time::Instant::now() < deadline
+                        {
+                            worked = true;
                             std::thread::sleep(std::time::Duration::from_millis(1));
-                            n.management_tick(WALL + now / 1000, now).unwrap();
+                            self.nodes[index]
+                                .management_tick(WALL + now / 1000, now)
+                                .unwrap();
                         }
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "lab pump stalled at simulated {now}ms after {:?}; nodes \
+                         (index, service_pending, management_pending, socket_pending, stats): {:?}",
+                        started.elapsed(),
+                        self.nodes
+                            .iter()
+                            .enumerate()
+                            .map(|(index, node)| (
+                                index,
+                                node.service_pending(),
+                                node.management_pending(),
+                                socket_pending(node),
+                                &node.stats,
+                            ))
+                            .collect::<Vec<_>>()
+                    );
+                    if !worked
+                        && !self.nodes.iter().any(|node| {
+                            node.service_pending()
+                                || node.management_pending()
+                                || socket_pending(node)
+                        })
+                    {
+                        break;
                     }
                 }
             }
