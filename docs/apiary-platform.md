@@ -19,27 +19,46 @@
 `neighbor_transports.rs` 里引用 `permit`/`native` 的具体语句按平台分开——Linux 路径逐字
 不变，Android 上对应的能力在编译期就不存在。
 
-## A. 已放宽到 `cfg(any(target_os = "linux", target_os = "android"))`
+## A. 仍放宽到 `cfg(any(target_os = "linux", target_os = "android"))`
 
-逐个模块在 Android target 上实测（`aarch64-linux-android`，
-`--no-default-features --features connectivity,connectivity-dht`），**新增错误数为 0**：
+放宽的判断标准不只是「Android 编译零错误」，还包括**每个放宽模块在 Android 侧真的有调用者**。
+只满足前者的模块会退化成一批没有使用者的代码（`dead_code`），因此下面这张表同时列出
+Android 侧的实际调用者；没有调用者的模块已经收回 linux-only，见 A2。
 
-| 模块 | 平台依赖 | 说明 |
-|---|---|---|
-| `authorization.rs` | `open(O_NOFOLLOW\|O_CLOEXEC)`、`geteuid()` | 都是 POSIX/Android 具备的 libc；权限模型是文件与 UID，与内核网络栈无关。 |
-| `fs.rs` | `renameat2(RENAME_NOREPLACE)` | Android 的 bionic 有 `SYS_renameat2`；语义是原子替换，不是 Linux 编排。 |
-| `identity.rs` | `open(O_NOFOLLOW\|O_CLOEXEC\|O_NONBLOCK)`、`geteuid()`、`mkfifo` | 身份文件保护，Android 应用私有目录同样成立。 |
-| `management_rpc.rs` | 无 | 纯编解码，没有任何平台调用；此前只是因为同批模块被一起门控。 |
-| `platform.rs`（新增） | `fcntl(F_GETFL)`、`libc::if_nametoindex`（仅 Linux 实现） | 平台边界本身两端都编译；Linux 实现单独门控。 |
+| 模块 | Android 侧调用者 | 平台依赖 | 说明 |
+|---|---|---|---|
+| `fs.rs` | `bee-cli::provision`（跨平台 CLI） | `renameat2(RENAME_NOREPLACE)` | `pub mod` 且被外部的 `bee-cli::provision` 使用；bionic 有 `SYS_renameat2`，语义是原子替换而非 Linux 编排。 |
+| `identity.rs` | `bee-cli`（管理员身份加载/创建） | `open(O_NOFOLLOW\|O_CLOEXEC\|O_NONBLOCK)`、`geteuid()`、`mkfifo` | `pub mod`；身份文件保护在应用私有目录同样成立。 |
+| `management_rpc.rs` | `bee-cli`（管理命令的编解码） | 无 | `pub mod`；纯编解码。模块内只有 `PolicyPut::into_scoped_parts` 与 `decode_base64` 是 `pub(crate)` 且使用者全在 Linux 的 `service`，这两项已单独门控到 `#[cfg(any(test, target_os = "linux"))]`。 |
+| `platform.rs`（新增） | 运行时本身；`Node` 的 socket 创建路径 | `fcntl(F_GETFL)`、`libc::if_nametoindex`（仅 Linux 实现） | 平台边界两端都编译，Linux 实现单独门控。这是 Android 接入的**唯一入口**。 |
 
-`lib.rs` 里另有几处**导出**同步放宽，避免出现「模块在、导出不在」：
+`fs`、`identity`、`management_rpc` 三个 `pub mod` 在 `bee-node` 内部没有 Android 调用者，
+但它们是公开 API，`pub` 项不触发 `dead_code`；为此收回放宽只会缩小 Android 的能力面。
+它们真正的接线方是 `bee-cli` 与后续的 Android 宿主工程，而不是本 crate 内部。
 
-- `pub use stun::{MappingSample, MappingSummary}` 保持 linux-only（见 C 类 `stun` 的映射汇总）。
-- `stun.rs` 的自由函数与 `StunObservation` 仍是平台无关的，只有 `mapping_summaries`
-  这一组 Linux 观测因读取 `/proc` 与 socket cookie 而留在 linux。
-- `native`/`permit` 保持 linux-only：放宽它们会牵动 `node.rs`、`native_io.rs`、
-  `neighbor_transports.rs` 的**函数体**引用（`native::PMTU_QUOTE_LEN`、
-  `native::MeshUdpError`、`permit::HostPermit` 字段），这些是本轮禁改区。
+### A2. 已收回 linux-only 的模块
+
+| 模块 | 收回理由 |
+|---|---|
+| `authorization.rs` | 它是票据授权的**持久化落盘**实现，全部公开项（`Store`、`Entry` 及 `PREFIX`/`SLOT`/`LENGTH` 等布局常量）只被 `service`、`enrollment`、`rejoin` 使用，三者都是 linux-only。Android 上放宽它只会产生 12 条 `dead_code` 而没有调用者，因此收回 `#[cfg(target_os = "linux")]`。 |
+| `management_rpc::PolicyPut::into_scoped_parts` | 只在 Linux 管理 API 的写路径（`service/mgmt_api`）上使用。 |
+| `management_rpc::decode_base64` | 只在 Linux 的管理面输入（票据、rejoin 包、运行时 API 测试）上使用。 |
+| `access_gate::ManagementView::address_for` | 只服务于 Linux 的管理面与业务代理（`management`、`service/proxy`）。 |
+| `access_gate::AccessGate::project_management_graph` | 只由 `autonomy` 与 `controller` 的 Linux 治理路径调用。 |
+| `Node::project_management_graph` | 同上。 |
+| `Node::send_new` / `send_new_with` | 调用方是 `autonomy`、`management`、`routing`、`service` 与 `lab` 实验，全部 Linux。 |
+| `Node::retire_member` | 只在 Linux 的授权/自治路径上退役成员。 |
+| `stun::withdraw_stun_target` | 只由 Linux 的服务连接路径（`service/connectivity`）调用。 |
+| `runtime::handle` | 同步消费者的共享执行器，使用者全是 Linux 服务面与测试。 |
+| `stream::GUEST_DATA_QUEUE`、`into_guest`、`discard_local_publications`、`Framed::guest` | Guest 数据面由 Linux 的 `service/guest` 承担。 |
+| `stream::DirectTcpListener::poll_ready` | 直连监听器只存在于 Linux 的服务传输层。 |
+| `tcp::Carrier::poll` / `poll_tracked` / `discard_local_publications` | 调用方是 `service/guest` 与 `autonomy`，均为 Linux。 |
+| `path_policy_runtime` 的 `generation`/`blocked`/`fallback_count`/`fallback_paths`/`bind_stale` | 由 `controller` 写入、由 Linux 运行时 API 读取的治理状态。 |
+
+### A3. 关于 `dead_code`
+
+本轮没有新增任何 `#[allow(dead_code)]`。目标平台上的 `dead_code` 只按「调用者是否被
+门控掉」处理：有调用者但没放宽的，放宽调用者；调用者只在 Linux 的，把被调用项一起门控。
 
 ## B. 需要平台 trait 抽象（`crates/bee-node/src/platform.rs`）
 
@@ -122,7 +141,7 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 | `cargo check -p bee-node --lib --locked` | 通过 |
 | `cargo clippy -p bee-node --all-targets --locked -- -D warnings` | 通过 |
 | `cargo test -p bee-node --lib --locked` | **841 passed / 0 failed / 23 ignored**，与本轮改动前完全一致。 |
-| `cargo check -p bee-node --lib --target aarch64-linux-android --no-default-features --features connectivity,connectivity-dht --locked` | **通过，0 error**。剩余 25 条 warning 全部是 A 类模块放宽后既有的 dead code（`authorization`、`management_rpc` 等），与本次门控无关。 |
+| `cargo check -p bee-node --lib --target aarch64-linux-android --no-default-features --features connectivity,connectivity-dht --locked` | **通过，0 error，0 warning**。此前 25 条 `dead_code` 已按「调用者是否被门控掉」逐条处理：调用者只在 Linux 的被调用项一并收回 linux-only（见 A2），没有新增任何 `#[allow]`。 |
 | `cargo build -p bee-cli --features lab --locked` | 通过 |
 | `scripts/member-daemon-check.py --run` | 通过（所有用例），但需先与成员 VIP 物化同步，见下。 |
 

@@ -90,9 +90,12 @@ impl Carrier {
             Self::Native { frames, .. } => frames.enqueue_path(path, frame),
         }
     }
+    /// 无追踪的批次读取只被 Guest 数据面与测试使用。
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
         self.poll_tracked(now, |_, _, _| {})
     }
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn poll_tracked(
         &mut self,
         now: u64,
@@ -115,6 +118,7 @@ impl Carrier {
             Self::Native { frames, .. } => frames.enqueue_local_publication(sequence, frame),
         }
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         match self {
             Self::Lab(frames) => frames.discard_local_publications(current),

@@ -32,7 +32,8 @@ mod admission;
 mod admission_tests;
 #[cfg(test)]
 mod audit_tests;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// 票据授权的持久化落盘只由 `service`、`enrollment` 与 `rejoin` 使用，三者都是 linux-only。
+#[cfg(target_os = "linux")]
 mod authorization;
 #[cfg(target_os = "linux")]
 pub mod autonomy;

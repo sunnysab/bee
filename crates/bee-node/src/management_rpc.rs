@@ -436,6 +436,8 @@ pub enum PolicyPut {
 }
 
 impl PolicyPut {
+    /// 作用域拆分只在 Linux 管理 API 的写路径上使用。
+    #[cfg(target_os = "linux")]
     pub(crate) fn into_scoped_parts(self) -> Result<(policy::Event, u64, Scope)> {
         let (expected, dto) = match self {
             Self::Service(dto) => (1, dto),
@@ -780,6 +782,9 @@ pub fn signing_input_base64(bytes: &[u8]) -> String {
 }
 
 /// Bounded RFC 4648 standard decoding with canonical padding and tail bits.
+///
+/// 解码结果只用于 Linux 的管理面输入（票据、rejoin 包与运行时 API 测试）。
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn decode_base64(text: &str, max: usize) -> Result<Vec<u8>> {
     let bytes = text.as_bytes();
     if bytes.len() > max.div_ceil(3) * 4 || !bytes.len().is_multiple_of(4) {

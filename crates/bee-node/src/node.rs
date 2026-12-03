@@ -1501,6 +1501,9 @@ impl Node {
         }
         Ok(packet)
     }
+    /// `send_new` 的唯一非测试调用方是 Linux 的自治/管理路径（`autonomy`、`management`、
+    /// `routing`、`service`）；Android 不组装这类自命名的既有信封。
+    #[cfg(any(test, feature = "lab", target_os = "linux"))]
     pub(crate) fn send_new(
         &mut self,
         next: NodeId,
@@ -1511,6 +1514,8 @@ impl Node {
     ) -> Result<Datagram> {
         self.send_new_with(next, recipient, payload, wall, now, false)
     }
+    /// 与 [`Self::send_new`] 同一组调用方，因此使用同一条平台门控。
+    #[cfg(any(test, feature = "lab", target_os = "linux"))]
     fn send_new_with(
         &mut self,
         next: NodeId,
@@ -2365,6 +2370,8 @@ impl Node {
             .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
     }
 
+    /// 管理面拓扑投影的调用方只有 `autonomy` 与 `controller`（均为 linux-only）。
+    #[cfg(target_os = "linux")]
     pub(crate) fn project_management_graph(
         &self,
         graph: &mut bee_core::topology::GraphSnapshot,
@@ -2755,6 +2762,8 @@ impl Node {
         }
         self.retire_member(peer, wall, now);
     }
+    /// 成员退役只在 Linux 的授权/自治路径上发生；Android 没有可退役的成员声明。
+    #[cfg(any(test, feature = "lab", target_os = "linux"))]
     pub(crate) fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(all(
             target_os = "linux",
