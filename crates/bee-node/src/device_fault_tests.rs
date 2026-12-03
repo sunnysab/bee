@@ -346,7 +346,7 @@ fn emit(mut evidence: Value, start: Instant) {
 }
 
 #[test]
-fn a01_ready_device_loss_retires_ready_paths() {
+fn ready_device_loss_retires_ready_paths() {
     let start = Instant::now();
     let mut f = Fixture::new();
     let publics = [
@@ -378,7 +378,7 @@ fn a01_ready_device_loss_retires_ready_paths() {
         assert!(shared.check().is_err());
         retired(node, &fds, &paths, 0);
         evidence(
-            "A01",
+            "ready_device_loss_retires_ready_paths",
             before,
             control,
             &state.borrow(),
@@ -390,7 +390,7 @@ fn a01_ready_device_loss_retires_ready_paths() {
 }
 
 #[test]
-fn a02_send_fails_before_sendto_and_closes_shared_permit() {
+fn send_fails_before_sendto_and_closes_shared_permit() {
     let start = Instant::now();
     let mut f = Fixture::new();
     let publics = [
@@ -423,7 +423,7 @@ fn a02_send_fails_before_sendto_and_closes_shared_permit() {
         assert!(shared.check().is_err());
         retired(node, &fds, &paths, 0);
         evidence(
-            "A02",
+            "send_fails_before_sendto_and_closes_shared_permit",
             before,
             control,
             &state.borrow(),
@@ -435,7 +435,7 @@ fn a02_send_fails_before_sendto_and_closes_shared_permit() {
 }
 
 #[test]
-fn a03_cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
+fn cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
     let start = Instant::now();
     let mut f = Fixture::new();
     let paths = f.paths;
@@ -492,7 +492,7 @@ fn a03_cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
         );
         retired(node, &fds, &paths, 0);
         evidence(
-            "A03",
+            "cached_inbox_and_kernel_queue_do_not_bypass_device_check",
             before,
             control,
             &state.borrow(),
@@ -511,7 +511,7 @@ fn a03_cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
 }
 
 #[test]
-fn a04_transit_installer_and_inbound_labels_retire_without_network_abort() {
+fn transit_installer_and_inbound_labels_retire_without_network_abort() {
     let start = Instant::now();
     let mut f = Fixture::new();
     let paths = f.paths;
@@ -557,7 +557,7 @@ fn a04_transit_installer_and_inbound_labels_retire_without_network_abort() {
             "quarantine slots must remain bounded and occupied"
         );
         evidence(
-            "A04",
+            "transit_installer_and_inbound_labels_retire_without_network_abort",
             before,
             control,
             &state.borrow(),
@@ -569,7 +569,7 @@ fn a04_transit_installer_and_inbound_labels_retire_without_network_abort() {
 }
 
 #[test]
-fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
+fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
 
@@ -767,7 +767,7 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
         retired(node, &descriptors, &paths, 0);
         drop(journal);
         let mut result = evidence(
-            "A05",
+            "late_ready_request_generation_and_reopened_journal_cannot_revive",
             before,
             control,
             &state.borrow(),
@@ -791,7 +791,7 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
 }
 
 #[test]
-fn a07_device_name_fault_after_request_signing_retires_the_failed_install() {
+fn device_name_fault_after_request_signing_retires_the_failed_install() {
     use crate::install_fault::{self, Stage};
 
     let start = Instant::now();
@@ -909,7 +909,7 @@ fn a07_device_name_fault_after_request_signing_retires_the_failed_install() {
             "signed retirement tombstone retained"
         );
         let mut record = evidence(
-            "A07",
+            "device_name_fault_after_request_signing_retires_the_failed_install",
             before,
             control,
             &state.borrow(),
@@ -928,7 +928,7 @@ fn a07_device_name_fault_after_request_signing_retires_the_failed_install() {
 }
 
 #[test]
-fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
+fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     let start = Instant::now();
     let mut lab = autonomy::tests::Lab::with_relay_data(3, false);
     let lab_ms = start.elapsed().as_millis();
@@ -1104,7 +1104,7 @@ fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
         assert_eq!(state.borrow().io, Io::default());
         retired(node, &descriptors, &paths, 10_000);
         let mut record = evidence(
-            "A06",
+            "repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup",
             before,
             control,
             &state.borrow(),
