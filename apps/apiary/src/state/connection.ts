@@ -38,6 +38,8 @@ interface ConnectionState {
   reason: string | null
   /** 上游选择：远端上游只读。 */
   upstreams: UpstreamRef[]
+  /** 当前实际连上的控制 socket；未连接时为空串。由页脚展示。 */
+  socket: string
   activeUpstreamId: string
   setActiveUpstream: (id: string) => void
   /** 桥成功应答后调用；失败路径绝不能走这里。 */
@@ -116,6 +118,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
     attached: false,
     reason: null,
     upstreams: [LOCAL_UPSTREAM],
+    socket: '',
     activeUpstreamId: LOCAL_UPSTREAM.id,
     setActiveUpstream: (id) => set({ activeUpstreamId: id }),
     attach: (info) =>
@@ -125,6 +128,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
         reason: null,
         upstreams:
           info.upstreams && info.upstreams.length > 0 ? info.upstreams : [LOCAL_UPSTREAM],
+        socket: info.socket,
       }),
     probe: async (silent = false) => {
       const current = ++generation
@@ -162,6 +166,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
       set({
         status: 'unavailable',
         attached: false,
+        socket: '',
         reason: describeFailure(outcome.error),
       })
     },

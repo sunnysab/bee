@@ -2,14 +2,16 @@ import { Link, useLocation } from '@tanstack/react-router'
 import { Monitor, Moon, Sun } from 'lucide-react'
 import { useMemo } from 'react'
 import { cn } from '../lib/cn'
+import { useConnection } from '../state/connection'
 import { applyTheme, useTheme } from '../state/theme'
 import { activeNavItem, NAV_GROUPS } from './nav'
 import type { NavItem } from './nav'
 
-/** 侧栏：208 宽 / 1024 以下收成 56 图标条；底部 member.sock + 版本。 */
+/** 侧栏：208 宽 / 1024 以下收成 56 图标条；底部显示实际连接的控制 socket 与版本。 */
 export function Sidebar() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const pathSearch = useLocation({ select: (location) => location.search })
+  const socket = useConnection((state) => state.socket)
   const active = activeNavItem(pathname)
 
   const activeTab = useMemo(() => {
@@ -51,8 +53,11 @@ export function Sidebar() {
       </nav>
 
       <div className="flex h-9 shrink-0 items-center gap-2 border-t border-[var(--border)] px-2 lg:px-4">
-        <span className="hidden min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--subtle-fg)] lg:block">
-          member.sock
+        <span
+          className="hidden min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--subtle-fg)] lg:block"
+          title={socket || undefined}
+        >
+          {socket || '未连接'}
         </span>
         <ThemeCycle />
         <span className="ml-auto hidden font-mono text-[10px] text-[var(--subtle-fg)] lg:block">
