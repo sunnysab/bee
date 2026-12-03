@@ -1586,8 +1586,15 @@ fn staggered_four_members_complete_direct_echoes_within_the_native_gossip_budget
         node.enrollment.as_mut().unwrap().autonomy.output = super::Bucket::new(2, 2);
     }
     let ids: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
+    let started = std::time::Instant::now();
+    let wall_deadline = started + std::time::Duration::from_secs(5);
     for now in (0..=deadline).step_by(25) {
         sites.pump(now, now);
+        assert!(
+            std::time::Instant::now() < wall_deadline,
+            "fixture wall-clock deadline exceeded: {}",
+            four_member_diagnostics(&sites, now, started, "discovery", None)
+        );
         for (index, node) in sites.lab.nodes.iter_mut().enumerate() {
             if index != 0 && now < sites.starts_at[index - 1] {
                 continue;
@@ -1620,12 +1627,70 @@ fn staggered_four_members_complete_direct_echoes_within_the_native_gossip_budget
                     && views[b]
                         .iter()
                         .any(|y| y.peer == ids[a] && y.next_hop == ids[a] && x.epoch == y.epoch)),
-                "{a} and {b} must have bilateral same-epoch direct paths in twenty seconds"
+                "{a} and {b} must have bilateral same-epoch direct paths in twenty seconds: {}",
+                four_member_diagnostics(&sites, deadline, started, "discovery", None)
             );
         }
     }
-    assert_eq!(sites.rejected, 0);
+    assert_eq!(
+        sites.rejected,
+        0,
+        "{}",
+        four_member_diagnostics(&sites, deadline, started, "discovery", None)
+    );
     check_local_exact_echoes(&mut sites, deadline);
+}
+
+fn four_member_diagnostics(
+    sites: &Sites<3>,
+    now: u64,
+    started: std::time::Instant,
+    phase: &str,
+    wave_round: Option<(usize, usize)>,
+) -> String {
+    let ids: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
+    format!(
+        "phase={phase}, wave_round={wave_round:?}, simulated={now}ms, elapsed={:?}; \
+         starts_at={:?}, gateway_received={:?}, gateway_sent={:?}, outbound_until={:?}, \
+         outbound_window_ms={}, rejected={}, dropped={}; nodes={:?}",
+        started.elapsed(),
+        sites.starts_at,
+        sites.gateway_received,
+        sites.gateway_sent,
+        sites.outbound_until,
+        sites.outbound_window_ms,
+        sites.rejected,
+        sites.dropped,
+        sites
+            .lab
+            .nodes
+            .iter()
+            .map(|node| (
+                node.id(),
+                node.mesh_path_views(now),
+                ids.iter()
+                    .map(|&peer| (
+                        peer,
+                        node.neighbor_epoch(peer),
+                        node.diagnostic_punch_round(peer),
+                        node.diagnostic_punch_sent(peer),
+                    ))
+                    .collect::<Vec<_>>(),
+                node.session_engine
+                    .handshakes
+                    .values()
+                    .map(|handshake| handshake.peer)
+                    .collect::<Vec<_>>(),
+                node.punch_status(now),
+                &node.stats,
+                node.transports
+                    .sockets
+                    .iter()
+                    .map(|socket| socket.peek_from(&mut [0; 1]))
+                    .collect::<Vec<_>>(),
+            ))
+            .collect::<Vec<_>>()
+    )
 }
 
 fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
@@ -1637,20 +1702,36 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
         [(0, 2), (2, 1), (1, 0)],
         [(0, 3), (3, 2), (2, 0)],
     ];
-    let send = |sites: &mut Sites<3>, from: usize, to: usize, packet: &[u8], now: u64| {
-        let peer = sites.lab.nodes[to].id();
-        let node = &mut sites.lab.nodes[from];
-        let selected = node.send_mesh(peer, FLOW, packet, 8, now).unwrap();
-        let view = node
-            .mesh_path_views(now)
-            .into_iter()
-            .find(|view| view.path == selected.path)
-            .unwrap();
-        assert_eq!(
-            (view.peer, view.next_hop, view.kind),
-            (peer, peer, bee_core::transport::TransportKind::Udp4)
-        );
-    };
+    let started = std::time::Instant::now();
+    let wall_deadline = started + std::time::Duration::from_secs(5);
+    let send =
+        |sites: &mut Sites<3>, from: usize, to: usize, packet: &[u8], now: u64, wave_round| {
+            let peer = sites.lab.nodes[to].id();
+            let selected = sites.lab.nodes[from]
+                .send_mesh(peer, FLOW, packet, 8, now)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "send {from}->{to}: {error:?}; {}",
+                        four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+                    )
+                });
+            let view = sites.lab.nodes[from]
+                .mesh_path_views(now)
+                .into_iter()
+                .find(|view| view.path == selected.path)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing selected path {from}->{to}: {}",
+                        four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+                    )
+                });
+            assert_eq!(
+                (view.peer, view.next_hop, view.kind),
+                (peer, peer, bee_core::transport::TransportKind::Udp4),
+                "{}",
+                four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+            );
+        };
     let mut exchanges = 0;
     let mut now = deadline;
     for (wave, legs) in waves.into_iter().enumerate() {
@@ -1669,31 +1750,109 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                 .map(|n| n.stats.wire_sent_data)
                 .collect::<Vec<_>>();
             for ((from, to), frame) in legs.into_iter().zip(&frames) {
-                send(sites, from, to, frame, now);
+                send(sites, from, to, frame, now, (wave, round));
             }
             sites.pump(now, now + 25);
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "echo wall-clock deadline exceeded: {}",
+                four_member_diagnostics(
+                    sites,
+                    now + 25,
+                    started,
+                    "echo requests",
+                    Some((wave, round))
+                )
+            );
             for ((from, to), frame) in legs.into_iter().zip(&frames) {
                 let sender = sites.lab.nodes[from].id();
-                let node = &mut sites.lab.nodes[to];
-                let packet = node.receive_ip().expect("direct request");
+                let packet = sites.lab.nodes[to].receive_ip().unwrap_or_else(|| {
+                    panic!(
+                        "missing direct request {from}->{to}: {}",
+                        four_member_diagnostics(
+                            sites,
+                            now + 25,
+                            started,
+                            "echo requests",
+                            Some((wave, round))
+                        )
+                    )
+                });
                 assert_eq!(
                     (packet.peer, packet.ingress, &packet.packet),
-                    (sender, sender, frame)
+                    (sender, sender, frame),
+                    "{}",
+                    four_member_diagnostics(
+                        sites,
+                        now + 25,
+                        started,
+                        "echo requests",
+                        Some((wave, round))
+                    )
                 );
-                assert!(node.receive_ip().is_none());
+                assert!(
+                    sites.lab.nodes[to].receive_ip().is_none(),
+                    "{}",
+                    four_member_diagnostics(
+                        sites,
+                        now + 25,
+                        started,
+                        "echo requests",
+                        Some((wave, round))
+                    )
+                );
                 let reply = Lab::ipv4(to, from, &packet.packet[20..]);
-                send(sites, to, from, &reply, now + 25);
+                send(sites, to, from, &reply, now + 25, (wave, round));
             }
             sites.pump(now + 25, now + 50);
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "echo wall-clock deadline exceeded: {}",
+                four_member_diagnostics(
+                    sites,
+                    now + 50,
+                    started,
+                    "echo replies",
+                    Some((wave, round))
+                )
+            );
             for ((from, to), frame) in legs.into_iter().zip(&frames) {
                 let responder = sites.lab.nodes[to].id();
-                let node = &mut sites.lab.nodes[from];
-                let packet = node.receive_ip().expect("direct echo");
+                let packet = sites.lab.nodes[from].receive_ip().unwrap_or_else(|| {
+                    panic!(
+                        "missing direct echo {to}->{from}: {}",
+                        four_member_diagnostics(
+                            sites,
+                            now + 50,
+                            started,
+                            "echo replies",
+                            Some((wave, round))
+                        )
+                    )
+                });
                 assert_eq!(
                     (packet.peer, packet.ingress, &packet.packet),
-                    (responder, responder, &Lab::ipv4(to, from, &frame[20..]))
+                    (responder, responder, &Lab::ipv4(to, from, &frame[20..])),
+                    "{}",
+                    four_member_diagnostics(
+                        sites,
+                        now + 50,
+                        started,
+                        "echo replies",
+                        Some((wave, round))
+                    )
                 );
-                assert!(node.receive_ip().is_none());
+                assert!(
+                    sites.lab.nodes[from].receive_ip().is_none(),
+                    "{}",
+                    four_member_diagnostics(
+                        sites,
+                        now + 50,
+                        started,
+                        "echo replies",
+                        Some((wave, round))
+                    )
+                );
                 exchanges += 1;
             }
             for (index, node) in sites.lab.nodes.iter().enumerate() {
@@ -1705,13 +1864,25 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                 assert_eq!(
                     node.stats.wire_sent_data - before[index],
                     sends,
-                    "no transit DATA"
+                    "no transit DATA: {}",
+                    four_member_diagnostics(
+                        sites,
+                        now + 50,
+                        started,
+                        "echo replies",
+                        Some((wave, round))
+                    )
                 );
             }
             now += 75;
         }
     }
-    assert_eq!(exchanges, 48);
+    assert_eq!(
+        exchanges,
+        48,
+        "{}",
+        four_member_diagnostics(sites, now, started, "echo complete", None)
+    );
 }
 
 #[test]
