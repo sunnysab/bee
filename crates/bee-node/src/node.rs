@@ -4484,6 +4484,8 @@ impl Node {
                 ticket,
                 ..
             } => {
+                self.session_engine
+                    .check_session_capacity(*mode, &self.limits)?;
                 #[cfg(target_os = "linux")]
                 if self.enrollment.is_some() && *mode == Mode::EndToEnd {
                     // Asymmetric Gossip may expose an origin before its return route converges.
@@ -4507,7 +4509,7 @@ impl Node {
                     self.check_member_lease(next, now, false)?;
                     self.endpoint(next, now, None)?;
                 }
-                if *step == 1 {
+                if *step == 1 && !self.session_engine.cached_initial(e, address, now) {
                     SessionEngine::check_initial_noise(noise)?;
                     #[cfg(target_os = "linux")]
                     let member = self.enrollment.is_some();
@@ -4536,6 +4538,13 @@ impl Node {
                             });
                     self.discard_initial_handshakes(&discard);
                     result?;
+                    self.session_engine.check_signal_resources(
+                        e.origin,
+                        *mode,
+                        address.is_some_and(|a| a.tcp),
+                        *id,
+                        &self.limits,
+                    )?;
                     if !noise_precharged {
                         self.admission.handshake(now)?;
                     }
