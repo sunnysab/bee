@@ -122,12 +122,22 @@ class BeeVpnService : VpnService() {
             return
         }
 
+        // `VpnService.protect(int)` 由 native 通过 JNI 调用：它接管的出站 socket 必须绕开
+        // 自己的 TUN，否则外层流量会回灌。传服务实例本身，native 直接调它的 `protect`。
+        // 在启动之前注册：无论这次启动成败，回调都已经可用，`release` 负责撤销。
+        NativeBridge.registerProtect(this)
+
         val startCode = NativeBridge.start(File(filesDir, NODE_CONFIG).absolutePath)
         if (!startCode.succeeded()) {
             descriptor.close()
+            val reason = NativeBridge.lastError()
             fail(
                 current,
-                if (startCode is NativeBridge.Outcome.Unavailable) "未构建节点库" else "节点启动失败",
+                if (startCode is NativeBridge.Outcome.Unavailable) {
+                    "未构建节点库"
+                } else {
+                    reason?.let { "节点启动失败：$it" } ?: "节点启动失败"
+                },
             )
             return
         }
@@ -205,6 +215,9 @@ class BeeVpnService : VpnService() {
 
     /** 释放隧道资源；幂等，未建立过隧道时不做任何事。 */
     private fun release() {
+        // 回调持有服务实例，撤销它不能等 `active`：启动失败时同样注册过，
+        // 而 native 侧的全局引用不会随服务销毁自动释放。撤销是幂等的。
+        runCatching { NativeBridge.registerProtect(null) }
         if (!active) return
         active = false
         generation.incrementAndGet()
