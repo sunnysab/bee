@@ -987,29 +987,34 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
     (lab, rpc, guest, params, selected)
 }
 
+async fn settled_guest_tick(node: &mut Node, now: u64) -> u64 {
+    loop {
+        let wall = guest_wall(node, now);
+        node.management_tick(wall, now).unwrap();
+        // Keep simulated time fixed until the durable candidate is published.
+        // A successful tick may merely have skipped IPAM while its worker was busy.
+        if node
+            .management_view
+            .as_ref()
+            .unwrap()
+            .ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return wall;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn active_guest_pair(node: &mut Node, grant: [u8; 32], from: u64) -> u64 {
     tokio::time::timeout(Duration::from_secs(30), async {
         for now in (from..from + 6_000).step_by(100) {
-            loop {
-                let wall = guest_wall(node, now);
-                node.management_tick(wall, now).unwrap();
-                if node
-                    .published_guest_address_pair(grant, 0, wall)
-                    .is_ok_and(|pair| pair.is_some())
-                {
-                    return now;
-                }
-                // A durable update must finish before simulated time moves on.
-                if node
-                    .management_view
-                    .as_ref()
-                    .unwrap()
-                    .ready
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
+            let wall = settled_guest_tick(node, now).await;
+            if node
+                .published_guest_address_pair(grant, 0, wall)
+                .is_ok_and(|pair| pair.is_some())
+            {
+                return now;
             }
         }
         let wall = guest_wall(node, from + 5_900);
@@ -1131,11 +1136,13 @@ fn managed_guest_cannot_export_a_contested_address_pair() {
         )
         .await;
         assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
-        for now in (NOW..NOW + 3_500).step_by(100) {
-            let wall = guest_wall(&lab.nodes[0], now);
-            lab.nodes[0].management_tick(wall, now).unwrap();
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for now in (NOW..NOW + 3_500).step_by(100) {
+                settled_guest_tick(&mut lab.nodes[0], now).await;
+            }
+        })
+        .await
+        .expect("management persistence did not complete");
         let wall = guest_wall(&lab.nodes[0], NOW + 3_500);
         let (_, _, phases, _) = lab.nodes[0].management_statistics(wall);
         assert_eq!(phases[4], 2, "both static claims must really conflict");
