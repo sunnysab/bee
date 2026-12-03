@@ -9,17 +9,21 @@
 //! 拖动脚本负责移动窗口和双击最大化，按钮等可交互元素会自动排除。
 
 mod commands;
+mod link;
 
 use std::sync::Mutex;
 
+use serde_json::json;
 use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::PageLoadEvent;
-use tauri::{AppHandle, Manager, Webview, WebviewWindow, Wry};
+use tauri::{AppHandle, Emitter, Manager, Webview, WebviewWindow, Wry};
 
 use commands::AppState;
 
 /// 主窗口标签；窗口状态与单实例聚焦都按它定位。
 const MAIN_WINDOW: &str = "main";
+/// 连接状态事件的线上名字；前端 `bridge.ts` 订阅同一个名字。
+const CONNECTION_EVENT: &str = "tauri://apiary/connection";
 /// 缩放档位步长。
 const ZOOM_STEP: f64 = 0.1;
 /// 缩放下限与上限，避免缩到不可读或大到只剩几个字。
@@ -104,8 +108,9 @@ fn main() {
             }
         })
         .setup(|app| {
-            app.manage(AppState::unlinked());
+            app.manage(AppState::default_bridge());
             app.manage(Zoom::new());
+            probe_bridge(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -180,6 +185,37 @@ fn apply_zoom(app: &AppHandle<Wry>, requested: f64) {
         *current = factor;
     }
     with_main_window(app, |window| window.set_zoom(factor));
+}
+
+/// 启动时探测特权桥，并在后台替换命令层的链路。
+///
+/// 探测不阻塞窗口创建：先在异步运行时里跑一次短期限探测，成功就把
+/// [`AppState`] 换成 [`link::BridgeLink`]，失败就保留带原因的
+/// [`commands::UnlinkedNode`]。这样桥缺失时应用照常启动，前端显示「未连接节点」。
+fn probe_bridge(app: AppHandle<Wry>) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        match state.reconnect().await {
+            Ok(info) => {
+                let _ = app.emit(
+                    CONNECTION_EVENT,
+                    json!({
+                        "type": "connected",
+                        "payload": { "version": info.version, "socket": info.socket },
+                    }),
+                );
+            }
+            Err(error) => {
+                let _ = app.emit(
+                    CONNECTION_EVENT,
+                    json!({
+                        "type": "unavailable",
+                        "payload": { "code": error.code.as_str(), "message": error.message },
+                    }),
+                );
+            }
+        }
+    });
 }
 
 /// 把已有窗口带到前台；最小化时先还原。

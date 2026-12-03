@@ -1,6 +1,5 @@
 import { Outlet } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { getBridge } from '../api/bridge'
 import { useConnection } from '../state/connection'
 import { cn } from '../lib/cn'
 import { Sidebar } from './Sidebar'
@@ -8,45 +7,54 @@ import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
 import { Button } from './controls'
 import { Dot } from './primitives'
 
+/**
+ * 未连接时的复探节奏。
+ *
+ * 桥由 systemd socket activation 按连接拉起：socket 存在时每次探测都会让单元短暂
+ * 拉起一个以 `bee` 身份运行的进程。因此失败后按 2s→4s→8s→15s→30s 退避，既能在
+ * 用户启动 `bee-apiary.socket` 后自动接上，又不会长期每两秒拉起一个进程。
+ * 已连接时不做后台轮询：需要时点状态点手动重新探测。
+ */
+const PROBE_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000]
+
 /** 应用骨架：侧栏 + 顶栏 + 可滚动内容区；未连接时显示一条只读提示。 */
 export function AppShell() {
-  const attached = useConnection((state) => state.attached)
-  const detect = useConnection((state) => state.detect)
-  const attach = useConnection((state) => state.attach)
+  const status = useConnection((state) => state.status)
+  const probe = useConnection((state) => state.probe)
   const [moreOpen, setMoreOpen] = useState(false)
 
   useEffect(() => {
     let stopped = false
+    let timer = 0
+    let failures = 0
 
-    const probe = () => {
+    const schedule = () => {
       if (stopped) return
-      const bridge = getBridge()
-      if (!bridge) {
-        detect()
+      const delay = PROBE_BACKOFF_MS[Math.min(failures, PROBE_BACKOFF_MS.length - 1)] ?? 30_000
+      timer = window.setTimeout(() => {
+        void tick(true)
+      }, delay)
+    }
+
+    const tick = async (silent: boolean) => {
+      if (stopped) return
+      await probe(silent)
+      if (stopped) return
+      if (useConnection.getState().status === 'connected') {
+        failures = 0
         return
       }
-      if (useConnection.getState().attached) return
-      if (bridge.info) {
-        bridge
-          .info()
-          .then((info) => {
-            if (!stopped) attach(info)
-          })
-          .catch(() => {
-            if (!stopped) attach({ version: '', socket: 'member.sock' })
-          })
-      } else {
-        attach({ version: '', socket: 'member.sock' })
-      }
+      failures += 1
+      schedule()
     }
 
-    probe()
-    const timer = window.setInterval(probe, 2_000)
+    // 首次探测不静默：界面要从「正在连接…」开始，而不是先亮一下「未连接」。
+    void tick(false)
     return () => {
       stopped = true
-      window.clearInterval(timer)
+      window.clearTimeout(timer)
     }
-  }, [attach, detect])
+  }, [probe])
 
   return (
     <div className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
@@ -55,20 +63,33 @@ export function AppShell() {
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar />
-        {!attached ? (
+        {status === 'probing' ? (
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
+            <span className="flex items-center gap-1.5 text-[12px] font-medium">
+              <Dot tone="idle" />
+              正在连接…
+            </span>
+            <span className="text-[11px] text-[var(--muted-fg)]">
+              正在探测本机特权桥 <span className="font-mono">/run/apiary/apiary.sock</span>。
+            </span>
+          </div>
+        ) : null}
+        {status === 'unavailable' ? (
           <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
             <span className="flex items-center gap-1.5 text-[12px] font-medium">
               <Dot tone="idle" />
               未连接节点
             </span>
             <span className="text-[11px] text-[var(--muted-fg)]">
-              等待 bee-node 注入 <span className="font-mono">window.__apiary</span>，界面只显示本机骨架。
+              本机没有可用的节点链路，页面只显示本机骨架；原因见下方提示。
             </span>
             <Button
               variant="text"
               size="sm"
               className="ml-auto text-[11px] text-[var(--honey-text)]"
-              onClick={() => detect()}
+              onClick={() => {
+                void probe()
+              }}
             >
               重新检测
             </Button>

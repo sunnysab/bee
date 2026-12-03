@@ -9,8 +9,9 @@
  *   }
  *
  * 在 Tauri 外壳里没有注入也会用默认桥：命令转发到 Rust 的 `apiary_rpc` /
- * `apiary_info`，连接事件来自 `tauri://apiary/connection`。Rust 侧还没接入
- * 节点时这两个命令回 `MANAGEMENT_UNAVAILABLE`，界面据此显示「未连接节点」。
+ * `apiary_info`，连接事件来自 `tauri://apiary/connection`。Rust 侧经
+ * `/run/apiary/apiary.sock` 连特权桥；桥未运行时两个命令回 `MANAGEMENT_UNAVAILABLE`
+ * 并带上可读原因，界面据此显示「未连接节点」与「重新检测」。
  *
  * 纯浏览器环境下不注入就抛 NotConnectedError。这里不内置任何演示数据。
  */
