@@ -25,6 +25,7 @@ use std::{
 };
 mod access_gate;
 use access_gate::AccessGate;
+#[cfg(target_os = "linux")]
 pub(crate) use access_gate::ManagementView;
 mod admission;
 #[cfg(test)]
@@ -85,13 +86,24 @@ mod metrics_tests;
 mod mtu_tests;
 #[cfg(target_os = "linux")]
 mod native;
+/// permit 是一份内核声明：它只描述某个网络命名空间里的接口、端点与速率上限。
+///
+/// Linux 上这是 [`permit::HostPermit`]。Android 上不存在这样的声明——成员权限由
+/// VpnService 与文件属主承担——因此这里用 `Infallible` 代替：需要 permit 的分支
+/// 在 Android 上编译期就不可达，而不是运行期被悄悄跳过。
+#[cfg(target_os = "linux")]
+pub(crate) use permit::HostPermit;
+#[cfg(target_os = "android")]
+pub(crate) type HostPermit = std::convert::Infallible;
 mod native_io;
 mod node;
 use native_io::NativeIo;
-pub(crate) use node::{
-    Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, PmtuSent, RebindProbe,
-    address_fields, socket_address,
-};
+pub(crate) use node::{Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, RebindProbe};
+/// 引用的记录只服务于 Linux 的 `IP_RECVERR` 错误队列比对；Android 没有错误队列。
+#[cfg(target_os = "linux")]
+pub(crate) use node::PmtuSent;
+#[cfg(any(test, feature = "lab", target_os = "linux"))]
+pub(crate) use node::{address_fields, socket_address};
 #[cfg(test)]
 use node::{Cached, Pending};
 pub use node::{Node, ReadyTransport, Received, Resources, Stats};
@@ -156,8 +168,12 @@ const PEER_CONTROL_OUTPUT_BYTES: u64 = 1 << 20;
 const REBIND_CHALLENGE_TTL_MS: u64 = 5_000;
 /// Bound on destinations that are temporarily addressable for one charged probe.
 const REBIND_MAX_ENDPOINTS: usize = 8;
+// 下面三个上限只服务于 Linux 的 `IP_RECVERR` 错误队列与引用比对。
+#[cfg(target_os = "linux")]
 const PMTU_SENT_LIMIT: usize = 128;
+#[cfg(target_os = "linux")]
 const PMTU_QUOTE_TTL_MS: u64 = 3_000;
+#[cfg(target_os = "linux")]
 const PMTU_ERRORS_PER_POLL: usize = 16;
 
 #[cfg(all(test, target_os = "linux"))]

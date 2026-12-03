@@ -8,6 +8,8 @@ pub(super) struct NeighborTransports {
     pub(super) require_hop_auth: bool,
     pub(super) trusted_sockets: BTreeSet<usize>,
     pub(super) pmtu_egress: BTreeMap<(NodeId, Endpoint), PmtuLimit>,
+    /// Linux 上被内核错误引用的发送；Android 没有错误队列，因此没有这条记录。
+    #[cfg(target_os = "linux")]
     pub(super) pmtu_sent: VecDeque<PmtuSent>,
     pub(super) rebindings: Rebindings,
     pub(super) rebind_probes: BTreeMap<TransportPathId, RebindProbe>,
@@ -46,6 +48,7 @@ impl NeighborTransports {
             require_hop_auth,
             neighbors: BTreeMap::new(),
             pmtu_egress: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
             pmtu_sent: VecDeque::new(),
             rebindings,
             rebind_probes: BTreeMap::new(),
@@ -552,6 +555,10 @@ impl NeighborTransports {
         }))
     }
 
+    /// Records one send the kernel error queue may later quote.
+    ///
+    /// 只有 `IP_RECVERR` 会回传引用报文；Android 没有错误队列，就没有值得记录的引用。
+    #[cfg(target_os = "linux")]
     pub(super) fn remember_udp_send(&mut self, key: PmtuKey, bytes: &[u8], now: u64) {
         let Some(quote) = bytes.first_chunk::<{ native::PMTU_QUOTE_LEN }>() else {
             return;
@@ -569,6 +576,7 @@ impl NeighborTransports {
 
     pub(super) fn forget_udp_pmtu(&mut self, matches: impl Fn(PmtuKey) -> bool) {
         self.pmtu_egress.retain(|_, value| !matches(value.key));
+        #[cfg(target_os = "linux")]
         self.pmtu_sent.retain(|sent| !matches(sent.key));
     }
 
@@ -605,6 +613,8 @@ impl NeighborTransports {
                     })
                     .is_some_and(|until| *until > now)
         });
+        // 引用记录只在 Linux 上存在，TTL 也只属于它。
+        #[cfg(target_os = "linux")]
         while self
             .pmtu_sent
             .front()
@@ -614,6 +624,11 @@ impl NeighborTransports {
         }
     }
 
+    /// Lowers the observed PMTU of one live validated pair.
+    ///
+    /// 观测只有两个来源：`IP_RECVERR` 的错误队列与测试显式注入。两者都只存在于 Linux，
+    /// 因此这个入口也只在那里存在；Android 没有内核给出的 PMTU 证据可采纳。
+    #[cfg(target_os = "linux")]
     pub(super) fn lower_udp_pmtu(
         &mut self,
         key: PmtuKey,
@@ -643,6 +658,11 @@ impl NeighborTransports {
             .insert((key.peer, key.endpoint), PmtuLimit { key, limit });
     }
 
+    /// Applies one dequeued kernel error to the observed PMTU.
+    ///
+    /// 两个来源都属于 Linux 的 `IP_RECVERR` 语义：同步的本地路由检查（`SO_EE_ORIGIN_LOCAL`）
+    /// 与 ICMP/ICMPv6 报文过大引用。Android 没有这条队列，也就没有可应用的证据。
+    #[cfg(target_os = "linux")]
     pub(super) fn apply_udp_error(
         &mut self,
         socket: usize,
@@ -693,6 +713,10 @@ impl NeighborTransports {
         }
     }
 
+    /// Dequeues up to one poll's worth of kernel errors for this socket.
+    ///
+    /// 只有 Linux 有 `MSG_ERRQUEUE`；Android 上调用点直接走「无错误可排空」的等价实现。
+    #[cfg(target_os = "linux")]
     pub(super) fn drain_udp_errors(
         &mut self,
         socket: usize,

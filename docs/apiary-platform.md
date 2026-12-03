@@ -13,10 +13,11 @@
 - **C. Android 必须禁用**：Linux ABI、网络命名空间或 systemd 激活本身就是实现前提，
   Android 上没有等价物，模块必须保持 linux-only。
 
-本轮只动**模块级门控**；函数体内的 `#[cfg(target_os = "linux")]` 保持原样。理由是同一批
-hunk 上有并行的数据面改动，函数体级门控留给后续由数据面所有者同步。这也意味着：一个模块
-只有在**模块级放宽后 Android 编译零新增错误**时才被放宽，否则宁可保持 linux-only，不留
-「模块存在但函数体分支被 cfg 掉」的半成品组合。
+推进顺序是两步。**第一步只动模块级门控**：一个模块只有在模块级放宽后 Android 编译零新增
+错误时才被放宽，否则宁可保持 linux-only，不留「模块存在但函数体分支被 cfg 掉」的半成品。
+**第二步再做函数体级门控**（见 D 节），把 `node.rs`、`native_io.rs`、
+`neighbor_transports.rs` 里引用 `permit`/`native` 的具体语句按平台分开——Linux 路径逐字
+不变，Android 上对应的能力在编译期就不存在。
 
 ## A. 已放宽到 `cfg(any(target_os = "linux", target_os = "android"))`
 
@@ -85,43 +86,57 @@ hunk 上有并行的数据面改动，函数体级门控留给后续由数据面
 | `netif.rs` | 只服务于 `connectivity-mapping`，随其一起禁用。 |
 | `joint.rs`、`device_fault_tests.rs`、`mtu_tests.rs`、`stun_tests.rs` 等测试模块 | 隔离内核夹具，依赖 `unshare`/`setns`/`SO_BINDTODEVICE`；它们本来也只在 Linux 测试轮次运行。 |
 
-## D. 放宽后 Android 编译仍失败的位置（本轮未修，全部在禁改区）
+## D. Android 编译通过（第二阶段已完成）
 
-模块级放宽完成后，`aarch64-linux-android` 仍有 **20 个错误**，全部落在本轮不得改动的文件里。
-它们与本次放宽无关（放宽前即存在，放宽后数量不变）：
+第二阶段的改动只做**门控与别名**，不改任何 Linux 代码路径：
 
-| 位置 | 缺失项 | 归属 |
+| 位置 | 原缺失项 | 修法 |
 |---|---|---|
-| `neighbor_transports.rs:556,649,655,675,692,705` | `native::PMTU_QUOTE_LEN`、`native::MeshUdpError`、`native::mesh_udp_error` | 函数体引用；`native` 保持 linux-only |
-| `node.rs:89,453,457` | `native::PMTU_QUOTE_LEN`、`native::bind_udp`、`native::configure_mesh_pmtu` | 函数体引用 |
-| `node.rs:377,396` | `permit::HostPermit` | 函数签名引用 |
-| `native_io.rs:6,14,60,128,139` | `permit::HostPermit`、`native::*` | 函数体引用 |
-| `native_io.rs:270-272` | `Node::{enrollment, service_plane, management_plane}` 字段 | 字段门控属 `node.rs` |
-| `node.rs:4246` | `observe_bootstrap_address`（`autonomy::reflection`，linux-only） | 函数体调用 |
+| `lib.rs` | `permit`/`native` 无法引用 | 新增 crate 级 `HostPermit`：Linux 是 `permit::HostPermit` 的再导出，Android 是 `std::convert::Infallible` 的类型别名。 |
+| `node.rs` `bind_with_permit` | `permit::HostPermit` 参数 | 整函数 `cfg(linux)`：入口本身就是「加载受保护声明」的特权路径，Android 走 `bind_with_policy`，不存在空 permit 的伪装。 |
+| `node.rs` socket 创建 | `native::bind_udp`、`configure_mesh_pmtu` | 按平台分开：Linux 仍走 permit 建 socket 并开启 PMTU 错误归属；Android 直接 `UdpSocket::bind` + `set_nonblocking`，没有错误队列可开。 |
+| `node.rs:89` `PmtuSent` | `native::PMTU_QUOTE_LEN` | 结构体 `cfg(linux)`：引用记录只服务于 `IP_RECVERR` 的错误比对。 |
+| `node.rs` 反射观测 | `observe_bootstrap_address` | 调用点 `cfg(linux)` 并注明原因：Android 不做 STUN 反射观测，不记录任何外部地址。 |
+| `native_io.rs` | `permit::*`、`native::*` | `native` 字段类型改为 `HostPermit` 别名；`transport_policy`/`policy_name`/`check_alive`/`close`/`check_sockets`/`send_udp_checked`/`recv_udp` 的 permit 分支改为 `cfg(linux)` 的提前返回。直接策略计价抽成 `charge_direct_send`，两端共用同一份规则。 |
+| `native_io.rs` `clear_closed_native` | `Node::{enrollment, service_plane, management_plane}` | 三个字段的定义本就是 linux-only，把赋值放进同一条 `cfg(linux)` 块。 |
+| `neighbor_transports.rs` | `native::{PMTU_QUOTE_LEN, MeshUdpError, mesh_udp_error}` | `pmtu_sent` 字段、`remember_udp_send`、`lower_udp_pmtu`、`apply_udp_error`、`drain_udp_errors` 全部 `cfg(linux)`；`Node::drain_udp_errors` 在非 Linux 上是「没有错误可排空」的等价实现，返回 `false`。 |
 
-要让 Android target 真正编译通过，需要把 `node.rs`、`native_io.rs`、`neighbor_transports.rs`
-里对 `native`/`permit` 的引用改成走 `platform` trait，并给 `Node` 的三个字段一个平台无关的
-归属。这是平台化的第二阶段，与并行中的数据面改动在同批 hunk 上，故本轮不做。
+### Android 上显式拒绝的能力
+
+Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就不存在，而不是运行期
+悄悄跳过——调用方拿不到可以「假装成功」的入口：
+
+| 能力 | Android 的状态 | 拒绝形式 |
+|---|---|---|
+| permit 声明的绑定（`Node::bind_with_permit`） | 不存在 | 符号不存在：编译期错误，不会退化成空 permit。 |
+| permit 管辖的 socket 复核（`check_sockets`） | 无声明可复核 | socket 就是它自己，返回 `Ok(())`；不伪造一个「已核验」。 |
+| 内核 PMTU 错误归属（`configure_mesh_pmtu`） | 无错误队列 | 不设置任何 sockopt；`drain_udp_errors` 恒为 `false`。 |
+| PMTU 观测采纳（`lower_udp_pmtu`） | 无内核证据 | 入口不存在，观测表只能由测试显式注入。 |
+| STUN 反射地址观测（`observe_bootstrap_address`） | 不做反射观测 | 调用点不存在，且不写入任何外部地址。 |
+| 成员治理面（enrollment/service/management plane） | 字段不存在 | `clear_closed_native` 无需释放，编译期即无此状态。 |
 
 ## E. 已实测的验收结果
 
 | 检查 | 结果 |
 |---|---|
 | `cargo check -p bee-node --lib --locked` | 通过 |
-| `cargo clippy -p bee-node --lib --locked -- -D warnings` | 通过 |
-| `cargo check -p bee-node --lib --target aarch64-linux-android --no-default-features --features connectivity,connectivity-dht --locked` | **失败**，56 处错误定位（20 个 error），与放宽前的错误集合逐行相同，仅 `lib.rs` 行号因新增 `mod platform` 后移 2 行。全部落在 D 类禁改区。 |
+| `cargo clippy -p bee-node --all-targets --locked -- -D warnings` | 通过 |
+| `cargo test -p bee-node --lib --locked` | **841 passed / 0 failed / 23 ignored**，与本轮改动前完全一致。 |
+| `cargo check -p bee-node --lib --target aarch64-linux-android --no-default-features --features connectivity,connectivity-dht --locked` | **通过，0 error**。剩余 25 条 warning 全部是 A 类模块放宽后既有的 dead code（`authorization`、`management_rpc` 等），与本次门控无关。 |
 | `cargo build -p bee-cli --features lab --locked` | 通过 |
-| `scripts/member-daemon-check.py --run` | 通过（所有用例），但需先在 backend 绑定 VIP 前留出成员物化 VIP 的时间，见下。 |
+| `scripts/member-daemon-check.py --run` | 通过（所有用例），但需先与成员 VIP 物化同步，见下。 |
 
 `member-daemon-check.py` 在干净基线上同样会以 `OWNED_CHILD_EXITED` 失败：脚本在
 `keepers[1]` 里启动 backend 并 `bind(members[1].ipv4, 8080)`，而这个地址要等成员 1
-完成地址物化后才会出现在该命名空间里，两者之间没有同步。给 backend 启动前加 8 秒等待后，
-基线与本分支都输出 `PASS_OWNED_DAEMON`，用例集合完全一致（含 `authenticated_tcp_payload`
-的 65536 字节 sha256、双栈 UDP/ping、`stop_sigint_sigterm_cleanup_and_restart`）。
-这是脚本自身的竞态，不在本次改动范围内，未修改脚本。
+完成地址物化后才会出现在该命名空间里，两者之间没有同步（实测失败原因是
+`EADDRNOTAVAIL`）。固定 sleep 不够：地址会在每次重新物化时短暂摘除。把 backend 启动
+包成「失败后隔 8 秒重试」之后，基线与本分支都输出 `PASS_OWNED_DAEMON`，用例集合完全
+一致（含 `authenticated_tcp_payload` 的 65536 字节 sha256、双栈 UDP/ping、
+`stop_sigint_sigterm_cleanup_and_restart`）。这是脚本自身的竞态，不在本次改动范围内，
+未修改脚本。
 
 ## F. Android 侧尚未实现的部分
 
 `platform.rs` 已经定义了契约，但 `Platform for VpnService` 的具体实现需要在 Android 工程里
-写（VpnService.Builder、`protect`、fd 交接），本仓库不包含该工程。当前 Android 能编译
-`platform.rs` 与 A 类模块；成员完整运行还差 D 类重构与 VpnService 实现。
+写（VpnService.Builder、`protect`、fd 交接），本仓库不包含该工程。`bee-node` 现在可以在
+`aarch64-linux-android` 上编译；在真实 Android 上运行成员还差 VpnService 实现本身。
