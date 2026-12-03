@@ -133,6 +133,8 @@ mod runtime;
 mod runtime_tests;
 #[cfg(target_os = "linux")]
 pub mod service;
+#[cfg(target_os = "android")]
+mod jni;
 #[cfg(test)]
 mod stabilization_tests;
 pub mod stream;

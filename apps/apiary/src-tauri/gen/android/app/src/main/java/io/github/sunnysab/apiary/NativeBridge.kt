@@ -71,6 +71,19 @@ class NativeBridge private constructor() {
         @JvmStatic
         external fun nativeOnNetworkChanged(generation: Long): Int
 
+        /**
+         * 注册 `protect(int): Boolean` 的实现；传 `null` 撤销。
+         *
+         * Rust 侧不能自己调 Java，所以由这里把 VpnService 的方法交给它调用。未注册时
+         * [nativeProtect] 一律返回 `false`。
+         */
+        @JvmStatic
+        external fun nativeRegisterProtectCallback(callback: Any?): Int
+
+        /** 最近一次失败的可读原因；没有失败时为 `null`。 */
+        @JvmStatic
+        external fun nativeLastError(): String?
+
         fun start(configPath: String): Outcome = call { nativeStart(configPath) }
 
         fun stop(): Outcome = call { nativeStop() }
@@ -78,6 +91,17 @@ class NativeBridge private constructor() {
         fun setTunFd(fd: Int, generation: Long): Outcome = call { nativeSetTunFd(fd, generation) }
 
         fun onNetworkChanged(generation: Long): Outcome = call { nativeOnNetworkChanged(generation) }
+
+        /** 注册或撤销 protect 回调；库缺失时什么也不做。 */
+        fun registerProtect(callback: Any?): Outcome = call { nativeRegisterProtectCallback(callback) }
+
+        /** 节点侧给出的失败原因；库缺失或没有失败时为 `null`。 */
+        fun lastError(): String? = try {
+            if (isAvailable) nativeLastError() else null
+        } catch (error: UnsatisfiedLinkError) {
+            Log.w(TAG, "读取错误原因失败：${error.message}")
+            null
+        }
 
         /** 供 Kotlin 侧保护自建 socket；库缺失时返回 `false`，调用方必须放弃该 socket。 */
         fun protect(fd: Int): Boolean = try {

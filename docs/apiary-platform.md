@@ -140,3 +140,38 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 `platform.rs` 已经定义了契约，但 `Platform for VpnService` 的具体实现需要在 Android 工程里
 写（VpnService.Builder、`protect`、fd 交接），本仓库不包含该工程。`bee-node` 现在可以在
 `aarch64-linux-android` 上编译；在真实 Android 上运行成员还差 VpnService 实现本身。
+
+## G. JNI 入口与「Android 缺的不是端口，是治理面」
+
+`crates/bee-node/src/jni.rs`（`cfg(target_os = "android")`）导出
+`Java_io_github_sunnysab_apiary_NativeBridge_native*`，与 Kotlin 侧
+`NativeBridge` 的 `@JvmStatic external fun` 一一对应。`[lib] crate-type =
+["cdylib", "rlib"]` 让 Android 目标产出 `libbee_node.so`，Linux 侧仍然以 rlib 被
+`bee-cli`、fuzz 与 harness 引用。
+
+`nativeProtect` 走 Kotlin 注册的 `VpnService.protect(int)` 回调（`GlobalRef` +
+`CallBooleanMethod`），因为 Rust 侧无法直接调用 Java 方法；未注册时一律返回 `false`，
+调用方必须据此放弃该 socket。这是 VpnService 语义的一部分，不是 bee-node 的功能。
+
+`nativeStart` 在当前 Android 目标上以 `EMBEDDED_RUNTIME_UNAVAILABLE` 失败，
+**不启动线程、不建状态机**。原因不是「Android 不支持」，而是 `serve_embedded` 位于
+`service` 控制面，而控制面依赖 Linux 治理面状态：
+
+| 缺失项 | 说明 |
+|---|---|
+| `Node::{enrollment, service_plane, management_plane}` | 三个治理面字段整体 `cfg(linux)`；它们是成员资格、服务注册与治理提交的载体。 |
+| `Node::{check_member_lease, address_view, managed_business_ready, send_mesh, …}` | 治理面的读取与推进方法，同样只存在于 Linux。 |
+| `tun`、`permit`、`bind`、`enrollment`、`journal`、`rejoin` | `service` 的 crate 级依赖，全部是 C 类模块。 |
+
+实测把 `pub mod service;` 放宽到 Android 会新增三百余条编译错误（E0599 方法不存在约
+154 条、E0609 字段不存在约 93 条、E0433 模块不存在 34 条，其余为函数缺失、import 失败与
+类型不匹配）。根因不是门控写法，而是 `Node` 的治理面整套缺席。因此这不是「放宽几个类型」
+能收的活，而是需要**一套不依赖 Linux 网络命名空间与 Linux 治理面状态的 Android 运行时**：
+成员准入、票据验证、IPAM 地址分配、治理提交，以及与之配套的 `Platform for VpnService`。
+`Bridge::materialize` 也拿不到 `Desired`——没有地址视图就没有可物化的意图。这是独立的一步。
+
+其余四个入口在 Android 上仍然真实工作：`nativeStop` 幂等返回成功（停机只走控制通道的
+`node.stop`，不另造取消通道）；`nativeSetTunFd` 立即接管描述符并在返回前关闭它，代次早于
+水位时报 `STALE_GENERATION`；`nativeOnNetworkChanged` 维护代次水位；`nativeProtect` 如上。
+`bee-node` 目前没有网络变化通知入口，因此该函数只记录代次，不发明 Rust 侧还不支持的通知
+机制。
