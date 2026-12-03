@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react'
 import { cn } from '../lib/cn'
+import { useConnection } from '../state/connection'
+import { Button } from './controls'
 
 export type DotTone = 'success' | 'warning' | 'destructive' | 'idle' | 'honey'
 
@@ -191,23 +193,40 @@ export function Caption({ children, className }: { children: ReactNode; classNam
   return <p className={cn('t-label text-[var(--subtle-fg)]', className)}>{children}</p>
 }
 
-/** 未连接节点：所有页面共用同一条只读提示，不画假数据。 */
+/**
+ * 未连接 / 正在连接：所有页面共用的只读提示，不画假数据。
+ *
+ * 三种状态由 [`useConnection`] 直接决定，页面调用点不必传参：
+ * - `probing`：只有一行居中的「正在连接…」，探测通常几百毫秒内完成，不做骨架避免闪烁。
+ * - `unavailable`：显示可读原因（优先用 Rust 侧写清 socket 与下一步的那句）与重试入口。
+ * - `connected`：正常页面不会走到这里；真遇到时按未连接处理，仍然不画数据。
+ */
 export function NotConnected({ method }: { method?: string }) {
+  const status = useConnection((state) => state.status)
+  const reason = useConnection((state) => state.reason)
+  const probe = useConnection((state) => state.probe)
+
+  if (status === 'probing') {
+    return <p className="py-6 text-center text-[12px] text-[var(--muted-fg)]">正在连接…</p>
+  }
+
   return (
     <div className="flex flex-col gap-2 rounded-[var(--radius-group)] border border-[var(--border)] bg-[var(--panel)] px-4 py-3">
       <div className="flex items-center gap-2 text-[13px]">
         <Dot tone="idle" />
         <span className="font-medium">未连接节点</span>
       </div>
-      <p className="text-[12px] text-[var(--muted-fg)]">
-        页面等待 bee-node 注入 <span className="font-mono text-[11.5px]">window.__apiary</span>{' '}
-        桥。注入前不显示任何数据。
-      </p>
-      {method ? (
-        <p className="t-label text-[var(--subtle-fg)]">
-          待调用方法 <span className="font-mono text-[11.5px]">{method}</span>
-        </p>
-      ) : null}
+      <p className="text-[12px] text-[var(--muted-fg)]">{reason ?? '本机的节点桥不可达。'}</p>
+      <div className="flex items-center gap-3">
+        <Button variant="text" size="sm" className="text-[12px]" onClick={() => void probe()}>
+          重新检测
+        </Button>
+        {method ? (
+          <span className="t-label text-[var(--subtle-fg)]">
+            待调用方法 <span className="font-mono text-[11.5px]">{method}</span>
+          </span>
+        ) : null}
+      </div>
     </div>
   )
 }

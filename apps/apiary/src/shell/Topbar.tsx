@@ -15,7 +15,10 @@ import { CommandPalette } from './CommandPalette'
 export function Topbar() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const current = activeNavItem(pathname)
-  const attached = useConnection((state) => state.attached)
+  const status = useConnection((state) => state.status)
+  const reason = useConnection((state) => state.reason)
+  const probe = useConnection((state) => state.probe)
+  const attached = status === 'connected'
   const upstream = useConnection((state) =>
     state.upstreams.find((item) => item.id === state.activeUpstreamId),
   )
@@ -63,13 +66,24 @@ export function Topbar() {
         {upstream?.readOnly ? (
           <span className="hidden text-[11px] text-[var(--warning-text)] sm:inline">只读</span>
         ) : null}
-        <CopyNodeId nodeId={node.data?.node_id} attached={attached} />
-        <span className="flex items-center gap-1.5 px-1 text-[11px] text-[var(--muted-fg)]">
-          <Dot tone={attached ? 'success' : 'idle'} />
+        <CopyNodeId nodeId={node.data?.node_id} />
+        <button
+          type="button"
+          title={status === 'connected' ? '已连接本机特权桥；点击重新探测' : (reason ?? '点击重新探测')}
+          onClick={() => {
+            void probe()
+          }}
+          className="flex items-center gap-1.5 rounded-[var(--radius-control)] px-1 text-[11px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)]"
+        >
+          <Dot tone={status === 'connected' ? 'success' : 'idle'} />
           <span className="hidden sm:inline">
-            {attached ? `已连接${alias ? ` · ${alias}` : ''}` : DISCONNECTED_LABEL}
+            {status === 'connected'
+              ? `已连接${alias ? ` · ${alias}` : ''}`
+              : status === 'probing'
+                ? '正在连接…'
+                : DISCONNECTED_LABEL}
           </span>
-        </span>
+        </button>
         <IconButton
           label="刷新"
           onClick={() => {
@@ -153,7 +167,7 @@ function IconButton({
   )
 }
 
-function CopyNodeId({ nodeId, attached }: { nodeId: string | undefined; attached: boolean }) {
+function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
   const [copied, setCopied] = useState(false)
 
   useEffect(() => {
@@ -176,7 +190,7 @@ function CopyNodeId({ nodeId, attached }: { nodeId: string | undefined; attached
       }}
       className="hidden max-w-[120px] shrink-0 truncate px-1 font-mono text-[11px] text-[var(--subtle-fg)] transition-colors hover:text-[var(--fg)] disabled:cursor-default sm:block"
     >
-      {copied ? '已复制' : nodeId ? shortHex(nodeId) : attached ? '—' : '未连接'}
+      {copied ? '已复制' : nodeId ? shortHex(nodeId) : '—'}
     </button>
   )
 }
