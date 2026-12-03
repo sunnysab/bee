@@ -1,0 +1,22 @@
+[Unit]
+Description=Bee Apiary bridge (one connection)
+# 每个已接受的连接一个实例；实例在客户端断开或空闲 30 秒后自行退出。
+
+[Service]
+Type=exec
+# 与 bee.service 使用同一账户：成员 socket 只接受同 UID 的连接。
+User=bee
+Group=bee
+ExecStart=/usr/local/libexec/bee/bee-apiary-bridge
+StandardInput=null
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# 只用 Unix socket：bee 的两个 socket 与系统总线。
+RestrictAddressFamilies=AF_UNIX
+Restart=no
+TimeoutStopSec=5s
