@@ -13,6 +13,7 @@ pub(super) fn expected(name: &str) -> &'static str {
             "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50000",
         ),
         "autonomy_min" => "0001a50000",
+        "route_min" => "0004524f55540000",
         "signal_min" => {
             "0101010101010101010101010101010101020202020202020202020202020202020001a500058002000101"
         }

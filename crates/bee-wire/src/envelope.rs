@@ -1,4 +1,13 @@
 //! Borrowed CONTROL framing. Signature verification and membership belong to bee-core.
+//!
+//! A frame is broadcast-shaped only when its recipient is the all-zero NodeId, and
+//! only the ANNOUNCE family (message types 13, 14 and 16 decimal, i.e. 0x0d, 0x0e
+//! and 0x10) may use it. `ROUTE` (0x16, decimal 22) is deliberately absent from that
+//! set: a route advertisement is propagated hop by hop and signed for one named direct
+//! neighbour, so it must carry a non-zero recipient. Making it broadcast-shaped would
+//! either hand every member a record only that neighbour can re-sign onward, or invite
+//! an implementation to forward the bytes unchanged; both break the per-neighbour
+//! unicast that route dissemination requires.
 use crate::WireError;
 
 pub const HEADER_LEN: usize = 25;
@@ -20,7 +29,7 @@ pub struct Header {
 
 impl Header {
     fn validate(&self) -> Result<(), WireError> {
-        if !(1..=0x15).contains(&self.message_type)
+        if !(1..=0x16).contains(&self.message_type)
             || !(1..=8).contains(&self.hop_limit)
             || (self.body_len as usize) < BODY_MIN
             || HEADER_LEN + self.body_len as usize > STREAM_MAX
@@ -136,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn service_management_and_punch_codes_are_unicast_and_next_code_stays_unregistered() {
+    fn service_management_route_and_punch_codes_are_unicast_and_next_code_stays_unregistered() {
         let header = Header {
             message_type: 0x13,
             hop_limit: 1,
@@ -144,17 +153,20 @@ mod tests {
             message_id: [1; 16],
         };
         assert!(header.encode().is_ok());
+        for code in [0x14, 0x15, 0x16] {
+            assert!(
+                Header {
+                    message_type: code,
+                    ..header.clone()
+                }
+                .encode()
+                .is_ok(),
+                "registered code {code:#04x}"
+            );
+        }
         assert!(
             Header {
-                message_type: 0x14,
-                ..header.clone()
-            }
-            .encode()
-            .is_ok()
-        );
-        assert!(
-            Header {
-                message_type: 0x16,
+                message_type: 0x17,
                 ..header.clone()
             }
             .encode()
@@ -165,10 +177,12 @@ mod tests {
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_err());
         frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(1);
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
-        frame[5] = 0x14;
-        assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
-        frame[5] = 0x15;
-        assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
+        // ROUTE shares the unicast set: a non-zero recipient decodes, a broadcast
+        // all-zero recipient does not.
+        for code in [0x14, 0x15, 0x16] {
+            frame[5] = code;
+            assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
+        }
         frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(0);
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_err());
     }
