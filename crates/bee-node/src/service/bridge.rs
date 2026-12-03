@@ -16,6 +16,13 @@ const MAX_QUEUED_BYTES: usize = 128 * 1024;
 /// Reserved room for one next TUN read, so a full queue stops reading instead of dropping.
 const MAX_TUN_PACKET: usize = 65_535;
 
+/// The one-host prefix an IPAM member address is installed as. A member address is never a
+/// subnet, so this can never widen into one.
+fn host_prefix(address: IpAddr) -> bee_core::routing::CidrPrefix {
+    let len = if address.is_ipv4() { 32 } else { 128 };
+    bee_core::routing::CidrPrefix::new(address, len).expect("host length fits the family")
+}
+
 pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
     flow::tcp_flow(packet)
 }
@@ -386,14 +393,26 @@ impl Bridge {
                 local.push(entry.address);
             }
         }
+        let mut routes: BTreeSet<bee_core::routing::CidrPrefix> = addresses
+            .iter()
+            .filter(|(_, owner)| **owner != node.id())
+            .map(|(ip, _)| host_prefix(*ip))
+            .collect();
+        // 只有本机发布前缀时才是网关：此时把判定有效的转接前缀也装上，并让内核对
+        // 本机发布的前缀做 NAT。客户端访问别人的子网不需要这些。
+        let mut masquerade = BTreeSet::new();
+        let mut forward = false;
+        if let Some(plan) = node.routing_gateway_plan() {
+            routes.extend(plan.routes);
+            masquerade = plan.masquerade;
+            forward = plan.forward;
+        }
         let desired = crate::management::routes::Desired {
             version: view.version,
             addresses: local.iter().copied().collect(),
-            routes: addresses
-                .iter()
-                .filter(|(_, owner)| **owner != node.id())
-                .map(|(ip, _)| *ip)
-                .collect(),
+            routes,
+            masquerade,
+            forward,
         };
         if self.host.is_some() {
             if !self.materialize_host(node, &desired)? {
@@ -425,7 +444,10 @@ impl Bridge {
         node: &mut Node,
         desired: &crate::management::routes::Desired,
     ) -> Result<bool> {
-        let protected: BTreeSet<_> = desired.addresses.union(&desired.routes).copied().collect();
+        let mut protected: BTreeSet<_> = desired.addresses.clone();
+        protected.extend(desired.routes.iter().map(|prefix| prefix.addr()));
+        // 广前缀不能把本机真实端点吞进链路；端点仍按地址逐个保护。
+        protected.extend(desired.masquerade.iter().map(|prefix| prefix.addr()));
         node.protect_host_routes(protected.clone(), true)?;
         let endpoints = node.host_endpoints()?;
         let ready = self

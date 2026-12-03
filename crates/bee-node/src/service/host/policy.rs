@@ -5,7 +5,7 @@
 //! creates no device, installs no address or route, starts no process and speaks no parent/child
 //! protocol. Member identity, tickets and durable state stay with the unprivileged side, so
 //! `member_config` is validated as a path and never opened here.
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, routing::CidrPrefix};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -59,6 +59,8 @@ const HOST_PREFIX_OVERLAP: &str = "HOST_PREFIX_OVERLAP";
 const HOST_ADDRESS_LIMIT: &str = "HOST_ADDRESS_LIMIT";
 const HOST_ROUTE_LIMIT: &str = "HOST_ROUTE_LIMIT";
 const HOST_ENDPOINT_LIMIT: &str = "HOST_ENDPOINT_LIMIT";
+const HOST_NAT_LIMIT: &str = "HOST_NAT_LIMIT";
+const HOST_FORWARD_LIMIT: &str = "HOST_FORWARD_LIMIT";
 const HOST_VIEW_OVERLAP: &str = "HOST_VIEW_OVERLAP";
 const HOST_VIEW_OUTSIDE: &str = "HOST_VIEW_OUTSIDE";
 const HOST_ENDPOINT_CONFLICT: &str = "HOST_ENDPOINT_CONFLICT";
@@ -299,12 +301,80 @@ impl Config {
         })
     }
 
-    /// Trust boundary for one desired view: the parent checks the whole set before touching the
-    /// kernel, and never installs an address that is also a route or a real underlay endpoint.
+    /// Trust boundary for the address half of one view: the parent checks the whole set before
+    /// touching the kernel, and never installs an address that is also a route or a real underlay
+    /// endpoint. The gateway half is checked separately by [`Self::check_gateway`].
     pub(super) fn check_addresses(
         &self,
         addresses: &BTreeSet<IpAddr>,
-        routes: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<CidrPrefix>,
+        endpoints: &BTreeSet<IpAddr>,
+    ) -> Result<()> {
+        self.check_limits(addresses, routes, endpoints)?;
+        for address in addresses {
+            if !self
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| prefix.contains(*address))
+            {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+            // An address equal to the transport endpoint would steer the member's own
+            // underlying traffic into the TUN.
+            if endpoints.contains(address) {
+                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
+            }
+            // 本机地址同时被一条路由覆盖，会让它既本地又远端。
+            if routes.iter().any(|route| route.contains(*address)) {
+                return Err(Error::Invalid(HOST_VIEW_OVERLAP));
+            }
+        }
+        Ok(())
+    }
+
+    /// The gateway half: prefixes, the masqueraded subset and whether forwarding is asked for.
+    ///
+    /// A transit prefix learned from an advertisement is outside the administrator's private
+    /// grant by nature, so it is admitted only when this node actually acts as a gateway. Every
+    /// other prefix must stay inside `allowed_prefixes`, exactly as before.
+    pub(super) fn check_gateway(
+        &self,
+        routes: &BTreeSet<CidrPrefix>,
+        masquerade: &BTreeSet<CidrPrefix>,
+        forward: bool,
+        endpoints: &BTreeSet<IpAddr>,
+    ) -> Result<()> {
+        if routes.len() > MAX_ENTRIES {
+            return Err(Error::Invalid(HOST_ROUTE_LIMIT));
+        }
+        // 只伪装经这条链路承载的前缀；NAT 先于路由存在没有意义。
+        if masquerade.len() > MAX_ENTRIES || !masquerade.is_subset(routes) {
+            return Err(Error::Invalid(HOST_NAT_LIMIT));
+        }
+        // 没有转发就没有需要伪装的流量，二者是同一个网关状态的两面。
+        if !masquerade.is_empty() && !forward {
+            return Err(Error::Invalid(HOST_FORWARD_LIMIT));
+        }
+        for route in routes {
+            let inside = self
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| prefix.contains(route.addr()) && prefix.length <= route.prefix_len());
+            if !inside && !forward {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+            if endpoints.iter().any(|endpoint| route.contains(*endpoint)) {
+                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded sets, before either half looks at a single entry.
+    fn check_limits(
+        &self,
+        addresses: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<CidrPrefix>,
         endpoints: &BTreeSet<IpAddr>,
     ) -> Result<()> {
         if addresses.len() > MAX_ENTRIES {
@@ -315,24 +385,6 @@ impl Config {
         }
         if endpoints.len() > MAX_ENTRIES {
             return Err(Error::Invalid(HOST_ENDPOINT_LIMIT));
-        }
-        if !addresses.is_disjoint(routes) {
-            // Such an address would be local and remote at the same time.
-            return Err(Error::Invalid(HOST_VIEW_OVERLAP));
-        }
-        for address in addresses.iter().chain(routes.iter()) {
-            if !self
-                .allowed_prefixes
-                .iter()
-                .any(|prefix| prefix.contains(*address))
-            {
-                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
-            }
-            // A host route or address equal to the transport endpoint would steer the member's
-            // own underlying traffic into the TUN.
-            if endpoints.contains(address) {
-                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
-            }
         }
         Ok(())
     }
@@ -765,14 +817,15 @@ mod tests {
             );
             let config = Config::parse(text.as_bytes()).expect("an accepted document");
             assert_eq!(config.allowed_prefixes.len(), 2);
-            let empty = BTreeSet::new();
+            let empty: BTreeSet<IpAddr> = BTreeSet::new();
+            let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
             assert!(
                 config
-                    .check_addresses(&set(&["10.64.3.4", "fd00::abcd"]), &empty, &empty)
+                    .check_addresses(&set(&["10.64.3.4", "fd00::abcd"]), &no_routes, &empty)
                     .is_ok()
             );
             assert_eq!(
-                rejection(config.check_addresses(&set(&["8.8.8.8"]), &empty, &empty)),
+                rejection(config.check_addresses(&set(&["8.8.8.8"]), &no_routes, &empty)),
                 HOST_VIEW_OUTSIDE
             );
         }
@@ -1036,32 +1089,51 @@ mod tests {
             .collect()
     }
 
+    fn routes(values: &BTreeSet<IpAddr>) -> BTreeSet<CidrPrefix> {
+        values
+            .iter()
+            .map(|address| {
+                let len = if address.is_ipv4() { 32 } else { 128 };
+                CidrPrefix::new(*address, len).unwrap()
+            })
+            .collect()
+    }
+
+    fn routes_of(values: &[&str]) -> BTreeSet<CidrPrefix> {
+        routes(&set(values))
+    }
+
     #[test]
     fn the_requested_view_is_bounded_and_disjoint() {
         let config = Config::parse(&standard()).unwrap();
-        let empty = BTreeSet::new();
-        assert!(config.check_addresses(&empty, &empty, &empty).is_ok());
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        assert!(config.check_addresses(&empty, &no_routes, &empty).is_ok());
         let addresses = counted(10, 64, MAX_ENTRIES);
-        let routes = counted(10, 64, MAX_ENTRIES);
+        let route_set = routes(&counted(10, 64, MAX_ENTRIES));
         let endpoints = counted(198, 51, MAX_ENTRIES);
-        assert!(config.check_addresses(&addresses, &empty, &empty).is_ok());
-        assert!(config.check_addresses(&empty, &routes, &empty).is_ok());
-        assert!(config.check_addresses(&empty, &empty, &endpoints).is_ok());
+        assert!(config.check_addresses(&addresses, &no_routes, &empty).is_ok());
+        assert!(config.check_addresses(&empty, &route_set, &empty).is_ok());
+        assert!(config.check_addresses(&empty, &no_routes, &endpoints).is_ok());
         assert_eq!(
-            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &empty, &empty)),
+            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &no_routes, &empty)),
             HOST_ADDRESS_LIMIT
         );
         assert_eq!(
-            rejection(config.check_addresses(&empty, &counted(10, 64, MAX_ENTRIES + 1), &empty)),
+            rejection(config.check_addresses(
+                &empty,
+                &routes(&counted(10, 64, MAX_ENTRIES + 1)),
+                &empty
+            )),
             HOST_ROUTE_LIMIT
         );
         assert_eq!(
-            rejection(config.check_addresses(&empty, &empty, &counted(198, 51, MAX_ENTRIES + 1))),
+            rejection(config.check_addresses(&empty, &no_routes, &counted(198, 51, MAX_ENTRIES + 1))),
             HOST_ENDPOINT_LIMIT
         );
         let shared = set(&["10.64.0.1"]);
         assert_eq!(
-            rejection(config.check_addresses(&shared, &shared, &empty)),
+            rejection(config.check_addresses(&shared, &routes(&shared), &empty)),
             HOST_VIEW_OVERLAP
         );
     }
@@ -1069,26 +1141,28 @@ mod tests {
     #[test]
     fn the_view_stays_inside_the_administered_prefixes() {
         let config = Config::parse(&standard()).unwrap();
-        let empty = BTreeSet::new();
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
         for value in ["10.65.0.1", "11.0.0.1", "fc00::1", "2001:db8::1", "fe80::1"] {
             assert_eq!(
-                rejection(config.check_addresses(&set(&[value]), &empty, &empty)),
+                rejection(config.check_addresses(&set(&[value]), &no_routes, &empty)),
                 HOST_VIEW_OUTSIDE,
                 "{value}"
             );
             assert_eq!(
-                rejection(config.check_addresses(&empty, &set(&[value]), &empty)),
+                rejection(config.check_gateway(&routes_of(&[value]), &no_routes, false, &empty)),
                 HOST_VIEW_OUTSIDE,
                 "{value}"
             );
         }
         assert!(
             config
-                .check_addresses(
-                    &set(&["10.64.3.4", "fd00::abcd"]),
-                    &set(&["10.64.255.255"]),
-                    &empty
-                )
+                .check_addresses(&set(&["10.64.3.4", "fd00::abcd"]), &no_routes, &empty)
+                .is_ok()
+        );
+        assert!(
+            config
+                .check_gateway(&routes_of(&["10.64.9.9", "fd00::9"]), &no_routes, false, &empty)
                 .is_ok()
         );
     }
@@ -1103,7 +1177,12 @@ mod tests {
             HOST_ENDPOINT_CONFLICT
         );
         assert_eq!(
-            rejection(config.check_addresses(&none, &set(&["fd00::9"]), &endpoints)),
+            rejection(config.check_gateway(
+                &routes_of(&["fd00::9"]),
+                &BTreeSet::new(),
+                false,
+                &endpoints
+            )),
             HOST_ENDPOINT_CONFLICT
         );
         // An endpoint that is not installed is the normal case.
@@ -1111,7 +1190,7 @@ mod tests {
             config
                 .check_addresses(
                     &set(&["10.64.9.8"]),
-                    &set(&["10.64.9.7"]),
+                    &routes_of(&["10.64.9.7"]),
                     &set(&["192.0.2.7", "fd00::9"])
                 )
                 .is_ok()

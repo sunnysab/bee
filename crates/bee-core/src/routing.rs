@@ -59,6 +59,48 @@ impl CidrPrefix {
             && self.contains(other.addr)
     }
 
+    /// Whether a route for this prefix may steer unicast traffic. The default route is the one
+    /// shape allowed to cover everything; every other prefix must stay clear of loopback,
+    /// link-local, multicast, broadcast and the unspecified address.
+    pub fn routable(&self) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        // `overlaps` is symmetric, so one comparison against each forbidden range refuses a
+        // prefix both inside it and wider than it.
+        let forbidden_v4: [(Ipv4Addr, u8); 4] = [
+            (Ipv4Addr::UNSPECIFIED, 8),
+            (Ipv4Addr::new(127, 0, 0, 0), 8),
+            (Ipv4Addr::new(169, 254, 0, 0), 16),
+            (Ipv4Addr::new(224, 0, 0, 0), 3),
+        ];
+        match self.addr {
+            IpAddr::V4(_) => forbidden_v4.iter().all(|&(network, len)| {
+                !self.overlaps(&Self {
+                    addr: IpAddr::V4(network),
+                    len,
+                })
+            }),
+            // `ff00::/8` is multicast; one octet comparison covers the whole block. `fe80::/10`
+            // is link-local and `::1/128` loopback.
+            IpAddr::V6(address) => {
+                address.octets()[0] != 0xff
+                    && !self.overlaps(&Self {
+                        addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                        len: 128,
+                    })
+                    && !self.overlaps(&Self {
+                        addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                        len: 128,
+                    })
+                    && !self.overlaps(&Self {
+                        addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
+                        len: 10,
+                    })
+            }
+        }
+    }
+
     // Callers provide a length already bounded by the address family.
     fn covering(addr: IpAddr, len: u8) -> Self {
         let addr = match (addr, len) {
@@ -77,6 +119,13 @@ impl CidrPrefix {
 
 fn address_bits(ip: IpAddr) -> u8 {
     if ip.is_ipv4() { 32 } else { 128 }
+}
+
+impl std::fmt::Display for CidrPrefix {
+    /// Canonical `address/length`, the one spelling every `ip route` argv is compared against.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.addr, self.len)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

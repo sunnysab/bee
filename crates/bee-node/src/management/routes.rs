@@ -2,11 +2,19 @@
 //!
 //! Every mutation is one `ip` invocation run on a fresh thread inside the exact sibling network
 //! namespace that [`crate::tun::in_owned_namespace`] re-verifies, so a recycled pid, a stale inode
-//! or a foreign user namespace can never be configured. Only single-host prefixes on the caller's
-//! constant interface name are ever touched: no default route, no subnet route, and no host,
-//! sysctl, NAT or DNS state. Nothing here is an isolation check; the caller owns that preflight.
+//! or a foreign user namespace can never be configured. Only the caller's constant interface name
+//! is ever touched: no host address, no policy rule and no DNS state. Nothing here is an isolation
+//! check; the caller owns that preflight.
+//!
+//! Routes are whole prefixes, not host addresses: a member host route (`/32`, `/128`) and a
+//! transit prefix learned from a verified route advertisement are installed by the same call, and
+//! a subnet gateway or exit node needs the wider form. Kernel forwarding and masquerade are a
+//! separate, opt-in part of the same version: only a node that publishes a prefix asks for them.
 use crate::tun::in_owned_namespace;
-use bee_core::{Error, Result};
+use bee_core::{
+    Error, Result,
+    routing::CidrPrefix,
+};
 use std::{
     collections::BTreeSet,
     net::IpAddr,
@@ -23,34 +31,54 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 // 路由变更逐条等待 ip，减少一批命令中累加的轮询等待。
 const POLL: Duration = Duration::from_millis(1);
 
-/// The complete intended state of one version. Only these two completed sets are ever applied, so
-/// a caller can never ask for "this route plus whatever was there before".
-#[derive(Clone, Debug)]
+/// The complete intended state of one version. Only these completed sets are ever applied, so a
+/// caller can never ask for "this route plus whatever was there before".
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Desired {
     pub(crate) version: u64,
-    /// Host addresses (`/32`, `/128`) on the owned link.
+    /// Host addresses (`/32`, `/128`) on the owned link. An address is never a prefix.
     pub(crate) addresses: BTreeSet<IpAddr>,
-    /// Host routes into the owned link; disjoint from `addresses`.
-    pub(crate) routes: BTreeSet<IpAddr>,
+    /// Prefixes steered into the owned link, from `/0` through a host route.
+    pub(crate) routes: BTreeSet<CidrPrefix>,
+    /// Prefixes whose traffic this node masquerades towards the underlay.
+    ///
+    /// These are the node's *own* published prefixes, taken from local configuration. A remote
+    /// advertisement's `masquerade` bit never reaches this set: whether this host performs NAT is
+    /// decided here, by the administrator, and not by whoever advertised a route.
+    pub(crate) masquerade: BTreeSet<CidrPrefix>,
+    /// Whether the kernel may forward between the overlay link and the underlay. Set only while
+    /// this node publishes a prefix; a node that merely consumes someone else's subnet leaves it
+    /// false and needs no forwarding, no NAT and no wider route.
+    pub(crate) forward: bool,
 }
 
 impl Desired {
     /// Trust boundary: a desired state is checked whole before a single `ip` call.
     fn validate(&self) -> Result<()> {
-        if self.addresses.len() > MAX_ENTRIES || self.routes.len() > MAX_ENTRIES {
+        if self.addresses.len() > MAX_ENTRIES
+            || self.routes.len() > MAX_ENTRIES
+            || self.masquerade.len() > MAX_ENTRIES
+        {
             return Err(Error::Invalid("OWNED_ROUTES_TOO_LARGE"));
         }
-        if !self
-            .addresses
-            .iter()
-            .chain(self.routes.iter())
-            .all(|address| unicast(*address))
+        // 地址永远只允许单播主机地址；主机路由沿用既有判定，保持既有行为逐字不变。
+        if !self.addresses.iter().all(|address| unicast(*address))
+            || !self.routes.iter().all(CidrPrefix::routable)
+            || !self.masquerade.iter().all(CidrPrefix::routable)
         {
             return Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"));
         }
-        if !self.addresses.is_disjoint(&self.routes) {
-            // Such an address would be local and remote at the same time.
+        // 一个地址同时是本机地址与该链路的目标会自相矛盾。
+        if self
+            .routes
+            .iter()
+            .any(|route| self.addresses.iter().any(|address| route.contains(*address)))
+        {
             return Err(Error::Invalid("OWNED_ROUTES_OVERLAP"));
+        }
+        // 转发与 NAT 只属于网关角色：没有转发就没有可伪装的流量。
+        if !self.masquerade.is_empty() && !self.forward {
+            return Err(Error::Invalid("OWNED_ROUTES_NAT_WITHOUT_FORWARD"));
         }
         Ok(())
     }
@@ -58,13 +86,17 @@ impl Desired {
 
 /// Pure difference between the last completed state and one desired version.
 struct Delta {
-    stale_routes: Vec<IpAddr>,
+    stale_routes: Vec<CidrPrefix>,
     stale_addresses: Vec<IpAddr>,
     new_addresses: Vec<IpAddr>,
-    new_routes: Vec<IpAddr>,
+    new_routes: Vec<CidrPrefix>,
 }
 
-fn delta(addresses: &BTreeSet<IpAddr>, routes: &BTreeSet<IpAddr>, desired: &Desired) -> Delta {
+fn delta(
+    addresses: &BTreeSet<IpAddr>,
+    routes: &BTreeSet<CidrPrefix>,
+    desired: &Desired,
+) -> Delta {
     Delta {
         stale_routes: routes.difference(&desired.routes).copied().collect(),
         stale_addresses: addresses.difference(&desired.addresses).copied().collect(),
@@ -85,14 +117,27 @@ enum Context {
     },
 }
 
+/// The content of one accepted version, kept only to refuse a same-version rewrite.
+#[derive(Clone, PartialEq, Eq)]
+struct Pinned {
+    addresses: BTreeSet<IpAddr>,
+    routes: BTreeSet<CidrPrefix>,
+    masquerade: BTreeSet<CidrPrefix>,
+    forward: bool,
+}
+
 pub(crate) struct Routes {
     context: Context,
     interface: String,
     version: Option<u64>,
-    /// Content accepted for the last complete version, kept only to refuse a same-version rewrite.
-    accepted: Option<(u64, BTreeSet<IpAddr>, BTreeSet<IpAddr>)>,
+    accepted: Option<(u64, Pinned)>,
     addresses: BTreeSet<IpAddr>,
-    routes: BTreeSet<IpAddr>,
+    routes: BTreeSet<CidrPrefix>,
+    /// Prefixes currently masqueraded; empty unless this instance is a gateway.
+    masquerade: BTreeSet<CidrPrefix>,
+    /// Whether the accepted version asks the kernel to forward. Forwarding is never turned back
+    /// off, so this records the intent of the last applied version, not a kernel value.
+    forward: bool,
 }
 
 impl Routes {
@@ -106,6 +151,8 @@ impl Routes {
             accepted: None,
             addresses: BTreeSet::new(),
             routes: BTreeSet::new(),
+            masquerade: BTreeSet::new(),
+            forward: false,
         })
     }
 
@@ -120,6 +167,8 @@ impl Routes {
             accepted: None,
             addresses: BTreeSet::new(),
             routes: BTreeSet::new(),
+            masquerade: BTreeSet::new(),
+            forward: false,
         }
     }
 
@@ -134,7 +183,7 @@ impl Routes {
         if self
             .accepted
             .as_ref()
-            .is_some_and(|(version, _, _)| desired.version < *version)
+            .is_some_and(|(version, _)| desired.version < *version)
         {
             return Err(Error::Invalid("HOST_ROUTES_STALE_VERSION"));
         }
@@ -145,7 +194,14 @@ impl Routes {
         else {
             return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
         };
-        resource.validate(&desired.addresses, &desired.routes, endpoints, deadline)?;
+        resource.validate(
+            &desired.addresses,
+            &desired.routes,
+            &desired.masquerade,
+            desired.forward,
+            endpoints,
+            deadline,
+        )?;
         *current = deadline;
         self.apply(desired)
     }
@@ -167,7 +223,14 @@ impl Routes {
         let Context::Host { resource, .. } = &self.context else {
             return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
         };
-        resource.validate(&self.addresses, &self.routes, endpoints, deadline)
+        resource.validate(
+            &self.addresses,
+            &self.routes,
+            &self.masquerade,
+            self.forward,
+            endpoints,
+            deadline,
+        )
     }
 
     /// Version of the last fully applied state; a failed `apply` never advances it.
@@ -176,23 +239,25 @@ impl Routes {
     }
 
     /// Converges the owned namespace to `desired`: withdraw stale routes, then stale addresses,
-    /// then install new addresses, then new routes. Each successful `ip` call updates the
-    /// completed set immediately, so a failed call leaves the state at what the kernel accepted
-    /// and retrying the same version resumes instead of replaying.
+    /// then install new addresses, then new routes, then the gateway state. Each successful `ip`
+    /// call updates the completed set immediately, so a failed call leaves the state at what the
+    /// kernel accepted and retrying the same version resumes instead of replaying.
     pub(crate) fn apply(&mut self, desired: &Desired) -> Result<()> {
         desired.validate()?;
         self.check_version(desired)?;
         if self.version == Some(desired.version)
             && self.addresses == desired.addresses
             && self.routes == desired.routes
+            && self.masquerade == desired.masquerade
+            && self.forward == desired.forward
         {
             return Ok(());
         }
         // A down link silently drops every packet these routes would steer.
         self.link_up()?;
         let delta = delta(&self.addresses, &self.routes, desired);
-        for address in delta.stale_routes {
-            self.route(false, address)?;
+        for prefix in delta.stale_routes {
+            self.route(false, prefix)?;
         }
         for address in delta.stale_addresses {
             self.address(false, address)?;
@@ -200,26 +265,36 @@ impl Routes {
         for address in delta.new_addresses {
             self.address(true, address)?;
         }
-        for address in delta.new_routes {
-            self.route(true, address)?;
+        for prefix in delta.new_routes {
+            self.route(true, prefix)?;
         }
+        self.gateway(desired.forward, &desired.masquerade)?;
         self.version = Some(desired.version);
         self.accepted = Some((
             desired.version,
-            desired.addresses.clone(),
-            desired.routes.clone(),
+            Pinned {
+                addresses: desired.addresses.clone(),
+                routes: desired.routes.clone(),
+                masquerade: desired.masquerade.clone(),
+                forward: desired.forward,
+            },
         ));
         Ok(())
     }
 
     /// Fail-closed fencing is not a newly materialized version; old accepted content stays pinned.
+    ///
+    /// Masquerade is withdrawn together with the routes it serves. Kernel forwarding is not
+    /// turned back off: other local services may rely on it, and the decision not to restore a
+    /// previous value is documented rather than silently applied.
     pub(crate) fn fence(&mut self) -> Result<()> {
-        for address in self.routes.iter().copied().collect::<Vec<_>>() {
-            self.route(false, address)?;
+        for prefix in self.routes.iter().copied().collect::<Vec<_>>() {
+            self.route(false, prefix)?;
         }
         for address in self.addresses.iter().copied().collect::<Vec<_>>() {
             self.address(false, address)?;
         }
+        self.gateway(false, &BTreeSet::new())?;
         self.version = None;
         Ok(())
     }
@@ -227,9 +302,12 @@ impl Routes {
     /// A successful version cannot later refer to different content.
     fn check_version(&self, desired: &Desired) -> Result<()> {
         match &self.accepted {
-            Some((version, addresses, routes))
+            Some((version, pinned))
                 if *version == desired.version
-                    && (*addresses != desired.addresses || *routes != desired.routes) =>
+                    && (pinned.addresses != desired.addresses
+                        || pinned.routes != desired.routes
+                        || pinned.masquerade != desired.masquerade
+                        || pinned.forward != desired.forward) =>
             {
                 Err(Error::Invalid("OWNED_ROUTES_VERSION_CONFLICT"))
             }
@@ -274,13 +352,14 @@ impl Routes {
         Ok(())
     }
 
-    fn route(&mut self, add: bool, address: IpAddr) -> Result<()> {
-        let prefix = host_prefix(address);
+    /// 一条前缀一条 `ip route`。主机前缀的 argv 与既有的 `10.0.0.1/32 dev bee0` 逐字相同。
+    fn route(&mut self, add: bool, prefix: CidrPrefix) -> Result<()> {
+        let text = prefix.to_string();
         let args = command(&[
-            family(address),
+            family(prefix.addr()),
             "route",
             if add { "add" } else { "del" },
-            prefix.as_str(),
+            text.as_str(),
             "dev",
             self.interface.as_str(),
         ]);
@@ -293,10 +372,29 @@ impl Routes {
             args,
         )?;
         if add {
-            self.routes.insert(address);
+            self.routes.insert(prefix);
         } else {
-            self.routes.remove(&address);
+            self.routes.remove(&prefix);
         }
+        Ok(())
+    }
+
+    /// Forwarding and masquerade, the gateway half of one version.
+    ///
+    /// Both are host-mode only: an owned experimental namespace is not a gateway role and has no
+    /// delegated authority to write sysctls or a NAT table, so asking for either is refused
+    /// loudly instead of being skipped.
+    fn gateway(&mut self, forward: bool, masquerade: &BTreeSet<CidrPrefix>) -> Result<()> {
+        let Context::Host { resource, deadline } = &mut self.context else {
+            // 撤除（fence）在自有命名空间里是无操作：这里从来没有安装过转发或 NAT。
+            if !forward && masquerade.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::Invalid("GATEWAY_REQUIRES_HOST_MODE"));
+        };
+        resource.sync_gateway(forward, masquerade, *deadline)?;
+        self.forward = forward || self.forward;
+        self.masquerade = masquerade.clone();
         Ok(())
     }
 

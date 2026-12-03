@@ -10,11 +10,28 @@ fn set(names: &[&str]) -> BTreeSet<IpAddr> {
     ips(names).into_iter().collect()
 }
 
+fn prefixes(names: &[&str]) -> BTreeSet<CidrPrefix> {
+    names
+        .iter()
+        .map(|name| {
+            let (address, len) = name.split_once('/').unwrap_or((name, ""));
+            let len = if len.is_empty() {
+                if address.contains(':') { 128 } else { 32 }
+            } else {
+                len.parse().unwrap()
+            };
+            CidrPrefix::new(address.parse().unwrap(), len).unwrap()
+        })
+        .collect()
+}
+
 fn desired(version: u64, addresses: &[&str], routes: &[&str]) -> Desired {
     Desired {
         version,
         addresses: set(addresses),
-        routes: set(routes),
+        routes: prefixes(routes),
+        masquerade: BTreeSet::new(),
+        forward: false,
     }
 }
 
@@ -155,6 +172,8 @@ fn desired_accepts_host_unicast_and_unique_local_six_only() {
             .validate()
             .is_ok()
     );
+    // Addresses stay host unicast with ULA-only IPv6; a route may be any steerable prefix,
+    // which is what a published subnet or an exit default needs.
     for bad in [
         "0.0.0.0",         // unspecified
         "127.0.0.1",       // loopback
@@ -173,13 +192,29 @@ fn desired_accepts_host_unicast_and_unique_local_six_only() {
             ),
             "{bad}"
         );
+    }
+    for bad in [
+        "0.0.0.0",         // unspecified
+        "127.0.0.1",       // loopback
+        "224.0.0.1",       // multicast
+        "255.255.255.255", // broadcast
+        "169.254.1.1",     // link-local
+        "::",              // unspecified
+        "::1",             // loopback
+        "fe80::1",         // link-local
+        "ff02::1",         // multicast
+    ] {
         assert!(
             matches!(
                 desired(1, &[], &[bad]).validate(),
                 Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"))
             ),
             "{bad}"
-        );
+        )
+    }
+    // A wider prefix and a default are routable; a global IPv6 prefix is a legitimate exit.
+    for good in ["10.20.0.0/16", "0.0.0.0/0", "fd00::/64", "::/0", "2001:db8::/32"] {
+        assert!(desired(1, &[], &[good]).validate().is_ok(), "{good}");
     }
 }
 
@@ -194,6 +229,8 @@ fn desired_rejects_overlap_and_oversized_sets() {
         version: 1,
         addresses: count(limit),
         routes: BTreeSet::new(),
+        masquerade: BTreeSet::new(),
+        forward: false,
     };
     assert_eq!(full.addresses.len(), MAX_ENTRIES);
     assert!(full.validate().is_ok());
@@ -201,6 +238,8 @@ fn desired_rejects_overlap_and_oversized_sets() {
         version: 1,
         addresses: count(limit + 1),
         routes: BTreeSet::new(),
+        masquerade: BTreeSet::new(),
+        forward: false,
     };
     assert!(matches!(
         over.validate(),
@@ -209,7 +248,12 @@ fn desired_rejects_overlap_and_oversized_sets() {
     let routes = Desired {
         version: 1,
         addresses: BTreeSet::new(),
-        routes: count(limit + 1),
+        routes: count(limit + 1)
+            .iter()
+            .flat_map(|address| prefixes(&[&address.to_string()]))
+            .collect(),
+        masquerade: BTreeSet::new(),
+        forward: false,
     };
     assert!(routes.validate().is_err());
 }
@@ -244,18 +288,26 @@ fn interface_names_are_strict_ascii_constants() {
 #[test]
 fn delta_withdraws_stale_entries_and_never_repeats_shared_ones() {
     let addresses = set(&["10.20.0.1", "fc00::1"]);
-    let routes = set(&["10.20.0.2", "fc00::2"]);
+    let routes = prefixes(&["10.20.0.2", "fc00::2"]);
     let next = desired(2, &["fc00::1", "10.20.0.3"], &["fc00::2", "fd00::3"]);
     let diff = delta(&addresses, &routes, &next);
-    assert_eq!(diff.stale_routes, ips(&["10.20.0.2"]));
+    assert_eq!(
+        diff.stale_routes.into_iter().collect::<BTreeSet<_>>(),
+        prefixes(&["10.20.0.2"])
+    );
     assert_eq!(diff.stale_addresses, ips(&["10.20.0.1"]));
     assert_eq!(diff.new_addresses, ips(&["10.20.0.3"]));
-    assert_eq!(diff.new_routes, ips(&["fd00::3"]));
+    assert_eq!(
+        diff.new_routes.into_iter().collect::<BTreeSet<_>>(),
+        prefixes(&["fd00::3"])
+    );
     // Same content again is an empty delta, so a retry of a completed version does nothing.
     let same = Desired {
         version: 3,
         addresses: next.addresses.clone(),
         routes: next.routes.clone(),
+        masquerade: BTreeSet::new(),
+        forward: false,
     };
     let diff = delta(&same.addresses, &same.routes, &same);
     assert!(
@@ -273,7 +325,15 @@ fn an_unchanged_materialized_view_never_spawns_an_ip_command() {
     routes.addresses = view.addresses.clone();
     routes.routes = view.routes.clone();
     routes.version = Some(7);
-    routes.accepted = Some((7, view.addresses.clone(), view.routes.clone()));
+    routes.accepted = Some((
+        7,
+        Pinned {
+            addresses: view.addresses.clone(),
+            routes: view.routes.clone(),
+            masquerade: BTreeSet::new(),
+            forward: false,
+        },
+    ));
     routes.apply(&view).unwrap();
     assert_eq!(routes.version(), Some(7));
 }
@@ -282,7 +342,15 @@ fn an_unchanged_materialized_view_never_spawns_an_ip_command() {
 fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
     let mut routes = Routes::new(1, 1, "bee0").unwrap();
     assert_eq!(routes.version(), None);
-    routes.accepted = Some((3, set(&["10.20.0.1"]), set(&["10.20.0.2"])));
+    routes.accepted = Some((
+        3,
+        Pinned {
+            addresses: set(&["10.20.0.1"]),
+            routes: prefixes(&["10.20.0.2"]),
+            masquerade: BTreeSet::new(),
+            forward: false,
+        },
+    ));
     assert!(
         routes
             .check_version(&desired(3, &["10.20.0.1"], &["10.20.0.2"]))
@@ -435,4 +503,81 @@ fn actual_owned_partial_route_withdrawal_keeps_the_other() {
             .iter()
             .all(|address| address["scope"] == "link")
     );
+}
+
+/// 网关计划只装「通往别处」的前缀：本机自己发布的前缀是本机已有的网络，默认路由更不能
+/// 装进下发链路的 TUN，否则出口节点会把自己所有公网流量再绕回 mesh。
+#[test]
+fn gateway_routes_skip_published_prefixes_and_the_default_route() {
+    let advertised = prefixes(&["10.30.0.0/24", "0.0.0.0/0", "192.168.5.0/24"]);
+    let published = prefixes(&["192.168.5.0/24"]);
+    let selected: BTreeSet<_> = advertised
+        .iter()
+        .copied()
+        .filter(|prefix| {
+            !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
+        })
+        .collect();
+    assert_eq!(
+        selected.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["10.30.0.0/24"]
+    );
+}
+
+/// 内核转发开关与 NAT 必须成对出现：只有 NAT 而没有转发，回包永远出不去。
+#[test]
+fn desired_refuses_nat_without_forwarding() {
+    let mut plan = Desired {
+        version: 1,
+        addresses: BTreeSet::new(),
+        routes: BTreeSet::new(),
+        masquerade: prefixes(&["10.30.0.0/24"]),
+        forward: false,
+    };
+    assert!(matches!(
+        plan.validate(),
+        Err(Error::Invalid("OWNED_ROUTES_NAT_WITHOUT_FORWARD"))
+    ));
+    plan.forward = true;
+    assert!(plan.validate().is_ok());
+}
+
+/// 子网前缀与默认路由都必须能进 `Desired`，但保留地址不能。
+#[test]
+fn gateway_prefixes_are_routable_but_reserved_ones_are_not() {
+    let accepted = Desired {
+        version: 1,
+        addresses: BTreeSet::new(),
+        routes: prefixes(&["10.30.0.0/24", "0.0.0.0/0", "fc00:30::/48"]),
+        masquerade: BTreeSet::new(),
+        forward: false,
+    };
+    assert!(accepted.validate().is_ok());
+
+    for reserved in ["127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "fe80::/10"] {
+        let refused = Desired {
+            version: 1,
+            addresses: BTreeSet::new(),
+            routes: prefixes(&[reserved]),
+            masquerade: BTreeSet::new(),
+            forward: false,
+        };
+        assert!(
+            refused.validate().is_err(),
+            "{reserved} must not be routable through the mesh"
+        );
+    }
+}
+
+/// 主机前缀的 argv 拼写必须与改动前逐字相同：既有部署的 `ip route` 行为不能变。
+#[test]
+fn host_prefix_spelling_is_unchanged() {
+    for (address, expected) in [
+        ("10.20.0.1", "10.20.0.1/32"),
+        ("fc00::1", "fc00::1/128"),
+    ] {
+        assert_eq!(host_prefix(address.parse().unwrap()), expected);
+        let prefix = CidrPrefix::new(address.parse().unwrap(), if address.contains(':') { 128 } else { 32 }).unwrap();
+        assert_eq!(prefix.to_string(), expected);
+    }
 }

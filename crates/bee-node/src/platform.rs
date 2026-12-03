@@ -74,8 +74,8 @@ pub struct AddressPlan {
     pub version: u64,
     /// 归属于本节点的宿主地址（`/32`、`/128`）。
     pub addresses: BTreeSet<IpAddr>,
-    /// 指向其他节点的宿主路由，与 `addresses` 不相交。
-    pub routes: BTreeSet<IpAddr>,
+    /// 指向其他节点或转接前缀的路由，与 `addresses` 不相交。
+    pub routes: BTreeSet<bee_core::routing::CidrPrefix>,
 }
 
 impl AddressPlan {
@@ -83,7 +83,7 @@ impl AddressPlan {
     pub fn new(
         version: u64,
         addresses: impl IntoIterator<Item = IpAddr>,
-        routes: impl IntoIterator<Item = IpAddr>,
+        routes: impl IntoIterator<Item = bee_core::routing::CidrPrefix>,
     ) -> Self {
         Self {
             version,
@@ -237,6 +237,9 @@ impl Platform for Linux {
             version: plan.version,
             addresses: plan.addresses.clone(),
             routes: plan.routes.clone(),
+            // 平台边界只描述地址与路由；网关的转发与 NAT 属于宿主 helper，不属于这里。
+            masquerade: BTreeSet::new(),
+            forward: false,
         };
         self.routes.apply(&desired)?;
         // 版本没到就说明这次应用没有完整落地，不能返回确认。

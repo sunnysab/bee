@@ -16,7 +16,7 @@ use bee_core::{
     routing::{
         AcceptPolicy, AdvertiseGroup, AdvertiseMode, CidrPrefix, ForwardingDecision,
         ForwardingTable, MAX_ADVERTISEMENT_TTL_SECS, PeerHealth, RouteAdvertisement,
-        RouteConflict, RouteRecord, RouteResolution, SubnetRoute, resolve_routes,
+        RouteConflict, RouteRecord, RouteResolution, RouteStatus, SubnetRoute, resolve_routes,
     },
 };
 use sha2::{Digest, Sha256};
@@ -611,6 +611,20 @@ impl Routes {
     }
 }
 
+/// The gateway half of one desired version: what this node steers, forwards and masquerades.
+///
+/// Only a node that publishes a prefix has one at all; a node that merely reaches someone else's
+/// subnet is an ordinary client and holds `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GatewayPlan {
+    /// Active transit prefixes to install into the overlay link.
+    pub(crate) routes: BTreeSet<CidrPrefix>,
+    /// Locally published prefixes whose traffic this node masquerades.
+    pub(crate) masquerade: BTreeSet<CidrPrefix>,
+    /// Whether the kernel may forward between the overlay and the underlay.
+    pub(crate) forward: bool,
+}
+
 /// One outbound forwarding result the data plane can act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoutingNextHop {
@@ -1062,6 +1076,50 @@ impl Node {
     /// Immutable observation for the management API.
     pub fn routing_observation(&self) -> Option<Observation> {
         self.routing.as_ref().map(Routes::observation)
+    }
+
+    /// Prefixes this node must steer into the overlay link, and the gateway state to install.
+    ///
+    /// `None` means this node is not a gateway: it publishes nothing, so it neither forwards nor
+    /// masquerades, and it installs only the member host routes the address view already carries.
+    /// The returned prefixes are only those the resolution currently marks active; a route that
+    /// lost to a conflict or whose advertiser is unreachable is never installed.
+    pub(crate) fn routing_gateway_plan(&self) -> Option<GatewayPlan> {
+        let routing = self.routing.as_ref()?;
+        if routing.config.publish.is_empty() {
+            return None;
+        }
+        // 本机自己发布的前缀是本机已有的网络，不是通往别处的路由；默认路由更不能装进下发
+        // 链路的 TUN，否则出口节点会把自己所有公网流量再绕回 mesh。
+        let published: Vec<CidrPrefix> = routing
+            .config
+            .publish
+            .iter()
+            .map(|published| published.prefix)
+            .collect();
+        let routes = routing
+            .resolution
+            .routes()
+            .iter()
+            .filter(|route| route.status == RouteStatus::Active)
+            .map(|route| route.advertisement.prefix)
+            .filter(|prefix| {
+                !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
+            })
+            .collect();
+        // 只由本机配置决定是否真的做 NAT：远端广告里的 `masquerade` 位从不参与这个集合。
+        let masquerade = routing
+            .config
+            .publish
+            .iter()
+            .filter(|published| published.masquerade)
+            .map(|published| published.prefix)
+            .collect();
+        Some(GatewayPlan {
+            routes,
+            masquerade,
+            forward: true,
+        })
     }
 
     /// Current resolution version; queues compare it before sending.
