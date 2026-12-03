@@ -198,9 +198,14 @@ impl<const N: usize> Sites<N> {
     }
 
     pub(super) fn pump(&mut self, start: u64, end: u64) {
+        let started = std::time::Instant::now();
+        let mut ticks = 0usize;
+        let mut rounds = 0usize;
         for now in (start..=end).step_by(25) {
+            ticks += 1;
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
             loop {
+                rounds += 1;
                 let progress = self.translate(now);
                 let mut worked = false;
                 for (index, node) in self.lab.nodes.iter_mut().enumerate() {
@@ -224,6 +229,12 @@ impl<const N: usize> Sites<N> {
                     break;
                 }
             }
+        }
+        let elapsed = started.elapsed();
+        if elapsed.as_nanos() > (ticks as u128) * 50_000_000 {
+            eprintln!(
+                "sites pump {start}..={end}: elapsed {elapsed:?}, ticks {ticks}, rounds {rounds}, wall limit 100ms per tick"
+            );
         }
     }
 
@@ -329,6 +340,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
         let mut transaction = None;
         let mut held = None;
         let mut probes = 0;
+        let mut probe_times = Vec::new();
         let mut release_at = None;
         let mut acknowledged = false;
         sites.lab.nodes[1].connect_mesh(b).unwrap();
@@ -414,6 +426,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                         (1, s, 2) if s == sender => {
                             assert_eq!(*transaction.get_or_insert(id), id);
                             probes += 1;
+                            probe_times.push(now);
                             if probes == 3 {
                                 third_time = Some(now);
                                 third_after_ack = acknowledged;
@@ -561,16 +574,26 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
             assert!(
                 stage_started.elapsed() < std::time::Duration::from_secs(5),
                 "waiting for {stage} at simulated {now}ms; elapsed={:?}, stage_elapsed={:?}; \
-                 {timeout_kind}; completed={completed:?}; request_times={request_times:?}, \
+                 {timeout_kind}; completed={completed:?};\n\
+                 request_times={request_times:?}, probe_times={probe_times:?}; \
+                 requests={requests}, probes={probes}, acknowledged={acknowledged};\n\
                  round_request_changes={round_request_changes:?}, \
                  round=(requests, deadline, ack, remote_final, pending_probe)={round:?}, \
-                 last_sent_pairs={last_sent_pairs:?}, \
-                 requests={requests}, probes={probes}, acknowledged={acknowledged}, \
+                 last_sent_pairs={last_sent_pairs:?};\n\
                  release_at={release_at:?}, third_time={third_time:?}, \
-                 last_reverse={last_reverse:?}, response_time={response_time:?}, \
+                 last_reverse={last_reverse:?}, response_time={response_time:?};\n\
+                 attempted_a_to_b={:?}, attempted_b_to_a={:?};\n\
                  gateway_received={:?}, gateway_sent={:?}, node_udp_sent={:?}, rounds={:?}",
                 test_started.elapsed(),
                 stage_started.elapsed(),
+                sites.lab.nodes[1]
+                    .enrollment
+                    .as_ref()
+                    .and_then(|enrollment| enrollment.autonomy.directory.attempted(&b)),
+                sites.lab.nodes[2]
+                    .enrollment
+                    .as_ref()
+                    .and_then(|enrollment| enrollment.autonomy.directory.attempted(&a)),
                 sites.gateway_received,
                 sites.gateway_sent,
                 sites

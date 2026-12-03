@@ -185,6 +185,21 @@ struct Probe {
     hint: usize,
 }
 
+/// Automatic UDP attempt accounting for one peer, without exposing its hints.
+#[derive(Clone, Copy, Debug)]
+pub struct Attempted {
+    /// When this local round began, monotonic ms.
+    pub round_start: Option<u64>,
+    /// The backoff round index.
+    pub round: usize,
+    /// Attempts in this local round, including repeated tuples.
+    pub used: u8,
+    /// Distinct tuples attempted in this local round, including withdrawn hints.
+    pub history: usize,
+    /// Monotonic time of the last automatic attempt.
+    pub last_attempt: Option<u64>,
+}
+
 pub struct Directory {
     native: Option<NativePermit>,
     peers: BTreeMap<NodeId, Peer>,
@@ -493,6 +508,20 @@ impl Directory {
             .get(peer)
             .filter(|p| p.deadline > now.max(self.clock))
             .map(|p| (p.sequence, p.hints.as_slice()))
+    }
+
+    /// Automatic UDP attempt accounting for one peer, without exposing the hints.
+    ///
+    /// `round` is the backoff round index, `used` counts attempts in the current
+    /// local round, and `history` counts distinct tuples attempted in that round.
+    pub fn attempted(&self, peer: &NodeId) -> Option<Attempted> {
+        self.peers.get(peer).map(|peer| Attempted {
+            round_start: peer.round_start,
+            round: peer.round,
+            used: peer.used,
+            history: peer.history.len(),
+            last_attempt: peer.last_attempt,
+        })
     }
 
     pub fn remove(&mut self, peer: &NodeId) {

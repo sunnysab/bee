@@ -2230,8 +2230,12 @@ pub(crate) mod tests {
             let started = std::time::Instant::now();
             // This is a fixture wall-clock safeguard, not a protocol timing bound.
             let deadline = started + std::time::Duration::from_secs(30);
+            let mut ticks = 0usize;
+            let mut rounds = 0usize;
             for now in (start..=end).step_by(25) {
+                ticks += 1;
                 loop {
+                    rounds += 1;
                     let mut worked = false;
                     for index in 0..self.nodes.len() {
                         let n = &mut self.nodes[index];
@@ -2306,6 +2310,12 @@ pub(crate) mod tests {
                         break;
                     }
                 }
+            }
+            let elapsed = started.elapsed();
+            if elapsed > std::time::Duration::from_secs(15) {
+                eprintln!(
+                    "lab pump {start}..={end}: elapsed {elapsed:?}, ticks {ticks}, rounds {rounds}, wall limit 30s"
+                );
             }
         }
     }

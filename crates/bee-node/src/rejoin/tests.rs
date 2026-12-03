@@ -1106,10 +1106,15 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     }
 
     fn pump(a: &mut Node, b: &mut Node, start: u64, end: u64, started: std::time::Instant) {
+        let pump_started = std::time::Instant::now();
         // This is a fixture wall-clock safeguard, not a protocol timing bound.
         let deadline = started + std::time::Duration::from_secs(30);
+        let mut ticks = 0usize;
+        let mut rounds = 0usize;
         for now in (start..=end).step_by(25) {
+            ticks += 1;
             loop {
+                rounds += 1;
                 let mut worked = false;
                 for node in [&mut *a, &mut *b] {
                     let pending = socket_pending(node);
@@ -1172,6 +1177,14 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
                     break;
                 }
             }
+        }
+        let finished = std::time::Instant::now();
+        let budget_elapsed = finished.duration_since(started);
+        if budget_elapsed > std::time::Duration::from_secs(15) {
+            let elapsed = finished.duration_since(pump_started);
+            eprintln!(
+                "rejoin pump {start}..={end}: elapsed {elapsed:?}, budget elapsed {budget_elapsed:?}, ticks {ticks}, rounds {rounds}, wall limit 30s"
+            );
         }
     }
 
