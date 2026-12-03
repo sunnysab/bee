@@ -318,6 +318,15 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
         let mut sites = Sites::new();
         let [sender, receiver] = sites.internal;
         let [a, b] = [sites.lab.nodes[1].id(), sites.lab.nodes[2].id()];
+        for (index, peer) in [(1, b), (2, a)] {
+            sites.lab.nodes[index]
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .autonomy
+                .manual_punch_peers
+                .insert(peer);
+        }
         let mut home = sites.lab.nodes[0].addresses().unwrap()[0];
         home.set_ip(Ipv4Addr::LOCALHOST.into());
         sites.direct = true;
@@ -365,6 +374,8 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
         let mut received_echo = false;
         let mut sent_packet = false;
         let mut now = 0;
+        let mut manual_start = None;
+        let mut manual_attempts = 0;
         let mut stage = "third request";
         let mut completed = Vec::new();
         let mut stage_started = std::time::Instant::now();
@@ -487,6 +498,35 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                 if before == after || stage_started.elapsed() >= std::time::Duration::from_secs(5) {
                     break;
                 }
+            }
+            // The Directory keeps its signed hints for receive-side validation, but does not
+            // schedule these peers. Drive the same candidate entry point at retry intervals.
+            let addresses = [
+                sites.gateways[1].local_addr().unwrap(),
+                sites.gateways[0].local_addr().unwrap(),
+            ];
+            if manual_attempts < 3
+                && manual_start.is_none_or(|start| now >= start + manual_attempts * 2000)
+                && [(1, b, addresses[0]), (2, a, addresses[1])].iter().all(
+                    |&(index, peer, address)| {
+                        sites.lab.nodes[index].manual_punch_ready(
+                            peer,
+                            address,
+                            WALL + now / 1000,
+                            now,
+                        )
+                    },
+                )
+            {
+                manual_start.get_or_insert(now);
+                for (index, peer, address) in [(1, b, addresses[0]), (2, a, addresses[1])] {
+                    assert!(
+                        sites.lab.nodes[index]
+                            .punch_candidate(peer, address, WALL + now / 1000, now)
+                            .unwrap()
+                    );
+                }
+                manual_attempts += 1;
             }
             let round = sites.lab.nodes[1].diagnostic_punch_round(b);
             if let Some((count, deadline, ..)) = round {
@@ -622,6 +662,21 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
             };
             now = (now + 25).min(limit).max(now);
             std::thread::yield_now();
+        }
+        for (index, peer) in [(1, b), (2, a)] {
+            assert_eq!(
+                sites.lab.nodes[index]
+                    .enrollment
+                    .as_ref()
+                    .unwrap()
+                    .autonomy
+                    .directory
+                    .attempted(&peer)
+                    .unwrap()
+                    .used,
+                0,
+                "manual punch must not consume Directory credit"
+            );
         }
         assert_eq!((requests, probes), (3, 3));
         assert_eq!(third_after_ack, reciprocal && hold_last);

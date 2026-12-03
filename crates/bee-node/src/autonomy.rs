@@ -81,6 +81,8 @@ pub(crate) struct State {
     own_reflections: Vec<BootstrapObservation>,
     pub(crate) topology: Topology,
     directory: Directory,
+    #[cfg(test)]
+    manual_punch_peers: BTreeSet<NodeId>,
     tickets: BTreeMap<NodeId, Ticket>,
     ticket_cursor: usize,
     bootstrap: BTreeSet<NodeId>,
@@ -174,6 +176,8 @@ impl State {
             own_reflections: Vec::new(),
             topology,
             directory,
+            #[cfg(test)]
+            manual_punch_peers: BTreeSet::new(),
             tickets: BTreeMap::new(),
             ticket_cursor: 0,
             bootstrap: BTreeSet::new(),
@@ -1588,6 +1592,16 @@ impl Node {
 
     fn discover_peers(&mut self, wall: u64, now: u64) -> Result<()> {
         let mut excluded = BTreeSet::from([self.id()]);
+        #[cfg(test)]
+        excluded.extend(
+            self.enrollment
+                .as_ref()
+                .expect("enabled")
+                .autonomy
+                .manual_punch_peers
+                .iter()
+                .copied(),
+        );
         let mut validated: BTreeSet<_> = self
             .transports
             .neighbors

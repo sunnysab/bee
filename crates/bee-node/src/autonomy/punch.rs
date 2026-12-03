@@ -545,6 +545,26 @@ impl Node {
         (!entries.is_empty()).then_some((record.sequence, entries))
     }
 
+    #[cfg(test)]
+    pub(super) fn manual_punch_ready(
+        &self,
+        peer: NodeId,
+        address: SocketAddr,
+        wall: u64,
+        now: u64,
+    ) -> bool {
+        self.punch_entries(wall, now).is_some()
+            && self.punch_relay(peer, now).is_some()
+            && self
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .directory
+                .current(&peer, now)
+                .is_some_and(|(_, hints)| hints.iter().any(|hint| hint.address == address))
+    }
+
     fn punch_payload(
         &mut self,
         peer: NodeId,
