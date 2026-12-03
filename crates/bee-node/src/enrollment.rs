@@ -1207,6 +1207,169 @@ mod tests {
         rejected_introduction_keeps_existing_member(RejectedIntroduction::NoiseQuota);
     }
 
+    fn ticket_signal(sender: &mut Node, receiver: &Node, id: [u8; 16]) -> Vec<u8> {
+        let source = sender.addresses().unwrap()[0];
+        let network = receiver.trust.network;
+        let cookie = receiver
+            .session_engine
+            .cookies()
+            .retry(network, source, id, WALL)
+            .unwrap()
+            .cookie;
+        let mut noise = crate::Handshake::new_neighbor(
+            &sender.identity,
+            &sender.trust,
+            receiver.id(),
+            true,
+            id,
+            WALL,
+        )
+        .unwrap();
+        sender
+            .signer
+            .encode(
+                &sender.identity,
+                network,
+                receiver.id(),
+                &Payload::Signal {
+                    ticket: Some(sender.enrollment.as_ref().unwrap().own.encode().unwrap()),
+                    mode: Mode::NeighborAuth,
+                    id,
+                    step: 1,
+                    cookie,
+                    noise: noise.write().unwrap(),
+                },
+                WALL,
+            )
+            .unwrap()
+    }
+
+    fn ticket_signal_quota_case(case: u8) {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let remote = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(remote, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let [sender, receiver] = nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let source = sender.addresses().unwrap()[0];
+        match case {
+            0 => {
+                let mut first = ticket_signal(sender, receiver, [0xa1; 16]);
+                receiver
+                    .datagram(source, &mut first, WALL, 0, true)
+                    .unwrap();
+            }
+            1 => {
+                receiver.begin_session(sender.id(), WALL, 0).unwrap();
+                receiver.limits.handshakes_per_peer = 1;
+            }
+            2 => receiver.limits.handshakes = 0,
+            3 => receiver.limits.sessions = receiver.session_engine.hop_keys.len(),
+            4 => receiver
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .authorization
+                .deny(sender.id())
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        receiver.limits.noise = crate::Rate {
+            burst: 1,
+            per_second: 0,
+        };
+        receiver.admission = crate::Admission::new(&receiver.limits);
+        let started = receiver.stats.noise_started;
+        let mut frame = ticket_signal(sender, receiver, [0xa2; 16]);
+        let result = receiver.datagram(source, &mut frame, WALL, 0, true);
+        let expected = match case {
+            0 => "HOP_HANDSHAKE_BUSY",
+            1 => "PEER_HANDSHAKE_RESOURCE_LIMITED",
+            2 => "HANDSHAKE_RESOURCE_OR_ID_COLLISION",
+            3 => "SESSION_RESOURCE_LIMITED",
+            4 => "LOCAL_MEMBER_REVOKED",
+            _ => unreachable!(),
+        };
+        assert!(
+            matches!(result, Err(Error::Invalid(code)) if code == expected),
+            "{result:?}"
+        );
+        assert_eq!(receiver.stats.noise_started, started);
+        if case == 4 {
+            assert!(matches!(
+                receiver.admission.handshake(0),
+                Err(Error::Invalid("NOISE_RATE_LIMITED"))
+            ));
+        } else {
+            assert!(receiver.admission.handshake(0).is_ok());
+            assert!(matches!(
+                receiver.admission.handshake(0),
+                Err(Error::Invalid("NOISE_RATE_LIMITED"))
+            ));
+        }
+    }
+
+    #[test]
+    fn ticket_signal_busy_neighbor_refunds_noise_quota() {
+        ticket_signal_quota_case(0);
+    }
+
+    #[test]
+    fn ticket_signal_peer_handshake_limit_refunds_noise_quota() {
+        ticket_signal_quota_case(1);
+    }
+
+    #[test]
+    fn ticket_signal_global_handshake_limit_refunds_noise_quota() {
+        ticket_signal_quota_case(2);
+    }
+
+    #[test]
+    fn ticket_signal_session_limit_refunds_noise_quota() {
+        ticket_signal_quota_case(3);
+    }
+
+    #[test]
+    fn ticket_signal_member_preflight_failure_consumes_noise_quota() {
+        ticket_signal_quota_case(4);
+    }
+
+    #[test]
+    fn ticket_signal_replayed_initial_does_not_refund_or_charge_again() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let remote = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(remote, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let [sender, receiver] = nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let source = sender.addresses().unwrap()[0];
+        let mut frame = ticket_signal(sender, receiver, [0xa3; 16]);
+        receiver
+            .datagram(source, &mut frame, WALL, 0, true)
+            .unwrap();
+        receiver.limits.noise = crate::Rate {
+            burst: 1,
+            per_second: 0,
+        };
+        receiver.admission = crate::Admission::new(&receiver.limits);
+        receiver.admission.handshake(0).unwrap();
+        let started = receiver.stats.noise_started;
+        receiver
+            .datagram(source, &mut frame, WALL, 0, true)
+            .unwrap();
+        assert_eq!(receiver.stats.noise_started, started);
+        assert!(matches!(
+            receiver.admission.handshake(0),
+            Err(Error::Invalid("NOISE_RATE_LIMITED"))
+        ));
+    }
+
     fn queued_data_is_rejected_after_lease_expiry(receiver: usize) {
         let root = Identity::generate().unwrap();
         let temp = Temp::new();

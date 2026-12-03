@@ -383,3 +383,136 @@ fn session_neighbor_ready_send_failure_cleans_pending_and_preserves_retry_keys()
     assert!(a.session_engine.hop_keys.contains_key(&(b.id(), epoch)));
     assert!(!a.session_engine.handshakes.contains_key(&id));
 }
+
+#[test]
+fn signal_busy_neighbor_does_not_consume_noise_quota() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    let [a, b] = nodes.as_mut_slice() else {
+        unreachable!()
+    };
+    let existing = b.begin_neighbor(a.id(), WALL, 0).unwrap();
+    let incoming = a.begin_neighbor(b.id(), WALL, 0).unwrap();
+    assert_ne!(existing, incoming);
+    let (_, _, first) = receive(b, 1);
+    b.limits.noise = crate::Rate {
+        burst: 1,
+        per_second: 1,
+    };
+    b.admission = crate::Admission::new(&b.limits);
+    let started = b.stats.noise_started;
+    assert!(matches!(
+        b.signal(&first, WALL, 0),
+        Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
+    ));
+    assert_eq!(b.stats.noise_started, started);
+    assert!(b.admission.handshake(0).is_ok());
+    assert!(matches!(
+        b.admission.handshake(0),
+        Err(Error::Invalid("NOISE_RATE_LIMITED"))
+    ));
+}
+
+#[test]
+fn signal_peer_handshake_limit_does_not_consume_noise_quota() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    let [a, b] = nodes.as_mut_slice() else {
+        unreachable!()
+    };
+    b.begin_session(a.id(), WALL, 0).unwrap();
+    a.begin_session(b.id(), WALL, 0).unwrap();
+    let (_, _, first) = receive(b, 1);
+    b.limits.handshakes_per_peer = 1;
+    b.limits.noise = crate::Rate {
+        burst: 1,
+        per_second: 1,
+    };
+    b.admission = crate::Admission::new(&b.limits);
+    let started = b.stats.noise_started;
+    assert!(matches!(
+        b.signal(&first, WALL, 0),
+        Err(Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED"))
+    ));
+    assert_eq!(b.stats.noise_started, started);
+    assert!(b.admission.handshake(0).is_ok());
+    assert!(matches!(
+        b.admission.handshake(0),
+        Err(Error::Invalid("NOISE_RATE_LIMITED"))
+    ));
+}
+
+#[test]
+fn signal_full_hop_capacity_preserves_crossed_initial_handshake() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    if nodes[0].id() > nodes[1].id() {
+        nodes.swap(0, 1);
+    }
+    let [peer, local] = nodes.as_mut_slice() else {
+        unreachable!()
+    };
+    let existing = local.begin_neighbor(peer.id(), WALL, 0).unwrap();
+    peer.begin_neighbor(local.id(), WALL, 0).unwrap();
+    let (_, _, first) = receive(local, 1);
+    let neighbor = local.transports.neighbors.get_mut(&peer.id()).unwrap();
+    neighbor.configured.clear();
+    neighbor.validated.clear();
+    local.limits.sessions = local.session_engine.hop_keys.len();
+    assert!(matches!(
+        local.signal(&first, WALL, 0),
+        Err(Error::Invalid("SESSION_RESOURCE_LIMITED"))
+    ));
+    assert!(local.session_engine.handshakes.contains_key(&existing));
+}
+
+#[test]
+fn signal_global_handshake_limit_and_id_collision_do_not_consume_noise_quota() {
+    for global_limit in [true, false] {
+        let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+        let [a, b] = nodes.as_mut_slice() else {
+            unreachable!()
+        };
+        let existing = b.begin_session(a.id(), WALL, 0).unwrap();
+        a.begin_session(b.id(), WALL, 0).unwrap();
+        let (_, _, mut first) = receive(b, 1);
+        if global_limit {
+            b.limits.handshakes = 1;
+        } else if let Payload::Signal { id, .. } = &mut first.payload {
+            *id = existing;
+        } else {
+            unreachable!();
+        }
+        b.limits.noise = crate::Rate {
+            burst: 1,
+            per_second: 1,
+        };
+        b.admission = crate::Admission::new(&b.limits);
+        let started = b.stats.noise_started;
+        assert!(matches!(
+            b.signal(&first, WALL, 0),
+            Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"))
+        ));
+        assert_eq!(b.stats.noise_started, started);
+        assert!(b.admission.handshake(0).is_ok());
+    }
+}
+
+#[test]
+fn signal_cached_initial_bypasses_handshake_limits_and_noise_charge() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    let [a, b] = nodes.as_mut_slice() else {
+        unreachable!()
+    };
+    a.begin_neighbor(b.id(), WALL, 0).unwrap();
+    let (_, _, first) = receive(b, 1);
+    b.signal(&first, WALL, 0).unwrap();
+    b.limits.handshakes = 1;
+    b.limits.handshakes_per_peer = 1;
+    b.limits.noise = crate::Rate {
+        burst: 1,
+        per_second: 1,
+    };
+    b.admission = crate::Admission::new(&b.limits);
+    b.admission.handshake(0).unwrap();
+    let started = b.stats.noise_started;
+    b.signal(&first, WALL, 0).unwrap();
+    assert_eq!(b.stats.noise_started, started);
+}

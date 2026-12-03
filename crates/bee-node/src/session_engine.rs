@@ -268,11 +268,7 @@ impl SessionEngine {
         else {
             return Err(Error::Invalid("BAD_SIGNAL").into());
         };
-        if (*mode == Mode::EndToEnd && self.sessions.len() >= limits.sessions)
-            || (*mode == Mode::NeighborAuth && self.hop_keys.len() >= limits.sessions)
-        {
-            return Err(Error::Invalid("SESSION_RESOURCE_LIMITED").into());
-        }
+        self.check_session_capacity(*mode, limits)?;
         let accepted = Accepted {
             id: *id,
             peer: e.origin,
@@ -282,21 +278,16 @@ impl SessionEngine {
         match step {
             1 => {
                 Self::check_initial_noise(noise)?;
-                if let Some(h) = self.handshakes.get(id)
-                    && h.peer == e.origin
-                    && h.mode == *mode
-                    && !h.initiator
-                    && h.expires > now
-                    && h.matches_address(address)
-                    && let Some(HandshakeProgress::Initial(reply)) = &h.state
-                    && reply.request == e.id
-                    && reply.request_noise == *noise
-                {
+                if self.cached_initial(e, address, now) {
                     return Ok(accepted);
                 }
-                self.check_neighbor_busy(e.origin, *mode, address.is_some_and(|a| a.tcp))?;
-                self.check_peer_capacity(e.origin, limits)?;
-                self.check_initial_capacity(*id, limits)?;
+                self.check_signal_resources(
+                    e.origin,
+                    *mode,
+                    address.is_some_and(|a| a.tcp),
+                    *id,
+                    limits,
+                )?;
                 let constructor = match mode {
                     Mode::EndToEnd => Handshake::new,
                     Mode::NeighborAuth => Handshake::new_neighbor,
@@ -842,6 +833,50 @@ impl SessionEngine {
             return Err(Error::Invalid("BAD_INITIAL_NOISE"));
         }
         Ok(())
+    }
+
+    pub(super) fn check_session_capacity(&self, mode: Mode, limits: &Limits) -> Result<()> {
+        if (mode == Mode::EndToEnd && self.sessions.len() >= limits.sessions)
+            || (mode == Mode::NeighborAuth && self.hop_keys.len() >= limits.sessions)
+        {
+            return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_signal_resources(
+        &self,
+        peer: NodeId,
+        mode: Mode,
+        tcp: bool,
+        id: PathId,
+        limits: &Limits,
+    ) -> Result<()> {
+        self.check_neighbor_busy(peer, mode, tcp)?;
+        self.check_peer_capacity(peer, limits)?;
+        self.check_initial_capacity(id, limits)
+    }
+
+    pub(super) fn cached_initial(&self, e: &Envelope, address: Option<Endpoint>, now: u64) -> bool {
+        let Payload::Signal {
+            id,
+            mode,
+            step: 1,
+            noise,
+            ..
+        } = &e.payload
+        else {
+            return false;
+        };
+        self.handshakes.get(id).is_some_and(|h| {
+            h.peer == e.origin
+                && h.mode == *mode
+                && !h.initiator
+                && h.expires > now
+                && h.matches_address(address)
+                && matches!(&h.state, Some(HandshakeProgress::Initial(reply))
+                    if reply.request == e.id && reply.request_noise == *noise)
+        })
     }
 
     pub(super) fn check_begin_capacity(&self, mode: Mode, limits: &Limits) -> Result<()> {
