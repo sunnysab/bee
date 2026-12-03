@@ -236,6 +236,9 @@ impl Admission {
             Err(Error::Invalid("NOISE_RATE_LIMITED"))
         }
     }
+    pub(crate) fn refund_handshake(&mut self) {
+        self.noise.tokens = self.noise.tokens.saturating_add(1).min(self.noise.capacity);
+    }
     pub(crate) fn entries(&self) -> (usize, usize) {
         (self.sources.len(), self.prefixes.len())
     }
@@ -264,6 +267,29 @@ mod tests {
             per_second: n,
         }
     }
+    #[test]
+    fn handshake_refund_preserves_refill_clock_and_fraction() {
+        let limits = Limits {
+            noise: Rate {
+                burst: 1,
+                per_second: 1,
+            },
+            ..Limits::default()
+        };
+        let mut gate = Admission::new(&limits);
+        gate.handshake(250).unwrap();
+        gate.refund_handshake();
+        assert_eq!(
+            (gate.noise.tokens, gate.noise.last, gate.noise.remainder),
+            (1, 250, 250)
+        );
+        gate.refund_handshake();
+        assert_eq!(gate.noise.tokens, 1);
+        gate.handshake(250).unwrap();
+        assert!(gate.handshake(999).is_err());
+        gate.handshake(1_000).unwrap();
+    }
+
     #[test]
     fn only_retry_responses_allocate_bounded_per_source_state() {
         let limits = Limits {

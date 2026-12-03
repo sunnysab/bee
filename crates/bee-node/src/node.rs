@@ -3736,6 +3736,10 @@ impl Node {
                     return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
                 }
                 #[cfg(target_os = "linux")]
+                let mut noise_precharged = false;
+                #[cfg(not(target_os = "linux"))]
+                let noise_precharged = false;
+                #[cfg(target_os = "linux")]
                 if let Some(ticket) = member_ticket {
                     let admit = (|| {
                         if unconfigured_native {
@@ -3758,7 +3762,10 @@ impl Node {
                     match admit {
                         // The old tuple admitted this exact introduction. A new Authority
                         // revision retires that context, so rebuild rather than reusing it.
-                        Ok(retired) => initial |= retired && validated,
+                        Ok(retired) => {
+                            noise_precharged = true;
+                            initial |= retired && validated;
+                        }
                         Err(error) => {
                             self.replay.forget(&envelope);
                             return Err(error);
@@ -3916,7 +3923,7 @@ impl Node {
                     ControlArrival {
                         endpoint: arrival,
                         udp_arrival,
-                        noise_precharged: introduces_member,
+                        noise_precharged,
                     },
                     bytes,
                     wall,
@@ -4484,8 +4491,15 @@ impl Node {
                 ticket,
                 ..
             } => {
-                self.session_engine
-                    .check_session_capacity(*mode, &self.limits)?;
+                if let Err(error) = self
+                    .session_engine
+                    .check_session_capacity(*mode, &self.limits)
+                {
+                    if noise_precharged {
+                        self.admission.refund_handshake();
+                    }
+                    return Err(error);
+                }
                 #[cfg(target_os = "linux")]
                 if self.enrollment.is_some() && *mode == Mode::EndToEnd {
                     // Asymmetric Gossip may expose an origin before its return route converges.
@@ -4537,14 +4551,24 @@ impl Node {
                                 live_tuple: self.live(now).contains(&e.origin),
                             });
                     self.discard_initial_handshakes(&discard);
-                    result?;
-                    self.session_engine.check_signal_resources(
+                    if let Err(error) = result {
+                        if noise_precharged {
+                            self.admission.refund_handshake();
+                        }
+                        return Err(error);
+                    }
+                    if let Err(error) = self.session_engine.check_signal_resources(
                         e.origin,
                         *mode,
                         address.is_some_and(|a| a.tcp),
                         *id,
                         &self.limits,
-                    )?;
+                    ) {
+                        if noise_precharged {
+                            self.admission.refund_handshake();
+                        }
+                        return Err(error);
+                    }
                     if !noise_precharged {
                         self.admission.handshake(now)?;
                     }
