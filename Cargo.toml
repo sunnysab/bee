@@ -31,3 +31,6 @@ debug = 0
 # Real cryptographic fixtures must fit their unchanged wall-clock budgets.
 [profile.test.package.curve25519-dalek]
 opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3

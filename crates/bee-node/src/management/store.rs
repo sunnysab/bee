@@ -2,7 +2,7 @@
 //! `GOVL` image each, committed as an inactive-slot transaction.
 //!
 //! The store never authorizes. It persists a state the core already validated and
-//! re-verifies both slots with [`State::decode_store`] on open, so a damaged or torn
+//! re-verifies both slots with [`State::decode_store`] on recovery, so a damaged or torn
 //! slot can never fall back to an older allow view. A failure before the first slot byte
 //! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
 //! a locked reopen. The caller owns a trusted parent directory and runs this file work on
@@ -172,9 +172,10 @@ impl Store {
         prefix[36..68].copy_from_slice(&owner);
         prefix[68..100].copy_from_slice(&root);
         prefix[100..].copy_from_slice(&epoch.to_be_bytes());
-        if initialize {
+        let initial_state = if initialize {
             // Encoding the fresh state rejects a bad context before any byte reaches disk.
-            let empty = State::new(network, root, epoch)?.encode_store()?;
+            let state = State::new(network, root, epoch)?;
+            let empty = state.encode_store()?;
             file.write_all(&prefix)?;
             file.write_all(&encode_slot(&prefix, 1, &empty)?)?;
             file.write_all(&encode_slot(&prefix, 0, &empty)?)?;
@@ -185,9 +186,27 @@ impl Store {
                     .unwrap_or(Path::new(".")),
             )?
             .sync_all()?;
-        }
+            Some(state)
+        } else {
+            None
+        };
         if file.metadata()?.len() != LENGTH as u64 {
             return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+        }
+        if let Some(state) = initial_state {
+            // The freshly encoded pair is known; publish it only after all syncs succeed.
+            file.sync_all()
+                .map_err(|_| Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))?;
+            return Ok(Self {
+                file,
+                prefix,
+                generation: 1,
+                active: 0,
+                state,
+                health: Health::Healthy,
+                #[cfg(test)]
+                fault: None,
+            });
         }
         let mut stored = [0; PREFIX];
         file.seek(SeekFrom::Start(0))?;

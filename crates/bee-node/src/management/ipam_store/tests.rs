@@ -48,8 +48,25 @@ fn seeded_image_commits_into_the_older_slot_and_reopens() {
     let temp = Temp::new();
     let initial = vec![9u8; 96];
     let next = vec![4u8; 128];
-    let mut store = open(&temp, CONTEXT, true, &initial).unwrap();
+    let store = open(&temp, CONTEXT, true, &initial).unwrap();
     assert!(store.ensure_healthy().is_ok());
+    assert_eq!(store.generation(), 2);
+    assert_eq!(
+        store.images(),
+        vec![(1, initial.clone()), (2, initial.clone())]
+    );
+    let mut file = File::open(temp.path()).unwrap();
+    let mut buffer = vec![0; SLOT];
+    for (index, expected_generation) in [(0, 1), (1, 2)] {
+        let (generation, image) = read_slot(&mut file, &store.prefix, index, &mut buffer).unwrap();
+        assert_eq!(generation, expected_generation);
+        assert_eq!(image, initial);
+    }
+    drop(file);
+    drop(store);
+
+    // Recover the fresh pair before any commit can replace either seed slot.
+    let mut store = open(&temp, CONTEXT, false, &[]).unwrap();
     assert_eq!(store.generation(), 2);
     assert_eq!(
         store.images(),

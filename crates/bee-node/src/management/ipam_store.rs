@@ -195,6 +195,16 @@ impl Store {
         if file.metadata()?.len() != LENGTH as u64 {
             return Err(Error::Invalid("IPAM_CORRUPT"));
         }
+        if initialize {
+            // Both seed images are known and their file and parent directory are durable.
+            return Ok(Self {
+                file,
+                prefix,
+                generation: 2,
+                slots: [(1, initial_image.to_vec()), (2, initial_image.to_vec())],
+                poisoned: false,
+            });
+        }
         let mut stored = [0; PREFIX];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut stored)?;
@@ -217,12 +227,10 @@ impl Store {
             return Err(Error::Invalid("IPAM_CORRUPT"));
         }
         let generation = newer.0;
-        if !initialize {
-            // A failed sync may leave a complete slot visible in the page cache. Make
-            // the verified pair durable under the lock before exposing either image.
-            file.sync_all()
-                .map_err(|_| Error::Invalid("IPAM_RECOVERY_REQUIRED"))?;
-        }
+        // A failed sync may leave a complete slot visible in the page cache. Make
+        // the verified pair durable under the lock before exposing either image.
+        file.sync_all()
+            .map_err(|_| Error::Invalid("IPAM_RECOVERY_REQUIRED"))?;
         Ok(Self {
             file,
             prefix,

@@ -90,8 +90,33 @@ fn signed_configuration_and_permanent_member_survive_reopen() {
     let temp = Temp::new();
     let root = Identity::generate().unwrap();
     let member = [9; 32];
-    let mut store = open(&temp, &root, true).unwrap();
+    let store = open(&temp, &root, true).unwrap();
     assert!(store.state().unwrap().commits().is_empty());
+    assert_eq!(store.generation(), 1);
+    let initial = store.state().unwrap().encode_store().unwrap();
+    let mut file = File::open(temp.path()).unwrap();
+    let mut buffer = vec![0; SLOT];
+    for (index, expected_generation) in [(0, 1), (1, 0)] {
+        let (generation, state) = read_slot(
+            &mut file,
+            &store.prefix,
+            NET,
+            root.public(),
+            EPOCH,
+            index,
+            &mut buffer,
+        )
+        .unwrap();
+        assert_eq!(generation, expected_generation);
+        assert_eq!(state.encode_store().unwrap(), initial);
+    }
+    drop(file);
+    drop(store);
+
+    // Recover the fresh pair before any commit can replace either seed slot.
+    let mut store = open(&temp, &root, false).unwrap();
+    assert_eq!(store.generation(), 1);
+    assert_eq!(store.state().unwrap().encode_store().unwrap(), initial);
     let next = propose(
         store.state().unwrap(),
         &root,
