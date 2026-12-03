@@ -1917,11 +1917,43 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
 #[test]
 fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit() {
     let mut sites = Sites::new();
+    let started = std::time::Instant::now();
     sites.pump(0, 7500);
     let peer = sites.lab.nodes[2].id();
     let home = sites.lab.nodes[0].id();
+    let mut now = 7500;
+    // A round and its remote transaction require a live relay; fixed simulated time is not enough.
+    loop {
+        let node = &sites.lab.nodes[1];
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        let round = state.punch.rounds.get(&peer);
+        if round.is_some_and(|round| {
+            round.deadline > now && round.announcement.is_some() && round.remote.is_some()
+        }) {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "waiting for a completed punch round at {now}ms after {:?}; rounds={:?}; relay={:?}; attempted={:?}",
+            started.elapsed(),
+            state.punch.rounds.keys().collect::<Vec<_>>(),
+            node.punch_relay(peer, now),
+            state.directory.attempted(&peer),
+        );
+        now += 25;
+        sites.pump(now, now);
+    }
+    let wall = 1000 + now / 1000;
     let node = &sites.lab.nodes[1];
-    let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+    let round = node
+        .enrollment
+        .as_ref()
+        .unwrap()
+        .autonomy
+        .punch
+        .rounds
+        .get(&peer)
+        .expect("the punch round is ready");
     let old_local = round.id;
     let old_announcement = round.announcement.unwrap();
     let (old_remote, generation) = round.remote.unwrap();
@@ -1931,14 +1963,14 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
         .unwrap()
         .autonomy
         .directory
-        .current(&peer, 7500)
+        .current(&peer, now)
         .unwrap();
-    let (_, entries) = sites.lab.nodes[2].punch_entries(1007, 7500).unwrap();
+    let (_, entries) = sites.lab.nodes[2].punch_entries(wall, now).unwrap();
     let request = Payload::Punch {
         id: old_remote,
         generation,
         announcement,
-        expires: 1020,
+        expires: wall + 13,
         phase: 0,
         entries,
     };
@@ -1958,7 +1990,7 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
                 node.trust.network,
                 node.id(),
                 &payload,
-                1007,
+                wall,
             )
             .unwrap()
     });
@@ -1966,14 +1998,14 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
     let state = &node.enrollment.as_ref().unwrap().autonomy;
     let body = state
         .topology
-        .node_record(&node.id(), 1007, 7500)
+        .node_record(&node.id(), wall, now)
         .unwrap()
         .body
         .clone();
     // Keep the fresh request test on the path where the prior publication cannot be cited.
     node.enrollment.as_mut().unwrap().autonomy.punch.anchor = None;
-    node.publish_record(body, 1007, 7500).unwrap();
-    let (renewed, _) = node.punch_entries(1007, 7500).unwrap();
+    node.publish_record(body, wall, now).unwrap();
+    let (renewed, _) = node.punch_entries(wall, now).unwrap();
     assert!(renewed > old_announcement);
     node.enrollment
         .as_mut()
@@ -1983,8 +2015,8 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
         .rounds
         .get_mut(&peer)
         .unwrap()
-        .deadline = 7500;
-    node.sync_punches(7500);
+        .deadline = now;
+    node.sync_punches(now);
     let excluded = BTreeSet::from([home]);
     assert!(
         node.enrollment
@@ -1992,36 +2024,36 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
             .unwrap()
             .autonomy
             .directory
-            .next_family_attempt(7500, &excluded, &BTreeSet::new())
+            .next_family_attempt(now, &excluded, &BTreeSet::new())
             .is_none()
     );
-    let source = node.endpoint(home, 7500, None).unwrap();
-    let old = Envelope::decode(&packets[0], &node.trust, 1007).unwrap();
+    let source = node.endpoint(home, now, None).unwrap();
+    let old = Envelope::decode(&packets[0], &node.trust, wall).unwrap();
     assert!(matches!(
-        node.receive_punch(&old, home, source, &packets[0], 1007, 7500),
+        node.receive_punch(&old, home, source, &packets[0], wall, now),
         Err(Error::Invalid("PUNCH_EXPIRED"))
     ));
-    let fresh = Envelope::decode(&packets[1], &node.trust, 1007).unwrap();
-    node.receive_punch(&fresh, home, source, &packets[1], 1007, 7500)
+    let fresh = Envelope::decode(&packets[1], &node.trust, wall).unwrap();
+    node.receive_punch(&fresh, home, source, &packets[1], wall, now)
         .unwrap();
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
     let (id, deadline) = (round.id, round.deadline);
     assert_ne!(id, old_local);
     assert_eq!(round.announcement, Some(renewed));
     assert!(round.sent.is_empty());
-    assert!(deadline <= 7500 + WINDOW);
+    assert!(deadline <= now + WINDOW);
     // Exercise idempotence even before the outer CONTROL replay cache filters duplicates.
     for _ in 0..5 {
-        node.receive_punch(&fresh, home, source, &packets[1], 1007, 7500)
+        node.receive_punch(&fresh, home, source, &packets[1], wall, now)
             .unwrap();
     }
     assert!(
-        node.receive_punch(&old, home, source, &packets[0], 1007, 7500)
+        node.receive_punch(&old, home, source, &packets[0], wall, now)
             .is_err()
     );
-    let late = Envelope::decode(&packets[2], &node.trust, 1007).unwrap();
+    let late = Envelope::decode(&packets[2], &node.trust, wall).unwrap();
     assert!(
-        node.receive_punch(&late, home, source, &packets[2], 1007, 7500)
+        node.receive_punch(&late, home, source, &packets[2], wall, now)
             .is_err()
     );
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
@@ -2034,7 +2066,7 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
             .unwrap()
             .autonomy
             .directory
-            .next_family_attempt(7500, &excluded, &BTreeSet::new())
+            .next_family_attempt(now, &excluded, &BTreeSet::new())
             .is_none()
     );
     assert!(!node.session_engine.hop_preferred.contains_key(&peer));
