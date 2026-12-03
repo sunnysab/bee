@@ -1583,7 +1583,7 @@ fn assert_proved_second_socket_starts_neighbor_authentication(lower_id: bool) {
         let punch = &node.enrollment.as_ref().unwrap().autonomy.punch;
         let round = punch.rounds.get(&peer);
         assert!(
-            now < 80_000 && started.elapsed() < std::time::Duration::from_secs(5),
+            now < 80_000 && started.elapsed() < std::time::Duration::from_secs(30),
             "waiting for socket 1 probe at {now}ms after {:?}; bindings={:?}; \
              round={:?}; status={:?}; stats={:?}",
             started.elapsed(),

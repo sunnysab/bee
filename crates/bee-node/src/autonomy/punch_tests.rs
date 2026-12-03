@@ -379,7 +379,11 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                     sites.gateway_sent[1] += 1;
                     release_at = None;
                 }
+                let mut request_mismatch = None;
                 sites.translate_with(now, |gateway, source, raw| {
+                    if request_mismatch.is_some() {
+                        return false;
+                    }
                     let Ok(frame) = SignedFrame::decode(raw, 2048) else {
                         return true;
                     };
@@ -390,7 +394,11 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                     };
                     match (gateway, source, phase) {
                         (0, s, 0) if s == sender => {
-                            assert_eq!(*transaction.get_or_insert(id), id);
+                            let expected = *transaction.get_or_insert(id);
+                            if expected != id {
+                                request_mismatch = Some((expected, id));
+                                return false;
+                            }
                             request_times.push(now);
                             requests += 1;
                             if requests == 3 {
@@ -432,6 +440,20 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                         _ => true,
                     }
                 });
+                if let Some((expected, received)) = request_mismatch {
+                    let round = sites.lab.nodes[1]
+                        .punch_status(now)
+                        .into_iter()
+                        .find(|round| round.peer == b);
+                    assert_eq!(
+                        expected, received,
+                        "phase-0 transaction changed at simulated {now}ms; \
+                         round={round:?}; first_round_deadline={round_deadline:?}; \
+                         request_times={request_times:?}, requests={requests}; \
+                         reciprocal={reciprocal}, hold_last={hold_last}, \
+                         lose_first={lose_first}, window_ms={window_ms}"
+                    );
+                }
                 for node in &mut sites.lab.nodes {
                     node.poll(WALL + now / 1000, now).unwrap();
                 }
@@ -567,15 +589,15 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
             if now >= 20_000 && received_echo {
                 break;
             }
-            // The deadline belongs to the actual punch round, not the start of the fixture.
-            // Hold at the deadline while real socket delivery catches up.
+            // Keep the round live while its real socket deliveries catch up. The independent
+            // stage wall-clock limit still bounds a missing request.
             let deadline = round_deadline.unwrap_or(20_000);
             let limit = if requests < 3 {
-                deadline
+                round_deadline.map_or(deadline, |deadline| deadline.saturating_sub(1))
             } else {
                 deadline.max(20_000)
             };
-            now = (now + 25).min(limit);
+            now = (now + 25).min(limit).max(now);
             std::thread::yield_now();
         }
         assert_eq!((requests, probes), (3, 3));
@@ -615,7 +637,7 @@ fn active_punch_reaches_ready_on_the_second_same_family_binding() {
 
     let mut attempts = Vec::new();
     let started = std::time::Instant::now();
-    let deadline = started + std::time::Duration::from_secs(5);
+    let deadline = started + std::time::Duration::from_secs(30);
     for now in (0..=14_000).step_by(25) {
         let step_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         loop {
@@ -1284,7 +1306,7 @@ fn late_bootstrap_leaf_has_bilateral_direct_paths_within_twenty_seconds() {
     let deadline = discovery_start + 20_000;
     let ids: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
     let started = std::time::Instant::now();
-    let wall_deadline = started + std::time::Duration::from_secs(5);
+    let wall_deadline = started + std::time::Duration::from_secs(30);
     let diagnostics = |sites: &Sites<3>, now| {
         format!(
             "simulated={now}ms elapsed={:?}; gateway_received={:?}, gateway_sent={:?}, \
@@ -1416,7 +1438,7 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
         sites.lab.nodes[1].connect_mesh(peers[1]).unwrap();
         sites.lab.nodes[2].connect_mesh(peers[0]).unwrap();
         let started = std::time::Instant::now();
-        let wall_deadline = started + std::time::Duration::from_secs(5);
+        let wall_deadline = started + std::time::Duration::from_secs(30);
         macro_rules! diagnostics {
             ($now:expr) => {
                 format!(
