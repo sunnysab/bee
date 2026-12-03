@@ -30,6 +30,20 @@ target/debug/bee tools scenario --json all
 
 `bee --version` 与场景 JSON 使用编译期的版本、编译器、提交号和已跟踪文件变更标记；运行时不调用 Git。构建无法识别仓库时提交及变更字段为空，不借用外层工作区身份；dirty 标记不是产物哈希。
 
+### Android APK
+
+Android 工程在 [apps/apiary/src-tauri/gen/android](../apps/apiary/src-tauri/gen/android)，只打包 `arm64-v8a`。`libbee_node.so` 由 Gradle 直接驱动 cargo 交叉编译，不需要先手工构建：
+
+```bash
+cd apps/apiary/src-tauri/gen/android
+./gradlew :app:assembleDebug
+unzip -l app/build/outputs/apk/debug/app-debug.apk | grep libbee_node
+```
+
+NDK 由 Gradle 解析：`-PbeeNode.ndk=<路径>` 优先，其次 `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT`，最后取 `$ANDROID_HOME/ndk` 下版本号最大的一个。构建类型决定 cargo profile：`assembleDebug` 用 debug 产物并保留符号表，`assembleRelease` 用 `--release` 产物并由 AGP 剥离。
+
+native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后的 `.so` 为输出：Rust 未改动时任务直接 `UP-TO-DATE`，根本不调 cargo；改动后调用一次，再由 cargo 自己的指纹决定重编范围。因此重复执行 `assembleDebug` 不会重编 Rust。
+
 ## 选择验证环境
 
 - 编解码、签名域、重放窗口和持久化事务：运行相应 crate 的固定向量、属性测试和状态机测试。对照[协议行为](protocol.md)和[协议编码](protocol-encoding.md)，更新受影响的格式向量、恢复负例与文档；不声称独立实现互通。
