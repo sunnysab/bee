@@ -141,7 +141,7 @@ fn rb04_candidate_races() {
 
     // One genuine hop-authenticated frame. The test owns R's socket, so it removes the
     // automatically delivered copy and keeps only the exact wire bytes to race from new tuples.
-    drain(&nodes[1].sockets[0]);
+    drain(&nodes[1].transports.sockets[0]);
     let packet = experiment::ipv4(&[0x44; FRAME_PAYLOAD]);
     let wire = nodes[0].send_ip(forward, &packet, 8, None, AT).unwrap();
     let counter = DataHeader::decode(&wire).unwrap().counter;
@@ -152,7 +152,7 @@ fn rb04_candidate_races() {
     );
     assert_eq!(wire.len(), 44 + packet.len());
     let mut buffer = [0u8; 256];
-    let (n, from) = nodes[1].sockets[0]
+    let (n, from) = nodes[1].transports.sockets[0]
         .recv_from(&mut buffer)
         .expect("the triggering frame reached R");
     assert_eq!(from, original);
@@ -260,6 +260,7 @@ fn rb04_candidate_races() {
         nodes[1].stats.drop_reasons
     );
     let seat = nodes[1]
+        .transports
         .rebindings
         .current(network, source, 0)
         .expect("a committed seat");
@@ -271,7 +272,7 @@ fn rb04_candidate_races() {
         .expect("the published pair is one of the tuples that was actually challenged");
     let winner_index = challenged[winner].0;
     assert!(
-        !nodes[1].neighbors[&source]
+        !nodes[1].transports.neighbors[&source]
             .validated
             .keys()
             .any(|(_, address)| *address == original),
@@ -288,7 +289,7 @@ fn rb04_candidate_races() {
         AT,
     );
     let refused = drops(&nodes[1], "COOKIE_REQUIRED");
-    nodes[0].sockets[0]
+    nodes[0].transports.sockets[0]
         .send_to(&stale_from_old, relay_address)
         .unwrap();
     nodes[1].poll(WALL + AT / 1000, AT).unwrap();
@@ -317,10 +318,14 @@ fn rb04_candidate_races() {
     assert_eq!(resources.neighbors, 2);
     assert_eq!(resources.sessions, relay_sessions, "no endpoint keys at R");
     assert_eq!(resources.labels, relay_labels);
-    assert_eq!(nodes[1].neighbors[&source].validated.len(), 1, "one seat");
-    assert_eq!(nodes[1].rebindings.seat_count(), 1, "one seat");
     assert_eq!(
-        nodes[1].neighbors[&source].endpoints.len(),
+        nodes[1].transports.neighbors[&source].validated.len(),
+        1,
+        "one seat"
+    );
+    assert_eq!(nodes[1].transports.rebindings.seat_count(), 1, "one seat");
+    assert_eq!(
+        nodes[1].transports.neighbors[&source].endpoints.len(),
         admitted + 1,
         "the configured tuple plus exactly the tabled candidates, nothing per port"
     );
@@ -347,7 +352,7 @@ fn rb04_candidate_races() {
 
     // A now owns the tuple R committed to, so real business traffic must flow over it end to end
     // with an unchanged Session, Counter sequence and Label.
-    nodes[0].sockets[0] = racers[winner_index].try_clone().unwrap().into();
+    nodes[0].transports.sockets[0] = racers[winner_index].try_clone().unwrap().into();
     assert_eq!(nodes[0].addresses().unwrap()[0], published);
     let after = nodes[0].send_ip(forward, &packet, 8, None, AT).unwrap();
     let header = DataHeader::decode(&after).unwrap();
@@ -408,7 +413,7 @@ fn rb06_context_isolation() {
     replacement.set_nonblocking(true).unwrap();
     let moved = replacement.local_addr().unwrap();
     assert_ne!(moved, original);
-    nodes[0].sockets[0] = replacement.into();
+    nodes[0].transports.sockets[0] = replacement.into();
 
     // A large authenticated frame pays for the ~265B signed Probe and opens one bounded candidate.
     let first = nodes[0]
@@ -416,7 +421,7 @@ fn rb06_context_isolation() {
         .unwrap();
     let mut counter = DataHeader::decode(&first).unwrap().counter;
     nodes[1].poll(WALL + now / 1000, now).unwrap();
-    assert_eq!(nodes[1].rebindings.candidate_count(), 1);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 1);
     assert_eq!(nodes[1].stats.rebind_commits, 0);
     assert_eq!(
         nodes[1].endpoint(source, now, Some(false)).unwrap(),
@@ -425,7 +430,7 @@ fn rb06_context_isolation() {
     );
 
     // Capture R's signed challenge instead of answering it, then attack its context.
-    let challenge = capture_challenge(&nodes[0].sockets[0], &nodes[1], now)
+    let challenge = capture_challenge(&nodes[0].transports.sockets[0], &nodes[1], now)
         .expect("signed challenge on the wire");
     let echo = ack_payload(&challenge, moved);
 
@@ -433,7 +438,9 @@ fn rb06_context_isolation() {
     // and is an authenticated Neighbor of R, so only the tuple owner may complete this challenge.
     let wrong_origin = drops(&nodes[1], "BAD_PROBE_ACK");
     let wrong_peer = sign_as(&mut nodes[2], network, relay, &echo, now);
-    nodes[0].sockets[0].send_to(&wrong_peer, relay_v4).unwrap();
+    nodes[0].transports.sockets[0]
+        .send_to(&wrong_peer, relay_v4)
+        .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
         drops(&nodes[1], "BAD_PROBE_ACK"),
@@ -456,7 +463,9 @@ fn rb06_context_isolation() {
         decoded.network != &nodes[1].trust.network,
         "the signed frame really claims another Network"
     );
-    nodes[0].sockets[0].send_to(&foreign, relay_v4).unwrap();
+    nodes[0].transports.sockets[0]
+        .send_to(&foreign, relay_v4)
+        .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
         drops(&nodes[1], "UNVERIFIED_CONTROL_DENIED"),
@@ -464,13 +473,15 @@ fn rb06_context_isolation() {
         "a foreign Network never reaches the pending descriptor"
     );
     assert_eq!(nodes[1].stats.rebind_commits, 0);
-    assert_eq!(nodes[1].rebindings.candidate_count(), 1);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 1);
 
     // (3) The original IPv4 challenge echoed from A's IPv6 socket to R's IPv6 address. That
     // arrival is a different local socket, so the IPv4 descriptor cannot be claimed at all.
     let wrong_seat = drops(&nodes[1], "UNSOLICITED_PROBE_ACK");
     let crossed = sign_as(&mut nodes[0], network, relay, &echo, now);
-    nodes[0].sockets[1].send_to(&crossed, relay_v6).unwrap();
+    nodes[0].transports.sockets[1]
+        .send_to(&crossed, relay_v6)
+        .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
         drops(&nodes[1], "UNSOLICITED_PROBE_ACK"),
@@ -485,14 +496,16 @@ fn rb06_context_isolation() {
         "no negative answer changes the Active transport"
     );
     assert_eq!(
-        nodes[1].rebindings.candidate_count(),
+        nodes[1].transports.rebindings.candidate_count(),
         1,
         "the pending descriptor survived all three negatives"
     );
 
     // Control group: the untouched descriptor still confirms before the Hop epoch changes.
     let good = sign_as(&mut nodes[0], network, relay, &echo, now);
-    nodes[0].sockets[0].send_to(&good, relay_v4).unwrap();
+    nodes[0].transports.sockets[0]
+        .send_to(&good, relay_v4)
+        .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(nodes[1].stats.rebind_commits, 1, "exactly one commit");
     assert_eq!(
@@ -501,7 +514,7 @@ fn rb06_context_isolation() {
         "the validated pair is published"
     );
     // Kept so the *committed* tuple can drive a real Neighbor rekey below.
-    let moved_socket = nodes[0].sockets[0].try_clone().unwrap();
+    let moved_socket = nodes[0].transports.sockets[0].try_clone().unwrap();
 
     // A rival candidate on the current Hop epoch, left pending across that rekey. The cooldown
     // after the commit ends exactly at 4000ms, so this is a permitted fresh probe.
@@ -509,7 +522,7 @@ fn rb06_context_isolation() {
     let rival = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     rival.set_nonblocking(true).unwrap();
     let rival_tuple = rival.local_addr().unwrap();
-    nodes[0].sockets[0] = rival.try_clone().unwrap().into();
+    nodes[0].transports.sockets[0] = rival.try_clone().unwrap().into();
     let second = nodes[0]
         .send_ip(forward, &big, 8, Some(false), later)
         .unwrap();
@@ -517,16 +530,16 @@ fn rb06_context_isolation() {
     assert_eq!(DataHeader::decode(&second).unwrap().counter, counter);
     nodes[1].poll(WALL + later / 1000, later).unwrap();
     assert_eq!(
-        nodes[1].rebindings.candidate_count(),
+        nodes[1].transports.rebindings.candidate_count(),
         2,
         "the committed record plus one pending rival"
     );
-    let pending = capture_challenge(&nodes[0].sockets[0], &nodes[1], later)
+    let pending = capture_challenge(&nodes[0].transports.sockets[0], &nodes[1], later)
         .expect("a challenge for the pending rival");
     let stale_ack = ack_payload(&pending, rival_tuple);
 
     // The explicit rekey is a real Neighbor event driven from the verified tuple.
-    nodes[0].sockets[0] = moved_socket.try_clone().unwrap().into();
+    nodes[0].transports.sockets[0] = moved_socket.try_clone().unwrap().into();
     assert_eq!(nodes[0].addresses().unwrap()[0], moved);
     let old_hop = nodes[0].neighbor_epoch(relay).unwrap();
     assert_eq!(
@@ -540,19 +553,20 @@ fn rb06_context_isolation() {
     assert_ne!(new_hop, old_hop, "the rekey installs a fresh Hop epoch");
     assert_eq!(nodes[1].neighbor_epoch(source), Some(new_hop));
     assert_eq!(
-        nodes[1].rebindings.candidate_count(),
+        nodes[1].transports.rebindings.candidate_count(),
         0,
         "a retired epoch drops every pending candidate"
     );
     assert!(
         !nodes[1]
+            .transports
             .rebindings
             .current(network, source, 0)
             .is_some_and(|seat| seat.active),
         "a retired epoch clears the Active selection"
     );
 
-    let candidates_immediately_after_rekey = nodes[1].rebindings.candidate_count();
+    let candidates_immediately_after_rekey = nodes[1].transports.rebindings.candidate_count();
 
     // Replaying the old answer from the rival tuple cannot reopen the retired transport.
     let dropped = nodes[1].stats.dropped;
@@ -579,7 +593,7 @@ fn rb06_context_isolation() {
     // if a future change collects the key first, the same invariant is asserted without a send.
     let third = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     third.set_nonblocking(true).unwrap();
-    nodes[0].sockets[0] = third.into();
+    nodes[0].transports.sockets[0] = third.into();
     let stale_drops = nodes[1].stats.dropped;
     let stale_frame = nodes[0].send_ip(forward, &big, 8, Some(false), 5_000);
     if let Ok(frame) = &stale_frame {
@@ -595,13 +609,13 @@ fn rb06_context_isolation() {
         );
     }
     assert_eq!(
-        nodes[1].rebindings.candidate_count(),
+        nodes[1].transports.rebindings.candidate_count(),
         0,
         "a retired Hop epoch cannot open a candidate"
     );
 
     // Only a new Label on a new Path may open one after the rekey.
-    nodes[0].sockets[0] = moved_socket.into();
+    nodes[0].transports.sockets[0] = moved_socket.into();
     let fresh = experiment::path(&mut nodes, &[0, 1, 2], 5_000).unwrap();
     assert_ne!(
         nodes[0].path_runtime.paths.route(fresh, 5).unwrap().label,
@@ -615,7 +629,7 @@ fn rb06_context_isolation() {
     );
     let fourth = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     fourth.set_nonblocking(true).unwrap();
-    nodes[0].sockets[0] = fourth.into();
+    nodes[0].transports.sockets[0] = fourth.into();
     let current = nodes[0]
         .send_ip(fresh, &big, 8, Some(false), 5_000)
         .unwrap();
@@ -627,7 +641,7 @@ fn rb06_context_isolation() {
     );
     nodes[1].poll(WALL + 5, 5_000).unwrap();
     assert_eq!(
-        nodes[1].rebindings.candidate_count(),
+        nodes[1].transports.rebindings.candidate_count(),
         1,
         "a fresh Label and Path can open a candidate after the rekey"
     );
@@ -663,7 +677,7 @@ fn rb06_context_isolation() {
             "hop_epoch_changed": new_hop != old_hop,
             "retired_epoch_framed": stale_frame.is_ok(),
             "candidates_immediately_after_rekey": candidates_immediately_after_rekey,
-            "candidates_after_fresh_epoch_path": nodes[1].rebindings.candidate_count(),
+            "candidates_after_fresh_epoch_path": nodes[1].transports.rebindings.candidate_count(),
         })
     );
 }

@@ -64,7 +64,7 @@ fn empty(node: &Node) {
     );
     assert_eq!(r.retained_packet_bytes, 0);
     assert!(node.path_runtime.routes.is_empty());
-    assert!(node.require_hop_auth && node.trusted_sockets.is_empty());
+    assert!(node.transports.require_hop_auth && node.transports.trusted_sockets.is_empty());
 }
 fn no_reply(socket: &UdpSocket) {
     assert_eq!(
@@ -360,7 +360,7 @@ fn real_udp_unknown_authorized_peer_completes_cookie_and_neighbor_only() {
         (0, 0, 0)
     );
     assert_eq!(server.stats.cookies_validated, 1);
-    assert_eq!(server.neighbors.len(), 1);
+    assert_eq!(server.transports.neighbors.len(), 1);
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn concurrent_cookie_echo_retransmissions_have_one_half_open_owner() {
     assert_eq!(
         (
             node.session_engine.handshakes.len(),
-            node.neighbors.len(),
+            node.transports.neighbors.len(),
             node.pending.len(),
             node.responses.len()
         ),
@@ -490,7 +490,7 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
             "{resource}"
         );
         assert_eq!(node.stats.noise_started, 0, "{resource}");
-        assert!(!node.neighbors.contains_key(&client.id()));
+        assert!(!node.transports.neighbors.contains_key(&client.id()));
         assert!(!node.path_runtime.routes.contains_key(&client.id()));
         assert_eq!(node.path_runtime.paths.active_count(), 0);
         no_reply(&socket);
@@ -638,7 +638,7 @@ fn admission_under_pressure() {
     assert!(node.stats.unverified_response_bytes <= 3 * node.stats.unverified_input_bytes);
     println!(
         "ADMISSION_PRESSURE={}",
-        json!({"packets":100000,"clock":"simulated_monotonic_ms","duration_ms":1000000,"cookie_key_rotations":node.stats.cookie_key_rotations,"source_injection":"in_process_loopback_only_not_raw_ip_spoofing","unverified_input_bytes":node.stats.unverified_input_bytes,"unverified_response_bytes":node.stats.unverified_response_bytes,"max_source_entries":max_ips,"max_prefix_entries":max_prefixes,"source_limit":node.limits.ip_entries,"prefix_limit":node.limits.prefix_entries,"signature_checks":node.stats.signature_checks,"noise_started":node.stats.noise_started,"persistent_neighbors":node.neighbors.len(),"handshakes":node.session_engine.handshakes.len(),"queued_packet_bytes":node.resources().retained_packet_bytes,"midpoint_rss_bytes":midpoint_rss,"final_rss_bytes":rss()})
+        json!({"packets":100000,"clock":"simulated_monotonic_ms","duration_ms":1000000,"cookie_key_rotations":node.stats.cookie_key_rotations,"source_injection":"in_process_loopback_only_not_raw_ip_spoofing","unverified_input_bytes":node.stats.unverified_input_bytes,"unverified_response_bytes":node.stats.unverified_response_bytes,"max_source_entries":max_ips,"max_prefix_entries":max_prefixes,"source_limit":node.limits.ip_entries,"prefix_limit":node.limits.prefix_entries,"signature_checks":node.stats.signature_checks,"noise_started":node.stats.noise_started,"persistent_neighbors":node.transports.neighbors.len(),"handshakes":node.session_engine.handshakes.len(),"queued_packet_bytes":node.resources().retained_packet_bytes,"midpoint_rss_bytes":midpoint_rss,"final_rss_bytes":rss()})
     );
 }
 
@@ -660,14 +660,14 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
                 result,
                 Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"))
             ));
-            assert!(!node.neighbors.contains_key(&client.id()));
+            assert!(!node.transports.neighbors.contains_key(&client.id()));
         }
         sockets.push(socket);
     }
     assert_eq!(
         (
             node.session_engine.handshakes.len(),
-            node.neighbors.len(),
+            node.transports.neighbors.len(),
             node.pending.len()
         ),
         (32, 32, 32)
@@ -691,7 +691,7 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
     }
     assert!(
         node.session_engine.handshakes.is_empty()
-            && node.neighbors.is_empty()
+            && node.transports.neighbors.is_empty()
             && node.path_runtime.routes.is_empty()
             && node.pending.is_empty()
     );
@@ -744,7 +744,7 @@ fn unsolicited_wrong_source_and_repeated_retry_cannot_reactivate_a_link() {
         (0, 0, 0)
     );
     server.poll(WALL, 0).unwrap();
-    assert!(server.neighbors.is_empty());
+    assert!(server.transports.neighbors.is_empty());
 }
 
 #[test]
@@ -762,7 +762,7 @@ fn cookie_return_path_cannot_rebind_an_existing_neighbor() {
         Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"))
     ));
     assert_eq!(
-        node.neighbors[&client.id()]
+        node.transports.neighbors[&client.id()]
             .endpoints
             .keys()
             .copied()
@@ -797,7 +797,7 @@ fn previous_bucket_cookie_is_accepted_but_incomplete_neighbor_expires() {
     node.poll(WALL + 20, 10_000).unwrap();
     assert!(
         node.session_engine.handshakes.is_empty()
-            && node.neighbors.is_empty()
+            && node.transports.neighbors.is_empty()
             && node.path_runtime.routes.is_empty()
     );
 }
@@ -948,6 +948,6 @@ fn cookie_admission_and_timeout_do_not_replace_preset_control_routes() {
         .unwrap();
     assert_eq!(node.path_runtime.routes[&client.id()], relay.id());
     node.poll(WALL + 10, 10_000).unwrap();
-    assert!(!node.neighbors.contains_key(&client.id()));
+    assert!(!node.transports.neighbors.contains_key(&client.id()));
     assert_eq!(node.path_runtime.routes[&client.id()], relay.id());
 }

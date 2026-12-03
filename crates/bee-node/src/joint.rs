@@ -1887,6 +1887,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         (0..3).all(|source| {
             (0..3).filter(|peer| adjacent(source, *peer)).all(|peer| {
                 nodes[source]
+                    .transports
                     .neighbors
                     .get(&ids[peer])
                     .is_some_and(|neighbor| {
@@ -2066,7 +2067,11 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         "INSPECTOR_EMPTY",
     )?;
     let fact = {
-        let socket = nodes[1].sockets.first().ok_or(invalid("NO_SOCKET"))?;
+        let socket = nodes[1]
+            .transports
+            .sockets
+            .first()
+            .ok_or(invalid("NO_SOCKET"))?;
         let fact = socket_fact(socket.as_raw_fd())?;
         require(
             fact.tuple == family.socket(PORTS[1])

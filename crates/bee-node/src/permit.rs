@@ -957,10 +957,10 @@ pub(crate) mod tests {
     pub(crate) fn assert_closed(node: &mut crate::Node, bound: SocketAddr, sent: (u64, u64)) {
         assert!(node.native.as_ref().unwrap().core().check().is_err());
         assert_eq!(node.native_depth, 0);
-        assert!(node.sockets.is_empty() && node.tcp.is_empty());
+        assert!(node.transports.sockets.is_empty() && node.transports.tcp.is_empty());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
-        assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
+        assert!(node.transports.neighbors.is_empty() && node.path_runtime.routes.is_empty());
         assert!(
             node.session_engine.handshakes.is_empty()
                 && node.session_engine.sessions.is_empty()
@@ -1306,7 +1306,7 @@ pub(crate) mod tests {
         let result = node.native_operation(|node| {
             let result = node.maintain(1000, 0);
             assert!(result.is_err());
-            assert!(node.sockets.is_empty());
+            assert!(node.transports.sockets.is_empty());
             assert!(
                 node.enrollment.is_some(),
                 "outer call still owns this metadata"
@@ -1320,7 +1320,7 @@ pub(crate) mod tests {
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
         assert!(
-            node.neighbors.is_empty()
+            node.transports.neighbors.is_empty()
                 && node.path_runtime.routes.is_empty()
                 && node.inbox.is_empty()
         );
@@ -1349,7 +1349,7 @@ pub(crate) mod tests {
                     }));
                     assert!(inner.is_err());
                     assert_eq!(node.native_depth, 1);
-                    assert!(node.enrollment.is_some() && !node.neighbors.is_empty());
+                    assert!(node.enrollment.is_some() && !node.transports.neighbors.is_empty());
                     std::panic::resume_unwind(inner.unwrap_err());
                 });
             }));

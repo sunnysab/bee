@@ -63,7 +63,7 @@ fn neighbor_withdrawal_abort_uses_protocol_wall_clock() {
     let mut buffer = [0; 1472];
     let mut abort = None;
     for _ in 0..64 {
-        let Ok((n, _)) = nodes[2].sockets[0].recv_from(&mut buffer) else {
+        let Ok((n, _)) = nodes[2].transports.sockets[0].recv_from(&mut buffer) else {
             break;
         };
         if let Ok(frame) = SignedFrame::decode(&buffer[..n], 1200)

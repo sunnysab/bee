@@ -2918,7 +2918,7 @@ impl Node {
         if self.discovery_cleanup.is_some() {
             return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
         }
-        if !self.require_hop_auth || self.tcp_only {
+        if !self.transports.require_hop_auth || self.transports.tcp_only {
             return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
         }
         let (local, native) = if let Some(permit) = &self.native {
@@ -3254,7 +3254,7 @@ impl Node {
                     let valid = authenticated_generation == generation
                         && until > now
                         && self.neighbor_epoch(*peer) == Some(epoch)
-                        && self.neighbors.get(peer).is_some_and(|neighbor| {
+                        && self.transports.neighbors.get(peer).is_some_and(|neighbor| {
                             neighbor
                                 .validated
                                 .get(&(socket, SocketAddr::V4(*address)))
@@ -3413,6 +3413,7 @@ impl Node {
             return;
         }
         let validated_until = self
+            .transports
             .neighbors
             .get(&peer)
             .and_then(|neighbor| neighbor.validated.get(&endpoint))
@@ -3465,11 +3466,13 @@ impl Node {
             || self.neighbor_epoch(peer) != Some(epoch)
             || !self.session_engine.hop_keys.contains_key(&(peer, epoch))
             || !self
+                .transports
                 .sockets
                 .get(endpoint.0)
                 .and_then(|socket| socket.local_addr().ok())
                 .is_some_and(|address| address.is_ipv4())
             || !self
+                .transports
                 .neighbors
                 .get(&peer)
                 .and_then(|neighbor| neighbor.validated.get(&endpoint))
@@ -3502,18 +3505,7 @@ impl Node {
 
     /// Tuple or hop withdrawal invalidates the provenance, never a Neighbor or Path itself.
     pub(crate) fn discovery_forget_transport(&mut self, peer: NodeId, socket: Option<usize>) {
-        let Some(discovery) = self.discovery.as_mut() else {
-            return;
-        };
-        for ((owner, _), attempt) in &mut discovery.admission.attempts {
-            if *owner == peer
-                && attempt.authenticated.is_some_and(|(_, old_socket, _, _)| {
-                    socket.is_none_or(|socket| socket == old_socket)
-                })
-            {
-                attempt.authenticated = None;
-            }
-        }
+        forget_transport(&mut self.discovery, peer, socket);
     }
 
     /// Native discovery needs the exact socket, not just its IP, to check the owned FD and select
@@ -3525,6 +3517,7 @@ impl Node {
     ) -> Result<(Ipv4Addr, SocketAddrV4)> {
         let socket = if let Some(index) = declared {
             let socket = self
+                .transports
                 .sockets
                 .get(index)
                 .ok_or(Error::Invalid("DISCOVERY_SOURCE_SOCKET"))?;
@@ -3534,7 +3527,7 @@ impl Node {
             socket
         } else {
             let mut found = None;
-            for socket in &self.sockets {
+            for socket in &self.transports.sockets {
                 if socket.local_addr()?.is_ipv4() && found.replace(socket).is_some() {
                     return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
                 }
@@ -3552,6 +3545,7 @@ impl Node {
     fn discovery_local_v4(&self, declared: Option<usize>) -> Result<Ipv4Addr> {
         if let Some(index) = declared {
             let socket = self
+                .transports
                 .sockets
                 .get(index)
                 .ok_or(Error::Invalid("DISCOVERY_SOURCE_SOCKET"))?;
@@ -3592,6 +3586,7 @@ impl Node {
         // The answer belongs to one exact socket tuple; a rebound or replaced tuple is not this
         // Node's mesh endpoint any more.
         let exact = self
+            .transports
             .sockets
             .get(observation.socket)
             .and_then(|socket| socket.local_addr().ok())
@@ -3640,6 +3635,7 @@ impl Node {
                     native,
                     _source: None,
                     socket: self
+                        .transports
                         .sockets
                         .get(observation.socket)
                         .map(|socket| socket.lifetime()),
@@ -3712,6 +3708,7 @@ impl Node {
             Some(index) => index,
             None => {
                 let mut ipv4 = self
+                    .transports
                     .sockets
                     .iter()
                     .enumerate()
@@ -3723,7 +3720,7 @@ impl Node {
                 index
             }
         };
-        let socket = self.sockets.get(index)?;
+        let socket = self.transports.sockets.get(index)?;
         let SocketAddr::V4(local) = socket.local_addr().ok()? else {
             return None;
         };
@@ -3864,6 +3861,26 @@ impl Node {
     }
 }
 
+/// Tuple or hop withdrawal invalidates provenance before a new transport is published.
+pub(crate) fn forget_transport(
+    discovery: &mut Option<Discovery>,
+    peer: NodeId,
+    socket: Option<usize>,
+) {
+    let Some(discovery) = discovery.as_mut() else {
+        return;
+    };
+    for ((owner, _), attempt) in &mut discovery.admission.attempts {
+        if *owner == peer
+            && attempt.authenticated.is_some_and(|(_, old_socket, _, _)| {
+                socket.is_none_or(|socket| socket == old_socket)
+            })
+        {
+            attempt.authenticated = None;
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "announce_tests.rs"]
 mod announce_tests;
@@ -3872,3 +3889,97 @@ mod announce_tests;
 /// the ticket is built here so no production entry point is widened for tests.
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod rebind_proof_tests {
+    use super::*;
+    use crate::connectivity::discovery_tests::{Scratch, protected_key};
+    use crate::{PmtuLimit, PmtuSent, experiment};
+    use std::net::UdpSocket;
+
+    #[test]
+    fn successful_rebind_revokes_pmtu_and_discovery_source_proofs_together() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let scratch = Scratch::new()?;
+        let mut nodes = experiment::setup_hop(2, &[(0, 1)], false)?;
+        experiment::session(&mut nodes, 0, 1, 0)?;
+        let path = experiment::path(&mut nodes, &[0, 1], 0)?;
+        let source = nodes[0].id();
+        let old_address = nodes[0].addresses()?[0];
+        let SocketAddr::V4(old_v4) = old_address else {
+            panic!("IPv4 fixture")
+        };
+        let _key = protected_key(&scratch, nodes[1].trust.network)?;
+        nodes[1].enable_discovery(
+            Config {
+                secret: scratch.record(),
+                seeds: vec![source],
+                bootstrap: Vec::new(),
+                bootstrap_names: Vec::new(),
+                options: Default::default(),
+                source_socket: None,
+                announce: false,
+            },
+            runtime.handle(),
+        )?;
+        let epoch = nodes[1]
+            .neighbor_epoch(source)
+            .expect("authenticated neighbor");
+        let endpoint = nodes[1].ready_data_endpoint(source, 0, None)?;
+        let key = nodes[1]
+            .udp_pmtu_key(source, endpoint, 0)
+            .expect("validated UDP tuple");
+        nodes[1]
+            .transports
+            .pmtu_egress
+            .insert((source, endpoint), PmtuLimit { key, limit: 1190 });
+        nodes[1].transports.pmtu_sent.push_back(PmtuSent {
+            key,
+            sent_at: 1_000,
+            len: 1200,
+            quote: [0; crate::native::PMTU_QUOTE_LEN],
+        });
+        let discovery = nodes[1].discovery.as_mut().expect("enabled discovery");
+        let generation = discovery.generation.load(Ordering::Acquire);
+        discovery.admission.attempts.insert(
+            (source, old_v4),
+            Attempt {
+                authenticated: Some((generation, endpoint.socket, epoch, 60_000)),
+                ..Attempt::default()
+            },
+        );
+        assert_eq!(nodes[1].observed_udp_limit(source, endpoint, 0), Some(1190));
+        assert!(
+            nodes[1].discovery.as_ref().unwrap().admission.attempts[&(source, old_v4)]
+                .authenticated
+                .is_some()
+        );
+
+        let replacement = UdpSocket::bind(("127.0.0.1", 0))?;
+        replacement.set_nonblocking(true)?;
+        nodes[0].transports.sockets[0] = replacement.into();
+        let frame = experiment::ipv4(&[0x5a; 880]);
+        nodes[0].send_ip(path, &frame, 8, None, 1_000)?;
+        nodes[1].poll(experiment::WALL + 1, 1_000)?;
+        nodes[0].poll(experiment::WALL + 1, 1_000)?;
+        nodes[1].poll(experiment::WALL + 1, 1_000)?;
+
+        assert_eq!(nodes[1].stats.rebind_commits, 1);
+        assert!(
+            !nodes[1]
+                .transports
+                .pmtu_egress
+                .contains_key(&(source, endpoint))
+        );
+        assert!(nodes[1].transports.pmtu_sent.is_empty());
+        assert_eq!(
+            nodes[1].discovery.as_ref().unwrap().admission.attempts[&(source, old_v4)]
+                .authenticated,
+            None
+        );
+        runtime.block_on(nodes[1].disable_discovery())?;
+        Ok(())
+    }
+}

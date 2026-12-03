@@ -68,7 +68,7 @@ fn a_translating_bootstrap_udp_path_publishes_the_actual_observed_socket() {
     proxy.set_nonblocking(true).unwrap();
     let external = proxy.local_addr().unwrap();
     // The owned test proxy translates one exact pair; it does not emulate a NAT policy.
-    lab.nodes[1].neighbors.remove(&home);
+    lab.nodes[1].transports.neighbors.remove(&home);
     lab.nodes[1].path_runtime.routes.remove(&home);
     lab.nodes[1]
         .enrollment
@@ -239,7 +239,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
         let peer = bee_core::identity::node_id(&ticket.claims.subject);
         let remote: SocketAddr = "183.162.100.65:52007".parse().unwrap();
         let node = &mut lab.nodes[1];
-        node.neighbors.clear();
+        node.transports.neighbors.clear();
         node.path_runtime.routes.clear();
         let peers: Vec<_> = if known { vec![public] } else { vec![] };
         with_synthetic_native_spec(
@@ -273,7 +273,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                 // candidate first, so no Neighbor exists until a handshake authenticates it.
                 let direct = accepted && declared;
                 assert_eq!(
-                    node.neighbors.contains_key(&peer),
+                    node.transports.neighbors.contains_key(&peer),
                     direct,
                     "{discovery}/{known}/{own_ticket}/{declared}"
                 );
@@ -301,7 +301,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                         // same configuration again or one more candidate, and neither spends a
                         // datagram or creates routing state.
                         assert!(repeated.is_ok(), "{repeated:?}");
-                        assert!(!node.neighbors.contains_key(&peer));
+                        assert!(!node.transports.neighbors.contains_key(&peer));
                         assert_eq!(node.stats.udp_sent_frames, before);
                     }
                 }

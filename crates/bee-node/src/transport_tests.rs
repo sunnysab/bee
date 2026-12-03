@@ -76,6 +76,7 @@ fn view_expires_at_the_actual_tuple_not_a_configured_address_hint() {
     let (mut nodes, peer, id, _) = lab();
     let view = nodes[0].path_transport(id, false, 0).unwrap();
     nodes[0]
+        .transports
         .neighbors
         .get_mut(&peer)
         .unwrap()

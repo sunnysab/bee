@@ -159,7 +159,7 @@ fn hop_diagnostics(epochs: [Option<EpochId>; 4], nodes: &[Node]) -> Value {
                 "node": role,
                 "diagnose": node.diagnose(),
                 "handshakes": node.session_engine.handshakes.len(),
-                "neighbors": node.neighbors.len(),
+                "neighbors": node.transports.neighbors.len(),
                 "hop_keys": node.session_engine.hop_keys.len(),
                 "sent_data": node.stats.sent_data,
                 "wire_sent_data": node.stats.wire_sent_data,
@@ -183,7 +183,7 @@ fn ingress_diagnostics(node: &Node, peer: NodeId) -> Value {
     json!({
         "neighbor_epoch": node.neighbor_epoch(peer).is_some(),
         "session_epoch": node.session_epoch(peer).is_some(),
-        "neighbor": node.neighbors.contains_key(&peer),
+        "neighbor": node.transports.neighbors.contains_key(&peer),
         "route": node.path_runtime.routes.contains_key(&peer),
         "hop_keys": node.session_engine.hop_keys.keys().filter(|key| key.0 == peer).count(),
         "sessions": node.session_engine.sessions.keys().filter(|key| key.0 == peer).count(),
@@ -700,7 +700,7 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
         // working, so "no handshake at all" or "exactly one hop key" would contradict the case.
         // `hop_keys` is keyed by `(NodeId, EpochId)`, so one peer is counted by its node id.
         let witness_epoch = nodes[0].neighbor_epoch(w_id);
-        let witness_entry = nodes[0].neighbors.contains_key(&w_id);
+        let witness_entry = nodes[0].transports.neighbors.contains_key(&w_id);
         let witness_hops = nodes[0]
             .session_engine
             .hop_keys
@@ -723,7 +723,7 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
                     "witness_hop_keys": witness_hops,
                     "relay_neighbor_epoch": nodes[0].neighbor_epoch(r_id).is_some(),
                     "relay_hop_keys": relay_hops,
-                    "client_neighbors": nodes[0].neighbors.len(),
+                    "client_neighbors": nodes[0].transports.neighbors.len(),
                     "client_hop_keys": nodes[0].session_engine.hop_keys.len(),
                     "client_handshakes": nodes[0].session_engine.handshakes.len(),
                 })
@@ -1365,12 +1365,14 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
             let before = nodes[0].path_transport(route, false, 0)?;
             require(before.kind == TransportKind::Tcp6, "NETWORK_TCP_TRANSPORT")?;
             let tcp = &nodes[0]
+                .transports
                 .tcp
                 .get(&(0, addresses[1]))
                 .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
                 .carrier;
             let tuple = (tcp.local_addr()?, tcp.peer_addr()?);
             let relay_tcp = &nodes[1]
+                .transports
                 .tcp
                 .get(&(0, addresses[2]))
                 .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
@@ -1504,6 +1506,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
             let after = nodes[0].path_transport(route, false, now)?;
             let tuple_after = {
                 let tcp = &nodes[0]
+                    .transports
                     .tcp
                     .get(&(0, addresses[1]))
                     .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
@@ -1512,6 +1515,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
             };
             let relay_tuple_after = {
                 let tcp = &nodes[1]
+                    .transports
                     .tcp
                     .get(&(0, addresses[2]))
                     .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
@@ -2424,7 +2428,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 .discovery_local_addr()
                 .ok_or(Error::Invalid("NETWORK_DHT_SOCKET"))?;
             require(
-                dht_local.port() != PORT_A && nodes[0].neighbors.is_empty(),
+                dht_local.port() != PORT_A && nodes[0].transports.neighbors.is_empty(),
                 "NETWORK_DISCOVERY_CREATED_PEER",
             )?;
             require(!contains, "NETWORK_ANNOUNCE_VISIBLE")?;
@@ -2575,7 +2579,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
                 "NETWORK_NO_RENDEZVOUS_SEED_NOT_ADMITTED",
             )?;
             require(
-                nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty(),
+                nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty(),
                 "NETWORK_NO_RENDEZVOUS_ENABLE_CREATED_PEER",
             )?;
             // One completed cycle inside the existing discovery budget is all this case waits for.
@@ -2593,7 +2597,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
                 "session_epoch",
                 usize::from(nodes[0].session_epoch(b_id).is_some()),
             ),
-            ("neighbors", nodes[0].neighbors.len()),
+            ("neighbors", nodes[0].transports.neighbors.len()),
             ("sessions", nodes[0].session_engine.sessions.len()),
             ("hop_keys", nodes[0].session_engine.hop_keys.len()),
             ("routes", nodes[0].path_runtime.routes.len()),
@@ -2603,7 +2607,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
                 "peer_neighbor_epoch",
                 usize::from(nodes[1].neighbor_epoch(a_id).is_some()),
             ),
-            ("peer_neighbors", nodes[1].neighbors.len()),
+            ("peer_neighbors", nodes[1].transports.neighbors.len()),
             ("peer_sessions", nodes[1].session_engine.sessions.len()),
             ("peer_hop_keys", nodes[1].session_engine.hop_keys.len()),
         ];
@@ -2874,7 +2878,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
         let (neighbor_epoch, session_epoch, neighbor, route) = (
             nodes[0].neighbor_epoch(unauthorized_id).is_some(),
             nodes[0].session_epoch(unauthorized_id).is_some(),
-            nodes[0].neighbors.contains_key(&unauthorized_id),
+            nodes[0].transports.neighbors.contains_key(&unauthorized_id),
             nodes[0].path_runtime.routes.contains_key(&unauthorized_id),
         );
         let hops = nodes[0]
@@ -2927,7 +2931,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
         session(&mut nodes, 2, 0, now)?;
         require(
             nodes[0].neighbor_epoch(unauthorized_id).is_none()
-                && !nodes[0].neighbors.contains_key(&unauthorized_id),
+                && !nodes[0].transports.neighbors.contains_key(&unauthorized_id),
             "NETWORK_UNAUTHORIZED_NEIGHBOR_AFTER_ADMISSION",
         )?;
         Ok(json!({

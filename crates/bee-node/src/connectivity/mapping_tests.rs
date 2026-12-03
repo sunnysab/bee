@@ -291,13 +291,13 @@ fn mapping_skips_port_zero_and_unspecified_unless_selected() {
     // SAFETY: the fresh fd is live and exclusively owned here.
     let unbound = std::net::UdpSocket::from(unsafe { OwnedFd::from_raw_fd(fd) });
     assert_eq!(unbound.local_addr().unwrap().port(), 0);
-    node.sockets.insert(0, unbound.into());
-    node.sockets.push(wildcard.into());
+    node.transports.sockets.insert(0, unbound.into());
+    node.transports.sockets.push(wildcard.into());
     let (index, local) = node.port_mapping_candidate(None).unwrap();
     assert_eq!(index, 1);
     assert_eq!(
         SocketAddr::V4(local),
-        node.sockets[index].local_addr().unwrap()
+        node.transports.sockets[index].local_addr().unwrap()
     );
     for selected in [0, 3] {
         assert!(matches!(
@@ -311,7 +311,7 @@ fn mapping_skips_port_zero_and_unspecified_unless_selected() {
             Err(Error::Invalid("PORT_MAPPING_SOURCE_SOCKET"))
         ));
     }
-    node.sockets.remove(1);
+    node.transports.sockets.remove(1);
     assert!(matches!(
         node.port_mapping_candidate(None),
         Err(Error::Invalid("PORT_MAPPING_BAD_PORT"))
@@ -324,13 +324,13 @@ fn a_mapping_needs_its_own_hop_auth_and_udp_carrier() {
     // preconditions are the ones that make the answer meaningful.
     let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
     assert!(node.port_mapping_scope(None).is_ok());
-    node.require_hop_auth = false;
+    node.transports.require_hop_auth = false;
     assert!(matches!(
         node.port_mapping_scope(None),
         Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"))
     ));
-    node.require_hop_auth = true;
-    node.tcp_only = true;
+    node.transports.require_hop_auth = true;
+    node.transports.tcp_only = true;
     assert!(matches!(
         node.port_mapping_scope(None),
         Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
@@ -909,6 +909,7 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
             let tcp_ready = |nodes: &[Node]| {
                 (0..2).all(|i| {
                     nodes[i]
+                        .transports
                         .tcp
                         .get(&(0, addresses[1 - i]))
                         .is_some_and(|edge| edge.peer == ids[1 - i] && edge.ready && edge.until > 0)

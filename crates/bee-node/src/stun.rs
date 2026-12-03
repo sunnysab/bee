@@ -38,7 +38,8 @@ impl Node {
     pub fn mapping_summaries(&mut self, now: u64) -> Vec<MappingSummary> {
         let stun = self.stun_observations(now);
         let reflection = self.bootstrap_observations(now);
-        self.sockets
+        self.transports
+            .sockets
             .iter()
             .enumerate()
             .filter_map(|(socket, io)| {
@@ -311,10 +312,11 @@ impl Node {
         socket: usize,
         server: SocketAddr,
     ) -> Result<SocketAddr> {
-        if self.tcp_only {
+        if self.transports.tcp_only {
             return Err(Error::Invalid("UDP_BLOCKED"));
         }
         let local = self
+            .transports
             .sockets
             .get(socket)
             .ok_or(Error::Invalid("NO_SOCKET"))?
@@ -410,7 +412,7 @@ impl Node {
         self.stun.pending.insert(
             PendingKey {
                 socket: key.0,
-                generation: self.sockets[socket].generation(),
+                generation: self.transports.sockets[socket].generation(),
                 server: key.1,
                 transaction,
             },
@@ -424,7 +426,8 @@ impl Node {
     /// is unsolicited and no retransmission is sent. `NO_SOCKET` keeps the same index checks as
     /// `begin_stun` without proving that the socket ever had a transaction.
     pub fn cancel_stun(&mut self, socket: usize, server: SocketAddr) -> Result<()> {
-        self.sockets
+        self.transports
+            .sockets
             .get(socket)
             .ok_or(Error::Invalid("NO_SOCKET"))?;
         self.stun
@@ -451,7 +454,7 @@ impl Node {
         self.check_native()?;
         let locals = self.local_addrs();
         self.stun.sweep(now, &locals);
-        if self.tcp_only {
+        if self.transports.tcp_only {
             self.stun.pending.clear();
             return Ok(());
         }
@@ -508,7 +511,8 @@ impl Node {
     }
 
     pub(crate) fn local_addrs(&self) -> Vec<Option<(u64, SocketAddr)>> {
-        self.sockets
+        self.transports
+            .sockets
             .iter()
             .map(|socket| {
                 socket
@@ -538,10 +542,10 @@ impl Node {
         {
             return None;
         }
-        let local = self.sockets.get(socket)?.local_addr().ok()?;
+        let local = self.transports.sockets.get(socket)?.local_addr().ok()?;
         let matched = self.stun.matched(
             socket as u32,
-            self.sockets[socket].generation(),
+            self.transports.sockets[socket].generation(),
             local,
             source,
             now,

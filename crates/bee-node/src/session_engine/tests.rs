@@ -5,7 +5,7 @@ use bee_core::path_policy::Effective;
 
 fn receive(node: &Node, step: u8) -> (SocketAddr, Vec<u8>, Envelope) {
     let mut buffer = [0; UDP_MAX];
-    while let Ok((length, source)) = node.sockets[0].recv_from(&mut buffer) {
+    while let Ok((length, source)) = node.transports.sockets[0].recv_from(&mut buffer) {
         let envelope = Envelope::decode(&buffer[..length], &node.trust, WALL).unwrap();
         if matches!(&envelope.payload, Payload::Signal { step: actual, .. } if *actual == step)
             || (step == 4 && matches!(&envelope.payload, Payload::SessionReady { .. }))

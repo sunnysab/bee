@@ -161,7 +161,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     let mut nodes = pair(a, b)?;
     let mesh = mesh_addr(&nodes[1])?;
     // A configured no Peer, so it holds neither B's tuple nor a route to B.
-    assert!(nodes[0].neighbors.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty());
     assert!(!nodes[0].path_runtime.routes.contains_key(&b_id));
 
     let announcer = backend(&bootstrap)?;
@@ -210,8 +210,8 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     // The identity is the pre-trusted seed from the protected credential; the address is the
     // lookup result. The attempt itself grants no send target, link or path.
     let attempt = nodes[0].begin_discovered_neighbor(b_id, SocketAddr::from(mesh), WALL, 0)?;
-    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
-    assert!(nodes[0].neighbors[&b_id].validated.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].validated.is_empty());
     assert!(!nodes[0].path_runtime.routes.contains_key(&b_id));
     assert!(!nodes[0].is_active(attempt, 0));
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
@@ -222,7 +222,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
         .ok_or(Error::Invalid("JOIN_NOT_READY"))?;
     assert_eq!(nodes[1].neighbor_epoch(a_id), Some(epoch));
     assert!(
-        nodes[0].neighbors[&b_id].configured.is_empty(),
+        nodes[0].transports.neighbors[&b_id].configured.is_empty(),
         "authentication must not configure the discovered tuple"
     );
     assert_eq!(nodes[0].endpoint(b_id, 0, None)?, SocketAddr::from(mesh));
@@ -236,7 +236,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
         nodes[1].receive_ip().map(|received| received.packet),
         Some(packet)
     );
-    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
     Ok(())
 }
 
@@ -293,7 +293,7 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
 
     // A verifies the seed identity it already trusts, not the identity the tuple suggests.
     let attempt = world[0].begin_discovered_neighbor(b_id, SocketAddr::from(poisoned), WALL, 0)?;
-    assert!(world[0].neighbors[&b_id].configured.is_empty());
+    assert!(world[0].transports.neighbors[&b_id].configured.is_empty());
     assert!(!world[0].path_runtime.routes.contains_key(&b_id));
     assert!(!world[0].is_active(attempt, 0));
 
@@ -307,13 +307,13 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     assert!(
         world[0].session_engine.sessions.is_empty() && world[1].session_engine.sessions.is_empty()
     );
-    assert!(world[0].neighbors[&b_id].validated.is_empty());
-    assert!(world[0].neighbors[&b_id].configured.is_empty());
+    assert!(world[0].transports.neighbors[&b_id].validated.is_empty());
+    assert!(world[0].transports.neighbors[&b_id].configured.is_empty());
     assert!(!world[0].path_runtime.routes.contains_key(&b_id));
 
     // No grant at all: attempt, tuple and placeholder disappear with the half-open deadline.
     pump(&mut world, 11_000)?;
-    assert!(!world[0].neighbors.contains_key(&b_id));
+    assert!(!world[0].transports.neighbors.contains_key(&b_id));
     assert!(!world[0].session_engine.handshakes.contains_key(&attempt));
     assert_eq!(world[0].path_runtime.paths.path_count(), 0);
     assert_eq!(world[0].session_count() + world[1].session_count(), 0);
@@ -348,12 +348,12 @@ fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> R
     nodes[0].add_peer(b_id, vec![SocketAddr::from(b_mesh)])?;
     nodes[1].add_peer(a_id, vec![SocketAddr::from(a_mesh)])?;
     assert!(
-        nodes[0].neighbors[&b_id]
+        nodes[0].transports.neighbors[&b_id]
             .configured
             .contains(&SocketAddr::from(b_mesh))
     );
-    assert!(nodes[0].neighbors[&b_id].validated.is_empty());
-    assert!(!nodes[0].neighbors[&b_id].dynamic);
+    assert!(nodes[0].transports.neighbors[&b_id].validated.is_empty());
+    assert!(!nodes[0].transports.neighbors[&b_id].dynamic);
     assert_eq!(nodes[0].path_runtime.routes.get(&b_id), Some(&b_id));
 
     // One loopback router tuple nothing listens on: binding it proves the port was free, and the
@@ -387,9 +387,9 @@ fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> R
         .neighbor_epoch(b_id)
         .ok_or(Error::Invalid("DHT_OFF_NO_NEIGHBOR"))?;
     assert_eq!(nodes[1].neighbor_epoch(a_id), Some(hop));
-    assert_eq!(nodes[0].neighbors[&b_id].configured.len(), 1);
+    assert_eq!(nodes[0].transports.neighbors[&b_id].configured.len(), 1);
     assert!(
-        nodes[0].neighbors[&b_id]
+        nodes[0].transports.neighbors[&b_id]
             .validated
             .contains_key(&(0, SocketAddr::from(b_mesh)))
     );
@@ -440,8 +440,8 @@ fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> R
                 .any(|reason| reason.starts_with("DISCOVERY_"))
         );
     }
-    assert_eq!(nodes[0].neighbors[&b_id].configured.len(), 1);
-    assert_eq!(nodes[1].neighbors[&a_id].configured.len(), 1);
+    assert_eq!(nodes[0].transports.neighbors[&b_id].configured.len(), 1);
+    assert_eq!(nodes[1].transports.neighbors[&a_id].configured.len(), 1);
     assert!(nodes.iter().all(|node| node.trust.members.len() == 2));
     Ok(())
 }

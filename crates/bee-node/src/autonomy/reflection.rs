@@ -39,22 +39,31 @@ impl Node {
             .filter(|fact| {
                 fact.expires_at > now
                     && self
+                        .transports
                         .sockets
                         .get(fact.socket)
                         .is_some_and(|s| s.generation() == fact.generation)
                     && e.autonomy.seeds.contains_key(&fact.bootstrap)
                     && self.check_member_lease(fact.bootstrap, now, false).is_ok()
                     && self
+                        .transports
                         .sockets
                         .get(fact.socket)
                         .and_then(|s| s.local_addr().ok())
                         == Some(fact.local_addr)
-                    && !self.tcp.contains_key(&(fact.socket, fact.server))
-                    && self.neighbors.get(&fact.bootstrap).is_some_and(|n| {
-                        n.validated
-                            .get(&(fact.socket, fact.server))
-                            .is_some_and(|until| *until > now)
-                    })
+                    && !self
+                        .transports
+                        .tcp
+                        .contains_key(&(fact.socket, fact.server))
+                    && self
+                        .transports
+                        .neighbors
+                        .get(&fact.bootstrap)
+                        .is_some_and(|n| {
+                            n.validated
+                                .get(&(fact.socket, fact.server))
+                                .is_some_and(|until| *until > now)
+                        })
             })
             .cloned()
             .collect()
@@ -72,6 +81,7 @@ impl Node {
             return false;
         }
         let local: Vec<SocketAddr> = self
+            .transports
             .sockets
             .iter()
             .filter_map(|socket| socket.local_addr().ok())
@@ -89,11 +99,15 @@ impl Node {
     ) {
         if self.check_native().is_err()
             || self.check_member_lease(bootstrap, now, false).is_err()
-            || self.tcp.contains_key(&(endpoint.socket, endpoint.address))
+            || self
+                .transports
+                .tcp
+                .contains_key(&(endpoint.socket, endpoint.address))
         {
             return;
         }
         let Some(local_addr) = self
+            .transports
             .sockets
             .get(endpoint.socket)
             .and_then(|s| s.local_addr().ok())
@@ -137,7 +151,7 @@ impl Node {
             BootstrapObservation {
                 bootstrap,
                 socket: endpoint.socket,
-                generation: self.sockets[endpoint.socket].generation(),
+                generation: self.transports.sockets[endpoint.socket].generation(),
                 local_addr,
                 server: endpoint.address,
                 external_addr,

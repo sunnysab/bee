@@ -97,12 +97,12 @@ fn verified_relay_request_outlives_one_rate_limited_egress_attempt() {
         &[sender.identity.public(), target.identity.public()],
         |home| {
             let remote = "192.0.2.4:49000".parse().unwrap();
-            let neighbor = home.neighbors.get_mut(&recipient).unwrap();
+            let neighbor = home.transports.neighbors.get_mut(&recipient).unwrap();
             neighbor.configured = BTreeSet::from([remote]);
             neighbor.endpoints = BTreeMap::from([(remote, now + 5000)]);
             neighbor.validated = BTreeMap::from([((0, remote), now + 5000)]);
             let local = "192.0.2.1:49001".parse().unwrap();
-            let socket = socket_test::identity(home.sockets[0].as_raw_fd());
+            let socket = socket_test::identity(home.transports.sockets[0].as_raw_fd());
             socket_test::with(vec![socket], local, |spy| {
                 let permit = home.native.as_ref().unwrap().core();
                 let rate = u64::from(permit.control_objects_per_second());
@@ -178,7 +178,7 @@ fn literal_public_offer_can_reuse_only_the_same_live_socket_and_signed_body() {
     let spare = UdpSocket::bind("127.0.0.1:0").unwrap();
     spare.set_nonblocking(true).unwrap();
     let fds = vec![
-        socket_test::identity(node.sockets[0].as_raw_fd()),
+        socket_test::identity(node.transports.sockets[0].as_raw_fd()),
         socket_test::identity(spare.as_raw_fd()),
     ];
     crate::permit::tests::with_synthetic_native_spec(
@@ -214,7 +214,7 @@ fn literal_public_offer_can_reuse_only_the_same_live_socket_and_signed_body() {
                     node.current_local_publication(now + 2000)
                 );
                 assert_ne!(node.offer_reference(wall + 2, now + 2000), Some(first));
-                node.sockets[0] = Io::new(spare);
+                node.transports.sockets[0] = Io::new(spare);
                 assert_eq!(
                     node.offer_reference(wall + 2, now + 2000),
                     None,
@@ -252,11 +252,11 @@ fn multi_socket_offer_matches_public_hints_and_tracks_each_fd() {
         socket.set_nonblocking(true).unwrap();
         Io::new(socket)
     };
-    node.sockets.extend((1..4).map(|_| open()));
+    node.transports.sockets.extend((1..4).map(|_| open()));
     let spare = open();
     let entries = [
-        (&node.sockets[0], first),
-        (&node.sockets[3], last),
+        (&node.transports.sockets[0], first),
+        (&node.transports.sockets[3], last),
         (&spare, last),
     ]
     .map(|(socket, address)| (socket_test::identity(socket.as_raw_fd()), address));
@@ -288,13 +288,13 @@ fn multi_socket_offer_matches_public_hints_and_tracks_each_fd() {
                     source
                         == (
                             OfferSource::PublicBind(vec![
-                                (last, node.sockets[3].generation()),
-                                (first, node.sockets[0].generation()),
+                                (last, node.transports.sockets[3].generation()),
+                                (first, node.transports.sockets[0].generation()),
                             ]),
                             u64::MAX
                         )
                 );
-                node.sockets[3] = spare;
+                node.transports.sockets[3] = spare;
                 assert!(node.offer_source(&record, now).unwrap() != source);
                 let Body::Node { endpoints, .. } = &mut record.body else {
                     unreachable!()
@@ -522,7 +522,7 @@ fn waiting_punch_target_and_ordinary_recipient_take_turns() {
     );
     let mut wire_order = Vec::new();
     let mut bytes = [0; 2048];
-    while let Ok((size, _)) = target.sockets[0].recv_from(&mut bytes) {
+    while let Ok((size, _)) = target.transports.sockets[0].recv_from(&mut bytes) {
         let Ok(envelope) = Envelope::decode(&bytes[..size], &target.trust, 1005) else {
             continue;
         };
@@ -692,7 +692,7 @@ fn assert_relay_punch_wait(record_first: bool) {
     let endpoint = Endpoint {
         tcp: false,
         socket: 0,
-        address: sender.sockets[0].local_addr().unwrap(),
+        address: sender.transports.sockets[0].local_addr().unwrap(),
     };
     assert!(
         receiver
@@ -716,7 +716,7 @@ fn assert_relay_punch_wait(record_first: bool) {
             Some(Endpoint {
                 tcp: false,
                 socket: 0,
-                address: receiver.sockets[0].local_addr().unwrap(),
+                address: receiver.transports.sockets[0].local_addr().unwrap(),
             }),
         )
         .unwrap();
@@ -761,7 +761,7 @@ fn assert_relay_punch_wait(record_first: bool) {
     // Inspect the original signed messages before letting the receiver process them.
     let mut observed = Vec::new();
     let mut bytes = [0; 2048];
-    while let Ok((size, addr)) = receiver.sockets[0].recv_from(&mut bytes) {
+    while let Ok((size, addr)) = receiver.transports.sockets[0].recv_from(&mut bytes) {
         if let Ok(e) = Envelope::decode(&bytes[..size], &receiver.trust, 1006) {
             match e.payload {
                 Payload::Autonomy { record }
@@ -1220,6 +1220,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     socket.set_nonblocking(true).unwrap();
     let excluded = socket.local_addr().unwrap();
     sites.lab.nodes[victim]
+        .transports
         .sockets
         .push(crate::runtime::Io::new(socket));
     sites.lab.nodes[victim].sync_punches(now);
@@ -1482,7 +1483,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
             .values()
             .any(|handshake| handshake.peer == peer)
     );
-    assert!(node.neighbors.get(&peer).is_none_or(|neighbor| {
+    assert!(node.transports.neighbors.get(&peer).is_none_or(|neighbor| {
         !neighbor.endpoints.contains_key(&excluded)
             && !neighbor
                 .validated
@@ -1756,6 +1757,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     node.session_engine.hop_preferred.insert(peer, epoch);
     node.session_engine.hop_keys.insert((peer, epoch), session);
     let neighbor = node
+        .transports
         .neighbors
         .get_mut(&peer)
         .expect("direct peer of this round");
@@ -1808,7 +1810,8 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     assert_eq!(node.session_engine.hop_preferred.get(&peer), Some(&epoch));
     assert!(node.session_engine.hop_keys.contains_key(&(peer, epoch)));
     // The same ACK on a tuple whose validation has just run out still starts the original chain.
-    node.neighbors
+    node.transports
+        .neighbors
         .get_mut(&peer)
         .unwrap()
         .validated
@@ -1844,7 +1847,8 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     node.session_engine
         .hop_keys
         .retain(|(owner, _), _| *owner != peer);
-    node.neighbors
+    node.transports
+        .neighbors
         .get_mut(&peer)
         .unwrap()
         .validated
@@ -2030,7 +2034,9 @@ fn candidate_set_diff_retains_unaffected_round_and_generation() {
     // A candidate on a newly added binding is independent of the existing pair.
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.sockets.push(crate::runtime::Io::new(socket));
+    node.transports
+        .sockets
+        .push(crate::runtime::Io::new(socket));
     let extra_endpoint = Endpoint {
         tcp: false,
         socket: 1,
@@ -2062,7 +2068,7 @@ fn candidate_set_diff_retains_unaffected_round_and_generation() {
     }
 
     // Withdrawing that binding retires only its candidate, never the round or its counters.
-    node.sockets.pop();
+    node.transports.sockets.pop();
     node.sync_punches(now + 3);
     unchanged(node);
     {

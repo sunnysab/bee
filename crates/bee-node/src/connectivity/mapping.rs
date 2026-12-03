@@ -668,7 +668,7 @@ impl Node {
             let member = self.native_member_fence(0, 0)?;
             Some(crate::native::mapping::Factory::prepare(
                 permit.clone(),
-                &self.sockets[socket],
+                &self.transports.sockets[socket],
                 &binding,
                 member,
                 view,
@@ -820,6 +820,7 @@ impl Node {
         let mapped = SocketAddr::V4(state.local);
         if socket != state.socket
             || self
+                .transports
                 .sockets
                 .get(socket)
                 .and_then(|bound| bound.local_addr().ok())
@@ -936,6 +937,7 @@ impl Node {
         let since = state.looked_at;
         let (socket, local, confirmed) = (state.socket, state.local, state.confirmed);
         let tuple = self
+            .transports
             .sockets
             .get(socket)
             .and_then(|socket| socket.local_addr().ok());
@@ -1170,13 +1172,13 @@ impl Node {
                 let mesh = SocketAddrV4::new(std::net::Ipv4Addr::new(11, 0, 0, 1), 47817);
                 permit.core().mapping_for_mesh(mesh)?;
                 let (socket, _) = self.port_mapping_candidate(_source_socket)?;
-                permit.check_mapping_fixture(&self.sockets[socket])?;
+                permit.check_mapping_fixture(&self.transports.sockets[socket])?;
             }
         }
-        if !self.require_hop_auth {
+        if !self.transports.require_hop_auth {
             return Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"));
         }
-        if self.tcp_only {
+        if self.transports.tcp_only {
             return Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"));
         }
         Ok(())
@@ -1251,7 +1253,7 @@ impl Node {
         let bad_port = || Error::Invalid("PORT_MAPPING_BAD_PORT");
         if let Some(index) = source_socket {
             let bad_source = || Error::Invalid("PORT_MAPPING_SOURCE_SOCKET");
-            let socket = self.sockets.get(index).ok_or_else(bad_source)?;
+            let socket = self.transports.sockets.get(index).ok_or_else(bad_source)?;
             let SocketAddr::V4(local) = socket.local_addr()? else {
                 return Err(bad_source());
             };
@@ -1260,7 +1262,7 @@ impl Node {
                 .ok_or_else(bad_port);
         }
         let mut found = None;
-        for (index, socket) in self.sockets.iter().enumerate() {
+        for (index, socket) in self.transports.sockets.iter().enumerate() {
             if let SocketAddr::V4(local) = socket.local_addr()?
                 && eligible(local)
                 && found.replace((index, local)).is_some()

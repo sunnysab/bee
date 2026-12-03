@@ -747,11 +747,13 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 .as_ref()
                 .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
         })?;
-        capability.check_socket_namespace(&node.sockets[0])?;
-        if crate::native::check_udp_socket(&capability, &node.sockets[0])? != SocketAddr::V4(MESH) {
+        capability.check_socket_namespace(&node.transports.sockets[0])?;
+        if crate::native::check_udp_socket(&capability, &node.transports.sockets[0])?
+            != SocketAddr::V4(MESH)
+        {
             return Err(Error::Invalid("MAPPING_FIXTURE_MESH_FD"));
         }
-        let cookie = socket_cookie(&node.sockets[0])?;
+        let cookie = socket_cookie(&node.transports.sockets[0])?;
         node.enable_port_mapping(
             portmapper::GatewayBinding {
                 local_addr: *MESH.ip(),
@@ -917,7 +919,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         if second.validation_deadline_ms <= second.observed_ms {
             return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_DEADLINE"));
         }
-        if socket_cookie(&node.sockets[0])? != cookie {
+        if socket_cookie(&node.transports.sockets[0])? != cookie {
             return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_SOCKET"));
         }
         Ok((a, b, cookie, second.external))
@@ -1259,8 +1261,10 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             .as_ref()
             .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
     })?;
-    capability.check_socket_namespace(&node.sockets[0])?;
-    if crate::native::check_udp_socket(&capability, &node.sockets[0])? != SocketAddr::V4(MESH) {
+    capability.check_socket_namespace(&node.transports.sockets[0])?;
+    if crate::native::check_udp_socket(&capability, &node.transports.sockets[0])?
+        != SocketAddr::V4(MESH)
+    {
         return Err(Error::Invalid("MAPPING_FIXTURE_MESH_FD"));
     }
     let binding = portmapper::GatewayBinding {
@@ -1274,8 +1278,13 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         .as_ref()
         .ok_or(Error::Invalid("MAPPING_FIXTURE_VIEW"))?;
     let member = node.native_member_fence(0, 0)?;
-    let (factory, config) =
-        Factory::prepare(capability.clone(), &node.sockets[0], &binding, member, view)?;
+    let (factory, config) = Factory::prepare(
+        capability.clone(),
+        &node.transports.sockets[0],
+        &binding,
+        member,
+        view,
+    )?;
     let client = {
         // `new_bound_controlled` needs the runtime that will drive its service.
         let _entered = runtime.enter();
@@ -1523,7 +1532,13 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         Err(Error::Invalid("NATIVE_CLOSED")) => {}
         _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
     }
-    match Factory::prepare(capability.clone(), &node.sockets[0], &binding, member, view) {
+    match Factory::prepare(
+        capability.clone(),
+        &node.transports.sockets[0],
+        &binding,
+        member,
+        view,
+    ) {
         Err(error) if rx_closed(&error) => {}
         _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
     }

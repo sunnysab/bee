@@ -490,7 +490,7 @@ pub struct PunchCandidateStatus {
 
 impl Node {
     fn punch_pair(&self, endpoint: Endpoint) -> Option<CandidatePairKey> {
-        let socket = self.sockets.get(endpoint.socket)?;
+        let socket = self.transports.sockets.get(endpoint.socket)?;
         Some(CandidatePairKey {
             local_socket: endpoint.socket,
             generation: socket.generation(),
@@ -583,6 +583,7 @@ impl Node {
 
     pub(crate) fn sync_punches(&mut self, now: u64) {
         let bindings = self
+            .transports
             .sockets
             .iter()
             .enumerate()
@@ -721,8 +722,8 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<bool> {
-        if !self.require_hop_auth
-            || self.tcp_only
+        if !self.transports.require_hop_auth
+            || self.transports.tcp_only
             || self
                 .enrollment
                 .as_ref()
@@ -971,6 +972,7 @@ impl Node {
             // attempt is also not duplicated; only the retryable setup itself is repeated.
             let authenticated = self.neighbor_epoch(retry.peer).is_some()
                 && self
+                    .transports
                     .neighbors
                     .get(&retry.peer)
                     .and_then(|neighbor| {
@@ -1026,8 +1028,8 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> bool {
-        if !self.require_hop_auth
-            || self.tcp_only
+        if !self.transports.require_hop_auth
+            || self.transports.tcp_only
             || self.punch_relay(peer, now).is_none()
             || self.check_member_lease(peer, now, false).is_err()
             || self.check_member_lease(self.id(), now, false).is_err()
@@ -1055,7 +1057,7 @@ impl Node {
                         && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
                 })
             })
-            && self.sockets[pair.local_socket]
+            && self.transports.sockets[pair.local_socket]
                 .local_addr()
                 .is_ok_and(|local| local.is_ipv6() == pair.remote_address.is_ipv6())
     }
@@ -1699,16 +1701,19 @@ impl Node {
         }
         *stage = "binding";
         let binding_ok = pair.is_some_and(|pair| {
-            self.sockets.get(pair.local_socket).is_some_and(|socket| {
-                socket.generation() == pair.generation
-                    && socket.local_addr().is_ok_and(|address| {
-                        p.bindings.get(&pair.local_socket)
-                            == Some(&LocalBinding {
-                                generation: pair.generation,
-                                address,
-                            })
-                    })
-            })
+            self.transports
+                .sockets
+                .get(pair.local_socket)
+                .is_some_and(|socket| {
+                    socket.generation() == pair.generation
+                        && socket.local_addr().is_ok_and(|address| {
+                            p.bindings.get(&pair.local_socket)
+                                == Some(&LocalBinding {
+                                    generation: pair.generation,
+                                    address,
+                                })
+                        })
+                })
         });
         if !binding_ok {
             return Err(Error::Invalid("PUNCH_UNSOLICITED"));
@@ -1750,7 +1755,7 @@ impl Node {
             return Ok(());
         }
         *stage = "neighbor_budget";
-        if let Some(n) = self.neighbors.get_mut(&envelope.origin)
+        if let Some(n) = self.transports.neighbors.get_mut(&envelope.origin)
             && !n.signatures.take(1, now)
         {
             self.replay.forget(&envelope);
@@ -1812,6 +1817,7 @@ impl Node {
             // Only a completed epoch plus this exact live tuple makes authentication redundant.
             let redundant = self.neighbor_epoch(peer).is_some()
                 && self
+                    .transports
                     .neighbors
                     .get(&peer)
                     .and_then(|n| n.validated.get(&(pair.local_socket, pair.remote_address)))
@@ -1904,7 +1910,7 @@ impl Node {
                 {
                     continue;
                 }
-                let Some(socket) = self.sockets.iter().find(|socket| {
+                let Some(socket) = self.transports.sockets.iter().find(|socket| {
                     crate::native::udp_local_addr(socket).ok() == Some(hint.address)
                 }) else {
                     continue;
@@ -2133,7 +2139,8 @@ impl Node {
                         .sent
                         .iter()
                         .filter_map(|pair| {
-                            self.sockets
+                            self.transports
+                                .sockets
                                 .get(pair.local_socket)
                                 .filter(|socket| socket.generation() == pair.generation)
                                 .map(|_| PunchCandidateStatus {

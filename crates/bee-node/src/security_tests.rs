@@ -80,11 +80,11 @@ fn lab_with(now: u64, dual: bool) -> Result<Lab> {
 fn capture(lab: &mut Lab, now: u64) -> Result<Vec<u8>> {
     // Empty the socket first; nothing retransmits before the first retry timer, so
     // the next datagram read below must be exactly the frame we are about to send.
-    drain_socket(&lab.nodes[1].sockets[0]);
+    drain_socket(&lab.nodes[1].transports.sockets[0]);
     let forward = lab.forward;
     let packet = experiment::ipv4(PAYLOAD);
     let frame = lab.nodes[0].send_ip(forward, &packet, 8, None, now)?;
-    let (n, _) = lab.nodes[1].sockets[0].recv_from(&mut [0; 1200])?;
+    let (n, _) = lab.nodes[1].transports.sockets[0].recv_from(&mut [0; 1200])?;
     if n != frame.len() {
         return Err(Error::Invalid("CAPTURE_DATAGRAM_MISMATCH"));
     }
@@ -92,7 +92,8 @@ fn capture(lab: &mut Lab, now: u64) -> Result<Vec<u8>> {
 }
 
 fn family_index(node: &Node, ipv6: bool) -> usize {
-    node.sockets
+    node.transports
+        .sockets
         .iter()
         .position(|socket| socket.local_addr().is_ok_and(|a| a.is_ipv6() == ipv6))
         .unwrap_or_else(|| {
@@ -106,7 +107,7 @@ fn family_index(node: &Node, ipv6: bool) -> usize {
 /// Same as `capture`, but for the transport family the caller is about to spoof.
 fn capture_family(lab: &mut Lab, ipv6: bool, now: u64) -> Result<Vec<u8>> {
     let relay_index = family_index(&lab.nodes[1], ipv6);
-    drain_socket(&lab.nodes[1].sockets[relay_index]);
+    drain_socket(&lab.nodes[1].transports.sockets[relay_index]);
     let forward = lab.forward;
     let packet = if ipv6 {
         experiment::ipv6(PAYLOAD)
@@ -114,7 +115,7 @@ fn capture_family(lab: &mut Lab, ipv6: bool, now: u64) -> Result<Vec<u8>> {
         experiment::ipv4(PAYLOAD)
     };
     let frame = lab.nodes[0].send_ip(forward, &packet, 8, Some(ipv6), now)?;
-    let (n, _) = lab.nodes[1].sockets[relay_index].recv_from(&mut [0; 1200])?;
+    let (n, _) = lab.nodes[1].transports.sockets[relay_index].recv_from(&mut [0; 1200])?;
     if n != frame.len() {
         return Err(Error::Invalid("CAPTURE_DATAGRAM_MISMATCH"));
     }
@@ -291,7 +292,7 @@ fn forged_hop_frames_are_not_forwarded_delivered_or_answered() {
     let label = DataHeader::decode(&genuine).unwrap().label;
     assert_eq!(label, lab.label, "captured frame carries the wire label");
     // Anything already queued on the source socket predates the attack.
-    let leftovers = drain_socket(&lab.nodes[0].sockets[0]);
+    let leftovers = drain_socket(&lab.nodes[0].transports.sockets[0]);
     for (case, bytes) in forgeries(&genuine) {
         let before = Snapshot::of(&lab);
         inject(&mut lab, &bytes, 0);
@@ -311,7 +312,7 @@ fn forged_hop_frames_are_not_forwarded_delivered_or_answered() {
     );
     // A DATA error reply would arrive back on the registered source tuple.
     assert_eq!(
-        drain_socket(&lab.nodes[0].sockets[0]),
+        drain_socket(&lab.nodes[0].transports.sockets[0]),
         leftovers,
         "the relay answered forged DATA"
     );
@@ -332,7 +333,7 @@ fn forged_mac_with_max_counter_does_not_poison_the_next_valid_packet() {
     let last = poison.len() - 1;
     poison[last] ^= 0xff;
     // Nothing queued from setup may be polled away while the counter is observed.
-    drain_socket(&lab.nodes[0].sockets[0]);
+    drain_socket(&lab.nodes[0].transports.sockets[0]);
     let bad_mac = drop_count(&lab.nodes[1], "BAD_HOP_MAC");
     let before = Snapshot::of(&lab);
     inject(&mut lab, &poison, 0);
@@ -360,10 +361,12 @@ fn one_counter_is_delivered_at_most_once_per_thread_and_datagram() {
     let route = experiment::path(&mut nodes, &[0, 1], 0).unwrap();
     let packet = experiment::ipv4(PAYLOAD);
     // Nothing from setup is in flight before the first retry timer fires.
-    drain_socket(&nodes[1].sockets[0]);
+    drain_socket(&nodes[1].transports.sockets[0]);
     let frame = nodes[0].send_ip(route, &packet, 8, None, 0).unwrap();
     // Pull the real datagram out: the first copy below is what B authenticates.
-    let (n, _) = nodes[1].sockets[0].recv_from(&mut [0; 1200]).unwrap();
+    let (n, _) = nodes[1].transports.sockets[0]
+        .recv_from(&mut [0; 1200])
+        .unwrap();
     assert_eq!(n, frame.len(), "captured datagram must be this frame");
     let source = nodes[0].id();
     let target = nodes[1].id();
@@ -371,7 +374,7 @@ fn one_counter_is_delivered_at_most_once_per_thread_and_datagram() {
     // Ingress is the sender's tuple, not the destination we later transmit to.
     let source_address = nodes[0].addresses().unwrap()[0];
     assert!(
-        nodes[1].neighbors[&source].endpoints[&source_address] > 0,
+        nodes[1].transports.neighbors[&source].endpoints[&source_address] > 0,
         "the ingress tuple must be validated"
     );
     let shared = Arc::new(Mutex::new(nodes));
@@ -528,15 +531,15 @@ fn rebind_bad_macs_do_not_allocate_or_starve_a_valid_candidate() {
     }
     assert_eq!(relay.admission.entries(), entries);
     assert!(relay.label_rates.is_empty());
-    assert!(relay.rebind_tuples.is_empty());
+    assert!(relay.transports.rebind_tuples.is_empty());
     assert!(matches!(
         relay.datagram(address, &mut frame, WALL, 40, true),
         Err(Error::Invalid("UNKNOWN_ENDPOINT"))
     ));
-    assert_eq!(relay.rebind_tuples.len(), 1);
+    assert_eq!(relay.transports.rebind_tuples.len(), 1);
     relay.rebind_gc(5040);
-    assert!(relay.rebind_tuples.is_empty());
-    assert!(relay.rebind_probes.is_empty());
+    assert!(relay.transports.rebind_tuples.is_empty());
+    assert!(relay.transports.rebind_probes.is_empty());
 }
 
 #[test]
@@ -818,7 +821,7 @@ fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
         ];
         let source_index = family_index(&lab.nodes[0], ipv6);
         let relay_index = family_index(&lab.nodes[1], ipv6);
-        let leftovers = drain_socket(&lab.nodes[0].sockets[source_index]);
+        let leftovers = drain_socket(&lab.nodes[0].transports.sockets[source_index]);
         let bad_mac = drop_count(&lab.nodes[1], "BAD_HOP_MAC");
         let before = Snapshot::of(&lab);
         for (case, frame) in &frames {
@@ -832,7 +835,8 @@ fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
         let retries = after.retries - before.retries;
         let delivered = lab.nodes[2].stats.delivered - before.delivered;
         let mac_drops = drop_count(&lab.nodes[1], "BAD_HOP_MAC") - bad_mac;
-        let replies = drain_socket(&lab.nodes[0].sockets[source_index]).saturating_sub(leftovers);
+        let replies =
+            drain_socket(&lab.nodes[0].transports.sockets[source_index]).saturating_sub(leftovers);
         assert_eq!(forwarded, 0, "forged DATA was forwarded family={ipv6}");
         assert_eq!(
             relayed_data, 0,

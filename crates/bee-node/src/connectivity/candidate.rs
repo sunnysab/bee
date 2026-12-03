@@ -35,7 +35,7 @@ impl Node {
         self.check_native()?;
         // A discovered address always enters through an authenticated handshake, so a Node that
         // skips HopAuth has no durable identity to bind the result to and stays out entirely.
-        if !self.require_hop_auth {
+        if !self.transports.require_hop_auth {
             return Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"));
         }
         // Only a declared dynamic-peer role may admit an address no operator pinned in advance.
@@ -64,6 +64,7 @@ impl Node {
         // result must not re-key the Hop, drop the Session or reset its Counter.
         if self.neighbor_epoch(peer).is_some()
             && self
+                .transports
                 .neighbors
                 .get(&peer)
                 .is_some_and(|neighbor| neighbor.validated.values().any(|until| *until > now))
@@ -73,8 +74,7 @@ impl Node {
         if !is_unicast_target(address)
             || !self.discovered_peer_address_permitted(peer, address)
             // Our own socket is not a remote transport for anybody.
-            || self
-                .sockets
+            || self.transports.sockets
                 .iter()
                 .any(|socket| socket.local_addr().is_ok_and(|local| local == address))
         {
@@ -94,7 +94,7 @@ impl Node {
         );
         if result.is_err() {
             // A refused attempt leaves neither its untrusted tuple nor its placeholder behind.
-            if !known && let Some(neighbor) = self.neighbors.get_mut(&peer) {
+            if !known && let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
                 neighbor.endpoints.remove(&address);
             }
             // Only this attempt's own placeholder is rolled back: another in-flight handshake
@@ -106,7 +106,7 @@ impl Node {
                     .values()
                     .any(|handshake| handshake.mode == Mode::NeighborAuth && handshake.peer == peer)
             {
-                self.neighbors.remove(&peer);
+                self.transports.neighbors.remove(&peer);
             }
         }
         result

@@ -52,7 +52,7 @@ impl<const N: usize> Sites<N> {
         // No node may announce a loopback shortcut around the owned translators.
         let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
         socket.set_nonblocking(true).unwrap();
-        lab.nodes[0].sockets[0] = Io::new(socket);
+        lab.nodes[0].transports.sockets[0] = Io::new(socket);
         let gateways = std::array::from_fn(|_| {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             socket.set_nonblocking(true).unwrap();
@@ -64,8 +64,8 @@ impl<const N: usize> Sites<N> {
             let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
             socket.set_nonblocking(true).unwrap();
             let internal = SocketAddr::from(([127, 0, 0, 1], socket.local_addr().unwrap().port()));
-            node.sockets[0] = Io::new(socket);
-            node.neighbors.remove(&home);
+            node.transports.sockets[0] = Io::new(socket);
+            node.transports.neighbors.remove(&home);
             node.path_runtime.routes.remove(&home);
             node.enrollment
                 .as_mut()
@@ -105,7 +105,10 @@ impl<const N: usize> Sites<N> {
         socket.set_nonblocking(true).unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()));
         self.direct_internal[site] = address;
-        self.lab.nodes[site + 1].sockets.push(Io::new(socket));
+        self.lab.nodes[site + 1]
+            .transports
+            .sockets
+            .push(Io::new(socket));
         address
     }
 
@@ -434,7 +437,7 @@ fn active_punch_reaches_ready_on_the_second_same_family_binding() {
     let primary = sites.internal[0];
     let ipv6 = UdpSocket::bind("[::]:0").unwrap();
     ipv6.set_nonblocking(true).unwrap();
-    sites.lab.nodes[1].sockets.push(Io::new(ipv6));
+    sites.lab.nodes[1].transports.sockets.push(Io::new(ipv6));
     let alternate = sites.bind_direct_socket(0);
     let remote = sites.gateways[1].local_addr().unwrap();
     let [a, b] = [sites.lab.nodes[1].id(), sites.lab.nodes[2].id()];
@@ -604,7 +607,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         if fault == 5 {
             *bytes.last_mut().unwrap() ^= 1;
             let node = &mut sites.lab.nodes[victim];
-            let before = node.neighbors[&peer].signatures.tokens;
+            let before = node.transports.neighbors[&peer].signatures.tokens;
             let checks = node.stats.signature_checks;
             assert!(
                 node.punch_datagram(
@@ -621,7 +624,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
                 .is_err()
             );
             assert_eq!(node.stats.signature_checks, checks + 1);
-            assert_eq!(node.neighbors[&peer].signatures.tokens, before);
+            assert_eq!(node.transports.neighbors[&peer].signatures.tokens, before);
         }
         // An unknown source tuple is not admitted even with the right transaction and signer.
         let socket = if fault == 7 {
@@ -666,7 +669,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
     let node = &mut sites.lab.nodes[victim];
     let extra = UdpSocket::bind("0.0.0.0:0").unwrap();
     extra.set_nonblocking(true).unwrap();
-    node.sockets.push(Io::new(extra));
+    node.transports.sockets.push(Io::new(extra));
     let checked = node.stats.signature_checks;
     assert!(matches!(
         node.punch_datagram(
@@ -765,24 +768,24 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
         .autonomy
         .punch
         .generation();
-    let detached = node.sockets.pop().unwrap();
+    let detached = node.transports.sockets.pop().unwrap();
     assert!(
         node.punch_status(7500)
             .iter()
             .all(|s| s.candidates.is_empty())
     );
-    node.sockets.push(detached);
-    let local = node.sockets[0].local_addr().unwrap();
-    let old_generation = node.sockets[0].generation();
+    node.transports.sockets.push(detached);
+    let local = node.transports.sockets[0].local_addr().unwrap();
+    let old_generation = node.transports.sockets[0].generation();
     let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
     drop(std::mem::replace(
-        &mut node.sockets[0],
+        &mut node.transports.sockets[0],
         Io::new(placeholder),
     ));
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.sockets[0] = Io::new(socket);
-    assert_ne!(node.sockets[0].generation(), old_generation);
+    node.transports.sockets[0] = Io::new(socket);
+    assert_ne!(node.transports.sockets[0].generation(), old_generation);
     node.sync_punches(7500);
     assert!(node.punch_status(7500).is_empty());
     assert!(
@@ -838,7 +841,7 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
     // Keep the public bootstrap translators; replace the private home backend.
     let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     socket.set_nonblocking(true).unwrap();
-    home.sockets[0] = Io::new(socket);
+    home.transports.sockets[0] = Io::new(socket);
     let home_id = home.id();
     assert!(home.punch_status(7500).is_empty());
     sites.lab.nodes.insert(0, home);

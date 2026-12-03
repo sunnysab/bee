@@ -46,7 +46,11 @@ fn declare(nodes: &mut [Node], a: usize, b: usize, v6: bool, mtu: usize) -> Resu
 /// Only the tuple table changes and it happens before any Path exists.
 fn prefer_family(nodes: &mut [Node], a: usize, b: usize, v6: bool) {
     let peer = nodes[b].id();
-    let neighbor = nodes[a].neighbors.get_mut(&peer).expect("configured");
+    let neighbor = nodes[a]
+        .transports
+        .neighbors
+        .get_mut(&peer)
+        .expect("configured");
     for (address, until) in neighbor.endpoints.iter_mut() {
         if address.is_ipv6() != v6 {
             *until = 0;
@@ -324,12 +328,12 @@ fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     let source = nodes[0].id();
     let epoch = nodes[1].session_epoch(source).unwrap();
-    let old = nodes[0].sockets[0].try_clone().unwrap();
+    let old = nodes[0].transports.sockets[0].try_clone().unwrap();
     let replacement = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     replacement.set_nonblocking(true).unwrap();
     let address = replacement.local_addr().unwrap();
     assert_ne!(address, old.local_addr().unwrap());
-    nodes[0].sockets[0] = replacement.into();
+    nodes[0].transports.sockets[0] = replacement.into();
     // A conservative authenticated trigger can pay for the reachability challenge.
     nodes[0]
         .send_ip(ab, &ip(900, false), 8, None, 1000)

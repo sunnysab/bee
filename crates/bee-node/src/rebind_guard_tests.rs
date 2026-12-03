@@ -8,7 +8,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
     let route = experiment::path(&mut nodes, &[0, 1], 0).unwrap();
     let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
     replacement.set_nonblocking(true).unwrap();
-    let _old = std::mem::replace(&mut nodes[0].sockets[0], replacement.into());
+    let _old = std::mem::replace(&mut nodes[0].transports.sockets[0], replacement.into());
     let address = nodes[0].addresses().unwrap()[0];
     nodes[0]
         .send_ip(route, &experiment::ipv4(&[1; 880]), 8, None, 1000)
@@ -18,7 +18,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
     let target = nodes[1].id();
     assert_eq!(nodes[1].stats.rebind_commits, 0);
     assert!(
-        !nodes[1].neighbors[&source]
+        !nodes[1].transports.neighbors[&source]
             .validated
             .contains_key(&(0, address))
     );
@@ -56,7 +56,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
         )
         .unwrap();
     let before = nodes[1].stats.noise_started;
-    nodes[0].sockets[0]
+    nodes[0].transports.sockets[0]
         .send_to(&bytes, nodes[1].addresses().unwrap()[0])
         .unwrap();
     nodes[1].poll(WALL + 1, 1000).unwrap();
@@ -69,7 +69,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
         Some(&1)
     );
     assert!(
-        !nodes[1].neighbors[&source]
+        !nodes[1].transports.neighbors[&source]
             .validated
             .contains_key(&(0, address))
     );
@@ -99,6 +99,6 @@ fn uninstalled_labels_cannot_allocate_active_label_rate_state() {
     }
     nodes[1].poll(WALL + 1, 1000).unwrap();
     assert_eq!(nodes[1].label_rates.len(), baseline);
-    assert_eq!(nodes[1].rebindings.candidate_count(), 0);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 0);
     assert_eq!(nodes[1].stats.rebind_probes, 0);
 }

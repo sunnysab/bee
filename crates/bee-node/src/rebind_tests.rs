@@ -53,7 +53,7 @@ fn lost_probe_then_recover() {
     let replacement = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
-    nodes[0].sockets[0] = replacement.into();
+    nodes[0].transports.sockets[0] = replacement.into();
     let relay_address = nodes[1].addresses().unwrap()[0];
     let (family, port, ip) = crate::address_fields(new_address);
 
@@ -61,8 +61,8 @@ fn lost_probe_then_recover() {
     let big = experiment::ipv4(&[0x44; 880]);
     nodes[0].send_ip(forward, &big, 8, None, AT).unwrap();
     nodes[1].poll(WALL + AT / 1000, AT).unwrap();
-    assert_eq!(nodes[1].rebindings.candidate_count(), 1);
-    let lost = capture_probe(&nodes[0].sockets[0], &nodes[1], AT);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 1);
+    let lost = capture_probe(&nodes[0].transports.sockets[0], &nodes[1], AT);
     let (lost_id, lost_path, lost_token, lost_candidate) = match &lost {
         Payload::Probe {
             id,
@@ -87,7 +87,7 @@ fn lost_probe_then_recover() {
         .unwrap();
     nodes[1].poll(WALL + later / 1000, later).unwrap();
     assert_eq!(
-        nodes[1].rebindings.candidate_count(),
+        nodes[1].transports.rebindings.candidate_count(),
         1,
         "exactly one fresh candidate, not a reused expired one"
     );
@@ -100,7 +100,7 @@ fn lost_probe_then_recover() {
     // Skip the retransmissions of the reaped challenge and read the fresh one.
     let mut buffer = [0u8; 1200];
     let mut fresh = None;
-    while let Ok((n, _)) = nodes[0].sockets[0].recv_from(&mut buffer) {
+    while let Ok((n, _)) = nodes[0].transports.sockets[0].recv_from(&mut buffer) {
         let Ok(envelope) = Envelope::decode(&buffer[..n], &nodes[1].trust, WALL + later / 1000)
         else {
             continue;
@@ -253,13 +253,13 @@ fn rb01_source_port_migration() {
 
     // The test owns A's socket, so it can bind a second loopback port and move the *same* node
     // onto it: an external source-tuple change, not a second identity and not a new key.
-    let old_socket = nodes[0].sockets[0].try_clone().unwrap();
+    let old_socket = nodes[0].transports.sockets[0].try_clone().unwrap();
     drain(&old_socket);
     let replacement = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
     assert_ne!(new_address, old_address);
-    nodes[0].sockets[0] = replacement.into();
+    nodes[0].transports.sockets[0] = replacement.into();
     assert_eq!(nodes[0].addresses().unwrap()[0], new_address);
 
     // A larger IP payload pays for the ~265B signed Probe: one frame carries >= 3x that credit.
@@ -271,7 +271,7 @@ fn rb01_source_port_migration() {
     // First observation: only R sees the new tuple. A bounded candidate and one charged Probe exist, but
     // nothing is committed and the triggering DATA was neither forwarded, delivered nor answered.
     nodes[1].poll(WALL + AT / 1000, AT).unwrap();
-    assert_eq!(nodes[1].rebindings.candidate_count(), 1);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 1);
     assert_eq!(nodes[1].stats.rebind_candidates, 1);
     assert_eq!(nodes[1].stats.rebind_commits, 0);
     assert_eq!(
@@ -312,6 +312,7 @@ fn rb01_source_port_migration() {
     assert_eq!(nodes[1].stats.rebind_rejected, 0);
     assert!(
         nodes[1]
+            .transports
             .rebindings
             .current(nodes[1].trust.network, source, 0)
             .is_some_and(|current| current.active),
@@ -405,7 +406,7 @@ fn send_ack(
             WALL + now / 1000,
         )
         .expect("signed probe ack");
-    node.sockets[0]
+    node.transports.sockets[0]
         .send_to(&bytes, destination)
         .expect("ack over real udp");
     bytes
@@ -431,20 +432,20 @@ fn rb02_invalid_and_replayed_response() {
     experiment::pump(&mut nodes, 0).unwrap();
 
     // Controlled source-port change of a socket this test owns: not an operator NAT mapping.
-    let retired_socket = nodes[0].sockets[0].try_clone().unwrap();
+    let retired_socket = nodes[0].transports.sockets[0].try_clone().unwrap();
     drain(&retired_socket);
     let replacement = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
     assert_ne!(new_address, old_address);
-    nodes[0].sockets[0] = replacement.into();
+    nodes[0].transports.sockets[0] = replacement.into();
 
     // A large authenticated frame pays for the ~265B signed probe and creates the candidate.
     let big = experiment::ipv4(&[0x33; 880]);
     let trigger = nodes[0].send_ip(forward, &big, 8, None, now).unwrap();
     let trigger_counter = DataHeader::decode(&trigger).unwrap().counter;
     nodes[1].poll(WALL + now / 1000, now).unwrap();
-    assert_eq!(nodes[1].rebindings.candidate_count(), 1);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 1);
     assert_eq!(nodes[1].stats.rebind_commits, 0);
     assert_eq!(
         nodes[1].endpoint(source, now, None).unwrap(),
@@ -453,7 +454,7 @@ fn rb02_invalid_and_replayed_response() {
     );
 
     // Capture the Relay's signed challenge instead of answering it, then corrupt only the token.
-    let challenge = capture_probe(&nodes[0].sockets[0], &nodes[1], now);
+    let challenge = capture_probe(&nodes[0].transports.sockets[0], &nodes[1], now);
     let (id, path, token, candidate) = match &challenge {
         Payload::Probe {
             id,
@@ -514,7 +515,7 @@ fn rb02_invalid_and_replayed_response() {
     );
 
     // The identical bytes are a replay: MessageID de-duplication may no-op, never re-commit.
-    nodes[0].sockets[0]
+    nodes[0].transports.sockets[0]
         .send_to(&good_bytes, relay_address)
         .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
@@ -608,7 +609,7 @@ fn a_keyless_candidate_cannot_answer_with_another_member_or_a_forged_signature()
         .send_ip(forward, &experiment::ipv4(&[0x66; 880]), 8, None, AT)
         .unwrap();
     // Model a dropped original datagram before its receiver committed the Counter.
-    drain(&nodes[1].sockets[0]);
+    drain(&nodes[1].transports.sockets[0]);
     let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
     observer.set_nonblocking(true).unwrap();
     for extra in [1, 16] {
@@ -616,12 +617,12 @@ fn a_keyless_candidate_cannot_answer_with_another_member_or_a_forged_signature()
         padded.extend(vec![0x77; extra]);
         observer.send_to(&padded, target).unwrap();
         nodes[1].poll(WALL + AT / 1000, AT).unwrap();
-        assert_eq!(nodes[1].rebindings.candidate_count(), 0);
+        assert_eq!(nodes[1].transports.rebindings.candidate_count(), 0);
         assert_eq!(nodes[1].stats.rebind_credited_bytes, 0);
     }
     observer.send_to(&wire, target).unwrap();
     nodes[1].poll(WALL + AT / 1000, AT).unwrap();
-    assert_eq!(nodes[1].rebindings.candidate_count(), 1);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 1);
     assert_eq!(nodes[1].stats.rebind_credited_bytes, wire.len() as u64);
     let challenge = capture_probe(&observer, &nodes[1], AT);
     let Payload::Probe {

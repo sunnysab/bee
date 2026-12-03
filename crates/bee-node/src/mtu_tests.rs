@@ -88,7 +88,7 @@ fn emsgsize_case(restrict: impl FnOnce(&UdpSocket)) {
         .unwrap();
     pump(&mut nodes, 0).unwrap();
     assert!(nodes[0].is_active(path, 0));
-    restrict(&nodes[0].sockets[1]);
+    restrict(&nodes[0].transports.sockets[1]);
     let packet = large_packet();
     let before = (
         nodes[0].stats.sent_data,
@@ -134,7 +134,7 @@ fn pending_udp_error_cannot_abort_control_or_change_its_peers_budget() {
     // node. Linux sends Port Unreachable to this Mesh socket without a closed-port race.
     let decoy = UdpSocket::bind("127.0.0.1:0").unwrap();
     decoy.connect(endpoint.address).unwrap();
-    let socket = &node.sockets[endpoint.socket];
+    let socket = &node.transports.sockets[endpoint.socket];
     socket
         .send_to(b"unrelated", decoy.local_addr().unwrap())
         .unwrap();
@@ -149,7 +149,7 @@ fn pending_udp_error_cannot_abort_control_or_change_its_peers_budget() {
 
     let path = node.install(vec![node.id(), peer], 60, WALL, 0).unwrap();
     assert!(
-        native::mesh_udp_error(&node.sockets[endpoint.socket])
+        native::mesh_udp_error(&node.transports.sockets[endpoint.socket])
             .unwrap()
             .is_none()
     );
@@ -205,6 +205,7 @@ fn ptb_only_accepts_recent_sent_ciphertext_on_the_exact_udp_tuple() {
     // Maintenance can remove the seat before the same tuple is authenticated again. A
     // quotation from the former seat still within the short quote TTL must not return.
     source
+        .transports
         .neighbors
         .get_mut(&peer)
         .unwrap()
@@ -266,8 +267,8 @@ fn mtu_evidence_does_not_cross_socket_generation_hop_epoch_or_rebind() {
         Err(Error::Invalid("MTU_TOO_SMALL"))
     ));
 
-    let replacement = nodes[0].sockets[0].try_clone().unwrap();
-    nodes[0].sockets[0] = replacement.into();
+    let replacement = nodes[0].transports.sockets[0].try_clone().unwrap();
+    nodes[0].transports.sockets[0] = replacement.into();
     assert_eq!(
         nodes[0].ready_data_endpoint(peer, 1, None).unwrap(),
         original
@@ -290,7 +291,7 @@ fn mtu_evidence_does_not_cross_socket_generation_hop_epoch_or_rebind() {
     let new_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     new_socket.set_nonblocking(true).unwrap();
     let remote = new_socket.local_addr().unwrap();
-    nodes[1].sockets[0] = new_socket.into();
+    nodes[1].transports.sockets[0] = new_socket.into();
     nodes[1]
         .send_packet(path, &large_packet(), 8, None, 3)
         .unwrap();
@@ -300,7 +301,7 @@ fn mtu_evidence_does_not_cross_socket_generation_hop_epoch_or_rebind() {
         remote
     );
     assert_eq!(nodes[0].observed_udp_limit(peer, original, 3), None);
-    assert_eq!(nodes[0].pmtu_egress.len(), 0);
+    assert_eq!(nodes[0].transports.pmtu_egress.len(), 0);
 }
 
 #[test]
@@ -330,7 +331,7 @@ fn relayed_pmtu_changes_are_local_and_directional() {
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
 
     // The Relay's actual forwarded frame is the only evidence for its outgoing leg.
-    let sent = nodes[1].pmtu_sent.back().unwrap();
+    let sent = nodes[1].transports.pmtu_sent.back().unwrap();
     let remote = sent.key.endpoint.address;
     let quote = sent.quote;
     nodes[1].apply_udp_error(

@@ -137,13 +137,13 @@ fn rb03_old_source_replay() {
 
         // The test owns A's socket: keep the old handle for the replay and move A onto a fresh
         // loopback port, which is a controlled source-tuple change of one node.
-        let old_socket = nodes[0].sockets[0].try_clone()?;
+        let old_socket = nodes[0].transports.sockets[0].try_clone()?;
         drain(&old_socket);
         let replacement = UdpSocket::bind(("127.0.0.1", 0))?;
         replacement.set_nonblocking(true)?;
         let new_address = replacement.local_addr()?;
         ensure(new_address != old_address, "NEW_TUPLE_REUSED_THE_OLD_PORT")?;
-        nodes[0].sockets[0] = replacement.into();
+        nodes[0].transports.sockets[0] = replacement.into();
 
         // Real PathChallenge/ProbeAck migration of that node, driven exactly as RB01 does.
         let trigger = nodes[0].send_ip(forward, &experiment::ipv4(&[0x5a; 880]), 8, None, AT)?;
@@ -240,13 +240,14 @@ fn rb03_old_source_replay() {
             "OLD_TUPLE_BECAME_THE_ENDPOINT",
         )?;
         ensure(
-            !nodes[1].neighbors[&source]
+            !nodes[1].transports.neighbors[&source]
                 .validated
                 .contains_key(&(0, old_address)),
             "OLD_TUPLE_REVALIDATED",
         )?;
         ensure(
             nodes[1]
+                .transports
                 .rebindings
                 .current(nodes[1].trust.network, source, 0)
                 .is_some_and(|current| current.active),
@@ -322,13 +323,13 @@ fn rb05_timeout_preserves_old_path() {
             "BASELINE_NOT_DELIVERED",
         )?;
 
-        let old_socket = nodes[0].sockets[0].try_clone()?;
+        let old_socket = nodes[0].transports.sockets[0].try_clone()?;
         drain(&old_socket);
         let replacement = UdpSocket::bind(("127.0.0.1", 0))?;
         replacement.set_nonblocking(true)?;
         let new_address = replacement.local_addr()?;
         ensure(new_address != old_address, "NEW_TUPLE_REUSED_THE_OLD_PORT")?;
-        nodes[0].sockets[0] = replacement.into();
+        nodes[0].transports.sockets[0] = replacement.into();
 
         // A bounded candidate from the new tuple; A's copy of the signed challenge is withheld
         // off its new socket instead of being answered, so no ACK can ever commit.
@@ -347,7 +348,10 @@ fn rb05_timeout_preserves_old_path() {
             nodes[1].endpoint(source, AT, None)? == old_address,
             "OLD_TUPLE_LOST_BEFORE_COMMIT",
         )?;
-        ensure(drain(&nodes[0].sockets[0]) >= 1, "CHALLENGE_NOT_WITHHELD")?;
+        ensure(
+            drain(&nodes[0].transports.sockets[0]) >= 1,
+            "CHALLENGE_NOT_WITHHELD",
+        )?;
 
         // Before any commit the old tuple is still the validated transport. The runtime already
         // emits from the new socket, so its bytes are taken off R's queue and re-sent once from
@@ -355,7 +359,7 @@ fn rb05_timeout_preserves_old_path() {
         let first = experiment::ipv4(b"mesh RB05 old tuple keeps forwarding");
         let wire = nodes[0].send_ip(forward, &first, 8, None, AT)?;
         let counter = DataHeader::decode(&wire)?.counter;
-        steal(&nodes[1].sockets[0], &wire)?;
+        steal(&nodes[1].transports.sockets[0], &wire)?;
         old_socket.send_to(&wire, relay_address)?;
         experiment::pump(&mut nodes, AT)?;
         ensure(
@@ -386,13 +390,13 @@ fn rb05_timeout_preserves_old_path() {
         // The churned tuple leaves no zero-deadline entry behind, and the original tuple keeps a
         // live deadline, so the old endpoint is still a usable receive tuple.
         ensure(
-            !nodes[1].neighbors[&source]
+            !nodes[1].transports.neighbors[&source]
                 .endpoints
                 .contains_key(&new_address),
             "CHURNED_ENDPOINT_RETAINED",
         )?;
         ensure(
-            nodes[1].neighbors[&source].endpoints[&old_address] > AFTER,
+            nodes[1].transports.neighbors[&source].endpoints[&old_address] > AFTER,
             "OLD_ENDPOINT_DEADLINE_ALREADY_PASSED",
         )?;
 
@@ -403,7 +407,7 @@ fn rb05_timeout_preserves_old_path() {
             DataHeader::decode(&wire)?.counter == counter + 1,
             "COUNTER_RESET",
         )?;
-        steal(&nodes[1].sockets[0], &wire)?;
+        steal(&nodes[1].transports.sockets[0], &wire)?;
         old_socket.send_to(&wire, relay_address)?;
         nodes[1].poll(WALL + AFTER / 1000, AFTER)?;
         nodes[2].poll(WALL + AFTER / 1000, AFTER)?;

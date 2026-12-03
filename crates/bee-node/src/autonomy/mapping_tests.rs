@@ -136,7 +136,7 @@ fn mapping_is_a_deduplicated_fourth_hint_not_a_local_target_or_path() {
             .resources(),
         (0, 0)
     );
-    assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
+    assert!(node.transports.neighbors.is_empty() && node.path_runtime.routes.is_empty());
     assert_eq!(
         (
             node.resources().paths,
@@ -276,7 +276,7 @@ fn disabled_generations_and_changed_bindings_cannot_return_from_an_old_watch() {
     assert!(!node.current_local_record(&Key::Node(node.id()), &old.encode().unwrap(), 3));
     let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
     replacement.set_nonblocking(true).unwrap();
-    node.sockets[0] = replacement.into();
+    node.transports.sockets[0] = replacement.into();
     assert!(
         node.local_mapping_fingerprint(4).is_none(),
         "the current socket must still own the exact tuple"
@@ -456,7 +456,7 @@ fn failed_replacement_blocks_residual_queue_and_topology_anti_entropy_with_bound
 
     // Inspect actual outgoing Autonomy datagrams; no old local mapping may escape the send gate.
     let mut buffer = [0; 1200];
-    while let Ok((length, _)) = lab.nodes[1].sockets[0].recv_from(&mut buffer) {
+    while let Ok((length, _)) = lab.nodes[1].transports.sockets[0].recv_from(&mut buffer) {
         if let Ok(frame) = SignedFrame::decode(&buffer[..length], 1200)
             && let Ok(Payload::Autonomy { record }) =
                 Payload::decode(frame.header.message_type, frame.payload)
@@ -605,7 +605,7 @@ fn tcp_only_withdrawal_keeps_noise_authenticated_tcp_and_session_counter() {
     assert!(nodes[0].port_mapping_observation().is_none());
     runtime.block_on(nodes[0].disable_port_mapping()).unwrap();
     assert_eq!(nodes[0].session_epoch(ids[1]), epoch);
-    assert_eq!(nodes[0].tcp.len(), 1);
+    assert_eq!(nodes[0].transports.tcp.len(), 1);
     let second = nodes[0].send_ip(path, &packet, 8, None, 1).unwrap();
     assert_eq!(
         DataHeader::decode(&second).unwrap().counter,
@@ -628,6 +628,7 @@ fn drain_tcp_records(
     for _ in 0..100 {
         let publication = lab.nodes[at].current_local_publication(now);
         let frames = lab.nodes[at]
+            .transports
             .tcp
             .get_mut(&(0, address))
             .unwrap()
@@ -739,13 +740,17 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
             3500,
         )
         .unwrap();
-    let queued = lab.nodes[0].tcp[&(0, addresses[1])].carrier.queued_frames();
+    let queued = lab.nodes[0].transports.tcp[&(0, addresses[1])]
+        .carrier
+        .queued_frames();
     assert!(
         queued >= 2,
         "own signed mapping and unrelated signed control both queued"
     );
     let closing = lab.nodes[0].disable_port_mapping();
-    let retained = lab.nodes[0].tcp[&(0, addresses[1])].carrier.queued_frames();
+    let retained = lab.nodes[0].transports.tcp[&(0, addresses[1])]
+        .carrier
+        .queued_frames();
     assert!(
         retained > 0 && retained < queued,
         "withdraw only unstarted own publications"
@@ -802,7 +807,7 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
     assert_eq!(lab.nodes[0].session_epoch(ids[1]), epoch);
     assert_eq!(lab.nodes[0].neighbor_epoch(ids[1]), hop);
     assert!(lab.nodes[0].is_active(path, 13_510));
-    assert_eq!(lab.nodes[0].tcp.len(), 1);
+    assert_eq!(lab.nodes[0].transports.tcp.len(), 1);
     let second = lab.nodes[0]
         .send_ip(path, &packet, 8, None, 13_510)
         .unwrap();

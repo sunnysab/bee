@@ -1258,7 +1258,7 @@ impl Node {
                     let Ok(endpoint) = self.udp_endpoint(plan.hops[1], address) else {
                         continue;
                     };
-                    if !self.neighbors[&plan.hops[1]]
+                    if !self.transports.neighbors[&plan.hops[1]]
                         .validated
                         .get(&(endpoint.socket, address))
                         .is_some_and(|until| *until > now)
@@ -1443,7 +1443,7 @@ impl Node {
     }
 
     fn needs_mtu_replacement(&self, path: PathId, now: u64) -> bool {
-        if self.pmtu_egress.is_empty() {
+        if self.transports.pmtu_egress.is_empty() {
             return false;
         }
         let Ok(route) = self.path_runtime.paths.route(path, now / 1000) else {

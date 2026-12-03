@@ -87,11 +87,13 @@ mod mtu_tests;
 mod native;
 #[cfg(test)]
 mod neighbor_tests;
+mod neighbor_transports;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
 pub mod network_config;
 #[cfg(test)]
 mod packet_acl_tests;
+use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;
 #[cfg(target_os = "linux")]
 pub mod permit;
@@ -514,9 +516,7 @@ pub struct Node {
     limits: Limits,
     admission: Admission,
     label_rates: BTreeMap<u16, Bucket>,
-    sockets: Vec<runtime::Io<UdpSocket>>,
-    tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
-    tcp_only: bool,
+    transports: NeighborTransports,
     /// The declared host permit, when the deployment adopted one.
     ///
     /// Native sockets are always opened through this handle, so the field is present on every
@@ -528,11 +528,6 @@ pub struct Node {
     native_depth: usize,
     #[cfg(target_os = "linux")]
     host_guard: Option<service::host::guard::Guard>,
-    require_hop_auth: bool,
-    trusted_sockets: BTreeSet<usize>,
-    neighbors: BTreeMap<NodeId, Neighbor>,
-    pmtu_egress: BTreeMap<(NodeId, Endpoint), PmtuLimit>,
-    pmtu_sent: VecDeque<PmtuSent>,
     signer: ControlSender,
     replay: ControlReplay,
     pending: BTreeMap<PathId, Pending>,
@@ -542,14 +537,6 @@ pub struct Node {
     #[cfg(target_os = "linux")]
     bench: bench::State,
     challenges: BTreeMap<PathId, Challenge>,
-    rebindings: Rebindings,
-    rebind_probes: BTreeMap<TransportPathId, RebindProbe>,
-    /// Candidate tuple index only; it carries no key, payload or peer mapping beyond the id.
-    rebind_tuples: BTreeMap<(u32, SocketAddr), TransportPathId>,
-    /// The published remote address of each committed local socket, so a replaced tuple stops
-    /// being a send target without deleting the configured fallback.
-    rebind_selected: BTreeMap<(NodeId, u32), SocketAddr>,
-    next_transport: TransportPathId,
     /// Bounded same-socket STUN transactions and observations; never a peer or path table.
     stun: stun::Collector,
     candidates: BTreeMap<(NodeId, u32), (SocketAddr, u64)>,
@@ -567,7 +554,7 @@ impl Node {
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
     #[cfg(any(test, feature = "lab"))]
     pub fn require_tcp(&mut self) {
-        self.tcp_only = true;
+        self.transports.tcp_only = true;
     }
 
     pub fn bind(identity: Identity, trust: Trust, addresses: &[SocketAddr]) -> Result<Self> {
@@ -748,23 +735,12 @@ impl Node {
             admission: Admission::new(&limits),
             limits,
             label_rates: BTreeMap::new(),
-            trusted_sockets: if require_hop_auth {
-                BTreeSet::new()
-            } else {
-                (0..sockets.len()).collect()
-            },
-            sockets,
-            tcp: BTreeMap::new(),
-            tcp_only: false,
+            transports: NeighborTransports::new(sockets, require_hop_auth, rebindings),
             native: permit.clone(),
             native_policy: policy,
             native_depth: 0,
             #[cfg(target_os = "linux")]
             host_guard: None,
-            require_hop_auth,
-            neighbors: BTreeMap::new(),
-            pmtu_egress: BTreeMap::new(),
-            pmtu_sent: VecDeque::new(),
             signer: ControlSender::default(),
             replay: ControlReplay::default(),
             pending: BTreeMap::new(),
@@ -774,11 +750,6 @@ impl Node {
             #[cfg(target_os = "linux")]
             bench: bench::State::default(),
             challenges: BTreeMap::new(),
-            rebindings,
-            rebind_probes: BTreeMap::new(),
-            rebind_tuples: BTreeMap::new(),
-            rebind_selected: BTreeMap::new(),
-            next_transport: 1,
             stun: stun::Collector::new(),
             candidates: BTreeMap::new(),
             inbox: VecDeque::new(),
@@ -810,8 +781,8 @@ impl Node {
             if let Some(permit) = &self.native {
                 permit.close();
             }
-            self.sockets.clear();
-            self.tcp.clear();
+            self.transports.sockets.clear();
+            self.transports.tcp.clear();
             return Err(error);
         }
         Ok(())
@@ -860,6 +831,7 @@ impl Node {
         self.check_native()?;
         if let Some(permit) = &self.native {
             let result = self
+                .transports
                 .sockets
                 .iter()
                 .try_for_each(|socket| native::check_udp_socket(permit, socket).map(|_| ()));
@@ -890,19 +862,21 @@ impl Node {
         self.session_engine.hop_keys.clear();
         self.session_engine.hop_preferred.clear();
         self.session_engine.preferred.clear();
-        for peer in self.neighbors.keys().copied() {
-            self.rebindings.invalidate_peer(self.trust.network, peer);
+        for peer in self.transports.neighbors.keys().copied() {
+            self.transports
+                .rebindings
+                .invalidate_peer(self.trust.network, peer);
         }
-        self.neighbors.clear();
-        self.pmtu_egress.clear();
-        self.pmtu_sent.clear();
+        self.transports.neighbors.clear();
+        self.transports.pmtu_egress.clear();
+        self.transports.pmtu_sent.clear();
         self.path_runtime.routes.clear();
         self.inbox.clear();
         self.challenges.clear();
-        self.rebind_probes.clear();
-        self.rebind_tuples.clear();
-        self.rebind_selected.clear();
-        self.rebindings.expire(0);
+        self.transports.rebind_probes.clear();
+        self.transports.rebind_tuples.clear();
+        self.transports.rebind_selected.clear();
+        self.transports.rebindings.expire(0);
         self.stun = stun::Collector::new();
         self.candidates.clear();
         self.path_runtime.source_paths.clear();
@@ -966,48 +940,14 @@ impl Node {
         )
     }
 
-    // Callers must first validate the identity and tuple; this only reserves a bounded placeholder.
     fn reserve_discovery_tuple(
         &mut self,
         peer: NodeId,
         address: SocketAddr,
     ) -> Result<(bool, bool)> {
-        if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
-            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"));
-        }
-        let created = !self.neighbors.contains_key(&peer);
-        if created {
-            if self.neighbors.len() >= self.limits.neighbors {
-                return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
-            }
-            self.neighbors.insert(
-                peer,
-                Neighbor {
-                    mtus: BTreeMap::new(),
-                    configured: BTreeSet::new(),
-                    validated: BTreeMap::new(),
-                    endpoints: BTreeMap::new(),
-                    dynamic: true,
-
-                    output: Bucket::new(PEER_CONTROL_OUTPUT_BYTES, PEER_CONTROL_OUTPUT_BYTES),
-                    signatures: Bucket::new(
-                        self.limits.neighbor.burst,
-                        self.limits.neighbor.per_second,
-                    ),
-                },
-            );
-        }
-        let neighbor = self.neighbors.get_mut(&peer).expect("reserved neighbor");
-        let known = neighbor.endpoints.contains_key(&address);
-        if !known && neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
-            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
-        }
-        if !known {
-            neighbor.endpoints.insert(address, 0);
-        }
-        Ok((created, known))
+        self.transports
+            .reserve_discovery_tuple(peer, address, &self.limits)
     }
-
     /// One outbound datagram, authorized and charged by the Node's transport policy.
     ///
     /// A permit-backed Node delegates to the native path, which re-checks its own declaration and
@@ -1024,7 +964,11 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_host_endpoint(address.ip())?;
         self.check_native_sockets()?;
-        let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
+        let socket = self
+            .transports
+            .sockets
+            .get(index)
+            .ok_or(Error::Invalid("NO_SOCKET"))?;
         let direct = self.native.is_none().then(|| {
             // Data spends bytes; control and other frames spend one datagram attempt (bytes plus
             // one control object), which is the same split the native path uses.
@@ -1066,7 +1010,11 @@ impl Node {
     /// here: the native path already spent its own bytes inside `native::recv_udp`.
     fn recv_udp_checked(&mut self, index: usize, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
         self.check_native_sockets()?;
-        let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
+        let socket = self
+            .transports
+            .sockets
+            .get(index)
+            .ok_or(Error::Invalid("NO_SOCKET"))?;
         let result = socket.try_core(tokio::io::Interest::READABLE, |socket| match &self.native {
             Some(permit) => native::recv_udp(permit, socket, buffer),
             None => socket.recv_from(buffer).map_err(Into::into),
@@ -1076,7 +1024,7 @@ impl Node {
         }
         let (n, remote) = result?;
         if self.native.is_none() {
-            let local = self.sockets[index].local_addr()?;
+            let local = self.transports.sockets[index].local_addr()?;
             let policy = self.transport_policy();
             let outcome = policy
                 .check_accept(bee_core::native::Protocol::Udp, local, remote)
@@ -1094,7 +1042,8 @@ impl Node {
         self.identity.id()
     }
     pub fn addresses(&self) -> Result<Vec<SocketAddr>> {
-        self.sockets
+        self.transports
+            .sockets
             .iter()
             .map(|s| s.local_addr().map_err(Into::into))
             .collect()
@@ -1108,19 +1057,20 @@ impl Node {
         self.check_native()?;
         self.trust.member(&id)?;
         if id == self.id()
-            || self.neighbors.len() >= self.limits.neighbors
+            || self.transports.neighbors.len() >= self.limits.neighbors
             || addresses.is_empty()
             || addresses.len() > MAX_NEIGHBOR_ENDPOINTS
         {
             return Err(Error::Invalid("BAD_NEIGHBOR"));
         }
         for address in &addresses {
-            if (!self.require_hop_auth && !address.ip().is_loopback())
+            if (!self.transports.require_hop_auth && !address.ip().is_loopback())
                 || !self.peer_address_permitted(id, *address)
                 || address.port() == 0
                 || address.ip().is_unspecified()
                 || address.ip().is_multicast()
                 || self
+                    .transports
                     .neighbors
                     .values()
                     .any(|p| p.endpoints.contains_key(address))
@@ -1128,22 +1078,7 @@ impl Node {
                 return Err(Error::Invalid("BAD_OR_DUPLICATE_ENDPOINT"));
             }
         }
-        self.neighbors.insert(
-            id,
-            Neighbor {
-                mtus: BTreeMap::new(),
-                configured: addresses.iter().copied().collect(),
-                endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
-                validated: BTreeMap::new(),
-                dynamic: false,
-
-                output: Bucket::new(PEER_CONTROL_OUTPUT_BYTES, PEER_CONTROL_OUTPUT_BYTES),
-                signatures: Bucket::new(
-                    self.limits.neighbor.burst,
-                    self.limits.neighbor.per_second,
-                ),
-            },
-        );
+        self.transports.insert_neighbor(id, addresses, &self.limits);
         self.path_runtime.routes.insert(id, id);
         Ok(())
     }
@@ -1159,7 +1094,7 @@ impl Node {
             permit.core().check_identity(next)?;
         }
         self.trust.member(&destination)?;
-        if !self.neighbors.contains_key(&next) {
+        if !self.transports.neighbors.contains_key(&next) {
             return Err(Error::Invalid("NO_NEIGHBOR"));
         }
         if !self.path_runtime.routes.contains_key(&destination)
@@ -1171,24 +1106,15 @@ impl Node {
         Ok(())
     }
     fn live(&self, now: u64) -> BTreeSet<NodeId> {
-        self.neighbors
-            .keys()
-            .copied()
-            .filter(|peer| self.ready_endpoint(*peer, now, None).is_ok())
-            .collect()
+        self.transports.live(now, |endpoint| {
+            self.path_runtime.endpoint_family_rank(endpoint)
+        })
     }
     fn links(&self, now: u64) -> BTreeMap<NodeId, IngressMode> {
-        self.live(now)
-            .into_iter()
-            .filter_map(|peer| {
-                if self.require_hop_auth {
-                    self.neighbor_epoch(peer)
-                        .map(|epoch| (peer, IngressMode::HopAuth { epoch }))
-                } else {
-                    Some((peer, IngressMode::TrustedLab))
-                }
+        self.transports
+            .links(now, &self.session_engine.hop_preferred, |endpoint| {
+                self.path_runtime.endpoint_family_rank(endpoint)
             })
-            .collect()
     }
     fn epochs(&self) -> BTreeSet<(NodeId, EpochId)> {
         self.session_engine.epochs()
@@ -1202,92 +1128,30 @@ impl Node {
         peer: NodeId,
         now: u64,
     ) -> impl Iterator<Item = (Endpoint, u64)> + '_ {
-        self.tcp
-            .iter()
-            .filter_map(move |(&(socket, address), edge)| {
-                (edge.peer == peer && edge.ready && edge.until > now).then_some((
-                    Endpoint {
-                        socket,
-                        address,
-                        tcp: true,
-                    },
-                    edge.until,
-                ))
-            })
-            .chain(
-                self.neighbors
-                    .get(&peer)
-                    .into_iter()
-                    .flat_map(move |neighbor| {
-                        neighbor
-                            .validated
-                            .iter()
-                            .filter_map(move |(&(socket, address), &until)| {
-                                (!self.tcp_only && until > now).then_some((
-                                    Endpoint {
-                                        socket,
-                                        address,
-                                        tcp: false,
-                                    },
-                                    until,
-                                ))
-                            })
-                    }),
-            )
+        self.transports.ready_transports(peer, now)
     }
-
     fn ready_endpoint(&self, peer: NodeId, now: u64, ipv6: Option<bool>) -> Result<Endpoint> {
-        self.select_ready_endpoint(peer, now, ipv6, |_| true)
-            .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))
+        self.transports.ready_endpoint(peer, now, ipv6, |endpoint| {
+            self.path_runtime.endpoint_family_rank(endpoint)
+        })
     }
-
-    fn select_ready_endpoint(
-        &self,
-        peer: NodeId,
-        now: u64,
-        ipv6: Option<bool>,
-        allowed: impl Fn(Endpoint) -> bool,
-    ) -> Option<Endpoint> {
-        self.ready_transports(peer, now)
-            .filter(|(endpoint, _)| {
-                ipv6.is_none_or(|v| endpoint.address.is_ipv6() == v) && allowed(*endpoint)
-            })
-            .min_by_key(|(endpoint, _)| {
-                let rebound = !endpoint.tcp
-                    && self.rebind_selected.get(&(peer, endpoint.socket as u32))
-                        == Some(&endpoint.address);
-                (
-                    self.path_runtime.endpoint_family_rank(*endpoint),
-                    !rebound,
-                    !endpoint.tcp,
-                    endpoint.address,
-                    endpoint.socket,
-                )
-            })
-            .map(|(endpoint, _)| endpoint)
-    }
-
     fn ready_data_endpoint(&self, peer: NodeId, now: u64, ipv6: Option<bool>) -> Result<Endpoint> {
-        let preferred = self.ready_endpoint(peer, now, ipv6)?;
-        let usable = |endpoint| {
-            self.observed_udp_limit(peer, endpoint, now)
-                .is_none_or(|limit| limit >= DATA_FRAME_MIN)
-        };
-        if usable(preferred) {
-            return Ok(preferred);
-        }
-        self.select_ready_endpoint(peer, now, ipv6, usable)
-            .ok_or(Error::Invalid("MTU_TOO_SMALL"))
+        self.transports.ready_data_endpoint(
+            peer,
+            now,
+            ipv6,
+            &self.session_engine.hop_preferred,
+            |endpoint| self.path_runtime.endpoint_family_rank(endpoint),
+        )
     }
-
     fn ready_control_endpoint(&self, peer: NodeId, now: u64) -> Result<Endpoint> {
-        match self.ready_data_endpoint(peer, now, None) {
-            // Keep small controls, including recovery and teardown, possible on the last tuple.
-            Err(Error::Invalid("MTU_TOO_SMALL")) => self.ready_endpoint(peer, now, None),
-            endpoint => endpoint,
-        }
+        self.transports.ready_control_endpoint(
+            peer,
+            now,
+            &self.session_engine.hop_preferred,
+            |endpoint| self.path_runtime.endpoint_family_rank(endpoint),
+        )
     }
-
     fn ready_forward_endpoint(
         &self,
         peer: NodeId,
@@ -1295,32 +1159,17 @@ impl Node {
         len: usize,
         ipv6: Option<bool>,
     ) -> Result<Endpoint> {
-        let preferred = self.ready_data_endpoint(peer, now, ipv6)?;
-        if self
-            .observed_udp_limit(peer, preferred, now)
-            .is_none_or(|limit| limit >= len)
-        {
-            return Ok(preferred);
-        }
-        self.select_ready_endpoint(peer, now, ipv6, |endpoint| {
-            endpoint != preferred
-                && self
-                    .outbound_budget(peer, endpoint, now)
-                    .is_ok_and(|limit| limit >= len)
-        })
-        .ok_or(Error::Invalid("PATH_MTU_EXCEEDED"))
+        self.transports.ready_forward_endpoint(
+            peer,
+            now,
+            len,
+            ipv6,
+            &self.session_engine.hop_preferred,
+            |endpoint| self.path_runtime.endpoint_family_rank(endpoint),
+        )
     }
-
     fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {
-        let key = (endpoint.socket, endpoint.address);
-        if endpoint.tcp {
-            self.tcp
-                .get(&key)
-                .filter(|edge| edge.peer == peer)
-                .map(|edge| edge.until)
-        } else {
-            self.neighbors.get(&peer)?.validated.get(&key).copied()
-        }
+        self.transports.validated_until(peer, endpoint)
     }
     fn route_next(&self, to: NodeId) -> Result<NodeId> {
         self.path_runtime
@@ -1330,101 +1179,18 @@ impl Node {
             .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))
     }
     fn udp_endpoint(&self, next: NodeId, address: SocketAddr) -> Result<Endpoint> {
-        let known = self.neighbors.get(&next).and_then(|n| {
-            n.validated
-                .iter()
-                .filter(|((_, remote), _)| *remote == address)
-                .max_by_key(|(_, until)| *until)
-                .map(|((socket, _), _)| *socket)
-        });
-        let socket = known
-            .or_else(|| {
-                self.sockets.iter().position(|s| {
-                    s.local_addr()
-                        .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
-                })
-            })
-            .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
-        Ok(Endpoint {
-            address,
-            socket,
-            tcp: false,
-        })
+        self.transports.udp_endpoint(next, address)
     }
+    #[cfg(test)]
     fn validate_transport(&mut self, peer: NodeId, endpoint: Endpoint, until: u64) -> Result<()> {
-        if endpoint.tcp {
-            let edge = self
-                .tcp
-                .get_mut(&(endpoint.socket, endpoint.address))
-                .filter(|edge| edge.peer == peer)
-                .ok_or(Error::Invalid("TCP_PEER_MISMATCH"))?;
-            edge.until = edge.until.max(until);
-            return Ok(());
-        }
-        let n = self
-            .neighbors
-            .get_mut(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        let deadline = n
-            .endpoints
-            .get_mut(&endpoint.address)
-            .ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
-        if n.validated.len() >= 4
-            && !n
-                .validated
-                .contains_key(&(endpoint.socket, endpoint.address))
-        {
-            return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
-        }
-        *deadline = (*deadline).max(until);
-        n.validated
-            .insert((endpoint.socket, endpoint.address), until);
-        Ok(())
+        self.transports.validate_transport(peer, endpoint, until)
     }
-
-    /// The single Neighbor an address belongs to, if any. Candidate addresses are admitted into
-    /// the same bounded table, so an already claimed tuple is never re-owned.
     fn tuple_owner(&self, address: SocketAddr) -> Option<NodeId> {
-        self.neighbors
-            .iter()
-            .find(|(_, neighbor)| neighbor.endpoints.contains_key(&address))
-            .map(|(id, _)| *id)
+        self.transports.tuple_owner(address)
     }
-
-    /// A Neighbor with neither a configured nor a validated tuple is only the placeholder of a
-    /// discovered attempt: no operator transport and no verified one exists to be rebound.
     fn discovery_placeholder(&self, peer: NodeId) -> bool {
-        self.neighbors
-            .get(&peer)
-            .is_some_and(|neighbor| neighbor.configured.is_empty() && neighbor.validated.is_empty())
+        self.transports.discovery_placeholder(peer)
     }
-
-    /// Pure capacity precheck for one probe destination, so a full table rejects before any
-    /// candidate or placeholder is created.
-    fn endpoint_capacity(&self, peer: NodeId, address: SocketAddr) -> bool {
-        self.neighbors.get(&peer).is_some_and(|neighbor| {
-            neighbor.endpoints.contains_key(&address)
-                || neighbor.endpoints.len() < REBIND_MAX_ENDPOINTS
-        })
-    }
-
-    /// Temporarily admits one probe destination. Bounded per peer and pruned by `rebind_gc`:
-    /// only configured addresses, live selections and pending candidates may stay.
-    fn rebind_endpoint(&mut self, peer: NodeId, address: SocketAddr) -> Result<()> {
-        let neighbor = self
-            .neighbors
-            .get_mut(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        if neighbor.endpoints.contains_key(&address) {
-            return Ok(());
-        }
-        if neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
-            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
-        }
-        neighbor.endpoints.insert(address, 0);
-        Ok(())
-    }
-
     /// Read-only HOP precheck for DATA from a tuple this Node has not validated. Only a genuine
     /// MAC of the Label's fixed key can create a bounded candidate; the triggering frame is still
     /// dropped here, never replayed, forwarded, rewritten or cached, and no failure is answered.
@@ -1437,6 +1203,7 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let local = self
+            .transports
             .sockets
             .get(socket_index)
             .ok_or(Error::Invalid("NO_SOCKET"))?
@@ -1467,7 +1234,7 @@ impl Node {
                 .core()
                 .check_discovery_peer(bee_core::native::Protocol::Udp, peer, address)?;
         }
-        if self.trust.member(&peer).is_err() || !self.neighbors.contains_key(&peer) {
+        if self.trust.member(&peer).is_err() || !self.transports.neighbors.contains_key(&peer) {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
         if let Some(epoch) = label_epoch
@@ -1509,93 +1276,38 @@ impl Node {
         // Expired descriptors must be reaped before the lookup, otherwise the first packet of a
         // batch would still be credited to a candidate whose challenge deadline has already passed.
         self.rebind_gc(now);
-        let existing =
-            self.rebindings
-                .by_tuple_at(self.trust.network, peer, socket, local, address, now);
-        // Capacity is a pure precheck: a full table must not grow a candidate or an endpoint
-        // placeholder, and a later insert cannot leave an orphan candidate behind.
-        if existing.is_none() && !self.endpoint_capacity(peer, address) {
-            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
-        }
-        let challenge = match existing {
-            // A known tuple keeps its id, token and deadline; repeating it only adds credit.
-            Some(pending) => pending.challenge,
-            None => {
-                let transport = self.next_transport;
-                self.next_transport = transport
-                    .checked_add(1)
-                    .ok_or(Error::Invalid("TRANSPORT_ID_EXHAUSTED"))?;
-                PathChallenge {
-                    id: random()?,
-                    candidate_id: u32::try_from(transport)
-                        .map_err(|_| Error::Invalid("TRANSPORT_ID_EXHAUSTED"))?,
-                    transport,
-                    // One generation per seat, not per candidate: rivals share the next value.
-                    generation: self
-                        .rebindings
-                        .current(self.trust.network, peer, socket)
-                        .map_or(1, |current| current.generation.saturating_add(1)),
-                    network: self.trust.network,
-                    peer,
-                    path: ingress.path,
-                    path_generation: ingress.generation,
-                    label: ingress.label,
-                    hop_epoch: ingress.hop_epoch,
-                    socket,
-                    local_addr: local,
-                    remote_addr: address,
-                    token: random()?,
-                    expires_at: now.saturating_add(REBIND_CHALLENGE_TTL_MS),
-                }
-            }
-        };
-        let observed = self.rebindings.observe(
-            Observation {
-                challenge,
-                local_interface: {
-                    #[cfg(target_os = "linux")]
-                    if let Some(permit) = &self.native {
-                        permit.core().interface_index(local.ip())?
-                    } else {
-                        socket
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        socket
-                    }
-                },
-                kind: if local.is_ipv6() {
-                    TransportKind::Udp6
-                } else {
-                    TransportKind::Udp4
-                },
-                observed_external_addr: None,
-                received_len: bytes.len() as u16,
+        #[cfg(target_os = "linux")]
+        let permit = &self.native;
+        let transport = self.transports.rebind_observe_candidate(
+            RebindObservation {
+                ingress,
+                peer,
+                socket,
+                local,
+                address,
+                received_len: bytes.len(),
+                now,
+                network: self.trust.network,
             },
-            now,
+            &mut self.stats,
+            || {
+                #[cfg(target_os = "linux")]
+                {
+                    if let Some(permit) = permit {
+                        permit.core().interface_index(local.ip())
+                    } else {
+                        Ok(socket)
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Ok(socket)
+                }
+            },
         )?;
-        self.stats.rebind_credited_bytes = self
-            .stats
-            .rebind_credited_bytes
-            .saturating_add(bytes.len() as u64);
-        // Same mutable transaction as the successful observation: a newly created candidate can no
-        // longer appear without its endpoint, and no placeholder is inserted before the candidate.
-        // Reaching this error is already excluded by the pure capacity precheck above.
-        if let Err(error) = self.rebind_endpoint(peer, address) {
-            if !observed.existing {
-                self.rebindings.invalidate_peer(self.trust.network, peer);
-                self.rebind_prune();
-            }
-            return Err(error);
-        }
-        self.rebind_tuples
-            .insert((socket, address), observed.transport);
-        if !observed.existing {
-            self.stats.rebind_candidates += 1;
-        }
         // Credit may still be short for a signed Probe; the candidate then waits for more
         // authenticated bytes instead of widening the 3x bound.
-        let _ = self.rebind_probe(observed.transport, wall, now);
+        let _ = self.rebind_probe(transport, wall, now);
         // The source tuple is still not a validated transport, so the frame is dropped as such.
         Err(Error::Invalid("UNKNOWN_ENDPOINT"))
     }
@@ -1603,10 +1315,9 @@ impl Node {
     /// Signs and caches one challenge. The cached bytes keep their MessageID and signature across
     /// retransmissions, and every attempt is charged again against the candidate's 3x credit.
     fn rebind_probe(&mut self, transport: TransportPathId, wall: u64, now: u64) -> Result<()> {
-        if self.rebind_probes.contains_key(&transport) {
+        let Some(challenge) = self.transports.probe_challenge(transport)? else {
             return Ok(());
-        }
-        let challenge = self.rebindings.pending(transport)?.challenge;
+        };
         let payload = Payload::Probe {
             id: challenge.id,
             path: challenge.path,
@@ -1618,12 +1329,14 @@ impl Node {
         // credit must not even spend an admission.retry token, because the candidate then simply waits
         // for more authenticated bytes and no budget is refunded or invented.
         let len = self.control_frame_len(&payload)?;
-        self.rebind_credit_allows(transport, len, now)?;
+        self.transports.rebind_credit_allows(transport, len, now)?;
         // Credit is available: charge the hierarchical retry budget, then the candidate's 3x
         // credit, and only then pay for the signature.
         self.admission
             .retry(challenge.remote_addr.ip(), now, &self.limits)?;
-        self.rebindings.reserve_probe(transport, len, now)?;
+        self.transports
+            .rebindings
+            .reserve_probe(transport, len, now)?;
         // Reserved against the exact signed length, so the 3x bound is charged real wire bytes.
         let bytes = self.signer.encode(
             &self.identity,
@@ -1653,36 +1366,8 @@ impl Node {
             now,
             None,
         )?;
-        self.rebind_probes.insert(
-            transport,
-            RebindProbe {
-                packet,
-                next_at: now.saturating_add(RETRIES[0]),
-                attempt: 0,
-            },
-        );
-        self.stats.rebind_probes += 1;
-        self.stats.rebind_probe_bytes =
-            self.stats.rebind_probe_bytes.saturating_add(u64::from(len));
-        Ok(())
-    }
-
-    /// Read-only precheck of the candidate's probe credit. `reserve_probe` still performs the
-    /// authoritative check under `&mut self`; this only avoids spending other budgets on a probe
-    /// that cannot be paid for yet.
-    fn rebind_credit_allows(&self, transport: TransportPathId, len: u16, now: u64) -> Result<()> {
-        let pending = self.rebindings.pending(transport)?;
-        if now >= pending.candidate.expires_at {
-            return Err(Error::Invalid("REBIND_EXPIRED"));
-        }
-        if now >= pending.challenge.expires_at {
-            return Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"));
-        }
-        if pending.sent_bytes.saturating_add(u64::from(len))
-            > pending.received_bytes.saturating_mul(3)
-        {
-            return Err(Error::Invalid("REBIND_PROBE_CREDIT"));
-        }
+        self.transports
+            .record_probe(transport, packet, now, len, &mut self.stats);
         Ok(())
     }
 
@@ -1701,108 +1386,36 @@ impl Node {
     /// Times out candidates and retransmits cached probes with the identical signed bytes, charging
     /// every retransmission again so a retry can never outgrow the candidate's 3x credit.
     fn rebind_tick(&mut self, now: u64) -> Result<()> {
-        let due: Vec<TransportPathId> = self
-            .rebind_probes
-            .iter()
-            .filter(|(_, probe)| probe.next_at <= now)
-            .map(|(transport, _)| *transport)
-            .collect();
-        for transport in due {
-            let Some(probe) = self.rebind_probes.get(&transport) else {
+        for transport in self.transports.due_rebind_probes(now) {
+            let Some((packet, len, attempt, next_at)) =
+                self.transports.prepare_rebind_retry(transport, now)?
+            else {
                 continue;
             };
-            if probe.attempt >= RETRIES.len() {
-                self.rebind_probes.remove(&transport);
-                continue;
-            }
-            let len = u16::try_from(probe.packet.bytes.len())
-                .map_err(|_| Error::Invalid("CONTROL_TOO_LARGE"))?;
-            let packet = probe.packet.clone();
-            let attempt = probe.attempt + 1;
-            let next_at = now.saturating_add(RETRIES[attempt.min(RETRIES.len() - 1)]);
-            match self.rebindings.reserve_probe(transport, len, now) {
-                Ok(_) => {
-                    self.transmit(&packet, now)?;
-                    if let Some(probe) = self.rebind_probes.get_mut(&transport) {
-                        probe.attempt = attempt;
-                        probe.next_at = next_at;
-                    }
-                    self.stats.rebind_probes += 1;
-                    self.stats.rebind_probe_bytes =
-                        self.stats.rebind_probe_bytes.saturating_add(u64::from(len));
-                }
-                // No credit for another copy: keep the cached bytes and wait for real bytes.
-                Err(_) => {
-                    if let Some(probe) = self.rebind_probes.get_mut(&transport) {
-                        probe.next_at = next_at;
-                    }
-                }
-            }
+            self.transmit(&packet, now)?;
+            self.transports
+                .finish_rebind_retry(transport, len, attempt, next_at, &mut self.stats);
         }
         self.rebind_gc(now);
         Ok(())
     }
 
-    /// One already-pending, already-charged descriptor is the only reason to verify an
-    /// unvalidated CONTROL frame without Cookie admission. Nothing else skips Cookie admission.
-    /// A descriptor that exists for this tuple but carries a wrong id/token/path/candidate is a
-    /// cheap rejection: it is counted and dropped before any Ed25519 work, never verified.
     fn rebind_pending_for(
         &mut self,
         message_type: u8,
         payload: &[u8],
-        socket_index: usize,
-        address: SocketAddr,
+        endpoint: Endpoint,
         now: u64,
     ) -> Result<bee_core::rebind::Pending> {
-        let Ok(Payload::ProbeAck {
-            id,
-            path,
-            challenge,
-            candidate,
-            ..
-        }) = Payload::decode(message_type, payload)
-        else {
-            return Err(Error::Invalid("COOKIE_REQUIRED"));
-        };
-        let known = self
-            .neighbors
-            .iter()
-            .find(|(_, neighbor)| neighbor.endpoints.contains_key(&address))
-            .map(|(id, _)| *id)
-            .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
-        let local = self
-            .sockets
-            .get(socket_index)
-            .and_then(|socket| socket.local_addr().ok())
-            .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
-        let pending = self
-            .rebindings
-            .by_tuple_at(
-                self.trust.network,
-                known,
-                socket_index as u32,
-                local,
-                address,
-                now,
-            )
-            .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
-        let expected = pending.challenge;
-        if pending.attempts == 0
-            || expected.expires_at <= now
-            || expected.id != id
-            || expected.path != path
-            || expected.candidate_id != candidate
-            || expected.token != challenge
-        {
-            self.stats.rebind_rejected += 1;
-            return Err(Error::Invalid("BAD_REBIND_ACK"));
-        }
-        Ok(pending)
+        self.transports.rebind_pending_for(
+            message_type,
+            payload,
+            endpoint,
+            now,
+            self.trust.network,
+            &mut self.stats,
+        )
     }
-
-    /// The same cheap rejection, for an ACK that reached a validated tuple instead of the pending
-    /// one. A descriptor that exists but disagrees is counted before anything expensive runs.
     fn rebind_ack_mismatch(
         &mut self,
         ingress: NodeId,
@@ -1810,45 +1423,15 @@ impl Node {
         payload: &Payload,
         now: u64,
     ) {
-        let Payload::ProbeAck {
-            id,
-            path,
-            candidate,
-            challenge: token,
-            ..
-        } = payload
-        else {
-            return;
-        };
-        let Ok(local) = self
-            .sockets
-            .get(endpoint.socket)
-            .ok_or(Error::Invalid("NO_SOCKET"))
-            .and_then(|socket| socket.local_addr().map_err(Error::from))
-        else {
-            return;
-        };
-        let Some(pending) = self.rebindings.by_tuple_at(
-            self.trust.network,
+        self.transports.rebind_ack_mismatch(
             ingress,
-            endpoint.socket as u32,
-            local,
-            endpoint.address,
+            endpoint,
+            payload,
             now,
-        ) else {
-            return;
-        };
-        let expected = pending.challenge;
-        if expected.id != *id
-            || expected.path != *path
-            || expected.candidate_id != *candidate
-            || expected.token != *token
-            || expected.expires_at <= now
-        {
-            self.stats.rebind_rejected += 1;
-        }
+            self.trust.network,
+            &mut self.stats,
+        );
     }
-
     /// Re-checks every fact the challenge depended on, then commits in one transaction. Session,
     /// Counter, Path, Label and Hop keys are untouched: only the Neighbor tuple changes.
     fn rebind_confirm(&mut self, pending: bee_core::rebind::Pending, now: u64) -> Result<()> {
@@ -1889,161 +1472,39 @@ impl Node {
                     && self.trust.member(&origin).is_ok_and(|origin| origin.data)
             }
         };
-        if !usable || !member || !roles || !self.neighbors.contains_key(&challenge.peer) {
-            self.stats.rebind_rejected += 1;
-            return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
-        }
-        let socket = usize::try_from(challenge.socket).map_err(|_| Error::Invalid("NO_SOCKET"))?;
-        // Capacity of the per-peer verified table is checked before the commit, so a refused
-        // publish cannot leave a seat advanced without a matching transport.
-        let retained = self.neighbors[&challenge.peer]
-            .validated
-            .keys()
-            .filter(|(index, _)| *index != socket)
-            .count();
-        if retained >= 4 {
-            self.stats.rebind_rejected += 1;
-            return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
-        }
-        if let Err(error) = self.rebindings.commit(&challenge, now) {
-            self.stats.rebind_rejected += 1;
-            return Err(error);
-        }
-        let until = now.saturating_add(60_000);
+        let transports = &mut self.transports;
+        let stats = &mut self.stats;
+        let policy = &mut self.path_runtime.policy;
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-        self.discovery_forget_transport(challenge.peer, Some(socket));
-        self.forget_udp_pmtu(|key| key.peer == challenge.peer && key.endpoint.socket == socket);
-        let previous = self
-            .rebind_selected
-            .insert((challenge.peer, challenge.socket), challenge.remote_addr);
-        let neighbor = self
-            .neighbors
-            .get_mut(&challenge.peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        // Replace only this local socket's verified pair; the other family keeps its own.
-        neighbor.validated.retain(|(index, _), _| *index != socket);
-        if let Some(old) = previous
-            && old != challenge.remote_addr
-        {
-            // The replaced tuple stops being a destination unless another socket still uses it.
-            let shared = self.rebind_selected.iter().any(|((peer, other), addr)| {
-                *peer == challenge.peer && *other != challenge.socket && *addr == old
-            });
-            if !shared && let Some(deadline) = neighbor.endpoints.get_mut(&old) {
-                *deadline = 0;
-            }
-        }
-        neighbor
-            .validated
-            .insert((socket, challenge.remote_addr), until);
-        neighbor.endpoints.insert(challenge.remote_addr, until);
-        // The cached challenge is spent; the descriptor itself may age out, and any repeat of
-        // this ACK is already dead by generation comparison.
-        self.rebind_probes.remove(&challenge.transport);
-        self.rebind_prune();
-        self.path_runtime
-            .policy
-            .live_neighbors
-            .insert(challenge.peer);
-        self.stats.rebind_commits += 1;
-        Ok(())
+        let discovery = &mut self.discovery;
+        transports.rebind_confirm(
+            challenge,
+            now,
+            usable && member && roles,
+            stats,
+            |peer, socket| {
+                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                connectivity::discovery::forget_transport(discovery, peer, Some(socket));
+                #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+                let _ = socket;
+                policy.live_neighbors.insert(peer);
+            },
+        )
     }
 
     fn rebind_prune(&mut self) {
-        let live: Vec<((u32, SocketAddr), TransportPathId)> = self
-            .rebind_tuples
-            .iter()
-            .map(|(key, transport)| (*key, *transport))
-            .collect();
-        for (key, transport) in live {
-            if self.rebindings.pending(transport).is_err() {
-                self.rebind_tuples.remove(&key);
-            }
-        }
-        self.rebind_probes
-            .retain(|transport, _| self.rebindings.pending(*transport).is_ok());
+        self.transports.rebind_prune();
     }
-
-    /// Revocation, Neighbor failure or a retired Hop epoch: no candidate or cached probe may
-    /// outlive the context that authorized it. The generation watermark is reclaimed only when the
-    /// state machine confirms the peer has no pending candidate and no Active seat left.
     fn rebind_drop_peer(&mut self, peer: NodeId) {
-        self.forget_udp_pmtu(|key| key.peer == peer);
-        self.rebindings.invalidate_peer(self.trust.network, peer);
-        self.rebind_selected.retain(|(owner, _), _| *owner != peer);
-        self.rebind_prune();
-        let _ = self.rebindings.forget_peer(self.trust.network, peer);
+        self.transports.rebind_drop_peer(peer, self.trust.network);
     }
-
     fn rebind_gc(&mut self, now: u64) {
-        self.rebindings.expire(now);
-        self.rebind_prune();
-        let mut pending: BTreeMap<NodeId, BTreeSet<SocketAddr>> = BTreeMap::new();
-        for ((_, address), transport) in &self.rebind_tuples {
-            if let Ok(entry) = self.rebindings.pending(*transport) {
-                pending
-                    .entry(entry.candidate.peer)
-                    .or_default()
-                    .insert(*address);
-            }
-        }
-        // A published selection is only a send target while its verified pair is still live or a
-        // candidate for the same tuple is still pending. Expired ports are dropped here, so churn
-        // cannot leave a zero-deadline destination; the Core generation watermark is untouched.
-        let live: BTreeSet<(NodeId, u32, SocketAddr)> = self
-            .neighbors
-            .iter()
-            .flat_map(|(peer, neighbor)| {
-                neighbor
-                    .validated
-                    .iter()
-                    .filter(|(_, until)| **until > now)
-                    .map(move |((socket, address), _)| (*peer, *socket as u32, *address))
-            })
-            .collect();
-        self.rebind_selected.retain(|(peer, socket), address| {
-            live.contains(&(*peer, *socket, *address))
-                || pending
-                    .get(peer)
-                    .is_some_and(|addresses| addresses.contains(address))
-        });
-        // An in-flight handshake keeps its own tuple addressable even when it is neither configured
-        // nor validated yet: `transmit_on` and the reply lookup both key off this table, and the
-        // attempt itself is already bounded by the handshake limits.
-        let mut attempted: BTreeMap<NodeId, BTreeSet<SocketAddr>> = BTreeMap::new();
-        for handshake in self.session_engine.handshakes.values() {
-            if let Some(address) = handshake.address {
-                attempted.entry(handshake.peer).or_default().insert(address);
-            }
-        }
-        for (target, neighbor) in &mut self.neighbors {
-            // Keep the table bounded: configured addresses, live selections, this peer's pending
-            // candidates and the tuple of its in-flight handshake only, so port churn cannot leave
-            // zero-deadline entries.
-            let keep: BTreeSet<SocketAddr> = neighbor
-                .configured
-                .iter()
-                .copied()
-                .chain(
-                    neighbor
-                        .validated
-                        .iter()
-                        .filter(|(_, until)| **until > now)
-                        .map(|((_, address), _)| *address),
-                )
-                .chain(
-                    self.rebind_selected
-                        .iter()
-                        .filter(|((peer, _), _)| peer == target)
-                        .map(|(_, address)| *address),
-                )
-                .chain(pending.get(target).into_iter().flatten().copied())
-                .chain(attempted.get(target).into_iter().flatten().copied())
-                .collect();
-            neighbor
-                .endpoints
-                .retain(|address, _| keep.contains(address));
-        }
+        let handshakes = self
+            .session_engine
+            .handshakes
+            .values()
+            .filter_map(|handshake| handshake.address.map(|address| (handshake.peer, address)));
+        self.transports.rebind_gc(now, handshakes);
     }
     fn transmit(&mut self, packet: &Datagram, now: u64) -> Result<()> {
         self.transmit_on(
@@ -2119,7 +1580,7 @@ impl Node {
         self.check_native_sockets()?;
         #[cfg(target_os = "linux")]
         self.check_member_lease(next, now, false)?;
-        if !endpoint.tcp && self.tcp_only {
+        if !endpoint.tcp && self.transports.tcp_only {
             return Err(Error::Invalid("UDP_BLOCKED"));
         }
         let address = endpoint.address;
@@ -2127,7 +1588,7 @@ impl Node {
         if self.host_guard.is_some() {
             self.check_host_endpoint(address.ip())?;
             if endpoint.tcp
-                && let Some(edge) = self.tcp.get(&(endpoint.socket, address))
+                && let Some(edge) = self.transports.tcp.get(&(endpoint.socket, address))
             {
                 let remote = edge.carrier.peer_addr()?.ip();
                 self.check_host_endpoint(remote)?;
@@ -2168,6 +1629,7 @@ impl Node {
             }
         }
         let peer = self
+            .transports
             .neighbors
             .get_mut(&next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
@@ -2180,6 +1642,7 @@ impl Node {
             return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
         }
         let socket = self
+            .transports
             .sockets
             .get(endpoint.socket)
             .ok_or(Error::Invalid("NO_SOCKET"))?;
@@ -2189,6 +1652,7 @@ impl Node {
         let is_tcp = endpoint.tcp;
         if is_tcp {
             let edge = self
+                .transports
                 .tcp
                 .get_mut(&(endpoint.socket, address))
                 .filter(|edge| edge.peer == next)
@@ -2500,8 +1964,8 @@ impl Node {
     fn probe_all_active(&mut self, wall: u64, now: u64) -> Result<()> {
         self.check_native()?;
         let mut targets = Vec::new();
-        for (&peer, n) in &self.neighbors {
-            if !self.tcp_only && !self.require_hop_auth {
+        for (&peer, n) in &self.transports.neighbors {
+            if !self.transports.tcp_only && !self.transports.require_hop_auth {
                 // Trusted lab has signed probes without a prior NeighborAuth exchange.
                 targets.extend(n.configured.iter().filter_map(|&address| {
                     self.udp_endpoint(peer, address)
@@ -2688,6 +2152,7 @@ impl Node {
             Some(address)
                 if mode == Mode::NeighborAuth
                     && self
+                        .transports
                         .neighbors
                         .get(&peer)
                         .is_some_and(|n| n.endpoints.contains_key(&address)) =>
@@ -2697,7 +2162,8 @@ impl Node {
             Some(_) => return Err(Error::Invalid("UNCONFIGURED_ENDPOINT")),
             None => match self.endpoint(next, now, None) {
                 Ok(address) => address,
-                Err(_) if mode == Mode::NeighborAuth && self.require_hop_auth => *self
+                Err(_) if mode == Mode::NeighborAuth && self.transports.require_hop_auth => *self
+                    .transports
                     .neighbors
                     .get(&peer)
                     .and_then(|n| n.endpoints.keys().next())
@@ -2710,6 +2176,7 @@ impl Node {
         let mut target = self.udp_endpoint(next, address)?;
         if let Some(socket) = socket {
             if self
+                .transports
                 .sockets
                 .get(socket)
                 .ok_or(Error::Invalid("NO_SOCKET"))?
@@ -2721,13 +2188,18 @@ impl Node {
             }
             target.socket = socket;
         }
-        let tcp_edge = self.tcp.get(&(target.socket, address)).filter(|edge| {
-            edge.peer == next
-                && (mode != Mode::NeighborAuth || edge.allows_signal1(tcp::SignalRole::Initiator))
-        });
+        let tcp_edge = self
+            .transports
+            .tcp
+            .get(&(target.socket, address))
+            .filter(|edge| {
+                edge.peer == next
+                    && (mode != Mode::NeighborAuth
+                        || edge.allows_signal1(tcp::SignalRole::Initiator))
+            });
         target.tcp = tcp.unwrap_or_else(|| {
             tcp_edge.is_some_and(|edge| {
-                self.tcp_only
+                self.transports.tcp_only
                     || (socket.is_none()
                         && (mode == Mode::NeighborAuth || edge.ready && edge.until > now))
             })
@@ -2823,218 +2295,56 @@ impl Node {
         if self.path_runtime.paths.path_count() != 0 {
             return Err(Error::Invalid("LINK_BUDGET_FROZEN"));
         }
-        let local = self
-            .sockets
-            .get(socket)
-            .ok_or(Error::Invalid("NO_SOCKET"))?
-            .local_addr()?;
-        let kind = if local.is_ipv6() {
-            TransportKind::Udp6
-        } else {
-            TransportKind::Udp4
-        };
-        bee_core::packetizer::frame_budget(Some(mtu), local, remote, kind)?;
-        let neighbor = self
-            .neighbors
-            .get_mut(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        if !neighbor.configured.contains(&remote) {
-            return Err(Error::Invalid("UNCONFIGURED_ENDPOINT"));
-        }
-        let endpoint = Endpoint {
-            socket,
-            address: remote,
-            tcp: false,
-        };
-        if !neighbor.mtus.contains_key(&endpoint) && neighbor.mtus.len() >= 4 {
-            return Err(Error::Invalid("MTU_RESOURCE_LIMITED"));
-        }
-        neighbor.mtus.insert(endpoint, mtu);
-        Ok(())
+        self.transports.set_transport_mtu(peer, socket, remote, mtu)
     }
 
     fn control_carrier_limit(&self, endpoint: Endpoint) -> usize {
-        if endpoint.tcp {
-            bee_wire::envelope::STREAM_MAX
-        } else {
-            UDP_MAX
-        }
+        self.transports.control_carrier_limit(endpoint)
     }
-
     fn egress_budget(&self, peer: NodeId, endpoint: Endpoint) -> Result<usize> {
-        let neighbor = self
-            .neighbors
-            .get(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        let local = self
-            .sockets
-            .get(endpoint.socket)
-            .ok_or(Error::Invalid("NO_SOCKET"))?
-            .local_addr()?;
-        if local.is_ipv6() != endpoint.address.is_ipv6() {
-            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
-        }
-        if endpoint.tcp {
-            let edge = self
-                .tcp
-                .get(&(endpoint.socket, endpoint.address))
-                .filter(|edge| edge.peer == peer)
-                .ok_or(Error::Invalid("TCP_PEER_MISMATCH"))?;
-            let local = edge.carrier.local_addr()?;
-            let remote = edge.carrier.peer_addr()?;
-            let kind = if local.is_ipv6() {
-                TransportKind::Tcp6
-            } else {
-                TransportKind::Tcp4
-            };
-            bee_core::packetizer::frame_budget(None, local, remote, kind)
-        } else {
-            let kind = if local.is_ipv6() {
-                TransportKind::Udp6
-            } else {
-                TransportKind::Udp4
-            };
-            bee_core::packetizer::frame_budget(
-                neighbor.mtus.get(&endpoint).copied(),
-                local,
-                endpoint.address,
-                kind,
-            )
-        }
+        self.transports.egress_budget(peer, endpoint)
     }
-
     fn udp_pmtu_key(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Option<PmtuKey> {
-        if endpoint.tcp || self.tcp_only || self.validated_until(peer, endpoint)? <= now {
-            return None;
-        }
-        Some(PmtuKey {
-            peer,
-            endpoint,
-            socket_generation: self.sockets.get(endpoint.socket)?.generation(),
-            hop_epoch: self.neighbor_epoch(peer)?,
-        })
+        self.transports
+            .udp_pmtu_key(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
-
     fn observed_udp_limit(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Option<usize> {
-        let observation = self.pmtu_egress.get(&(peer, endpoint))?;
-        (self.udp_pmtu_key(peer, endpoint, now) == Some(observation.key))
-            .then_some(observation.limit)
+        self.transports
+            .observed_udp_limit(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
-
     fn outbound_budget(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Result<usize> {
-        let base = self.egress_budget(peer, endpoint)?;
-        match self.observed_udp_limit(peer, endpoint, now) {
-            Some(limit) if limit < DATA_FRAME_MIN => Err(Error::Invalid("MTU_TOO_SMALL")),
-            Some(limit) => Ok(base.min(limit)),
-            None => Ok(base),
-        }
+        self.transports
+            .outbound_budget(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
-
     fn next_hop_budget(&self, peer: NodeId, now: u64) -> Result<usize> {
-        let mut budget = None;
-        let mut too_small = false;
-        for (endpoint, _) in self.ready_transports(peer, now) {
-            match self.outbound_budget(peer, endpoint, now) {
-                Ok(value) => {
-                    budget = Some(budget.map_or(value, |minimum: usize| minimum.min(value)))
-                }
-                Err(Error::Invalid("MTU_TOO_SMALL")) => too_small = true,
-                Err(error) => return Err(error),
-            }
-        }
-        budget.ok_or(Error::Invalid(if too_small {
-            "MTU_TOO_SMALL"
-        } else {
-            "NO_NEIGHBOR"
-        }))
+        self.transports
+            .next_hop_budget(peer, now, &self.session_engine.hop_preferred)
     }
-
     fn remember_udp_send(&mut self, key: PmtuKey, bytes: &[u8], now: u64) {
-        let Some(quote) = bytes.first_chunk::<{ native::PMTU_QUOTE_LEN }>() else {
-            return;
-        };
-        if self.pmtu_sent.len() == PMTU_SENT_LIMIT {
-            self.pmtu_sent.pop_front();
-        }
-        self.pmtu_sent.push_back(PmtuSent {
-            key,
-            sent_at: now,
-            len: bytes.len(),
-            quote: *quote,
-        });
+        self.transports.remember_udp_send(key, bytes, now);
     }
-
     fn forget_udp_pmtu(&mut self, matches: impl Fn(PmtuKey) -> bool) {
-        self.pmtu_egress.retain(|_, value| !matches(value.key));
-        self.pmtu_sent.retain(|sent| !matches(sent.key));
+        self.transports.forget_udp_pmtu(matches);
     }
-
     fn refresh_validated_transport(
         &mut self,
         peer: NodeId,
         endpoint: Endpoint,
         now: u64,
     ) -> Result<()> {
-        if !endpoint.tcp
-            && self
-                .validated_until(peer, endpoint)
-                .is_none_or(|until| until <= now)
-        {
-            self.forget_udp_pmtu(|key| key.peer == peer && key.endpoint == endpoint);
-        }
-        self.validate_transport(peer, endpoint, now.saturating_add(60_000))
+        self.transports
+            .refresh_validated_transport(peer, endpoint, now)
     }
-
     fn expire_udp_pmtu(&mut self, now: u64) {
-        let neighbors = &self.neighbors;
-        let sockets = &self.sockets;
-        let epochs = &self.session_engine.hop_preferred;
-        self.pmtu_egress.retain(|_, value| {
-            let key = value.key;
-            sockets
-                .get(key.endpoint.socket)
-                .is_some_and(|socket| socket.generation() == key.socket_generation)
-                && epochs.get(&key.peer) == Some(&key.hop_epoch)
-                && neighbors
-                    .get(&key.peer)
-                    .and_then(|n| {
-                        n.validated
-                            .get(&(key.endpoint.socket, key.endpoint.address))
-                    })
-                    .is_some_and(|until| *until > now)
-        });
-        while self
-            .pmtu_sent
-            .front()
-            .is_some_and(|sent| now.saturating_sub(sent.sent_at) >= PMTU_QUOTE_TTL_MS)
-        {
-            self.pmtu_sent.pop_front();
-        }
+        self.transports
+            .expire_udp_pmtu(now, &self.session_engine.hop_preferred);
     }
-
+    #[cfg(test)]
     fn lower_udp_pmtu(&mut self, key: PmtuKey, limit: usize, now: u64) {
-        if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key) {
-            return;
-        }
-        let Ok(base) = self.egress_budget(key.peer, key.endpoint) else {
-            return;
-        };
-        if base.min(
-            self.observed_udp_limit(key.peer, key.endpoint, now)
-                .unwrap_or(base),
-        ) <= limit
-        {
-            return;
-        }
-        // One live observation per already bounded validated pair. Expire obsolete entries before
-        // introducing a new one; never evict a live limit to accept an unrelated measurement.
-        if !self.pmtu_egress.contains_key(&(key.peer, key.endpoint)) {
-            self.expire_udp_pmtu(now);
-        }
-        self.pmtu_egress
-            .insert((key.peer, key.endpoint), PmtuLimit { key, limit });
+        self.transports
+            .lower_udp_pmtu(key, limit, now, &self.session_engine.hop_preferred);
     }
-
+    #[cfg(test)]
     fn apply_udp_error(
         &mut self,
         socket: usize,
@@ -3042,65 +2352,23 @@ impl Node {
         failed: Option<(PmtuKey, usize)>,
         now: u64,
     ) {
-        match error {
-            native::MeshUdpError::LocalMtu { remote, mtu } => {
-                if let Some((key, len)) = failed
-                    && key.endpoint.socket == socket
-                    && (key.endpoint.address == remote
-                        // Linux can report its synchronous IPv4 route check before filling in
-                        // UDP ports. The failing send's actual tuple supplies the missing port;
-                        // ICMP, in contrast, never gets this exception.
-                        || (remote.port() == 0 && remote.ip().to_canonical().is_ipv4()
-                            && key.endpoint.address.ip() == remote.ip()))
-                {
-                    let limit = if mtu == 0 {
-                        DATA_FRAME_MIN.min(len.saturating_sub(1))
-                    } else {
-                        bee_core::packetizer::udp_payload_limit(mtu, remote.is_ipv6())
-                    };
-                    if limit < len {
-                        self.lower_udp_pmtu(key, limit, now);
-                    }
-                }
-            }
-            native::MeshUdpError::PacketTooBig { remote, mtu, quote } => {
-                let limit = bee_core::packetizer::udp_payload_limit(mtu, remote.is_ipv6());
-                let Some(position) = self.pmtu_sent.iter().rposition(|sent| {
-                    sent.key.endpoint.socket == socket
-                        && sent.key.endpoint.address == remote
-                        && sent.quote == quote
-                        && limit < sent.len
-                        && sent.sent_at <= now
-                        && now - sent.sent_at < PMTU_QUOTE_TTL_MS
-                        && self.udp_pmtu_key(sent.key.peer, sent.key.endpoint, now)
-                            == Some(sent.key)
-                }) else {
-                    return;
-                };
-                let sent = self.pmtu_sent.remove(position).expect("matched datagram");
-                self.lower_udp_pmtu(sent.key, limit, now);
-            }
-            native::MeshUdpError::Other => {}
-        }
+        self.transports.apply_udp_error(
+            socket,
+            error,
+            failed,
+            now,
+            &self.session_engine.hop_preferred,
+        );
     }
-
     fn drain_udp_errors(
         &mut self,
         socket: usize,
         now: u64,
         failed: Option<(PmtuKey, usize)>,
     ) -> bool {
-        let mut drained = false;
-        for _ in 0..PMTU_ERRORS_PER_POLL {
-            let Ok(Some(error)) = native::mesh_udp_error(&self.sockets[socket]) else {
-                break;
-            };
-            drained = true;
-            self.apply_udp_error(socket, error, failed, now);
-        }
-        drained
+        self.transports
+            .drain_udp_errors(socket, now, failed, &self.session_engine.hop_preferred)
     }
-
     fn check_path_budget(&self, request: &Request, now: u64) -> Result<()> {
         request.validate()?;
         self.path_runtime
@@ -3220,6 +2488,7 @@ impl Node {
         }
         let bytes = usize::from(self.control_frame_len(&Payload::Request(request.clone()))?);
         let peer = self
+            .transports
             .neighbors
             .get_mut(&next)
             .expect("checked adjacent peer");
@@ -3230,7 +2499,10 @@ impl Node {
             return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
         }
         if endpoint.tcp
-            && let Some(edge) = self.tcp.get(&(endpoint.socket, endpoint.address))
+            && let Some(edge) = self
+                .transports
+                .tcp
+                .get(&(endpoint.socket, endpoint.address))
             && edge.carrier.queued_frames() >= stream::MAX_QUEUE
         {
             return Err(std::io::Error::new(ErrorKind::WouldBlock, "STREAM_BACKPRESSURE").into());
@@ -3311,11 +2583,12 @@ impl Node {
             .validated_until(route.next, endpoint)
             .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))?;
         let (local_addr, remote_addr) = if endpoint.tcp {
-            let edge = &self.tcp[&(endpoint.socket, endpoint.address)];
+            let edge = &self.transports.tcp[&(endpoint.socket, endpoint.address)];
             (edge.carrier.local_addr()?, edge.carrier.peer_addr()?)
         } else {
             (
-                self.sockets
+                self.transports
+                    .sockets
                     .get(endpoint.socket)
                     .ok_or(Error::Invalid("NO_SOCKET"))?
                     .local_addr()?,
@@ -3382,7 +2655,8 @@ impl Node {
         } else {
             28
         };
-        self.neighbors
+        self.transports
+            .neighbors
             .get(&route.next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
         let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
@@ -3522,13 +2796,14 @@ impl Node {
             )?;
         }
         let hop_auth = matches!(route.mode, IngressMode::HopAuth { .. });
-        if self.require_hop_auth && !hop_auth {
+        if self.transports.require_hop_auth && !hop_auth {
             return Err(Error::Invalid("MODE_DOWNGRADE"));
         }
         if !self.trust.member(&route.peer)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
-        self.neighbors
+        self.transports
+            .neighbors
             .get(&route.next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
         let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
@@ -3587,6 +2862,7 @@ impl Node {
                     )
                     .and_then(|()| {
                         let ipv6 = node
+                            .transports
                             .sockets
                             .get(packet.socket)
                             .ok_or(Error::Invalid("NO_SOCKET"))?
@@ -3644,7 +2920,7 @@ impl Node {
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         self.discovery_forget_transport(peer, Some(endpoint.socket));
         self.forget_udp_pmtu(|key| key.peer == peer && key.endpoint == endpoint);
-        if let Some(neighbor) = self.neighbors.get_mut(&peer) {
+        if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
             neighbor
                 .validated
                 .remove(&(endpoint.socket, endpoint.address));
@@ -3664,6 +2940,7 @@ impl Node {
         self.discovery_forget_transport(peer, None);
         self.path_runtime.paths.observe_time(wall, now / 1000);
         let dead: Vec<_> = self
+            .transports
             .tcp
             .iter()
             .filter_map(|(&(socket, address), edge)| {
@@ -3683,7 +2960,7 @@ impl Node {
         // A lost Neighbor cannot keep a challenge or a queued probe, and its old verified tuple
         // stops being a destination until the peer is validated again.
         self.rebind_drop_peer(peer);
-        if let Some(n) = self.neighbors.get_mut(&peer) {
+        if let Some(n) = self.transports.neighbors.get_mut(&peer) {
             n.validated.clear();
             for until in n.endpoints.values_mut() {
                 *until = 0;
@@ -3856,12 +3133,12 @@ impl Node {
         if let Some(plane) = &mut self.service_plane {
             readiness.add(plane.poll_ready(cx));
         }
-        if !self.tcp_only {
-            for socket in &mut self.sockets {
+        if !self.transports.tcp_only {
+            for socket in &mut self.transports.sockets {
                 readiness.add(socket.poll_read_ready(cx));
             }
         }
-        for edge in self.tcp.values_mut() {
+        for edge in self.transports.tcp.values_mut() {
             let carrier = &mut edge.carrier;
             readiness.add(carrier.poll_ready(cx));
         }
@@ -3920,6 +3197,7 @@ impl Node {
             let version = view.version.load(std::sync::atomic::Ordering::Acquire);
             if !view.active() || version != view.transport_version {
                 let stale: Vec<_> = self
+                    .transports
                     .tcp
                     .iter()
                     .filter(|(_, edge)| edge.carrier.has_queued_data())
@@ -3947,7 +3225,7 @@ impl Node {
         self.path_runtime.policy.live_neighbors = self.live(now);
         self.path_runtime.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay)
             && self.management_relay_allowed(now);
-        let connections: Vec<_> = self.tcp.keys().copied().collect();
+        let connections: Vec<_> = self.transports.tcp.keys().copied().collect();
         for key in connections {
             // Node mutation is exclusive during this bounded poll; refresh the fence for each carrier.
             #[cfg(target_os = "linux")]
@@ -3956,7 +3234,7 @@ impl Node {
             let publication = self.current_local_publication(now);
             #[cfg(not(target_os = "linux"))]
             let publication = None;
-            let Some(edge) = self.tcp.get_mut(&key) else {
+            let Some(edge) = self.transports.tcp.get_mut(&key) else {
                 continue;
             };
             let owner = edge.peer;
@@ -4011,7 +3289,11 @@ impl Node {
         }
         let mut buffer = [0u8; 65536];
         self.expire_udp_pmtu(now);
-        for socket_index in 0..if self.tcp_only { 0 } else { self.sockets.len() } {
+        for socket_index in 0..if self.transports.tcp_only {
+            0
+        } else {
+            self.transports.sockets.len()
+        } {
             self.drain_udp_errors(socket_index, now, None);
             for _ in 0..128 {
                 let (n, address) = match self.recv_udp_checked(socket_index, &mut buffer) {
@@ -4040,7 +3322,7 @@ impl Node {
                     wall,
                     now,
                     (
-                        !self.trusted_sockets.contains(&socket_index),
+                        !self.transports.trusted_sockets.contains(&socket_index),
                         Some(if address.is_ipv6() {
                             TransportKind::Udp6
                         } else {
@@ -4109,6 +3391,7 @@ impl Node {
         require_hop_auth: bool,
     ) -> Result<()> {
         let socket = self
+            .transports
             .sockets
             .iter()
             .position(|s| {
@@ -4164,6 +3447,7 @@ impl Node {
             tcp: control_limit == bee_wire::envelope::STREAM_MAX,
         };
         let local = self
+            .transports
             .sockets
             .get(socket_index)
             .ok_or(Error::Invalid("NO_SOCKET"))?
@@ -4172,7 +3456,10 @@ impl Node {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
         let known = if arrival.tcp {
-            self.tcp.get(&(socket_index, address)).map(|edge| edge.peer)
+            self.transports
+                .tcp
+                .get(&(socket_index, address))
+                .map(|edge| edge.peer)
         } else {
             self.tuple_owner(address)
         };
@@ -4305,13 +3592,7 @@ impl Node {
                 if arrival.tcp {
                     return Err(Error::Invalid("COOKIE_REQUIRED"));
                 }
-                self.rebind_pending_for(
-                    parsed.header.message_type,
-                    parsed.payload,
-                    socket_index,
-                    address,
-                    now,
-                )?;
+                self.rebind_pending_for(parsed.header.message_type, parsed.payload, arrival, now)?;
                 rebind = true;
             } else {
                 let payload = Payload::decode(1, parsed.payload)?;
@@ -4350,6 +3631,7 @@ impl Node {
                     if arrival.tcp
                         && mode == Mode::NeighborAuth
                         && self
+                            .transports
                             .tcp
                             .get(&(socket_index, address))
                             .is_some_and(|edge| !edge.allows_signal1(tcp::SignalRole::Responder))
@@ -4378,13 +3660,14 @@ impl Node {
                         self.check_host_endpoint(address.ip())?;
                         if arrival.tcp {
                             let edge = self
+                                .transports
                                 .tcp
                                 .get_mut(&(socket_index, address))
                                 .ok_or(Error::Invalid("TCP_PEER_MISMATCH"))?;
                             edge.carrier.enqueue(&retry)?;
                             self.stats.tcp_sent_frames += 1;
                         } else {
-                            if self.tcp_only {
+                            if self.transports.tcp_only {
                                 return Err(Error::Invalid("UDP_BLOCKED"));
                             }
                             if self.send_udp_checked(socket_index, None, address, &retry)?
@@ -4427,7 +3710,9 @@ impl Node {
         }
         match kind {
             FrameKind::Data => {
-                if !validated || (arrival.tcp && !self.tcp[&(socket_index, address)].ready) {
+                if !validated
+                    || (arrival.tcp && !self.transports.tcp[&(socket_index, address)].ready)
+                {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
                 }
                 let (_, label) = bee_wire::hop_fields(bytes)?;
@@ -4646,7 +3931,7 @@ impl Node {
                         if unconfigured
                             && (initial || direct)
                             && !verified_native_direct
-                            && self.neighbors.contains_key(&claimed)
+                            && self.transports.neighbors.contains_key(&claimed)
                             && !self.discovery_placeholder(claimed)
                         {
                             return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
@@ -4707,7 +3992,7 @@ impl Node {
                         enrollment.members.get(&peer, wall, now)?;
                     }
                 }
-                if arrival.tcp && !self.tcp[&(socket_index, address)].ready {
+                if arrival.tcp && !self.transports.tcp[&(socket_index, address)].ready {
                     let authenticating = match &envelope.payload {
                         Payload::Signal {
                             mode: Mode::NeighborAuth,
@@ -4807,7 +4092,7 @@ impl Node {
                     self.replay.forget(&envelope);
                     return Err(error);
                 }
-                if let Some(neighbor) = self.neighbors.get_mut(&peer)
+                if let Some(neighbor) = self.transports.neighbors.get_mut(&peer)
                     && !neighbor.signatures.take(1, now)
                 {
                     self.replay.forget(&envelope);
@@ -4855,7 +4140,7 @@ impl Node {
                         }
                     }
                 }
-                let dynamic = initial && !self.neighbors.contains_key(&peer);
+                let dynamic = initial && !self.transports.neighbors.contains_key(&peer);
                 let previous_route = self.path_runtime.routes.get(&peer).copied();
                 let mut reserved_tuple = false;
                 // Only a locally configured tuple may be validated by Cookie+Noise: a rebind
@@ -4869,7 +4154,9 @@ impl Node {
                     && !dynamic
                     && !verified_native_direct
                     && !self.discovery_placeholder(peer)
-                    && !self.neighbors[&peer].configured.contains(&address)
+                    && !self.transports.neighbors[&peer]
+                        .configured
+                        .contains(&address)
                 {
                     #[cfg(target_os = "linux")]
                     let reintroduce = self.enrollment.is_some()
@@ -4893,28 +4180,36 @@ impl Node {
                         return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
                     }
                     // Cookie, Subject signature, authority and replay passed; still no new live tuple/Hop.
-                    let alternative = self.neighbors[&peer]
+                    let alternative = self.transports.neighbors[&peer]
                         .validated
                         .iter()
                         .any(|((_, a), until)| *until > now && a.is_ipv6() != address.is_ipv6())
-                        && !self.neighbors[&peer]
+                        && !self.transports.neighbors[&peer]
                             .configured
                             .iter()
                             .any(|a| a.is_ipv6() == address.is_ipv6())
-                        && self.neighbors[&peer].configured.len() < 2;
+                        && self.transports.neighbors[&peer].configured.len() < 2;
                     if alternative {
-                        let n = self.neighbors.get_mut(&peer).expect("known peer");
+                        let n = self
+                            .transports
+                            .neighbors
+                            .get_mut(&peer)
+                            .expect("known peer");
                         n.configured.insert(address);
                         n.endpoints.insert(address, 0);
                     } else {
                         self.mark_down(peer, wall, now);
-                        let n = self.neighbors.get_mut(&peer).expect("known peer");
+                        let n = self
+                            .transports
+                            .neighbors
+                            .get_mut(&peer)
+                            .expect("known peer");
                         n.configured = BTreeSet::from([address]);
                         n.endpoints = BTreeMap::from([(address, 0)]);
                     }
                 }
                 if dynamic {
-                    if self.neighbors.len() >= self.limits.neighbors
+                    if self.transports.neighbors.len() >= self.limits.neighbors
                         || self.path_runtime.routes.len() >= 4096
                     {
                         self.replay.forget(&envelope);
@@ -4931,12 +4226,17 @@ impl Node {
                         self.path_runtime.routes.remove(&peer);
                     }
                     if !unconfigured_native {
-                        self.neighbors.get_mut(&peer).expect("inserted").dynamic = true;
+                        self.transports
+                            .neighbors
+                            .get_mut(&peer)
+                            .expect("inserted")
+                            .dynamic = true;
                     }
                 }
                 if initial && unconfigured_native {
                     if peer == self.id()
                         || self
+                            .transports
                             .sockets
                             .iter()
                             .any(|socket| socket.local_addr().is_ok_and(|local| local == address))
@@ -5011,12 +4311,12 @@ impl Node {
                         }
                         if reserved_tuple
                             && !dynamic
-                            && let Some(neighbor) = self.neighbors.get_mut(&peer)
+                            && let Some(neighbor) = self.transports.neighbors.get_mut(&peer)
                         {
                             neighbor.endpoints.remove(&address);
                         }
                         if dynamic {
-                            self.neighbors.remove(&peer);
+                            self.transports.neighbors.remove(&peer);
                             if previous_route.is_none() {
                                 self.path_runtime.routes.remove(&peer);
                             }
@@ -5224,7 +4524,7 @@ impl Node {
                     }
                     // Direct authenticated Neighbor that this node sends to on that directed path;
                     // the observed fields come from the real source, never from the payload.
-                    if !self.neighbors.contains_key(&ingress)
+                    if !self.transports.neighbors.contains_key(&ingress)
                         || !self.path_runtime.paths.sends_to(*path, ingress)
                     {
                         return Err(Error::Invalid("PROBE_NOT_AUTHORIZED"));
@@ -5262,11 +4562,12 @@ impl Node {
                     }
                     // Only the pending descriptor of this exact received tuple may authorize it.
                     let local = self
+                        .transports
                         .sockets
                         .get(endpoint.socket)
                         .ok_or(Error::Invalid("NO_SOCKET"))?
                         .local_addr()?;
-                    let pending = self.rebindings.by_tuple_at(
+                    let pending = self.transports.rebindings.by_tuple_at(
                         self.trust.network,
                         ingress,
                         endpoint.socket as u32,
@@ -5330,7 +4631,9 @@ impl Node {
                 for entry in entries {
                     let candidate = socket_address(entry.family, entry.port, entry.ip)?;
                     if entry.transport != 1
-                        || !self.neighbors[&ingress].endpoints.contains_key(&candidate)
+                        || !self.transports.neighbors[&ingress]
+                            .endpoints
+                            .contains_key(&candidate)
                     {
                         return Err(Error::Invalid("BAD_CANDIDATE"));
                     }
@@ -5568,7 +4871,8 @@ impl Node {
                         .or_else(|| {
                             address
                                 .filter(|a| {
-                                    self.neighbors
+                                    self.transports
+                                        .neighbors
                                         .get(&e.origin)
                                         .is_some_and(|n| n.endpoints.contains_key(&a.address))
                                 })
@@ -5587,7 +4891,7 @@ impl Node {
                     let introduction_proven = ticket.is_some()
                         && (*cookie != [0; 16]
                             || address.is_some_and(|a| {
-                                self.neighbors.get(&e.origin).is_some_and(|n| {
+                                self.transports.neighbors.get(&e.origin).is_some_and(|n| {
                                     n.validated
                                         .get(&(a.socket, a.address))
                                         .is_some_and(|until| *until > now)
@@ -5642,7 +4946,8 @@ impl Node {
                         .or_else(|| {
                             address
                                 .filter(|address| {
-                                    self.neighbors
+                                    self.transports
+                                        .neighbors
                                         .get(&e.origin)
                                         .is_some_and(|n| n.endpoints.contains_key(&address.address))
                                 })
@@ -5651,7 +4956,8 @@ impl Node {
                         .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))?
                 };
                 let reply_address = address.filter(|a| {
-                    self.neighbors
+                    self.transports
+                        .neighbors
                         .get(&next)
                         .is_some_and(|n| n.endpoints.contains_key(&a.address))
                 });
@@ -5688,7 +4994,11 @@ impl Node {
                     let failure = self.session_engine.authorization_failed(*id, error);
                     return Err(self.session_failure(failure));
                 }
-                let publish_route = self.neighbors.get(&e.origin).is_some_and(|n| n.dynamic)
+                let publish_route = self
+                    .transports
+                    .neighbors
+                    .get(&e.origin)
+                    .is_some_and(|n| n.dynamic)
                     && !self.path_runtime.routes.contains_key(&e.origin);
                 if publish_route && self.path_runtime.routes.len() >= 4096 {
                     return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
@@ -5696,9 +5006,9 @@ impl Node {
                 // A second carrier must not rotate an already-live UDP seat's epoch.
                 let keep_udp_epoch = mode == Mode::NeighborAuth
                     && prepared.tcp()
-                    && !self.tcp_only
+                    && !self.transports.tcp_only
                     && self.session_engine.hop_preferred.contains_key(&e.origin)
-                    && self.neighbors[&e.origin]
+                    && self.transports.neighbors[&e.origin]
                         .validated
                         .values()
                         .any(|until| *until > now);
@@ -5753,6 +5063,7 @@ impl Node {
                     }
                     if let Some(endpoint) = address.filter(|endpoint| endpoint.tcp) {
                         let edge = self
+                            .transports
                             .tcp
                             .get_mut(&(endpoint.socket, endpoint.address))
                             .expect("confirmed stream");
@@ -5761,7 +5072,7 @@ impl Node {
                     }
                     if let Some(old) = effects.retired_epoch {
                         self.forget_udp_pmtu(|key| key.peer == e.origin);
-                        self.rebindings.invalidate_epoch(old);
+                        self.transports.rebindings.invalidate_epoch(old);
                         self.rebind_prune();
                     }
                 }
@@ -5793,8 +5104,7 @@ impl Node {
                 continue;
             }
             let valid = p.probe
-                || self
-                    .neighbors
+                || self.transports.neighbors
                     .get(&p.packet.next)
                     .and_then(|n| n.validated.get(&(p.packet.socket, p.packet.address)))
                     .is_some_and(|t| *t > now)
@@ -5841,7 +5151,7 @@ impl Node {
         let effects = self.path_runtime.paths.tick(now / 1000, &access);
         let _ = self.effects(effects, None, wall, now);
         let mut retained_paths = BTreeSet::new();
-        for edge in self.tcp.values() {
+        for edge in self.transports.tcp.values() {
             let stream = &edge.carrier;
             stream.retain_path_ids(&mut retained_paths);
         }
@@ -5908,6 +5218,7 @@ impl Node {
             self.record_drop(error);
         }
         let idle: Vec<_> = self
+            .transports
             .neighbors
             .iter()
             .filter(|(peer, neighbor)| {
@@ -5928,7 +5239,7 @@ impl Node {
             .collect();
         for peer in idle {
             self.mark_down(peer, wall, now);
-            self.neighbors.remove(&peer);
+            self.transports.neighbors.remove(&peer);
             self.path_runtime.routes.retain(|_, next| *next != peer);
         }
         self.responses.retain(|_, c| c.expires > wall);
@@ -5978,7 +5289,7 @@ impl Node {
             .iter()
             .map(|(path, metrics)| {
                 let mut snapshot = metrics.clone();
-                for edge in self.tcp.values() {
+                for edge in self.transports.tcp.values() {
                     let stream = &edge.carrier;
                     let (frames, bytes) = stream.queued_path(*path);
                     snapshot.queued_frames += frames;
@@ -6018,7 +5329,7 @@ impl Node {
         Resources {
             #[cfg(target_os = "linux")]
             autonomy: self.autonomy_resources(),
-            neighbors: self.neighbors.len(),
+            neighbors: self.transports.neighbors.len(),
             handshakes: self.session_engine.handshakes.len(),
             sessions: self.session_engine.sessions.len(),
             hop_epochs: self.session_engine.hop_keys.len(),
@@ -6033,12 +5344,13 @@ impl Node {
             routes: self.path_runtime.routes.len(),
             candidates: self.candidates.len(),
             challenges: self.challenges.len(),
-            rebind_candidates: self.rebindings.candidate_count(),
-            rebind_probes: self.rebind_probes.len(),
-            rebind_seats: self.rebindings.seat_count(),
-            rebind_selected: self.rebind_selected.len(),
-            rebind_tuples: self.rebind_tuples.len(),
+            rebind_candidates: self.transports.rebindings.candidate_count(),
+            rebind_probes: self.transports.rebind_probes.len(),
+            rebind_seats: self.transports.rebindings.seat_count(),
+            rebind_selected: self.transports.rebind_selected.len(),
+            rebind_tuples: self.transports.rebind_tuples.len(),
             rebind_endpoints: self
+                .transports
                 .neighbors
                 .values()
                 .map(|neighbor| neighbor.endpoints.len())
@@ -6047,6 +5359,7 @@ impl Node {
             stun_observations: self.stun.counts().1,
             label_limiters: self.label_rates.len(),
             retained_packet_bytes: self
+                .transports
                 .tcp
                 .values()
                 .map(|edge| edge.carrier.retained_bytes())
@@ -6069,12 +5382,14 @@ impl Node {
                     .map(|p| p.packet.capacity())
                     .sum::<usize>()
                 + self
+                    .transports
                     .rebind_probes
                     .values()
                     .map(|probe| probe.packet.bytes.capacity())
                     .sum::<usize>(),
-            tcp_connections: self.tcp.len(),
+            tcp_connections: self.transports.tcp.len(),
             tcp_queued_frames: self
+                .transports
                 .tcp
                 .values()
                 .map(|edge| edge.carrier.queued_frames())
@@ -6204,7 +5519,7 @@ impl Node {
         format!(
             "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={} policy={}",
             &self.id()[..4],
-            self.neighbors.len(),
+            self.transports.neighbors.len(),
             self.session_engine.sessions.len(),
             self.path_runtime.paths.active_count(),
             self.path_runtime.paths.labels.occupied(),
@@ -6215,8 +5530,8 @@ impl Node {
             self.stats.retries,
             self.stats.control_errors,
             self.stats.last_drop,
-            self.require_hop_auth,
-            !self.require_hop_auth,
+            self.transports.require_hop_auth,
+            !self.transports.require_hop_auth,
             self.policy_name(),
         )
     }
@@ -6254,7 +5569,7 @@ mod node_flow_tests {
 
     fn receive_signal(node: &Node, step: u8) -> (SocketAddr, Vec<u8>) {
         let mut buf = [0; UDP_MAX];
-        while let Ok((n, address)) = node.sockets[0].recv_from(&mut buf) {
+        while let Ok((n, address)) = node.transports.sockets[0].recv_from(&mut buf) {
             let envelope = Envelope::decode(&buf[..n], &node.trust, WALL).unwrap();
             if matches!(envelope.payload, Payload::Signal { step: actual, .. } if actual == step) {
                 return (address, buf[..n].to_vec());
@@ -6328,7 +5643,7 @@ mod node_flow_tests {
         let (source, mut first) = receive_signal(b, 1);
         b.datagram(source, &mut first, WALL, 0, true).unwrap();
         let mut cookie = [0; UDP_MAX];
-        let (n, source) = a.sockets[0].recv_from(&mut cookie).unwrap();
+        let (n, source) = a.transports.sockets[0].recv_from(&mut cookie).unwrap();
         a.datagram(source, &mut cookie[..n], WALL, 0, true).unwrap();
         let (source, mut first) = receive_signal(b, 1);
         b.datagram(source, &mut first, WALL, 0, true).unwrap();
@@ -6376,7 +5691,9 @@ mod node_flow_tests {
         sender.attach_tcp(a, 0, a_addr, right, WALL, 0).unwrap();
         sender.begin_tcp_neighbor(a, 0, a_addr, WALL, 0).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !receiver.tcp[&(0, b_addr)].ready || !sender.tcp[&(0, a_addr)].ready {
+        while !receiver.transports.tcp[&(0, b_addr)].ready
+            || !sender.transports.tcp[&(0, a_addr)].ready
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "TCP NeighborAuth did not finish"
@@ -6385,7 +5702,7 @@ mod node_flow_tests {
             sender.poll(WALL, 0).unwrap();
             std::thread::yield_now();
         }
-        assert!(receiver.neighbors[&b].validated.is_empty());
+        assert!(receiver.transports.neighbors[&b].validated.is_empty());
         assert!(receiver.neighbor_epoch(b).is_some());
         let head = receiver
             .access_gate

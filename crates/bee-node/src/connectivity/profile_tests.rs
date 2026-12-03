@@ -195,7 +195,7 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     );
     assert!(nodes[1].stats.cookie_retries_sent > 0 && nodes[1].stats.cookies_validated > 0);
     assert!(nodes[1].stats.signature_checks > 0 && nodes[1].stats.noise_started > 0);
-    assert!(nodes[0].neighbors[&f.b_id].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&f.b_id].configured.is_empty());
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
     let now = test_fixtures::activate_addresses(&mut nodes)?;

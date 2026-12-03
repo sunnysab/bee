@@ -37,14 +37,14 @@ fn discovered_address_authenticates_a_trusted_identity_and_carries_data() -> Res
     let target = nodes[1].id();
     let address = nodes[1].addresses()?[0];
     // A trusts B's identity only: the configured dial entry refuses the very same tuple.
-    assert!(!nodes[0].neighbors.contains_key(&target));
+    assert!(!nodes[0].transports.neighbors.contains_key(&target));
     assert!(matches!(
         nodes[0].begin_neighbor_at(target, address, WALL, 0),
         Err(Error::Invalid("UNCONFIGURED_ENDPOINT"))
     ));
 
     let attempt = nodes[0].begin_discovered_neighbor(target, address, WALL, 0)?;
-    let neighbor = &nodes[0].neighbors[&target];
+    let neighbor = &nodes[0].transports.neighbors[&target];
     assert!(neighbor.configured.is_empty());
     assert!(neighbor.validated.is_empty());
     // The untrusted tuple is not a send target, not a live link and not a path.
@@ -69,7 +69,7 @@ fn discovered_address_authenticates_a_trusted_identity_and_carries_data() -> Res
         counters.counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
         0
     );
-    assert!(nodes[0].neighbors[&target].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&target].configured.is_empty());
     assert_eq!(nodes[0].endpoint(target, 0, None)?, address);
     // The authenticated install path publishes the control route, not the discovered entry.
     assert!(nodes[0].path_runtime.routes.contains_key(&target));
@@ -139,7 +139,11 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
         nodes[0].begin_discovered_neighbor(b, c_address, WALL, 0),
         Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"))
     ));
-    assert_eq!(nodes[0].neighbors.len(), 1, "no placeholder left behind");
+    assert_eq!(
+        nodes[0].transports.neighbors.len(),
+        1,
+        "no placeholder left behind"
+    );
     assert!(!nodes[0].path_runtime.routes.contains_key(&b));
     assert!(
         !nodes[0]
@@ -156,12 +160,16 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     let hop = nodes[0]
         .neighbor_epoch(c)
         .ok_or(Error::Invalid("NEIGHBOR_SETUP_FAILED"))?;
-    let validated = nodes[0].neighbors[&c].validated.clone();
+    let validated = nodes[0].transports.neighbors[&c].validated.clone();
     nodes[0].begin_discovered_neighbor(b, b_address, WALL, 0)?;
     assert_eq!(nodes[0].neighbor_epoch(c), Some(hop));
-    assert_eq!(nodes[0].neighbors[&c].validated, validated);
-    assert!(nodes[0].neighbors[&c].configured.contains(&c_address));
-    assert_eq!(nodes[0].neighbors.len(), 2);
+    assert_eq!(nodes[0].transports.neighbors[&c].validated, validated);
+    assert!(
+        nodes[0].transports.neighbors[&c]
+            .configured
+            .contains(&c_address)
+    );
+    assert_eq!(nodes[0].transports.neighbors.len(), 2);
 
     // The trusted-lab policy has no per-hop authentication to attach an attempt to.
     let mut lab = bound(false, 2)?;
@@ -171,7 +179,7 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
         lab[0].begin_discovered_neighbor(peer, address, WALL, 0),
         Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"))
     ));
-    assert!(lab[0].neighbors.is_empty());
+    assert!(lab[0].transports.neighbors.is_empty());
     Ok(())
 }
 
@@ -235,7 +243,7 @@ fn an_active_hop_refuses_lookup_results_without_touching_its_state() -> Result<(
     }
     assert_eq!(nodes[0].neighbor_epoch(target), Some(hop));
     assert_eq!(nodes[0].session_epoch(target), Some(epoch));
-    assert_eq!(nodes[0].neighbors[&target].endpoints.len(), 1);
+    assert_eq!(nodes[0].transports.neighbors[&target].endpoints.len(), 1);
     assert!(
         !nodes[0]
             .session_engine
@@ -285,7 +293,7 @@ fn failed_initial_send_rolls_back_only_its_discovered_attempt() -> Result<()> {
             .values()
             .any(|h| h.peer == second)
     );
-    assert!(!nodes[0].neighbors.contains_key(&second));
+    assert!(!nodes[0].transports.neighbors.contains_key(&second));
     assert!(!nodes[0].path_runtime.routes.contains_key(&second));
     assert_eq!(nodes[0].tuple_owner(second_address), None);
     Ok(())
@@ -313,7 +321,7 @@ fn refused_and_expired_attempts_keep_no_transport_hop_or_live_attempt() -> Resul
     assert!(nodes[0].neighbor_epoch(target).is_none());
     assert!(!nodes[0].path_runtime.routes.contains_key(&target));
     assert!(nodes[0].endpoint(target, 11_000, None).is_err());
-    assert!(!nodes[0].neighbors.contains_key(&target));
+    assert!(!nodes[0].transports.neighbors.contains_key(&target));
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     Ok(())
 }

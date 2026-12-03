@@ -827,6 +827,7 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
 
 fn diagnostics(node: &Node, now: u64) -> Result<Value> {
     let neighbors = node
+        .transports
         .neighbors
         .iter()
         .map(|(peer, neighbor)| {
@@ -875,7 +876,7 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
             "observed_at": fact.observed_at,
             "expires_at": fact.expires_at,
         })).collect::<Vec<_>>(),
-        "tcp_carriers": node.tcp.len(),
+        "tcp_carriers": node.transports.tcp.len(),
         "reachable": reachable,
         "neighbors": neighbors,
         "resources": {
@@ -2338,9 +2339,13 @@ mod tests {
                 .iter()
                 .map(|n| n["peer"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>(),
-            node.neighbors.keys().map(|id| hex(id)).collect::<Vec<_>>()
+            node.transports
+                .neighbors
+                .keys()
+                .map(|id| hex(id))
+                .collect::<Vec<_>>()
         );
-        for (reported, (peer, neighbor)) in reported.iter().zip(&node.neighbors) {
+        for (reported, (peer, neighbor)) in reported.iter().zip(&node.transports.neighbors) {
             assert_eq!(
                 reported["hop_epoch_installed"],
                 json!(node.neighbor_epoch(*peer).is_some())
@@ -3022,7 +3027,7 @@ mod tests {
         assert_eq!(node.stats.stun_requests, 0);
         let (members, neighbors, paths, sessions) = (
             node.trust.members.len(),
-            node.neighbors.len(),
+            node.transports.neighbors.len(),
             node.path_runtime.paths.path_count(),
             node.session_count(),
         );
@@ -3086,13 +3091,13 @@ mod tests {
         assert_eq!(
             (
                 node.trust.members.len(),
-                node.neighbors.len(),
+                node.transports.neighbors.len(),
                 node.path_runtime.paths.path_count(),
                 node.session_count()
             ),
             (members, neighbors, paths, sessions)
         );
-        assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
+        assert!(node.transports.neighbors.is_empty() && node.path_runtime.routes.is_empty());
         assert_eq!(
             (
                 node.stats.sent_data,

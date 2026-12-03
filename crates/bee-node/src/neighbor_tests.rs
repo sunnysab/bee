@@ -57,7 +57,7 @@ fn withheld_session_ready_keeps_the_new_epoch_out_of_path_admission() {
     let mut bytes = [0; 2048];
     for _ in 0..32 {
         for (index, node) in nodes.iter_mut().enumerate() {
-            let Ok((size, source)) = node.sockets[0].recv_from(&mut bytes) else {
+            let Ok((size, source)) = node.transports.sockets[0].recv_from(&mut bytes) else {
                 continue;
             };
             let wire = &mut bytes[..size];
@@ -88,7 +88,9 @@ fn withheld_session_ready_keeps_the_new_epoch_out_of_path_admission() {
     assert_eq!(nodes[0].neighbor_epoch(b), Some(hop));
 
     let rejected = nodes[0].install(vec![a, b], 60, WALL + 1, 1000).unwrap();
-    let (size, from) = nodes[1].sockets[0].recv_from(&mut bytes).unwrap();
+    let (size, from) = nodes[1].transports.sockets[0]
+        .recv_from(&mut bytes)
+        .unwrap();
     let frame = SignedFrame::decode(&bytes[..size], crate::UDP_MAX).unwrap();
     assert!(matches!(
         Payload::decode(frame.header.message_type, frame.payload).unwrap(),

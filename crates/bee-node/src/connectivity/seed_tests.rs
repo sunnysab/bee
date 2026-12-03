@@ -282,7 +282,7 @@ fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()>
         );
         assert!(!node.discovery_enabled());
         assert!(
-            node.neighbors.is_empty()
+            node.transports.neighbors.is_empty()
                 && node.session_engine.sessions.is_empty()
                 && node.path_runtime.routes.is_empty()
         );
@@ -348,7 +348,7 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
         assert_eq!(node.member_count(), Some(1));
         assert!(!node.discovery_enabled());
         assert!(
-            node.neighbors.is_empty()
+            node.transports.neighbors.is_empty()
                 && node.session_engine.sessions.is_empty()
                 && node.path_runtime.routes.is_empty()
         );
@@ -384,7 +384,7 @@ fn protected_seed_tickets_do_not_grant_managed_membership() -> Result<()> {
     assert_eq!(node.member_count(), Some(1));
     assert!(!node.discovery_enabled());
     assert!(
-        node.neighbors.is_empty()
+        node.transports.neighbors.is_empty()
             && node.session_engine.sessions.is_empty()
             && node.path_runtime.routes.is_empty()
     );
@@ -419,7 +419,7 @@ fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> R
     let mut options = config(&scratch, bootstrap);
     options.seeds = vec![a_id]; // Replaced, not merged; caller-owned options otherwise stay intact.
     nodes[0].enable_discovery_with_seeds(loaded, options, runtime.handle(), WALL, 0)?;
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     assert!(nodes[1].trust.member(&a_id).is_err());
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline && nodes[0].neighbor_epoch(b_id).is_none() {
@@ -433,7 +433,7 @@ fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> R
     assert_eq!(nodes[0].neighbor_epoch(b_id), nodes[1].neighbor_epoch(a_id));
     assert!(nodes[1].stats.cookie_retries_sent > 0);
     assert!(nodes[1].stats.signature_checks > 0 && nodes[1].stats.noise_started > 0);
-    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
     let now = test_fixtures::activate_addresses(&mut nodes)?;
@@ -487,18 +487,18 @@ fn protected_seed_same_key_stranger_and_wrong_key_grant_no_channel() -> Result<(
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(200));
             pump(&mut nodes, 0)?;
-            if !wrong_key && !nodes[0].neighbors.is_empty() {
+            if !wrong_key && !nodes[0].transports.neighbors.is_empty() {
                 break;
             }
         }
         assert!(nodes[0].discovery_local_addr().is_some());
         if !wrong_key {
             assert!(
-                nodes[0].neighbors.contains_key(&b_id),
+                nodes[0].transports.neighbors.contains_key(&b_id),
                 "poisoned hint was not attempted"
             );
         } else {
-            assert!(nodes[0].neighbors.is_empty());
+            assert!(nodes[0].transports.neighbors.is_empty());
         }
         assert!(nodes[0].trust.member(&c_id).is_err());
         assert!(nodes[1].trust.member(&a_id).is_err());
@@ -557,7 +557,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     let route = path(&mut nodes, &[0, 1, 2], 0)?;
     let now = test_fixtures::activate_addresses(&mut nodes)?;
     let epoch = nodes[0].session_epoch(b_id);
-    let configured = nodes[0].neighbors[&relay_id].configured.clone();
+    let configured = nodes[0].transports.neighbors[&relay_id].configured.clone();
     let file = seed_file(&scratch, &nodes[0], &[tickets[1].clone()])?;
     let mut bytes = std::fs::read(&file)?;
     bytes[69] ^= 1;
@@ -576,7 +576,10 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     assert!(nodes[1].stats.forwarded > forwarded);
     assert_eq!(nodes[1].session_count(), 0);
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
-    assert_eq!(nodes[0].neighbors[&relay_id].configured, configured);
+    assert_eq!(
+        nodes[0].transports.neighbors[&relay_id].configured,
+        configured
+    );
 
     // A separate, lawful seed has never run a Node and has no announced mesh endpoint.
     let mut claims = tickets[1].claims.clone();
@@ -633,7 +636,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
         Some(&1)
     );
     assert!(nodes[0].neighbor_epoch(offline_id).is_none());
-    assert!(!nodes[0].neighbors.contains_key(&offline_id));
+    assert!(!nodes[0].transports.neighbors.contains_key(&offline_id));
     assert!(matches!(
         nodes[0].begin_session(offline_id, WALL, now),
         Err(Error::Invalid("NO_CONTROL_ROUTE"))
@@ -659,7 +662,10 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     assert!(nodes[1].stats.forwarded > forwarded);
     assert_eq!(nodes[1].session_count(), 0);
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
-    assert_eq!(nodes[0].neighbors[&relay_id].configured, configured);
+    assert_eq!(
+        nodes[0].transports.neighbors[&relay_id].configured,
+        configured
+    );
     let probe = nodes[0]
         .session_engine
         .sessions
@@ -713,7 +719,7 @@ fn one_discovery_key_shared_by_two_memberships_authorizes_neither_side() -> Resu
         assert!(node.neighbor_epoch(peer).is_none());
         assert!(node.session_epoch(peer).is_none());
         assert!(
-            !node.neighbors.contains_key(&peer),
+            !node.transports.neighbors.contains_key(&peer),
             "a refused hint leaves no placeholder"
         );
         assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
@@ -772,7 +778,7 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
     ));
     assert!(!node.discovery_enabled() && node.discovery_cleanup.is_none());
     assert!(
-        node.neighbors.is_empty()
+        node.transports.neighbors.is_empty()
             && node.session_engine.sessions.is_empty()
             && node.path_runtime.routes.is_empty()
     );
@@ -913,7 +919,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         .get("COOKIE_REQUIRED")
         .copied()
         .unwrap_or(0);
-    nodes[4].sockets[0].send_to(&frame, owner_addr)?;
+    nodes[4].transports.sockets[0].send_to(&frame, owner_addr)?;
     pump(&mut nodes, now)?;
     assert_eq!(
         nodes[0]
@@ -939,7 +945,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     assert_eq!(nodes[0].member_count(), Some(1));
     assert_eq!(nodes[0].trust.members.len(), 1);
     assert!(
-        !nodes[0].neighbors.contains_key(&stranger_id)
+        !nodes[0].transports.neighbors.contains_key(&stranger_id)
             && !nodes[0]
                 .session_engine
                 .hop_preferred
@@ -966,7 +972,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         .get("BAD_HOP_MAC")
         .copied()
         .unwrap_or(0);
-    nodes[4].sockets[0].send_to(&forged, relay_addr)?;
+    nodes[4].transports.sockets[0].send_to(&forged, relay_addr)?;
     pump(&mut nodes, now)?;
     assert_eq!(
         nodes[2].stats.forwarded, forwarded,
@@ -989,7 +995,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     assert_eq!(nodes[2].path_runtime.paths.path_count(), relay_paths);
     assert_eq!(nodes[2].session_count(), relay_sessions);
     assert!(
-        !nodes[2].neighbors.contains_key(&stranger_id)
+        !nodes[2].transports.neighbors.contains_key(&stranger_id)
             && !nodes[2].path_runtime.routes.contains_key(&stranger_id)
             && nodes[2].session_epoch(stranger_id).is_none()
             && nodes[2]

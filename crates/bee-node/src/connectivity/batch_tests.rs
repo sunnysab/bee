@@ -212,7 +212,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             .values()
             .all(|handshake| handshake.address != Some(SocketAddr::V4(own)))
     );
-    if let Some(neighbor) = nodes[0].neighbors.get(&seed) {
+    if let Some(neighbor) = nodes[0].transports.neighbors.get(&seed) {
         assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
         assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
         assert!(!neighbor.endpoints.contains_key(&SocketAddr::V4(own)));
@@ -243,6 +243,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(nodes[0].session_engine.handshakes.is_empty());
     assert!(
         nodes[0]
+            .transports
             .neighbors
             .values()
             .all(|neighbor| neighbor.configured.is_empty() && neighbor.validated.is_empty())
@@ -331,7 +332,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         assert!(attempt.inflight.is_none());
         assert!(nodes[0].session_engine.handshakes.is_empty());
     }
-    assert!(!nodes[0].neighbors.contains_key(&seed));
+    assert!(!nodes[0].transports.neighbors.contains_key(&seed));
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
     assert!(
@@ -452,6 +453,7 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     assert!(nodes[0].session_engine.handshakes.is_empty());
     assert!(
         nodes[0]
+            .transports
             .neighbors
             .values()
             .all(|neighbor| neighbor.validated.is_empty() && neighbor.configured.is_empty())

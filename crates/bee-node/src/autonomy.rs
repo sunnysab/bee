@@ -294,11 +294,19 @@ impl Node {
     fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
         #[cfg(feature = "connectivity-mapping")]
         {
-            if self.tcp_only || !self.require_hop_auth || self.trust.member(&self.id()).is_err() {
+            if self.transports.tcp_only
+                || !self.transports.require_hop_auth
+                || self.trust.member(&self.id()).is_err()
+            {
                 return None;
             }
             let observation = self.port_mapping_observation()?;
-            let local = self.sockets.get(observation.socket)?.local_addr().ok()?;
+            let local = self
+                .transports
+                .sockets
+                .get(observation.socket)?
+                .local_addr()
+                .ok()?;
             if observation.validation_deadline_ms <= now
                 || local != SocketAddr::V4(observation.local)
                 || *observation.local.ip() != observation.binding.local_addr
@@ -348,7 +356,7 @@ impl Node {
             s.own_node = None;
             s.queue.retain(|f| f.key != Key::Node(own));
             s.request_refresh();
-            for edge in self.tcp.values_mut() {
+            for edge in self.transports.tcp.values_mut() {
                 let carrier = &mut edge.carrier;
                 carrier.discard_local_publications(None);
             }
@@ -554,7 +562,7 @@ impl Node {
                     || address.ip().is_unspecified()
                     || address.ip().is_multicast()
                     || !bee_core::transport::is_unicast_target(*address)
-                    || (!self.require_hop_auth && !address.ip().is_loopback())
+                    || (!self.transports.require_hop_auth && !address.ip().is_loopback())
                     || !(direct || dynamic)
                     || !endpoints.insert(*address)
                 {
@@ -570,14 +578,14 @@ impl Node {
             } else {
                 // `add_bootstrap` refuses an existing Neighbor after admission; refuse while the
                 // rejection is still free of persistent or transport state.
-                if self.neighbors.contains_key(&id) {
+                if self.transports.neighbors.contains_key(&id) {
                     return Err(Error::Invalid("RESTART_REQUIRED"));
                 }
                 additions += 1;
             }
             // New pins are installed before a removed pin is withdrawn, so a tuple that any
             // Neighbor still owns is a temporary overlap the current table cannot hold.
-            for (peer, neighbor) in &self.neighbors {
+            for (peer, neighbor) in &self.transports.neighbors {
                 if *peer != id
                     && addresses
                         .iter()
@@ -587,7 +595,7 @@ impl Node {
                 }
             }
         }
-        if self.neighbors.len().saturating_add(additions) > self.limits.neighbors {
+        if self.transports.neighbors.len().saturating_add(additions) > self.limits.neighbors {
             return Err(Error::Invalid("RESTART_REQUIRED"));
         }
         Ok(())
@@ -625,7 +633,7 @@ impl Node {
         if seeds.len() == 1 {
             return addresses.len() == 1;
         }
-        if let Some(neighbor) = self.neighbors.get(&id)
+        if let Some(neighbor) = self.transports.neighbors.get(&id)
             && !neighbor.dynamic
             && neighbor.configured.len() >= 2
         {
@@ -696,7 +704,7 @@ impl Node {
             autonomy.request_refresh();
             self.withdraw_topology(peer);
             self.mark_down(peer, wall, now);
-            self.neighbors.remove(&peer);
+            self.transports.neighbors.remove(&peer);
             self.path_runtime.routes.retain(|_, next| *next != peer);
         }
         Ok(())
@@ -1557,8 +1565,8 @@ impl Node {
         let Some(e) = &self.enrollment else {
             return false;
         };
-        if !self.require_hop_auth
-            || self.tcp_only
+        if !self.transports.require_hop_auth
+            || self.transports.tcp_only
             || e.autonomy.seeds.is_empty()
             || !self
                 .native
@@ -1580,6 +1588,7 @@ impl Node {
     fn discover_peers(&mut self, wall: u64, now: u64) -> Result<()> {
         let mut excluded = BTreeSet::from([self.id()]);
         let mut validated: BTreeSet<_> = self
+            .transports
             .neighbors
             .iter()
             .flat_map(|(id, n)| {
@@ -1701,12 +1710,15 @@ impl Node {
                 }
                 continue;
             }
-            if !self.neighbors.contains_key(&peer) {
+            if !self.transports.neighbors.contains_key(&peer) {
                 if self.add_peer(peer, vec![address]).is_err() {
                     continue;
                 }
-            } else if !self.neighbors[&peer].configured.contains(&address) {
-                let n = self.neighbors.get_mut(&peer).expect("present");
+            } else if !self.transports.neighbors[&peer]
+                .configured
+                .contains(&address)
+            {
+                let n = self.transports.neighbors.get_mut(&peer).expect("present");
                 if n.validated.values().any(|until| *until > now) {
                     // An alternative family is still only a candidate, never an overwrite.
                     if n.configured.len() >= 2
@@ -2782,7 +2794,7 @@ pub(crate) mod tests {
         }));
 
         // The fixture marks a live address with no matching socket family. No packet is sent.
-        let neighbor = node.neighbors.get_mut(&destination).unwrap();
+        let neighbor = node.transports.neighbors.get_mut(&destination).unwrap();
         let address = "[::1]:1".parse().unwrap();
         neighbor.validated = BTreeMap::from([((0, address), now + 1000)]);
         neighbor.endpoints = BTreeMap::from([(address, now + 1000)]);
@@ -3066,11 +3078,12 @@ pub(crate) mod tests {
         // Keep the real IPv4 descriptor and its port alive but out of the poll list, so every
         // IPv4 reply lands in a socket nothing ever reads.
         let index = lab.nodes[0]
+            .transports
             .sockets
             .iter()
             .position(|socket| socket.local_addr().is_ok_and(|local| local.is_ipv4()))
             .expect("dual-stack lab binds one IPv4 socket per node");
-        let dead_v4 = lab.nodes[0].sockets.remove(index);
+        let dead_v4 = lab.nodes[0].transports.sockets.remove(index);
         let end = 19_500;
         lab.pump(0, 0);
         assert!(lab.nodes[1].session_engine.handshakes.values().any(|h| {
@@ -3081,23 +3094,23 @@ pub(crate) mod tests {
         lab.pump(25, end);
         let leaf = &lab.nodes[1];
         let root_node = &lab.nodes[0];
-        let leaf_v6 = leaf.neighbors[&root]
+        let leaf_v6 = leaf.transports.neighbors[&root]
             .validated
             .iter()
             .filter(|(_, until)| **until > end)
             .any(|((socket, address), _)| {
                 address.is_ipv6()
-                    && leaf.sockets[*socket]
+                    && leaf.transports.sockets[*socket]
                         .local_addr()
                         .is_ok_and(|local| local.is_ipv6())
             });
-        let root_v6 = root_node.neighbors[&leaf.id()]
+        let root_v6 = root_node.transports.neighbors[&leaf.id()]
             .validated
             .iter()
             .filter(|(_, until)| **until > end)
             .any(|((socket, address), _)| {
                 address.is_ipv6()
-                    && root_node.sockets[*socket]
+                    && root_node.transports.sockets[*socket]
                         .local_addr()
                         .is_ok_and(|local| local.is_ipv6())
             });
@@ -3138,8 +3151,8 @@ pub(crate) mod tests {
         let mut lab = Lab::dual(2);
         let root = lab.nodes[0].id();
         // Neither parked socket is polled: IPv4 times out, then IPv6 has no local socket.
-        let _dead_v4 = lab.nodes[0].sockets.remove(0);
-        let _missing_v6 = lab.nodes[1].sockets.remove(1);
+        let _dead_v4 = lab.nodes[0].transports.sockets.remove(0);
+        let _missing_v6 = lab.nodes[1].transports.sockets.remove(1);
         lab.pump(0, 10_500);
         let leaf = &lab.nodes[1];
         assert_eq!(leaf.stats.control_errors, 1);
@@ -3167,7 +3180,7 @@ pub(crate) mod tests {
                 let a = &mut lab.nodes[1];
                 a.enrollment_tick(WALL + now / 1000, now).unwrap();
                 let mut buf = [0; 1200];
-                while let Ok((len, src)) = a.sockets[0].recv_from(&mut buf) {
+                while let Ok((len, src)) = a.transports.sockets[0].recv_from(&mut buf) {
                     let discard = bee_wire::envelope::SignedFrame::decode(&buf[..len], 1200)
                         .ok()
                         .and_then(|f| Payload::decode(f.header.message_type, f.payload).ok())

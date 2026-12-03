@@ -59,7 +59,7 @@ fn dual_paths_count_actual_family_bytes_without_counting_replays() {
         assert_eq!(metrics(&nodes[1], id).rx_verified_frames, 1);
         assert!(nodes[1].receive_ip().is_none());
         let destination = nodes[1].addresses().unwrap()[family];
-        nodes[0].sockets[family]
+        nodes[0].transports.sockets[family]
             .send_to(&frame, destination)
             .unwrap();
         pump(&mut nodes, 0).unwrap();

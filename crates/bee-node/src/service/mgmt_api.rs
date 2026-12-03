@@ -3675,7 +3675,7 @@ fn neighbor_values(node: &Node, wall: u64, now: u64) -> Vec<Value> {
     node.trust.members.keys().filter(|peer| **peer != node.id()).map(|peer| {
         let active = paths.remove(peer).unwrap_or_default();
         let mut endpoints = BTreeSet::new();
-        if let Some(neighbor) = node.neighbors.get(peer) {
+        if let Some(neighbor) = node.transports.neighbors.get(peer) {
             endpoints.extend(neighbor.configured.iter().copied());
             endpoints.extend(neighbor.endpoints.iter().filter(|(_,until)| **until > now).map(|(address,_)| *address));
         }

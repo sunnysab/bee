@@ -673,7 +673,7 @@ pub(crate) mod socket_test {
         let public = lab.nodes[1].identity.public();
         let peer = lab.nodes[1].id();
         crate::permit::tests::with_synthetic_native(&mut lab.nodes[0], &[public], |node| {
-            let socket = &node.sockets[0];
+            let socket = &node.transports.sockets[0];
             let permit = node.native.as_ref().unwrap();
             let local = "192.0.2.1:49001".parse().unwrap();
             let remote = "192.0.2.3:49000".parse().unwrap();

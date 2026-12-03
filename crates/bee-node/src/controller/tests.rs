@@ -361,7 +361,7 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
             .map(|(endpoint, _)| endpoint)
             .collect();
         assert_eq!(transports.len(), 2);
-        let profiles = &mut node.neighbors.get_mut(&neighbor).unwrap().mtus;
+        let profiles = &mut node.transports.neighbors.get_mut(&neighbor).unwrap().mtus;
         for endpoint in transports {
             profiles.insert(endpoint, 1500);
         }
@@ -404,7 +404,7 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     assert_eq!(node.mesh_paths(peer, 6000), [old]);
 
     let socket = node.path_transport(old, true, 6001).unwrap().socket;
-    limit_ipv6(&node.sockets[socket], 1280);
+    limit_ipv6(&node.transports.sockets[socket], 1280);
     let mut packet = large_packet();
     packet[8..24].copy_from_slice(&"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
     packet[24..40].copy_from_slice(&"fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
@@ -690,7 +690,7 @@ fn native_send_mesh_failure_unwinds_after_selection_without_resurrecting_targets
             let result = node.send_mesh(peer, flow(), &packet(), 8, 5000);
             assert!(result.is_err());
             assert!(node.enrollment.is_some(), "nested send must defer cleanup");
-            assert!(node.sockets.is_empty());
+            assert!(node.transports.sockets.is_empty());
             assert_eq!(node.stats.sent_data, data);
             // One positive send and one rejected send consumed counters; no hidden retry.
             let probe = node.session_engine.sessions[&(peer, epoch)]
@@ -950,7 +950,7 @@ fn fill_tcp_carrier(node: &mut Node, peer: NodeId, address: std::net::SocketAddr
         )
         .unwrap();
     assert_eq!((packet.socket, packet.address), (0, address));
-    let carrier = &mut node.tcp.get_mut(&(0, address)).unwrap().carrier;
+    let carrier = &mut node.transports.tcp.get_mut(&(0, address)).unwrap().carrier;
     // Preserve existing entries; one real no-ACK control fills the original bounded carrier.
     for _ in carrier.queued_frames()..crate::stream::MAX_QUEUE {
         carrier.enqueue(&packet.bytes).unwrap();
@@ -1207,10 +1207,10 @@ fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
     // Shut down only this fixture's owned UDP write side: real kernel send fails after
     // signing, while local_addr, adjacency and budget preflight remain valid.
     use std::os::fd::AsRawFd;
-    let address = node.sockets[0].local_addr().unwrap();
-    node.sockets[0]
+    let address = node.transports.sockets[0].local_addr().unwrap();
+    node.transports.sockets[0]
         .connect(
-            node.neighbors[&peer]
+            node.transports.neighbors[&peer]
                 .configured
                 .iter()
                 .next()
@@ -1220,7 +1220,7 @@ fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
         .unwrap();
     // SAFETY: the socket remains owned and open for this call.
     assert_eq!(
-        unsafe { libc::shutdown(node.sockets[0].as_raw_fd(), libc::SHUT_WR) },
+        unsafe { libc::shutdown(node.transports.sockets[0].as_raw_fd(), libc::SHUT_WR) },
         0
     );
     let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
@@ -1237,10 +1237,12 @@ fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
     assert_eq!(node.path_runtime.source_paths, baseline.sources);
     assert!(pending.keys().all(|id| node.pending.contains_key(id)));
     // Replace only the failed fixture socket at the same loopback tuple, then run real retries.
-    drop(node.sockets.remove(0));
+    drop(node.transports.sockets.remove(0));
     let socket = std::net::UdpSocket::bind(address).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.sockets.insert(0, crate::runtime::Io::new(socket));
+    node.transports
+        .sockets
+        .insert(0, crate::runtime::Io::new(socket));
     baseline.assert_after_retries(&mut lab, 0, stage);
     baseline.assert_fresh_install(&mut lab, stage);
 }
@@ -1467,7 +1469,7 @@ fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_othe
             "{stage}"
         );
         let envelope = Envelope::decode(&bytes, &node.trust, WALL + 5).unwrap();
-        let address = node.neighbors[&peer]
+        let address = node.transports.neighbors[&peer]
             .configured
             .iter()
             .next()
@@ -1539,7 +1541,7 @@ fn a_fresh_local_context_rejoins_on_a_new_socket_and_replaces_old_business_epoch
         identity,
         enrollment,
         management_plane,
-        sockets,
+        transports,
         ..
     } = old;
     let management = enrollment.as_ref().unwrap().management_config.clone();
@@ -1560,9 +1562,9 @@ fn a_fresh_local_context_rejoins_on_a_new_socket_and_replaces_old_business_epoch
     .unwrap();
     assert_ne!(
         fresh.addresses().unwrap()[0],
-        sockets[0].local_addr().unwrap()
+        transports.sockets[0].local_addr().unwrap()
     );
-    drop(sockets);
+    drop(transports);
     assert_eq!(fresh.id(), b);
     assert_eq!(fresh.session_count(), 0);
     let rt = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
@@ -1688,7 +1690,7 @@ fn missing_return_route_never_consumes_the_received_initial_noise_state() {
         bee_core::control::Envelope::decode(&raw, &lab.nodes[2].trust, WALL + 1).unwrap();
     let address = lab.nodes[0].addresses().unwrap()[0];
     lab.nodes[2].path_runtime.routes.remove(&a);
-    lab.nodes[2].neighbors.remove(&a);
+    lab.nodes[2].transports.neighbors.remove(&a);
     let started = lab.nodes[2].stats.noise_started;
     assert!(matches!(
         lab.nodes[2].control(&envelope, relay, address, &raw, WALL + 1, 1500),
@@ -1744,10 +1746,12 @@ fn an_initial_neighbor_request_lost_before_cookie_is_retransmitted() {
     for node in &mut lab.nodes {
         node.pending.clear();
         node.session_engine.handshakes.clear();
-        while node.sockets[0].recv_from(&mut bytes).is_ok() {}
+        while node.transports.sockets[0].recv_from(&mut bytes).is_ok() {}
     }
     let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
-    let (size, _) = lab.nodes[0].sockets[0].recv_from(&mut bytes).unwrap();
+    let (size, _) = lab.nodes[0].transports.sockets[0]
+        .recv_from(&mut bytes)
+        .unwrap();
     let frame = bee_wire::envelope::SignedFrame::decode(&bytes[..size], UDP_MAX).unwrap();
     assert!(
         matches!(Payload::decode(frame.header.message_type, frame.payload).unwrap(),
@@ -1787,14 +1791,14 @@ fn neighbor_auth_recovers_when_any_one_handshake_datagram_is_lost() {
         for node in &mut lab.nodes {
             node.pending.clear();
             node.session_engine.handshakes.clear();
-            while node.sockets[0].recv_from(&mut bytes).is_ok() {}
+            while node.transports.sockets[0].recv_from(&mut bytes).is_ok() {}
         }
         lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
         let mut dropped = false;
         for _ in 0..32 {
             let mut progress = false;
             for (index, node) in lab.nodes[..2].iter_mut().enumerate() {
-                let Ok((size, source)) = node.sockets[0].recv_from(&mut bytes) else {
+                let Ok((size, source)) = node.transports.sockets[0].recv_from(&mut bytes) else {
                     continue;
                 };
                 progress = true;
@@ -1862,10 +1866,12 @@ fn initial_neighbor_retries_require_the_exact_live_unsplit_context() {
         for node in &mut lab.nodes {
             node.pending.clear();
             node.session_engine.handshakes.clear();
-            while node.sockets[0].recv_from(&mut bytes).is_ok() {}
+            while node.transports.sockets[0].recv_from(&mut bytes).is_ok() {}
         }
         let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
-        lab.nodes[0].sockets[0].recv_from(&mut bytes).unwrap();
+        lab.nodes[0].transports.sockets[0]
+            .recv_from(&mut bytes)
+            .unwrap();
         let node = &mut lab.nodes[1];
         let context = node.session_engine.handshakes.get_mut(&handshake).unwrap();
         match condition {
@@ -1881,7 +1887,7 @@ fn initial_neighbor_retries_require_the_exact_live_unsplit_context() {
         assert_eq!(node.stats.udp_sent_frames, sent, "{condition}");
         assert_eq!(node.stats.retries, retries, "{condition}");
         assert_eq!(
-            lab.nodes[0].sockets[0]
+            lab.nodes[0].transports.sockets[0]
                 .recv_from(&mut bytes)
                 .unwrap_err()
                 .kind(),
@@ -1901,7 +1907,7 @@ fn authenticated_incoming_neighbor_is_not_blocked_by_an_unproven_outbound_hint()
     let bad = dead.local_addr().unwrap();
     lab.nodes[0].mark_down(b, WALL + 1, 1000);
     lab.nodes[1].mark_down(a, WALL + 1, 1000);
-    let n = lab.nodes[0].neighbors.get_mut(&b).unwrap();
+    let n = lab.nodes[0].transports.neighbors.get_mut(&b).unwrap();
     n.configured = BTreeSet::from([bad]);
     n.endpoints = BTreeMap::from([(bad, 0)]);
     let outbound = lab.nodes[0]

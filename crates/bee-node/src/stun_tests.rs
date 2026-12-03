@@ -75,7 +75,7 @@ fn recv_ready(socket: &UdpSocket, buffer: &mut [u8]) -> (usize, SocketAddr) {
 
 /// Nothing about a STUN exchange may look like membership, a peer, a path or business traffic.
 fn assert_observing_only(node: &Node) {
-    assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
+    assert!(node.transports.neighbors.is_empty() && node.path_runtime.routes.is_empty());
     assert!(node.candidates.is_empty() && node.challenges.is_empty());
     assert_eq!(
         (
@@ -155,15 +155,15 @@ fn mapping_summary_compares_target_ips_and_discards_replaced_socket_generation()
     }
     assert_observing_only(&node);
     // Replacing the FD with the exact same local tuple is still a new generation.
-    let old = node.sockets[0].generation();
+    let old = node.transports.sockets[0].generation();
     let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
     drop(std::mem::replace(
-        &mut node.sockets[0],
+        &mut node.transports.sockets[0],
         crate::runtime::Io::new(placeholder),
     ));
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.sockets[0] = crate::runtime::Io::new(socket);
+    node.transports.sockets[0] = crate::runtime::Io::new(socket);
     let summary = &node.mapping_summaries(1)[0];
     assert_ne!(summary.generation, old);
     assert_eq!(summary.local, local);
@@ -189,7 +189,7 @@ fn ipv4_request_leaves_the_selected_socket_and_becomes_one_observation() {
         node.stun_observations(0),
         vec![StunObservation {
             socket: 0,
-            generation: node.sockets[0].generation(),
+            generation: node.transports.sockets[0].generation(),
             local_addr: local,
             server,
             external_addr: local,
@@ -273,7 +273,7 @@ fn a_transaction_belongs_to_its_socket_and_its_local_address() {
         node.stun_observations(0),
         vec![StunObservation {
             socket: 1,
-            generation: node.sockets[1].generation(),
+            generation: node.transports.sockets[1].generation(),
             local_addr: locals[1],
             server,
             external_addr: mapped,
@@ -692,8 +692,8 @@ fn a_replaced_local_address_invalidates_the_old_context() {
         .unwrap();
     assert_eq!(node.stun_observations(0).len(), 1);
     // Socket 1 keeps its index but gets a new local address, exactly like a rebind.
-    node.sockets[1] = UdpSocket::bind("127.0.0.3:0").unwrap().into();
-    node.sockets[1].set_nonblocking(true).unwrap();
+    node.transports.sockets[1] = UdpSocket::bind("127.0.0.3:0").unwrap().into();
+    node.transports.sockets[1].set_nonblocking(true).unwrap();
     let rebound = node.addresses().unwrap()[1];
     assert!(node.stun_observations(0).is_empty());
     // Only socket 0's unrelated transaction survives; socket 1's became unusable above.
@@ -923,12 +923,12 @@ fn a_response_socket_replacement_or_cancel_stops_retransmission() {
     );
     let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
     drop(std::mem::replace(
-        &mut node.sockets[0],
+        &mut node.transports.sockets[0],
         crate::runtime::Io::new(placeholder),
     ));
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.sockets[0] = crate::runtime::Io::new(socket);
+    node.transports.sockets[0] = crate::runtime::Io::new(socket);
     node.stun_tick(1_000).unwrap();
     assert_eq!(node.stats.stun_requests, 2);
     assert_eq!(node.resources().stun_pending, 0);

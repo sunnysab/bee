@@ -313,8 +313,8 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             && nodes[0].neighbor_epoch(b_id) == nodes[1].neighbor_epoch(a_id);
         Ok(ready.then_some(()))
     })?;
-    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
-    assert!(nodes[1].neighbors[&a_id].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
+    assert!(nodes[1].transports.neighbors[&a_id].configured.is_empty());
     println!("worker batches=1 peer_hint=true neighbor_ready=true");
     let (_, now) = tick(&mut nodes, started)?;
     crate::experiment::session(&mut nodes, 0, 1, now)?;
@@ -1915,8 +1915,8 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
              handshakes={}/{} drops0={:?} drops1={:?}",
             nodes[0].session_engine.sessions.len(),
             nodes[1].session_engine.sessions.len(),
-            nodes[0].neighbors.len(),
-            nodes[1].neighbors.len(),
+            nodes[0].transports.neighbors.len(),
+            nodes[1].transports.neighbors.len(),
             nodes[0].session_engine.handshakes.len(),
             nodes[1].session_engine.handshakes.len(),
             nodes[0].stats.drop_reasons,
@@ -2535,7 +2535,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
         .ok_or(Error::Invalid("NATIVE_FLIP_MANAGEMENT"))?
         .head();
     let noise_before = nodes[0].stats.noise_started;
-    let sockets_before = nodes[0].sockets.len();
+    let sockets_before = nodes[0].transports.sockets.len();
     let addresses_before = nodes[0].addresses()?;
 
     // The payload arms only now, with a live Session, Path and one delivered frame, so the
@@ -2551,7 +2551,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     {
         return Err(Error::Invalid("NATIVE_FLIP_PERMIT_WHILE_DOWN"));
     }
-    assert_eq!(nodes[0].sockets.len(), sockets_before);
+    assert_eq!(nodes[0].transports.sockets.len(), sockets_before);
     assert_eq!(nodes[0].addresses()?, addresses_before);
     let (_, now) = rounds.poll(&mut nodes, 0)?;
     let errno = match nodes[0].send_ip(route, &packet, 8, None, now) {
@@ -2575,7 +2575,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     if permit_after_send != "valid" {
         return Err(Error::Invalid("NATIVE_FLIP_PERMIT_AFTER_FAILURE"));
     }
-    assert_eq!(nodes[0].sockets.len(), sockets_before);
+    assert_eq!(nodes[0].transports.sockets.len(), sockets_before);
 
     // F1, up: the same Session, Path and packet deliver again and the counter keeps increasing.
     flip_step(2)?;
@@ -2634,7 +2634,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
         Err(Error::Invalid("NATIVE_CLOSED")) => {}
         _ => return Err(Error::Invalid("NATIVE_FLIP_CLOSED_EXPECTED")),
     }
-    assert!(nodes[1].sockets.is_empty());
+    assert!(nodes[1].transports.sockets.is_empty());
     assert!(nodes[1].native.is_some());
     assert!(
         nodes[1]
@@ -2650,7 +2650,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
         Err(Error::Invalid("NATIVE_CLOSED")) => {}
         _ => return Err(Error::Invalid("NATIVE_FLIP_REVIVED")),
     }
-    assert!(nodes[1].sockets.is_empty());
+    assert!(nodes[1].transports.sockets.is_empty());
     // Only now is the address back, so binding the exact tuple proves the closed peer released it:
     // while the alias was deleted the same bind would fail with EADDRNOTAVAIL for another reason.
     assert!(
@@ -2665,7 +2665,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
             .is_some_and(|permit| permit.check().is_ok())
     );
     assert_eq!(nodes[0].session_epoch(b_id), Some(epoch));
-    assert_eq!(nodes[0].sockets.len(), sockets_before);
+    assert_eq!(nodes[0].transports.sockets.len(), sockets_before);
 
     println!(
         "native_peer_flip baseline=1 down=ENETUNREACH errno={errno} \

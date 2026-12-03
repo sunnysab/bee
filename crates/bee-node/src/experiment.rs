@@ -392,7 +392,7 @@ pub fn run(name: &str) -> Report {
                 let hops = vec![nodes[0].id(), nodes[1].id()];
                 let retry_path = nodes[0].install(hops, 60, WALL, 0)?;
                 let mut buffer = [0; 65536];
-                let _ = nodes[1].sockets[0].recv_from(&mut buffer)?;
+                let _ = nodes[1].transports.sockets[0].recv_from(&mut buffer)?;
                 pump(&mut nodes, 200)?;
                 ensure(nodes[0].is_active(retry_path, 200), "CONTROL_RETRY_FAILED")?;
                 ensure(nodes[0].stats.retries > 0, "NO_RETRY_RECORDED")?;
@@ -461,7 +461,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         "scenario_id": name,
         "status": if passed { "passed" } else { "failed" },
         "error_code": error,
-        "mode": if nodes.first().is_some_and(|node|node.require_hop_auth) {"HOP_AUTH"} else {"TRUSTED_LAB"},
+        "mode": if nodes.first().is_some_and(|node|node.transports.require_hop_auth) {"HOP_AUTH"} else {"TRUSTED_LAB"},
         "loopback_only": true,
         "real_nat_evidence": false,
         "simulated_clock": true,
@@ -560,11 +560,23 @@ mod tests {
                 .encode(&node.identity, network, to, &p, WALL)
                 .unwrap()
         };
-        nodes[1].neighbors.get_mut(&from).unwrap().output.tokens = 0;
+        nodes[1]
+            .transports
+            .neighbors
+            .get_mut(&from)
+            .unwrap()
+            .output
+            .tokens = 0;
         nodes[0].transmit_bytes(to, address, &bytes, 0).unwrap();
         pump(&mut nodes, 0).unwrap();
         assert!(!nodes[1].candidates.contains_key(&candidate_id));
-        nodes[1].neighbors.get_mut(&from).unwrap().output.tokens = 1 << 20;
+        nodes[1]
+            .transports
+            .neighbors
+            .get_mut(&from)
+            .unwrap()
+            .output
+            .tokens = 1 << 20;
         nodes[0].transmit_bytes(to, address, &bytes, 0).unwrap();
         pump(&mut nodes, 0).unwrap();
         assert!(nodes[1].candidates.contains_key(&candidate_id));
@@ -1001,8 +1013,8 @@ mod hop_runtime_tests {
     fn default_secure_listener_cannot_install_before_neighbor_ready() {
         let mut nodes = setup(2, &[(0, 1)], false).unwrap();
         session(&mut nodes, 0, 1, 0).unwrap();
-        nodes[0].require_hop_auth = true;
-        nodes[0].trusted_sockets.clear();
+        nodes[0].transports.require_hop_auth = true;
+        nodes[0].transports.trusted_sockets.clear();
         let peers = vec![nodes[0].id(), nodes[1].id()];
         assert!(nodes[0].install(peers, 60, WALL, 0).is_err());
         assert_eq!(nodes[0].path_runtime.paths.active_count(), 0);
@@ -1013,7 +1025,7 @@ mod hop_runtime_tests {
         let mut nodes = setup(2, &[(0, 1)], true).unwrap();
         session(&mut nodes, 0, 1, 0).unwrap();
         let trusted_path = path(&mut nodes, &[0, 1], 0).unwrap();
-        nodes[1].trusted_sockets.remove(&0);
+        nodes[1].transports.trusted_sockets.remove(&0);
         nodes[0]
             .send_ip(trusted_path, &ipv4(b"trusted"), 1, Some(false), 0)
             .unwrap();
@@ -1035,7 +1047,9 @@ mod hop_runtime_tests {
             .send_ip(route, &ipv4(b"bound tuple"), 1, None, 0)
             .unwrap();
         // Remove the real datagram so the changed-tuple attempt is the first copy seen.
-        secure[1].sockets[0].recv_from(&mut [0; 1200]).unwrap();
+        secure[1].transports.sockets[0]
+            .recv_from(&mut [0; 1200])
+            .unwrap();
         let outsider = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         outsider.set_nonblocking(true).unwrap();
         outsider

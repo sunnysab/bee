@@ -143,6 +143,7 @@ fn raw_tcp_carries_noise_ciphertext_and_relay_cannot_decrypt_business_data() {
         nodes[0].poll(WALL, 0).unwrap();
         captured.extend(
             nodes[1]
+                .transports
                 .tcp
                 .get_mut(&(0, sender_address))
                 .unwrap()

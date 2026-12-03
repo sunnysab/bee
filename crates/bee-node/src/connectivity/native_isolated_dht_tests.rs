@@ -3608,7 +3608,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             node_b.trust.member(&local)?;
             let before = (
                 node_b.trust.members.len(),
-                node_b.neighbors.len(),
+                node_b.transports.neighbors.len(),
                 node_b.session_engine.handshakes.len(),
                 node_b.session_count(),
                 node_b.path_runtime.paths.path_count(),
@@ -3633,7 +3633,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 before,
                 (
                     node_b.trust.members.len(),
-                    node_b.neighbors.len(),
+                    node_b.transports.neighbors.len(),
                     node_b.session_engine.handshakes.len(),
                     node_b.session_count(),
                     node_b.path_runtime.paths.path_count(),
@@ -3644,7 +3644,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 )
             );
             assert!(!node_b.trust.members.contains_key(&stranger));
-            assert!(!node_b.neighbors.contains_key(&stranger));
+            assert!(!node_b.transports.neighbors.contains_key(&stranger));
             assert!(!node_b.path_runtime.routes.contains_key(&stranger));
             assert!(ticket_current(&node, &node_b));
         }
@@ -3756,7 +3756,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // Which tuple each side holds for the dialled identity: an endpoint that never became
             // known and one that is no longer live are different failures.
             let link = |node: &Node, other: &[u8; 32]| {
-                let neighbor = node.neighbors.get(other);
+                let neighbor = node.transports.neighbors.get(other);
                 (
                     neighbor.map(|found| found.endpoints.len()).unwrap_or(0),
                     neighbor.map(|found| found.validated.len()).unwrap_or(0),
@@ -3796,13 +3796,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // Which local socket and which local tuple each side holds: the same address under two
             // socket indexes is a different validated key, so the indexes matter.
             let sockets = |node: &Node| {
-                node.sockets
+                node.transports
+                    .sockets
                     .iter()
                     .filter_map(|socket| socket.local_addr().ok())
                     .collect::<Vec<_>>()
             };
             let validated = |node: &Node, other: &[u8; 32]| {
-                node.neighbors
+                node.transports
+                    .neighbors
                     .get(other)
                     .map(|found| found.validated.keys().copied().collect::<Vec<_>>())
                     .unwrap_or_default()

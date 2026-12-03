@@ -23,7 +23,7 @@ fn native_node_rejects_lab_attach_without_replacing_edge() {
     let (frames, _other) = stream::lab_pair(0).unwrap();
     // Synthetic capability/OS metadata only; the TCP pair remains ordinary loopback lab I/O.
     crate::permit::tests::with_synthetic_native(&mut nodes[0], &[public], |node| {
-        let neighbors = node.neighbors.len();
+        let neighbors = node.transports.neighbors.len();
         let mut carrier = crate::tcp::Carrier::Lab(frames);
         assert!(matches!(
             carrier.check_native(node.native.as_ref().unwrap()),
@@ -38,8 +38,8 @@ fn native_node_rejects_lab_attach_without_replacing_edge() {
             node.attach_tcp(peer, 0, address, frames, WALL, 0),
             Err(Error::Invalid("TCP_UNGOVERNED_CARRIER_DENIED"))
         ));
-        assert!(node.tcp.is_empty());
-        assert_eq!(node.neighbors.len(), neighbors);
+        assert!(node.transports.tcp.is_empty());
+        assert_eq!(node.transports.neighbors.len(), neighbors);
         assert!(node.native.as_ref().unwrap().check().is_ok());
     });
 }
@@ -55,19 +55,19 @@ fn one_failed_tcp_tuple_keeps_the_other_verified_udp_family_alive() {
     let address = nodes[1].addresses().unwrap()[0];
     let (failed, other) = stream::lab_pair(0).unwrap();
     // Inject only a closed carrier into the poll failure branch; no TCP auth claim is made.
-    nodes[0].tcp.insert(
+    nodes[0].transports.tcp.insert(
         (0, address),
         crate::tcp::Edge::new(peer, crate::tcp::Carrier::Lab(failed)),
     );
     drop(other);
     for _ in 0..20 {
         nodes[0].poll(WALL, 0).unwrap();
-        if nodes[0].tcp.is_empty() {
+        if nodes[0].transports.tcp.is_empty() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(nodes[0].tcp.is_empty());
+    assert!(nodes[0].transports.tcp.is_empty());
     assert_eq!(nodes[0].stats.tcp_disconnects, 1);
     assert_eq!(nodes[0].neighbor_epoch(peer), Some(hop_epoch));
     assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
@@ -124,7 +124,7 @@ fn the_direct_carrier_count_is_bounded_by_the_transport_policy_ceiling() {
     let (left, _right) = stream::lab_pair(0).unwrap();
     node.attach_tcp(peer_id, 0, first, left, WALL, 0)
         .expect("the first carrier is inside the ceiling");
-    assert_eq!(node.tcp.len(), 1);
+    assert_eq!(node.transports.tcp.len(), 1);
     let (second_frames, _keep) = stream::lab_pair(0).unwrap();
     assert!(matches!(
         node.attach_tcp(peer_id, 1, second, second_frames, WALL, 0),
@@ -136,7 +136,7 @@ fn the_direct_carrier_count_is_bounded_by_the_transport_policy_ceiling() {
 fn drain(node: &Node) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut buffer = [0u8; 1200];
-    while let Ok((n, _)) = node.sockets[0].recv_from(&mut buffer) {
+    while let Ok((n, _)) = node.transports.sockets[0].recv_from(&mut buffer) {
         out.push(buffer[..n].to_vec());
     }
     out
@@ -268,7 +268,7 @@ fn replacing_the_r_a_leg_aborts_the_surviving_leg_and_keeps_end_to_end_state() {
     assert_eq!(nodes[2].session_count(), 1);
     // Nor does the new mapping inherit the old verified tuple or Hop epoch of that edge.
     assert!(nodes[0].neighbor_epoch(r).is_none());
-    assert!(nodes[0].neighbors[&r].validated.is_empty());
+    assert!(nodes[0].transports.neighbors[&r].validated.is_empty());
     assert!(!nodes[0].links(100).contains_key(&r));
 
     // A fresh NeighborAuth over the new stream, then a new Path on the same Session.

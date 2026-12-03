@@ -440,7 +440,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     assert!(observed.observed.is_some());
     assert!(node.discovery_local_addr() == Some(source));
     assert!(
-        node.neighbors.is_empty()
+        node.transports.neighbors.is_empty()
             && node.path_runtime.routes.is_empty()
             && node.session_engine.handshakes.is_empty()
     );

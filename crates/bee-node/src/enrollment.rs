@@ -313,7 +313,7 @@ impl Node {
     ) -> Result<NodeId> {
         self.check_management_available()?;
         let id = bee_core::identity::node_id(&ticket.claims.subject);
-        if self.neighbors.contains_key(&id) {
+        if self.transports.neighbors.contains_key(&id) {
             return Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"));
         }
         let own = self.addresses()?;
@@ -325,7 +325,7 @@ impl Node {
         #[cfg(all(target_os = "linux", feature = "connectivity"))]
         if self.native.is_some()
             && id != self.id()
-            && self.neighbors.len() < self.limits.neighbors
+            && self.transports.neighbors.len() < self.limits.neighbors
             && addresses.len() <= crate::MAX_NEIGHBOR_ENDPOINTS
             && !addresses
                 .iter()
@@ -993,7 +993,7 @@ mod tests {
                 for peer in &peers {
                     assert!(e.members.get(peer, WALL + 3600, 1500).is_err());
                 }
-                assert!(node.sockets.is_empty());
+                assert!(node.transports.sockets.is_empty());
                 result
             });
             assert!(result.is_err());
@@ -1072,7 +1072,9 @@ mod tests {
         nodes[1].poll(WALL, 0).unwrap();
         nodes[0].poll(WALL, 0).unwrap();
         let mut buffer = [0; 1200];
-        let (n, source) = nodes[1].sockets[0].recv_from(&mut buffer).unwrap();
+        let (n, source) = nodes[1].transports.sockets[0]
+            .recv_from(&mut buffer)
+            .unwrap();
         let frame = bee_wire::envelope::SignedFrame::decode(&buffer[..n], 1200).unwrap();
         assert!(
             matches!(Payload::decode(1,frame.payload).unwrap(),Payload::Signal{cookie,ticket:Some(_),..} if cookie!=[0;16])
@@ -1294,6 +1296,7 @@ mod tests {
         assert!(nodes[0].session_engine.hop_preferred.is_empty());
         assert!(
             nodes[1]
+                .transports
                 .neighbors
                 .get(&a)
                 .is_none_or(|peer| peer.validated.is_empty())
@@ -1592,7 +1595,8 @@ mod tests {
             let mut found_ready = false;
             let mut buffer = [0; UDP_MAX];
             loop {
-                let (length, address) = match nodes[0].sockets[0].recv_from(&mut buffer) {
+                let (length, address) = match nodes[0].transports.sockets[0].recv_from(&mut buffer)
+                {
                     Ok(value) => value,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) => panic!("owned socket receive: {error}"),
@@ -1623,7 +1627,7 @@ mod tests {
                 nodes[0].session_engine.handshakes.contains_key(&renewal),
                 hold_ready
             );
-            let validated_until = nodes[0].neighbors[&relay]
+            let validated_until = nodes[0].transports.neighbors[&relay]
                 .validated
                 .values()
                 .copied()
@@ -1647,12 +1651,12 @@ mod tests {
             let Node {
                 identity,
                 enrollment,
-                sockets,
+                transports,
                 management_plane,
                 ..
             } = old;
             drop(enrollment);
-            drop(sockets);
+            drop(transports);
             drop(management_plane);
             let mut restarted = Node::bind_member(
                 identity,
@@ -1704,7 +1708,9 @@ mod tests {
                             .observe_time(WALL + now / 1000, now / 1000);
                         node.enrollment_tick(WALL + now / 1000, now).unwrap();
                         loop {
-                            let (length, source) = match node.sockets[0].recv_from(&mut buffer) {
+                            let (length, source) = match node.transports.sockets[0]
+                                .recv_from(&mut buffer)
+                            {
                                 Ok(value) => value,
                                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                     break;

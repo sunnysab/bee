@@ -75,7 +75,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         assert!(node.authorized_config()?.member(&a_id, WALL).is_some());
         assert!(node.authorized_config()?.member(&b_id, WALL).is_some());
         assert!(
-            node.neighbors.is_empty()
+            node.transports.neighbors.is_empty()
                 && node.path_runtime.routes.is_empty()
                 && node.session_engine.sessions.is_empty()
         );
@@ -157,7 +157,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
 
     // No test code gives A the tuple just observed: its only input is a protected identity file
     // and literal private DHT routers. Enabling is not JOIN, READY or a Session.
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     let seeds = DiscoverySeeds::load(&seeds_path, network, a_id)?;
     let lookup = config(&a_files, bootstrap);
     assert!(!lookup.announce);
@@ -166,7 +166,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     let a_enable_started = Instant::now();
     nodes[0].enable_discovery_with_seeds(seeds, lookup, runtime.handle(), WALL, now)?;
     assert_eq!(nodes[0].member_count(), Some(2));
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
@@ -201,8 +201,8 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert!(nodes[1].stats.cookie_retries_sent > 0 && nodes[1].stats.cookies_validated > 0);
     assert!(nodes[0].stats.signature_checks > 0 && nodes[1].stats.signature_checks > 0);
     assert!(nodes[1].stats.noise_started > 0);
-    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
-    assert!(!nodes[0].neighbors[&b_id].validated.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
+    assert!(!nodes[0].transports.neighbors[&b_id].validated.is_empty());
     assert!(nodes[0].port_mapping_observation().is_none());
     assert!(nodes[0].session_epoch(b_id).is_none());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
@@ -299,7 +299,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         (received.peer, received.ingress, received.epoch),
         (a_id, a_id, epoch)
     );
-    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
     nodes[0].release(route, WALL, now)?;
     pump(&mut nodes, now)?;
     drop(nodes);

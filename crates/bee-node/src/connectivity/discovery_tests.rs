@@ -297,11 +297,11 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     }
     assert_eq!((started, refused), (1, 63));
     assert_eq!(
-        nodes[0].neighbors.len(),
+        nodes[0].transports.neighbors.len(),
         1,
         "one placeholder, not one Neighbor"
     );
-    let neighbor = &nodes[0].neighbors[&forged_id];
+    let neighbor = &nodes[0].transports.neighbors[&forged_id];
     assert!(
         neighbor
             .endpoints
@@ -420,7 +420,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     );
     assert_eq!(started + refused, 64);
     assert!(started <= node.limits.handshakes);
-    assert!(node.neighbors.len() <= node.limits.neighbors);
+    assert!(node.transports.neighbors.len() <= node.limits.neighbors);
     assert!(node.session_engine.handshakes.len() <= node.limits.handshakes);
     node.poll(WALL, 0)?;
     // No candidate bought identity, reachability or send authority: only a zero-deadline probe
@@ -429,7 +429,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
         assert!(node.neighbor_epoch(*peer).is_none());
         assert!(node.session_epoch(*peer).is_none());
         assert!(!node.path_runtime.routes.contains_key(peer));
-        if let Some(neighbor) = node.neighbors.get(peer) {
+        if let Some(neighbor) = node.transports.neighbors.get(peer) {
             assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
             assert!(neighbor.endpoints.values().all(|until| *until == 0));
             assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
@@ -846,7 +846,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     let key = protected_key(&scratch, network)?;
     let mut nodes = pair(a, b)?;
     let mesh = mesh_addr(&nodes[1])?;
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
 
     // The feature never announces; this fixture publishes B's real mesh tuple itself.
     announce_fixture(&bootstrap, key, mesh)?;
@@ -869,7 +869,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     )?;
     assert!(nodes[0].discovery_enabled());
     // A holds the seed identity only: the address has to arrive from the worker.
-    assert!(nodes[0].neighbors.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty());
 
     let authenticated = poll_until(Duration::from_secs(25), || {
         pump(&mut nodes, 0)?;
@@ -895,7 +895,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
         "a lookup that returned the announced peer is counted in a non-empty bucket"
     );
     // Authentication never configures the discovered tuple.
-    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
 
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
@@ -1011,7 +1011,7 @@ fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
             "no record error recorded (foreign={foreign})"
         );
         // An address is not an identity: without the protected key nothing is even attempted.
-        assert!(nodes[0].neighbors.is_empty());
+        assert!(nodes[0].transports.neighbors.is_empty());
         assert_eq!(nodes[0].trust.members.len(), 2);
         runtime.block_on(nodes[0].disable_discovery())?;
     }
@@ -1055,7 +1055,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
     // the worker's empty result, checking that polling never grants a neighbor or route.
     let lookup_empty = poll_until(Duration::from_secs(10), || {
         pump(&mut nodes, 0)?;
-        assert!(nodes[0].neighbors.is_empty());
+        assert!(nodes[0].transports.neighbors.is_empty());
         assert!(nodes[0].path_runtime.routes.is_empty());
         Ok(nodes[0]
             .stats
@@ -1198,8 +1198,8 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
             .contains_key("DHT_BOOTSTRAP_UNRESOLVED")
     );
     assert!(nodes[0].discovery_local_addr().is_none());
-    assert_eq!(nodes[0].neighbors[&b_id].configured.len(), 1);
-    assert!(!nodes[0].neighbors[&b_id].dynamic);
+    assert_eq!(nodes[0].transports.neighbors[&b_id].configured.len(), 1);
+    assert!(!nodes[0].transports.neighbors[&b_id].dynamic);
 
     // The configured tuple still carries business DATA after the refused enable.
     let after = ipv4(b"known peer after the unresolvable name");
@@ -1210,7 +1210,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
         Some(after)
     );
     assert!(
-        nodes[0].neighbors[&b_id]
+        nodes[0].transports.neighbors[&b_id]
             .validated
             .contains_key(&(0, SocketAddr::from(b_mesh)))
     );
@@ -1260,7 +1260,7 @@ fn a_bootstrap_name_without_a_dialable_shape_is_refused_before_any_worker() -> R
     let _ = fresh[0].enable_discovery(public, runtime.handle());
     assert!(!nodes[0].discovery_enabled());
     assert!(nodes[0].discovery_local_addr().is_none());
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     Ok(())
 }
 

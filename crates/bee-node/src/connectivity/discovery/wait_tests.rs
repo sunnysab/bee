@@ -50,7 +50,7 @@ fn stun_public_endpoint_is_corroborated_and_socket_fenced() -> Result<()> {
             .is_none()
     );
     let replacement = UdpSocket::bind("127.0.0.1:0")?;
-    node.sockets[0] = replacement.into();
+    node.transports.sockets[0] = replacement.into();
     assert!(!fact.binding.unwrap().current());
     Ok(())
 }
@@ -234,14 +234,14 @@ fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence()
     for address in ["127.0.0.2:0", "[::1]:0"] {
         let socket = UdpSocket::bind(address).unwrap();
         socket.set_nonblocking(true).unwrap();
-        node.sockets.push(Io::new(socket));
+        node.transports.sockets.push(Io::new(socket));
     }
     let mesh: [SocketAddrV4; 2] =
         ["192.0.2.10:49000", "192.0.2.11:49000"].map(|a| a.parse().unwrap());
     let dht = mesh.map(|a| SocketAddrV4::new(*a.ip(), 49001));
     let entries = std::array::from_fn::<_, 2, _>(|i| {
         (
-            socket_test::identity(node.sockets[i].as_raw_fd()),
+            socket_test::identity(node.transports.sockets[i].as_raw_fd()),
             SocketAddr::V4(mesh[i]),
         )
     });
@@ -355,7 +355,7 @@ fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Res
     let backend = Arc::clone(&discovery.backend);
     let results = Arc::clone(&discovery.results);
     assert!(lock(&backend).is_none());
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     let cleanup = nodes[0].stop_discovery();
     assert!(!nodes[0].discovery_enabled());
     release.send(()).expect("open still paused");
@@ -375,7 +375,7 @@ fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Res
         counters.counters[crate::telemetry::Counter::DhtAnnounceAttempts as usize],
         0
     );
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
+    assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
@@ -1357,7 +1357,7 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
 
         let alternate4 = SocketAddr::from(([127, 0, 0, 2], b_addr.port()));
         let alternate6 = SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], b_addr.port()));
-        let neighbor = nodes[0].neighbors.get_mut(&b_id).unwrap();
+        let neighbor = nodes[0].transports.neighbors.get_mut(&b_id).unwrap();
         neighbor.endpoints.insert(alternate4, 60_000);
         neighbor.validated.insert((0, alternate4), 60_000);
         neighbor.endpoints.insert(alternate6, 60_000);
@@ -1370,7 +1370,7 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
         for _ in 0..16 {
             nodes[1].poll(WALL, 0)?;
             for _ in 0..128 {
-                match nodes[0].sockets[0].recv_from(&mut buffer) {
+                match nodes[0].transports.sockets[0].recv_from(&mut buffer) {
                     Ok((size, address)) => {
                         let bytes = &buffer[..size];
                         if let Ok(frame) =
@@ -1382,7 +1382,7 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
                             ready = Some(bytes.to_vec());
                             break;
                         }
-                        let require_hop_auth = !nodes[0].trusted_sockets.contains(&0);
+                        let require_hop_auth = !nodes[0].transports.trusted_sockets.contains(&0);
                         if let Err(error) = nodes[0].datagram_at_from(
                             0,
                             address,
@@ -1428,7 +1428,7 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
             let mut edge = crate::tcp::Edge::new(b_id, crate::tcp::Carrier::Lab(left));
             edge.until = 60_000;
             edge.ready = true;
-            nodes[0].tcp.insert((socket, address), edge);
+            nodes[0].transports.tcp.insert((socket, address), edge);
         }
         let duplicate = ready.clone();
         nodes[0].datagram_at_from(

@@ -83,7 +83,7 @@ impl Fixture {
 fn snapshot(node: &Node) -> Value {
     let r = node.resources();
     json!({
-        "native_some": node.native.is_some(), "sockets": node.sockets.len(),
+        "native_some": node.native.is_some(), "sockets": node.transports.sockets.len(),
         "neighbors": r.neighbors, "ready_neighbors": node.session_engine.hop_preferred.len(),
         "active_paths": node.path_runtime.paths.active_count(), "path_tombstones_and_live": r.paths,
         "live_labels": node.path_runtime.paths.labels.bindings().filter(|(_, b)|
@@ -117,7 +117,7 @@ fn synthetic<T>(
         for (index, public) in publics.iter().enumerate() {
             let peer = bee_core::identity::node_id(public);
             let remote: SocketAddr = format!("192.0.2.{}:49000", index + 3).parse().unwrap();
-            if let Some(neighbor) = node.neighbors.get_mut(&peer) {
+            if let Some(neighbor) = node.transports.neighbors.get_mut(&peer) {
                 let until = *neighbor.validated.values().max().expect("real READY tuple");
                 neighbor.configured = BTreeSet::from([remote]);
                 neighbor.endpoints = BTreeMap::from([(remote, until)]);
@@ -129,6 +129,7 @@ fn synthetic<T>(
             }
         }
         let identities = node
+            .transports
             .sockets
             .iter()
             .map(|s| socket_test::identity(s.as_raw_fd()))
@@ -137,7 +138,7 @@ fn synthetic<T>(
         let result = socket_test::with(identities, "192.0.2.1:49001".parse().unwrap(), |state| {
             observer = Rc::downgrade(&state);
             assert!(node.native.as_ref().unwrap().check().is_ok());
-            for socket in &node.sockets {
+            for socket in &node.transports.sockets {
                 assert!(native::check_udp_socket(node.native.as_ref().unwrap(), socket).is_ok());
             }
             operation(node, state)
@@ -184,8 +185,12 @@ fn positive(
     let remote = node.endpoint(route.next, now, None).unwrap();
     state.borrow_mut().queue.push_back((frame.clone(), remote));
     let mut buffer = [0; 2048];
-    let result =
-        native::recv_udp(node.native.as_ref().unwrap(), &node.sockets[0], &mut buffer).unwrap();
+    let result = native::recv_udp(
+        node.native.as_ref().unwrap(),
+        &node.transports.sockets[0],
+        &mut buffer,
+    )
+    .unwrap();
     assert_eq!(result, (frame.len(), remote));
     assert_eq!(&buffer[..result.0], frame.as_slice());
     assert!(state.borrow().io.sendto > 0 && state.borrow().io.recvfrom > 0);
@@ -210,14 +215,14 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
         Err(Error::Invalid("NATIVE_CLOSED"))
     ));
     assert_eq!(node.native_depth, 0);
-    assert!(node.sockets.is_empty() && node.tcp.is_empty());
+    assert!(node.transports.sockets.is_empty() && node.transports.tcp.is_empty());
     assert!(node.enrollment.is_none() && node.service_plane.is_none());
     assert!(node.pending.is_empty() && node.responses.is_empty());
     assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
     assert!(
         node.session_engine.preferred.is_empty() && node.session_engine.hop_preferred.is_empty()
     );
-    assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
+    assert!(node.transports.neighbors.is_empty() && node.path_runtime.routes.is_empty());
     assert!(node.session_engine.handshakes.is_empty() && node.challenges.is_empty());
     assert!(node.inbox.is_empty() && node.path_runtime.source_paths.is_empty());
     assert_eq!(node.resources().retained_packet_bytes, 0);
@@ -313,7 +318,8 @@ fn a_retired_descriptor_is_checked_with_one_kernel_observation() {
 }
 
 fn fds(node: &Node) -> Vec<(i32, (u64, u64))> {
-    node.sockets
+    node.transports
+        .sockets
         .iter()
         .map(|s| (s.as_raw_fd(), socket_test::identity(s.as_raw_fd())))
         .collect()
@@ -470,7 +476,7 @@ fn cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
         .unwrap();
     assert!(node.resources().reassembly_groups > 0);
     assert!(node.resources().reassembly_reserved_bytes > 0);
-    let (queued, _) = node.sockets[0].peek_from(&mut peek).unwrap();
+    let (queued, _) = node.transports.sockets[0].peek_from(&mut peek).unwrap();
     assert!(queued > 0);
     assert_eq!(classify(&peek[..queued]), FrameKind::Data);
     assert!(!node.inbox.is_empty());
@@ -561,9 +567,16 @@ fn transit_installer_and_inbound_labels_retire_without_network_abort() {
         let remote = node.endpoint(next, 0, None).unwrap();
         // Reuse a real signed frame only as bytes at the syscall boundary; no physical send.
         let bytes = node.pending.values().next().unwrap().packet.bytes.clone();
-        native::send_udp(permit, &node.sockets[0], Some(next), remote, &bytes).unwrap();
+        native::send_udp(
+            permit,
+            &node.transports.sockets[0],
+            Some(next),
+            remote,
+            &bytes,
+        )
+        .unwrap();
         state.borrow_mut().queue.push_back((bytes, remote));
-        native::recv_udp(permit, &node.sockets[0], &mut [0; 2048]).unwrap();
+        native::recv_udp(permit, &node.transports.sockets[0], &mut [0; 2048]).unwrap();
         let control = state.borrow().io;
         let before = snapshot(node);
         state.borrow_mut().inject(Fault::EmptyReadback);
@@ -884,7 +897,7 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
                         "{result:?}"
                     );
                     assert_eq!(node.native_depth, 1);
-                    assert!(node.sockets.is_empty());
+                    assert!(node.transports.sockets.is_empty());
                     assert!(
                         !node.session_engine.sessions.is_empty(),
                         "outer operation still owns cleanup"
@@ -1075,7 +1088,7 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
                     node.enrollment.is_some(),
                     "nested metadata cleanup is deferred"
                 );
-                assert!(node.sockets.is_empty());
+                assert!(node.transports.sockets.is_empty());
                 panic!("device fault outer unwind");
             });
         }));

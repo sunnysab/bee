@@ -204,11 +204,12 @@ fn protected(node: &Node, peer: NodeId, now: u64) -> bool {
             })
 }
 fn occupied(node: &Node, peer: NodeId) -> bool {
-    node.tcp.values().any(|edge| edge.peer == peer)
+    node.transports.tcp.values().any(|edge| edge.peer == peer)
 }
 
 fn tcp_ready(node: &Node, peer: NodeId, now: u64) -> bool {
-    node.tcp
+    node.transports
+        .tcp
         .values()
         .any(|edge| edge.peer == peer && edge.ready && edge.until > now)
 }
@@ -251,8 +252,8 @@ fn mapping(
             None
         }
     };
-    let neighbor = node.neighbors.get(&peer).ok_or_else(invalid)?;
-    for (socket, udp) in node.sockets.iter().enumerate() {
+    let neighbor = node.transports.neighbors.get(&peer).ok_or_else(invalid)?;
+    for (socket, udp) in node.transports.sockets.iter().enumerate() {
         let udp_local = udp.local_addr()?;
         if udp_local.is_ipv6() != local.is_ipv6() {
             continue;
@@ -293,7 +294,8 @@ fn attach_candidate(
     install: impl FnOnce(&mut Node) -> Result<()>,
 ) -> Result<()> {
     install(node)?;
-    node.tcp
+    node.transports
+        .tcp
         .get_mut(&(mapping.socket, mapping.logical))
         .expect("installed TCP carrier")
         .initial_signal_role = Some(signal);
@@ -522,6 +524,7 @@ impl Transport {
             }
             // Absolute, local handshake timeout; arbitrary CONTROL traffic cannot renew it.
             let failed: Vec<_> = node
+                .transports
                 .tcp
                 .iter()
                 .filter_map(|(&(socket, address), edge)| {
@@ -538,8 +541,8 @@ impl Transport {
             self.attempts.entry(peer).or_default().retry(now);
         }
         self.attempts
-            .retain(|peer, _| node.neighbors.contains_key(peer));
-        let peers: Vec<_> = node.neighbors.keys().copied().collect();
+            .retain(|peer, _| node.transports.neighbors.contains_key(peer));
+        let peers: Vec<_> = node.transports.neighbors.keys().copied().collect();
         for peer in peers {
             if protected(node, peer, now) {
                 self.attempts.remove(&peer);
@@ -554,6 +557,7 @@ impl Transport {
             }
             // Probe through a real configured UDP context, never one supplied by TCP config.
             let local = node
+                .transports
                 .sockets
                 .iter()
                 .filter_map(|socket| socket.local_addr().ok())
@@ -979,11 +983,13 @@ fn mapping_udp(node: &Node, peer: NodeId, local: SocketAddr, now: u64) -> Result
     node.check_member_lease(peer, now, false)?;
     node.transport_policy().check_bind(Protocol::Udp, local)?;
     let socket = node
+        .transports
         .sockets
         .iter()
         .position(|socket| socket.local_addr().ok() == Some(local))
         .ok_or_else(invalid)?;
     let logical = node
+        .transports
         .neighbors
         .get(&peer)
         .ok_or_else(invalid)?
@@ -1018,7 +1024,7 @@ fn hint(node: &Node, frame: &[u8]) -> Result<NodeId> {
     }
     let peer = bee_core::identity::node_id(parsed.origin_public);
     node.trust.member(&peer)?;
-    if !node.neighbors.contains_key(&peer) {
+    if !node.transports.neighbors.contains_key(&peer) {
         return Err(invalid());
     }
     Ok(peer)
@@ -1075,7 +1081,7 @@ mod tests {
         for (node, transport) in nodes.iter_mut().zip(&mut transports) {
             transport.tick(node, WALL, 0).unwrap();
             assert!(node.stats.udp_sent_frames > 0);
-            node.tcp_only = true;
+            node.transports.tcp_only = true;
             transport.tick(node, WALL + 1, WINDOW - 1).unwrap();
             assert!(transport.jobs.is_empty());
         }
@@ -1112,7 +1118,7 @@ mod tests {
                     );
                     assert!(nodes.iter().any(|n| n.stats.cookie_retries_sent > 0));
                     for i in 0..2 {
-                        let mut edges = nodes[i].tcp.values();
+                        let mut edges = nodes[i].transports.tcp.values();
                         let carrier = &edges.next().unwrap().carrier;
                         assert_eq!(carrier.local_addr().unwrap(), tuples[i]);
                         assert_eq!(carrier.peer_addr().unwrap(), tuples[1 - i]);
@@ -1165,7 +1171,7 @@ mod tests {
         peer.begin_neighbor_on(ids[0], 0, target, WALL, WINDOW)
             .unwrap();
         let mut frame = [0; STREAM_MAX];
-        let len = node.sockets[0].recv_from(&mut frame).unwrap().0;
+        let len = node.transports.sockets[0].recv_from(&mut frame).unwrap().0;
         let cookies = node.stats.cookie_retries_sent;
         assert!(matches!(
             node.datagram_at_from(
@@ -1329,7 +1335,7 @@ mod tests {
             .begin_neighbor_on(ids[0], 0, local, WALL - 1, 0)
             .unwrap();
         let mut frame = [0u8; STREAM_MAX];
-        let len = node.sockets[0].recv_from(&mut frame).unwrap().0;
+        let len = node.transports.sockets[0].recv_from(&mut frame).unwrap().0;
         let connect_ordinary = || {
             let mut socket = TcpStream::connect_timeout(&listen, Duration::from_secs(1)).unwrap();
             socket.write_all(&(len as u16).to_be_bytes()).unwrap();
@@ -1354,7 +1360,8 @@ mod tests {
         let (_dedicated_peer, actual_source) = dedicated_remote.accept().unwrap();
         assert_eq!(actual_source, source);
         assert_eq!(
-            node.tcp
+            node.transports
+                .tcp
                 .values()
                 .next()
                 .unwrap()
@@ -1369,7 +1376,8 @@ mod tests {
         let end = WALL + SIMULTANEOUS_WINDOW_SECS;
         transport.tick(&mut node, end, WINDOW + 1).unwrap();
         assert_eq!(
-            node.tcp
+            node.transports
+                .tcp
                 .values()
                 .next()
                 .unwrap()
@@ -1387,7 +1395,8 @@ mod tests {
         let _ordinary = connect_ordinary();
         transport.tick(&mut node, end, retry + WINDOW).unwrap();
         assert_eq!(
-            node.tcp
+            node.transports
+                .tcp
                 .values()
                 .next()
                 .unwrap()
@@ -1594,10 +1603,12 @@ mod tests {
             .sum();
         let old_udp = nodes[0].begin_neighbor(ids[1], WALL, 0).unwrap();
         for node in &mut nodes {
-            node.tcp_only = true;
+            node.transports.tcp_only = true;
         }
         // Drop the real Loopback UDP probe as the lab fault adapter, before TCP installation.
-        nodes[1].sockets[0].recv_from(&mut [0; 2048]).unwrap();
+        nodes[1].transports.sockets[0]
+            .recv_from(&mut [0; 2048])
+            .unwrap();
         let udp_before: Vec<_> = nodes
             .iter()
             .map(|node| node.stats.udp_sent_frames)
@@ -1694,7 +1705,10 @@ mod tests {
             assert!(node.stats.tcp_sent_frames > 0);
             let mut bytes = [0; 2048];
             assert_eq!(
-                node.sockets[0].recv_from(&mut bytes).unwrap_err().kind(),
+                node.transports.sockets[0]
+                    .recv_from(&mut bytes)
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::WouldBlock,
                 "all neighbor frames must use the TCP carrier"
             );
@@ -1761,7 +1775,7 @@ mod tests {
             nodes[0].path_runtime.paths.phase(ready),
             Some(bee_path::Phase::Active)
         );
-        let neighbor = nodes[0].neighbors.get_mut(&peer).unwrap();
+        let neighbor = nodes[0].transports.neighbors.get_mut(&peer).unwrap();
         neighbor.validated.clear();
         neighbor.endpoints.values_mut().for_each(|until| *until = 0);
         assert!(nodes[0].links(0).is_empty());

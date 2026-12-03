@@ -114,7 +114,7 @@ fn hex(bytes: &[u8]) -> String {
 /// retroactively discards the receive queue.
 fn flush_udp(node: &Node) {
     let mut buffer = [0u8; 65_536];
-    for socket in &node.sockets {
+    for socket in &node.transports.sockets {
         for _ in 0..1024 {
             match socket.recv_from(&mut buffer) {
                 Ok(_) => {}
@@ -136,7 +136,7 @@ fn send_marker(witness: &UdpSocket, address: std::net::SocketAddr, tag: u8) -> V
 fn receive_marker(node: &Node, marker: &[u8], attempts: usize) -> bool {
     let mut buffer = [0u8; 65_536];
     for _ in 0..attempts {
-        match node.sockets[0].recv_from(&mut buffer) {
+        match node.transports.sockets[0].recv_from(&mut buffer) {
             Ok((length, _)) if &buffer[..length] == marker => return true,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -153,15 +153,19 @@ fn receive_marker(node: &Node, marker: &[u8], attempts: usize) -> bool {
 fn blackhole_all(lab: &Lab, witness: &UdpSocket, round: u8) -> Vec<KernelBlackhole> {
     let mut guards = Vec::new();
     for (index, node) in lab.nodes.iter().enumerate() {
-        assert_eq!(node.sockets.len(), 1, "the lab binds one socket per Node");
-        let address = node.sockets[0].local_addr().unwrap();
+        assert_eq!(
+            node.transports.sockets.len(),
+            1,
+            "the lab binds one socket per Node"
+        );
+        let address = node.transports.sockets[0].local_addr().unwrap();
         assert!(address.is_ipv4(), "the lab binds IPv4 loopback only");
         let marker = send_marker(witness, address, round);
         assert!(
             receive_marker(node, &marker, 200),
             "node {index}: the pre-partition marker never arrived"
         );
-        for socket in &node.sockets {
+        for socket in &node.transports.sockets {
             guards.push(KernelBlackhole::attach(socket).unwrap_or_else(|error| {
                 panic!("node {index}: a kernel UDP socket filter is unavailable: {error:?}")
             }));
@@ -334,7 +338,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         for (index, node) in lab.nodes.iter().enumerate() {
             let delta = node.stats.udp_sent_frames - sent[index];
             sent_delta.push(delta);
-            let address = node.sockets[0].local_addr().unwrap();
+            let address = node.transports.sockets[0].local_addr().unwrap();
             let marker = send_marker(&witness, address, round as u8 + 100);
             assert!(
                 !receive_marker(node, &marker, 50),
@@ -387,7 +391,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         for node in &lab.nodes {
             let marker = send_marker(
                 &witness,
-                node.sockets[0].local_addr().unwrap(),
+                node.transports.sockets[0].local_addr().unwrap(),
                 round as u8 + 64,
             );
             assert!(

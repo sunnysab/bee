@@ -315,8 +315,9 @@ impl Node {
             return Err(Error::Invalid("TCP_CARRIER_NOT_PERMITTED"));
         }
         self.trust.member(&peer)?;
-        if self.sockets.get(socket).is_none()
+        if self.transports.sockets.get(socket).is_none()
             || !self
+                .transports
                 .neighbors
                 .get(&peer)
                 .is_some_and(|n| n.configured.contains(&address))
@@ -330,7 +331,9 @@ impl Node {
         let ceiling = (self.limits.neighbors * 2).min(usize::from(
             self.transport_policy().limits().max_connections,
         ));
-        if !self.tcp.contains_key(&(socket, address)) && self.tcp.len() >= ceiling {
+        if !self.transports.tcp.contains_key(&(socket, address))
+            && self.transports.tcp.len() >= ceiling
+        {
             return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
         }
         self.install_tcp(peer, socket, address, Carrier::Lab(transport), wall, now);
@@ -357,6 +360,7 @@ impl Node {
             let permit = node.native.as_ref().expect("checked native context");
             permit.core().check_identity(peer)?;
             if !node
+                .transports
                 .neighbors
                 .get(&peer)
                 .is_some_and(|n| n.configured.contains(&address))
@@ -364,6 +368,7 @@ impl Node {
                 return Err(Error::Invalid("TCP_BOOTSTRAP_MISMATCH"));
             }
             let udp = node
+                .transports
                 .sockets
                 .get(socket)
                 .ok_or(Error::Invalid("TCP_BOOTSTRAP_MISMATCH"))?;
@@ -381,8 +386,8 @@ impl Node {
                 (local, remote),
                 transport.expected_peer(),
             )?;
-            if !node.tcp.contains_key(&(socket, address))
-                && node.tcp.len() >= node.limits.neighbors * 2
+            if !node.transports.tcp.contains_key(&(socket, address))
+                && node.transports.tcp.len() >= node.limits.neighbors * 2
             {
                 return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
             }
@@ -419,7 +424,8 @@ impl Node {
         if self.retire_tcp(peer, endpoint) && !self.live(now).contains(&peer) {
             self.mark_down(peer, wall, now);
         }
-        self.tcp
+        self.transports
+            .tcp
             .insert((socket, address), Edge::new(peer, transport));
     }
 
@@ -427,10 +433,15 @@ impl Node {
     /// from the old stream. UDP and other streams on the same peer are independent.
     pub(super) fn retire_tcp(&mut self, peer: NodeId, endpoint: crate::Endpoint) -> bool {
         let key = (endpoint.socket, endpoint.address);
-        if self.tcp.get(&key).is_none_or(|edge| edge.peer != peer) {
+        if self
+            .transports
+            .tcp
+            .get(&key)
+            .is_none_or(|edge| edge.peer != peer)
+        {
             return false;
         }
-        self.tcp.remove(&key);
+        self.transports.tcp.remove(&key);
         self.session_engine.handshakes.retain(|_, h| {
             !(h.peer == peer
                 && h.tcp

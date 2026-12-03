@@ -240,7 +240,12 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     let address = source.local_addr().unwrap();
     node.add_peer(client.id(), vec![address]).unwrap();
     // Noise2 fits, but the subsequent 230B ACK cannot fit in the remaining output credit.
-    node.neighbors.get_mut(&client.id()).unwrap().output.tokens = 600;
+    node.transports
+        .neighbors
+        .get_mut(&client.id())
+        .unwrap()
+        .output
+        .tokens = 600;
     let hid = [91; 16];
     let mut h = Handshake::new_neighbor(&client, &node.trust, node.id(), true, hid, WALL).unwrap();
     let cookie = node
@@ -272,7 +277,12 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     assert!(cached.output.iter().any(|p| p.bytes[5] == 1));
     let first = source.recv_from(&mut [0; 1200]).unwrap().0;
     assert!(first > 230);
-    node.neighbors.get_mut(&client.id()).unwrap().output.tokens = 1 << 20;
+    node.transports
+        .neighbors
+        .get_mut(&client.id())
+        .unwrap()
+        .output
+        .tokens = 1 << 20;
     node.datagram(address, &mut request, WALL, 0, true).unwrap();
     assert!(source.recv_from(&mut [0; 1200]).unwrap().0 > 0);
     assert_eq!(node.session_engine.handshakes.len(), 1);
@@ -357,7 +367,9 @@ fn retry_noise_and_ready_reply_from_the_second_same_family_listener() {
         .begin_neighbor_at(server.id(), address, WALL, 0)
         .unwrap();
     server.poll(WALL, 0).unwrap();
-    let (len, source) = client.sockets[0].peek_from(&mut [0; 1200]).unwrap();
+    let (len, source) = client.transports.sockets[0]
+        .peek_from(&mut [0; 1200])
+        .unwrap();
     assert_eq!((len, source), (42, address));
     for _ in 0..32 {
         client.poll(WALL, 0).unwrap();
@@ -370,12 +382,12 @@ fn retry_noise_and_ready_reply_from_the_second_same_family_listener() {
     );
     let client_address = client.addresses().unwrap()[0];
     assert!(
-        server.neighbors[&client.id()]
+        server.transports.neighbors[&client.id()]
             .validated
             .contains_key(&(1, client_address))
     );
     assert!(
-        !server.neighbors[&client.id()]
+        !server.transports.neighbors[&client.id()]
             .validated
             .contains_key(&(0, client_address))
     );
@@ -398,12 +410,12 @@ fn initiating_on_a_second_local_socket_preserves_the_transaction_binding() {
         client.neighbor_epoch(server.id())
     );
     assert!(
-        client.neighbors[&server.id()]
+        client.transports.neighbors[&server.id()]
             .validated
             .contains_key(&(1, address))
     );
     assert!(
-        !client.neighbors[&server.id()]
+        !client.transports.neighbors[&server.id()]
             .validated
             .contains_key(&(0, address))
     );
@@ -429,7 +441,11 @@ fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
             .is_err()
     );
     assert_eq!(client.session_engine.handshakes[&hid].cookie_retries, 0);
-    assert!(client.neighbors[&server.id()].validated.is_empty());
+    assert!(
+        client.transports.neighbors[&server.id()]
+            .validated
+            .is_empty()
+    );
 }
 
 #[test]
