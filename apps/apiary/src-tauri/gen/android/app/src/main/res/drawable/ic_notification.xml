@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知小图标：单色蜂巢轮廓，系统在深色通知栏里自动取白。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2.2 L19.5,6.4 L19.5,14.8 L12,19 L4.5,14.8 L4.5,6.4 Z M12,4.5 L6.5,7.7 L6.5,13.5 L12,16.7 L17.5,13.5 L17.5,7.7 Z M12,8.2 A3.2,3.2 0 1,1 12,14.6 A3.2,3.2 0 1,1 12,8.2 Z" />
+</vector>

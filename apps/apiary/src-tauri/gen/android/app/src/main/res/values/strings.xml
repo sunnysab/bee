@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Apiary</string>
+    <string name="channel_vpn">节点隧道</string>
+    <string name="channel_vpn_description">保持 bee 节点与 VPN 隧道的常驻状态</string>
+</resources>
