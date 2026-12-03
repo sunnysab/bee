@@ -940,8 +940,8 @@ pub(crate) mod tests {
             .collect();
         configure(&mut spec);
         let native = NativePermit::authorize(spec.clone(), &spec).unwrap();
-        assert!(node.native.is_none());
-        node.native = Some(HostPermit { native });
+        assert!(node.native_io.native.is_none());
+        node.native_io.native = Some(HostPermit { native });
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -950,12 +950,20 @@ pub(crate) mod tests {
         }
         SYNTHETIC_OS.with(|active| assert!(!active.replace(true)));
         let _reset = Reset;
-        assert!(node.native.as_ref().unwrap().check().is_ok());
+        assert!(node.native_io.native.as_ref().unwrap().check().is_ok());
         operation(node)
     }
 
     pub(crate) fn assert_closed(node: &mut crate::Node, bound: SocketAddr, sent: (u64, u64)) {
-        assert!(node.native.as_ref().unwrap().core().check().is_err());
+        assert!(
+            node.native_io
+                .native
+                .as_ref()
+                .unwrap()
+                .core()
+                .check()
+                .is_err()
+        );
         assert_eq!(node.native_depth, 0);
         assert!(node.transports.sockets.is_empty() && node.transports.tcp.is_empty());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
@@ -972,7 +980,9 @@ pub(crate) mod tests {
         );
         let _released_fd = std::net::UdpSocket::bind(bound).unwrap();
         assert!(node.poll(1000, 0).is_err());
-        assert!(node.native.is_some() && node.enrollment.is_none() && node.pending.is_empty());
+        assert!(
+            node.native_io.native.is_some() && node.enrollment.is_none() && node.pending.is_empty()
+        );
     }
 
     pub(super) fn encode(bytes: &[u8]) -> String {
@@ -1301,7 +1311,7 @@ pub(crate) mod tests {
             );
         }
         // Private test attachment only: no native constructor or physical I/O is exercised.
-        node.native = Some(permit.clone());
+        node.native_io.native = Some(permit.clone());
         permit.close();
         let result = node.native_operation(|node| {
             let result = node.maintain(1000, 0);
@@ -1316,7 +1326,7 @@ pub(crate) mod tests {
         });
         assert!(result.is_err());
         assert_eq!(node.native_depth, 0);
-        assert!(node.native.is_some());
+        assert!(node.native_io.native.is_some());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
         assert!(
@@ -1326,7 +1336,7 @@ pub(crate) mod tests {
         );
         let _freed_fd = std::net::UdpSocket::bind(bound).unwrap();
         assert!(node.poll(1000, 0).is_err());
-        assert!(node.native.is_some() && node.pending.is_empty());
+        assert!(node.native_io.native.is_some() && node.pending.is_empty());
     }
 
     #[test]
@@ -1342,7 +1352,7 @@ pub(crate) mod tests {
                     let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _: Result<()> = node.native_operation(|node| {
                             assert_eq!(node.native_depth, 2);
-                            node.native.as_ref().unwrap().close();
+                            node.native_io.native.as_ref().unwrap().close();
                             assert!(node.check_native().is_err());
                             panic!("synthetic native unwind");
                         });

@@ -25,7 +25,7 @@ impl Guard {
 
 impl Node {
     pub(crate) fn enable_host_guard(&mut self) {
-        self.host_guard = Some(Guard::default());
+        self.native_io.host_guard = Some(Guard::default());
     }
 
     pub(crate) fn set_host_endpoints(&mut self, endpoints: BTreeSet<IpAddr>) -> Result<()> {
@@ -33,6 +33,7 @@ impl Node {
             return Err(Error::Invalid("HOST_ENDPOINTS_TOO_LARGE"));
         }
         let guard = self
+            .native_io
             .host_guard
             .as_mut()
             .ok_or(Error::Invalid("HOST_GUARD_REQUIRED"))?;
@@ -44,14 +45,19 @@ impl Node {
     }
 
     pub(crate) fn check_host_endpoint(&mut self, address: IpAddr) -> Result<()> {
-        if let Some(guard) = &mut self.host_guard {
+        if let Some(guard) = &mut self.native_io.host_guard {
             guard.check(address)?;
         }
         Ok(())
     }
 
     pub(crate) fn check_host_routes(&self) -> Result<()> {
-        if self.host_guard.as_ref().is_some_and(|guard| guard.failed) {
+        if self
+            .native_io
+            .host_guard
+            .as_ref()
+            .is_some_and(|guard| guard.failed)
+        {
             Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
         } else {
             Ok(())
@@ -61,6 +67,7 @@ impl Node {
     /// Includes configured and in-flight candidates, not only the last selected path.
     pub(crate) fn host_endpoints(&self) -> Result<BTreeSet<IpAddr>> {
         let mut endpoints = self
+            .native_io
             .host_guard
             .as_ref()
             .map(|guard| guard.endpoints.clone())
@@ -106,6 +113,7 @@ impl Node {
     ) -> Result<()> {
         let endpoints = self.host_endpoints()?;
         let guard = self
+            .native_io
             .host_guard
             .as_mut()
             .ok_or(Error::Invalid("HOST_GUARD_REQUIRED"))?;

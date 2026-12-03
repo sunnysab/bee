@@ -228,7 +228,7 @@ fn mapping(
 ) -> Result<Mapping> {
     node.transport_policy().check_alive()?;
     check_member(node, peer, now)?;
-    let interface = match &node.native {
+    let interface = match &node.native_io.native {
         Some(permit) => {
             permit.core().check_identity(peer)?;
             let interface = match direction {
@@ -466,7 +466,7 @@ impl Transport {
                 .check_peer(Protocol::Tcp, dial.peer, dial.endpoint)?;
             mapping(node, dial.peer, dial.source, Direction::Connected, 0)?;
         }
-        let permit = node.native.clone();
+        let permit = node.native_io.native.clone();
         let mut transport = Self {
             permit,
             config,
@@ -1836,7 +1836,7 @@ mod tests {
             crate::runtime::handle().block_on(transport.close_async());
             drop(transport);
             assert!(completed.load(Ordering::Acquire));
-            assert!(node.native.as_ref().unwrap().check().is_err());
+            assert!(node.native_io.native.as_ref().unwrap().check().is_err());
         });
     }
     #[test]

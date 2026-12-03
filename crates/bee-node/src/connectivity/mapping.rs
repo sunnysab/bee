@@ -547,7 +547,7 @@ impl Node {
         feature = "connectivity-dht"
     ))]
     pub(crate) fn native_mapping_snapshot_for_test(&self) -> Option<MappingSnapshot> {
-        self.native.as_ref()?;
+        self.native_io.native.as_ref()?;
         let state = self.port_mapping.as_ref()?;
         state.native.as_ref()?;
         Some(
@@ -631,7 +631,7 @@ impl Node {
         self.port_mapping_scope(source_socket)?;
         self.trust.member(&self.id())?;
         #[cfg(target_os = "linux")]
-        let policy_at = if self.native.is_some() {
+        let policy_at = if self.native_io.native.is_some() {
             self.native_member_now(0)
         } else {
             0
@@ -655,7 +655,7 @@ impl Node {
         };
         let _entered = handle.enter();
         #[cfg(target_os = "linux")]
-        let native = if let Some(permit) = &self.native {
+        let native = if let Some(permit) = &self.native_io.native {
             if self
                 .access_gate
                 .management_view
@@ -782,11 +782,11 @@ impl Node {
         }
         let mut observation = state.observation.clone()?;
         #[cfg(not(target_os = "linux"))]
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             return None;
         }
         #[cfg(target_os = "linux")]
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             state.announcement_owner()?;
         }
         // An inbound proof is a fact about the socket, not about the backend's last answer, so it
@@ -1138,7 +1138,7 @@ impl Node {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn port_mapping_stop_native(&mut self) {
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             self.port_mapping_stop();
         }
     }
@@ -1165,7 +1165,7 @@ impl Node {
     /// the declared gateway mapping and the fixture's FD checks decide; without one the request
     /// goes out over an ordinary OS socket, which is exactly what the direct policy allows.
     fn port_mapping_scope(&self, _source_socket: Option<usize>) -> Result<()> {
-        if let Some(permit) = &self.native {
+        if let Some(permit) = &self.native_io.native {
             permit.check()?;
             #[cfg(feature = "isolated-kernel-fixture")]
             if permit.core().fixture().is_some() {

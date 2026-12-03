@@ -26,7 +26,7 @@ fn native_node_rejects_lab_attach_without_replacing_edge() {
         let neighbors = node.transports.neighbors.len();
         let mut carrier = crate::tcp::Carrier::Lab(frames);
         assert!(matches!(
-            carrier.check_native(node.native.as_ref().unwrap()),
+            carrier.check_native(node.native_io.native.as_ref().unwrap()),
             Err(Error::Invalid("TCP_NATIVE_CONTEXT_REQUIRED"))
         ));
         let crate::tcp::Carrier::Lab(frames) = carrier else {
@@ -40,7 +40,7 @@ fn native_node_rejects_lab_attach_without_replacing_edge() {
         ));
         assert!(node.transports.tcp.is_empty());
         assert_eq!(node.transports.neighbors.len(), neighbors);
-        assert!(node.native.as_ref().unwrap().check().is_ok());
+        assert!(node.native_io.native.as_ref().unwrap().check().is_ok());
     });
 }
 

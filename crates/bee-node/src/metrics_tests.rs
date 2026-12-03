@@ -197,7 +197,7 @@ fn native_close_retires_metrics_with_the_existing_capability() {
         .unwrap();
     let peer = nodes[1].identity.public();
     crate::permit::tests::with_synthetic_native(&mut nodes[0], &[peer], |node| {
-        node.native.as_ref().unwrap().close();
+        node.native_io.native.as_ref().unwrap().close();
         assert_eq!(node.path_metrics().len(), node.resources().path_metrics);
         assert!(node.record_path_probe(id, Some(10), 0).is_err());
         assert!(node.path_metrics().is_empty());

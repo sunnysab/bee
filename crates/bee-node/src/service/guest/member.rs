@@ -46,7 +46,7 @@ impl Member {
         inode: u64,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
-        let host = match &node.native {
+        let host = match &node.native_io.native {
             Some(permit) => Host::bind_native(node, permit, bind, path, initialize)?,
             None => Host::bind(bind, path, node.trust.network, node.id(), initialize)?,
         };

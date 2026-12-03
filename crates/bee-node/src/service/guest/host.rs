@@ -199,7 +199,7 @@ fn guest_control(
     now: u64,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let permit = node.native.clone();
+    let permit = node.native_io.native.clone();
     let mut env = Env {
         identity: &node.identity,
         sender: &mut node.signer,
@@ -283,6 +283,7 @@ impl Host {
     #[cfg(target_os = "linux")]
     fn native_context(node: &Node, permit: &crate::permit::HostPermit) -> Result<()> {
         if !node
+            .native_io
             .native
             .as_ref()
             .is_some_and(|native| native.shares_state(permit))
@@ -404,7 +405,7 @@ impl Host {
             Initial::Retry(frame) => client.io.enqueue(&frame)?,
             Initial::Accepted(accepted) => {
                 #[cfg(target_os = "linux")]
-                if let Some(permit) = &node.native {
+                if let Some(permit) = &node.native_io.native {
                     permit.core().charge_control(1)?;
                 }
                 let context = accepted.context;
@@ -673,7 +674,7 @@ impl Host {
                 Self::native_context(node, listener.permit())?;
                 listener.local_addr()?;
             }
-            _ if node.native.is_some() => {
+            _ if node.native_io.native.is_some() => {
                 return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
             }
             _ => {}
@@ -1183,11 +1184,11 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(2, &[], false).unwrap();
         let mut second = nodes.remove(1);
         let unrelated = crate::permit::tests::with_synthetic_native(&mut second, &[], |second| {
-            second.native.as_ref().unwrap().clone()
+            second.native_io.native.as_ref().unwrap().clone()
         });
         assert!(Host::native_context(&nodes[0], &unrelated).is_err());
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             assert!(Host::native_context(node, &permit).is_ok());
             assert!(Host::native_context(node, &unrelated).is_err());
             let network = node.trust.network;
@@ -1348,7 +1349,7 @@ mod tests {
         let allowed_frame = build_initial(retry.cookie);
 
         crate::permit::tests::with_synthetic_native(&mut lab.nodes[1], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             // Drain to 0 control credits first -> verified initial must fail before staging.
             while permit.core().charge_control(1).is_ok() {}
             let err = host
@@ -1364,17 +1365,17 @@ mod tests {
 
         // A fresh permit with 1 remaining control unit accepts once and consumes that unit.
         let mut total = 0usize;
-        lab.nodes[1].native = None;
+        lab.nodes[1].native_io.native = None;
         crate::permit::tests::with_synthetic_native(&mut lab.nodes[1], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             while permit.core().charge_control(1).is_ok() {
                 total += 1;
             }
             assert!(total > 0);
         });
-        lab.nodes[1].native = None;
+        lab.nodes[1].native_io.native = None;
         crate::permit::tests::with_synthetic_native(&mut lab.nodes[1], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             for _ in 0..total - 1 {
                 permit.core().charge_control(1).unwrap();
             }

@@ -23,6 +23,7 @@ impl Node {
     /// Current observations only; neither these facts nor their publication establish a path.
     pub fn bootstrap_observations(&self, now: u64) -> Vec<BootstrapObservation> {
         if self
+            .native_io
             .native
             .as_ref()
             .is_some_and(|permit| permit.check().is_err())
@@ -77,7 +78,7 @@ impl Node {
     fn external_observation_refused(&self, ip: std::net::IpAddr) -> bool {
         // A permit that declares the address keeps its own answer: `check_endpoint` above already
         // decided whether the declaration admits this tuple.
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             return false;
         }
         let local: Vec<SocketAddr> = self

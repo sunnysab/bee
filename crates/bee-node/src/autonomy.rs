@@ -316,7 +316,7 @@ impl Node {
             }
             Some(MappingFingerprint {
                 #[cfg(target_os = "linux")]
-                native: if self.native.is_some() {
+                native: if self.native_io.native.is_some() {
                     Some(self.port_mapping.as_ref()?.announcement_owner()?)
                 } else {
                     None
@@ -553,8 +553,8 @@ impl Node {
             for address in addresses {
                 let direct = self.peer_address_permitted(id, *address);
                 #[cfg(feature = "connectivity")]
-                let dynamic =
-                    self.native.is_some() && self.discovered_peer_address_permitted(id, *address);
+                let dynamic = self.native_io.native.is_some()
+                    && self.discovered_peer_address_permitted(id, *address);
                 #[cfg(not(feature = "connectivity"))]
                 let dynamic = false;
                 if own.contains(address)
@@ -1569,6 +1569,7 @@ impl Node {
             || self.transports.tcp_only
             || e.autonomy.seeds.is_empty()
             || !self
+                .native_io
                 .native
                 .as_ref()
                 .is_some_and(|permit| permit.core().discovery_peers())
@@ -2833,7 +2834,7 @@ pub(crate) mod tests {
                 spec.discovery_peers = true;
             },
             |node| {
-                let permit = node.native.as_ref().unwrap().core().clone();
+                let permit = node.native_io.native.as_ref().unwrap().core().clone();
                 let e = node.enrollment.as_mut().unwrap();
                 e.autonomy.directory = Directory::new_native(permit).unwrap();
                 e.autonomy
@@ -2927,7 +2928,7 @@ pub(crate) mod tests {
         let bound = node.addresses().unwrap()[0];
         let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         crate::permit::tests::with_synthetic_native(node, &[public], |node| {
-            let permit = node.native.as_ref().unwrap().core().clone();
+            let permit = node.native_io.native.as_ref().unwrap().core().clone();
             let state = &mut node.enrollment.as_mut().unwrap().autonomy;
             state.directory = Directory::new_native(permit).unwrap();
             state.bootstrap.insert(peer);

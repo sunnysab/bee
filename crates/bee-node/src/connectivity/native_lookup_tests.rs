@@ -359,7 +359,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
         WALL,
         0,
     )?;
-    assert!(permit.shares_state(node.native.as_ref().unwrap()));
+    assert!(permit.shares_state(node.native_io.native.as_ref().unwrap()));
     assert!(node.addresses()? == vec![SocketAddr::V4(mesh)]);
     node.attach_management_signer(governance)?;
     for operation in operations {

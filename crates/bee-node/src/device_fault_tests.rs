@@ -83,7 +83,7 @@ impl Fixture {
 fn snapshot(node: &Node) -> Value {
     let r = node.resources();
     json!({
-        "native_some": node.native.is_some(), "sockets": node.transports.sockets.len(),
+        "native_some": node.native_io.native.is_some(), "sockets": node.transports.sockets.len(),
         "neighbors": r.neighbors, "ready_neighbors": node.session_engine.hop_preferred.len(),
         "active_paths": node.path_runtime.paths.active_count(), "path_tombstones_and_live": r.paths,
         "live_labels": node.path_runtime.paths.labels.bindings().filter(|(_, b)|
@@ -137,9 +137,12 @@ fn synthetic<T>(
         let mut observer = std::rc::Weak::new();
         let result = socket_test::with(identities, "192.0.2.1:49001".parse().unwrap(), |state| {
             observer = Rc::downgrade(&state);
-            assert!(node.native.as_ref().unwrap().check().is_ok());
+            assert!(node.native_io.native.as_ref().unwrap().check().is_ok());
             for socket in &node.transports.sockets {
-                assert!(native::check_udp_socket(node.native.as_ref().unwrap(), socket).is_ok());
+                assert!(
+                    native::check_udp_socket(node.native_io.native.as_ref().unwrap(), socket)
+                        .is_ok()
+                );
             }
             operation(node, state)
         });
@@ -186,7 +189,7 @@ fn positive(
     state.borrow_mut().queue.push_back((frame.clone(), remote));
     let mut buffer = [0; 2048];
     let result = native::recv_udp(
-        node.native.as_ref().unwrap(),
+        node.native_io.native.as_ref().unwrap(),
         &node.transports.sockets[0],
         &mut buffer,
     )
@@ -197,7 +200,8 @@ fn positive(
     assert_eq!(state.borrow().consumed, 0);
     // An unbounded declaration returns no remaining lease; a bounded one must still have time.
     assert!(
-        node.native
+        node.native_io
+            .native
             .as_ref()
             .unwrap()
             .core()
@@ -209,9 +213,9 @@ fn positive(
 }
 
 fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u64) {
-    assert!(node.native.is_some(), "never fall back to Lab");
+    assert!(node.native_io.native.is_some(), "never fall back to Lab");
     assert!(matches!(
-        node.native.as_ref().unwrap().check(),
+        node.native_io.native.as_ref().unwrap().check(),
         Err(Error::Invalid("NATIVE_CLOSED"))
     ));
     assert_eq!(node.native_depth, 0);
@@ -391,7 +395,7 @@ fn ready_device_loss_retires_ready_paths() {
         );
         let control = state.borrow().io;
         let before = snapshot(node);
-        let shared = node.native.as_ref().unwrap().clone();
+        let shared = node.native_io.native.as_ref().unwrap().clone();
         state.borrow_mut().inject(Fault::EmptyReadback);
         assert!(node.poll(experiment::WALL, 0).is_err());
         assert!(shared.check().is_err());
@@ -433,7 +437,7 @@ fn send_fails_before_sendto_and_closes_shared_permit() {
         );
         let control = state.borrow().io;
         let before = snapshot(node);
-        let shared = node.native.as_ref().unwrap().clone();
+        let shared = node.native_io.native.as_ref().unwrap().clone();
         state.borrow_mut().inject(Fault::Name);
         let error = node
             .send_ip(paths[0], &experiment::ipv4(b"denied"), 2, None, 0)
@@ -563,7 +567,7 @@ fn transit_installer_and_inbound_labels_retire_without_network_abort() {
     let before = snapshot(node);
     let record = synthetic(node, &publics, |node, state| {
         assert!(before["live_labels"].as_u64().unwrap() >= 2);
-        let permit = node.native.as_ref().unwrap();
+        let permit = node.native_io.native.as_ref().unwrap();
         let remote = node.endpoint(next, 0, None).unwrap();
         // Reuse a real signed frame only as bytes at the syscall boundary; no physical send.
         let bytes = node.pending.values().next().unwrap().packet.bytes.clone();
@@ -1078,7 +1082,7 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
         assert_eq!(node.session_epoch(b), Some(first_route.epoch));
         let control = state.borrow().io;
         let before = snapshot(node);
-        let shared = node.native.as_ref().unwrap().clone();
+        let shared = node.native_io.native.as_ref().unwrap().clone();
         state.borrow_mut().inject(Fault::Index);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _: Result<()> = node.native_operation(|node| {

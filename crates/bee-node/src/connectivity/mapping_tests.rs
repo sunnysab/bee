@@ -735,7 +735,7 @@ pub(crate) fn injected_watch(
 
 /// Inject only the backend inputs; the loopback slot, its client and peer sockets are real.
 pub(crate) fn injected_lab_watch(node: &mut Node) -> watch::Sender<MappingSnapshot> {
-    assert!(node.native.is_none());
+    assert!(node.native_io.native.is_none());
     let state = node.port_mapping.as_mut().expect("enabled slot");
     assert!(state.client.is_some());
     let revision = 1;

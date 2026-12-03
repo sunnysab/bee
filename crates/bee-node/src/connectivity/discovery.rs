@@ -2921,7 +2921,7 @@ impl Node {
         if !self.transports.require_hop_auth || self.transports.tcp_only {
             return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
         }
-        let (local, native) = if let Some(permit) = &self.native {
+        let (local, native) = if let Some(permit) = &self.native_io.native {
             if permit.network_id() != trust.network
                 || permit.local_node_id() != self.id()
                 || !(permit.core().public_dht() || permit.core().isolated_dht_role())
@@ -3181,12 +3181,13 @@ impl Node {
     /// fails the surrounding poll.
     pub(crate) fn discovery_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.reap_discovery();
-        let now = if self.native.is_some() {
+        let now = if self.native_io.native.is_some() {
             self.native_member_now(now)
         } else {
             now
         };
         let lease = self
+            .native_io
             .native
             .as_ref()
             .map(|_| self.native_member_fence(now, wall));
@@ -3613,7 +3614,7 @@ impl Node {
         let revision = state.observation_revision();
         let (reader, expected_revision) = state.announcement_binding()?;
         #[cfg(target_os = "linux")]
-        let native = if self.native.is_some() {
+        let native = if self.native_io.native.is_some() {
             Some(state.announcement_owner()?)
         } else {
             None
@@ -3698,7 +3699,7 @@ impl Node {
         now: u64,
     ) -> Option<Candidate> {
         // Native policy has not declared this external tuple; do not widen its authority.
-        if self.native.is_some()
+        if self.native_io.native.is_some()
             || !discovery.announce
             || !managed_announce_allows(self.discovery_gate(now))
         {
@@ -3851,7 +3852,7 @@ impl Node {
         {
             return false;
         }
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             let now = self.native_member_now(now);
             let member = self.native_member_fence(now, 0).map(|_| ());
             native_participation_allows(self.discovery_gate(now), member)

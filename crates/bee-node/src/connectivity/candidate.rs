@@ -39,10 +39,10 @@ impl Node {
             return Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"));
         }
         // Only a declared dynamic-peer role may admit an address no operator pinned in advance.
-        let declared_peer_role = self.native.as_ref().is_some_and(|permit| {
+        let declared_peer_role = self.native_io.native.as_ref().is_some_and(|permit| {
             permit.core().discovery_peers() || permit.core().isolated_dht_role()
         });
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             self.check_native_sockets()?;
             self.check_member_lease(peer, now, false)?;
             if let Some(enrollment) = &self.enrollment {

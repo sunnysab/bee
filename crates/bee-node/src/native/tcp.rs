@@ -630,7 +630,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic authorization only; an unconnected descriptor fails its write without I/O.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut socket = TcpStream::from(tcp_fd(false).unwrap());
             let core = permit.core();
             let result = core
@@ -668,7 +668,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic authorization only; the metadata stages above and below do all the work.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let slot = permit.core().acquire_connection().unwrap();
             let error = settle(&permit, Failure::Carrier(failure));
             assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN));
@@ -718,7 +718,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic host facts only; the TCP descriptor stays unbound and never performs I/O.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut stream = GuardedTcp {
                 socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                 lease: Some(permit.core().acquire_connection().unwrap()),
@@ -744,7 +744,7 @@ mod tests {
             let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
             // Synthetic authorization only; a closed permit must reject before any socket I/O.
             crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-                let permit = node.native.as_ref().unwrap().clone();
+                let permit = node.native_io.native.as_ref().unwrap().clone();
                 let mut stream = GuardedTcp {
                     socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                     lease: Some(permit.core().acquire_connection().unwrap()),
@@ -769,7 +769,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic authorization only; closing an unbound owned FD performs no packet I/O.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut stream = GuardedTcp {
                 socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                 lease: Some(permit.core().acquire_connection().unwrap()),
@@ -792,7 +792,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic authorization only; closing an unbound FD releases the same lease.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let stream = GuardedTcp {
                 socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                 lease: Some(permit.core().acquire_connection().unwrap()),
@@ -825,7 +825,7 @@ mod tests {
             let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
             // Synthetic permit does not make an unbound real FD a valid native socket.
             crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-                let permit = node.native.as_ref().unwrap().clone();
+                let permit = node.native_io.native.as_ref().unwrap().clone();
                 let mut stream = GuardedTcp {
                     socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                     lease: Some(permit.core().acquire_connection().unwrap()),
@@ -887,7 +887,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic metadata only; no listener or packet I/O is needed to exhaust shared slots.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let first = inbound_lease(&permit).unwrap();
             let second = inbound_lease(&permit).unwrap();
             assert_eq!(
@@ -905,7 +905,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic policy only; no physical listener, network or device admission is exercised.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let existing = inbound_lease(&permit).unwrap();
             let local = "192.0.2.1:49001".parse().unwrap();
             let denied_source = "198.51.100.1:50001".parse().unwrap();
@@ -938,7 +938,7 @@ mod tests {
     fn connect_permission_denied_only_revokes_for_guard_failure() {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap();
+            let permit = node.native_io.native.as_ref().unwrap();
             let other = permit.clone();
             // Inject the kernel's SO_ERROR directly; no socket or device privileges are needed.
             let error = connect_status(libc::EACCES)

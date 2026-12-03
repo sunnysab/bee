@@ -256,7 +256,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                 }
             },
             |node| {
-                let native = node.native.as_ref().unwrap().core().clone();
+                let native = node.native_io.native.as_ref().unwrap().core().clone();
                 let state = &mut node.enrollment.as_mut().unwrap().autonomy;
                 state.directory = Directory::new_native(native).unwrap();
                 state.bootstrap.clear();

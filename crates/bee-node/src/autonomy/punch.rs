@@ -1761,7 +1761,7 @@ impl Node {
             self.replay.forget(&envelope);
             return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
         }
-        if let Some(permit) = &self.native
+        if let Some(permit) = &self.native_io.native
             && let Err(error) = permit.core().charge_control(1)
         {
             self.replay.forget(&envelope);
@@ -1894,6 +1894,7 @@ impl Node {
         if observations.is_empty() {
             // A literal public bind needs no reflection, but it must still be the original FD.
             let permit = self
+                .native_io
                 .native
                 .as_ref()
                 .filter(|permit| permit.core().discovery_peers())?;
@@ -2129,7 +2130,11 @@ impl Node {
                     .any(|h| h.peer == *peer && h.mode == Mode::NeighborAuth);
                 let denied = self.check_member_lease(*peer, now, false).is_err()
                     || self.check_member_lease(self.id(), now, false).is_err()
-                    || self.native.as_ref().is_some_and(|p| p.check().is_err());
+                    || self
+                        .native_io
+                        .native
+                        .as_ref()
+                        .is_some_and(|p| p.check().is_err());
                 PunchStatus {
                     peer: *peer,
                     generation: e.autonomy.punch.generation,

@@ -161,7 +161,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
             .is_ok()
     );
 
-    assert!(node.native.is_none());
+    assert!(node.native_io.native.is_none());
     assert!(node.native_member_anchor.lock().unwrap().fence.is_none());
     let snapshot = node.native_member_fence(0, WALL)?;
     assert!(snapshot.current_at(snapshot.sampled));
@@ -426,7 +426,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         assert_eq!(node.discovery_gate(0), Some((true, Some(DhtMode::Lookup))));
 
         let (discovery, mut worker) = diagnostic_fixture();
-        assert!(node.native.is_none());
+        assert!(node.native_io.native.is_none());
         node.discovery = Some(discovery);
         let discovery = node.discovery.as_mut().unwrap();
         let handle = discovery.test_tracked_cycle()?;

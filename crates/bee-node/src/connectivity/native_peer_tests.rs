@@ -2545,6 +2545,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     // F1, down: the declared tuple and the permit are still valid, only the kernel route is gone.
     flip_step(1)?;
     if !nodes[0]
+        .native_io
         .native
         .as_ref()
         .is_some_and(|permit| permit.check().is_ok())
@@ -2564,6 +2565,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     }
     // The refused send closes nothing: the same permit and the same socket are still there.
     let permit_after_send = if nodes[0]
+        .native_io
         .native
         .as_ref()
         .is_some_and(|permit| permit.check().is_ok())
@@ -2622,6 +2624,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     // the permit closes and every later call is refused for good.
     flip_step(3)?;
     let topology = nodes[1]
+        .native_io
         .native
         .as_ref()
         .ok_or(Error::Invalid("NATIVE_FLIP_PERMIT"))?
@@ -2635,9 +2638,10 @@ fn owned_native_peer_interface_flip() -> Result<()> {
         _ => return Err(Error::Invalid("NATIVE_FLIP_CLOSED_EXPECTED")),
     }
     assert!(nodes[1].transports.sockets.is_empty());
-    assert!(nodes[1].native.is_some());
+    assert!(nodes[1].native_io.native.is_some());
     assert!(
         nodes[1]
+            .native_io
             .native
             .as_ref()
             .is_some_and(|permit| permit.core().check().is_err())
@@ -2660,6 +2664,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     // The healthy source was never touched by the peer's closure.
     assert!(
         nodes[0]
+            .native_io
             .native
             .as_ref()
             .is_some_and(|permit| permit.check().is_ok())

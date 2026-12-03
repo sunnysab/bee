@@ -266,7 +266,7 @@ fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence()
         },
         |node| {
             socket_test::with_entries(entries, |_| {
-                let permit = node.native.as_ref().unwrap();
+                let permit = node.native_io.native.as_ref().unwrap();
                 for index in 0..2 {
                     let (local, source) =
                         node.discovery_native_source(permit, Some(index)).unwrap();

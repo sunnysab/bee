@@ -740,7 +740,7 @@ fn closed_native_permission_cancels_punches_without_new_io_or_sequences() {
             node.stats.tcp_sent_frames,
             node.signer.remaining(),
         );
-        node.native.as_ref().unwrap().close();
+        node.native_io.native.as_ref().unwrap().close();
         node.sync_punches(7500);
         assert!(node.punch_status(7500).is_empty());
         assert_eq!(

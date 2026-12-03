@@ -271,11 +271,11 @@ impl Node {
         members.get(&identity.id(), wall, now)?;
         let trust = members.trust(wall, now);
         let mut node = Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?;
-        let mut autonomy = match &node.native {
+        let mut autonomy = match &node.native_io.native {
             Some(permit) => crate::autonomy::State::new_native(network, permit.core().clone())?,
             None => crate::autonomy::State::new(network)?,
         };
-        let controller = match &node.native {
+        let controller = match &node.native_io.native {
             Some(permit) => crate::controller::State::new_native(network, permit.core().clone())?,
             None => crate::controller::State::new(network)?,
         };
@@ -323,7 +323,7 @@ impl Node {
         // An operator-pinned identity is trusted host input, never proof of a live Neighbor.
         self.admit_member_ticket(ticket, wall, now)?;
         #[cfg(all(target_os = "linux", feature = "connectivity"))]
-        if self.native.is_some()
+        if self.native_io.native.is_some()
             && id != self.id()
             && self.transports.neighbors.len() < self.limits.neighbors
             && addresses.len() <= crate::MAX_NEIGHBOR_ENDPOINTS
@@ -881,7 +881,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            bound.native.is_none(),
+            bound.native_io.native.is_none(),
             "a downstream policy must not be promoted into a declared host permit"
         );
 
@@ -983,7 +983,7 @@ mod tests {
         crate::permit::tests::with_synthetic_native(node, &[], |node| {
             let result = node.native_operation(|node| {
                 // Simulated wall jump only: no system clock or physical interface is changed.
-                node.native.as_ref().unwrap().close();
+                node.native_io.native.as_ref().unwrap().close();
                 let result = node.enrollment_tick(WALL + 3600, 1500);
                 assert!(result.is_err());
                 let e = node

@@ -558,7 +558,7 @@ impl Node {
         let native = {
             #[cfg(target_os = "linux")]
             {
-                self.native.as_ref().map(|permit| permit.core())
+                self.native_io.native.as_ref().map(|permit| permit.core())
             }
             #[cfg(not(target_os = "linux"))]
             {

@@ -273,7 +273,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             // A permit-backed Node opens its streams through the permit; a hand-built carrier
             // would bypass the declaration that is supposed to own it.
             return Err(Error::Invalid("TCP_UNGOVERNED_CARRIER_DENIED"));
@@ -296,7 +296,7 @@ impl Node {
         // An unguarded carrier is a direct OS stream, so it is admissible only while this Node
         // runs the direct policy: a permit-backed Node opens its streams through the permit, and
         // attaching a hand-built one would bypass that declaration.
-        if self.native.is_some() {
+        if self.native_io.native.is_some() {
             return Err(Error::Invalid("TCP_UNGOVERNED_CARRIER_DENIED"));
         }
         let tuple = (transport.local_addr()?, transport.peer_addr()?);
@@ -353,11 +353,15 @@ impl Node {
     ) -> Result<()> {
         self.native_operation(move |node| {
             node.check_native()?;
-            require_native_context(node.native.as_ref(), transport.permit())?;
+            require_native_context(node.native_io.native.as_ref(), transport.permit())?;
             node.trust.member(&node.id())?;
             node.trust.member(&peer)?;
             node.check_member_lease(peer, now, false)?;
-            let permit = node.native.as_ref().expect("checked native context");
+            let permit = node
+                .native_io
+                .native
+                .as_ref()
+                .expect("checked native context");
             permit.core().check_identity(peer)?;
             if !node
                 .transports
@@ -377,7 +381,11 @@ impl Node {
             let remote = transport.peer_addr()?;
             node.check_host_endpoint(local.ip())?;
             node.check_host_endpoint(remote.ip())?;
-            let permit = node.native.as_ref().expect("checked native context");
+            let permit = node
+                .native_io
+                .native
+                .as_ref()
+                .expect("checked native context");
             validate_native_tuple(
                 permit,
                 peer,
@@ -479,7 +487,7 @@ mod native_tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic metadata only; no native socket, frame or handshake is exercised here.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap();
+            let permit = node.native_io.native.as_ref().unwrap();
             let mut charged = 0;
             while charge_control(permit).is_ok() {
                 charged += 1;
@@ -510,7 +518,7 @@ mod native_tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic metadata only: no native socket, TCP handshake or successful attach.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap();
+            let permit = node.native_io.native.as_ref().unwrap();
             let clone = permit.clone();
             assert!(require_native_context(Some(permit), &clone).is_ok());
             assert!(matches!(

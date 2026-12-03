@@ -376,7 +376,7 @@ struct ManagedExposure {
 /// 视图只包含运行项自身的字段与计数，不建立连接、不探测后端，也不表示该服务可连通。
 /// `guest` 是本机 Guest Host 的只读引用：未配置访客入口时为 `None`，同样不触发任何转发。
 /// `pid` 与 `inode` 是本机业务命名空间身份，不能由请求自报；监听由宿主 guard 还是该命名空间
-/// 持有，与 Exposure 一样由 `node.host_guard` 判定。
+/// 持有，与 Exposure 一样由 `node.native_io.host_guard` 判定。
 pub(super) struct Running<'a> {
     proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
     exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
@@ -436,7 +436,7 @@ impl<'a> Running<'a> {
         let (pid, inode) = (self.pid, self.inode);
         // 宿主入口在 `serve_config` 里先建立了 guard，之后不会再变；与 `exposure_proxy`
         // 选同一个监听分支，不另带一份可以不同步的布尔值。
-        let proxy = if node.host_guard.is_some() {
+        let proxy = if node.native_io.host_guard.is_some() {
             super::tcp::Proxy::start(TcpListener::bind(listen)?, super::tcp::Limits::default())?
         } else {
             crate::tun::in_owned_namespace(pid, inode, move || {
@@ -711,14 +711,14 @@ fn exposure_proxy(
         sources: plan.lease.sources.clone(),
         ..super::tcp::Limits::default()
     };
-    if let Some(permit) = &node.native {
+    if let Some(permit) = &node.native_io.native {
         if permit.network_id() != node.trust.network || permit.local_node_id() != node.id() {
             return Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"));
         }
         // Only backend/probe creation enters the business namespace; guards stay physical.
         let listener =
             crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
-        return Ok(if node.host_guard.is_some() {
+        return Ok(if node.native_io.host_guard.is_some() {
             super::tcp::Proxy::start_native_host(listener, limits)?
         } else {
             super::tcp::Proxy::start_native(listener, limits, pid, inode)?
@@ -730,7 +730,7 @@ fn exposure_proxy(
         ));
     }
     let listener = TcpListener::bind(plan.lease.listen)?;
-    Ok(if node.host_guard.is_some() {
+    Ok(if node.native_io.host_guard.is_some() {
         super::tcp::Proxy::start(listener, limits)?
     } else {
         super::tcp::Proxy::start_owned(listener, limits, pid, inode)?
@@ -1585,7 +1585,7 @@ async fn serve_config(
             (pid, inode, Tun::open_in_owned_namespace(pid, inode, "bee0")?)
         }
     };
-    if let Some(permit) = &node.native {
+    if let Some(permit) = &node.native_io.native {
         permit.check()?;
     }
     let tun_name = tun.name().to_owned();
@@ -1636,7 +1636,7 @@ async fn serve_config(
                 if let Some(server) = &dns {
                     publish_dns(&node, server, &mut dns_published);
                 }
-                if let Some(permit) = &node.native { permit.check()?; }
+                if let Some(permit) = &node.native_io.native { permit.check()?; }
                 if bridge.prepare(&mut node, now)? {
                     if let Some(server) = &dns {
                         publish_dns(&node, server, &mut dns_published);
@@ -1687,7 +1687,7 @@ async fn serve_config(
             Ok(transport) => Some(transport),
             Err(error) => {
                 // A partially opened transport closes the shared capability before retirement.
-                if let Some(permit) = &node.native {
+                if let Some(permit) = &node.native_io.native {
                     permit.close();
                 }
                 let _ = node.poll(initial, 0);
@@ -1738,7 +1738,7 @@ async fn serve_config(
             }
             connectivity.poll(&mut node, now)?;
             node.check_host_routes()?;
-            if daemon && node.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
+            if daemon && node.native_io.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
                 return Err(Error::Invalid("NATIVE_CAPABILITY_CLOSED"));
             }
             if node.management_pending() || node.service_pending() {
@@ -1862,10 +1862,10 @@ async fn serve_config(
                             "capability":json!({
                                 // A closed or absent native capability is stated explicitly: an
                                 // empty bind list alone could be misread as "just no paths yet".
-                                "native":node.native.is_some(),
+                                "native":node.native_io.native.is_some(),
                                 // check() is the authoritative admission test, so a retired or
                                 // sticky-closed capability reports closed here.
-                                "closed":node.native.as_ref().is_some_and(|p|p.check().is_err()),
+                                "closed":node.native_io.native.as_ref().is_some_and(|p|p.check().is_err()),
                             }),
                             "scheduler":scheduler_status(&node,now),
                             "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
@@ -2101,7 +2101,7 @@ async fn serve_config(
     } else {
         super::connectivity::shutdown(&mut node).await
     };
-    if daemon && let Some(permit) = &node.native {
+    if daemon && let Some(permit) = &node.native_io.native {
         permit.close();
         let _ = node.poll(wall().unwrap_or(initial), 0);
     }
@@ -2399,14 +2399,14 @@ mod tests {
             ))
         ));
         let unrelated = crate::permit::tests::with_synthetic_native(&mut nodes[1], &[], |node| {
-            node.native.as_ref().unwrap().clone()
+            node.native_io.native.as_ref().unwrap().clone()
         });
-        nodes[0].native = Some(unrelated);
+        nodes[0].native_io.native = Some(unrelated);
         assert!(matches!(
             exposure_proxy(&nodes[0], &plan, 0, 0),
             Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
         ));
-        nodes[0].native = None;
+        nodes[0].native_io.native = None;
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let network = node.trust.network;
             node.trust.network = [0; 32];
@@ -2415,7 +2415,7 @@ mod tests {
                 Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
             ));
             node.trust.network = network;
-            node.native.as_ref().unwrap().close();
+            node.native_io.native.as_ref().unwrap().close();
             assert!(matches!(
                 exposure_proxy(node, &plan, 0, 0),
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied

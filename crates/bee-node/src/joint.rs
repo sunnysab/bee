@@ -2082,6 +2082,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         fact
     };
     let witness = nodes[1]
+        .native_io
         .native
         .as_ref()
         .ok_or(invalid("NO_NATIVE"))?

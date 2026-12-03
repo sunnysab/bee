@@ -104,7 +104,7 @@ fn verified_relay_request_outlives_one_rate_limited_egress_attempt() {
             let local = "192.0.2.1:49001".parse().unwrap();
             let socket = socket_test::identity(home.transports.sockets[0].as_raw_fd());
             socket_test::with(vec![socket], local, |spy| {
-                let permit = home.native.as_ref().unwrap().core();
+                let permit = home.native_io.native.as_ref().unwrap().core();
                 let rate = u64::from(permit.control_objects_per_second());
                 permit.charge_control(rate as usize).unwrap();
                 let refill_at =
@@ -302,7 +302,7 @@ fn multi_socket_offer_matches_public_hints_and_tracks_each_fd() {
                 *endpoints = vec![hint(unused)];
                 assert!(node.offer_source(&record, now).is_none());
                 assert!(
-                    node.native.as_ref().unwrap().check().is_ok(),
+                    node.native_io.native.as_ref().unwrap().check().is_ok(),
                     "unmatched sockets are not checked as native offers"
                 );
             });

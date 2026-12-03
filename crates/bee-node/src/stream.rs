@@ -1100,7 +1100,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic authorization/OS facts only; no native physical bind or connection.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
             frames.output.push_back(Outbound {
                 bytes: vec![0; 30],
@@ -1134,7 +1134,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic permit and mock guard only; no device or physical socket is created.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
             frames.io.native = Some(permit.clone());
             frames.io.reject_check = Some("TEST_DEVICE_CHANGED");
@@ -1162,7 +1162,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         // Synthetic metadata only; the framing mock performs no native socket I/O.
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
+            let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
             frames.io.native = Some(permit.clone());
             for _ in 0..64 {
