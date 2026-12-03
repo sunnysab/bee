@@ -553,7 +553,8 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> bool {
-        self.punch_entries(wall, now).is_some()
+        self.check_discovery_management(peer, wall, now).is_ok()
+            && self.punch_entries(wall, now).is_some()
             && self.punch_relay(peer, now).is_some()
             && self
                 .enrollment
