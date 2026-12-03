@@ -122,7 +122,7 @@ impl Node {
         if authority == PolicyAuthority::Off {
             return BTreeMap::new();
         }
-        let Some(view) = &self.management_view else {
+        let Some(view) = &self.access_gate.management_view else {
             return BTreeMap::new();
         };
         self.trust

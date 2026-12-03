@@ -253,7 +253,8 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     poll_until(deadline, "management address publication deadline", || {
         tick(&mut nodes, started)?;
         let ready = nodes.iter().all(|node| {
-            node.management_view
+            node.access_gate
+                .management_view
                 .as_ref()
                 .is_some_and(|view| view.addresses.active().len() == 2)
         });

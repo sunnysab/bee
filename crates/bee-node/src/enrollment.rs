@@ -412,17 +412,8 @@ impl Node {
 
     /// Public send APIs may run just before poll: a cached Trust is not a fresh lease.
     pub(crate) fn check_member_lease(&self, peer: NodeId, now: u64, data: bool) -> Result<()> {
-        self.check_management_available()?;
-        let Some(state) = &self.enrollment else {
-            return Ok(());
-        };
-        state.authorization.ensure_healthy()?;
-        let own = state.members.get(&self.id(), state.wall, now)?;
-        let remote = state.members.get(&peer, state.wall, now)?;
-        if data && (!own.data || !remote.data) {
-            return Err(Error::Invalid("DATA_DENIED"));
-        }
-        Ok(())
+        self.access_gate
+            .check_member_lease(self.enrollment.as_ref(), self.id(), peer, now, data)
     }
 
     /// A record sequence has a durable reservation independent of the DATA counter/key domain.

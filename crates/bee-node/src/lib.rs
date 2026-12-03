@@ -23,6 +23,9 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::Arc,
 };
+mod access_gate;
+use access_gate::AccessGate;
+pub(crate) use access_gate::ManagementView;
 mod admission;
 #[cfg(test)]
 mod admission_tests;
@@ -471,60 +474,6 @@ pub struct Resources {
     pub reassembly_reserved_bytes: usize,
 }
 
-pub(crate) struct ManagementView {
-    pub(crate) state: std::sync::Arc<bee_core::management::State>,
-    pub(crate) ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) version: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    pub(crate) addresses: std::sync::Arc<bee_core::ipam::State>,
-    pub(crate) routes_required: bool,
-    pub(crate) routes_version: u64,
-    pub(crate) transport_version: u64,
-    pub(crate) wall: u64,
-    pub(crate) now: u64,
-    pub(crate) observed: std::time::Instant,
-    // Deterministic tests can advance the management clock without real elapsed time.
-    #[cfg(test)]
-    pub(crate) simulated_clock: bool,
-}
-impl ManagementView {
-    pub(crate) fn wall_at(&self, now: Option<u64>) -> u64 {
-        let elapsed = now.unwrap_or(self.now).saturating_sub(self.now) / 1000;
-        #[cfg(test)]
-        if self.simulated_clock {
-            return self.wall.saturating_add(elapsed);
-        }
-        self.wall
-            .saturating_add(elapsed.max(self.observed.elapsed().as_secs()))
-    }
-    pub(crate) fn address_for(
-        &self,
-        peer: NodeId,
-        ipv6: bool,
-        wall: u64,
-    ) -> Option<std::net::IpAddr> {
-        if !self.active() {
-            return None;
-        }
-        self.addresses
-            .active()
-            .into_iter()
-            .filter(|entry| {
-                entry.node == peer
-                    && entry.address.is_ipv6() == ipv6
-                    && entry.kind != bee_core::management::ClaimKind::Guest
-                    && self.addresses.owner_at(entry.address, &self.state, wall) == Some(peer)
-            })
-            .map(|entry| entry.address)
-            .min()
-    }
-    fn active(&self) -> bool {
-        self.ready.load(std::sync::atomic::Ordering::Acquire)
-            && !self.state.is_unavailable()
-            && (!self.routes_required
-                || self.routes_version == self.version.load(std::sync::atomic::Ordering::Acquire))
-    }
-}
-
 pub struct Node {
     #[cfg(target_os = "linux")]
     alias: String,
@@ -533,9 +482,7 @@ pub struct Node {
         any(feature = "connectivity-dht", feature = "connectivity-mapping")
     ))]
     native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
-    management_view: Option<ManagementView>,
-    local_packet_acl: Vec<bee_core::management::PacketFilterRule>,
-    management_failed: bool,
+    access_gate: AccessGate,
     #[cfg(target_os = "linux")]
     management_plane: Option<management::Plane>,
     #[cfg(target_os = "linux")]
@@ -777,9 +724,7 @@ impl Node {
                 any(feature = "connectivity-dht", feature = "connectivity-mapping")
             ))]
             native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
-            management_view: None,
-            local_packet_acl: Vec::new(),
-            management_failed: false,
+            access_gate: AccessGate::new(),
             #[cfg(target_os = "linux")]
             management_plane: None,
             #[cfg(target_os = "linux")]
@@ -873,10 +818,7 @@ impl Node {
     }
 
     fn check_management_available(&self) -> Result<()> {
-        if self.management_failed {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-        }
-        Ok(())
+        self.access_gate.check_management_available()
     }
 
     /// Runs one unit of work under the transport policy, so a closed policy cleans up exactly once.
@@ -975,10 +917,7 @@ impl Node {
             self.discovery = None;
             self.discovery_cleanup = None;
         }
-        if let Some(view) = &self.management_view {
-            view.ready
-                .store(false, std::sync::atomic::Ordering::Release);
-        }
+        self.access_gate.invalidate();
     }
 
     /// Whether this Node's policy admits `address` as a transport for the already-trusted `peer`.
@@ -1018,19 +957,13 @@ impl Node {
 
     #[cfg(target_os = "linux")]
     fn check_discovery_management(&self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
-        if self.management_plane.is_some() && self.management_view.is_none() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-        }
-        if let Some(view) = &self.management_view {
-            let wall = view.wall_at(Some(now)).max(wall);
-            if !view.active()
-                || view.state.member(&self.id(), wall).is_none()
-                || view.state.member(&peer, wall).is_none()
-            {
-                return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-            }
-        }
-        Ok(())
+        self.access_gate.check_discovery_management(
+            self.id(),
+            peer,
+            wall,
+            now,
+            self.management_plane.is_some(),
+        )
     }
 
     // Callers must first validate the identity and tuple; this only reserves a bounded placeholder.
@@ -3469,24 +3402,9 @@ impl Node {
         wall: u64,
         now: u64,
     ) {
-        let Some(view) = &self.management_view else {
-            return;
-        };
-        let wall = view.wall_at(Some(now)).max(wall);
-        graph.nodes.retain(|id, node| {
-            let Some(member) = view.state.member(id, wall) else {
-                return false;
-            };
-            node.data &= member.data;
-            node.relay &= member.relay;
-            true
-        });
-        graph
-            .links
-            .retain(|link| graph.nodes.contains_key(&link.a) && graph.nodes.contains_key(&link.b));
+        self.access_gate.project_management_graph(graph, wall, now);
     }
 
-    /// Authorize a DATA binding without committing replay or touching the frame.
     fn check_data_access(
         &self,
         path: PathId,
@@ -3494,72 +3412,23 @@ impl Node {
         action: Action,
         now: u64,
     ) -> Result<()> {
-        self.trust.member(&ingress)?;
-        self.trust.member(&self.id())?;
-        self.check_member_lease(ingress, now, false)?;
         let hops = self.path_runtime.paths.hops(path);
-        if let Some(hops) = hops {
-            self.path_runtime.check_path_policy_hops(hops, self.id())?;
-        }
-        if self.management_view.is_some() {
-            self.check_management_hops(
-                hops.ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
-                now,
-            )?;
-        }
-        match action {
-            Action::Forward { next, .. } => {
-                if !self.management_relay_allowed(now) {
-                    return Err(Error::Invalid("MANAGEMENT_RELAY_DENIED"));
-                }
-                self.trust.member(&next)?;
-                self.check_member_lease(next, now, false)?;
-                if let Some(hops) = hops {
-                    for endpoint in [hops.first(), hops.last()].into_iter().flatten() {
-                        if !self.trust.member(endpoint)?.data {
-                            return Err(Error::Invalid("DATA_DENIED"));
-                        }
-                        // The local node is a relay, so it need not have DATA permission.
-                        self.check_member_lease(*endpoint, now, false)?;
-                    }
-                }
-            }
-            Action::Deliver { peer: source, .. } => {
-                self.check_management_access(source, false, Some(now))?;
-                self.check_member_lease(source, now, true)?;
-                if !self.trust.member(&source)?.data || !self.trust.member(&self.id())?.data {
-                    return Err(Error::Invalid("DATA_DENIED"));
-                }
-            }
-        }
-        Ok(())
+        let path_policy = hops.map_or(Ok(()), |hops| {
+            self.path_runtime.check_path_policy_hops(hops, self.id())
+        });
+        self.access_gate.check_data_access(
+            (self.id(), ingress),
+            action,
+            now,
+            (hops, path_policy),
+            &self.trust,
+            #[cfg(target_os = "linux")]
+            self.enrollment.as_ref(),
+        )
     }
 
     fn check_management_hops(&self, hops: &[NodeId], now: u64) -> Result<()> {
-        let Some(view) = &self.management_view else {
-            return Ok(());
-        };
-        if !view.active() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-        }
-        if hops.len() < 2 {
-            return Err(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"));
-        }
-        let wall = view.wall_at(Some(now));
-        for (index, hop) in hops.iter().enumerate() {
-            let member = view
-                .state
-                .member(hop, wall)
-                .ok_or(Error::Invalid("MANAGEMENT_PATH_MEMBER_DENIED"))?;
-            if if index == 0 || index + 1 == hops.len() {
-                !member.data
-            } else {
-                !member.relay
-            } {
-                return Err(Error::Invalid("MANAGEMENT_PATH_ROLE_DENIED"));
-            }
-        }
-        Ok(())
+        self.access_gate.check_management_hops(hops, now)
     }
 
     fn check_management_access(
@@ -3568,39 +3437,8 @@ impl Node {
         outgoing: bool,
         now: Option<u64>,
     ) -> Result<()> {
-        self.check_management_available()?;
-        let Some(view) = &self.management_view else {
-            return Ok(());
-        };
-        if !view.active() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-        }
-        let wall = view.wall_at(now);
-        if !view
-            .state
-            .member(&self.id(), wall)
-            .is_some_and(|member| member.data)
-            || !view
-                .state
-                .member(&peer, wall)
-                .is_some_and(|member| member.data)
-        {
-            return Err(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"));
-        }
-        let (subject, destination) = if outgoing {
-            (self.id(), peer)
-        } else {
-            (peer, self.id())
-        };
-        if view.state.acl(
-            &subject,
-            &bee_core::management::node_resource(&destination),
-            wall,
-        ) != bee_core::management::Access::Allow
-        {
-            return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
-        }
-        Ok(())
+        self.access_gate
+            .check_management_access(self.id(), peer, outgoing, now)
     }
 
     fn check_management_packet(
@@ -3610,50 +3448,14 @@ impl Node {
         packet: &[u8],
         now: Option<u64>,
     ) -> Result<()> {
-        let Some(view) = &self.management_view else {
-            return Ok(());
-        };
-        if !view.active() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-        }
-        bee_core::session::validate_ip(packet)?;
-        let (source, destination) = if packet[0] >> 4 == 4 {
-            (
-                std::net::IpAddr::V4(std::net::Ipv4Addr::from(
-                    <[u8; 4]>::try_from(&packet[12..16]).expect("validated IP"),
-                )),
-                std::net::IpAddr::V4(std::net::Ipv4Addr::from(
-                    <[u8; 4]>::try_from(&packet[16..20]).expect("validated IP"),
-                )),
-            )
-        } else {
-            (
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(
-                    <[u8; 16]>::try_from(&packet[8..24]).expect("validated IP"),
-                )),
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(
-                    <[u8; 16]>::try_from(&packet[24..40]).expect("validated IP"),
-                )),
-            )
-        };
-        let (from, to) = if outgoing {
-            (self.id(), peer)
-        } else {
-            (peer, self.id())
-        };
-        let wall = view.wall_at(now);
-        let source_owner = view.addresses.owner_at(source, &view.state, wall);
-        let destination_owner = view.addresses.owner_at(destination, &view.state, wall);
-        if source_owner != Some(from) || destination_owner != Some(to) {
-            return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
-        }
-        Ok(())
+        self.access_gate
+            .check_management_packet(self.id(), peer, outgoing, packet, now)
     }
 
     /// Replace the local packet policy. Local rules can only restrict access.
     /// Callers retain responsibility for updating local rules when their validity changes.
     pub fn set_local_packet_acl(&mut self, rules: Vec<bee_core::management::PacketFilterRule>) {
-        self.local_packet_acl = rules;
+        self.access_gate.set_local_packet_acl(rules);
     }
 
     fn check_packet_acl(
@@ -3663,39 +3465,12 @@ impl Node {
         packet: &[u8],
         now: Option<u64>,
     ) -> Result<()> {
-        use bee_core::management::{Access, evaluate_packet_rules};
-        let (src, dst) = if outgoing {
-            (self.id(), peer)
-        } else {
-            (peer, self.id())
-        };
-        if !self.local_packet_acl.is_empty()
-            && evaluate_packet_rules(&self.local_packet_acl, src, dst, packet) == Access::Deny
-        {
-            return Err(Error::Invalid("PACKET_ACL_DENIED"));
-        }
-        if let Some(view) = &self.management_view {
-            if !view.active() {
-                return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-            }
-            let wall = view.wall_at(now);
-            if view.state.has_active_packet_rules(wall)
-                && view.state.packet_acl(src, dst, packet, wall) == Access::Deny
-            {
-                return Err(Error::Invalid("PACKET_ACL_DENIED"));
-            }
-        }
-        Ok(())
+        self.access_gate
+            .check_packet_acl(self.id(), peer, outgoing, packet, now)
     }
 
     fn management_relay_allowed(&self, now: u64) -> bool {
-        self.management_view.as_ref().is_none_or(|view| {
-            view.active()
-                && view
-                    .state
-                    .member(&self.id(), view.wall_at(Some(now)))
-                    .is_some_and(|member| member.relay)
-        })
+        self.access_gate.management_relay_allowed(self.id(), now)
     }
 
     /// Complete IP packet entry; every output fragment uses the existing Session and Hop gates.
@@ -3737,7 +3512,7 @@ impl Node {
             }
             return Err(error);
         }
-        if self.management_view.is_some() {
+        if self.access_gate.management_view.is_some() {
             self.check_management_hops(
                 self.path_runtime
                     .paths
@@ -4141,7 +3916,7 @@ impl Node {
         // Re-reads local mapping authority only; the backend owns all mapping IO and renewal.
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         self.port_mapping_tick(now);
-        if let Some(view) = &mut self.management_view {
+        if let Some(view) = &mut self.access_gate.management_view {
             let version = view.version.load(std::sync::atomic::Ordering::Acquire);
             if !view.active() || version != view.transport_version {
                 let stale: Vec<_> = self
@@ -4896,7 +4671,7 @@ impl Node {
                 #[cfg(not(target_os = "linux"))]
                 let service_enabled = false;
                 if matches!(envelope.payload, Payload::Management { .. })
-                    && self.management_view.is_none()
+                    && self.access_gate.management_view.is_none()
                 {
                     return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
                 }
@@ -4976,7 +4751,7 @@ impl Node {
                 }
                 if let Payload::Request(request) = &envelope.payload {
                     self.check_management_hops(&request.hops, now)?;
-                    if let Some(view) = &self.management_view {
+                    if let Some(view) = &self.access_gate.management_view {
                         let source = request
                             .hops
                             .first()
@@ -6612,7 +6387,13 @@ mod node_flow_tests {
         }
         assert!(receiver.neighbors[&b].validated.is_empty());
         assert!(receiver.neighbor_epoch(b).is_some());
-        let head = receiver.management_view.as_ref().unwrap().state.head();
+        let head = receiver
+            .access_gate
+            .management_view
+            .as_ref()
+            .unwrap()
+            .state
+            .head();
         let message = Packet {
             network: sender.trust.network,
             epoch: 1,

@@ -145,7 +145,7 @@ fn managed_with(extra: impl FnOnce(&[Identity]) -> Vec<Action>, delegate: bool) 
     );
     for (i, node) in lab.nodes.iter().enumerate() {
         let config = &node.enrollment.as_ref().unwrap().management_config;
-        let view = node.management_view.as_ref().unwrap();
+        let view = node.access_gate.management_view.as_ref().unwrap();
         assert!(!view.state.is_unavailable());
         assert!(view.ready.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(config.state_file, lab.dir.join(format!("{i}.management")));
@@ -845,8 +845,13 @@ enum GuestPools {
 }
 
 fn guest_wall(node: &Node, now: u64) -> u64 {
-    (WALL + now.saturating_sub(NOW) / 1000)
-        .max(node.management_view.as_ref().unwrap().wall_at(Some(now)))
+    (WALL + now.saturating_sub(NOW) / 1000).max(
+        node.access_gate
+            .management_view
+            .as_ref()
+            .unwrap()
+            .wall_at(Some(now)),
+    )
 }
 
 async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, Value) {
@@ -918,7 +923,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
         false,
     );
     let target = lab.nodes[0].id();
-    let view = lab.nodes[0].management_view.as_mut().unwrap();
+    let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
     view.simulated_clock = true;
     // Simulate a long scheduling pause: elapsed real time must not expire the grant.
     view.observed = std::time::Instant::now() - Duration::from_secs(600);
@@ -994,6 +999,7 @@ async fn settled_guest_tick(node: &mut Node, now: u64) -> u64 {
         // Keep simulated time fixed until the durable candidate is published.
         // A successful tick may merely have skipped IPAM while its worker was busy.
         if node
+            .access_gate
             .management_view
             .as_ref()
             .unwrap()

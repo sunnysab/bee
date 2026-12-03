@@ -84,10 +84,14 @@ impl MemberAnchor {
 
 impl Node {
     pub(crate) fn native_member_now(&self, now: u64) -> u64 {
-        self.management_view.as_ref().map_or(now, |view| {
-            let elapsed = u64::try_from(view.observed.elapsed().as_millis()).unwrap_or(u64::MAX);
-            now.max(view.now.saturating_add(elapsed))
-        })
+        self.access_gate
+            .management_view
+            .as_ref()
+            .map_or(now, |view| {
+                let elapsed =
+                    u64::try_from(view.observed.elapsed().as_millis()).unwrap_or(u64::MAX);
+                now.max(view.now.saturating_add(elapsed))
+            })
     }
 
     pub(crate) fn native_member_fence(&self, now: u64, wall: u64) -> Result<MemberFence> {
@@ -98,11 +102,13 @@ impl Node {
         let sampled = Instant::now();
         let now = self.native_member_now(now);
         let wall = self
+            .access_gate
             .management_view
             .as_ref()
             .map_or(wall, |view| wall.max(view.wall_at(Some(now))));
         let wall = anchor.observe(wall, sampled);
         let view = self
+            .access_gate
             .management_view
             .as_ref()
             .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;

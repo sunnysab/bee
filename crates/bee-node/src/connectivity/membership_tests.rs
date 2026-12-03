@@ -147,7 +147,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
             std::thread::yield_now();
         }
     }
-    let view = node.management_view.as_ref().unwrap();
+    let view = node.access_gate.management_view.as_ref().unwrap();
     assert!(view.active());
     assert!(view.state.member(&id, WALL).is_some());
     assert!(view.state.member(&id, WALL + 3).is_none());
@@ -220,7 +220,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
         );
         std::thread::yield_now();
     }
-    let view = node.management_view.as_ref().unwrap();
+    let view = node.access_gate.management_view.as_ref().unwrap();
     assert!(view.active());
     assert_eq!(view.state.member(&id, WALL + 3).unwrap().expires, WALL + 60);
     assert_eq!(
@@ -414,7 +414,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
                 std::thread::yield_now();
             }
         }
-        let view = node.management_view.as_ref().unwrap();
+        let view = node.access_gate.management_view.as_ref().unwrap();
         assert!(view.active());
         assert!(view.state.member(&id, WALL + 2).is_some());
         assert_eq!(view.now, 0);
@@ -459,7 +459,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         assert_eq!(now, 2000);
         // Completions precede resources, so this tick cannot accept the write it enqueues.
         node.management_tick(wall, now)?;
-        let view = node.management_view.as_ref().unwrap();
+        let view = node.access_gate.management_view.as_ref().unwrap();
         assert!(
             view.state.head() == head,
             "IPAM must not change the management head"
@@ -517,7 +517,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
             assert!(Instant::now() < deadline, "IPAM commit was not published");
             std::thread::yield_now();
         }
-        let view = node.management_view.as_ref().unwrap();
+        let view = node.access_gate.management_view.as_ref().unwrap();
         assert!(view.active());
         assert!(
             view.state.head() == head,

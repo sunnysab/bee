@@ -305,6 +305,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
             node.management_ready()
                 && node.management_state().unwrap().head().0 == 7
                 && node
+                    .access_gate
                     .management_view
                     .as_ref()
                     .unwrap()

@@ -1063,7 +1063,11 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
         true,
         crate::experiment::WALL,
     );
-    let view = node.management_view.as_mut().expect("signed view");
+    let view = node
+        .access_gate
+        .management_view
+        .as_mut()
+        .expect("signed view");
     view.routes_required = true;
     view.routes_version = 0;
     assert!(node.management_ready());

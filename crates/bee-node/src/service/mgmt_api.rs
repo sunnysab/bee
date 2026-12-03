@@ -3576,7 +3576,8 @@ fn audit_item(record: &audit::Record) -> Result<Value> {
 }
 
 fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
-    node.management_view
+    node.access_gate
+        .management_view
         .as_ref()
         .map_or(wall, |view| wall.max(view.wall_at(Some(now))))
 }

@@ -616,7 +616,7 @@ mod tests {
         let mut addresses = bee_core::ipam::State::new(network, target, realm).unwrap();
         addresses.tick(&state, wall, 0).unwrap();
         addresses.tick(&state, wall, now).unwrap();
-        node.management_view = Some(crate::ManagementView {
+        node.access_gate.management_view = Some(crate::ManagementView {
             state: Arc::new(state),
             ready: Arc::new(AtomicBool::new(true)),
             version: Arc::new(AtomicU64::new(1)),
@@ -702,12 +702,20 @@ mod tests {
             assert_eq!(plan.backends, [backend]);
         }
 
-        node.management_view.as_mut().unwrap().routes_version = 0;
+        node.access_gate
+            .management_view
+            .as_mut()
+            .unwrap()
+            .routes_version = 0;
         assert!(matches!(
             node.exposure_plan(lease(1).id, wall, now),
             Err(Error::Invalid("EXPOSURE_NO_BACKEND"))
         ));
-        node.management_view.as_mut().unwrap().routes_version = 1;
+        node.access_gate
+            .management_view
+            .as_mut()
+            .unwrap()
+            .routes_version = 1;
         rt.block_on(node.publish_policy(
             Event {
                 key: Key {

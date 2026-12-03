@@ -2831,9 +2831,10 @@ impl Node {
             staged.get(&id, wall, now)?;
             ids.push(id);
         }
-        if self.management_plane.is_some() || self.management_view.is_some() {
+        if self.management_plane.is_some() || self.access_gate.management_view.is_some() {
             let view = self.authorized_config()?;
             let at = self
+                .access_gate
                 .management_view
                 .as_ref()
                 .map_or(wall, |view| view.wall_at(Some(now)).max(wall));
@@ -2955,7 +2956,10 @@ impl Node {
         let at = if native.is_some() {
             self.native_member_now(0)
         } else {
-            self.management_view.as_ref().map_or(0, |view| view.now)
+            self.access_gate
+                .management_view
+                .as_ref()
+                .map_or(0, |view| view.now)
         };
         if !self.discovery_permitted(at)
             || (native.is_some()
@@ -3594,12 +3598,16 @@ impl Node {
             == Some(SocketAddr::V4(observation.local));
         let policy = self.discovery_gate(now);
         // A policy record never outlives its member term, so neither does an approval.
-        let member = self.management_view.as_ref().is_none_or(|view| {
-            let at = view.wall_at(Some(now));
-            view.state
-                .member(&self.id(), at)
-                .is_some_and(|member| at < member.expires)
-        });
+        let member = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .is_none_or(|view| {
+                let at = view.wall_at(Some(now));
+                view.state
+                    .member(&self.id(), at)
+                    .is_some_and(|member| at < member.expires)
+            });
         let gate = AnnounceGate {
             enabled: discovery.announce,
             policy,
@@ -3646,6 +3654,7 @@ impl Node {
         self.check_member_lease(self.id(), now, false).ok()?;
         if let Some(state) = &self.enrollment {
             let wall = self
+                .access_gate
                 .management_view
                 .as_ref()
                 .map_or(state.wall, |view| state.wall.max(view.wall_at(Some(now))));
@@ -3660,7 +3669,7 @@ impl Node {
             deadline =
                 deadline.min(now.saturating_add(remaining.saturating_sub(1).min(wall_remaining)));
         }
-        if let Some(view) = &self.management_view {
+        if let Some(view) = &self.access_gate.management_view {
             let at = view.wall_at(Some(now));
             let member = view.state.member(&self.id(), at)?;
             let remaining = member
@@ -3675,11 +3684,14 @@ impl Node {
 
     #[cfg(feature = "connectivity-mapping")]
     fn discovery_policy_fence(&self) -> Option<PolicyFence> {
-        self.management_view.as_ref().map(|view| PolicyFence {
-            ready: Arc::clone(&view.ready),
-            version: Arc::clone(&view.version),
-            expected: view.version.load(Ordering::Acquire),
-        })
+        self.access_gate
+            .management_view
+            .as_ref()
+            .map(|view| PolicyFence {
+                ready: Arc::clone(&view.ready),
+                version: Arc::clone(&view.version),
+                expected: view.version.load(Ordering::Acquire),
+            })
     }
 
     /// Construct a short-lived mesh-side observation; it never relies on KRPC votes.
@@ -3813,10 +3825,10 @@ impl Node {
     /// silently falling back to the local opt-in. Both the lookup and the announcement gate read
     /// this one value, so they can never disagree about the committed mode.
     fn discovery_gate(&self, now: u64) -> Option<(bool, Option<DhtMode>)> {
-        if self.management_plane.is_none() && self.management_view.is_none() {
+        if self.management_plane.is_none() && self.access_gate.management_view.is_none() {
             return None;
         }
-        let Some(view) = &self.management_view else {
+        let Some(view) = &self.access_gate.management_view else {
             return Some((false, None));
         };
         let at = view.wall_at(Some(now));

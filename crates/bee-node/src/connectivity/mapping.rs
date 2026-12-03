@@ -657,13 +657,14 @@ impl Node {
         #[cfg(target_os = "linux")]
         let native = if let Some(permit) = &self.native {
             if self
+                .access_gate
                 .management_view
                 .as_ref()
                 .is_none_or(|view| !view.active())
             {
                 return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
             }
-            let view = self.management_view.as_ref().expect("checked");
+            let view = self.access_gate.management_view.as_ref().expect("checked");
             let member = self.native_member_fence(0, 0)?;
             Some(crate::native::mapping::Factory::prepare(
                 permit.clone(),
@@ -954,6 +955,7 @@ impl Node {
         {
             let confirmation = self.native_member_fence(now, 0).and_then(|member| {
                 let view = self
+                    .access_gate
                     .management_view
                     .as_ref()
                     .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
@@ -1107,7 +1109,11 @@ impl Node {
     /// `now` from the same domain and covers a Node that was configured before it ever polled; a Node
     /// that never polled starts at zero, the beginning of its own domain. This is never a wall clock.
     fn port_mapping_epoch(&self) -> u64 {
-        let view = self.management_view.as_ref().map_or(0, |view| view.now);
+        let view = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .map_or(0, |view| view.now);
         self.port_mapping_polled_at.max(view)
     }
 
@@ -1181,12 +1187,13 @@ impl Node {
     /// temporary answer: an ordinary durable commit is in flight, or an authorization that is still
     /// confirmed has no confirmed projection yet. It never authorizes anything by itself.
     fn port_mapping_policy(&self, now: u64) -> Result<Policy> {
-        if self.management_view.is_none() && self.management_plane.is_none() {
+        if self.access_gate.management_view.is_none() && self.management_plane.is_none() {
             return Ok(Policy::Allow {
                 member_expires: u64::MAX,
             });
         }
         let view = self
+            .access_gate
             .management_view
             .as_ref()
             .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;

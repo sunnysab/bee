@@ -863,7 +863,7 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         self.check_management_available()?;
-        if self.management_plane.is_some() || self.management_view.is_some() {
+        if self.management_plane.is_some() || self.access_gate.management_view.is_some() {
             return Err(Error::Invalid("MANAGEMENT_ALREADY_ENABLED"));
         }
         if self.service_plane.is_some() {
@@ -877,7 +877,7 @@ impl Node {
             &config,
             &self.enrollment.as_ref().expect("checked").management_config,
         )?;
-        self.management_failed = true;
+        self.access_gate.management_failed = true;
         let plane = Plane::open(
             config.clone(),
             self.trust.network,
@@ -887,7 +887,7 @@ impl Node {
             now,
             self.telemetry.clone(),
         )?;
-        self.management_view = Some(ManagementView {
+        self.access_gate.management_view = Some(ManagementView {
             state: plane.state.clone(),
             ready: plane.ready.clone(),
             version: plane.version.clone(),
@@ -902,7 +902,7 @@ impl Node {
             simulated_clock: false,
         });
         self.management_plane = Some(plane);
-        self.management_failed = false;
+        self.access_gate.management_failed = false;
         self.inbox.clear();
         self.enrollment
             .as_mut()
@@ -1011,7 +1011,7 @@ impl Node {
         now: u64,
     ) -> Result<Option<(std::net::Ipv4Addr, std::net::Ipv6Addr)>> {
         self.check_management_available()?;
-        if self.management_view.is_none() {
+        if self.access_gate.management_view.is_none() {
             return Ok(None);
         }
         let owner = self.id();
@@ -1167,7 +1167,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        if self.management_view.is_none() {
+        if self.access_gate.management_view.is_none() {
             return Ok(());
         }
         let plane = self
@@ -1251,13 +1251,13 @@ impl Node {
             .as_mut()
             .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         plane.routes_required = true;
-        if let Some(view) = &mut self.management_view {
+        if let Some(view) = &mut self.access_gate.management_view {
             view.routes_required = true;
         }
         Ok(())
     }
     pub fn address_view(&self) -> Option<AddressView> {
-        let view = self.management_view.as_ref()?;
+        let view = self.access_gate.management_view.as_ref()?;
         if !view.ready.load(Ordering::Acquire) || view.state.is_unavailable() {
             return None;
         }
@@ -1290,7 +1290,7 @@ impl Node {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
         }
         plane.routes_version = version;
-        if let Some(view) = &mut self.management_view {
+        if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = version;
         }
         Ok(())
@@ -1301,7 +1301,7 @@ impl Node {
         ipv6: bool,
         wall: u64,
     ) -> Option<std::net::IpAddr> {
-        let view = self.management_view.as_ref()?;
+        let view = self.access_gate.management_view.as_ref()?;
         view.address_for(peer, ipv6, wall)
     }
     pub(crate) fn management_service_allowed(
@@ -1310,17 +1310,22 @@ impl Node {
         resource: [u8; 16],
         wall: u64,
     ) -> bool {
-        self.management_view.as_ref().is_none_or(|view| {
-            view.ready.load(Ordering::Acquire)
-                && view
-                    .state
-                    .member(&subject, wall)
-                    .is_some_and(|member| member.data)
-                && view.state.acl(&subject, &resource, wall) == bee_core::management::Access::Allow
-        })
+        self.access_gate
+            .management_view
+            .as_ref()
+            .is_none_or(|view| {
+                view.ready.load(Ordering::Acquire)
+                    && view
+                        .state
+                        .member(&subject, wall)
+                        .is_some_and(|member| member.data)
+                    && view.state.acl(&subject, &resource, wall)
+                        == bee_core::management::Access::Allow
+            })
     }
     pub fn managed_business_ready(&self) -> bool {
-        self.management_view
+        self.access_gate
+            .management_view
             .as_ref()
             .is_some_and(ManagementView::active)
     }
@@ -1343,7 +1348,8 @@ impl Node {
 
     /// Last durable facts for diagnostics; use authorized_config for enforcing current access.
     pub fn management_state(&self) -> Option<&State> {
-        self.management_view
+        self.access_gate
+            .management_view
             .as_ref()
             .map(|view| view.state.as_ref())
     }
@@ -1381,7 +1387,8 @@ impl Node {
     }
 
     pub(crate) fn config_realm(&self) -> Option<bee_core::management::RealmId> {
-        self.management_view
+        self.access_gate
+            .management_view
             .as_ref()
             .map(|view| view.addresses.realm())
     }
@@ -1389,6 +1396,7 @@ impl Node {
     pub fn authorized_config(&self) -> Result<&State> {
         self.check_management_available()?;
         let view = self
+            .access_gate
             .management_view
             .as_ref()
             .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
@@ -1399,7 +1407,8 @@ impl Node {
     }
 
     pub fn management_ready(&self) -> bool {
-        self.management_view
+        self.access_gate
+            .management_view
             .as_ref()
             .is_some_and(|view| view.ready.load(Ordering::Acquire) && !view.state.is_unavailable())
     }
@@ -1425,6 +1434,7 @@ impl Node {
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
         #[cfg(feature = "connectivity-mapping")]
         if self
+            .access_gate
             .management_view
             .as_ref()
             .is_some_and(|view| view.state.head() != plane.state.head())
@@ -1442,7 +1452,7 @@ impl Node {
                 plane.version.clone(),
             );
         }
-        if let Some(view) = &mut self.management_view {
+        if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
             view.state = plane.state.clone();

@@ -132,7 +132,7 @@ pub(crate) fn authorize(
 ) {
     let state = policy_state(node, mapping_allow, member_expires, with_policy);
     let view = view(node, state, true, wall);
-    node.management_view = Some(view);
+    node.access_gate.management_view = Some(view);
 }
 
 fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
@@ -346,7 +346,13 @@ fn a_node_without_a_permit_still_requests_the_mapping_directly() {
         PERMANENT,
         true,
     );
-    assert!(node.management_view.as_ref().expect("managed").active());
+    assert!(
+        node.access_gate
+            .management_view
+            .as_ref()
+            .expect("managed")
+            .active()
+    );
     assert!(matches!(
         node.port_mapping_policy(WALL),
         Ok(Policy::Allow { .. })
@@ -471,7 +477,7 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     // generation go, while the lease a confirmed policy already owns stays. Nothing here is
     // authorized by the unconfirmed projection itself.
     {
-        let view = node.management_view.as_mut().expect("view");
+        let view = node.access_gate.management_view.as_mut().expect("view");
         view.routes_required = true;
         view.routes_version = 0;
     }
@@ -499,7 +505,11 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     );
 
     // The same confirmed allow is projected again: publication resumes without touching the lease.
-    node.management_view.as_mut().expect("view").routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .expect("view")
+        .routes_version = 1;
     node.poll(WALL, 1_000).expect("poll");
     {
         let state = node.port_mapping.as_ref().expect("state");
@@ -510,7 +520,7 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     // A stale route projection cannot conceal a deny in the confirmed configuration.
     let deny = policy_state(&node, false, PERMANENT, true);
     {
-        let view = node.management_view.as_mut().expect("view");
+        let view = node.access_gate.management_view.as_mut().expect("view");
         view.state = Arc::new(deny);
         view.routes_version = 0;
     }
@@ -532,7 +542,7 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     // Nor is it revived by a later allow.
     let allow = policy_state(&node, true, PERMANENT, true);
     {
-        let view = node.management_view.as_mut().expect("view");
+        let view = node.access_gate.management_view.as_mut().expect("view");
         view.state = Arc::new(allow);
         view.routes_version = 1;
     }
@@ -604,7 +614,7 @@ fn an_absent_or_expired_policy_is_refused() {
     let mut node = lab(&binds);
     let state = policy_state(&node, true, WALL + 1, true);
     let view = view(&node, state, true, WALL + 5);
-    node.management_view = Some(view);
+    node.access_gate.management_view = Some(view);
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
         Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
@@ -1095,7 +1105,7 @@ fn sdk_mapping_deltas_discard_suspended_and_resume_windows() {
     bump_mapping_metrics(&node, 1, 1, 0);
     node.poll(WALL, 0).unwrap();
     {
-        let view = node.management_view.as_mut().unwrap();
+        let view = node.access_gate.management_view.as_mut().unwrap();
         view.routes_required = true;
         view.routes_version = 0;
     }
@@ -1103,7 +1113,11 @@ fn sdk_mapping_deltas_discard_suspended_and_resume_windows() {
     bump_mapping_metrics(&node, 2, 1, 1);
     node.poll(WALL, 200).unwrap();
     bump_mapping_metrics(&node, 2, 1, 1);
-    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .unwrap()
+        .routes_version = 1;
     node.poll(WALL, 300).unwrap();
     let resumed = node.statistics_snapshot(WALL, 300);
     assert_eq!(resumed.counters[Counter::PortMappingAttempts as usize], 1);
@@ -1438,7 +1452,7 @@ fn suspended_success_is_not_revived_by_a_later_failure_notification() {
     let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
     announced(&answer, local, external, Some(Duration::from_secs(10)));
     node.poll(WALL, 0).unwrap();
-    let view = node.management_view.as_mut().unwrap();
+    let view = node.access_gate.management_view.as_mut().unwrap();
     view.routes_required = true;
     view.routes_version = 0;
     node.poll(WALL, 100).unwrap();
@@ -1449,7 +1463,11 @@ fn suspended_success_is_not_revived_by_a_later_failure_notification() {
     });
     node.poll(WALL, 200).unwrap();
     assert!(node.port_mapping_observation().is_none());
-    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .unwrap()
+        .routes_version = 1;
     node.poll(WALL, 300).unwrap();
     let errors = node.stats.control_errors;
     answer.send_modify(|snapshot| {
@@ -1488,7 +1506,7 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
     node.poll(WALL, 0).unwrap();
     assert!(node.port_mapping_observation().is_some());
 
-    let view = node.management_view.as_mut().unwrap();
+    let view = node.access_gate.management_view.as_mut().unwrap();
     view.routes_required = true;
     view.routes_version = 0;
     node.poll(WALL, 100).unwrap();
@@ -1501,7 +1519,11 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
         snapshot.failure = Some(MappingFailureKind::Timeout);
         snapshot.failure_counts.timeout += 1;
     });
-    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .unwrap()
+        .routes_version = 1;
     node.poll(WALL, 200).unwrap();
     assert!(node.port_mapping.as_ref().unwrap().published);
     assert!(node.port_mapping_observation().is_none());
@@ -1799,7 +1821,7 @@ fn a_value_that_waited_out_a_suspension_is_never_published_on_resume() {
 
     // An ordinary durable commit in flight only suspends publication; the slot stays owned.
     {
-        let view = node.management_view.as_mut().expect("view");
+        let view = node.access_gate.management_view.as_mut().expect("view");
         view.routes_required = true;
         view.routes_version = 0;
     }
@@ -1814,7 +1836,11 @@ fn a_value_that_waited_out_a_suspension_is_never_published_on_resume() {
     assert!(node.port_mapping_observation().is_none());
 
     // Resuming publishes nothing of its own: the value that waited is not a fresh lease.
-    node.management_view.as_mut().expect("view").routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .expect("view")
+        .routes_version = 1;
     node.poll(WALL, 2_100).expect("poll");
     assert!(node.port_mapping.as_ref().expect("state").published);
     assert!(
@@ -2099,7 +2125,7 @@ fn an_event_withdrawal_tick_still_discards_answers_during_policy_suspension() {
     let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
     announced(&answer, local, external, None);
     node.poll(WALL, 0).unwrap();
-    let view = node.management_view.as_mut().unwrap();
+    let view = node.access_gate.management_view.as_mut().unwrap();
     view.routes_required = true;
     view.routes_version = 0;
     let revision = recheck_real_binding(&runtime, &node);
@@ -2111,7 +2137,11 @@ fn an_event_withdrawal_tick_still_discards_answers_during_policy_suspension() {
     announced(&answer, local, external, None);
     node.poll(WALL, 100).unwrap();
     assert!(!node.port_mapping.as_ref().unwrap().published);
-    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .unwrap()
+        .routes_version = 1;
     node.poll(WALL, 200).unwrap();
     assert!(
         node.port_mapping_observation().is_none(),
@@ -2163,13 +2193,17 @@ fn generation_exhaustion_during_pending_never_resumes_publication() {
     announced(&answer, local, external, None);
     node.poll(WALL, 0).unwrap();
     node.port_mapping.as_mut().unwrap().generation = u64::MAX - 1;
-    let view = node.management_view.as_mut().unwrap();
+    let view = node.access_gate.management_view.as_mut().unwrap();
     view.routes_required = true;
     view.routes_version = 0;
     node.poll(WALL, 1).unwrap();
     assert!(node.port_mapping.as_ref().unwrap().disabled);
     assert_eq!(node.port_mapping_serial, u64::MAX);
-    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .unwrap()
+        .routes_version = 1;
     announced(&answer, local, external, None);
     node.poll(WALL, 2).unwrap();
     assert!(node.port_mapping_observation().is_none());

@@ -922,7 +922,7 @@ impl Node {
             wall,
             now,
         )?;
-        if let Some(view) = &self.management_view {
+        if let Some(view) = &self.access_gate.management_view {
             p.set_management_limit(view.state.clone(), view.ready.clone(), view.version.clone());
         }
         self.service_plane = Some(p);
@@ -1074,7 +1074,7 @@ impl Node {
     }
     /// ACL decision only: neither Grant consent nor a DATA/Path permission is implied.
     pub fn service_policy(&mut self, key: Key, wall: u64, now: u64) -> Result<Decision> {
-        if self.management_view.is_some()
+        if self.access_gate.management_view.is_some()
             && (key.subject_kind != 1
                 || !self.management_service_allowed(key.subject, key.resource, wall))
         {

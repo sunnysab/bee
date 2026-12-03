@@ -31,11 +31,18 @@ impl Node {
             .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         for service in p.registry.endpoint_restrictions(own, port) {
-            if self.management_view.as_ref().is_some_and(|view| {
-                !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                    || view.state.acl(&peer, &service, wall) != bee_core::management::Access::Allow
-                    || view.state.acl(&own, &service, wall) != bee_core::management::Access::Allow
-            }) {
+            if self
+                .access_gate
+                .management_view
+                .as_ref()
+                .is_some_and(|view| {
+                    !view.ready.load(std::sync::atomic::Ordering::Acquire)
+                        || view.state.acl(&peer, &service, wall)
+                            != bee_core::management::Access::Allow
+                        || view.state.acl(&own, &service, wall)
+                            != bee_core::management::Access::Allow
+                })
+            {
                 return Ok(false);
             }
             if !p
@@ -133,14 +140,20 @@ impl Node {
                 continue;
             }
 
-            if self.management_view.as_ref().is_some_and(|view| {
-                !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                    || view.state.acl(&candidate.target, &service, wall)
-                        != bee_core::management::Access::Allow
-            }) {
+            if self
+                .access_gate
+                .management_view
+                .as_ref()
+                .is_some_and(|view| {
+                    !view.ready.load(std::sync::atomic::Ordering::Acquire)
+                        || view.state.acl(&candidate.target, &service, wall)
+                            != bee_core::management::Access::Allow
+                })
+            {
                 continue;
             }
             let Some(address) = self
+                .access_gate
                 .management_view
                 .as_ref()
                 .and_then(|view| view.address_for(candidate.target, ipv6, wall))

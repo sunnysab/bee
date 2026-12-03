@@ -781,6 +781,7 @@ fn seated(
     }
     let applied = Instant::now() + Duration::from_secs(3);
     while !node
+        .access_gate
         .management_view
         .as_ref()
         .is_some_and(|view| view.state.member(&local, wall).is_some())
@@ -2321,6 +2322,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     || (node.managed_business_ready()
                         && !node.management_pending()
                         && node
+                            .access_gate
                             .management_view
                             .as_ref()
                             .is_some_and(|view| ticket_ipam_ready(view, &ticket_reservations)))
@@ -3777,10 +3779,12 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 member(&node, peer),
                 member(&node_b, local),
                 member(&node_b, peer),
-                node.management_view
+                node.access_gate
+                    .management_view
                     .as_ref()
                     .is_some_and(|view| view.active()),
                 node_b
+                    .access_gate
                     .management_view
                     .as_ref()
                     .is_some_and(|view| view.active()),

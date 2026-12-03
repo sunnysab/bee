@@ -437,12 +437,12 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
             .get(&lab.forward)
             .and_then(|m| m.last_rx_ms);
 
-        node.management_failed = true;
+        node.access_gate.management_failed = true;
         assert!(matches!(
             node.datagram(from, &mut frame, WALL, 40, true),
             Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
-        node.management_failed = false;
+        node.access_gate.management_failed = false;
         assert_eq!(frame, original);
         let member = node.trust.members.remove(&source).unwrap();
         assert!(matches!(

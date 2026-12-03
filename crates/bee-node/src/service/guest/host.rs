@@ -513,7 +513,7 @@ impl Host {
             .count()
             >= PULL_CLIENTS
             || !self.pull_rate.take(1, now)
-            || node.management_view.is_none()
+            || node.access_gate.management_view.is_none()
         {
             return Err(Error::Invalid("GUEST_CREDENTIAL_UNAVAILABLE"));
         }

@@ -92,7 +92,7 @@ impl Node {
     ) -> Result<()> {
         self.check_native()?;
         self.check_member_lease(expected.peer, now, true)?;
-        if self.management_view.is_some() {
+        if self.access_gate.management_view.is_some() {
             return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
         }
         self.check_management_access(expected.peer, true, Some(now))?;
@@ -301,7 +301,7 @@ impl Node {
         self.check_member_lease(self.id(), now, true)?;
         self.check_member_lease(peer, now, true)?;
         self.check_management_access(peer, true, Some(now))?;
-        if self.management_view.is_some() {
+        if self.access_gate.management_view.is_some() {
             return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
         }
         if requested.is_some_and(|kind| !matches!(kind, "udp4" | "udp6" | "tcp4" | "tcp6")) {
@@ -375,7 +375,7 @@ impl Node {
         self.check_member_lease(self.id(), now, true)?;
         self.check_member_lease(source, now, true)?;
         self.check_management_access(source, false, Some(now))?;
-        if self.management_view.is_some() {
+        if self.access_gate.management_view.is_some() {
             return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
         }
         if !self.trust.member(&self.id())?.data || !self.trust.member(&source)?.data {

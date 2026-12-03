@@ -742,7 +742,8 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             })?;
         }
         drive(&runtime, &mut node, started, deadline, |node| {
-            node.management_view
+            node.access_gate
+                .management_view
                 .as_ref()
                 .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
         })?;
@@ -1253,7 +1254,8 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         })?;
     }
     drive(&runtime, &mut node, started, deadline, |node| {
-        node.management_view
+        node.access_gate
+            .management_view
             .as_ref()
             .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
     })?;
@@ -1267,6 +1269,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         interface: "lo".into(),
     };
     let view = node
+        .access_gate
         .management_view
         .as_ref()
         .ok_or(Error::Invalid("MAPPING_FIXTURE_VIEW"))?;

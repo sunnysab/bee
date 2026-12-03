@@ -202,7 +202,7 @@ fn expiry_pending_recovery_and_same_port_notifications_refresh_signed_provenance
     tick(node, 2700);
     assert!(has_mapping(node, external, 2700));
     {
-        let view = node.management_view.as_mut().unwrap();
+        let view = node.access_gate.management_view.as_mut().unwrap();
         view.routes_required = true;
         view.routes_version = 0;
     }
@@ -217,7 +217,11 @@ fn expiry_pending_recovery_and_same_port_notifications_refresh_signed_provenance
     assert!(!has_mapping(node, external, 2800));
     announced(&answer, local, external, None);
     tick(node, 2900); // A pending tick consumes and discards this answer.
-    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.access_gate
+        .management_view
+        .as_mut()
+        .unwrap()
+        .routes_version = 1;
     tick(node, 3000);
     assert!(!has_mapping(node, external, 3000));
     announced(&answer, local, external, None);

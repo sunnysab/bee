@@ -113,7 +113,8 @@ pub(super) fn activate_addresses(nodes: &mut [crate::Node]) -> Result<u64> {
             node.poll(crate::experiment::WALL, now)?;
         }
         if nodes.iter().zip(&expected).all(|(node, &count)| {
-            node.management_view
+            node.access_gate
+                .management_view
                 .as_ref()
                 .is_some_and(|view| view.active() && view.addresses.active().len() == count)
         }) {

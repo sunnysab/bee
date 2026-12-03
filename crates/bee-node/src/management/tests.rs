@@ -575,7 +575,8 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     );
     submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, leases, 8, |lab| {
         lab.nodes.iter().all(|node| {
-            node.management_view
+            node.access_gate
+                .management_view
                 .as_ref()
                 .unwrap()
                 .addresses
@@ -755,7 +756,8 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     let at = 1500 + started.elapsed().as_millis() as u64;
     now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], at, [renumber], 11, |lab| {
         lab.nodes.iter().all(|node| {
-            node.management_view
+            node.access_gate
+                .management_view
                 .as_ref()
                 .unwrap()
                 .addresses
@@ -1343,7 +1345,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     addresses.tick(&state, WALL, 0).unwrap();
     addresses.tick(&state, WALL, 2000).unwrap();
     let ready = Arc::new(AtomicBool::new(true));
-    lab.nodes[0].management_view = Some(ManagementView {
+    lab.nodes[0].access_gate.management_view = Some(ManagementView {
         state: Arc::new(state.clone()),
         ready: ready.clone(),
         version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -1383,7 +1385,12 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     );
     let commit = state.prepare(deny, &root, WALL).unwrap();
     state.accept(commit).unwrap();
-    lab.nodes[0].management_view.as_mut().unwrap().state = Arc::new(state);
+    lab.nodes[0]
+        .access_gate
+        .management_view
+        .as_mut()
+        .unwrap()
+        .state = Arc::new(state);
     lab.nodes[0].inbox.push_back(received());
     assert!(lab.nodes[0].receive_ip().is_none());
 }

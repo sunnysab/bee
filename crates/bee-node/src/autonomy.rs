@@ -1178,7 +1178,7 @@ impl Node {
             crate::service::FEATURE
         } else {
             0
-        } | if self.management_view.is_some() {
+        } | if self.access_gate.management_view.is_some() {
             crate::management::FEATURE
         } else {
             0

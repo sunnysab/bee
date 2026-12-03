@@ -225,7 +225,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(nodes[0].path_runtime.routes.is_empty());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
-    assert!(nodes[0].management_plane.is_none() && nodes[0].management_view.is_none());
+    assert!(nodes[0].management_plane.is_none() && nodes[0].access_gate.management_view.is_none());
     assert!(nodes[0].enrollment.is_none());
 
     eprintln!("BATCH_PHASE state_assertions_complete");
@@ -340,7 +340,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(nodes[0].path_runtime.routes.is_empty());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
-    assert!(nodes[0].management_plane.is_none() && nodes[0].management_view.is_none());
+    assert!(nodes[0].management_plane.is_none() && nodes[0].access_gate.management_view.is_none());
     assert!(nodes[0].enrollment.is_none());
     eprintln!("BATCH_PHASE own_state_assertions_complete");
     let own_local = nodes[0]
