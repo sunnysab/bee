@@ -1088,19 +1088,93 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     let own_ticket = a.enrollment.as_ref().unwrap().own.clone();
     b.add_bootstrap(own_ticket, a.addresses().unwrap(), WALL, 0)
         .unwrap();
-    for now in (0..=5000).step_by(25) {
-        for _ in 0..4 {
-            a.poll(WALL + now / 1000, now).unwrap();
-            b.poll(WALL + now / 1000, now).unwrap();
+    fn socket_pending(node: &Node) -> bool {
+        !node.transports.tcp_only
+            && node
+                .transports
+                .sockets
+                .iter()
+                .any(|socket| match socket.peek_from(&mut [0; 1]) {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => true,
+                    Err(error) => panic!("rejoin socket peek: {error}"),
+                })
+    }
+
+    fn pump(a: &mut Node, b: &mut Node, start: u64, end: u64, started: std::time::Instant) {
+        let deadline = started + std::time::Duration::from_secs(5);
+        for now in (start..=end).step_by(25) {
+            loop {
+                let mut worked = false;
+                for node in [&mut *a, &mut *b] {
+                    let pending = socket_pending(node);
+                    let before = (
+                        node.stats.udp_sent_frames,
+                        node.stats.tcp_sent_frames,
+                        node.stats.tcp_received_frames,
+                        node.stats.stun_requests,
+                    );
+                    node.poll(WALL + now / 1000, now).unwrap();
+                    worked |= pending
+                        || before
+                            != (
+                                node.stats.udp_sent_frames,
+                                node.stats.tcp_sent_frames,
+                                node.stats.tcp_received_frames,
+                                node.stats.stun_requests,
+                            );
+                    if node.service_pending() {
+                        worked = true;
+                        let result = crate::runtime::handle().block_on(async {
+                            tokio::time::timeout_at(
+                                tokio::time::Instant::from_std(deadline),
+                                node.flush_service(),
+                            )
+                            .await
+                        });
+                        if let Ok(result) = result {
+                            result.unwrap();
+                        }
+                    }
+                    while node.management_pending() && std::time::Instant::now() < deadline {
+                        worked = true;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        node.management_tick(WALL + now / 1000, now).unwrap();
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "rejoin pump stalled in {start}..={end} at simulated {now}ms after {:?}; \
+                     nodes (service_pending, management_pending, socket_pending, stats): {:?}",
+                    started.elapsed(),
+                    [&*a, &*b].map(|node| (
+                        node.service_pending(),
+                        node.management_pending(),
+                        socket_pending(node),
+                        &node.stats,
+                    )),
+                );
+                if !worked
+                    && [&*a, &*b].iter().all(|node| {
+                        !node.service_pending()
+                            && !node.management_pending()
+                            && !socket_pending(node)
+                    })
+                {
+                    break;
+                }
+            }
         }
     }
+
+    let started = std::time::Instant::now();
+    pump(&mut a, &mut b, 0, 5000, started);
     b.connect_mesh(a.id()).unwrap();
-    for now in (5025..=10000).step_by(25) {
-        for _ in 0..4 {
-            a.poll(WALL + now / 1000, now).unwrap();
-            b.poll(WALL + now / 1000, now).unwrap();
-        }
-    }
+    pump(&mut a, &mut b, 5025, 10000, started);
     let flow = bee_path::manager::FlowKey {
         source: "10.0.0.1".parse().unwrap(),
         destination: "10.0.0.2".parse().unwrap(),
