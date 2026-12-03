@@ -150,6 +150,9 @@ fn samples() -> Vec<Payload> {
         Payload::Autonomy {
             record: b"TOPO".to_vec(),
         },
+        Payload::Route {
+            record: b"ROUT".to_vec(),
+        },
     ]
 }
 
@@ -220,10 +223,10 @@ fn management_is_bounded_unicast_without_automatic_ack_or_extensions() {
 }
 
 #[test]
-fn all_nineteen_legacy_codes_keep_their_numbers() {
+fn all_registered_codes_keep_their_numbers() {
     let expected = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11, 0x12, 0x13,
+        0x10, 0x11, 0x12, 0x13, 0x16,
     ];
     let mut codes: Vec<u8> = samples().iter().map(Payload::code).collect();
     codes.sort_unstable();
@@ -233,10 +236,11 @@ fn all_nineteen_legacy_codes_keep_their_numbers() {
         let bytes = sample.encode().unwrap();
         assert_eq!(Payload::decode(code, &bytes).unwrap().code(), code);
     }
-    for code in [0x00, 0x16, 0xff] {
+    for code in [0x00, 0x17, 0xff] {
         assert_eq!(
             Payload::decode(code, &[0; 64]),
-            Err(ControlError::UnknownCode(code))
+            Err(ControlError::UnknownCode(code)),
+            "code {code:#04x}"
         );
     }
 }
@@ -1057,6 +1061,7 @@ fn helpers() {
                 p,
                 Payload::ServiceObject { .. }
                     | Payload::Autonomy { .. }
+                    | Payload::Route { .. }
                     | Payload::Ack { .. }
                     | Payload::ProbeAck { .. }
                     | Payload::NodeAnnounce { .. }
@@ -1179,7 +1184,7 @@ fn oversized_payload_rejected() {
 proptest! {
     #[test]
     fn arbitrary_bytes_never_panic(
-        code in 0u8..=0x12,
+        code in 0u8..=0x16,
         bytes in proptest::collection::vec(any::<u8>(), 0..400)
     ) {
         if let Ok(payload) = Payload::decode(code, &bytes) {
@@ -1530,4 +1535,90 @@ fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
     ack.extend(189u16.to_be_bytes());
     ack.extend(ticket);
     assert!(Payload::decode(0x0f, &ack).is_err());
+}
+
+#[test]
+fn route_records_are_unicast_bounded_and_carry_no_ack() {
+    let payload = Payload::Route {
+        record: b"ROUTadvert".to_vec(),
+    };
+    assert_eq!(payload.code(), 0x16);
+    assert_eq!(payload.encode().unwrap(), b"\0\x0aROUTadvert\0\0");
+    assert_eq!(
+        Payload::decode(0x16, &payload.encode().unwrap()),
+        Ok(payload.clone())
+    );
+    assert!(
+        !Payload::Route {
+            record: vec![0xa5; 16],
+        }
+        .needs_ack()
+    );
+    assert_eq!(
+        Payload::Route {
+            record: vec![0xa5; 16],
+        }
+        .path(),
+        None
+    );
+
+    // 0 and 1601 bytes are outside the record budget; 1 and 1600 are the edges.
+    for (len, ok) in [
+        (0, false),
+        (1, true),
+        (1599, true),
+        (1600, true),
+        (1601, false),
+    ] {
+        let payload = Payload::Route {
+            record: vec![0xa5; len],
+        };
+        let encoded = payload.encode();
+        assert_eq!(encoded.is_ok(), ok, "record length {len}");
+        let mut wire = (len as u16).to_be_bytes().to_vec();
+        wire.extend(vec![0xa5; len]);
+        wire.extend([0, 0]);
+        assert_eq!(
+            Payload::decode(0x16, &wire).is_ok(),
+            ok,
+            "wire length {len}"
+        );
+        if let Ok(bytes) = encoded {
+            assert_eq!(bytes.len(), 4 + len);
+            assert_eq!(Payload::decode(0x16, &bytes).unwrap(), payload);
+        }
+    }
+    assert_eq!(
+        Payload::Route {
+            record: vec![0xa5; ROUTE_RECORD_MAX + 1],
+        }
+        .encode(),
+        Err(ControlError::Invalid("route record length"))
+    );
+
+    // Route carries no required TLV: non-critical extensions are skipped and
+    // dropped, while an unknown critical TLV still rejects the message.
+    let base = payload.encode().unwrap();
+    for n in 0..base.len() {
+        assert!(Payload::decode(0x16, &base[..n]).is_err(), "prefix {n}");
+    }
+    let mut long = base.clone();
+    long.push(0);
+    assert_eq!(
+        Payload::decode(0x16, &long),
+        Err(ControlError::TrailingBytes)
+    );
+    let mut extended = base.clone();
+    let end = extended.len();
+    extended[end - 2..].copy_from_slice(&5u16.to_be_bytes());
+    extended.extend([0x12, 0x34, 0, 1, 0xa5]);
+    assert_eq!(Payload::decode(0x16, &extended).unwrap(), payload);
+    let mut critical = base;
+    let end = critical.len();
+    critical[end - 2..].copy_from_slice(&4u16.to_be_bytes());
+    critical.extend([0x92, 0x34, 0, 0]);
+    assert_eq!(
+        Payload::decode(0x16, &critical),
+        Err(ControlError::Extensions("unknown critical tlv"))
+    );
 }
