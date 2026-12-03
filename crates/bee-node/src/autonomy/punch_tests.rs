@@ -116,18 +116,19 @@ impl<const N: usize> Sites<N> {
         address
     }
 
-    fn translate(&mut self, now: u64) {
-        self.translate_with(now, |_, _, _| true);
+    fn translate(&mut self, now: u64) -> bool {
+        self.translate_with(now, |_, _, _| true)
     }
 
     fn translate_with(
         &mut self,
         now: u64,
         mut deliver: impl FnMut(usize, SocketAddr, &[u8]) -> bool,
-    ) {
+    ) -> bool {
         let mut home = self.lab.nodes[0].addresses().unwrap()[0];
         home.set_ip("127.0.0.1".parse().unwrap());
         let mut bytes = [0; 2048];
+        let mut forwarded = false;
         for gateway in 0..N {
             for _ in 0..128 {
                 let (length, source) = match self.gateways[gateway].recv_from(&mut bytes) {
@@ -157,11 +158,13 @@ impl<const N: usize> Sites<N> {
                     self.gateways[gateway]
                         .send_to(&bytes[..length], self.internal[gateway])
                         .unwrap();
+                    forwarded = true;
                     self.gateway_sent[gateway] += 1;
                 } else if source == self.internal[gateway] {
                     self.gateways[gateway]
                         .send_to(&bytes[..length], home)
                         .unwrap();
+                    forwarded = true;
                     self.gateway_sent[gateway] += 1;
                 } else if let Some(sender) = cross {
                     // Each directed pair has its own outbound permission and first loss.
@@ -179,6 +182,7 @@ impl<const N: usize> Sites<N> {
                         source
                             .send_to(&bytes[..length], self.direct_internal[gateway])
                             .unwrap();
+                        forwarded = true;
                         if !self.dependent {
                             self.gateway_sent[sender] += 1;
                         }
@@ -190,17 +194,34 @@ impl<const N: usize> Sites<N> {
                 }
             }
         }
+        forwarded
     }
 
     pub(super) fn pump(&mut self, start: u64, end: u64) {
         for now in (start..=end).step_by(25) {
-            for _ in 0..8 {
-                self.translate(now);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            loop {
+                let progress = self.translate(now);
+                let mut worked = false;
                 for (index, node) in self.lab.nodes.iter_mut().enumerate() {
                     if index != 0 && now < self.starts_at[index - 1] {
                         continue;
                     }
+                    // Peek before polling: even an invalid or dropped datagram is real work.
+                    let pending = node.transports.sockets.iter().any(|socket| {
+                        match socket.peek_from(&mut [0; 1]) {
+                            Ok(_) => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                            Err(error) => panic!("fixture peek: {error}"),
+                        }
+                    });
+                    let sent = (node.stats.udp_sent_frames, node.stats.stun_requests);
                     node.poll(WALL + now / 1000, now).unwrap();
+                    worked |=
+                        pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
+                }
+                if (!progress && !worked) || std::time::Instant::now() >= deadline {
+                    break;
                 }
             }
         }
