@@ -1415,6 +1415,42 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
         let mut first_both_ready = [None, None];
         sites.lab.nodes[1].connect_mesh(peers[1]).unwrap();
         sites.lab.nodes[2].connect_mesh(peers[0]).unwrap();
+        let started = std::time::Instant::now();
+        let wall_deadline = started + std::time::Duration::from_secs(5);
+        macro_rules! diagnostics {
+            ($now:expr) => {
+                format!(
+                    "drop_final_request={drop_final_request}; simulated={}ms elapsed={:?}; \
+                     gateway_received={:?}, gateway_sent={:?}, outbound_until={:?}, \
+                     rejected={}, dropped={}; held={:?}, requests={requests:?}, \
+                     probes={probes:?}, first_both_ready={first_both_ready:?}; nodes={:?}",
+                    $now,
+                    started.elapsed(),
+                    sites.gateway_received,
+                    sites.gateway_sent,
+                    sites.outbound_until,
+                    sites.rejected,
+                    sites.dropped,
+                    held.each_ref().map(|packet| packet.as_ref().map(Vec::len)),
+                    sites.lab.nodes.iter().map(|node| (
+                        node.id(),
+                        node.mesh_path_views($now),
+                        peers.map(|peer| (
+                            peer,
+                            node.neighbor_epoch(peer),
+                            node.diagnostic_punch_round(peer),
+                            node.diagnostic_punch_sent(peer),
+                        )),
+                        node.session_engine.handshakes.values()
+                            .map(|handshake| handshake.peer).collect::<Vec<_>>(),
+                        node.punch_status($now),
+                        &node.stats,
+                        node.transports.sockets.iter()
+                            .map(|socket| socket.peek_from(&mut [0; 1])).collect::<Vec<_>>(),
+                    )).collect::<Vec<_>>()
+                )
+            };
+        }
         for now in (0..=20_000).step_by(25) {
             for idx in 0..2 {
                 if open_at[idx] == now {
@@ -1422,8 +1458,8 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                     sites.gateways[idx].send_to(&bytes, internal[idx]).unwrap();
                 }
             }
-            for _ in 0..8 {
-                sites.translate_with(now, |gateway, source, raw| {
+            loop {
+                let progress = sites.translate_with(now, |gateway, source, raw| {
                     let Ok(frame) = SignedFrame::decode(raw, 2048) else {
                         return true;
                     };
@@ -1455,14 +1491,33 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                     }
                     true
                 });
+                let mut worked = false;
                 for (idx, node) in sites.lab.nodes.iter_mut().enumerate() {
                     if idx != 0 && now < sites.starts_at[idx - 1] {
                         continue;
                     }
+                    let pending = node.transports.sockets.iter().any(|socket| {
+                        match socket.peek_from(&mut [0; 1]) {
+                            Ok(_) => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                            Err(error) => panic!("fixture peek: {error}"),
+                        }
+                    });
+                    let sent = (node.stats.udp_sent_frames, node.stats.stun_requests);
                     node.poll(WALL + now / 1000, now).unwrap();
+                    worked |=
+                        pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
                     if idx != 0 && node.diagnostic_punch_ready(peers[2 - idx]) {
                         first_both_ready[idx - 1].get_or_insert(now);
                     }
+                }
+                assert!(
+                    std::time::Instant::now() < wall_deadline,
+                    "fixture wall-clock deadline exceeded: {}",
+                    diagnostics!(now)
+                );
+                if !progress && !worked {
+                    break;
                 }
             }
         }
@@ -1474,19 +1529,37 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                 && b.iter()
                     .any(|y| y.peer == peers[0] && y.next_hop == peers[0] && x.epoch == y.epoch)
         });
-        assert!(first_both_ready.into_iter().flatten().count() == 2);
+        assert!(
+            first_both_ready.into_iter().flatten().count() == 2,
+            "{}",
+            diagnostics!(20_000)
+        );
         for (direct_probes, control) in probes.iter().zip(&requests) {
-            assert_eq!(direct_probes.len(), 3);
-            assert_eq!(control.len(), 3);
-            assert_eq!(control[2].1, PUNCH_FINAL_REQUEST);
+            assert_eq!(direct_probes.len(), 3, "{}", diagnostics!(20_000));
+            assert_eq!(control.len(), 3, "{}", diagnostics!(20_000));
+            assert_eq!(
+                control[2].1,
+                PUNCH_FINAL_REQUEST,
+                "{}",
+                diagnostics!(20_000)
+            );
         }
-        assert_eq!(direct, !drop_final_request);
+        assert_eq!(direct, !drop_final_request, "{}", diagnostics!(20_000));
         if drop_final_request {
             for (direct_probes, control) in probes.iter().zip(&requests) {
-                assert_eq!(direct_probes[2] - control[2].0, 2000);
+                assert_eq!(
+                    direct_probes[2] - control[2].0,
+                    2000,
+                    "{}",
+                    diagnostics!(20_000)
+                );
             }
         } else {
-            assert!(probes[0][2].abs_diff(probes[1][2]) <= 25);
+            assert!(
+                probes[0][2].abs_diff(probes[1][2]) <= 25,
+                "{}",
+                diagnostics!(20_000)
+            );
         }
     }
 }
