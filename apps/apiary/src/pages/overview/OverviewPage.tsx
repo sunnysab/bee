@@ -1,0 +1,218 @@
+import { Link } from '@tanstack/react-router'
+import { useMemo } from 'react'
+import { useMembers, usePaths, useTelemetry, useTopology } from '../../api/queries'
+import { useNodeStatus } from '../../state/connection'
+import { formatMicros, formatRate, formatSince, shortHex } from '../../lib/format'
+import { counterTotal, dropRatio, histogramPercentile } from '../../lib/telemetry'
+import { useMediaQuery, useNow } from '../../lib/hooks'
+import { REFRESH_INTERVALS } from '../../lib/labels'
+import { Caption, Dot, Metric, MetricCell, MetricRow, NotConnected, Section, Empty } from '../../shell/primitives'
+import { TextButton } from '../../shell/controls'
+import { useAttention } from '../../shell/attention'
+import { TopologyCanvas } from '../topology/TopologyCanvas'
+import { Sparkline } from './Sparkline'
+
+/**
+ * 概览：需要关注 → 本机身份 → 四指标 → 拓扑缩略 → 配置同步。
+ * 不放吞吐大图与计数器列表。
+ */
+export function OverviewPage() {
+  const node = useNodeStatus()
+  const members = useMembers()
+  const paths = usePaths()
+  const topology = useTopology()
+  const telemetry = useTelemetry()
+  const attention = useAttention()
+  const now = useNow(1000)
+  const compactCanvas = useMediaQuery('(max-width: 767px)')
+
+  const memberItems = members.data?.items ?? []
+  const pathItems = paths.data?.items ?? []
+  const directCount = pathItems.filter((path) => path.kind === 'direct').length
+  const relayCount = pathItems.filter((path) => path.kind === 'relay').length
+  const online = memberItems.filter((member) => Number(member.expires) * 1000 > now).length
+  const nodeItems = topology.data?.items ?? []
+
+  const ratePoints = useMemo(() => {
+    const latest = telemetry.samples[telemetry.samples.length - 1]
+    const previous = telemetry.samples[telemetry.samples.length - 2]
+    if (!latest || !previous) return []
+    const seconds = (latest.snapshot.monotonic_ms - previous.snapshot.monotonic_ms) / 1000
+    if (seconds <= 0) return []
+    return latest.counterNames.map((name, index) => {
+      const before = previous.snapshot.counters[index] ?? 0
+      const after = latest.snapshot.counters[index] ?? 0
+      return { name, rate: after < before ? null : (after - before) / seconds }
+    })
+  }, [telemetry.samples])
+
+  const sendRate =
+    ratePoints.find((point) => point.name === 'bytes_sent_total')?.rate ??
+    null
+  const receiveRate =
+    ratePoints.find((point) => point.name === 'bytes_received_total')?.rate ?? null
+  const totalRate =
+    sendRate !== null || receiveRate !== null
+      ? (sendRate ?? 0) + (receiveRate ?? 0)
+      : null
+
+  const rtt = histogramPercentile(
+    telemetry.data?.snapshot,
+    0,
+    telemetry.data?.histogram_bounds_us ?? [],
+    0.95,
+  )
+  const loss = dropRatio(telemetry.data)
+
+  const managedReady = node.data?.management_ready === true
+  const businessReady = node.data?.business_materialized === true
+  const head = node.data?.head
+
+  return (
+    <>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="t-title">概览</h1>
+        <span className="t-label text-[var(--muted-fg)]">
+          本机视角 · 最后刷新 {formatSince(members.dataUpdatedAt || undefined, now)}
+        </span>
+      </header>
+
+      {!node.data && !node.isLoading ? (
+        <NotConnected method="node.status" />
+      ) : (
+        <>
+          <Section
+            title="需要关注"
+            actions={
+              attention.items.length > 0 ? (
+                <TextButton onClick={() => window.location.reload()}>刷新</TextButton>
+              ) : null
+            }
+          >
+            {attention.items.length === 0 ? (
+              <Empty>
+                {attention.loading ? '读取中…' : '没有需要处理的事项。'}
+              </Empty>
+            ) : (
+              <ul className="flex flex-col">
+                {attention.items.map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex min-h-11 items-center gap-3 border-b border-[var(--border)] py-2 last:border-b-0"
+                  >
+                    <Dot tone={item.tone} />
+                    <span className="min-w-0 flex-1 text-[13px]">{item.text}</span>
+                    <Link
+                      to={item.to}
+                      {...(item.tab ? { search: { tab: item.tab } } : {})}
+                      className="shrink-0 text-[12px] text-[var(--muted-fg)] hover:text-[var(--fg)]"
+                    >
+                      查看
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Section>
+
+          <section className="flex flex-col gap-4 border-b border-[var(--border)] pb-5">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span className="t-title">{node.data?.alias ?? shortHex(node.data?.node_id)}</span>
+              <span className="font-mono text-[12px] text-[var(--muted-fg)]">
+                {node.data?.node_ipv6 ?? node.data?.node_ipv4 ?? '—'}
+              </span>
+              <span className="ml-auto flex items-center gap-2 text-[12px] text-[var(--muted-fg)]">
+                <span>本机视角</span>
+                <span aria-hidden>·</span>
+                <Dot tone={managedReady ? 'success' : 'warning'} />
+                <span>{managedReady ? '治理就绪' : '治理未就绪'}</span>
+                <span aria-hidden>·</span>
+                <Dot tone={businessReady ? 'success' : 'idle'} />
+                <span>{businessReady ? '业务已物化' : '业务未物化'}</span>
+              </span>
+            </div>
+
+            <MetricRow>
+              <MetricCell>
+                <Metric
+                  label="在线成员"
+                  value={`${online} / ${memberItems.length}`}
+                  sub="本机视角"
+                />
+              </MetricCell>
+              <MetricCell>
+                <Metric
+                  label="活跃路径"
+                  value={pathItems.length}
+                  sub={`direct ${directCount} · relay ${relayCount}`}
+                />
+              </MetricCell>
+              <MetricCell>
+                <Metric
+                  label="吞吐"
+                  value={totalRate === null ? '—' : formatRate(totalRate)}
+                  sub={`↑ ${sendRate === null ? '—' : formatRate(sendRate)} ↓ ${
+                    receiveRate === null ? '—' : formatRate(receiveRate)
+                  }`}
+                  aside={<Sparkline samples={telemetry.samples} />}
+                />
+              </MetricCell>
+              <MetricCell>
+                <Metric
+                  label="RTT p95"
+                  value={rtt === null ? '—' : formatMicros(rtt)}
+                  sub={`当前快照 · loss ${loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}`}
+                />
+              </MetricCell>
+            </MetricRow>
+          </section>
+
+          <Section
+            title="全网拓扑"
+            meta={`${nodeItems.filter((item) => item.kind === 'node').length} 节点 · ${
+              nodeItems.filter((item) => item.kind === 'link').length
+            } 链路`}
+            actions={
+              <Link to="/topology" className="text-[13px] text-[var(--muted-fg)] hover:text-[var(--fg)]">
+                展开拓扑
+              </Link>
+            }
+          >
+            {nodeItems.length === 0 ? (
+              <Empty>尚无拓扑公告。公告到达后自动出现。</Empty>
+            ) : (
+              <TopologyCanvas
+                items={nodeItems}
+                paths={pathItems}
+                localId={node.data?.node_id ?? null}
+                localLabel={node.data?.alias ?? '本机'}
+                localSublabel={node.data?.node_ipv6 ?? '本机'}
+                compact={compactCanvas}
+                heightClass={compactCanvas ? 'h-[200px]' : 'h-[280px]'}
+              />
+            )}
+            <Caption>{REFRESH_INTERVALS.topology}</Caption>
+          </Section>
+
+          <Section title="配置同步" divided={false}>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
+              <span className="font-mono text-[11.5px] text-[var(--muted-fg)]">
+                {head ? `head ${head.seq} · ${shortHex(head.commit_id)}` : 'head 未知'}
+              </span>
+              <Dot tone={managedReady ? 'success' : 'warning'} />
+              <span>{managedReady ? '治理可用' : '治理未就绪'}</span>
+              <span className="ml-auto flex items-center gap-2">
+                {counterTotal(telemetry.data, ['config_submit_accepted_total']) === null ? null : (
+                  <span className="text-[var(--muted-fg)]">
+                    受理 {counterTotal(telemetry.data, ['config_submit_accepted_total'])} · 提交{' '}
+                    {counterTotal(telemetry.data, ['config_committed_total'])}
+                  </span>
+                )}
+              </span>
+            </div>
+          </Section>
+        </>
+      )}
+    </>
+  )
+}
