@@ -822,7 +822,62 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
             "peer": hex(peer),
             "next": hex(next),
         })).collect::<Vec<_>>(),
+        "routing": routing_view(node),
     }))
+}
+
+/// 路由广告的只读观察：候选、选择、冲突、期限与物化状态；未启用时为 `null`。
+fn routing_view(node: &Node) -> Value {
+    let Some(view) = node.routing_observation() else {
+        return Value::Null;
+    };
+    let advertisement = |ad: &bee_core::routing::RouteAdvertisement| {
+        json!({
+            "prefix": format!("{}/{}", ad.prefix.addr(), ad.prefix.prefix_len()),
+            "group": ad.group.as_str(),
+            "advertiser": hex(&ad.advertiser),
+            "mode": if ad.mode == bee_core::routing::AdvertiseMode::Exclusive {
+                "exclusive"
+            } else {
+                "failover"
+            },
+            "metric": ad.metric,
+            "masquerade": ad.masquerade,
+            "sequence": ad.sequence,
+        })
+    };
+    json!({
+        "version": view.version,
+        "materialized": view.materialized,
+        "now_ms": view.now_ms,
+        "exit_node": view.exit_node.map(|node| hex(&node)),
+        "exit_allow_lan": view.exit_allow_lan,
+        "blocked_prefixes": view.blocked_prefixes.iter()
+            .map(|prefix| format!("{}/{}", prefix.addr(), prefix.prefix_len()))
+            .collect::<Vec<_>>(),
+        "candidates": view.candidates.iter().map(advertisement).collect::<Vec<_>>(),
+        "routes": view.routes.iter().map(|route| {
+            let mut value = advertisement(&route.advertisement);
+            value["status"] = json!(match route.status {
+                bee_core::routing::RouteStatus::Active => "active",
+                bee_core::routing::RouteStatus::ConflictSuppressed => "conflict_suppressed",
+            });
+            value["standbys"] = json!(route.standbys.iter().map(|peer| hex(peer)).collect::<Vec<_>>());
+            value
+        }).collect::<Vec<_>>(),
+        "conflicts": view.conflicts.iter().map(|conflict| json!({
+            "prefix": format!("{}/{}", conflict.prefix.addr(), conflict.prefix.prefix_len()),
+            "groups": conflict.groups.iter().map(|group| group.as_str()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "expiries": view.expiries.iter().map(|(ad, expires)| json!({
+            "prefix": format!("{}/{}", ad.prefix.addr(), ad.prefix.prefix_len()),
+            "group": ad.group.as_str(),
+            "advertiser": hex(&ad.advertiser),
+            "expires": expires,
+        })).collect::<Vec<_>>(),
+        "withdrawn": view.withdrawn,
+        "refused": view.refused,
+    })
 }
 
 fn diagnostics(node: &Node, now: u64) -> Result<Value> {
@@ -1459,6 +1514,7 @@ async fn serve_config(
         admin_audit_rotate_segments,
         admin_audit_dir,
         management,
+        routing,
         signer,
         bootstraps,
         business,
@@ -1496,6 +1552,17 @@ async fn serve_config(
         .collect();
     node.alias = alias;
     node.set_local_packet_acl(packet_acl.iter().map(Into::into).collect());
+    // 路由广告只在显式声明时启用。只有会接收广告（从而记录版本下限）的声明才需要
+    // 持久化文件，纯发布方缺省时不创建任何状态。
+    if let Some(routing) = routing {
+        let receives = routing.accept.accept_subnets
+            || routing.accept.exit_node.is_some()
+            || !routing.grants.is_empty();
+        let store = receives
+            .then(|| crate::routing::Store::open(directory.join("routing.floors")))
+            .transpose()?;
+        node.enable_routing(routing, store, 0)?;
+    }
     let mut rpc = super::mgmt_api::Dispatcher::new(
         daemon
             .then(|| super::reload::Reload::new(source))

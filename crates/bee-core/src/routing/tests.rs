@@ -532,3 +532,84 @@ fn route_advertisement_rejects_bad_lengths_flags_families_and_noncanonical_value
     bad_v6[5] = 129;
     assert!(RouteAdvertisement::decode(&bad_v6).is_err());
 }
+
+#[test]
+fn signed_record_binds_advertiser_network_window_and_bytes() {
+    use crate::identity::Identity;
+    let identity = Identity::generate().unwrap();
+    let mut claim = ad("10.0.0.0", 24, 1, "site");
+    claim.advertiser = identity.id();
+    let record = RouteRecord::sign(claim.clone(), &identity, [7; 32], [3; 16], 100, 160).unwrap();
+    let bytes = record.encode().unwrap();
+    assert!(is_route_record(&bytes));
+    assert_eq!(RouteRecord::decode(&bytes).unwrap(), record);
+    assert!(record.verify_origin([7; 32], 100).is_ok());
+    // 跨网络、窗口外、未来签发与篡改都必须失败。
+    assert!(matches!(
+        record.verify_origin([8; 32], 100),
+        Err(Error::Invalid("ROUTE_BAD_NETWORK"))
+    ));
+    assert!(matches!(
+        record.verify_origin([7; 32], 160),
+        Err(Error::Invalid("ROUTE_ADVERTISEMENT_EXPIRED"))
+    ));
+    assert!(matches!(
+        record.verify_origin([7; 32], 0),
+        Err(Error::Invalid("ROUTE_ISSUED_IN_FUTURE"))
+    ));
+    let mut corrupted = bytes.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        RouteRecord::decode(&corrupted).unwrap().verify_origin([7; 32], 100),
+        Err(Error::Invalid("ROUTE_BAD_SIGNATURE"))
+    ));
+    // 一个广告者不能签下另一个广告者的前缀。
+    let mut foreign = claim.clone();
+    foreign.advertiser = [9; 32];
+    assert!(matches!(
+        RouteRecord::sign(foreign, &identity, [7; 32], [3; 16], 100, 160),
+        Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"))
+    ));
+    // 窗口必须有限且非空。
+    assert!(RouteRecord::sign(claim.clone(), &identity, [7; 32], [3; 16], 100, 100).is_err());
+    assert!(
+        RouteRecord::sign(
+            claim.clone(),
+            &identity,
+            [7; 32],
+            [3; 16],
+            0,
+            MAX_ADVERTISEMENT_TTL_SECS + 1
+        )
+        .is_err()
+    );
+    // 截断、尾随字节与非法标志都被解码拒绝。
+    for len in [0, 4, bytes.len() - 1] {
+        assert!(RouteRecord::decode(&bytes[..len]).is_err());
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(RouteRecord::decode(&trailing).is_err());
+    let mut flags = bytes.clone();
+    flags[101] |= 2;
+    assert!(RouteRecord::decode(&flags).is_err());
+    // 撤销记录必须是更高的版本，且窗口同样受限。
+    let withdrawal = RouteRecord::withdraw(claim.clone(), &identity, [7; 32], [3; 16], 100, 160);
+    let withdrawal = withdrawal.unwrap();
+    assert!(withdrawal.withdraw);
+    assert_eq!(
+        RouteRecord::decode(&withdrawal.encode().unwrap()).unwrap(),
+        withdrawal
+    );
+}
+
+#[test]
+fn coverage_is_one_family_and_never_wider_than_the_delegate() {
+    let campus = prefix("10.0.0.0", 16);
+    assert!(campus.covers(&prefix("10.0.1.0", 24)));
+    assert!(campus.covers(&campus));
+    assert!(!prefix("10.0.1.0", 24).covers(&campus));
+    assert!(!campus.covers(&prefix("10.1.0.0", 24)));
+    assert!(!prefix("0.0.0.0", 0).covers(&prefix("fd00::", 64)));
+    assert!(prefix("0.0.0.0", 0).covers(&prefix("8.8.8.0", 24)));
+}

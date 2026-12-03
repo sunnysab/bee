@@ -109,6 +109,8 @@ mod path_policy_runtime;
 pub mod permit;
 #[cfg(target_os = "linux")]
 pub mod rejoin;
+#[cfg(target_os = "linux")]
+mod routing;
 use path_policy_runtime::PathPolicyRuntime;
 mod session_engine;
 use session_engine::SessionEngine;

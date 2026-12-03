@@ -37,36 +37,49 @@ struct Queued {
     peer: NodeId,
     flow: FlowKey,
     epoch: Option<EpochId>,
+    /// Route resolution this packet was admitted under; a changed version re-authorizes it.
+    routing: u64,
     packet: Vec<u8>,
 }
+/// Current authorization facts for one queued packet.
+struct Facts<'a> {
+    epoch: Option<EpochId>,
+    routing: u64,
+    eligible: bool,
+    local: &'a [IpAddr],
+    mapped_peer: Option<NodeId>,
+    lease_ok: bool,
+    own: NodeId,
+}
+
 impl Queued {
-    fn new(peer: NodeId, flow: FlowKey, epoch: Option<EpochId>, mut packet: Vec<u8>) -> Self {
+    fn new(
+        peer: NodeId,
+        flow: FlowKey,
+        epoch: Option<EpochId>,
+        routing: u64,
+        mut packet: Vec<u8>,
+    ) -> Self {
         // A read buffer or a cloned large Vec must not be charged only by its shortened length.
         packet.shrink_to_fit();
         Self {
             peer,
             flow,
             epoch,
+            routing,
             packet,
         }
     }
     /// Current authorization facts only; the packet is still reparsed by the caller before this.
-    fn live(
-        &self,
-        epoch: Option<EpochId>,
-        eligible: bool,
-        local: &[IpAddr],
-        mapped_peer: Option<NodeId>,
-        lease_ok: bool,
-        own: NodeId,
-    ) -> bool {
+    fn live(&self, facts: Facts<'_>) -> bool {
         self.epoch.is_some()
-            && self.epoch == epoch
-            && eligible
-            && local.contains(&self.flow.source)
-            && mapped_peer == Some(self.peer)
-            && lease_ok
-            && self.peer != own
+            && self.epoch == facts.epoch
+            && self.routing == facts.routing
+            && facts.eligible
+            && facts.local.contains(&self.flow.source)
+            && facts.mapped_peer == Some(self.peer)
+            && facts.lease_ok
+            && self.peer != facts.own
     }
 }
 
@@ -128,6 +141,36 @@ impl SendQueue {
 }
 
 type AddressView = (Vec<IpAddr>, BTreeMap<IpAddr, NodeId>);
+
+/// Next hop for one destination: exact members and routed subnets come from the same table.
+fn routed_peer(
+    node: &Node,
+    addresses: &BTreeMap<IpAddr, NodeId>,
+    destination: IpAddr,
+) -> Option<NodeId> {
+    if node.routing_enabled() {
+        match node.routing_next_hop(destination) {
+            Some(crate::routing::RoutingNextHop::Peer(peer)) => Some(peer),
+            _ => None,
+        }
+    } else {
+        addresses.get(&destination).copied()
+    }
+}
+
+/// An inbound packet's source is either the deliverer's own member address, or a subnet or
+/// exit return this receiver authorized. A member address of another peer is never both.
+fn source_allowed(
+    node: &Node,
+    addresses: &BTreeMap<IpAddr, NodeId>,
+    ingress: NodeId,
+    source: IpAddr,
+    destination: IpAddr,
+    now: u64,
+) -> bool {
+    addresses.get(&source) == Some(&ingress)
+        || node.routing_authorizes_ingress(ingress, source, destination, now)
+}
 
 pub struct Bridge {
     tun: Tun,
@@ -236,9 +279,10 @@ impl Bridge {
         peer: NodeId,
         flow: FlowKey,
         epoch: Option<EpochId>,
+        routing: u64,
         packet: Vec<u8>,
     ) -> bool {
-        let queued = Queued::new(peer, flow, epoch, packet);
+        let queued = Queued::new(peer, flow, epoch, routing, packet);
         let queued_ok = self.queue.push(queued);
         self.sync_queue_stats();
         queued_ok
@@ -253,16 +297,17 @@ impl Bridge {
     ) {
         let removed = self.queue.discard_stale(|queued| {
             let flow_matches = ip_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
-            queued.live(
-                node.session_epoch(queued.peer),
-                flow_matches
+            queued.live(Facts {
+                epoch: node.session_epoch(queued.peer),
+                routing: node.routing_version(),
+                eligible: flow_matches
                     && node.is_aggregate_flow(queued.flow)
                     && node.mesh_target_registered(queued.peer),
                 local,
-                addresses.get(&queued.flow.destination).copied(),
-                node.check_member_lease(queued.peer, now, true).is_ok(),
-                node.id(),
-            )
+                mapped_peer: routed_peer(node, addresses, queued.flow.destination),
+                lease_ok: node.check_member_lease(queued.peer, now, true).is_ok(),
+                own: node.id(),
+            })
         });
         if removed > 0 {
             self.stats.dropped += removed as u64;
@@ -273,23 +318,34 @@ impl Bridge {
                 break;
             };
             let flow_matches = ip_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
-            let live = queued.live(
-                node.session_epoch(queued.peer),
-                flow_matches
+            let live = queued.live(Facts {
+                epoch: node.session_epoch(queued.peer),
+                routing: node.routing_version(),
+                eligible: flow_matches
                     && node.is_aggregate_flow(queued.flow)
                     && node.mesh_target_registered(queued.peer),
                 local,
-                addresses.get(&queued.flow.destination).copied(),
-                node.check_member_lease(queued.peer, now, true).is_ok(),
-                node.id(),
-            );
+                mapped_peer: routed_peer(node, addresses, queued.flow.destination),
+                lease_ok: node.check_member_lease(queued.peer, now, true).is_ok(),
+                own: node.id(),
+            });
             if !live {
                 self.stats.dropped += 1;
                 self.sync_queue_stats();
                 continue;
             }
             match node.send_mesh(queued.peer, queued.flow, &queued.packet, 8, now) {
-                Ok(_) => self.stats.sent += 1,
+                Ok(_) => {
+                    self.stats.sent += 1;
+                    // A retained packet may leave long after it was queued; the return window
+                    // starts at the actual send, not at the earlier enqueue.
+                    node.routing_note_egress(
+                        queued.peer,
+                        queued.flow.source,
+                        queued.flow.destination,
+                        now,
+                    );
+                }
                 Err(error) if Self::is_pacing(&error) => {
                     self.stats.paced += 1;
                     self.queue.push_front(queued);
@@ -390,6 +446,11 @@ impl Bridge {
         let Some((local, addresses)) = self.materialize(node)? else {
             return Ok(());
         };
+        // The routing table is rebuilt from the same address view and neighbour set the data
+        // plane is about to use, so a queued packet is re-authorized against what is current.
+        if node.routing_enabled() {
+            node.routing_observe_members(addresses.clone(), now);
+        }
         node.check_member_lease(node.id(), now, true)?;
         self.reading = true;
         self.flush(node, &addresses, &local, now);
@@ -417,20 +478,22 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
-            let Some(peer) = addresses.get(&flow.destination).copied() else {
+            let Some(peer) = routed_peer(node, &addresses, flow.destination) else {
                 self.stats.dropped += 1;
                 continue;
             };
-            if peer == node.id() {
+            if peer == node.id() || local.contains(&flow.destination) {
                 self.stats.dropped += 1;
                 continue;
             }
+            // Only a subnet or exit transit creates an expected return flow.
+            node.routing_note_egress(peer, flow.source, flow.destination, now);
             node.connect_mesh(peer)?;
             if node.is_aggregate_flow(flow) {
                 // Never let a later packet of a queued flow overtake its retained head.
                 if self.queue.has_flow(flow) {
                     let epoch = node.session_epoch(peer);
-                    if !self.enqueue(peer, flow, epoch, packet) {
+                    if !self.enqueue(peer, flow, epoch, node.routing_version(), packet) {
                         self.stats.dropped += 1;
                         node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
                     }
@@ -441,7 +504,7 @@ impl Bridge {
                     Err(error) if Self::is_pacing(&error) => {
                         self.stats.paced += 1;
                         let epoch = node.session_epoch(peer);
-                        if !self.enqueue(peer, flow, epoch, packet) {
+                        if !self.enqueue(peer, flow, epoch, node.routing_version(), packet) {
                             self.stats.dropped += 1;
                             node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
                         }
@@ -477,7 +540,14 @@ impl Bridge {
                 }
             };
             if node.check_member_lease(received.peer, now, true).is_err()
-                || addresses.get(&flow.source) != Some(&received.peer)
+                || !source_allowed(
+                    node,
+                    &addresses,
+                    received.peer,
+                    flow.source,
+                    flow.destination,
+                    now,
+                )
                 || !local.contains(&flow.destination)
             {
                 self.stats.dropped += 1;
@@ -709,6 +779,7 @@ mod tests {
             [1; 32],
             tcp_flow(&self::packet()).unwrap(),
             Some([2; 16]),
+            4,
             packet,
         )
     }
@@ -759,6 +830,7 @@ mod tests {
             peer: [1; 32],
             flow: tcp_flow(&self::packet()).unwrap(),
             epoch: Some([2; 16]),
+            routing: 4,
             packet,
         };
         assert!(queue.push(queued));
@@ -771,6 +843,7 @@ mod tests {
             peer: [1; 32],
             flow: tcp_flow(&self::packet()).unwrap(),
             epoch: Some([2; 16]),
+            routing: 4,
             packet: second,
         }));
         assert_eq!(queue.len(), 1);
@@ -797,14 +870,35 @@ mod tests {
     fn changed_epoch_lost_eligibility_or_mapping_makes_a_queued_packet_stale() {
         let local: IpAddr = "172.29.1.1".parse().unwrap();
         let peer = [3; 32];
-        let queued = Queued::new(peer, tcp_flow(&packet()).unwrap(), Some([9; 16]), packet());
+        let queued = Queued::new(
+            peer,
+            tcp_flow(&packet()).unwrap(),
+            Some([9; 16]),
+            4,
+            packet(),
+        );
         let local = &[local, "fd42:6::1".parse().unwrap()];
-        assert!(queued.live(Some([9; 16]), true, local, Some(peer), true, [4; 32]));
-        assert!(!queued.live(Some([10; 16]), true, local, Some(peer), true, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), false, local, Some(peer), true, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), true, local, Some([5; 32]), true, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), true, local, Some(peer), false, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), true, local, Some(peer), true, peer));
+        let facts = |epoch: Option<EpochId>,
+                     routing: u64,
+                     eligible: bool,
+                     mapped_peer: Option<NodeId>,
+                     lease_ok: bool,
+                     own: NodeId| Facts {
+            epoch,
+            routing,
+            eligible,
+            local,
+            mapped_peer,
+            lease_ok,
+            own,
+        };
+        assert!(queued.live(facts(Some([9; 16]), 4, true, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([10; 16]), 4, true, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 5, true, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, false, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, true, Some([5; 32]), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, true, Some(peer), false, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, true, Some(peer), true, peer)));
 
         let mut queue = SendQueue::default();
         assert!(queue.push(queued));
@@ -816,17 +910,21 @@ mod tests {
             peer,
             tcp_flow(&packet()).unwrap(),
             Some([9; 16]),
+            4,
             packet(),
         )));
         assert_eq!(
-            queue.discard_stale(|queued| queued.live(
-                Some([10; 16]),
-                true,
-                local,
-                Some(peer),
-                true,
-                [4; 32],
-            )),
+            queue.discard_stale(|queued| {
+                queued.live(Facts {
+                    epoch: Some([10; 16]),
+                    routing: 4,
+                    eligible: true,
+                    local,
+                    mapped_peer: Some(peer),
+                    lease_ok: true,
+                    own: [4; 32],
+                })
+            }),
             1
         );
         assert!(queue.pop_front().is_none());
@@ -834,17 +932,21 @@ mod tests {
             peer,
             tcp_flow(&packet()).unwrap(),
             Some([9; 16]),
+            4,
             packet(),
         )));
         assert_eq!(
-            queue.discard_stale(|queued| queued.live(
-                Some([9; 16]),
-                false,
-                local,
-                Some(peer),
-                true,
-                [4; 32],
-            )),
+            queue.discard_stale(|queued| {
+                queued.live(Facts {
+                    epoch: Some([9; 16]),
+                    routing: 4,
+                    eligible: false,
+                    local,
+                    mapped_peer: Some(peer),
+                    lease_ok: true,
+                    own: [4; 32],
+                })
+            }),
             1
         );
     }
