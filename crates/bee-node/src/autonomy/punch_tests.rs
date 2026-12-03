@@ -1283,8 +1283,57 @@ fn late_bootstrap_leaf_has_bilateral_direct_paths_within_twenty_seconds() {
     let discovery_start = 34_200;
     let deadline = discovery_start + 20_000;
     let ids: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
+    let started = std::time::Instant::now();
+    let wall_deadline = started + std::time::Duration::from_secs(5);
+    let diagnostics = |sites: &Sites<3>, now| {
+        format!(
+            "simulated={now}ms elapsed={:?}; gateway_received={:?}, gateway_sent={:?}, \
+             outbound_until={:?}, rejected={}, dropped={}; nodes={:?}",
+            started.elapsed(),
+            sites.gateway_received,
+            sites.gateway_sent,
+            sites.outbound_until,
+            sites.rejected,
+            sites.dropped,
+            sites
+                .lab
+                .nodes
+                .iter()
+                .map(|node| (
+                    node.id(),
+                    node.mesh_path_views(now),
+                    ids.iter()
+                        .map(|&peer| (
+                            peer,
+                            node.neighbor_epoch(peer),
+                            node.diagnostic_punch_round(peer),
+                            node.diagnostic_punch_sent(peer),
+                        ))
+                        .collect::<Vec<_>>(),
+                    node.session_engine
+                        .handshakes
+                        .values()
+                        .map(|handshake| handshake.peer)
+                        .collect::<Vec<_>>(),
+                    node.punch_status(now),
+                    &node.stats,
+                    node.transports
+                        .sockets
+                        .iter()
+                        .map(|socket| socket.peek_from(&mut [0; 1]))
+                        .collect::<Vec<_>>(),
+                    node.local_node_gossip_pending().collect::<Vec<_>>(),
+                ))
+                .collect::<Vec<_>>()
+        )
+    };
     for now in (0..=deadline).step_by(25) {
         sites.pump(now, now);
+        assert!(
+            std::time::Instant::now() < wall_deadline,
+            "fixture wall-clock deadline exceeded: {}",
+            diagnostics(&sites, now)
+        );
         // Mirror the native runtime's member intents without setting a route or READY.
         for (index, node) in sites.lab.nodes.iter_mut().enumerate() {
             if index != 0 && now < sites.starts_at[index - 1] {
@@ -1307,10 +1356,16 @@ fn late_bootstrap_leaf_has_bilateral_direct_paths_within_twenty_seconds() {
 
     let home = &sites.lab.nodes[0];
     let campus = &sites.lab.nodes[2];
-    assert!(home.neighbor_epoch(campus.id()).is_some());
+    assert!(
+        home.neighbor_epoch(campus.id()).is_some(),
+        "missing Home -> campus epoch: {}",
+        diagnostics(&sites, deadline)
+    );
     assert_eq!(
         home.neighbor_epoch(campus.id()),
-        campus.neighbor_epoch(home.id())
+        campus.neighbor_epoch(home.id()),
+        "mismatched neighbor epochs: {}",
+        diagnostics(&sites, deadline)
     );
     let home_paths = home.mesh_path_views(deadline);
     let campus_paths = campus.mesh_path_views(deadline);
@@ -1324,8 +1379,8 @@ fn late_bootstrap_leaf_has_bilateral_direct_paths_within_twenty_seconds() {
                         && forward.epoch == reverse.epoch
                 })
         }),
-        "no same-epoch bilateral direct path by {deadline}: Home {home_paths:?}, campus {campus_paths:?}; Home announcement pending {:?}",
-        home.local_node_gossip_pending().collect::<Vec<_>>()
+        "no same-epoch bilateral direct path by {deadline}: {}",
+        diagnostics(&sites, deadline)
     );
 }
 

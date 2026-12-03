@@ -1496,6 +1496,7 @@ fn probe_ack_frame(
     sites: &Sites,
     victim: usize,
     socket: usize,
+    now: u64,
 ) -> (Endpoint, CandidatePairKey, Vec<u8>, Payload) {
     let sender = 3 - victim;
     let peer = sites.lab.nodes[sender].id();
@@ -1522,14 +1523,15 @@ fn probe_ack_frame(
         .unwrap()
         .autonomy
         .directory
-        .current(&peer, 7500)
+        .current(&peer, now)
         .unwrap();
-    let (_, entries) = sites.lab.nodes[sender].punch_entries(1007, 7500).unwrap();
+    let wall = 1000 + now / 1000;
+    let (_, entries) = sites.lab.nodes[sender].punch_entries(wall, now).unwrap();
     let payload = Payload::Punch {
         id: round.id,
         generation: round.remote.unwrap().1,
         announcement,
-        expires: 1020,
+        expires: wall + 13,
         phase: 3,
         entries,
     };
@@ -1539,18 +1541,25 @@ fn probe_ack_frame(
             node.trust.network,
             node.id(),
             &payload,
-            1007,
+            wall,
         )
         .unwrap();
     (endpoint, pair, bytes, payload)
 }
 
-fn deliver_probe_ack(sites: &mut Sites, victim: usize, socket: usize) -> Endpoint {
+fn deliver_probe_ack(sites: &mut Sites, victim: usize, socket: usize, now: u64) -> Endpoint {
     let peer = sites.lab.nodes[3 - victim].id();
-    let (endpoint, pair, bytes, payload) = probe_ack_frame(sites, victim, socket);
+    let (endpoint, pair, bytes, payload) = probe_ack_frame(sites, victim, socket, now);
     let node = &mut sites.lab.nodes[victim];
-    node.punch_direct(endpoint, &bytes, &payload, 1007, 7500, &mut "round")
-        .unwrap();
+    node.punch_direct(
+        endpoint,
+        &bytes,
+        &payload,
+        1000 + now / 1000,
+        now,
+        &mut "round",
+    )
+    .unwrap();
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
     assert!(round.proved.contains(&pair));
     assert_eq!(node.neighbor_epoch(peer), None);
@@ -1565,9 +1574,43 @@ fn assert_proved_second_socket_starts_neighbor_authentication(lower_id: bool) {
         2
     };
     sites.bind_direct_socket(victim - 1);
+    let started = std::time::Instant::now();
     sites.pump(0, 7500);
-    let endpoint = deliver_probe_ack(&mut sites, victim, 1);
     let peer = sites.lab.nodes[3 - victim].id();
+    let mut now = 7500;
+    loop {
+        let node = &sites.lab.nodes[victim];
+        let punch = &node.enrollment.as_ref().unwrap().autonomy.punch;
+        let round = punch.rounds.get(&peer);
+        assert!(
+            now < 80_000 && started.elapsed() < std::time::Duration::from_secs(5),
+            "waiting for socket 1 probe at {now}ms after {:?}; bindings={:?}; \
+             round={:?}; status={:?}; stats={:?}",
+            started.elapsed(),
+            punch.bindings,
+            round.map(|round| (
+                round.deadline,
+                round.requests,
+                round.acknowledged,
+                round.remote,
+                &round.attempted,
+                &round.sent,
+                round
+                    .pending_probe
+                    .map(|pending| (pending.pair, pending.repeat_until)),
+            )),
+            node.punch_status(now),
+            node.stats,
+        );
+        if round.is_some_and(|round| {
+            round.remote.is_some() && round.sent.iter().any(|pair| pair.local_socket == 1)
+        }) {
+            break;
+        }
+        now += 25;
+        sites.pump(now, now);
+    }
+    let endpoint = deliver_probe_ack(&mut sites, victim, 1, now);
     let node = &sites.lab.nodes[victim];
     let handshake = node
         .session_engine
@@ -1596,7 +1639,7 @@ fn crossed_proofs_converge_on_one_neighbor_epoch() {
     sites.pump(0, 7500);
     // Both endpoints have started the real handshake before either receives the other's INIT.
     for (local, remote) in [(1, 2), (2, 1)] {
-        deliver_probe_ack(&mut sites, local, 0);
+        deliver_probe_ack(&mut sites, local, 0, 7500);
         let peer = sites.lab.nodes[remote].id();
         assert!(
             sites.lab.nodes[local]
@@ -2232,7 +2275,7 @@ fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
         2
     };
     let peer = sites.lab.nodes[3 - victim].id();
-    let (endpoint, pair, bytes, payload) = probe_ack_frame(&sites, victim, 0);
+    let (endpoint, pair, bytes, payload) = probe_ack_frame(&sites, victim, 0, 7500);
     let node = &mut sites.lab.nodes[victim];
     node.enrollment
         .as_mut()
