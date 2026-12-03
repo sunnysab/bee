@@ -19,6 +19,8 @@ const FLOW: FlowKey = FlowKey {
 pub(super) struct Sites<const N: usize = 2> {
     pub(super) lab: Lab,
     gateways: [UdpSocket; N],
+    gateway_received: [u64; N],
+    gateway_sent: [u64; N],
     internal: [SocketAddr; N],
     direct_internal: [SocketAddr; N],
     outbound_until: [[u64; N]; N],
@@ -85,6 +87,8 @@ impl<const N: usize> Sites<N> {
         });
         Self {
             lab,
+            gateway_received: [0; N],
+            gateway_sent: [0; N],
             gateways,
             internal,
             direct_internal: internal,
@@ -131,6 +135,7 @@ impl<const N: usize> Sites<N> {
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) => panic!("fixture receive: {error}"),
                 };
+                self.gateway_received[gateway] += 1;
                 let cross = self
                     .internal
                     .iter()
@@ -152,10 +157,12 @@ impl<const N: usize> Sites<N> {
                     self.gateways[gateway]
                         .send_to(&bytes[..length], self.internal[gateway])
                         .unwrap();
+                    self.gateway_sent[gateway] += 1;
                 } else if source == self.internal[gateway] {
                     self.gateways[gateway]
                         .send_to(&bytes[..length], home)
                         .unwrap();
+                    self.gateway_sent[gateway] += 1;
                 } else if let Some(sender) = cross {
                     // Each directed pair has its own outbound permission and first loss.
                     if self.direct && now < self.outbound_until[gateway][sender] {
@@ -172,6 +179,9 @@ impl<const N: usize> Sites<N> {
                         source
                             .send_to(&bytes[..length], self.direct_internal[gateway])
                             .unwrap();
+                        if !self.dependent {
+                            self.gateway_sent[sender] += 1;
+                        }
                     } else {
                         self.rejected += 1;
                     }
@@ -316,15 +326,31 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
         let mut third_time = None;
         let mut last_reverse = None;
         let mut received_echo = false;
-        for now in (0..=20_000).step_by(25) {
-            for _ in 0..8 {
+        let mut sent_packet = false;
+        let mut now = 0;
+        let mut stage = "third request";
+        let mut completed = Vec::new();
+        let mut stage_started = std::time::Instant::now();
+        loop {
+            loop {
+                let before = (
+                    sites.gateway_received,
+                    sites.gateway_sent,
+                    sites
+                        .lab
+                        .nodes
+                        .iter()
+                        .map(|node| node.stats.udp_sent_frames)
+                        .sum::<u64>(),
+                );
                 if !reciprocal {
                     sites.outbound_until = [[now + 3000; 2]; 2];
                 }
-                if release_at == Some(now) {
+                if release_at.is_some_and(|at| now >= at) && request.is_some() {
                     sites.gateways[1]
                         .send_to(&request.take().expect("relayed request"), receiver)
                         .unwrap();
+                    sites.gateway_sent[1] += 1;
                     release_at = None;
                 }
                 sites.translate_with(now, |gateway, source, raw| {
@@ -384,9 +410,34 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                 }
                 if acknowledged && let Some(raw) = held.take() {
                     sites.gateways[0].send_to(&raw, receiver).unwrap();
+                    sites.gateway_sent[0] += 1;
+                }
+                let after = (
+                    sites.gateway_received,
+                    sites.gateway_sent,
+                    sites
+                        .lab
+                        .nodes
+                        .iter()
+                        .map(|node| node.stats.udp_sent_frames)
+                        .sum::<u64>(),
+                );
+                if before == after || stage_started.elapsed() >= std::time::Duration::from_secs(5) {
+                    break;
                 }
             }
-            if now == 19_000 {
+            if now >= 19_000
+                && !sent_packet
+                && requests == 3
+                && probes == 3
+                && acknowledged
+                && (!reciprocal
+                    || !hold_last
+                    || (last_reverse.is_some() && response_time.is_some()))
+                && (!direct
+                    || (sites.lab.nodes[1].neighbor_epoch(b).is_some()
+                        && sites.lab.nodes[2].neighbor_epoch(a).is_some()))
+            {
                 if reciprocal && hold_last {
                     let third = third_time.expect("sender emitted the reserved third probe");
                     let reverse = last_reverse.expect("peer emitted its reserved probe");
@@ -398,6 +449,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                     assert!(!sites.drop_first[1][0]);
                 }
                 send(&mut sites.lab.nodes[1], b, &packet, now);
+                sent_packet = true;
             }
             if let Some(rx) = sites.lab.nodes[2].receive_ip() {
                 assert_eq!((rx.peer, rx.ingress), (a, hop(a)));
@@ -410,6 +462,54 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                 assert!(!received_echo, "unexpected duplicate echo");
                 received_echo = true;
             }
+            let next_stage = if requests != 3 {
+                "third request"
+            } else if !acknowledged {
+                "matching relay acknowledgement"
+            } else if probes != 3 {
+                "third probe"
+            } else if reciprocal && hold_last && (last_reverse.is_none() || response_time.is_none())
+            {
+                "reciprocal probe and response"
+            } else if !sent_packet {
+                "direct or relay path"
+            } else if !received_echo {
+                "echo"
+            } else {
+                "observation window"
+            };
+            if next_stage != stage {
+                completed.push(stage);
+                stage = next_stage;
+                stage_started = std::time::Instant::now();
+            }
+            assert!(
+                stage_started.elapsed() < std::time::Duration::from_secs(5),
+                "waiting for {stage} at simulated {now}ms; completed={completed:?}; \
+                 requests={requests}, probes={probes}, acknowledged={acknowledged}, \
+                 release_at={release_at:?}, third_time={third_time:?}, \
+                 last_reverse={last_reverse:?}, response_time={response_time:?}, \
+                 gateway_received={:?}, gateway_sent={:?}, node_udp_sent={:?}, rounds={:?}",
+                sites.gateway_received,
+                sites.gateway_sent,
+                sites
+                    .lab
+                    .nodes
+                    .iter()
+                    .map(|node| node.stats.udp_sent_frames)
+                    .collect::<Vec<_>>(),
+                sites
+                    .lab
+                    .nodes
+                    .iter()
+                    .map(|node| node.punch_status(now))
+                    .collect::<Vec<_>>(),
+            );
+            if now == 20_000 && received_echo {
+                break;
+            }
+            now = (now + 25).min(20_000);
+            std::thread::yield_now();
         }
         assert_eq!((requests, probes), (3, 3));
         assert_eq!(third_after_ack, reciprocal && hold_last);

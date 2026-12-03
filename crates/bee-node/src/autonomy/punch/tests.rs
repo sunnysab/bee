@@ -1504,7 +1504,12 @@ fn probe_ack_frame(
     let endpoint = Endpoint {
         tcp: false,
         socket,
-        address: round.sent.iter().next().unwrap().remote_address,
+        address: round
+            .sent
+            .iter()
+            .find(|pair| pair.local_socket == socket)
+            .unwrap_or_else(|| panic!("socket {socket} has a sent pair for this round"))
+            .remote_address,
     };
     let pair = node.punch_pair(endpoint).expect("local socket");
     assert!(
