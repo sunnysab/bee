@@ -6,6 +6,7 @@ members = [
     "crates/bee-core",
     "crates/bee-path",
     "crates/bee-apiary-core",
+    "crates/bee-apiary-bridge",
 ]
 default-members = ["crates/bee-cli"]
 exclude = [
