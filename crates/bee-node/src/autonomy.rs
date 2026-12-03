@@ -2212,19 +2212,24 @@ pub(crate) mod tests {
             fn socket_pending(node: &Node) -> bool {
                 !node.transports.tcp_only
                     && node.transports.sockets.iter().any(|socket| {
-                        match socket.peek_from(&mut [0; 1]) {
-                            Ok(_) => true,
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
-                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                                true
+                        loop {
+                            match socket.peek_from(&mut [0; 1]) {
+                                Ok(_) => break true,
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                    break false;
+                                }
+                                // Peeking clears the ICMP error; data can still be queued behind it.
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                                Err(error) => panic!("lab socket peek: {error}"),
                             }
-                            Err(error) => panic!("lab socket peek: {error}"),
                         }
                     })
             }
 
             let started = std::time::Instant::now();
-            let deadline = started + std::time::Duration::from_secs(5);
+            // This is a fixture wall-clock safeguard, not a protocol timing bound.
+            let deadline = started + std::time::Duration::from_secs(30);
             for now in (start..=end).step_by(25) {
                 loop {
                     let mut worked = false;

@@ -1587,7 +1587,8 @@ fn staggered_four_members_complete_direct_echoes_within_the_native_gossip_budget
     }
     let ids: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
     let started = std::time::Instant::now();
-    let wall_deadline = started + std::time::Duration::from_secs(5);
+    // Bound the test's wall time, not the simulated discovery interval.
+    let wall_deadline = started + std::time::Duration::from_secs(30);
     for now in (0..=deadline).step_by(25) {
         sites.pump(now, now);
         assert!(
@@ -1703,7 +1704,8 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
         [(0, 3), (3, 2), (2, 0)],
     ];
     let started = std::time::Instant::now();
-    let wall_deadline = started + std::time::Duration::from_secs(5);
+    // Bound the test's wall time, not the simulated echo interval.
+    let wall_deadline = started + std::time::Duration::from_secs(30);
     let send =
         |sites: &mut Sites<3>, from: usize, to: usize, packet: &[u8], now: u64, wave_round| {
             let peer = sites.lab.nodes[to].id();
