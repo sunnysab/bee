@@ -1051,10 +1051,33 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
 #[test]
 fn closed_native_permission_cancels_punches_without_new_io_or_sequences() {
     let mut sites = Sites::new();
+    let started = std::time::Instant::now();
     sites.pump(0, 7500);
+    let peer = sites.lab.nodes[2].id();
     let public = sites.lab.nodes[2].identity.public();
+    let mut now = 7500;
+    // Wait with the ordinary node; the native permit is installed only below.
+    loop {
+        let node = &sites.lab.nodes[1];
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        let status = node.punch_status(now);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "waiting for a punch round at {now}ms after {:?}; rounds={:?}; relay={:?}; attempted={:?}",
+            started.elapsed(),
+            status.iter().map(|round| round.peer).collect::<Vec<_>>(),
+            node.punch_relay(peer, now),
+            state.directory.attempted(&peer),
+        );
+        if status.iter().any(|round| round.peer == peer) {
+            break;
+        }
+        now += 25;
+        sites.pump(now, now);
+    }
     let node = &mut sites.lab.nodes[1];
-    assert!(!node.punch_status(7500).is_empty());
+    assert!(node.native_io.native.is_none());
+    assert!(!node.punch_status(now).is_empty());
     crate::permit::tests::with_synthetic_native(node, &[public], |node| {
         let before = (
             node.stats.udp_sent_frames,
@@ -1062,8 +1085,8 @@ fn closed_native_permission_cancels_punches_without_new_io_or_sequences() {
             node.signer.remaining(),
         );
         node.native_io.native.as_ref().unwrap().close();
-        node.sync_punches(7500);
-        assert!(node.punch_status(7500).is_empty());
+        node.sync_punches(now);
+        assert!(node.punch_status(now).is_empty());
         assert_eq!(
             (
                 node.stats.udp_sent_frames,

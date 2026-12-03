@@ -837,21 +837,45 @@ fn announcement_after_the_last_attempt_does_not_admit_an_unaccepted_probe() {
 
 fn assert_delayed_punch_renewals(first_delivery: u64) {
     let mut sites = Sites::new();
+    let started = std::time::Instant::now();
     sites.pump(0, 7500);
     let (sender, receiver) = (1, 2);
     let home = sites.lab.nodes[0].id();
     let peer = sites.lab.nodes[receiver].id();
     let origin = sites.lab.nodes[sender].id();
-    let state = &sites.lab.nodes[sender]
-        .enrollment
-        .as_ref()
-        .unwrap()
-        .autonomy;
-    let old_deadline = state.punch.rounds[&peer].deadline;
+    let mut now = 7500;
+    // A round only exists once the peer has a live relay.
+    let old_deadline = loop {
+        let node = &sites.lab.nodes[sender];
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "waiting for a punch round at {now}ms after {:?}; rounds={:?}; relay={:?}; attempted={:?}",
+            started.elapsed(),
+            state.punch.rounds.keys().collect::<Vec<_>>(),
+            node.punch_relay(peer, now),
+            state.directory.attempted(&peer),
+        );
+        if let Some(round) = state.punch.rounds.get(&peer) {
+            break round.deadline;
+        }
+        now += 25;
+        sites.pump(now, now);
+    };
     // A warmup round need not have sent all three requests. Stop polling before either
     // its Punch deadline or Directory's earliest possible reset (0 + 24000 + 2000).
     let end = old_deadline.min(WINDOW + 2000) - 25;
-    sites.pump(7525, end);
+    if now > end {
+        let node = &sites.lab.nodes[sender];
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        panic!(
+            "punch round appeared too late at {now}ms; end={end}; rounds={:?}; relay={:?}; attempted={:?}",
+            state.punch.rounds.keys().collect::<Vec<_>>(),
+            node.punch_relay(peer, now),
+            state.directory.attempted(&peer),
+        );
+    }
+    sites.pump(now + 25, end);
     // Any Directory round already started by 7500 is now beyond its original backoff.
     // No poll in this gap can consume its fresh credit or open another transaction.
     let start = 7500 + WINDOW + 2000;
