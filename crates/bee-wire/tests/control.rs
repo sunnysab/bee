@@ -1,6 +1,9 @@
 use bee_wire::control::*;
 use proptest::prelude::*;
 
+#[path = "control/golden.rs"]
+mod golden;
+
 fn request() -> Request {
     Request {
         path: [1; 16],
