@@ -1050,6 +1050,22 @@ pub async fn run_native_async(config_path: &Path, permit_path: &Path) -> Result<
     result.and(flushed)
 }
 
+/// Embedded entry: same member behaviour as `run_async`, without owning process signals.
+///
+/// 嵌入式调用方（Android 应用、SDK 宿主）自己管理生命周期：这里不注册 SIGINT/SIGTERM，
+/// 也不把日志交付结果并进返回值——日志写不出去不等于成员运行失败。停机只走控制通道的
+/// `node.stop`，由 `inputs` 关闭分支驱动，因此这里不暴露任何停止句柄。
+pub fn serve_embedded(config_path: &Path) -> Result<()> {
+    crate::runtime::handle().block_on(serve_embedded_async(config_path))
+}
+
+async fn serve_embedded_async(config_path: &Path) -> Result<()> {
+    let result = serve(config_path, None, None, None).await;
+    // 日志交付失败不终止：控制通道才是权威的状态与停止通道。
+    let _ = super::output::flush().await;
+    result
+}
+
 /// 常驻入口的收尾：日志交付不参与返回值，控制 socket 才是权威的状态与停止通道。
 async fn finish_resident(result: Result<()>) -> Result<()> {
     let _ = super::output::flush().await;

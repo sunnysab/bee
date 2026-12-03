@@ -31,7 +31,7 @@ mod admission;
 mod admission_tests;
 #[cfg(test)]
 mod audit_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod authorization;
 #[cfg(target_os = "linux")]
 pub mod autonomy;
@@ -62,11 +62,11 @@ pub mod experiment;
 mod fixture_packet;
 #[cfg(test)]
 mod fragment_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod fs;
 #[cfg(target_os = "linux")]
 pub mod hostconfig;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod identity;
 #[cfg(test)]
 mod install_fault;
@@ -76,7 +76,7 @@ pub mod joint;
 pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod management;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod management_rpc;
 pub mod metrics;
 #[cfg(test)]
@@ -101,6 +101,8 @@ mod neighbor_transports;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
 pub mod network_config;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod platform;
 #[cfg(test)]
 mod packet_acl_tests;
 use neighbor_transports::{NeighborTransports, RebindObservation};
