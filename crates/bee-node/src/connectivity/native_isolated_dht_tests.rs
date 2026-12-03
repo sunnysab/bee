@@ -3609,8 +3609,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 node_b.neighbors.len(),
                 node_b.session_engine.handshakes.len(),
                 node_b.session_count(),
-                node_b.paths.path_count(),
-                node_b.routes.len(),
+                node_b.path_runtime.paths.path_count(),
+                node_b.path_runtime.routes.len(),
                 node_b.pending.len(),
                 node_b.responses.len(),
                 node_b.inbox.len(),
@@ -3634,8 +3634,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     node_b.neighbors.len(),
                     node_b.session_engine.handshakes.len(),
                     node_b.session_count(),
-                    node_b.paths.path_count(),
-                    node_b.routes.len(),
+                    node_b.path_runtime.paths.path_count(),
+                    node_b.path_runtime.routes.len(),
                     node_b.pending.len(),
                     node_b.responses.len(),
                     node_b.inbox.len(),
@@ -3643,7 +3643,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             );
             assert!(!node_b.trust.members.contains_key(&stranger));
             assert!(!node_b.neighbors.contains_key(&stranger));
-            assert!(!node_b.routes.contains_key(&stranger));
+            assert!(!node_b.path_runtime.routes.contains_key(&stranger));
             assert!(ticket_current(&node, &node_b));
         }
         let mut got = false;
@@ -3759,7 +3759,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     neighbor.map(|found| found.endpoints.len()).unwrap_or(0),
                     neighbor.map(|found| found.validated.len()).unwrap_or(0),
                     neighbor.is_some_and(|found| found.dynamic),
-                    node.routes.contains_key(other),
+                    node.path_runtime.routes.contains_key(other),
                     node.session_engine.hop_preferred.contains_key(other),
                     node.session_engine
                         .sessions
@@ -3841,7 +3841,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                  peer_paths={}",
                 node_b.stats.drop_reasons,
                 node.stats.drop_reasons,
-                node_b.paths.path_count()
+                node_b.path_runtime.paths.path_count()
             );
             return Err(Error::Invalid("NATIVE_CHAIN_PATH"));
         }

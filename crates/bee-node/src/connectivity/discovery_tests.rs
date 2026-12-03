@@ -316,8 +316,8 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
-    assert!(!nodes[0].routes.contains_key(&forged_id));
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert!(!nodes[0].path_runtime.routes.contains_key(&forged_id));
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
     Ok(())
 }
@@ -428,7 +428,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     for (peer, _) in &dials {
         assert!(node.neighbor_epoch(*peer).is_none());
         assert!(node.session_epoch(*peer).is_none());
-        assert!(!node.routes.contains_key(peer));
+        assert!(!node.path_runtime.routes.contains_key(peer));
         if let Some(neighbor) = node.neighbors.get(peer) {
             assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
             assert!(neighbor.endpoints.values().all(|until| *until == 0));
@@ -436,7 +436,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
         }
     }
     assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
-    assert_eq!(node.paths.path_count(), 0);
+    assert_eq!(node.path_runtime.paths.path_count(), 0);
     Ok(())
 }
 
@@ -846,7 +846,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     let key = protected_key(&scratch, network)?;
     let mut nodes = pair(a, b)?;
     let mesh = mesh_addr(&nodes[1])?;
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
 
     // The feature never announces; this fixture publishes B's real mesh tuple itself.
     announce_fixture(&bootstrap, key, mesh)?;
@@ -1056,7 +1056,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
     let lookup_empty = poll_until(Duration::from_secs(10), || {
         pump(&mut nodes, 0)?;
         assert!(nodes[0].neighbors.is_empty());
-        assert!(nodes[0].routes.is_empty());
+        assert!(nodes[0].path_runtime.routes.is_empty());
         Ok(nodes[0]
             .stats
             .drop_reasons
@@ -1260,7 +1260,7 @@ fn a_bootstrap_name_without_a_dialable_shape_is_refused_before_any_worker() -> R
     let _ = fresh[0].enable_discovery(public, runtime.handle());
     assert!(!nodes[0].discovery_enabled());
     assert!(nodes[0].discovery_local_addr().is_none());
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     Ok(())
 }
 

@@ -2,9 +2,6 @@
 //!
 //! Rebinding only republishes the validated `(local socket, remote)` pair of one Neighbor; the
 //! end-to-end Session, Counter, Path, Label and Hop keys stay exactly where they were.
-use bee_core::path_policy::{
-    CompiledPathPolicy, Effective, PathFamily, PolicyAuthority, RoutePolicy,
-};
 #[cfg(test)]
 use bee_core::session::Handshake;
 use bee_core::transport::{PathChallenge, TransportKind, TransportPathId};
@@ -13,7 +10,7 @@ use bee_core::{
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
     fragment::Reassembler,
     identity::{Identity, Trust},
-    label::{Action, Ingress, RelayPolicy, State as LabelState},
+    label::{Action, Ingress, State as LabelState},
     random,
     rebind::{Config as RebindConfig, Observation, Rebindings},
     session::{E2ePayload, Mode},
@@ -92,10 +89,12 @@ mod netif;
 pub mod network_config;
 #[cfg(test)]
 mod packet_acl_tests;
+mod path_policy_runtime;
 #[cfg(target_os = "linux")]
 pub mod permit;
 #[cfg(target_os = "linux")]
 pub mod rejoin;
+use path_policy_runtime::PathPolicyRuntime;
 mod session_engine;
 use session_engine::SessionEngine;
 mod runtime;
@@ -526,32 +525,6 @@ impl ManagementView {
     }
 }
 
-struct PathPolicyRuntime {
-    local: CompiledPathPolicy,
-    authority: PolicyAuthority,
-    governed: BTreeMap<NodeId, Effective>,
-    generation: u64,
-    blocked: BTreeSet<NodeId>,
-    fallback_count: u64,
-    fallback_paths: BTreeSet<PathId>,
-    bind_stale: bool,
-}
-
-impl Default for PathPolicyRuntime {
-    fn default() -> Self {
-        Self {
-            local: CompiledPathPolicy::default(),
-            authority: PolicyAuthority::Off,
-            governed: BTreeMap::new(),
-            generation: 0,
-            blocked: BTreeSet::new(),
-            fallback_count: 0,
-            fallback_paths: BTreeSet::new(),
-            bind_stale: false,
-        }
-    }
-}
-
 pub struct Node {
     #[cfg(target_os = "linux")]
     alias: String,
@@ -613,9 +586,6 @@ pub struct Node {
     neighbors: BTreeMap<NodeId, Neighbor>,
     pmtu_egress: BTreeMap<(NodeId, Endpoint), PmtuLimit>,
     pmtu_sent: VecDeque<PmtuSent>,
-    routes: BTreeMap<NodeId, NodeId>,
-    paths: Installer,
-    path_metrics: BTreeMap<PathId, metrics::PathMetrics>,
     signer: ControlSender,
     replay: ControlReplay,
     pending: BTreeMap<PathId, Pending>,
@@ -636,149 +606,17 @@ pub struct Node {
     /// Bounded same-socket STUN transactions and observations; never a peer or path table.
     stun: stun::Collector,
     candidates: BTreeMap<(NodeId, u32), (SocketAddr, u64)>,
-    source_paths: BTreeSet<PathId>,
     inbox: VecDeque<Received>,
     last_probe: u64,
     last_maintenance: Option<u64>,
     output: Bucket,
-    policy: RelayPolicy,
-    path_policy: PathPolicyRuntime,
-    #[cfg(target_os = "linux")]
-    family_preferences: Vec<bind::FamilyPreference>,
+    path_runtime: PathPolicyRuntime,
     pub stats: Stats,
     telemetry: std::sync::Arc<telemetry::Registry>,
     telemetry_at: u64,
     telemetry_pending_since: Option<u64>,
 }
 impl Node {
-    fn endpoint_family_rank(&self, endpoint: Endpoint) -> u8 {
-        #[cfg(target_os = "linux")]
-        {
-            let preferred = self
-                .family_preferences
-                .get(endpoint.socket)
-                .copied()
-                .unwrap_or_default();
-            u8::from(matches!(
-                (preferred, endpoint.address.is_ipv6()),
-                (bind::FamilyPreference::PreferIpv4, true)
-                    | (bind::FamilyPreference::PreferIpv6, false)
-            ))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = endpoint;
-            0
-        }
-    }
-
-    fn effective_path_rule(&self, peer: NodeId) -> Option<Effective> {
-        self.path_policy.governed.get(&peer).copied().or_else(|| {
-            bee_core::path_policy::effective(
-                self.path_policy
-                    .local
-                    .rule_for(&peer)
-                    .map(|(rule, _, _)| rule),
-                None,
-                self.path_policy.authority,
-            )
-        })
-    }
-
-    fn check_policy_distance(&self, peer: NodeId, distance: usize) -> Result<()> {
-        match self.effective_path_rule(peer) {
-            Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
-            Some(Effective::Rule { route, .. })
-                if !bee_core::path_policy::allows_hop_count(route, distance) =>
-            {
-                Err(Error::Invalid(match route {
-                    RoutePolicy::RelayOnly => "POLICY_NO_RELAY_PATH",
-                    _ => "POLICY_DIRECT_ONLY",
-                }))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn check_neighbor_policy(&self, peer: NodeId) -> Result<()> {
-        self.check_policy_distance(peer, 1)
-    }
-
-    fn check_policy_family(&self, peer: NodeId, ipv6: bool) -> Result<()> {
-        match self.effective_path_rule(peer) {
-            Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
-            Some(Effective::Rule { family, .. })
-                if matches!(
-                    (family, ipv6),
-                    (PathFamily::Ipv4Only, true) | (PathFamily::Ipv6Only, false)
-                ) =>
-            {
-                Err(Error::Invalid("POLICY_FAMILY_DENIED"))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn check_path_policy_hops(&self, hops: &[NodeId]) -> Result<()> {
-        if self.path_policy.local.is_empty() && self.path_policy.governed.is_empty() {
-            return Ok(());
-        }
-        let at = hops
-            .iter()
-            .position(|peer| *peer == self.id())
-            .ok_or(Error::Invalid("NOT_ON_PATH"))?;
-        for (index, peer) in hops.iter().enumerate() {
-            if index != at {
-                self.check_policy_distance(*peer, at.abs_diff(index))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn path_policy_family(&self, path: PathId, requested: Option<bool>) -> Result<Option<bool>> {
-        if self.path_policy.local.is_empty() && self.path_policy.governed.is_empty() {
-            return Ok(requested);
-        }
-        let hops = self
-            .paths
-            .hops(path)
-            .ok_or(Error::Invalid("UNKNOWN_PATH"))?;
-        self.hops_policy_family(hops, requested)
-    }
-
-    fn hops_policy_family(&self, hops: &[NodeId], requested: Option<bool>) -> Result<Option<bool>> {
-        if self.path_policy.local.is_empty() && self.path_policy.governed.is_empty() {
-            return Ok(requested);
-        }
-        self.check_path_policy_hops(hops)?;
-        let mut required = requested;
-        for peer in hops.iter().filter(|peer| **peer != self.id()) {
-            if let Some(Effective::Rule { family, .. }) = self.effective_path_rule(*peer) {
-                let family = match family {
-                    PathFamily::Any => continue,
-                    PathFamily::Ipv4Only => false,
-                    PathFamily::Ipv6Only => true,
-                };
-                if required.is_some_and(|value| value != family) {
-                    return Err(Error::Invalid("POLICY_FAMILY_DENIED"));
-                }
-                required = Some(family);
-            }
-        }
-        Ok(required)
-    }
-
-    fn policy_control_family(&self, payload: &Payload) -> Result<Option<bool>> {
-        if matches!(payload, Payload::Release { .. } | Payload::Abort { .. }) {
-            return Ok(None);
-        }
-        let hops = match payload {
-            Payload::Request(request) => Some(request.hops.as_slice()),
-            _ => payload.path().and_then(|(path, _)| self.paths.hops(path)),
-        };
-        hops.map_or(Ok(None), |hops| self.hops_policy_family(hops, None))
-    }
-
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
     #[cfg(any(test, feature = "lab"))]
     pub fn require_tcp(&mut self) {
@@ -942,9 +780,6 @@ impl Node {
             management_view: None,
             local_packet_acl: Vec::new(),
             management_failed: false,
-            path_policy: PathPolicyRuntime::default(),
-            #[cfg(target_os = "linux")]
-            family_preferences: Vec::new(),
             #[cfg(target_os = "linux")]
             management_plane: None,
             #[cfg(target_os = "linux")]
@@ -985,9 +820,6 @@ impl Node {
             neighbors: BTreeMap::new(),
             pmtu_egress: BTreeMap::new(),
             pmtu_sent: VecDeque::new(),
-            routes: BTreeMap::new(),
-            paths,
-            path_metrics: BTreeMap::new(),
             signer: ControlSender::default(),
             replay: ControlReplay::default(),
             pending: BTreeMap::new(),
@@ -1004,16 +836,12 @@ impl Node {
             next_transport: 1,
             stun: stun::Collector::new(),
             candidates: BTreeMap::new(),
-            source_paths: BTreeSet::new(),
             inbox: VecDeque::new(),
             last_probe: 0,
             last_maintenance: None,
 
             output: Bucket::new(NODE_CONTROL_OUTPUT_BYTES, NODE_CONTROL_OUTPUT_BYTES),
-            policy: RelayPolicy {
-                allow_relay,
-                live_neighbors: BTreeSet::new(),
-            },
+            path_runtime: PathPolicyRuntime::new(paths, allow_relay),
             stats: Stats::default(),
             telemetry: std::sync::Arc::new(telemetry::Registry::default()),
             telemetry_at: 0,
@@ -1107,10 +935,11 @@ impl Node {
     /// the Node is rebuilt, so retiring them would turn a shutdown into a replay window.
     fn clear_closed_native(&mut self) {
         // The last observed Installer clock preserves quarantine and replay retention.
-        self.paths
+        self.path_runtime
+            .paths
             .retire_all(self.last_maintenance.unwrap_or(0) / 1000);
         self.label_rates.clear();
-        self.path_metrics.clear();
+        self.path_runtime.path_metrics.clear();
         self.reassembler = Reassembler::default();
         self.pending.clear();
         self.responses.clear();
@@ -1125,7 +954,7 @@ impl Node {
         self.neighbors.clear();
         self.pmtu_egress.clear();
         self.pmtu_sent.clear();
-        self.routes.clear();
+        self.path_runtime.routes.clear();
         self.inbox.clear();
         self.challenges.clear();
         self.rebind_probes.clear();
@@ -1134,9 +963,9 @@ impl Node {
         self.rebindings.expire(0);
         self.stun = stun::Collector::new();
         self.candidates.clear();
-        self.source_paths.clear();
-        self.policy.live_neighbors.clear();
-        self.policy.allow_relay = false;
+        self.path_runtime.source_paths.clear();
+        self.path_runtime.policy.live_neighbors.clear();
+        self.path_runtime.policy.allow_relay = false;
         self.enrollment = None;
         self.service_plane = None;
         self.management_plane = None;
@@ -1382,7 +1211,7 @@ impl Node {
                 ),
             },
         );
-        self.routes.insert(id, id);
+        self.path_runtime.routes.insert(id, id);
         Ok(())
     }
     pub fn set_route(&mut self, destination: NodeId, next: NodeId) -> Result<()> {
@@ -1400,10 +1229,12 @@ impl Node {
         if !self.neighbors.contains_key(&next) {
             return Err(Error::Invalid("NO_NEIGHBOR"));
         }
-        if !self.routes.contains_key(&destination) && self.routes.len() >= 4096 {
+        if !self.path_runtime.routes.contains_key(&destination)
+            && self.path_runtime.routes.len() >= 4096
+        {
             return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
         }
-        self.routes.insert(destination, next);
+        self.path_runtime.routes.insert(destination, next);
         Ok(())
     }
     fn live(&self, now: u64) -> BTreeSet<NodeId> {
@@ -1493,7 +1324,7 @@ impl Node {
                     && self.rebind_selected.get(&(peer, endpoint.socket as u32))
                         == Some(&endpoint.address);
                 (
-                    self.endpoint_family_rank(*endpoint),
+                    self.path_runtime.endpoint_family_rank(*endpoint),
                     !rebound,
                     !endpoint.tcp,
                     endpoint.address,
@@ -1559,7 +1390,8 @@ impl Node {
         }
     }
     fn route_next(&self, to: NodeId) -> Result<NodeId> {
-        self.routes
+        self.path_runtime
+            .routes
             .get(&to)
             .copied()
             .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))
@@ -1682,7 +1514,7 @@ impl Node {
         // `relay=true/data=false`, so endpoint DATA permission is not re-checked here; Label/Path
         // authorization stays its only owner.
         let (_, label) = bee_wire::hop_fields(bytes)?;
-        let (peer, label_epoch) = match self.paths.labels.get(label) {
+        let (peer, label_epoch) = match self.path_runtime.paths.labels.get(label) {
             Ok(binding) => (
                 binding.ingress,
                 match binding.mode {
@@ -1710,17 +1542,19 @@ impl Node {
         {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
-        let ingress =
-            self.paths
-                .labels
-                .preview_candidate_ms(self.trust.network, bytes, now, &self.policy)?;
+        let ingress = self.path_runtime.paths.labels.preview_candidate_ms(
+            self.trust.network,
+            bytes,
+            now,
+            &self.path_runtime.policy,
+        )?;
         if ingress.peer != peer || label_epoch.is_some_and(|epoch| epoch != ingress.hop_epoch) {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
         self.check_data_access(
             ingress.path,
             peer,
-            self.paths.labels.get(label)?.action,
+            self.path_runtime.paths.labels.get(label)?.action,
             now,
         )?;
         if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
@@ -2086,7 +1920,7 @@ impl Node {
     /// Counter, Path, Label and Hop keys are untouched: only the Neighbor tuple changes.
     fn rebind_confirm(&mut self, pending: bee_core::rebind::Pending, now: u64) -> Result<()> {
         let challenge = pending.challenge;
-        let Ok(binding) = self.paths.labels.get(challenge.label).cloned() else {
+        let Ok(binding) = self.path_runtime.paths.labels.get(challenge.label).cloned() else {
             self.stats.rebind_rejected += 1;
             return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
         };
@@ -2174,7 +2008,10 @@ impl Node {
         // this ACK is already dead by generation comparison.
         self.rebind_probes.remove(&challenge.transport);
         self.rebind_prune();
-        self.policy.live_neighbors.insert(challenge.peer);
+        self.path_runtime
+            .policy
+            .live_neighbors
+            .insert(challenge.peer);
         self.stats.rebind_commits += 1;
         Ok(())
     }
@@ -2313,7 +2150,8 @@ impl Node {
         path: PathId,
         mode: IngressMode,
     ) -> Result<()> {
-        self.path_policy_family(path, Some(endpoint.address.is_ipv6()))?;
+        self.path_runtime
+            .path_policy_family(path, Some(endpoint.address.is_ipv6()), self.id())?;
         self.transmit_on_with_mode(next, endpoint, bytes, now, Some(path), Some(mode))
     }
     fn transmit_on(
@@ -2325,7 +2163,8 @@ impl Node {
         path: Option<PathId>,
     ) -> Result<()> {
         let mode = path.and_then(|path| {
-            self.paths
+            self.path_runtime
+                .paths
                 .route(path, now / 1000)
                 .ok()
                 .map(|route| route.mode)
@@ -2480,7 +2319,7 @@ impl Node {
             }
             self.stats.udp_sent_frames += 1;
         }
-        if let Some(metrics) = path.and_then(|path| self.path_metrics.get_mut(&path)) {
+        if let Some(metrics) = path.and_then(|path| self.path_runtime.path_metrics.get_mut(&path)) {
             if is_tcp {
                 metrics.record_tcp_enqueue(bytes.len() + 2);
             } else {
@@ -2535,12 +2374,14 @@ impl Node {
         target: Option<Endpoint>,
         announce_bench: bool,
     ) -> Result<Datagram> {
-        self.paths.observe_time(wall, now / 1000);
+        self.path_runtime.paths.observe_time(wall, now / 1000);
         self.trust.member(&self.id())?;
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
         }
-        let family = self.policy_control_family(payload)?;
+        let family = self
+            .path_runtime
+            .policy_control_family(payload, self.id())?;
         let target = match target {
             Some(target) => target,
             None => match family {
@@ -2578,10 +2419,11 @@ impl Node {
         };
         let id = bytes[9..25].try_into().expect("encoded header");
         let signed = bee_wire::envelope::SignedFrame::decode(&bytes, limit)?;
-        self.paths
+        self.path_runtime
+            .paths
             .observe_sent(payload, signed.issued, signed.expires);
         if matches!(payload, Payload::Commit { .. } | Payload::Refresh { .. }) {
-            self.paths.sent(payload, id, now / 1000)?;
+            self.path_runtime.paths.sent(payload, id, now / 1000)?;
         }
         let packet = Datagram {
             next,
@@ -2661,13 +2503,14 @@ impl Node {
                         ..
                     } = &payload
                     {
-                        let peer = self.paths.labels.get(*label)?.ingress;
+                        let peer = self.path_runtime.paths.labels.get(*label)?.ingress;
                         let key = self
                             .session_engine
                             .hop_keys
                             .get(&(peer, *epoch))
                             .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
-                        self.paths
+                        self.path_runtime
+                            .paths
                             .labels
                             .authenticate(*label, std::sync::Arc::clone(&key.receive))?;
                     }
@@ -2682,18 +2525,9 @@ impl Node {
                     {
                         return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
                     }
-                    let family = if self.path_policy.local.is_empty()
-                        && self.path_policy.governed.is_empty()
-                    {
-                        None
-                    } else {
-                        let raw = bee_wire::envelope::SignedFrame::decode(
-                            &bytes,
-                            bee_wire::envelope::STREAM_MAX,
-                        )?;
-                        let payload = Payload::decode(raw.header.message_type, raw.payload)?;
-                        self.policy_control_family(&payload)?
-                    };
+                    let family = self
+                        .path_runtime
+                        .forward_control_family(&bytes, self.id())?;
                     let target = match family {
                         Some(ipv6) => self.ready_data_endpoint(next, now, Some(ipv6))?,
                         None => self.ready_control_endpoint(next, now)?,
@@ -2902,9 +2736,10 @@ impl Node {
     ) -> Result<PathId> {
         self.check_native()?;
         if mode == Mode::NeighborAuth {
-            self.check_neighbor_policy(peer)?;
+            self.path_runtime.check_neighbor_policy(peer)?;
             if let Some(address) = address {
-                self.check_policy_family(peer, address.is_ipv6())?;
+                self.path_runtime
+                    .check_policy_family(peer, address.is_ipv6())?;
             }
         }
         #[cfg(target_os = "linux")]
@@ -3052,7 +2887,7 @@ impl Node {
         remote: SocketAddr,
         mtu: usize,
     ) -> Result<()> {
-        if self.paths.path_count() != 0 {
+        if self.path_runtime.paths.path_count() != 0 {
             return Err(Error::Invalid("LINK_BUDGET_FROZEN"));
         }
         let local = self
@@ -3335,7 +3170,8 @@ impl Node {
 
     fn check_path_budget(&self, request: &Request, now: u64) -> Result<()> {
         request.validate()?;
-        self.check_path_policy_hops(&request.hops)?;
+        self.path_runtime
+            .check_path_policy_hops(&request.hops, self.id())?;
         let index = request
             .hops
             .iter()
@@ -3405,7 +3241,7 @@ impl Node {
         now: u64,
     ) -> Result<PathId> {
         self.check_native()?;
-        self.paths.observe_time(wall, now / 1000);
+        self.path_runtime.paths.observe_time(wall, now / 1000);
         if hops.first() != Some(&self.id()) {
             return Err(Error::Invalid("WRONG_SOURCE"));
         }
@@ -3415,7 +3251,7 @@ impl Node {
         let epoch = self
             .session_epoch(target)
             .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
-        if self.paths.path_count() >= self.limits.paths {
+        if self.path_runtime.paths.path_count() >= self.limits.paths {
             return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
         }
         #[cfg(test)]
@@ -3440,7 +3276,7 @@ impl Node {
             neighbors: &live,
             epochs: &epochs,
         };
-        self.paths.check_start(&request, &access)?;
+        self.path_runtime.paths.check_start(&request, &access)?;
         if self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
         }
@@ -3466,12 +3302,15 @@ impl Node {
         {
             return Err(std::io::Error::new(ErrorKind::WouldBlock, "STREAM_BACKPRESSURE").into());
         }
-        let effects = self.paths.start(request, now / 1000, &access)?;
+        let effects = self
+            .path_runtime
+            .paths
+            .start(request, now / 1000, &access)?;
         if let Err(error) = self.effects(effects, None, wall, now) {
             self.abort_failed_install(path, wall, now);
             return Err(error);
         }
-        self.source_paths.insert(path);
+        self.path_runtime.source_paths.insert(path);
         Ok(path)
     }
     /// Retain the signed transaction's retirement metadata, but never retry its REQUEST.
@@ -3490,22 +3329,23 @@ impl Node {
         });
         // Transition before best-effort teardown, even if signing or sending RELEASE also fails.
         // Preserve the original installation error; never clear signature windows or floors.
-        if let Ok(effects) = self.paths.release(path, now / 1000) {
+        if let Ok(effects) = self.path_runtime.paths.release(path, now / 1000) {
             let _ = self.effects(effects, None, wall, now);
         }
     }
     pub fn is_active(&self, path: PathId, now: u64) -> bool {
-        self.paths.route(path, now / 1000).is_ok()
+        self.path_runtime.paths.route(path, now / 1000).is_ok()
     }
     /// Resolve an ACTIVE path to a current, actually validated transport without refreshing it.
     pub fn path_transport(&self, path: PathId, ipv6: bool, now: u64) -> Result<ReadyTransport> {
-        self.path_policy_family(path, Some(ipv6))?;
+        self.path_runtime
+            .path_policy_family(path, Some(ipv6), self.id())?;
         self.path_transport_ready(path, ipv6, now)
     }
 
     // Readiness only: candidate activation must inspect a different family before publication.
     fn path_transport_ready(&self, path: PathId, ipv6: bool, now: u64) -> Result<ReadyTransport> {
-        let route = self.paths.route(path, now / 1000)?;
+        let route = self.path_runtime.paths.route(path, now / 1000)?;
         if !self.trust.member(&self.id())?.data || !self.trust.member(&route.peer)?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
@@ -3595,9 +3435,15 @@ impl Node {
     ) -> Result<Vec<u8>> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
-        let route = self.paths.route(path, now / 1000)?;
-        let ipv6 = self.path_policy_family(path, ipv6)?;
+        self.check_member_lease(
+            self.path_runtime.paths.route(path, now / 1000)?.peer,
+            now,
+            true,
+        )?;
+        let route = self.path_runtime.paths.route(path, now / 1000)?;
+        let ipv6 = self
+            .path_runtime
+            .path_policy_family(path, ipv6, self.id())?;
         let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
             44
         } else {
@@ -3651,9 +3497,9 @@ impl Node {
         self.trust.member(&ingress)?;
         self.trust.member(&self.id())?;
         self.check_member_lease(ingress, now, false)?;
-        let hops = self.paths.hops(path);
+        let hops = self.path_runtime.paths.hops(path);
         if let Some(hops) = hops {
-            self.check_path_policy_hops(hops)?;
+            self.path_runtime.check_path_policy_hops(hops, self.id())?;
         }
         if self.management_view.is_some() {
             self.check_management_hops(
@@ -3874,9 +3720,15 @@ impl Node {
     ) -> Result<Vec<Vec<u8>>> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
-        let route = self.paths.route(path, now / 1000)?;
-        let ipv6 = self.path_policy_family(path, ipv6)?;
+        self.check_member_lease(
+            self.path_runtime.paths.route(path, now / 1000)?.peer,
+            now,
+            true,
+        )?;
+        let route = self.path_runtime.paths.route(path, now / 1000)?;
+        let ipv6 = self
+            .path_runtime
+            .path_policy_family(path, ipv6, self.id())?;
         self.check_management_access(route.peer, true, Some(now))?;
         self.check_management_packet(route.peer, true, packet, Some(now))?;
         if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
@@ -3887,7 +3739,8 @@ impl Node {
         }
         if self.management_view.is_some() {
             self.check_management_hops(
-                self.paths
+                self.path_runtime
+                    .paths
                     .hops(path)
                     .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
                 now,
@@ -3913,7 +3766,8 @@ impl Node {
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
         let mut frames =
             session.encrypt_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
-        self.path_metrics
+        self.path_runtime
+            .path_metrics
             .entry(path)
             .or_insert_with(|| metrics::PathMetrics {
                 generation: route.generation,
@@ -3939,9 +3793,9 @@ impl Node {
     }
 
     fn release_active(&mut self, path: PathId, wall: u64, now: u64) -> Result<()> {
-        self.paths.observe_time(wall, now / 1000);
-        let effects = self.paths.release(path, now / 1000)?;
-        self.source_paths.remove(&path);
+        self.path_runtime.paths.observe_time(wall, now / 1000);
+        let effects = self.path_runtime.paths.release(path, now / 1000)?;
+        self.path_runtime.source_paths.remove(&path);
         self.effects(effects, None, wall, now)?;
         Ok(())
     }
@@ -3951,6 +3805,7 @@ impl Node {
             node.check_native_sockets()?;
             while let Some(packet) = node.inbox.pop_front() {
                 let allowed = node
+                    .path_runtime
                     .check_policy_distance(
                         packet.peer,
                         if packet.peer == packet.ingress { 1 } else { 2 },
@@ -3962,7 +3817,7 @@ impl Node {
                             .ok_or(Error::Invalid("NO_SOCKET"))?
                             .local_addr()?
                             .is_ipv6();
-                        node.check_policy_family(packet.peer, ipv6)
+                        node.path_runtime.check_policy_family(packet.peer, ipv6)
                     });
                 if let Err(error) = allowed {
                     node.record_drop(error);
@@ -4032,7 +3887,7 @@ impl Node {
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         self.discovery_forget_transport(peer, None);
-        self.paths.observe_time(wall, now / 1000);
+        self.path_runtime.paths.observe_time(wall, now / 1000);
         let dead: Vec<_> = self
             .tcp
             .iter()
@@ -4047,7 +3902,7 @@ impl Node {
         for endpoint in dead {
             self.retire_tcp(peer, endpoint);
         }
-        self.policy.live_neighbors.remove(&peer);
+        self.path_runtime.policy.live_neighbors.remove(&peer);
         self.session_engine.hop_preferred.remove(&peer);
         self.last_maintenance = None;
         // A lost Neighbor cannot keep a challenge or a queued probe, and its old verified tuple
@@ -4061,12 +3916,14 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         let effects = if self.enrollment.is_some() {
-            self.paths.invalidate_neighbor(peer, now / 1000)
+            self.path_runtime
+                .paths
+                .invalidate_neighbor(peer, now / 1000)
         } else {
-            self.paths.invalidate(peer, now / 1000)
+            self.path_runtime.paths.invalidate(peer, now / 1000)
         };
         #[cfg(not(target_os = "linux"))]
-        let effects = self.paths.invalidate(peer, now / 1000);
+        let effects = self.path_runtime.paths.invalidate(peer, now / 1000);
         for effect in effects {
             if self.effects(vec![effect], None, wall, now).is_err() {
                 self.stats.control_errors += 1;
@@ -4086,7 +3943,7 @@ impl Node {
         self.inbox.retain(|r| r.peer != peer);
         self.challenges.retain(|_, c| c.peer != peer);
         self.responses.retain(|(origin, _), _| *origin != peer);
-        let paths = &self.paths;
+        let paths = &self.path_runtime.paths;
         self.pending.retain(|_, p| {
             let Ok(f) = bee_wire::envelope::SignedFrame::decode(
                 &p.packet.bytes,
@@ -4101,7 +3958,7 @@ impl Node {
                     .and_then(|p| p.path())
                     .is_some_and(|(id, _)| paths.contains_hop(id, peer))
         });
-        for effect in self.paths.invalidate(peer, now / 1000) {
+        for effect in self.path_runtime.paths.invalidate(peer, now / 1000) {
             if self.effects(vec![effect], None, wall, now).is_err() {
                 self.stats.control_errors += 1;
             }
@@ -4144,7 +4001,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.withdraw_topology(peer);
         self.trust.members.remove(&peer);
-        let paths = &self.paths;
+        let paths = &self.path_runtime.paths;
         let local_revoked = peer == self.id();
         let allowed = |packet: &Datagram| {
             if local_revoked || packet.next == peer {
@@ -4178,7 +4035,8 @@ impl Node {
         self.session_engine.handshakes.retain(|_, h| h.peer != peer);
         self.challenges.retain(|_, c| c.peer != peer);
         self.candidates.retain(|(origin, _), _| *origin != peer);
-        self.routes
+        self.path_runtime
+            .routes
             .retain(|destination, next| *destination != peer && *next != peer);
         self.inbox
             .retain(|received| !local_revoked && received.peer != peer);
@@ -4194,7 +4052,7 @@ impl Node {
         self.mark_down(peer, wall, now);
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() {
-            for effect in self.paths.invalidate(peer, now / 1000) {
+            for effect in self.path_runtime.paths.invalidate(peer, now / 1000) {
                 if self.effects(vec![effect], None, wall, now).is_err() {
                     self.stats.control_errors += 1;
                 }
@@ -4244,7 +4102,7 @@ impl Node {
         self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
-        self.paths.observe_time(wall, now / 1000);
+        self.path_runtime.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
         // shortcut: 授权下限同步落盘；若持久化耗时影响收发，再移出收发线程。
         let enrollment = self.enrollment_tick(wall, now);
@@ -4311,8 +4169,8 @@ impl Node {
         }
         self.rotate_cookies(now)?;
         self.admission.prune(now);
-        self.policy.live_neighbors = self.live(now);
-        self.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay)
+        self.path_runtime.policy.live_neighbors = self.live(now);
+        self.path_runtime.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay)
             && self.management_relay_allowed(now);
         let connections: Vec<_> = self.tcp.keys().copied().collect();
         for key in connections {
@@ -4333,7 +4191,7 @@ impl Node {
             } else {
                 TransportKind::Tcp4
             };
-            let metrics = &mut self.path_metrics;
+            let metrics = &mut self.path_runtime.path_metrics;
             let telemetry = &self.telemetry;
             let result =
                 transport.poll_tracked_publication(now, publication, |path, bytes, complete| {
@@ -4798,13 +4656,14 @@ impl Node {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
                 }
                 let (_, label) = bee_wire::hop_fields(bytes)?;
-                let binding = self.paths.labels.get(label)?;
+                let binding = self.path_runtime.paths.labels.get(label)?;
                 let (path, generation, mode) = (binding.path, binding.generation, binding.mode);
                 if binding.ingress != peer {
                     return Err(Error::Invalid("INGRESS_FORBIDDEN"));
                 }
                 self.check_data_access(path, peer, binding.action, now)?;
-                self.path_policy_family(path, Some(address.is_ipv6()))?;
+                self.path_runtime
+                    .path_policy_family(path, Some(address.is_ipv6()), self.id())?;
                 let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
                     bytes
                         .len()
@@ -4826,7 +4685,9 @@ impl Node {
                             } else {
                                 0
                             };
-                        let family = self.path_policy_family(path, None)?;
+                        let family = self
+                            .path_runtime
+                            .path_policy_family(path, None, self.id())?;
                         let endpoint = self.ready_forward_endpoint(next, now, len, family)?;
                         Some(endpoint)
                     }
@@ -4848,22 +4709,25 @@ impl Node {
                     peer,
                     require_hop_auth,
                 };
-                let action = self
-                    .paths
-                    .labels
-                    .receive_ms(ingress, bytes, now, &self.policy)?;
+                let action = self.path_runtime.paths.labels.receive_ms(
+                    ingress,
+                    bytes,
+                    now,
+                    &self.path_runtime.policy,
+                )?;
                 let via_relay = match &action {
                     Action::Forward { .. } => true,
                     Action::Deliver { peer: origin, .. } => *origin != peer,
                 };
-                let metrics =
-                    self.path_metrics
-                        .entry(path)
-                        .or_insert_with(|| metrics::PathMetrics {
-                            generation,
-                            via_relay,
-                            ..metrics::PathMetrics::default()
-                        });
+                let metrics = self
+                    .path_runtime
+                    .path_metrics
+                    .entry(path)
+                    .or_insert_with(|| metrics::PathMetrics {
+                        generation,
+                        via_relay,
+                        ..metrics::PathMetrics::default()
+                    });
                 let tcp = arrival.tcp;
                 let kind = transport.unwrap_or_else(|| arrival.kind());
                 metrics.record_receive(kind, bytes.len());
@@ -5138,11 +5002,13 @@ impl Node {
                         ..
                     }
                 ) {
-                    self.check_neighbor_policy(envelope.origin)?;
-                    self.check_policy_family(envelope.origin, address.is_ipv6())?;
+                    self.path_runtime.check_neighbor_policy(envelope.origin)?;
+                    self.path_runtime
+                        .check_policy_family(envelope.origin, address.is_ipv6())?;
                 }
                 if self
-                    .policy_control_family(&envelope.payload)?
+                    .path_runtime
+                    .policy_control_family(&envelope.payload, self.id())?
                     .is_some_and(|ipv6| ipv6 != address.is_ipv6())
                 {
                     return Err(Error::Invalid("POLICY_FAMILY_DENIED"));
@@ -5215,7 +5081,7 @@ impl Node {
                     }
                 }
                 let dynamic = initial && !self.neighbors.contains_key(&peer);
-                let previous_route = self.routes.get(&peer).copied();
+                let previous_route = self.path_runtime.routes.get(&peer).copied();
                 let mut reserved_tuple = false;
                 // Only a locally configured tuple may be validated by Cookie+Noise: a rebind
                 // candidate lives in `endpoints` with a zero deadline, so reading that table here
@@ -5273,7 +5139,9 @@ impl Node {
                     }
                 }
                 if dynamic {
-                    if self.neighbors.len() >= self.limits.neighbors || self.routes.len() >= 4096 {
+                    if self.neighbors.len() >= self.limits.neighbors
+                        || self.path_runtime.routes.len() >= 4096
+                    {
                         self.replay.forget(&envelope);
                         return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
                     }
@@ -5282,10 +5150,10 @@ impl Node {
                         return Err(error);
                     }
                     if let Some(next) = previous_route {
-                        self.routes.insert(peer, next);
+                        self.path_runtime.routes.insert(peer, next);
                     } else {
                         // A Cookie-authenticated transport reservation is not a ready Neighbor.
-                        self.routes.remove(&peer);
+                        self.path_runtime.routes.remove(&peer);
                     }
                     if !unconfigured_native {
                         self.neighbors.get_mut(&peer).expect("inserted").dynamic = true;
@@ -5375,7 +5243,7 @@ impl Node {
                         if dynamic {
                             self.neighbors.remove(&peer);
                             if previous_route.is_none() {
-                                self.routes.remove(&peer);
+                                self.path_runtime.routes.remove(&peer);
                             }
                         }
                         return Err(error);
@@ -5385,7 +5253,7 @@ impl Node {
                 let mut response_error = None;
                 if initial || solicited {
                     self.refresh_validated_transport(peer, arrival, now)?;
-                    self.policy.live_neighbors.insert(peer);
+                    self.path_runtime.policy.live_neighbors.insert(peer);
                 }
                 if initial || completion {
                     match self.sign_packet(
@@ -5582,7 +5450,7 @@ impl Node {
                     // Direct authenticated Neighbor that this node sends to on that directed path;
                     // the observed fields come from the real source, never from the payload.
                     if !self.neighbors.contains_key(&ingress)
-                        || !self.paths.sends_to(*path, ingress)
+                        || !self.path_runtime.paths.sends_to(*path, ingress)
                     {
                         return Err(Error::Invalid("PROBE_NOT_AUTHORIZED"));
                     }
@@ -5676,7 +5544,7 @@ impl Node {
                 if udp_arrival && let Ok(external) = socket_address(*family, *port, *ip) {
                     self.observe_bootstrap_address(ingress, endpoint, external, now);
                 }
-                self.policy.live_neighbors.insert(ingress);
+                self.path_runtime.policy.live_neighbors.insert(ingress);
                 Ok(Vec::new())
             }
             Payload::Candidate { entries, .. } => {
@@ -5740,18 +5608,29 @@ impl Node {
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
                     self.check_path_budget(request, now)?;
-                    self.hops_policy_family(&request.hops, Some(address.is_ipv6()))?;
+                    self.path_runtime.hops_policy_family(
+                        &request.hops,
+                        Some(address.is_ipv6()),
+                        self.id(),
+                    )?;
                 }
                 if !matches!(p, Payload::Release { .. } | Payload::Abort { .. })
-                    && let Some(hops) = p.path().and_then(|(path, _)| self.paths.hops(path))
+                    && let Some(hops) = p
+                        .path()
+                        .and_then(|(path, _)| self.path_runtime.paths.hops(path))
                 {
-                    self.check_path_policy_hops(hops)?;
-                    self.hops_policy_family(hops, Some(address.is_ipv6()))?;
+                    self.path_runtime.check_path_policy_hops(hops, self.id())?;
+                    self.path_runtime.hops_policy_family(
+                        hops,
+                        Some(address.is_ipv6()),
+                        self.id(),
+                    )?;
                 }
                 // The source-side READY is the one transition that makes a path usable.
                 let established = match p {
                     Payload::Ready { path, .. }
-                        if self.paths.phase(*path) == Some(bee_path::Phase::Pending) =>
+                        if self.path_runtime.paths.phase(*path)
+                            == Some(bee_path::Phase::Pending) =>
                     {
                         Some(*path)
                     }
@@ -5764,17 +5643,24 @@ impl Node {
                     neighbors: &neighbors,
                     epochs: &epochs,
                 };
-                let effects = self.paths.handle(e, ingress, now / 1000, &access)?;
+                let effects = self
+                    .path_runtime
+                    .paths
+                    .handle(e, ingress, now / 1000, &access)?;
                 if established.is_some_and(|path| {
-                    self.paths.route(path, now / 1000).is_ok()
-                        && self.paths.hops(path).is_some_and(|hops| hops.len() == 2)
+                    self.path_runtime.paths.route(path, now / 1000).is_ok()
+                        && self
+                            .path_runtime
+                            .paths
+                            .hops(path)
+                            .is_some_and(|hops| hops.len() == 2)
                 }) {
                     self.telemetry
                         .add(crate::telemetry::Counter::DirectSuccess, 1);
                 }
                 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
                 if let Some(path) = established
-                    && let Ok(route) = self.paths.route(path, now / 1000)
+                    && let Ok(route) = self.path_runtime.paths.route(path, now / 1000)
                     && route.next == ingress
                     && self
                         .trust
@@ -5817,9 +5703,10 @@ impl Node {
     }
     fn authorize_session(&self, mode: Mode, peer: NodeId, address: Option<Endpoint>) -> Result<()> {
         if mode == Mode::NeighborAuth {
-            self.check_neighbor_policy(peer)?;
+            self.path_runtime.check_neighbor_policy(peer)?;
             if let Some(endpoint) = address {
-                self.check_policy_family(peer, endpoint.address.is_ipv6())?;
+                self.path_runtime
+                    .check_policy_family(peer, endpoint.address.is_ipv6())?;
             }
         }
         Ok(())
@@ -5899,6 +5786,7 @@ impl Node {
                     // Asymmetric Gossip may expose an origin before its return route converges.
                     // Never consume Noise state when no authenticated response can leave yet.
                     let next = self
+                        .path_runtime
                         .routes
                         .get(&e.origin)
                         .copied()
@@ -5972,7 +5860,8 @@ impl Node {
                 let next = if *mode == Mode::NeighborAuth {
                     e.origin
                 } else {
-                    self.routes
+                    self.path_runtime
+                        .routes
                         .get(&e.origin)
                         .copied()
                         .or_else(|| {
@@ -6025,8 +5914,8 @@ impl Node {
                     return Err(self.session_failure(failure));
                 }
                 let publish_route = self.neighbors.get(&e.origin).is_some_and(|n| n.dynamic)
-                    && !self.routes.contains_key(&e.origin);
-                if publish_route && self.routes.len() >= 4096 {
+                    && !self.path_runtime.routes.contains_key(&e.origin);
+                if publish_route && self.path_runtime.routes.len() >= 4096 {
                     return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
                 }
                 // A second carrier must not rotate an already-live UDP seat's epoch.
@@ -6067,7 +5956,7 @@ impl Node {
                 #[cfg(not(any(feature = "connectivity-dht", feature = "connectivity-mapping")))]
                 let _ = effects.handshake;
                 if publish_route {
-                    self.routes.insert(e.origin, e.origin);
+                    self.path_runtime.routes.insert(e.origin, e.origin);
                 }
                 if mode == Mode::NeighborAuth {
                     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
@@ -6174,16 +6063,20 @@ impl Node {
             neighbors: &neighbors,
             epochs: &epochs,
         };
-        let effects = self.paths.tick(now / 1000, &access);
+        let effects = self.path_runtime.paths.tick(now / 1000, &access);
         let _ = self.effects(effects, None, wall, now);
         let mut retained_paths = BTreeSet::new();
         for edge in self.tcp.values() {
             let stream = &edge.carrier;
             stream.retain_path_ids(&mut retained_paths);
         }
-        for retired in self.paths.reap_retired(wall, now / 1000, &retained_paths) {
-            self.source_paths.remove(&retired);
-            self.path_metrics.remove(&retired);
+        for retired in self
+            .path_runtime
+            .paths
+            .reap_retired(wall, now / 1000, &retained_paths)
+        {
+            self.path_runtime.source_paths.remove(&retired);
+            self.path_runtime.path_metrics.remove(&retired);
         }
         for (id, h) in self.session_engine.expire_handshakes(now) {
             #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
@@ -6231,7 +6124,7 @@ impl Node {
         self.challenges.retain(|_, c| c.expires > now);
         self.candidates.retain(|_, (_, expires)| *expires > wall);
         self.label_rates
-            .retain(|label, _| self.paths.labels.get(*label).is_ok());
+            .retain(|label, _| self.path_runtime.paths.labels.get(*label).is_ok());
         // Candidate/probe expiry, bounded probe retransmission and endpoint-table GC.
         if self.rebind_tick(now).is_err() {
             self.stats.control_errors += 1;
@@ -6261,26 +6154,29 @@ impl Node {
         for peer in idle {
             self.mark_down(peer, wall, now);
             self.neighbors.remove(&peer);
-            self.routes.retain(|_, next| *next != peer);
+            self.path_runtime.routes.retain(|_, next| *next != peer);
         }
         self.responses.retain(|_, c| c.expires > wall);
         // Keep old keys while labels or source paths still reference their Epoch.
         let mut needed = BTreeSet::new();
         for label in 1..=u16::MAX {
-            if let Ok(b) = self.paths.labels.get(label)
+            if let Ok(b) = self.path_runtime.paths.labels.get(label)
                 && b.lease_until > now / 1000
                 && let Action::Deliver { peer, epoch } = b.action
             {
                 needed.insert((peer, epoch));
             }
         }
-        for path in &self.source_paths {
-            if let Ok(r) = self.paths.route(*path, now / 1000) {
+        for path in &self.path_runtime.source_paths {
+            if let Ok(r) = self.path_runtime.paths.route(*path, now / 1000) {
                 needed.insert((r.peer, r.epoch));
             }
         }
-        self.session_engine
-            .retain_epochs(needed, self.paths.hop_references(), &self.trust);
+        self.session_engine.retain_epochs(
+            needed,
+            self.path_runtime.paths.hop_references(),
+            &self.trust,
+        );
         self.reassembler
             .retain_epochs(&self.session_engine.sessions.keys().copied().collect());
         #[cfg(target_os = "linux")]
@@ -6302,7 +6198,8 @@ impl Node {
     }
     /// Historical counters grant no send authority; TCP queue bytes include framing.
     pub fn path_metrics(&self) -> Vec<(PathId, metrics::PathMetrics)> {
-        self.path_metrics
+        self.path_runtime
+            .path_metrics
             .iter()
             .map(|(path, metrics)| {
                 let mut snapshot = metrics.clone();
@@ -6324,7 +6221,8 @@ impl Node {
             let route = node
                 .path_transport(path, false, now)
                 .or_else(|_| node.path_transport(path, true, now))?;
-            node.path_metrics
+            node.path_runtime
+                .path_metrics
                 .entry(path)
                 .or_insert_with(|| metrics::PathMetrics {
                     generation: route.generation,
@@ -6349,15 +6247,15 @@ impl Node {
             handshakes: self.session_engine.handshakes.len(),
             sessions: self.session_engine.sessions.len(),
             hop_epochs: self.session_engine.hop_keys.len(),
-            paths: self.paths.path_count(),
-            labels: self.paths.labels.occupied(),
-            path_metrics: self.path_metrics.len(),
+            paths: self.path_runtime.paths.path_count(),
+            labels: self.path_runtime.paths.labels.occupied(),
+            path_metrics: self.path_runtime.path_metrics.len(),
             pending: self.pending.len(),
             responses: self.responses.len(),
             inbox: self.inbox.len(),
             source_ips,
             prefixes,
-            routes: self.routes.len(),
+            routes: self.path_runtime.routes.len(),
             candidates: self.candidates.len(),
             challenges: self.challenges.len(),
             rebind_candidates: self.rebindings.candidate_count(),
@@ -6472,12 +6370,15 @@ impl Node {
     fn control_budget(&self, envelope: &Envelope) -> Result<()> {
         let payload = &envelope.payload;
         if let Some((path, _)) = payload.path() {
-            if !self.paths.contains_path(path) && self.paths.path_count() >= self.limits.paths {
+            if !self.path_runtime.paths.contains_path(path)
+                && self.path_runtime.paths.path_count() >= self.limits.paths
+            {
                 return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
             }
             if matches!(payload, Payload::Request(_) | Payload::Offer { .. })
-                && self.paths.labels.occupied() >= self.limits.labels
+                && self.path_runtime.paths.labels.occupied() >= self.limits.labels
                 && !self
+                    .path_runtime
                     .paths
                     .labels
                     .bindings()
@@ -6530,8 +6431,8 @@ impl Node {
             &self.id()[..4],
             self.neighbors.len(),
             self.session_engine.sessions.len(),
-            self.paths.active_count(),
-            self.paths.labels.occupied(),
+            self.path_runtime.paths.active_count(),
+            self.path_runtime.paths.labels.occupied(),
             self.stats.sent_data,
             self.stats.forwarded,
             self.stats.delivered,

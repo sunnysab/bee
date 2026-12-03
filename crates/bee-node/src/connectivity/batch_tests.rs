@@ -222,8 +222,8 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
-    assert!(nodes[0].routes.is_empty());
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert!(nodes[0].path_runtime.routes.is_empty());
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
     assert!(nodes[0].management_plane.is_none() && nodes[0].management_view.is_none());
     assert!(nodes[0].enrollment.is_none());
@@ -252,8 +252,8 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
-    assert!(nodes[0].routes.is_empty());
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert!(nodes[0].path_runtime.routes.is_empty());
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
     eprintln!("BATCH_PHASE phase1_reaped");
 
@@ -337,8 +337,8 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
-    assert!(nodes[0].routes.is_empty());
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert!(nodes[0].path_runtime.routes.is_empty());
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
     assert!(nodes[0].management_plane.is_none() && nodes[0].management_view.is_none());
     assert!(nodes[0].enrollment.is_none());
@@ -460,9 +460,9 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     assert!(
         nodes[0].session_engine.sessions.is_empty()
             && nodes[0].session_engine.hop_keys.is_empty()
-            && nodes[0].routes.is_empty()
+            && nodes[0].path_runtime.routes.is_empty()
     );
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
     let local = nodes[0]
         .discovery_local_addr()

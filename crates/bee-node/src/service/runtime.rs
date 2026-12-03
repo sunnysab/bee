@@ -818,7 +818,7 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
             // The signed adjacency's own transport; lowercase keeps the status view stable.
             "transport": transport_name(link.transport),
         })).collect::<Vec<_>>(),
-        "routes": node.routes.iter().map(|(peer, next)| json!({
+        "routes": node.path_runtime.routes.iter().map(|(peer, next)| json!({
             "peer": hex(peer),
             "next": hex(next),
         })).collect::<Vec<_>>(),
@@ -1484,7 +1484,7 @@ async fn serve_config(
         startup,
     )?;
     node.set_initial_path_policy(path_policy.unwrap_or_default(), governance)?;
-    node.family_preferences = bind_interfaces
+    node.path_runtime.family_preferences = bind_interfaces
         .iter()
         .map(|name| {
             name.as_ref()
@@ -2309,7 +2309,7 @@ mod tests {
         );
         let (members, paths, sessions) = (
             node.trust.members.len(),
-            node.paths.path_count(),
+            node.path_runtime.paths.path_count(),
             node.session_count(),
         );
         let view = diagnostics(node, 5000).unwrap();
@@ -2329,7 +2329,7 @@ mod tests {
         assert_eq!(node.stats.tcp_sent_frames, sent.1);
         assert_eq!(node.stats.stun_requests, sent.2);
         assert_eq!(node.trust.members.len(), members);
-        assert_eq!(node.paths.path_count(), paths);
+        assert_eq!(node.path_runtime.paths.path_count(), paths);
         assert_eq!(node.session_count(), sessions);
         assert_eq!(view["bind"], json!(node.addresses().unwrap()));
         let reported = view["neighbors"].as_array().unwrap();
@@ -3023,7 +3023,7 @@ mod tests {
         let (members, neighbors, paths, sessions) = (
             node.trust.members.len(),
             node.neighbors.len(),
-            node.paths.path_count(),
+            node.path_runtime.paths.path_count(),
             node.session_count(),
         );
         let started = stun_command(
@@ -3087,12 +3087,12 @@ mod tests {
             (
                 node.trust.members.len(),
                 node.neighbors.len(),
-                node.paths.path_count(),
+                node.path_runtime.paths.path_count(),
                 node.session_count()
             ),
             (members, neighbors, paths, sessions)
         );
-        assert!(node.neighbors.is_empty() && node.routes.is_empty());
+        assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
         assert_eq!(
             (
                 node.stats.sent_data,

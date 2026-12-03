@@ -70,7 +70,7 @@ fn propose(nodes: &mut [Node], chain: &[usize], budget: u16, now: u64) -> Option
 
 /// One real encrypted DATA frame with its HopTag, from the frozen Session, Label and Hop keys.
 fn wire(node: &Node, path: PathId, packet: &[u8], budget: usize, now: u64) -> Vec<Vec<u8>> {
-    let route = node.paths.route(path, now / 1000).unwrap();
+    let route = node.path_runtime.paths.route(path, now / 1000).unwrap();
     let mut frames = node.session_engine.sessions[&(route.peer, route.epoch)]
         .encrypt_packet(packet, route.label, 8, budget, true, now / 1000)
         .unwrap();
@@ -89,7 +89,7 @@ fn wire(node: &Node, path: PathId, packet: &[u8], budget: usize, now: u64) -> Ve
 
 /// Sends through the same Endpoint the Path selected, so the choice cannot change mid-send.
 fn emit(nodes: &mut [Node], index: usize, path: PathId, frame: &[u8], now: u64) -> Result<()> {
-    let route = nodes[index].paths.route(path, now / 1000)?;
+    let route = nodes[index].path_runtime.paths.route(path, now / 1000)?;
     let address = nodes[index].endpoint(route.next, now, None)?;
     nodes[index].transmit_bytes(route.next, address, frame, now)
 }

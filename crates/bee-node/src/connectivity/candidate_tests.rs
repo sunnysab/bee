@@ -49,10 +49,10 @@ fn discovered_address_authenticates_a_trusted_identity_and_carries_data() -> Res
     assert!(neighbor.validated.is_empty());
     // The untrusted tuple is not a send target, not a live link and not a path.
     assert!(nodes[0].endpoint(target, 0, None).is_err());
-    assert!(!nodes[0].routes.contains_key(&target));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&target));
     assert!(nodes[0].neighbor_epoch(target).is_none());
     assert!(!nodes[0].is_active(attempt, 0));
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
 
     pump(&mut nodes, 0)?;
     let epoch = nodes[0]
@@ -72,7 +72,7 @@ fn discovered_address_authenticates_a_trusted_identity_and_carries_data() -> Res
     assert!(nodes[0].neighbors[&target].configured.is_empty());
     assert_eq!(nodes[0].endpoint(target, 0, None)?, address);
     // The authenticated install path publishes the control route, not the discovered entry.
-    assert!(nodes[0].routes.contains_key(&target));
+    assert!(nodes[0].path_runtime.routes.contains_key(&target));
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
     let packet = ipv4(b"discovered neighbor carries authenticated data");
@@ -140,7 +140,7 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
         Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"))
     ));
     assert_eq!(nodes[0].neighbors.len(), 1, "no placeholder left behind");
-    assert!(!nodes[0].routes.contains_key(&b));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&b));
     assert!(
         !nodes[0]
             .session_engine
@@ -286,7 +286,7 @@ fn failed_initial_send_rolls_back_only_its_discovered_attempt() -> Result<()> {
             .any(|h| h.peer == second)
     );
     assert!(!nodes[0].neighbors.contains_key(&second));
-    assert!(!nodes[0].routes.contains_key(&second));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&second));
     assert_eq!(nodes[0].tuple_owner(second_address), None);
     Ok(())
 }
@@ -303,7 +303,7 @@ fn refused_and_expired_attempts_keep_no_transport_hop_or_live_attempt() -> Resul
         Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
     ));
     assert!(nodes[0].session_engine.handshakes.contains_key(&live));
-    assert!(!nodes[0].routes.contains_key(&target));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&target));
     assert!(nodes[0].neighbor_epoch(target).is_none());
     assert!(nodes[0].endpoint(target, 0, None).is_err());
 
@@ -311,9 +311,9 @@ fn refused_and_expired_attempts_keep_no_transport_hop_or_live_attempt() -> Resul
     pump(&mut nodes, 11_000)?;
     assert!(!nodes[0].session_engine.handshakes.contains_key(&live));
     assert!(nodes[0].neighbor_epoch(target).is_none());
-    assert!(!nodes[0].routes.contains_key(&target));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&target));
     assert!(nodes[0].endpoint(target, 11_000, None).is_err());
     assert!(!nodes[0].neighbors.contains_key(&target));
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     Ok(())
 }

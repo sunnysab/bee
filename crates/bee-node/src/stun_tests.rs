@@ -75,14 +75,14 @@ fn recv_ready(socket: &UdpSocket, buffer: &mut [u8]) -> (usize, SocketAddr) {
 
 /// Nothing about a STUN exchange may look like membership, a peer, a path or business traffic.
 fn assert_observing_only(node: &Node) {
-    assert!(node.neighbors.is_empty() && node.routes.is_empty());
+    assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
     assert!(node.candidates.is_empty() && node.challenges.is_empty());
     assert_eq!(
         (
             node.session_engine.sessions.len(),
             node.session_engine.hop_keys.len(),
-            node.paths.path_count(),
-            node.paths.labels.occupied()
+            node.path_runtime.paths.path_count(),
+            node.path_runtime.paths.labels.occupied()
         ),
         (0, 0, 0, 0)
     );

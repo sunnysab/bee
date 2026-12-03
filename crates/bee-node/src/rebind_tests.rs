@@ -43,7 +43,7 @@ fn lost_probe_then_recover() {
     let relay = nodes[1].id();
     let sink = nodes[2].id();
     let old_address = nodes[0].addresses().unwrap()[0];
-    let label = nodes[0].paths.route(forward, 0).unwrap().label;
+    let label = nodes[0].path_runtime.paths.route(forward, 0).unwrap().label;
     let epoch_a = nodes[0].session_epoch(sink).unwrap();
     let epoch_b = nodes[2].session_epoch(source).unwrap();
     let noise_started = (nodes[0].stats.noise_started, nodes[2].stats.noise_started);
@@ -181,7 +181,12 @@ fn lost_probe_then_recover() {
     assert_eq!(nodes[0].session_count(), 1);
     assert_eq!(nodes[2].session_count(), 1);
     assert_eq!(
-        nodes[0].paths.route(forward, later / 1000).unwrap().label,
+        nodes[0]
+            .path_runtime
+            .paths
+            .route(forward, later / 1000)
+            .unwrap()
+            .label,
         label
     );
     assert_eq!(
@@ -225,7 +230,7 @@ fn rb01_source_port_migration() {
         old_address,
         "R must start on A's original tuple"
     );
-    let label = nodes[0].paths.route(forward, 0).unwrap().label;
+    let label = nodes[0].path_runtime.paths.route(forward, 0).unwrap().label;
     let epoch_a = nodes[0].session_epoch(sink).unwrap();
     let epoch_b = nodes[2].session_epoch(source).unwrap();
     let hop = nodes[0].neighbor_epoch(relay).unwrap();
@@ -342,7 +347,12 @@ fn rb01_source_port_migration() {
     assert_eq!(nodes[2].session_count(), 1);
     assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop));
     assert_eq!(
-        nodes[0].paths.route(forward, AT / 1000).unwrap().label,
+        nodes[0]
+            .path_runtime
+            .paths
+            .route(forward, AT / 1000)
+            .unwrap()
+            .label,
         label
     );
     assert_eq!(
@@ -413,7 +423,7 @@ fn rb02_invalid_and_replayed_response() {
     let sink = nodes[2].id();
     let old_address = nodes[0].addresses().unwrap()[0];
     assert_eq!(nodes[1].endpoint(source, 0, None).unwrap(), old_address);
-    let label = nodes[0].paths.route(forward, 0).unwrap().label;
+    let label = nodes[0].path_runtime.paths.route(forward, 0).unwrap().label;
     let epoch_a = nodes[0].session_epoch(sink).unwrap();
     let epoch_b = nodes[2].session_epoch(source).unwrap();
     let hop = nodes[0].neighbor_epoch(relay).unwrap();
@@ -555,7 +565,12 @@ fn rb02_invalid_and_replayed_response() {
     assert_eq!(nodes[2].session_epoch(source), Some(epoch_b));
     assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop));
     assert_eq!(
-        nodes[0].paths.route(forward, now / 1000).unwrap().label,
+        nodes[0]
+            .path_runtime
+            .paths
+            .route(forward, now / 1000)
+            .unwrap()
+            .label,
         label
     );
     assert_eq!(nodes[0].session_count(), 1);

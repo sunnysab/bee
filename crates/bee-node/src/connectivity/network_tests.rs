@@ -184,11 +184,11 @@ fn ingress_diagnostics(node: &Node, peer: NodeId) -> Value {
         "neighbor_epoch": node.neighbor_epoch(peer).is_some(),
         "session_epoch": node.session_epoch(peer).is_some(),
         "neighbor": node.neighbors.contains_key(&peer),
-        "route": node.routes.contains_key(&peer),
+        "route": node.path_runtime.routes.contains_key(&peer),
         "hop_keys": node.session_engine.hop_keys.keys().filter(|key| key.0 == peer).count(),
         "sessions": node.session_engine.sessions.keys().filter(|key| key.0 == peer).count(),
         "handshakes": node.session_engine.handshakes.values().filter(|h| h.peer == peer).count(),
-        "paths": node.paths.path_count(),
+        "paths": node.path_runtime.paths.path_count(),
         "dropped": node.stats.dropped,
         "last_drop": node.stats.last_drop,
         "drop_reasons": node.stats.drop_reasons,
@@ -2575,7 +2575,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
                 "NETWORK_NO_RENDEZVOUS_SEED_NOT_ADMITTED",
             )?;
             require(
-                nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty(),
+                nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty(),
                 "NETWORK_NO_RENDEZVOUS_ENABLE_CREATED_PEER",
             )?;
             // One completed cycle inside the existing discovery budget is all this case waits for.
@@ -2596,8 +2596,8 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
             ("neighbors", nodes[0].neighbors.len()),
             ("sessions", nodes[0].session_engine.sessions.len()),
             ("hop_keys", nodes[0].session_engine.hop_keys.len()),
-            ("routes", nodes[0].routes.len()),
-            ("paths", nodes[0].paths.path_count()),
+            ("routes", nodes[0].path_runtime.routes.len()),
+            ("paths", nodes[0].path_runtime.paths.path_count()),
             ("handshakes", nodes[0].session_engine.handshakes.len()),
             (
                 "peer_neighbor_epoch",
@@ -2875,7 +2875,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
             nodes[0].neighbor_epoch(unauthorized_id).is_some(),
             nodes[0].session_epoch(unauthorized_id).is_some(),
             nodes[0].neighbors.contains_key(&unauthorized_id),
-            nodes[0].routes.contains_key(&unauthorized_id),
+            nodes[0].path_runtime.routes.contains_key(&unauthorized_id),
         );
         let hops = nodes[0]
             .session_engine
@@ -2889,7 +2889,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
             .keys()
             .filter(|key| key.0 == unauthorized_id)
             .count();
-        let paths = nodes[0].paths.path_count();
+        let paths = nodes[0].path_runtime.paths.path_count();
         require(
             !neighbor_epoch
                 && !session_epoch

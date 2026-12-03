@@ -171,7 +171,12 @@ fn the_view_uses_absolute_lease_time_at_a_nonzero_uptime() {
     let path = nodes[0].install(vec![a, b], 10, WALL + 10, 10_000).unwrap();
     pump(&mut nodes, 10_000).unwrap();
     assert_eq!(
-        nodes[0].paths.route(path, 10).unwrap().lease_deadline_secs,
+        nodes[0]
+            .path_runtime
+            .paths
+            .route(path, 10)
+            .unwrap()
+            .lease_deadline_secs,
         20
     );
     assert_eq!(

@@ -745,6 +745,7 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
     let label = lab.label;
     assert_eq!(
         lab.nodes[1]
+            .path_runtime
             .paths
             .labels
             .get(label)

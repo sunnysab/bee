@@ -63,7 +63,7 @@ fn empty(node: &Node) {
         (0, 0, 0, 0, 0, 0, 0, 0, 0)
     );
     assert_eq!(r.retained_packet_bytes, 0);
-    assert!(node.routes.is_empty());
+    assert!(node.path_runtime.routes.is_empty());
     assert!(node.require_hop_auth && node.trusted_sockets.is_empty());
 }
 fn no_reply(socket: &UdpSocket) {
@@ -394,7 +394,7 @@ fn concurrent_cookie_echo_retransmissions_have_one_half_open_owner() {
         (1, 1, 1, 1)
     );
     assert_eq!(node.stats.noise_started, 1);
-    assert!(node.routes.is_empty());
+    assert!(node.path_runtime.routes.is_empty());
     assert_eq!(
         node.resources().retained_packet_bytes,
         node.pending
@@ -412,8 +412,8 @@ fn concurrent_cookie_echo_retransmissions_have_one_half_open_owner() {
         (
             node.session_engine.sessions.len(),
             node.session_engine.hop_keys.len(),
-            node.paths.path_count(),
-            node.paths.labels.occupied()
+            node.path_runtime.paths.path_count(),
+            node.path_runtime.paths.labels.occupied()
         ),
         (0, 0, 0, 0)
     );
@@ -491,8 +491,8 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
         );
         assert_eq!(node.stats.noise_started, 0, "{resource}");
         assert!(!node.neighbors.contains_key(&client.id()));
-        assert!(!node.routes.contains_key(&client.id()));
-        assert_eq!(node.paths.active_count(), 0);
+        assert!(!node.path_runtime.routes.contains_key(&client.id()));
+        assert_eq!(node.path_runtime.paths.active_count(), 0);
         no_reply(&socket);
     }
 }
@@ -517,6 +517,7 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
     )
     .unwrap();
     let label = node
+        .path_runtime
         .paths
         .labels
         .allocate(Binding::pending(
@@ -550,9 +551,12 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
         node.datagram(address, &mut raw, WALL, 0, true),
         Err(Error::Invalid("LABEL_RESOURCE_LIMITED"))
     ));
-    assert_eq!(node.paths.labels.get(label).unwrap().path, [8; 16]);
-    assert_eq!(node.paths.path_count(), 0);
-    assert_eq!(node.paths.labels.occupied(), 1);
+    assert_eq!(
+        node.path_runtime.paths.labels.get(label).unwrap().path,
+        [8; 16]
+    );
+    assert_eq!(node.path_runtime.paths.path_count(), 0);
+    assert_eq!(node.path_runtime.paths.labels.occupied(), 1);
     no_reply(&socket);
 }
 
@@ -670,15 +674,15 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
     );
     assert_eq!(node.stats.noise_started, 32);
     assert!(
-        node.routes.is_empty(),
+        node.path_runtime.routes.is_empty(),
         "incomplete Noise must not publish control routes"
     );
     assert_eq!(
         (
             node.session_engine.hop_keys.len(),
             node.session_engine.sessions.len(),
-            node.paths.path_count(),
-            node.paths.labels.occupied()
+            node.path_runtime.paths.path_count(),
+            node.path_runtime.paths.labels.occupied()
         ),
         (0, 0, 0, 0)
     );
@@ -688,10 +692,10 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
     assert!(
         node.session_engine.handshakes.is_empty()
             && node.neighbors.is_empty()
-            && node.routes.is_empty()
+            && node.path_runtime.routes.is_empty()
             && node.pending.is_empty()
     );
-    assert_eq!(node.paths.active_count(), 0);
+    assert_eq!(node.path_runtime.paths.active_count(), 0);
 }
 
 #[test]
@@ -734,8 +738,8 @@ fn unsolicited_wrong_source_and_repeated_retry_cannot_reactivate_a_link() {
     assert_eq!(
         (
             client.session_engine.sessions.len(),
-            client.paths.path_count(),
-            client.paths.labels.occupied()
+            client.path_runtime.paths.path_count(),
+            client.path_runtime.paths.labels.occupied()
         ),
         (0, 0, 0)
     );
@@ -786,7 +790,7 @@ fn previous_bucket_cookie_is_accepted_but_incomplete_neighbor_expires() {
         (
             node.session_engine.sessions.len(),
             node.session_engine.hop_keys.len(),
-            node.paths.path_count()
+            node.path_runtime.paths.path_count()
         ),
         (0, 0, 0)
     );
@@ -794,7 +798,7 @@ fn previous_bucket_cookie_is_accepted_but_incomplete_neighbor_expires() {
     assert!(
         node.session_engine.handshakes.is_empty()
             && node.neighbors.is_empty()
-            && node.routes.is_empty()
+            && node.path_runtime.routes.is_empty()
     );
 }
 
@@ -866,7 +870,10 @@ fn path_and_inbox_caps_do_not_expand_or_replace_active_labels() {
         Err(Error::Invalid("PATH_RESOURCE_LIMITED"))
     ));
     assert_eq!(
-        (server.paths.path_count(), server.paths.labels.occupied()),
+        (
+            server.path_runtime.paths.path_count(),
+            server.path_runtime.paths.labels.occupied()
+        ),
         (1, 1)
     );
     for _ in 0..2 {
@@ -939,8 +946,8 @@ fn cookie_admission_and_timeout_do_not_replace_preset_control_routes() {
     let mut frame = echo(&node, &client, socket.local_addr().unwrap(), [1; 16]);
     node.datagram(socket.local_addr().unwrap(), &mut frame, WALL, 0, true)
         .unwrap();
-    assert_eq!(node.routes[&client.id()], relay.id());
+    assert_eq!(node.path_runtime.routes[&client.id()], relay.id());
     node.poll(WALL + 10, 10_000).unwrap();
     assert!(!node.neighbors.contains_key(&client.id()));
-    assert_eq!(node.routes[&client.id()], relay.id());
+    assert_eq!(node.path_runtime.routes[&client.id()], relay.id());
 }

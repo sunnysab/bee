@@ -136,7 +136,7 @@ fn mapping_is_a_deduplicated_fourth_hint_not_a_local_target_or_path() {
             .resources(),
         (0, 0)
     );
-    assert!(node.neighbors.is_empty() && node.routes.is_empty());
+    assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
     assert_eq!(
         (
             node.resources().paths,
@@ -508,7 +508,7 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
     assert!(
         lab.nodes[0].is_active(path, 3900),
         "route at 3900ms: {:?}",
-        lab.nodes[0].paths.route(path, 3900 / 1000),
+        lab.nodes[0].path_runtime.paths.route(path, 3900 / 1000),
     );
     assert_eq!(
         lab.nodes[0].path_transport(path, true, 3900).unwrap().kind,

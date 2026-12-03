@@ -187,18 +187,20 @@ fn check_member(node: &Node, peer: NodeId, now: u64) -> Result<()> {
 fn protected(node: &Node, peer: NodeId, now: u64) -> bool {
     node.links(now).contains_key(&peer)
         || node
+            .path_runtime
             .source_paths
             .iter()
             .copied()
             .chain(
-                node.paths
+                node.path_runtime
+                    .paths
                     .labels
                     .bindings()
                     .map(|(_, binding)| binding.path),
             )
             .any(|path| {
-                node.paths.phase(path) == Some(bee_path::Phase::Active)
-                    && node.paths.contains_hop(path, peer)
+                node.path_runtime.paths.phase(path) == Some(bee_path::Phase::Active)
+                    && node.path_runtime.paths.contains_hop(path, peer)
             })
 }
 fn occupied(node: &Node, peer: NodeId) -> bool {
@@ -1755,14 +1757,20 @@ mod tests {
         for _ in 0..30 {
             pump(&mut nodes, 0).unwrap();
         }
-        assert_eq!(nodes[0].paths.phase(ready), Some(bee_path::Phase::Active));
+        assert_eq!(
+            nodes[0].path_runtime.paths.phase(ready),
+            Some(bee_path::Phase::Active)
+        );
         let neighbor = nodes[0].neighbors.get_mut(&peer).unwrap();
         neighbor.validated.clear();
         neighbor.endpoints.values_mut().for_each(|until| *until = 0);
         assert!(nodes[0].links(0).is_empty());
         // A still-READY path is an independent veto until local path maintenance retires it.
         assert!(!replaceable(&nodes[0], peer, 0));
-        assert_eq!(nodes[0].paths.phase(ready), Some(bee_path::Phase::Active));
+        assert_eq!(
+            nodes[0].path_runtime.paths.phase(ready),
+            Some(bee_path::Phase::Active)
+        );
     }
     #[test]
     fn async_close_retires_shared_capability_and_waits_for_owned_jobs() {

@@ -500,7 +500,8 @@ impl Node {
 
     pub(super) fn punch_relay(&self, peer: NodeId, now: u64) -> Option<NodeId> {
         let e = self.enrollment.as_ref()?;
-        self.routes
+        self.path_runtime
+            .routes
             .get(&peer)
             .copied()
             .filter(|next| *next != peer && self.live(now).contains(next))

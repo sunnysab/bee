@@ -152,7 +152,7 @@ fn env(node: &mut Node) -> Env<'_> {
     Env {
         identity: &node.identity,
         sender: &mut node.signer,
-        labels: &mut node.paths.labels,
+        labels: &mut node.path_runtime.paths.labels,
     }
 }
 
@@ -203,7 +203,7 @@ fn guest_control(
     let mut env = Env {
         identity: &node.identity,
         sender: &mut node.signer,
-        labels: &mut node.paths.labels,
+        labels: &mut node.path_runtime.paths.labels,
     };
     link.handle_control_if(
         &mut env,

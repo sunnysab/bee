@@ -113,7 +113,7 @@ fn relay_bytes_are_per_hop_not_duplicate_business_delivery() {
 fn tcp_enqueue_and_actual_write_are_not_conflated() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     for node in &mut nodes {
-        node.paths.enable_churn_policy(64).unwrap();
+        node.path_runtime.paths.enable_churn_policy(64).unwrap();
     }
     session(&mut nodes, 0, 1, 0).unwrap();
     let peers = [nodes[0].id(), nodes[1].id()];
@@ -182,7 +182,7 @@ fn tcp_enqueue_and_actual_write_are_not_conflated() {
     // TCP flush/deadline handling precedes the 1440-second Installer GC.
     pump(&mut nodes, 1_500_000).unwrap();
     assert_eq!(nodes[0].resources().tcp_connections, 0);
-    assert!(!nodes[0].paths.contains_path(id));
+    assert!(!nodes[0].path_runtime.paths.contains_path(id));
     assert!(nodes[0].path_metrics().iter().all(|(path, _)| *path != id));
 }
 

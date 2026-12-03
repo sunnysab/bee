@@ -435,7 +435,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         } else {
             format!("R{index}")
         };
-        for (label, binding) in node.paths.labels.bindings() {
+        for (label, binding) in node.path_runtime.paths.labels.bindings() {
             let (action, egress, epoch) = match binding.action {
                 bee_core::label::Action::Forward { label, .. } => ("forward", Some(label), None),
                 bee_core::label::Action::Deliver { epoch, .. } => {
@@ -1005,7 +1005,7 @@ mod hop_runtime_tests {
         nodes[0].trusted_sockets.clear();
         let peers = vec![nodes[0].id(), nodes[1].id()];
         assert!(nodes[0].install(peers, 60, WALL, 0).is_err());
-        assert_eq!(nodes[0].paths.active_count(), 0);
+        assert_eq!(nodes[0].path_runtime.paths.active_count(), 0);
     }
 
     #[test]
@@ -1153,8 +1153,14 @@ mod retiring_epoch_tests {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
         session(&mut nodes, 0, 1, 0).unwrap();
         let route = path(&mut nodes, &[0, 1], 0).unwrap();
-        let label = nodes[0].paths.route(route, 0).unwrap().label;
-        let deadline = nodes[1].paths.labels.get(label).unwrap().lease_until;
+        let label = nodes[0].path_runtime.paths.route(route, 0).unwrap().label;
+        let deadline = nodes[1]
+            .path_runtime
+            .paths
+            .labels
+            .get(label)
+            .unwrap()
+            .lease_until;
         let peer = nodes[1].id();
         nodes[0].begin_neighbor(peer, WALL + 1, 1000).unwrap();
         pump(&mut nodes, 1000).unwrap();
@@ -1173,7 +1179,13 @@ mod retiring_epoch_tests {
             .unwrap();
         pump(&mut nodes, 1000).unwrap();
         assert_eq!(
-            nodes[1].paths.labels.get(label).unwrap().lease_until,
+            nodes[1]
+                .path_runtime
+                .paths
+                .labels
+                .get(label)
+                .unwrap()
+                .lease_until,
             deadline
         );
         assert!(

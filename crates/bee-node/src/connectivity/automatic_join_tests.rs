@@ -76,11 +76,11 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         assert!(node.authorized_config()?.member(&b_id, WALL).is_some());
         assert!(
             node.neighbors.is_empty()
-                && node.routes.is_empty()
+                && node.path_runtime.routes.is_empty()
                 && node.session_engine.sessions.is_empty()
         );
         assert!(node.session_engine.hop_keys.is_empty());
-        assert_eq!(node.paths.path_count(), 0);
+        assert_eq!(node.path_runtime.paths.path_count(), 0);
     }
     assert!(nodes[0].trust.member(&b_id).is_err());
     assert!(nodes[1].trust.member(&a_id).is_err());
@@ -157,7 +157,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
 
     // No test code gives A the tuple just observed: its only input is a protected identity file
     // and literal private DHT routers. Enabling is not JOIN, READY or a Session.
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     let seeds = DiscoverySeeds::load(&seeds_path, network, a_id)?;
     let lookup = config(&a_files, bootstrap);
     assert!(!lookup.announce);
@@ -166,11 +166,11 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     let a_enable_started = Instant::now();
     nodes[0].enable_discovery_with_seeds(seeds, lookup, runtime.handle(), WALL, now)?;
     assert_eq!(nodes[0].member_count(), Some(2));
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert!(nodes[0].neighbor_epoch(b_id).is_none());
     let mut first_hint_sample = None;
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -205,7 +205,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert!(!nodes[0].neighbors[&b_id].validated.is_empty());
     assert!(nodes[0].port_mapping_observation().is_none());
     assert!(nodes[0].session_epoch(b_id).is_none());
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     let counters = nodes[0].statistics_snapshot(WALL, now);
     assert_eq!(
         counters.counters[crate::telemetry::Counter::DiscoveryCandidatesAuthenticated as usize],

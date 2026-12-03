@@ -121,7 +121,7 @@ fn rb03_old_source_replay() {
     let old_address = nodes[0].addresses().unwrap()[0];
     let epoch = nodes[0].session_epoch(sink).unwrap();
     let hop = nodes[0].neighbor_epoch(relay).unwrap();
-    let label = nodes[0].paths.route(forward, 0).unwrap().label;
+    let label = nodes[0].path_runtime.paths.route(forward, 0).unwrap().label;
     let noise = (nodes[0].stats.noise_started, nodes[2].stats.noise_started);
 
     let outcome = (|| -> Result<()> {
@@ -281,7 +281,7 @@ fn rb03_old_source_replay() {
             "HOP_EPOCH_CHANGED",
         )?;
         ensure(
-            nodes[0].paths.route(forward, AT / 1000)?.label == label,
+            nodes[0].path_runtime.paths.route(forward, AT / 1000)?.label == label,
             "LABEL_CHANGED",
         )?;
         ensure(
@@ -310,7 +310,7 @@ fn rb05_timeout_preserves_old_path() {
     let old_address = nodes[0].addresses().unwrap()[0];
     let epoch = nodes[0].session_epoch(sink).unwrap();
     let hop = nodes[0].neighbor_epoch(relay).unwrap();
-    let label = nodes[0].paths.route(forward, 0).unwrap().label;
+    let label = nodes[0].path_runtime.paths.route(forward, 0).unwrap().label;
     let noise = (nodes[0].stats.noise_started, nodes[2].stats.noise_started);
 
     let outcome = (|| -> Result<()> {
@@ -427,7 +427,12 @@ fn rb05_timeout_preserves_old_path() {
             "HOP_EPOCH_CHANGED",
         )?;
         ensure(
-            nodes[0].paths.route(forward, AFTER / 1000)?.label == label,
+            nodes[0]
+                .path_runtime
+                .paths
+                .route(forward, AFTER / 1000)?
+                .label
+                == label,
             "LABEL_CHANGED",
         )?;
         ensure(

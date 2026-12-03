@@ -213,7 +213,7 @@ fn session_authorization_denial_never_publishes_staged_neighbor_keys() {
                 // Authorization is rechecked even when Noise has already completed and is cached.
                 drop(prepare(node, &signal));
             }
-            node.path_policy.governed.insert(peer, Effective::Conflict);
+            node.path_runtime.governed.insert(peer, Effective::Conflict);
             assert!(matches!(
                 node.signal(&signal, WALL, 0),
                 Err(Error::Invalid("POLICY_CONFLICT"))

@@ -73,7 +73,7 @@ fn path_policy_failed_reload_preserves_generation_neighbor_and_ready_path() {
     assert!(node.policy_status().2.contains(&peer));
     assert_eq!(node.neighbor_epoch(peer), epoch);
     assert_eq!(node.mesh_paths(peer, 5_001), old);
-    assert!(node.effective_path_rule(peer).is_none());
+    assert!(node.path_runtime.effective_path_rule(peer).is_none());
     assert!(matches!(
         node.set_path_policy(
             policy(peer, RoutePolicy::DirectOnly, PathFamily::Any),
@@ -212,7 +212,12 @@ fn path_policy_relay_reload_retires_both_direct_labels_only_after_relay_ready() 
         Err(Error::Invalid("POLICY_WOULD_ISOLATE"))
     ));
     assert!(lab.nodes[0].neighbor_epoch(peer).is_some());
-    assert!(lab.nodes[0].effective_path_rule(peer).is_none());
+    assert!(
+        lab.nodes[0]
+            .path_runtime
+            .effective_path_rule(peer)
+            .is_none()
+    );
     lab.pump(5_025, 5_500);
     let relay_path = lab.nodes[0]
         .enrollment
@@ -226,20 +231,22 @@ fn path_policy_relay_reload_retires_both_direct_labels_only_after_relay_ready() 
         .id;
     assert!(lab.nodes[0].is_active(relay_path, 5_500));
     let direct: Vec<_> = lab.nodes[0]
+        .path_runtime
         .paths
         .path_ids()
         .filter(|path| {
             lab.nodes[0]
+                .path_runtime
                 .paths
                 .hops(*path)
                 .is_some_and(|hops| hops.len() == 2 && hops.contains(&peer))
-                && lab.nodes[0].paths.phase(*path) == Some(Phase::Active)
+                && lab.nodes[0].path_runtime.paths.phase(*path) == Some(Phase::Active)
         })
         .collect();
     assert!(
         direct
             .iter()
-            .any(|path| lab.nodes[0].paths.hops(*path).unwrap()[0] == peer)
+            .any(|path| lab.nodes[0].path_runtime.paths.hops(*path).unwrap()[0] == peer)
     );
     lab.nodes[0]
         .set_path_policy(
@@ -253,7 +260,10 @@ fn path_policy_relay_reload_retires_both_direct_labels_only_after_relay_ready() 
     assert!(lab.nodes[0].neighbor_epoch(relay).is_some());
     assert!(lab.nodes[0].is_active(relay_path, 5_501));
     for path in direct {
-        assert_eq!(lab.nodes[0].paths.phase(path), Some(Phase::Dead));
+        assert_eq!(
+            lab.nodes[0].path_runtime.paths.phase(path),
+            Some(Phase::Dead)
+        );
         assert!(
             lab.nodes[0]
                 .send_packet(path, &packet(), 8, None, 5_502)
@@ -411,7 +421,10 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     let (_, replacing) = target.mtu_replacement.as_ref().unwrap();
     let replacement = replacing.id;
     assert_ne!(replacement, old);
-    assert_eq!(node.paths.phase(replacement), Some(Phase::Pending));
+    assert_eq!(
+        node.path_runtime.paths.phase(replacement),
+        Some(Phase::Pending)
+    );
     assert_eq!(
         node.send_mesh(peer, flow(), &packet, 8, 6201).unwrap().path,
         old
@@ -420,8 +433,8 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
 
     let node = &mut lab.nodes[0];
     assert_eq!(node.mesh_paths(peer, 6400), [replacement]);
-    assert_eq!(node.paths.phase(old), Some(Phase::Draining));
-    let route = node.paths.route(replacement, 6).unwrap();
+    assert_eq!(node.path_runtime.paths.phase(old), Some(Phase::Draining));
+    let route = node.path_runtime.paths.route(replacement, 6).unwrap();
     assert_eq!(usize::from(route.frame_budget), bee_wire::DATA_FRAME_MIN);
     assert_eq!(route.epoch, epoch);
     assert_eq!(
@@ -579,7 +592,10 @@ fn native_disconnect_releases_two_managed_paths_without_losing_outer_context() {
         .install(vec![node.id(), peer], LEASE, WALL + 5, 5000)
         .unwrap();
     assert_ne!(first, second);
-    assert!(node.source_paths.contains(&first) && node.source_paths.contains(&second));
+    assert!(
+        node.path_runtime.source_paths.contains(&first)
+            && node.path_runtime.source_paths.contains(&second)
+    );
     let target = node
         .enrollment
         .as_mut()
@@ -662,7 +678,7 @@ fn native_send_mesh_failure_unwinds_after_selection_without_resurrecting_targets
     lab.pump(0, 5000);
     let node = &mut lab.nodes[0];
     let selected = node.send_mesh(peer, flow(), &packet(), 8, 5000).unwrap();
-    let route = node.paths.route(selected.path, 5).unwrap();
+    let route = node.path_runtime.paths.route(selected.path, 5).unwrap();
     let epoch = route.epoch;
     let label = route.label;
     assert!(node.mesh_controller_resources().unwrap().ready_paths > 0);
@@ -980,7 +996,7 @@ fn install_admission_failures_do_not_allocate_sign_or_send() {
         let before = node.resources();
         assert_eq!(before.paths, 1, "{stage:?}");
         assert!(before.paths < node.limits.paths, "{stage:?}");
-        let source_paths = node.source_paths.clone();
+        let source_paths = node.path_runtime.source_paths.clone();
         let pending: BTreeSet<_> = node.pending.keys().copied().collect();
         let remaining = node.signer.remaining();
         let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
@@ -1008,7 +1024,7 @@ fn install_admission_failures_do_not_allocate_sign_or_send() {
             "{stage:?}: leaked an Installer entry"
         );
         assert_eq!(after.labels, before.labels, "{stage:?}");
-        assert_eq!(node.source_paths, source_paths, "{stage:?}");
+        assert_eq!(node.path_runtime.source_paths, source_paths, "{stage:?}");
         assert_eq!(
             node.pending.keys().copied().collect::<BTreeSet<_>>(),
             pending,
@@ -1099,7 +1115,7 @@ impl InstallBaseline {
                 .session_epoch(peer)
                 .unwrap_or_else(|| panic!("{stage}: real end-to-end Noise session")),
             managed,
-            sources: node.source_paths.clone(),
+            sources: node.path_runtime.source_paths.clone(),
         }
     }
 
@@ -1108,12 +1124,12 @@ impl InstallBaseline {
         lab.pump(5025, 9000);
         let node = &lab.nodes[0];
         assert_eq!(
-            node.paths.active_count(),
+            node.path_runtime.paths.active_count(),
             self.managed.len() + reverse_paths,
             "{stage}: active paths after retries"
         );
         assert_eq!(node.mesh_paths(self.peer, 9000), self.managed, "{stage}");
-        assert_eq!(node.source_paths, self.sources, "{stage}");
+        assert_eq!(node.path_runtime.source_paths, self.sources, "{stage}");
         assert_eq!(node.session_epoch(self.peer), Some(self.epoch), "{stage}");
     }
 
@@ -1140,7 +1156,7 @@ fn an_output_rejected_install_cannot_retransmit_into_an_unregistered_active_path
     let paths = node.resources().paths;
     assert_eq!(paths, 1);
     assert!(paths < node.limits.paths);
-    let source_paths = node.source_paths.clone();
+    let source_paths = node.path_runtime.source_paths.clone();
     let pending = pending_controls(node);
     exhaust_install_output(node);
     // This known byte-budget refusal is not a path-count limit or generic I/O rollback.
@@ -1165,7 +1181,7 @@ fn an_output_rejected_install_cannot_retransmit_into_an_unregistered_active_path
         .iter()
         .filter(|path| {
             node.is_active(**path, 7000)
-                && !node.source_paths.contains(*path)
+                && !node.path_runtime.source_paths.contains(*path)
                 && !managed.contains(*path)
         })
         .count();
@@ -1174,7 +1190,7 @@ fn an_output_rejected_install_cannot_retransmit_into_an_unregistered_active_path
         "a rejected install became an unregistered Active path"
     );
     assert_eq!(node.resources().paths, paths);
-    assert!(node.source_paths == source_paths);
+    assert!(node.path_runtime.source_paths == source_paths);
     assert_eq!(node.session_epoch(peer), Some(epoch));
     // This fresh fixture does not identify the cause of either historical NAT failure.
 }
@@ -1218,7 +1234,7 @@ fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
             .all(|payload| !matches!(payload, Payload::Request(_))),
         "{stage}: failed install still has a retryable REQUEST"
     );
-    assert_eq!(node.source_paths, baseline.sources);
+    assert_eq!(node.path_runtime.source_paths, baseline.sources);
     assert!(pending.keys().all(|id| node.pending.contains_key(id)));
     // Replace only the failed fixture socket at the same loopback tuple, then run real retries.
     drop(node.sockets.remove(0));
@@ -1244,9 +1260,14 @@ fn random_boundary_failures_cancel_only_the_new_install() {
         let hop_epoch = node
             .neighbor_epoch(peer)
             .unwrap_or_else(|| panic!("{stage:?}: real NeighborAuth session"));
-        let route = node.paths.route(baseline.managed[0], 5).unwrap();
-        let paths = node.paths.path_count();
+        let route = node
+            .path_runtime
+            .paths
+            .route(baseline.managed[0], 5)
+            .unwrap();
+        let paths = node.path_runtime.paths.path_count();
         let labels: Vec<_> = node
+            .path_runtime
             .paths
             .labels
             .bindings()
@@ -1273,12 +1294,16 @@ fn random_boundary_failures_cancel_only_the_new_install() {
                 match stage {
                     Stage::PathRandom => {
                         assert!(path.is_none());
-                        assert_eq!(node.paths.path_count(), paths);
+                        assert_eq!(node.path_runtime.paths.path_count(), paths);
                     }
                     Stage::RequestRandom => {
                         let path = path.expect("Installer already allocated the real path");
-                        assert_eq!(node.paths.phase(path), Some(Phase::Pending), "{stage:?}");
-                        assert_eq!(node.paths.path_count(), paths + 1);
+                        assert_eq!(
+                            node.path_runtime.paths.phase(path),
+                            Some(Phase::Pending),
+                            "{stage:?}"
+                        );
+                        assert_eq!(node.path_runtime.paths.path_count(), paths + 1);
                     }
                     Stage::RequestSigned => unreachable!(),
                 }
@@ -1296,22 +1321,33 @@ fn random_boundary_failures_cancel_only_the_new_install() {
             .unwrap_or_else(|| panic!("{stage:?}: requested checkpoint not reached"));
         assert_eq!(failed.is_some(), stage == Stage::RequestRandom, "{stage:?}");
         if let Some(path) = failed {
-            assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage:?}");
+            assert_eq!(
+                node.path_runtime.paths.phase(path),
+                Some(Phase::Draining),
+                "{stage:?}"
+            );
             assert!(!node.is_active(path, 5000), "{stage:?}");
         }
         assert_eq!(
-            node.paths.path_count(),
+            node.path_runtime.paths.path_count(),
             paths + usize::from(failed.is_some()),
             "{stage:?}"
         );
-        assert_eq!(node.source_paths, baseline.sources, "{stage:?}");
         assert_eq!(
-            node.paths.route(baseline.managed[0], 5).unwrap(),
+            node.path_runtime.source_paths, baseline.sources,
+            "{stage:?}"
+        );
+        assert_eq!(
+            node.path_runtime
+                .paths
+                .route(baseline.managed[0], 5)
+                .unwrap(),
             route,
             "{stage:?}"
         );
         assert_eq!(
-            node.paths
+            node.path_runtime
+                .paths
                 .labels
                 .bindings()
                 .map(|(label, b)| (label, b.path, b.generation, b.state, b.lease_until))
@@ -1361,7 +1397,11 @@ fn random_boundary_failures_cancel_only_the_new_install() {
         let node = &lab.nodes[0];
         if let Some(path) = failed {
             assert!(!node.is_active(path, 9000), "{stage:?}");
-            assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage:?}");
+            assert_eq!(
+                node.path_runtime.paths.phase(path),
+                Some(Phase::Draining),
+                "{stage:?}"
+            );
         }
         assert!(node.signer.remaining() <= after);
         assert_eq!(node.session_epoch(peer), Some(baseline.epoch), "{stage:?}");
@@ -1373,9 +1413,12 @@ fn random_boundary_failures_cancel_only_the_new_install() {
         if let Some(path) = failed {
             // Remote signed REQUEST replay floors are tested in the Installer.
             // A local unsigned proposal has no issuance time to compare to a floor.
-            let reaped = node.paths.reap_retired(WALL + 1445, 1445, &BTreeSet::new());
+            let reaped = node
+                .path_runtime
+                .paths
+                .reap_retired(WALL + 1445, 1445, &BTreeSet::new());
             assert!(reaped.contains(&path), "{stage:?}");
-            assert_eq!(node.paths.phase(path), None, "{stage:?}");
+            assert_eq!(node.path_runtime.paths.phase(path), None, "{stage:?}");
         }
     }
 }
@@ -1410,11 +1453,19 @@ fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_othe
             })
             .unwrap_or_else(|| panic!("{stage}: real signed response, held before source receipt"));
         let node = &mut lab.nodes[0];
-        assert_eq!(node.paths.phase(path), Some(Phase::Pending), "{stage}");
+        assert_eq!(
+            node.path_runtime.paths.phase(path),
+            Some(Phase::Pending),
+            "{stage}"
+        );
         // Exercise the same cancellation primitive on a real in-flight transaction.
         // This is a late-frame component test, not a second OS-error experiment.
         node.abort_failed_install(path, WALL + 5, 5000);
-        assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage}");
+        assert_eq!(
+            node.path_runtime.paths.phase(path),
+            Some(Phase::Draining),
+            "{stage}"
+        );
         let envelope = Envelope::decode(&bytes, &node.trust, WALL + 5).unwrap();
         let address = node.neighbors[&peer]
             .configured
@@ -1433,10 +1484,14 @@ fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_othe
             assert!(node.is_active(*old, 5000), "{stage}");
         }
         assert!(!node.is_active(path, 5000), "{stage}");
-        let paths = node.paths.path_count();
+        let paths = node.path_runtime.paths.path_count();
         node.abort_failed_install(path, WALL + 5, 5000);
-        assert_eq!(node.paths.path_count(), paths, "{stage}");
-        assert_eq!(node.paths.phase(path), Some(Phase::Draining), "{stage}");
+        assert_eq!(node.path_runtime.paths.path_count(), paths, "{stage}");
+        assert_eq!(
+            node.path_runtime.paths.phase(path),
+            Some(Phase::Draining),
+            "{stage}"
+        );
     }
 }
 
@@ -1632,7 +1687,7 @@ fn missing_return_route_never_consumes_the_received_initial_noise_state() {
     let envelope =
         bee_core::control::Envelope::decode(&raw, &lab.nodes[2].trust, WALL + 1).unwrap();
     let address = lab.nodes[0].addresses().unwrap()[0];
-    lab.nodes[2].routes.remove(&a);
+    lab.nodes[2].path_runtime.routes.remove(&a);
     lab.nodes[2].neighbors.remove(&a);
     let started = lab.nodes[2].stats.noise_started;
     assert!(matches!(

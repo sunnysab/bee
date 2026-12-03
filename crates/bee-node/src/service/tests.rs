@@ -2507,13 +2507,13 @@ fn data_member_outside_the_grant_cannot_be_guest_endpoint() {
     assert!(node.trust.member(&node.id()).unwrap().data);
     assert!(node.guest_capability(grant, 0, WALL + 3, 3500).is_ok());
     let sessions = node.session_count();
-    let labels = node.paths.labels.occupied();
+    let labels = node.path_runtime.paths.labels.occupied();
     assert!(matches!(
         node.guest_context(grant, 0, None, WALL + 3, 3500),
         Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"))
     ));
     assert_eq!(node.session_count(), sessions);
-    assert_eq!(node.paths.labels.occupied(), labels);
+    assert_eq!(node.path_runtime.paths.labels.occupied(), labels);
 }
 
 #[test]
@@ -2640,6 +2640,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     // Inject the typed rejection at the accept boundary; this is not native-I/O evidence.
     let listen = host.address().unwrap();
     let before_labels: Vec<_> = lab.nodes[1]
+        .path_runtime
         .paths
         .labels
         .bindings()
@@ -2659,6 +2660,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     assert_eq!(host.address().unwrap(), listen);
     assert_eq!(host.bindings().len(), 1);
     let after_labels: Vec<_> = lab.nodes[1]
+        .path_runtime
         .paths
         .labels
         .bindings()
@@ -2852,6 +2854,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     assert_eq!(lab.nodes[1].trust.members.len(), original_members);
     assert!(
         lab.nodes[1]
+            .path_runtime
             .paths
             .labels
             .bindings()
@@ -3281,7 +3284,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         let mut env = bee_core::service::link::Env {
             identity: &member_node.identity,
             sender: &mut member_node.signer,
-            labels: &mut member_node.paths.labels,
+            labels: &mut member_node.path_runtime.paths.labels,
         };
         let mut link = bee_core::service::link::Link::accept_verified(
             &mut env,

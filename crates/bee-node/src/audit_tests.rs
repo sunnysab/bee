@@ -52,8 +52,8 @@ fn unconfirmed_session_epoch_cannot_prepare_a_receive_label() {
     ));
     assert_eq!(
         (
-            nodes[1].paths.path_count(),
-            nodes[1].paths.labels.occupied()
+            nodes[1].path_runtime.paths.path_count(),
+            nodes[1].path_runtime.paths.labels.occupied()
         ),
         (0, 0)
     );
@@ -462,14 +462,14 @@ fn service_codec_registration_does_not_enable_service_admission_or_transit() {
             node.trust.members.len(),
             node.session_engine.handshakes.len(),
             node.session_engine.sessions.len(),
-            node.paths.path_count(),
-            node.paths.labels.occupied(),
+            node.path_runtime.paths.path_count(),
+            node.path_runtime.paths.labels.occupied(),
             node.pending.len(),
             node.responses.len(),
         )
     };
     let before = snapshot(&nodes[1]);
-    let routes = nodes[1].routes.clone();
+    let routes = nodes[1].path_runtime.routes.clone();
     for recipient in [nodes[1].id(), nodes[2].id()] {
         let mut frame = ControlSender::default()
             .encode(
@@ -485,6 +485,6 @@ fn service_codec_registration_does_not_enable_service_admission_or_transit() {
             Err(Error::Invalid("SERVICE_NOT_ENABLED"))
         ));
         assert_eq!(snapshot(&nodes[1]), before);
-        assert_eq!(nodes[1].routes, routes);
+        assert_eq!(nodes[1].path_runtime.routes, routes);
     }
 }

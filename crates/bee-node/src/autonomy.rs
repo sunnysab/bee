@@ -697,7 +697,7 @@ impl Node {
             self.withdraw_topology(peer);
             self.mark_down(peer, wall, now);
             self.neighbors.remove(&peer);
-            self.routes.retain(|_, next| *next != peer);
+            self.path_runtime.routes.retain(|_, next| *next != peer);
         }
         Ok(())
     }
@@ -1633,7 +1633,7 @@ impl Node {
             // Filter before Directory charges an attempt. The lower ID dials first
             // to avoid simultaneous Noise handshakes; bootstrap has no such wait.
             endpoint_only
-                || self.check_neighbor_policy(*peer).is_err()
+                || self.path_runtime.check_neighbor_policy(*peer).is_err()
                 || self.check_member_lease(*peer, now, false).is_err()
                 || waiting_for_initiator
         }));
@@ -1665,7 +1665,10 @@ impl Node {
                 break;
             };
             if self.check_member_lease(peer, now, false).is_err()
-                || self.check_policy_family(peer, address.is_ipv6()).is_err()
+                || self
+                    .path_runtime
+                    .check_policy_family(peer, address.is_ipv6())
+                    .is_err()
                 || !self.autonomy_udp_permitted(peer, address)
             {
                 continue;
@@ -2810,7 +2813,7 @@ pub(crate) mod tests {
         let peer = remote.id();
         let address = "11.0.0.4:49000".parse().unwrap();
         node.mark_down(peer, wall, now);
-        node.routes.insert(peer, home.id());
+        node.path_runtime.routes.insert(peer, home.id());
         crate::permit::tests::with_synthetic_native_spec(
             node,
             &[home.identity.public(), remote.identity.public()],

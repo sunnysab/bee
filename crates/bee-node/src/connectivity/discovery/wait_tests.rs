@@ -355,7 +355,7 @@ fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Res
     let backend = Arc::clone(&discovery.backend);
     let results = Arc::clone(&discovery.results);
     assert!(lock(&backend).is_none());
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     let cleanup = nodes[0].stop_discovery();
     assert!(!nodes[0].discovery_enabled());
     release.send(()).expect("open still paused");
@@ -375,11 +375,11 @@ fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Res
         counters.counters[crate::telemetry::Counter::DhtAnnounceAttempts as usize],
         0
     );
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     let mut packet = [0; 2048];
     let error = witness
         .recv_from(&mut packet)
@@ -1092,7 +1092,7 @@ fn discovery_started_silent_neighbor_timeout_updates_only_its_pair() -> Result<(
     assert!(
         nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
     );
-    assert!(!nodes[0].routes.contains_key(&seed));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&seed));
     let admission = &mut nodes[0].discovery.as_mut().unwrap().admission;
     assert!(admission.poll(&batch, &[seed], 1, expiry + 1).is_empty());
     assert_eq!(admission.attempts[&(seed, address)].count, 1);

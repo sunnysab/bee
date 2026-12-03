@@ -59,7 +59,11 @@ fn lab_with(now: u64, dual: bool) -> Result<Lab> {
     let mut nodes = experiment::setup_hop(3, &[(0, 1), (1, 2)], dual)?;
     experiment::session(&mut nodes, 0, 2, now)?;
     let forward = experiment::path(&mut nodes, &[0, 1, 2], now)?;
-    let label = nodes[0].paths.route(forward, now / 1000)?.label;
+    let label = nodes[0]
+        .path_runtime
+        .paths
+        .route(forward, now / 1000)?
+        .label;
     let address = nodes[1].addresses()?[0];
     let relay = nodes[1].id();
     Ok(Lab {
@@ -428,6 +432,7 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
         let (_, label) = bee_wire::hop_fields(&frame).unwrap();
         node.label_rates.remove(&label);
         let last_rx = node
+            .path_runtime
             .path_metrics
             .get(&lab.forward)
             .and_then(|m| m.last_rx_ms);
@@ -456,7 +461,8 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
         assert_eq!(bad_mac, forged);
         assert!(!node.label_rates.contains_key(&label));
         assert_eq!(
-            node.path_metrics
+            node.path_runtime
+                .path_metrics
                 .get(&lab.forward)
                 .and_then(|m| m.last_rx_ms),
             last_rx

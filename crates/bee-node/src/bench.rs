@@ -100,7 +100,7 @@ impl Node {
         if !same_transport(expected, &actual) {
             return Err(Error::Invalid("BENCH_PATH_CHANGED"));
         }
-        let route = self.paths.route(expected.path, now / 1000)?;
+        let route = self.path_runtime.paths.route(expected.path, now / 1000)?;
         let IngressMode::HopAuth { epoch } = route.mode else {
             return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
         };

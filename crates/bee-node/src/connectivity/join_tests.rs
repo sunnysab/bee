@@ -162,7 +162,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     let mesh = mesh_addr(&nodes[1])?;
     // A configured no Peer, so it holds neither B's tuple nor a route to B.
     assert!(nodes[0].neighbors.is_empty());
-    assert!(!nodes[0].routes.contains_key(&b_id));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&b_id));
 
     let announcer = backend(&bootstrap)?;
     let searcher = backend(&bootstrap)?;
@@ -212,9 +212,9 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     let attempt = nodes[0].begin_discovered_neighbor(b_id, SocketAddr::from(mesh), WALL, 0)?;
     assert!(nodes[0].neighbors[&b_id].configured.is_empty());
     assert!(nodes[0].neighbors[&b_id].validated.is_empty());
-    assert!(!nodes[0].routes.contains_key(&b_id));
+    assert!(!nodes[0].path_runtime.routes.contains_key(&b_id));
     assert!(!nodes[0].is_active(attempt, 0));
-    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
 
     pump(&mut nodes, 0)?;
     let epoch = nodes[0]
@@ -294,7 +294,7 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     // A verifies the seed identity it already trusts, not the identity the tuple suggests.
     let attempt = world[0].begin_discovered_neighbor(b_id, SocketAddr::from(poisoned), WALL, 0)?;
     assert!(world[0].neighbors[&b_id].configured.is_empty());
-    assert!(!world[0].routes.contains_key(&b_id));
+    assert!(!world[0].path_runtime.routes.contains_key(&b_id));
     assert!(!world[0].is_active(attempt, 0));
 
     pump(&mut world, 0)?;
@@ -309,13 +309,13 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     );
     assert!(world[0].neighbors[&b_id].validated.is_empty());
     assert!(world[0].neighbors[&b_id].configured.is_empty());
-    assert!(!world[0].routes.contains_key(&b_id));
+    assert!(!world[0].path_runtime.routes.contains_key(&b_id));
 
     // No grant at all: attempt, tuple and placeholder disappear with the half-open deadline.
     pump(&mut world, 11_000)?;
     assert!(!world[0].neighbors.contains_key(&b_id));
     assert!(!world[0].session_engine.handshakes.contains_key(&attempt));
-    assert_eq!(world[0].paths.path_count(), 0);
+    assert_eq!(world[0].path_runtime.paths.path_count(), 0);
     assert_eq!(world[0].session_count() + world[1].session_count(), 0);
     assert!(world[0].begin_session(b_id, WALL, 11_000).is_err());
     assert_eq!(
@@ -354,7 +354,7 @@ fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> R
     );
     assert!(nodes[0].neighbors[&b_id].validated.is_empty());
     assert!(!nodes[0].neighbors[&b_id].dynamic);
-    assert_eq!(nodes[0].routes.get(&b_id), Some(&b_id));
+    assert_eq!(nodes[0].path_runtime.routes.get(&b_id), Some(&b_id));
 
     // One loopback router tuple nothing listens on: binding it proves the port was free, and the
     // second bind runs after the socket is released, so the tuple is genuinely unbound. Both Node

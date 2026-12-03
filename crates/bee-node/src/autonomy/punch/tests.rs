@@ -870,7 +870,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     };
     assert_eq!(endpoints.len(), 1, "only the signed gateway is offered");
     let offered = endpoints[0].address;
-    let routes = sites.lab.nodes[receiver].routes.clone();
+    let routes = sites.lab.nodes[receiver].path_runtime.routes.clone();
     let excluded = BTreeSet::from([home]);
     let mut publication: Option<Vec<u8>> = None;
     let mut transaction = None;
@@ -1004,7 +1004,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
             accepted += 1;
         }
         last_probe = Some((frames[1].clone(), wall, now));
-        assert_eq!(node.routes, routes);
+        assert_eq!(node.path_runtime.routes, routes);
         assert!(!node.session_engine.hop_preferred.contains_key(&origin));
         assert!(
             !node
@@ -1170,7 +1170,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"))
     ));
     assert_eq!(node.stats.signature_checks, checks);
-    assert_eq!(node.routes, routes);
+    assert_eq!(node.path_runtime.routes, routes);
     assert!(!node.session_engine.hop_preferred.contains_key(&origin));
     assert!(
         !node
@@ -1422,7 +1422,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
             .values()
             .any(|handshake| handshake.peer == peer)
     );
-    let routes = node.routes.clone();
+    let routes = node.path_runtime.routes.clone();
     receive(node, 0, home)
         .expect("a signed but locally filtered extra candidate must not veto rendezvous");
     // Signed offer membership must not authorize a probe whose actual source was filtered.
@@ -1473,7 +1473,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     let (_, hints) = state.directory.current(&peer, now).unwrap();
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].address, usable);
-    assert_eq!(node.routes, routes);
+    assert_eq!(node.path_runtime.routes, routes);
     assert!(!node.session_engine.hop_preferred.contains_key(&peer));
     assert!(
         !node

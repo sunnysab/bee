@@ -27,8 +27,10 @@ impl Managed {
         match self.family {
             Some(ipv6) => node.path_transport(self.id, ipv6, now),
             None => {
-                let route = node.paths.route(self.id, now / 1000)?;
-                let family = node.path_policy_family(self.id, None)?;
+                let route = node.path_runtime.paths.route(self.id, now / 1000)?;
+                let family = node
+                    .path_runtime
+                    .path_policy_family(self.id, None, node.id())?;
                 let endpoint = node.ready_data_endpoint(route.next, now, family)?;
                 node.path_transport(self.id, endpoint.address.is_ipv6(), now)
             }
@@ -78,8 +80,9 @@ pub struct Resources {
 }
 impl Node {
     fn interface_constraints(&self, mut constraints: PlanConstraints) -> PlanConstraints {
-        if let Some(preference) = self.family_preferences.first()
+        if let Some(preference) = self.path_runtime.family_preferences.first()
             && self
+                .path_runtime
                 .family_preferences
                 .iter()
                 .all(|other| other == preference)
@@ -101,13 +104,13 @@ impl Node {
     ) -> Result<()> {
         if !self.session_engine.hop_keys.is_empty()
             || !self.session_engine.handshakes.is_empty()
-            || self.paths.path_count() != 0
+            || self.path_runtime.paths.path_count() != 0
         {
             return Err(Error::Invalid("POLICY_ALREADY_STARTED"));
         }
-        self.path_policy.local = policy;
-        self.path_policy.authority = authority;
-        self.path_policy.generation = self.path_policy.generation.saturating_add(1);
+        self.path_runtime.local = policy;
+        self.path_runtime.authority = authority;
+        self.path_runtime.generation = self.path_runtime.generation.saturating_add(1);
         Ok(())
     }
 
@@ -190,18 +193,18 @@ impl Node {
             .filter(|peer| *peer != self.id())
             .filter(|peer| {
                 let new = candidate(*peer);
-                new != self.effective_path_rule(*peer)
+                new != self.path_runtime.effective_path_rule(*peer)
                     && (hard_rule(new) || authority == PolicyAuthority::Guarded)
             })
             .collect();
         let guarded_peers = affected.clone();
-        for path in self.paths.path_ids().filter(|path| {
+        for path in self.path_runtime.paths.path_ids().filter(|path| {
             matches!(
-                self.paths.phase(*path),
+                self.path_runtime.paths.phase(*path),
                 Some(Phase::Pending | Phase::Active)
             )
         }) {
-            let Some(hops) = self.paths.hops(path) else {
+            let Some(hops) = self.path_runtime.paths.hops(path) else {
                 continue;
             };
             let Some(at) = hops.iter().position(|peer| *peer == self.id()) else {
@@ -236,8 +239,9 @@ impl Node {
         let mut blocked = BTreeSet::new();
         let mut unready = BTreeSet::new();
         for peer in &affected {
-            let ready = self.source_paths.iter().any(|path| {
+            let ready = self.path_runtime.source_paths.iter().any(|path| {
                 let Some(hops) = self
+                    .path_runtime
                     .paths
                     .hops(*path)
                     .filter(|hops| hops.last() == Some(peer))
@@ -264,7 +268,7 @@ impl Node {
             }
         }
         if !blocked.is_empty() {
-            self.path_policy.blocked = blocked;
+            self.path_runtime.blocked = blocked;
             self.prepare_policy_paths(&unready, policy, governed, authority, wall, now);
             return Err(Error::Invalid("POLICY_WOULD_ISOLATE"));
         }
@@ -281,31 +285,33 @@ impl Node {
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
         // Single-owner runtime: this is the publication point. No fallible work follows it.
-        self.path_policy.local = policy;
-        self.path_policy.authority = authority;
-        self.path_policy.governed = governed;
-        self.path_policy.generation = self.path_policy.generation.saturating_add(1);
-        self.path_policy.blocked.clear();
+        self.path_runtime.local = policy;
+        self.path_runtime.authority = authority;
+        self.path_runtime.governed = governed;
+        self.path_runtime.generation = self.path_runtime.generation.saturating_add(1);
+        self.path_runtime.blocked.clear();
         let forbidden: Vec<_> = self
+            .path_runtime
             .paths
             .path_ids()
             .filter(|path| {
                 matches!(
-                    self.paths.phase(*path),
+                    self.path_runtime.paths.phase(*path),
                     Some(Phase::Pending | Phase::Active)
-                ) && self
-                    .paths
-                    .hops(*path)
-                    .is_some_and(|hops| self.hops_policy_family(hops, None).is_err())
+                ) && self.path_runtime.paths.hops(*path).is_some_and(|hops| {
+                    self.path_runtime
+                        .hops_policy_family(hops, None, self.id())
+                        .is_err()
+                })
             })
             .collect();
         for path in forbidden {
             if let Some(state) = self.enrollment.as_mut() {
                 state.controller.manager.invalidate(path, now);
             }
-            self.paths.observe_time(wall, now / 1000);
-            let effects = self.paths.retire_path(path, now / 1000);
-            self.source_paths.remove(&path);
+            self.path_runtime.paths.observe_time(wall, now / 1000);
+            let effects = self.path_runtime.paths.retire_path(path, now / 1000);
+            self.path_runtime.source_paths.remove(&path);
             let _ = self.effects(effects, None, wall, now);
         }
         let neighbors: Vec<_> = self
@@ -313,7 +319,7 @@ impl Node {
             .hop_preferred
             .keys()
             .copied()
-            .filter(|peer| self.check_neighbor_policy(*peer).is_err())
+            .filter(|peer| self.path_runtime.check_neighbor_policy(*peer).is_err())
             .collect();
         for peer in neighbors {
             self.mark_down(peer, wall, now);
@@ -338,7 +344,10 @@ impl Node {
                     .remove(&peer)
                     .expect("listed");
                 for path in &mut target.paths {
-                    if let Ok(Some(family)) = self.path_policy_family(path.id, None) {
+                    if let Ok(Some(family)) =
+                        self.path_runtime
+                            .path_policy_family(path.id, None, self.id())
+                    {
                         path.family = Some(family);
                     }
                 }
@@ -415,7 +424,7 @@ impl Node {
                 .or_default()
                 .retain(|path| {
                     matches!(
-                        self.paths.phase(path.id),
+                        self.path_runtime.paths.phase(path.id),
                         Some(Phase::Pending | Phase::Active)
                     )
                 });
@@ -431,7 +440,7 @@ impl Node {
                     paths.iter().any(|path| {
                         path.hops == plan.hops
                             && matches!(
-                                self.paths.phase(path.id),
+                                self.path_runtime.paths.phase(path.id),
                                 Some(Phase::Active | Phase::Pending)
                             )
                     })
@@ -467,7 +476,7 @@ impl Node {
     }
 
     pub(crate) fn policy_status(&self) -> (u64, &'static str, &BTreeSet<NodeId>, u64, bool) {
-        let policy = &self.path_policy;
+        let policy = &self.path_runtime;
         let state = if !policy.blocked.is_empty() {
             "blocked"
         } else {
@@ -512,7 +521,7 @@ impl Node {
             route,
             family,
             origin,
-        }) = self.effective_path_rule(view.peer)
+        }) = self.path_runtime.effective_path_rule(view.peer)
         else {
             return (None, None, "any", None);
         };
@@ -542,7 +551,7 @@ impl Node {
 
     /// A changed bind declaration is reported until the owning runtime rebinds its sockets.
     pub fn set_bind_stale(&mut self, stale: bool) {
-        self.path_policy.bind_stale = stale;
+        self.path_runtime.bind_stale = stale;
     }
 
     /// Change local selection policy without withdrawing registered targets or paths.
@@ -760,7 +769,7 @@ impl Node {
         now: u64,
     ) -> Result<Selected> {
         if matches!(
-            self.effective_path_rule(peer),
+            self.path_runtime.effective_path_rule(peer),
             Some(Effective::Rule {
                 route: RoutePolicy::RelayOnly,
                 ..
@@ -821,7 +830,7 @@ impl Node {
                 ) {
                     continue;
                 }
-                let route = self.paths.route(path.id, now / 1000)?;
+                let route = self.path_runtime.paths.route(path.id, now / 1000)?;
                 let ipv6 = view.kind == bee_core::transport::TransportKind::Udp6;
                 let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;
                 let budget = usize::from(route.frame_budget)
@@ -858,7 +867,9 @@ impl Node {
             .iter()
             .find(|managed| managed.id == selected.path)
             .and_then(|managed| managed.family)
-            .or(self.path_policy_family(selected.path, None)?)
+            .or(self
+                .path_runtime
+                .path_policy_family(selected.path, None, self.id())?)
             .unwrap_or_else(|| {
                 self.ready_data_endpoint(selected.next_hop, now, None)
                     .is_ok_and(|endpoint| endpoint.address.is_ipv6())
@@ -890,16 +901,16 @@ impl Node {
         }
         self.record_path_use(peer, flow, selected.path, now);
         if matches!(
-            self.effective_path_rule(peer),
+            self.path_runtime.effective_path_rule(peer),
             Some(Effective::Rule {
                 route: RoutePolicy::PreferRelay,
                 ..
             })
         ) && selected.next_hop == peer
             && !self.has_ready_relay(peer, now)
-            && self.path_policy.fallback_paths.insert(selected.path)
+            && self.path_runtime.fallback_paths.insert(selected.path)
         {
-            self.path_policy.fallback_count = self.path_policy.fallback_count.saturating_add(1);
+            self.path_runtime.fallback_count = self.path_runtime.fallback_count.saturating_add(1);
         }
         if let Some(endpoint) = endpoint {
             // A floor failure can select another verified carrier before the next refresh.
@@ -987,18 +998,18 @@ impl Node {
         }
         e.controller.next_tick = now.saturating_add(200);
         let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
-        self.path_policy.fallback_paths.retain(|path| {
+        self.path_runtime.fallback_paths.retain(|path| {
             matches!(
-                self.paths.phase(*path),
+                self.path_runtime.paths.phase(*path),
                 Some(Phase::Pending | Phase::Active)
             )
         });
         let governed =
-            self.governed_path_rules(&self.path_policy.local, self.path_policy.authority);
-        if governed != self.path_policy.governed {
-            let policy = self.path_policy.local.clone();
+            self.governed_path_rules(&self.path_runtime.local, self.path_runtime.authority);
+        if governed != self.path_runtime.governed {
+            let policy = self.path_runtime.local.clone();
             if let Err(error) =
-                self.activate_path_policy(policy, self.path_policy.authority, governed, wall, now)
+                self.activate_path_policy(policy, self.path_runtime.authority, governed, wall, now)
             {
                 self.record_drop(error);
             }
@@ -1077,8 +1088,8 @@ impl Node {
         let prior =
             std::mem::take(&mut self.enrollment.as_mut().expect("enabled").controller.routes);
         for (peer, next) in prior {
-            if self.routes.get(&peer) == Some(&next) {
-                self.routes.remove(&peer);
+            if self.path_runtime.routes.get(&peer) == Some(&next) {
+                self.path_runtime.routes.remove(&peer);
             }
         }
         for (peer, next) in &routes {
@@ -1098,11 +1109,11 @@ impl Node {
         let epoch = self.session_epoch(peer);
         target.paths.retain(|p| {
             let keep = self.check_member_lease(peer, now, true).is_ok()
-                && self.check_path_policy_hops(&p.hops).is_ok()
+                && self.path_runtime.check_path_policy_hops(&p.hops, self.id()).is_ok()
                 && epoch == Some(p.epoch)
-                && matches!(self.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
-                && (self.paths.phase(p.id)!=Some(Phase::Active) || self.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,bee_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
-                && (p.family.is_none() || self.paths.phase(p.id) != Some(Phase::Active)
+                && matches!(self.path_runtime.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
+                && (self.path_runtime.paths.phase(p.id)!=Some(Phase::Active) || self.path_runtime.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,bee_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
+                && (p.family.is_none() || self.path_runtime.paths.phase(p.id) != Some(Phase::Active)
                     || matches!(p.transport(self, now), Ok(_) | Err(Error::Invalid("MTU_TOO_SMALL"))))
                 && edges_present(&p.hops, edges);
             if !keep {
@@ -1112,7 +1123,7 @@ impl Node {
                     .controller
                     .manager
                     .invalidate(p.id, now);
-                if matches!(self.paths.phase(p.id), Some(Phase::Active | Phase::Pending)) {
+                if matches!(self.path_runtime.paths.phase(p.id), Some(Phase::Active | Phase::Pending)) {
                     let _ = self.release(p.id, wall, now);
                 }
             }
@@ -1124,8 +1135,9 @@ impl Node {
             }
             return Ok(());
         }
-        let constraints =
-            self.interface_constraints(plan_constraints(self.effective_path_rule(peer))?);
+        let constraints = self.interface_constraints(plan_constraints(
+            self.path_runtime.effective_path_rule(peer),
+        )?);
         let plans = Planner::new(self.trust.network)?.plan(graph, self.id(), peer, constraints)?;
         if plans.is_empty() {
             return Ok(());
@@ -1294,7 +1306,7 @@ impl Node {
         view: ReadyTransport,
         now: u64,
     ) -> Result<()> {
-        let route_penalty = match self.effective_path_rule(peer) {
+        let route_penalty = match self.path_runtime.effective_path_rule(peer) {
             Some(Effective::Rule { route, origin, .. })
                 if matches!(
                     (route, path.hops.len() == 2),
@@ -1309,7 +1321,7 @@ impl Node {
             }
             _ => 0,
         };
-        let family_penalty = u64::from(self.endpoint_family_rank(crate::Endpoint {
+        let family_penalty = u64::from(self.path_runtime.endpoint_family_rank(crate::Endpoint {
             address: view.remote_addr,
             socket: view.socket,
             tcp: matches!(
@@ -1322,6 +1334,7 @@ impl Node {
             .saturating_add(route_penalty)
             .saturating_add(family_penalty);
         let (rtt_us, loss_ppm) = self
+            .path_runtime
             .path_metrics
             .get(&path.id)
             .map_or((None, None), |metrics| (metrics.rtt_us, metrics.loss_ppm));
@@ -1366,7 +1379,7 @@ impl Node {
                 .filter(|_| self.needs_mtu_replacement(*old_id, now));
             match (
                 old_slot,
-                self.paths.phase(replacement.id),
+                self.path_runtime.paths.phase(replacement.id),
                 replacement.epoch == epoch,
             ) {
                 (Some(_), Some(Phase::Pending), true) => return Ok(()),
@@ -1390,7 +1403,7 @@ impl Node {
             }
             let (_, abandoned) = target.mtu_replacement.take().expect("checked");
             if matches!(
-                self.paths.phase(abandoned.id),
+                self.path_runtime.paths.phase(abandoned.id),
                 Some(Phase::Pending | Phase::Active)
             ) {
                 let _ = self.release(abandoned.id, wall, now);
@@ -1433,7 +1446,7 @@ impl Node {
         if self.pmtu_egress.is_empty() {
             return false;
         }
-        let Ok(route) = self.paths.route(path, now / 1000) else {
+        let Ok(route) = self.path_runtime.paths.route(path, now / 1000) else {
             return false;
         };
         let signed = usize::from(route.frame_budget);

@@ -284,7 +284,7 @@ fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()>
         assert!(
             node.neighbors.is_empty()
                 && node.session_engine.sessions.is_empty()
-                && node.routes.is_empty()
+                && node.path_runtime.routes.is_empty()
         );
     }
     // Loading is not admission: a previously loaded file cannot be applied to another host.
@@ -350,7 +350,7 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
         assert!(
             node.neighbors.is_empty()
                 && node.session_engine.sessions.is_empty()
-                && node.routes.is_empty()
+                && node.path_runtime.routes.is_empty()
         );
     }
     Ok(())
@@ -386,7 +386,7 @@ fn protected_seed_tickets_do_not_grant_managed_membership() -> Result<()> {
     assert!(
         node.neighbors.is_empty()
             && node.session_engine.sessions.is_empty()
-            && node.routes.is_empty()
+            && node.path_runtime.routes.is_empty()
     );
     Ok(())
 }
@@ -419,7 +419,7 @@ fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> R
     let mut options = config(&scratch, bootstrap);
     options.seeds = vec![a_id]; // Replaced, not merged; caller-owned options otherwise stay intact.
     nodes[0].enable_discovery_with_seeds(loaded, options, runtime.handle(), WALL, 0)?;
-    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
     assert!(nodes[1].trust.member(&a_id).is_err());
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline && nodes[0].neighbor_epoch(b_id).is_none() {
@@ -506,9 +506,9 @@ fn protected_seed_same_key_stranger_and_wrong_key_grant_no_channel() -> Result<(
             assert!(
                 node.session_engine.hop_keys.is_empty()
                     && node.session_engine.sessions.is_empty()
-                    && node.routes.is_empty()
+                    && node.path_runtime.routes.is_empty()
             );
-            assert_eq!(node.paths.path_count(), 0);
+            assert_eq!(node.path_runtime.paths.path_count(), 0);
             assert_eq!(
                 node.authorized_config()?.member(&c_id, WALL).is_some(),
                 node.id() == c_id,
@@ -639,7 +639,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
         Err(Error::Invalid("NO_CONTROL_ROUTE"))
     ));
 
-    let binding = nodes[0].paths.route(route, now / 1000)?;
+    let binding = nodes[0].path_runtime.paths.route(route, now / 1000)?;
     let (peer, session_epoch, label) = (binding.peer, binding.epoch, binding.label);
     let probe = nodes[0]
         .session_engine
@@ -717,8 +717,8 @@ fn one_discovery_key_shared_by_two_memberships_authorizes_neither_side() -> Resu
             "a refused hint leaves no placeholder"
         );
         assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
-        assert!(!node.routes.contains_key(&peer));
-        assert_eq!(node.paths.path_count(), 0);
+        assert!(!node.path_runtime.routes.contains_key(&peer));
+        assert_eq!(node.path_runtime.paths.path_count(), 0);
         assert_eq!(node.member_count(), Some(1));
         assert!(node.authorized_config()?.member(&node.id(), WALL).is_some());
         assert!(node.authorized_config()?.member(&peer, WALL).is_none());
@@ -774,9 +774,9 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
     assert!(
         node.neighbors.is_empty()
             && node.session_engine.sessions.is_empty()
-            && node.routes.is_empty()
+            && node.path_runtime.routes.is_empty()
     );
-    assert!(node.session_engine.hop_keys.is_empty() && node.paths.path_count() == 0);
+    assert!(node.session_engine.hop_keys.is_empty() && node.path_runtime.paths.path_count() == 0);
     assert_eq!(node.trust.members.len(), 1);
     assert!(node.authorized_config().is_err());
     Ok(())
@@ -867,7 +867,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     session(&mut nodes, 1, 3, 0)?;
     let route = path(&mut nodes, &[1, 2, 3], 0)?;
     let now = test_fixtures::activate_addresses(&mut nodes)?;
-    let label = nodes[1].paths.route(route, now / 1000)?.label;
+    let label = nodes[1].path_runtime.paths.route(route, now / 1000)?.label;
     let owner_addr = SocketAddr::from(mesh_addr(&nodes[0])?);
     let relay_addr = SocketAddr::from(mesh_addr(&nodes[2])?);
     // Positive control before the attacks: member DATA crosses the real Relay.
@@ -945,8 +945,8 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
                 .hop_preferred
                 .contains_key(&stranger_id)
             && nodes[0].session_epoch(stranger_id).is_none()
-            && !nodes[0].routes.contains_key(&stranger_id)
-            && nodes[0].paths.path_count() == 0
+            && !nodes[0].path_runtime.routes.contains_key(&stranger_id)
+            && nodes[0].path_runtime.paths.path_count() == 0
     );
     // The Relay attempt: a DATA frame carrying this deployment's real Label, so only the missing
     // Hop key and the unauthenticated tuple stand between the stranger and a forwarding slot.
@@ -958,7 +958,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     .encode_prefix()?
     .to_vec();
     forged.extend([0x5a; 32]);
-    let relay_paths = nodes[2].paths.path_count();
+    let relay_paths = nodes[2].path_runtime.paths.path_count();
     let relay_sessions = nodes[2].session_count();
     let mac_drops = nodes[2]
         .stats
@@ -986,11 +986,11 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         nodes[3].receive_ip().is_none(),
         "no business DATA reached the far end"
     );
-    assert_eq!(nodes[2].paths.path_count(), relay_paths);
+    assert_eq!(nodes[2].path_runtime.paths.path_count(), relay_paths);
     assert_eq!(nodes[2].session_count(), relay_sessions);
     assert!(
         !nodes[2].neighbors.contains_key(&stranger_id)
-            && !nodes[2].routes.contains_key(&stranger_id)
+            && !nodes[2].path_runtime.routes.contains_key(&stranger_id)
             && nodes[2].session_epoch(stranger_id).is_none()
             && nodes[2]
                 .session_engine

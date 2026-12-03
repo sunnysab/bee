@@ -297,8 +297,8 @@ impl Node {
             autonomy,
             controller,
         });
-        node.paths.enable_churn_policy(64)?;
-        node.paths.observe_time(wall, now / 1000);
+        node.path_runtime.paths.enable_churn_policy(64)?;
+        node.path_runtime.paths.observe_time(wall, now / 1000);
         node.enable_management(management, None, wall, now)?;
         Ok(node)
     }
@@ -937,7 +937,7 @@ mod tests {
         let before = node.resources();
         assert_eq!(before.paths, 1);
         assert!(before.paths < node.limits.paths);
-        let source_paths = node.source_paths.clone();
+        let source_paths = node.path_runtime.source_paths.clone();
         let pending: BTreeSet<_> = node.pending.keys().copied().collect();
         let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         // Known signing refusal, not a path-count limit or arbitrary I/O rollback.
@@ -952,7 +952,7 @@ mod tests {
             "failed admission leaked an Installer entry"
         );
         assert_eq!(node.resources().labels, before.labels);
-        assert_eq!(node.source_paths, source_paths);
+        assert_eq!(node.path_runtime.source_paths, source_paths);
         assert_eq!(
             node.pending.keys().copied().collect::<BTreeSet<_>>(),
             pending
@@ -1397,7 +1397,7 @@ mod tests {
             "a valid Path is not an unexpired membership lease"
         );
         assert_eq!(nodes[0].stats.sent_data, sent);
-        let binding = nodes[0].paths.route(path, 20).unwrap();
+        let binding = nodes[0].path_runtime.paths.route(path, 20).unwrap();
         let probe = nodes[0].session_engine.sessions[&(binding.peer, binding.epoch)]
             .encrypt(&packet, binding.label, 8, 20)
             .unwrap();
@@ -1708,7 +1708,9 @@ mod tests {
                     for node in nodes.iter_mut() {
                         // This component owns every receive. A subsequent poll could consume a
                         // newly arrived response between the empty read and the observation.
-                        node.paths.observe_time(WALL + now / 1000, now / 1000);
+                        node.path_runtime
+                            .paths
+                            .observe_time(WALL + now / 1000, now / 1000);
                         node.enrollment_tick(WALL + now / 1000, now).unwrap();
                         loop {
                             let (length, source) = match node.sockets[0].recv_from(&mut buffer) {

@@ -66,7 +66,7 @@ impl<const N: usize> Sites<N> {
             let internal = SocketAddr::from(([127, 0, 0, 1], socket.local_addr().unwrap().port()));
             node.sockets[0] = Io::new(socket);
             node.neighbors.remove(&home);
-            node.routes.remove(&home);
+            node.path_runtime.routes.remove(&home);
             node.enrollment
                 .as_mut()
                 .unwrap()

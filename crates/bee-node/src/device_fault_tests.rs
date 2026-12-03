@@ -52,9 +52,10 @@ impl Fixture {
         experiment::pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[0].inbox.front().unwrap().packet, packet);
         for node in &nodes {
-            assert!(node.paths.active_count() > 0);
+            assert!(node.path_runtime.paths.active_count() > 0);
             assert!(
-                node.paths
+                node.path_runtime
+                    .paths
                     .labels
                     .bindings()
                     .any(|(_, b)| b.state == LabelState::Active)
@@ -84,8 +85,8 @@ fn snapshot(node: &Node) -> Value {
     json!({
         "native_some": node.native.is_some(), "sockets": node.sockets.len(),
         "neighbors": r.neighbors, "ready_neighbors": node.session_engine.hop_preferred.len(),
-        "active_paths": node.paths.active_count(), "path_tombstones_and_live": r.paths,
-        "live_labels": node.paths.labels.bindings().filter(|(_, b)|
+        "active_paths": node.path_runtime.paths.active_count(), "path_tombstones_and_live": r.paths,
+        "live_labels": node.path_runtime.paths.labels.bindings().filter(|(_, b)|
             b.state == LabelState::Active && b.lease_until > 0).count(),
         "retained_label_slots": r.labels, "sessions": r.sessions, "hop_epochs": r.hop_epochs,
         "pending": r.pending, "responses": r.responses, "inbox": r.inbox,
@@ -154,7 +155,7 @@ fn synthetic<T>(
 }
 
 fn pending_refresh(node: &mut Node, path: PathId, wall: u64, now: u64) {
-    let route = node.paths.route(path, now / 1000).unwrap();
+    let route = node.path_runtime.paths.route(path, now / 1000).unwrap();
     node.sign_packet(
         route.next,
         route.peer,
@@ -178,7 +179,7 @@ fn positive(
     now: u64,
     packet: &[u8],
 ) -> Vec<u8> {
-    let route = node.paths.route(path, now / 1000).unwrap();
+    let route = node.path_runtime.paths.route(path, now / 1000).unwrap();
     let frame = node.send_ip(path, packet, 2, None, now).unwrap();
     let remote = node.endpoint(route.next, now, None).unwrap();
     state.borrow_mut().queue.push_back((frame.clone(), remote));
@@ -216,27 +217,31 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
     assert!(
         node.session_engine.preferred.is_empty() && node.session_engine.hop_preferred.is_empty()
     );
-    assert!(node.neighbors.is_empty() && node.routes.is_empty());
+    assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
     assert!(node.session_engine.handshakes.is_empty() && node.challenges.is_empty());
-    assert!(node.inbox.is_empty() && node.source_paths.is_empty());
+    assert!(node.inbox.is_empty() && node.path_runtime.source_paths.is_empty());
     assert_eq!(node.resources().retained_packet_bytes, 0);
     assert_eq!(node.resources().reassembly_groups, 0);
     assert_eq!(node.resources().reassembly_reserved_bytes, 0);
     assert!(node.label_rates.is_empty());
-    assert_eq!(node.paths.active_count(), 0);
+    assert_eq!(node.path_runtime.paths.active_count(), 0);
     assert!(
-        node.paths.path_count() > 0,
+        node.path_runtime.paths.path_count() > 0,
         "bounded anti-replay tombstones must remain"
     );
     for path in paths {
-        if node.paths.contains_path(*path) {
-            assert_eq!(node.paths.phase(*path), Some(bee_path::Phase::Dead));
-            assert!(node.paths.route(*path, now / 1000).is_err());
+        if node.path_runtime.paths.contains_path(*path) {
+            assert_eq!(
+                node.path_runtime.paths.phase(*path),
+                Some(bee_path::Phase::Dead)
+            );
+            assert!(node.path_runtime.paths.route(*path, now / 1000).is_err());
         }
         assert!(!node.is_active(*path, now));
         assert!(node.path_transport(*path, false, now).is_err());
     }
     let labels: Vec<_> = node
+        .path_runtime
         .paths
         .labels
         .bindings()
@@ -247,13 +252,15 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
         assert!(binding.lease_until <= now / 1000);
         assert!(label != 0);
         assert!(
-            node.paths
+            node.path_runtime
+                .paths
                 .labels
                 .refresh(label, u64::MAX, now / 1000)
                 .is_err()
         );
         assert!(
-            node.paths
+            node.path_runtime
+                .paths
                 .labels
                 .activate(label, binding.path, binding.generation, now / 1000)
                 .is_err()
@@ -482,7 +489,11 @@ fn cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
             &experiment::ipv4(b"memory syscall positive control"),
         );
         let remote = node
-            .endpoint(node.paths.route(paths[0], 0).unwrap().next, 0, None)
+            .endpoint(
+                node.path_runtime.paths.route(paths[0], 0).unwrap().next,
+                0,
+                None,
+            )
             .unwrap();
         state.borrow_mut().queue.push_back((frame, remote));
         let control = state.borrow().io;
@@ -524,7 +535,7 @@ fn transit_installer_and_inbound_labels_retire_without_network_abort() {
     let publics = [f.nodes[0].identity.public(), f.nodes[3].identity.public()];
     let node = &mut f.nodes[1];
     assert!(node.session_engine.sessions.is_empty());
-    assert!(node.paths.labels.bindings().count() >= 2);
+    assert!(node.path_runtime.paths.labels.bindings().count() >= 2);
     // A real signed probe with an ACK/retry obligation, not an invented empty transaction.
     let peer = fds(node);
     let next = bee_core::identity::node_id(&publics[0]);
@@ -559,7 +570,7 @@ fn transit_installer_and_inbound_labels_retire_without_network_abort() {
         assert!(node.poll(experiment::WALL, 0).is_err());
         retired(node, &peer, &paths, 0);
         assert!(
-            node.paths.labels.bindings().count() >= 2,
+            node.path_runtime.paths.labels.bindings().count() >= 2,
             "quarantine slots must remain bounded and occupied"
         );
         evidence(
@@ -739,7 +750,8 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
         };
         let first_hop = bee_core::identity::node_id(&publics[0]);
         assert!(
-            node.paths
+            node.path_runtime
+                .paths
                 .handle(&old_ready, first_hop, 0, &access)
                 .is_err()
         );
@@ -751,22 +763,24 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
             "device retirement must retain control replay"
         );
         assert!(
-            node.paths
+            node.path_runtime
+                .paths
                 .handle(&newer_ready, first_hop, 0, &access)
                 .is_err()
         );
         if let Payload::Request(request) = old_request.payload.clone() {
-            let count = node.paths.path_count();
+            let count = node.path_runtime.paths.path_count();
             assert!(
-                node.paths
+                node.path_runtime
+                    .paths
                     .start(request.clone(), 0, &access)
                     .unwrap()
                     .is_empty()
             );
             let mut newer = request;
             newer.generation += 1;
-            assert!(node.paths.start(newer, 0, &access).is_err());
-            assert_eq!(node.paths.path_count(), count);
+            assert!(node.path_runtime.paths.start(newer, 0, &access).is_err());
+            assert_eq!(node.path_runtime.paths.path_count(), count);
         } else {
             panic!("expected captured PATH_REQUEST");
         }
@@ -801,7 +815,8 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
     use crate::install_fault::{self, Stage};
 
     let start = Instant::now();
-    let mut f = Fixture::with_source(|node| node.paths.enable_churn_policy(32).unwrap());
+    let mut f =
+        Fixture::with_source(|node| node.path_runtime.paths.enable_churn_policy(32).unwrap());
     let publics = [
         f.nodes[1].identity.public(),
         f.nodes[2].identity.public(),
@@ -830,7 +845,10 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
             Stage::RequestSigned,
             move |node, path| {
                 let path = path.expect("real Installer path");
-                assert_eq!(node.paths.phase(path), Some(bee_path::Phase::Pending));
+                assert_eq!(
+                    node.path_runtime.paths.phase(path),
+                    Some(bee_path::Phase::Pending)
+                );
                 assert!(
                     node.signer.remaining() < remaining,
                     "REQUEST consumed its sequence"
@@ -875,7 +893,10 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
                         .borrow()
                         .expect("REQUEST signed checkpoint reached")
                         .0;
-                    assert_eq!(node.paths.phase(path), Some(bee_path::Phase::Draining));
+                    assert_eq!(
+                        node.path_runtime.paths.phase(path),
+                        Some(bee_path::Phase::Draining)
+                    );
                     assert!(node.pending.values().all(|pending| {
                         let e =
                             Envelope::decode(&pending.packet.bytes, &node.trust, experiment::WALL)
@@ -904,14 +925,18 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
         assert_eq!(state.borrow().io, Io::default());
         let all_paths = [paths[0], paths[1], paths[2], failed];
         retired(node, &descriptors, &all_paths, 0);
-        assert_eq!(node.paths.phase(failed), Some(bee_path::Phase::Dead));
+        assert_eq!(
+            node.path_runtime.paths.phase(failed),
+            Some(bee_path::Phase::Dead)
+        );
         assert!(
-            node.paths
+            node.path_runtime
+                .paths
                 .reap_retired(expires, 0, &BTreeSet::new())
                 .is_empty()
         );
         assert!(
-            node.paths.contains_path(failed),
+            node.path_runtime.paths.contains_path(failed),
             "signed retirement tombstone retained"
         );
         let mut record = evidence(
@@ -963,6 +988,7 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
             && lab.nodes[2].mesh_paths(a, now).len() == 2
             && managed_ready(&lab.nodes[1])
             && lab.nodes[1]
+                .path_runtime
                 .paths
                 .labels
                 .bindings()
@@ -990,7 +1016,8 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     assert!(controller.targets > 0);
     assert!(!node.session_engine.sessions.is_empty() && !node.session_engine.hop_keys.is_empty());
     assert!(
-        node.paths
+        node.path_runtime
+            .paths
             .labels
             .bindings()
             .any(|(_, binding)| binding.state == LabelState::Active)
@@ -1001,8 +1028,8 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     let before_fault_ms = start.elapsed().as_millis();
     let mut record = synthetic(node, &publics, |node, state| {
         assert!(before["controller"]["managed_paths"].as_u64().unwrap() >= 2);
-        let first_route = node.paths.route(paths[0], 10).unwrap();
-        let second_route = node.paths.route(paths[1], 10).unwrap();
+        let first_route = node.path_runtime.paths.route(paths[0], 10).unwrap();
+        let second_route = node.path_runtime.paths.route(paths[1], 10).unwrap();
         assert_eq!(first_route.epoch, second_route.epoch);
         assert_ne!(
             first_route.next, second_route.next,

@@ -441,11 +441,11 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     assert!(node.discovery_local_addr() == Some(source));
     assert!(
         node.neighbors.is_empty()
-            && node.routes.is_empty()
+            && node.path_runtime.routes.is_empty()
             && node.session_engine.handshakes.is_empty()
     );
     assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
-    assert_eq!(node.paths.path_count(), 0);
+    assert_eq!(node.path_runtime.paths.path_count(), 0);
     assert_eq!(node.member_count(), Some(2));
     println!("worker batches=1 own_hint=true no_channel=true");
 

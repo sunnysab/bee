@@ -960,7 +960,7 @@ pub(crate) mod tests {
         assert!(node.sockets.is_empty() && node.tcp.is_empty());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
-        assert!(node.neighbors.is_empty() && node.routes.is_empty());
+        assert!(node.neighbors.is_empty() && node.path_runtime.routes.is_empty());
         assert!(
             node.session_engine.handshakes.is_empty()
                 && node.session_engine.sessions.is_empty()
@@ -1319,7 +1319,11 @@ pub(crate) mod tests {
         assert!(node.native.is_some());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
-        assert!(node.neighbors.is_empty() && node.routes.is_empty() && node.inbox.is_empty());
+        assert!(
+            node.neighbors.is_empty()
+                && node.path_runtime.routes.is_empty()
+                && node.inbox.is_empty()
+        );
         let _freed_fd = std::net::UdpSocket::bind(bound).unwrap();
         assert!(node.poll(1000, 0).is_err());
         assert!(node.native.is_some() && node.pending.is_empty());

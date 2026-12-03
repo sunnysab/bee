@@ -401,7 +401,7 @@ fn pump_until(
                                     .mesh_paths(*id, now)
                                     .into_iter()
                                     .filter(|path| {
-                                        node.paths
+                                        node.path_runtime.paths
                                             .route(*path, now / 1000)
                                             .is_ok_and(|route| route.next == *id)
                                     })
@@ -413,7 +413,7 @@ fn pump_until(
                                     .find(|status| status.peer == *id);
                                 let mut routes = Vec::new();
                                 for path in node.mesh_paths(*id, now) {
-                                    if let Ok(route) = node.paths.route(path, now / 1000) {
+                                    if let Ok(route) = node.path_runtime.paths.route(path, now / 1000) {
                                         routes.push((
                                             hex(&path[..4]),
                                             hex(&route.next[..4]),
@@ -599,6 +599,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .into_iter()
             .find(|path| {
                 lab.nodes[1]
+                    .path_runtime
                     .paths
                     .route(*path, now / 1000)
                     .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2])
@@ -791,6 +792,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     );
     assert!(
         lab.nodes[1]
+            .path_runtime
             .paths
             .route(path, now / 1000)
             .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2]),

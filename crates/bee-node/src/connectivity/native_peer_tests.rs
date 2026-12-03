@@ -1530,7 +1530,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     let delivered_before = nodes[1].stats.delivered;
     let hops_before = nodes[1].session_engine.hop_keys.len();
     let sessions_before = nodes[1].session_engine.sessions.len();
-    let paths_before = nodes[1].paths.path_count();
+    let paths_before = nodes[1].path_runtime.paths.path_count();
     let (id, epoch, hash) = (
         bee_core::random::<16>()?,
         bee_core::random::<16>()?,
@@ -1592,7 +1592,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     let bad = drops(&nodes[1], "BAD_CONTROL_PAYLOAD") - bad_before;
     let delivered = nodes[1].stats.delivered - delivered_before;
     let sessions = nodes[1].session_engine.sessions.len();
-    let paths = nodes[1].paths.path_count();
+    let paths = nodes[1].path_runtime.paths.path_count();
     let head_after = nodes[1]
         .management_state()
         .ok_or(Error::Invalid("NATIVE_TEST_MANAGEMENT"))?
@@ -1735,7 +1735,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         old.len()
     );
     assert!(
-        nodes[1].paths.labels.get(old_label).is_ok(),
+        nodes[1].path_runtime.paths.labels.get(old_label).is_ok(),
         "the label must be live before the restart"
     );
     assert_eq!(nodes[1].session_engine.sessions.len(), 1);
@@ -1815,9 +1815,9 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         "the persisted management binding must load"
     );
     let sessions_after_restart = nodes[1].session_engine.sessions.len();
-    let paths_after_restart = nodes[1].paths.path_count();
-    let labels_cleared =
-        nodes[1].paths.labels.occupied() == 0 && nodes[1].paths.labels.get(old_label).is_err();
+    let paths_after_restart = nodes[1].path_runtime.paths.path_count();
+    let labels_cleared = nodes[1].path_runtime.paths.labels.occupied() == 0
+        && nodes[1].path_runtime.paths.labels.get(old_label).is_err();
     // A fresh label table is random, so only absence is asserted: the new label need not differ.
     assert_eq!(sessions_after_restart, 0, "no Session survives a restart");
     assert_eq!(paths_after_restart, 0, "no Path survives a restart");
@@ -1857,13 +1857,17 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         0,
         "no Session before the replay"
     );
-    assert_eq!(nodes[1].paths.path_count(), 0, "no Path before the replay");
+    assert_eq!(
+        nodes[1].path_runtime.paths.path_count(),
+        0,
+        "no Path before the replay"
+    );
     let (wall, now) = rounds.poll(&mut nodes, 1000)?;
     assert!(now < 60_000, "the case must stay inside the 60s lease");
     eprintln!(
         "native_peer_restart stage=restored_reauth now={now} sessions={} paths={}",
         nodes[1].session_engine.sessions.len(),
-        nodes[1].paths.path_count()
+        nodes[1].path_runtime.paths.path_count()
     );
     let invalid_before = drops(&nodes[1], "INVALID_LABEL");
     let delivered_before = nodes[1].stats.delivered;
@@ -1937,15 +1941,15 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         eprintln!(
             "native_peer_restart stage=path2_miss active={} source_paths={} ingress_labels={}",
             nodes[0].is_active(route, now),
-            nodes[0].paths.path_count(),
-            nodes[1].paths.labels.occupied(),
+            nodes[0].path_runtime.paths.path_count(),
+            nodes[1].path_runtime.paths.labels.occupied(),
         );
         return Err(Error::Invalid("PATH_INSTALL_FAILED"));
     }
     eprintln!(
         "native_peer_restart stage=path2 now={now} source_paths={} ingress_labels={}",
-        nodes[0].paths.path_count(),
-        nodes[1].paths.labels.occupied()
+        nodes[0].path_runtime.paths.path_count(),
+        nodes[1].path_runtime.paths.labels.occupied()
     );
     let second = nodes[0].send_packet(route, &packet, 8, None, now)?;
     assert_eq!(second.len(), 1, "one unfragmented DATA frame");

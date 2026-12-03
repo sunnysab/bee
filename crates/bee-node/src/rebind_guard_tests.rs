@@ -79,7 +79,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
 fn uninstalled_labels_cannot_allocate_active_label_rate_state() {
     let mut nodes = experiment::setup_hop(2, &[(0, 1)], false).unwrap();
     let unknown = (1..=u16::MAX)
-        .find(|id| nodes[1].paths.labels.get(*id).is_err())
+        .find(|id| nodes[1].path_runtime.paths.labels.get(*id).is_err())
         .unwrap();
     let mut bytes = bee_wire::DataHeader {
         ttl: 8,

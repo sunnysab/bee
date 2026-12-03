@@ -101,7 +101,13 @@ fn ack_payload(challenge: &Payload, echoed: std::net::SocketAddr) -> Payload {
 
 /// Hop epoch the local Installer actually bound one of this node's paths to.
 fn hop_epoch_of(node: &crate::Node, path: PathId, now_secs: u64) -> EpochId {
-    match node.paths.route(path, now_secs).expect("active path").mode {
+    match node
+        .path_runtime
+        .paths
+        .route(path, now_secs)
+        .expect("active path")
+        .mode
+    {
         IngressMode::HopAuth { epoch } => epoch,
         IngressMode::TrustedLab => panic!("expected a hop-authenticated path"),
     }
@@ -120,7 +126,7 @@ fn rb04_candidate_races() {
     let network = nodes[0].trust.network;
     let relay_address = nodes[1].addresses().unwrap()[0];
     let original = nodes[0].addresses().unwrap()[0];
-    let label = nodes[0].paths.route(forward, 0).unwrap().label;
+    let label = nodes[0].path_runtime.paths.route(forward, 0).unwrap().label;
     let epoch_a = nodes[0].session_epoch(sink).unwrap();
     let epoch_b = nodes[2].session_epoch(source).unwrap();
     let hop = nodes[0].neighbor_epoch(relay).unwrap();
@@ -325,7 +331,12 @@ fn rb04_candidate_races() {
     assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop));
     assert_eq!(nodes[1].neighbor_epoch(source), Some(hop));
     assert_eq!(
-        nodes[0].paths.route(forward, AT / 1000).unwrap().label,
+        nodes[0]
+            .path_runtime
+            .paths
+            .route(forward, AT / 1000)
+            .unwrap()
+            .label,
         label
     );
     assert_eq!(
@@ -386,7 +397,7 @@ fn rb06_context_isolation() {
     let original = nodes[0].addresses().unwrap()[0];
     let relay_v4 = nodes[1].addresses().unwrap()[0];
     let relay_v6 = nodes[1].addresses().unwrap()[1];
-    let label = nodes[0].paths.route(forward, 0).unwrap().label;
+    let label = nodes[0].path_runtime.paths.route(forward, 0).unwrap().label;
     let epoch_a = nodes[0].session_epoch(sink).unwrap();
     let epoch_b = nodes[2].session_epoch(source).unwrap();
     let noise_started = (nodes[0].stats.noise_started, nodes[2].stats.noise_started);
@@ -593,7 +604,7 @@ fn rb06_context_isolation() {
     nodes[0].sockets[0] = moved_socket.into();
     let fresh = experiment::path(&mut nodes, &[0, 1, 2], 5_000).unwrap();
     assert_ne!(
-        nodes[0].paths.route(fresh, 5).unwrap().label,
+        nodes[0].path_runtime.paths.route(fresh, 5).unwrap().label,
         label,
         "a rekey never reuses the old Label"
     );
@@ -632,7 +643,7 @@ fn rb06_context_isolation() {
         "a rebind and a hop rekey never re-handshake the endpoint session"
     );
     assert_eq!(
-        nodes[0].paths.route(forward, 5).unwrap().label,
+        nodes[0].path_runtime.paths.route(forward, 5).unwrap().label,
         label,
         "the pre-rekey Label is still the one that path installed"
     );

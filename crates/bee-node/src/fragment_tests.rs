@@ -125,7 +125,7 @@ fn only_authenticated_fragments_allocate_and_loss_timeout_and_revocation_release
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     session(&mut nodes, 0, 2, 0).unwrap();
     let p = path(&mut nodes, &[0, 1, 2], 0).unwrap();
-    let route = nodes[0].paths.route(p, 0).unwrap();
+    let route = nodes[0].path_runtime.paths.route(p, 0).unwrap();
     let packet = ip(1280, true);
     let mut frames = nodes[0].session_engine.sessions[&(route.peer, route.epoch)]
         .encrypt_packet(&packet, route.label, 8, 1200, true, 0)
@@ -174,7 +174,7 @@ fn only_authenticated_fragments_allocate_and_loss_timeout_and_revocation_release
 fn an_inflight_fragment_group_survives_authenticated_tuple_migration_and_epoch_rotation() {
     use std::net::UdpSocket;
     fn frames(node: &Node, path: bee_core::PathId, packet: &[u8], now: u64) -> Vec<Vec<u8>> {
-        let r = node.paths.route(path, now / 1000).unwrap();
+        let r = node.path_runtime.paths.route(path, now / 1000).unwrap();
         let mut frames = node.session_engine.sessions[&(r.peer, r.epoch)]
             .encrypt_packet(packet, r.label, 8, 1200, true, now / 1000)
             .unwrap();
@@ -192,7 +192,7 @@ fn an_inflight_fragment_group_survives_authenticated_tuple_migration_and_epoch_r
         frames
     }
     fn emit(nodes: &mut [Node], path: bee_core::PathId, frame: &[u8], now: u64) {
-        let r = nodes[0].paths.route(path, now / 1000).unwrap();
+        let r = nodes[0].path_runtime.paths.route(path, now / 1000).unwrap();
         let address = nodes[0].endpoint(r.next, now, None).unwrap();
         nodes[0]
             .transmit_bytes(r.next, address, frame, now)

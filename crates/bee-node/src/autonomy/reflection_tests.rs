@@ -69,7 +69,7 @@ fn a_translating_bootstrap_udp_path_publishes_the_actual_observed_socket() {
     let external = proxy.local_addr().unwrap();
     // The owned test proxy translates one exact pair; it does not emulate a NAT policy.
     lab.nodes[1].neighbors.remove(&home);
-    lab.nodes[1].routes.remove(&home);
+    lab.nodes[1].path_runtime.routes.remove(&home);
     lab.nodes[1]
         .enrollment
         .as_mut()
@@ -240,7 +240,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
         let remote: SocketAddr = "183.162.100.65:52007".parse().unwrap();
         let node = &mut lab.nodes[1];
         node.neighbors.clear();
-        node.routes.clear();
+        node.path_runtime.routes.clear();
         let peers: Vec<_> = if known { vec![public] } else { vec![] };
         with_synthetic_native_spec(
             node,
@@ -277,7 +277,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                     direct,
                     "{discovery}/{known}/{own_ticket}/{declared}"
                 );
-                assert_eq!(node.routes.contains_key(&peer), direct);
+                assert_eq!(node.path_runtime.routes.contains_key(&peer), direct);
                 if accepted {
                     assert!(
                         node.enrollment

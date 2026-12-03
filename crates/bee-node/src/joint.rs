@@ -1291,7 +1291,7 @@ fn drive(
                         "udp_sent":node.stats.udp_sent_frames,
                         "neighbors":node.session_engine.hop_preferred.keys().map(|id| hex(id)).collect::<Vec<_>>(),
                         "session_peers":node.session_engine.preferred.keys().map(|id| hex(id)).collect::<Vec<_>>(),
-                        "routes":node.routes.iter().map(|(dst,next)| json!([hex(dst),hex(next)])).collect::<Vec<_>>(),
+                        "routes":node.path_runtime.routes.iter().map(|(dst,next)| json!([hex(dst),hex(next)])).collect::<Vec<_>>(),
                         "handshakes":node.session_engine.handshakes.values().map(|h| json!({"peer":hex(&h.peer),
                             "neighbor_mode":h.mode==bee_core::session::Mode::NeighborAuth,
                             "initiator":h.initiator,"expires":h.expires})).collect::<Vec<_>>(),
@@ -2044,6 +2044,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     )?;
     let before = nodes[1].resources();
     let active_labels: Vec<_> = nodes[1]
+        .path_runtime
         .paths
         .labels
         .bindings()
@@ -2188,18 +2189,26 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         nodes[1].mesh_controller_resources().is_none() && nodes[1].inbox.is_empty(),
         "METADATA",
     )?;
-    require(nodes[1].paths.active_count() == 0, "PATH_STILL_ACTIVE")?;
+    require(
+        nodes[1].path_runtime.paths.active_count() == 0,
+        "PATH_STILL_ACTIVE",
+    )?;
     require(
         active_labels.iter().all(|(label, path, generation)| {
-            nodes[1].paths.labels.bindings().any(|(actual, binding)| {
-                actual == *label
-                    && binding.path == *path
-                    && binding.generation == *generation
-                    && matches!(
-                        binding.state,
-                        bee_core::label::State::Draining | bee_core::label::State::Quarantine
-                    )
-            })
+            nodes[1]
+                .path_runtime
+                .paths
+                .labels
+                .bindings()
+                .any(|(actual, binding)| {
+                    actual == *label
+                        && binding.path == *path
+                        && binding.generation == *generation
+                        && matches!(
+                            binding.state,
+                            bee_core::label::State::Draining | bee_core::label::State::Quarantine
+                        )
+                })
         }),
         "LABEL_RETIREMENT",
     )?;
