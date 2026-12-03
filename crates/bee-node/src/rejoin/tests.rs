@@ -1203,10 +1203,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
                 b.stats,
             )
         });
-    for now in (10000..=11000).step_by(25) {
-        a.poll(WALL + now / 1000, now).unwrap();
-        b.poll(WALL + now / 1000, now).unwrap();
-    }
+    pump(&mut a, &mut b, 10000, 11000, started);
     assert_eq!(a.inbox.len(), 1);
     assert_eq!(a.inbox.pop_front().unwrap().packet, packet);
     assert!(a.stats.delivered > 0);
