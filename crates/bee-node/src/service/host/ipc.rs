@@ -1,19 +1,18 @@
 //! 宿主 TUN 助手的本地通道。支持继承的匿名 socketpair 和 systemd 接受的有名连接。
 //!
-//! `AF_UNIX`/`SOCK_SEQPACKET` 每个记录承载一帧：四字节大端长度加 JSON，整帧至多 64 KiB。
+//! `AF_UNIX`/`SOCK_SEQPACKET` 每个记录承载一帧：四字节大端长度加二进制载荷，整帧至多 64 KiB。
 //! 每帧最多传一个文件描述符，接收的描述符均为 close-on-exec。
 //!
 //! What a frame *means* (operation names, versions, resource limits, address policy) belongs to
 //! `super`, which owns the message layer; nothing of that is duplicated here. This layer only
 //! refuses what it cannot account for: truncated frames, truncated or malformed control data,
-//! several descriptors in one record, empty records, a closed or foreign peer, and malformed JSON.
+//! several descriptors in one record, empty records, and a closed or foreign peer. The supplied
+//! typed decoder validates the payload before any received descriptor can escape this layer.
 //! A refused record never leaves a received descriptor open.
 //!
 //! Linux-only (`SOCK_SEQPACKET`, `SO_PEERCRED`, `MSG_CMSG_CLOEXEC`); registered by `super`.
 use bee_core::{Error, Result};
-use serde_json::Value;
 use std::{
-    io::Write,
     mem::size_of,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -27,7 +26,7 @@ fn invalid(code: &'static str) -> Error {
     Error::Invalid(code)
 }
 
-/// One whole frame: the length header plus the JSON body.
+/// One whole frame: the length header plus the binary body.
 const FRAME_MAX: usize = 64 * 1024;
 const HEADER: usize = size_of::<u32>();
 const PAYLOAD_MAX: usize = FRAME_MAX - HEADER;
@@ -167,16 +166,21 @@ impl Channel {
         Ok(())
     }
 
-    /// Sends one value and, when given, exactly one descriptor as a single frame.
+    /// Sends one binary payload and, when given, exactly one descriptor as a single frame.
     ///
     /// `fd` stays owned by the caller; `SCM_RIGHTS` duplicates it into the receiving process. A
     /// frame is sent whole or reported as an error, and the same absolute `deadline` bounds every
     /// wait, so a slow peer cannot extend the caller's budget.
-    pub(super) fn send(&self, value: &Value, fd: Option<RawFd>, deadline: Instant) -> Result<()> {
+    pub(super) fn send(&self, body: &[u8], fd: Option<RawFd>, deadline: Instant) -> Result<()> {
         if Instant::now() >= deadline {
             return Err(invalid("HOST_IPC_TIMEOUT"));
         }
-        let body = encode(value)?;
+        if body.is_empty() {
+            return Err(invalid("HOST_IPC_EMPTY_FRAME"));
+        }
+        if body.len() > PAYLOAD_MAX {
+            return Err(invalid("HOST_IPC_FRAME_TOO_LARGE"));
+        }
         let length = u32::try_from(body.len()).map_err(|_| invalid("HOST_IPC_FRAME_TOO_LARGE"))?;
         let mut header = length.to_be_bytes();
         let mut iovec = [
@@ -239,13 +243,17 @@ impl Channel {
         }
     }
 
-    /// Receives exactly one frame: a JSON value and at most one descriptor.
+    /// Receives and decodes exactly one binary frame and at most one descriptor.
     ///
     /// Arrival order is preserved by `SOCK_SEQPACKET`, so one record is never split or merged. A
     /// zero-length read is reported as a close when the peer has hung up and as an empty record
     /// otherwise; neither is ever accepted as a frame. The read buffer is one fixed 64KiB allocation
     /// per call, so no peer can make this side grow beyond a single frame.
-    pub(super) fn recv(&self, deadline: Instant) -> Result<(Value, Option<OwnedFd>)> {
+    pub(super) fn recv<T>(
+        &self,
+        deadline: Instant,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<(T, Option<OwnedFd>)> {
         let mut frame = vec![0u8; FRAME_MAX];
         let mut control = Control([0u8; CONTROL_BYTES]);
         let (length, flags, control_length) = loop {
@@ -328,8 +336,7 @@ impl Channel {
         if frame.len() != HEADER + declared {
             return Err(invalid("HOST_IPC_MALFORMED_FRAME"));
         }
-        let value =
-            serde_json::from_slice(&frame[HEADER..]).map_err(|_| invalid("HOST_IPC_JSON"))?;
+        let value = decode(&frame[HEADER..])?;
         if Instant::now() >= deadline {
             return Err(invalid("HOST_IPC_TIMEOUT"));
         }
@@ -579,48 +586,6 @@ fn hung_up(socket: RawFd) -> bool {
     ready > 0 && descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
-/// Serializes one value under the frame budget.
-///
-/// The bound applies while writing, not afterwards: a peer-supplied value that is too large stops
-/// the serializer at the limit instead of allocating its full expansion first.
-fn encode(value: &Value) -> Result<Vec<u8>> {
-    let mut writer = Bounded {
-        buffer: Vec::new(),
-        limit: PAYLOAD_MAX,
-        exceeded: false,
-    };
-    if serde_json::to_writer(&mut writer, value).is_err() {
-        return Err(invalid(if writer.exceeded {
-            "HOST_IPC_FRAME_TOO_LARGE"
-        } else {
-            "HOST_IPC_ENCODE"
-        }));
-    }
-    Ok(writer.buffer)
-}
-
-/// A writer that refuses to grow past the frame budget.
-struct Bounded {
-    buffer: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl Write for Bounded {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.buffer.len().saturating_add(bytes.len()) > self.limit {
-            self.exceeded = true;
-            return Err(std::io::Error::other("HOST_IPC_FRAME_TOO_LARGE"));
-        }
-        self.buffer.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Writes one `SCM_RIGHTS` control message and returns the control length to declare.
 fn write_descriptor(control: &mut Control, fd: RawFd) -> Result<usize> {
     if fd < 0 {
@@ -743,6 +708,10 @@ mod tests {
     /// A deadline far enough away that only a real bug can reach it.
     fn moment() -> Instant {
         Instant::now() + Duration::from_secs(10)
+    }
+
+    fn bytes(body: &[u8]) -> Result<Vec<u8>> {
+        Ok(body.to_vec())
     }
 
     fn code<T>(result: Result<T>) -> &'static str {
@@ -933,14 +902,16 @@ mod tests {
         let null = File::open("/dev/null").unwrap();
         server
             .send(
-                &serde_json::json!({"op": "tun"}),
+                &[0x81, 0, 4, b'b', b'e', b'e', b'0', 0, 0, 0, 4, 0, 0, 0, 0],
                 Some(null.as_raw_fd()),
                 moment(),
             )
             .unwrap();
         client.check_alive().unwrap();
-        let (reply, descriptor) = client.recv(moment()).unwrap();
-        assert_eq!(reply["op"], "tun");
+        let (reply, descriptor) = client.recv(moment(), super::super::Reply::parse).unwrap();
+        assert!(
+            matches!(reply, super::super::Reply::Tun { name, index: 4, vnet_hdr: 0 } if name == "bee0")
+        );
         assert_eq!(
             File::from(descriptor.unwrap()).metadata().unwrap().rdev(),
             null.metadata().unwrap().rdev()
@@ -954,30 +925,24 @@ mod tests {
     #[test]
     fn one_frame_round_trips_in_both_directions() {
         let (parent, child) = Channel::pair().unwrap();
-        let request =
-            serde_json::json!({"op": "materialize", "version": 7, "addresses": ["10.0.0.1"]});
+        let request = [0x04, 0, 0, 0, 0, 0, 0, 0, 7];
         parent.send(&request, None, moment()).unwrap();
-        let (received, descriptor) = child.recv(moment()).unwrap();
+        let (received, descriptor) = child.recv(moment(), bytes).unwrap();
         assert_eq!(received, request);
         assert!(descriptor.is_none());
 
-        let reply = serde_json::json!({"ok": true, "version": 7});
+        let reply = [0x84];
         child.send(&reply, None, moment()).unwrap();
-        let (received, descriptor) = parent.recv(moment()).unwrap();
+        let (received, descriptor) = parent.recv(moment(), bytes).unwrap();
         assert_eq!(received, reply);
         assert!(descriptor.is_none());
 
         // Several frames stay in order.
         for index in 0..4u32 {
-            parent
-                .send(&serde_json::json!({"index": index}), None, moment())
-                .unwrap();
+            parent.send(&index.to_be_bytes(), None, moment()).unwrap();
         }
         for index in 0..4u32 {
-            assert_eq!(
-                child.recv(moment()).unwrap().0,
-                serde_json::json!({"index": index})
-            );
+            assert_eq!(child.recv(moment(), bytes).unwrap().0, index.to_be_bytes());
         }
     }
 
@@ -987,14 +952,10 @@ mod tests {
         let null = File::open("/dev/null").unwrap();
         let expected = null.metadata().unwrap();
         parent
-            .send(
-                &serde_json::json!({"op": "handoff"}),
-                Some(null.as_raw_fd()),
-                moment(),
-            )
+            .send(&[0x81], Some(null.as_raw_fd()), moment())
             .unwrap();
-        let (value, descriptor) = child.recv(moment()).unwrap();
-        assert_eq!(value, serde_json::json!({"op": "handoff"}));
+        let (value, descriptor) = child.recv(moment(), bytes).unwrap();
+        assert_eq!(value, [0x81]);
         let received = File::from(descriptor.expect("one descriptor"));
         let actual = received.metadata().unwrap();
         // The same object arrived, not a lookalike: `/dev/null` is identified by device and inode.
@@ -1011,17 +972,17 @@ mod tests {
     }
 
     #[test]
-    fn oversize_values_are_refused_before_they_take_memory() {
+    fn oversize_payloads_are_refused_before_sending() {
         let (parent, child) = Channel::pair().unwrap();
-        let oversized = Value::String("a".repeat(FRAME_MAX));
+        let oversized = vec![0; FRAME_MAX];
         assert_eq!(
             code(parent.send(&oversized, None, moment())),
             "HOST_IPC_FRAME_TOO_LARGE"
         );
-        // A value whose JSON body is exactly the budget is still a valid frame.
-        let exact = Value::String("a".repeat(PAYLOAD_MAX - 2));
+        // A binary body exactly at the transport budget is still a valid frame.
+        let exact = vec![0; PAYLOAD_MAX];
         parent.send(&exact, None, moment()).unwrap();
-        assert_eq!(child.recv(moment()).unwrap().0, exact);
+        assert_eq!(child.recv(moment(), bytes).unwrap().0, exact);
     }
 
     #[test]
@@ -1033,45 +994,47 @@ mod tests {
         let declared = u32::try_from(PAYLOAD_MAX + 1).unwrap();
         oversized[..HEADER].copy_from_slice(&declared.to_be_bytes());
         raw_send(parent.as_raw_fd(), &oversized, &[]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_TRUNCATED");
+        assert_eq!(code(child.recv(moment(), bytes)), "HOST_IPC_TRUNCATED");
 
         // A record shorter than the length field.
         raw_send(parent.as_raw_fd(), b"{}", &[]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_MALFORMED_FRAME");
+        assert_eq!(
+            code(child.recv(moment(), bytes)),
+            "HOST_IPC_MALFORMED_FRAME"
+        );
 
         // A zero body length.
         raw_send(parent.as_raw_fd(), &0u32.to_be_bytes(), &[]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_EMPTY_FRAME");
+        assert_eq!(code(child.recv(moment(), bytes)), "HOST_IPC_EMPTY_FRAME");
 
         // A header that announces more than the record carries.
         let mut lying = Vec::new();
         lying.extend_from_slice(&64u32.to_be_bytes());
         lying.extend_from_slice(b"{}");
         raw_send(parent.as_raw_fd(), &lying, &[]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_MALFORMED_FRAME");
+        assert_eq!(
+            code(child.recv(moment(), bytes)),
+            "HOST_IPC_MALFORMED_FRAME"
+        );
 
         // Trailing bytes are not an extension point.
         let mut trailing = Vec::new();
         trailing.extend_from_slice(&2u32.to_be_bytes());
         trailing.extend_from_slice(b"{}x");
         raw_send(parent.as_raw_fd(), &trailing, &[]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_MALFORMED_FRAME");
+        assert_eq!(
+            code(child.recv(moment(), bytes)),
+            "HOST_IPC_MALFORMED_FRAME"
+        );
 
-        // A well-formed frame with malformed JSON.
-        let mut broken = Vec::new();
-        broken.extend_from_slice(&2u32.to_be_bytes());
-        broken.extend_from_slice(b"{\"");
+        // A well-formed transport frame still propagates a typed decoder refusal.
+        let broken = [0, 0, 0, 1, 0xff];
         raw_send(parent.as_raw_fd(), &broken, &[]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_JSON");
+        assert!(child.recv(moment(), super::super::Reply::parse).is_err());
 
         // Nothing was left behind: the channel is still usable.
-        parent
-            .send(&serde_json::json!({"op": "ping"}), None, moment())
-            .unwrap();
-        assert_eq!(
-            child.recv(moment()).unwrap().0,
-            serde_json::json!({"op": "ping"})
-        );
+        parent.send(&[0x84], None, moment()).unwrap();
+        assert_eq!(child.recv(moment(), bytes).unwrap().0, [0x84]);
     }
 
     #[test]
@@ -1089,16 +1052,14 @@ mod tests {
             &frame,
             &[first.as_raw_fd(), second.as_raw_fd()],
         );
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_MULTIPLE_FDS");
+        assert_eq!(code(child.recv(moment(), bytes)), "HOST_IPC_MULTIPLE_FDS");
         // The refused copy was closed, so only the test's own descriptor remains.
         assert_eq!(open_duplicates(inode), 1);
 
-        // Malformed JSON is refused for the same reason, with its descriptor dropped as well.
-        let mut broken = Vec::new();
-        broken.extend_from_slice(&4u32.to_be_bytes());
-        broken.extend_from_slice(b"{\"a\"");
+        // A typed protocol refusal drops its descriptor as well.
+        let broken = [0, 0, 0, 1, 0xff];
         raw_send(parent.as_raw_fd(), &broken, &[first.as_raw_fd()]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_JSON");
+        assert!(child.recv(moment(), super::super::Reply::parse).is_err());
         assert_eq!(open_duplicates(inode), 1);
     }
 
@@ -1109,7 +1070,7 @@ mod tests {
         let inode = inode_of(first.as_raw_fd());
         assert_eq!(open_duplicates(inode), 1);
         raw_send(parent.as_raw_fd(), b"", &[first.as_raw_fd()]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_EMPTY_FRAME");
+        assert_eq!(code(child.recv(moment(), bytes)), "HOST_IPC_EMPTY_FRAME");
         assert_eq!(open_duplicates(inode), 1);
     }
 
@@ -1125,7 +1086,10 @@ mod tests {
         let needed = cmsg_align(size_of::<libc::cmsghdr>() + MANY * size_of::<libc::c_int>());
         assert!(needed > CONTROL_BYTES, "the record must really overflow");
         raw_send(parent.as_raw_fd(), b"....", &[first.as_raw_fd(); MANY]);
-        assert_eq!(code(child.recv(moment())), "HOST_IPC_CONTROL_TRUNCATED");
+        assert_eq!(
+            code(child.recv(moment(), bytes)),
+            "HOST_IPC_CONTROL_TRUNCATED"
+        );
         // Whatever did arrive was dropped with the refused frame; only the test's copy remains.
         assert_eq!(open_duplicates(inode), 1);
     }
@@ -1134,12 +1098,12 @@ mod tests {
     fn a_closed_peer_is_reported_on_both_sides() {
         let (parent, child) = Channel::pair().unwrap();
         drop(child);
-        assert_eq!(code(parent.recv(moment())), "HOST_IPC_CLOSED");
+        assert_eq!(code(parent.recv(moment(), bytes)), "HOST_IPC_CLOSED");
 
         let (parent, child) = Channel::pair().unwrap();
         drop(child);
         assert_eq!(
-            code(parent.send(&serde_json::json!({"op": "ping"}), None, moment())),
+            code(parent.send(&[0x84], None, moment())),
             "HOST_IPC_CLOSED"
         );
     }
@@ -1149,20 +1113,15 @@ mod tests {
         let (parent, child) = Channel::pair().unwrap();
         let started = Instant::now();
         assert_eq!(
-            code(child.recv(Instant::now() + Duration::from_millis(50))),
+            code(child.recv(Instant::now() + Duration::from_millis(50), bytes)),
             "HOST_IPC_TIMEOUT"
         );
         assert!(started.elapsed() >= Duration::from_millis(50));
         // A deadline already in the past fails at once, and a record queued afterwards is still
         // available to a later call with a usable deadline.
-        parent
-            .send(&serde_json::json!({"op": "late"}), None, moment())
-            .unwrap();
-        assert_eq!(code(child.recv(started)), "HOST_IPC_TIMEOUT");
-        assert_eq!(
-            child.recv(moment()).unwrap().0,
-            serde_json::json!({"op": "late"})
-        );
+        parent.send(&[0x85], None, moment()).unwrap();
+        assert_eq!(code(child.recv(started, bytes)), "HOST_IPC_TIMEOUT");
+        assert_eq!(child.recv(moment(), bytes).unwrap().0, [0x85]);
     }
 
     #[test]
@@ -1191,7 +1150,7 @@ mod tests {
         let mut refused = false;
         for _ in 0..128 {
             let deadline = started + Duration::from_millis(20);
-            match parent.send(&Value::String("x".repeat(512)), None, deadline) {
+            match parent.send(&[0; 512], None, deadline) {
                 Err(Error::Invalid("HOST_IPC_TIMEOUT")) => {
                     refused = true;
                     break;
@@ -1400,7 +1359,7 @@ mod tests {
     fn a_negative_descriptor_argument_is_refused_before_sending() {
         let (parent, _child) = Channel::pair().unwrap();
         assert_eq!(
-            code(parent.send(&serde_json::json!({}), Some(-1), moment())),
+            code(parent.send(&[0x86], Some(-1), moment())),
             "HOST_IPC_DESCRIPTOR"
         );
     }

@@ -42,7 +42,6 @@ use crate::{
     tun::Tun,
 };
 use bee_core::{Error, Result};
-use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -144,10 +143,6 @@ impl Drop for Signals {
         STOP.store(false, Ordering::Relaxed);
         SIGNALS_ACTIVE.store(false, Ordering::Release);
     }
-}
-
-fn malformed() -> Error {
-    Error::Invalid("HOST_FRAME_MALFORMED")
 }
 
 fn clock() -> Error {
@@ -283,9 +278,8 @@ fn supervise(
     document: policy::Config,
 ) -> Result<()> {
     // 降权子进程通过前置检查后才创建资源。整个握手沿用子进程提交的截止时间。
-    let (frame, fd) = channel.recv(Instant::now() + TIMEOUT)?;
+    let ((frame, handshake), fd) = channel.recv(Instant::now() + TIMEOUT, Frame::parse)?;
     no_descriptor(fd)?;
-    let (frame, handshake) = Frame::parse(&frame)?;
     if !matches!(frame, Frame::Preflight) {
         return refuse(channel, Error::Invalid("HOST_HELPER_PROTOCOL"), handshake);
     }
@@ -306,13 +300,17 @@ fn supervise(
     let vnet_hdr = resource.vnet_hdr();
     let mut routes = Routes::host(resource);
     channel.send(
-        &json!({"op":"tun","name":&name,"index":index,"vnet_hdr":vnet_hdr}),
+        &Reply::Tun {
+            name: name.clone(),
+            index,
+            vnet_hdr,
+        }
+        .encode()?,
         Some(file.as_raw_fd()),
         handshake,
     )?;
-    let (frame, fd) = channel.recv(handshake)?;
+    let ((frame, _), fd) = channel.recv(handshake, Frame::parse)?;
     no_descriptor(fd)?;
-    let (frame, _) = Frame::parse(&frame)?;
     match frame {
         Frame::TunReceived {
             name: received,
@@ -325,7 +323,12 @@ fn supervise(
     // only copy and keeps just the recorded identity.
     drop(file);
     channel.send(
-        &json!({"op":"ready","name":&name,"index":index,"vnet_hdr":vnet_hdr}),
+        &Reply::Ready {
+            name,
+            index,
+            vnet_hdr,
+        }
+        .encode()?,
         None,
         handshake,
     )?;
@@ -362,13 +365,15 @@ fn supervise(
             next_conflict = Instant::now() + CONFLICT_POLL;
         }
         let idle = Instant::now() + IDLE;
-        let (frame, fd) = match channel.recv(stop_deadline.map_or(idle, |stop| stop.min(idle))) {
+        let ((frame, deadline), fd) = match channel.recv(
+            stop_deadline.map_or(idle, |stop| stop.min(idle)),
+            Frame::parse,
+        ) {
             // No request within one idle period is a normal tick, not a failure.
             Err(Error::Invalid("HOST_IPC_TIMEOUT")) => continue,
             result => result?,
         };
         no_descriptor(fd)?;
-        let (frame, deadline) = Frame::parse(&frame)?;
         let deadline = stop_deadline.map_or(deadline, |stop| stop.min(deadline));
         let stop_error = |error| stop_timeout(error, deadline, stop_deadline);
         if Instant::now() >= deadline {
@@ -379,28 +384,33 @@ fn supervise(
                 desired,
                 endpoints: submitted,
             } => {
-                let applied: Result<Value> = (|| {
+                let applied: Result<Reply> = (|| {
                     routes.apply_host(&desired, &submitted, deadline)?;
                     let matched = routes.version() == Some(desired.version);
-                    Ok(json!({"op":"applied","version":desired.version,"matched":matched}))
+                    Ok(Reply::Applied {
+                        version: desired.version,
+                        matched,
+                    })
                 })();
                 match applied {
                     Ok(reply) => {
                         endpoints = submitted;
-                        channel.send(&reply, None, deadline).map_err(stop_error)?;
+                        channel
+                            .send(&reply.encode()?, None, deadline)
+                            .map_err(stop_error)?;
                     }
                     Err(error) => return refuse(channel, stop_error(error), deadline),
                 }
             }
             Frame::Fence => match routes.fence_host(deadline) {
                 Ok(()) => channel
-                    .send(&json!({"op":"fenced"}), None, deadline)
+                    .send(&Reply::Fenced.encode()?, None, deadline)
                     .map_err(stop_error)?,
                 Err(error) => return refuse(channel, stop_error(error), deadline),
             },
             Frame::Stopping => {
                 channel
-                    .send(&json!({"op":"stopped"}), None, deadline)
+                    .send(&Reply::Stopped.encode()?, None, deadline)
                     .map_err(stop_error)?;
                 // No further health check: the child still owns the only descriptor and closes it
                 // after this acknowledgement, so nothing here may report an external deletion.
@@ -435,7 +445,7 @@ fn stop_timeout(error: Error, deadline: Instant, stop: Option<Instant>) -> Error
 
 /// A refusal retains the original deadline; even an error reply cannot acquire another window.
 fn refuse(channel: &mut ipc::Channel, error: Error, deadline: Instant) -> Result<()> {
-    let _ = channel.send(&json!({"op":"error"}), None, deadline);
+    let _ = channel.send(&Reply::Error.encode()?, None, deadline);
     Err(error)
 }
 
@@ -443,8 +453,8 @@ fn refuse(channel: &mut ipc::Channel, error: Error, deadline: Instant) -> Result
 /// two cases apart, so a normal stop is never reported as an abnormal one.
 fn ended_without_stop(channel: &mut ipc::Channel, child: &mut ManagedChild) -> Result<()> {
     let clean = matches!(
-        channel.recv(Instant::now() + IDLE),
-        Ok((value, None)) if matches!(Frame::parse(&value), Ok((Frame::Stopping, _)))
+        channel.recv(Instant::now() + IDLE, Frame::parse),
+        Ok(((Frame::Stopping, _), None))
     );
     let status = child.finish()?;
     if clean && status.success() {
@@ -811,6 +821,7 @@ enum Request {
     Fence,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Reply {
     Tun {
         name: String,
@@ -832,53 +843,74 @@ enum Reply {
 }
 
 impl Reply {
-    fn parse(value: &Value) -> Result<Self> {
-        let map = value.as_object().ok_or_else(malformed)?;
-        let op = map
-            .get("op")
-            .and_then(Value::as_str)
-            .ok_or_else(malformed)?;
-        match op {
-            "tun" => {
-                exact(map, &["op", "name", "index", "vnet_hdr"])?;
-                Ok(Reply::Tun {
-                    name: text(map, "name")?.to_owned(),
-                    index: u32::try_from(number(map, "index")?).map_err(|_| malformed())?,
-                    vnet_hdr: declared_vnet_hdr(map)?,
-                })
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut decoder = Decoder::new(bytes, true)?;
+        let reply = match decoder.op {
+            0x81 | 0x82 => {
+                let name = decoder.name()?;
+                let index = decoder.u32("index")?;
+                let vnet_hdr = decoder.vnet_hdr()?;
+                if decoder.op == 0x81 {
+                    Self::Tun {
+                        name,
+                        index,
+                        vnet_hdr,
+                    }
+                } else {
+                    Self::Ready {
+                        name,
+                        index,
+                        vnet_hdr,
+                    }
+                }
             }
-            "ready" => {
-                exact(map, &["op", "name", "index", "vnet_hdr"])?;
-                Ok(Reply::Ready {
-                    name: text(map, "name")?.to_owned(),
-                    index: u32::try_from(number(map, "index")?).map_err(|_| malformed())?,
-                    vnet_hdr: declared_vnet_hdr(map)?,
-                })
+            0x83 => Self::Applied {
+                version: decoder.u64("version")?,
+                matched: match decoder.u8("matched")? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(protocol(decoder.op, "matched", Fault::InvalidValue)),
+                },
+            },
+            0x84 => Self::Fenced,
+            0x85 => Self::Stopped,
+            0x86 => Self::Error,
+            _ => return Err(protocol(decoder.op, "op", Fault::UnknownOp)),
+        };
+        decoder.finish()?;
+        Ok(reply)
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let op = match self {
+            Self::Tun { .. } => 0x81,
+            Self::Ready { .. } => 0x82,
+            Self::Applied { .. } => 0x83,
+            Self::Fenced => 0x84,
+            Self::Stopped => 0x85,
+            Self::Error => 0x86,
+        };
+        let mut encoder = Encoder::new(op);
+        match self {
+            Self::Tun {
+                name,
+                index,
+                vnet_hdr,
             }
-            "applied" => {
-                exact(map, &["op", "version", "matched"])?;
-                Ok(Reply::Applied {
-                    version: number(map, "version")?,
-                    matched: map
-                        .get("matched")
-                        .and_then(Value::as_bool)
-                        .ok_or_else(malformed)?,
-                })
+            | Self::Ready {
+                name,
+                index,
+                vnet_hdr,
+            } => {
+                encoder.interface(name, *index, *vnet_hdr)?;
             }
-            "fenced" => {
-                exact(map, &["op"])?;
-                Ok(Reply::Fenced)
+            Self::Applied { version, matched } => {
+                encoder.bytes.extend_from_slice(&version.to_be_bytes());
+                encoder.bytes.push(u8::from(*matched));
             }
-            "stopped" => {
-                exact(map, &["op"])?;
-                Ok(Reply::Stopped)
-            }
-            "error" => {
-                exact(map, &["op"])?;
-                Ok(Reply::Error)
-            }
-            _ => Err(Error::Invalid("HOST_HELPER_PROTOCOL")),
+            Self::Fenced | Self::Stopped | Self::Error => {}
         }
+        Ok(encoder.bytes)
     }
 }
 
@@ -1009,10 +1041,10 @@ impl Client {
             State::Failed => return Err(Error::Invalid("HOST_HELPER_FAILED")),
         };
         let (deadline, ns) = request_deadline()?;
-        channel.send(&json!({"op":"stopping","deadline_ns":ns}), None, deadline)?;
-        let (reply, fd) = channel.recv(deadline)?;
+        channel.send(&Frame::Stopping.encode(ns)?, None, deadline)?;
+        let (reply, fd) = channel.recv(deadline, Reply::parse)?;
         no_descriptor(fd)?;
-        match Reply::parse(&reply)? {
+        match reply {
             Reply::Stopped => {
                 self.finished = true;
                 Ok(())
@@ -1062,21 +1094,20 @@ impl Client {
     fn issue(&mut self, request: Request) -> Result<()> {
         // The deadline starts now, so the blocking pool's queueing is inside the same budget.
         let (deadline, ns) = request_deadline()?;
-        let message = match &request {
-            Request::Apply(view) => json!({
-                "op":"apply",
-                "version":view.version,
-                "addresses":view.addresses,
-                "routes":view.routes,
-                "endpoints":view.endpoints,
-                "deadline_ns":ns,
-            }),
-            Request::Fence => json!({"op":"fence","deadline_ns":ns}),
-        };
         let State::Ready(channel) = std::mem::replace(&mut self.state, State::Failed) else {
             return Err(Error::Invalid("HOST_HELPER_BUSY"));
         };
         self.confirmed = None;
+        let message = match &request {
+            Request::Apply(view) => Encoder::apply(
+                view.version,
+                &view.addresses,
+                &view.routes,
+                &view.endpoints,
+                ns,
+            )?,
+            Request::Fence => Frame::Fence.encode(ns)?,
+        };
         let job = tokio::task::spawn_blocking(move || exchange(channel, message, deadline));
         self.state = State::Busy { job, request };
         Ok(())
@@ -1116,13 +1147,13 @@ fn poll_finished<T>(
 /// One bounded request/reply pair on the private channel. Runs on a blocking thread.
 fn exchange(
     channel: ipc::Channel,
-    message: Value,
+    message: Vec<u8>,
     deadline: Instant,
 ) -> Result<(ipc::Channel, Reply)> {
     channel.send(&message, None, deadline)?;
-    let (reply, fd) = channel.recv(deadline)?;
+    let (reply, fd) = channel.recv(deadline, Reply::parse)?;
     no_descriptor(fd)?;
-    Ok((channel, Reply::parse(&reply)?))
+    Ok((channel, reply))
 }
 
 /// Preflight, device handover and acknowledgement inside one shared 5 s window. The read-side
@@ -1130,17 +1161,13 @@ fn exchange(
 fn handshake(channel: &mut ipc::Channel) -> Result<Tun> {
     let deadline = Instant::now() + TIMEOUT;
     let ns = monotonic_ns()?.checked_add(TIMEOUT_NS).ok_or_else(clock)?;
-    channel.send(
-        &json!({"op":"preflight_ready","deadline_ns":ns}),
-        None,
-        deadline,
-    )?;
-    let (reply, fd) = channel.recv(deadline)?;
+    channel.send(&Frame::Preflight.encode(ns)?, None, deadline)?;
+    let (reply, fd) = channel.recv(deadline, Reply::parse)?;
     let Reply::Tun {
         name,
         index,
         vnet_hdr,
-    } = Reply::parse(&reply)?
+    } = reply
     else {
         return Err(Error::Invalid("HOST_HELPER_PROTOCOL"));
     };
@@ -1152,19 +1179,18 @@ fn handshake(channel: &mut ipc::Channel) -> Result<Tun> {
     // plus the declared read-side format.
     let tun = Tun::from_host_file(File::from(fd), &name, index, gso)?;
     channel.send(
-        &json!({
-            "op":"tun_received",
-            "name":name,
-            "index":index,
-            "vnet_hdr":vnet_hdr,
-            "deadline_ns":ns,
-        }),
+        &Frame::TunReceived {
+            name: name.clone(),
+            index,
+            vnet_hdr,
+        }
+        .encode(ns)?,
         None,
         deadline,
     )?;
-    let (reply, fd) = channel.recv(deadline)?;
+    let (reply, fd) = channel.recv(deadline, Reply::parse)?;
     no_descriptor(fd)?;
-    match Reply::parse(&reply)? {
+    match reply {
         Reply::Ready {
             name: ready,
             index: ready_index,
@@ -1178,7 +1204,8 @@ fn handshake(channel: &mut ipc::Channel) -> Result<Tun> {
 // Frames
 // ---------------------------------------------------------------------------------------------
 
-/// One validated child request, with the deadline the manager will actually dispatch under.
+/// One validated child request. Its dispatch deadline is returned separately by the decoder.
+#[derive(Debug)]
 enum Frame {
     Preflight,
     TunReceived {
@@ -1196,116 +1223,267 @@ enum Frame {
 }
 
 impl Frame {
-    /// Trust boundary: the object shape, the operation, every value and the deadline are checked
-    /// before anything is dispatched. Duplicate set members and extra fields are refused.
-    fn parse(value: &Value) -> Result<(Self, Instant)> {
-        let map = value.as_object().ok_or_else(malformed)?;
-        let op = map
-            .get("op")
-            .and_then(Value::as_str)
-            .ok_or_else(malformed)?;
-        let now = monotonic_ns()?;
-        let deadline = deadline_from(number(map, "deadline_ns")?, now)?;
-        let frame = match op {
-            "preflight_ready" => {
-                exact(map, &["op", "deadline_ns"])?;
-                Frame::Preflight
-            }
-            "tun_received" => {
-                exact(map, &["op", "name", "index", "vnet_hdr", "deadline_ns"])?;
-                Frame::TunReceived {
-                    name: text(map, "name")?.to_owned(),
-                    index: u32::try_from(number(map, "index")?).map_err(|_| malformed())?,
-                    vnet_hdr: declared_vnet_hdr(map)?,
-                }
-            }
-            "apply" => {
-                exact(
-                    map,
-                    &[
-                        "op",
-                        "version",
-                        "addresses",
-                        "routes",
-                        "endpoints",
-                        "deadline_ns",
-                    ],
-                )?;
-                let desired = Desired {
-                    version: number(map, "version")?,
-                    addresses: addresses(map, "addresses")?,
-                    routes: addresses(map, "routes")?,
-                };
-                if desired.addresses.len() > MAX_ENTRIES || desired.routes.len() > MAX_ENTRIES {
-                    return Err(Error::Invalid("HOST_FRAME_TOO_LARGE"));
-                }
-                Frame::Apply {
-                    desired,
-                    endpoints: addresses(map, "endpoints")?,
-                }
-            }
-            "fence" => {
-                exact(map, &["op", "deadline_ns"])?;
-                Frame::Fence
-            }
-            "stopping" => {
-                exact(map, &["op", "deadline_ns"])?;
-                Frame::Stopping
-            }
-            // No shell, argv, path or interface request exists at all.
-            _ => return Err(Error::Invalid("HOST_FRAME_OP")),
+    /// Decodes exactly one request, returning its clamped deadline outside the enum.
+    fn parse(bytes: &[u8]) -> Result<(Self, Instant)> {
+        let mut decoder = Decoder::new(bytes, false)?;
+        let frame = match decoder.op {
+            0x01 => Self::Preflight,
+            0x02 => Self::TunReceived {
+                name: decoder.name()?,
+                index: decoder.u32("index")?,
+                vnet_hdr: decoder.vnet_hdr()?,
+            },
+            0x03 => Self::Apply {
+                desired: Desired {
+                    version: decoder.u64("version")?,
+                    addresses: decoder.set("addresses")?,
+                    routes: decoder.set("routes")?,
+                },
+                endpoints: decoder.set("endpoints")?,
+            },
+            0x04 => Self::Fence,
+            0x05 => Self::Stopping,
+            _ => return Err(protocol(decoder.op, "op", Fault::UnknownOp)),
         };
+        let ns = decoder.u64("deadline_ns")?;
+        decoder.finish()?;
+        let deadline = deadline_from(ns, monotonic_ns()?)?;
         Ok((frame, deadline))
     }
-}
 
-/// Both directions are exact: a missing or an unknown field is the same refusal.
-fn exact(map: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
-    if map.len() != allowed.len() || map.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(malformed());
+    fn encode(&self, ns: u64) -> Result<Vec<u8>> {
+        let op = match self {
+            Self::Preflight => 0x01,
+            Self::TunReceived { .. } => 0x02,
+            Self::Apply { desired, endpoints } => {
+                return Encoder::apply(
+                    desired.version,
+                    &desired.addresses,
+                    &desired.routes,
+                    endpoints,
+                    ns,
+                );
+            }
+            Self::Fence => 0x04,
+            Self::Stopping => 0x05,
+        };
+        let mut encoder = Encoder::new(op);
+        if let Self::TunReceived {
+            name,
+            index,
+            vnet_hdr,
+        } = self
+        {
+            encoder.interface(name, *index, *vnet_hdr)?;
+        }
+        encoder.bytes.extend_from_slice(&ns.to_be_bytes());
+        Ok(encoder.bytes)
     }
-    Ok(())
 }
 
-fn number(map: &Map<String, Value>, key: &str) -> Result<u64> {
-    map.get(key).and_then(Value::as_u64).ok_or_else(malformed)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    UnknownOp,
+    WrongDirection,
+    Truncated,
+    TrailingBytes,
+    TooManyEntries,
+    DuplicateAddress,
+    InvalidFamily,
+    InvalidName,
+    InvalidUtf8,
+    InvalidValue,
 }
 
-fn text<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
-    map.get(key).and_then(Value::as_str).ok_or_else(malformed)
+/// Structured wire errors retain the operation and field through the shared I/O error wrapper.
+#[derive(Debug)]
+struct ProtocolError {
+    op: u8,
+    field: &'static str,
+    fault: Fault,
 }
 
-/// The declared read-side frame format. Only a plain device and a `virtio_net_hdr` device exist,
-/// so every other number is a malformed frame instead of a layout the receiver would guess at.
-fn declared_vnet_hdr(map: &Map<String, Value>) -> Result<u32> {
-    match u32::try_from(number(map, "vnet_hdr")?).map_err(|_| malformed())? {
-        0 => Ok(0),
-        VNET_HDR => Ok(VNET_HDR),
-        _ => Err(malformed()),
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HOST_FRAME op=0x{:02x} field={}: {:?}",
+            self.op, self.field, self.fault
+        )
     }
 }
 
-/// Bounded, typed and duplicate-free. A repeated member is a malformed frame, not a shorter set.
-fn addresses(map: &Map<String, Value>, key: &str) -> Result<BTreeSet<IpAddr>> {
-    let values = map
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(malformed)?;
-    if values.len() > MAX_ENTRIES {
-        return Err(Error::Invalid("HOST_FRAME_TOO_LARGE"));
+impl std::error::Error for ProtocolError {}
+
+fn protocol(op: u8, field: &'static str, fault: Fault) -> Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        ProtocolError { op, field, fault },
+    )
+    .into()
+}
+
+struct Decoder<'a> {
+    op: u8,
+    remaining: &'a [u8],
+}
+
+impl<'a> Decoder<'a> {
+    fn new(bytes: &'a [u8], reply: bool) -> Result<Self> {
+        let (&op, remaining) = bytes
+            .split_first()
+            .ok_or_else(|| protocol(0, "op", Fault::Truncated))?;
+        if !matches!(op, 0x01..=0x05 | 0x81..=0x86) {
+            return Err(protocol(op, "op", Fault::UnknownOp));
+        }
+        if (op & 0xf0 == 0x80) != reply {
+            return Err(protocol(op, "op", Fault::WrongDirection));
+        }
+        Ok(Self { op, remaining })
     }
-    let mut set = BTreeSet::new();
-    for value in values {
-        let address: IpAddr = value
-            .as_str()
-            .ok_or_else(malformed)?
-            .parse()
-            .map_err(|_| malformed())?;
-        if !set.insert(address) {
-            return Err(Error::Invalid("HOST_FRAME_DUPLICATE"));
+
+    fn take(&mut self, count: usize, field: &'static str) -> Result<&'a [u8]> {
+        let (value, remaining) = self
+            .remaining
+            .split_at_checked(count)
+            .ok_or_else(|| protocol(self.op, field, Fault::Truncated))?;
+        self.remaining = remaining;
+        Ok(value)
+    }
+
+    fn array<const N: usize>(&mut self, field: &'static str) -> Result<[u8; N]> {
+        let mut value = [0; N];
+        value.copy_from_slice(self.take(N, field)?);
+        Ok(value)
+    }
+
+    fn u8(&mut self, field: &'static str) -> Result<u8> {
+        Ok(u8::from_be_bytes(self.array(field)?))
+    }
+
+    fn u16(&mut self, field: &'static str) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.array(field)?))
+    }
+
+    fn u32(&mut self, field: &'static str) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.array(field)?))
+    }
+
+    fn u64(&mut self, field: &'static str) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.array(field)?))
+    }
+
+    fn name(&mut self) -> Result<String> {
+        let length = usize::from(self.u16("name")?);
+        if length == 0 || length >= libc::IFNAMSIZ {
+            return Err(protocol(self.op, "name", Fault::InvalidName));
+        }
+        let bytes = self.take(length, "name")?;
+        let name = std::str::from_utf8(bytes)
+            .map_err(|_| protocol(self.op, "name", Fault::InvalidUtf8))?;
+        Ok(name.to_owned())
+    }
+
+    fn vnet_hdr(&mut self) -> Result<u32> {
+        let value = self.u32("vnet_hdr")?;
+        if !matches!(value, 0 | VNET_HDR) {
+            return Err(protocol(self.op, "vnet_hdr", Fault::InvalidValue));
+        }
+        Ok(value)
+    }
+
+    fn set(&mut self, field: &'static str) -> Result<BTreeSet<IpAddr>> {
+        let count = usize::from(self.u16(field)?);
+        if count > MAX_ENTRIES {
+            return Err(protocol(self.op, field, Fault::TooManyEntries));
+        }
+        let mut addresses = BTreeSet::new();
+        for _ in 0..count {
+            let address = match self.u8(field)? {
+                4 => IpAddr::from(self.array::<4>(field)?),
+                6 => IpAddr::from(self.array::<16>(field)?),
+                _ => return Err(protocol(self.op, field, Fault::InvalidFamily)),
+            };
+            if !addresses.insert(address) {
+                return Err(protocol(self.op, field, Fault::DuplicateAddress));
+            }
+        }
+        Ok(addresses)
+    }
+
+    fn finish(self) -> Result<()> {
+        if !self.remaining.is_empty() {
+            return Err(protocol(self.op, "trailing", Fault::TrailingBytes));
+        }
+        Ok(())
+    }
+}
+
+/// Every variable-width field is bounded before writing. Even three full IPv6 sets fit in 64 KiB.
+struct Encoder {
+    op: u8,
+    bytes: Vec<u8>,
+}
+
+impl Encoder {
+    fn new(op: u8) -> Self {
+        Self {
+            op,
+            bytes: vec![op],
         }
     }
-    Ok(set)
+
+    fn interface(&mut self, name: &str, index: u32, vnet_hdr: u32) -> Result<()> {
+        if name.is_empty() || name.len() >= libc::IFNAMSIZ {
+            return Err(protocol(self.op, "name", Fault::InvalidName));
+        }
+        if !matches!(vnet_hdr, 0 | VNET_HDR) {
+            return Err(protocol(self.op, "vnet_hdr", Fault::InvalidValue));
+        }
+        self.bytes
+            .extend_from_slice(&(name.len() as u16).to_be_bytes());
+        self.bytes.extend_from_slice(name.as_bytes());
+        self.bytes.extend_from_slice(&index.to_be_bytes());
+        self.bytes.extend_from_slice(&vnet_hdr.to_be_bytes());
+        Ok(())
+    }
+
+    fn set(&mut self, field: &'static str, addresses: &BTreeSet<IpAddr>) -> Result<()> {
+        if addresses.len() > MAX_ENTRIES {
+            return Err(protocol(self.op, field, Fault::TooManyEntries));
+        }
+        self.bytes
+            .extend_from_slice(&(addresses.len() as u16).to_be_bytes());
+        for address in addresses {
+            match address {
+                IpAddr::V4(address) => {
+                    self.bytes.push(4);
+                    self.bytes.extend_from_slice(&address.octets());
+                }
+                IpAddr::V6(address) => {
+                    self.bytes.push(6);
+                    self.bytes.extend_from_slice(&address.octets());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(
+        version: u64,
+        addresses: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<IpAddr>,
+        endpoints: &BTreeSet<IpAddr>,
+        ns: u64,
+    ) -> Result<Vec<u8>> {
+        let mut encoder = Self::new(0x03);
+        encoder.bytes.extend_from_slice(&version.to_be_bytes());
+        encoder.set("addresses", addresses)?;
+        encoder.set("routes", routes)?;
+        encoder.set("endpoints", endpoints)?;
+        encoder.bytes.extend_from_slice(&ns.to_be_bytes());
+        Ok(encoder.bytes)
+    }
 }
 
 #[cfg(test)]
@@ -1383,157 +1561,333 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::Invalid("HOST_TEST_REFUSAL"))));
         assert!(matches!(
-            client.recv(Instant::now() + Duration::from_millis(20)),
+            client.recv(Instant::now() + Duration::from_millis(20), Reply::parse),
             Err(Error::Invalid("HOST_IPC_TIMEOUT"))
         ));
     }
 
-    #[test]
-    fn frames_accept_exactly_the_five_child_operations() {
-        let frame = json!({"op":"preflight_ready","deadline_ns":live()});
-        assert!(matches!(Frame::parse(&frame).unwrap().0, Frame::Preflight));
-        let frame =
-            json!({"op":"tun_received","name":"bee0","index":4,"vnet_hdr":0,"deadline_ns":live()});
-        assert!(matches!(
-            Frame::parse(&frame).unwrap().0,
+    fn request_examples() -> Vec<Frame> {
+        vec![
+            Frame::Preflight,
             Frame::TunReceived {
+                name: "bee0".into(),
                 index: 4,
                 vnet_hdr: 0,
-                ..
-            }
-        ));
-        let frame =
-            json!({"op":"tun_received","name":"bee0","index":4,"vnet_hdr":10,"deadline_ns":live()});
-        assert!(matches!(
-            Frame::parse(&frame).unwrap().0,
+            },
             Frame::TunReceived {
+                name: "bee0".into(),
                 index: 4,
-                vnet_hdr: 10,
-                ..
+                vnet_hdr: VNET_HDR,
+            },
+            Frame::Apply {
+                desired: desired(3, &["10.64.0.1", "fd00::1"], &["10.64.0.2", "fd00::2"]),
+                endpoints: ips(&["192.0.2.7", "2001:db8::7"]),
+            },
+            Frame::Fence,
+            Frame::Stopping,
+        ]
+    }
+
+    fn reply_examples() -> Vec<Reply> {
+        vec![
+            Reply::Tun {
+                name: "bee0".into(),
+                index: 4,
+                vnet_hdr: 0,
+            },
+            Reply::Tun {
+                name: "bee0".into(),
+                index: 4,
+                vnet_hdr: VNET_HDR,
+            },
+            Reply::Ready {
+                name: "bee0".into(),
+                index: 4,
+                vnet_hdr: 0,
+            },
+            Reply::Ready {
+                name: "bee0".into(),
+                index: 4,
+                vnet_hdr: VNET_HDR,
+            },
+            Reply::Applied {
+                version: u64::MAX,
+                matched: true,
+            },
+            Reply::Applied {
+                version: 0,
+                matched: false,
+            },
+            Reply::Fenced,
+            Reply::Stopped,
+            Reply::Error,
+        ]
+    }
+
+    fn assert_fault<T>(result: Result<T>, op: u8, field: &str, fault: Fault) {
+        let Err(Error::Io(error)) = result else {
+            panic!("expected a structured protocol error");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let error = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<ProtocolError>()
+            .unwrap();
+        assert_eq!((error.op, error.field, error.fault), (op, field, fault));
+    }
+
+    #[test]
+    fn every_request_variant_round_trips() {
+        let ns = live();
+        for frame in request_examples() {
+            let encoded = frame.encode(ns).unwrap();
+            let (decoded, deadline) = Frame::parse(&encoded).unwrap();
+            assert!(deadline > Instant::now());
+            assert!(deadline <= Instant::now() + TIMEOUT);
+            match (&frame, &decoded) {
+                (Frame::Preflight, Frame::Preflight)
+                | (Frame::Fence, Frame::Fence)
+                | (Frame::Stopping, Frame::Stopping) => {}
+                (
+                    Frame::TunReceived {
+                        name,
+                        index,
+                        vnet_hdr,
+                    },
+                    Frame::TunReceived {
+                        name: other_name,
+                        index: other_index,
+                        vnet_hdr: other_hdr,
+                    },
+                ) => {
+                    assert_eq!(
+                        (name, index, vnet_hdr),
+                        (other_name, other_index, other_hdr)
+                    );
+                }
+                (
+                    Frame::Apply { desired, endpoints },
+                    Frame::Apply {
+                        desired: other,
+                        endpoints: other_endpoints,
+                    },
+                ) => {
+                    assert_eq!(desired.version, other.version);
+                    assert_eq!(desired.addresses, other.addresses);
+                    assert_eq!(desired.routes, other.routes);
+                    assert_eq!(endpoints, other_endpoints);
+                }
+                other => panic!("round-trip changed the request: {other:?}"),
             }
-        ));
-        let frame = json!({"op":"fence","deadline_ns":live()});
-        assert!(matches!(Frame::parse(&frame).unwrap().0, Frame::Fence));
-        let frame = json!({"op":"stopping","deadline_ns":live()});
-        assert!(matches!(Frame::parse(&frame).unwrap().0, Frame::Stopping));
+            assert_eq!(decoded.encode(ns).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn every_reply_variant_round_trips() {
+        for reply in reply_examples() {
+            assert_eq!(Reply::parse(&reply.encode().unwrap()).unwrap(), reply);
+        }
+    }
+
+    #[test]
+    fn binary_layout_uses_big_endian_fields() {
+        let ns = 0x0102_0304_0506_0708;
+        assert_eq!(
+            Frame::Fence.encode(ns).unwrap(),
+            [4, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        let reply = Reply::Tun {
+            name: "bee0".into(),
+            index: 0x0102_0304,
+            vnet_hdr: 10,
+        };
+        assert_eq!(
+            reply.encode().unwrap(),
+            [0x81, 0, 4, b'b', b'e', b'e', b'0', 1, 2, 3, 4, 0, 0, 0, 10]
+        );
+        let frame = Encoder::apply(
+            1,
+            &ips(&["1.2.3.4", "::1"]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            ns,
+        )
+        .unwrap();
+        let mut expected = vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 4, 1, 2, 3, 4, 6];
+        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        expected.extend_from_slice(&[0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame, expected);
+    }
+
+    #[test]
+    fn unknown_and_wrong_direction_operations_are_refused() {
+        for op in 0..=u8::MAX {
+            if !matches!(op, 0x01..=0x05 | 0x81..=0x86) {
+                assert_fault(Frame::parse(&[op]), op, "op", Fault::UnknownOp);
+                assert_fault(Reply::parse(&[op]), op, "op", Fault::UnknownOp);
+            } else if op < 0x80 {
+                assert_fault(Reply::parse(&[op]), op, "op", Fault::WrongDirection);
+            } else {
+                assert_fault(Frame::parse(&[op]), op, "op", Fault::WrongDirection);
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_truncation_and_trailing_byte_is_refused() {
+        for frame in request_examples() {
+            let mut bytes = frame.encode(live()).unwrap();
+            for length in 0..bytes.len() {
+                assert!(
+                    Frame::parse(&bytes[..length]).is_err(),
+                    "{frame:?} at {length}"
+                );
+            }
+            bytes.push(0);
+            assert_fault(
+                Frame::parse(&bytes),
+                bytes[0],
+                "trailing",
+                Fault::TrailingBytes,
+            );
+        }
+        for reply in reply_examples() {
+            let mut bytes = reply.encode().unwrap();
+            for length in 0..bytes.len() {
+                assert!(
+                    Reply::parse(&bytes[..length]).is_err(),
+                    "{reply:?} at {length}"
+                );
+            }
+            bytes.push(0);
+            assert_fault(
+                Reply::parse(&bytes),
+                bytes[0],
+                "trailing",
+                Fault::TrailingBytes,
+            );
+        }
+        assert_fault(Frame::parse(&[4, 0]), 4, "deadline_ns", Fault::Truncated);
+        assert_fault(Reply::parse(&[0x83, 0]), 0x83, "version", Fault::Truncated);
+    }
+
+    #[test]
+    fn apply_sets_reject_513_duplicates_and_invalid_families() {
+        let full: BTreeSet<IpAddr> = (0..512u128)
+            .map(|index| IpAddr::V6(std::net::Ipv6Addr::from(index)))
+            .collect();
+        let bytes = Encoder::apply(u64::MAX, &full, &full, &full, live()).unwrap();
+        let (Frame::Apply { desired, endpoints }, _) = Frame::parse(&bytes).unwrap() else {
+            panic!("expected apply");
+        };
+        assert_eq!(desired.version, u64::MAX);
+        assert_eq!(desired.addresses, full);
+        assert_eq!(desired.routes, full);
+        assert_eq!(endpoints, full);
+        let mut over = full.clone();
+        over.insert("ffff::1".parse().unwrap());
+        for (index, field) in ["addresses", "routes", "endpoints"].into_iter().enumerate() {
+            let mut prefix = vec![3];
+            prefix.extend_from_slice(&1u64.to_be_bytes());
+            prefix.extend_from_slice(&[0; 4][..index * 2]);
+            let mut bytes = prefix.clone();
+            bytes.extend_from_slice(&513u16.to_be_bytes());
+            assert_fault(Frame::parse(&bytes), 3, field, Fault::TooManyEntries);
+            for family in [0, 5, 7, 255] {
+                let mut bytes = prefix.clone();
+                bytes.extend_from_slice(&[0, 1, family]);
+                assert_fault(Frame::parse(&bytes), 3, field, Fault::InvalidFamily);
+            }
+            for (family, address) in [(4, vec![10, 0, 0, 1]), (6, vec![0; 16])] {
+                let mut bytes = prefix.clone();
+                bytes.extend_from_slice(&[0, 2]);
+                for _ in 0..2 {
+                    bytes.push(family);
+                    bytes.extend_from_slice(&address);
+                }
+                assert_fault(Frame::parse(&bytes), 3, field, Fault::DuplicateAddress);
+            }
+            let mut encoder = Encoder::new(3);
+            assert_fault(encoder.set(field, &over), 3, field, Fault::TooManyEntries);
+        }
+    }
+
+    #[test]
+    fn interface_names_are_nonempty_bounded_utf8() {
+        for op in [2, 0x81, 0x82] {
+            for name in [
+                vec![],
+                vec![b'a'; 16],
+                vec![0xff],
+                "蜂蜂蜂蜂蜂蜂".as_bytes().to_vec(),
+            ] {
+                let mut bytes = vec![op];
+                bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                bytes.extend_from_slice(&name);
+                bytes.extend_from_slice(&4u32.to_be_bytes());
+                bytes.extend_from_slice(&0u32.to_be_bytes());
+                let expected = if name == [0xff] {
+                    Fault::InvalidUtf8
+                } else {
+                    Fault::InvalidName
+                };
+                if op == 2 {
+                    bytes.extend_from_slice(&live().to_be_bytes());
+                    assert_fault(Frame::parse(&bytes), op, "name", expected);
+                } else {
+                    assert_fault(Reply::parse(&bytes), op, "name", expected);
+                }
+            }
+            let mut encoder = Encoder::new(op);
+            assert_fault(encoder.interface("", 4, 0), op, "name", Fault::InvalidName);
+            assert_fault(
+                encoder.interface("1234567890123456", 4, 0),
+                op,
+                "name",
+                Fault::InvalidName,
+            );
+        }
+        for name in ["123456789012345", "蜂蜂蜂蜂蜂"] {
+            let reply = Reply::Ready {
+                name: name.into(),
+                index: 4,
+                vnet_hdr: 0,
+            };
+            assert_eq!(Reply::parse(&reply.encode().unwrap()).unwrap(), reply);
+        }
     }
 
     #[test]
     fn only_the_two_declared_frame_formats_cross_the_channel() {
-        // Both directions declare the same two values: a plain device and virtio_net_hdr.
-        for value in [0, 10] {
-            let frame = json!({
-                "op":"tun_received","name":"bee0","index":4,
-                "vnet_hdr":value,"deadline_ns":live(),
-            });
-            assert!(Frame::parse(&frame).is_ok(), "{value}");
-            for op in ["tun", "ready"] {
-                let reply = json!({"op":op,"name":"bee0","index":4,"vnet_hdr":value});
-                assert!(Reply::parse(&reply).is_ok(), "{op} {value}");
+        for op in [2, 0x81, 0x82] {
+            for value in [0, VNET_HDR, 1, 4, 12, 20, u32::MAX] {
+                let mut bytes = vec![op, 0, 4, b'b', b'e', b'e', b'0'];
+                bytes.extend_from_slice(&4u32.to_be_bytes());
+                bytes.extend_from_slice(&value.to_be_bytes());
+                if op == 2 {
+                    bytes.extend_from_slice(&live().to_be_bytes());
+                    if matches!(value, 0 | VNET_HDR) {
+                        assert!(Frame::parse(&bytes).is_ok());
+                    } else {
+                        assert_fault(Frame::parse(&bytes), op, "vnet_hdr", Fault::InvalidValue);
+                    }
+                } else if matches!(value, 0 | VNET_HDR) {
+                    assert!(Reply::parse(&bytes).is_ok());
+                } else {
+                    assert_fault(Reply::parse(&bytes), op, "vnet_hdr", Fault::InvalidValue);
+                }
             }
         }
-        // A missing, mistyped or undeclared format is refused instead of being guessed at.
-        for value in [
-            json!(-1),
-            json!(1),
-            json!(4),
-            json!(12),
-            json!(20),
-            json!("10"),
-            json!(null),
-        ] {
-            let frame = json!({
-                "op":"tun_received","name":"bee0","index":4,
-                "vnet_hdr":value,"deadline_ns":live(),
-            });
-            assert!(matches!(
-                Frame::parse(&frame),
-                Err(Error::Invalid("HOST_FRAME_MALFORMED"))
-            ));
-            for op in ["tun", "ready"] {
-                let reply = json!({"op":op,"name":"bee0","index":4,"vnet_hdr":value});
-                assert!(matches!(
-                    Reply::parse(&reply),
-                    Err(Error::Invalid("HOST_FRAME_MALFORMED"))
-                ));
-            }
+        let mut reply = Reply::Applied {
+            version: 1,
+            matched: true,
         }
-        // The field is mandatory in both directions, never a default.
-        let absent = json!({"op":"tun_received","name":"bee0","index":4,"deadline_ns":live()});
-        assert!(Frame::parse(&absent).is_err());
-        for op in ["tun", "ready"] {
-            assert!(Reply::parse(&json!({"op":op,"name":"bee0","index":4})).is_err());
-        }
-    }
-
-    #[test]
-    fn unknown_operations_and_extra_fields_are_refused() {
-        for refused in [
-            json!({"op":"shell","deadline_ns":live()}),
-            json!({"op":"exec","deadline_ns":live()}),
-            json!({"op":"<empty>","deadline_ns":live()}),
-            json!({"op":"preflight_ready","deadline_ns":live(),"path":"/bin/sh"}),
-            json!({"op":"preflight_ready"}),
-            json!({"op":"fence","deadline_ns":live(),"name":"bee0"}),
-            json!({"op":"stopping","deadline_ns":live(),"signal":9}),
-            // The frame format belongs to the handover, not to a later request.
-            json!({"op":"fence","deadline_ns":live(),"vnet_hdr":10}),
-            json!({"deadline_ns":live()}),
-            json!([]),
-            json!("preflight_ready"),
-        ] {
-            let error = Frame::parse(&refused).err().expect("frame must be refused");
-            assert!(matches!(
-                error,
-                Error::Invalid("HOST_FRAME_OP") | Error::Invalid("HOST_FRAME_MALFORMED")
-            ));
-        }
-    }
-
-    #[test]
-    fn apply_frames_are_bounded_typed_and_duplicate_free() {
-        let frame = json!({
-            "op":"apply","version":3,
-            "addresses":["10.64.0.1","fd00::1"],
-            "routes":["10.64.0.2"],
-            "endpoints":["192.0.2.7"],
-            "deadline_ns":live(),
-        });
-        let (frame, _) = Frame::parse(&frame).unwrap();
-        let Frame::Apply { desired, endpoints } = frame else {
-            panic!("apply frame expected")
-        };
-        assert_eq!(desired.version, 3);
-        assert_eq!(desired.addresses, ips(&["10.64.0.1", "fd00::1"]));
-        assert_eq!(desired.routes, ips(&["10.64.0.2"]));
-        assert_eq!(endpoints, ips(&["192.0.2.7"]));
-
-        for refused in [
-            // A repeated member must not silently collapse into a shorter view.
-            json!({"op":"apply","version":1,"addresses":["10.64.0.1","10.64.0.1"],"routes":[],"endpoints":[],"deadline_ns":live()}),
-            json!({"op":"apply","version":1,"addresses":["not-an-address"],"routes":[],"endpoints":[],"deadline_ns":live()}),
-            json!({"op":"apply","version":1,"addresses":[7],"routes":[],"endpoints":[],"deadline_ns":live()}),
-            json!({"op":"apply","version":-1,"addresses":[],"routes":[],"endpoints":[],"deadline_ns":live()}),
-            json!({"op":"apply","version":1,"addresses":[],"routes":[],"endpoints":[],"deadline_ns":live(),"interface":"eth0"}),
-            json!({"op":"apply","version":1,"addresses":[],"routes":[],"deadline_ns":live()}),
-            json!({"op":"apply","addresses":[],"routes":[],"endpoints":[],"deadline_ns":live()}),
-        ] {
-            assert!(Frame::parse(&refused).is_err(), "{refused}");
-        }
-
-        // 512 entries are accepted, 513 are refused.
-        let full: Vec<String> = (0..MAX_ENTRIES)
-            .map(|index| format!("10.64.{}.{}", index / 256, index % 256))
-            .collect();
-        let accepted = json!({"op":"apply","version":1,"addresses":full.clone(),"routes":[],"endpoints":[],"deadline_ns":live()});
-        assert!(Frame::parse(&accepted).is_ok());
-        let mut over = full;
-        over.push("10.65.0.1".to_owned());
-        let refused = json!({"op":"apply","version":1,"addresses":over,"routes":[],"endpoints":[],"deadline_ns":live()});
-        assert!(matches!(
-            Frame::parse(&refused),
-            Err(Error::Invalid("HOST_FRAME_TOO_LARGE"))
-        ));
+        .encode()
+        .unwrap();
+        reply[9] = 2;
+        assert_fault(Reply::parse(&reply), 0x83, "matched", Fault::InvalidValue);
     }
 
     #[test]
@@ -1550,14 +1904,18 @@ mod tests {
                 Err(Error::Invalid("HOST_IPC_DEADLINE"))
             ));
         }
-        let frame = json!({"op":"fence","deadline_ns":now.saturating_sub(1)});
+        let frame = Frame::Fence.encode(now.saturating_sub(1)).unwrap();
         assert!(matches!(
             Frame::parse(&frame),
             Err(Error::Invalid("HOST_IPC_DEADLINE"))
         ));
-        // Both directions must stay exact about the field.
-        let frame = json!({"op":"fence","deadline_ns":"100"});
-        assert!(Frame::parse(&frame).is_err());
+        // A partial deadline is refused rather than acquiring a fresh budget.
+        assert_fault(
+            Frame::parse(&[4, 0, 0, 0]),
+            4,
+            "deadline_ns",
+            Fault::Truncated,
+        );
     }
 
     #[test]
@@ -1618,33 +1976,38 @@ mod tests {
         // echoes the submitted version, so only the client's own bookkeeping decides a match.
         let manager = std::thread::spawn(move || {
             loop {
-                let Ok((frame, fd)) = parent.recv(deadline) else {
+                let Ok(((frame, _), fd)) = parent.recv(deadline, Frame::parse) else {
                     return;
                 };
                 assert!(fd.is_none());
-                match frame["op"].as_str() {
-                    Some("apply") => {
+                match frame {
+                    Frame::Apply { desired, endpoints } => {
                         counted.fetch_add(1, Ordering::SeqCst);
-                        assert_eq!(frame["endpoints"], json!(["192.0.2.7"]));
+                        assert_eq!(endpoints, ips(&["192.0.2.7"]));
                         parent
                             .send(
-                                &json!({"op":"applied","version":frame["version"],"matched":true}),
+                                &Reply::Applied {
+                                    version: desired.version,
+                                    matched: true,
+                                }
+                                .encode()
+                                .unwrap(),
                                 None,
                                 deadline,
                             )
                             .unwrap();
                     }
-                    Some("fence") => {
+                    Frame::Fence => {
                         counted_fences.fetch_add(1, Ordering::SeqCst);
                         parent
-                            .send(&json!({"op":"fenced"}), None, deadline)
+                            .send(&Reply::Fenced.encode().unwrap(), None, deadline)
                             .unwrap();
                     }
-                    Some("stopping") => {
+                    Frame::Stopping => {
                         counted_stops.fetch_add(1, Ordering::SeqCst);
                         // The acknowledgement is what allows the child to close the device.
                         parent
-                            .send(&json!({"op":"stopped"}), None, deadline)
+                            .send(&Reply::Stopped.encode().unwrap(), None, deadline)
                             .unwrap();
                         return;
                     }
@@ -1730,23 +2093,31 @@ mod tests {
     #[test]
     fn a_refusal_or_a_mismatched_reply_ends_the_client_permanently() {
         for reply in [
-            json!({"op":"error"}),
+            Reply::Error,
             // A reply that names another version cannot confirm the request that is in flight.
-            json!({"op":"applied","version":99,"matched":true}),
-            json!({"op":"applied","version":1,"matched":false}),
+            Reply::Applied {
+                version: 99,
+                matched: true,
+            },
+            Reply::Applied {
+                version: 1,
+                matched: false,
+            },
             // Neither can a reply for another operation.
-            json!({"op":"fenced"}),
+            Reply::Fenced,
         ] {
             let (side, parent) = ipc::Channel::pair().unwrap();
             let deadline = Instant::now() + TIMEOUT;
             let refusal = reply.clone();
             let manager = std::thread::spawn(move || {
-                let (frame, _) = parent.recv(deadline).unwrap();
-                assert_eq!(frame["op"], json!("apply"));
-                parent.send(&refusal, None, deadline).unwrap();
+                let ((frame, _), _) = parent.recv(deadline, Frame::parse).unwrap();
+                assert!(matches!(frame, Frame::Apply { .. }));
+                parent
+                    .send(&refusal.encode().unwrap(), None, deadline)
+                    .unwrap();
                 // A failed request closes its channel; it is never retried.
                 assert!(matches!(
-                    parent.recv(Instant::now() + Duration::from_millis(300)),
+                    parent.recv(Instant::now() + Duration::from_millis(300), Frame::parse),
                     Err(Error::Invalid("HOST_IPC_CLOSED"))
                 ));
             });
@@ -1755,7 +2126,7 @@ mod tests {
                 let view = desired(1, &["10.64.0.1"], &[]);
                 assert!(!client.apply(&view, &BTreeSet::new()).unwrap());
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(client.apply(&view, &BTreeSet::new()).is_err(), "{reply}");
+                assert!(client.apply(&view, &BTreeSet::new()).is_err(), "{reply:?}");
                 // Sticky: later calls report the failure instead of issuing a new request.
                 assert!(client.apply(&view, &BTreeSet::new()).is_err());
                 assert!(client.fence().is_err());
@@ -1767,5 +2138,33 @@ mod tests {
             });
             manager.join().unwrap();
         }
+    }
+
+    #[test]
+    fn an_encoding_failure_ends_the_client_without_sending_or_retrying() {
+        let (side, parent) = ipc::Channel::pair().unwrap();
+        let mut client = Client::new(side);
+        let view = Desired {
+            version: 1,
+            addresses: (0..513u128)
+                .map(|value| IpAddr::V6(std::net::Ipv6Addr::from(value)))
+                .collect(),
+            routes: BTreeSet::new(),
+        };
+        assert_fault(
+            client.apply(&view, &BTreeSet::new()),
+            3,
+            "addresses",
+            Fault::TooManyEntries,
+        );
+        assert!(matches!(client.state, State::Failed));
+        assert!(matches!(
+            client.apply(&desired(2, &[], &[]), &BTreeSet::new()),
+            Err(Error::Invalid("HOST_HELPER_FAILED"))
+        ));
+        assert!(matches!(
+            parent.recv(Instant::now() + TIMEOUT, Frame::parse),
+            Err(Error::Invalid("HOST_IPC_CLOSED"))
+        ));
     }
 }
