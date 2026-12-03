@@ -101,6 +101,7 @@ impl Node {
             // for the same Peer is not evidence that the placeholder is still wanted.
             if created
                 && !self
+                    .session_engine
                     .handshakes
                     .values()
                     .any(|handshake| handshake.mode == Mode::NeighborAuth && handshake.peer == peer)

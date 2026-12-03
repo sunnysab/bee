@@ -361,14 +361,19 @@ fn raw_cookie_admission_is_bounded() {
     let expired_wall = WALL + EXPIRY_WALL_DELTA_S;
     let expired_now = EXPIRY_NOW_MS;
     assert!(
-        node.cookies
+        node.session_engine
+            .cookies()
             .verify(network, source, old.handshake, &old.cookie, WALL),
         "the captured Cookie was not genuine at capture time"
     );
     assert!(
-        !node
-            .cookies
-            .verify(network, source, old.handshake, &old.cookie, expired_wall),
+        !node.session_engine.cookies().verify(
+            network,
+            source,
+            old.handshake,
+            &old.cookie,
+            expired_wall
+        ),
         "the Cookie survived the simulated wall-clock advance"
     );
     assert_eq!(

@@ -1289,10 +1289,10 @@ fn drive(
                         "node":hex(&node.id()), "resources":resources_json(&node.resources()),
                         "drop_reasons":node.stats.drop_reasons, "control_errors":node.stats.control_errors,
                         "udp_sent":node.stats.udp_sent_frames,
-                        "neighbors":node.hop_preferred.keys().map(|id| hex(id)).collect::<Vec<_>>(),
-                        "session_peers":node.preferred.keys().map(|id| hex(id)).collect::<Vec<_>>(),
+                        "neighbors":node.session_engine.hop_preferred.keys().map(|id| hex(id)).collect::<Vec<_>>(),
+                        "session_peers":node.session_engine.preferred.keys().map(|id| hex(id)).collect::<Vec<_>>(),
                         "routes":node.routes.iter().map(|(dst,next)| json!([hex(dst),hex(next)])).collect::<Vec<_>>(),
-                        "handshakes":node.handshakes.values().map(|h| json!({"peer":hex(&h.peer),
+                        "handshakes":node.session_engine.handshakes.values().map(|h| json!({"peer":hex(&h.peer),
                             "neighbor_mode":h.mode==bee_core::session::Mode::NeighborAuth,
                             "initiator":h.initiator,"expires":h.expires})).collect::<Vec<_>>(),
                     })).collect::<Vec<_>>() })

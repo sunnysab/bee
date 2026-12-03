@@ -59,12 +59,15 @@ impl Fixture {
                     .bindings()
                     .any(|(_, b)| b.state == LabelState::Active)
             );
-            assert!(!node.hop_keys.is_empty());
-            assert!(node.handshakes.is_empty());
+            assert!(!node.session_engine.hop_keys.is_empty());
+            assert!(node.session_engine.handshakes.is_empty());
         }
-        assert!(!nodes[0].sessions.is_empty() && !nodes[3].sessions.is_empty());
         assert!(
-            nodes[1].sessions.is_empty(),
+            !nodes[0].session_engine.sessions.is_empty()
+                && !nodes[3].session_engine.sessions.is_empty()
+        );
+        assert!(
+            nodes[1].session_engine.sessions.is_empty(),
             "transit must not own E2E keys"
         );
         Self {
@@ -80,7 +83,7 @@ fn snapshot(node: &Node) -> Value {
     let r = node.resources();
     json!({
         "native_some": node.native.is_some(), "sockets": node.sockets.len(),
-        "neighbors": r.neighbors, "ready_neighbors": node.hop_preferred.len(),
+        "neighbors": r.neighbors, "ready_neighbors": node.session_engine.hop_preferred.len(),
         "active_paths": node.paths.active_count(), "path_tombstones_and_live": r.paths,
         "live_labels": node.paths.labels.bindings().filter(|(_, b)|
             b.state == LabelState::Active && b.lease_until > 0).count(),
@@ -102,6 +105,7 @@ fn synthetic<T>(
     operation: impl FnOnce(&mut Node, Rc<RefCell<State>>) -> T,
 ) -> T {
     let hop_keys: Vec<_> = node
+        .session_engine
         .hop_keys
         .values()
         .flat_map(|session| [&session.send, &session.receive])
@@ -208,10 +212,12 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
     assert!(node.sockets.is_empty() && node.tcp.is_empty());
     assert!(node.enrollment.is_none() && node.service_plane.is_none());
     assert!(node.pending.is_empty() && node.responses.is_empty());
-    assert!(node.sessions.is_empty() && node.hop_keys.is_empty());
-    assert!(node.preferred.is_empty() && node.hop_preferred.is_empty());
+    assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
+    assert!(
+        node.session_engine.preferred.is_empty() && node.session_engine.hop_preferred.is_empty()
+    );
     assert!(node.neighbors.is_empty() && node.routes.is_empty());
-    assert!(node.handshakes.is_empty() && node.challenges.is_empty());
+    assert!(node.session_engine.handshakes.is_empty() && node.challenges.is_empty());
     assert!(node.inbox.is_empty() && node.source_paths.is_empty());
     assert_eq!(node.resources().retained_packet_bytes, 0);
     assert_eq!(node.resources().reassembly_groups, 0);
@@ -517,7 +523,7 @@ fn transit_installer_and_inbound_labels_retire_without_network_abort() {
     let paths = f.paths;
     let publics = [f.nodes[0].identity.public(), f.nodes[3].identity.public()];
     let node = &mut f.nodes[1];
-    assert!(node.sessions.is_empty());
+    assert!(node.session_engine.sessions.is_empty());
     assert!(node.paths.labels.bindings().count() >= 2);
     // A real signed probe with an ACK/retry obligation, not an invented empty transaction.
     let peer = fds(node);
@@ -862,7 +868,7 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
                     assert_eq!(node.native_depth, 1);
                     assert!(node.sockets.is_empty());
                     assert!(
-                        !node.sessions.is_empty(),
+                        !node.session_engine.sessions.is_empty(),
                         "outer operation still owns cleanup"
                     );
                     let path = captured
@@ -982,7 +988,7 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     assert_eq!(controller.managed_paths, 2);
     assert_eq!(controller.ready_paths, 2);
     assert!(controller.targets > 0);
-    assert!(!node.sessions.is_empty() && !node.hop_keys.is_empty());
+    assert!(!node.session_engine.sessions.is_empty() && !node.session_engine.hop_keys.is_empty());
     assert!(
         node.paths
             .labels

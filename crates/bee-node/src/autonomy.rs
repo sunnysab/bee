@@ -1031,7 +1031,8 @@ impl Node {
         Ok(())
     }
     fn gossip_peers(&self, now: u64) -> VecDeque<NodeId> {
-        self.hop_preferred
+        self.session_engine
+            .hop_preferred
             .keys()
             .copied()
             .filter(|peer| {
@@ -1310,7 +1311,7 @@ impl Node {
                     if origin != own && congested && !f.repair && s.prefer_waiting_punch =>
                 {
                     s.punch
-                        .waiting_punch_target(f, origin, &self.hop_preferred)
+                        .waiting_punch_target(f, origin, &self.session_engine.hop_preferred)
                         .filter(|&target| target != 0)
                 }
                 _ => None,
@@ -1436,7 +1437,7 @@ impl Node {
             if self.neighbor_epoch(peer) != Some(epoch) {
                 return None;
             }
-            let hop = self.hop_keys.get(&(peer, epoch))?;
+            let hop = self.session_engine.hop_keys.get(&(peer, epoch))?;
             if !Record::decode(&flood.bytes).is_ok_and(|record| {
                 matches!(record.body, Body::Link { up: true, proof, .. } if proof == hop.hash)
             }) {
@@ -1455,8 +1456,8 @@ impl Node {
             let Some(view) = graph.nodes.get(&peer) else {
                 continue;
             };
-            let epoch = self.hop_preferred[&peer];
-            let Some(hop) = self.hop_keys.get(&(peer, epoch)) else {
+            let epoch = self.session_engine.hop_preferred[&peer];
+            let Some(hop) = self.session_engine.hop_keys.get(&(peer, epoch)) else {
                 continue;
             };
             for (endpoint, _) in self.ready_transports(peer, now) {
@@ -1498,7 +1499,7 @@ impl Node {
                 if prior.get(key) != Some(fact) && state.punch.contains(&key.0) {
                     state
                         .first_punched_links
-                        .insert(*key, self.hop_preferred[&key.0]);
+                        .insert(*key, self.session_engine.hop_preferred[&key.0]);
                 }
             }
         }
@@ -1637,7 +1638,8 @@ impl Node {
                 || waiting_for_initiator
         }));
         excluded.extend(
-            self.handshakes
+            self.session_engine
+                .handshakes
                 .values()
                 .filter(|h| {
                     h.mode == Mode::NeighborAuth
@@ -2280,7 +2282,7 @@ pub(crate) mod tests {
         let now = 5000;
         let wall = WALL + now / 1000;
         let id = subject.id();
-        assert_eq!(relay.hop_preferred.len(), 3);
+        assert_eq!(relay.session_engine.hop_preferred.len(), 3);
         let state = &mut relay.enrollment.as_mut().unwrap().autonomy;
         state.next_publish = now + 10_000;
         state.next_entropy = now;
@@ -2891,10 +2893,11 @@ pub(crate) mod tests {
         state.dial_after.insert(peer, 1_000);
 
         node.discover_peers(WALL, 999).unwrap();
-        assert!(node.handshakes.is_empty());
+        assert!(node.session_engine.handshakes.is_empty());
         node.discover_peers(WALL + 1, 1_000).unwrap();
         assert!(
-            node.handshakes
+            node.session_engine
+                .handshakes
                 .values()
                 .any(|h| h.peer == peer && h.initiator)
         );
@@ -2951,7 +2954,7 @@ pub(crate) mod tests {
                     pending
                 );
                 assert!(
-                    node.handshakes.is_empty(),
+                    node.session_engine.handshakes.is_empty(),
                     "failed dial must not become half-open"
                 );
                 result
@@ -3038,8 +3041,8 @@ pub(crate) mod tests {
         let ae = lab.nodes[1].neighbor_epoch(b).unwrap();
         let be = lab.nodes[2].neighbor_epoch(a).unwrap();
         assert_eq!(
-            lab.nodes[1].hop_keys[&(b, ae)].hash,
-            lab.nodes[2].hop_keys[&(a, be)].hash
+            lab.nodes[1].session_engine.hop_keys[&(b, ae)].hash,
+            lab.nodes[2].session_engine.hop_keys[&(a, be)].hash
         );
     }
     #[test]
@@ -3067,7 +3070,7 @@ pub(crate) mod tests {
         let dead_v4 = lab.nodes[0].sockets.remove(index);
         let end = 19_500;
         lab.pump(0, 0);
-        assert!(lab.nodes[1].handshakes.values().any(|h| {
+        assert!(lab.nodes[1].session_engine.handshakes.values().any(|h| {
             h.mode == Mode::NeighborAuth
                 && h.peer == root
                 && h.address.is_some_and(|address| address.is_ipv4())
@@ -3098,13 +3101,18 @@ pub(crate) mod tests {
         assert!(
             leaf_v6 && root_v6,
             "the live IPv6 pin never authenticated: leaf={leaf_v6} root={root_v6} half_open={} dials={:?} stats={:?}",
-            leaf.handshakes.values().filter(|h| h.peer == root).count(),
+            leaf.session_engine
+                .handshakes
+                .values()
+                .filter(|h| h.peer == root)
+                .count(),
             leaf.enrollment.as_ref().map(|e| e.autonomy.dials),
             leaf.stats
         );
         // The existing busy guard is untouched: one NeighborAuth attempt per peer, ever.
         assert!(
-            leaf.handshakes
+            leaf.session_engine
+                .handshakes
                 .values()
                 .filter(|h| h.mode == Mode::NeighborAuth && h.peer == root)
                 .count()
@@ -3114,7 +3122,7 @@ pub(crate) mod tests {
         let epoch = leaf
             .neighbor_epoch(root)
             .expect("an authenticated IPv6 tuple installs its Hop epoch");
-        assert!(leaf.hop_keys.contains_key(&(root, epoch)));
+        assert!(leaf.session_engine.hop_keys.contains_key(&(root, epoch)));
         let mut buffer = [0u8; 1200];
         assert!(
             dead_v4.recv_from(&mut buffer).is_ok(),
@@ -3135,7 +3143,13 @@ pub(crate) mod tests {
         assert_eq!(leaf.stats.last_drop, Some("NO_SOCKET_FAMILY"));
         assert_eq!(leaf.stats.drop_reasons.get("NO_SOCKET_FAMILY"), Some(&1));
         assert_eq!(leaf.enrollment.as_ref().unwrap().autonomy.dials, 1);
-        assert!(!leaf.handshakes.values().any(|h| h.peer == root));
+        assert!(
+            !leaf
+                .session_engine
+                .handshakes
+                .values()
+                .any(|h| h.peer == root)
+        );
     }
 
     #[test]
@@ -3254,7 +3268,7 @@ pub(crate) mod tests {
                 .admit_member_ticket(old, WALL + 6, 6500)
                 .is_err()
         );
-        assert!(lab.nodes[2].hop_preferred.is_empty());
+        assert!(lab.nodes[2].session_engine.hop_preferred.is_empty());
     }
     #[test]
     fn unpossessed_authority_grants_are_only_relay_material_not_membership() {

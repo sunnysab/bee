@@ -961,7 +961,11 @@ pub(crate) mod tests {
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
         assert!(node.neighbors.is_empty() && node.routes.is_empty());
-        assert!(node.handshakes.is_empty() && node.sessions.is_empty() && node.inbox.is_empty());
+        assert!(
+            node.session_engine.handshakes.is_empty()
+                && node.session_engine.sessions.is_empty()
+                && node.inbox.is_empty()
+        );
         assert_eq!(
             (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
             sent

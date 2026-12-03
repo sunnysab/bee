@@ -1528,8 +1528,8 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     let unsolicited_before = drops(&nodes[1], "UNSOLICITED_SESSION_READY");
     let bad_before = drops(&nodes[1], "BAD_CONTROL_PAYLOAD");
     let delivered_before = nodes[1].stats.delivered;
-    let hops_before = nodes[1].hop_keys.len();
-    let sessions_before = nodes[1].sessions.len();
+    let hops_before = nodes[1].session_engine.hop_keys.len();
+    let sessions_before = nodes[1].session_engine.sessions.len();
     let paths_before = nodes[1].paths.path_count();
     let (id, epoch, hash) = (
         bee_core::random::<16>()?,
@@ -1537,7 +1537,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
         bee_core::random::<32>()?,
     );
     assert!(
-        !nodes[1].handshakes.contains_key(&id),
+        !nodes[1].session_engine.handshakes.contains_key(&id),
         "the fixture id must be unsolicited"
     );
     let sender = &mut nodes[0];
@@ -1591,7 +1591,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     let unsolicited = drops(&nodes[1], "UNSOLICITED_SESSION_READY") - unsolicited_before;
     let bad = drops(&nodes[1], "BAD_CONTROL_PAYLOAD") - bad_before;
     let delivered = nodes[1].stats.delivered - delivered_before;
-    let sessions = nodes[1].sessions.len();
+    let sessions = nodes[1].session_engine.sessions.len();
     let paths = nodes[1].paths.path_count();
     let head_after = nodes[1]
         .management_state()
@@ -1603,7 +1603,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     assert_eq!(bad, 2, "both version-two frames are bad CONTROL payloads");
     assert_eq!(delivered, 0, "no DATA was delivered");
     assert_eq!(
-        nodes[1].hop_keys.len(),
+        nodes[1].session_engine.hop_keys.len(),
         hops_before,
         "no Hop epoch was minted"
     );
@@ -1738,7 +1738,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         nodes[1].paths.labels.get(old_label).is_ok(),
         "the label must be live before the restart"
     );
-    assert_eq!(nodes[1].sessions.len(), 1);
+    assert_eq!(nodes[1].session_engine.sessions.len(), 1);
     assert!(
         nodes[1].management_ready(),
         "no commit may be in flight before the snapshot"
@@ -1814,7 +1814,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         nodes[1].management_state().is_some(),
         "the persisted management binding must load"
     );
-    let sessions_after_restart = nodes[1].sessions.len();
+    let sessions_after_restart = nodes[1].session_engine.sessions.len();
     let paths_after_restart = nodes[1].paths.path_count();
     let labels_cleared =
         nodes[1].paths.labels.occupied() == 0 && nodes[1].paths.labels.get(old_label).is_err();
@@ -1852,13 +1852,17 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         1,
         "second neighbor authentication deadline",
     )?;
-    assert_eq!(nodes[1].sessions.len(), 0, "no Session before the replay");
+    assert_eq!(
+        nodes[1].session_engine.sessions.len(),
+        0,
+        "no Session before the replay"
+    );
     assert_eq!(nodes[1].paths.path_count(), 0, "no Path before the replay");
     let (wall, now) = rounds.poll(&mut nodes, 1000)?;
     assert!(now < 60_000, "the case must stay inside the 60s lease");
     eprintln!(
         "native_peer_restart stage=restored_reauth now={now} sessions={} paths={}",
-        nodes[1].sessions.len(),
+        nodes[1].session_engine.sessions.len(),
         nodes[1].paths.path_count()
     );
     let invalid_before = drops(&nodes[1], "INVALID_LABEL");
@@ -1904,12 +1908,12 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         eprintln!(
             "native_peer_restart stage=session2_miss sessions={}/{} neighbours={}/{} \
              handshakes={}/{} drops0={:?} drops1={:?}",
-            nodes[0].sessions.len(),
-            nodes[1].sessions.len(),
+            nodes[0].session_engine.sessions.len(),
+            nodes[1].session_engine.sessions.len(),
             nodes[0].neighbors.len(),
             nodes[1].neighbors.len(),
-            nodes[0].handshakes.len(),
-            nodes[1].handshakes.len(),
+            nodes[0].session_engine.handshakes.len(),
+            nodes[1].session_engine.handshakes.len(),
             nodes[0].stats.drop_reasons,
             nodes[1].stats.drop_reasons,
         );
@@ -1955,7 +1959,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     );
     eprintln!(
         "native_peer_restart stage=data2 now={now} redelivered={redelivered} sessions={}",
-        nodes[1].sessions.len()
+        nodes[1].session_engine.sessions.len()
     );
     // One already committed SignedOp, resubmitted on the live plane: the refusal is the ops-table
     // check inside validation, so no worker write and no head move may follow it.

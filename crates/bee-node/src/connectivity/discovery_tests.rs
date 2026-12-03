@@ -309,11 +309,13 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     );
     assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
     assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
-    assert_eq!(nodes[0].handshakes.len(), 1);
+    assert_eq!(nodes[0].session_engine.handshakes.len(), 1);
     pump(&mut nodes, 0)?;
     assert!(nodes[0].neighbor_epoch(forged_id).is_none());
     assert!(nodes[0].endpoint(forged_id, 0, None).is_err());
-    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(
+        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
+    );
     assert!(!nodes[0].routes.contains_key(&forged_id));
     assert_eq!(nodes[0].paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -419,7 +421,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     assert_eq!(started + refused, 64);
     assert!(started <= node.limits.handshakes);
     assert!(node.neighbors.len() <= node.limits.neighbors);
-    assert!(node.handshakes.len() <= node.limits.handshakes);
+    assert!(node.session_engine.handshakes.len() <= node.limits.handshakes);
     node.poll(WALL, 0)?;
     // No candidate bought identity, reachability or send authority: only a zero-deadline probe
     // tuple of a placeholder Neighbor exists, and every verified table is still empty.
@@ -433,7 +435,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
             assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
         }
     }
-    assert!(node.sessions.is_empty() && node.hop_keys.is_empty());
+    assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
     assert_eq!(node.paths.path_count(), 0);
     Ok(())
 }

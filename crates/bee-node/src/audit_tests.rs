@@ -11,14 +11,16 @@ fn unconfirmed_session_epoch_cannot_prepare_a_receive_label() {
     nodes[0].poll(WALL, 0).unwrap();
     nodes[1].poll(WALL, 0).unwrap();
     let epoch = nodes[1]
+        .session_engine
         .sessions
         .keys()
         .find(|(peer, _)| *peer == a)
         .unwrap()
         .1;
-    assert!(!nodes[1].preferred.contains_key(&a));
+    assert!(!nodes[1].session_engine.preferred.contains_key(&a));
     assert!(
         nodes[1]
+            .session_engine
             .handshakes
             .values()
             .any(|h| h.expected_epoch == Some(epoch))
@@ -242,7 +244,8 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     let hid = [91; 16];
     let mut h = Handshake::new_neighbor(&client, &node.trust, node.id(), true, hid, WALL).unwrap();
     let cookie = node
-        .cookies
+        .session_engine
+        .cookies()
         .retry(node.trust.network, address, hid, WALL)
         .unwrap()
         .cookie;
@@ -272,7 +275,7 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     node.neighbors.get_mut(&client.id()).unwrap().output.tokens = 1 << 20;
     node.datagram(address, &mut request, WALL, 0, true).unwrap();
     assert!(source.recv_from(&mut [0; 1200]).unwrap().0 > 0);
-    assert_eq!(node.handshakes.len(), 1);
+    assert_eq!(node.session_engine.handshakes.len(), 1);
 }
 
 #[test]
@@ -425,7 +428,7 @@ fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
             .datagram_at(0, address, &mut retry, WALL, 0, true)
             .is_err()
     );
-    assert_eq!(client.handshakes[&hid].cookie_retries, 0);
+    assert_eq!(client.session_engine.handshakes[&hid].cookie_retries, 0);
     assert!(client.neighbors[&server.id()].validated.is_empty());
 }
 
@@ -457,8 +460,8 @@ fn service_codec_registration_does_not_enable_service_admission_or_transit() {
     let snapshot = |node: &Node| {
         (
             node.trust.members.len(),
-            node.handshakes.len(),
-            node.sessions.len(),
+            node.session_engine.handshakes.len(),
+            node.session_engine.sessions.len(),
             node.paths.path_count(),
             node.paths.labels.occupied(),
             node.pending.len(),

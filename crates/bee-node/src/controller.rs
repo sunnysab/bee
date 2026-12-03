@@ -99,7 +99,9 @@ impl Node {
         policy: CompiledPathPolicy,
         authority: PolicyAuthority,
     ) -> Result<()> {
-        if !self.hop_keys.is_empty() || !self.handshakes.is_empty() || self.paths.path_count() != 0
+        if !self.session_engine.hop_keys.is_empty()
+            || !self.session_engine.handshakes.is_empty()
+            || self.paths.path_count() != 0
         {
             return Err(Error::Invalid("POLICY_ALREADY_STARTED"));
         }
@@ -221,6 +223,7 @@ impl Node {
             }
         }
         let surviving: BTreeSet<_> = self
+            .session_engine
             .hop_preferred
             .keys()
             .copied()
@@ -306,6 +309,7 @@ impl Node {
             let _ = self.effects(effects, None, wall, now);
         }
         let neighbors: Vec<_> = self
+            .session_engine
             .hop_preferred
             .keys()
             .copied()
@@ -1129,6 +1133,7 @@ impl Node {
         let rekey = epoch.is_some_and(|ep| {
             target.rekey_from == Some(ep)
                 || self
+                    .session_engine
                     .sessions
                     .get(&(peer, ep))
                     .is_some_and(|s| s.needs_rekey(now / 1000))
@@ -1137,6 +1142,7 @@ impl Node {
             // A hop ACK only proves transport receipt, not an E2E Noise response.
             // Retry unanswered initial requests with a fresh transcript; never rewind split state.
             let expired: BTreeSet<_> = self
+                .session_engine
                 .handshakes
                 .iter()
                 .filter(|(_, h)| {
@@ -1154,6 +1160,7 @@ impl Node {
             self.discard_initial_handshakes(&expired);
             if now >= target.next_session_attempt
                 && !self
+                    .session_engine
                     .handshakes
                     .values()
                     .any(|h| h.peer == peer && h.mode == Mode::EndToEnd)

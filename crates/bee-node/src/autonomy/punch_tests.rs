@@ -227,7 +227,11 @@ impl<const N: usize> Sites<N> {
                         .map(|node| (
                             node.id(),
                             node.live(now),
-                            node.hop_preferred.keys().copied().collect::<Vec<_>>(),
+                            node.session_engine
+                                .hop_preferred
+                                .keys()
+                                .copied()
+                                .collect::<Vec<_>>(),
                             node.stats.drop_reasons.clone(),
                             node.punch_status(now)
                                 .into_iter()
@@ -501,6 +505,7 @@ fn target_dependent_source_tuples_do_not_become_direct_and_relay_stays_usable() 
         let node = &sites.lab.nodes[index];
         assert!(
             !node
+                .session_engine
                 .hop_preferred
                 .contains_key(&sites.lab.nodes[3 - index].id())
         );
@@ -627,9 +632,13 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         socket.send_to(&bytes, sites.internal[victim - 1]).unwrap();
         sites.pump(7500, 7525);
         let node = &sites.lab.nodes[victim];
-        assert!(!node.hop_preferred.contains_key(&peer), "fault {fault}");
+        assert!(
+            !node.session_engine.hop_preferred.contains_key(&peer),
+            "fault {fault}"
+        );
         assert!(
             !node
+                .session_engine
                 .handshakes
                 .values()
                 .any(|h| h.peer == peer && h.mode == crate::Mode::NeighborAuth),
@@ -673,7 +682,13 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         Some(Err(bee_core::Error::Invalid("PUNCH_UNSOLICITED")))
     ));
     assert_eq!(node.stats.signature_checks, checked);
-    assert!(!node.handshakes.values().any(|h| h.peer == peer));
+    assert!(
+        !node
+            .session_engine
+            .handshakes
+            .values()
+            .any(|h| h.peer == peer)
+    );
     // Revocation and replacement cancel the original transaction; a late valid signature cannot revive it.
     sites.lab.nodes[victim].revoke_member(peer, WALL + 7, 7525);
     assert!(
@@ -701,7 +716,12 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             .iter()
             .all(|s| s.peer != peer)
     );
-    assert!(!sites.lab.nodes[victim].hop_preferred.contains_key(&peer));
+    assert!(
+        !sites.lab.nodes[victim]
+            .session_engine
+            .hop_preferred
+            .contains_key(&peer)
+    );
 }
 
 #[test]
@@ -993,7 +1013,7 @@ fn staggered_bootstrap_leaves_confirm_bilateral_links_at_native_gossip_rate() {
         let edge = (a.min(b), a.max(b));
         for (observer, peer) in [(home, leaf), (leaf, home)] {
             let own_epoch = observer.neighbor_epoch(peer.id()).expect("bootstrap Hop");
-            let proof = observer.hop_keys[&(peer.id(), own_epoch)].hash;
+            let proof = observer.session_engine.hop_keys[&(peer.id(), own_epoch)].hash;
             let topology = &observer.enrollment.as_ref().unwrap().autonomy.topology;
             let graph = observer.mesh_topology(wall, deadline).unwrap();
             assert!(graph.nodes.contains_key(&peer.id()), "missing peer Node");

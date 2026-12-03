@@ -102,7 +102,7 @@ fn proven_1500_budget_sends_1280_without_fragmentation() {
 fn missing_either_endpoint_capability_refuses_fragmentation_in_both_directions() {
     for disabled in [0, 1] {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        nodes[disabled].fragmentation_enabled = false;
+        nodes[disabled].session_engine.disable_fragmentation();
         session(&mut nodes, 0, 1, 0).unwrap();
         let ab = path(&mut nodes, &[0, 1], 0).unwrap();
         let ba = path(&mut nodes, &[1, 0], 0).unwrap();
@@ -127,13 +127,13 @@ fn only_authenticated_fragments_allocate_and_loss_timeout_and_revocation_release
     let p = path(&mut nodes, &[0, 1, 2], 0).unwrap();
     let route = nodes[0].paths.route(p, 0).unwrap();
     let packet = ip(1280, true);
-    let mut frames = nodes[0].sessions[&(route.peer, route.epoch)]
+    let mut frames = nodes[0].session_engine.sessions[&(route.peer, route.epoch)]
         .encrypt_packet(&packet, route.label, 8, 1200, true, 0)
         .unwrap();
     let crate::IngressMode::HopAuth { epoch } = route.mode else {
         panic!("HopAuth required")
     };
-    let key = &nodes[0].hop_keys[&(route.next, epoch)].send;
+    let key = &nodes[0].session_engine.hop_keys[&(route.next, epoch)].send;
     let mut forged = frames[0].clone();
     forged[4..12].copy_from_slice(&100u64.to_be_bytes());
     forged.extend(key.tag(p, route.generation, &forged).unwrap());
@@ -175,7 +175,7 @@ fn an_inflight_fragment_group_survives_authenticated_tuple_migration_and_epoch_r
     use std::net::UdpSocket;
     fn frames(node: &Node, path: bee_core::PathId, packet: &[u8], now: u64) -> Vec<Vec<u8>> {
         let r = node.paths.route(path, now / 1000).unwrap();
-        let mut frames = node.sessions[&(r.peer, r.epoch)]
+        let mut frames = node.session_engine.sessions[&(r.peer, r.epoch)]
             .encrypt_packet(packet, r.label, 8, 1200, true, now / 1000)
             .unwrap();
         let crate::IngressMode::HopAuth { epoch } = r.mode else {
@@ -183,7 +183,7 @@ fn an_inflight_fragment_group_survives_authenticated_tuple_migration_and_epoch_r
         };
         for frame in &mut frames {
             frame.extend(
-                node.hop_keys[&(r.next, epoch)]
+                node.session_engine.hop_keys[&(r.next, epoch)]
                     .send
                     .tag(path, r.generation, frame)
                     .unwrap(),

@@ -134,12 +134,14 @@ impl Node {
             return Err(Error::Invalid("GUEST_INITIAL_MODE"));
         }
         if !self
-            .cookies
+            .session_engine
+            .cookies()
             .verify(self.trust.network, peer, id, &cookie, wall)
         {
             self.admission.retry(peer.ip(), now, &self.limits)?;
             let retry = self
-                .cookies
+                .session_engine
+                .cookies()
                 .retry(self.trust.network, peer, id, wall)?
                 .encode()?
                 .to_vec();

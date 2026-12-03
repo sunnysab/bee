@@ -24,7 +24,8 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
     );
     let hid = [0x91; 16];
     let cookie = nodes[1]
-        .cookies
+        .session_engine
+        .cookies()
         .retry(nodes[1].trust.network, address, hid, WALL + 1)
         .unwrap()
         .cookie;

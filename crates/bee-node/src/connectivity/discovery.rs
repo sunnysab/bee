@@ -3229,12 +3229,16 @@ impl Node {
             for ((peer, address), attempt) in &mut discovery.admission.attempts {
                 if let Some((id, started_generation)) = attempt.inflight {
                     let current = started_generation == generation
-                        && self.handshakes.get(&id).is_some_and(|handshake| {
-                            handshake.mode == bee_core::session::Mode::NeighborAuth
-                                && handshake.initiator
-                                && handshake.peer == *peer
-                                && handshake.address == Some(SocketAddr::V4(*address))
-                        });
+                        && self
+                            .session_engine
+                            .handshakes
+                            .get(&id)
+                            .is_some_and(|handshake| {
+                                handshake.mode == bee_core::session::Mode::NeighborAuth
+                                    && handshake.initiator
+                                    && handshake.peer == *peer
+                                    && handshake.address == Some(SocketAddr::V4(*address))
+                            });
                     if !current {
                         attempt.inflight = None;
                         attempt.inflight_socket = None;
@@ -3264,7 +3268,7 @@ impl Node {
                 .iter()
                 .copied()
                 .filter(|peer| {
-                    !self.handshakes.values().any(|handshake| {
+                    !self.session_engine.handshakes.values().any(|handshake| {
                         handshake.mode == bee_core::session::Mode::NeighborAuth
                             && handshake.peer == *peer
                     })
@@ -3314,7 +3318,8 @@ impl Node {
                                     Ok(id) => {
                                         let generation =
                                             discovery.generation.load(Ordering::Acquire);
-                                        if let Some(handshake) = self.handshakes.get(&id)
+                                        if let Some(handshake) =
+                                            self.session_engine.handshakes.get(&id)
                                             && handshake.initiator
                                             && handshake.mode
                                                 == bee_core::session::Mode::NeighborAuth
@@ -3454,7 +3459,7 @@ impl Node {
         if !udp_arrival
             || !self.discovery_permitted(now)
             || self.neighbor_epoch(peer) != Some(epoch)
-            || !self.hop_keys.contains_key(&(peer, epoch))
+            || !self.session_engine.hop_keys.contains_key(&(peer, epoch))
             || !self
                 .sockets
                 .get(endpoint.0)

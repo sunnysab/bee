@@ -481,7 +481,13 @@ fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
     assert!(!stale.is_empty());
     replace(&mut nodes, 1, 0, 100);
     assert!(stale.iter().all(|id| !nodes[0].pending.contains_key(id)));
-    assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
+    assert!(
+        nodes[0]
+            .session_engine
+            .handshakes
+            .values()
+            .all(|h| h.peer != r)
+    );
     assert!(nodes[0].challenges.values().all(|c| c.peer != r));
     assert!(nodes[0].neighbor_epoch(r).is_none());
     assert!(!nodes[0].is_active(replaced, 100));
@@ -491,12 +497,24 @@ fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
         replace(&mut nodes, 1, 0, now);
         let resources = nodes[0].resources();
         assert_eq!(resources.tcp_connections, 1);
-        assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
+        assert!(
+            nodes[0]
+                .session_engine
+                .handshakes
+                .values()
+                .all(|h| h.peer != r)
+        );
         assert!(nodes[0].challenges.values().all(|c| c.peer != r));
         assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
         assert_eq!(nodes[0].session_count(), 1);
         assert_eq!(nodes[0].session_epoch(b), Some(epoch));
-        assert!(nodes[0].sessions.keys().all(|(peer, _)| *peer == b));
+        assert!(
+            nodes[0]
+                .session_engine
+                .sessions
+                .keys()
+                .all(|(peer, _)| *peer == b)
+        );
         assert!(!nodes[0].is_active(replaced, now));
     }
     // No cached answer of the replaced edge is republished on the new connection either.
@@ -550,7 +568,13 @@ fn idle_disconnect_and_reconnect_leave_no_queued_frame_on_the_next_stream() {
     // Reconnect with fresh streams that are not already past their own idle deadline.
     replace(&mut nodes, 1, 0, expired + 900);
     assert_eq!(nodes[0].resources().tcp_connections, 1);
-    assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
+    assert!(
+        nodes[0]
+            .session_engine
+            .handshakes
+            .values()
+            .all(|h| h.peer != r)
+    );
     assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
     assert!(nodes[0].responses.values().all(|cached| {
         cached

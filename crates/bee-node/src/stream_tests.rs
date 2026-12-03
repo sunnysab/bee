@@ -91,7 +91,7 @@ fn tcp_transport_does_not_authorize_revoked_data_or_skip_resource_limits() {
     settle(&mut nodes, 0);
     nodes[1].revoke_member(a, WALL, 1);
     assert_eq!(nodes[1].resources().tcp_connections, 0);
-    assert!(nodes[1].sessions.is_empty());
+    assert!(nodes[1].session_engine.sessions.is_empty());
     assert!(
         nodes[1]
             .send_packet(p, &ipv4(b"forbidden"), 8, None, 1)

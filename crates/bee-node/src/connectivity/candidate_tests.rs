@@ -141,7 +141,13 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     ));
     assert_eq!(nodes[0].neighbors.len(), 1, "no placeholder left behind");
     assert!(!nodes[0].routes.contains_key(&b));
-    assert!(!nodes[0].handshakes.values().any(|h| h.peer == b));
+    assert!(
+        !nodes[0]
+            .session_engine
+            .handshakes
+            .values()
+            .any(|h| h.peer == b)
+    );
 
     // A healthy Neighbor keeps its configured tuple and its Hop epoch while another Peer is still
     // only being attempted through the discovered entry.
@@ -185,8 +191,8 @@ fn crossed_discovery_converges_on_one_neighbor_epoch() -> Result<()> {
     assert_eq!(nodes[0].endpoint(b, 0, None)?, b_address);
     assert_eq!(nodes[1].endpoint(a, 0, None)?, a_address);
     // The crossed half is dropped instead of installing a second Hop epoch for the pair.
-    assert_eq!(nodes[0].hop_keys.len(), 1);
-    assert_eq!(nodes[1].hop_keys.len(), 1);
+    assert_eq!(nodes[0].session_engine.hop_keys.len(), 1);
+    assert_eq!(nodes[1].session_engine.hop_keys.len(), 1);
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
     let packet = ipv4(b"crossed discovery converges on one hop epoch");
@@ -230,7 +236,13 @@ fn an_active_hop_refuses_lookup_results_without_touching_its_state() -> Result<(
     assert_eq!(nodes[0].neighbor_epoch(target), Some(hop));
     assert_eq!(nodes[0].session_epoch(target), Some(epoch));
     assert_eq!(nodes[0].neighbors[&target].endpoints.len(), 1);
-    assert!(!nodes[0].handshakes.values().any(|h| h.peer == target));
+    assert!(
+        !nodes[0]
+            .session_engine
+            .handshakes
+            .values()
+            .any(|h| h.peer == target)
+    );
     let after = nodes[0].send_ip(route, &ipv4(b"after"), 8, None, 0)?;
     assert_eq!(bee_wire::DataHeader::decode(&after)?.counter, before + 1);
     pump(&mut nodes, 0)?;
@@ -260,8 +272,19 @@ fn failed_initial_send_rolls_back_only_its_discovered_attempt() -> Result<()> {
     assert_eq!(nodes[0].pending.len(), 1);
     assert_eq!(nodes[0].pending[&first_message].packet.bytes, first_packet);
     assert_eq!(nodes[0].pending[&first_message].packet.next, first);
-    assert!(nodes[0].handshakes.contains_key(&first_handshake));
-    assert!(!nodes[0].handshakes.values().any(|h| h.peer == second));
+    assert!(
+        nodes[0]
+            .session_engine
+            .handshakes
+            .contains_key(&first_handshake)
+    );
+    assert!(
+        !nodes[0]
+            .session_engine
+            .handshakes
+            .values()
+            .any(|h| h.peer == second)
+    );
     assert!(!nodes[0].neighbors.contains_key(&second));
     assert!(!nodes[0].routes.contains_key(&second));
     assert_eq!(nodes[0].tuple_owner(second_address), None);
@@ -279,14 +302,14 @@ fn refused_and_expired_attempts_keep_no_transport_hop_or_live_attempt() -> Resul
         nodes[0].begin_discovered_neighbor(target, address, WALL, 0),
         Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
     ));
-    assert!(nodes[0].handshakes.contains_key(&live));
+    assert!(nodes[0].session_engine.handshakes.contains_key(&live));
     assert!(!nodes[0].routes.contains_key(&target));
     assert!(nodes[0].neighbor_epoch(target).is_none());
     assert!(nodes[0].endpoint(target, 0, None).is_err());
 
     // Past the half-open deadline with no answer: attempt, tuple and placeholder are all gone.
     pump(&mut nodes, 11_000)?;
-    assert!(!nodes[0].handshakes.contains_key(&live));
+    assert!(!nodes[0].session_engine.handshakes.contains_key(&live));
     assert!(nodes[0].neighbor_epoch(target).is_none());
     assert!(!nodes[0].routes.contains_key(&target));
     assert!(nodes[0].endpoint(target, 11_000, None).is_err());

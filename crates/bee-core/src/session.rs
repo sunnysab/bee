@@ -344,20 +344,26 @@ pub enum E2ePayload {
 }
 
 impl Session {
-    /// A signed, hash/Epoch-checked E2E READY freezes this capability once.
-    pub fn negotiate_fragmentation(&mut self, enabled: bool) -> Result<()> {
-        if self.fragmentation.is_some_and(|old| old != enabled) {
+    /// Check both READY capabilities without freezing either one.
+    pub fn check_capabilities(&self, fragmentation: bool, bench: bool) -> Result<()> {
+        if self.fragmentation.is_some_and(|old| old != fragmentation)
+            || self.bench.is_some_and(|old| old != bench)
+        {
             return Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"));
         }
+        Ok(())
+    }
+
+    /// A signed, hash/Epoch-checked E2E READY freezes this capability once.
+    pub fn negotiate_fragmentation(&mut self, enabled: bool) -> Result<()> {
+        self.check_capabilities(enabled, self.bench.unwrap_or(false))?;
         self.fragmentation = Some(enabled);
         Ok(())
     }
 
     /// The same READY that freezes fragmentation also freezes Bench support.
     pub fn negotiate_bench(&mut self, enabled: bool) -> Result<()> {
-        if self.bench.is_some_and(|old| old != enabled) {
-            return Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"));
-        }
+        self.check_capabilities(self.fragmentation.unwrap_or(false), enabled)?;
         self.bench = Some(enabled);
         Ok(())
     }
@@ -587,6 +593,88 @@ pub(crate) mod tests {
         p[2..4].copy_from_slice(&24u16.to_be_bytes());
         p
     }
+
+    #[test]
+    fn check_capabilities_rejects_conflicts_without_mutating_either_capability() {
+        let (mut session, _) = pair();
+        for (fragmentation, bench, proposed_fragmentation, proposed_bench) in [
+            (None, Some(false), true, true),
+            (None, Some(true), false, false),
+            (Some(true), Some(false), true, true),
+            (Some(false), Some(true), false, false),
+            (Some(false), None, true, true),
+            (Some(true), None, false, false),
+            (Some(false), Some(false), true, true),
+            (Some(true), Some(true), false, false),
+        ] {
+            session.fragmentation = fragmentation;
+            session.bench = bench;
+            assert!(matches!(
+                session.check_capabilities(proposed_fragmentation, proposed_bench),
+                Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+            ));
+            assert_eq!(
+                (session.fragmentation, session.bench),
+                (fragmentation, bench)
+            );
+        }
+    }
+
+    #[test]
+    fn check_capabilities_accepts_compatible_values_without_freezing_them() {
+        let (mut session, _) = pair();
+        for fragmentation in [false, true] {
+            for bench in [false, true] {
+                for old_fragmentation in [None, Some(fragmentation)] {
+                    for old_bench in [None, Some(bench)] {
+                        session.fragmentation = old_fragmentation;
+                        session.bench = old_bench;
+                        session.check_capabilities(fragmentation, bench).unwrap();
+                        assert_eq!(
+                            (session.fragmentation, session.bench),
+                            (old_fragmentation, old_bench)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn negotiation_preserves_independent_capability_freezing_in_either_order() {
+        let (mut session, _) = pair();
+        for fragmentation in [false, true] {
+            for bench in [false, true] {
+                for bench_first in [false, true] {
+                    session.fragmentation = None;
+                    session.bench = None;
+                    if bench_first {
+                        session.negotiate_bench(bench).unwrap();
+                        assert_eq!((session.fragmentation, session.bench), (None, Some(bench)));
+                    }
+                    session.negotiate_fragmentation(fragmentation).unwrap();
+                    assert_eq!(session.fragmentation, Some(fragmentation));
+                    assert_eq!(session.bench, bench_first.then_some(bench));
+                    session.negotiate_bench(bench).unwrap();
+                    session.negotiate_fragmentation(fragmentation).unwrap();
+                    session.negotiate_bench(bench).unwrap();
+                    assert!(matches!(
+                        session.negotiate_fragmentation(!fragmentation),
+                        Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+                    ));
+                    assert!(matches!(
+                        session.negotiate_bench(!bench),
+                        Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+                    ));
+                    assert_eq!(
+                        (session.fragmentation, session.bench),
+                        (Some(fragmentation), Some(bench))
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn shared_counter_aead_and_replay() {
         let (a, mut b) = pair();

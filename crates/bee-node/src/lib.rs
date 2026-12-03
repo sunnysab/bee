@@ -5,17 +5,18 @@
 use bee_core::path_policy::{
     CompiledPathPolicy, Effective, PathFamily, PolicyAuthority, RoutePolicy,
 };
+#[cfg(test)]
+use bee_core::session::Handshake;
 use bee_core::transport::{PathChallenge, TransportKind, TransportPathId};
 use bee_core::{
     EpochId, Error, NodeId, PathId, Result,
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
-    cookie::CookieKeys,
     fragment::Reassembler,
     identity::{Identity, Trust},
     label::{Action, Ingress, RelayPolicy, State as LabelState},
     random,
     rebind::{Config as RebindConfig, Observation, Rebindings},
-    session::{E2ePayload, Handshake, Mode, NeighborSession, Session},
+    session::{E2ePayload, Mode},
 };
 use bee_path::{Access, Effect, Installer};
 use bee_wire::{DATA_FRAME_MIN, FrameKind, classify};
@@ -95,6 +96,8 @@ mod packet_acl_tests;
 pub mod permit;
 #[cfg(target_os = "linux")]
 pub mod rejoin;
+mod session_engine;
+use session_engine::SessionEngine;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;
@@ -352,37 +355,6 @@ struct RebindProbe {
     next_at: u64,
     attempt: usize,
 }
-enum HandshakeProgress {
-    Noise(Box<Handshake>),
-    Reply(Box<NoiseReply>),
-}
-
-struct NoiseReply {
-    request: PathId,
-    request_noise: Vec<u8>,
-    payload: Payload,
-    keys: NoiseKeys,
-}
-
-enum NoiseKeys {
-    EndToEnd(Box<Session>),
-    Neighbor(NeighborSession),
-}
-
-struct HalfOpen {
-    mode: Mode,
-    neighbor: Option<NeighborSession>,
-    peer: NodeId,
-    state: Option<HandshakeProgress>,
-    expected_epoch: Option<EpochId>,
-    initiator: bool,
-    tcp: bool,
-    socket: usize,
-    /// Exact tuple of this attempt, so a not-yet-validated address stays addressable until it ends.
-    address: Option<SocketAddr>,
-    cookie_retries: u8,
-    expires: u64,
-}
 struct Challenge {
     peer: NodeId,
     tcp: bool,
@@ -621,8 +593,6 @@ pub struct Node {
     trust: Trust,
     limits: Limits,
     admission: Admission,
-    cookies: CookieKeys,
-    cookie_rotated: u64,
     label_rates: BTreeMap<u16, Bucket>,
     sockets: Vec<runtime::Io<UdpSocket>>,
     tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
@@ -650,15 +620,10 @@ pub struct Node {
     replay: ControlReplay,
     pending: BTreeMap<PathId, Pending>,
     responses: BTreeMap<(NodeId, PathId), Cached>,
-    handshakes: BTreeMap<PathId, HalfOpen>,
-    sessions: BTreeMap<(NodeId, EpochId), Session>,
+    session_engine: SessionEngine,
     reassembler: Reassembler,
-    fragmentation_enabled: bool,
     #[cfg(target_os = "linux")]
     bench: bench::State,
-    preferred: BTreeMap<NodeId, EpochId>,
-    hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
-    hop_preferred: BTreeMap<NodeId, EpochId>,
     challenges: BTreeMap<PathId, Challenge>,
     rebindings: Rebindings,
     rebind_probes: BTreeMap<TransportPathId, RebindProbe>,
@@ -1002,8 +967,6 @@ impl Node {
             trust,
             admission: Admission::new(&limits),
             limits,
-            cookies: CookieKeys::new()?,
-            cookie_rotated: 0,
             label_rates: BTreeMap::new(),
             trusted_sockets: if require_hop_auth {
                 BTreeSet::new()
@@ -1029,15 +992,10 @@ impl Node {
             replay: ControlReplay::default(),
             pending: BTreeMap::new(),
             responses: BTreeMap::new(),
-            handshakes: BTreeMap::new(),
-            sessions: BTreeMap::new(),
+            session_engine: SessionEngine::new()?,
             reassembler: Reassembler::default(),
-            fragmentation_enabled: true,
             #[cfg(target_os = "linux")]
             bench: bench::State::default(),
-            preferred: BTreeMap::new(),
-            hop_keys: BTreeMap::new(),
-            hop_preferred: BTreeMap::new(),
             challenges: BTreeMap::new(),
             rebindings,
             rebind_probes: BTreeMap::new(),
@@ -1156,11 +1114,11 @@ impl Node {
         self.reassembler = Reassembler::default();
         self.pending.clear();
         self.responses.clear();
-        self.handshakes.clear();
-        self.sessions.clear();
-        self.hop_keys.clear();
-        self.hop_preferred.clear();
-        self.preferred.clear();
+        self.session_engine.handshakes.clear();
+        self.session_engine.sessions.clear();
+        self.session_engine.hop_keys.clear();
+        self.session_engine.hop_preferred.clear();
+        self.session_engine.preferred.clear();
         for peer in self.neighbors.keys().copied() {
             self.rebindings.invalidate_peer(self.trust.network, peer);
         }
@@ -1469,16 +1427,7 @@ impl Node {
             .collect()
     }
     fn epochs(&self) -> BTreeSet<(NodeId, EpochId)> {
-        self.sessions
-            .keys()
-            .copied()
-            .filter(|(peer, epoch)| {
-                // Split keys are staged before mutual READY; keep confirmed retired epochs.
-                !self.handshakes.values().any(|h| {
-                    h.mode == Mode::EndToEnd && h.peer == *peer && h.expected_epoch == Some(*epoch)
-                })
-            })
-            .collect()
+        self.session_engine.epochs()
     }
     fn endpoint(&self, next: NodeId, now: u64, ipv6: Option<bool>) -> Result<SocketAddr> {
         Ok(self.ready_endpoint(next, now, ipv6)?.address)
@@ -1757,7 +1706,7 @@ impl Node {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
         if let Some(epoch) = label_epoch
-            && self.hop_preferred.get(&peer).copied() != Some(epoch)
+            && self.session_engine.hop_preferred.get(&peer).copied() != Some(epoch)
         {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
@@ -2151,7 +2100,12 @@ impl Node {
                 == (IngressMode::HopAuth {
                     epoch: challenge.hop_epoch,
                 })
-            && self.hop_preferred.get(&challenge.peer).copied() == Some(challenge.hop_epoch);
+            && self
+                .session_engine
+                .hop_preferred
+                .get(&challenge.peer)
+                .copied()
+                == Some(challenge.hop_epoch);
         // Membership is existence only for the ingress Peer: a legitimate Relay is
         // `relay=true/data=false` and must stay usable as a hop. Endpoint DATA permission is the
         // single owner of the two real roles below, never a blanket neighbour permission.
@@ -2287,7 +2241,7 @@ impl Node {
         // nor validated yet: `transmit_on` and the reply lookup both key off this table, and the
         // attempt itself is already bounded by the handshake limits.
         let mut attempted: BTreeMap<NodeId, BTreeSet<SocketAddr>> = BTreeMap::new();
-        for handshake in self.handshakes.values() {
+        for handshake in self.session_engine.handshakes.values() {
             if let Some(address) = handshake.address {
                 attempted.entry(handshake.peer).or_default().insert(address);
             }
@@ -2709,6 +2663,7 @@ impl Node {
                     {
                         let peer = self.paths.labels.get(*label)?.ingress;
                         let key = self
+                            .session_engine
                             .hop_keys
                             .get(&(peer, *epoch))
                             .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
@@ -2954,12 +2909,8 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         self.check_member_lease(peer, now, mode == Mode::EndToEnd)?;
-        if self.handshakes.len() >= self.limits.handshakes
-            || (mode == Mode::EndToEnd && self.sessions.len() >= self.limits.sessions)
-            || (mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions)
-        {
-            return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
-        }
+        self.session_engine
+            .check_begin_capacity(mode, &self.limits)?;
         let next = if mode == Mode::NeighborAuth {
             peer
         } else {
@@ -2986,11 +2937,8 @@ impl Node {
                 Err(error) => return Err(error),
             },
         };
-        if self.handshakes.values().filter(|h| h.peer == peer).count()
-            >= self.limits.handshakes_per_peer
-        {
-            return Err(Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED"));
-        }
+        self.session_engine
+            .check_peer_capacity(peer, &self.limits)?;
         let mut target = self.udp_endpoint(next, address)?;
         if let Some(socket) = socket {
             if self
@@ -3019,21 +2967,8 @@ impl Node {
         if target.tcp && tcp_edge.is_none() {
             return Err(Error::Invalid("TCP_PEER_MISMATCH"));
         }
-        if mode == Mode::NeighborAuth
-            && self
-                .handshakes
-                .values()
-                .any(|h| h.mode == mode && h.peer == peer && h.tcp == target.tcp)
-        {
-            return Err(Error::Invalid("HOP_HANDSHAKE_BUSY"));
-        }
-        let id = random()?;
-        let constructor = match mode {
-            Mode::EndToEnd => Handshake::new,
-            Mode::NeighborAuth => Handshake::new_neighbor,
-        };
-        let mut state = constructor(&self.identity, &self.trust, peer, true, id, wall)?;
-        let noise = state.write()?;
+        self.session_engine
+            .check_neighbor_busy(peer, mode, target.tcp)?;
         #[cfg(target_os = "linux")]
         let ticket = if mode == Mode::NeighborAuth {
             self.enrollment
@@ -3045,42 +2980,21 @@ impl Node {
         };
         #[cfg(not(target_os = "linux"))]
         let ticket: Option<Vec<u8>> = None;
-        let packet = self.sign_packet(
-            next,
-            peer,
-            &Payload::Signal {
-                ticket,
-                mode,
-                id,
-                step: 1,
-                cookie: [0; 16],
-                noise,
-            },
-            wall,
-            now,
-            Some(target),
+        let (id, half_open, payload) = SessionEngine::begin_signal(
+            &self.identity,
+            &self.trust,
+            (peer, mode),
+            (wall, now),
+            target,
+            ticket,
         )?;
+        let packet = self.sign_packet(next, peer, &payload, wall, now, Some(target))?;
         if let Err(error) = self.transmit(&packet, now) {
             let message_id: PathId = packet.bytes[9..25].try_into().expect("encoded header");
             self.pending.remove(&message_id);
             return Err(error);
         }
-        self.handshakes.insert(
-            id,
-            HalfOpen {
-                mode,
-                neighbor: None,
-                peer,
-                state: Some(HandshakeProgress::Noise(Box::new(state))),
-                expected_epoch: None,
-                initiator: true,
-                tcp: target.tcp,
-                socket: target.socket,
-                address: Some(target.address),
-                cookie_retries: 0,
-                expires: now + HALF_OPEN_TTL_MS,
-            },
-        );
+        self.session_engine.handshakes.insert(id, half_open);
         Ok(id)
     }
     /// Expire half-open initial handshakes that never completed. The lab controller does this
@@ -3088,19 +3002,7 @@ impl Node {
     /// and `discover_peers` would skip it forever after one unanswered probe.
     #[cfg(target_os = "linux")]
     pub fn expire_initial_handshakes(&mut self, now: u64) -> usize {
-        let expired: BTreeSet<PathId> = self
-            .handshakes
-            .iter()
-            // EndToEnd only, matching the controller's own expiry: a NeighborAuth half-open is
-            // left to discovery so its retry accounting stays the thing that re-drives it.
-            .filter(|(_, h)| {
-                h.mode == Mode::EndToEnd
-                    && h.initiator
-                    && h.expected_epoch.is_none()
-                    && now >= h.expires
-            })
-            .map(|(id, _)| *id)
-            .collect();
+        let expired = self.session_engine.expire_initial_handshakes(now);
         if expired.is_empty() {
             return 0;
         }
@@ -3112,7 +3014,7 @@ impl Node {
         count
     }
     fn discard_initial_handshakes(&mut self, ids: &BTreeSet<PathId>) {
-        self.handshakes.retain(|id, _| !ids.contains(id));
+        self.session_engine.discard_initial_handshakes(ids);
         if ids.is_empty() {
             return;
         }
@@ -3122,13 +3024,13 @@ impl Node {
         });
     }
     pub fn neighbor_epoch(&self, peer: NodeId) -> Option<EpochId> {
-        self.hop_preferred.get(&peer).copied()
+        self.session_engine.neighbor_epoch(peer)
     }
     pub fn session_epoch(&self, peer: NodeId) -> Option<EpochId> {
-        self.preferred.get(&peer).copied()
+        self.session_engine.session_epoch(peer)
     }
     pub fn session_count(&self) -> usize {
-        self.sessions.len()
+        self.session_engine.session_count()
     }
     pub fn install(
         &mut self,
@@ -3318,7 +3220,7 @@ impl Node {
     fn expire_udp_pmtu(&mut self, now: u64) {
         let neighbors = &self.neighbors;
         let sockets = &self.sockets;
-        let epochs = &self.hop_preferred;
+        let epochs = &self.session_engine.hop_preferred;
         self.pmtu_egress.retain(|_, value| {
             let key = value.key;
             sockets
@@ -3617,10 +3519,18 @@ impl Node {
         if self.neighbor_epoch(route.next) != Some(hop_epoch) {
             return Err(Error::Invalid("STALE_HOP_EPOCH"));
         }
-        if !self.hop_keys.contains_key(&(route.next, hop_epoch)) {
+        if !self
+            .session_engine
+            .hop_keys
+            .contains_key(&(route.next, hop_epoch))
+        {
             return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
         }
-        if !self.sessions.contains_key(&(route.peer, route.epoch)) {
+        if !self
+            .session_engine
+            .sessions
+            .contains_key(&(route.peer, route.epoch))
+        {
             return Err(Error::Invalid("SESSION_NOT_FOUND"));
         }
         let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;
@@ -3997,6 +3907,7 @@ impl Node {
         let budget =
             usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
         let session = self
+            .session_engine
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
@@ -4012,6 +3923,7 @@ impl Node {
         for frame in &mut frames {
             if let IngressMode::HopAuth { epoch } = route.mode {
                 let key = self
+                    .session_engine
                     .hop_keys
                     .get(&(route.next, epoch))
                     .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
@@ -4136,7 +4048,7 @@ impl Node {
             self.retire_tcp(peer, endpoint);
         }
         self.policy.live_neighbors.remove(&peer);
-        self.hop_preferred.remove(&peer);
+        self.session_engine.hop_preferred.remove(&peer);
         self.last_maintenance = None;
         // A lost Neighbor cannot keep a challenge or a queued probe, and its old verified tuple
         // stops being a destination until the peer is validated again.
@@ -4163,9 +4075,12 @@ impl Node {
     }
     #[cfg(target_os = "linux")]
     fn retire_peer_business(&mut self, peer: NodeId, wall: u64, now: u64) {
-        self.sessions.retain(|(owner, _), _| *owner != peer);
-        self.preferred.remove(&peer);
-        self.handshakes
+        self.session_engine
+            .sessions
+            .retain(|(owner, _), _| *owner != peer);
+        self.session_engine.preferred.remove(&peer);
+        self.session_engine
+            .handshakes
             .retain(|_, h| h.mode != Mode::EndToEnd || h.peer != peer);
         self.reassembler.remove_peer(peer);
         self.inbox.retain(|r| r.peer != peer);
@@ -4221,10 +4136,10 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() && peer == self.id() {
-            self.sessions.clear();
-            self.preferred.clear();
-            self.handshakes.clear();
-            self.hop_preferred.clear();
+            self.session_engine.sessions.clear();
+            self.session_engine.preferred.clear();
+            self.session_engine.handshakes.clear();
+            self.session_engine.hop_preferred.clear();
         }
         #[cfg(target_os = "linux")]
         self.withdraw_topology(peer);
@@ -4260,20 +4175,22 @@ impl Node {
             cached.output.retain(&allowed);
             true
         });
-        self.handshakes.retain(|_, h| h.peer != peer);
+        self.session_engine.handshakes.retain(|_, h| h.peer != peer);
         self.challenges.retain(|_, c| c.peer != peer);
         self.candidates.retain(|(origin, _), _| *origin != peer);
         self.routes
             .retain(|destination, next| *destination != peer && *next != peer);
         self.inbox
             .retain(|received| !local_revoked && received.peer != peer);
-        self.sessions.retain(|(owner, _), _| *owner != peer);
+        self.session_engine
+            .sessions
+            .retain(|(owner, _), _| *owner != peer);
         if local_revoked {
             self.reassembler = Reassembler::default();
         } else {
             self.reassembler.remove_peer(peer);
         }
-        self.preferred.remove(&peer);
+        self.session_engine.preferred.remove(&peer);
         self.mark_down(peer, wall, now);
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() {
@@ -4769,29 +4686,17 @@ impl Node {
                     Payload::Signal {
                         id, mode, step: 2, ..
                     } => {
-                        let waiting = self.handshakes.get(id).filter(|h| {
-                            h.initiator
-                                && h.mode == *mode
-                                && h.tcp == arrival.tcp
-                                && h.cookie_retries > 0
-                                && h.expected_epoch.is_none()
-                                && h.expires > now
-                                && known == Some(h.peer)
-                        });
-                        waiting.is_some_and(|h| match &h.state {
-                            // The original SIGNAL1 delivery record may be gone while the reply to
-                            // SIGNAL2 is blocked. Retry only the request processed on this tuple.
-                            Some(HandshakeProgress::Reply(reply)) => {
-                                reply.request == parsed.header.message_id
-                                    && h.socket == socket_index && h.address == Some(address)
-                            }
-                            Some(HandshakeProgress::Noise(_)) => self.pending.values().any(|p| {
+                        match self.session_engine.solicited_signal(
+                            (*id, *mode, parsed.header.message_id), (known, arrival, now),
+                        ) {
+                            session_engine::ResponseAdmission::Cached => true,
+                            session_engine::ResponseAdmission::Reject => false,
+                            session_engine::ResponseAdmission::InitialDelivery => self.pending.values().any(|p| {
                                 if p.packet.address != address || p.packet.socket != socket_index || p.packet.tcp != arrival.tcp { return false; }
                                 let Ok(raw) = bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX) else { return false; };
                                 matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,step:1,..}) if pending_id == *id)
                             }),
-                            None => false,
-                        })
+                        }
                     }
                     _ => false,
                 };
@@ -4825,7 +4730,8 @@ impl Node {
                     if cookie == [0; 16] {
                         self.admission.retry(address.ip(), now, &self.limits)?;
                         let retry = self
-                            .cookies
+                            .session_engine
+                            .cookies()
                             .retry(self.trust.network, address, id, wall)?
                             .encode()?;
                         // One reply per received datagram, never queued/retransmitted. Summing this
@@ -4862,10 +4768,13 @@ impl Node {
                         self.stats.cookie_retries_sent += 1;
                         return Ok(());
                     }
-                    if !self
-                        .cookies
-                        .verify(self.trust.network, address, id, &cookie, wall)
-                    {
+                    if !self.session_engine.cookies().verify(
+                        self.trust.network,
+                        address,
+                        id,
+                        &cookie,
+                        wall,
+                    ) {
                         return Err(Error::Invalid("COOKIE_INVALID"));
                     }
                     self.stats.cookies_validated += 1;
@@ -4907,7 +4816,7 @@ impl Node {
                 let target = match binding.action {
                     Action::Forward { next, mode, .. } => {
                         if let IngressMode::HopAuth { epoch } = mode
-                            && !self.hop_keys.contains_key(&(next, epoch))
+                            && !self.session_engine.hop_keys.contains_key(&(next, epoch))
                         {
                             return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
                         }
@@ -4928,7 +4837,7 @@ impl Node {
                         if self.inbox.len() >= self.limits.inbox {
                             return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
                         }
-                        if !self.sessions.contains_key(&(source, epoch)) {
+                        if !self.session_engine.sessions.contains_key(&(source, epoch)) {
                             return Err(Error::Invalid("SESSION_NOT_FOUND"));
                         }
                         None
@@ -4979,6 +4888,7 @@ impl Node {
                             )?,
                             IngressMode::HopAuth { epoch } => {
                                 let key = self
+                                    .session_engine
                                     .hop_keys
                                     .get(&(next, epoch))
                                     .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
@@ -5001,6 +4911,7 @@ impl Node {
                         epoch,
                     } => {
                         let decoded = self
+                            .session_engine
                             .sessions
                             .get_mut(&(source, epoch))
                             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
@@ -5165,6 +5076,7 @@ impl Node {
                         }
                         | Payload::Ack { .. } => true,
                         Payload::SessionReady { id, .. } => self
+                            .session_engine
                             .handshakes
                             .get(id)
                             .is_some_and(|h| h.mode == Mode::NeighborAuth && h.tcp),
@@ -5194,7 +5106,7 @@ impl Node {
                     && (envelope.origin != peer
                         || envelope.recipient != self.id()
                         || !validated
-                        || !self.hop_preferred.contains_key(&peer))
+                        || !self.session_engine.hop_preferred.contains_key(&peer))
                 {
                     return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
                 }
@@ -5448,7 +5360,7 @@ impl Node {
                         self.stats.control_errors += 1;
                         self.replay.forget(&envelope);
                         if initial && let Payload::Signal { id, .. } = envelope.payload {
-                            self.handshakes.remove(&id);
+                            self.session_engine.handshakes.remove(&id);
                             self.pending.retain(|_, p| {
                                 let Ok(raw) = bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX) else { return true; };
                                 !matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,..}) if pending_id == id)
@@ -5573,7 +5485,8 @@ impl Node {
         match &e.payload {
             #[cfg(target_os = "linux")]
             Payload::Punch { .. } => {
-                if !self.live(now).contains(&ingress) || !self.hop_preferred.contains_key(&ingress)
+                if !self.live(now).contains(&ingress)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"));
                 }
@@ -5592,7 +5505,7 @@ impl Node {
                     || !self
                         .validated_until(ingress, endpoint)
                         .is_some_and(|until| until > now)
-                    || !self.hop_preferred.contains_key(&ingress)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Invalid("MANAGEMENT_REQUIRES_DIRECT_NEIGHBOR"));
                 }
@@ -5606,7 +5519,7 @@ impl Node {
                     || !self
                         .validated_until(ingress, endpoint)
                         .is_some_and(|until| until > now)
-                    || !self.hop_preferred.contains_key(&ingress)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
                 }
@@ -5623,7 +5536,7 @@ impl Node {
                     || !self
                         .validated_until(ingress, endpoint)
                         .is_some_and(|until| until > now)
-                    || !self.hop_preferred.contains_key(&ingress)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Invalid("SERVICE_REQUIRES_DIRECT_NEIGHBOR"));
                 }
@@ -5797,7 +5710,7 @@ impl Node {
                         mode: Mode::NeighborAuth,
                         ..
                     }
-                ) || matches!(&e.payload,Payload::SessionReady {id,..} if self.handshakes.get(id).is_some_and(|h| h.mode == Mode::NeighborAuth));
+                ) || matches!(&e.payload,Payload::SessionReady {id,..} if self.session_engine.handshakes.get(id).is_some_and(|h| h.mode == Mode::NeighborAuth));
                 if neighbor_mode && (e.origin != ingress || e.recipient != self.id()) {
                     return Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"));
                 }
@@ -5875,7 +5788,10 @@ impl Node {
                         .trust
                         .member(&route.next)
                         .is_ok_and(|member| route.next == route.peer || member.relay)
-                    && self.sessions.contains_key(&(route.peer, route.epoch))
+                    && self
+                        .session_engine
+                        .sessions
+                        .contains_key(&(route.peer, route.epoch))
                     && let IngressMode::HopAuth { epoch } = route.mode
                     && self.discovery_path_proven(
                         ingress,
@@ -5899,8 +5815,63 @@ impl Node {
         // A direct call carries no received bytes, so no peer Bench capability exists.
         self.signal_at(e, wall, now, (None, false), false, false)
     }
-    /// `peer_bench` is the Bench capability the caller read out of the same
-    /// SESSION_READY bytes whose signature was verified; every other payload passes `false`.
+    fn authorize_session(&self, mode: Mode, peer: NodeId, address: Option<Endpoint>) -> Result<()> {
+        if mode == Mode::NeighborAuth {
+            self.check_neighbor_policy(peer)?;
+            if let Some(endpoint) = address {
+                self.check_policy_family(peer, endpoint.address.is_ipv6())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn session_failure(&mut self, failure: session_engine::Failure) -> Error {
+        let (error, retry) = failure.into_parts();
+        match retry {
+            session_engine::Retry::PendingDelivery(id) => {
+                self.pending.remove(&id);
+            }
+            session_engine::Retry::SameSignal(id) | session_engine::Retry::SameReady(id) => {
+                debug_assert!(self.session_engine.handshakes.contains_key(&id));
+            }
+            session_engine::Retry::Never | session_engine::Retry::FreshBegin => {}
+        }
+        error
+    }
+
+    fn send_session_reply(
+        &mut self,
+        prepared: session_engine::Prepared,
+        (next, peer): (NodeId, NodeId),
+        address: Option<Endpoint>,
+        announce: bool,
+        (wall, now): (u64, u64),
+    ) -> Result<(Datagram, session_engine::Prepared)> {
+        let packet = match self.sign_packet_with(
+            next,
+            peer,
+            prepared.reply().expect("prepared reply"),
+            (wall, now),
+            address,
+            announce,
+        ) {
+            Ok(packet) => packet,
+            Err(error) => {
+                let failure = self.session_engine.send_failed(prepared, error, None);
+                return Err(self.session_failure(failure));
+            }
+        };
+        if let Err(error) = self.transmit(&packet, now) {
+            let message = packet.bytes[9..25].try_into().expect("signed header");
+            let failure = self
+                .session_engine
+                .send_failed(prepared, error, Some(message));
+            return Err(self.session_failure(failure));
+        }
+        Ok((packet, prepared))
+    }
+
+    /// The Bench capability must come from the same verified READY bytes.
     fn signal_at(
         &mut self,
         e: &Envelope,
@@ -5923,11 +5894,6 @@ impl Node {
                 ticket,
                 ..
             } => {
-                if (*mode == Mode::EndToEnd && self.sessions.len() >= self.limits.sessions)
-                    || (*mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions)
-                {
-                    return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
-                }
                 #[cfg(target_os = "linux")]
                 if self.enrollment.is_some() && *mode == Mode::EndToEnd {
                     // Asymmetric Gossip may expose an origin before its return route converges.
@@ -5949,241 +5915,60 @@ impl Node {
                     self.check_member_lease(next, now, false)?;
                     self.endpoint(next, now, None)?;
                 }
-                let response = match step {
-                    1 => {
-                        if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
-                            return Err(Error::Invalid("BAD_INITIAL_NOISE"));
-                        }
-                        #[cfg(target_os = "linux")]
-                        if self.enrollment.is_some() && *mode == Mode::EndToEnd {
-                            let initial: BTreeSet<_> = self
-                                .handshakes
-                                .iter()
-                                .filter(|(_, h)| {
-                                    h.peer == e.origin
-                                        && h.mode == Mode::EndToEnd
-                                        && h.initiator
-                                        && h.expected_epoch.is_none()
+                if *step == 1 {
+                    SessionEngine::check_initial_noise(noise)?;
+                    #[cfg(target_os = "linux")]
+                    let member = self.enrollment.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let member = false;
+                    let introduction_proven = ticket.is_some()
+                        && (*cookie != [0; 16]
+                            || address.is_some_and(|a| {
+                                self.neighbors.get(&e.origin).is_some_and(|n| {
+                                    n.validated
+                                        .get(&(a.socket, a.address))
+                                        .is_some_and(|until| *until > now)
                                 })
-                                .map(|(id, _)| *id)
-                                .collect();
-                            // Crossed initial E2E handshakes otherwise publish different preferred epochs.
-                            if !initial.is_empty() && self.id() < e.origin {
-                                return Err(Error::Invalid("E2E_HANDSHAKE_BUSY"));
-                            }
-                            self.discard_initial_handshakes(&initial);
-                            if self
-                                .handshakes
-                                .values()
-                                .any(|h| h.peer == e.origin && h.mode == Mode::EndToEnd)
-                            {
-                                return Err(Error::Invalid("E2E_HANDSHAKE_BUSY"));
-                            }
-                        }
-                        #[cfg(target_os = "linux")]
-                        if self.enrollment.is_some()
-                            && *mode == Mode::NeighborAuth
-                            && ticket.is_some()
-                            && (*cookie != [0; 16]
-                                || address.is_some_and(|a| {
-                                    self.neighbors.get(&e.origin).is_some_and(|n| {
-                                        n.validated
-                                            .get(&(a.socket, a.address))
-                                            .is_some_and(|until| *until > now)
-                                    })
-                                }))
-                        {
-                            let had_live_tuple = self.live(now).contains(&e.origin);
-                            let collisions = self
-                                .handshakes
-                                .iter()
-                                .filter(|(_, h)| {
-                                    h.peer == e.origin
-                                        && h.mode == Mode::NeighborAuth
-                                        && h.tcp == address.is_some_and(|a| a.tcp)
-                                        && h.initiator
-                                        && h.expected_epoch.is_none()
-                                        && ((h.cookie_retries == 0 && !had_live_tuple)
-                                            || e.origin < self.id())
-                                })
-                                .map(|(id, _)| *id)
-                                .collect();
-                            self.discard_initial_handshakes(&collisions);
-                        }
-                        // Crossed first contact on a discovered placeholder: both sides started
-                        // the same NeighborAuth, so only one may keep its initiation or the two
-                        // halves would install different Hop epochs. The lower id initiates, the
-                        // other side drops its own attempt and answers this one.
-                        if *mode == Mode::NeighborAuth && self.discovery_placeholder(e.origin) {
-                            let crossed: BTreeSet<_> = self
-                                .handshakes
-                                .iter()
-                                .filter(|(_, h)| {
-                                    h.peer == e.origin
-                                        && h.mode == Mode::NeighborAuth
-                                        && h.tcp == address.is_some_and(|a| a.tcp)
-                                        && h.initiator
-                                        && h.expected_epoch.is_none()
-                                })
-                                .map(|(id, _)| *id)
-                                .collect();
-                            if !crossed.is_empty() && self.id() < e.origin {
-                                return Err(Error::Invalid("HOP_HANDSHAKE_BUSY"));
-                            }
-                            self.discard_initial_handshakes(&crossed);
-                        }
-                        if *mode == Mode::NeighborAuth
-                            && self.handshakes.values().any(|h| {
-                                h.mode == *mode
-                                    && h.peer == e.origin
-                                    && h.tcp == address.is_some_and(|a| a.tcp)
-                            })
-                        {
-                            return Err(Error::Invalid("HOP_HANDSHAKE_BUSY"));
-                        }
-                        if self
-                            .handshakes
-                            .values()
-                            .filter(|h| h.peer == e.origin)
-                            .count()
-                            >= self.limits.handshakes_per_peer
-                        {
-                            return Err(Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED"));
-                        }
-                        if self.handshakes.len() >= self.limits.handshakes
-                            || self.handshakes.contains_key(id)
-                        {
-                            return Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"));
-                        }
-                        let constructor = match mode {
-                            Mode::EndToEnd => Handshake::new,
-                            Mode::NeighborAuth => Handshake::new_neighbor,
-                        };
-                        // Ticket-bearing member introductions already took this quota before
-                        // persisting their Authority revision in the datagram admission path.
-                        if !noise_precharged {
-                            self.admission.handshake(now)?;
-                        }
-                        self.stats.noise_started += 1;
-                        let mut state =
-                            constructor(&self.identity, &self.trust, e.origin, false, *id, wall)?;
-                        state.read(noise, &self.trust, wall)?;
-                        let noise = state.write()?;
-                        self.handshakes.insert(
-                            *id,
-                            HalfOpen {
-                                mode: *mode,
-                                neighbor: None,
+                            }));
+                    let (discard, result) =
+                        self.session_engine
+                            .initial_conflicts(session_engine::InitialContext {
+                                local: self.id(),
                                 peer: e.origin,
-                                state: Some(HandshakeProgress::Noise(Box::new(state))),
-                                expected_epoch: None,
-                                initiator: false,
-                                tcp: address.is_some_and(|target| target.tcp),
-                                socket: address.map_or(0, |target| target.socket),
-                                address: address.map(|target| target.address),
-                                cookie_retries: 0,
-                                expires: now + HALF_OPEN_TTL_MS,
-                            },
-                        );
-                        Payload::Signal {
-                            ticket: None,
-                            mode: *mode,
-                            id: *id,
-                            step: 2,
-                            cookie: [0; 16],
-                            noise,
-                        }
+                                mode: *mode,
+                                tcp: address.is_some_and(|a| a.tcp),
+                                member,
+                                introduction_proven,
+                                placeholder: self.discovery_placeholder(e.origin),
+                                live_tuple: self.live(now).contains(&e.origin),
+                            });
+                    self.discard_initial_handshakes(&discard);
+                    result?;
+                    if !noise_precharged {
+                        self.admission.handshake(now)?;
                     }
-                    2 | 3 => {
-                        let h = self
-                            .handshakes
-                            .get(id)
-                            .ok_or(Error::Invalid("UNKNOWN_HANDSHAKE"))?;
-                        if h.peer != e.origin
-                            || h.initiator != (*step == 2)
-                            || h.mode != *mode
-                            || (h.mode == Mode::NeighborAuth
-                                && address.is_some_and(|a| {
-                                    a.socket != h.socket
-                                        || a.tcp != h.tcp
-                                        || h.address.is_some_and(|remote| a.address != remote)
-                                }))
-                            || h.expires <= now
-                        {
-                            return Err(Error::Invalid("BAD_HANDSHAKE_ROLE_OR_MODE"));
-                        }
-                        match &h.state {
-                            Some(HandshakeProgress::Reply(reply))
-                                if reply.request == e.id && reply.request_noise == *noise =>
-                            {
-                                reply.payload.clone()
-                            }
-                            Some(HandshakeProgress::Noise(_)) => {
-                                let mut h = self.handshakes.remove(id).expect("checked handshake");
-                                let Some(HandshakeProgress::Noise(mut state)) = h.state.take()
-                                else {
-                                    unreachable!("checked Noise state");
-                                };
-                                state.read(noise, &self.trust, wall)?;
-                                let outgoing = if *step == 2 {
-                                    Some(state.write()?)
-                                } else {
-                                    None
-                                };
-                                let (keys, epoch, hash) = match mode {
-                                    Mode::EndToEnd => {
-                                        let session = state.finish(now / 1000)?;
-                                        let (epoch, hash) = (session.epoch, session.hash);
-                                        (NoiseKeys::EndToEnd(Box::new(session)), epoch, hash)
-                                    }
-                                    Mode::NeighborAuth => {
-                                        let session = state.finish_neighbor()?;
-                                        self.check_neighbor_policy(e.origin)?;
-                                        if let Some(endpoint) = address {
-                                            self.check_policy_family(
-                                                e.origin,
-                                                endpoint.address.is_ipv6(),
-                                            )?;
-                                        }
-                                        let (epoch, hash) = (session.send.epoch(), session.hash);
-                                        (NoiseKeys::Neighbor(session), epoch, hash)
-                                    }
-                                };
-                                let payload = match outgoing {
-                                    Some(noise) => Payload::Signal {
-                                        ticket: None,
-                                        mode: *mode,
-                                        id: *id,
-                                        step: 3,
-                                        cookie: [0; 16],
-                                        noise,
-                                    },
-                                    None => Payload::SessionReady {
-                                        id: *id,
-                                        epoch,
-                                        hash,
-                                        data_version: 1,
-                                        control_version: 1,
-                                        fragmentation: *mode == Mode::EndToEnd
-                                            && self.fragmentation_enabled,
-                                    },
-                                };
-                                // Noise has been consumed, but selection, signing and transmit
-                                // can still fail. Preserve the reply and its keys until sent.
-                                h.state = Some(HandshakeProgress::Reply(Box::new(NoiseReply {
-                                    request: e.id,
-                                    request_noise: noise.clone(),
-                                    payload: payload.clone(),
-                                    keys,
-                                })));
-                                self.handshakes.insert(*id, h);
-                                payload
-                            }
-                            _ => return Err(Error::Invalid("HANDSHAKE_ALREADY_FINISHED")),
-                        }
-                    }
-                    _ => return Err(Error::Invalid("BAD_SIGNAL_STEP")),
-                };
+                    self.stats.noise_started += 1;
+                }
+                let accepted = self
+                    .session_engine
+                    .accept_signal(session_engine::SignalInput {
+                        envelope: e,
+                        identity: &self.identity,
+                        trust: &self.trust,
+                        address,
+                        wall,
+                        now,
+                        limits: &self.limits,
+                    })
+                    .map_err(|failure| self.session_failure(failure))?;
+                if let Err(error) = self.authorize_session(*mode, e.origin, address) {
+                    let failure = self.session_engine.authorization_failed(*id, error);
+                    return Err(self.session_failure(failure));
+                }
+                let prepared = self
+                    .session_engine
+                    .prepare_signal(accepted)
+                    .map_err(|failure| self.session_failure(failure))?;
                 let next = if *mode == Mode::NeighborAuth {
                     e.origin
                 } else {
@@ -6206,211 +5991,117 @@ impl Node {
                         .get(&next)
                         .is_some_and(|n| n.endpoints.contains_key(&a.address))
                 });
-                let announce = matches!(&response, Payload::SessionReady { .. })
+                let announce = matches!(prepared.reply(), Some(Payload::SessionReady { .. }))
                     && *mode == Mode::EndToEnd
                     && self.bench_announce();
-                let packet = if announce {
-                    self.sign_packet_with(next, e.origin, &response, (wall, now), None, true)?
-                } else if *step == 1 || *mode == Mode::NeighborAuth {
-                    self.sign_packet(next, e.origin, &response, wall, now, reply_address)?
+                let target = if *step == 1 || *mode == Mode::NeighborAuth {
+                    reply_address
                 } else {
-                    self.sign_packet(next, e.origin, &response, wall, now, None)?
+                    None
                 };
-                if *step == 1 {
-                    self.transmit(&packet, now)?;
-                } else {
-                    if let Err(error) = self.transmit(&packet, now) {
-                        // Only a successful send arms delivery retransmits. A retry of the
-                        // inbound step can sign again, even if the return route has changed.
-                        let message: PathId =
-                            packet.bytes[9..25].try_into().expect("signed header");
-                        self.pending.remove(&message);
-                        return Err(error);
-                    }
-                    let h = self.handshakes.get_mut(id).expect("staged Noise reply");
-                    let Some(HandshakeProgress::Reply(reply)) = h.state.take() else {
-                        unreachable!("checked Noise reply");
-                    };
-                    h.expected_epoch = Some(match reply.keys {
-                        NoiseKeys::EndToEnd(session) => {
-                            let epoch = session.epoch;
-                            self.sessions.insert((e.origin, epoch), *session);
-                            epoch
-                        }
-                        NoiseKeys::Neighbor(session) => {
-                            let epoch = session.send.epoch();
-                            h.neighbor = Some(session);
-                            epoch
-                        }
-                    });
-                }
+                let (packet, prepared) = self.send_session_reply(
+                    prepared,
+                    (next, e.origin),
+                    target,
+                    announce,
+                    (wall, now),
+                )?;
+                self.session_engine.sent(prepared, false);
                 Ok(vec![packet])
             }
-            Payload::SessionReady {
-                id,
-                epoch,
-                hash,
-                data_version,
-                control_version,
-                fragmentation,
-            } => {
-                let h = self
-                    .handshakes
-                    .get(id)
-                    .ok_or(Error::Invalid("UNSOLICITED_SESSION_READY"))?;
-                let expected_hash = match h.mode {
-                    Mode::EndToEnd => self
-                        .sessions
-                        .get(&(e.origin, *epoch))
-                        .map(|session| session.hash),
-                    Mode::NeighborAuth => h.neighbor.as_ref().map(|session| session.hash),
-                };
-                if h.peer != e.origin
-                    || h.expected_epoch != Some(*epoch)
-                    || h.expires <= now
-                    || (h.mode == Mode::NeighborAuth
-                        && address.is_some_and(|a| {
-                            a.socket != h.socket
-                                || a.tcp != h.tcp
-                                || h.address.is_some_and(|remote| a.address != remote)
-                        }))
-                    || *data_version != 1
-                    || *control_version != 1
-                    || (h.mode == Mode::NeighborAuth && *fragmentation)
-                    || expected_hash != Some(*hash)
-                {
-                    return Err(Error::Invalid("BAD_SESSION_READY"));
-                }
-                let mode = h.mode;
-                if mode == Mode::NeighborAuth {
-                    self.check_neighbor_policy(e.origin)?;
-                    if let Some(endpoint) = address {
-                        self.check_policy_family(e.origin, endpoint.address.is_ipv6())?;
-                    }
+            Payload::SessionReady { id, .. } => {
+                let mut prepared =
+                    self.session_engine
+                        .prepare_ready(session_engine::ReadyInput {
+                            envelope: e,
+                            address,
+                            now,
+                            bench: peer_bench && self.bench_announce(),
+                            max_sessions: self.limits.sessions,
+                        })?;
+                let mode = prepared.mode();
+                if let Err(error) = self.authorize_session(mode, e.origin, address) {
+                    let failure = self.session_engine.authorization_failed(*id, error);
+                    return Err(self.session_failure(failure));
                 }
                 let publish_route = self.neighbors.get(&e.origin).is_some_and(|n| n.dynamic)
                     && !self.routes.contains_key(&e.origin);
                 if publish_route && self.routes.len() >= 4096 {
                     return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
                 }
-                if mode == Mode::NeighborAuth && self.hop_keys.contains_key(&(e.origin, *epoch)) {
-                    return Err(Error::Invalid("HOP_EPOCH_REUSE"));
-                }
-                if mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions {
-                    return Err(Error::Invalid("HOP_KEY_RESOURCE_LIMITED"));
-                }
-                let negotiated =
-                    mode == Mode::EndToEnd && self.fragmentation_enabled && *fragmentation;
-                // Bench is frozen by the same signed READY: this build must announce it, the peer
-                // must announce it, and only an E2E Session can carry it. A legacy peer announces
-                // nothing, so the unchanged Session keeps refusing Bench with BENCH_UNSUPPORTED.
-                let negotiated_bench =
-                    mode == Mode::EndToEnd && peer_bench && self.bench_announce();
-                if mode == Mode::EndToEnd {
-                    let session = self
-                        .sessions
-                        .get_mut(&(e.origin, *epoch))
-                        .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
-                    session.negotiate_fragmentation(negotiated)?;
-                    session.negotiate_bench(negotiated_bench)?;
-                }
-                let mut confirmation = e.payload.clone();
-                if let Payload::SessionReady { fragmentation, .. } = &mut confirmation {
-                    *fragmentation = negotiated;
-                }
-                let packets = if h.initiator {
+                // A second carrier must not rotate an already-live UDP seat's epoch.
+                let keep_udp_epoch = mode == Mode::NeighborAuth
+                    && prepared.tcp()
+                    && !self.tcp_only
+                    && self.session_engine.hop_preferred.contains_key(&e.origin)
+                    && self.neighbors[&e.origin]
+                        .validated
+                        .values()
+                        .any(|until| *until > now);
+                let packets = if prepared.reply().is_some() {
                     let next = if mode == Mode::NeighborAuth {
                         e.origin
                     } else {
                         self.route_next(e.origin)?
                     };
-                    let packet = if mode == Mode::NeighborAuth {
-                        let packet =
-                            self.sign_packet(next, e.origin, &confirmation, wall, now, address)?;
-                        self.transmit(&packet, now)?;
-                        packet
+                    let target = if mode == Mode::NeighborAuth {
+                        address
                     } else {
-                        // The confirming READY carries the same capability TLV, so the other
-                        // side freezes the identical value from its own verified bytes.
-                        self.send_new_with(
-                            next,
-                            e.origin,
-                            &confirmation,
-                            wall,
-                            now,
-                            self.bench_announce(),
-                        )?
+                        None
                     };
+                    let (packet, ready) = self.send_session_reply(
+                        prepared,
+                        (next, e.origin),
+                        target,
+                        mode == Mode::EndToEnd && self.bench_announce(),
+                        (wall, now),
+                    )?;
+                    prepared = ready;
                     vec![packet]
                 } else {
                     Vec::new()
                 };
-                let h = self.handshakes.remove(id).expect("checked handshake");
-                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-                let address_arrival = address;
+                let effects = self.session_engine.sent(prepared, keep_udp_epoch);
+                #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+                let h = effects.handshake.expect("committed READY");
+                #[cfg(not(any(feature = "connectivity-dht", feature = "connectivity-mapping")))]
+                let _ = effects.handshake;
                 if publish_route {
                     self.routes.insert(e.origin, e.origin);
                 }
-                match mode {
-                    Mode::EndToEnd => {
-                        self.preferred.insert(e.origin, *epoch);
-                    }
-                    Mode::NeighborAuth => {
-                        self.hop_keys.insert(
-                            (e.origin, *epoch),
-                            h.neighbor.expect("verified neighbor payload"),
+                if mode == Mode::NeighborAuth {
+                    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                    if h.initiator
+                        && let Some(remote) = h.address
+                        && let Payload::SessionReady { epoch, .. } = &e.payload
+                    {
+                        self.discovery_neighbor_ready(
+                            h.peer,
+                            (h.socket, remote),
+                            *id,
+                            *epoch,
+                            (
+                                address.map(|endpoint| (endpoint.socket, endpoint.address)),
+                                udp_arrival,
+                            ),
+                            now,
                         );
-                        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-                        if h.initiator
-                            && let Some(address) = h.address
-                        {
-                            self.discovery_neighbor_ready(
-                                h.peer,
-                                (h.socket, address),
-                                *id,
-                                *epoch,
-                                (
-                                    address_arrival
-                                        .map(|endpoint| (endpoint.socket, endpoint.address)),
-                                    udp_arrival,
-                                ),
-                                now,
-                            );
-                        }
-                        if let Some(endpoint) = address.filter(|endpoint| endpoint.tcp) {
-                            let edge = self
-                                .tcp
-                                .get_mut(&(endpoint.socket, endpoint.address))
-                                .expect("confirmed stream");
-                            edge.until = now.saturating_add(60_000);
-                            edge.ready = true;
-                        }
-                        // A second carrier authenticates the same neighbor without rotating the
-                        // epoch used by an already-live UDP seat or its installed Labels.
-                        let keep_udp_epoch = h.tcp
-                            && !self.tcp_only
-                            && self.hop_preferred.contains_key(&e.origin)
-                            && self.neighbors[&e.origin]
-                                .validated
-                                .values()
-                                .any(|until| *until > now);
-                        // A retired Hop epoch cannot authorize a candidate or a cached probe, but
-                        // the new key never re-validates an endpoint: reachability stays proven by
-                        // the existing tuple until a fresh challenge succeeds.
-                        if !keep_udp_epoch
-                            && let Some(old) = self.hop_preferred.insert(e.origin, *epoch)
-                            && old != *epoch
-                        {
-                            self.forget_udp_pmtu(|key| key.peer == e.origin);
-                            self.rebindings.invalidate_epoch(old);
-                            self.rebind_prune();
-                        }
+                    }
+                    if let Some(endpoint) = address.filter(|endpoint| endpoint.tcp) {
+                        let edge = self
+                            .tcp
+                            .get_mut(&(endpoint.socket, endpoint.address))
+                            .expect("confirmed stream");
+                        edge.until = now.saturating_add(60_000);
+                        edge.ready = true;
+                    }
+                    if let Some(old) = effects.retired_epoch {
+                        self.forget_udp_pmtu(|key| key.peer == e.origin);
+                        self.rebindings.invalidate_epoch(old);
+                        self.rebind_prune();
                     }
                 }
-                // The mapping's only inbound proof: this Node accepted a path the peer initiated,
-                // and the frame really arrived on the socket the mapping was installed for. A
-                // Session carried through a Relay, a gateway answer, a lease, STUN, DHT and a
-                // publication are all indirect and never reach this call.
+                // Only a peer-initiated path arriving on the mapping's socket proves ingress.
                 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
                 if !h.initiator
                     && mode == Mode::NeighborAuth
@@ -6456,7 +6147,7 @@ impl Node {
                         }) = Payload::decode(frame.header.message_type, frame.payload) else {
                             return false;
                         };
-                        self.handshakes.get(&id).is_some_and(|h| {
+                        self.session_engine.handshakes.get(&id).is_some_and(|h| {
                             h.initiator && h.mode == Mode::NeighborAuth
                                 && h.expected_epoch.is_none() && h.expires > now
                                 && h.peer == p.packet.next && h.socket == p.packet.socket
@@ -6494,16 +6185,9 @@ impl Node {
             self.source_paths.remove(&retired);
             self.path_metrics.remove(&retired);
         }
-        let dead: Vec<_> = self
-            .handshakes
-            .iter()
-            .filter(|(_, h)| h.expires <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in dead {
-            let Some(h) = self.handshakes.remove(&id) else {
-                continue;
-            };
+        for (id, h) in self.session_engine.expire_handshakes(now) {
+            #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+            let _ = id;
             // A feedback entry belongs only to a started discovery-origin NeighborAuth dial.
             #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
             if h.mode == Mode::NeighborAuth
@@ -6516,11 +6200,6 @@ impl Node {
             if h.initiator {
                 self.telemetry
                     .add(crate::telemetry::Counter::DialTimeouts, 1);
-            }
-            if h.mode == Mode::EndToEnd
-                && let Some(epoch) = h.expected_epoch
-            {
-                self.sessions.remove(&(h.peer, epoch));
             }
         }
         #[cfg(target_os = "linux")]
@@ -6566,12 +6245,16 @@ impl Node {
             .filter(|(peer, neighbor)| {
                 // An in-flight attempt owns its tuple before that tuple is validated, so the
                 // placeholder lives exactly as long as the attempt does.
-                let attempting = self.handshakes.values().any(|h| h.peer == **peer);
+                let attempting = self
+                    .session_engine
+                    .handshakes
+                    .values()
+                    .any(|h| h.peer == **peer);
                 neighbor.dynamic
                     && !attempting
                     && (neighbor.endpoints.values().all(|until| *until <= now)
-                        || (!self.hop_preferred.contains_key(*peer)
-                            && !self.preferred.contains_key(*peer)))
+                        || (!self.session_engine.hop_preferred.contains_key(*peer)
+                            && !self.session_engine.preferred.contains_key(*peer)))
             })
             .map(|(peer, _)| *peer)
             .collect();
@@ -6596,28 +6279,10 @@ impl Node {
                 needed.insert((r.peer, r.epoch));
             }
         }
-        for h in self.handshakes.values() {
-            if h.mode == Mode::EndToEnd
-                && let Some(epoch) = h.expected_epoch
-            {
-                needed.insert((h.peer, epoch));
-            }
-        }
-        for (peer, epoch) in &self.preferred {
-            if self.trust.members.contains_key(peer) {
-                needed.insert((*peer, *epoch));
-            }
-        }
-        self.sessions.retain(|key, _| needed.contains(key));
+        self.session_engine
+            .retain_epochs(needed, self.paths.hop_references(), &self.trust);
         self.reassembler
-            .retain_epochs(&self.sessions.keys().copied().collect());
-        let mut hop_needed = self.paths.hop_references();
-        hop_needed.extend(
-            self.hop_preferred
-                .iter()
-                .map(|(peer, epoch)| (*peer, *epoch)),
-        );
-        self.hop_keys.retain(|key, _| hop_needed.contains(key));
+            .retain_epochs(&self.session_engine.sessions.keys().copied().collect());
         #[cfg(target_os = "linux")]
         let probe_interval = if self.enrollment.is_some() {
             5000
@@ -6681,9 +6346,9 @@ impl Node {
             #[cfg(target_os = "linux")]
             autonomy: self.autonomy_resources(),
             neighbors: self.neighbors.len(),
-            handshakes: self.handshakes.len(),
-            sessions: self.sessions.len(),
-            hop_epochs: self.hop_keys.len(),
+            handshakes: self.session_engine.handshakes.len(),
+            sessions: self.session_engine.sessions.len(),
+            hop_epochs: self.session_engine.hop_keys.len(),
             paths: self.paths.path_count(),
             labels: self.paths.labels.occupied(),
             path_metrics: self.path_metrics.len(),
@@ -6747,16 +6412,7 @@ impl Node {
     }
 
     fn rotate_cookies(&mut self, now: u64) -> Result<()> {
-        let elapsed = now.saturating_sub(self.cookie_rotated);
-        if elapsed >= 120_000 {
-            self.cookies = CookieKeys::new()?;
-            self.cookie_rotated = now;
-            self.stats.cookie_key_rotations += 1;
-        } else if elapsed >= 60_000 {
-            self.cookies.rotate()?;
-            self.cookie_rotated = now;
-            self.stats.cookie_key_rotations += 1;
-        }
+        self.stats.cookie_key_rotations += u64::from(self.session_engine.rotate_cookies(now)?);
         Ok(())
     }
 
@@ -6769,26 +6425,9 @@ impl Node {
     ) -> Result<()> {
         let address = endpoint.address;
         let retry = bee_wire::cookie::Retry::decode(bytes)?;
-        let bucket = wall / 10;
-        if retry.cookie == [0; 16]
-            || (u64::from(retry.bucket) != bucket
-                && u64::from(retry.bucket).checked_add(1) != Some(bucket))
-        {
-            return Err(Error::Invalid("STALE_COOKIE_RETRY"));
-        }
-        let h = self
-            .handshakes
-            .get(&retry.handshake)
-            .ok_or(Error::Invalid("UNSOLICITED_COOKIE_RETRY"))?;
-        if !h.initiator
-            || h.socket != endpoint.socket
-            || h.tcp != endpoint.tcp
-            || h.expected_epoch.is_some()
-            || h.expires <= now
-            || h.cookie_retries >= 2
-        {
-            return Err(Error::Invalid("COOKIE_RETRY_RESOURCE_LIMITED"));
-        }
+        let peer = self
+            .session_engine
+            .check_cookie_retry(&retry, endpoint, wall, now)?;
         let (old_id, pending) = self.pending.iter().find(|(_, p)| {
             if p.packet.address != address || p.packet.socket != endpoint.socket || p.packet.tcp != endpoint.tcp { return false; }
             bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX).is_ok_and(|e|
@@ -6797,19 +6436,10 @@ impl Node {
         let old_id = *old_id;
         let next = pending.packet.next;
         let socket = pending.packet.socket;
-        if next != h.peer {
+        if next != peer {
             return Err(Error::Invalid("COOKIE_RETRY_NOT_DIRECT"));
         }
-        // Locally generated bytes need framing, not another Ed25519 verification.
-        let parsed = bee_wire::envelope::SignedFrame::decode(
-            &pending.packet.bytes,
-            bee_wire::envelope::STREAM_MAX,
-        )?;
-        let mut payload = Payload::decode(1, parsed.payload)?;
-        let Payload::Signal { cookie, .. } = &mut payload else {
-            return Err(Error::Invalid("BAD_COOKIE_RETRY"));
-        };
-        *cookie = retry.cookie;
+        let payload = SessionEngine::cookie_retry_payload(&pending.packet.bytes, retry.cookie)?;
         // Reserve before removing the old retransmission. It is replaced, never appended.
         let encoded =
             self.signer
@@ -6833,10 +6463,7 @@ impl Node {
                 probe: false,
             },
         );
-        self.handshakes
-            .get_mut(&retry.handshake)
-            .expect("checked")
-            .cookie_retries += 1;
+        self.session_engine.cookie_retry_sent(retry.handshake);
         // Retry is not authentication: it only enables the expected signed Noise msg2.
         // Do not revive an old live link or Hop epoch on an unauthenticated COOK.
         Ok(())
@@ -6863,9 +6490,8 @@ impl Node {
             if envelope.recipient != self.id() {
                 return Ok(());
             }
-            if self.handshakes.len() >= self.limits.handshakes || self.handshakes.contains_key(id) {
-                return Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"));
-            }
+            self.session_engine
+                .check_initial_capacity(*id, &self.limits)?;
             if self.pending.len() >= self.limits.pending {
                 return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
             }
@@ -6903,7 +6529,7 @@ impl Node {
             "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={} policy={}",
             &self.id()[..4],
             self.neighbors.len(),
-            self.sessions.len(),
+            self.session_engine.sessions.len(),
             self.paths.active_count(),
             self.paths.labels.occupied(),
             self.stats.sent_data,
@@ -6989,22 +6615,29 @@ mod node_flow_tests {
             node.output = output;
             assert_eq!(node.stats.udp_sent_frames, before, "no early ACK");
             assert_eq!(node.pending.len(), pending, "no queued unsent reply");
-            assert!(node.handshakes[&id].expected_epoch.is_none());
-            assert!(node.sessions.is_empty());
+            assert!(node.session_engine.handshakes[&id].expected_epoch.is_none());
+            assert!(node.session_engine.sessions.is_empty());
             node.datagram(source, &mut frame, WALL, 0, true).unwrap();
             assert_eq!(node.pending.len(), pending + 1);
-            let epoch = node.handshakes[&id].expected_epoch.unwrap();
-            assert_eq!(node.sessions.len(), 1);
+            let epoch = node.session_engine.handshakes[&id].expected_epoch.unwrap();
+            assert_eq!(node.session_engine.sessions.len(), 1);
             // Ordinary replay now resends the cached reply without re-completing Noise.
             node.datagram(source, &mut frame, WALL, 0, true).unwrap();
             assert_eq!(node.pending.len(), pending + 1);
-            assert_eq!(node.handshakes[&id].expected_epoch, Some(epoch));
-            assert_eq!(node.sessions.len(), 1);
+            assert_eq!(
+                node.session_engine.handshakes[&id].expected_epoch,
+                Some(epoch)
+            );
+            assert_eq!(node.session_engine.sessions.len(), 1);
         }
         experiment::pump(&mut nodes, 0).unwrap();
         let epoch = nodes[0].session_epoch(nodes[1].id()).unwrap();
         assert_eq!(nodes[1].session_epoch(nodes[0].id()), Some(epoch));
-        assert!(nodes.iter().all(|node| node.handshakes.is_empty()));
+        assert!(
+            nodes
+                .iter()
+                .all(|node| node.session_engine.handshakes.is_empty())
+        );
     }
 
     #[test]
@@ -7032,7 +6665,7 @@ mod node_flow_tests {
         ));
         a.output = output;
         assert!(!a.live(0).contains(&b.id()));
-        assert!(a.handshakes[&id].expected_epoch.is_none());
+        assert!(a.session_engine.handshakes[&id].expected_epoch.is_none());
         let first_id: PathId = first[9..25].try_into().unwrap();
         assert!(a.pending.remove(&first_id).is_some());
         a.datagram(source, &mut second, WALL, 0, true).unwrap();

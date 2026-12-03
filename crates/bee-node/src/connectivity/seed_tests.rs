@@ -281,7 +281,11 @@ fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()>
                 .is_err()
         );
         assert!(!node.discovery_enabled());
-        assert!(node.neighbors.is_empty() && node.sessions.is_empty() && node.routes.is_empty());
+        assert!(
+            node.neighbors.is_empty()
+                && node.session_engine.sessions.is_empty()
+                && node.routes.is_empty()
+        );
     }
     // Loading is not admission: a previously loaded file cannot be applied to another host.
     let path = seed_file(&scratch, &node, &[good])?;
@@ -343,7 +347,11 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
         assert!(node.trust.member(&remote).is_err());
         assert_eq!(node.member_count(), Some(1));
         assert!(!node.discovery_enabled());
-        assert!(node.neighbors.is_empty() && node.sessions.is_empty() && node.routes.is_empty());
+        assert!(
+            node.neighbors.is_empty()
+                && node.session_engine.sessions.is_empty()
+                && node.routes.is_empty()
+        );
     }
     Ok(())
 }
@@ -375,7 +383,11 @@ fn protected_seed_tickets_do_not_grant_managed_membership() -> Result<()> {
     assert!(node.trust.member(&remote).is_err());
     assert_eq!(node.member_count(), Some(1));
     assert!(!node.discovery_enabled());
-    assert!(node.neighbors.is_empty() && node.sessions.is_empty() && node.routes.is_empty());
+    assert!(
+        node.neighbors.is_empty()
+            && node.session_engine.sessions.is_empty()
+            && node.routes.is_empty()
+    );
     Ok(())
 }
 
@@ -491,7 +503,11 @@ fn protected_seed_same_key_stranger_and_wrong_key_grant_no_channel() -> Result<(
         assert!(nodes[0].trust.member(&c_id).is_err());
         assert!(nodes[1].trust.member(&a_id).is_err());
         for node in &nodes {
-            assert!(node.hop_keys.is_empty() && node.sessions.is_empty() && node.routes.is_empty());
+            assert!(
+                node.session_engine.hop_keys.is_empty()
+                    && node.session_engine.sessions.is_empty()
+                    && node.routes.is_empty()
+            );
             assert_eq!(node.paths.path_count(), 0);
             assert_eq!(
                 node.authorized_config()?.member(&c_id, WALL).is_some(),
@@ -626,6 +642,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     let binding = nodes[0].paths.route(route, now / 1000)?;
     let (peer, session_epoch, label) = (binding.peer, binding.epoch, binding.label);
     let probe = nodes[0]
+        .session_engine
         .sessions
         .get_mut(&(peer, session_epoch))
         .expect("existing session")
@@ -644,6 +661,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
     assert_eq!(nodes[0].neighbors[&relay_id].configured, configured);
     let probe = nodes[0]
+        .session_engine
         .sessions
         .get_mut(&(peer, session_epoch))
         .expect("same session")
@@ -698,7 +716,7 @@ fn one_discovery_key_shared_by_two_memberships_authorizes_neither_side() -> Resu
             !node.neighbors.contains_key(&peer),
             "a refused hint leaves no placeholder"
         );
-        assert!(node.sessions.is_empty() && node.hop_keys.is_empty());
+        assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
         assert!(!node.routes.contains_key(&peer));
         assert_eq!(node.paths.path_count(), 0);
         assert_eq!(node.member_count(), Some(1));
@@ -753,8 +771,12 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
         Err(Error::Invalid("NOT_AUTHORIZED"))
     ));
     assert!(!node.discovery_enabled() && node.discovery_cleanup.is_none());
-    assert!(node.neighbors.is_empty() && node.sessions.is_empty() && node.routes.is_empty());
-    assert!(node.hop_keys.is_empty() && node.paths.path_count() == 0);
+    assert!(
+        node.neighbors.is_empty()
+            && node.session_engine.sessions.is_empty()
+            && node.routes.is_empty()
+    );
+    assert!(node.session_engine.hop_keys.is_empty() && node.paths.path_count() == 0);
     assert_eq!(node.trust.members.len(), 1);
     assert!(node.authorized_config().is_err());
     Ok(())
@@ -918,7 +940,10 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     assert_eq!(nodes[0].trust.members.len(), 1);
     assert!(
         !nodes[0].neighbors.contains_key(&stranger_id)
-            && !nodes[0].hop_preferred.contains_key(&stranger_id)
+            && !nodes[0]
+                .session_engine
+                .hop_preferred
+                .contains_key(&stranger_id)
             && nodes[0].session_epoch(stranger_id).is_none()
             && !nodes[0].routes.contains_key(&stranger_id)
             && nodes[0].paths.path_count() == 0
@@ -967,7 +992,11 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         !nodes[2].neighbors.contains_key(&stranger_id)
             && !nodes[2].routes.contains_key(&stranger_id)
             && nodes[2].session_epoch(stranger_id).is_none()
-            && nodes[2].hop_keys.keys().all(|key| key.0 != stranger_id)
+            && nodes[2]
+                .session_engine
+                .hop_keys
+                .keys()
+                .all(|key| key.0 != stranger_id)
     );
     // The unauthorized side keeps no Session or Neighbor right inside its own Node either.
     let a_addresses = nodes[1].addresses()?;

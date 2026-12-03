@@ -161,7 +161,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             discovery.admission.attempts.len(),
         )
     };
-    assert!(nodes[0].handshakes.contains_key(&id));
+    assert!(nodes[0].session_engine.handshakes.contains_key(&id));
     for now in [start + 2_000, start + 4_000] {
         nodes[0].poll(WALL, now)?;
         assert_batch(&nodes[0], &snapshot);
@@ -170,12 +170,12 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         assert_eq!(attempt.count, 1);
         assert_eq!(attempt.inflight, Some((id, snapshot.generation)));
         assert_eq!(discovery.admission.attempts.len(), initial_records);
-        assert_eq!(nodes[0].handshakes.len(), 1);
+        assert_eq!(nodes[0].session_engine.handshakes.len(), 1);
     }
     nodes[0].poll(WALL, start + 10_000)?;
     assert_batch(&nodes[0], &snapshot);
     let attempt = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)];
-    assert!(!nodes[0].handshakes.contains_key(&id));
+    assert!(!nodes[0].session_engine.handshakes.contains_key(&id));
     assert_eq!(attempt.inflight, None);
     assert_eq!(
         attempt.failure,
@@ -203,10 +203,11 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
             .values()
             .all(|attempt| attempt.count <= 3)
     );
-    assert!(nodes[0].handshakes.len() <= nodes[0].limits.handshakes);
-    assert!(nodes[0].handshakes.len() <= MAX_POLL_HINTS.min(MAX_POLL_SEEDS));
+    assert!(nodes[0].session_engine.handshakes.len() <= nodes[0].limits.handshakes);
+    assert!(nodes[0].session_engine.handshakes.len() <= MAX_POLL_HINTS.min(MAX_POLL_SEEDS));
     assert!(
         nodes[0]
+            .session_engine
             .handshakes
             .values()
             .all(|handshake| handshake.address != Some(SocketAddr::V4(own)))
@@ -218,7 +219,9 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     }
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
-    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(
+        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
+    );
     assert!(nodes[0].routes.is_empty());
     assert_eq!(nodes[0].paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -237,7 +240,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(UdpSocket::bind(local).is_ok());
     // Reap the joined owner and let any remaining silent half-open expire normally.
     nodes[0].poll(WALL, 40_000)?;
-    assert!(nodes[0].handshakes.is_empty());
+    assert!(nodes[0].session_engine.handshakes.is_empty());
     assert!(
         nodes[0]
             .neighbors
@@ -246,7 +249,9 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     );
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
-    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(
+        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
+    );
     assert!(nodes[0].routes.is_empty());
     assert_eq!(nodes[0].paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -315,7 +320,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         .ok_or(Error::Invalid("DISCOVERY_TEST_OWN_NOT_SELECTED"))?;
     assert_eq!(own_attempt.count, 1);
     assert!(own_attempt.inflight.is_none());
-    assert!(nodes[0].handshakes.is_empty());
+    assert!(nodes[0].session_engine.handshakes.is_empty());
     assert_batch(&nodes[0], &own_snapshot);
     for (now, count) in [(41_999, 1), (42_000, 2)] {
         nodes[0].poll(WALL, now)?;
@@ -324,12 +329,14 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         let attempt = &discovery.admission.attempts[&(seed, own)];
         assert_eq!(attempt.count, count);
         assert!(attempt.inflight.is_none());
-        assert!(nodes[0].handshakes.is_empty());
+        assert!(nodes[0].session_engine.handshakes.is_empty());
     }
     assert!(!nodes[0].neighbors.contains_key(&seed));
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
-    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(
+        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
+    );
     assert!(nodes[0].routes.is_empty());
     assert_eq!(nodes[0].paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -398,14 +405,14 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
         .inflight
         .expect("first real dial")
         .0;
-    assert!(nodes[0].handshakes.contains_key(&first));
+    assert!(nodes[0].session_engine.handshakes.contains_key(&first));
     for now in [2_000, 4_000] {
         nodes[0].poll(WALL, now)?;
         assert_batch(&nodes[0], &batch);
         let attempt = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)];
         assert_eq!(attempt.count, 1);
         assert_eq!(attempt.inflight, Some((first, batch.generation)));
-        assert_eq!(nodes[0].handshakes.len(), 1);
+        assert_eq!(nodes[0].session_engine.handshakes.len(), 1);
     }
     nodes[0].poll(WALL, 10_000)?;
     for now in [10_000, 10_001, 14_999] {
@@ -419,7 +426,7 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
         assert_eq!(attempt.count, 1);
         assert_eq!(attempt.inflight, None);
         assert_eq!(attempt.failure, Some((batch.generation, 15_000)));
-        assert!(nodes[0].handshakes.is_empty());
+        assert!(nodes[0].session_engine.handshakes.is_empty());
     }
     nodes[0].poll(WALL, 15_000)?;
     assert_batch(&nodes[0], &batch);
@@ -427,14 +434,14 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     let second = attempt.inflight.expect("second real dial").0;
     assert_ne!(first, second);
     assert_eq!(attempt.count, 2);
-    assert!(nodes[0].handshakes.contains_key(&second));
+    assert!(nodes[0].session_engine.handshakes.contains_key(&second));
     nodes[0].poll(WALL, 25_000)?;
     assert_batch(&nodes[0], &batch);
     let attempt = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)];
     assert_eq!(attempt.count, 2);
     assert_eq!(attempt.inflight, None);
     assert_eq!(attempt.failure, Some((batch.generation, 30_000)));
-    assert!(nodes[0].handshakes.is_empty());
+    assert!(nodes[0].session_engine.handshakes.is_empty());
     nodes[0].poll(WALL, 30_000)?;
     assert_batch(&nodes[0], &batch);
     let attempt = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)];
@@ -442,7 +449,7 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     assert!(attempt.inflight.is_some());
     nodes[0].poll(WALL, 40_000)?;
     nodes[0].poll(WALL, super::HINT_TTL_MS)?;
-    assert!(nodes[0].handshakes.is_empty());
+    assert!(nodes[0].session_engine.handshakes.is_empty());
     assert!(
         nodes[0]
             .neighbors
@@ -451,7 +458,9 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     );
     assert!(nodes[0].neighbor_epoch(seed).is_none() && nodes[0].session_epoch(seed).is_none());
     assert!(
-        nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty() && nodes[0].routes.is_empty()
+        nodes[0].session_engine.sessions.is_empty()
+            && nodes[0].session_engine.hop_keys.is_empty()
+            && nodes[0].routes.is_empty()
     );
     assert_eq!(nodes[0].paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);

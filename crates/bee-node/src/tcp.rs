@@ -431,7 +431,7 @@ impl Node {
             return false;
         }
         self.tcp.remove(&key);
-        self.handshakes.retain(|_, h| {
+        self.session_engine.handshakes.retain(|_, h| {
             !(h.peer == peer
                 && h.tcp
                 && h.mode == Mode::NeighborAuth

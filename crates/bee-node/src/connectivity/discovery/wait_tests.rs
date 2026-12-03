@@ -376,7 +376,9 @@ fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Res
         0
     );
     assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
-    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(
+        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
+    );
     assert_eq!(nodes[0].paths.path_count(), 0);
     let mut packet = [0; 2048];
     let error = witness
@@ -1058,6 +1060,7 @@ fn discovery_started_silent_neighbor_timeout_updates_only_its_pair() -> Result<(
     nodes[0].discovery = Some(discovery);
     nodes[0].discovery_tick(WALL, 0)?;
     let (&id, handshake) = nodes[0]
+        .session_engine
         .handshakes
         .iter()
         .next()
@@ -1086,7 +1089,9 @@ fn discovery_started_silent_neighbor_timeout_updates_only_its_pair() -> Result<(
     );
     assert!(entry.inflight.is_none());
     assert!(nodes[0].neighbor_epoch(seed).is_none());
-    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(
+        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
+    );
     assert!(!nodes[0].routes.contains_key(&seed));
     let admission = &mut nodes[0].discovery.as_mut().unwrap().admission;
     assert!(admission.poll(&batch, &[seed], 1, expiry + 1).is_empty());
@@ -1123,6 +1128,7 @@ fn silent_discovery_dial_does_not_spend_busy_attempts_and_cancellation_unblocks(
     nodes[0].discovery = Some(discovery);
     nodes[0].poll(WALL, 0)?;
     let (&first_id, handshake) = nodes[0]
+        .session_engine
         .handshakes
         .iter()
         .next()
@@ -1131,8 +1137,8 @@ fn silent_discovery_dial_does_not_spend_busy_attempts_and_cancellation_unblocks(
     assert_eq!(handshake.expires, 10_000);
     for now in [2_000, 4_000] {
         nodes[0].poll(WALL + now / 1000, now)?;
-        assert_eq!(nodes[0].handshakes.len(), 1);
-        assert!(nodes[0].handshakes.contains_key(&first_id));
+        assert_eq!(nodes[0].session_engine.handshakes.len(), 1);
+        assert!(nodes[0].session_engine.handshakes.contains_key(&first_id));
         let admission = &nodes[0].discovery.as_ref().unwrap().admission;
         assert_eq!(admission.attempts[&(peer, address)].count, 1);
         assert!(!admission.attempts.contains_key(&(peer, alternate)));
@@ -1141,12 +1147,12 @@ fn silent_discovery_dial_does_not_spend_busy_attempts_and_cancellation_unblocks(
     let discovery = nodes[0].discovery.as_ref().unwrap();
     lock(&discovery.results).as_mut().unwrap().hints = vec![address];
     nodes[0].poll(WALL + 10, 10_000)?;
-    assert!(nodes[0].handshakes.is_empty());
+    assert!(nodes[0].session_engine.handshakes.is_empty());
     let entry = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)];
     assert_eq!(entry.count, 1);
     assert_eq!(entry.failure, Some((1, 10_000 + FAILURE_BACKOFF_MS)));
     nodes[0].poll(WALL + 14, 14_999)?;
-    assert!(nodes[0].handshakes.is_empty());
+    assert!(nodes[0].session_engine.handshakes.is_empty());
     assert_eq!(
         nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)].count,
         1
@@ -1154,6 +1160,7 @@ fn silent_discovery_dial_does_not_spend_busy_attempts_and_cancellation_unblocks(
     let retry_at = 10_000 + FAILURE_BACKOFF_MS;
     nodes[0].poll(WALL + retry_at / 1000, retry_at)?;
     let (&second_id, _) = nodes[0]
+        .session_engine
         .handshakes
         .iter()
         .next()
@@ -1164,10 +1171,11 @@ fn silent_discovery_dial_does_not_spend_busy_attempts_and_cancellation_unblocks(
         2
     );
     // A locally cancelled half-open is reconciled without a failure and a third dial can start.
-    nodes[0].handshakes.remove(&second_id);
+    nodes[0].session_engine.handshakes.remove(&second_id);
     let after_cancel = retry_at + 2_000;
     nodes[0].poll(WALL + after_cancel / 1000, after_cancel)?;
     let (&third_id, _) = nodes[0]
+        .session_engine
         .handshakes
         .iter()
         .next()
@@ -1209,7 +1217,7 @@ fn unrelated_neighbor_handshake_blocks_peer_selection_without_spending_credit() 
             .attempts
             .is_empty()
     );
-    nodes[0].handshakes.remove(&id);
+    nodes[0].session_engine.handshakes.remove(&id);
     nodes[0].poll(WALL + 4, 4_000)?;
     let admission = &nodes[0].discovery.as_ref().unwrap().admission;
     assert_eq!(admission.attempts[&(peer, address)].count, 1);
@@ -1570,7 +1578,7 @@ fn non_discovery_and_cancelled_dials_do_not_report_remote_failure() -> Result<()
     nodes[0].discovery = Some(discovery);
     // Same tuple, but this dial did not come from the discovery worker's dispatch.
     let id = nodes[0].begin_discovered_neighbor(peer, address.into(), WALL, 0)?;
-    let expiry = nodes[0].handshakes[&id].expires;
+    let expiry = nodes[0].session_engine.handshakes[&id].expires;
     nodes[0].maintain(WALL + expiry / 1000, expiry)?;
     assert!(
         nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)]
@@ -1585,8 +1593,8 @@ fn non_discovery_and_cancelled_dials_do_not_report_remote_failure() -> Result<()
         .unwrap()
         .admission
         .started(peer, address, id, 1);
-    let expires = nodes[0].handshakes[&id].expires;
-    nodes[0].handshakes.remove(&id);
+    let expires = nodes[0].session_engine.handshakes[&id].expires;
+    nodes[0].session_engine.handshakes.remove(&id);
     nodes[0].maintain(WALL + expires / 1000, expires)?;
     assert!(
         nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)]
@@ -1643,7 +1651,7 @@ fn timeout_metric_distinguishes_responder_and_initiator_half_open() -> Result<()
     let address = silent.local_addr()?;
     let id = nodes[0].begin_discovered_neighbor(peer, address, WALL, 0)?;
     // This is a role-classification unit, not a simulated remote handshake result.
-    let handshake = nodes[0].handshakes.get_mut(&id).unwrap();
+    let handshake = nodes[0].session_engine.handshakes.get_mut(&id).unwrap();
     handshake.initiator = false;
     let expires = handshake.expires;
     nodes[0].maintain(WALL + expires / 1000, expires)?;
@@ -1654,7 +1662,7 @@ fn timeout_metric_distinguishes_responder_and_initiator_half_open() -> Result<()
     );
     let now = expires + 1;
     let id = nodes[0].begin_discovered_neighbor(peer, address, WALL, now)?;
-    let expires = nodes[0].handshakes[&id].expires;
+    let expires = nodes[0].session_engine.handshakes[&id].expires;
     nodes[0].maintain(WALL + expires / 1000, expires)?;
     assert_eq!(
         nodes[0].statistics_snapshot(WALL, expires).counters
@@ -2324,7 +2332,7 @@ fn a_refused_candidate_reports_the_existing_reason_once_per_batch() -> Result<()
             [crate::telemetry::Counter::DiscoveryCandidatesRejected as usize]
             >= 1
     );
-    assert!(node.handshakes.is_empty());
+    assert!(node.session_engine.handshakes.is_empty());
     assert!(node.neighbor_epoch(b.id()).is_none());
     Ok(())
 }
@@ -2353,7 +2361,12 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
         // A real later publication renews this snapshot's TTL, never the pair's attempt count.
         worker.lookup_result(1, Ok(vec![silent_address]));
         node.poll(WALL + started_at / 1000, started_at)?;
-        let (&id, handshake) = node.handshakes.iter().next().expect("actual silent dial");
+        let (&id, handshake) = node
+            .session_engine
+            .handshakes
+            .iter()
+            .next()
+            .expect("actual silent dial");
         assert_eq!(handshake.peer, b_id);
         assert_eq!(handshake.address, Some(silent_address.into()));
         assert_eq!(handshake.expires, started_at + 10_000);
@@ -2369,7 +2382,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
             let now = started_at + offset;
             node.poll(WALL + now / 1000, now)?;
             assert!(
-                node.handshakes.contains_key(&id),
+                node.session_engine.handshakes.contains_key(&id),
                 "pending dial must not be replaced"
             );
             let admission = &node.discovery.as_ref().unwrap().admission;
@@ -2396,7 +2409,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
         }
         let expires = started_at + 10_000;
         node.poll(WALL + expires / 1000, expires)?;
-        assert!(!node.handshakes.contains_key(&id));
+        assert!(!node.session_engine.handshakes.contains_key(&id));
         let entry = &node.discovery.as_ref().unwrap().admission.attempts[&(b_id, silent_address)];
         assert_eq!(entry.count, (attempt + 1) as u8);
         assert_eq!(entry.failure, Some((1, expires + FAILURE_BACKOFF_MS)));
@@ -2405,7 +2418,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
                 let now = expires + offset;
                 node.poll(WALL + now / 1000, now)?;
                 assert!(
-                    node.handshakes.is_empty(),
+                    node.session_engine.handshakes.is_empty(),
                     "backoff must prevent a new dial"
                 );
                 assert!(
@@ -2432,7 +2445,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
             .drop_reasons
             .contains_key("DISCOVERY_LOOKUP_EMPTY")
     );
-    assert!(node.handshakes.is_empty());
+    assert!(node.session_engine.handshakes.is_empty());
     assert!(node.neighbor_epoch(b_id).is_none());
     let SocketAddr::V4(fresh) = peer.addresses()?[0] else {
         unreachable!()

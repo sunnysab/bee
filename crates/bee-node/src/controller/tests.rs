@@ -677,7 +677,7 @@ fn native_send_mesh_failure_unwinds_after_selection_without_resurrecting_targets
             assert!(node.sockets.is_empty());
             assert_eq!(node.stats.sent_data, data);
             // One positive send and one rejected send consumed counters; no hidden retry.
-            let probe = node.sessions[&(peer, epoch)]
+            let probe = node.session_engine.sessions[&(peer, epoch)]
                 .encrypt(&packet(), label, 8, 5)
                 .unwrap();
             assert_eq!(bee_wire::DataHeader::decode(&probe).unwrap().counter, 2);
@@ -1608,7 +1608,12 @@ fn new_boot_retires_business_keys_even_after_the_old_live_node_record_expired() 
     lab.nodes[1]
         .receive_autonomy(ingress, &new.encode().unwrap(), WALL + 40, 40_000)
         .unwrap();
-    assert!(!lab.nodes[1].sessions.contains_key(&(b, epoch)));
+    assert!(
+        !lab.nodes[1]
+            .session_engine
+            .sessions
+            .contains_key(&(b, epoch))
+    );
     assert!(lab.nodes[1].session_epoch(b).is_none());
 }
 #[test]
@@ -1634,7 +1639,7 @@ fn missing_return_route_never_consumes_the_received_initial_noise_state() {
         lab.nodes[2].control(&envelope, relay, address, &raw, WALL + 1, 1500),
         Err(Error::Invalid("NO_CONTROL_ROUTE"))
     ));
-    assert!(!lab.nodes[2].handshakes.contains_key(&hid));
+    assert!(!lab.nodes[2].session_engine.handshakes.contains_key(&hid));
     assert_eq!(lab.nodes[2].stats.noise_started, started);
     lab.nodes[2].set_route(a, relay).unwrap();
     assert!(
@@ -1651,6 +1656,7 @@ fn unanswered_initial_e2e_request_retries_with_a_new_transcript_after_hop_ack() 
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.nodes[0].controller_tick(WALL + 2, 2000).unwrap();
     let old = *lab.nodes[0]
+        .session_engine
         .handshakes
         .iter()
         .find(|(_, h)| h.mode == Mode::EndToEnd && h.initiator)
@@ -1658,9 +1664,10 @@ fn unanswered_initial_e2e_request_retries_with_a_new_transcript_after_hop_ack() 
         .0;
     // No responder poll: a transport ACK or vanished return route cannot complete Noise.
     lab.nodes[0].controller_tick(WALL + 4, 4200).unwrap();
-    assert!(!lab.nodes[0].handshakes.contains_key(&old));
+    assert!(!lab.nodes[0].session_engine.handshakes.contains_key(&old));
     assert_eq!(
         lab.nodes[0]
+            .session_engine
             .handshakes
             .values()
             .filter(|h| h.mode == Mode::EndToEnd && h.initiator)
@@ -1681,7 +1688,7 @@ fn an_initial_neighbor_request_lost_before_cookie_is_retransmitted() {
     let mut bytes = [0; 4096];
     for node in &mut lab.nodes {
         node.pending.clear();
-        node.handshakes.clear();
+        node.session_engine.handshakes.clear();
         while node.sockets[0].recv_from(&mut bytes).is_ok() {}
     }
     let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
@@ -1724,7 +1731,7 @@ fn neighbor_auth_recovers_when_any_one_handshake_datagram_is_lost() {
         let mut bytes = [0; 4096];
         for node in &mut lab.nodes {
             node.pending.clear();
-            node.handshakes.clear();
+            node.session_engine.handshakes.clear();
             while node.sockets[0].recv_from(&mut bytes).is_ok() {}
         }
         lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
@@ -1799,13 +1806,13 @@ fn initial_neighbor_retries_require_the_exact_live_unsplit_context() {
         let mut bytes = [0; 4096];
         for node in &mut lab.nodes {
             node.pending.clear();
-            node.handshakes.clear();
+            node.session_engine.handshakes.clear();
             while node.sockets[0].recv_from(&mut bytes).is_ok() {}
         }
         let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
         lab.nodes[0].sockets[0].recv_from(&mut bytes).unwrap();
         let node = &mut lab.nodes[1];
-        let context = node.handshakes.get_mut(&handshake).unwrap();
+        let context = node.session_engine.handshakes.get_mut(&handshake).unwrap();
         match condition {
             "expired" => context.expires = 1200,
             "split" => context.expected_epoch = Some([0x71; 16]),
@@ -1853,7 +1860,12 @@ fn authenticated_incoming_neighbor_is_not_blocked_by_an_unproven_outbound_hint()
         lab.nodes[0].stats,
         lab.nodes[1].stats
     );
-    assert!(!lab.nodes[0].handshakes.contains_key(&outbound));
+    assert!(
+        !lab.nodes[0]
+            .session_engine
+            .handshakes
+            .contains_key(&outbound)
+    );
 }
 #[test]
 fn crossed_initial_e2e_handshakes_agree_on_one_epoch_without_rewinding_split_state() {
@@ -1882,7 +1894,11 @@ fn crossed_e2e_initials_never_cancel_a_split_or_responder_context() {
         let peer = lab.nodes[1].id();
         let own = lab.nodes[0].id();
         let pending = lab.nodes[0].begin_session(peer, WALL + 1, 1000).unwrap();
-        let state = lab.nodes[0].handshakes.get_mut(&pending).unwrap();
+        let state = lab.nodes[0]
+            .session_engine
+            .handshakes
+            .get_mut(&pending)
+            .unwrap();
         if split {
             state.expected_epoch = Some([7; 16]);
         } else {
@@ -1919,10 +1935,10 @@ fn crossed_e2e_initials_never_cancel_a_split_or_responder_context() {
             lab.nodes[0].signal(&envelope, WALL + 1, 1000),
             Err(Error::Invalid("E2E_HANDSHAKE_BUSY"))
         ));
-        let state = &lab.nodes[0].handshakes[&pending];
+        let state = &lab.nodes[0].session_engine.handshakes[&pending];
         assert_eq!(state.expected_epoch, split.then_some([7; 16]));
         assert_eq!(state.initiator, split);
-        assert_eq!(lab.nodes[0].handshakes.len(), 1);
+        assert_eq!(lab.nodes[0].session_engine.handshakes.len(), 1);
     }
 }
 

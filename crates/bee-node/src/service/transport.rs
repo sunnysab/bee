@@ -1087,7 +1087,11 @@ mod tests {
                 let now = WINDOW + elapsed.as_millis() as u64;
                 for i in 0..2 {
                     transports[i].tick(&mut nodes[i], wall, now).unwrap();
-                    initiated[i] |= nodes[i].handshakes.values().any(|h| h.tcp && h.initiator);
+                    initiated[i] |= nodes[i]
+                        .session_engine
+                        .handshakes
+                        .values()
+                        .any(|h| h.tcp && h.initiator);
                 }
                 for node in &mut nodes {
                     node.poll(wall, now).unwrap();
@@ -1390,7 +1394,13 @@ mod tests {
                 .unwrap(),
             listen
         );
-        assert!(!node.handshakes.values().any(|h| h.tcp && h.initiator));
+        assert!(
+            !node
+                .session_engine
+                .handshakes
+                .values()
+                .any(|h| h.tcp && h.initiator)
+        );
     }
 
     #[test]
@@ -1644,7 +1654,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            nodes[1].handshakes.is_empty(),
+            nodes[1].session_engine.handshakes.is_empty(),
             "passive attach must wait for the received SIGNAL1"
         );
         assert!(

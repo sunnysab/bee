@@ -71,14 +71,14 @@ fn propose(nodes: &mut [Node], chain: &[usize], budget: u16, now: u64) -> Option
 /// One real encrypted DATA frame with its HopTag, from the frozen Session, Label and Hop keys.
 fn wire(node: &Node, path: PathId, packet: &[u8], budget: usize, now: u64) -> Vec<Vec<u8>> {
     let route = node.paths.route(path, now / 1000).unwrap();
-    let mut frames = node.sessions[&(route.peer, route.epoch)]
+    let mut frames = node.session_engine.sessions[&(route.peer, route.epoch)]
         .encrypt_packet(packet, route.label, 8, budget, true, now / 1000)
         .unwrap();
     let crate::IngressMode::HopAuth { epoch } = route.mode else {
         panic!("hop auth required")
     };
     for frame in &mut frames {
-        let tag = node.hop_keys[&(route.next, epoch)]
+        let tag = node.session_engine.hop_keys[&(route.next, epoch)]
             .send
             .tag(path, route.generation, frame)
             .unwrap();

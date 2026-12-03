@@ -978,7 +978,7 @@ impl Node {
                             .get(&(retry.pair.local_socket, retry.pair.remote_address))
                     })
                     .is_some_and(|until| *until > now);
-            let busy = self.handshakes.values().any(|handshake| {
+            let busy = self.session_engine.handshakes.values().any(|handshake| {
                 handshake.peer == retry.peer && handshake.mode == Mode::NeighborAuth
             });
             if authenticated {
@@ -1816,6 +1816,7 @@ impl Node {
                     .and_then(|n| n.validated.get(&(pair.local_socket, pair.remote_address)))
                     .is_some_and(|until| *until > now);
             let busy = self
+                .session_engine
                 .handshakes
                 .values()
                 .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth);
@@ -2112,8 +2113,10 @@ impl Node {
             .rounds
             .iter()
             .map(|(peer, r)| {
-                let direct = self.hop_preferred.contains_key(peer) && self.live(now).contains(peer);
+                let direct = self.session_engine.hop_preferred.contains_key(peer)
+                    && self.live(now).contains(peer);
                 let auth = self
+                    .session_engine
                     .handshakes
                     .values()
                     .any(|h| h.peer == *peer && h.mode == Mode::NeighborAuth);

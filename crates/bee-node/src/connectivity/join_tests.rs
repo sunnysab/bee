@@ -300,9 +300,13 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     pump(&mut world, 0)?;
     assert!(world[0].neighbor_epoch(b_id).is_none());
     assert!(world[1].neighbor_epoch(a_id).is_none());
-    assert!(world[0].hop_keys.is_empty() && world[1].hop_keys.is_empty());
+    assert!(
+        world[0].session_engine.hop_keys.is_empty() && world[1].session_engine.hop_keys.is_empty()
+    );
     assert_eq!(world[1].session_count(), 0);
-    assert!(world[0].sessions.is_empty() && world[1].sessions.is_empty());
+    assert!(
+        world[0].session_engine.sessions.is_empty() && world[1].session_engine.sessions.is_empty()
+    );
     assert!(world[0].neighbors[&b_id].validated.is_empty());
     assert!(world[0].neighbors[&b_id].configured.is_empty());
     assert!(!world[0].routes.contains_key(&b_id));
@@ -310,7 +314,7 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     // No grant at all: attempt, tuple and placeholder disappear with the half-open deadline.
     pump(&mut world, 11_000)?;
     assert!(!world[0].neighbors.contains_key(&b_id));
-    assert!(!world[0].handshakes.contains_key(&attempt));
+    assert!(!world[0].session_engine.handshakes.contains_key(&attempt));
     assert_eq!(world[0].paths.path_count(), 0);
     assert_eq!(world[0].session_count() + world[1].session_count(), 0);
     assert!(world[0].begin_session(b_id, WALL, 11_000).is_err());

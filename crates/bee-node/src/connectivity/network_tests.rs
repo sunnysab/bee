@@ -158,9 +158,9 @@ fn hop_diagnostics(epochs: [Option<EpochId>; 4], nodes: &[Node]) -> Value {
             .map(|(node, role)| json!({
                 "node": role,
                 "diagnose": node.diagnose(),
-                "handshakes": node.handshakes.len(),
+                "handshakes": node.session_engine.handshakes.len(),
                 "neighbors": node.neighbors.len(),
-                "hop_keys": node.hop_keys.len(),
+                "hop_keys": node.session_engine.hop_keys.len(),
                 "sent_data": node.stats.sent_data,
                 "wire_sent_data": node.stats.wire_sent_data,
                 "forwarded": node.stats.forwarded,
@@ -185,9 +185,9 @@ fn ingress_diagnostics(node: &Node, peer: NodeId) -> Value {
         "session_epoch": node.session_epoch(peer).is_some(),
         "neighbor": node.neighbors.contains_key(&peer),
         "route": node.routes.contains_key(&peer),
-        "hop_keys": node.hop_keys.keys().filter(|key| key.0 == peer).count(),
-        "sessions": node.sessions.keys().filter(|key| key.0 == peer).count(),
-        "handshakes": node.handshakes.values().filter(|h| h.peer == peer).count(),
+        "hop_keys": node.session_engine.hop_keys.keys().filter(|key| key.0 == peer).count(),
+        "sessions": node.session_engine.sessions.keys().filter(|key| key.0 == peer).count(),
+        "handshakes": node.session_engine.handshakes.values().filter(|h| h.peer == peer).count(),
         "paths": node.paths.path_count(),
         "dropped": node.stats.dropped,
         "last_drop": node.stats.last_drop,
@@ -693,7 +693,7 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
         nodes[3].begin_neighbor_on(a_id, 0, mapped, WALL, now)?;
         pump(&mut nodes, now)?;
         require(
-            nodes[3].neighbor_epoch(a_id).is_none() && nodes[3].hop_keys.is_empty(),
+            nodes[3].neighbor_epoch(a_id).is_none() && nodes[3].session_engine.hop_keys.is_empty(),
             "NETWORK_WITNESS_BECAME_DIRECT",
         )?;
         // Only the witness peer is asserted absent. This Node's relay hop and session must keep
@@ -701,8 +701,18 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
         // `hop_keys` is keyed by `(NodeId, EpochId)`, so one peer is counted by its node id.
         let witness_epoch = nodes[0].neighbor_epoch(w_id);
         let witness_entry = nodes[0].neighbors.contains_key(&w_id);
-        let witness_hops = nodes[0].hop_keys.keys().filter(|key| key.0 == w_id).count();
-        let relay_hops = nodes[0].hop_keys.keys().filter(|key| key.0 == r_id).count();
+        let witness_hops = nodes[0]
+            .session_engine
+            .hop_keys
+            .keys()
+            .filter(|key| key.0 == w_id)
+            .count();
+        let relay_hops = nodes[0]
+            .session_engine
+            .hop_keys
+            .keys()
+            .filter(|key| key.0 == r_id)
+            .count();
         if witness_epoch.is_some() || witness_entry || witness_hops > 0 {
             // A fixed code cannot name which entry appeared, so the measured facts go with it.
             println!(
@@ -714,8 +724,8 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
                     "relay_neighbor_epoch": nodes[0].neighbor_epoch(r_id).is_some(),
                     "relay_hop_keys": relay_hops,
                     "client_neighbors": nodes[0].neighbors.len(),
-                    "client_hop_keys": nodes[0].hop_keys.len(),
-                    "client_handshakes": nodes[0].handshakes.len(),
+                    "client_hop_keys": nodes[0].session_engine.hop_keys.len(),
+                    "client_handshakes": nodes[0].session_engine.handshakes.len(),
                 })
             );
         }
@@ -2584,18 +2594,18 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
                 usize::from(nodes[0].session_epoch(b_id).is_some()),
             ),
             ("neighbors", nodes[0].neighbors.len()),
-            ("sessions", nodes[0].sessions.len()),
-            ("hop_keys", nodes[0].hop_keys.len()),
+            ("sessions", nodes[0].session_engine.sessions.len()),
+            ("hop_keys", nodes[0].session_engine.hop_keys.len()),
             ("routes", nodes[0].routes.len()),
             ("paths", nodes[0].paths.path_count()),
-            ("handshakes", nodes[0].handshakes.len()),
+            ("handshakes", nodes[0].session_engine.handshakes.len()),
             (
                 "peer_neighbor_epoch",
                 usize::from(nodes[1].neighbor_epoch(a_id).is_some()),
             ),
             ("peer_neighbors", nodes[1].neighbors.len()),
-            ("peer_sessions", nodes[1].sessions.len()),
-            ("peer_hop_keys", nodes[1].hop_keys.len()),
+            ("peer_sessions", nodes[1].session_engine.sessions.len()),
+            ("peer_hop_keys", nodes[1].session_engine.hop_keys.len()),
         ];
         // No mapping was ever requested, so nothing was punched open and no tuple exists that a
         // direct attempt could have been reported against.
@@ -2868,11 +2878,13 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
             nodes[0].routes.contains_key(&unauthorized_id),
         );
         let hops = nodes[0]
+            .session_engine
             .hop_keys
             .keys()
             .filter(|key| key.0 == unauthorized_id)
             .count();
         let sessions = nodes[0]
+            .session_engine
             .sessions
             .keys()
             .filter(|key| key.0 == unauthorized_id)

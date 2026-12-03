@@ -3607,7 +3607,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let before = (
                 node_b.trust.members.len(),
                 node_b.neighbors.len(),
-                node_b.handshakes.len(),
+                node_b.session_engine.handshakes.len(),
                 node_b.session_count(),
                 node_b.paths.path_count(),
                 node_b.routes.len(),
@@ -3632,7 +3632,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 (
                     node_b.trust.members.len(),
                     node_b.neighbors.len(),
-                    node_b.handshakes.len(),
+                    node_b.session_engine.handshakes.len(),
                     node_b.session_count(),
                     node_b.paths.path_count(),
                     node_b.routes.len(),
@@ -3760,12 +3760,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     neighbor.map(|found| found.validated.len()).unwrap_or(0),
                     neighbor.is_some_and(|found| found.dynamic),
                     node.routes.contains_key(other),
-                    node.hop_preferred.contains_key(other),
-                    node.sessions
+                    node.session_engine.hop_preferred.contains_key(other),
+                    node.session_engine
+                        .sessions
                         .keys()
                         .filter(|(peer, _)| peer == other)
                         .count(),
-                    node.preferred.contains_key(other),
+                    node.session_engine.preferred.contains_key(other),
                 )
             };
             eprintln!(

@@ -388,10 +388,10 @@ impl Node {
         if changed && prior {
             self.retire_member(id, wall, now);
             if id == self.id() {
-                self.sessions.clear();
-                self.preferred.clear();
-                self.handshakes.clear();
-                self.hop_preferred.clear();
+                self.session_engine.sessions.clear();
+                self.session_engine.preferred.clear();
+                self.session_engine.handshakes.clear();
+                self.session_engine.hop_preferred.clear();
             }
         }
         if active {
@@ -467,10 +467,10 @@ impl Node {
             self.retire_member(peer, wall, now);
             self.check_native()?;
             if peer == self.id() {
-                self.sessions.clear();
-                self.preferred.clear();
-                self.handshakes.clear();
-                self.hop_preferred.clear();
+                self.session_engine.sessions.clear();
+                self.session_engine.preferred.clear();
+                self.session_engine.handshakes.clear();
+                self.session_engine.hop_preferred.clear();
             }
         }
         // Full tickets may be compacted only after the durable authorization floor already
@@ -1142,7 +1142,8 @@ mod tests {
         let id = [0xa1; 16];
         let network = receiver.trust.network;
         let cookie = receiver
-            .cookies
+            .session_engine
+            .cookies()
             .retry(network, source, id, WALL)
             .unwrap()
             .cookie;
@@ -1298,8 +1299,8 @@ mod tests {
         assert!(nodes[1].trust.member(&a).is_err());
         assert_eq!(nodes[0].session_count(), 0);
         assert_eq!(nodes[1].session_count(), 0);
-        assert!(nodes[0].preferred.is_empty());
-        assert!(nodes[0].hop_preferred.is_empty());
+        assert!(nodes[0].session_engine.preferred.is_empty());
+        assert!(nodes[0].session_engine.hop_preferred.is_empty());
         assert!(
             nodes[1]
                 .neighbors
@@ -1397,7 +1398,7 @@ mod tests {
         );
         assert_eq!(nodes[0].stats.sent_data, sent);
         let binding = nodes[0].paths.route(path, 20).unwrap();
-        let probe = nodes[0].sessions[&(binding.peer, binding.epoch)]
+        let probe = nodes[0].session_engine.sessions[&(binding.peer, binding.epoch)]
             .encrypt(&packet, binding.label, 8, 20)
             .unwrap();
         assert_eq!(bee_wire::DataHeader::decode(&probe).unwrap().counter, 0);
@@ -1584,11 +1585,18 @@ mod tests {
             for _ in 0..4 {
                 nodes[1].poll(WALL + 1, 1000).unwrap();
                 nodes[0].poll(WALL + 1, 1000).unwrap();
-                if nodes[0].handshakes[&renewal].expected_epoch.is_some() {
+                if nodes[0].session_engine.handshakes[&renewal]
+                    .expected_epoch
+                    .is_some()
+                {
                     break;
                 }
             }
-            assert!(nodes[0].handshakes[&renewal].expected_epoch.is_some());
+            assert!(
+                nodes[0].session_engine.handshakes[&renewal]
+                    .expected_epoch
+                    .is_some()
+            );
             nodes[1].poll(WALL + 1, 1000).unwrap();
             let mut found_ready = false;
             let mut buffer = [0; UDP_MAX];
@@ -1620,7 +1628,10 @@ mod tests {
             if !hold_ready {
                 pump(&mut nodes, 1000);
             }
-            assert_eq!(nodes[0].handshakes.contains_key(&renewal), hold_ready);
+            assert_eq!(
+                nodes[0].session_engine.handshakes.contains_key(&renewal),
+                hold_ready
+            );
             let validated_until = nodes[0].neighbors[&relay]
                 .validated
                 .values()
@@ -1754,8 +1765,8 @@ mod tests {
                 if [restarted_at, restarted_at + 8000, restarted_at + 18_000].contains(&now) {
                     eprintln!(
                         "HANDSHAKE_COMPONENT held_ready={hold_ready} expired_validation={expire_validation} now={now} survivor_half={} restarted_half={} survivor_cookie={} restarted_cookie={} survivor_busy={} survivor_ready={} restarted_ready={}",
-                        nodes[0].handshakes.len(),
-                        nodes[1].handshakes.len(),
+                        nodes[0].session_engine.handshakes.len(),
+                        nodes[1].session_engine.handshakes.len(),
                         nodes[0]
                             .stats
                             .drop_reasons

@@ -1407,7 +1407,8 @@ impl Node {
         let Some(enrollment) = self.enrollment.as_ref() else {
             return Vec::new();
         };
-        self.hop_preferred
+        self.session_engine
+            .hop_preferred
             .keys()
             .filter(|peer| {
                 self.check_member_lease(**peer, now, false).is_ok()

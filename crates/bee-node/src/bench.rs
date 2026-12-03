@@ -112,11 +112,13 @@ impl Node {
         }
         let budget = usize::from(budget).min(self.egress_budget(route.next, endpoint)?);
         let mut frame = self
+            .session_engine
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
             .encrypt_bench(message, route.label, 16, now / 1000)?;
         let key = self
+            .session_engine
             .hop_keys
             .get(&(route.next, epoch))
             .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
@@ -327,6 +329,7 @@ impl Node {
         }
         if paths.iter().any(|path| {
             !self
+                .session_engine
                 .sessions
                 .get(&(peer, path.epoch))
                 .is_some_and(|session| session.bench_enabled())

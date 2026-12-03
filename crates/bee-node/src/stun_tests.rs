@@ -79,8 +79,8 @@ fn assert_observing_only(node: &Node) {
     assert!(node.candidates.is_empty() && node.challenges.is_empty());
     assert_eq!(
         (
-            node.sessions.len(),
-            node.hop_keys.len(),
+            node.session_engine.sessions.len(),
+            node.session_engine.hop_keys.len(),
             node.paths.path_count(),
             node.paths.labels.occupied()
         ),

@@ -286,9 +286,11 @@ pub fn run(name: &str) -> Report {
                 let old = nodes[0]
                     .neighbor_epoch(peer)
                     .ok_or(Error::Invalid("NO_HOP_EPOCH"))?;
-                let retired_send = std::sync::Arc::downgrade(&nodes[0].hop_keys[&(peer, old)].send);
-                let retired_receive =
-                    std::sync::Arc::downgrade(&nodes[1].hop_keys[&(own, old)].receive);
+                let retired_send =
+                    std::sync::Arc::downgrade(&nodes[0].session_engine.hop_keys[&(peer, old)].send);
+                let retired_receive = std::sync::Arc::downgrade(
+                    &nodes[1].session_engine.hop_keys[&(own, old)].receive,
+                );
                 let e2e = nodes[0].session_epoch(peer);
                 nodes[0].begin_neighbor(peer, WALL + 1, 1000)?;
                 pump(&mut nodes, 1000)?;
@@ -326,8 +328,8 @@ pub fn run(name: &str) -> Report {
                 }
                 pump(&mut nodes, 242000)?;
                 ensure(
-                    !nodes[0].hop_keys.contains_key(&(peer, old))
-                        && !nodes[1].hop_keys.contains_key(&(own, old)),
+                    !nodes[0].session_engine.hop_keys.contains_key(&(peer, old))
+                        && !nodes[1].session_engine.hop_keys.contains_key(&(own, old)),
                     "OLD_HOP_KEYS_NOT_RELEASED",
                 )?;
                 ensure(
@@ -483,7 +485,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         "delivered_packets": nodes.iter().map(|n| n.stats.delivered).sum::<u64>(),
         "forwarded_packets": nodes.iter().map(|n| n.stats.forwarded).sum::<u64>(),
         "drop_reason_counts": drops,
-        "session_epochs": nodes.iter().flat_map(|n| n.sessions.keys().map(|(_, epoch)| hex(epoch))).collect::<std::collections::BTreeSet<_>>(),
+        "session_epochs": nodes.iter().flat_map(|n| n.session_engine.sessions.keys().map(|(_, epoch)| hex(epoch))).collect::<std::collections::BTreeSet<_>>(),
         "handshake_latency_ms": null,
         "path_install_latency_ms": null,
         "failover_ms": null,
@@ -703,7 +705,9 @@ mod control_v02_tests {
         nodes[1].poll(WALL, 0).unwrap();
         nodes[0].poll(WALL, 0).unwrap();
         nodes[1].poll(WALL, 0).unwrap();
-        let epoch = nodes[0].handshakes[&id].expected_epoch.unwrap();
+        let epoch = nodes[0].session_engine.handshakes[&id]
+            .expected_epoch
+            .unwrap();
         assert!(nodes[0].session_epoch(peer).is_none());
         assert!(nodes[1].session_epoch(nodes[0].id()).is_none());
         let bad = Envelope {
@@ -728,7 +732,10 @@ mod control_v02_tests {
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
         assert_eq!(nodes[1].session_epoch(nodes[0].id()), Some(epoch));
-        assert!(nodes[0].handshakes.is_empty() && nodes[1].handshakes.is_empty());
+        assert!(
+            nodes[0].session_engine.handshakes.is_empty()
+                && nodes[1].session_engine.handshakes.is_empty()
+        );
     }
 
     #[test]
@@ -738,8 +745,10 @@ mod control_v02_tests {
         let id = nodes[0].begin_session(peer, WALL, 0).unwrap();
         nodes[1].poll(WALL, 0).unwrap();
         nodes[0].poll(WALL, 0).unwrap();
-        let epoch = nodes[0].handshakes[&id].expected_epoch.unwrap();
-        let hash = nodes[0].sessions[&(peer, epoch)].hash;
+        let epoch = nodes[0].session_engine.handshakes[&id]
+            .expected_epoch
+            .unwrap();
+        let hash = nodes[0].session_engine.sessions[&(peer, epoch)].hash;
         let packet = nodes[0].pending.values().next().unwrap().packet.clone();
         for n in 0..nodes[0].limits.pending {
             let mut key = [0xff; 16];
@@ -773,11 +782,11 @@ mod control_v02_tests {
         };
         assert!(nodes[0].signal(&ready, WALL, 0).is_err());
         assert!(nodes[0].session_epoch(peer).is_none());
-        assert!(nodes[0].handshakes.contains_key(&id));
+        assert!(nodes[0].session_engine.handshakes.contains_key(&id));
         nodes[0].pending.clear();
         assert_eq!(nodes[0].signal(&ready, WALL, 0).unwrap().len(), 1);
         assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
-        assert!(!nodes[0].handshakes.contains_key(&id));
+        assert!(!nodes[0].session_engine.handshakes.contains_key(&id));
     }
 
     #[test]
@@ -898,12 +907,12 @@ mod neighbor_tests {
             },
         };
         assert!(nodes[0].signal(&wrong_mode, WALL, 0).is_err());
-        assert!(nodes[0].handshakes.contains_key(&id));
+        assert!(nodes[0].session_engine.handshakes.contains_key(&id));
         pump(&mut nodes, 0).unwrap();
         let epoch = nodes[0].neighbor_epoch(b).unwrap();
         assert_eq!(nodes[1].neighbor_epoch(a), Some(epoch));
-        let key_a = &nodes[0].hop_keys[&(b, epoch)];
-        let key_b = &nodes[1].hop_keys[&(a, epoch)];
+        let key_a = &nodes[0].session_engine.hop_keys[&(b, epoch)];
+        let key_b = &nodes[1].session_engine.hop_keys[&(a, epoch)];
         let mut frame = bee_wire::DataHeader {
             ttl: 8,
             label: 100,
@@ -950,7 +959,10 @@ mod neighbor_tests {
             nodes[1].control(&envelope, a, address, &[], WALL, 0),
             Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"))
         ));
-        assert!(nodes[1].handshakes.is_empty() && nodes[1].hop_keys.is_empty());
+        assert!(
+            nodes[1].session_engine.handshakes.is_empty()
+                && nodes[1].session_engine.hop_keys.is_empty()
+        );
     }
 
     #[test]

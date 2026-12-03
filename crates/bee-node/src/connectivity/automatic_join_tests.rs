@@ -74,8 +74,12 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         assert_eq!(node.member_count(), Some(1));
         assert!(node.authorized_config()?.member(&a_id, WALL).is_some());
         assert!(node.authorized_config()?.member(&b_id, WALL).is_some());
-        assert!(node.neighbors.is_empty() && node.routes.is_empty() && node.sessions.is_empty());
-        assert!(node.hop_keys.is_empty());
+        assert!(
+            node.neighbors.is_empty()
+                && node.routes.is_empty()
+                && node.session_engine.sessions.is_empty()
+        );
+        assert!(node.session_engine.hop_keys.is_empty());
         assert_eq!(node.paths.path_count(), 0);
     }
     assert!(nodes[0].trust.member(&b_id).is_err());
@@ -163,7 +167,9 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     nodes[0].enable_discovery_with_seeds(seeds, lookup, runtime.handle(), WALL, now)?;
     assert_eq!(nodes[0].member_count(), Some(2));
     assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
-    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(
+        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
+    );
     assert_eq!(nodes[0].paths.path_count(), 0);
     assert!(nodes[0].neighbor_epoch(b_id).is_none());
     let mut first_hint_sample = None;

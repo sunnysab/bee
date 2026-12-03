@@ -1005,9 +1005,10 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         }
         last_probe = Some((frames[1].clone(), wall, now));
         assert_eq!(node.routes, routes);
-        assert!(!node.hop_preferred.contains_key(&origin));
+        assert!(!node.session_engine.hop_preferred.contains_key(&origin));
         assert!(
             !node
+                .session_engine
                 .handshakes
                 .values()
                 .any(|handshake| handshake.peer == origin)
@@ -1044,9 +1045,10 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     );
     assert_eq!(round.announcement, announcements.first().copied());
     assert_eq!((round.tx, round.rx), (5, 0));
-    assert!(!node.hop_preferred.contains_key(&peer));
+    assert!(!node.session_engine.hop_preferred.contains_key(&peer));
     assert!(
         !node
+            .session_engine
             .handshakes
             .values()
             .any(|handshake| handshake.peer == peer)
@@ -1137,7 +1139,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
             && event.stage == "round"
             && !event.verified
             && event.error == Some("PUNCH_UNSOLICITED")));
-        assert!(!node.hop_preferred.contains_key(&origin));
+        assert!(!node.session_engine.hop_preferred.contains_key(&origin));
         return;
     }
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin];
@@ -1169,9 +1171,10 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     ));
     assert_eq!(node.stats.signature_checks, checks);
     assert_eq!(node.routes, routes);
-    assert!(!node.hop_preferred.contains_key(&origin));
+    assert!(!node.session_engine.hop_preferred.contains_key(&origin));
     assert!(
         !node
+            .session_engine
             .handshakes
             .values()
             .any(|handshake| handshake.peer == origin)
@@ -1411,9 +1414,10 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
             .punch
             .contains(&peer)
     );
-    assert!(!node.hop_preferred.contains_key(&peer));
+    assert!(!node.session_engine.hop_preferred.contains_key(&peer));
     assert!(
         !node
+            .session_engine
             .handshakes
             .values()
             .any(|handshake| handshake.peer == peer)
@@ -1470,9 +1474,10 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].address, usable);
     assert_eq!(node.routes, routes);
-    assert!(!node.hop_preferred.contains_key(&peer));
+    assert!(!node.session_engine.hop_preferred.contains_key(&peer));
     assert!(
         !node
+            .session_engine
             .handshakes
             .values()
             .any(|handshake| handshake.peer == peer)
@@ -1559,13 +1564,14 @@ fn assert_proved_second_socket_starts_neighbor_authentication(lower_id: bool) {
     let peer = sites.lab.nodes[3 - victim].id();
     let node = &sites.lab.nodes[victim];
     let handshake = node
+        .session_engine
         .handshakes
         .values()
         .find(|h| h.peer == peer && h.mode == Mode::NeighborAuth)
         .expect("one-sided signed proof should start NeighborAuth");
     assert_eq!(handshake.socket, 1);
     assert_eq!(handshake.address, Some(endpoint.address));
-    assert!(!node.hop_preferred.contains_key(&peer));
+    assert!(!node.session_engine.hop_preferred.contains_key(&peer));
 }
 
 #[test]
@@ -1588,6 +1594,7 @@ fn crossed_proofs_converge_on_one_neighbor_epoch() {
         let peer = sites.lab.nodes[remote].id();
         assert!(
             sites.lab.nodes[local]
+                .session_engine
                 .handshakes
                 .values()
                 .any(|h| h.peer == peer && h.initiator && h.mode == Mode::NeighborAuth)
@@ -1602,7 +1609,11 @@ fn crossed_proofs_converge_on_one_neighbor_epoch() {
     assert_eq!(sites.lab.nodes[2].neighbor_epoch(a), Some(epoch));
     for (node, peer) in [(&sites.lab.nodes[1], b), (&sites.lab.nodes[2], a)] {
         assert_eq!(
-            node.hop_keys.keys().filter(|(id, _)| *id == peer).count(),
+            node.session_engine
+                .hop_keys
+                .keys()
+                .filter(|(id, _)| *id == peer)
+                .count(),
             1
         );
     }
@@ -1732,17 +1743,18 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     // Steady state for the property under test: a half-open attempt would hide the branch.
     assert!(
         !node
+            .session_engine
             .handshakes
             .values()
             .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth),
         "a half-open attempt would hide the branch under test"
     );
     assert!(
-        !node.hop_preferred.contains_key(&peer),
+        !node.session_engine.hop_preferred.contains_key(&peer),
         "the fixture has not authenticated this peer directly yet"
     );
-    node.hop_preferred.insert(peer, epoch);
-    node.hop_keys.insert((peer, epoch), session);
+    node.session_engine.hop_preferred.insert(peer, epoch);
+    node.session_engine.hop_keys.insert((peer, epoch), session);
     let neighbor = node
         .neighbors
         .get_mut(&peer)
@@ -1764,7 +1776,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     let sent = (
         node.stats.udp_sent_frames,
         node.stats.tcp_sent_frames,
-        node.handshakes.len(),
+        node.session_engine.handshakes.len(),
         node.signer.remaining(),
         node.pending.len(),
     );
@@ -1776,6 +1788,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     assert!(round.proved.contains(&pair), "the ACK is still recorded");
     assert_eq!(round.rx, received + 1);
     let restarted = node
+        .session_engine
         .handshakes
         .values()
         .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth);
@@ -1785,15 +1798,15 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
         (
             node.stats.udp_sent_frames,
             node.stats.tcp_sent_frames,
-            node.handshakes.len(),
+            node.session_engine.handshakes.len(),
             node.signer.remaining(),
             node.pending.len(),
         ),
         sent,
         "a healthy probe ACK starts no NeighborAuth and sends nothing"
     );
-    assert_eq!(node.hop_preferred.get(&peer), Some(&epoch));
-    assert!(node.hop_keys.contains_key(&(peer, epoch)));
+    assert_eq!(node.session_engine.hop_preferred.get(&peer), Some(&epoch));
+    assert!(node.session_engine.hop_keys.contains_key(&(peer, epoch)));
     // The same ACK on a tuple whose validation has just run out still starts the original chain.
     node.neighbors
         .get_mut(&peer)
@@ -1803,7 +1816,8 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     node.punch_direct(endpoint, &frames[1], &payload, wall, later, &mut "round")
         .unwrap();
     assert!(
-        node.handshakes
+        node.session_engine
+            .handshakes
             .values()
             .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth),
         "an expired tuple still needs the original chain"
@@ -1811,6 +1825,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     // Reachability alone cannot suppress the required Noise: drop only this artificial attempt,
     // then keep the exact tuple live while removing the completed HopAuth.
     let started: BTreeSet<_> = node
+        .session_engine
         .handshakes
         .iter()
         .filter(|(_, h)| h.peer == peer && h.mode == Mode::NeighborAuth)
@@ -1820,12 +1835,15 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     node.discard_initial_handshakes(&started);
     assert!(
         !node
+            .session_engine
             .handshakes
             .values()
             .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth)
     );
-    node.hop_preferred.remove(&peer);
-    node.hop_keys.retain(|(owner, _), _| *owner != peer);
+    node.session_engine.hop_preferred.remove(&peer);
+    node.session_engine
+        .hop_keys
+        .retain(|(owner, _), _| *owner != peer);
     node.neighbors
         .get_mut(&peer)
         .unwrap()
@@ -1834,6 +1852,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     node.punch_direct(endpoint, &frames[2], &payload, wall, later, &mut "round")
         .unwrap();
     let opened = node
+        .session_engine
         .handshakes
         .values()
         .find(|h| h.peer == peer && h.mode == Mode::NeighborAuth)
@@ -1966,7 +1985,7 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
             .next_family_attempt(7500, &excluded, &BTreeSet::new())
             .is_none()
     );
-    assert!(!node.hop_preferred.contains_key(&peer));
+    assert!(!node.session_engine.hop_preferred.contains_key(&peer));
 }
 
 #[test]
@@ -2226,11 +2245,12 @@ fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
         assert_eq!(p.auth_retries.len(), 1);
         assert_eq!(p.auth_retries.front().unwrap().pair, pair);
     }
-    assert!(node.handshakes.is_empty());
+    assert!(node.session_engine.handshakes.is_empty());
     node.limits.handshakes = limit;
     node.flush_last_probes(1007, 7500 + EGRESS_RETRY_MS);
     assert!(
-        node.handshakes
+        node.session_engine
+            .handshakes
             .values()
             .any(|handshake| handshake.peer == peer && handshake.mode == Mode::NeighborAuth),
         "the separated setup is retried on a later tick"

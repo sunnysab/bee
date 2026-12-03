@@ -442,7 +442,7 @@ fn pump_until(
                                     "peer={} live={} hop={:?} paths={} direct={:?} route={:?} punch={:?} autonomy={:?} announce={:?}",
                                     hex(&id[..4]),
                                     node.live(now).contains(id),
-                                    node.hop_preferred.get(id).map(|e| hex(&e[..4])),
+                                    node.session_engine.hop_preferred.get(id).map(|e| hex(&e[..4])),
                                     node.mesh_paths(*id, now).len(),
                                     direct,
                                     routes,

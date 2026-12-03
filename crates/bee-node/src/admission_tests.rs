@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_engine::HalfOpen;
 use bee_core::label::Binding;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -38,7 +39,8 @@ fn echo(node: &Node, client: &Identity, address: SocketAddr, id: PathId) -> Vec<
     let mut handshake =
         Handshake::new_neighbor(client, &node.trust, node.id(), true, id, WALL).unwrap();
     let cookie = node
-        .cookies
+        .session_engine
+        .cookies()
         .retry(node.trust.network, address, id, WALL)
         .unwrap()
         .cookie;
@@ -107,7 +109,8 @@ fn wrong_tuple_network_hid_and_expired_cookie_fail_before_signature() {
     let (mut node, client, socket) = fixture(Limits::default());
     let address = socket.local_addr().unwrap();
     let cookie = node
-        .cookies
+        .session_engine
+        .cookies()
         .retry(node.trust.network, address, [1; 16], WALL)
         .unwrap()
         .cookie;
@@ -145,7 +148,8 @@ fn valid_cookie_does_not_excuse_bad_signature_or_invalid_noise() {
     ));
     empty(&node);
     let cookie = node
-        .cookies
+        .session_engine
+        .cookies()
         .retry(node.trust.network, address, [2; 16], WALL)
         .unwrap()
         .cookie;
@@ -232,37 +236,49 @@ fn cookie_rotation_uses_monotonic_schedule_and_drops_missed_generations() {
     let (mut node, _, socket) = fixture(Limits::default());
     let address = socket.local_addr().unwrap();
     let cookie = node
-        .cookies
+        .session_engine
+        .cookies()
         .retry(node.trust.network, address, [1; 16], WALL)
         .unwrap()
         .cookie;
     node.rotate_cookies(60_000).unwrap();
-    assert!(
-        node.cookies
-            .verify(node.trust.network, address, [1; 16], &cookie, WALL)
-    );
+    assert!(node.session_engine.cookies().verify(
+        node.trust.network,
+        address,
+        [1; 16],
+        &cookie,
+        WALL
+    ));
     node.rotate_cookies(120_000).unwrap();
-    assert!(
-        !node
-            .cookies
-            .verify(node.trust.network, address, [1; 16], &cookie, WALL)
-    );
+    assert!(!node.session_engine.cookies().verify(
+        node.trust.network,
+        address,
+        [1; 16],
+        &cookie,
+        WALL
+    ));
     let current = node
-        .cookies
+        .session_engine
+        .cookies()
         .retry(node.trust.network, address, [1; 16], WALL)
         .unwrap()
         .cookie;
     node.rotate_cookies(119_000).unwrap();
-    assert!(
-        node.cookies
-            .verify(node.trust.network, address, [1; 16], &current, WALL)
-    );
+    assert!(node.session_engine.cookies().verify(
+        node.trust.network,
+        address,
+        [1; 16],
+        &current,
+        WALL
+    ));
     node.rotate_cookies(240_000).unwrap();
-    assert!(
-        !node
-            .cookies
-            .verify(node.trust.network, address, [1; 16], &current, WALL)
-    );
+    assert!(!node.session_engine.cookies().verify(
+        node.trust.network,
+        address,
+        [1; 16],
+        &current,
+        WALL
+    ));
 }
 
 #[test]
@@ -370,7 +386,7 @@ fn concurrent_cookie_echo_retransmissions_have_one_half_open_owner() {
     let node = shared.lock().unwrap();
     assert_eq!(
         (
-            node.handshakes.len(),
+            node.session_engine.handshakes.len(),
             node.neighbors.len(),
             node.pending.len(),
             node.responses.len()
@@ -394,8 +410,8 @@ fn concurrent_cookie_echo_retransmissions_have_one_half_open_owner() {
     );
     assert_eq!(
         (
-            node.sessions.len(),
-            node.hop_keys.len(),
+            node.session_engine.sessions.len(),
+            node.session_engine.hop_keys.len(),
             node.paths.path_count(),
             node.paths.labels.occupied()
         ),
@@ -450,7 +466,7 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
                     .unwrap();
             }
             "handshake" => {
-                node.handshakes.insert(
+                node.session_engine.handshakes.insert(
                     [9; 16],
                     HalfOpen {
                         tcp: false,
@@ -618,7 +634,7 @@ fn admission_under_pressure() {
     assert!(node.stats.unverified_response_bytes <= 3 * node.stats.unverified_input_bytes);
     println!(
         "ADMISSION_PRESSURE={}",
-        json!({"packets":100000,"clock":"simulated_monotonic_ms","duration_ms":1000000,"cookie_key_rotations":node.stats.cookie_key_rotations,"source_injection":"in_process_loopback_only_not_raw_ip_spoofing","unverified_input_bytes":node.stats.unverified_input_bytes,"unverified_response_bytes":node.stats.unverified_response_bytes,"max_source_entries":max_ips,"max_prefix_entries":max_prefixes,"source_limit":node.limits.ip_entries,"prefix_limit":node.limits.prefix_entries,"signature_checks":node.stats.signature_checks,"noise_started":node.stats.noise_started,"persistent_neighbors":node.neighbors.len(),"handshakes":node.handshakes.len(),"queued_packet_bytes":node.resources().retained_packet_bytes,"midpoint_rss_bytes":midpoint_rss,"final_rss_bytes":rss()})
+        json!({"packets":100000,"clock":"simulated_monotonic_ms","duration_ms":1000000,"cookie_key_rotations":node.stats.cookie_key_rotations,"source_injection":"in_process_loopback_only_not_raw_ip_spoofing","unverified_input_bytes":node.stats.unverified_input_bytes,"unverified_response_bytes":node.stats.unverified_response_bytes,"max_source_entries":max_ips,"max_prefix_entries":max_prefixes,"source_limit":node.limits.ip_entries,"prefix_limit":node.limits.prefix_entries,"signature_checks":node.stats.signature_checks,"noise_started":node.stats.noise_started,"persistent_neighbors":node.neighbors.len(),"handshakes":node.session_engine.handshakes.len(),"queued_packet_bytes":node.resources().retained_packet_bytes,"midpoint_rss_bytes":midpoint_rss,"final_rss_bytes":rss()})
     );
 }
 
@@ -646,7 +662,7 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
     }
     assert_eq!(
         (
-            node.handshakes.len(),
+            node.session_engine.handshakes.len(),
             node.neighbors.len(),
             node.pending.len()
         ),
@@ -659,8 +675,8 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
     );
     assert_eq!(
         (
-            node.hop_keys.len(),
-            node.sessions.len(),
+            node.session_engine.hop_keys.len(),
+            node.session_engine.sessions.len(),
             node.paths.path_count(),
             node.paths.labels.occupied()
         ),
@@ -670,7 +686,7 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
         node.poll(WALL + now / 1000, now).unwrap();
     }
     assert!(
-        node.handshakes.is_empty()
+        node.session_engine.handshakes.is_empty()
             && node.neighbors.is_empty()
             && node.routes.is_empty()
             && node.pending.is_empty()
@@ -706,7 +722,7 @@ fn unsolicited_wrong_source_and_repeated_retry_cannot_reactivate_a_link() {
             .datagram(outsider.local_addr().unwrap(), &mut retry, WALL, 0, true)
             .is_err()
     );
-    assert_eq!(client.handshakes[&id].cookie_retries, 0);
+    assert_eq!(client.session_engine.handshakes[&id].cookie_retries, 0);
     // Matching a local transaction is still not identity or DATA/Relay authorization.
     for _ in 0..2 {
         client.datagram(address, &mut retry, WALL, 0, true).unwrap();
@@ -717,7 +733,7 @@ fn unsolicited_wrong_source_and_repeated_retry_cannot_reactivate_a_link() {
     assert!(client.neighbor_epoch(server.id()).is_none());
     assert_eq!(
         (
-            client.sessions.len(),
+            client.session_engine.sessions.len(),
             client.paths.path_count(),
             client.paths.labels.occupied()
         ),
@@ -749,7 +765,7 @@ fn cookie_return_path_cannot_rebind_an_existing_neighbor() {
             .collect::<Vec<_>>(),
         vec![old]
     );
-    assert!(node.handshakes.is_empty() && node.hop_keys.is_empty());
+    assert!(node.session_engine.handshakes.is_empty() && node.session_engine.hop_keys.is_empty());
 }
 
 #[test]
@@ -760,19 +776,26 @@ fn previous_bucket_cookie_is_accepted_but_incomplete_neighbor_expires() {
     node.datagram(address, &mut request, WALL + 10, 0, true)
         .unwrap();
     assert_eq!(
-        (node.stats.cookies_validated, node.handshakes.len()),
+        (
+            node.stats.cookies_validated,
+            node.session_engine.handshakes.len()
+        ),
         (1, 1)
     );
     assert_eq!(
         (
-            node.sessions.len(),
-            node.hop_keys.len(),
+            node.session_engine.sessions.len(),
+            node.session_engine.hop_keys.len(),
             node.paths.path_count()
         ),
         (0, 0, 0)
     );
     node.poll(WALL + 20, 10_000).unwrap();
-    assert!(node.handshakes.is_empty() && node.neighbors.is_empty() && node.routes.is_empty());
+    assert!(
+        node.session_engine.handshakes.is_empty()
+            && node.neighbors.is_empty()
+            && node.routes.is_empty()
+    );
 }
 
 #[test]
