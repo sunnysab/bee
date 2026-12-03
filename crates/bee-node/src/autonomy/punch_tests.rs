@@ -614,9 +614,12 @@ fn active_punch_reaches_ready_on_the_second_same_family_binding() {
     sites.lab.nodes[2].connect_mesh(a).unwrap();
 
     let mut attempts = Vec::new();
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(5);
     for now in (0..=14_000).step_by(25) {
-        for _ in 0..8 {
-            sites.translate_with(now, |gateway, source, bytes| {
+        let step_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        loop {
+            let forwarded = sites.translate_with(now, |gateway, source, bytes| {
                 if gateway == 1
                     && (source == primary || source == alternate)
                     && let Ok(frame) = SignedFrame::decode(bytes, 2048)
@@ -629,10 +632,61 @@ fn active_punch_reaches_ready_on_the_second_same_family_binding() {
                 }
                 true
             });
+            let mut worked = false;
             for (index, node) in sites.lab.nodes.iter_mut().enumerate() {
-                if index == 0 || now >= sites.starts_at[index - 1] {
-                    node.poll(WALL + now / 1000, now).unwrap();
+                if index != 0 && now < sites.starts_at[index - 1] {
+                    continue;
                 }
+                let pending = node.transports.sockets.iter().any(|socket| {
+                    match socket.peek_from(&mut [0; 1]) {
+                        Ok(_) => true,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                        Err(error) => panic!("fixture peek: {error}"),
+                    }
+                });
+                let sent = (node.stats.udp_sent_frames, node.stats.stun_requests);
+                node.poll(WALL + now / 1000, now).unwrap();
+                worked |= pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture timed out at simulated {now}ms after {:?}; attempts={attempts:?}, \
+                 outbound_until={:?}, gateway_received={:?}, gateway_sent={:?}, \
+                 epochs={:?}, handshakes={:?}, paths={:?}, controller_resources={:?}, \
+                 rounds={:?}, round_sent={:?}",
+                started.elapsed(),
+                sites.outbound_until,
+                sites.gateway_received,
+                sites.gateway_sent,
+                [
+                    sites.lab.nodes[1].neighbor_epoch(b),
+                    sites.lab.nodes[2].neighbor_epoch(a),
+                ],
+                sites
+                    .lab
+                    .nodes
+                    .iter()
+                    .map(|node| node.session_engine.handshakes.len())
+                    .collect::<Vec<_>>(),
+                [
+                    sites.lab.nodes[1].mesh_path_views(now),
+                    sites.lab.nodes[2].mesh_path_views(now),
+                ],
+                [
+                    sites.lab.nodes[1].mesh_controller_resources(),
+                    sites.lab.nodes[2].mesh_controller_resources(),
+                ],
+                [
+                    sites.lab.nodes[1].diagnostic_punch_round(b),
+                    sites.lab.nodes[2].diagnostic_punch_round(a),
+                ],
+                [
+                    sites.lab.nodes[1].diagnostic_punch_sent(b),
+                    sites.lab.nodes[2].diagnostic_punch_sent(a),
+                ],
+            );
+            if (!forwarded && !worked) || std::time::Instant::now() >= step_deadline {
+                break;
             }
         }
     }
