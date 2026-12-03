@@ -128,6 +128,16 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 要么不适合一行一响应的协议，要么应当留在本机运维流程。新增方法只需改
 `src/policy.rs` 的一行，并同步本节。
 
+方法名一致不代表参数集一致：bee 的成员 socket 拒绝匿名调用者携带
+`management.head` 的 `author_public` 与 `capability_proof`，桥在转发前本地回
+`INVALID_ARGUMENT`（消息写明"成员 socket 不接受该参数，请改用需要签名的读取"），
+不会把这个必然失败的请求送出去。约束表在 `MEMBER_FORBIDDEN_PARAMS`。
+
+三档名单与 `crates/bee-node/src/service/mgmt_api.rs` 的对照结论见 `src/policy.rs`
+的模块文档：6 个直通方法与 `admin.is_none()` 分支完全一致，`AdminRead`/`AdminWrite`
+里的方法都需要 admin 签名，`node.stop`（要求 `admin_local_operator`）只在写档，
+`events.subscribe` 不在任何名单里。
+
 ## polkit 规则为什么按桥的身份判定
 
 `manage-units` 的授权对象是**发起 D-Bus 调用的进程**。桥以 `User=bee` 运行，因此

@@ -172,9 +172,12 @@ impl<B: Bee, L: Lifecycle> Bridge<B, L> {
         })
     }
 
-    /// 成员 socket 直通。
+    /// 成员 socket 直通；先本地拒绝成员 socket 不接受的参数。
     async fn forward_member(&self, request: &Request) -> Response {
         let id = request.id().clone();
+        if let Some(message) = policy::member_param_error(request.method(), request.params()) {
+            return Response::error(Some(id), ErrorCode::InvalidArgument, message);
+        }
         let encoded = match request.encode() {
             Ok(bytes) => bytes,
             Err(error) => return failure(id, &error),

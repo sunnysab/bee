@@ -361,6 +361,24 @@ fn read_only_methods_are_whitelisted() {
 }
 
 #[test]
+fn member_only_methods_reject_parameters_the_member_socket_refuses() {
+    // bee 的成员 socket 对管理者的 capability 证明直接回 BAD；桥必须本地拒绝，别把
+    // 这个必然失败且原因难懂的请求转发出去。
+    for params in [
+        json!({"author_public": "03a1"}),
+        json!({"capability_proof": "03a1"}),
+    ] {
+        let message = policy::member_param_error("management.head", &params).expect("应命中");
+        assert!(message.contains("management.head"), "{message}");
+        assert!(message.contains("成员 socket"), "{message}");
+    }
+    for params in [json!({}), json!({"author_public": "03a1"})] {
+        assert!(policy::member_param_error("node.status", &params).is_none());
+    }
+    assert_eq!(policy::route("management.head"), Route::Member);
+}
+
+#[test]
 fn writes_are_only_allowed_when_listed() {
     for method in [
         "node.stop",
@@ -415,6 +433,35 @@ async fn member_request_and_response_round_trip_byte_for_byte() {
         REQUEST,
         "固定向量必须逐字节转发，不重新排版"
     );
+}
+
+#[tokio::test]
+async fn member_parameter_violations_are_rejected_without_forwarding() {
+    let bee = FakeBee::new();
+    let bridge = Bridge::new(bee.clone(), FakeLifecycle::default(), KeyState::Missing, config());
+
+    let response = decode(
+        bridge
+            .handle(&request(
+                "head-1",
+                "management.head",
+                json!({"author_public": PUBLIC}),
+            ))
+            .await,
+    );
+    assert_eq!(response.id().map(Id::as_str), Some("head-1"));
+    assert_eq!(error_code(&response), "INVALID_ARGUMENT");
+    assert_eq!(
+        bee.calls().len(),
+        0,
+        "参数命中时不得产生任何转发"
+    );
+
+    // 同样的方法不带这两个参数仍然直通成员 socket。
+    bee.lock().member_reply = Some(result_frame("head-2", json!({"seq": "7"})));
+    let response = decode(bridge.handle(&request("head-2", "management.head", json!({}))).await);
+    assert!(response.error_body().is_none());
+    assert_eq!(bee.calls().len(), 1);
 }
 
 #[tokio::test]
