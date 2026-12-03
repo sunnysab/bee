@@ -10,8 +10,10 @@ macro_rules! codes {
     ($($variant:ident = $wire:literal, $retryable:literal;)+) => {
         /// 线上错误码。
         ///
-        /// 已知码与 `crates/bee-node` 的 `mgmt_api::failure` 映射一一对应；客户端从
-        /// [`ErrorCode::KNOWN`] 取完整表，不要复制字符串字面量。
+        /// 覆盖 `crates/bee-node/src/service/mgmt_api.rs` 的 `failure` 归一化表
+        /// （194–322 行）产出的 19 个值，加上 `control.rs:510` 在 admin 挑战失败时
+        /// 直接发出的 `UNAUTHENTICATED`；`runtime.rs` 只复用 `RESULT_UNKNOWN`。
+        /// 客户端从 [`ErrorCode::KNOWN`] 取完整表，不要复制字符串字面量。
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
         pub enum ErrorCode {
             $($variant,)+

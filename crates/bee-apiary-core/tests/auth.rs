@@ -6,9 +6,10 @@
 use bee_apiary_core::{
     auth::{self, Challenge, Frame, INPUT_LEN},
     error::ErrorCode,
-    rpc::{Hex, MAX_INPUT},
+    rpc::{Hex, MAX_INPUT, Response},
 };
 use ed25519_dalek::SigningKey;
+use serde_json::Value;
 
 const NETWORK: [u8; 32] = [0x11; 32];
 const NONCE: [u8; 32] = [0x22; 32];
@@ -232,6 +233,30 @@ fn authenticate_combines_parsing_and_verification() {
             .code(),
         ErrorCode::Unauthenticated
     );
+}
+
+#[test]
+fn admin_authentication_failure_uses_unauthenticated() {
+    let frame = auth::sign_frame(&signing_key(), &challenge(), REQUEST).expect("frame");
+    let parsed = Frame::parse(&frame).expect("frame parses");
+    let error = parsed
+        .verify(&Challenge::new(NETWORK, [0x23; 32]), &decode_hex(PUBLIC))
+        .expect_err("wrong nonce must fail");
+
+    // 该码可解析、线上字符串正确、不可重试：重试同样的签名必然再次失败，
+    // 需要重新取挑战或修正密钥/配置。
+    let code = ErrorCode::from_wire("UNAUTHENTICATED");
+    assert_eq!(code, ErrorCode::Unauthenticated);
+    assert_eq!(code.as_str(), "UNAUTHENTICATED");
+    assert!(!code.is_retryable());
+    assert_eq!(code, error.code(), "挑战失败必须归为 UNAUTHENTICATED");
+
+    // 与 bee-cli 的专门分支对齐：id=null 且 error.code 为原文。
+    let response = Response::error(None, error.code(), error.message());
+    let frame: Value = serde_json::from_slice(&response.encode().expect("frame")).expect("JSON");
+    assert_eq!(frame["id"], Value::Null);
+    assert_eq!(frame["error"]["code"], "UNAUTHENTICATED");
+    assert_eq!(frame["error"]["retryable"], false);
 }
 
 #[test]
