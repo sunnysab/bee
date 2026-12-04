@@ -760,13 +760,29 @@ impl ForwardingTable {
     }
 }
 
-/// Whether `ip` is private (RFC 1918) or unique-local (ULA): the address space an exit node
-/// reaches only with an explicit local grant, and never merely because it publishes a default.
+/// Whether `ip` is not reachable as ordinary public unicast: RFC 1918 private, carrier-grade NAT
+/// (`100.64.0.0/10`), or IPv6 unique-local. This is the space an exit node reaches only with an
+/// explicit local grant, and never merely because it publishes a default route.
+///
+/// `Ipv4Addr::is_private` deliberately excludes CGNAT, because it is not an RFC 1918 private
+/// network; it is nonetheless inside a carrier's network and never a public destination. Letting
+/// an exit default carry it would let a member probe the operator's shared address space through
+/// a gateway that has no business routing there.
 pub fn is_lan(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V4(ip) => ip.is_private() || is_cgnat(ip),
+        // `fc00::/7` is ULA. `fec0::/10` used to be site-local and was deprecated by RFC 3879;
+        // it is not in use and must not appear as a destination here, so it is *not* treated as a
+        // LAN either: `reserved_destination`'s prefix rules already keep it out of routable
+        // advertisements, and widening `is_lan` would silently make it an exit exception.
         IpAddr::V6(ip) => ip.is_unique_local(),
     }
+}
+
+/// `100.64.0.0/10`, the shared address space of RFC 6598.
+fn is_cgnat(ip: Ipv4Addr) -> bool {
+    let bits = u32::from(ip);
+    bits & 0xffc0_0000 == 0x6440_0000
 }
 
 /// Reject host-local and non-unicast destinations, and IPv6 aliases of IPv4 addresses.

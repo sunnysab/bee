@@ -546,7 +546,14 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
     .collect();
     let local = |ip: IpAddr| local_set.contains(&ip);
     let peer_owns = |ip: IpAddr| peer_set.contains(&ip);
-    let publishes = |ip: IpAddr| published.iter().find(|prefix| prefix.contains(ip)).copied();
+    // The real lookup, not a copy of it: a test fixture with its own `find` would keep the
+    // first-match bug after `RoutingPlan::publishes` was fixed.
+    let plan = RoutingPlan {
+        routes: BTreeSet::new(),
+        masquerade: published.clone(),
+        forward: true,
+    };
+    let publishes = |ip: IpAddr| plan.publishes(ip);
     let own_member: IpAddr = "172.29.0.1".parse().unwrap();
     let inside: IpAddr = "10.7.0.5".parse().unwrap();
     let outside: IpAddr = "10.9.0.5".parse().unwrap();
@@ -662,6 +669,117 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
     assert!(!gateway_return(inside, own_member, &local, &peer_owns, &default));
 }
 
+/// One gateway may publish an exit default *and* its own LAN. `CidrPrefix` orders by address
+/// first, so `/0` sorts before every concrete prefix; taking the first match made the exit default
+/// shadow the LAN, and `exit_blocked` then refused `10.20.0.5` as "LAN through an exit" — the
+/// private network this gateway exists to serve became unreachable through its own gateway.
+#[test]
+fn the_most_specific_published_prefix_wins() {
+    let published = BTreeSet::from([prefix("0.0.0.0", 0), prefix("10.20.0.0", 24)]);
+    let local = |ip: IpAddr| ip == "172.29.0.2".parse::<IpAddr>().unwrap();
+    let peer_owns = |ip: IpAddr| ip == "172.29.0.1".parse::<IpAddr>().unwrap();
+    let plan = RoutingPlan {
+        routes: BTreeSet::new(),
+        masquerade: published.clone(),
+        forward: true,
+    };
+    let publishes = |ip: IpAddr| plan.publishes(ip);
+    let own_member: IpAddr = "172.29.0.1".parse().unwrap();
+
+    // Longest-prefix match picks the concrete prefix for an address it covers.
+    assert_eq!(plan.publishes("10.20.0.5".parse().unwrap()), Some(prefix("10.20.0.0", 24)));
+    assert_eq!(plan.publishes("8.8.8.8".parse().unwrap()), Some(prefix("0.0.0.0", 0)));
+    // Both prefixes match `10.20.0.5`, and the narrower one must win.
+    assert!(
+        published
+            .iter()
+            .filter(|candidate| candidate.contains("10.20.0.5".parse().unwrap()))
+            .count()
+            == 2
+    );
+
+    // Our own LAN: served by the `/24`, so the exit rule never applies.
+    assert!(gateway_transit(
+        own_member,
+        "10.20.0.5".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // Public unicast through the exit default.
+    assert!(gateway_transit(
+        own_member,
+        "8.8.8.8".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // Somebody else's private network through the exit default: still refused.
+    assert!(!gateway_transit(
+        own_member,
+        "192.168.5.5".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // The carrier's shared space is not public either, so the exit default does not carry it.
+    assert!(!gateway_transit(
+        own_member,
+        "100.64.0.1".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // Our LAN's network address is not a host, even though the `/24` now wins.
+    assert!(!gateway_transit(
+        own_member,
+        "10.20.0.0".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // The broadcast address of our own LAN is refused for the same reason.
+    assert!(!gateway_transit(
+        own_member,
+        "10.20.0.255".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+
+    // Return direction mirrors it: the LAN's host may come back, the Internet's may come back,
+    // another private network's may not.
+    assert!(gateway_return(
+        "10.20.0.5".parse().unwrap(),
+        own_member,
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    assert!(gateway_return(
+        "8.8.8.8".parse().unwrap(),
+        own_member,
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    assert!(!gateway_return(
+        "192.168.5.5".parse().unwrap(),
+        own_member,
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+
+    // Without forwarding the plan publishes nothing, whatever it is configured with.
+    let idle = RoutingPlan {
+        routes: BTreeSet::new(),
+        masquerade: published.clone(),
+        forward: false,
+    };
+    assert_eq!(idle.publishes("10.20.0.5".parse().unwrap()), None);
+}
+
 /// A published prefix that is not masqueraded still decides nothing: `publishes` reads the
 /// masquerade set, which only a `masquerade = true` publish populates. This is the design, not a
 /// gap: a node that announces a prefix without NAT is a plain router for other *members'*
@@ -671,7 +789,12 @@ fn a_publish_without_masquerade_opens_nothing() {
     let published: BTreeSet<CidrPrefix> = BTreeSet::new();
     let local = |ip: IpAddr| ip == "172.29.0.2".parse::<IpAddr>().unwrap();
     let peer_owns = |ip: IpAddr| ip == "172.29.0.1".parse::<IpAddr>().unwrap();
-    let publishes = |ip: IpAddr| published.iter().find(|prefix| prefix.contains(ip)).copied();
+    let plan = RoutingPlan {
+        routes: BTreeSet::new(),
+        masquerade: published.clone(),
+        forward: true,
+    };
+    let publishes = |ip: IpAddr| plan.publishes(ip);
     let own_member: IpAddr = "172.29.0.1".parse().unwrap();
     let inside: IpAddr = "10.7.0.5".parse().unwrap();
     assert!(!gateway_transit(own_member, inside, &local, &peer_owns, &publishes));

@@ -1553,10 +1553,13 @@ fn conflicts(
     masquerade: &BTreeSet<CidrPrefix>,
     endpoints: &BTreeSet<IpAddr>,
 ) -> Result<()> {
+    // A default route covers every endpoint by construction, so it is exempt from the endpoint
+    // check just as it is exempt from the grant check: it is the exit role, not a network this
+    // host is addressed in. Everything it carries is already bounded by `exit_blocked`.
     if addresses.iter().any(|address| endpoints.contains(address))
         || routes
             .iter()
-            .chain(masquerade.iter())
+            .chain(masquerade.iter().filter(|prefix| !prefix.is_default()))
             .any(|prefix| endpoints.iter().any(|endpoint| prefix.contains(*endpoint)))
     {
         return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));

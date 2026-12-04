@@ -359,6 +359,18 @@ impl Config {
             return Err(Error::Invalid(HOST_FORWARD_LIMIT));
         }
         for prefix in masquerade {
+            // The default route is the exit role, not a network this host is addressed in:
+            // `allowed_prefixes` names the private ranges the helper may *own*, and a grant can
+            // never contain `/0` because the parser requires a private prefix of length ≥ 1.
+            // Requiring it inside a grant would make publishing an exit impossible. What keeps it
+            // safe instead is that it needs `forward` above and that the data plane refuses every
+            // LAN destination through a default (`exit_blocked`), so it NATs public unicast only.
+            // `/0` covers every endpoint by definition, so neither the grant nor the endpoint
+            // check can apply to it: it is not a network this host is addressed in, only the role
+            // that lets public traffic leave. `forward` is the one condition it must satisfy.
+            if prefix.is_default() {
+                continue;
+            }
             let inside = self.allowed_prefixes.iter().any(|allowed| {
                 allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len()
             });
@@ -1291,6 +1303,19 @@ mod tests {
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &routes_of(&["10.0.0.0/8"]), true, &empty)),
             HOST_VIEW_OUTSIDE
+        );
+        // The default route is the exit role: a grant can never contain it, so it is admitted by
+        // `forward` alone. Without forwarding it is still refused (nothing to masquerade).
+        assert!(
+            config
+                .check_gateway(&no_routes, &routes_of(&["0.0.0.0/0"]), true, &empty)
+                .is_ok(),
+            "an exit node must be able to publish the default route"
+        );
+        let default_only = routes_of(&["0.0.0.0/0"]);
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &default_only, false, &empty)),
+            HOST_FORWARD_LIMIT
         );
         // An endpoint inside a masqueraded prefix is a conflict: the broad NAT prefix would
         // swallow this host's own real endpoint.

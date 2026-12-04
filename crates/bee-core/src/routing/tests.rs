@@ -613,3 +613,36 @@ fn coverage_is_one_family_and_never_wider_than_the_delegate() {
     assert!(!prefix("0.0.0.0", 0).covers(&prefix("fd00::", 64)));
     assert!(prefix("0.0.0.0", 0).covers(&prefix("8.8.8.0", 24)));
 }
+
+/// `is_lan` decides what an exit default may never carry, so it must cover every address space
+/// that is not ordinary public unicast. `Ipv4Addr::is_private` deliberately excludes CGNAT (it is
+/// not an RFC 1918 network), but `100.64.0.0/10` sits inside a carrier's network and is never a
+/// public destination: letting an exit default carry it would let a member probe the operator's
+/// shared address space through a gateway with no business routing there.
+#[test]
+fn a_lan_is_private_carrier_shared_or_ula() {
+    // RFC 1918.
+    for address in ["10.0.0.1", "172.16.0.1", "192.168.1.1"] {
+        assert!(is_lan(address.parse().unwrap()), "{address}");
+    }
+    // RFC 6598, the whole /10 including both edges.
+    for address in ["100.64.0.0", "100.64.0.1", "100.100.1.1", "100.127.255.255"] {
+        assert!(is_lan(address.parse().unwrap()), "{address} is CGNAT");
+    }
+    // One address outside each edge stays public.
+    for address in ["100.63.255.255", "100.128.0.0"] {
+        assert!(!is_lan(address.parse().unwrap()), "{address} is public");
+    }
+    // ULA.
+    for address in ["fc00::1", "fd42:6::1"] {
+        assert!(is_lan(address.parse().unwrap()), "{address}");
+    }
+    // `fec0::/10` was site-local and is deprecated by RFC 3879. It is not in use, and
+    // `CidrPrefix::routable` already refuses it, so `is_lan` does not widen to cover it: doing so
+    // would make a retired range an exception to the exit rule instead of rejecting it earlier.
+    assert!(!is_lan("fec0::5".parse().unwrap()));
+    // Ordinary public unicast is not a LAN, in either family.
+    for address in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
+        assert!(!is_lan(address.parse().unwrap()), "{address}");
+    }
+}

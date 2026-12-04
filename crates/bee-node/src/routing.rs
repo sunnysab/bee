@@ -680,19 +680,28 @@ pub(crate) struct RoutingPlan {
 }
 
 impl RoutingPlan {
-    /// The published prefix that contains `destination`, so a packet to it leaves through the
-    /// underlay instead of being delivered to a local address.
+    /// The **most specific** published prefix that contains `destination`, so a packet to it leaves
+    /// through the underlay instead of being delivered to a local address.
     ///
     /// Returns the prefix itself rather than a bare `bool`: the gateway predicate also needs its
     /// length and network address to refuse the network address, the directed broadcast address,
     /// and a LAN destination behind an exit default.
+    ///
+    /// Longest-prefix match, not the first match. `CidrPrefix` orders by address then length, so
+    /// `0.0.0.0/0` sorts before every concrete prefix. Taking the first match let an exit default
+    /// shadow the gateway's own LAN: a node publishing both `/0` and `10.20.0.0/24` matched `/0`
+    /// for `10.20.0.5`, `exit_blocked` then refused it as LAN-through-exit, and the private
+    /// network this gateway exists to serve became unreachable through its own gateway.
     pub(crate) fn publishes(&self, destination: IpAddr) -> Option<CidrPrefix> {
         if !self.forward {
             return None;
         }
+        // `max_by_key` keeps the first maximum, and `CidrPrefix` is unique per (addr, len), so two
+        // prefixes of the same length can never both contain one address.
         self.masquerade
             .iter()
-            .find(|prefix| prefix.contains(destination))
+            .filter(|prefix| prefix.contains(destination))
+            .max_by_key(|prefix| prefix.prefix_len())
             .copied()
     }
 }
@@ -734,8 +743,12 @@ fn gateway_transit(
         && unicast_destination(prefix, destination)
 }
 
-/// A default route reaches the public Internet. Private and unique-local space is reached
-/// through an explicit grant, not by inheriting the exit default, so `/0` refuses it here.
+/// A default route reaches the public Internet. Private, unique-local and carrier-grade-NAT
+/// space is reached through an explicit grant, not by inheriting the exit default, so `/0`
+/// refuses it here.
+///
+/// Only a `/0` is judged this way: a node that publishes `10.20.0.0/24` is that network's
+/// gateway and must reach it, which is why [`RoutingPlan::publishes`] picks the specific prefix.
 fn exit_blocked(prefix: CidrPrefix, destination: IpAddr) -> bool {
     prefix.is_default() && bee_core::routing::is_lan(destination)
 }
