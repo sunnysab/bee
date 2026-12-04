@@ -1,22 +1,21 @@
-import { zodResolver } from '@hookform/resolvers/zod'
 import { Route, ShieldCheck, Timer } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { useForm } from 'react-hook-form'
-import { z } from 'zod'
-import type { PathRecord } from '../../api/types'
-import { useNeighbors } from '../../api/queries'
+import type { PathKind, PathRecord } from '../../api/types'
+import { useConnectivity, useNeighbors, useTelemetry } from '../../api/queries'
 import { formatMicros, shortHex } from '../../lib/format'
-import { Empty, FactRow, Section } from '../../shell/primitives'
-import { Button } from '../../shell/controls'
+import { dropRatio } from '../../lib/telemetry'
+import { REFRESH_INTERVALS } from '../../lib/labels'
+import { Dot, Empty, FactRow, Section } from '../../shell/primitives'
+import { Button, Select } from '../../shell/controls'
 import { cn } from '../../lib/cn'
 
-const traceSchema = z.object({
-  target: z.string().regex(/^[0-9a-f]{64}$/i, '请选择一个目标节点'),
-})
+const KIND_LABEL: Record<PathKind, string> = { direct: '直连', relay: '中继' }
 
-type TraceInput = z.infer<typeof traceSchema>
-
-/** 追踪：本机没有专用 probe RPC，结果由 observability.paths 的路径事实推导。 */
+/**
+ * 追踪：本机没有专用 probe RPC，跳点与全部数值只来自 `observability.paths`
+ * 的真实字段。路径记录只有首跳 `next_hop` 与目标 `peer`，没有多级跳表，
+ * 因此最多画「本机 → 中继 → 目标」三块；直连路径只有两块。
+ */
 export function TraceTab({
   paths,
   localId,
@@ -27,11 +26,21 @@ export function TraceTab({
   alias: string
 }) {
   const neighbors = useNeighbors()
-  const [target, setTarget] = useState<string | null>(null)
-  const form = useForm<TraceInput>({
-    resolver: zodResolver(traceSchema),
-    defaultValues: { target: '' },
-  })
+  const telemetry = useTelemetry(5_000)
+  const connectivity = useConnectivity()
+  const [chosen, setChosen] = useState<string | null>(null)
+  const [traced, setTraced] = useState<string | null>(null)
+
+  const labels = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const neighbor of neighbors.data?.items ?? []) {
+      map.set(neighbor.node, neighbor.alias ?? shortHex(neighbor.node, 6, 6))
+    }
+    for (const path of paths) {
+      if (!map.has(path.peer)) map.set(path.peer, shortHex(path.peer, 6, 6))
+    }
+    return map
+  }, [neighbors.data, paths])
 
   const candidates = useMemo(() => {
     const ids = new Set<string>()
@@ -40,177 +49,254 @@ export function TraceTab({
     return [...ids]
       .filter((id) => id !== localId)
       .sort()
-      .map((id) => ({ id, label: shortHex(id, 8, 8) }))
-  }, [localId, neighbors.data, paths])
+      .map((id) => ({ id, label: labels.get(id) ?? shortHex(id, 6, 6) }))
+  }, [labels, localId, neighbors.data, paths])
+
+  const target = chosen ?? candidates[0]?.id ?? ''
+  const loss = dropRatio(telemetry.data)
 
   const result = useMemo(() => {
-    if (!target) return null
-    const matches = paths.filter((path) => path.peer === target)
-    if (matches.length === 0) return { target, path: null as PathRecord | null }
-    const direct = matches.find((path) => path.kind === 'direct')
-    const path = direct ?? matches[0] ?? null
-    return { target, path }
-  }, [paths, target])
+    if (!traced) return null
+    const matches = paths.filter((path) => path.peer === traced)
+    if (matches.length === 0) return { peer: traced, matches, path: null as PathRecord | null }
+    return { peer: traced, matches, path: pickPath(matches) }
+  }, [paths, traced])
 
+  /**
+   * 反向证据：对端发来的直接探测事件（`direct_probe_events` 的 `peer` 是发送方）。
+   * 本机路径表只有本机视角，拿不到对端选中的路径；信封校验通过只说明反向可达。
+   */
   const reverse = useMemo(() => {
-    if (!localId) return null
-    return paths.find((path) => path.peer === localId) ?? null
-  }, [localId, paths])
+    if (!traced) return null
+    const events = connectivity.data?.direct_probe_events ?? []
+    const inbound = [...events].reverse().find((event) => event.peer === traced && event.verified)
+    return inbound ?? null
+  }, [connectivity.data, traced])
+
+  const path = result?.path ?? null
+
+  const hops = useMemo(() => {
+    if (!path) return []
+    const label = (id: string) => labels.get(id) ?? shortHex(id, 6, 6)
+    const chain: Array<{ id: string; title: string; detail: string; edge: boolean }> = [
+      {
+        id: localId ?? 'local',
+        title: alias,
+        detail: `${path.transport} · 本机`,
+        edge: true,
+      },
+    ]
+    if (path.next_hop !== path.peer) {
+      chain.push({
+        id: path.next_hop,
+        title: label(path.next_hop),
+        detail: `${path.transport} · 中继首跳`,
+        edge: false,
+      })
+    }
+    chain.push({
+      id: path.peer,
+      title: label(path.peer),
+      detail: `${path.transport} · ${formatMicros(path.rtt_us)}`,
+      edge: true,
+    })
+    return chain
+  }, [alias, labels, localId, path])
 
   return (
-    <form
-      onSubmit={form.handleSubmit((values) => {
-        setTarget(values.target.toLowerCase())
-      })}
-      className="flex flex-col gap-5"
-    >
-      <div className="flex flex-wrap items-end gap-3 pb-1">
-        <label className="flex flex-col gap-1">
+    <div className="flex flex-col gap-5">
+      <form
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (target) setTraced(target)
+        }}
+        className="flex flex-wrap items-center gap-3"
+      >
+        <label className="flex items-center gap-3">
           <span className="text-[12.5px] text-[var(--muted-fg)]">从</span>
-          <select
-            value={localId ?? ''}
-            disabled
-            className="h-[34px] w-[200px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2"
-          >
+          <Select value={localId ?? ''} disabled className="w-[200px]">
             <option value={localId ?? ''}>{alias}（本机）</option>
-          </select>
+          </Select>
         </label>
-        <span className="pb-1.5 text-[var(--subtle-fg)]">→</span>
-        <label className="flex min-w-0 flex-col gap-1">
+        <span aria-hidden className="text-[var(--subtle-fg)]">→</span>
+        <label className="flex min-w-0 items-center gap-3">
           <span className="text-[12.5px] text-[var(--muted-fg)]">到</span>
-          <select
-            {...form.register('target')}
-            className="h-[34px] w-[200px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono"
+          <Select
+            value={target}
+            onChange={(event) => setChosen(event.target.value)}
+            className="w-[200px]"
           >
-            <option value="">选择目标节点</option>
+            {candidates.length === 0 ? <option value="">没有可追踪的对端</option> : null}
             {candidates.map((candidate) => (
               <option key={candidate.id} value={candidate.id}>
                 {candidate.label}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
-        <Button
-          variant="primary"
-          type="submit"
-          disabled={candidates.length === 0}
-          className="mb-0"
-        >
+        <Button variant="primary" type="submit" disabled={!target}>
           开始追踪
         </Button>
-        {form.formState.errors.target ? (
-          <span className="pb-1.5 text-[var(--destructive-text)]">
-            {form.formState.errors.target.message}
-          </span>
-        ) : null}
         {candidates.length === 0 ? (
-          <span className="pb-1.5 text-[var(--muted-fg)]">本机没有可追踪的对端。</span>
+          <span className="text-[12.5px] text-[var(--muted-fg)]">本机没有可追踪的对端。</span>
         ) : null}
-      </div>
+      </form>
 
       {!result ? (
-        <Empty>选择目标后，用本机已有路径事实生成追踪结果。</Empty>
-      ) : result.path === null ? (
+        <Empty>选择目标并开始追踪，用本机已有路径事实生成结果。</Empty>
+      ) : path === null ? (
         <Empty>本机快照中没有到该节点的路径。</Empty>
       ) : (
         <>
-          <Section title="路径摘要" icon={<Route size={16} strokeWidth={1.75} />} meta="租约与探测窗口来自本机快照">
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-              <span className="font-medium">{result.path.kind}</span>
-              <span className="text-[var(--muted-fg)]">{result.path.transport}</span>
-              <span>
-                RTT {result.path.rtt_us === null ? '—' : formatMicros(result.path.rtt_us)}
-              </span>
-              <span className="text-[var(--muted-fg)]">
-                策略来源 {result.path.rule_origin ?? 'local'}
-              </span>
-              <span className="text-[var(--muted-fg)]">generation {result.path.generation}</span>
-            </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[15px]">
+            <span className="font-medium">{KIND_LABEL[path.kind]}</span>
+            <Sep />
+            <span className="text-[var(--muted-fg)]">{path.transport}</span>
+            <Sep />
+            <span>RTT {formatMicros(path.rtt_us)}</span>
+            <Sep />
+            <span>丢包（本机） {loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}</span>
+            <Sep />
+            <span className="text-[var(--muted-fg)]">策略来源 {path.rule_origin ?? 'local'}</span>
+            <Sep />
+            <span className="text-[var(--muted-fg)]">生成 {path.generation}</span>
+            <span className="ml-auto text-[12.5px] text-[var(--subtle-fg)]">路径证据来自本机视图</span>
+          </div>
 
-            <div className="flex flex-wrap items-center gap-0">
-              <HopBox label={alias} detail={`本机 · ${shortHex(localId ?? '')}`} edge />
-              <Connector label={result.path.transport} />
-              {result.path.next_hop !== result.path.peer ? (
-                <>
-                  <HopBox
-                    label={shortHex(result.path.next_hop)}
-                    detail={`下一跳 · ${result.path.transport}`}
-                  />
-                  <Connector label={result.path.transport} />
-                </>
-              ) : null}
-              <HopBox
-                label={shortHex(result.target)}
-                detail={`${result.path.transport} · ${
-                  result.path.rtt_us === null ? '—' : formatMicros(result.path.rtt_us)
-                }`}
-                edge
-              />
+          <Section
+            title="跳点链"
+            icon={<Route size={16} strokeWidth={1.75} />}
+            meta={`${hops.length} 跳 · 单程 ${formatMicros(path.rtt_us)}`}
+          >
+            <div className="flex flex-col md:flex-row md:flex-wrap md:items-center">
+              {hops.flatMap((hop, index) => [
+                // 只有存在中间跳时才连线；直连只画两个方块。
+                index > 0 ? (
+                  hops.length > 2 ? (
+                    <Connector key={`${hop.id}-link`} label={path.transport} />
+                  ) : (
+                    <span key={`${hop.id}-gap`} className="h-2 w-0 md:h-0 md:w-3" aria-hidden />
+                  )
+                ) : null,
+                <HopBox key={hop.id} title={hop.title} detail={hop.detail} edge={hop.edge} />,
+              ])}
             </div>
           </Section>
 
           <Section title="判定依据" icon={<ShieldCheck size={16} strokeWidth={1.75} />}>
-            <FactRow label="选择原因">
-              {result.path.kind === 'direct' ? '本机已有直连路径' : '本机经中继到达'}
+            <FactRow label="选择原因" labelWidth="140px">
+              {choiceReason(result.matches, path)}
             </FactRow>
-            <FactRow label="回落原因">{result.path.fallback_reason ?? '无'}</FactRow>
-            <FactRow label="策略约束">
-              {result.path.route_constraint ?? '无'} / {result.path.family_constraint}
+            <FactRow label="回落原因" labelWidth="140px">
+              {path.fallback_reason ?? '无'}
             </FactRow>
-            <FactRow label="传输族">{result.path.outer_family}</FactRow>
+            <FactRow label="策略约束" labelWidth="140px">
+              {path.route_constraint ?? '无'} / {path.family_constraint}
+            </FactRow>
+            <FactRow label="传输族" labelWidth="140px">
+              {path.outer_family}
+            </FactRow>
           </Section>
 
           <Section title="反向验证" icon={<Timer size={16} strokeWidth={1.75} />}>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[15px]">
               {reverse ? (
                 <>
                   <span>
-                    反向路径 {shortHex(reverse.peer)} → {shortHex(localId ?? '')} · {reverse.kind}{' '}
-                    {reverse.rtt_us === null ? '—' : formatMicros(reverse.rtt_us)}
+                    反向路径 {labels.get(traced ?? '') ?? shortHex(traced ?? '')} → {alias} ·{' '}
+                    {reverse.stage} 探测已通过信封校验
                   </span>
-                  <span className="text-[var(--success-text)]">一致</span>
+                  <span
+                    className={cn(
+                      'ml-auto inline-flex items-center gap-1.5',
+                      path.kind === 'direct'
+                        ? 'text-[var(--success-text)]'
+                        : 'text-[var(--warning-text)]',
+                    )}
+                  >
+                    <Dot tone={path.kind === 'direct' ? 'success' : 'warning'} />
+                    {path.kind === 'direct' ? '一致' : '本机走中继'}
+                  </span>
                 </>
               ) : (
                 <span className="text-[var(--muted-fg)]">
-                  本机快照没有反向路径记录，无法验证一致性。
+                  本机没有该对端的反向探测记录，无法验证一致性。
                 </span>
               )}
             </div>
           </Section>
 
+          <p className="text-[12.5px] text-[var(--subtle-fg)]">
+            路径租约 {paths.length} · {REFRESH_INTERVALS.paths}
+          </p>
         </>
       )}
-    </form>
+    </div>
   )
 }
 
-function HopBox({
-  label,
-  detail,
-  edge,
-}: {
-  label: string
-  detail: string
-  edge?: boolean
-}) {
+function Sep() {
+  return (
+    <span aria-hidden className="text-[var(--subtle-fg)]">
+      ·
+    </span>
+  )
+}
+
+/**
+ * 同一对端可以有多条路径。按该路径自己的 `route_constraint` 取策略要求的承载，
+ * 再按 RTT 取最小；没有策略约束时直连优先。
+ */
+function pickPath(matches: readonly PathRecord[]): PathRecord {
+  const wanted = (path: PathRecord): PathKind => {
+    const constraint = path.route_constraint ?? ''
+    if (constraint === 'relay_only') return 'relay'
+    if (constraint === 'prefer_relay') return 'relay'
+    return 'direct'
+  }
+  const ranked = [...matches].sort((left, right) => {
+    const leftFits = left.kind === wanted(left) ? 0 : 1
+    const rightFits = right.kind === wanted(right) ? 0 : 1
+    if (leftFits !== rightFits) return leftFits - rightFits
+    return (left.rtt_us ?? Number.POSITIVE_INFINITY) - (right.rtt_us ?? Number.POSITIVE_INFINITY)
+  })
+  return ranked[0] as PathRecord
+}
+
+function choiceReason(matches: readonly PathRecord[], path: PathRecord): string {
+  const direct = matches.find((candidate) => candidate.kind === 'direct')
+  const relay = matches.find((candidate) => candidate.kind === 'relay')
+  if (direct && relay) {
+    const preferred = path.kind === 'direct' ? direct : relay
+    const other = path.kind === 'direct' ? relay : direct
+    const policy = path.route_constraint === 'prefer_relay' ? '策略偏好中继 · ' : ''
+    return `${policy}${KIND_LABEL[preferred.kind]} ${formatMicros(preferred.rtt_us)} 优于${KIND_LABEL[other.kind]} ${formatMicros(other.rtt_us)}`
+  }
+  if (path.kind === 'direct') return '本机只有直连路径'
+  return '本机只有中继路径'
+}
+
+function HopBox({ title, detail, edge }: { title: string; detail: string; edge?: boolean }) {
   return (
     <div
       className={cn(
-        'flex h-14 w-[120px] shrink-0 flex-col justify-center gap-0.5 rounded-[var(--radius-control)] border bg-[var(--panel)] px-2',
+        'flex h-14 shrink-0 flex-col justify-center gap-0.5 rounded-[var(--radius-control)] border bg-[var(--panel)] px-3 md:w-[120px]',
         edge ? 'border-[var(--honey)] [border-width:1.5px]' : 'border-[var(--border)]',
       )}
     >
-      <span className="truncate font-mono font-medium">{label}</span>
+      <span className="truncate text-[15px] font-medium">{title}</span>
       <span className="truncate text-[12.5px] text-[var(--muted-fg)]">{detail}</span>
     </div>
   )
 }
 
+/** 窄屏 1px 竖线，宽屏 1px 横线；标签在线上方（窄屏并列）。 */
 function Connector({ label }: { label: string }) {
   return (
-    <div className="flex min-w-10 flex-1 flex-col items-center justify-center gap-0.5 px-1">
-      <span className="h-px w-full bg-[var(--border-strong)]" />
-      <span className="text-[12.5px] text-[var(--subtle-fg)]">{label}</span>
+    <div className="flex items-center gap-2 self-start py-0 pl-0 pr-3 md:w-[112px] md:flex-none md:flex-col md:justify-center md:gap-1 md:self-auto md:px-3 md:py-0">
+      <span className="hidden text-[12.5px] text-[var(--subtle-fg)] md:block">{label}</span>
+      <span className="h-6 w-px bg-[var(--border)] md:h-px md:w-full" aria-hidden />
+      <span className="pb-1 ml-2 text-[12.5px] text-[var(--subtle-fg)] md:hidden">{label}</span>
     </div>
   )
 }

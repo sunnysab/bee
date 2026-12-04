@@ -84,8 +84,22 @@ export interface MappingFact {
   public_reachability_proven: boolean
 }
 
+/** `connectivity.status.mapping_samples[]`，一条 STUN 或 bootstrap 反射样本。 */
 export interface MappingSample {
-  [field: string]: unknown
+  socket: number
+  generation: number
+  local: string
+  state: string
+  distinct_target_ips: number
+  distinct_target_endpoints: number
+  samples: Array<{
+    source: string
+    observer: Hex32 | null
+    target: string
+    external: string
+    observed_at: number
+    expires_at: number
+  }>
 }
 
 export interface PunchCandidate {
@@ -124,8 +138,23 @@ export interface ConnectivityStatus {
   mapping_samples: MappingSample[]
   punch: PunchStatus[]
   punch_announcement_rejections: number
-  direct_probe_events: string[]
+  direct_probe_events: DirectProbeEvent[]
   stun: StunObservation[]
+}
+
+/**
+ * `connectivity.status.direct_probe_events[]`，与 `autonomy::DirectProbeEvent` 一致。
+ * `at_ms` 是节点自己的单调毫秒，不是墙上时钟；`verified` 只表示信封校验通过。
+ */
+export interface DirectProbeEvent {
+  peer: Hex32
+  message_id: string
+  phase: number
+  socket: number
+  at_ms: number
+  stage: string
+  verified: boolean
+  error: string | null
 }
 
 export interface HistogramSnapshot {
