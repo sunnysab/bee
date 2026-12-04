@@ -504,7 +504,13 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         let bytes = 2 + super::codec::commit_len(&commit.op, action);
-        Ok(self.apply(commit, id, commit_id, bytes, checkpoint::FACT_FIXED + action))
+        Ok(self.apply(
+            commit,
+            id,
+            commit_id,
+            bytes,
+            checkpoint::FACT_FIXED + action,
+        ))
     }
 
     /// A grant that is currently valid, including every ancestor in its proof chain.

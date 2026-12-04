@@ -284,7 +284,6 @@ fn rule(id: u8) -> Action {
     })
 }
 
-
 fn signed(seq: u64, action: Action) -> Op {
     let at = NOW + seq;
     Op::signed(
@@ -370,9 +369,15 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     }
     let fits = lo;
     preload(&mut state, fits, action_len);
-    assert!(state.admits(super::PrincipalId([9; 32]), action_len), "the recovering row is admitted");
+    assert!(
+        state.admits(super::PrincipalId([9; 32]), action_len),
+        "the recovering row is admitted"
+    );
     preload(&mut state, fits + 1, action_len);
-    assert!(!state.admits(super::PrincipalId([9; 32]), action_len), "one more row is refused");
+    assert!(
+        !state.admits(super::PrincipalId([9; 32]), action_len),
+        "one more row is refused"
+    );
     eprintln!("size gate admits {fits} rows of a {action_len}-byte action");
 
     // The same filled state rejects a real op through `accept`, and never publishes it.
@@ -384,7 +389,10 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
         state.accept(commit),
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
-    assert!(state.is_unavailable(), "an unretainable record is fail-closed");
+    assert!(
+        state.is_unavailable(),
+        "an unretainable record is fail-closed"
+    );
     assert_eq!(state.head(), head, "nothing was published");
 }
 
@@ -563,15 +571,19 @@ fn real_chain_grows_past_the_old_count_and_closes_on_bytes() {
     assert!(ops > 4096 * 2, "the byte budget must exceed the old count");
     // And it must stop because a byte budget is spent, not an unrelated table limit.
     let over_image = state.image_size() + 2 + COMMIT_FIXED + action_len > MAX_IMAGE;
-    let over_material = state.material_size() + 3 * OPS_ROW + FACT_FIXED + action_len
-        > MAX_MATERIAL;
+    let over_material =
+        state.material_size() + 3 * OPS_ROW + FACT_FIXED + action_len > MAX_MATERIAL;
     assert!(over_image || over_material, "a byte budget closed the gate");
     // A proposal is refused at `prepare`, before any seal exists, so the committed state is
     // untouched and still readable. `unavailable` only latches once a *sealed* commit is
     // refused, which this loop cannot reach.
     assert!(!state.is_unavailable(), "no sealed commit was refused");
     let image = state.encode_store().unwrap();
-    assert_eq!(image.len(), state.image_size(), "the image still round-trips");
+    assert_eq!(
+        image.len(),
+        state.image_size(),
+        "the image still round-trips"
+    );
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert_eq!(restored.commit_bytes, state.commit_bytes);
 }
