@@ -145,8 +145,13 @@ export function TicketsTab({
             <Button variant="secondary" size="sm" onClick={() => setInspectOpen(true)}>
               检查票据
             </Button>
-            <Button variant="primary" size="sm" onClick={() => setIssueOpen(true)}>
-              签发
+            <Button
+              variant="primary"
+              size="sm"
+              title="票据签发由本机运维用 bee admin tickets issue 完成，接口不向 GUI 开放"
+              onClick={() => setIssueOpen(true)}
+            >
+              签发（运维执行）
             </Button>
           </>
         }
@@ -165,7 +170,12 @@ export function TicketsTab({
                 <span className="ml-auto text-[12px] text-[var(--warning-text)]">
                   还剩 {formatRemaining(row.expiresMs - now)}
                 </span>
-                <Button variant="text" size="sm" onClick={() => setIssueOpen(true)}>
+                <Button
+                  variant="text"
+                  size="sm"
+                  title="票据签发由本机运维用 bee admin tickets issue 完成，接口不向 GUI 开放"
+                  onClick={() => setIssueOpen(true)}
+                >
                   续签
                 </Button>
               </li>
@@ -183,7 +193,8 @@ export function TicketsTab({
       </Section>
 
       <Caption>
-        TTL 上限 3600s · 撤销票据不带 relay/data · 本机 API 只给签发、撤销与检查，不枚举正本。
+        TTL 上限 3600s · 撤销票据不带 relay/data · 本机 API 不枚举票据正本。票据签发与撤销由本机运维用
+        bee admin tickets issue|revoke 完成，特权桥刻意不转发这两个方法。
       </Caption>
 
       <InspectDrawer open={inspectOpen} onClose={() => setInspectOpen(false)} />
