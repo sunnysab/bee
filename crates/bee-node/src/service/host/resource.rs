@@ -2719,31 +2719,76 @@ priority = 5200";
         );
     }
 
-    /// `check_args` is a whitelist of *subcommand* argv, so `run` must never compare `args[0]`
-    /// with the `ip` program path. A regression did exactly that and refused every request; this
-    /// pins the subcommand shapes as acceptable inputs to the decision `run` makes.
+    /// The argv shapes the helper actually emits are subcommands — `["link","set",…]`,
+    /// `["-4","address","add",…]` — never a program path. A check comparing `args[0]` with the
+    /// pinned `ip` path therefore refused every request, and testing `check_args` alone could not
+    /// catch it: `check_args` was always the correct half.
+    ///
+    /// This drives `run()` itself, the function that had the defect, with the real pinned `ip`
+    /// and the real `lo` interface. Nothing needs root: the point is which error comes back. A
+    /// gate that refuses returns HOST_COMMAND_REFUSED before any child exists; an accepted shape
+    /// reaches `execve`, so it can only come back Ok or with the child's own exit code
+    /// (`HOST_IP_TEST`, here EPERM for a link write). Those are the only two outcomes a spawned
+    /// child can produce, which is what makes "the gate passed" observable.
     #[test]
-    fn ip_subcommand_shapes_pass_the_run_gates() {
-        let config = config(COEXIST);
-        let view = accepted(&["10.7.0.1"], &["10.7.0.2"], &[]);
-        // The three shapes the helper emits for a member, spelled the way `run` receives them.
+    fn run_drives_the_three_subcommand_shapes_without_refusing() {
+        let name = String::from("lo");
+        let index = index_of(&name).unwrap();
+        let mut config = config("");
+        config.tun_name = name.clone();
+        let resource = Resource {
+            name,
+            index,
+            vnet_hdr: 0,
+            netns: netns().unwrap(),
+            watcher: watch().unwrap(),
+            pin: File::open(IP).unwrap(),
+            nft: File::open(NFT).unwrap(),
+            config,
+            stop_on_signal: false,
+            owned_rules: Vec::new(),
+            state: Mutex::new(State {
+                dead: false,
+                forwarding_written: BTreeSet::new(),
+                accepted: Some(Accepted {
+                    addresses: set(&["10.7.0.1"]),
+                    routes: prefixes(&["10.7.0.2/32"]),
+                    masquerade: BTreeSet::new(),
+                    forward: false,
+                    endpoints: set(&[]),
+                }),
+            }),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
         for argv in [
-            vec!["link", "set", "dev", "bee0", "up"],
-            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0"],
-            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
+            vec!["link", "set", "dev", "lo", "up"],
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "lo"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "lo"],
         ] {
-            let args = words(&argv);
+            let result = resource.run("HOST_IP_TEST", &words(&argv), deadline);
+            // The regression refused all three before anything was spawned.
             assert!(
-                check_args(&config, &args, Some(&view)).is_ok(),
-                "{argv:?} must be an accepted subcommand shape"
+                !matches!(&result, Err(Error::Invalid("HOST_COMMAND_REFUSED"))),
+                "{argv:?} must reach the pinned executable, got {result:?}"
             );
-            // The removed test refused every one of these because `args[0]` is "link"/"-4".
-            assert_ne!(
-                args.first().map(String::as_str),
-                Some(IP),
-                "{argv:?}: args[0] is a subcommand, never the program path"
+            // Reaching exec is the claim: either it ran and succeeded, or it ran and the child
+            // reported its own failure. A spawn failure would be HOST_IP_SPAWN, and a missing or
+            // replaced object HOST_TUN_*, neither of which may appear here.
+            assert!(
+                matches!(&result, Ok(()) | Err(Error::Invalid("HOST_IP_TEST"))),
+                "{argv:?} must reach a child, got {result:?}"
             );
         }
+        // The gates still reject a shape the helper never emits, so the loop above is not
+        // passing merely because everything is accepted.
+        assert!(matches!(
+            resource.run(
+                "HOST_IP_TEST",
+                &words(&["link", "set", "dev", "other0", "up"]),
+                deadline
+            ),
+            Err(Error::Invalid("HOST_COMMAND_REFUSED"))
+        ));
     }
 
     /// The forwarding switches are process-global: a value this instance wrote outlives its
