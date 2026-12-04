@@ -2,7 +2,7 @@ import { TriangleAlert } from 'lucide-react'
 import { useState } from 'react'
 import { useManagementHead } from '../api/queries'
 import { useNodeStatus } from '../state/connection'
-import { capacityOf, formatOps } from '../lib/capacity'
+import { capacityOf, formatOps, MANAGEMENT_OP_CEILING } from '../lib/capacity'
 import type { CapacityState } from '../lib/capacity'
 import { cn } from '../lib/cn'
 import { Button } from './controls'
@@ -99,8 +99,9 @@ export function CapacityChip() {
         )}
       >
         <TriangleAlert size={14} strokeWidth={2} aria-hidden />
+        {/* 分母带「约」：14,363 是 74 字节动作的实测值，不是上限。 */}
         <span className="text-[12.5px] font-medium tabular-nums">
-          {formatOps.format(capacity.used)} / {formatOps.format(capacity.limit)}
+          {formatOps.format(capacity.used)} / 约 {formatOps.format(capacity.limit)}
         </span>
       </button>
       <CapacityDrawer open={open} onClose={() => setOpen(false)} capacity={capacity} />
@@ -139,8 +140,11 @@ export function CapacityBrief() {
     >
       <div className="flex flex-col">
         <FactRow label="已用 op（seq）">{formatOps.format(capacity.used)}</FactRow>
-        <FactRow label="上限（等值 op）">{`约 ${formatOps.format(capacity.limit)}`}</FactRow>
+        <FactRow label="上限（保守下界）">{`约 ${formatOps.format(capacity.limit)}`}</FactRow>
         <FactRow label="撞顶后果">全网永久冻结，只能由治理根换 epoch</FactRow>
+        <FactRow label="动作大小">
+          上限取决于动作大小：短动作可容纳更多，长动作更少。保守按 14,363 计。
+        </FactRow>
       </div>
       <CapacityDrawer open={open} onClose={() => setOpen(false)} capacity={capacity} />
     </Section>
@@ -178,12 +182,17 @@ function CapacityDrawer({
             </div>
             <div className="flex flex-col">
               <FactRow label="已用 op（seq）">{formatOps.format(capacity.used)}</FactRow>
-              <FactRow label="上限（等值 op）">{`约 ${formatOps.format(capacity.limit)}`}</FactRow>
-              <FactRow label="占比">{`${(capacity.ratio * 100).toFixed(1)}%`}</FactRow>
+              <FactRow label="上限（保守下界）">
+                {`约 ${formatOps.format(capacity.limit)}（最短动作最多约 ${formatOps.format(MANAGEMENT_OP_CEILING)}）`}
+              </FactRow>
+              <FactRow label="占比">{`${(capacity.ratio * 100).toFixed(1)}%（按保守下界计）`}</FactRow>
               <FactRow label="数据来源">
                 {capacity.source === 'head'
                   ? 'management.head 的 seq'
                   : 'node.status.head 的 seq（management.head 不可读时的本机快照）'}
+              </FactRow>
+              <FactRow label="动作大小">
+                上限取决于动作大小：短动作可容纳更多，长动作更少。保守按 14,363 计。
               </FactRow>
             </div>
           </div>
@@ -197,9 +206,13 @@ function CapacityDrawer({
               成本总高于 image 成本的一半，所以 material 先耗尽。
             </p>
             <p>
-              14,363 是按实测平均成本折算出来的等值 op 数，不是精确的条数门槛：op 的
-              动作越大，可用的格数越少。每提交一个 op 就消耗一格，没有批量打包——一次
-              提交就是一个 commit。
+              14,363 不是上限，是「74 字节动作」这一点的实测值：material 每 op 的成本是
+              120 + 98 + action_len，动作越短能装的越多，1 字节的最小动作约能装 19,000 个。
+              界面拿 14,363 当保守下界——百分比只会偏高，警告来得早，不会因为按乐观值算
+              而撞顶。
+            </p>
+            <p>
+              每提交一个 op 就消耗一格，没有批量打包——一次提交就是一个 commit。
             </p>
           </div>
         </Section>

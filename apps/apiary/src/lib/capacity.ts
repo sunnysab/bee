@@ -3,14 +3,29 @@
  *
  * 写入按编码后的镜像字节判定，不是按条数：治理状态是两个 8 MiB 槽，image 与
  * material 两套预算同时生效，而每条 op 的 material 成本总高于 image 成本的一半，
- * 所以 material（4 MiB）永远先耗尽。按实测平均成本折算约 14,363 个 op，因此这是
- * 一个等值上限——动作大小不同，实际可用格数会上下浮动，界面上凡引用都带「约」。
+ * 所以 material（4 MiB）永远先耗尽。
  *
- * TODO(management-capacity): 后端正在给 `node.status` 增加
- * `management.capacity`（已用/上限/预算）。字段落地后改为读它并删除本常量；
- * 现在只能硬编码，因为 `management.head` 只给 seq，不给预算。
+ * material 每 op 的成本是 `120 + fact`，`fact = 98 + action_len`，所以能装多少
+ * 取决于动作大小：
+ * - 74 字节 action 实测约 14,363 个 op；
+ * - 1 字节的最小 action 约 19,000 个 op；
+ * - 更长 action 更少。
+ *
+ * 因此 14,363 不是上限，是「74 字节动作」这一点的实测值。界面把它当**保守下界**
+ * 做分母：百分比只会偏高，警告来得早，不会因为按乐观值算而撞顶。凡是引用它都
+ * 带「约」并注明区间。
+ *
+ * TODO(management-capacity): 后端正在给 `node.status` 增加 `management.capacity`
+ * （`material_used/material_limit/image_used/image_limit` 四个字节预算）。字段落地
+ * 后改为按字节显示精确剩余，并删除本常量与所有 op 数换算。
  */
 export const MANAGEMENT_OP_LIMIT = 14_363
+
+/**
+ * 最小 action（1 字节）时的约数，只用于说明区间，不参与任何计算：
+ * 分母始终是保守下界 `MANAGEMENT_OP_LIMIT`，百分比不会因此变低。
+ */
+export const MANAGEMENT_OP_CEILING = 19_000
 
 /** 73% 起 warning，88% 起 destructive。 */
 const WARNING_RATIO = 0.73
@@ -21,7 +36,7 @@ export type CapacityLevel = 'calm' | 'warning' | 'danger'
 export interface CapacityState {
   used: number
   limit: number
-  /** 未夹取：越过上限时仍显示真实比例。 */
+  /** 未夹取：越过上限时仍显示真实比例。分母是保守下界，见 `MANAGEMENT_OP_LIMIT`。 */
   ratio: number
   level: CapacityLevel
   /**
