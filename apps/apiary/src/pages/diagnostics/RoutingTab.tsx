@@ -23,7 +23,11 @@ export function RoutingTab() {
 
   return (
     <>
-      <RuntimeSection observation={runtime} loading={observation.isLoading} />
+      <RuntimeSection
+        observation={runtime}
+        loading={observation.isLoading}
+        receivedAt={observation.dataUpdatedAt}
+      />
 
       {routing === null ? (
         <Empty>
@@ -125,9 +129,11 @@ export function RoutingTab() {
 function RuntimeSection({
   observation,
   loading,
+  receivedAt,
 }: {
   observation: RoutingObservation | null
   loading: boolean
+  receivedAt: number
 }) {
   if (!observation) {
     return (
@@ -155,7 +161,7 @@ function RuntimeSection({
       <Section
         title="运行时"
         icon={<GitCompareArrows size={16} strokeWidth={1.75} />}
-        meta={`now_ms ${dash(observation.now_ms)}`}
+        meta={snapshotAge(receivedAt, nowMs)}
       >
         <MetricRow>
           <MetricCell>
@@ -179,7 +185,6 @@ function RuntimeSection({
               label="冲突"
               icon={<TriangleAlert size={16} strokeWidth={1.75} />}
               value={dash(conflicts.length)}
-              sub="同前缀不同组"
             />
           </MetricCell>
         </MetricRow>
@@ -281,6 +286,19 @@ function RuntimeSection({
       </Section>
     </>
   )
+}
+
+/**
+ * 快照时刻：按取回时间差措辞，不暴露 `now_ms` 这类实现计数器。
+ *
+ * `now_ms` 是节点自己的单调毫秒（`routing.rs` 的 `advance` 取最大值），不是墙上时钟，
+ * 与本地时间比较没有意义，因此这里只用查询的实际取回时间。
+ */
+function snapshotAge(receivedAt: number, now: number): string {
+  if (!receivedAt) return '10s 刷新'
+  const seconds = Math.max(0, Math.round((now - receivedAt) / 1000))
+  const age = seconds < 5 ? '刚刚' : seconds < 60 ? `${seconds} 秒前` : `${Math.round(seconds / 60)} 分钟前`
+  return `快照 ${age} · 10s 刷新`
 }
 
 /** 缺失字段显示 `—`，不把 undefined 记成 0。 */
