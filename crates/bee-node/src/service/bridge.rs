@@ -523,7 +523,7 @@ impl Bridge {
             // 网关还要把内网回包送回 mesh：此时源是它自己发布前缀内的地址，不是本机地址。
             // 只有本机 publish 能给出这个判断，远端广告的 masquerade 位永远不会。
             if !local.contains(&flow.source)
-                && !node.routing_publishes(flow.source)
+                && node.routing_publishes(flow.source).is_none()
             {
                 self.stats.dropped += 1;
                 continue;
@@ -601,7 +601,7 @@ impl Bridge {
                     now,
                 )
                 || (!local.contains(&flow.destination)
-                    && !node.routing_publishes(flow.destination))
+                    && node.routing_publishes(flow.destination).is_none())
             {
                 self.stats.dropped += 1;
                 continue;

@@ -631,14 +631,20 @@ pub(crate) struct RoutingPlan {
 }
 
 impl RoutingPlan {
-    /// Whether `destination` is inside one of this node's own published prefixes, so a packet to
-    /// it leaves through the underlay instead of being delivered to a local address.
-    pub(crate) fn publishes(&self, destination: IpAddr) -> bool {
-        self.forward
-            && self
-                .masquerade
-                .iter()
-                .any(|prefix| prefix.contains(destination))
+    /// The published prefix that contains `destination`, so a packet to it leaves through the
+    /// underlay instead of being delivered to a local address.
+    ///
+    /// Returns the prefix itself rather than a bare `bool`: the gateway predicate also needs its
+    /// length and network address to refuse the network address, the directed broadcast address,
+    /// and a LAN destination behind an exit default.
+    pub(crate) fn publishes(&self, destination: IpAddr) -> Option<CidrPrefix> {
+        if !self.forward {
+            return None;
+        }
+        self.masquerade
+            .iter()
+            .find(|prefix| prefix.contains(destination))
+            .copied()
     }
 }
 
@@ -648,18 +654,73 @@ impl RoutingPlan {
 /// - `source` is not one of our own addresses (a local source is never forwarded),
 /// - `destination` is not one of our own addresses (that would be local delivery),
 /// - `peer` really owns `source` (a member may only speak for its own address),
-/// - `source`'s sending peer is the direct neighbour that carried the packet.
+/// - the destination matches a *published* prefix (local config only),
+/// - the destination is a usable unicast host address inside it, not the network address,
+///   the directed broadcast address, or a reserved host-local/non-unicast address,
+/// - an exit default (`/0`) never carries a LAN destination; reaching a private or ULA
+///   network through an exit is a separate grant this policy does not make.
 ///
-/// The last two together mean no third party can inject a source it does not own, and the
+/// The peer requirement means no third party can inject a source it does not own. The
 /// published set comes from *local* config only, so a remote `masquerade` bit never widens it.
+///
+/// The last two rules are what keep `exit_allow_lan` meaningful. That flag is read on the
+/// *originator's* lookup; a member that forges its own packets never consults it. Without these
+/// rules a node publishing `0.0.0.0/0` would forward any authenticated member straight into the
+/// private network it sits on, bypassing the operator's choice.
 fn gateway_transit(
     source: IpAddr,
     destination: IpAddr,
     local: &impl Fn(IpAddr) -> bool,
     peer_owns: &impl Fn(IpAddr) -> bool,
-    publishes: &impl Fn(IpAddr) -> bool,
+    published: &impl Fn(IpAddr) -> Option<CidrPrefix>,
 ) -> bool {
-    !local(source) && !local(destination) && peer_owns(source) && publishes(destination)
+    let Some(prefix) = published(destination) else {
+        return false;
+    };
+    !local(source)
+        && !local(destination)
+        && peer_owns(source)
+        && prefix.contains(destination)
+        && !exit_blocked(prefix, destination)
+        && unicast_destination(prefix, destination)
+}
+
+/// A default route reaches the public Internet. Private and unique-local space is reached
+/// through an explicit grant, not by inheriting the exit default, so `/0` refuses it here.
+fn exit_blocked(prefix: CidrPrefix, destination: IpAddr) -> bool {
+    prefix.is_default() && bee_core::routing::is_lan(destination)
+}
+
+/// Whether `destination` is a unicast host address inside `prefix`.
+///
+/// The network address and the directed broadcast address of a published prefix are not
+/// deliverable hosts; forwarding them would let a member reach a whole subnet's broadcast
+/// domain through the gateway.
+fn unicast_destination(prefix: CidrPrefix, destination: IpAddr) -> bool {
+    if bee_core::routing::reserved_destination(destination) {
+        return false;
+    }
+    let broadcast = match destination {
+        IpAddr::V4(address) => {
+            let host = u32::MAX >> prefix.prefix_len();
+            let network = match prefix.addr() {
+                IpAddr::V4(network) => network,
+                IpAddr::V6(_) => return false,
+            };
+            u32::from(address) == (u32::from(network) | host) && prefix.prefix_len() < 31
+        }
+        IpAddr::V6(address) => {
+            let host = u128::MAX >> prefix.prefix_len();
+            let network = match prefix.addr() {
+                IpAddr::V6(network) => network,
+                IpAddr::V4(_) => return false,
+            };
+            u128::from(address) == (u128::from(network) | host) && prefix.prefix_len() < 127
+        }
+    };
+    // `contains` already excluded anything outside the prefix; the network address is
+    // `prefix.addr()` itself and is not a host either.
+    !broadcast && destination != prefix.addr()
 }
 
 /// The gateway row that sends a published subnet's reply back to the member that asked.
@@ -671,9 +732,17 @@ fn gateway_return(
     destination: IpAddr,
     local: &impl Fn(IpAddr) -> bool,
     peer_owns: &impl Fn(IpAddr) -> bool,
-    publishes: &impl Fn(IpAddr) -> bool,
+    published: &impl Fn(IpAddr) -> Option<CidrPrefix>,
 ) -> bool {
-    !local(source) && !local(destination) && publishes(source) && peer_owns(destination)
+    let Some(prefix) = published(source) else {
+        return false;
+    };
+    !local(source)
+        && !local(destination)
+        && prefix.contains(source)
+        && !exit_blocked(prefix, source)
+        && unicast_destination(prefix, source)
+        && peer_owns(destination)
 }
 
 /// One outbound forwarding result the data plane can act on.
@@ -781,9 +850,9 @@ impl Routes {
         }
     }
 
-    /// Whether `destination` is inside a prefix this node publishes, so the kernel forwards it to
-    /// the underlay instead of delivering it locally. Always `false` for a non-gateway.
-    pub(crate) fn routing_publishes(&self, destination: IpAddr) -> bool {
+    /// The prefix this node publishes that contains `destination`, or `None` for a non-gateway.
+    /// The kernel forwards such a destination to the underlay instead of delivering it locally.
+    pub(crate) fn routing_publishes(&self, destination: IpAddr) -> Option<CidrPrefix> {
         self.routing_plan().publishes(destination)
     }
 }
@@ -1171,11 +1240,11 @@ impl Node {
                 .iter()
                 .any(|entry| entry.address == ip && entry.node == peer)
         };
-        let publishes = |ip: IpAddr| self.routing_publishes(ip);
+        let published = |ip: IpAddr| self.routing_publishes(ip);
         if outgoing {
             if !local(source) {
                 // Gateway: the underlay replied, and the answer goes back to the member that asked.
-                return gateway_return(source, destination, &local, &peer_owns, &publishes);
+                return gateway_return(source, destination, &local, &peer_owns, &published);
             }
             if local(destination) {
                 return false;
@@ -1187,7 +1256,7 @@ impl Node {
         } else {
             if !local(destination) {
                 // Gateway: a member asked for something inside a prefix this node publishes.
-                return gateway_transit(source, destination, &local, &peer_owns, &publishes);
+                return gateway_transit(source, destination, &local, &peer_owns, &published);
             }
             if local(source) {
                 return false;
@@ -1216,10 +1285,10 @@ impl Node {
 
     /// Whether `destination` is inside a prefix this node publishes, so the kernel forwards it
     /// to the underlay instead of delivering it locally. `false` for a non-gateway.
-    pub(crate) fn routing_publishes(&self, destination: IpAddr) -> bool {
+    pub(crate) fn routing_publishes(&self, destination: IpAddr) -> Option<CidrPrefix> {
         self.routing
             .as_ref()
-            .is_some_and(|routing| routing.routing_publishes(destination))
+            .and_then(|routing| routing.routing_publishes(destination))
     }
 
     /// Current resolution version; queues compare it before sending.

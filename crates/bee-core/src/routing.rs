@@ -721,7 +721,7 @@ impl ForwardingTable {
     /// Conflict intersections cannot fall through to a covering route or an exit default.
     pub fn lookup(&self, ip: IpAddr) -> ForwardingDecision<'_> {
         use ForwardingDecision::*;
-        if reserved(ip)
+        if reserved_destination(ip)
             || self
                 .blocked_prefixes
                 .iter()
@@ -760,15 +760,20 @@ impl ForwardingTable {
     }
 }
 
-fn is_lan(ip: IpAddr) -> bool {
+/// Whether `ip` is private (RFC 1918) or unique-local (ULA): the address space an exit node
+/// reaches only with an explicit local grant, and never merely because it publishes a default.
+pub fn is_lan(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private(),
         IpAddr::V6(ip) => ip.is_unique_local(),
     }
 }
 
-// Reject host-local and non-unicast destinations, and IPv6 aliases of IPv4 addresses.
-fn reserved(ip: IpAddr) -> bool {
+/// Reject host-local and non-unicast destinations, and IPv6 aliases of IPv4 addresses.
+///
+/// Public so a gateway predicate can apply the same rule to a published prefix before it sends a
+/// member's packet to the underlay, instead of re-deriving the forbidden ranges.
+pub fn reserved_destination(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             ip.is_loopback() || ip.is_link_local() || matches!(ip.octets()[0], 0 | 224..=255)

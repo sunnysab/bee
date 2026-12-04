@@ -531,10 +531,11 @@ fn version_floors_round_trip_through_the_store() {
 /// forwarded into a prefix we publish, and only a published source may come back to it. Each
 /// clause below is the exact condition that widens `MANAGEMENT_ADDRESS_DENIED`, so every one gets
 /// a negative case that must still be refused.
+///
+/// The fixtures mirror one real shape: we publish `10.7.0.0/24` (a private LAN) and are members
+/// of `172.29.0.0/16`; `10.7.0.0` and `10.7.0.255` are its network and broadcast addresses.
 #[test]
 fn gateway_transit_and_return_are_narrow_and_fail_closed() {
-    let _peer = identity();
-    let other = identity();
     let published = BTreeSet::from([prefix("10.7.0.0", 24)]);
     let local_set: BTreeSet<IpAddr> = ["172.29.0.2".parse().unwrap()].into_iter().collect();
     let peer_set: BTreeSet<IpAddr> = [
@@ -545,14 +546,14 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
     .collect();
     let local = |ip: IpAddr| local_set.contains(&ip);
     let peer_owns = |ip: IpAddr| peer_set.contains(&ip);
-    let publishes = |ip: IpAddr| published.iter().any(|prefix| prefix.contains(ip));
+    let publishes = |ip: IpAddr| published.iter().find(|prefix| prefix.contains(ip)).copied();
     let own_member: IpAddr = "172.29.0.1".parse().unwrap();
     let inside: IpAddr = "10.7.0.5".parse().unwrap();
     let outside: IpAddr = "10.9.0.5".parse().unwrap();
     let wan: IpAddr = "8.8.8.8".parse().unwrap();
     let my_address: IpAddr = "172.29.0.2".parse().unwrap();
 
-    // Transit: member address -> a prefix we publish.
+    // Transit: member address -> a host inside a prefix we publish.
     assert!(gateway_transit(own_member, inside, &local, &peer_owns, &publishes));
     // A source the peer does not own (a spoofed member address) is refused.
     assert!(!gateway_transit(
@@ -578,8 +579,69 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
         &|ip: IpAddr| peer_set.contains(&ip) && ip != "172.29.0.3".parse::<IpAddr>().unwrap(),
         &publishes
     ));
+    // A source inside the published prefix (LAN -> LAN) is never a peer's *member* address:
+    // `peer_owns` is built from the address view, which carries member claims only, so a LAN
+    // host cannot own a source and the row is refused. That is what stops one LAN host from
+    // reaching another through the gateway.
+    assert!(!gateway_transit(
+        "10.7.0.7".parse().unwrap(),
+        inside,
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // The network address and the directed broadcast address are not hosts.
+    assert!(!gateway_transit(
+        own_member,
+        "10.7.0.0".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    assert!(!gateway_transit(
+        own_member,
+        "10.7.0.255".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // A reserved (class E) destination inside a prefix that covers it is not unicast either, so a
+    // wide publish cannot become a hole into non-unicast space.
+    let class_e = |ip: IpAddr| prefix("240.0.0.0", 4).contains(ip).then(|| prefix("240.0.0.0", 4));
+    assert!(!gateway_transit(
+        own_member,
+        "240.0.0.1".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &class_e
+    ));
 
-    // Return: a prefix we publish -> the member address that asked.
+    // Exit default: publishing `0.0.0.0/0` reaches the public Internet only. A private or ULA
+    // destination must be refused even though the default prefix contains it.
+    let default = |ip: IpAddr| prefix("0.0.0.0", 0).contains(ip).then(|| prefix("0.0.0.0", 0));
+    assert!(!gateway_transit(own_member, inside, &local, &peer_owns, &default));
+    // The same rule for IPv6: a ULA destination behind a v6 default is refused, while publishing
+    // `fd42:6::/64` itself is this gateway's own LAN and stays reachable.
+    let default_v6 =
+        |ip: IpAddr| prefix("::", 0).contains(ip).then(|| prefix("::", 0));
+    assert!(!gateway_transit(
+        own_member,
+        "fd42:6::5".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &default_v6
+    ));
+    assert!(gateway_transit(
+        own_member,
+        "fd42:6::5".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &|ip: IpAddr| prefix("fd42:6::", 64).contains(ip).then(|| prefix("fd42:6::", 64))
+    ));
+    // A public destination through the same default is the exit's whole purpose.
+    assert!(gateway_transit(own_member, wan, &local, &peer_owns, &default));
+
+    // Return: a host inside a prefix we publish -> the member address that asked.
     assert!(gateway_return(inside, own_member, &local, &peer_owns, &publishes));
     // A source outside the published set is not a return we authorized.
     assert!(!gateway_return(outside, own_member, &local, &peer_owns, &publishes));
@@ -587,10 +649,33 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
     assert!(!gateway_return(inside, "172.29.0.9".parse().unwrap(), &local, &peer_owns, &publishes));
     // A destination that is our own address is local delivery, not a mesh return.
     assert!(!gateway_return(inside, my_address, &local, &peer_owns, &publishes));
-    // The `other` identity is not the peer, so its address is not a valid return destination.
-    let other_owned = |ip: IpAddr| ip == own_member;
-    assert!(gateway_return(inside, own_member, &local, &other_owned, &publishes));
-    let _ = other;
+    // The network address and the broadcast address of our own prefix never come back as a
+    // source: replies carry a host.
+    assert!(!gateway_return(
+        "10.7.0.0".parse().unwrap(),
+        own_member,
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // An exit default never returns a LAN source to anyone.
+    assert!(!gateway_return(inside, own_member, &local, &peer_owns, &default));
+}
+
+/// A published prefix that is not masqueraded still decides nothing: `publishes` reads the
+/// masquerade set, which only a `masquerade = true` publish populates. This is the design, not a
+/// gap: a node that announces a prefix without NAT is a plain router for other *members'*
+/// prefixes, and its own local network stays outside the mesh.
+#[test]
+fn a_publish_without_masquerade_opens_nothing() {
+    let published: BTreeSet<CidrPrefix> = BTreeSet::new();
+    let local = |ip: IpAddr| ip == "172.29.0.2".parse::<IpAddr>().unwrap();
+    let peer_owns = |ip: IpAddr| ip == "172.29.0.1".parse::<IpAddr>().unwrap();
+    let publishes = |ip: IpAddr| published.iter().find(|prefix| prefix.contains(ip)).copied();
+    let own_member: IpAddr = "172.29.0.1".parse().unwrap();
+    let inside: IpAddr = "10.7.0.5".parse().unwrap();
+    assert!(!gateway_transit(own_member, inside, &local, &peer_owns, &publishes));
+    assert!(!gateway_return(inside, own_member, &local, &peer_owns, &publishes));
 }
 
 /// A node with routing enabled but no published prefix must still get a plan, so it can install
@@ -618,7 +703,7 @@ fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
     assert_eq!(plan.routes, BTreeSet::from([prefix("10.7.0.0", 24)]));
     assert!(plan.masquerade.is_empty());
     assert!(!plan.forward, "a client never forwards");
-    assert!(!client.routing_publishes("10.7.0.5".parse().unwrap()));
+    assert!(client.routing_publishes("10.7.0.5".parse().unwrap()).is_none());
 
     let publisher = identity();
     let mut gateway = Routes::new(
@@ -662,9 +747,9 @@ fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
     assert_eq!(plan.masquerade, BTreeSet::from([prefix("10.20.0.0", 24)]));
     assert!(plan.forward);
     // Only local config decides what is published: a remote advertisement's bit never widens it.
-    assert!(gateway.routing_publishes("10.20.0.9".parse().unwrap()));
-    assert!(!gateway.routing_publishes("10.7.0.5".parse().unwrap()));
-    assert!(!gateway.routing_publishes("8.8.8.8".parse().unwrap()));
+    assert!(gateway.routing_publishes("10.20.0.9".parse().unwrap()).is_some());
+    assert!(gateway.routing_publishes("10.7.0.5".parse().unwrap()).is_none());
+    assert!(gateway.routing_publishes("8.8.8.8".parse().unwrap()).is_none());
     let _ = publisher;
 
     // Routing disabled: no plan at all.
@@ -680,7 +765,7 @@ fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
         0,
     )
     .unwrap();
-    assert!(!node.routing_publishes("10.20.0.9".parse().unwrap()));
+    assert!(node.routing_publishes("10.20.0.9".parse().unwrap()).is_none());
 }
 
 #[test]
