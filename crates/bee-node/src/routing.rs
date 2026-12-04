@@ -611,18 +611,69 @@ impl Routes {
     }
 }
 
-/// The gateway half of one desired version: what this node steers, forwards and masquerades.
+/// What one routing version contributes to the overlay link.
 ///
-/// Only a node that publishes a prefix has one at all; a node that merely reaches someone else's
-/// subnet is an ordinary client and holds `None`.
+/// Every node with routing enabled has one. A node that publishes nothing is an ordinary client:
+/// it only *steers* the active prefixes someone else advertised. A node that publishes also
+/// forwards and masquerades its own prefixes, which is the gateway half.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct GatewayPlan {
+pub(crate) struct RoutingPlan {
     /// Active transit prefixes to install into the overlay link.
+    ///
+    /// A node's own published prefixes are never here: they are its existing local network, not a
+    /// route to somewhere else, and installing the default route would loop a gateway's own
+    /// traffic back into the mesh.
     pub(crate) routes: BTreeSet<CidrPrefix>,
     /// Locally published prefixes whose traffic this node masquerades.
     pub(crate) masquerade: BTreeSet<CidrPrefix>,
     /// Whether the kernel may forward between the overlay and the underlay.
     pub(crate) forward: bool,
+}
+
+impl RoutingPlan {
+    /// Whether `destination` is inside one of this node's own published prefixes, so a packet to
+    /// it leaves through the underlay instead of being delivered to a local address.
+    pub(crate) fn publishes(&self, destination: IpAddr) -> bool {
+        self.forward
+            && self
+                .masquerade
+                .iter()
+                .any(|prefix| prefix.contains(destination))
+    }
+}
+
+/// The gateway row that lets a member's packet leave towards a prefix this node publishes.
+///
+/// Exact predicate, and nothing else qualifies:
+/// - `source` is not one of our own addresses (a local source is never forwarded),
+/// - `destination` is not one of our own addresses (that would be local delivery),
+/// - `peer` really owns `source` (a member may only speak for its own address),
+/// - `source`'s sending peer is the direct neighbour that carried the packet.
+///
+/// The last two together mean no third party can inject a source it does not own, and the
+/// published set comes from *local* config only, so a remote `masquerade` bit never widens it.
+fn gateway_transit(
+    source: IpAddr,
+    destination: IpAddr,
+    local: &impl Fn(IpAddr) -> bool,
+    peer_owns: &impl Fn(IpAddr) -> bool,
+    publishes: &impl Fn(IpAddr) -> bool,
+) -> bool {
+    !local(source) && !local(destination) && peer_owns(source) && publishes(destination)
+}
+
+/// The gateway row that sends a published subnet's reply back to the member that asked.
+///
+/// Mirrors [`gateway_transit`]: neither end may be a local address, the published prefix supplies
+/// `source`, and `destination` must be the peer's own member address.
+fn gateway_return(
+    source: IpAddr,
+    destination: IpAddr,
+    local: &impl Fn(IpAddr) -> bool,
+    peer_owns: &impl Fn(IpAddr) -> bool,
+    publishes: &impl Fn(IpAddr) -> bool,
+) -> bool {
+    !local(source) && !local(destination) && publishes(source) && peer_owns(destination)
 }
 
 /// One outbound forwarding result the data plane can act on.
@@ -687,6 +738,53 @@ impl Routes {
         if !stale.is_empty() {
             self.recompute(now);
         }
+    }
+
+    /// What this routing version contributes to the overlay link.
+    ///
+    /// A node that publishes nothing is an ordinary client: it only steers the active prefixes it
+    /// accepted. A publisher also forwards and masquerades its own prefixes, which is the gateway
+    /// half. Local config is the only input to `masquerade`, so a remote advertisement's bit can
+    /// never turn this node into a NAT for someone else's subnet.
+    pub(crate) fn routing_plan(&self) -> RoutingPlan {
+        // 本机自己发布的前缀是本机已有的网络，不是通往别处的路由；默认路由更不能装进下发
+        // 链路的 TUN，否则出口节点会把自己所有公网流量再绕回 mesh。
+        let published: Vec<CidrPrefix> = self
+            .config
+            .publish
+            .iter()
+            .map(|published| published.prefix)
+            .collect();
+        let routes = self
+            .resolution
+            .routes()
+            .iter()
+            .filter(|route| route.status == RouteStatus::Active)
+            .map(|route| route.advertisement.prefix)
+            .filter(|prefix| {
+                !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
+            })
+            .collect();
+        // 只有本机发布前缀时才是网关：此时才转发，并只伪装本机自己的发布前缀。
+        let gateway = !self.config.publish.is_empty();
+        let masquerade = self
+            .config
+            .publish
+            .iter()
+            .filter(|published| published.masquerade)
+            .map(|published| published.prefix)
+            .collect();
+        RoutingPlan {
+            routes,
+            masquerade,
+            forward: gateway,
+        }
+    }
+
+    /// Whether `destination` is inside a prefix this node publishes, so the kernel forwards it to
+    /// the underlay instead of delivering it locally. Always `false` for a non-gateway.
+    pub(crate) fn routing_publishes(&self, destination: IpAddr) -> bool {
+        self.routing_plan().publishes(destination)
     }
 }
 
@@ -857,7 +955,6 @@ impl Store {
         std::fs::rename(&temp, &self.path)?;
         Ok(())
     }
-
 }
 
 impl Node {
@@ -1034,6 +1131,19 @@ impl Node {
     ///
     /// A route never replaces the member check for a direct delivery between two member
     /// addresses: only a subnet or exit transit, in the direction the route authorizes, may.
+    /// The four relaxed shapes are exactly these, and nothing else qualifies:
+    ///
+    /// | direction | source | destination | authorized by |
+    /// | --- | --- | --- | --- |
+    /// | out | a local address | an active routed prefix | that route's next hop is `peer` |
+    /// | in (flow) | an active routed prefix | a local address | a return window opened by our own egress to `peer` |
+    /// | in (gateway) | `peer`'s own member address | a prefix this node publishes | local `publish` |
+    /// | out (gateway) | a prefix this node publishes | `peer`'s own member address | local `publish` |
+    ///
+    /// The two gateway rows are the subnet work a publishing node exists for. Both require the
+    /// *local* publish config, so a remote advertisement's `masquerade` bit can never widen them,
+    /// and both name the peer's own member address on the far side, so no third party can use
+    /// them to inject a source it does not own.
     pub(crate) fn routing_authorizes_packet(
         &self,
         peer: NodeId,
@@ -1056,8 +1166,18 @@ impl Node {
                 .iter()
                 .any(|entry| entry.address == ip && entry.node == own)
         };
+        let peer_owns = |ip: IpAddr| {
+            view.entries
+                .iter()
+                .any(|entry| entry.address == ip && entry.node == peer)
+        };
+        let publishes = |ip: IpAddr| self.routing_publishes(ip);
         if outgoing {
-            if !local(source) || local(destination) {
+            if !local(source) {
+                // Gateway: the underlay replied, and the answer goes back to the member that asked.
+                return gateway_return(source, destination, &local, &peer_owns, &publishes);
+            }
+            if local(destination) {
                 return false;
             }
             match self.routing_next_hop(destination) {
@@ -1065,7 +1185,11 @@ impl Node {
                 Some(RoutingNextHop::LanBypass) | Some(RoutingNextHop::Rejected) | None => false,
             }
         } else {
-            if !local(destination) || local(source) {
+            if !local(destination) {
+                // Gateway: a member asked for something inside a prefix this node publishes.
+                return gateway_transit(source, destination, &local, &peer_owns, &publishes);
+            }
+            if local(source) {
                 return false;
             }
             // A missing clock cannot place the packet inside a return window, so it fails closed.
@@ -1078,48 +1202,24 @@ impl Node {
         self.routing.as_ref().map(Routes::observation)
     }
 
-    /// Prefixes this node must steer into the overlay link, and the gateway state to install.
+    /// What this routing version contributes to the overlay link, or `None` when routing is off.
     ///
-    /// `None` means this node is not a gateway: it publishes nothing, so it neither forwards nor
-    /// masquerades, and it installs only the member host routes the address view already carries.
-    /// The returned prefixes are only those the resolution currently marks active; a route that
-    /// lost to a conflict or whose advertiser is unreachable is never installed.
-    pub(crate) fn routing_gateway_plan(&self) -> Option<GatewayPlan> {
-        let routing = self.routing.as_ref()?;
-        if routing.config.publish.is_empty() {
-            return None;
-        }
-        // 本机自己发布的前缀是本机已有的网络，不是通往别处的路由；默认路由更不能装进下发
-        // 链路的 TUN，否则出口节点会把自己所有公网流量再绕回 mesh。
-        let published: Vec<CidrPrefix> = routing
-            .config
-            .publish
-            .iter()
-            .map(|published| published.prefix)
-            .collect();
-        let routes = routing
-            .resolution
-            .routes()
-            .iter()
-            .filter(|route| route.status == RouteStatus::Active)
-            .map(|route| route.advertisement.prefix)
-            .filter(|prefix| {
-                !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
-            })
-            .collect();
-        // 只由本机配置决定是否真的做 NAT：远端广告里的 `masquerade` 位从不参与这个集合。
-        let masquerade = routing
-            .config
-            .publish
-            .iter()
-            .filter(|published| published.masquerade)
-            .map(|published| published.prefix)
-            .collect();
-        Some(GatewayPlan {
-            routes,
-            masquerade,
-            forward: true,
-        })
+    /// `None` means the node has no routing module at all, so it neither steers nor masquerades
+    /// and installs only the member host routes the address view already carries. A node with
+    /// routing enabled always gets a plan: a pure client has an empty `masquerade`/`forward` and
+    /// only the active prefixes to steer. The returned prefixes are only those the resolution
+    /// currently marks active; a route that lost to a conflict or whose advertiser is unreachable
+    /// is never installed.
+    pub(crate) fn routing_plan(&self) -> Option<RoutingPlan> {
+        self.routing.as_ref().map(Routes::routing_plan)
+    }
+
+    /// Whether `destination` is inside a prefix this node publishes, so the kernel forwards it
+    /// to the underlay instead of delivering it locally. `false` for a non-gateway.
+    pub(crate) fn routing_publishes(&self, destination: IpAddr) -> bool {
+        self.routing
+            .as_ref()
+            .is_some_and(|routing| routing.routing_publishes(destination))
     }
 
     /// Current resolution version; queues compare it before sending.

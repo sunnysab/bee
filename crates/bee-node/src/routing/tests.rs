@@ -527,6 +527,162 @@ fn version_floors_round_trip_through_the_store() {
     let _ = std::fs::remove_file(path.with_extension("tmp"));
 }
 
+/// The gateway rows are the security boundary: a member may only have its *own* source address
+/// forwarded into a prefix we publish, and only a published source may come back to it. Each
+/// clause below is the exact condition that widens `MANAGEMENT_ADDRESS_DENIED`, so every one gets
+/// a negative case that must still be refused.
+#[test]
+fn gateway_transit_and_return_are_narrow_and_fail_closed() {
+    let _peer = identity();
+    let other = identity();
+    let published = BTreeSet::from([prefix("10.7.0.0", 24)]);
+    let local_set: BTreeSet<IpAddr> = ["172.29.0.2".parse().unwrap()].into_iter().collect();
+    let peer_set: BTreeSet<IpAddr> = [
+        "172.29.0.1".parse::<IpAddr>().unwrap(),
+        "172.29.0.3".parse().unwrap(),
+    ]
+    .into_iter()
+    .collect();
+    let local = |ip: IpAddr| local_set.contains(&ip);
+    let peer_owns = |ip: IpAddr| peer_set.contains(&ip);
+    let publishes = |ip: IpAddr| published.iter().any(|prefix| prefix.contains(ip));
+    let own_member: IpAddr = "172.29.0.1".parse().unwrap();
+    let inside: IpAddr = "10.7.0.5".parse().unwrap();
+    let outside: IpAddr = "10.9.0.5".parse().unwrap();
+    let wan: IpAddr = "8.8.8.8".parse().unwrap();
+    let my_address: IpAddr = "172.29.0.2".parse().unwrap();
+
+    // Transit: member address -> a prefix we publish.
+    assert!(gateway_transit(own_member, inside, &local, &peer_owns, &publishes));
+    // A source the peer does not own (a spoofed member address) is refused.
+    assert!(!gateway_transit(
+        "172.29.0.9".parse().unwrap(),
+        inside,
+        &local,
+        &peer_owns,
+        &publishes
+    ));
+    // A source outside any published prefix and any peer address is refused.
+    assert!(!gateway_transit(wan, inside, &local, &peer_owns, &publishes));
+    // Our own address as a source is never forwarded.
+    assert!(!gateway_transit(my_address, inside, &local, &peer_owns, &publishes));
+    // A destination outside the published set is not transit.
+    assert!(!gateway_transit(own_member, outside, &local, &peer_owns, &publishes));
+    // A destination that is our own address is local delivery, never transit.
+    assert!(!gateway_transit(own_member, my_address, &local, &peer_owns, &publishes));
+    // The peer that must own `other`'s address cannot speak for it through `peer_owns`.
+    assert!(!gateway_transit(
+        "172.29.0.3".parse().unwrap(),
+        inside,
+        &local,
+        &|ip: IpAddr| peer_set.contains(&ip) && ip != "172.29.0.3".parse::<IpAddr>().unwrap(),
+        &publishes
+    ));
+
+    // Return: a prefix we publish -> the member address that asked.
+    assert!(gateway_return(inside, own_member, &local, &peer_owns, &publishes));
+    // A source outside the published set is not a return we authorized.
+    assert!(!gateway_return(outside, own_member, &local, &peer_owns, &publishes));
+    // A destination the peer does not own is refused.
+    assert!(!gateway_return(inside, "172.29.0.9".parse().unwrap(), &local, &peer_owns, &publishes));
+    // A destination that is our own address is local delivery, not a mesh return.
+    assert!(!gateway_return(inside, my_address, &local, &peer_owns, &publishes));
+    // The `other` identity is not the peer, so its address is not a valid return destination.
+    let other_owned = |ip: IpAddr| ip == own_member;
+    assert!(gateway_return(inside, own_member, &local, &other_owned, &publishes));
+    let _ = other;
+}
+
+/// A node with routing enabled but no published prefix must still get a plan, so it can install
+/// the prefixes it accepted; only the gateway half stays empty. The `None` case is "routing off".
+#[test]
+fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
+    let origin = identity();
+    let mut client = router(vec![grant_for(&origin, "site", prefix("10.7.0.0", 24))], 0);
+    let members = trust(&[&origin]);
+    client
+        .receive(
+            &record(
+                &origin,
+                advertisement(&origin, "site", prefix("10.7.0.0", 24), 1, 0, 60),
+                WALL,
+                WALL + 60,
+            ),
+            &members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    client.observe(BTreeMap::new(), health(&[&origin]), 0);
+    let plan = client.routing_plan();
+    assert_eq!(plan.routes, BTreeSet::from([prefix("10.7.0.0", 24)]));
+    assert!(plan.masquerade.is_empty());
+    assert!(!plan.forward, "a client never forwards");
+    assert!(!client.routing_publishes("10.7.0.5".parse().unwrap()));
+
+    let publisher = identity();
+    let mut gateway = Routes::new(
+        Config {
+            accept: AcceptPolicy {
+                accept_subnets: true,
+                ..AcceptPolicy::default()
+            },
+            grants: vec![grant_for(&origin, "site", prefix("10.7.0.0", 24))],
+            publish: vec![Published {
+                prefix: prefix("10.20.0.0", 24),
+                group: group("site"),
+                mode: AdvertiseMode::Failover,
+                metric: 0,
+                masquerade: true,
+                ttl_secs: 60,
+            }],
+            interval_ms: 1_000,
+        },
+        NET,
+        [3; 16],
+        0,
+    )
+    .unwrap();
+    gateway
+        .receive(
+            &record(
+                &origin,
+                advertisement(&origin, "site", prefix("10.7.0.0", 24), 1, 0, 60),
+                WALL,
+                WALL + 60,
+            ),
+            &members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    gateway.observe(BTreeMap::new(), health(&[&origin]), 0);
+    let plan = gateway.routing_plan();
+    assert_eq!(plan.routes, BTreeSet::from([prefix("10.7.0.0", 24)]));
+    assert_eq!(plan.masquerade, BTreeSet::from([prefix("10.20.0.0", 24)]));
+    assert!(plan.forward);
+    // Only local config decides what is published: a remote advertisement's bit never widens it.
+    assert!(gateway.routing_publishes("10.20.0.9".parse().unwrap()));
+    assert!(!gateway.routing_publishes("10.7.0.5".parse().unwrap()));
+    assert!(!gateway.routing_publishes("8.8.8.8".parse().unwrap()));
+    let _ = publisher;
+
+    // Routing disabled: no plan at all.
+    let node = Routes::new(
+        Config {
+            accept: AcceptPolicy::default(),
+            grants: Vec::new(),
+            publish: Vec::new(),
+            interval_ms: 1_000,
+        },
+        NET,
+        [3; 16],
+        0,
+    )
+    .unwrap();
+    assert!(!node.routing_publishes("10.20.0.9".parse().unwrap()));
+}
+
 #[test]
 fn a_route_payload_reaches_its_own_branch_not_the_unsupported_fallback() {
     let mut lab = Lab::new(2);

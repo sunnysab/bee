@@ -398,11 +398,12 @@ impl Bridge {
             .filter(|(_, owner)| **owner != node.id())
             .map(|(ip, _)| host_prefix(*ip))
             .collect();
-        // 只有本机发布前缀时才是网关：此时把判定有效的转接前缀也装上，并让内核对
-        // 本机发布的前缀做 NAT。客户端访问别人的子网不需要这些。
+        // 有路由模块的节点都要把「判定有效的转接前缀」装进下发链路：客户端借别人的子网要装，
+        // 网关转发自己发布的前缀也要装远端前缀。只有发布前缀的节点才会转发并对自己的前缀做
+        // NAT，所以客户端那次 install 不带 masquerade/forward。
         let mut masquerade = BTreeSet::new();
         let mut forward = false;
-        if let Some(plan) = node.routing_gateway_plan() {
+        if let Some(plan) = node.routing_plan() {
             routes.extend(plan.routes);
             masquerade = plan.masquerade;
             forward = plan.forward;
@@ -496,7 +497,11 @@ impl Bridge {
                     continue;
                 }
             };
-            if !local.contains(&flow.source) {
+            // 网关还要把内网回包送回 mesh：此时源是它自己发布前缀内的地址，不是本机地址。
+            // 只有本机 publish 能给出这个判断，远端广告的 masquerade 位永远不会。
+            if !local.contains(&flow.source)
+                && !node.routing_publishes(flow.source)
+            {
                 self.stats.dropped += 1;
                 continue;
             }
@@ -561,6 +566,8 @@ impl Bridge {
                     continue;
                 }
             };
+            // 网关收下「目的在自己发布前缀内」的包，交给内核转发到真实内网；
+            // 客户端只收自己的地址。
             if node.check_member_lease(received.peer, now, true).is_err()
                 || !source_allowed(
                     node,
@@ -570,7 +577,8 @@ impl Bridge {
                     flow.destination,
                     now,
                 )
-                || !local.contains(&flow.destination)
+                || (!local.contains(&flow.destination)
+                    && !node.routing_publishes(flow.destination))
             {
                 self.stats.dropped += 1;
                 continue;
