@@ -111,12 +111,17 @@ export function useAudit() {
   })
 }
 
-export function useManagementHead() {
+/**
+ * 治理 head。`refetchInterval` 只在顶栏容量指示这类需要持续观察 seq 的地方传入：
+ * seq 只在提交 op 时变化，页面按刷新按钮即可，不必各自轮询。
+ */
+export function useManagementHead(refetchInterval: number | false = false) {
   const attached = useAttached()
   return useQuery<HeadState>({
     queryKey: ['rpc', 'management.head'],
     queryFn: api.managementHead,
     enabled: attached,
+    refetchInterval: attached ? refetchInterval : false,
     retry: false,
   })
 }

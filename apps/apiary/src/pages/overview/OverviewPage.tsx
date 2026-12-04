@@ -11,6 +11,7 @@ import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Dot, Metric, MetricCell, MetricRow, NotConnected, Section, Empty } from '../../shell/primitives'
 import { TextButton } from '../../shell/controls'
 import { useAttention } from '../../shell/attention'
+import { CapacityBrief, useManagementStop } from '../../shell/capacity'
 import { TopologyCanvas } from '../topology/TopologyCanvas'
 import { Sparkline } from './Sparkline'
 
@@ -25,6 +26,11 @@ export function OverviewPage() {
   const topology = useTopology()
   const telemetry = useTelemetry()
   const attention = useAttention()
+  /* 治理面停止时，全局横幅已经把「写操作不可用」说清楚了；这里不再重复同一条。 */
+  const managementStopped = useManagementStop() !== null
+  const attentionItems = managementStopped
+    ? attention.items.filter((item) => item.id !== 'management-unready')
+    : attention.items
   const now = useNow(1000)
   const compactCanvas = useMediaQuery('(max-width: 767px)')
 
@@ -86,24 +92,28 @@ export function OverviewPage() {
           <Section
             title="需要关注"
             actions={
-              attention.items.length > 0 ? (
+              attentionItems.length > 0 ? (
                 <TextButton onClick={() => window.location.reload()}>刷新</TextButton>
               ) : null
             }
           >
-            {attention.items.length === 0 ? (
+            {attentionItems.length === 0 ? (
               <Empty>
-                {attention.loading ? '读取中…' : '没有需要处理的事项。'}
+                {attention.loading
+                  ? '读取中…'
+                  : managementStopped
+                    ? '治理面已停止，见上方横幅。'
+                    : '没有需要处理的事项。'}
               </Empty>
             ) : (
               /* 单行高度由内容决定；只有 1–2 项时整块收窄到 2/3，右侧留白。 */
               <ul
                 className={cn(
                   'flex flex-col',
-                  attention.items.length <= 2 && 'max-w-[66%]',
+                  attentionItems.length <= 2 && 'max-w-[66%]',
                 )}
               >
-                {attention.items.map((item) => (
+                {attentionItems.map((item) => (
                   <li key={item.id} className="flex min-h-10 items-center gap-2.5">
                     <Dot tone={item.tone} />
                     {/* 图标紧贴文案，不推到行尾。 */}
@@ -176,6 +186,8 @@ export function OverviewPage() {
               </MetricCell>
             </MetricRow>
           </section>
+
+          <CapacityBrief />
 
           <Section
             title="全网拓扑"
