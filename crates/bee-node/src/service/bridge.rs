@@ -27,6 +27,26 @@ pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
     flow::tcp_flow(packet)
 }
 
+/// One monotonic version for a `Desired` built from two independent sources.
+///
+/// The address view and the route resolution each carry their own counter, and either can move
+/// while the other stays put, so neither alone identifies the desired content. The pair is folded
+/// into one ordered key — the address version high, the routing version low — so the content can
+/// only change when this number changes. `Routes::check_version` then refuses a same-number
+/// rewrite in exactly one place instead of asking two sources to stay in step.
+///
+/// This keeps a single monotonic truth rather than two separate version fields: the address
+/// advance that carries no routing change is *not* a conflict, it is a new version whose route
+/// content happens to be identical, and `Routes::apply` returns early on equal content.
+///
+/// The low half is masked so the two never interleave: an address advance outranks any routing
+/// value. Both are per-process counters that cannot reach 2^32, so a wrap is unreachable; if one
+/// ever did wrap, the colliding version would be refused as `OWNED_ROUTES_VERSION_CONFLICT`
+/// rather than silently applied.
+fn desired_version(address: u64, routing: u64) -> u64 {
+    (address << 32) | (routing & 0xffff_ffff)
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Stats {
     pub reads: u64,
@@ -409,7 +429,10 @@ impl Bridge {
             forward = plan.forward;
         }
         let desired = crate::management::routes::Desired {
-            version: view.version,
+            // 地址视图与路由解析是两个独立的版本来源，同一个 `Desired` 版本号下内容可以变化。
+            // 这里把它折成一个单调的组合键：两次输入任一变，版本就变，冲突检测因此只有一处
+            // 真相（`Routes::check_version`），而不是要求两个来源各自对齐。
+            version: desired_version(view.version, node.routing_version()),
             addresses: local.iter().copied().collect(),
             routes,
             masquerade,
@@ -426,7 +449,7 @@ impl Bridge {
                 .as_mut()
                 .ok_or(Error::Invalid("MANAGEMENT_OWNED_ROUTES_REQUIRED"))?;
             routes.apply(&desired)?;
-            if routes.version() != Some(view.version) {
+            if routes.version() != Some(desired.version) {
                 return Err(Error::Invalid("MANAGEMENT_ROUTES_NOT_MATERIALIZED"));
             }
         }
@@ -640,6 +663,22 @@ mod tests {
         payload[2..4].copy_from_slice(&destination.to_be_bytes());
         payload[4..6].copy_from_slice(&8u16.to_be_bytes());
         payload
+    }
+
+    /// The address view and the route resolution advance independently. Folding them into one
+    /// ordered key means a route-only change and an address-only change both produce a new
+    /// version, and `Routes` never sees two different contents under one number.
+    #[test]
+    fn desired_version_combines_both_inputs_monotonically() {
+        // A route change alone moves the version even when the address view is unchanged.
+        assert_ne!(desired_version(7, 1), desired_version(7, 2));
+        // An address change alone moves it even when routing stays put: the regression was an
+        // address bump that reused `view.version` and looked like a same-version rewrite.
+        assert_ne!(desired_version(7, 1), desired_version(8, 1));
+        // Both unchanged stays equal, so `Desired` equality still short-circuits.
+        assert_eq!(desired_version(7, 1), desired_version(7, 1));
+        // The key is ordered: an address advance always outranks any routing-only advance.
+        assert!(desired_version(8, 0) > desired_version(7, u64::MAX));
     }
 
     #[test]
