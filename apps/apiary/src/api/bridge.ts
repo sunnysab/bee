@@ -39,7 +39,11 @@ export interface BridgeEvent {
 }
 
 export interface ApiaryBridge {
-  invoke<T = unknown>(method: string, params?: object): Promise<T>
+  invoke<T = unknown>(
+    method: string,
+    params?: object,
+    idempotencyKey?: string,
+  ): Promise<T>
   info?: () => Promise<BridgeInfo>
   subscribe?: (listener: (event: BridgeEvent) => void) => () => void
 }
@@ -91,8 +95,16 @@ function toBridgeEvent(payload: unknown): BridgeEvent {
  */
 function createTauriBridge(): ApiaryBridge {
   return {
-    invoke<T = unknown>(method: string, params: object = {}): Promise<T> {
-      return tauriInvoke<T>('apiary_rpc', { method, params })
+    invoke<T = unknown>(
+      method: string,
+      params: object = {},
+      idempotencyKey?: string,
+    ): Promise<T> {
+      return tauriInvoke<T>('apiary_rpc', {
+        method,
+        params,
+        idempotencyKey: idempotencyKey ?? null,
+      })
     },
     info(): Promise<BridgeInfo> {
       return tauriInvoke<BridgeInfo>('apiary_info')
@@ -154,10 +166,14 @@ function normalizeError(error: unknown): Error {
 }
 
 /** 调用管理 RPC；桥缺失时同步抛出 NotConnectedError。 */
-export async function invoke<T>(method: string, params: object = {}): Promise<T> {
+export async function invoke<T>(
+  method: string,
+  params: object = {},
+  idempotencyKey?: string,
+): Promise<T> {
   const bridge = requireBridge()
   try {
-    return await bridge.invoke<T>(method, params)
+    return await bridge.invoke<T>(method, params, idempotencyKey)
   } catch (error) {
     throw normalizeError(error)
   }

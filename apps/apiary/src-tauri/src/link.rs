@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use bee_apiary_core::{
     Error as CoreError, ErrorCode,
-    rpc::{self, Id, MAX_OUTPUT, Method, Request, Response},
+    rpc::{self, Id, IdempotencyKey, MAX_OUTPUT, Method, Request, Response},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -79,9 +79,26 @@ impl BridgeLink {
 
     /// 发一次请求并取回 `result`；错误码按桥回的线上值透传。
     async fn exchange(&self, method: &str, params: Value) -> Result<Value, ApiaryError> {
+        self.exchange_keyed(method, params, None).await
+    }
+
+    /// 带可选幂等键的往返。
+    ///
+    /// 键由 `bee-apiary-core` 的 [`IdempotencyKey`] 校验（16–128 个可打印 ASCII 字节，
+    /// 与 bee 的 `valid_request_key` 同一规则），因此本地拒绝的请求不会被转发。
+    /// 键只在服务端对 `audit::Method` 里的写方法强制要求；读方法带上它也没有副作用。
+    async fn exchange_keyed(
+        &self,
+        method: &str,
+        params: Value,
+        key: Option<IdempotencyKey>,
+    ) -> Result<Value, ApiaryError> {
         let id = next_id();
         let method = Method::new(method).map_err(core_error)?;
-        let request = Request::new(id.clone(), method, params).map_err(core_error)?;
+        let mut request = Request::new(id.clone(), method, params).map_err(core_error)?;
+        if let Some(key) = key {
+            request = request.with_idempotency_key(key);
+        }
         let encoded = request.encode().map_err(core_error)?;
         let reply = rpc::within_deadline(request.method(), self.round_trip(&encoded))
             .await
@@ -230,8 +247,13 @@ impl NodeLink for BridgeLink {
         })
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value, ApiaryError> {
-        self.exchange(method, params).await
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        key: Option<IdempotencyKey>,
+    ) -> Result<Value, ApiaryError> {
+        self.exchange_keyed(method, params, key).await
     }
 }
 
@@ -311,7 +333,7 @@ mod tests {
             })
             .await;
             let result = BridgeLink::new(&path)
-                .call("node.status", json!({ "detail": true }))
+                .call("node.status", json!({ "detail": true }), None)
                 .await
                 .expect("桥应答正常时调用必须成功");
             assert_eq!(result["version"], json!(1), "信封版本必须是 1");
@@ -319,6 +341,87 @@ mod tests {
             assert_eq!(result["params"], json!({ "detail": true }));
             let _ = std::fs::remove_file(&path);
         });
+    }
+
+    /// 假桥把收到的原始请求帧原样回传，供测试用 `decode_request` 检查线上形状。
+    async fn echo_request() -> PathBuf {
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("假桥必须能绑定临时 socket");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let request: Value =
+                    serde_json::from_str(line.trim_end()).expect("请求必须是 JSON");
+                let mut response =
+                    serde_json::to_vec(&json!({"v": 1, "id": request["id"], "result": request}))
+                        .expect("响应必须可序列化");
+                response.push(b'\n');
+                write.write_all(&response).await.expect("响应必须能写出");
+            }
+        });
+        path
+    }
+
+    #[test]
+    fn keyed_calls_carry_the_idempotency_key_on_the_wire() {
+        runtime().block_on(async {
+            let path = echo_request().await;
+            let key = IdempotencyKey::new("apiary-test-key-0001").expect("合法键");
+            let echoed = BridgeLink::new(&path)
+                .call("management.submit_op", json!({ "op": {} }), Some(key))
+                .await
+                .expect("假桥必须应答");
+            let wire = echoed.to_string();
+            let decoded =
+                rpc::decode_request(wire.as_bytes()).expect("回显的请求必须能被 bee 侧解出");
+            assert_eq!(
+                decoded
+                    .idempotency_key()
+                    .map(ToString::to_string)
+                    .as_deref(),
+                Some("apiary-test-key-0001"),
+                "带键的请求必须在线上携带该键"
+            );
+            assert_eq!(decoded.method(), "management.submit_op");
+
+            let plain = BridgeLink::new(&path)
+                .call("node.status", json!({}), None)
+                .await
+                .expect("假桥必须应答");
+            let decoded =
+                rpc::decode_request(plain.to_string().as_bytes()).expect("回显的请求必须能被解出");
+            assert!(
+                decoded.idempotency_key().is_none(),
+                "不带键的请求不得凭空出现键"
+            );
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    /// 非法键在本地被拒绝：桥与 bee 都不会看到这个请求。
+    #[test]
+    fn invalid_idempotency_keys_are_rejected_before_any_round_trip() {
+        // 太短、以非可打印字节（换行 / 制表）出现、以及 129 字节。
+        for bad in ["", "short", "newline\nis-not-allowed", &"x".repeat(129)] {
+            let error = IdempotencyKey::new(bad)
+                .map(|_| ())
+                .expect_err("非法键必须在本地被拒绝");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        }
+        // 边界是闭区间：16 与 128 个可打印字节都合法，空格（0x20）也算可打印。
+        for good in [
+            "a".repeat(16),
+            "b".repeat(128),
+            "has space please".to_owned(),
+        ] {
+            IdempotencyKey::new(good).expect("边界与可打印空格都必须合法");
+        }
     }
 
     #[test]
@@ -337,7 +440,7 @@ mod tests {
             })
             .await;
             let error = BridgeLink::new(&path)
-                .call("config.get", json!({}))
+                .call("config.get", json!({}), None)
                 .await
                 .expect_err("错误回帧必须变成调用错误");
             assert_eq!(error.code, ErrorCode::PermissionDenied);
@@ -363,7 +466,7 @@ mod tests {
             })
             .await;
             let error = BridgeLink::new(&path)
-                .call("node.status", json!({}))
+                .call("node.status", json!({}), None)
                 .await
                 .expect_err("错误回帧必须变成调用错误");
             assert_eq!(error.code, ErrorCode::ManagementUnavailable);
@@ -378,7 +481,7 @@ mod tests {
             let path = socket_path();
             let link = BridgeLink::new(&path);
             let error = link
-                .call("node.status", json!({}))
+                .call("node.status", json!({}), None)
                 .await
                 .expect_err("没有 socket 时调用必须失败");
             assert_eq!(error.code, ErrorCode::ManagementUnavailable);
@@ -400,7 +503,7 @@ mod tests {
             // 路径不存在：如果本地没有先拒绝，错误会是连接失败而不是参数错误。
             let link = BridgeLink::new(socket_path());
             let error = link
-                .call("node.status", json!([1, 2, 3]))
+                .call("node.status", json!([1, 2, 3]), None)
                 .await
                 .expect_err("参数不是对象时必须失败");
             assert_eq!(error.code, ErrorCode::InvalidArgument);

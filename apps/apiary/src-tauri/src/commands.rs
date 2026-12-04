@@ -11,7 +11,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use bee_apiary_core::error::ErrorCode;
+use bee_apiary_core::{error::ErrorCode, rpc::IdempotencyKey};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::State;
@@ -89,7 +89,15 @@ pub trait NodeLink: Send + Sync + 'static {
     async fn info(&self) -> Result<Info, ApiaryError>;
 
     /// 执行一次管理 RPC，返回未经包装的 `result`。
-    async fn call(&self, method: &str, params: Value) -> Result<Value, ApiaryError>;
+    ///
+    /// `key` 是可选幂等键；服务端对治理写方法（`management.submit_op`、`members.add`、
+    /// `members.remove`）强制要求它。
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        key: Option<IdempotencyKey>,
+    ) -> Result<Value, ApiaryError>;
 }
 
 /// 没有接入节点时的实现：任何调用都是 `MANAGEMENT_UNAVAILABLE`。
@@ -127,7 +135,12 @@ impl NodeLink for UnlinkedNode {
         Err(ApiaryError::management_unavailable(self.reason.clone()))
     }
 
-    async fn call(&self, _method: &str, _params: Value) -> Result<Value, ApiaryError> {
+    async fn call(
+        &self,
+        _method: &str,
+        _params: Value,
+        _key: Option<IdempotencyKey>,
+    ) -> Result<Value, ApiaryError> {
         Err(ApiaryError::management_unavailable(self.reason.clone()))
     }
 }
@@ -201,8 +214,17 @@ pub async fn apiary_rpc(
     state: State<'_, AppState>,
     method: String,
     params: Value,
+    idempotency_key: Option<String>,
 ) -> Result<Value, ApiaryError> {
-    state.link().call(&method, params).await
+    // 与 bee 的 `valid_request_key` 同一规则：16–128 个可打印 ASCII 字节。本地拒绝，
+    // 不把必然失败的请求转发给桥。
+    let key = idempotency_key
+        .map(|key| {
+            IdempotencyKey::new(key)
+                .map_err(|error| ApiaryError::new(error.code(), error.message().to_owned()))
+        })
+        .transpose()?;
+    state.link().call(&method, params, key).await
 }
 
 /// 读取桥的身份；链路不可用时先尝试重连一次。
