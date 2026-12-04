@@ -431,16 +431,11 @@ impl Resource {
                 &accepted.routes,
                 &accepted.endpoints,
             )?;
-            // A gateway install also proves the NAT table is still this helper's: if it was
-            // replaced after `validate`, the accepted view no longer describes the kernel.
             // 伪装只能属于一个打开了转发的版本；两者是同一个网关状态的两面。
-            if !accepted.masquerade.is_empty() {
-                if !accepted.forward {
-                    return Err(Error::Invalid("HOST_FORWARD_LIMIT"));
-                }
-                if self.nat_ownership(deadline)? != Ownership::Ours {
-                    return Err(Error::Invalid("HOST_NAT_FOREIGN"));
-                }
+            // NAT 表的归属由 `sync_gateway` 自己核验，那里才是唯一会写这张表的地方；
+            // 这里不能要求它「已经存在」，因为地址与路由的安装先于该调用。
+            if !accepted.masquerade.is_empty() && !accepted.forward {
+                return Err(Error::Invalid("HOST_FORWARD_LIMIT"));
             }
         }
         let result = self

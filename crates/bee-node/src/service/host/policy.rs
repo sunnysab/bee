@@ -347,8 +347,11 @@ impl Config {
         if routes.len() > MAX_ENTRIES {
             return Err(Error::Invalid(HOST_ROUTE_LIMIT));
         }
-        // 只伪装经这条链路承载的前缀；NAT 先于路由存在没有意义。
-        if masquerade.len() > MAX_ENTRIES || !masquerade.is_subset(routes) {
+        // 只做上限校验。伪装的前缀是本机 *自己发布* 的前缀，按设计不进 `routes`
+        // （那是「通往别处」的集合），所以这里不能要求子集关系。真正的
+        // 「有 NAT 必须有转发」由 `Desired::validate` 在每次下发时判一次，那是唯一
+        // 同时看得见这两个集合的地方。
+        if masquerade.len() > MAX_ENTRIES {
             return Err(Error::Invalid(HOST_NAT_LIMIT));
         }
         // 没有转发就没有需要伪装的流量，二者是同一个网关状态的两面。
@@ -1194,6 +1197,49 @@ mod tests {
                     &set(&["192.0.2.7", "fd00::9"])
                 )
                 .is_ok()
+        );
+    }
+
+    /// A published prefix is deliberately *not* in `routes` (that set is "routes to somewhere
+    /// else"), so masquerade can never be a subset of it. The policy only bounds the set; the
+    /// NAT-without-forward pairing is enforced once in `Desired::validate`.
+    #[test]
+    fn a_published_prefix_may_be_masqueraded_without_being_a_route() {
+        let config = Config::parse(&standard()).unwrap();
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        // Masquerade present while routes is empty: allowed, because the prefix is the node's own.
+        assert!(
+            config
+                .check_gateway(&no_routes, &routes_of(&["10.64.0.0"]), true, &empty)
+                .is_ok()
+        );
+        // NAT without forwarding is still refused here.
+        assert_eq!(
+            rejection(config.check_gateway(
+                &no_routes,
+                &routes_of(&["10.64.0.0"]),
+                false,
+                &empty
+            )),
+            HOST_FORWARD_LIMIT
+        );
+        // The bound still applies.
+        let too_many: BTreeSet<CidrPrefix> = (0..=MAX_ENTRIES)
+            .map(|index| {
+                let address = std::net::Ipv4Addr::new(
+                    10,
+                    64,
+                    u8::try_from(index / 256).unwrap(),
+                    u8::try_from(index % 256).unwrap(),
+                );
+                CidrPrefix::new(IpAddr::V4(address), 32).unwrap()
+            })
+            .collect();
+        assert_eq!(too_many.len(), MAX_ENTRIES + 1);
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &too_many, true, &empty)),
+            HOST_NAT_LIMIT
         );
     }
 
