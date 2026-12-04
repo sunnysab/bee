@@ -1,7 +1,7 @@
 import { Outlet } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { useConnection } from '../state/connection'
 import { cn } from '../lib/cn'
+import { useConnection } from '../state/connection'
 import { Sidebar } from './Sidebar'
 import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
 import { Button } from './controls'
@@ -57,7 +57,10 @@ export function AppShell() {
   }, [probe])
 
   return (
-    <div className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
+    <div
+      className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
+      style={{ paddingTop: 'var(--safe-top)', paddingLeft: 'var(--safe-left)', paddingRight: 'var(--safe-right)' }}
+    >
       <div className="hidden md:flex">
         <Sidebar />
       </div>
@@ -99,7 +102,7 @@ export function AppShell() {
           <div
             className={cn(
               'mx-auto flex w-full max-w-none flex-col gap-6 px-4 py-5 md:px-7',
-              'pb-[calc(16px+env(safe-area-inset-bottom))] md:pb-6',
+              'pb-[calc(24px_+_56px_+_var(--safe-bottom))] md:pb-6',
             )}
           >
             <Outlet />

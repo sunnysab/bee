@@ -2,6 +2,14 @@
 @import './tokens.css';
 
 @layer base {
+  /* 系统安全区：Android 状态栏 / 手势条与刘海。桌面浏览器读到 0px。 */
+  :root {
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+  }
+
   html {
     font-size: 16px;
     -webkit-text-size-adjust: 100%;
@@ -118,6 +126,29 @@
     line-height: 1.45;
   }
 
+  /* 移动端列表卡片：每条记录一块 panel 底，标签在上、值在下。 */
+  .card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .card-list > li {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border-radius: var(--radius-control);
+    background: var(--panel);
+    padding: 12px;
+  }
+
+  .card-list dl {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 16px;
+    row-gap: 8px;
+  }
+
   /* 表格行：桌面 40，触控 44。没有表头线与行间线，只靠行高与 hover 区分。 */
   .table-apiary th {
     height: 40px;
@@ -146,6 +177,40 @@
   .table-apiary th,
   .table-apiary td {
     padding: 0 8px;
+  }
+}
+
+/* 触控：移动端所有可交互控件至少 44 高。开关轨道保留原尺寸，内联勾选框放大到 20。 */
+@media (max-width: 767px) {
+  button:not([role='switch']),
+  input:not([type='checkbox']):not([type='radio']),
+  select {
+    min-height: 44px;
+  }
+
+  input[type='checkbox'],
+  input[type='radio'] {
+    inline-size: 20px;
+    block-size: 20px;
+  }
+
+  [role='dialog'] a,
+  [role='menu'] button,
+  nav a,
+  .card-list a,
+  main a {
+    min-height: 44px;
+  }
+
+  main a {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  /* 勾选框本身 20，整行点按区 44。 */
+  label:has(> input[type='checkbox']),
+  label:has(> input[type='radio']) {
+    min-height: 44px;
   }
 }
 
