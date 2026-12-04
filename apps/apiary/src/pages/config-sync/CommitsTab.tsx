@@ -106,12 +106,19 @@ export function CommitsTab() {
 
   return (
     <>
-      <MetricRow>
+      <MetricRow compact>
         <MetricCell>
-          <Metric label="保留提交" icon={<Layers size={16} strokeWidth={1.75} />} value={items.length} sub="本机保留，不保证完整" />
+          <Metric
+            compact
+            label="保留提交"
+            icon={<Layers size={16} strokeWidth={1.75} />}
+            value={items.length}
+            sub="本机保留，不保证完整"
+          />
         </MetricCell>
         <MetricCell>
           <Metric
+            compact
             label="配置代次"
             icon={<Server size={16} strokeWidth={1.75} />}
             value={config.data?.generation ?? '—'}
@@ -120,6 +127,7 @@ export function CommitsTab() {
         </MetricCell>
         <MetricCell>
           <Metric
+            compact
             label="业务物化"
             icon={<Boxes size={16} strokeWidth={1.75} />}
             value={node.data?.business_materialized ? '是' : '否'}

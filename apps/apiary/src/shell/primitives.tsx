@@ -148,12 +148,15 @@ export function Metric({
   sub,
   aside,
   icon,
+  compact = false,
 }: {
   label: ReactNode
   value: ReactNode
   sub?: ReactNode
   aside?: ReactNode
   icon?: ReactNode
+  /** 窄屏降一档字号；配合 [`MetricRow`] 的三列布局，避免值撑破 98px 列宽。 */
+  compact?: boolean
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -162,16 +165,55 @@ export function Metric({
         {label}
       </span>
       <div className="flex items-end gap-2">
-        <span className="t-metric truncate tabular-nums">{value}</span>
+        <span
+          className={cn(
+            'truncate tabular-nums',
+            compact ? 't-metric max-md:text-[28px]' : 't-metric',
+          )}
+        >
+          {value}
+        </span>
         {aside}
       </div>
-      {sub ? <span className="truncate text-[12.5px] text-[var(--muted-fg)]">{sub}</span> : null}
+      {sub ? (
+        <span
+          className={cn(
+            'text-[12.5px] text-[var(--muted-fg)]',
+            // 三列窄屏下截断会吞掉半句话，宁可换行也不丢信息；`t-metric` 的值仍截断。
+            compact ? 'text-balance max-md:whitespace-normal' : 'truncate',
+          )}
+        >
+          {sub}
+        </span>
+      ) : null}
     </div>
   )
 }
 
-export function MetricRow({ children }: { children: ReactNode }) {
-  return <div className="grid grid-cols-2 gap-8 md:flex md:flex-wrap">{children}</div>
+/**
+ * 指标格容器。
+ *
+ * 默认窄屏两列、`md` 起一行平分。`compact` 用于只有三格的页面：窄屏改三列，避免
+ * 第三格独落一行留下大片空白。值在窄屏降到 28px，否则 34px 的单字（如「是」）在
+ * 98px 列宽里会与 12.5px 的副行视觉失衡。
+ */
+export function MetricRow({
+  children,
+  compact = false,
+}: {
+  children: ReactNode
+  compact?: boolean
+}) {
+  return (
+    <div
+      className={cn(
+        'grid gap-8 md:flex md:flex-wrap',
+        compact ? 'grid-cols-3' : 'grid-cols-2',
+      )}
+    >
+      {children}
+    </div>
+  )
 }
 
 /** 宽屏四格平分并左对齐；窄屏回落到两列。 */
