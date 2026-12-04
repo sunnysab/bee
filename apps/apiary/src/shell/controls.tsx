@@ -19,7 +19,7 @@ const variantClass: Record<ButtonVariant, string> = {
   text: 'bg-transparent text-[var(--fg)] hover:text-[var(--honey-text)] px-0',
 }
 
-/** 控件高 34；触控屏由各页面通过 sm: 前缀放大到 44。 */
+/** 控件高 34；移动端点按区放大到 44（高度与左右 padding）。 */
 export function Button({ variant = 'secondary', size = 'md', icon, className, children, ...rest }: ButtonProps) {
   return (
     <button
@@ -28,7 +28,9 @@ export function Button({ variant = 'secondary', size = 'md', icon, className, ch
       className={cn(
         'inline-flex shrink-0 items-center justify-center gap-2 rounded-[var(--radius-control)] whitespace-nowrap transition-[background,filter,color] duration-150',
         'disabled:cursor-not-allowed disabled:opacity-45',
-        size === 'md' ? 'h-[34px] px-4 text-[15px]' : 'h-8 px-2.5',
+        size === 'md'
+          ? 'h-[34px] px-4 text-[15px] max-md:h-11 max-md:px-4'
+          : 'h-8 px-2.5 max-md:h-11 max-md:px-3',
         variantClass[variant],
         className,
       )}
@@ -65,6 +67,7 @@ export function Input({ className, ...rest }: InputHTMLAttributes<HTMLInputEleme
       {...rest}
       className={cn(
         'h-[34px] min-w-0 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-[15px] text-[var(--fg)] placeholder:text-[var(--subtle-fg)]',
+        'max-md:h-11',
         className,
       )}
     />
@@ -77,6 +80,7 @@ export function Select({ className, children, ...rest }: SelectHTMLAttributes<HT
       {...rest}
       className={cn(
         'h-[34px] min-w-0 appearance-none rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] pl-3 pr-7 text-[15px] text-[var(--fg)]',
+        'max-md:h-11',
         'bg-[linear-gradient(45deg,transparent_50%,var(--muted-fg)_50%),linear-gradient(135deg,var(--muted-fg)_50%,transparent_50%)] bg-[length:4px_4px,4px_4px] bg-[position:calc(100%-12px)_12px,calc(100%-7px)_12px] bg-no-repeat',
         className,
       )}
@@ -95,7 +99,7 @@ interface SwitchProps {
 /** 开关：轨道 24×14，圆点 10；不用彩色胶囊。 */
 export function Switch({ checked, onChange, label }: SwitchProps) {
   return (
-    <label className="inline-flex cursor-pointer items-center gap-2.5 text-[15px] text-[var(--muted-fg)]">
+    <label className="inline-flex cursor-pointer items-center gap-2.5 text-[15px] text-[var(--muted-fg)] max-md:min-h-11">
       <button
         type="button"
         role="switch"

@@ -177,8 +177,15 @@ export function FactRow({
 }) {
   return (
     <div className="flex min-h-10 items-center gap-4 py-1">
-      <span className="w-[160px] shrink-0 text-[12.5px] text-[var(--muted-fg)]">{label}</span>
-      <span className={cn('min-w-0 flex-1 text-[15px] text-[var(--fg)]', mono && 'font-mono')}>
+      <span className="w-[160px] shrink-0 text-[12.5px] text-[var(--muted-fg)] max-md:w-[104px]">
+        {label}
+      </span>
+      <span
+        className={cn(
+          'min-w-0 flex-1 break-words text-[15px] text-[var(--fg)] max-md:break-all',
+          mono && 'font-mono',
+        )}
+      >
         {children}
       </span>
     </div>
@@ -237,15 +244,6 @@ export function ErrorNote({ message, code }: { message: string; code?: string })
         {message}
         {code ? <span className="ml-2 font-mono text-[12.5px] text-[var(--subtle-fg)]">{code}</span> : null}
       </span>
-    </div>
-  )
-}
-
-/** 表格滚动容器：窄屏只在本区域内横向滚动，页面本身不横滚。 */
-export function TableScroll({ children }: { children: ReactNode }) {
-  return (
-    <div className="-mx-px overflow-x-auto">
-      <div className="min-w-[720px]">{children}</div>
     </div>
   )
 }
