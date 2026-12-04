@@ -89,7 +89,7 @@ const columns: ReadonlyArray<ApiColumn<ManagementCommit>> = [
 ]
 
 /** 提交 tab：只表示本机保留的提交，不声称是全网完整历史。 */
-export function CommitsTab({ epoch, network }: { epoch: string | null; network: string | null }) {
+export function CommitsTab() {
   const commits = useCommits()
   const config = useConfig()
   const node = useNodeStatus()
@@ -107,9 +107,6 @@ export function CommitsTab({ epoch, network }: { epoch: string | null; network: 
   return (
     <>
       <MetricRow>
-        <MetricCell>
-          <Metric label="epoch" icon={<GitCommitHorizontal size={16} strokeWidth={1.75} />} value={epoch ?? '—'} sub={network ? shortHex(network) : '本机'} />
-        </MetricCell>
         <MetricCell>
           <Metric label="保留提交" icon={<Layers size={16} strokeWidth={1.75} />} value={items.length} sub="本机保留，不保证完整" />
         </MetricCell>

@@ -26,15 +26,13 @@ export function ConfigSyncPage() {
   const head = useManagementHead()
   const commits = useCommits()
 
-  const epoch = head.data?.epoch ?? node.data?.head?.seq ?? null
-
   return (
     <>
       <PageHeader
         title="网内配置同步"
         meta={
           head.data
-            ? `epoch ${head.data.epoch} · head ${shortHex(head.data.commit_id, 6, 4)}`
+            ? `network ${shortHex(head.data.network, 6, 4)} · epoch ${head.data.epoch} · head ${shortHex(head.data.commit_id, 6, 4)}`
             : undefined
         }
         actions={
@@ -58,6 +56,7 @@ export function ConfigSyncPage() {
         items={TABS}
         value={tab}
         onChange={(value) => navigate({ to: '/config-sync', search: { tab: value } })}
+        hideFrom="lg"
       />
 
       {!node.data && !node.isLoading ? (
@@ -71,7 +70,7 @@ export function ConfigSyncPage() {
           }
         />
       ) : tab === 'commits' ? (
-        <CommitsTab epoch={epoch} network={head.data?.network ?? null} />
+        <CommitsTab />
       ) : tab === 'audit' ? (
         <AuditTab />
       ) : (

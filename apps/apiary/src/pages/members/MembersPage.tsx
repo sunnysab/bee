@@ -49,6 +49,7 @@ export function MembersPage() {
         items={TABS}
         value={tab}
         onChange={(value) => navigate({ to: '/members', search: { tab: value } })}
+        hideFrom="lg"
       />
 
       {!node.data && !node.isLoading ? (

@@ -49,6 +49,7 @@ export function SecurityPage() {
         items={TABS}
         value={tab}
         onChange={(value) => navigate({ to: '/security', search: { tab: value } })}
+        hideFrom="lg"
       />
 
       {!node.data && !node.isLoading ? (

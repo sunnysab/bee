@@ -89,17 +89,31 @@ export function Section({
 }
 
 /** 页内 tab：下划线式，当前项 600 且 2px honey 下划线。 */
+/**
+ * 页内 tab。
+ *
+ * 带子项的页面在侧栏里已经列出同一组 tab（`Sidebar` 的 `hidden … lg:flex`）。从该
+ * 断点起侧栏展开、子项可见，再画一遍就是同一份内容出现两次，所以页面显式声明
+ * `hideFrom`，把「谁在哪个宽度已有子项」这条知识集中在这里，而不是各页各写一个
+ * 响应式 class。
+ */
 export function Tabs<T extends string>({
   items,
   value,
   onChange,
+  hideFrom,
 }: {
   items: ReadonlyArray<{ value: T; label: string; count?: number }>
   value: T
   onChange: (value: T) => void
+  /** 从该断点起隐藏自身；侧栏正是在 `lg` 起显示同一组子项。 */
+  hideFrom?: 'lg'
 }) {
   return (
-    <div role="tablist" className="flex items-center gap-8">
+    <div
+      role="tablist"
+      className={cn('flex items-center gap-8', hideFrom === 'lg' && 'lg:hidden')}
+    >
       {items.map((item) => {
         const active = item.value === value
         return (

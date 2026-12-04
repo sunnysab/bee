@@ -68,6 +68,7 @@ export function DiagnosticsPage() {
         items={TABS}
         value={tab}
         onChange={(value) => navigate({ to: '/diagnostics', search: { tab: value } })}
+        hideFrom="lg"
       />
 
       {!node.data && !node.isLoading ? (

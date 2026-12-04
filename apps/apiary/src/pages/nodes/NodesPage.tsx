@@ -245,6 +245,7 @@ export function NodesPage() {
         items={TABS}
         value={tab}
         onChange={(value) => navigate({ to: '/nodes', search: { tab: value } })}
+        hideFrom="lg"
       />
 
       {!node.data && !node.isLoading ? (
