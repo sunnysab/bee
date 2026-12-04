@@ -107,7 +107,9 @@ pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>) -> Res
     document.push_str(&format!("table {FAMILY} {TABLE} {{\n"));
     document.push_str(&format!("  comment \"{MARKER}\"\n"));
     document.push_str("  chain post {\n");
-    document.push_str("    type filter hook postrouting priority srcnat; policy accept;\n");
+    // `masquerade` is a NAT statement: nftables only accepts it in a `type nat` chain, and a
+    // `type filter` chain rejects the whole ruleset with "Operation not supported".
+    document.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
     // The overlay device is named, never inferred: a rule that only matched "not the underlay"
     // would also rewrite traffic this host sends on its own behalf.
     document.push_str(&format!("    oifname {quoted} return\n"));
@@ -160,6 +162,13 @@ mod tests {
         assert!(document.contains("oifname \"bee0\" return"));
         assert!(document.contains("ip saddr 10.5.0.0/16 masquerade"));
         assert!(document.contains("ip6 saddr fd00::/64 masquerade"));
+        // masquerade 是 NAT 语句，只有 `type nat` 链接受它；`type filter` 会让整份规则集
+        // 在 nft 里以 "Operation not supported" 整份失败。
+        assert!(
+            document.contains("type nat hook postrouting"),
+            "the postrouting chain must be a nat chain, or nft rejects the masquerade statement"
+        );
+        assert!(!document.contains("type filter"));
     }
 
     #[test]
@@ -187,6 +196,61 @@ mod tests {
         assert_eq!(
             deletion(Ownership::Ours).unwrap().as_deref(),
             Some("delete table inet bee_nat\n")
+        );
+    }
+}
+
+/// 把生成的规则集真的喂给 `nft`，而不是只比字符串。
+///
+/// 这一条针对的是一次真实缺陷：链类型写成 `type filter` 时，`masquerade` 会让 nft 以
+/// "Operation not supported" 整份拒绝，而只做 `contains` 的断言发现不了。需要 root 与
+/// `nft`；用 `scripts/owned-netns-test.py` 在独立 user/network 命名空间里跑。
+#[cfg(test)]
+mod nft_acceptance {
+    use super::*;
+
+    fn prefixes(items: &[&str]) -> BTreeSet<CidrPrefix> {
+        items
+            .iter()
+            .map(|text| {
+                let (address, length) = text.split_once('/').unwrap();
+                CidrPrefix::new(address.parse().unwrap(), length.parse().unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
+    fn nft_accepts_the_generated_ruleset() {
+        assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
+        let document = ruleset("bee0", &prefixes(&["10.5.0.0/16", "fd00::/64"])).unwrap();
+        let mut child = std::process::Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("nft must be installed for this test");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(document.as_bytes())
+                .unwrap();
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "nft rejected the generated ruleset:\n{document}"
+        );
+        // 清理：测试结束时不能留下表。
+        assert!(
+            std::process::Command::new("nft")
+                .args(["delete", "table", FAMILY, TABLE])
+                .status()
+                .unwrap()
+                .success(),
+            "the table must be removable after a successful install"
         );
     }
 }
