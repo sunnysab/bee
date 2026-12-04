@@ -116,6 +116,12 @@ impl std::fmt::Debug for Resource {
 struct State {
     /// Set once and never cleared: the recorded object can no longer be trusted.
     dead: bool,
+    /// The forwarding switches this instance wrote from `0` to `1`, by procfs path.
+    ///
+    /// Recorded per switch, not once: `enable_forwarding` writes v4 and then v6, and a v6 failure
+    /// used to leave v4 already on with no way to learn that. Only a switch this instance actually
+    /// enabled is restored on teardown; one the administrator had already enabled is left alone.
+    forwarding_written: BTreeSet<&'static str>,
     /// The bounded sets of the last successful [`Resource::validate`], used to re-check an add
     /// against the same endpoint snapshot the conflict check ran with.
     accepted: Option<Accepted>,
@@ -506,17 +512,45 @@ impl Resource {
         }
     }
 
-    /// Writes both procfs switches only when they are not already on. A read failure is not
-    /// treated as "off": the write is attempted anyway and its own error is what surfaces.
+    /// Enables both procfs switches when they are not already on, recording which ones this
+    /// instance turned on so teardown can put exactly those back.
+    ///
+    /// A read failure is not treated as "off": the write is attempted anyway and its own error is
+    /// what surfaces. A failure part-way through keeps the switches already written recorded, so
+    /// the `Drop` that follows a failed start still restores them.
     fn enable_forwarding(&self) -> Result<()> {
         for path in [FORWARD_V4, FORWARD_V6] {
-            if std::fs::read_to_string(path).is_ok_and(|value| value.trim() == "1") {
+            if std::fs::read_to_string(path).is_ok_and(|value| !needs_enable(&value)) {
                 continue;
             }
+            // Recorded before the write is attempted: if it succeeds we must restore it, and if it
+            // fails the value did not change, so restoring is a no-op that cannot make it worse.
+            self.lock().forwarding_written.insert(path);
             std::fs::write(path, b"1\n")
                 .map_err(|_| Error::Invalid("HOST_FORWARD_WRITE"))?;
         }
         Ok(())
+    }
+
+    /// Puts back only the forwarding switches this instance turned on. A switch the administrator
+    /// already had on was never recorded, so it keeps its value; this never disables forwarding
+    /// this instance is not responsible for.
+    fn restore_forwarding(&self) {
+        for path in [FORWARD_V4, FORWARD_V6] {
+            let written = {
+                let mut state = self.lock();
+                state.forwarding_written.remove(path)
+            };
+            // Only a value this instance set to 1 is restored to 0. If something else changed it
+            // in the meantime, leave it alone rather than clobber an external decision.
+            let value = std::fs::read_to_string(path).unwrap_or_default();
+            if !should_restore(written, &value) {
+                continue;
+            }
+            if std::fs::write(path, b"0\n").is_err() {
+                eprintln!("HOST_FORWARD_RESTORE_FAILED: {path}");
+            }
+        }
     }
 
     fn install_nat(&self, masquerade: &BTreeSet<CidrPrefix>, deadline: Instant) -> Result<()> {
@@ -811,6 +845,9 @@ impl Drop for Resource {
         if let Err(error) = self.remove_nat(deadline) {
             eprintln!("HOST_NAT_CLEANUP_FAILED: {error}");
         }
+        // The forwarding switches are process-global, not link-scoped: a value this instance set
+        // outlives its device unless it is put back here.
+        self.restore_forwarding();
         for family in ["-4", "-6"] {
             if self
                 .owned_rules
@@ -1110,6 +1147,20 @@ fn native_u32(bytes: &[u8]) -> u32 {
 /// declared to the child and the device the kernel created can never disagree.
 fn created_vnet_hdr(gso: bool) -> u32 {
     if gso { VNET_HDR } else { 0 }
+}
+
+/// Whether a forwarding switch read as `value` still has to be written to 1.
+///
+/// A switch read as exactly `1` is already forwarding and belongs to whoever set it; anything
+/// else (including a value that could not be read) is written, and its own error surfaces.
+fn needs_enable(value: &str) -> bool {
+    value.trim() != "1"
+}
+
+/// Whether a switch this instance wrote must be put back to 0: only if it recorded the write and
+/// the switch is still 1. A value that changed underneath is an external decision.
+fn should_restore(written: bool, value: &str) -> bool {
+    written && value.trim() == "1"
 }
 
 fn netns() -> Result<(u64, u64)> {
@@ -2693,6 +2744,34 @@ priority = 5200";
                 "{argv:?}: args[0] is a subcommand, never the program path"
             );
         }
+    }
+
+    /// The forwarding switches are process-global: a value this instance wrote outlives its
+    /// device, and only a switch this instance turned on may be put back. A switch that was
+    /// already 1 belongs to the administrator, so restoring it would silently disable forwarding
+    /// nothing here is responsible for.
+    ///
+    /// The decision is a pure function over the observed value so it can be pinned without a
+    /// writable procfs; `enable_forwarding` uses the same predicate to decide what to write.
+    #[test]
+    fn only_a_switch_this_instance_enabled_is_restored() {
+        // A switch already on is neither written nor recorded.
+        assert!(!needs_enable("1"));
+        // Anything else (0, or a value we could not read as 1) is written and recorded.
+        assert!(needs_enable("0"));
+        assert!(needs_enable(""));
+        assert!(needs_enable(" 0 "));
+        // Trailing whitespace on an already-on switch still counts as on.
+        assert!(!needs_enable("1\n"));
+
+        // Restoring puts back only recorded switches, and only while they are still 1.
+        assert!(should_restore(true, "1"));
+        assert!(should_restore(true, "1\n"));
+        // Not recorded: never touched, whatever the value.
+        assert!(!should_restore(false, "1"));
+        // Recorded, but something else changed it: leave that decision alone.
+        assert!(!should_restore(true, "0"));
+        assert!(!should_restore(true, ""));
     }
 
     /// Only an install needs a runnable member. Inspection and teardown run while stopping, which
