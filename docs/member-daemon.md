@@ -31,6 +31,8 @@ Linux 成员运行在前台，不安装服务、不后台 fork。按业务 TUN �
 | `statistics` | 默认 `{mode = "builtin"}`；`off` 关闭，`otel` 需对应 feature，端点仅允许无用户信息、查询或片段的 `http://` |
 | `[routing]` | 可选路由广告声明；缺省时整项关闭，不创建状态文件也不改变数据面。`interval_ms` 默认 10000；`accept_subnets` 默认 `false`；`accepted_groups` 为空表示不按 group 过滤；`blocked_prefixes` 拒绝经过默认路由的网段；`exit_node` 是本机授权的出口成员，`exit_allow_lan` 控制私网/ULA 是否走出口；`grants` 声明“哪个成员可以代表哪个 group 发布哪个前缀”，`publish` 声明本机发布的 `{prefix,group,mode,metric,masquerade,ttl_secs}`。路由广告与授权在启动时读取，不支持热重载；`config.reload` 遇到 `routing` patch 返回 `RESTART_REQUIRED`。本机发布前缀即为网关：内核路由、转发开关与 masquerade 由特权 helper 按版本原子应用。转发开关只在网关版本到来时单向打开，停用不写回 0（该 sysctl 属于主机，可能被其他服务共用）。masquerade 只来自本机 `publish` 的 `masquerade` 位，远端广告里的同名位不参与。NAT 位于固定的 `inet bee_nat` 表；同名但非本产品创建的表会让 helper 拒绝启动而不是覆盖 |
 
+`publish` 里 `masquerade = false` 是合法的纯宣告：其他成员仍会据其建立路由，但本机不为该前缀做 NAT，也不转发进入它的成员流量——这是「只告知不转发」的中继角色。`masquerade` 与 `mode` 正交：`mode` 只决定解析时的竞争方式（`failover` 保留备选、`exclusive` 抑制子孙前缀），与是否做 NAT 无关。
+
 `[routing].publish` 里 `prefix = "0.0.0.0/0"`（或 `::/0`）的出口节点只转发公网目的。经出口访问私网（RFC 1918）或 ULA 是另一份授权，本版本不提供：即便出口默认路由覆盖了这些地址，网关也会拒绝它们，因此 `exit_allow_lan` 无法被成员自行伪造的包绕过。发布具体私网前缀（如 `10.20.0.0/24`）的网关不受此限，成员可经它访问该前缀——但该前缀的网络地址、定向广播地址与非单播地址一律不转发。
 
 `--policy FILE` 额外收窄外层运输。不给时使用 `DirectPolicy`，允许配置有效单播地址，仍受速率、连接和协议授权检查。策略文件是受保护 TOML，核对实际接口和 namespace；缺失不回退。`show` / `stats` 显示 `direct` 或 `file`。`neighbors` 范围 1–64，与 `max_connections`（默认 64，范围 1–4096）无关；默认 64 MiB/s 与 1024 控制对象/秒仅能用主机策略收窄或配置（上限 1 GiB/s 与 4096），不是成员 `limits` 键。

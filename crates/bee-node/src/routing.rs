@@ -750,7 +750,74 @@ fn gateway_transit(
 /// Only a `/0` is judged this way: a node that publishes `10.20.0.0/24` is that network's
 /// gateway and must reach it, which is why [`RoutingPlan::publishes`] picks the specific prefix.
 fn exit_blocked(prefix: CidrPrefix, destination: IpAddr) -> bool {
-    prefix.is_default() && bee_core::routing::is_lan(destination)
+    prefix.is_default() && exit_out_of_scope(destination)
+}
+
+/// Whether an exit default must never carry `destination`.
+///
+/// Deliberately *not* `bee_core::routing::reserved_destination`: that predicate runs inside
+/// `ForwardingTable::lookup` **before** the member table, so adding anything to it would hide
+/// addresses members really own. `198.18.0.0/15` in particular is this project's Service IPv4 VIP
+/// space (`bee_core::service::vip4`), reached through a member-table VIP route; hiding it there
+/// would make every service unreachable.
+///
+/// The rule below is used only here, only when the matched prefix is the default route, so it can
+/// be narrower without affecting any other path.
+fn exit_out_of_scope(destination: IpAddr) -> bool {
+    bee_core::routing::is_lan(destination) || special_use_outside_exit(destination)
+}
+
+/// IPv4 blocks that an exit default must not carry.
+///
+/// `192.0.0.0/24` (IETF protocol assignments: PCP/NAT64 anycast, DS-Lite) and `192.88.99.0/24`
+/// (deprecated 6to4 relay) are never ordinary destinations.
+///
+/// The documentation blocks `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24` are excluded
+/// here on purpose: a lab deployment legitimately numbers links with them, and refusing them would
+/// break a working test network for no security gain.
+///
+/// `198.18.0.0/15` is *not* listed as a block. The Service VIP space is `198.18.0.0/16`; hiding
+/// the whole `/15` would also hide `198.19.0.0/16`, which belongs to nobody. A VIP is reached
+/// through its member-table route, so it never reaches this predicate anyway.
+fn special_use_outside_exit(destination: IpAddr) -> bool {
+    match destination {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            matches!((a, b, c), (192, 0, 0) | (192, 88, 99))
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Whether `destination` is the network address or the directed broadcast address of `prefix`.
+///
+/// Public so the ingress classification can apply the same rule to forwarded traffic directly,
+/// instead of relying on the management gate being consulted first.
+pub(crate) fn network_or_broadcast(prefix: CidrPrefix, destination: IpAddr) -> bool {
+    // A `/32` or `/128` has no host bits, so there is no broadcast address to compare against and
+    // shifting the whole width out would overflow the shift count. Those lengths are handled by
+    // the network-address half below alone.
+    let broadcast = match destination {
+        IpAddr::V4(address) => {
+            let len = prefix.prefix_len();
+            let network = match prefix.addr() {
+                IpAddr::V4(network) => network,
+                IpAddr::V6(_) => return false,
+            };
+            len < 31 && u32::from(address) == (u32::from(network) | (u32::MAX >> len))
+        }
+        IpAddr::V6(address) => {
+            let len = prefix.prefix_len();
+            let network = match prefix.addr() {
+                IpAddr::V6(network) => network,
+                IpAddr::V4(_) => return false,
+            };
+            len < 127 && u128::from(address) == (u128::from(network) | (u128::MAX >> len))
+        }
+    };
+    // `contains` already excluded anything outside the prefix; the network address is
+    // `prefix.addr()` itself and is not a host either.
+    broadcast || destination == prefix.addr()
 }
 
 /// Whether `destination` is a unicast host address inside `prefix`.
@@ -759,30 +826,8 @@ fn exit_blocked(prefix: CidrPrefix, destination: IpAddr) -> bool {
 /// deliverable hosts; forwarding them would let a member reach a whole subnet's broadcast
 /// domain through the gateway.
 fn unicast_destination(prefix: CidrPrefix, destination: IpAddr) -> bool {
-    if bee_core::routing::reserved_destination(destination) {
-        return false;
-    }
-    let broadcast = match destination {
-        IpAddr::V4(address) => {
-            let host = u32::MAX >> prefix.prefix_len();
-            let network = match prefix.addr() {
-                IpAddr::V4(network) => network,
-                IpAddr::V6(_) => return false,
-            };
-            u32::from(address) == (u32::from(network) | host) && prefix.prefix_len() < 31
-        }
-        IpAddr::V6(address) => {
-            let host = u128::MAX >> prefix.prefix_len();
-            let network = match prefix.addr() {
-                IpAddr::V6(network) => network,
-                IpAddr::V4(_) => return false,
-            };
-            u128::from(address) == (u128::from(network) | host) && prefix.prefix_len() < 127
-        }
-    };
-    // `contains` already excluded anything outside the prefix; the network address is
-    // `prefix.addr()` itself and is not a host either.
-    !broadcast && destination != prefix.addr()
+    !bee_core::routing::reserved_destination(destination)
+        && !network_or_broadcast(prefix, destination)
 }
 
 /// The gateway row that sends a published subnet's reply back to the member that asked.

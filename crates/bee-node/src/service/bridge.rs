@@ -216,14 +216,24 @@ pub(crate) enum Inbound {
     Forwarded,
 }
 
-fn inbound(local: bool, published: Option<bee_core::routing::CidrPrefix>) -> Inbound {
+fn inbound(
+    destination: IpAddr,
+    local: bool,
+    published: Option<bee_core::routing::CidrPrefix>,
+) -> Inbound {
     if local {
-        Inbound::Delivered
-    } else if published.is_some() {
-        Inbound::Forwarded
-    } else {
-        Inbound::Refused
+        return Inbound::Delivered;
     }
+    let Some(prefix) = published else {
+        return Inbound::Refused;
+    };
+    // The forwarded half restates the "not the network or broadcast address" rule rather than
+    // inheriting it from the management gate. Relying on that gate meant the guarantee held only
+    // as long as the other module was consulted first, which this function cannot see.
+    if crate::routing::network_or_broadcast(prefix, destination) {
+        return Inbound::Refused;
+    }
+    Inbound::Forwarded
 }
 
 impl Inbound {
@@ -475,7 +485,28 @@ impl Bridge {
                 }
                 routes.insert(*prefix);
             }
+            // A masqueraded prefix must not be the overlay's own member space: `172.29.0.0/16`
+            // is in `allowed_prefixes` (the helper may own addresses there), so publishing it
+            // with NAT would put this node's TUN address inside its own NAT prefix and blur
+            // "member address" against "LAN host" for both gateway predicates.
+            //
+            // Checked here because this is the only layer holding both sets: `local` is exactly
+            // this node's overlay addresses from the address view, while the helper's policy only
+            // knows the grant. A gateway is legitimately addressed *inside* the LAN it NATs, so
+            // containing another interface's address must stay allowed; containing a TUN address
+            // must not.
+            //
+            // Assigned first: `masquerade` starts as the empty set that a non-gateway returns, so
+            // filtering it before this line silently dropped every masqueraded prefix and the
+            // helper was asked to NAT nothing.
             masquerade = plan.masquerade.clone();
+            masquerade.retain(|prefix: &bee_core::routing::CidrPrefix| {
+                if prefix.is_default() || !local.iter().any(|address| prefix.contains(*address)) {
+                    return true;
+                }
+                conflicting = conflicting.saturating_add(1);
+                false
+            });
             forward = plan.forward;
         }
         if conflicting > 0 {
@@ -662,6 +693,7 @@ impl Bridge {
             // underlay: that port belongs to the LAN service, so applying our own ACL would both
             // misread the port and refuse traffic the route already authorized.
             let inbound = inbound(
+                flow.destination,
                 local.contains(&flow.destination),
                 node.routing_publishes(flow.destination),
             );
@@ -728,60 +760,100 @@ mod tests {
         payload
     }
 
-    /// The address view and the route resolution advance independently. Folding them into one
-    /// ordered key means a route-only change and an address-only change both produce a new
-    /// version, and `Routes` never sees two different contents under one number.
     /// The service ACL belongs to this host's own endpoints. A forwarded packet's destination
     /// port is the LAN service's, so gating it with our ACL would both misread the port and
     /// refuse traffic the route already authorized — while a delivered packet must still be
     /// gated. This is the exact decision the receive loop makes.
-    /// A remote advertiser's prefix must never be able to fail the pump. A prefix that covers one
-    /// of our own addresses would make `Desired::validate` refuse the whole view, so it is dropped
-    /// from the plan instead — one authorized advertiser cannot take a receiver down by claiming
-    /// an address that is already ours.
-    #[test]
-    fn a_remote_prefix_covering_a_local_address_is_dropped_not_fatal() {
-        let local: Vec<IpAddr> = vec!["172.29.0.1".parse().unwrap()];
-        let endpoints: BTreeSet<IpAddr> = ["172.29.0.2".parse().unwrap()].into_iter().collect();
-        let covering = |prefix: &bee_core::routing::CidrPrefix| {
-            local.iter().any(|address| prefix.contains(*address))
-                || endpoints.iter().any(|endpoint| prefix.contains(*endpoint))
-        };
-        // A prefix that swallows our own overlay address.
-        assert!(covering(&cidr("172.29.0.0", 24)));
-        // A prefix that swallows a real underlay endpoint.
-        assert!(covering(&cidr("172.29.0.0", 16)));
-        // A remote subnet that overlaps neither still installs.
-        assert!(!covering(&cidr("10.7.0.0", 24)));
-        // A host route to another member is not a conflict.
-        assert!(!covering(&cidr("10.7.0.9", 32)));
-    }
-
-    fn cidr(address: &str, len: u8) -> bee_core::routing::CidrPrefix {
-        bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap()
-    }
-
+    ///
+    /// The forwarded half also refuses the network and broadcast address itself, instead of
+    /// depending on the management gate having been consulted first.
     #[test]
     fn only_a_delivered_destination_is_gated_by_the_service_acl() {
         let published =
             bee_core::routing::CidrPrefix::new("10.20.0.0".parse().unwrap(), 24).unwrap();
+        let host: IpAddr = "10.20.0.5".parse().unwrap();
         // Our own address: delivered, gated.
-        assert_eq!(
-            inbound(true, None),
-            Inbound::Delivered,
-            "a local destination is ours to serve"
-        );
-        assert!(inbound(true, None).service_gated());
+        assert_eq!(inbound(host, true, None), Inbound::Delivered);
+        assert!(inbound(host, true, None).service_gated());
         // One of our addresses that is also inside a published prefix is still delivered: local
         // delivery wins, exactly as the address view does.
-        assert_eq!(inbound(true, Some(published)), Inbound::Delivered);
-        assert!(inbound(true, Some(published)).service_gated());
-        // Inside a published prefix, not ours: forwarded, never gated.
-        assert_eq!(inbound(false, Some(published)), Inbound::Forwarded);
-        assert!(!inbound(false, Some(published)).service_gated());
-        // Neither: refused.
-        assert_eq!(inbound(false, None), Inbound::Refused);
-        assert!(!inbound(false, None).service_gated());
+        assert_eq!(inbound(host, true, Some(published)), Inbound::Delivered);
+        assert!(inbound(host, true, Some(published)).service_gated());
+        // A host inside a published prefix, not ours: forwarded, never gated.
+        assert_eq!(inbound(host, false, Some(published)), Inbound::Forwarded);
+        assert!(!inbound(host, false, Some(published)).service_gated());
+        // Neither our address nor a published prefix: refused.
+        assert_eq!(
+            inbound("8.8.8.8".parse().unwrap(), false, None),
+            Inbound::Refused
+        );
+        assert!(!inbound(host, false, None).service_gated());
+        // The network and broadcast addresses of the published prefix are refused here, on this
+        // function's own authority.
+        for special in ["10.20.0.0", "10.20.0.255"] {
+            assert_eq!(
+                inbound(special.parse().unwrap(), false, Some(published)),
+                Inbound::Refused,
+                "{special} is not a deliverable host"
+            );
+        }
+        // A wider prefix covers the same two addresses, so the rule is about the matched prefix.
+        let wide = bee_core::routing::CidrPrefix::new("10.0.0.0".parse().unwrap(), 8).unwrap();
+        for address in ["10.0.0.0", "10.255.255.255"] {
+            assert_eq!(
+                inbound(address.parse().unwrap(), false, Some(wide)),
+                Inbound::Refused,
+                "{address} is not a deliverable host of {wide}"
+            );
+        }
+        // A host route publishes its single address as both network and broadcast; it is not a
+        // reachable host either, which `network_or_broadcast` already encodes.
+        let single = bee_core::routing::CidrPrefix::new(host, 32).unwrap();
+        assert_eq!(inbound(host, false, Some(single)), Inbound::Refused);
+    }
+
+    /// A masqueraded prefix must not be the overlay's own member space. `172.29.0.0/16` is in the
+    /// helper's `allowed_prefixes` (the helper may own addresses there), so publishing it with NAT
+    /// passed every policy check and put this node's TUN address inside its own NAT prefix — the
+    /// very thing that blurs "member address" against "LAN host" for both gateway predicates.
+    ///
+    /// A gateway is legitimately addressed *inside* the LAN it NATs, so containing another
+    /// interface's address must remain allowed; only containing a TUN address disqualifies.
+    #[test]
+    fn a_masqueraded_prefix_never_covers_the_overlay_member_space() {
+        let local: Vec<IpAddr> = vec!["172.29.0.1".parse().unwrap()];
+        // The exact predicate `materialize` applies to every masqueraded prefix.
+        let keeps = |address: &str, len: u8| {
+            let prefix = bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap();
+            prefix.is_default() || !local.iter().any(|own| prefix.contains(*own))
+        };
+        // The overlay's own member space, and a host route to our own address: refused.
+        assert!(!keeps("172.29.0.0", 16));
+        assert!(!keeps("172.29.0.1", 32));
+        // The LAN this node is a host in: allowed, because `local` does not cover it.
+        assert!(keeps("10.20.0.0", 24));
+        // Another granted private block that is not ours: allowed.
+        assert!(keeps("172.30.0.0", 16));
+        // The default route is the exit role, not a network we are addressed in.
+        assert!(keeps("0.0.0.0", 0));
+
+        // The filter runs on the plan's set. Filtering the empty set a non-gateway starts with
+        // dropped every masqueraded prefix while `forward` stayed true: a gateway that told the
+        // helper to NAT nothing.
+        let cidr = |address: &str, len: u8| {
+            bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap()
+        };
+        let plan = crate::routing::RoutingPlan {
+            routes: BTreeSet::new(),
+            masquerade: [cidr("0.0.0.0", 0), cidr("10.20.0.0", 24)].into_iter().collect(),
+            forward: true,
+        };
+        let mut filtered = plan.masquerade.clone();
+        filtered.retain(|prefix: &bee_core::routing::CidrPrefix| {
+            prefix.is_default() || !local.iter().any(|own| prefix.contains(*own))
+        });
+        assert_eq!(filtered.len(), 2, "both prefixes survive the overlay-space filter");
+        assert!(filtered.contains(&cidr("0.0.0.0", 0)));
     }
 
     #[test]

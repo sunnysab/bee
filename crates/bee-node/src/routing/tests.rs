@@ -730,6 +730,47 @@ fn the_most_specific_published_prefix_wins() {
         &peer_owns,
         &publishes
     ));
+    // Protocol-assignment blocks are never ordinary destinations, so an exit default does not
+    // carry them. Refused on its own, without any published prefix naming them.
+    for special in ["192.0.0.5", "192.88.99.1"] {
+        assert!(
+            !gateway_transit(
+                own_member,
+                special.parse().unwrap(),
+                &local,
+                &peer_owns,
+                &publishes
+            ),
+            "{special} is special-use"
+        );
+    }
+    // The Service VIP space is *not* blocked as a range: a VIP published explicitly stays
+    // reachable, because the rule is about the exit default, not the address block.
+    let behind_vip = |ip: IpAddr| {
+        prefix("198.18.0.0", 16)
+            .contains(ip)
+            .then(|| prefix("198.18.0.0", 16))
+    };
+    assert!(gateway_transit(
+        own_member,
+        "198.18.1.5".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &behind_vip
+    ));
+    // A documentation block is a legitimate lab link, so it is not refused by the exit rule.
+    let lab = |ip: IpAddr| {
+        prefix("198.51.100.0", 24)
+            .contains(ip)
+            .then(|| prefix("198.51.100.0", 24))
+    };
+    assert!(gateway_transit(
+        own_member,
+        "198.51.100.5".parse().unwrap(),
+        &local,
+        &peer_owns,
+        &lab
+    ));
     // Our LAN's network address is not a host, even though the `/24` now wins.
     assert!(!gateway_transit(
         own_member,
@@ -780,10 +821,15 @@ fn the_most_specific_published_prefix_wins() {
     assert_eq!(idle.publishes("10.20.0.5".parse().unwrap()), None);
 }
 
-/// A published prefix that is not masqueraded still decides nothing: `publishes` reads the
-/// masquerade set, which only a `masquerade = true` publish populates. This is the design, not a
-/// gap: a node that announces a prefix without NAT is a plain router for other *members'*
-/// prefixes, and its own local network stays outside the mesh.
+/// A published prefix that is not masqueraded decides nothing *for this node's own forwarding*:
+/// `publishes` reads the masquerade set, which only a `masquerade = true` publish populates.
+///
+/// This is the design, not a gap. `masquerade` is orthogonal to `mode`: mode selects how claims
+/// compete during resolution (failover keeps standbys, exclusive suppresses descendants), while
+/// masquerade only says whether *this* node performs NAT for the prefix. A `masquerade = false`
+/// publish is a pure announcement: other members still resolve it into a route and can reach the
+/// network through whoever does forward it, and this node simply is not that forwarder. Refusing
+/// the combination would remove that role.
 #[test]
 fn a_publish_without_masquerade_opens_nothing() {
     let published: BTreeSet<CidrPrefix> = BTreeSet::new();
