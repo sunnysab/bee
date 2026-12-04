@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 import type { PathKind, PathRecord } from '../../api/types'
 import { useConnectivity, useNeighbors, useTelemetry } from '../../api/queries'
 import { formatMicros, shortHex } from '../../lib/format'
-import { dropRatio } from '../../lib/telemetry'
+import { counterValue, dropRatio } from '../../lib/telemetry'
 import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Dot, Empty, FactRow, Section } from '../../shell/primitives'
 import { Button, Select } from '../../shell/controls'
@@ -53,7 +53,19 @@ export function TraceTab({
   }, [labels, localId, neighbors.data, paths])
 
   const target = chosen ?? candidates[0]?.id ?? ''
-  const loss = dropRatio(telemetry.data)
+  /**
+   * 全节点口径，不是这条路径的丢包：`PathRecord` 没有 path 级丢包字段。
+   * 分子分母一起留，免得只看到一个百分比无法判断样本量。
+   */
+  const nodeDelivered = counterValue(telemetry.data, 'delivered_packets_total')
+  // 缺 `delivered_packets_total` 时比例没有分母，不能把缺失当成 0 去算 100%。
+  const nodeDrops = telemetry.data
+    ? {
+        dropped: telemetry.data.snapshot.drops.reduce((sum, value) => sum + value, 0),
+        delivered: nodeDelivered,
+      }
+    : null
+  const nodeLoss = nodeDrops === null ? null : dropRatio(telemetry.data)
 
   const result = useMemo(() => {
     if (!traced) return null
@@ -155,8 +167,6 @@ export function TraceTab({
             <Sep />
             <span>RTT {formatMicros(path.rtt_us)}</span>
             <Sep />
-            <span>丢包（本机） {loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}</span>
-            <Sep />
             <span className="text-[var(--muted-fg)]">策略来源 {path.rule_origin ?? 'local'}</span>
             <Sep />
             <span className="text-[var(--muted-fg)]">生成 {path.generation}</span>
@@ -195,6 +205,12 @@ export function TraceTab({
             </FactRow>
             <FactRow label="传输族" labelWidth="140px">
               {path.outer_family}
+            </FactRow>
+            {/* 节点口径：路径本身没有丢包字段，因此单独成行并写明范围。 */}
+            <FactRow label="节点丢包" labelWidth="140px">
+              {nodeLoss === null || nodeDrops === null || nodeDrops.delivered === null
+                ? '—（还没有计数）'
+                : `${(nodeLoss * 100).toFixed(2)}%（自启动累计：dropped ${nodeDrops.dropped} / delivered ${nodeDrops.delivered}）`}
             </FactRow>
           </Section>
 
