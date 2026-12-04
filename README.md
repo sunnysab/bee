@@ -23,6 +23,23 @@ target/release/bee --help
 - `bee admin <组> <动作>` 管理本机节点与治理，包括本机连通性、成员票据、rejoin、请求查询、Guest、bench 与观测。用 `bee admin --help` 查命令组，参数与权限见[管理 API](docs/management-api.md)。安装和卸载由部署脚本负责。
 - `bee tools control` 发送原始本机控制请求；`bee tools fixture` 和 `bee tools scenario [--json]` 只在测试构建提供。
 
+## 管理界面
+
+Apiary 是 bee 的桌面与移动管理端，Tauri 2 + React。它连本机的特权桥 `/run/apiary/apiary.sock`（由 `packaging/systemd/bee-apiary.socket` 创建），经桥访问 bee-node 的成员与 admin socket，不在界面进程里内嵌 bee 成员。
+
+开发模式需要本机已启用桥，并让当前用户属于 `apiary` 组：
+
+```bash
+sudo systemctl enable --now bee-apiary.socket
+cd apps/apiary
+pnpm install
+pnpm dev
+```
+
+安卓端用 `pnpm tauri android dev`，打包见[开发与测试](docs/development.md#android-apk)。
+
+界面只管理本机节点：所有数据来自本机 socket，不代表远端状态，也不能替代远端观测。远端上游经 SSH 隧道接入时只读。iOS 暂无计划。
+
 ## 文档
 
 | 我想做什么 | 从哪里开始 |
@@ -36,6 +53,7 @@ target/release/bee --help
 | 无法继续使用原身份，安全重新入网 | [以新身份重新入网](docs/member-rejoin.md) |
 | 理解授权、会话、转发与治理 | [协议行为](docs/protocol.md)；具体字节格式见[协议编码](docs/protocol-encoding.md) |
 | 修改代码、选择检查或搭建测试拓扑 | [开发与测试](docs/development.md)、[集成工具](scripts/harness/README.md) |
+| 用桌面或安卓界面管理本节点 | [管理界面](#管理界面)；桥与打包见[开发与测试](docs/development.md) |
 
 ## 许可
 
