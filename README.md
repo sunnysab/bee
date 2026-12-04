@@ -38,7 +38,7 @@ pnpm dev
 
 安卓端用 `pnpm tauri android dev`，打包见[开发与测试](docs/development.md#android-apk)。
 
-界面只管理本机节点：所有数据来自本机 socket，不代表远端状态，也不能替代远端观测。远端上游经 SSH 隧道接入时只读。iOS 暂无计划。
+界面只管理本机节点：所有数据来自本机 socket，不代表远端状态，也不能替代远端观测。目前只提供 Linux 桌面与 Android 构建。
 
 ## 文档
 
