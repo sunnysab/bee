@@ -188,6 +188,36 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
     })
 }
 
+/// What one `nft` invocation is for, which decides whether it needs a runnable member.
+///
+/// Only [`NatCall::Install`] writes a new table and must therefore be refused once the member is
+/// stopping. Both reads and the deletion belong to teardown and have to keep working while the
+/// stop signal is already set, or the table outlives the process that owns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NatCall {
+    Install,
+    Inspect,
+    TearDown,
+}
+
+impl NatCall {
+    /// Whether this call is allowed while the member is stopping. Only teardown's two calls are:
+    /// inspecting the table we own and deleting it. An install still needs a runnable member.
+    fn allows_stop(self) -> bool {
+        self != Self::Install
+    }
+}
+
+/// The one place the "may still start" gate is applied to an `nft` call, with the stop state as a
+/// parameter rather than a read of the process flag. `nft_call` passes [`super::stopping`]; tests
+/// drive both sides of this decision without mutating a process-wide atomic.
+fn nft_gate(call: NatCall, stopping: bool) -> Result<()> {
+    if stopping && !call.allows_stop() {
+        return Err(Error::Invalid("HOST_STOPPING"));
+    }
+    Ok(())
+}
+
 impl Resource {
     /// Subscribes to link notifications, creates the exclusive device and records its identity.
     /// Returns the one and only TUN `File` after any coexistence rules are in place.
@@ -510,7 +540,7 @@ impl Resource {
         let Some(statement) = nat::deletion(self.nat_ownership(deadline)?)? else {
             return Ok(());
         };
-        self.nft_run("HOST_NAT_DELETE", &statement, deadline)
+        self.nft_delete("HOST_NAT_DELETE", &statement, deadline)
     }
 
     fn nat_ownership(&self, deadline: Instant) -> Result<Ownership> {
@@ -524,7 +554,7 @@ impl Resource {
     /// the stdin write is bounded by the same deadline as the wait, and a non-zero exit is an
     /// error rather than a warning.
     fn nft_run(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
-        self.nft_call(kind, &["-f", "-"], Some(document), deadline)
+        self.nft_call(kind, &["-f", "-"], Some(document), Some(deadline), NatCall::Install)
             .map(|_| ())
     }
 
@@ -534,20 +564,39 @@ impl Resource {
         args: &[&str],
         deadline: Instant,
     ) -> Result<Vec<u8>> {
-        self.nft_call(kind, args, None, deadline)
+        self.nft_call(kind, args, None, Some(deadline), NatCall::Inspect)
     }
 
+    /// The delete half of the ruleset. It is deliberately *not* gated on "may still start".
+    fn nft_delete(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
+        self.nft_call(kind, &["-f", "-"], Some(document), Some(deadline), NatCall::TearDown)
+            .map(|_| ())
+    }
+
+    /// One `nft` invocation through the pinned descriptor.
+    ///
+    /// `call` decides whether this invocation still needs the member to be allowed to start.
+    /// Inspection and deletion never do: they must remain possible while stopping, otherwise
+    /// teardown is blocked by the very check that guards startup. That was the defect — `Drop`
+    /// called `remove_nat`, which reached `check_signal`, which returned `HOST_STOPPING` forever
+    /// once the stop signal arrived, so `inet bee_nat` outlived the member.
     fn nft_call(
         &self,
         kind: &'static str,
         args: &[&str],
         stdin: Option<&str>,
-        deadline: Instant,
+        deadline: Option<Instant>,
+        call: NatCall,
     ) -> Result<Vec<u8>> {
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + super::TIMEOUT);
         if Instant::now() >= deadline {
             return Err(Error::Invalid("HOST_NAT_DEADLINE"));
         }
-        self.check_signal()?;
+        // Teardown must run after the stop signal; only an install needs a runnable member.
+        nft_gate(call, super::stopping())?;
+        if !call.allows_stop() {
+            self.check_signal()?;
+        }
         let mut command = Command::new(format!("/proc/self/fd/{}", self.nft.as_raw_fd()));
         command
             .args(args)
@@ -2589,6 +2638,31 @@ priority = 5200";
                 "{argv:?}: args[0] is a subcommand, never the program path"
             );
         }
+    }
+
+    /// Only an install needs a runnable member. Inspection and teardown run while stopping, which
+    /// is what lets `Drop` delete `inet bee_nat` after the stop signal.
+    ///
+    /// This drives the exact gate `nft_call` applies with `stopping = true` — the call that used
+    /// to return `HOST_STOPPING` and leave the table behind — without touching the process flag.
+    #[test]
+    fn teardown_calls_are_not_gated_on_starting() {
+        // While running, every call is allowed.
+        for call in [NatCall::Install, NatCall::Inspect, NatCall::TearDown] {
+            assert!(nft_gate(call, false).is_ok(), "{call:?} while running");
+        }
+        // While stopping, an install is refused but the delete that `Drop` issues is allowed.
+        assert!(matches!(
+            nft_gate(NatCall::Install, true),
+            Err(Error::Invalid("HOST_STOPPING"))
+        ));
+        assert!(nft_gate(NatCall::Inspect, true).is_ok());
+        assert!(nft_gate(NatCall::TearDown, true).is_ok());
+        // The exact document `remove_nat` passes to `TearDown`.
+        assert_eq!(
+            nat::deletion(Ownership::Ours).unwrap().as_deref(),
+            Some("delete table inet bee_nat\n")
+        );
     }
 
     /// 网关：真实装上 NAT、验证它确实存在，然后撤掉并验证表已消失。
