@@ -1069,7 +1069,7 @@ impl State {
     /// The log itself is bounded by the encoded image size, not by an op count: the decode
     /// ceilings are sized so they cannot fire before this gate does.
     fn capacity(&self, op: &Op, id: &OpId, action_len: usize) -> Result<()> {
-        if !self.admits(op.principal(), action_len) {
+        if !self.admits(op.principal(), op.claims.parents.len(), action_len) {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         if !self.authors.contains_key(&op.principal()) && self.authors.len() >= MAX_AUTHORS {

@@ -333,7 +333,10 @@ fn size_gate_never_underestimates_the_encoded_image() {
         let action_len = action.encode().unwrap().len();
         let author = op.principal();
         let commit = state.prepare(op, &root(), at).unwrap();
-        assert!(state.admits(author, action_len), "the gate admitted the op");
+        assert!(
+            state.admits(author, 0, action_len),
+            "the gate admitted the op"
+        );
         state.accept(commit).unwrap();
         // The image counter is exact; the material counter may only ever over-state, so it
         // can close the gate early but never admit an op whose payload overflows.
@@ -361,7 +364,7 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         preload(&mut state, mid, action_len);
-        if state.admits(super::PrincipalId([9; 32]), action_len) {
+        if state.admits(super::PrincipalId([9; 32]), 0, action_len) {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -370,12 +373,12 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     let fits = lo;
     preload(&mut state, fits, action_len);
     assert!(
-        state.admits(super::PrincipalId([9; 32]), action_len),
+        state.admits(super::PrincipalId([9; 32]), 0, action_len),
         "the recovering row is admitted"
     );
     preload(&mut state, fits + 1, action_len);
     assert!(
-        !state.admits(super::PrincipalId([9; 32]), action_len),
+        !state.admits(super::PrincipalId([9; 32]), 0, action_len),
         "one more row is refused"
     );
     eprintln!("size gate admits {fits} rows of a {action_len}-byte action");
@@ -586,4 +589,106 @@ fn real_chain_grows_past_the_old_count_and_closes_on_bytes() {
     );
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert_eq!(restored.commit_bytes, state.commit_bytes);
+}
+
+/// A commit's sealed image carries 32 bytes per proof parent. The gate forgot them, so an
+/// op that fit only because its parents were miscounted was accepted and then refused by
+/// `encode_store`, which permanently disables the plane.
+#[test]
+fn size_gate_counts_every_parent_of_a_sealed_commit() {
+    let action = rule(1);
+    let action_len = action.encode().unwrap().len();
+    let mut state = fresh();
+    // Leave room for the commit body plus one spare byte: unparented it fits, with a full
+    // parent list it does not. `commit_bytes` feeds `image_size` one-to-one.
+    let plain = 2 + COMMIT_FIXED + action_len;
+    state.commit_bytes = MAX_IMAGE - state.image_size() - plain - 1;
+    assert!(
+        state.admits(super::PrincipalId([9; 32]), 0, action_len),
+        "without parents the commit still fits"
+    );
+    assert!(
+        !state.admits(super::PrincipalId([9; 32]), MAX_PARENTS, action_len),
+        "a full parent list overflows the image and must be refused"
+    );
+}
+
+/// A restored snapshot must carry the fact accounting it was encoded from. `from_material`
+/// skipped the counter, so a snapshot at the material limit restarted with a free budget and
+/// the next op overflowed `material_data` — which every peer's Hello digests once a second.
+#[test]
+fn restored_snapshot_accounts_the_facts_it_was_encoded_from() {
+    let mut state = fresh();
+    for id in 1..=6u8 {
+        append(&mut state, rule(id));
+    }
+    // Upsert the same subjects so the writer's estimate over-states and the restored value
+    // is exact; the two must not be confused, and neither may under-count.
+    for _ in 0..3 {
+        for id in 1..=6u8 {
+            append(&mut state, rule(id));
+        }
+    }
+    let writer = state.material_size();
+    let snapshot = state.compact(&root()).unwrap();
+    let restored = State::decode_snapshot(&snapshot, NET, root().public(), 1).unwrap();
+    let exact = restored.material_data().unwrap().len();
+    assert_eq!(
+        restored.material_size(),
+        exact,
+        "a decoded snapshot must carry exact fact accounting, not a revived budget"
+    );
+    assert!(
+        restored.material_size() <= writer,
+        "restoring must never report more material than the writer did"
+    );
+    assert_eq!(restored.commit_bytes, 0, "a snapshot carries no commit log");
+
+    // And through the store image, which is the path a restart actually takes.
+    let image = restored.encode_store().unwrap();
+    let reloaded = State::decode_store(&image, NET, root().public(), 1).unwrap();
+    assert_eq!(reloaded.material_size(), exact);
+    assert_eq!(reloaded.commit_bytes, 0);
+    // The gate must see the restored budget, not a revived one.
+    assert!(
+        !reloaded.admits(
+            super::PrincipalId([9; 32]),
+            0,
+            MAX_MATERIAL - reloaded.material_size() + 1
+        ),
+        "a restored node must refuse an op that exceeds its remaining material budget"
+    );
+}
+
+/// End to end: a parent-bearing op at the exact boundary must be rejected by `prepare`, not
+/// by the encoder afterwards.
+#[test]
+fn parent_bearing_op_at_the_boundary_fails_closed_in_accept() {
+    let mut state = fresh();
+    let first = append(&mut state, rule(1));
+    let parent = first.op.id().unwrap();
+    let action = rule(2);
+    let action_len = action.encode().unwrap().len();
+    let at = NOW + 2;
+    let op = Op::signed(
+        &root(),
+        Claims {
+            network: NET,
+            epoch: 1,
+            author_seq: 2,
+            issued: at,
+            expires: PERMANENT,
+            capability_proof: [0; 32],
+            parents: vec![parent],
+        },
+        action,
+    )
+    .unwrap();
+    // Same straddle: the body fits, the body plus its one parent row does not.
+    let plain = 2 + COMMIT_FIXED + action_len;
+    state.commit_bytes += MAX_IMAGE - state.image_size() - plain - 1;
+    assert!(matches!(
+        state.prepare(op, &root(), at),
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+    ));
 }

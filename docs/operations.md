@@ -30,6 +30,16 @@
 
 Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到不可用边界时状态不可清除。存储 generation 耗尽或 `*_CORRUPT`、`*_CONTEXT`、`*_POISONED` 时停止写入、保留字节。降低负载不能消除粘滞的不可用状态。诊断优先走本地 socket；离线仅核对副本大小、权限、哈希和对应上下文，不编辑原件。
 
+### 治理日志容量与前向兼容
+
+写入按编码后的镜像大小判定，不按提交条数；`MAX_COMMITS = 26_051` 只是解码上限（最小合法 commit 322 字节，`(8 MiB - 87) / 322`），须高于任何合法镜像，否则会出现「写得进、读不回」。
+
+前向兼容不可逆。旧版本把 4096 条当作硬上限；读到超过 4096 条提交的 `state_file` 时，解码在 `Reader::count` 处失败并被 `decode_slot` 映射为 `MANAGEMENT_STATE_CORRUPT`。`Store::open` 要求两槽都可解码，因此**拒绝启动**而不是降级。一旦治理日志越过 4096 条，旧二进制无法再读该文件；降级必须先备份并回到未越界的状态，不能靠删槽或改文件头。升级前确认整个成员集合都已更新。
+
+两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**：每条 op 的 material 成本是 `120 + fact`（至少 `218`），image 成本是 `321 + 32·parents + action`，而 material 预算恰为 image 的一半，故对任意 action 长度都有 `material/op > image/op × 0.5`。结论：不会出现 image 先满而 material 尚余的镜像。
+
+容量耗尽后节点无法自救，只能换 epoch。`compact` 只释放 image 预算（实测 material 前后不变），而 image 预算永不先耗尽；`install_snapshot` 在不可用时拒绝，且后继快照的 `ops`/`commit_ids` 必须包含全部旧项（`ensure_successor`），所以根签发的 SNAP 也不能减少 material。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。
+
 ## 备份与恢复
 
 1. 停止成员与其写入任务，核实进程退出。系统调用可能阻塞；停止响应超时不是停止失败或成功的证明。对网关映射须独立核实远端租约。

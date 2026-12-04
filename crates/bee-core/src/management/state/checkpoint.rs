@@ -366,20 +366,24 @@ impl State {
             + self.fact_bytes
     }
 
-    /// Whether one more op by `author` with `action_len` action bytes still fits both
-    /// budgets. This is the only capacity that can refuse a write; the decode ceiling is
-    /// above both.
+    /// Whether one more op by `author`, carrying `parents` claims and `action_len` action
+    /// bytes, still fits both budgets. This is the only capacity that can refuse a write;
+    /// the decode ceiling is above both.
+    ///
+    /// The image term mirrors [`super::codec::commit_len`] exactly, including the `32` bytes
+    /// per proof parent: under-counting it would let `accept` publish a commit that
+    /// `encode_store` then refuses, which permanently disables the plane.
     ///
     /// The material estimate counts one fact row per op ever committed. A fact row vanishes
     /// when a later op replaces its subject, so the estimate can only over-state: it may
     /// close the gate slightly early on an upsert-heavy history, never too late. Both
     /// budgets stay `O(1)` and, for realistic action sizes, the material budget is what
     /// closes the gate before the 8 MiB image does.
-    pub(super) fn admits(&self, author: PrincipalId, action_len: usize) -> bool {
-        if !matches!(action_len, 1..=MAX_ACTION) {
+    pub(super) fn admits(&self, author: PrincipalId, parents: usize, action_len: usize) -> bool {
+        if !matches!(action_len, 1..=MAX_ACTION) || parents > MAX_PARENTS {
             return false;
         }
-        if self.image_size() + 2 + COMMIT_FIXED + action_len > MAX_IMAGE {
+        if self.image_size() + 2 + COMMIT_FIXED + 32 * parents + action_len > MAX_IMAGE {
             return false;
         }
         let author_row = if self.authors.contains_key(&author) {
@@ -708,10 +712,18 @@ impl State {
                 ensure(author.0 == [0; 32] && proof == [0; 32])?;
             }
             state.materialize(&action, id, author, proof);
+            // `materialize` does not touch the budget counters, which `apply` owns. A
+            // restored snapshot must account for the fact rows it just loaded, or the
+            // material budget would be silently reborn and the next op would overflow
+            // `material_data` — the digest of which peers poll every second.
+            state.fact_bytes += FACT_FIXED + length;
         }
+        // A snapshot carries no commit log, so the log budget is genuinely free.
+        state.commit_bytes = 0;
         r.done()?;
         state.validate_material()?;
         ensure(state.material_data()? == data)?;
+        ensure(state.material_size() == data.len())?;
         Ok(state)
     }
     fn validate_material(&self) -> Result<()> {
