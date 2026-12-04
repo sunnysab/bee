@@ -252,6 +252,21 @@ function UpstreamMenu() {
   const active = upstreams.find((item) => item.id === activeId) ?? upstreams[0]
   const node = useNodeStatus()
 
+  const label = node.data?.alias
+    ? `${node.data.alias} · ${active?.kind === 'local' ? '本机' : (active?.label ?? '上游')}`
+    : (active?.label ?? '本机')
+
+  // 只有一个上游时没有可切换的对象：静态文本，不给下拉箭头。
+  if (upstreams.length <= 1) {
+    return (
+      <div className="hidden md:block">
+        <span className="flex h-9 max-w-[220px] items-center px-2 text-[15px] font-medium text-[var(--fg)]">
+          <span className="truncate">{label}</span>
+        </span>
+      </div>
+    )
+  }
+
   return (
     <div className="relative hidden md:block">
       <button
@@ -259,11 +274,7 @@ function UpstreamMenu() {
         onClick={() => setOpen((value) => !value)}
         className="flex h-9 max-w-[220px] items-center gap-2 rounded-[var(--radius-control)] px-2 text-[15px] font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
       >
-        <span className="truncate">
-          {node.data?.alias
-            ? `${node.data.alias} · ${active?.kind === 'local' ? '本机' : (active?.label ?? '上游')}`
-            : (active?.label ?? '本机')}
-        </span>
+        <span className="truncate">{label}</span>
         <ChevronDown size={12} className="shrink-0 text-[var(--subtle-fg)]" />
       </button>
       {open ? (
@@ -305,9 +316,11 @@ function UpstreamMenu() {
                 未连接节点，只显示本机项。
               </p>
             ) : null}
-            <p className="px-2 pt-1.5 pb-1 text-[12.5px] text-[var(--subtle-fg)]">
-              远端上游经由 SSH 隧道，只读。
-            </p>
+            {upstreams.some((upstream) => upstream.kind !== 'local') ? (
+              <p className="px-2 pt-1.5 pb-1 text-[12.5px] text-[var(--subtle-fg)]">
+                远端上游二选一：只读。
+              </p>
+            ) : null}
           </div>
         </>
       ) : null}
@@ -457,8 +470,10 @@ function MobileTopbarSheet({
           }}
         />
 
-        <p className="px-2 pt-2 pb-1 text-[12.5px] font-medium text-[var(--muted-fg)]">上游</p>
-        {upstreams.map((upstream) => {
+        {upstreams.length > 1 ? (
+          <p className="px-2 pt-2 pb-1 text-[12.5px] font-medium text-[var(--muted-fg)]">上游</p>
+        ) : null}
+        {upstreams.length > 1 ? upstreams.map((upstream) => {
           const selected = upstream.id === activeId
           return (
             <button
@@ -480,7 +495,7 @@ function MobileTopbarSheet({
               {selected ? <Check size={16} className="shrink-0 text-[var(--honey-text)]" /> : null}
             </button>
           )
-        })}
+        }) : null}
       </div>
     </div>
   )
