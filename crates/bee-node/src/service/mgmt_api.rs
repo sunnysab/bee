@@ -293,6 +293,26 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid(
             "MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY" | "MANAGEMENT_PROPOSAL_QUEUE_FULL",
         ) => "RESOURCE_EXHAUSTED",
+        // 治理写入的容量与版本类拒绝：界面据此区分「额度满」与「参数错」。
+        Error::Invalid("MANAGEMENT_CAPACITY") => "RESOURCE_EXHAUSTED",
+        Error::Invalid(
+            "MANAGEMENT_STALE_RULE_EXPECTED"
+            | "MANAGEMENT_RULE_EXPECTED_NOT_PARENT"
+            | "MANAGEMENT_NOT_ANCESTOR"
+            | "MANAGEMENT_AUTHOR_EQUIVOCATION"
+            | "MANAGEMENT_ROOT_EQUIVOCATION",
+        ) => "CONFLICT",
+        Error::Invalid(
+            "MANAGEMENT_SCOPE_ESCALATION"
+            | "MANAGEMENT_MASK_ESCALATION"
+            | "MANAGEMENT_TERM_ESCALATION"
+            | "MANAGEMENT_PROOF_SUBJECT"
+            | "MANAGEMENT_PROOF_DEPTH",
+        ) => "PERMISSION_DENIED",
+        Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER") => "NOT_FOUND",
+        Error::Invalid("MANAGEMENT_MEMBER_REMOVED" | "MANAGEMENT_CAPABILITY_REVOKED") => {
+            "CONFLICT"
+        }
         Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
         Error::Invalid(
             "DHT_BOOTSTRAP_NOT_PERMITTED"
