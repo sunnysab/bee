@@ -77,10 +77,15 @@ pub(crate) fn ownership(document: &serde_json::Value) -> Result<Ownership> {
 
 /// The complete ruleset for one gateway state, as one atomic `nft -f -` document.
 ///
-/// Traffic from the overlay link towards a masqueraded prefix leaves through the underlay with
-/// the gateway's source address; the reply comes back and is routed by the ordinary host route
-/// for the member address. `oifname` excludes the overlay link itself, so a packet that is merely
-/// being tunnelled to another member is never rewritten here.
+/// A member's packet keeps its overlay source address and names the destination inside the
+/// gateway's LAN. In `postrouting` that packet has not yet left the overlay, so the selector that
+/// identifies it is its **destination**: `ip daddr <published prefix> masquerade` rewrites the
+/// source to the gateway's underlay address, and the reply is unrouted by the ordinary host route
+/// for the member address. Selecting on `saddr` could never match a member's own overlay address
+/// and would leave the packet un-NATed, so the LAN would answer a source it cannot reach.
+///
+/// `oifname` excludes the overlay link itself: a packet merely being tunnelled to another member
+/// must never be rewritten here.
 pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>) -> Result<String> {
     if !valid_interface(interface) {
         return Err(Error::Invalid("HOST_NAT_INTERFACE"));
@@ -115,7 +120,8 @@ pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>) -> Res
     document.push_str(&format!("    oifname {quoted} return\n"));
     for prefix in masquerade {
         let family = if prefix.addr().is_ipv4() { "ip" } else { "ip6" };
-        document.push_str(&format!("    {family} saddr {prefix} masquerade\n"));
+        // Member traffic keeps its overlay source; the LAN is the destination.
+        document.push_str(&format!("    {family} daddr {prefix} masquerade\n"));
     }
     document.push_str("  }\n");
     document.push_str("}\n");
@@ -155,13 +161,21 @@ mod tests {
     }
 
     #[test]
-    fn a_ruleset_names_the_table_marker_and_each_canonical_prefix() {
+    fn a_ruleset_names_the_table_marker_and_selects_the_published_destination() {
         let document = ruleset("bee0", &prefixes(&["10.5.0.0/16", "fd00::/64"])).unwrap();
         assert!(document.starts_with("table inet bee_nat {\n"));
         assert!(document.contains("comment \"bee-nat-v1\""));
         assert!(document.contains("oifname \"bee0\" return"));
-        assert!(document.contains("ip saddr 10.5.0.0/16 masquerade"));
-        assert!(document.contains("ip6 saddr fd00::/64 masquerade"));
+        // A member's packet keeps its overlay source, so only the destination identifies the
+        // traffic that must be masqueraded on the way to the LAN.
+        assert!(document.contains("ip daddr 10.5.0.0/16 masquerade"));
+        assert!(document.contains("ip6 daddr fd00::/64 masquerade"));
+        // The source selector is the defect this test pins: it can never match a member's own
+        // overlay address, so the packet would leave un-NATed.
+        assert!(
+            !document.contains(" saddr "),
+            "masquerade must select the destination prefix, not the source:\n{document}"
+        );
         // masquerade 是 NAT 语句，只有 `type nat` 链接受它；`type filter` 会让整份规则集
         // 在 nft 里以 "Operation not supported" 整份失败。
         assert!(
