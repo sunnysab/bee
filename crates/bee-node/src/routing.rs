@@ -213,6 +213,10 @@ pub struct Routes {
     /// an exit can neither inject an unrelated public source nor arrive through any other relay.
     returns: BTreeMap<(IpAddr, IpAddr), (u64, NodeId)>,
     fingerprint: [u8; 32],
+    /// The plan derived from `resolution`. Rebuilding it per packet allocated three collections
+    /// and scanned every route on the data path, so it is derived once here and only read after.
+    /// Every mutation of the inputs goes through `recompute`, which is what keeps it honest.
+    plan: RoutingPlan,
     /// Set whenever a version floor moved, so persistence stays off the receive path.
     floors_dirty: bool,
     version: u64,
@@ -244,6 +248,7 @@ impl Routes {
             health: Vec::new(),
             returns: BTreeMap::new(),
             fingerprint: [0; 32],
+            plan: RoutingPlan::default(),
             floors_dirty: false,
             version: 0,
             materialized: 0,
@@ -519,6 +524,50 @@ impl Routes {
         }
         self.resolution = resolution;
         self.table = table;
+        // The only place the plan is derived. `routing_plan` and `routing_publishes` read this,
+        // so a stale plan would mean a stale publish set on the data path.
+        self.plan = self.derive_plan();
+    }
+
+    /// What this routing version contributes to the overlay link.
+    ///
+    /// A node that publishes nothing is an ordinary client: it only steers the active prefixes it
+    /// accepted. A publisher also forwards and masquerades its own prefixes, which is the gateway
+    /// half. Local config is the only input to `masquerade`, so a remote advertisement's bit can
+    /// never turn this node into a NAT for someone else's subnet.
+    fn derive_plan(&self) -> RoutingPlan {
+        // 本机自己发布的前缀是本机已有的网络，不是通往别处的路由；默认路由更不能装进下发
+        // 链路的 TUN，否则出口节点会把自己所有公网流量再绕回 mesh。
+        let published: Vec<CidrPrefix> = self
+            .config
+            .publish
+            .iter()
+            .map(|published| published.prefix)
+            .collect();
+        let routes = self
+            .resolution
+            .routes()
+            .iter()
+            .filter(|route| route.status == RouteStatus::Active)
+            .map(|route| route.advertisement.prefix)
+            .filter(|prefix| {
+                !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
+            })
+            .collect();
+        // 只有本机发布前缀时才是网关：此时才转发，并只伪装本机自己的发布前缀。
+        let gateway = !self.config.publish.is_empty();
+        let masquerade = self
+            .config
+            .publish
+            .iter()
+            .filter(|published| published.masquerade)
+            .map(|published| published.prefix)
+            .collect();
+        RoutingPlan {
+            routes,
+            masquerade,
+            forward: gateway,
+        }
     }
 
     fn advance(&mut self, now: u64) {
@@ -809,51 +858,19 @@ impl Routes {
         }
     }
 
-    /// What this routing version contributes to the overlay link.
+    /// The plan derived at the last [`Routes::recompute`].
     ///
-    /// A node that publishes nothing is an ordinary client: it only steers the active prefixes it
-    /// accepted. A publisher also forwards and masquerades its own prefixes, which is the gateway
-    /// half. Local config is the only input to `masquerade`, so a remote advertisement's bit can
-    /// never turn this node into a NAT for someone else's subnet.
-    pub(crate) fn routing_plan(&self) -> RoutingPlan {
-        // 本机自己发布的前缀是本机已有的网络，不是通往别处的路由；默认路由更不能装进下发
-        // 链路的 TUN，否则出口节点会把自己所有公网流量再绕回 mesh。
-        let published: Vec<CidrPrefix> = self
-            .config
-            .publish
-            .iter()
-            .map(|published| published.prefix)
-            .collect();
-        let routes = self
-            .resolution
-            .routes()
-            .iter()
-            .filter(|route| route.status == RouteStatus::Active)
-            .map(|route| route.advertisement.prefix)
-            .filter(|prefix| {
-                !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
-            })
-            .collect();
-        // 只有本机发布前缀时才是网关：此时才转发，并只伪装本机自己的发布前缀。
-        let gateway = !self.config.publish.is_empty();
-        let masquerade = self
-            .config
-            .publish
-            .iter()
-            .filter(|published| published.masquerade)
-            .map(|published| published.prefix)
-            .collect();
-        RoutingPlan {
-            routes,
-            masquerade,
-            forward: gateway,
-        }
+    /// Borrowed, not cloned: the data path reads it per packet and `bridge` re-materializes on
+    /// every pump, so neither may copy three collections. `RoutingPlan` is derived only from
+    /// `resolution` and `config`, which only `recompute` replaces.
+    pub(crate) fn routing_plan(&self) -> &RoutingPlan {
+        &self.plan
     }
 
     /// The prefix this node publishes that contains `destination`, or `None` for a non-gateway.
     /// The kernel forwards such a destination to the underlay instead of delivering it locally.
     pub(crate) fn routing_publishes(&self, destination: IpAddr) -> Option<CidrPrefix> {
-        self.routing_plan().publishes(destination)
+        self.plan.publishes(destination)
     }
 }
 
@@ -1279,7 +1296,7 @@ impl Node {
     /// only the active prefixes to steer. The returned prefixes are only those the resolution
     /// currently marks active; a route that lost to a conflict or whose advertiser is unreachable
     /// is never installed.
-    pub(crate) fn routing_plan(&self) -> Option<RoutingPlan> {
+    pub(crate) fn routing_plan(&self) -> Option<&RoutingPlan> {
         self.routing.as_ref().map(Routes::routing_plan)
     }
 

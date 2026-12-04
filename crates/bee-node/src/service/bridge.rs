@@ -423,9 +423,11 @@ impl Bridge {
         // NAT，所以客户端那次 install 不带 masquerade/forward。
         let mut masquerade = BTreeSet::new();
         let mut forward = false;
+        // The plan is exactly what `syscall`s once per materialization; extending `routes` with the
+        // steered prefixes clones only those, never the masquerade set the plan also hands over.
         if let Some(plan) = node.routing_plan() {
-            routes.extend(plan.routes);
-            masquerade = plan.masquerade;
+            routes.extend(plan.routes.iter().copied());
+            masquerade = plan.masquerade.clone();
             forward = plan.forward;
         }
         let desired = crate::management::routes::Desired {

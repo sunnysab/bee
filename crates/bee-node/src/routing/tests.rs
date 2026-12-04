@@ -768,6 +768,132 @@ fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
     assert!(node.routing_publishes("10.20.0.9".parse().unwrap()).is_none());
 }
 
+/// The plan is a cache, so every path that can change the resolution must refresh it. Each case
+/// below mutates one input and asserts the cache equals a fresh derivation from the same state —
+/// a stale cache would silently keep a withdrawn route steered, or a published prefix closed.
+#[test]
+fn the_cached_plan_follows_every_resolution_change() {
+    let origin = identity();
+    let peers = trust(&[&origin]);
+    let mut routes = router(
+        vec![grant_for(&origin, "site", prefix("10.7.0.0", 24))],
+        0,
+    );
+    // Health is an input to the resolution: an advertiser this receiver cannot reach resolves to
+    // no active route at all, so every case below needs the origin reachable.
+    routes.observe(BTreeMap::new(), health(&[&origin]), 0);
+    let consistent = |routes: &Routes| {
+        let derived = routes.derive_plan();
+        assert_eq!(*routes.routing_plan(), derived, "cache diverged from a fresh derivation");
+    };
+
+    // receive: a new active route appears in the plan immediately.
+    routes
+        .receive(
+            &record(
+                &origin,
+                advertisement(&origin, "site", prefix("10.7.0.0", 24), 1, 0, 120),
+                WALL,
+                WALL + 120,
+            ),
+            &peers,
+            WALL,
+            0,
+        )
+        .unwrap();
+    consistent(&routes);
+    assert!(routes.routing_publishes("10.7.0.5".parse().unwrap()).is_none());
+    assert_eq!(
+        routes.routing_plan().routes,
+        BTreeSet::from([prefix("10.7.0.0", 24)])
+    );
+
+    // withdraw: a strictly newer withdrawal drops the record out of the plan.
+    let withdrawal = RouteRecord::withdraw(
+        advertisement(&origin, "site", prefix("10.7.0.0", 24), 2, 0, 120),
+        &origin,
+        NET,
+        [7; 16],
+        WALL,
+        WALL + 120,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    routes.receive(&withdrawal, &peers, WALL, 0).unwrap();
+    consistent(&routes);
+    assert!(routes.routing_plan().routes.is_empty());
+
+    // expire: a record that reaches its deadline is gone, and so is its route.
+    routes
+        .receive(
+            &record(
+                &origin,
+                advertisement(&origin, "site", prefix("10.7.0.0", 24), 3, 0, 60),
+                WALL,
+                WALL + 60,
+            ),
+            &peers,
+            WALL,
+            0,
+        )
+        .unwrap();
+    consistent(&routes);
+    assert!(!routes.routing_plan().routes.is_empty());
+    routes.expire(WALL + 61, 61_000).unwrap();
+    consistent(&routes);
+    assert!(routes.routing_plan().routes.is_empty());
+
+    // prune: losing membership drops the advertiser's routes.
+    routes
+        .receive(
+            &record(
+                &origin,
+                advertisement(&origin, "site", prefix("10.7.0.0", 24), 4, 0, 300),
+                WALL,
+                WALL + 300,
+            ),
+            &peers,
+            WALL,
+            0,
+        )
+        .unwrap();
+    consistent(&routes);
+    assert!(!routes.routing_plan().routes.is_empty());
+    routes.prune(&trust(&[]), WALL);
+    consistent(&routes);
+    assert!(routes.routing_plan().routes.is_empty());
+
+    // observe: health is an input to the resolution, so it refreshes the cache too.
+    let mut routes = router(
+        vec![grant_for(&origin, "site", prefix("10.7.0.0", 24))],
+        0,
+    );
+    routes
+        .receive(
+            &record(
+                &origin,
+                advertisement(&origin, "site", prefix("10.7.0.0", 24), 1, 0, 300),
+                WALL,
+                WALL + 300,
+            ),
+            &peers,
+            WALL,
+            0,
+        )
+        .unwrap();
+    // Health arrives after the record: this is the observe path refreshing the cache.
+    routes.observe(BTreeMap::new(), health(&[&origin]), 0);
+    consistent(&routes);
+    assert_eq!(
+        routes.routing_plan().routes,
+        BTreeSet::from([prefix("10.7.0.0", 24)])
+    );
+    routes.observe(BTreeMap::new(), Vec::new(), 0);
+    consistent(&routes);
+    assert!(routes.routing_plan().routes.is_empty());
+}
+
 #[test]
 fn a_route_payload_reaches_its_own_branch_not_the_unsupported_fallback() {
     let mut lab = Lab::new(2);
