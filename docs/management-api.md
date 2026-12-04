@@ -113,6 +113,8 @@
 
 `root` 为假表示这把密钥只能提交其授权范围内的动作；界面据此提示「非治理根」而不是隐藏入口。`grants` 只含自有条目，因此不能用它枚举能力表——那需要 `management.capabilities`。
 
+**取作者序号用 `management.self`，不要用 `management.head {author_public}`。** 桥把 `management.head` 固定在成员 socket 上（免认证直通），并在转发前本地拒绝 `author_public`/`capability_proof` 两个参数，所以经桥调用 `head {author_public}` 永远拿不到序号。`management.self` 对任何已认证 admin 都返回自己的 `next_author_seq`，覆盖同一用途，且不需要额外参数。
+
 ### 成员治理
 
 `members.add`、`members.remove` 都接收 `{signed_op}`，分别只接受 `add_member`、`remove_member` 的签名操作。要求全网 `MANAGE_MEMBERS`，操作签名者必须是当前认证管理员，治理状态仍校验签名、能力证明及操作约束。两者均需幂等 key；新受理返回 `{op_id,state:"queued",committed:false}`，已有提交则返回与 `management.op_status` 相同的状态。写入成功不等于业务已生效。
