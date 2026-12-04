@@ -522,6 +522,32 @@ fn management_self_reports_the_revoking_op_of_a_revoked_grant() {
     });
 }
 
+/// 成员行的派生字段：`resource` 必须等于 `node_resource(node)`；`principal` 恒为 null，
+/// 因为成员声明只存 NodeID，而 NodeID 是公钥的单向散列。
+#[test]
+fn member_rows_expose_the_acl_resource_and_no_principal() {
+    crate::runtime::handle().block_on(async {
+        let (mut lab, _) = managed(&[], true);
+        let mut rpc = dispatcher(&lab, 0, "");
+        let reply = root(&mut lab, &mut rpc, "members.list", json!({"limit": 100}), None).await;
+        let items = reply["result"]["items"].as_array().expect("items 数组");
+        assert!(!items.is_empty(), "fixture 里至少有一个成员");
+        for row in items {
+            let raw = row["node"].as_str().unwrap();
+            let mut node = [0u8; 32];
+            for (i, byte) in node.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).unwrap();
+            }
+            assert_eq!(
+                row["resource"],
+                json!(Hex(gov::node_resource(&node))),
+                "resource 必须是 node_resource(node)"
+            );
+            assert_eq!(row["principal"], json!(null), "无公钥，principal 不可派生");
+        }
+    });
+}
+
 #[test]
 fn member_proposals_and_authorized_lookup_keep_durable_distinct_method_results() {
     crate::runtime::handle().block_on(async {

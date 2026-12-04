@@ -57,6 +57,31 @@
 
 `version` 是解析版本，`materialized` 是数据面已安装的版本；`materialized < version` 表示内核转发表尚未跟上。`refused` 的键是固定的六个拒绝原因，不含 peer 或前缀。该视图只读，不触发探测、不改路由，也不代表远端状态。修改 `[routing]` 仍需重启 `bee.service`（`config.reload` 对 `routing` 返回 `RESTART_REQUIRED`）。
 
+### 成员行的派生字段
+
+`members.get` 与 `members.list` 的每个 `member` 行带两个派生字段：
+
+| 字段 | 值 |
+| --- | --- |
+| `resource` | `node_resource(node)` = `BLAKE3("mesh-node-resource-v1\0" ‖ node)[..16]`，即 `PutAclRule.resource` 要填的 16 字节资源 ID |
+| `principal` | 恒为 `null` |
+
+`resource` 由 NodeID 直接派生，永远可算。`principal` 则**无法**从成员声明派生：声明只存 `NodeID`，而 `NodeID = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向散列，拿不到公钥就算不出 `principal_id(公钥)`。因此授权表单里的主体仍需外部提供（CLI 的 `grant-capability` 输出，或用公钥自行计算），本机不会编造一个值。字段保留在响应里是为形状稳定。
+
+### 治理错误码
+
+`INVALID_ARGUMENT` 只表示「参数本身不成立」。治理写入的语义化拒绝映射到更具体的顶层码，界面据此决定文案与是否可重试：
+
+| 短码 | 顶层码 |
+| --- | --- |
+| `MANAGEMENT_CAPACITY` | `RESOURCE_EXHAUSTED`（可重试；额度用尽） |
+| `MANAGEMENT_STALE_RULE_EXPECTED`、`MANAGEMENT_RULE_EXPECTED_NOT_PARENT`、`MANAGEMENT_NOT_ANCESTOR`、`MANAGEMENT_AUTHOR_EQUIVOCATION`、`MANAGEMENT_ROOT_EQUIVOCATION`、`MANAGEMENT_MEMBER_REMOVED`、`MANAGEMENT_CAPABILITY_REVOKED` | `CONFLICT`（目标版本已变或已失效） |
+| `MANAGEMENT_SCOPE_ESCALATION`、`MANAGEMENT_MASK_ESCALATION`、`MANAGEMENT_TERM_ESCALATION`、`MANAGEMENT_PROOF_SUBJECT`、`MANAGEMENT_PROOF_DEPTH` | `PERMISSION_DENIED`（越权） |
+| `MANAGEMENT_UNKNOWN_MEMBER` | `NOT_FOUND` |
+| `MANAGEMENT_POOL_OVERLAP`、`MANAGEMENT_VIP_OVERLAP`、`MANAGEMENT_BAD_PREFIX` | `INVALID_ARGUMENT`（地址本身不成立） |
+
+顶层 `message` 是固定的短句，不含具体冲突对象；原始短码不上线，需按 `docs/` 与 CLI 输出定位。区分「额度满」与「参数错」只依赖顶层码。
+
 ### 本机签名者与自身授权
 
 `management.self {}` 返回调用方（`admin_public_key`）自己的身份与授权，不接受任何参数。它以 `DELEGATE_ADMIN` 授权，且只按调用方主体过滤——不存在能读取他人身份的入口，因此它不扩大暴露面。
