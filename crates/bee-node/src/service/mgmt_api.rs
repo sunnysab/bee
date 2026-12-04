@@ -2580,6 +2580,7 @@ impl Dispatcher {
             | "observability.paths"
             | "observability.neighbors"
             | "observability.topology"
+            | "observability.routing"
             | "observability.nodes"
             | "network.export" => self.list(method, params, admin.ok_or(DENIED)?, context),
             _ => Err(Error::Invalid("UNSUPPORTED")),
@@ -2826,6 +2827,8 @@ impl Dispatcher {
                     }
                     nodes.into_values().collect()
                 }
+                // 一次性快照：item 恒为 1，`routing` 为 null 表示本机未启用路由广告。
+                "observability.routing" => vec![json!({"routing": runtime::routing_view(node)})],
                 _ => topology_values(node, wall, now)?,
             }
         } else {
@@ -3205,6 +3208,7 @@ fn known_method(method: &str) -> bool {
             | "observability.paths"
             | "observability.neighbors"
             | "observability.topology"
+            | "observability.routing"
             | "observability.statistics"
             | "observability.nodes"
             | "requests.get"
@@ -3545,6 +3549,7 @@ fn authorize(
         | "observability.paths"
         | "observability.neighbors"
         | "observability.topology"
+        | "observability.routing"
         | "observability.statistics"
         | "observability.nodes" => network(DELEGATE_ADMIN),
         _ => false,

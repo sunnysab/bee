@@ -84,6 +84,7 @@ const ADMIN_READS: &[&str] = &[
     "observability.paths",
     "observability.neighbors",
     "observability.topology",
+    "observability.routing",
     "observability.statistics",
     "observability.nodes",
     "audit.list",

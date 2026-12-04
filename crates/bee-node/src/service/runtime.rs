@@ -827,7 +827,7 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
 }
 
 /// 路由广告的只读观察：候选、选择、冲突、期限与物化状态；未启用时为 `null`。
-fn routing_view(node: &Node) -> Value {
+pub(super) fn routing_view(node: &Node) -> Value {
     let Some(view) = node.routing_observation() else {
         return Value::Null;
     };
