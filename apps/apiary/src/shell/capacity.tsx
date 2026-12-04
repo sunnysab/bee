@@ -191,10 +191,8 @@ function CapacityDrawer({
                 {`${formatBytes(capacity.imageUsed)} / ${formatBytes(capacity.imageLimit)}`}
               </FactRow>
               <FactRow label="已提交 op">{formatOps.format(capacity.ops)}</FactRow>
-              <FactRow label="写入闸门">material 总是先于 image 耗尽，所以按它计</FactRow>
-              <FactRow label="数据来源">
-                node.status.management.capacity（与写入闸门 State::admits 同源）
-              </FactRow>
+              <FactRow label="写入闸门">material 先于 image 耗尽，按它计</FactRow>
+              <FactRow label="数据来源">node.status 的 management.capacity</FactRow>
             </div>
           </div>
         </Section>
@@ -202,7 +200,7 @@ function CapacityDrawer({
         <Section title="上限由什么决定">
           <div className="flex flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
             <p>
-              治理状态是两个 8 MiB 槽，写入按编码后的镜像字节判定，不是按提交条数。
+              上面的四个数与写入闸门 State::admits 同源。治理状态是两个 8 MiB 槽，写入按编码后的镜像字节判定，不是按提交条数。
               镜像（8 MiB）与 material（4 MiB）两套预算同时生效，material 的每 op 成本
               总高于 image 的一半，所以 material 先耗尽——它是真正的闸门。
             </p>
