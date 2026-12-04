@@ -192,10 +192,10 @@ export function ObservabilityPage() {
             </MetricCell>
             <MetricCell>
               <Metric
-                label="丢包"
+                label="节点丢包"
                 icon={<ArrowUpDown size={16} strokeWidth={1.75} />}
                 value={loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}
-                sub="drops / (delivered + drops)"
+                sub={loss === null ? '还没有计数' : 'drops / (delivered + drops)'}
               />
             </MetricCell>
           </MetricRow>

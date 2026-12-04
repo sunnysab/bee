@@ -171,7 +171,7 @@ export function OverviewPage() {
                   label="RTT p95"
                   icon={<Gauge size={16} strokeWidth={1.75} />}
                   value={rtt === null ? '—' : formatMicros(rtt)}
-                  sub={`当前快照 · loss ${loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}`}
+                  sub={loss === null ? '当前快照 · 还没有丢包计数' : `当前快照 · 节点丢包 ${(loss * 100).toFixed(2)}%`}
                 />
               </MetricCell>
             </MetricRow>

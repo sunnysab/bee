@@ -88,11 +88,17 @@ export function histogramPercentile(
   return boundsUs[boundsUs.length - 1] ?? null
 }
 
-/** 丢包率 = drops /（delivered + drops）。 */
+/**
+ * 节点丢包率 = drops /（delivered + drops）。
+ *
+ * 缺失 `delivered_packets_total` 时返回 `null`：没有分母就算不出比例，
+ * 把缺失当 0 会得到 100%，那会让运维以为节点全丢包。没有流量同样返回 `null`。
+ * `drops` 是 `DropReason` 九个互斥原因的计数，求和即全节点丢包总数。
+ */
 export function dropRatio(view: StatisticsView | undefined): number | null {
   if (!view) return null
-  const deliveredIndex = counterIndex(view, 'delivered_packets_total')
-  const delivered = deliveredIndex < 0 ? 0 : (view.snapshot.counters[deliveredIndex] ?? 0)
+  const delivered = counterValue(view, 'delivered_packets_total')
+  if (delivered === null) return null
   const drops = view.snapshot.drops.reduce((sum, value) => sum + value, 0)
   const total = drops + delivered
   return total === 0 ? null : drops / total
