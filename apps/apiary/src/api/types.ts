@@ -260,6 +260,13 @@ export type TopologyItem = TopologyNodeItem | TopologyLinkItem | TopologyRouteIt
 
 export interface MemberRecord {
   node: Hex32
+  /** `node_resource(node)`，ACL 规则的 `resource` 就用它。 */
+  resource: Hex16
+  /**
+   * 恒为 `null`：成员声明只存 NodeID，而 NodeID 是公钥的单向散列，
+   * 从它推不出 `principal_id(公钥)`。字段存在是为形状稳定。
+   */
+  principal: Hex32 | null
   expires: Decimal
   relay: boolean
   data: boolean

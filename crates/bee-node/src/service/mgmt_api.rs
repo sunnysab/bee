@@ -3683,8 +3683,13 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
     response["error"]["details"] = op_status(node, id).unwrap_or(Value::Null);
     Some(response)
 }
+/// 成员行。
+///
+/// `resource` 是 `node_resource(node)`，ACL 表单需要它。`principal` 恒为 `null`：成员声明
+/// 只存 NodeID，而 `NodeId = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向的，从 NodeID
+/// 推不出公钥，也就推不出 `principal_id(公钥)`。字段保留在响应里是为形状稳定，不是占位。
 fn member_value(m: MemberView) -> Value {
-    json!({"node":hex(&m.node),"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":hex(&m.op)})
+    json!({"node":hex(&m.node),"resource":hex(&node_resource(&m.node)),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":hex(&m.op)})
 }
 fn acl_values(state: &State) -> Result<Vec<Value>> {
     let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":hex(&r.rule),"subject":hex(&r.subject),"resource":hex(&r.resource),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":hex(&r.op)})).collect();
@@ -3739,4 +3744,59 @@ fn topology_values(node: &Node, wall: u64, now: u64) -> Result<Vec<Value>> {
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::*;
+
+    /// `failure()` 的顶层码映射。治理写入的这些短码此前全部落进 `INVALID_ARGUMENT`
+    /// 兜底，界面因此分不清「额度满」「版本过期」与「参数写错」。
+    #[test]
+    fn governance_refusals_keep_their_meaning_in_the_top_level_code() {
+        // 容量：界面唯一能区分「额度满」与「参数错」的信号。
+        let exhausted = failure(json!("t"), Error::Invalid("MANAGEMENT_CAPACITY"));
+        assert_eq!(exhausted["error"]["code"], json!("RESOURCE_EXHAUSTED"));
+        assert_eq!(exhausted["error"]["retryable"], json!(true), "容量可重试");
+        // 版本/祖先冲突。
+        for short in [
+            "MANAGEMENT_STALE_RULE_EXPECTED",
+            "MANAGEMENT_RULE_EXPECTED_NOT_PARENT",
+            "MANAGEMENT_NOT_ANCESTOR",
+            "MANAGEMENT_AUTHOR_EQUIVOCATION",
+            "MANAGEMENT_CAPABILITY_REVOKED",
+        ] {
+            let body = failure(json!("t"), Error::Invalid(short));
+            assert_eq!(body["error"]["code"], json!("CONFLICT"), "{short}");
+        }
+        // 越权。
+        for short in [
+            "MANAGEMENT_SCOPE_ESCALATION",
+            "MANAGEMENT_MASK_ESCALATION",
+            "MANAGEMENT_TERM_ESCALATION",
+            "MANAGEMENT_PROOF_SUBJECT",
+            "MANAGEMENT_PROOF_DEPTH",
+        ] {
+            let body = failure(json!("t"), Error::Invalid(short));
+            assert_eq!(body["error"]["code"], json!("PERMISSION_DENIED"), "{short}");
+        }
+        // 成员不存在。
+        assert_eq!(
+            failure(json!("t"), Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER"))["error"]["code"],
+            json!("NOT_FOUND")
+        );
+        assert_eq!(
+            failure(json!("t"), Error::Invalid("MANAGEMENT_MEMBER_REMOVED"))["error"]["code"],
+            json!("CONFLICT")
+        );
+        // 其它语法类短码仍按参数错处理。
+        for short in [
+            "MANAGEMENT_POOL_OVERLAP",
+            "MANAGEMENT_VIP_OVERLAP",
+            "MANAGEMENT_BAD_PREFIX",
+        ] {
+            let body = failure(json!("t"), Error::Invalid(short));
+            assert_eq!(body["error"]["code"], json!("INVALID_ARGUMENT"), "{short}");
+        }
+    }
 }
