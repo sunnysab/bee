@@ -190,7 +190,7 @@ export function TopologyPage() {
             </aside>
           ) : null}
 
-          <div className="pointer-events-none absolute bottom-2 left-4 flex items-center gap-3">
+          <div className="pointer-events-none flex items-center gap-3 max-md:pt-2 md:absolute md:bottom-2 md:left-4">
             <span className="flex items-center gap-1.5 text-[12.5px] text-[var(--subtle-fg)]">
               <Dot tone="success" />
               <span>{nodeCount} 节点</span>

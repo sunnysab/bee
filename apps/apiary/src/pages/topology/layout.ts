@@ -36,6 +36,13 @@ interface LayoutOptions {
   nodeWidth: number
   nodeHeight: number
   mode?: 'layered' | 'radial'
+  /**
+   * 窄屏网格：本机占顶行，对端按该列数向下排，坐标即容器像素。
+   * 概览缩略用三列更紧凑，完整拓扑两列更松。
+   */
+  narrowColumns?: number | undefined
+  /** 网格最多铺多少个对端；缩略图只放得下前几行，其余靠标题里的计数说明。 */
+  narrowLimit?: number | undefined
 }
 
 function round(value: number): number {
@@ -142,6 +149,43 @@ export function buildTopologyGraph(options: LayoutOptions): TopoGraph {
       edges: radialEdges,
       width,
       height,
+      nodeWidth,
+      nodeHeight,
+    }
+  }
+
+  const columns = options.narrowColumns
+  if (columns) {
+    /* 本机占顶行，对端按列数往下铺；坐标就是容器像素，无需整体缩放。 */
+    const visible = options.narrowLimit ? ordered.slice(0, options.narrowLimit) : ordered
+    const gapX = (width - nodeWidth * columns) / columns
+    const cellY = nodeHeight + 14
+    nodes[0] = { ...nodes[0]!, x: round((width - nodeWidth) / 2), y: 0 }
+    visible.forEach((peer, index) => {
+      const next = nextByPeer.get(peer)
+      const kind: TopoNode['kind'] =
+        next === peer ? 'direct' : relayFlag.get(peer) === true ? 'relay' : 'remote'
+      nodes.push({
+        id: peer,
+        label: labelOf(peer),
+        sublabel: `${kind} ${rttLabel(minRtt.get(peer))}`,
+        kind,
+        x: round(gapX / 2 + (index % columns) * (nodeWidth + gapX)),
+        y: round(nodeHeight + 28 + Math.floor(index / columns) * cellY),
+      })
+    })
+    const rows = Math.ceil(visible.length / columns)
+    const gridEdges: TopoEdge[] = visible.map((peer) => {
+      const next = nextByPeer.get(peer)
+      const kind: TopoEdge['kind'] =
+        next === undefined || next === peer ? 'direct' : 'relay'
+      return { id: `${localId}-${peer}`, source: localId, target: peer, kind }
+    })
+    return {
+      nodes,
+      edges: gridEdges,
+      width,
+      height: nodeHeight * 2 + 28 + rows * cellY,
       nodeWidth,
       nodeHeight,
     }

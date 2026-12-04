@@ -1,17 +1,32 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation } from '@tanstack/react-router'
-import { Bell, ChevronDown, RefreshCw } from 'lucide-react'
+import {
+  Bell,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Monitor,
+  Moon,
+  MoreHorizontal,
+  RefreshCw,
+  Search,
+  Sun,
+  X,
+} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { cn } from '../lib/cn'
 import { shortHex } from '../lib/format'
 import { useConnection, useNodeStatus } from '../state/connection'
+import { applyTheme, useTheme } from '../state/theme'
 import { useAttention } from './attention'
 import { DISCONNECTED_LABEL } from '../lib/labels'
 import { Dot } from './primitives'
 import { ALL_NAV_ITEMS, activeNavItem } from './nav'
+import type { NavItem } from './nav'
 import { CommandPalette } from './CommandPalette'
 
-/** 顶栏 44：上游切换、面包屑、搜索、本机标识、连接状态、刷新、铃。 */
+/** 顶栏 44：上游切换、面包屑、搜索、本机标识、连接状态、刷新、铃。窄屏另起一行结构，见 [`MobileTopbar`]。 */
 export function Topbar() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const current = activeNavItem(pathname)
@@ -26,6 +41,7 @@ export function Topbar() {
   const queryClient = useQueryClient()
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [bellOpen, setBellOpen] = useState(false)
+  const [overflowOpen, setOverflowOpen] = useState(false)
   const attention = useAttention()
 
   useEffect(() => {
@@ -43,10 +59,14 @@ export function Topbar() {
 
   return (
     <header className="relative flex h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-3 md:px-5">
-      <div className="flex min-w-0 items-center gap-2">
+      {/* 窄屏：当前页名 + 连接点 + 溢出菜单。NodeId、搜索、上游、刷新都收进溢出菜单。 */}
+      <div className="flex min-w-0 items-center gap-1.5 md:gap-2">
+        <span className="truncate text-[15px] font-medium text-[var(--fg)] md:hidden">
+          {current?.label ?? 'apiary'}
+        </span>
         <UpstreamMenu />
-        <span className="hidden text-[15px] text-[var(--subtle-fg)] sm:inline">/</span>
-        <span className="truncate text-[15px] text-[var(--muted-fg)]">
+        <span className="hidden text-[15px] text-[var(--subtle-fg)] md:inline">/</span>
+        <span className="hidden truncate text-[15px] text-[var(--muted-fg)] md:inline">
           {current?.label ?? 'apiary'}
         </span>
       </div>
@@ -64,7 +84,7 @@ export function Topbar() {
 
       <div className="ml-auto flex shrink-0 items-center gap-1 md:gap-2">
         {upstream?.readOnly ? (
-          <span className="hidden text-[12.5px] text-[var(--warning-text)] sm:inline">只读</span>
+          <span className="hidden text-[12.5px] text-[var(--warning-text)] md:inline">只读</span>
         ) : null}
         <CopyNodeId nodeId={node.data?.node_id} />
         <button
@@ -73,10 +93,10 @@ export function Topbar() {
           onClick={() => {
             void probe()
           }}
-          className="flex items-center gap-2 rounded-[var(--radius-control)] px-1.5 text-[12.5px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)]"
+          className="flex size-11 items-center justify-center gap-2 rounded-[var(--radius-control)] text-[12.5px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] md:h-auto md:w-auto md:px-1.5"
         >
           <Dot tone={status === 'connected' ? 'success' : 'idle'} />
-          <span className="hidden sm:inline">
+          <span className="hidden md:inline">
             {status === 'connected'
               ? `已连接${alias ? ` · ${alias}` : ''}`
               : status === 'probing'
@@ -89,12 +109,26 @@ export function Topbar() {
           onClick={() => {
             void queryClient.invalidateQueries()
           }}
+          className="max-md:hidden"
         >
           <RefreshCw size={17} strokeWidth={1.75} />
         </IconButton>
-        <IconButton label="通知" onClick={() => setBellOpen((open) => !open)}>
+        <IconButton
+          label="通知"
+          onClick={() => setBellOpen((open) => !open)}
+          className="max-md:hidden"
+        >
           <Bell size={17} strokeWidth={1.75} />
         </IconButton>
+        <button
+          type="button"
+          aria-label="更多操作"
+          aria-expanded={overflowOpen}
+          onClick={() => setOverflowOpen(true)}
+          className="flex size-11 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)] md:hidden"
+        >
+          <MoreHorizontal size={20} strokeWidth={1.75} />
+        </button>
       </div>
 
       {bellOpen ? (
@@ -140,6 +174,15 @@ export function Topbar() {
         </>
       ) : null}
 
+      <MobileTopbarSheet
+        open={overflowOpen}
+        onClose={() => setOverflowOpen(false)}
+        onSearch={() => {
+          setOverflowOpen(false)
+          setPaletteOpen(true)
+        }}
+      />
+
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </header>
   )
@@ -149,10 +192,12 @@ function IconButton({
   label,
   onClick,
   children,
+  className,
 }: {
   label: string
   onClick: () => void
   children: React.ReactNode
+  className?: string
 }) {
   return (
     <button
@@ -160,7 +205,10 @@ function IconButton({
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="flex size-9 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
+      className={cn(
+        'flex size-11 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)] md:size-9',
+        className,
+      )}
     >
       {children}
     </button>
@@ -188,7 +236,7 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
           .then(() => setCopied(true))
           .catch(() => setCopied(false))
       }}
-      className="hidden max-w-[140px] shrink-0 truncate px-1 font-mono text-[11px] text-[var(--subtle-fg)] opacity-70 transition-opacity hover:text-[var(--muted-fg)] hover:opacity-100 disabled:cursor-default sm:block"
+      className="hidden max-w-[140px] shrink-0 truncate px-1 font-mono text-[11px] text-[var(--subtle-fg)] opacity-70 transition-opacity hover:text-[var(--muted-fg)] hover:opacity-100 disabled:cursor-default md:block"
     >
       {copied ? '已复制' : nodeId ? shortHex(nodeId) : '—'}
     </button>
@@ -205,7 +253,7 @@ function UpstreamMenu() {
   const node = useNodeStatus()
 
   return (
-    <div className="relative">
+    <div className="relative hidden md:block">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
@@ -267,30 +315,45 @@ function UpstreamMenu() {
   )
 }
 
-/** 移动端底部 tab：概览 / 拓扑 / 节点 / 更多，56 + 安全区。 */
+/** 底部 tab：概览 / 拓扑 / 节点 / 诊断 / 更多；56 + 安全区。 */
 export function MobileNav({ onMore }: { onMore: () => void }) {
   const pathname = useLocation({ select: (location) => location.pathname })
-  const items = [
-    { label: '概览', path: '/', icon: ALL_NAV_ITEMS[0]?.icon },
-    { label: '拓扑', path: '/topology', icon: ALL_NAV_ITEMS[1]?.icon },
-    { label: '节点', path: '/nodes', icon: ALL_NAV_ITEMS[2]?.icon },
+  const active = activeNavItem(pathname)
+  const tabs: NavItem[] = [
+    { id: 'overview', label: '概览', path: '/', icon: ALL_NAV_ITEMS[0]!.icon },
+    { id: 'topology', label: '拓扑', path: '/topology', icon: ALL_NAV_ITEMS[1]!.icon },
+    { id: 'nodes', label: '节点', path: '/nodes', icon: ALL_NAV_ITEMS[2]!.icon },
+    { id: 'diagnostics', label: '诊断', path: '/diagnostics', icon: ALL_NAV_ITEMS[3]!.icon },
   ]
+  /* 不在前四个 tab 的页面都由「更多」承载，选中态跟着它走。 */
+  const moreSelected = active !== undefined && !tabs.some((item) => item.id === active.id)
+  const barHeight = 'h-[calc(56px_+_var(--safe-bottom))] pb-[var(--safe-bottom)]'
+
   return (
-    <nav className="flex h-14 shrink-0 items-stretch border-t border-[var(--border)] bg-[var(--panel)] px-2 pb-[env(safe-area-inset-bottom)] md:hidden">
-      {items.map((item) => {
+    <nav
+      aria-label="移动导航"
+      className={cn(
+        'flex shrink-0 items-stretch gap-0.5 border-t border-[var(--border)] bg-[var(--panel)] px-1 md:hidden',
+        barHeight,
+      )}
+    >
+      {tabs.map((item) => {
         const Icon = item.icon
-        const active =
-          pathname === item.path || (item.path !== '/' && pathname.startsWith(item.path))
+        const selected = active?.id === item.id
         return (
           <Link
-            key={item.path}
+            key={item.id}
             to={item.path}
+            aria-current={selected ? 'page' : undefined}
             className={cn(
-              'flex flex-1 flex-col items-center justify-center gap-1 text-[12.5px]',
-              active ? 'text-[var(--honey-text)]' : 'text-[var(--muted-fg)]',
+              'relative flex flex-1 flex-col items-center justify-center gap-1 text-[12.5px] transition-colors',
+              selected ? 'text-[var(--honey-text)]' : 'text-[var(--muted-fg)]',
             )}
           >
-            {Icon ? <Icon size={20} strokeWidth={1.75} /> : null}
+            {selected ? (
+              <span aria-hidden className="absolute inset-x-2 top-0 h-0.5 rounded-full bg-[var(--honey)]" />
+            ) : null}
+            <Icon size={22} strokeWidth={1.75} aria-hidden />
             {item.label}
           </Link>
         )
@@ -298,43 +361,203 @@ export function MobileNav({ onMore }: { onMore: () => void }) {
       <button
         type="button"
         onClick={onMore}
-        className="flex flex-1 flex-col items-center justify-center gap-1 text-[12.5px] text-[var(--muted-fg)]"
+        aria-current={moreSelected ? 'page' : undefined}
+        className={cn(
+          'relative flex flex-1 flex-col items-center justify-center gap-1 text-[12.5px]',
+          moreSelected ? 'text-[var(--honey-text)]' : 'text-[var(--muted-fg)]',
+        )}
       >
-        <span className="flex size-6 items-center justify-center rounded-full border border-[var(--border-strong)] text-[12.5px]">
-          ···
-        </span>
+        {moreSelected ? (
+          <span aria-hidden className="absolute inset-x-2 top-0 h-0.5 rounded-full bg-[var(--honey)]" />
+        ) : null}
+        <MoreHorizontal size={22} strokeWidth={1.75} aria-hidden />
         更多
       </button>
     </nav>
   )
 }
 
-export function MobileMoreSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** 溢出菜单：窄屏顶栏的搜索、刷新、上游、NodeId、主题。 */
+function MobileTopbarSheet({
+  open,
+  onClose,
+  onSearch,
+}: {
+  open: boolean
+  onClose: () => void
+  onSearch: () => void
+}) {
+  const queryClient = useQueryClient()
+  const node = useNodeStatus()
+  const upstreams = useConnection((state) => state.upstreams)
+  const activeId = useConnection((state) => state.activeUpstreamId)
+  const setActive = useConnection((state) => state.setActiveUpstream)
+  const mode = useTheme((state) => state.mode)
+  const setMode = useTheme((state) => state.setMode)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!open) setCopied(false)
+  }, [open])
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1500)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
   if (!open) return null
+
+  const nodeId = node.data?.node_id
+  const ThemeIcon = mode === 'system' ? Monitor : mode === 'light' ? Sun : Moon
+  const modeLabel = mode === 'system' ? '跟随系统' : mode === 'light' ? '亮色' : '暗色'
+  const nextMode = mode === 'system' ? 'light' : mode === 'light' ? 'dark' : 'system'
+
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-end md:hidden">
+    <div className="md:hidden">
       <button
         type="button"
-        aria-label="关闭更多菜单"
-        className="absolute inset-0 bg-black/25"
+        aria-label="关闭溢出菜单"
+        className="fixed inset-0 z-30 cursor-default"
         onClick={onClose}
       />
-      <div className="relative max-h-[70vh] overflow-y-auto rounded-t-[var(--radius-overlay)] border-t border-[var(--border)] bg-[var(--panel)] px-4 pt-3 pb-[calc(16px+env(safe-area-inset-bottom))] shadow-[var(--overlay-shadow)]">
-        <p className="text-[12.5px] mb-2 text-[var(--muted-fg)]">全部页面</p>
-        <div className="grid grid-cols-3 gap-2">
-          {ALL_NAV_ITEMS.map((item) => (
+      <div
+        role="menu"
+        className="absolute right-2 top-[calc(100%+4px)] z-40 w-[min(320px,calc(100vw-16px))] rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] p-1 shadow-[var(--overlay-shadow)]"
+      >
+        <SheetRow icon={<Search size={18} strokeWidth={1.75} />} label="搜索" hint="节点、路径、方法" onClick={onSearch} />
+        <SheetRow
+          icon={<RefreshCw size={18} strokeWidth={1.75} />}
+          label="刷新"
+          onClick={() => {
+            void queryClient.invalidateQueries()
+            onClose()
+          }}
+        />
+        <SheetRow
+          icon={<Copy size={18} strokeWidth={1.75} />}
+          label={copied ? '已复制 NodeId' : '复制 NodeId'}
+          hint={nodeId ? shortHex(nodeId) : '未连接'}
+          disabled={!nodeId}
+          onClick={() => {
+            if (!nodeId) return
+            navigator.clipboard
+              .writeText(nodeId)
+              .then(() => setCopied(true))
+              .catch(() => setCopied(false))
+          }}
+        />
+        <SheetRow
+          icon={<ThemeIcon size={18} strokeWidth={1.75} />}
+          label={`主题：${modeLabel}`}
+          onClick={() => {
+            setMode(nextMode)
+            applyTheme(nextMode)
+            onClose()
+          }}
+        />
+
+        <p className="px-2 pt-2 pb-1 text-[12.5px] font-medium text-[var(--muted-fg)]">上游</p>
+        {upstreams.map((upstream) => {
+          const selected = upstream.id === activeId
+          return (
+            <button
+              key={upstream.id}
+              type="button"
+              role="menuitemradio"
+              aria-checked={selected}
+              onClick={() => {
+                setActive(upstream.id)
+                onClose()
+              }}
+              className="flex min-h-11 w-full items-center gap-2 rounded-[var(--radius-control)] px-2 text-left text-[15px] hover:bg-[var(--hover)]"
+            >
+              <Dot tone={selected ? 'success' : 'idle'} />
+              <span className="min-w-0 flex-1 truncate">{upstream.label}</span>
+              {upstream.readOnly ? (
+                <span className="text-[12.5px] text-[var(--subtle-fg)]">只读</span>
+              ) : null}
+              {selected ? <Check size={16} className="shrink-0 text-[var(--honey-text)]" /> : null}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+function SheetRow({
+  icon,
+  label,
+  hint,
+  disabled,
+  onClick,
+}: {
+  icon: React.ReactNode
+  label: string
+  hint?: string
+  disabled?: boolean
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      onClick={onClick}
+      className="flex min-h-11 w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2 text-left text-[15px] text-[var(--fg)] transition-colors hover:bg-[var(--hover)] disabled:text-[var(--muted-fg)] disabled:hover:bg-transparent"
+    >
+      <span className="shrink-0 text-[var(--muted-fg)]">{icon}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {hint ? (
+        <span className="shrink-0 truncate font-mono text-[12.5px] text-[var(--subtle-fg)]">{hint}</span>
+      ) : null}
+    </button>
+  )
+}
+
+/** 「更多」全屏抽屉：底部 4 项之外的 5 个页面。 */
+export function MobileMoreSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const pathname = useLocation({ select: (location) => location.pathname })
+  const rest = ALL_NAV_ITEMS.filter(
+    (item) => !['overview', 'topology', 'nodes', 'diagnostics'].includes(item.id),
+  )
+  if (!open) return null
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col bg-[var(--panel)] pt-[var(--safe-top)] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)] md:hidden">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4">
+        <span className="text-[20px] font-semibold tracking-tight">apiary</span>
+        <button
+          type="button"
+          aria-label="关闭更多"
+          onClick={onClose}
+          className="flex size-11 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
+        >
+          <X size={20} strokeWidth={1.75} />
+        </button>
+      </header>
+      <nav aria-label="更多页面" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-3">
+        {rest.map((item) => {
+          const Icon = item.icon
+          const selected = pathname === item.path || (item.path !== '/' && pathname.startsWith(item.path))
+          return (
             <Link
               key={item.id}
               to={item.path}
               onClick={onClose}
-              className="flex h-16 flex-col items-center justify-center gap-1.5 rounded-[var(--radius-group)] text-[15px]"
+              className={cn(
+                'flex h-14 items-center gap-3 border-b border-[var(--border)] text-[15px] transition-colors last:border-b-0',
+                selected ? 'font-semibold text-[var(--honey-text)]' : 'text-[var(--fg)]',
+              )}
             >
-              <item.icon size={18} strokeWidth={1.75} />
-              {item.label}
+              <Icon size={20} strokeWidth={1.75} aria-hidden className="shrink-0 text-[var(--muted-fg)]" />
+              <span className="min-w-0 flex-1 truncate">{item.label}</span>
+              <ChevronRight size={18} strokeWidth={1.75} className="shrink-0 text-[var(--subtle-fg)]" />
             </Link>
-          ))}
-        </div>
-      </div>
+          )
+        })}
+      </nav>
     </div>
   )
 }

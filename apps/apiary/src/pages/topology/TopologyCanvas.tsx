@@ -13,6 +13,7 @@ import { useMemo, useState } from 'react'
 import type { PathRecord, TopologyItem } from '../../api/types'
 import { buildTopologyGraph, edgeGeometry } from './layout'
 import { cn } from '../../lib/cn'
+import { useMediaQuery } from '../../lib/hooks'
 
 export interface TopoNodeData extends Record<string, unknown> {
   label: string
@@ -122,8 +123,15 @@ export function TopologyCanvas({
   onSelect,
   className,
 }: TopologyCanvasProps) {
-  const nodeWidth = compact ? 148 : 172
-  const nodeHeight = compact ? 46 : 50
+  const narrow = useMediaQuery('(max-width: 767px)')
+  const dense = compact || narrow
+  /* 缩略图放 104×36，展开页 148×46；两列既有信息量又留得下间距。 */
+  const nodeWidth = compact ? 104 : dense ? 148 : 172
+  const nodeHeight = compact ? 36 : dense ? 46 : 50
+  /* 窄屏不再整体缩图：坐标系就是容器像素，对端排成网格（概览三列、展开两列）。 */
+  const graphWidth = narrow ? 356 : 1180
+  const gridColumns = narrow ? (compact ? 3 : 2) : undefined
+  const gridLimit = compact ? 6 : undefined
   const graph = useMemo(
     () =>
       buildTopologyGraph({
@@ -132,12 +140,26 @@ export function TopologyCanvas({
         localId,
         localLabel,
         localSublabel,
-        width: 1180,
-        height: compact ? 300 : 560,
+        width: graphWidth,
+        height: dense ? 300 : 560,
+        narrowColumns: gridColumns,
+        narrowLimit: gridLimit,
         nodeWidth,
         nodeHeight,
       }),
-    [items, paths, localId, localLabel, localSublabel, compact, nodeWidth, nodeHeight],
+    [
+      items,
+      paths,
+      localId,
+      localLabel,
+      localSublabel,
+      dense,
+      gridColumns,
+      gridLimit,
+      graphWidth,
+      nodeWidth,
+      nodeHeight,
+    ],
   )
 
   const [hovered, setHovered] = useState<string | null>(null)
@@ -207,14 +229,23 @@ export function TopologyCanvas({
   )
 
   return (
-    <div className={cn('relative w-full overflow-hidden', heightClass, className)}>
+    <div
+      className={cn('relative w-full overflow-hidden', heightClass, className)}
+      /* 网格布局的高度由行数决定：画布不留空白，也不会裁掉末行。 */
+      style={gridColumns ? { height: graph.height } : undefined}
+    >
       <ReactFlow
         nodes={nodes}
         edges={edges}
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
         fitView
-        fitViewOptions={{ padding: 0.06, minZoom: 0.55, maxZoom: 1 }}
+        fitViewOptions={{
+          padding: narrow ? 0.04 : 0.06,
+          /* 概览缩略图要一次看全：允许缩到很小，展开后才是可读尺寸。 */
+          minZoom: 0.2,
+          maxZoom: 1,
+        }}
         panOnDrag={false}
         zoomOnScroll={false}
         zoomOnPinch={false}
