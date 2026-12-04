@@ -1,31 +1,15 @@
-/**
- * 治理链的 op 上限与档位。
- *
- * 写入按编码后的镜像字节判定，不是按条数：治理状态是两个 8 MiB 槽，image 与
- * material 两套预算同时生效，而每条 op 的 material 成本总高于 image 成本的一半，
- * 所以 material（4 MiB）永远先耗尽。
- *
- * material 每 op 的成本是 `120 + fact`，`fact = 98 + action_len`，所以能装多少
- * 取决于动作大小：
- * - 74 字节 action 实测约 14,363 个 op；
- * - 1 字节的最小 action 约 19,000 个 op；
- * - 更长 action 更少。
- *
- * 因此 14,363 不是上限，是「74 字节动作」这一点的实测值。界面把它当**保守下界**
- * 做分母：百分比只会偏高，警告来得早，不会因为按乐观值算而撞顶。凡是引用它都
- * 带「约」并注明区间。
- *
- * TODO(management-capacity): 后端正在给 `node.status` 增加 `management.capacity`
- * （`material_used/material_limit/image_used/image_limit` 四个字节预算）。字段落地
- * 后改为按字节显示精确剩余，并删除本常量与所有 op 数换算。
- */
-export const MANAGEMENT_OP_LIMIT = 14_363
+import type { ManagementCapacity, ManagementStatus } from '../api/types'
 
 /**
- * 最小 action（1 字节）时的约数，只用于说明区间，不参与任何计算：
- * 分母始终是保守下界 `MANAGEMENT_OP_LIMIT`，百分比不会因此变低。
+ * 治理容量的档位。
+ *
+ * `node.status.management.capacity` 给出真实的字节预算：`material_used` 与
+ * `material_limit` 就是写入闸门 `State::admits` 用的那两个数。两个预算里 material
+ * （4 MiB）永远先于 image（8 MiB）耗尽，所以它才是闸门，比例一律按它算。
+ *
+ * 不推导 op 上限：每条 op 的 material 成本是 `120 + 98 + action_len` 字节，能装多少
+ * 取决于动作大小，任何「总格数」都只是某个动作长度的实测值。
  */
-export const MANAGEMENT_OP_CEILING = 19_000
 
 /** 73% 起 warning，88% 起 destructive。 */
 const WARNING_RATIO = 0.73
@@ -34,26 +18,50 @@ const DANGER_RATIO = 0.88
 export type CapacityLevel = 'calm' | 'warning' | 'danger'
 
 export interface CapacityState {
+  /** 已用 material 字节，来自 `node.status.management.capacity`。 */
   used: number
+  /** material 预算字节。 */
   limit: number
-  /** 未夹取：越过上限时仍显示真实比例。分母是保守下界，见 `MANAGEMENT_OP_LIMIT`。 */
+  /** 已提交的 op 数，只作次要信息。 */
+  ops: number
+  imageUsed: number
+  imageLimit: number
+  /** 未夹取：越过上限时仍显示真实比例。 */
   ratio: number
   level: CapacityLevel
-  /**
-   * 数据取自哪次读取。`head` 是 `management.head` 的已授权视图；`node` 是
-   * `node.status.head` 的本机快照（未授权即可读，冻结后仍可读）。
-   */
-  source: 'head' | 'node'
 }
 
-/** 把一个 op 数换算成档位；非法输入返回 null，界面不画占位。 */
-export function capacityOf(used: number, source: CapacityState['source']): CapacityState | null {
-  if (!Number.isFinite(used) || used < 0) return null
-  const ratio = used / MANAGEMENT_OP_LIMIT
+/** 把一份容量读数换算成档位；缺失或非法时返回 null，界面不画占位。 */
+export function capacityOf(capacity: ManagementCapacity | null | undefined): CapacityState | null {
+  if (!capacity) return null
+  const { material_used: used, material_limit: limit } = capacity
+  if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0 || used < 0) return null
+  const ratio = used / limit
   const level: CapacityLevel =
     ratio >= DANGER_RATIO ? 'danger' : ratio >= WARNING_RATIO ? 'warning' : 'calm'
-  return { used, limit: MANAGEMENT_OP_LIMIT, ratio, level, source }
+  return {
+    used,
+    limit,
+    ops: capacity.ops,
+    imageUsed: capacity.image_used,
+    imageLimit: capacity.image_limit,
+    ratio,
+    level,
+  }
 }
 
-/** 千分位：`14363` → `14,363`。 */
+/**
+ * `unavailable_reason` 的人话解释。`ok` 不该走到这里（调用方先判 `ready`），
+ * 但保留一条兜底以免出现空白。
+ */
+export const REASON_TEXT: Record<ManagementStatus['unavailable_reason'], string> = {
+  ok: '治理面正常。',
+  busy: '写入进行中，稍等。',
+  capacity: '治理容量已耗尽，需要换 epoch。',
+  fork: '治理历史出现分叉，需要人工处置。',
+  corrupt: '状态文件损坏，需要从备份恢复。',
+  disabled: '治理面未配置或被宿主停止。',
+}
+
+/** 千分位：`10500` → `10,500`。 */
 export const formatOps = new Intl.NumberFormat('zh-CN')

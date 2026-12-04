@@ -31,6 +31,34 @@ export interface ConnectivitySummary {
   [field: string]: unknown
 }
 
+/**
+ * `node.status.management.capacity`：与写入闸门 `State::admits` 同源的四个字节数。
+ * `material_used` 是闸门用的估算值（每条 op 恒记一行 fact，替换主体后会高估、不会低估），
+ * `image_used` 精确。`ops` 是已提交 op 数。
+ */
+export interface ManagementCapacity {
+  ops: number
+  material_used: number
+  material_limit: number
+  image_used: number
+  image_limit: number
+}
+
+/**
+ * `node.status.management`：本机治理面的容量与终态。
+ *
+ * 这块不走 `authorized()`，所以治理面冻结后仍能读到——横幅正是靠它在
+ * `management.head` 已拒绝时判断原因。
+ */
+export interface ManagementStatus {
+  enabled: boolean
+  ready: boolean
+  /** `ok` 正常；`busy` 瞬时；其余都是终态，见 [`REASON_TEXT`](../lib/capacity.ts)。 */
+  unavailable_reason: 'ok' | 'busy' | 'capacity' | 'fork' | 'corrupt' | 'disabled'
+  /** 未启用治理面时为 null。 */
+  capacity: ManagementCapacity | null
+}
+
 export interface NodeStatus {
   node_id: Hex32
   network_id: Hex32
@@ -38,6 +66,8 @@ export interface NodeStatus {
   ready: boolean
   management_ready: boolean
   business_materialized: boolean
+  /** 本机治理面的容量与终态；旧节点没有这个字段，按缺失处理。 */
+  management?: ManagementStatus
   head: Head | null
   node_ipv4: string | null
   node_ipv6: string | null

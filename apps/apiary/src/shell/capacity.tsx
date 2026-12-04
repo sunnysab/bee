@@ -2,8 +2,9 @@ import { TriangleAlert } from 'lucide-react'
 import { useState } from 'react'
 import { useManagementHead } from '../api/queries'
 import { useNodeStatus } from '../state/connection'
-import { capacityOf, formatOps, MANAGEMENT_OP_CEILING } from '../lib/capacity'
+import { capacityOf, formatOps, REASON_TEXT } from '../lib/capacity'
 import type { CapacityState } from '../lib/capacity'
+import { formatBytes } from '../lib/format'
 import { cn } from '../lib/cn'
 import { Button } from './controls'
 import { Drawer } from './Drawer'
@@ -19,19 +20,15 @@ function codeOf(error: unknown): string | null {
 /**
  * 当前治理容量。
  *
- * `management.head` 只有授权管理员能读；没有 DELEGATE_ADMIN 的签署者会拿到 DENIED。
- * 这种情况下退回本机 `node.status.head.seq`：它是同一份本机视图、免认证，冻结后
- * 仍可读。两个来源都没有数字时返回 null。
+ * 只读本机 `node.status.management.capacity`：它与写入闸门 `State::admits` 同源，
+ * 且 `node.status` 免授权、冻结后仍可读。不再从 `management.head` 的 seq 推算——
+ * `management.head` 需要 DELEGATE_ADMIN，而 op 数本来也换算不出剩余字节。
  */
 export function useCapacity(): CapacityState | null {
-  const head = useManagementHead(60_000)
-  const node = useNodeStatus()
-  const raw = head.data?.seq ?? node.data?.head?.seq
-  if (raw === undefined) return null
-  return capacityOf(Number(raw), head.data ? 'head' : 'node')
+  return capacityOf(useNodeStatus().data?.management?.capacity)
 }
 
-export type ManagementStopKind = 'local-view' | 'node-unreadable' | 'head-refused'
+export type ManagementStopKind = 'node-unreadable' | 'reason'
 
 export interface ManagementStop {
   kind: ManagementStopKind
@@ -42,8 +39,11 @@ export interface ManagementStop {
 /**
  * 治理面是否已停止。
  *
- * 判定只看 `management.head` 的错误码：冻结后所有 `management.*` 都回
- * `MANAGEMENT_UNAVAILABLE`，而 `node.status` 仍然可读，正好用来区分原因。
+ * 判定仍要求 `management.head` 报 `MANAGEMENT_UNAVAILABLE`：只有这一条能证明管理
+ * 读取真的停了（`node.status` 的 `ready` 只描述本机视图）。原因则直接取
+ * `node.status.management.unavailable_reason`，不再靠 `management_ready` 猜：
+ * `capacity` 与 `fork` 都是终态，处置方式不同，必须分开说。
+ *
  * 其他错误（例如 PERMISSION_DENIED）不是「停止」，交给各页面自己的错误处理，
  * 不画全局横幅——否则一个没有 DELEGATE_ADMIN 的签署者会看到假警报。
  */
@@ -57,15 +57,19 @@ export function useManagementStop(): ManagementStop | null {
       reason: '本机节点状态（node.status）也不可达，无法判断本机治理视图是否仍在。',
     }
   }
-  if (node.data.management_ready !== true) {
+  const status = node.data.management
+  if (!status) {
+    // 旧节点没有 management 块：只能退回顶层布尔值，说明局限。
     return {
-      kind: 'local-view',
-      reason: '本机节点在线，但本机治理视图不可用（management_ready = false）。',
+      kind: 'reason',
+      reason: node.data.management_ready
+        ? '本机节点报告治理视图就绪，但 management.head 仍被拒绝。'
+        : '本机节点在线，但本机治理视图不可用。',
     }
   }
   return {
-    kind: 'head-refused',
-    reason: '本机节点报告治理视图就绪，但 management.head 仍被拒绝。',
+    kind: 'reason',
+    reason: `${REASON_TEXT[status.unavailable_reason]}（${status.unavailable_reason}）`,
   }
 }
 
@@ -82,7 +86,7 @@ export function CapacityChip() {
   if (!capacity || capacity.level === 'calm') return null
 
   const danger = capacity.level === 'danger'
-  const percent = Math.round(capacity.ratio * 100)
+  const percent = (capacity.ratio * 100).toFixed(1)
 
   return (
     <>
@@ -91,7 +95,7 @@ export function CapacityChip() {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`治理容量已用 ${percent}%，查看详情`}
-        title={`治理容量：已用 ${formatOps.format(capacity.used)} / 约 ${formatOps.format(capacity.limit)} op（${percent}%）；点击查看详情`}
+        title={`治理容量：material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）· ${formatOps.format(capacity.ops)} op；点击查看详情`}
         onClick={() => setOpen(true)}
         className={cn(
           'hidden h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] px-1.5 transition-colors hover:bg-[var(--hover)] min-[1400px]:flex',
@@ -99,9 +103,8 @@ export function CapacityChip() {
         )}
       >
         <TriangleAlert size={14} strokeWidth={2} aria-hidden />
-        {/* 分母带「约」：14,363 是 74 字节动作的实测值，不是上限。 */}
         <span className="text-[12.5px] font-medium tabular-nums">
-          {formatOps.format(capacity.used)} / 约 {formatOps.format(capacity.limit)}
+          {formatBytes(capacity.used)} / {formatBytes(capacity.limit)}
         </span>
       </button>
       <CapacityDrawer open={open} onClose={() => setOpen(false)} capacity={capacity} />
@@ -131,7 +134,7 @@ export function CapacityBrief() {
           className={danger ? 'text-[var(--destructive-text)]' : 'text-[var(--warning-text)]'}
         />
       }
-      meta={`约 ${(capacity.ratio * 100).toFixed(0)}%`}
+      meta={`${(capacity.ratio * 100).toFixed(1)}% material`}
       actions={
         <Button variant="text" size="sm" className="text-[15px]" onClick={() => setOpen(true)}>
           查看详情
@@ -139,12 +142,11 @@ export function CapacityBrief() {
       }
     >
       <div className="flex flex-col">
-        <FactRow label="已用 op（seq）">{formatOps.format(capacity.used)}</FactRow>
-        <FactRow label="上限（保守下界）">{`约 ${formatOps.format(capacity.limit)}`}</FactRow>
-        <FactRow label="撞顶后果">全网永久冻结，只能由治理根换 epoch</FactRow>
-        <FactRow label="动作大小">
-          上限取决于动作大小：短动作可容纳更多，长动作更少。保守按 14,363 计。
+        <FactRow label="material 已用">
+          {`${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}`}
         </FactRow>
+        <FactRow label="已提交 op">{formatOps.format(capacity.ops)}</FactRow>
+        <FactRow label="撞顶后果">全网永久冻结，只能由治理根换 epoch</FactRow>
       </div>
       <CapacityDrawer open={open} onClose={() => setOpen(false)} capacity={capacity} />
     </Section>
@@ -160,11 +162,12 @@ function CapacityDrawer({
   onClose: () => void
   capacity: CapacityState
 }) {
+  const percent = (capacity.ratio * 100).toFixed(1)
   return (
     <Drawer
       open={open}
       title="治理容量"
-      subtitle={`已用 ${formatOps.format(capacity.used)} / 约 ${formatOps.format(capacity.limit)} op`}
+      subtitle={`material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）`}
       onClose={onClose}
     >
       <div className="flex flex-col gap-6">
@@ -181,18 +184,16 @@ function CapacityDrawer({
               />
             </div>
             <div className="flex flex-col">
-              <FactRow label="已用 op（seq）">{formatOps.format(capacity.used)}</FactRow>
-              <FactRow label="上限（保守下界）">
-                {`约 ${formatOps.format(capacity.limit)}（最短动作最多约 ${formatOps.format(MANAGEMENT_OP_CEILING)}）`}
+              <FactRow label="material 预算">
+                {`${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）`}
               </FactRow>
-              <FactRow label="占比">{`${(capacity.ratio * 100).toFixed(1)}%（按保守下界计）`}</FactRow>
+              <FactRow label="image 预算">
+                {`${formatBytes(capacity.imageUsed)} / ${formatBytes(capacity.imageLimit)}`}
+              </FactRow>
+              <FactRow label="已提交 op">{formatOps.format(capacity.ops)}</FactRow>
+              <FactRow label="写入闸门">material 总是先于 image 耗尽，所以按它计</FactRow>
               <FactRow label="数据来源">
-                {capacity.source === 'head'
-                  ? 'management.head 的 seq'
-                  : 'node.status.head 的 seq（management.head 不可读时的本机快照）'}
-              </FactRow>
-              <FactRow label="动作大小">
-                上限取决于动作大小：短动作可容纳更多，长动作更少。保守按 14,363 计。
+                node.status.management.capacity（与写入闸门 State::admits 同源）
               </FactRow>
             </div>
           </div>
@@ -202,17 +203,14 @@ function CapacityDrawer({
           <div className="flex flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
             <p>
               治理状态是两个 8 MiB 槽，写入按编码后的镜像字节判定，不是按提交条数。
-              镜像（8 MiB）与 material（4 MiB）两套预算同时生效，而每条 op 的 material
-              成本总高于 image 成本的一半，所以 material 先耗尽。
+              镜像（8 MiB）与 material（4 MiB）两套预算同时生效，material 的每 op 成本
+              总高于 image 的一半，所以 material 先耗尽——它是真正的闸门。
             </p>
             <p>
-              14,363 不是上限，是「74 字节动作」这一点的实测值：material 每 op 的成本是
-              120 + 98 + action_len，动作越短能装的越多，1 字节的最小动作约能装 19,000 个。
-              界面拿 14,363 当保守下界——百分比只会偏高，警告来得早，不会因为按乐观值算
-              而撞顶。
-            </p>
-            <p>
-              每提交一个 op 就消耗一格，没有批量打包——一次提交就是一个 commit。
+              material 每条 op 的成本是 120 + 98 + action_len 字节，所以能装多少取决于
+              动作大小：短动作可容纳更多，长动作更少。这也是为什么这里只报字节，不报
+              「还能提交几个」。每提交一个 op 就消耗一格，没有批量打包——一次提交就是
+              一个 commit。
             </p>
           </div>
         </Section>
@@ -288,8 +286,8 @@ export function ManagementBanner() {
             占用。
           </p>
           <p>
-            如果这不是容量耗尽（例如治理状态尚未同步完成），先确认 node.status；本机
-            治理视图恢复就绪后，这条横幅会自动消失。
+            如果这是「写入进行中」，稍等即可，横幅会在写入完成后消失。其他原因（分叉、
+            状态文件损坏、治理面被宿主停止）需要人工处置，重启同样无效。
           </p>
         </div>
       ) : null}
