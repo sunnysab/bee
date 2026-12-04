@@ -808,8 +808,16 @@ mod tests {
         }
         // A host route publishes its single address as both network and broadcast; it is not a
         // reachable host either, which `network_or_broadcast` already encodes.
+        //
+        // Both families are pinned. A `/32` or `/128` has no host bits: the broadcast half must be
+        // guarded by a length check that short-circuits *before* the shift, because
+        // `u32::MAX >> 32` / `u128::MAX >> 128` panic with "attempt to shift right with overflow".
+        // The V4 case alone would leave the V6 arm unverified, so each is asserted separately.
         let single = bee_core::routing::CidrPrefix::new(host, 32).unwrap();
         assert_eq!(inbound(host, false, Some(single)), Inbound::Refused);
+        let host6: IpAddr = "fd42:6::5".parse().unwrap();
+        let single6 = bee_core::routing::CidrPrefix::new(host6, 128).unwrap();
+        assert_eq!(inbound(host6, false, Some(single6)), Inbound::Refused);
     }
 
     /// A masqueraded prefix must not be the overlay's own member space. `172.29.0.0/16` is in the
