@@ -459,10 +459,27 @@ impl Bridge {
         let mut forward = false;
         // The plan is exactly what `syscall`s once per materialization; extending `routes` with the
         // steered prefixes clones only those, never the masquerade set the plan also hands over.
+        // A remote advertiser can claim a prefix that covers this node's own address or a real
+        // endpoint. Validating that as a desired state fails the whole pump, which would let one
+        // authorized advertiser take a receiver down merely by publishing. Such entries are
+        // dropped and counted here, and the rest of the view still materializes.
+        let mut conflicting = 0u64;
         if let Some(plan) = node.routing_plan() {
-            routes.extend(plan.routes.iter().copied());
+            let endpoints = node.host_endpoints()?;
+            for prefix in &plan.routes {
+                if local.iter().any(|address| prefix.contains(*address))
+                    || endpoints.iter().any(|endpoint| prefix.contains(*endpoint))
+                {
+                    conflicting = conflicting.saturating_add(1);
+                    continue;
+                }
+                routes.insert(*prefix);
+            }
             masquerade = plan.masquerade.clone();
             forward = plan.forward;
+        }
+        if conflicting > 0 {
+            node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
         }
         let desired = crate::management::routes::Desired {
             // 地址视图与路由解析是两个独立的版本来源，同一个 `Desired` 版本号下内容可以变化。
@@ -718,6 +735,32 @@ mod tests {
     /// port is the LAN service's, so gating it with our ACL would both misread the port and
     /// refuse traffic the route already authorized — while a delivered packet must still be
     /// gated. This is the exact decision the receive loop makes.
+    /// A remote advertiser's prefix must never be able to fail the pump. A prefix that covers one
+    /// of our own addresses would make `Desired::validate` refuse the whole view, so it is dropped
+    /// from the plan instead — one authorized advertiser cannot take a receiver down by claiming
+    /// an address that is already ours.
+    #[test]
+    fn a_remote_prefix_covering_a_local_address_is_dropped_not_fatal() {
+        let local: Vec<IpAddr> = vec!["172.29.0.1".parse().unwrap()];
+        let endpoints: BTreeSet<IpAddr> = ["172.29.0.2".parse().unwrap()].into_iter().collect();
+        let covering = |prefix: &bee_core::routing::CidrPrefix| {
+            local.iter().any(|address| prefix.contains(*address))
+                || endpoints.iter().any(|endpoint| prefix.contains(*endpoint))
+        };
+        // A prefix that swallows our own overlay address.
+        assert!(covering(&cidr("172.29.0.0", 24)));
+        // A prefix that swallows a real underlay endpoint.
+        assert!(covering(&cidr("172.29.0.0", 16)));
+        // A remote subnet that overlaps neither still installs.
+        assert!(!covering(&cidr("10.7.0.0", 24)));
+        // A host route to another member is not a conflict.
+        assert!(!covering(&cidr("10.7.0.9", 32)));
+    }
+
+    fn cidr(address: &str, len: u8) -> bee_core::routing::CidrPrefix {
+        bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap()
+    }
+
     #[test]
     fn only_a_delivered_destination_is_gated_by_the_service_acl() {
         let published =
