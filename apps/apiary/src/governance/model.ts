@@ -1,0 +1,259 @@
+/**
+ * 治理操作的数据模型、本地校验与草稿项构造。
+ *
+ * 这里只有「要不要让用户点提交」的判断：十六进制形状、期限范围、对象 ID 的生成与
+ * 冻结。权限判定与对象约束最终仍由服务端的 `management.prepare_op` 给出，前端不做
+ * 任何「已获授权」的推断。
+ */
+
+import type { ActionDto, Hex16, Hex32, ManagementSelfGrant } from '../api/types'
+
+/** `u64::MAX` 的规范十进制写法：与 `bee-core` 的 `PERMANENT` 同一个值。 */
+export const PERMANENT = '18446744073709551615'
+
+/** 治理里用到的能力位；与 `bee-core::management` 的常量一一对应。 */
+export const CAPABILITY = {
+  manageMembers: 1,
+  manageAcl: 2,
+} as const
+
+export type GovernanceKind = 'member.add' | 'member.remove' | 'acl.put' | 'acl.remove'
+
+export const KIND_LABEL: Record<GovernanceKind, string> = {
+  'member.add': '添加成员',
+  'member.remove': '移除成员',
+  'acl.put': '写入 ACL 规则',
+  'acl.remove': '删除 ACL 规则',
+}
+
+/** 每种动作需要的 capability 与作用域。成员动作恒为全网；ACL 跟随规则资源。 */
+export function requiredCapability(kind: GovernanceKind): {
+  mask: number
+  label: string
+} {
+  return kind === 'member.add' || kind === 'member.remove'
+    ? { mask: CAPABILITY.manageMembers, label: 'MANAGE_MEMBERS' }
+    : { mask: CAPABILITY.manageAcl, label: 'MANAGE_ACL' }
+}
+
+/** 一个草稿项：一个 op 的全部输入，已经冻结成可直接提交的形状。 */
+export interface DraftItem {
+  /** 本地稳定键，只用于列表与 React key，不进入 op。 */
+  id: string
+  kind: GovernanceKind
+  /** 动作体；`rule` 已冻结，重试复用同一个值。 */
+  action: ActionDto
+  /** 冻结的目标版本：`remove_member` / `acl.remove` 用它做 `expected`。 */
+  expectedOp: Hex32 | null
+  /** 展示用的一句话，提交前预览与队列都读它。 */
+  summary: string
+  /** 提交前的状态（「无」或旧的 effect/期限），预览左列用。 */
+  before: string
+  /** 该动作涉及的资源 ID（ACL 用），用于展示与作用域说明。 */
+  resource: Hex16 | null
+  createdAt: number
+}
+
+export function newDraftId(): string {
+  return randomHex(8)
+}
+
+/** 本地生成 16 字节对象 ID（32 个十六进制字符）。 */
+export function randomRuleId(): Hex16 {
+  return randomHex(16)
+}
+
+function randomHex(bytes: number): string {
+  const buffer = new Uint8Array(bytes)
+  crypto.getRandomValues(buffer)
+  return Array.from(buffer, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+/** 长度与字符都严格匹配的小写十六进制；服务端只接受小写。 */
+export function isHex(value: string, bytes: number): boolean {
+  if (value.length !== bytes * 2) return false
+  for (const character of value) {
+    if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'))) {
+      return false
+    }
+  }
+  return true
+}
+
+/** 非全零的定长十六进制。 */
+export function isNonZeroHex(value: string, bytes: number): boolean {
+  return isHex(value, bytes) && /[1-9a-f]/.test(value)
+}
+
+/** 规范十进制：无前导零、无符号、无空白，零写作 `"0"`。 */
+export function isDecimal(value: string): boolean {
+  return /^(0|[1-9][0-9]*)$/.test(value)
+}
+
+/**
+ * 期限校验：`PERMANENT` 或严格大于 `now` 的规范十进制。
+ *
+ * `0` 会被服务端拒绝（`MANAGEMENT_BAD_MEMBER_TERM` / `MANAGEMENT_BAD_RULE_TERM`），
+ * 所以这里一并拦掉。
+ */
+export function isTerm(value: string, nowSeconds: number): boolean {
+  if (!isDecimal(value)) return false
+  if (value === PERMANENT) return true
+  const number = Number(value)
+  return Number.isSafeInteger(number) && number > nowSeconds
+}
+
+/** `datetime-local` 的值转成规范十进制秒；空值或不合法返回 `null`。 */
+export function localInputToSeconds(value: string): string | null {
+  if (!value) return null
+  const milliseconds = new Date(value).getTime()
+  if (!Number.isFinite(milliseconds)) return null
+  const seconds = Math.floor(milliseconds / 1000)
+  return seconds > 0 ? String(seconds) : null
+}
+
+/** 规范十进制秒转 `datetime-local` 需要的本地时间串。 */
+export function secondsToLocalInput(value: string): string {
+  const seconds = Number(value)
+  if (!Number.isFinite(seconds) || seconds <= 0) return ''
+  const date = new Date(seconds * 1000)
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`
+}
+
+/* ------------------------------------------------------------------------- */
+/* 动作构造                                                                   */
+/* ------------------------------------------------------------------------- */
+
+export function memberAddAction(
+  node: Hex32,
+  expires: string,
+  relay: boolean,
+  data: boolean,
+): ActionDto {
+  return { type: 'add_member', node, expires, relay, data }
+}
+
+export function memberRemoveAction(node: Hex32): ActionDto {
+  return { type: 'remove_member', node }
+}
+
+export function aclPutAction(
+  rule: Hex16,
+  subject: Hex32,
+  resource: Hex16,
+  effect: 'allow' | 'deny',
+  validUntil: string,
+): ActionDto {
+  return { type: 'put_acl_rule', rule, subject, resource, effect, valid_until: validUntil }
+}
+
+export function aclRemoveAction(rule: Hex16, expected: Hex32): ActionDto {
+  return { type: 'remove_acl_rule', rule, expected }
+}
+
+/**
+ * `claims.parents`：删除类动作必须把被删对象的当前 op 写进父依赖，否则
+ * `MANAGEMENT_RULE_EXPECTED_NOT_PARENT`。非根身份还必须把 `capability_proof` 写进
+ * 父依赖（`Op::validate` 的 `MANAGEMENT_PROOF_NOT_PARENT`）。
+ *
+ * 结果严格升序、去重，最多 4 项。
+ */
+/** 治理根的 `capability_proof`：64 个零。 */
+export const ZERO_HEX32: Hex32 = '0'.repeat(64)
+
+export function buildParents(expectedOp: Hex32 | null, proof: Hex32): Hex32[] {
+  const parents = new Set<Hex32>()
+  if (expectedOp && expectedOp !== ZERO_HEX32) parents.add(expectedOp)
+  if (proof !== ZERO_HEX32) parents.add(proof)
+  return [...parents].sort()
+}
+
+/* ------------------------------------------------------------------------- */
+/* 能力与签名者                                                               */
+/* ------------------------------------------------------------------------- */
+
+export interface ProofChoice {
+  /** 写进 `claims.capability_proof`；治理根是 64 个零。 */
+  proof: Hex32
+  /** 为什么是这个来源，用于界面标注。 */
+  reason: '治理根' | '自身授权'
+  /** 非根时命中的授权，用于展示范围与期限。 */
+  grant: ManagementSelfGrant | null
+}
+
+function scopeCovers(candidate: ManagementSelfGrant['scope'], resource: Hex16 | null): boolean {
+  if (candidate.kind === 'network') return true
+  return resource !== null && candidate.resource_id === resource
+}
+
+/**
+ * 从 `management.self.grants` 里挑一个能覆盖该动作的授权。
+ *
+ * 治理根不受能力表限制，`proof` 为零；非根必须带一个 `subject == 自己` 的授权，且
+ * 掩码与作用域都要覆盖。挑不到就返回 `null`——界面据此进入只读态，而不是伪造一个
+ * 注定被 `prepare_op` 拒绝的 op。
+ */
+export function chooseProof(
+  root: boolean,
+  grants: readonly ManagementSelfGrant[] | undefined,
+  mask: number,
+  resource: Hex16 | null,
+): ProofChoice | null {
+  if (root) {
+    return { proof: ZERO_HEX32, reason: '治理根', grant: null }
+  }
+  const candidates = (grants ?? []).filter(
+    (grant) =>
+      grant.active &&
+      (grant.mask & mask) === mask &&
+      scopeCovers(grant.scope, resource),
+  )
+  if (candidates.length === 0) return null
+  // 优先作用域最小（资源级优于全网）、掩码最小、期限最长，减少误用更宽的授权。
+  const ranked = [...candidates].sort((left, right) => {
+    const scopeRank = (grant: ManagementSelfGrant) => (grant.scope.kind === 'network' ? 1 : 0)
+    if (scopeRank(left) !== scopeRank(right)) return scopeRank(left) - scopeRank(right)
+    if (left.mask !== right.mask) return left.mask - right.mask
+    return Number(right.expires) - Number(left.expires)
+  })
+  const grant = ranked[0]
+  if (!grant) return null
+  return { proof: grant.grant, reason: '自身授权', grant }
+}
+
+/** 一次提交要用到的 claims 上下文；`author_seq` 由草稿队列按序分配。 */
+export interface OpContext {
+  network: Hex32
+  epoch: string
+  authorPublic: Hex32
+  proof: Hex32
+  /** 当前墙上时间（秒），作为 `issued`。 */
+  issued: string
+}
+
+export function buildClaims(
+  context: OpContext,
+  authorSeq: string,
+  parents: Hex32[],
+): {
+  network: Hex32
+  epoch: string
+  author_seq: string
+  issued: string
+  expires: string
+  capability_proof: Hex32
+  parents: Hex32[]
+} {
+  return {
+    network: context.network,
+    epoch: context.epoch,
+    author_seq: authorSeq,
+    issued: context.issued,
+    expires: PERMANENT,
+    capability_proof: context.proof,
+    parents,
+  }
+}

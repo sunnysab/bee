@@ -506,7 +506,15 @@ export interface TicketInspect {
 }
 
 export interface PrepareOpParams {
-  claims: { network: Hex32; epoch: Decimal; parents: Hex32[] }
+  claims: {
+    network: Hex32
+    epoch: Decimal
+    author_seq: Decimal
+    issued: Decimal
+    expires: Decimal
+    capability_proof: Hex32
+    parents: Hex32[]
+  }
   author_public: Hex32
   action: ActionDto
 }
@@ -515,6 +523,38 @@ export interface PrepareOpResult {
   signing_input_base64: string
   prepare_token: string
   expires_at: Decimal
+}
+
+/** `apiary.sign_op`：用桥里的 admin 私钥签治理 op 的签名输入。 */
+export interface SignOpResult {
+  signature: string
+  public: Hex32
+}
+
+/** 一个已签名的完整 op；`management.submit_op` 的 `op` 字段就是它。 */
+export interface SignedOp {
+  claims: PrepareOpParams['claims']
+  author_public: Hex32
+  action: ActionDto
+  signature: string
+}
+
+/** `management.op_status` 的结果；`commit` 在排队时为空。 */
+export interface OpStatus {
+  op_id: Hex32
+  state: 'queued' | 'committed' | 'unknown'
+  committed: boolean
+  commit: { seq: Decimal; commit_id: Hex32 } | null
+  materialized: boolean
+  business_materialized: boolean
+  head: Head
+}
+
+/** `members.add` / `members.remove` / `management.submit_op` 的受理回执。 */
+export interface SubmitReceipt {
+  op_id: Hex32
+  state: string
+  committed: boolean
 }
 
 export interface TicketClaims {

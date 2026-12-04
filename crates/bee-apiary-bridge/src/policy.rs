@@ -50,6 +50,8 @@ pub const HEALTH: &str = "apiary.health";
 pub const NODE_START: &str = "apiary.node.start";
 /// 从 systemd 读取 `bee.service` 的单元状态。
 pub const NODE_LIFECYCLE: &str = "apiary.node.lifecycle";
+/// 用 admin 私钥签一段治理 op 的签名输入，只回签名与公钥。
+pub const SIGN_OP: &str = "apiary.sign_op";
 
 /// bee 成员 socket 免认证受理的只读方法。
 ///
@@ -151,7 +153,7 @@ pub fn member_param_error(method: &str, params: &serde_json::Value) -> Option<St
 /// 给方法分级。
 pub fn route(method: &str) -> Route {
     match method {
-        HEALTH | NODE_START | NODE_LIFECYCLE => Route::Local,
+        HEALTH | NODE_START | NODE_LIFECYCLE | SIGN_OP => Route::Local,
         _ if MEMBER_READS.contains(&method) => Route::Member,
         _ if ADMIN_READS.contains(&method) => Route::AdminRead,
         _ if ADMIN_WRITES.contains(&method) => Route::AdminWrite,

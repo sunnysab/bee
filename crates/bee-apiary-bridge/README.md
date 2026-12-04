@@ -105,6 +105,14 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 `apiary.node.lifecycle` 返回 `{"active_state","sub_state","result","main_pid"}`，
 单元未安装时是 `NOT_FOUND`。
 
+`apiary.sign_op {signing_input_base64}` 用同一把 admin 私钥对治理 op 的签名输入做
+裸 Ed25519 签名，返回 `{"signature":<128 hex>,"public":<64 hex>}`。输入就是
+`management.prepare_op` 的 `signing_input_base64`（`OP_SIGN_DOMAIN ‖ body`，域已由
+服务端拼好）；桥不组 op、不持 `prepare_token`、不返回私钥。输入须为标准 base64，
+解码后不超过 `OP_SIGN_DOMAIN` + `MAX_OP`（820 字节）；密钥未就绪时
+`SIGNER_UNAVAILABLE`。这是「同 UID 本地客户端可用」的签名入口，与
+`forward_admin` 暴露面相同，只额外限定输入必须是合法 op 签名输入的形状。
+
 ## 方法白名单
 
 只读方法分两档：成员 socket 免认证受理的 6 个只读方法直通（`Route::Member`），其余
@@ -119,6 +127,8 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
   `acl.rules`、`ipam.*`、`observability.*`、`audit.list`、`services.list`、
   `services.candidates`、`requests.get`、`network.export`、`proxy.status`、
   `exposure.status`、`guest.status`、`guest.grant_status`、`tickets.inspect`。
+- 桥本地：`apiary.health`、`apiary.node.start`、`apiary.node.lifecycle`、
+  `apiary.sign_op`。
 - 允许的写：`node.stop`、`node.disconnect`、`config.reload`、
   `management.prepare_op`、`management.submit_op`、`members.add`、
   `members.remove`、`services.definition_put`、`services.instance_put`、

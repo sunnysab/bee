@@ -2,11 +2,10 @@ import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useManagementHead, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { useNow } from '../../lib/hooks'
-import { UserPlus } from 'lucide-react'
-import { Button } from '../../shell/controls'
 import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
 import { MembersTab } from './MembersTab'
 import { TicketsTab } from './TicketsTab'
+import { GovernancePanel } from '../../governance/GovernancePanel'
 
 const TABS = [
   { value: 'members' as const, label: '成员' },
@@ -31,18 +30,6 @@ export function MembersPage() {
       <PageHeader
         title="成员"
         meta={node.data ? `${memberItems.length} 成员 · ${online} 持有效票据` : undefined}
-        actions={
-          node.data ? (
-            <Button
-              variant="primary"
-              size="sm"
-              icon={<UserPlus size={16} strokeWidth={1.75} />}
-              onClick={() => navigate({ to: '/members', search: { tab: 'members' } })}
-            >
-              添加成员
-            </Button>
-          ) : undefined
-        }
       />
 
       <Tabs
@@ -55,7 +42,15 @@ export function MembersPage() {
       {!node.data && !node.isLoading ? (
         <NotConnected method="members.list" />
       ) : tab === 'members' ? (
-        <MembersTab members={memberItems} localId={node.data?.node_id ?? null} now={now} />
+        <>
+          <MembersTab members={memberItems} localId={node.data?.node_id ?? null} now={now} />
+          <GovernancePanel
+            scope="members"
+            members={memberItems}
+            rules={[]}
+            localNodeId={node.data?.node_id ?? null}
+          />
+        </>
       ) : (
         <TicketsTab
           members={memberItems}

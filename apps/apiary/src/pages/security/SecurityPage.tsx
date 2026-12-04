@@ -1,11 +1,22 @@
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { RefreshCw } from 'lucide-react'
-import { useAclRules, useIpamPools } from '../../api/queries'
+import { useAclRules, useIpamPools, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { Button } from '../../shell/controls'
-import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
+import { ErrorNote, NotConnected, PageHeader, Tabs } from '../../shell/primitives'
+import { RpcError } from '../../api/bridge'
 import { AclTab } from './AclTab'
 import { IpamTab } from './IpamTab'
+import { GovernancePanel } from '../../governance/GovernancePanel'
+import { ReadDenied as ReadDeniedPanel } from '../../governance/Fields'
+
+function isPermissionDenied(error: Error | null): boolean {
+  return error instanceof RpcError && error.code === 'PERMISSION_DENIED'
+}
+
+function errorCode(error: Error | null): string {
+  return error instanceof RpcError ? error.code : 'ERROR'
+}
 
 const TABS = [
   { value: 'acl' as const, label: 'ACL' },
@@ -20,6 +31,7 @@ export function SecurityPage() {
   const node = useNodeStatus()
   const acl = useAclRules()
   const pools = useIpamPools()
+  const members = useMembers()
 
   return (
     <>
@@ -27,7 +39,7 @@ export function SecurityPage() {
         title="安全"
         meta={
           node.data
-            ? `${acl.data?.items.length ?? 0} 条规则 · ${pools.data?.items.length ?? 0} 个地址池`
+            ? `${acl.data?.items.length ?? '—'} 条规则 · ${pools.data?.items.length ?? '—'} 个地址池`
             : undefined
         }
         actions={
@@ -54,8 +66,21 @@ export function SecurityPage() {
 
       {!node.data && !node.isLoading ? (
         <NotConnected method={tab === 'acl' ? 'acl.rules' : 'ipam.pools'} />
+      ) : tab === 'acl' && isPermissionDenied(acl.error) ? (
+        // 权限拒绝与「本机没有规则」是两件事：这里必须说清是哪种，不能画空表。
+        <ReadDeniedPanel capability="MANAGE_ACL" />
+      ) : tab === 'acl' && acl.error ? (
+        <ErrorNote message={acl.error.message} code={errorCode(acl.error)} />
       ) : tab === 'acl' ? (
-        <AclTab rules={acl.data?.items ?? []} />
+        <>
+          <AclTab rules={acl.data?.items ?? []} />
+          <GovernancePanel
+            scope="acl"
+            members={members.data?.items ?? []}
+            rules={acl.data?.items ?? []}
+            localNodeId={node.data?.node_id ?? null}
+          />
+        </>
       ) : (
         <IpamTab pools={pools.data?.items ?? []} />
       )}
