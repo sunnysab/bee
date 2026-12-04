@@ -202,25 +202,22 @@ export function TraceTab({
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[15px]">
               {reverse ? (
                 <>
-                  <span>
-                    反向路径 {labels.get(traced ?? '') ?? shortHex(traced ?? '')} → {alias} ·{' '}
-                    {reverse.stage} 探测已通过信封校验
+                  <span className="text-[var(--muted-fg)]">
+                    反向探测 {labels.get(traced ?? '') ?? shortHex(traced ?? '')} → {alias} ·{' '}
+                    {reverse.stage} 阶段已通过信封校验
                   </span>
-                  <span
-                    className={cn(
-                      'ml-auto inline-flex items-center gap-1.5',
-                      path.kind === 'direct'
-                        ? 'text-[var(--success-text)]'
-                        : 'text-[var(--warning-text)]',
-                    )}
-                  >
-                    <Dot tone={path.kind === 'direct' ? 'success' : 'warning'} />
-                    {path.kind === 'direct' ? '一致' : '本机走中继'}
+                  {/*
+                   * `direct_probe_events.stage` 只记这次探测走到哪一步（round/scope/
+                   * transaction/binding/envelope/neighbor_budget/probe/response…），
+                   * 不记对端选中的承载，因此不能据此断定方向一致或不一致。
+                   */}
+                  <span className="ml-auto inline-flex items-center gap-1.5 text-[var(--success-text)]">
+                    <Dot tone="success" />有反向探测
                   </span>
                 </>
               ) : (
-                <span className="text-[var(--muted-fg)]">
-                  本机没有该对端的反向探测记录，无法验证一致性。
+                <span className="ml-auto inline-flex items-center gap-1.5 text-[var(--muted-fg)]">
+                  <Dot tone="idle" />无反向证据
                 </span>
               )}
             </div>
@@ -263,16 +260,39 @@ function pickPath(matches: readonly PathRecord[]): PathRecord {
   return ranked[0] as PathRecord
 }
 
+/**
+ * 选择原因分两种：策略要求了这一承载（此时不是「更优」），或没有策略约束、
+ * 由 RTT 或可用性决定。`formatMicros` 的 `—` 不参与比较。
+ */
 function choiceReason(matches: readonly PathRecord[], path: PathRecord): string {
-  const direct = matches.find((candidate) => candidate.kind === 'direct')
-  const relay = matches.find((candidate) => candidate.kind === 'relay')
-  if (direct && relay) {
-    const preferred = path.kind === 'direct' ? direct : relay
-    const other = path.kind === 'direct' ? relay : direct
-    const policy = path.route_constraint === 'prefer_relay' ? '策略偏好中继 · ' : ''
-    return `${policy}${KIND_LABEL[preferred.kind]} ${formatMicros(preferred.rtt_us)} 优于${KIND_LABEL[other.kind]} ${formatMicros(other.rtt_us)}`
+  const other = matches.find((candidate) => candidate.kind !== path.kind) ?? null
+  const constraint = path.route_constraint ?? ''
+  const policyAgrees =
+    constraint !== '' &&
+    ((path.kind === 'relay' && (constraint === 'relay_only' || constraint === 'prefer_relay')) ||
+      (path.kind === 'direct' && constraint === 'direct_only'))
+
+  if (policyAgrees) {
+    const picked = `${KIND_LABEL[path.kind]} ${formatMicros(path.rtt_us)}`
+    if (!other) return `策略要求${KIND_LABEL[path.kind]} · ${picked}`
+    const skipped = `${KIND_LABEL[other.kind]} ${
+      other.rtt_us === null ? '无 RTT 记录' : formatMicros(other.rtt_us)
+    } 未采用`
+    return `策略要求${KIND_LABEL[path.kind]} · ${picked}，${skipped}`
   }
-  if (path.kind === 'direct') return '本机只有直连路径'
+
+  if (path.kind === 'direct') {
+    if (!other) return '本机只有直连路径'
+    if (other.rtt_us === null) {
+      return `直连 ${formatMicros(path.rtt_us)}，${KIND_LABEL[other.kind]}无 RTT 记录`
+    }
+    if (path.rtt_us === null) {
+      return `直连无可比 RTT，${KIND_LABEL[other.kind]} ${formatMicros(other.rtt_us)}`
+    }
+    return `直连 ${formatMicros(path.rtt_us)} 优于${KIND_LABEL[other.kind]} ${formatMicros(other.rtt_us)}`
+  }
+
+  // 没有策略却选中中继：`pickPath` 只在没有直连路径时如此，因此这里必然是唯一承载。
   return '本机只有中继路径'
 }
 
