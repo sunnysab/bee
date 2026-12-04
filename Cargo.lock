@@ -161,6 +161,7 @@ name = "bee-apiary-bridge"
 version = "0.1.0"
 dependencies = [
  "bee-apiary-core",
+ "bee-core",
  "ed25519-dalek",
  "libc",
  "serde_json",

@@ -57,6 +57,17 @@ impl AdminKey {
     pub fn public(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
     }
+
+    /// 对一段已经拼好域的字节做裸 Ed25519 签名。
+    ///
+    /// 与 [`Signer::sign`] 的区别：后者签的是 admin 帧（挑战 + 请求摘要），这里签的
+    /// 是治理 op 的签名输入 `OP_SIGN_DOMAIN ‖ body`——域由 `management.prepare_op`
+    /// 拼好，桥只负责用同一把密钥落签。`bee-core` 的 `Op::verify` 用
+    /// `verify_strict(input, signature)` 验，不再加任何前缀。
+    pub fn sign_bytes(&self, input: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        self.signing.sign(input).to_bytes()
+    }
 }
 
 impl Signer for AdminKey {

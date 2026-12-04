@@ -753,3 +753,124 @@ async fn requests_are_served_until_the_client_leaves() {
     served.expect("客户端断开是正常结束");
     assert_eq!(bee.calls().len(), 2, "两次请求都只经成员 socket 转发");
 }
+
+// ---------------------------------------------------------------------------
+// 治理 op 签名
+// ---------------------------------------------------------------------------
+
+/// 标准 base64 编码，只给测试用；生产端只解不解。
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let a = u32::from(group[0]);
+        let b = u32::from(group.get(1).copied().unwrap_or(0));
+        let c = u32::from(group.get(2).copied().unwrap_or(0));
+        let triple = (a << 16) | (b << 8) | c;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if group.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if group.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// 一个最小的合法 `add_member` op：签名域由 `bee-core` 自己拼，桥不参与。
+fn unsigned_member_op(public: [u8; 32]) -> bee_core::management::Op {
+    let claims = bee_core::management::Claims {
+        network: [0x11; 32],
+        epoch: 1,
+        author_seq: 1,
+        issued: 1_000,
+        expires: bee_core::management::PERMANENT,
+        capability_proof: [0; 32],
+        parents: Vec::new(),
+    };
+    let action = bee_core::management::Action::AddMember(bee_core::management::AddMember {
+        node: [0x44; 32],
+        expires: bee_core::management::PERMANENT,
+        relay: true,
+        data: true,
+    });
+    let mut op = bee_core::management::Op {
+        claims,
+        author_public: public,
+        action,
+        signature: [0; 64],
+    };
+    op.signature = [0; 64];
+    op
+}
+
+#[tokio::test]
+async fn sign_op_produces_a_signature_bee_accepts() {
+    let key = ready_key();
+    let public = key.public();
+    let mut op = unsigned_member_op(public);
+    let input = op.signing_input().expect("签名输入");
+    // prepare_op 返回的就是这段字节的 base64：域前缀已由 bee 拼好。
+    let request_body = json!({ "signing_input_base64": base64_encode(&input) });
+
+    let bridge = Bridge::new(
+        FakeBee::new(),
+        FakeLifecycle::default(),
+        KeyState::Ready(key),
+        config(),
+    );
+    let response = decode(bridge.handle(&request("g1", "apiary.sign_op", request_body)).await);
+    let value = result_of(&response);
+    assert_eq!(value["public"], json!(hex(&public)));
+
+    let signature = value["signature"].as_str().expect("签名字符串");
+    assert_eq!(signature.len(), 128, "Ed25519 签名是 64 字节 hex");
+    let signature_bytes: Vec<u8> = (0..64)
+        .map(|index| u8::from_str_radix(&signature[index * 2..index * 2 + 2], 16).expect("hex"))
+        .collect();
+    op.signature.copy_from_slice(&signature_bytes);
+
+    // 关键断言：bee 的 verify 必须通过——不是「返回了 64 字节」，是真的能验签。
+    op.verify([0x11; 32], 1, 1_000)
+        .expect("桥签出的 op 必须通过 bee 的验签");
+}
+
+#[tokio::test]
+async fn sign_op_rejects_malformed_input_and_missing_signer() {
+    let bridge = Bridge::new(
+        FakeBee::new(),
+        FakeLifecycle::default(),
+        KeyState::Missing,
+        config(),
+    );
+    // 密钥未就绪：与其它写方法一样是 SIGNER_UNAVAILABLE，且不泄露任何输入回显。
+    let response = decode(
+        bridge
+            .handle(&request("g2", "apiary.sign_op", json!({"signing_input_base64": "AAAA"})))
+            .await,
+    );
+    assert_eq!(error_code(&response), "SIGNER_UNAVAILABLE");
+
+    let bridge = Bridge::new(
+        FakeBee::new(),
+        FakeLifecycle::default(),
+        KeyState::Ready(ready_key()),
+        config(),
+    );
+    for body in [
+        json!({}),
+        json!({"signing_input_base64": "not base64!"}),
+        json!({"signing_input_base64": ""}),
+        // 超过 MAX_OP + 域长度：必然不是合法的 op 签名输入，本地拒绝。
+        json!({"signing_input_base64": base64_encode(&vec![0u8; 821])}),
+    ] {
+        let response = decode(bridge.handle(&request("g3", "apiary.sign_op", body)).await);
+        assert_eq!(error_code(&response), "INVALID_ARGUMENT");
+    }
+}

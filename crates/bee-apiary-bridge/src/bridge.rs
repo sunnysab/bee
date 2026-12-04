@@ -15,7 +15,7 @@ use crate::{
 };
 use bee_apiary_core::{
     Error, ErrorCode,
-    rpc::{self, Id, MAX_INPUT, Request, Response},
+    rpc::{self, Hex, Id, MAX_INPUT, Request, Response},
 };
 use serde_json::json;
 use std::{
@@ -26,6 +26,12 @@ use std::{
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+
+/// 治理 op 签名输入的上界：`OP_SIGN_DOMAIN`（20 字节）加 `MAX_OP`（800）。
+///
+/// 与 `bee-core` 的 `management::MAX_OP` 同源；桥不依赖 `bee-core`，所以常数在这里
+/// 重复一份，但只在本地做形状门控，真正的结构校验仍由 bee 完成。
+const SIGNING_INPUT_LIMIT: usize = 20 + 800;
 
 /// 桥的运行时配置。
 pub struct BridgeConfig {
@@ -142,12 +148,45 @@ impl<B: Bee, L: Lifecycle> Bridge<B, L> {
                 Ok(state) => Response::result(id, state.to_json()),
                 Err(error) => failure(id, &error),
             },
+            policy::SIGN_OP => match self.sign_op(request.params()) {
+                Ok(value) => Response::result(id, value),
+                Err(error) => failure(id, &error),
+            },
             _ => Response::error(
                 Some(id),
                 ErrorCode::Unsupported,
                 "The apiary bridge does not expose this method",
             ),
         }
+    }
+
+    /// 用 admin 私钥签治理 op 的签名输入。
+    ///
+    /// `signing_input_base64` 由 bee 的 `management.prepare_op` 产出，内容是
+    /// `OP_SIGN_DOMAIN ‖ Op::body()`，域已由服务端拼好。桥只做两件事：校验输入形状，
+    /// 用与 admin 帧同一把密钥做裸 Ed25519 签名。它不组装 op、不碰 `prepare_token`，
+    /// 也不返回任何私钥材料。
+    ///
+    /// 输入上界取 `OP_SIGN_DOMAIN`（20 字节）+ `MAX_OP`（800）——`bee-core` 对 op 的
+    /// 冻结上限；更长的输入必然不是合法签名输入，本地拒绝，避免桥成为任意字节的签名器。
+    fn sign_op(&self, params: &serde_json::Value) -> Result<serde_json::Value, Error> {
+        let field = params
+            .get("signing_input_base64")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::invalid("`signing_input_base64` is required"))?;
+        let input = base64_decode(field)
+            .ok_or_else(|| Error::invalid("`signing_input_base64` is not valid base64"))?;
+        if input.is_empty() || input.len() > SIGNING_INPUT_LIMIT {
+            return Err(Error::invalid(
+                "`signing_input_base64` is not a governance op signing input",
+            ));
+        }
+        let key = self.key.require()?;
+        let signature = key.sign_bytes(&input);
+        Ok(json!({
+            "signature": Hex::<64>::new(signature).to_hex(),
+            "public": Hex::<32>::new(key.public()).to_hex(),
+        }))
     }
 
     /// 健康快照：桥自身、两个 bee socket 的可达性与密钥就绪情况。
@@ -269,4 +308,63 @@ fn relay(outcome: Result<Result<Vec<u8>, Error>, Error>, id: Id) -> Response {
 /// 把内部失败变成错误响应。
 fn failure(id: Id, error: &Error) -> Response {
     Response::error(Some(id), error.code(), error.message().to_owned())
+}
+
+/// 标准 alphabet 的 base64 解码，含 `=` 填充。
+///
+/// 桥只需要解 `management.prepare_op` 产出的标准 base64；这里手写实现是为了不引入
+/// 新依赖，也不接受 URL-safe alphabet 或缺失填充的变体——只接受一种写法，与
+/// `management_rpc::signing_input_base64` 的输出一一对应。
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) || bytes.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, group) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let last = index == bytes.len() / 4 - 1;
+        let mut values = [0u8; 4];
+        let mut padding = 0usize;
+        for (slot, byte) in values.iter_mut().zip(group) {
+            match byte {
+                b'=' if padding == 0 || padding == 1 => {
+                    // `=` 只允许出现在最后一组的末尾，且最多两个。
+                    if !last {
+                        return None;
+                    }
+                    padding += 1;
+                    *slot = 0;
+                }
+                b'=' => return None,
+                byte if padding > 0 => {
+                    let _ = byte;
+                    // 填充之后不能再有数据字符。
+                    return None;
+                }
+                byte => {
+                    *slot = ALPHABET.iter().position(|candidate| candidate == byte)? as u8;
+                }
+            }
+        }
+        let triple = (u32::from(values[0]) << 18)
+            | (u32::from(values[1]) << 12)
+            | (u32::from(values[2]) << 6)
+            | u32::from(values[3]);
+        out.push((triple >> 16) as u8);
+        if padding < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if padding < 1 {
+            out.push(triple as u8);
+        }
+        // 填充后的低位必须为零，拒绝非规范编码。
+        if padding == 2 && triple & 0xffff != 0 {
+            return None;
+        }
+        if padding == 1 && triple & 0xff != 0 {
+            return None;
+        }
+    }
+    Some(out)
 }

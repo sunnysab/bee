@@ -21,4 +21,5 @@ zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 zeroize = "1.9"
 
 [dev-dependencies]
+bee-core = { path = "../bee-core" }
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "time"] }
