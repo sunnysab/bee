@@ -89,6 +89,12 @@ function NavEntry({
             : 'text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]',
         )}
       >
+        {active ? (
+          <span
+            aria-hidden
+            className="absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-full bg-[var(--honey)]"
+          />
+        ) : null}
         <Icon size={18} strokeWidth={1.75} className="shrink-0" aria-hidden />
         <span className="hidden truncate lg:block">{item.label}</span>
         {active ? (

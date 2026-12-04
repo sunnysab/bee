@@ -219,7 +219,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
 
 function SigningMaterial({ result }: { result: PrepareOpResult }) {
   return (
-    <div className="flex flex-col gap-1 border-t border-[var(--border)] pt-2">
+    <div className="flex flex-col gap-2 pt-3">
       <p className="text-[var(--success-text)]">
         签名输入已生成；有效期至 {formatUnixSeconds(result.expires_at)}
       </p>

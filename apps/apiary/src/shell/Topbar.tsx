@@ -188,7 +188,7 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
           .then(() => setCopied(true))
           .catch(() => setCopied(false))
       }}
-      className="hidden max-w-[160px] shrink-0 truncate px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] transition-colors hover:text-[var(--fg)] disabled:cursor-default sm:block"
+      className="hidden max-w-[140px] shrink-0 truncate px-1 font-mono text-[11px] text-[var(--subtle-fg)] opacity-70 transition-opacity hover:text-[var(--muted-fg)] hover:opacity-100 disabled:cursor-default sm:block"
     >
       {copied ? '已复制' : nodeId ? shortHex(nodeId) : '—'}
     </button>

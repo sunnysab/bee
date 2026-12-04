@@ -42,7 +42,7 @@
   --border: oklch(27% 0.009 90);
   --border-strong: oklch(33% 0.011 90);
   --hover: oklch(23.5% 0.01 90);
-  --selected: oklch(26.5% 0.012 90);
+  --selected: oklch(30% 0.02 80);
   --primary: oklch(84% 0.19 76);
   --primary-fg: oklch(17% 0.02 76);
   --honey: oklch(84% 0.19 76);
@@ -73,7 +73,7 @@
     --border: oklch(27% 0.009 90);
     --border-strong: oklch(33% 0.011 90);
     --hover: oklch(23.5% 0.01 90);
-    --selected: oklch(26.5% 0.012 90);
+    --selected: oklch(30% 0.02 80);
     --primary: oklch(84% 0.19 76);
     --primary-fg: oklch(17% 0.02 76);
     --honey: oklch(84% 0.19 76);

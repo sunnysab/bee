@@ -57,13 +57,25 @@ const columns: ReadonlyArray<ApiColumn<NodeRow>> = [
     id: 'role',
     header: '角色',
     meta: { width: '120px' },
-    cell: ({ row }) => (
-      <span className="text-[var(--muted-fg)]">
-        {[row.original.relay ? 'relay' : null, row.original.data ? 'data' : null]
-          .filter(Boolean)
-          .join(' · ') || '—'}
-      </span>
-    ),
+    cell: ({ row }) => {
+      /* 并列属性各用一个极淡的小胶囊，不共享分隔点。 */
+      const roles = [row.original.relay ? 'relay' : null, row.original.data ? 'data' : null].filter(
+        (role): role is string => role !== null,
+      )
+      if (roles.length === 0) return <span className="text-[var(--muted-fg)]">—</span>
+      return (
+        <span className="flex items-center gap-1.5">
+          {roles.map((role) => (
+            <span
+              key={role}
+              className="rounded-[var(--radius-control)] bg-[var(--surface)] px-1.5 py-0.5 text-[12.5px] text-[var(--muted-fg)]"
+            >
+              {role}
+            </span>
+          ))}
+        </span>
+      )
+    },
   },
   {
     id: 'address',

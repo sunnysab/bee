@@ -157,15 +157,12 @@ export function Metric({
 }
 
 export function MetricRow({ children }: { children: ReactNode }) {
-  return (
-    <div className="grid grid-cols-2 gap-x-6 gap-y-6 md:grid-cols-4">
-      {children}
-    </div>
-  )
+  return <div className="grid grid-cols-2 gap-8 md:flex md:flex-wrap">{children}</div>
 }
 
+/** 宽屏四格平分并左对齐；窄屏回落到两列。 */
 export function MetricCell({ children }: { children: ReactNode }) {
-  return <div className="min-w-0 md:px-4 md:first:pl-0 md:last:pr-0">{children}</div>
+  return <div className="min-w-0 md:flex-1 md:basis-0">{children}</div>
 }
 
 /** 只读事实行：左灰标签，右值。 */

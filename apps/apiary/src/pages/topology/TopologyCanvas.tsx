@@ -32,12 +32,9 @@ function TopoNodeView({ data }: NodeProps<TopoFlowNode>) {
     <div
       style={{ width: data.nodeWidth, height: data.nodeHeight }}
       className={cn(
-        'flex items-center gap-2 rounded-[var(--radius-control)] border bg-[var(--panel)] px-2 text-left transition-opacity duration-150',
-        local
-          ? 'border-[var(--honey)] [border-width:1.5px]'
-          : data.active
-            ? 'border-[var(--border-strong)]'
-            : 'border-[var(--border)]',
+        'flex items-center gap-2 rounded-[var(--radius-control)] border bg-[var(--surface)] px-2 text-left transition-opacity duration-150',
+        /* 本机节点保持 honey 1.5px，其余统一 panel 上可见的强边。 */
+        local ? 'border-[var(--honey)] [border-width:1.5px]' : 'border-[var(--border-strong)]',
         data.dimmed ? 'opacity-60' : 'opacity-100',
       )}
     >

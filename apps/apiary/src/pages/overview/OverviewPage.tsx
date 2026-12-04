@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router'
-import { ArrowUpDown, Gauge, Users, Waypoints } from 'lucide-react'
+import { cn } from '../../lib/cn'
+import { ArrowUpDown, ChevronRight, Gauge, Users, Waypoints } from 'lucide-react'
 import { useMemo } from 'react'
 import { useMembers, usePaths, useTelemetry, useTopology } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
@@ -95,20 +96,24 @@ export function OverviewPage() {
                 {attention.loading ? '读取中…' : '没有需要处理的事项。'}
               </Empty>
             ) : (
-              <ul className="flex flex-col">
+              /* 单行高度由内容决定；只有 1–2 项时整块收窄到 2/3，右侧留白。 */
+              <ul
+                className={cn(
+                  'flex flex-col',
+                  attention.items.length <= 2 && 'max-w-[66%]',
+                )}
+              >
                 {attention.items.map((item) => (
-                  <li
-                    key={item.id}
-                    className="flex min-h-11 items-center gap-3"
-                  >
+                  <li key={item.id} className="flex min-h-10 items-center gap-2.5">
                     <Dot tone={item.tone} />
-                    <span className="min-w-0 flex-1">{item.text}</span>
+                    {/* 图标紧贴文案，不推到行尾。 */}
                     <Link
                       to={item.to}
                       {...(item.tab ? { search: { tab: item.tab } } : {})}
-                      className="shrink-0 text-[var(--muted-fg)] hover:text-[var(--fg)]"
+                      className="flex min-w-0 items-center gap-1.5 text-[var(--fg)] hover:text-[var(--honey-text)]"
                     >
-                      查看
+                      <span className="min-w-0 truncate">{item.text}</span>
+                      <ChevronRight size={16} strokeWidth={1.75} className="shrink-0 text-[var(--subtle-fg)]" />
                     </Link>
                   </li>
                 ))}
