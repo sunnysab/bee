@@ -1,6 +1,6 @@
 import { ShieldCheck } from 'lucide-react'
 import { shortHex } from '../../lib/format'
-import { Dot, Section } from '../../shell/primitives'
+import { Dot, FactRow, Section } from '../../shell/primitives'
 import { useManagementSelf } from '../../state/connection'
 
 /**
@@ -17,8 +17,8 @@ export function SignerSection() {
   if (self.isError) {
     return (
       <Section title="当前签名者" icon={<ShieldCheck size={16} strokeWidth={1.75} />}>
-        <span className="text-[13px] text-[var(--muted-fg)]">
-          读不到本机身份：需要 DELEGATE_ADMIN；未连接桥时此处为空。
+        <span className="text-[15px] text-[var(--muted-fg)]">
+          读不到本机身份：需要已认证的 admin 密钥；未连接桥时此处为空。
         </span>
       </Section>
     )
@@ -37,28 +37,25 @@ export function SignerSection() {
         </span>
       }
     >
-      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[13px]">
-        <dt className="text-[var(--muted-fg)]">公钥</dt>
-        <dd className="font-mono" title={identity.public}>
-          {shortHex(identity.public, 10, 8)}
-        </dd>
-        <dt className="text-[var(--muted-fg)]">主体</dt>
-        <dd className="font-mono" title={identity.principal}>
-          {shortHex(identity.principal, 10, 8)}
-        </dd>
-        <dt className="text-[var(--muted-fg)]">本机根密钥</dt>
-        <dd>{identity.local_root ? '有' : '无'}</dd>
-        <dt className="text-[var(--muted-fg)]">下一个作者序号</dt>
-        <dd className="font-mono">{identity.next_author_seq}</dd>
-        <dt className="text-[var(--muted-fg)]">自身授权</dt>
-        <dd>
-          {identity.grants.length === 0
-            ? identity.root
-              ? '治理根不受能力表限制'
-              : '该主体没有任何授权'
-            : `${active.length} / ${identity.grants.length} 项当前有效`}
-        </dd>
-      </dl>
+      <FactRow label="公钥" mono>
+        <span title={identity.public}>{shortHex(identity.public, 10, 8)}</span>
+      </FactRow>
+      <FactRow label="主体" mono>
+        <span title={identity.principal}>{shortHex(identity.principal, 10, 8)}</span>
+      </FactRow>
+      <FactRow label="本机根密钥">
+        {identity.local_root ? '有' : '无'}
+      </FactRow>
+      <FactRow label="下一个作者序号">
+        <span className="font-mono">{identity.next_author_seq}</span>
+      </FactRow>
+      <FactRow label="自身授权">
+        {identity.grants.length === 0
+          ? identity.root
+            ? '治理根不受能力表限制'
+            : '该主体没有任何授权'
+          : `${active.length} / ${identity.grants.length} 项当前有效`}
+      </FactRow>
     </Section>
   )
 }

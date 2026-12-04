@@ -231,11 +231,11 @@ function SignerChip() {
           ? `当前以治理根身份签署：${identity.public}`
           : `当前签名者 ${identity.public}（非治理根，只能提交自己权限内的动作）`
       }
-      className="hidden shrink-0 items-center gap-1 px-1 font-mono text-[11px] text-[var(--subtle-fg)] md:flex"
+      className="hidden shrink-0 items-center gap-1 px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] md:flex"
     >
       <span>签署 {shortHex(identity.public)}</span>
       {identity.root ? (
-        <span className="rounded-[3px] border border-[var(--border-strong)] px-1 text-[10px] not-italic text-[var(--warning-text)]">
+        <span className="rounded-[3px] border border-[var(--border-strong)] px-1 text-[12.5px] not-italic text-[var(--warning-text)]">
           治理根
         </span>
       ) : null}
