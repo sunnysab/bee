@@ -25,6 +25,7 @@ import { Dot } from './primitives'
 import { ALL_NAV_ITEMS, activeNavItem } from './nav'
 import type { NavItem } from './nav'
 import { CommandPalette } from './CommandPalette'
+import { CapacityChip } from './capacity'
 
 /** 顶栏 44：上游切换、面包屑、搜索、本机标识、连接状态、刷新、铃。窄屏另起一行结构，见 [`MobileTopbar`]。 */
 export function Topbar() {
@@ -86,6 +87,7 @@ export function Topbar() {
         {upstream?.readOnly ? (
           <span className="hidden text-[12.5px] text-[var(--warning-text)] md:inline">只读</span>
         ) : null}
+        <CapacityChip />
         <CopyNodeId nodeId={node.data?.node_id} />
         <SignerChip />
         <button

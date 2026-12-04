@@ -6,6 +6,7 @@ import { Sidebar } from './Sidebar'
 import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
 import { Button } from './controls'
 import { Dot } from './primitives'
+import { ManagementBanner } from './capacity'
 
 /**
  * 未连接时的复探节奏。
@@ -66,6 +67,7 @@ export function AppShell() {
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar />
+        <ManagementBanner />
         {status === 'probing' ? (
           <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
             <span className="flex items-center gap-2 text-[15px] font-medium">
