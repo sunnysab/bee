@@ -199,6 +199,40 @@ fn source_allowed(
         || node.routing_authorizes_ingress(ingress, source, destination, now)
 }
 
+/// Which half one authorized inbound packet belongs to.
+///
+/// This is the decision the receive loop makes after `source_allowed` lets the packet through, so
+/// it can be read and tested without a TUN. The two halves are governed by different policies:
+/// a packet for one of our own addresses is *delivered* here and this host's service ACL applies;
+/// a packet for a prefix we publish is *forwarded* to the underlay, where the port belongs to the
+/// LAN service and our own ACL has nothing to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inbound {
+    /// Neither our address nor a published prefix: refuse it.
+    Refused,
+    /// One of our own addresses. The local service ACL governs it.
+    Delivered,
+    /// Inside a prefix we publish. Forwarded; the route's authorization already decided it.
+    Forwarded,
+}
+
+fn inbound(local: bool, published: Option<bee_core::routing::CidrPrefix>) -> Inbound {
+    if local {
+        Inbound::Delivered
+    } else if published.is_some() {
+        Inbound::Forwarded
+    } else {
+        Inbound::Refused
+    }
+}
+
+impl Inbound {
+    /// Only a delivered packet is subject to this host's service ACL.
+    fn service_gated(self) -> bool {
+        self == Self::Delivered
+    }
+}
+
 pub struct Bridge {
     tun: Tun,
     reading: bool,
@@ -602,13 +636,23 @@ impl Bridge {
                     flow.destination,
                     now,
                 )
-                || (!local.contains(&flow.destination)
-                    && node.routing_publishes(flow.destination).is_none())
             {
                 self.stats.dropped += 1;
                 continue;
             }
-            if flow.protocol == 6 {
+            // A destination that is one of our own addresses is delivered here and this host's
+            // service ACL governs it. A destination inside a prefix we publish is forwarded to the
+            // underlay: that port belongs to the LAN service, so applying our own ACL would both
+            // misread the port and refuse traffic the route already authorized.
+            let inbound = inbound(
+                local.contains(&flow.destination),
+                node.routing_publishes(flow.destination),
+            );
+            if inbound == Inbound::Refused {
+                self.stats.dropped += 1;
+                continue;
+            }
+            if inbound.service_gated() && flow.protocol == 6 {
                 let error =
                     match node.service_tcp_allowed(received.peer, flow.destination_port, wall, now)
                     {
@@ -670,6 +714,33 @@ mod tests {
     /// The address view and the route resolution advance independently. Folding them into one
     /// ordered key means a route-only change and an address-only change both produce a new
     /// version, and `Routes` never sees two different contents under one number.
+    /// The service ACL belongs to this host's own endpoints. A forwarded packet's destination
+    /// port is the LAN service's, so gating it with our ACL would both misread the port and
+    /// refuse traffic the route already authorized — while a delivered packet must still be
+    /// gated. This is the exact decision the receive loop makes.
+    #[test]
+    fn only_a_delivered_destination_is_gated_by_the_service_acl() {
+        let published =
+            bee_core::routing::CidrPrefix::new("10.20.0.0".parse().unwrap(), 24).unwrap();
+        // Our own address: delivered, gated.
+        assert_eq!(
+            inbound(true, None),
+            Inbound::Delivered,
+            "a local destination is ours to serve"
+        );
+        assert!(inbound(true, None).service_gated());
+        // One of our addresses that is also inside a published prefix is still delivered: local
+        // delivery wins, exactly as the address view does.
+        assert_eq!(inbound(true, Some(published)), Inbound::Delivered);
+        assert!(inbound(true, Some(published)).service_gated());
+        // Inside a published prefix, not ours: forwarded, never gated.
+        assert_eq!(inbound(false, Some(published)), Inbound::Forwarded);
+        assert!(!inbound(false, Some(published)).service_gated());
+        // Neither: refused.
+        assert_eq!(inbound(false, None), Inbound::Refused);
+        assert!(!inbound(false, None).service_gated());
+    }
+
     #[test]
     fn desired_version_combines_both_inputs_monotonically() {
         // A route change alone moves the version even when the address view is unchanged.
