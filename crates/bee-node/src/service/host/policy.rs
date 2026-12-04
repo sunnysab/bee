@@ -347,16 +347,27 @@ impl Config {
         if routes.len() > MAX_ENTRIES {
             return Err(Error::Invalid(HOST_ROUTE_LIMIT));
         }
-        // 只做上限校验。伪装的前缀是本机 *自己发布* 的前缀，按设计不进 `routes`
-        // （那是「通往别处」的集合），所以这里不能要求子集关系。真正的
-        // 「有 NAT 必须有转发」由 `Desired::validate` 在每次下发时判一次，那是唯一
-        // 同时看得见这两个集合的地方。
+        // 伪装的前缀是本机 *自己发布* 的前缀，按设计不进 `routes`（那是「通往别处」
+        // 的集合），所以不能要求子集关系。但它仍必须有上界：本机被授权处理的地址范围
+        // 之外的前缀一旦进入 NAT，成员就能借它访问管理员从未授权的网络。
+        // 「有 NAT 必须有转发」另由 `Desired::validate` 在每次下发时判一次。
         if masquerade.len() > MAX_ENTRIES {
             return Err(Error::Invalid(HOST_NAT_LIMIT));
         }
         // 没有转发就没有需要伪装的流量，二者是同一个网关状态的两面。
         if !masquerade.is_empty() && !forward {
             return Err(Error::Invalid(HOST_FORWARD_LIMIT));
+        }
+        for prefix in masquerade {
+            let inside = self.allowed_prefixes.iter().any(|allowed| {
+                allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len()
+            });
+            if !inside {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+            if endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
+                return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+            }
         }
         for route in routes {
             let inside = self
@@ -1103,7 +1114,21 @@ mod tests {
     }
 
     fn routes_of(values: &[&str]) -> BTreeSet<CidrPrefix> {
-        routes(&set(values))
+        // `10.64.0.0/16` and `fd00::/8` are prefixes here, not host addresses: parse the length
+        // that is written, defaulting to a full-length host only when none is given.
+        values
+            .iter()
+            .map(|value| {
+                let (address, len) = value.split_once('/').unwrap_or((value, ""));
+                let address: IpAddr = address.parse().unwrap();
+                let len = if len.is_empty() {
+                    if address.is_ipv4() { 32 } else { 128 }
+                } else {
+                    len.parse().unwrap()
+                };
+                CidrPrefix::new(address, len).unwrap()
+            })
+            .collect()
     }
 
     #[test]
@@ -1240,6 +1265,43 @@ mod tests {
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &too_many, true, &empty)),
             HOST_NAT_LIMIT
+        );
+    }
+
+    /// Masquerade is not a subset of `routes`, so it needs its own bound: a prefix outside the
+    /// administrator's grant would let a member reach a network this host was never allowed to
+    /// touch, and NAT would silently make it work.
+    #[test]
+    fn a_masqueraded_prefix_must_stay_inside_the_host_grant() {
+        let config = Config::parse(&standard()).unwrap();
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        // Inside the grant: allowed. This is the gateway's own LAN.
+        assert!(
+            config
+                .check_gateway(&no_routes, &routes_of(&["10.64.0.0/16"]), true, &empty)
+                .is_ok()
+        );
+        // Outside it: refused, even though forwarding is on.
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &routes_of(&["10.99.0.0/16"]), true, &empty)),
+            HOST_VIEW_OUTSIDE
+        );
+        // A wider prefix that merely contains a granted address is not inside the grant.
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &routes_of(&["10.0.0.0/8"]), true, &empty)),
+            HOST_VIEW_OUTSIDE
+        );
+        // An endpoint inside a masqueraded prefix is a conflict: the broad NAT prefix would
+        // swallow this host's own real endpoint.
+        assert_eq!(
+            rejection(config.check_gateway(
+                &no_routes,
+                &routes_of(&["10.64.0.0/16"]),
+                true,
+                &set(&["10.64.3.9"])
+            )),
+            HOST_ENDPOINT_CONFLICT
         );
     }
 

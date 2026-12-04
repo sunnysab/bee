@@ -409,7 +409,7 @@ impl Resource {
             .check_gateway(routes, masquerade, forward, endpoints)?;
         self.check()?;
         let observation = self.observe(deadline)?;
-        conflicts(&observation, addresses, routes, endpoints)?;
+        conflicts(&observation, addresses, routes, masquerade, endpoints)?;
         let mut state = self.lock();
         if state.dead {
             return Err(Error::Invalid("HOST_TUN_LOST"));
@@ -459,6 +459,7 @@ impl Resource {
                 &observation,
                 &accepted.addresses,
                 &accepted.routes,
+                &accepted.masquerade,
                 &accepted.endpoints,
             )?;
             // 伪装只能属于一个打开了转发的版本；两者是同一个网关状态的两面。
@@ -1498,15 +1499,22 @@ fn conflicts(
     observation: &Observation,
     addresses: &BTreeSet<IpAddr>,
     routes: &BTreeSet<CidrPrefix>,
+    masquerade: &BTreeSet<CidrPrefix>,
     endpoints: &BTreeSet<IpAddr>,
 ) -> Result<()> {
     if addresses.iter().any(|address| endpoints.contains(address))
         || routes
             .iter()
-            .any(|route| endpoints.iter().any(|endpoint| route.contains(*endpoint)))
+            .chain(masquerade.iter())
+            .any(|prefix| endpoints.iter().any(|endpoint| prefix.contains(*endpoint)))
     {
         return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
     }
+    // `masquerade` gets the endpoint check only, never the local-address or foreign-route ones.
+    // A gateway is *addressed inside the LAN it masquerades*: its own `10.20.0.1` and that LAN's
+    // connected `10.20.0.0/24` route both have to overlap the published prefix, by definition.
+    // Applying those two checks here would reject every working gateway. 网关必须站在自己所
+    // 发布的网段里才能转发它,所以这里只查端点。
     for address in addresses {
         if observation.local.contains(address) {
             return Err(Error::Invalid("HOST_LOCAL_CONFLICT"));
@@ -2304,12 +2312,14 @@ priority = 5200";
         };
         let empty = BTreeSet::new();
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        let no_masquerade: BTreeSet<CidrPrefix> = BTreeSet::new();
         assert!(
             conflicts(
                 &observation,
                 &set(&["10.7.0.1", "fd00::1"]),
                 // fdff::1/128 is this instance's own host route on the recorded device.
                 &prefixes(&["10.7.0.2", "fd00::2", "fdff::1"]),
+                &no_masquerade,
                 &empty
             )
             .is_ok()
@@ -2320,6 +2330,7 @@ priority = 5200";
                 &observation,
                 &set(&["192.168.1.5"]),
                 &no_routes,
+                &no_masquerade,
                 &empty
             )),
             "HOST_LOCAL_CONFLICT"
@@ -2328,7 +2339,7 @@ priority = 5200";
         // all coverage.
         for covered in ["192.168.1.60", "fd00:99::2", "198.18.1.1"] {
             assert_eq!(
-                failure(conflicts(&observation, &empty, &prefixes(&[covered]), &empty)),
+                failure(conflicts(&observation, &empty, &prefixes(&[covered]), &no_masquerade, &empty)),
                 "HOST_ROUTE_CONFLICT",
                 "{covered}"
             );
@@ -2339,6 +2350,7 @@ priority = 5200";
                 &observation,
                 &empty,
                 &prefixes(&["10.99.0.9"]),
+                &no_masquerade,
                 &empty
             )),
             "HOST_ROUTE_CONFLICT"
@@ -2353,6 +2365,7 @@ priority = 5200";
                 &policy_table,
                 &set(&["198.18.1.1"]),
                 &no_routes,
+                &no_masquerade,
                 &empty
             )),
             "HOST_ROUTE_CONFLICT"
@@ -2363,7 +2376,47 @@ priority = 5200";
                 &observation,
                 &empty,
                 &prefixes(&["10.7.0.2"]),
+                &no_masquerade,
                 &set(&["10.7.0.2"])
+            )),
+            "HOST_ENDPOINT_CONFLICT"
+        );
+    }
+
+    /// A masqueraded prefix is the gateway's *own* LAN: it must overlap this host's address and
+    /// that LAN's connected route, so the local-address and foreign-route checks cannot apply to
+    /// it. What does apply is the endpoint check, because an endpoint is a real socket this host
+    /// serves, never a network the gateway forwards.
+    #[test]
+    fn a_masqueraded_prefix_is_a_lan_not_a_foreign_route() {
+        let (foreign, v4, v6) = snapshot();
+        let observation = Observation {
+            local: foreign,
+            routes: v4.into_iter().chain(v6).collect(),
+        };
+        let empty = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        // The normal gateway shape: the prefix contains another interface's address and overlaps
+        // a connected route, and that is exactly what makes it a LAN rather than a conflict.
+        assert!(
+            conflicts(
+                &observation,
+                &empty,
+                &no_routes,
+                &prefixes(&["192.168.1.0/24"]),
+                &empty
+            )
+            .is_ok(),
+            "a gateway's own LAN must not be refused as a local conflict"
+        );
+        // An endpoint inside it is still a conflict: that socket is this host's own listener.
+        assert_eq!(
+            failure(conflicts(
+                &observation,
+                &empty,
+                &no_routes,
+                &prefixes(&["192.168.1.0/24"]),
+                &set(&["192.168.1.5"])
             )),
             "HOST_ENDPOINT_CONFLICT"
         );
@@ -2416,15 +2469,17 @@ priority = 5200";
         };
         let empty = BTreeSet::new();
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        let no_masquerade: BTreeSet<CidrPrefix> = BTreeSet::new();
         // The mirrored host route is installable as an address and as a route of its own table.
-        assert!(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &empty).is_ok());
-        assert!(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &empty).is_ok());
+        assert!(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &no_masquerade, &empty).is_ok());
+        assert!(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &no_masquerade, &empty).is_ok());
         // The capturing prefix of the same snapshot still refuses, so only `throw` was dropped.
         assert_eq!(
             failure(conflicts(
                 &observation,
                 &set(&["fd00:99::5"]),
                 &no_routes,
+                &no_masquerade,
                 &empty
             )),
             "HOST_ROUTE_CONFLICT"
@@ -2447,12 +2502,12 @@ priority = 5200";
                 routes: routes_of("bee0", &beside, true).expect("mixed snapshot"),
             };
             assert_eq!(
-                failure(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &empty)),
+                failure(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &no_masquerade, &empty)),
                 "HOST_ROUTE_CONFLICT",
                 "{kind}"
             );
             assert_eq!(
-                failure(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &empty)),
+                failure(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &no_masquerade, &empty)),
                 "HOST_ROUTE_CONFLICT",
                 "{kind}"
             );
