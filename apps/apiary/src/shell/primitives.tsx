@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { cn } from '../lib/cn'
 import { useConnection } from '../state/connection'
 import { Button } from './controls'
@@ -170,20 +170,27 @@ export function FactRow({
   label,
   children,
   mono = false,
+  labelWidth = '160px',
 }: {
   label: ReactNode
   children: ReactNode
   mono?: boolean
+  labelWidth?: string
 }) {
   return (
     <div className="flex min-h-10 items-center gap-4 py-1">
-      <span className="w-[160px] shrink-0 text-[12.5px] text-[var(--muted-fg)] max-md:w-[104px]">
+      {/* 宽度走自定义属性：调用方可以覆盖，窄屏仍收窄到 104px。 */}
+      <span
+        className="w-[var(--fact-label-width)] shrink-0 text-[12.5px] text-[var(--muted-fg)] max-md:w-[104px]"
+        style={{ '--fact-label-width': labelWidth } as CSSProperties}
+      >
         {label}
       </span>
       <span
         className={cn(
-          'min-w-0 flex-1 break-words text-[15px] text-[var(--fg)] max-md:break-all',
+          'min-w-0 flex-1 break-words text-[15px] text-[var(--fg)]',
           mono && 'font-mono',
+          mono && 'max-md:break-all',
         )}
       >
         {children}
