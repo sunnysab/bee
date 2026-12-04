@@ -2,8 +2,9 @@ import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useManagementHead, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { useNow } from '../../lib/hooks'
+import { UserPlus } from 'lucide-react'
 import { Button } from '../../shell/controls'
-import { NotConnected, PageHeader, Tabs, Dot } from '../../shell/primitives'
+import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
 import { MembersTab } from './MembersTab'
 import { TicketsTab } from './TicketsTab'
 
@@ -35,6 +36,7 @@ export function MembersPage() {
             <Button
               variant="primary"
               size="sm"
+              icon={<UserPlus size={16} strokeWidth={1.75} />}
               onClick={() => navigate({ to: '/members', search: { tab: 'members' } })}
             >
               添加成员
@@ -60,11 +62,6 @@ export function MembersPage() {
           now={now}
         />
       )}
-
-      <p className="flex items-center gap-2 text-[11px] text-[var(--subtle-fg)]">
-        <Dot tone="idle" />
-        票据正本不通过本地 API 枚举；成员页展示声明的票据窗口。
-      </p>
     </>
   )
 }

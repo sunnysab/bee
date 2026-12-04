@@ -1,10 +1,11 @@
+import { ArrowLeftRight, Gauge, Route, Waypoints } from 'lucide-react'
 import { useMemo } from 'react'
 import type { PathRecord } from '../../api/types'
 import { formatMicros, formatRemaining, shortHex } from '../../lib/format'
 import { useNow } from '../../lib/hooks'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
-import { BarRow, Caption, Empty, Metric, MetricCell, MetricRow } from '../../shell/primitives'
+import { BarRow, Empty, Metric, MetricCell, MetricRow } from '../../shell/primitives'
 
 interface Row {
   key: string
@@ -25,14 +26,14 @@ function buildColumns(now: number): ReadonlyArray<ApiColumn<Row>> {
     id: 'peer',
     header: 'peer',
     meta: { width: '140px' },
-    cell: ({ row }) => <span className="font-mono text-[11.5px]">{shortHex(row.original.peer)}</span>,
+    cell: ({ row }) => <span className="font-mono text-[12.5px]">{shortHex(row.original.peer)}</span>,
   },
   {
     id: 'next-hop',
     header: '下一跳',
     meta: { width: '140px' },
     cell: ({ row }) => (
-      <span className="font-mono text-[11.5px] text-[var(--muted-fg)]">
+      <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
         {shortHex(row.original.nextHop)}
       </span>
     ),
@@ -41,20 +42,20 @@ function buildColumns(now: number): ReadonlyArray<ApiColumn<Row>> {
     id: 'kind',
     header: '类型',
     meta: { width: '80px' },
-    cell: ({ row }) => <span className="text-[12px]">{row.original.kind}</span>,
+    cell: ({ row }) => <span>{row.original.kind}</span>,
   },
   {
     id: 'transport',
     header: '传输',
     meta: { width: '80px' },
-    cell: ({ row }) => <span className="text-[12px]">{row.original.transport}</span>,
+    cell: ({ row }) => <span>{row.original.transport}</span>,
   },
   {
     id: 'scheduler',
     header: '调度',
     meta: { width: '96px' },
     cell: ({ row }) => (
-      <span className="text-[12px] text-[var(--muted-fg)]">{row.original.scheduler}</span>
+      <span className="text-[var(--muted-fg)]">{row.original.scheduler}</span>
     ),
   },
   {
@@ -71,14 +72,14 @@ function buildColumns(now: number): ReadonlyArray<ApiColumn<Row>> {
     id: 'loss',
     header: '丢包',
     meta: { width: '72px', align: 'right' },
-    cell: () => <span className="text-[12px] text-[var(--muted-fg)]">—</span>,
+    cell: () => <span className="text-[var(--muted-fg)]">—</span>,
   },
     {
       id: 'expires',
       header: '过期',
       meta: { width: '88px', align: 'right' },
       cell: ({ row }) => (
-        <span className="tabular-nums text-[12px] text-[var(--muted-fg)]">
+        <span className="tabular-nums text-[var(--muted-fg)]">
           {formatRemaining(row.original.expiresAtMs - now)}
         </span>
       ),
@@ -87,13 +88,13 @@ function buildColumns(now: number): ReadonlyArray<ApiColumn<Row>> {
     id: 'origin',
     header: '策略来源',
     meta: { width: '130px' },
-    cell: ({ row }) => <span className="text-[12px]">{row.original.origin}</span>,
+    cell: ({ row }) => <span>{row.original.origin}</span>,
   },
   {
     id: 'fallback',
     header: '回落原因',
       cell: ({ row }) => (
-        <span className="text-[12px] text-[var(--warning-text)]">
+        <span className="text-[var(--warning-text)]">
           {row.original.fallback === '' ? '—' : row.original.fallback}
         </span>
       ),
@@ -150,21 +151,21 @@ export function PathTable({ paths, localId }: { paths: readonly PathRecord[]; lo
     <>
       <MetricRow>
         <MetricCell>
-          <Metric label="活跃路径" value={paths.length} sub={`本机视角${localId ? ` · ${shortHex(localId)}` : ''}`} />
+          <Metric label="活跃路径" icon={<Waypoints size={16} strokeWidth={1.75} />} value={paths.length} sub={`本机视角${localId ? ` · ${shortHex(localId)}` : ''}`} />
         </MetricCell>
         <MetricCell>
-          <Metric label="direct" value={direct} sub="直连边" />
+          <Metric label="direct" icon={<ArrowLeftRight size={16} strokeWidth={1.75} />} value={direct} sub="直连边" />
         </MetricCell>
         <MetricCell>
-          <Metric label="relay" value={relay} sub="中继边" />
+          <Metric label="relay" icon={<Route size={16} strokeWidth={1.75} />} value={relay} sub="中继边" />
         </MetricCell>
         <MetricCell>
-          <Metric label="RTT p95" value={p95 === null ? '—' : formatMicros(p95)} sub="当前快照" />
+          <Metric label="RTT p95" icon={<Gauge size={16} strokeWidth={1.75} />} value={p95 === null ? '—' : formatMicros(p95)} sub="当前快照" />
         </MetricCell>
       </MetricRow>
 
       <div className="flex flex-col gap-1">
-        <p className="t-label text-[var(--muted-fg)]">回落原因</p>
+        <p className="text-[12.5px] font-medium text-[var(--muted-fg)]">回落原因</p>
         {fallbackGroups.length === 0 ? (
           <Empty>没有发生策略回落。</Empty>
         ) : (
@@ -183,10 +184,6 @@ export function PathTable({ paths, localId }: { paths: readonly PathRecord[]; lo
         <Empty>没有活跃路径。</Empty>
       ) : (
         <DataTable columns={columns} data={rows} empty="没有活跃路径。" />
-      )}
-      <Caption>
-        过期倒计时在本地每秒递减，仅对本机快照负责；丢包率不在路径接口内，显示 —。
-      </Caption>
-    </>
+      )}    </>
   )
 }

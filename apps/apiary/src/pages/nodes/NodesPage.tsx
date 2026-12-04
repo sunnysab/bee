@@ -11,7 +11,6 @@ import { useNow } from '../../lib/hooks'
 import { cn } from '../../lib/cn'
 import { Button } from '../../shell/controls'
 import {
-  Caption,
   Dot,
   Empty,
   NotConnected,
@@ -190,7 +189,7 @@ export function NodesPage() {
               <Button
                 variant="primary"
                 size="sm"
-                icon={<Play size={13} strokeWidth={1.75} />}
+                icon={<Play size={16} strokeWidth={1.75} />}
                 disabled={start.isPending}
                 onClick={() => start.mutate()}
               >
@@ -200,7 +199,7 @@ export function NodesPage() {
             <Button
               variant="secondary"
               size="sm"
-              icon={<RefreshCw size={13} strokeWidth={1.75} />}
+              icon={<RefreshCw size={16} strokeWidth={1.75} />}
               onClick={() => {
                 void nodes.refetch()
                 void paths.refetch()
@@ -211,7 +210,7 @@ export function NodesPage() {
             <Button
               variant="secondary"
               size="sm"
-              icon={<Download size={13} strokeWidth={1.75} />}
+              icon={<Download size={16} strokeWidth={1.75} />}
               onClick={() =>
                 downloadJson('apiary-nodes.json', {
                   observed_at: new Date().toISOString(),
@@ -226,7 +225,7 @@ export function NodesPage() {
       />
 
       {unitResult ? (
-        <p className="text-[12px] text-[var(--destructive-text)]">
+        <p className="text-[var(--destructive-text)]">
           单元上次退出原因：{unitResult}
           {unitResult === 'start-limit-hit'
             ? ' · 执行 systemctl reset-failed bee.service 后再启动。'
@@ -234,10 +233,10 @@ export function NodesPage() {
         </p>
       ) : null}
       {start.isError ? (
-        <p className="text-[12px] text-[var(--destructive-text)]">{start.error.message}</p>
+        <p className="text-[var(--destructive-text)]">{start.error.message}</p>
       ) : null}
       {start.isSuccess ? (
-        <p className="text-[12px] text-[var(--success-text)]">
+        <p className="text-[var(--success-text)]">
           已受理启动请求（job {start.data.job}）。
         </p>
       ) : null}
@@ -257,23 +256,23 @@ export function NodesPage() {
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="搜索节点或地址"
-              className="h-7 w-full min-w-0 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[13px] placeholder:text-[var(--subtle-fg)] sm:w-60"
+              className="h-[34px] w-full min-w-0 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 placeholder:text-[var(--subtle-fg)] sm:w-60"
             />
-            <div className="flex items-center gap-2 text-[12px]">
+            <div className="flex items-center gap-2">
               <span className="text-[var(--muted-fg)]">角色</span>
               <select
                 value={roleFilter}
                 onChange={(event) =>
                   setRoleFilter(event.target.value as 'all' | 'relay' | 'data')
                 }
-                className="h-7 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[12px]"
+                className="h-[34px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2"
               >
                 <option value="all">全部角色</option>
                 <option value="relay">relay</option>
                 <option value="data">data</option>
               </select>
             </div>
-            <label className="flex items-center gap-2 text-[12px] text-[var(--muted-fg)]">
+            <label className="flex items-center gap-2 text-[var(--muted-fg)]">
               <input
                 type="checkbox"
                 checked={onlineOnly}
@@ -286,7 +285,7 @@ export function NodesPage() {
               type="button"
               onClick={() => setSortByRtt((value) => !value)}
               className={cn(
-                'ml-auto h-7 rounded-[var(--radius-control)] border px-2 text-[12px] transition-colors',
+                'ml-auto h-[34px] rounded-[var(--radius-control)] border px-2 transition-colors',
                 sortByRtt
                   ? 'border-[var(--border-strong)] bg-[var(--selected)] text-[var(--fg)]'
                   : 'border-[var(--border)] text-[var(--muted-fg)]',
@@ -303,12 +302,12 @@ export function NodesPage() {
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="flex items-center gap-2 text-[11px] text-[var(--muted-fg)]">
+            <span className="flex items-center gap-2 text-[12.5px] text-[var(--muted-fg)]">
               <Dot tone="success" />
               {onlineCount} / {rows.length} 在线 · 最后刷新{' '}
               {formatSince(nodes.dataUpdatedAt || undefined, now)}
             </span>
-            <span className="font-mono text-[11px] text-[var(--subtle-fg)]">
+            <span className="font-mono text-[12.5px] text-[var(--subtle-fg)]">
               {rows.length === 0 ? '0' : `1–${rows.length}`} / {rows.length}
             </span>
           </div>
@@ -316,10 +315,6 @@ export function NodesPage() {
       ) : (
         <PathTable paths={pathItems} localId={node.data?.node_id ?? null} />
       )}
-
-      <Caption>
-        不可达只降次要列：节点名保持正常颜色，RTT 与传输显示 —。
-      </Caption>
     </>
   )
 }

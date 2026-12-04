@@ -32,27 +32,27 @@ export function Drawer({
         onKeyDown={(event) => {
           if (event.key === 'Escape') onClose()
         }}
-        className="relative flex h-full w-[380px] max-w-[92vw] flex-col border-l border-[var(--border)] bg-[var(--panel)] shadow-[var(--overlay-shadow)]"
+        className="relative flex h-full w-[420px] max-w-[92vw] flex-col bg-[var(--panel)] shadow-[var(--overlay-shadow)]"
       >
-        <header className="flex items-start gap-3 border-b border-[var(--border)] px-4 py-3">
+        <header className="flex items-start gap-3 px-5 py-4">
           <div className="min-w-0 flex-1">
-            <p className="truncate text-[15px] font-semibold">{title}</p>
+            <p className="truncate text-[20px] font-semibold">{title}</p>
             {subtitle ? (
-              <p className="t-label mt-0.5 text-[var(--muted-fg)]">{subtitle}</p>
+              <p className="mt-0.5 text-[12.5px] text-[var(--muted-fg)]">{subtitle}</p>
             ) : null}
           </div>
           <button
             type="button"
             aria-label="关闭"
             onClick={onClose}
-            className="flex size-6 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]"
+            className="flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]"
           >
-            <X size={14} />
+            <X size={18} />
           </button>
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
         {footer ? (
-          <footer className="border-t border-[var(--border)] px-4 py-3">{footer}</footer>
+          <footer className="px-5 py-4">{footer}</footer>
         ) : null}
       </aside>
     </div>

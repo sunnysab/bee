@@ -1,10 +1,11 @@
+import { ListChecks, MoreHorizontal } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useAudit } from '../../api/queries'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button } from '../../shell/controls'
-import { Caption, Dot, Empty, Section } from '../../shell/primitives'
+import { Dot, Empty, Section } from '../../shell/primitives'
 
 interface AuditRow {
   seq: string
@@ -65,7 +66,7 @@ export function AuditTab() {
       header: '时间',
       meta: { width: '128px' },
       cell: ({ row }) => (
-        <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+        <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
           {formatUnixSeconds(row.original.wall)}
         </span>
       ),
@@ -75,7 +76,7 @@ export function AuditTab() {
       header: '主体',
       meta: { width: '140px' },
       cell: ({ row }) => (
-        <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+        <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
           {shortHex(row.original.principal)}
         </span>
       ),
@@ -84,7 +85,7 @@ export function AuditTab() {
       id: 'method',
       header: '方法',
       meta: { width: '220px' },
-      cell: ({ row }) => <span className="font-mono text-[11.5px]">{row.original.method}</span>,
+      cell: ({ row }) => <span className="font-mono text-[12.5px]">{row.original.method}</span>,
     },
     {
       id: 'outcome',
@@ -93,7 +94,7 @@ export function AuditTab() {
       cell: ({ row }) => {
         const failed = FAILED[row.original.outcome] === true
         return (
-          <span className="flex items-center gap-1.5 text-[12px]">
+          <span className="flex items-center gap-1.5">
             <Dot tone={failed ? 'destructive' : 'success'} />
             {row.original.outcome}
           </span>
@@ -104,7 +105,7 @@ export function AuditTab() {
       id: 'reason',
       header: '原因',
       cell: ({ row }) => (
-        <span className="text-[12px] text-[var(--muted-fg)]">{row.original.reason ?? '—'}</span>
+        <span className="text-[var(--muted-fg)]">{row.original.reason ?? '—'}</span>
       ),
     },
     {
@@ -112,7 +113,7 @@ export function AuditTab() {
       header: 'attempt',
       meta: { width: '88px', align: 'right' },
       cell: ({ row }) => (
-        <span className="font-mono text-[11px] text-[var(--subtle-fg)]">
+        <span className="font-mono text-[12.5px] text-[var(--subtle-fg)]">
           {row.original.attempt ?? '—'}
         </span>
       ),
@@ -126,12 +127,12 @@ export function AuditTab() {
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           placeholder="搜索主体、方法、原因"
-          className="h-7 w-full min-w-0 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[13px] placeholder:text-[var(--subtle-fg)] sm:w-60"
+          className="h-[34px] w-full min-w-0 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 placeholder:text-[var(--subtle-fg)] sm:w-60"
         />
         <select
           value={method}
           onChange={(event) => setMethod(event.target.value)}
-          className="h-7 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[12px]"
+          className="h-[34px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2"
         >
           <option value="all">全部方法</option>
           {methods.map((value) => (
@@ -140,7 +141,7 @@ export function AuditTab() {
             </option>
           ))}
         </select>
-        <label className="flex items-center gap-2 text-[12px] text-[var(--muted-fg)]">
+        <label className="flex items-center gap-2 text-[var(--muted-fg)]">
           <input
             type="checkbox"
             checked={failureOnly}
@@ -149,12 +150,12 @@ export function AuditTab() {
           />
           仅失败
         </label>
-        <span className="ml-auto text-[11px] text-[var(--subtle-fg)]">
+        <span className="ml-auto text-[12.5px] text-[var(--subtle-fg)]">
           本机审计窗口 {rows.length} 条
         </span>
       </div>
 
-      <Section title="审计日志" divided>
+      <Section title="审计日志" icon={<ListChecks size={16} strokeWidth={1.75} />} meta="不保存请求原文">
         {filtered.length === 0 ? (
           <Empty>{rows.length === 0 ? '本机审计日志为空或未启用。' : '没有匹配的审计记录。'}</Empty>
         ) : (
@@ -163,13 +164,14 @@ export function AuditTab() {
       </Section>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] text-[var(--muted-fg)]">
+        <span className="text-[12.5px] text-[var(--muted-fg)]">
           {filtered.length === 0 ? '0' : `1–${filtered.length}`} / {rows.length}
         </span>
         {audit.hasNextPage ? (
           <Button
             variant="secondary"
             size="sm"
+            icon={<MoreHorizontal size={16} strokeWidth={1.75} />}
             disabled={audit.isFetchingNextPage}
             onClick={() => void audit.fetchNextPage()}
           >
@@ -177,8 +179,6 @@ export function AuditTab() {
           </Button>
         ) : null}
       </div>
-
-      <Caption>审计只记录已认证 principal、固定方法枚举与结果码；不保存请求原文。</Caption>
     </>
   )
 }

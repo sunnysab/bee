@@ -25,21 +25,18 @@ export function Sidebar() {
   return (
     <aside
       aria-label="主导航"
-      className="flex h-full w-14 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--panel)] lg:w-52"
+      className="flex h-full w-14 shrink-0 flex-col bg-[var(--panel)] lg:w-56"
     >
-      <div className="flex h-12 shrink-0 items-center gap-2 px-3 lg:px-4">
+      <div className="flex h-14 shrink-0 items-center gap-2 px-3 lg:px-4">
         <Link to="/" className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[15px] font-semibold tracking-tight">apiary</span>
+          <span className="truncate text-[20px] font-semibold tracking-tight">apiary</span>
         </Link>
         <span className="ml-auto hidden size-1.5 rounded-full bg-[var(--honey)] lg:inline-block" />
       </div>
 
       <nav className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-3">
         {NAV_GROUPS.map((group, groupIndex) => (
-          <div key={group.id} className={cn('flex flex-col gap-0.5', groupIndex > 0 && 'mt-3')}>
-            {groupIndex > 0 ? (
-              <div className="mx-2 mb-2 h-px shrink-0 bg-[var(--border)]" aria-hidden />
-            ) : null}
+          <div key={group.id} className={cn('flex flex-col gap-0.5', groupIndex > 0 && 'mt-4')}>
             {group.items.map((item) => (
               <NavEntry
                 key={item.id}
@@ -52,15 +49,15 @@ export function Sidebar() {
         ))}
       </nav>
 
-      <div className="flex h-9 shrink-0 items-center gap-2 border-t border-[var(--border)] px-2 lg:px-4">
+      <div className="flex h-10 shrink-0 items-center gap-2 px-2 lg:px-4">
         <span
-          className="hidden min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--subtle-fg)] lg:block"
+          className="hidden min-w-0 flex-1 truncate font-mono text-[12.5px] text-[var(--subtle-fg)] lg:block"
           title={socket || undefined}
         >
           {socket || '未连接'}
         </span>
         <ThemeCycle />
-        <span className="ml-auto hidden font-mono text-[10px] text-[var(--subtle-fg)] lg:block">
+        <span className="ml-auto hidden font-mono text-[12.5px] text-[var(--subtle-fg)] lg:block">
           {__APIARY_VERSION__}
         </span>
       </div>
@@ -85,14 +82,14 @@ function NavEntry({
         aria-current={active ? 'page' : undefined}
         title={item.label}
         className={cn(
-          'group relative flex h-7 items-center gap-2.5 rounded-[var(--radius-control)] px-2 text-[13px] transition-colors duration-150',
+          'group relative flex h-9 items-center gap-2.5 rounded-[var(--radius-control)] px-2 text-[15px] transition-colors duration-150',
           'justify-center lg:justify-start lg:px-3',
           active
             ? 'bg-[var(--selected)] font-semibold text-[var(--fg)]'
             : 'text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]',
         )}
       >
-        <Icon size={15} strokeWidth={1.75} className="shrink-0" aria-hidden />
+        <Icon size={18} strokeWidth={1.75} className="shrink-0" aria-hidden />
         <span className="hidden truncate lg:block">{item.label}</span>
         {active ? (
           <span
@@ -102,14 +99,14 @@ function NavEntry({
         ) : null}
       </Link>
       {active && item.tabs ? (
-        <div className="mt-1 ml-4 hidden flex-col gap-0.5 border-l border-[var(--border-strong)] pl-2 lg:flex">
+        <div className="mt-1 ml-4 hidden flex-col gap-0.5 pl-2 lg:flex">
           {item.tabs.map((tab) => (
             <Link
               key={tab.id}
               to={item.path}
               search={{ tab: tab.id }}
               className={cn(
-                'flex h-6 items-center rounded-[var(--radius-control)] px-2 text-[12px] transition-colors duration-150',
+                'flex h-8 items-center rounded-[var(--radius-control)] px-2 transition-colors duration-150',
                 activeTab === tab.id
                   ? 'bg-[var(--selected)] font-medium text-[var(--fg)]'
                   : 'text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]',
@@ -140,9 +137,9 @@ function ThemeCycle() {
         setMode(next)
         applyTheme(next)
       }}
-      className="flex size-5 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-[var(--subtle-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
+      className="flex size-7 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-[var(--subtle-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
     >
-      <Icon size={13} strokeWidth={1.75} />
+      <Icon size={16} strokeWidth={1.75} />
     </button>
   )
 }

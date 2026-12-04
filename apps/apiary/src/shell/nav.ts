@@ -54,6 +54,7 @@ export const NAV_GROUPS: NavGroup[] = [
         tabs: [
           { id: 'trace', label: '追踪' },
           { id: 'connectivity', label: '连通性' },
+          { id: 'routing', label: '路由' },
         ],
       },
       { id: 'observability', label: '观测', path: '/observability', icon: Activity },

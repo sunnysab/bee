@@ -59,9 +59,9 @@ export function MembersTab({
       meta: { width: '220px' },
       cell: ({ row }) => (
         <span className="flex items-center gap-2">
-          <span className="font-mono text-[12px]">{shortHex(row.original.node)}</span>
+          <span className="font-mono">{shortHex(row.original.node)}</span>
           {row.original.node === localId ? (
-            <span className="text-[11px] text-[var(--muted-fg)]">本机</span>
+            <span className="text-[12.5px] text-[var(--muted-fg)]">本机</span>
           ) : null}
         </span>
       ),
@@ -70,19 +70,19 @@ export function MembersTab({
       id: 'revision',
       header: 'revision',
       meta: { width: '88px', align: 'right' },
-      cell: () => <span className="text-[12px] text-[var(--muted-fg)]">—</span>,
+      cell: () => <span className="text-[var(--muted-fg)]">—</span>,
     },
     {
       id: 'relay',
       header: 'relay',
       meta: { width: '64px' },
-      cell: ({ row }) => <span className="text-[12px]">{row.original.relay ? '是' : '—'}</span>,
+      cell: ({ row }) => <span>{row.original.relay ? '是' : '—'}</span>,
     },
     {
       id: 'data',
       header: 'data',
       meta: { width: '64px' },
-      cell: ({ row }) => <span className="text-[12px]">{row.original.data ? '是' : '—'}</span>,
+      cell: ({ row }) => <span>{row.original.data ? '是' : '—'}</span>,
     },
     {
       id: 'expires',
@@ -90,7 +90,6 @@ export function MembersTab({
       meta: { width: '140px' },
       cell: ({ row }) => (
         <span
-          className="text-[12px]"
           style={{
             color:
               row.original.state === 'expiring'
@@ -112,7 +111,7 @@ export function MembersTab({
         <button
           type="button"
           onClick={() => setSelected(row.original)}
-          className="text-[12px] text-[var(--muted-fg)] hover:text-[var(--fg)]"
+          className="text-[var(--muted-fg)] hover:text-[var(--fg)]"
         >
           详情
         </button>
@@ -123,7 +122,7 @@ export function MembersTab({
   return (
     <>
       <div className="flex flex-wrap items-center justify-end gap-3">
-        <span className="t-label text-[var(--muted-fg)]">成员上限与槽位见成员配置</span>
+        <span className="text-[12.5px] text-[var(--muted-fg)]">成员上限与槽位见成员配置</span>
         <Button variant="secondary" size="sm" onClick={() => setAddOpen(true)}>
           提交成员变更
         </Button>
@@ -197,7 +196,7 @@ export function MembersTab({
           </div>
         }
       >
-        <p className="mb-2 text-[12px] text-[var(--muted-fg)]">
+        <p className="mb-2 text-[var(--muted-fg)]">
           配置变更需要管理员签名；本页不持有私钥，只转发由外部签名器产出的
           <span className="font-mono"> signed_op</span>。
         </p>
@@ -207,16 +206,16 @@ export function MembersTab({
           rows={12}
           spellCheck={false}
           placeholder='{"claims":{…},"author_public":"…","action":{"type":"add_member",…},"signature":"…"}'
-          className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[11.5px]"
+          className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[12.5px]"
         />
         {parseError ? (
-          <p className="mt-2 text-[12px] text-[var(--destructive-text)]">{parseError}</p>
+          <p className="mt-2 text-[var(--destructive-text)]">{parseError}</p>
         ) : null}
         {addMember.isError ? (
-          <p className="mt-2 text-[12px] text-[var(--destructive-text)]">{addMember.error.message}</p>
+          <p className="mt-2 text-[var(--destructive-text)]">{addMember.error.message}</p>
         ) : null}
         {addMember.isSuccess ? (
-          <p className="mt-2 text-[12px] text-[var(--success-text)]">
+          <p className="mt-2 text-[var(--success-text)]">
             已提交：{addMember.data.state} · {shortHex(addMember.data.op_id)}
           </p>
         ) : null}
@@ -235,9 +234,9 @@ function Row({
   children: React.ReactNode
 }) {
   return (
-    <div className="flex items-start gap-3 border-b border-[var(--border)] py-1.5 last:border-b-0">
-      <dt className="t-label w-[96px] shrink-0 text-[var(--muted-fg)]">{label}</dt>
-      <dd className={`min-w-0 flex-1 break-all text-[12px] ${mono ? 'font-mono text-[11.5px]' : ''}`}>
+    <div className="flex items-start gap-3">
+      <dt className="text-[12.5px] w-[96px] shrink-0 text-[var(--muted-fg)]">{label}</dt>
+      <dd className={`min-w-0 flex-1 break-all ${mono ? 'font-mono text-[12.5px]' : ''}`}>
         {children}
       </dd>
     </div>

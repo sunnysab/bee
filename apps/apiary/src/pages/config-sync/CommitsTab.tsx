@@ -1,3 +1,4 @@
+import { Boxes, GitCommitHorizontal, Layers, PieChart, Server } from 'lucide-react'
 import { useMemo } from 'react'
 import { useCommits } from '../../api/queries'
 import type { ManagementCommit } from '../../api/types'
@@ -6,7 +7,7 @@ import { useNodeStatus } from '../../state/connection'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
-import { Caption, Dot, Empty, Metric, MetricCell, MetricRow, Section } from '../../shell/primitives'
+import { Dot, Empty, Metric, MetricCell, MetricRow, Section } from '../../shell/primitives'
 import { cn } from '../../lib/cn'
 
 const ACTION_LABELS: Record<string, string> = {
@@ -39,7 +40,7 @@ const columns: ReadonlyArray<ApiColumn<ManagementCommit>> = [
     header: 'op_id',
     meta: { width: '120px' },
     cell: ({ row }) => (
-      <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+      <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
         {shortHex(row.original.commit_id, 6, 4)}
       </span>
     ),
@@ -59,7 +60,7 @@ const columns: ReadonlyArray<ApiColumn<ManagementCommit>> = [
     header: '作者',
     meta: { width: '120px' },
     cell: ({ row }) => (
-      <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+      <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
         {shortHex(row.original.op.author_public, 6, 4)}
       </span>
     ),
@@ -69,7 +70,7 @@ const columns: ReadonlyArray<ApiColumn<ManagementCommit>> = [
     header: '状态',
     meta: { width: '96px' },
     cell: () => (
-      <span className="flex items-center gap-1.5 text-[12px]">
+      <span className="flex items-center gap-1.5">
         <Dot tone="success" />
         已提交
       </span>
@@ -80,7 +81,7 @@ const columns: ReadonlyArray<ApiColumn<ManagementCommit>> = [
     header: '时间',
     meta: { width: '128px', align: 'right' },
     cell: ({ row }) => (
-      <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+      <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
         {formatUnixSeconds(row.original.committed_at)}
       </span>
     ),
@@ -107,14 +108,15 @@ export function CommitsTab({ epoch, network }: { epoch: string | null; network: 
     <>
       <MetricRow>
         <MetricCell>
-          <Metric label="epoch" value={epoch ?? '—'} sub={network ? shortHex(network) : '本机'} />
+          <Metric label="epoch" icon={<GitCommitHorizontal size={16} strokeWidth={1.75} />} value={epoch ?? '—'} sub={network ? shortHex(network) : '本机'} />
         </MetricCell>
         <MetricCell>
-          <Metric label="保留提交" value={items.length} sub="本机保留，不保证完整" />
+          <Metric label="保留提交" icon={<Layers size={16} strokeWidth={1.75} />} value={items.length} sub="本机保留，不保证完整" />
         </MetricCell>
         <MetricCell>
           <Metric
             label="配置代次"
+            icon={<Server size={16} strokeWidth={1.75} />}
             value={config.data?.generation ?? '—'}
             sub={config.data ? config.data.effective.state : '—'}
           />
@@ -122,13 +124,14 @@ export function CommitsTab({ epoch, network }: { epoch: string | null; network: 
         <MetricCell>
           <Metric
             label="业务物化"
+            icon={<Boxes size={16} strokeWidth={1.75} />}
             value={node.data?.business_materialized ? '是' : '否'}
             sub="由本机视图报告"
           />
         </MetricCell>
       </MetricRow>
 
-      <Section title="提交记录">
+      <Section title="提交记录" icon={<GitCommitHorizontal size={16} strokeWidth={1.75} />} meta="写操作需 Ed25519 签名">
         {items.length === 0 ? (
           <Empty>本机没有保留提交。</Empty>
         ) : (
@@ -136,13 +139,13 @@ export function CommitsTab({ epoch, network }: { epoch: string | null; network: 
         )}
       </Section>
 
-      <Section title="动作分布" divided={false}>
+      <Section title="动作分布" icon={<PieChart size={16} strokeWidth={1.75} />} meta="本机保留窗口">
         {actionCounts.length === 0 ? (
           <Empty>没有提交动作。</Empty>
         ) : (
           <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
             {actionCounts.map(([type, count]) => (
-              <span key={type} className="flex items-center gap-2 text-[12px]">
+              <span key={type} className="flex items-center gap-2">
                 <span className={cn('text-[var(--muted-fg)]')}>
                   {ACTION_LABELS[type] ?? type}
                 </span>
@@ -152,8 +155,6 @@ export function CommitsTab({ epoch, network }: { epoch: string | null; network: 
           </div>
         )}
       </Section>
-
-      <Caption>写操作需 Ed25519 签名 · 幂等键自动生成 · 数值为本机保留窗口。</Caption>
     </>
   )
 }

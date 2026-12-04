@@ -1,24 +1,25 @@
 import { useIpamAddresses, useIpamClaims } from '../../api/queries'
+import { Boxes, Network } from 'lucide-react'
 import type { IpamClaim, IpamPool } from '../../api/types'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button } from '../../shell/controls'
-import { Caption, Dot, Empty, Section } from '../../shell/primitives'
+import { Dot, Empty, Section } from '../../shell/primitives'
 
 const claimColumns: ReadonlyArray<ApiColumn<IpamClaim>> = [
   {
     id: 'address',
     header: '地址',
     meta: { width: '180px' },
-    cell: ({ row }) => <span className="font-mono text-[11.5px]">{row.original.address}</span>,
+    cell: ({ row }) => <span className="font-mono text-[12.5px]">{row.original.address}</span>,
   },
   {
     id: 'node',
     header: '归属',
     meta: { width: '140px' },
     cell: ({ row }) => (
-      <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+      <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
         {shortHex(row.original.node, 6, 4)}
       </span>
     ),
@@ -27,14 +28,14 @@ const claimColumns: ReadonlyArray<ApiColumn<IpamClaim>> = [
     id: 'kind',
     header: '类型',
     meta: { width: '88px' },
-    cell: ({ row }) => <span className="text-[12px]">{row.original.kind}</span>,
+    cell: ({ row }) => <span>{row.original.kind}</span>,
   },
   {
     id: 'state',
     header: '状态',
     meta: { width: '96px' },
     cell: ({ row }) => (
-      <span className="flex items-center gap-1.5 text-[12px]">
+      <span className="flex items-center gap-1.5">
         <Dot tone={Number(row.original.valid_until) * 1000 > Date.now() ? 'success' : 'idle'} />
         {Number(row.original.valid_until) * 1000 > Date.now() ? '有效' : '已过期'}
       </span>
@@ -45,7 +46,7 @@ const claimColumns: ReadonlyArray<ApiColumn<IpamClaim>> = [
     header: '有效至',
     meta: { width: '140px' },
     cell: ({ row }) => (
-      <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+      <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
         {formatUnixSeconds(row.original.valid_until)}
       </span>
     ),
@@ -80,7 +81,7 @@ export function IpamTab({ pools }: { pools: readonly IpamPool[] }) {
 
   return (
     <>
-      <Section title="地址池">
+      <Section title="地址池" icon={<Boxes size={16} strokeWidth={1.75} />} meta="上限与槽位见成员配置 · 释放需签名变更">
         {pools.length === 0 ? (
           <Empty>没有地址池。</Empty>
         ) : (
@@ -92,12 +93,12 @@ export function IpamTab({ pools }: { pools: readonly IpamPool[] }) {
               return (
                 <li
                   key={pool.pool}
-                  className="flex min-h-10 flex-wrap items-center gap-3 border-b border-[var(--border)] py-2 last:border-b-0"
+                  className="flex min-h-10 flex-wrap items-center gap-3"
                 >
-                  <span className="font-mono text-[12px]">
+                  <span className="font-mono">
                     {pool.address}/{pool.prefix_len}
                   </span>
-                  <span className="text-[11px] text-[var(--muted-fg)]">
+                  <span className="text-[12.5px] text-[var(--muted-fg)]">
                     已用 {used} / {total > 1_000_000 ? '很大' : total}
                   </span>
                   <span className="relative h-[2px] min-w-30 flex-1 bg-[var(--border)]">
@@ -106,7 +107,7 @@ export function IpamTab({ pools }: { pools: readonly IpamPool[] }) {
                       style={{ width: `${(ratio * 100).toFixed(1)}%` }}
                     />
                   </span>
-                  <span className="text-[11px] text-[var(--muted-fg)]">{pool.kind}</span>
+                  <span className="text-[12.5px] text-[var(--muted-fg)]">{pool.kind}</span>
                   <Button variant="text" size="sm" disabled title="地址池编辑需要签名配置变更">
                     编辑
                   </Button>
@@ -117,20 +118,16 @@ export function IpamTab({ pools }: { pools: readonly IpamPool[] }) {
         )}
       </Section>
 
-      <Section title="已分配地址" divided={false}>
+      <Section title="已分配地址" meta={`${addressItems.length} 条本机地址视图 · 声明不代表业务可用`} icon={<Network size={16} strokeWidth={1.75} />}>
         {claimItems.length === 0 ? (
           <Empty>本机阅读到的声明为空。</Empty>
         ) : (
           <>
             <DataTable columns={claimColumns} data={claimItems} empty="没有地址声明。" />
-            <p className="text-[11px] text-[var(--subtle-fg)]">
-              本机地址视图 {addressItems.length} 条；声明不代表全网状态或业务可用。
-            </p>
           </>
         )}
       </Section>
 
-      <Caption>地址池上限与槽位见成员配置 · 释放需要签名配置变更。</Caption>
     </>
   )
 }

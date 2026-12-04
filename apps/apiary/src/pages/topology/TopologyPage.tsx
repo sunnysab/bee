@@ -7,7 +7,6 @@ import { useNow } from '../../lib/hooks'
 import { REFRESH_INTERVALS } from '../../lib/labels'
 import { cn } from '../../lib/cn'
 import {
-  Caption,
   Dot,
   Empty,
   FactRow,
@@ -65,10 +64,10 @@ export function TopologyPage() {
     <>
       <PageHeader
         title="全网拓扑"
-        meta={node.data ? `${nodeCount} 节点 · ${linkCount} 链路` : undefined}
+        meta={node.data ? `${REFRESH_INTERVALS.topology} · ${nodeCount} 节点 · ${linkCount} 链路` : undefined}
         actions={
           <>
-            <label className="flex items-center gap-2 text-[12px] text-[var(--muted-fg)]">
+            <label className="flex items-center gap-2 text-[var(--muted-fg)]">
               布局
               <Select
                 value={layout}
@@ -87,7 +86,7 @@ export function TopologyPage() {
                   type="button"
                   onClick={() => setFilter(item.value)}
                   className={cn(
-                    'relative -mb-px border-b pb-1 text-[13px] transition-colors',
+                    'relative -mb-px border-b pb-1 transition-colors',
                     filter === item.value
                       ? 'border-[var(--honey)] font-semibold text-[var(--fg)]'
                       : 'border-transparent text-[var(--muted-fg)] hover:text-[var(--fg)]',
@@ -126,7 +125,7 @@ export function TopologyPage() {
                   <p className="truncate text-[15px] font-semibold">
                     {detail.neighbor?.alias ?? shortHex(detail.id)}
                   </p>
-                  <p className="t-label mt-0.5 text-[var(--muted-fg)]">
+                  <p className="text-[12.5px] mt-0.5 text-[var(--muted-fg)]">
                     {detail.relay ? 'relay' : 'relay 未启用'}
                     <span aria-hidden> · </span>
                     {detail.neighbor?.neighbor ? '邻接已认证' : '邻接未认证'}
@@ -138,7 +137,7 @@ export function TopologyPage() {
                   onClick={() => setSelected(null)}
                   className="flex size-6 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]"
                 >
-                  <X size={14} />
+                  <X size={18} />
                 </button>
               </div>
 
@@ -147,7 +146,7 @@ export function TopologyPage() {
                   {detail.id}
                 </FactRow>
                 <FactRow label="地址">
-                  <span className="font-mono text-[11.5px]">
+                  <span className="font-mono text-[12.5px]">
                     {detail.direct?.remote ?? detail.neighbor?.endpoints[0] ?? '—'}
                   </span>
                 </FactRow>
@@ -167,15 +166,15 @@ export function TopologyPage() {
               </div>
 
               <div className="mt-2 border-t border-[var(--border)] pt-2">
-                <p className="t-label mb-1 text-[var(--muted-fg)]">活跃路径</p>
+                <p className="text-[12.5px] mb-1 text-[var(--muted-fg)]">活跃路径</p>
                 {detail.paths.length === 0 ? (
-                  <p className="py-1 text-[12px] text-[var(--muted-fg)]">无活跃路径</p>
+                  <p className="py-1 text-[var(--muted-fg)]">无活跃路径</p>
                 ) : (
                   <ul className="flex flex-col gap-1">
                     {detail.paths.map((path) => (
                       <li
                         key={path.path}
-                        className="flex items-center justify-between gap-2 text-[12px]"
+                        className="flex items-center justify-between gap-2"
                       >
                         <span className="truncate">
                           {node.data?.alias ?? '本机'} → {shortHex(path.peer)}
@@ -192,13 +191,12 @@ export function TopologyPage() {
           ) : null}
 
           <div className="pointer-events-none absolute bottom-2 left-4 flex items-center gap-3">
-            <Caption>{REFRESH_INTERVALS.topology}</Caption>
-            <span className="flex items-center gap-1.5 text-[11px] text-[var(--subtle-fg)]">
+            <span className="flex items-center gap-1.5 text-[12.5px] text-[var(--subtle-fg)]">
               <Dot tone="success" />
               <span>{nodeCount} 节点</span>
               <span aria-hidden>·</span>
               <TextButton
-                className="pointer-events-auto text-[11px]"
+                className="pointer-events-auto text-[12.5px]"
                 onClick={() => setSelected(null)}
                 disabled={selected === null}
               >

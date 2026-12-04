@@ -34,7 +34,7 @@ export function SecurityPage() {
           <Button
             variant="secondary"
             size="sm"
-            icon={<RefreshCw size={13} strokeWidth={1.75} />}
+            icon={<RefreshCw size={16} strokeWidth={1.75} />}
             onClick={() => {
               void acl.refetch()
               void pools.refetch()

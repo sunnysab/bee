@@ -9,17 +9,20 @@ import { Button } from '../../shell/controls'
 import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
 import { TraceTab } from './TraceTab'
 import { ConnectivityTab } from './ConnectivityTab'
+import { RoutingTab } from './RoutingTab'
 
 const TABS = [
   { value: 'trace' as const, label: '追踪' },
   { value: 'connectivity' as const, label: '连通性' },
+  { value: 'routing' as const, label: '路由' },
 ]
 
 /** 诊断：追踪（从已有路径推导）与连通性（connectivity.status）。 */
 export function DiagnosticsPage() {
   const search = useSearch({ from: '/diagnostics' }) as { tab?: string }
   const navigate = useNavigate()
-  const tab = search.tab === 'connectivity' ? 'connectivity' : 'trace'
+  const tab =
+    search.tab === 'connectivity' ? 'connectivity' : search.tab === 'routing' ? 'routing' : 'trace'
   const node = useNodeStatus()
   const paths = usePaths()
   const connectivity = useConnectivity()
@@ -35,7 +38,7 @@ export function DiagnosticsPage() {
             <Button
               variant="secondary"
               size="sm"
-              icon={<RefreshCw size={13} strokeWidth={1.75} />}
+              icon={<RefreshCw size={16} strokeWidth={1.75} />}
               onClick={() => {
                 void paths.refetch()
                 void connectivity.refetch()
@@ -46,7 +49,7 @@ export function DiagnosticsPage() {
             <Button
               variant="secondary"
               size="sm"
-              icon={<Download size={13} strokeWidth={1.75} />}
+              icon={<Download size={16} strokeWidth={1.75} />}
               onClick={() =>
                 downloadJson('apiary-diagnostics.json', {
                   exported_at: new Date().toISOString(),
@@ -68,9 +71,19 @@ export function DiagnosticsPage() {
       />
 
       {!node.data && !node.isLoading ? (
-        <NotConnected method={tab === 'trace' ? 'observability.paths' : 'connectivity.status'} />
+        <NotConnected
+          method={
+            tab === 'trace'
+              ? 'observability.paths'
+              : tab === 'routing'
+                ? 'config.get'
+                : 'connectivity.status'
+          }
+        />
       ) : tab === 'trace' ? (
         <TraceTab paths={paths.data?.items ?? []} localId={node.data?.node_id ?? null} alias={node.data?.alias ?? '本机'} />
+      ) : tab === 'routing' ? (
+        <RoutingTab />
       ) : (
         <ConnectivityTab />
       )}

@@ -63,12 +63,12 @@ export function DataTable<T extends RowData>({
             ))}
           </tr>
         </thead>
-        <tbody className={dense ? '' : '[&_td]:h-11 [&_td]:text-[13px]'}>
+        <tbody className={dense ? '' : '[&_td]:h-11 [&_td]:'}>
           {rows.length === 0 ? (
             <tr className="hover:bg-transparent">
               <td
                 colSpan={Math.max(headers.length, 1)}
-                className="h-10 text-center text-[12px] text-[var(--muted-fg)] hover:bg-transparent"
+                className="h-14 text-center text-[15px] text-[var(--muted-fg)] hover:bg-transparent"
               >
                 {empty}
               </td>

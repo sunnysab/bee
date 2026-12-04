@@ -90,7 +90,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         className="relative w-full max-w-lg overflow-hidden rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] shadow-[var(--overlay-shadow)]"
       >
         <div className="flex h-10 items-center gap-2 border-b border-[var(--border)] px-3">
-          <Search size={14} className="text-[var(--subtle-fg)]" />
+          <Search size={18} className="text-[var(--subtle-fg)]" />
           <input
             ref={inputRef}
             value={query}
@@ -108,15 +108,15 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
               if (event.key === 'Enter') go(results[index])
             }}
             placeholder="搜索节点、路径、方法…"
-            className="h-full min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--subtle-fg)]"
+            className="h-full min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--subtle-fg)]"
           />
-          <kbd className="rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[10px] text-[var(--subtle-fg)]">
+          <kbd className="rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[12.5px] text-[var(--subtle-fg)]">
             esc
           </kbd>
         </div>
         <ul className="max-h-[50vh] overflow-y-auto p-1">
           {results.length === 0 ? (
-            <li className="px-3 py-4 text-center text-[12px] text-[var(--muted-fg)]">
+            <li className="px-3 py-4 text-center text-[15px] text-[var(--muted-fg)]">
               没有匹配的页面或节点。
             </li>
           ) : (
@@ -127,13 +127,13 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                   onMouseEnter={() => setIndex(entryIndex)}
                   onClick={() => go(entry)}
                   className={cn(
-                    'flex w-full items-center gap-2 rounded-[var(--radius-control)] px-2 py-1.5 text-left text-[13px]',
+                    'flex w-full items-center gap-2 rounded-[var(--radius-control)] px-2 py-2 text-left text-[15px]',
                     entryIndex === index ? 'bg-[var(--selected)]' : '',
                   )}
                 >
                   {entry.kind === 'node' ? <Dot tone="success" /> : <span className="w-1.5" />}
                   <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-                  <span className="truncate font-mono text-[10px] text-[var(--subtle-fg)]">
+                  <span className="truncate font-mono text-[12.5px] text-[var(--subtle-fg)]">
                     {entry.hint}
                   </span>
                 </button>
@@ -142,10 +142,10 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           )}
         </ul>
         <div className="flex items-center justify-between border-t border-[var(--border)] px-3 py-1.5">
-          <span className="text-[10px] text-[var(--subtle-fg)]">
+          <span className="text-[12.5px] text-[var(--subtle-fg)]">
             {topology.data ? `${topology.data.items.length} 条拓扑项` : '未连接节点时只搜索页面'}
           </span>
-          <span className="font-mono text-[10px] text-[var(--subtle-fg)]">{pathname}</span>
+          <span className="font-mono text-[12.5px] text-[var(--subtle-fg)]">{pathname}</span>
         </div>
       </div>
     </div>

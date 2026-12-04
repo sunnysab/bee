@@ -1,4 +1,5 @@
 import { useMutation } from '@tanstack/react-query'
+import { PlugZap } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '../../api/client'
 import { formatMicros, formatSince, shortHex } from '../../lib/format'
@@ -40,14 +41,14 @@ const columns: ReadonlyArray<ApiColumn<NodeRow>> = [
     meta: { width: '200px' },
     cell: ({ row }) => (
       <span className="flex min-w-0 items-center gap-2">
-        <span className={cn('truncate font-mono text-[12px]', !row.original.reachable && '')}>
+        <span className={cn('truncate font-mono', !row.original.reachable && '')}>
           {row.original.alias ?? shortHex(row.original.id)}
         </span>
         {row.original.isLocal ? (
-          <span className="shrink-0 text-[11px] text-[var(--muted-fg)]">本机</span>
+          <span className="shrink-0 text-[12.5px] text-[var(--muted-fg)]">本机</span>
         ) : null}
         {!row.original.isLocal && !row.original.reachable ? (
-          <span className="shrink-0 text-[11px] text-[var(--destructive-text)]">不可达</span>
+          <span className="shrink-0 text-[12.5px] text-[var(--destructive-text)]">不可达</span>
         ) : null}
       </span>
     ),
@@ -57,7 +58,7 @@ const columns: ReadonlyArray<ApiColumn<NodeRow>> = [
     header: '角色',
     meta: { width: '120px' },
     cell: ({ row }) => (
-      <span className="text-[12px] text-[var(--muted-fg)]">
+      <span className="text-[var(--muted-fg)]">
         {[row.original.relay ? 'relay' : null, row.original.data ? 'data' : null]
           .filter(Boolean)
           .join(' · ') || '—'}
@@ -69,7 +70,7 @@ const columns: ReadonlyArray<ApiColumn<NodeRow>> = [
     header: '地址',
     meta: { width: '180px' },
     cell: ({ row }) => (
-      <span className="truncate font-mono text-[11.5px] text-[var(--muted-fg)]">
+      <span className="truncate font-mono text-[12.5px] text-[var(--muted-fg)]">
         {row.original.address || '—'}
       </span>
     ),
@@ -102,7 +103,7 @@ const columns: ReadonlyArray<ApiColumn<NodeRow>> = [
     header: '传输',
     meta: { width: '80px' },
     cell: ({ row }) => (
-      <span className={cn('text-[12px]', !row.original.reachable && 'text-[var(--muted-fg)]')}>
+      <span className={cn('', !row.original.reachable && 'text-[var(--muted-fg)]')}>
         {row.original.reachable ? (row.original.transport ?? '—') : '—'}
       </span>
     ),
@@ -112,7 +113,7 @@ const columns: ReadonlyArray<ApiColumn<NodeRow>> = [
     header: '最后可见',
     meta: { width: '110px', align: 'right' },
     cell: ({ row }) => (
-      <span className="text-[12px] text-[var(--muted-fg)]">
+      <span className="text-[var(--muted-fg)]">
         {formatSince(row.original.lastSeenMs ?? undefined)}
       </span>
     ),
@@ -133,7 +134,7 @@ export function NodeTable({ rows }: { rows: readonly NodeRow[] }) {
         ? {
             ...column,
             cell: ({ row }: { row: { original: NodeRow } }) => (
-              <span className="text-[12px] text-[var(--muted-fg)]">
+              <span className="text-[var(--muted-fg)]">
                 {formatSince(row.original.lastSeenMs ?? undefined, now)}
               </span>
             ),
@@ -148,7 +149,7 @@ export function NodeTable({ rows }: { rows: readonly NodeRow[] }) {
         <button
           type="button"
           onClick={() => setSelected(row.original)}
-          className="text-[12px] text-[var(--muted-fg)] hover:text-[var(--fg)]"
+          className="text-[var(--muted-fg)] hover:text-[var(--fg)]"
         >
           详情
         </button>
@@ -171,12 +172,13 @@ export function NodeTable({ rows }: { rows: readonly NodeRow[] }) {
         footer={
           selected && !selected.isLocal ? (
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-[var(--subtle-fg)]">
+              <span className="text-[12.5px] text-[var(--subtle-fg)]">
                 断开只影响本机运行期，不改变成员身份。
               </span>
               <Button
                 variant="secondary"
                 size="sm"
+                icon={<PlugZap size={16} strokeWidth={1.75} />}
                 disabled={disconnect.isPending}
                 onClick={() => {
                   if (selected) disconnect.mutate(selected.id)
@@ -186,7 +188,7 @@ export function NodeTable({ rows }: { rows: readonly NodeRow[] }) {
               </Button>
             </div>
           ) : (
-            <span className="text-[11px] text-[var(--subtle-fg)]">
+            <span className="text-[12.5px] text-[var(--subtle-fg)]">
               本机节点不能从自身界面断开。
             </span>
           )
@@ -211,12 +213,12 @@ export function NodeTable({ rows }: { rows: readonly NodeRow[] }) {
               {formatSince(selected.lastSeenMs ?? undefined, now)}
             </DetailRow>
             {disconnect.isError ? (
-              <p className="mt-2 text-[12px] text-[var(--destructive-text)]">
+              <p className="mt-2 text-[var(--destructive-text)]">
                 {disconnect.error.message}
               </p>
             ) : null}
             {disconnect.isSuccess ? (
-              <p className="mt-2 text-[12px] text-[var(--success-text)]">已请求断开。</p>
+              <p className="mt-2 text-[var(--success-text)]">已请求断开。</p>
             ) : null}
           </dl>
         ) : null}
@@ -235,9 +237,9 @@ function DetailRow({
   children: React.ReactNode
 }) {
   return (
-    <div className="flex items-start gap-3 border-b border-[var(--border)] py-1.5 last:border-b-0">
-      <dt className="t-label w-[104px] shrink-0 text-[var(--muted-fg)]">{label}</dt>
-      <dd className={cn('min-w-0 flex-1 break-all text-[12px]', mono && 'font-mono text-[11.5px]')}>
+    <div className="flex items-start gap-3">
+      <dt className="text-[12.5px] w-[104px] shrink-0 text-[var(--muted-fg)]">{label}</dt>
+      <dd className={cn('min-w-0 flex-1 break-all', mono && 'font-mono text-[12.5px]')}>
         {children}
       </dd>
     </div>

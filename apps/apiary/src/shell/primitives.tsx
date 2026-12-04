@@ -32,7 +32,7 @@ export function StatusText({ tone, children }: { tone: DotTone; children: ReactN
   )
 }
 
-/** 页面标题行：左标题，右侧动作与标签，底部 1px 分隔线。 */
+/** 页面标题行：左标题，右侧动作与标签。不画分隔线，层级靠字号与留白。 */
 export function PageHeader({
   title,
   meta,
@@ -43,47 +43,42 @@ export function PageHeader({
   actions?: ReactNode
 }) {
   return (
-    <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-[var(--border)] pb-3">
+    <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
         <h1 className="t-title whitespace-nowrap">{title}</h1>
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        {meta ? <span className="t-label text-[var(--muted-fg)]">{meta}</span> : null}
+        {meta ? <span className="text-[12.5px] text-[var(--muted-fg)]">{meta}</span> : null}
         {actions}
       </div>
     </header>
   )
 }
 
-/** 内容分段：标题行 + 内容；段间靠留白与 1px 分隔线，不套卡片。 */
+/** 内容分段：标题行 + 内容。段间只有留白，不用横贯分隔线。 */
 export function Section({
   title,
   meta,
   actions,
+  icon,
   children,
   className,
-  divided = true,
 }: {
   title?: ReactNode
   meta?: ReactNode
   actions?: ReactNode
+  icon?: ReactNode
   children: ReactNode
   className?: string
-  divided?: boolean
 }) {
   return (
-    <section
-      className={cn(
-        'flex min-w-0 flex-col gap-3',
-        divided && 'border-b border-[var(--border)] pb-5',
-        className,
-      )}
-    >
+    <section className={cn('flex min-w-0 flex-col gap-3', className)}>
       {title || actions ? (
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3">
-            {title ? <h2 className="t-title whitespace-nowrap">{title}</h2> : null}
-            {meta ? <span className="t-label text-[var(--muted-fg)]">{meta}</span> : null}
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3">
+            {icon ? <span className="shrink-0 text-[var(--muted-fg)]">{icon}</span> : null}
+            {title ? <h2 className="t-section whitespace-nowrap">{title}</h2> : null}
+            {meta ? <span className="text-[12.5px] text-[var(--muted-fg)]">{meta}</span> : null}
           </div>
           {actions ? <div className="flex flex-wrap items-center gap-3">{actions}</div> : null}
         </div>
@@ -104,7 +99,7 @@ export function Tabs<T extends string>({
   onChange: (value: T) => void
 }) {
   return (
-    <div role="tablist" className="flex items-center gap-6 border-b border-[var(--border)]">
+    <div role="tablist" className="flex items-center gap-8">
       {items.map((item) => {
         const active = item.value === value
         return (
@@ -115,7 +110,7 @@ export function Tabs<T extends string>({
             aria-selected={active}
             onClick={() => onChange(item.value)}
             className={cn(
-              'relative -mb-px flex items-center gap-1.5 border-b-2 pb-2 text-[13px] transition-colors duration-150',
+              'flex items-center gap-2 border-b-2 pb-2 text-[15px] transition-colors duration-150',
               active
                 ? 'border-[var(--honey)] font-semibold text-[var(--fg)]'
                 : 'border-transparent text-[var(--muted-fg)] hover:text-[var(--fg)]',
@@ -123,7 +118,7 @@ export function Tabs<T extends string>({
           >
             {item.label}
             {item.count === undefined ? null : (
-              <span className="text-[11px] tabular-nums text-[var(--subtle-fg)]">{item.count}</span>
+              <span className="text-[12.5px] tabular-nums text-[var(--subtle-fg)]">{item.count}</span>
             )}
           </button>
         )
@@ -132,33 +127,38 @@ export function Tabs<T extends string>({
   )
 }
 
-/** 指标格：label 在上、数字在下、副行最后；分隔线由父级控制。 */
+/** 指标格：label 在上、数字在下、副行最后。 */
 export function Metric({
   label,
   value,
   sub,
   aside,
+  icon,
 }: {
   label: ReactNode
   value: ReactNode
   sub?: ReactNode
   aside?: ReactNode
+  icon?: ReactNode
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <span className="t-label text-[var(--muted-fg)]">{label}</span>
+      <span className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--muted-fg)]">
+        {icon ? <span className="text-[var(--subtle-fg)]">{icon}</span> : null}
+        {label}
+      </span>
       <div className="flex items-end gap-2">
         <span className="t-metric truncate tabular-nums">{value}</span>
         {aside}
       </div>
-      {sub ? <span className="t-label truncate text-[var(--muted-fg)]">{sub}</span> : null}
+      {sub ? <span className="truncate text-[12.5px] text-[var(--muted-fg)]">{sub}</span> : null}
     </div>
   )
 }
 
 export function MetricRow({ children }: { children: ReactNode }) {
   return (
-    <div className="grid grid-cols-2 gap-y-4 md:grid-cols-4 md:divide-x md:divide-[var(--border)]">
+    <div className="grid grid-cols-2 gap-x-6 gap-y-6 md:grid-cols-4">
       {children}
     </div>
   )
@@ -168,7 +168,7 @@ export function MetricCell({ children }: { children: ReactNode }) {
   return <div className="min-w-0 md:px-4 md:first:pl-0 md:last:pr-0">{children}</div>
 }
 
-/** 只读事实行：左 11px 灰标签，右值。 */
+/** 只读事实行：左灰标签，右值。 */
 export function FactRow({
   label,
   children,
@@ -179,18 +179,13 @@ export function FactRow({
   mono?: boolean
 }) {
   return (
-    <div className="flex min-h-8 items-center gap-4 border-b border-[var(--border)] py-1 last:border-b-0">
-      <span className="t-label w-[140px] shrink-0 text-[var(--muted-fg)]">{label}</span>
-      <span className={cn('min-w-0 flex-1 text-[12px] text-[var(--fg)]', mono && 'font-mono')}>
+    <div className="flex min-h-10 items-center gap-4 py-1">
+      <span className="w-[160px] shrink-0 text-[12.5px] text-[var(--muted-fg)]">{label}</span>
+      <span className={cn('min-w-0 flex-1 text-[15px] text-[var(--fg)]', mono && 'font-mono')}>
         {children}
       </span>
     </div>
   )
-}
-
-/** 页脚 caption：11px 灰，贴在内容底部。 */
-export function Caption({ children, className }: { children: ReactNode; className?: string }) {
-  return <p className={cn('t-label text-[var(--subtle-fg)]', className)}>{children}</p>
 }
 
 /**
@@ -207,23 +202,23 @@ export function NotConnected({ method }: { method?: string }) {
   const probe = useConnection((state) => state.probe)
 
   if (status === 'probing') {
-    return <p className="py-6 text-center text-[12px] text-[var(--muted-fg)]">正在连接…</p>
+    return <p className="py-6 text-center text-[15px] text-[var(--muted-fg)]">正在连接…</p>
   }
 
   return (
-    <div className="flex flex-col gap-2 rounded-[var(--radius-group)] border border-[var(--border)] bg-[var(--panel)] px-4 py-3">
-      <div className="flex items-center gap-2 text-[13px]">
+    <div className="flex flex-col gap-2 rounded-[var(--radius-group)] bg-[var(--panel)] px-4 py-3">
+      <div className="flex items-center gap-2 text-[15px]">
         <Dot tone="idle" />
         <span className="font-medium">未连接节点</span>
       </div>
-      <p className="text-[12px] text-[var(--muted-fg)]">{reason ?? '本机的节点桥不可达。'}</p>
+      <p className="text-[15px] text-[var(--muted-fg)]">{reason ?? '本机的节点桥不可达。'}</p>
       <div className="flex items-center gap-3">
-        <Button variant="text" size="sm" className="text-[12px]" onClick={() => void probe()}>
+        <Button variant="text" size="sm" className="text-[15px]" onClick={() => void probe()}>
           重新检测
         </Button>
         {method ? (
-          <span className="t-label text-[var(--subtle-fg)]">
-            待调用方法 <span className="font-mono text-[11.5px]">{method}</span>
+          <span className="text-[12.5px] text-[var(--subtle-fg)]">
+            待调用方法 <span className="font-mono">{method}</span>
           </span>
         ) : null}
       </div>
@@ -233,17 +228,17 @@ export function NotConnected({ method }: { method?: string }) {
 
 /** 空结果：不画 0 线，只说明没有数据。 */
 export function Empty({ children }: { children: ReactNode }) {
-  return <p className="py-6 text-center text-[12px] text-[var(--muted-fg)]">{children}</p>
+  return <p className="py-6 text-center text-[15px] text-[var(--muted-fg)]">{children}</p>
 }
 
 /** 数据区失败：错误码与重试。 */
 export function ErrorNote({ message, code }: { message: string; code?: string }) {
   return (
-    <div className="flex items-start gap-2 py-2 text-[12px] text-[var(--destructive-text)]">
+    <div className="flex items-start gap-2 py-2 text-[15px] text-[var(--destructive-text)]">
       <Dot tone="destructive" className="mt-1.5" />
       <span>
         {message}
-        {code ? <span className="ml-2 font-mono text-[11px] text-[var(--subtle-fg)]">{code}</span> : null}
+        {code ? <span className="ml-2 font-mono text-[12.5px] text-[var(--subtle-fg)]">{code}</span> : null}
       </span>
     </div>
   )
@@ -273,7 +268,7 @@ export function BarRow({
   const ratio = max > 0 ? Math.min(1, value / max) : 0
   return (
     <div className="flex min-h-8 items-center gap-3">
-      <span className="w-[140px] shrink-0 truncate text-[12px] text-[var(--muted-fg)] md:w-[200px]">
+      <span className="w-[140px] shrink-0 truncate text-[15px] text-[var(--muted-fg)] md:w-[200px]">
         {label}
       </span>
       <span className="relative h-[2px] min-w-0 flex-1 bg-[var(--border)]">
@@ -282,7 +277,7 @@ export function BarRow({
           style={{ width: `${(ratio * 100).toFixed(1)}%` }}
         />
       </span>
-      <span className="w-16 shrink-0 text-right text-[12px] tabular-nums text-[var(--fg)]">
+      <span className="w-16 shrink-0 text-right text-[15px] tabular-nums text-[var(--fg)]">
         {suffix ?? value}
       </span>
     </div>

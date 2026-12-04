@@ -1,11 +1,12 @@
 import { zodResolver } from '@hookform/resolvers/zod'
+import { Route, ShieldCheck, Timer } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { z } from 'zod'
 import type { PathRecord } from '../../api/types'
 import { useNeighbors } from '../../api/queries'
 import { formatMicros, shortHex } from '../../lib/format'
-import { Caption, Empty, FactRow, Section } from '../../shell/primitives'
+import { Empty, FactRow, Section } from '../../shell/primitives'
 import { Button } from '../../shell/controls'
 import { cn } from '../../lib/cn'
 
@@ -63,23 +64,23 @@ export function TraceTab({
       })}
       className="flex flex-col gap-5"
     >
-      <div className="flex flex-wrap items-end gap-3 border-b border-[var(--border)] pb-4">
+      <div className="flex flex-wrap items-end gap-3 pb-1">
         <label className="flex flex-col gap-1">
-          <span className="t-label text-[var(--muted-fg)]">从</span>
+          <span className="text-[12.5px] text-[var(--muted-fg)]">从</span>
           <select
             value={localId ?? ''}
             disabled
-            className="h-7 w-[200px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[13px]"
+            className="h-[34px] w-[200px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2"
           >
             <option value={localId ?? ''}>{alias}（本机）</option>
           </select>
         </label>
-        <span className="pb-1.5 text-[13px] text-[var(--subtle-fg)]">→</span>
+        <span className="pb-1.5 text-[var(--subtle-fg)]">→</span>
         <label className="flex min-w-0 flex-col gap-1">
-          <span className="t-label text-[var(--muted-fg)]">到</span>
+          <span className="text-[12.5px] text-[var(--muted-fg)]">到</span>
           <select
             {...form.register('target')}
-            className="h-7 w-[200px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[12px]"
+            className="h-[34px] w-[200px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono"
           >
             <option value="">选择目标节点</option>
             {candidates.map((candidate) => (
@@ -98,12 +99,12 @@ export function TraceTab({
           开始追踪
         </Button>
         {form.formState.errors.target ? (
-          <span className="pb-1.5 text-[12px] text-[var(--destructive-text)]">
+          <span className="pb-1.5 text-[var(--destructive-text)]">
             {form.formState.errors.target.message}
           </span>
         ) : null}
         {candidates.length === 0 ? (
-          <span className="pb-1.5 text-[12px] text-[var(--muted-fg)]">本机没有可追踪的对端。</span>
+          <span className="pb-1.5 text-[var(--muted-fg)]">本机没有可追踪的对端。</span>
         ) : null}
       </div>
 
@@ -113,8 +114,8 @@ export function TraceTab({
         <Empty>本机快照中没有到该节点的路径。</Empty>
       ) : (
         <>
-          <Section title="路径摘要" divided>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px]">
+          <Section title="路径摘要" icon={<Route size={16} strokeWidth={1.75} />} meta="租约与探测窗口来自本机快照">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <span className="font-medium">{result.path.kind}</span>
               <span className="text-[var(--muted-fg)]">{result.path.transport}</span>
               <span>
@@ -148,7 +149,7 @@ export function TraceTab({
             </div>
           </Section>
 
-          <Section title="判定依据">
+          <Section title="判定依据" icon={<ShieldCheck size={16} strokeWidth={1.75} />}>
             <FactRow label="选择原因">
               {result.path.kind === 'direct' ? '本机已有直连路径' : '本机经中继到达'}
             </FactRow>
@@ -159,8 +160,8 @@ export function TraceTab({
             <FactRow label="传输族">{result.path.outer_family}</FactRow>
           </Section>
 
-          <Section title="反向验证" divided={false}>
-            <div className="flex flex-wrap items-center gap-2 text-[12px]">
+          <Section title="反向验证" icon={<Timer size={16} strokeWidth={1.75} />}>
+            <div className="flex flex-wrap items-center gap-2">
               {reverse ? (
                 <>
                   <span>
@@ -177,7 +178,6 @@ export function TraceTab({
             </div>
           </Section>
 
-          <Caption>路径租约与探测窗口来自本机快照；追踪不发起新探测。</Caption>
         </>
       )}
     </form>
@@ -200,8 +200,8 @@ function HopBox({
         edge ? 'border-[var(--honey)] [border-width:1.5px]' : 'border-[var(--border)]',
       )}
     >
-      <span className="truncate font-mono text-[12px] font-medium">{label}</span>
-      <span className="truncate text-[11px] text-[var(--muted-fg)]">{detail}</span>
+      <span className="truncate font-mono font-medium">{label}</span>
+      <span className="truncate text-[12.5px] text-[var(--muted-fg)]">{detail}</span>
     </div>
   )
 }
@@ -210,7 +210,7 @@ function Connector({ label }: { label: string }) {
   return (
     <div className="flex min-w-10 flex-1 flex-col items-center justify-center gap-0.5 px-1">
       <span className="h-px w-full bg-[var(--border-strong)]" />
-      <span className="text-[10px] text-[var(--subtle-fg)]">{label}</span>
+      <span className="text-[12.5px] text-[var(--subtle-fg)]">{label}</span>
     </div>
   )
 }

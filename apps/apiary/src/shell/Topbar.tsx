@@ -42,11 +42,11 @@ export function Topbar() {
   const alias = node.data?.alias
 
   return (
-    <header className="relative flex h-11 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-3 md:px-4">
+    <header className="relative flex h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-3 md:px-5">
       <div className="flex min-w-0 items-center gap-2">
         <UpstreamMenu />
-        <span className="hidden text-[13px] text-[var(--subtle-fg)] sm:inline">/</span>
-        <span className="truncate text-[13px] text-[var(--muted-fg)]">
+        <span className="hidden text-[15px] text-[var(--subtle-fg)] sm:inline">/</span>
+        <span className="truncate text-[15px] text-[var(--muted-fg)]">
           {current?.label ?? 'apiary'}
         </span>
       </div>
@@ -54,17 +54,17 @@ export function Topbar() {
       <button
         type="button"
         onClick={() => setPaletteOpen(true)}
-        className="mx-auto hidden h-7 w-60 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-left text-[12px] text-[var(--subtle-fg)] transition-colors hover:border-[var(--border-strong)] md:flex"
+        className="mx-auto hidden h-9 w-64 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-left text-[15px] text-[var(--subtle-fg)] transition-colors hover:border-[var(--border-strong)] md:flex"
       >
         <span className="flex-1 truncate">搜索节点、路径、方法…</span>
-        <kbd className="rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[10px] text-[var(--subtle-fg)]">
+        <kbd className="rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[12.5px] text-[var(--subtle-fg)]">
           ⌘K
         </kbd>
       </button>
 
       <div className="ml-auto flex shrink-0 items-center gap-1 md:gap-2">
         {upstream?.readOnly ? (
-          <span className="hidden text-[11px] text-[var(--warning-text)] sm:inline">只读</span>
+          <span className="hidden text-[12.5px] text-[var(--warning-text)] sm:inline">只读</span>
         ) : null}
         <CopyNodeId nodeId={node.data?.node_id} />
         <button
@@ -73,7 +73,7 @@ export function Topbar() {
           onClick={() => {
             void probe()
           }}
-          className="flex items-center gap-1.5 rounded-[var(--radius-control)] px-1 text-[11px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)]"
+          className="flex items-center gap-2 rounded-[var(--radius-control)] px-1.5 text-[12.5px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)]"
         >
           <Dot tone={status === 'connected' ? 'success' : 'idle'} />
           <span className="hidden sm:inline">
@@ -90,10 +90,10 @@ export function Topbar() {
             void queryClient.invalidateQueries()
           }}
         >
-          <RefreshCw size={14} strokeWidth={1.75} />
+          <RefreshCw size={17} strokeWidth={1.75} />
         </IconButton>
         <IconButton label="通知" onClick={() => setBellOpen((open) => !open)}>
-          <Bell size={14} strokeWidth={1.75} />
+          <Bell size={17} strokeWidth={1.75} />
         </IconButton>
       </div>
 
@@ -107,17 +107,17 @@ export function Topbar() {
           />
           <div className="absolute right-3 top-10 z-40 w-80 rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] p-2 shadow-[var(--overlay-shadow)]">
             <div className="flex items-center justify-between px-1 pb-1.5">
-              <span className="text-[12px] font-medium">需要关注</span>
+              <span className="text-[15px] font-medium">需要关注</span>
               <Link
                 to="/"
                 onClick={() => setBellOpen(false)}
-                className="text-[11px] text-[var(--muted-fg)] hover:text-[var(--fg)]"
+                className="text-[12.5px] text-[var(--muted-fg)] hover:text-[var(--fg)]"
               >
                 概览
               </Link>
             </div>
             {attention.items.length === 0 ? (
-              <p className="px-1 py-2 text-[12px] text-[var(--muted-fg)]">
+              <p className="px-1 py-2 text-[15px] text-[var(--muted-fg)]">
                 {attached ? '没有需要处理的事项。' : DISCONNECTED_LABEL}
               </p>
             ) : (
@@ -127,7 +127,7 @@ export function Topbar() {
                     <Link
                       to={item.to}
                       onClick={() => setBellOpen(false)}
-                      className="flex items-start gap-2 rounded-[var(--radius-control)] px-1 py-1.5 text-[12px] hover:bg-[var(--hover)]"
+                      className="flex items-start gap-2 rounded-[var(--radius-control)] px-1 py-1.5 text-[15px] hover:bg-[var(--hover)]"
                     >
                       <Dot tone={item.tone} className="mt-1.5" />
                       <span className="min-w-0 flex-1">{item.text}</span>
@@ -160,7 +160,7 @@ function IconButton({
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="flex size-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
+      className="flex size-9 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
     >
       {children}
     </button>
@@ -188,7 +188,7 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
           .then(() => setCopied(true))
           .catch(() => setCopied(false))
       }}
-      className="hidden max-w-[120px] shrink-0 truncate px-1 font-mono text-[11px] text-[var(--subtle-fg)] transition-colors hover:text-[var(--fg)] disabled:cursor-default sm:block"
+      className="hidden max-w-[160px] shrink-0 truncate px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] transition-colors hover:text-[var(--fg)] disabled:cursor-default sm:block"
     >
       {copied ? '已复制' : nodeId ? shortHex(nodeId) : '—'}
     </button>
@@ -209,7 +209,7 @@ function UpstreamMenu() {
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
-        className="flex h-7 max-w-[200px] items-center gap-1.5 rounded-[var(--radius-control)] px-1.5 text-[13px] font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
+        className="flex h-9 max-w-[220px] items-center gap-2 rounded-[var(--radius-control)] px-2 text-[15px] font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
       >
         <span className="truncate">
           {node.data?.alias
@@ -241,23 +241,23 @@ function UpstreamMenu() {
                   setOpen(false)
                 }}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-[var(--radius-control)] px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-[var(--hover)]',
+                  'flex w-full items-center gap-2 rounded-[var(--radius-control)] px-2 py-2 text-left text-[15px] transition-colors hover:bg-[var(--hover)]',
                   upstream.id === activeId && 'font-medium',
                 )}
               >
                 <Dot tone={upstream.id === activeId ? 'success' : 'idle'} />
                 <span className="min-w-0 flex-1 truncate">{upstream.label}</span>
                 {upstream.readOnly ? (
-                  <span className="text-[10px] text-[var(--subtle-fg)]">只读</span>
+                  <span className="text-[12.5px] text-[var(--subtle-fg)]">只读</span>
                 ) : null}
               </button>
             ))}
             {!attached ? (
-              <p className="px-2 py-1.5 text-[11px] text-[var(--subtle-fg)]">
+              <p className="px-2 py-1.5 text-[12.5px] text-[var(--subtle-fg)]">
                 未连接节点，只显示本机项。
               </p>
             ) : null}
-            <p className="border-t border-[var(--border)] px-2 pt-1.5 pb-1 text-[10px] text-[var(--subtle-fg)]">
+            <p className="px-2 pt-1.5 pb-1 text-[12.5px] text-[var(--subtle-fg)]">
               远端上游经由 SSH 隧道，只读。
             </p>
           </div>
@@ -286,7 +286,7 @@ export function MobileNav({ onMore }: { onMore: () => void }) {
             key={item.path}
             to={item.path}
             className={cn(
-              'flex flex-1 flex-col items-center justify-center gap-1 text-[10px]',
+              'flex flex-1 flex-col items-center justify-center gap-1 text-[12.5px]',
               active ? 'text-[var(--honey-text)]' : 'text-[var(--muted-fg)]',
             )}
           >
@@ -298,9 +298,9 @@ export function MobileNav({ onMore }: { onMore: () => void }) {
       <button
         type="button"
         onClick={onMore}
-        className="flex flex-1 flex-col items-center justify-center gap-1 text-[10px] text-[var(--muted-fg)]"
+        className="flex flex-1 flex-col items-center justify-center gap-1 text-[12.5px] text-[var(--muted-fg)]"
       >
-        <span className="flex size-5 items-center justify-center rounded-full border border-[var(--border-strong)] text-[11px]">
+        <span className="flex size-6 items-center justify-center rounded-full border border-[var(--border-strong)] text-[12.5px]">
           ···
         </span>
         更多
@@ -320,14 +320,14 @@ export function MobileMoreSheet({ open, onClose }: { open: boolean; onClose: () 
         onClick={onClose}
       />
       <div className="relative max-h-[70vh] overflow-y-auto rounded-t-[var(--radius-overlay)] border-t border-[var(--border)] bg-[var(--panel)] px-4 pt-3 pb-[calc(16px+env(safe-area-inset-bottom))] shadow-[var(--overlay-shadow)]">
-        <p className="t-label mb-2 text-[var(--muted-fg)]">全部页面</p>
+        <p className="text-[12.5px] mb-2 text-[var(--muted-fg)]">全部页面</p>
         <div className="grid grid-cols-3 gap-2">
           {ALL_NAV_ITEMS.map((item) => (
             <Link
               key={item.id}
               to={item.path}
               onClick={onClose}
-              className="flex h-14 flex-col items-center justify-center gap-1 rounded-[var(--radius-group)] border border-[var(--border)] text-[12px]"
+              className="flex h-16 flex-col items-center justify-center gap-1.5 rounded-[var(--radius-group)] text-[15px]"
             >
               <item.icon size={18} strokeWidth={1.75} />
               {item.label}

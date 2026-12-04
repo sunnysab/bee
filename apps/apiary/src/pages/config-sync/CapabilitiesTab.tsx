@@ -1,3 +1,4 @@
+import { PenLine, ShieldCheck, Signature } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { api } from '../../api/client'
@@ -5,7 +6,7 @@ import { useCapabilities, useConfig, useManagementHead } from '../../api/queries
 import type { PrepareOpResult } from '../../api/types'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { Button } from '../../shell/controls'
-import { Caption, Dot, Empty, Section } from '../../shell/primitives'
+import { Dot, Empty, Section } from '../../shell/primitives'
 import { cn } from '../../lib/cn'
 
 const PERMISSIONS: ReadonlyArray<{ name: string; bit: number }> = [
@@ -66,8 +67,8 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
 
   return (
     <>
-      <Section title="权限概览">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px]">
+      <Section title="权限概览" icon={<ShieldCheck size={16} strokeWidth={1.75} />}>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span>{grants.length} 个能力授权</span>
           <span className={cn('flex items-center gap-1.5')}>
             <Dot tone={signingKeyConfigured ? 'success' : 'idle'} />
@@ -81,12 +82,12 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
           <Empty>没有能力授权记录。</Empty>
         ) : (
           <div className="flex flex-col gap-1">
-            <label className="flex flex-wrap items-center gap-2 text-[12px]">
-              <span className="t-label text-[var(--muted-fg)]">主体</span>
+            <label className="flex flex-wrap items-center gap-2">
+              <span className="text-[12.5px] text-[var(--muted-fg)]">主体</span>
               <select
                 value={activeSubject}
                 onChange={(event) => setSubject(event.target.value)}
-                className="h-7 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[11.5px]"
+                className="h-[34px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[12.5px]"
               >
                 {subjects.map(([id, label]) => (
                   <option key={id} value={id}>
@@ -108,17 +109,17 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
                 return (
                   <div
                     key={permission.name}
-                    className="flex min-h-8 items-center gap-3 border-b border-[var(--border)] py-1 last:border-b-0"
+                    className="flex min-h-8 items-center gap-3"
                   >
-                    <span className="w-[180px] shrink-0 font-mono text-[11.5px]">
+                    <span className="w-[180px] shrink-0 font-mono text-[12.5px]">
                       {permission.name}
                     </span>
-                    <span className="min-w-0 flex-1 text-[12px] text-[var(--muted-fg)]">
+                    <span className="min-w-0 flex-1 text-[var(--muted-fg)]">
                       {describePermission(permission.name)}
                     </span>
                     <span
                       className={cn(
-                        'w-10 shrink-0 text-right text-[12px]',
+                        'w-10 shrink-0 text-right',
                         held ? 'text-[var(--success-text)]' : 'text-[var(--muted-fg)]',
                       )}
                     >
@@ -132,18 +133,18 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
         )}
       </Section>
 
-      <Section title="提交变更" divided={false}>
-        <p className="text-[12px] text-[var(--muted-fg)]">
+      <Section title="提交变更" icon={<Signature size={16} strokeWidth={1.75} />} meta="权限位固定 7 个 · 地址池与票据需各自权限">
+        <p className="text-[var(--muted-fg)]">
           本页只准备签名材料：生成 base64 signing input 交给外部管理员密钥签名，随后由
           <span className="font-mono"> management.submit_op</span> 提交。
         </p>
         <div className="grid gap-2 md:grid-cols-2">
           <label className="flex flex-col gap-1">
-            <span className="t-label text-[var(--muted-fg)]">动作</span>
+            <span className="text-[12.5px] text-[var(--muted-fg)]">动作</span>
             <select
               value={actionType}
               onChange={(event) => setActionType(event.target.value)}
-              className="h-7 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[12px]"
+              className="h-[34px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2"
             >
               {ACTION_TYPES.map((type) => (
                 <option key={type} value={type}>
@@ -153,28 +154,29 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
             </select>
           </label>
           <label className="flex flex-col gap-1">
-            <span className="t-label text-[var(--muted-fg)]">作者公钥（64 hex）</span>
+            <span className="text-[12.5px] text-[var(--muted-fg)]">作者公钥（64 hex）</span>
             <input
               value={authorPublic}
               onChange={(event) => setAuthorPublic(event.target.value)}
-              className="h-7 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[11.5px]"
+              className="h-[34px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[12.5px]"
             />
           </label>
         </div>
         <label className="flex flex-col gap-1">
-          <span className="t-label text-[var(--muted-fg)]">动作参数（JSON）</span>
+          <span className="text-[12.5px] text-[var(--muted-fg)]">动作参数（JSON）</span>
           <textarea
             value={paramsText}
             onChange={(event) => setParamsText(event.target.value)}
             rows={5}
             spellCheck={false}
-            className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[11.5px]"
+            className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[12.5px]"
           />
         </label>
         <div className="flex items-center justify-end gap-2">
           <Button
             variant="primary"
             size="sm"
+            icon={<PenLine size={16} strokeWidth={1.75} />}
             disabled={prepare.isPending || !head.data}
             onClick={() => {
               if (!/^[0-9a-fA-F]{64}$/.test(authorPublic)) {
@@ -204,17 +206,13 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
           </Button>
         </div>
         {formError ? (
-          <p className="text-[12px] text-[var(--destructive-text)]">{formError}</p>
+          <p className="text-[var(--destructive-text)]">{formError}</p>
         ) : null}
         {prepare.isError ? (
-          <p className="text-[12px] text-[var(--destructive-text)]">{prepare.error.message}</p>
+          <p className="text-[var(--destructive-text)]">{prepare.error.message}</p>
         ) : null}
         {prepare.data ? <SigningMaterial result={prepare.data} /> : null}
       </Section>
-
-      <Caption>
-        权限位固定为 7 个；授权与撤销走配置提交，地址池与票据仍需各自权限。
-      </Caption>
     </>
   )
 }
@@ -222,16 +220,16 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
 function SigningMaterial({ result }: { result: PrepareOpResult }) {
   return (
     <div className="flex flex-col gap-1 border-t border-[var(--border)] pt-2">
-      <p className="text-[12px] text-[var(--success-text)]">
+      <p className="text-[var(--success-text)]">
         签名输入已生成；有效期至 {formatUnixSeconds(result.expires_at)}
       </p>
       <textarea
         readOnly
         value={result.signing_input_base64}
         rows={4}
-        className="w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px]"
+        className="w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[12.5px]"
       />
-      <p className="font-mono text-[10px] text-[var(--subtle-fg)]">
+      <p className="font-mono text-[12.5px] text-[var(--subtle-fg)]">
         prepare_token {result.prepare_token}
       </p>
     </div>

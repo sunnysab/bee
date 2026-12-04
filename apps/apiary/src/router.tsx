@@ -36,7 +36,7 @@ const nodesRoute = createRoute({
 const diagnosticsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/diagnostics',
-  validateSearch: tabSearch(['trace', 'connectivity'], 'trace'),
+  validateSearch: tabSearch(['trace', 'connectivity', 'routing'], 'trace'),
   component: DiagnosticsPage,
 })
 

@@ -1,3 +1,4 @@
+import { Activity, ArrowUpDown, ChartLine, Download, Gauge, Waypoints } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import {
   Area,
@@ -19,7 +20,6 @@ import { cn } from '../../lib/cn'
 import { Button } from '../../shell/controls'
 import {
   BarRow,
-  Caption,
   Empty,
   Metric,
   MetricCell,
@@ -128,7 +128,7 @@ export function ObservabilityPage() {
                   type="button"
                   onClick={() => setRange(item.value)}
                   className={cn(
-                    'relative -mb-px border-b pb-1 text-[13px] transition-colors',
+                    'relative -mb-px border-b pb-1 transition-colors',
                     range === item.value
                       ? 'border-[var(--honey)] font-semibold text-[var(--fg)]'
                       : 'border-transparent text-[var(--muted-fg)] hover:text-[var(--fg)]',
@@ -141,6 +141,7 @@ export function ObservabilityPage() {
             <Button
               variant="secondary"
               size="sm"
+              icon={<Download size={16} strokeWidth={1.75} />}
               onClick={() =>
                 downloadJson('apiary-observability.json', {
                   exported_at: new Date().toISOString(),
@@ -166,6 +167,7 @@ export function ObservabilityPage() {
             <MetricCell>
               <Metric
                 label="吞吐"
+                icon={<Gauge size={16} strokeWidth={1.75} />}
                 value={latestRate === null ? '—' : formatRate(latestRate)}
                 sub={`↑ ${sendRate === null ? '—' : formatRate(sendRate)} ↓ ${
                   receiveRate === null ? '—' : formatRate(receiveRate)
@@ -173,23 +175,34 @@ export function ObservabilityPage() {
               />
             </MetricCell>
             <MetricCell>
-              <Metric label="活跃路径" value={paths.data?.items.length ?? '—'} sub="本机快照" />
+              <Metric
+                label="活跃路径"
+                icon={<Waypoints size={16} strokeWidth={1.75} />}
+                value={paths.data?.items.length ?? '—'}
+                sub="本机快照"
+              />
             </MetricCell>
             <MetricCell>
-              <Metric label="RTT p95" value={rttP95 === null ? '—' : formatMicros(rttP95)} sub="当前快照" />
+              <Metric
+                label="RTT p95"
+                icon={<Gauge size={16} strokeWidth={1.75} />}
+                value={rttP95 === null ? '—' : formatMicros(rttP95)}
+                sub="当前快照"
+              />
             </MetricCell>
             <MetricCell>
               <Metric
                 label="丢包"
+                icon={<ArrowUpDown size={16} strokeWidth={1.75} />}
                 value={loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}
                 sub="drops / (delivered + drops)"
               />
             </MetricCell>
           </MetricRow>
 
-          <Section title="吞吐" actions={<span className="font-mono text-[13px]">{latestRate === null ? '—' : formatRate(latestRate)}</span>}>
+          <Section title="吞吐" icon={<Gauge size={16} strokeWidth={1.75} />} actions={<span className="font-mono">{latestRate === null ? '—' : formatRate(latestRate)}</span>}>
             {chartData.length < 2 ? (
-              <div className="flex h-[180px] items-center justify-center text-[12px] text-[var(--muted-fg)]">
+              <div className="flex h-[180px] items-center justify-center text-[var(--muted-fg)]">
                 采样中，2 秒后出图
               </div>
             ) : (
@@ -241,6 +254,7 @@ export function ObservabilityPage() {
 
           <Section
             title="延迟"
+            icon={<Gauge size={16} strokeWidth={1.75} />}
             meta={
               <span className="flex items-center gap-3">
                 <LegendValue color="var(--data-1)" label="p50" value={latencyData.slice(-1)[0]?.p50} />
@@ -250,7 +264,7 @@ export function ObservabilityPage() {
             }
           >
             {latencyData.length < 2 ? (
-              <div className="flex h-[120px] items-center justify-center text-[12px] text-[var(--muted-fg)]">
+              <div className="flex h-[120px] items-center justify-center text-[var(--muted-fg)]">
                 采样中，2 秒后出图
               </div>
             ) : (
@@ -270,6 +284,7 @@ export function ObservabilityPage() {
 
           <Section
             title="计数器"
+            icon={<Activity size={16} strokeWidth={1.75} />}
             meta="自启动累计 · 速率按两次采样差分"
           >
             {counters.length === 0 ? (
@@ -279,15 +294,15 @@ export function ObservabilityPage() {
                 {counters.slice(0, 12).map((counter) => (
                   <div
                     key={counter.name}
-                    className="flex min-h-6 items-center gap-3 border-b border-[var(--border)] py-0.5 last:border-b-0"
+                    className="flex min-h-6 items-center gap-3"
                   >
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--muted-fg)]">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-[var(--muted-fg)]">
                       {counter.name}
                     </span>
-                    <span className="shrink-0 text-[12px] tabular-nums">
+                    <span className="shrink-0 tabular-nums">
                       {formatCount(counter.total)}
                     </span>
-                    <span className="w-20 shrink-0 text-right text-[11px] tabular-nums text-[var(--muted-fg)]">
+                    <span className="w-20 shrink-0 text-right text-[12.5px] tabular-nums text-[var(--muted-fg)]">
                       {counter.rate === null ? '—' : `${formatCount(counter.rate)}/s`}
                     </span>
                   </div>
@@ -296,7 +311,7 @@ export function ObservabilityPage() {
             )}
           </Section>
 
-          <Section title="RTT 分布" meta="当前快照 · path_rtt_micros">
+          <Section title="RTT 分布" icon={<ChartLine size={16} strokeWidth={1.75} />} meta={`当前快照 · 采集 2s · 窗口 ${range}`}>
             {buckets.length === 0 ? (
               <Empty>尚无 RTT 采样。</Empty>
             ) : (
@@ -313,9 +328,6 @@ export function ObservabilityPage() {
             )}
           </Section>
 
-          <Caption>
-            采集间隔 2s · 计数为自启动累计，速率按两次采样差分；历史由本页会话累积，窗口 {range}。
-          </Caption>
         </>
       )}
     </>
@@ -332,7 +344,7 @@ function LegendValue({
   value: number | null | undefined
 }) {
   return (
-    <span className="flex items-center gap-1.5 text-[11px] text-[var(--muted-fg)]">
+    <span className="flex items-center gap-1.5 text-[12.5px] text-[var(--muted-fg)]">
       <span className="size-2" style={{ background: color }} aria-hidden />
       {label} {value === null || value === undefined ? '—' : formatMicros(value)}
     </span>

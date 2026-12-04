@@ -65,28 +65,28 @@ export function AppShell() {
         <Topbar />
         {status === 'probing' ? (
           <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
-            <span className="flex items-center gap-1.5 text-[12px] font-medium">
+            <span className="flex items-center gap-2 text-[15px] font-medium">
               <Dot tone="idle" />
               正在连接…
             </span>
-            <span className="text-[11px] text-[var(--muted-fg)]">
+            <span className="text-[12.5px] text-[var(--muted-fg)]">
               正在探测本机特权桥 <span className="font-mono">/run/apiary/apiary.sock</span>。
             </span>
           </div>
         ) : null}
         {status === 'unavailable' ? (
           <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
-            <span className="flex items-center gap-1.5 text-[12px] font-medium">
+            <span className="flex items-center gap-2 text-[15px] font-medium">
               <Dot tone="idle" />
               未连接节点
             </span>
-            <span className="text-[11px] text-[var(--muted-fg)]">
+            <span className="text-[12.5px] text-[var(--muted-fg)]">
               本机没有可用的节点链路，页面只显示本机骨架；原因见下方提示。
             </span>
             <Button
               variant="text"
               size="sm"
-              className="ml-auto text-[11px] text-[var(--honey-text)]"
+              className="ml-auto text-[12.5px] text-[var(--honey-text)]"
               onClick={() => {
                 void probe()
               }}
@@ -98,7 +98,7 @@ export function AppShell() {
         <main className="min-h-0 flex-1 overflow-y-auto">
           <div
             className={cn(
-              'mx-auto flex w-full max-w-none flex-col gap-5 px-4 py-4 md:px-5',
+              'mx-auto flex w-full max-w-none flex-col gap-6 px-4 py-5 md:px-7',
               'pb-[calc(16px+env(safe-area-inset-bottom))] md:pb-6',
             )}
           >

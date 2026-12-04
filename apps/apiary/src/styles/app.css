@@ -18,7 +18,7 @@
     background: var(--bg);
     color: var(--fg);
     font-family: var(--font-ui);
-    font-size: 13px;
+    font-size: 15px;
     line-height: 1.5;
     font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
@@ -81,62 +81,64 @@
 @layer components {
   /* 变量化文本层级：正文、标签、标题、指标、代码。 */
   .t-body {
-    font-size: 13px;
+    font-size: 15px;
     line-height: 1.5;
   }
 
   .t-label {
-    font-size: 11px;
+    font-size: 12.5px;
     line-height: 1.45;
     font-weight: 500;
   }
 
   .t-title {
+    font-size: 20px;
+    line-height: 1.25;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .t-section {
     font-size: 15px;
     line-height: 1.35;
     font-weight: 600;
   }
 
   .t-metric {
-    font-size: 28px;
+    font-size: 34px;
     line-height: 1.05;
     font-weight: 600;
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
+    font-variant-numeric: tabular-nums;
   }
 
   .t-code {
     font-family: var(--font-mono);
-    font-size: 11.5px;
+    font-size: 15px;
     line-height: 1.45;
   }
 
-  /* 表格行：桌面 32，触控屏 44（由页面根据断点取用）。 */
+  /* 表格行：桌面 40，触控 44。没有表头线与行间线，只靠行高与 hover 区分。 */
   .table-apiary th {
-    height: 32px;
+    height: 40px;
     padding: 0 12px;
     text-align: left;
-    font-size: 11px;
+    font-size: 12.5px;
     font-weight: 500;
     color: var(--subtle-fg);
-    border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
 
   .table-apiary td {
-    height: 32px;
+    height: 40px;
     padding: 0 12px;
-    font-size: 13px;
-    border-bottom: 1px solid var(--border);
+    font-size: 15px;
     white-space: nowrap;
     vertical-align: middle;
   }
 
   .table-apiary tbody tr:hover {
     background: var(--hover);
-  }
-
-  .table-apiary tbody tr:last-child td {
-    border-bottom: 1px solid var(--border);
   }
 }
 

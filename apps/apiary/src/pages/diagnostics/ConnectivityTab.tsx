@@ -1,11 +1,12 @@
 import { useState } from 'react'
+import { Activity, ArrowLeftRight, Compass, Radio, RefreshCw } from 'lucide-react'
 import { useMutation } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import { useConnectivity } from '../../api/queries'
 import { formatRemaining, formatUnixSeconds } from '../../lib/format'
 import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Button } from '../../shell/controls'
-import { Caption, Dot, Empty, FactRow, Section } from '../../shell/primitives'
+import { Dot, Empty, FactRow, Section } from '../../shell/primitives'
 
 const OUTCOME_TONE: Record<string, 'destructive' | 'success' | 'idle'> = {
   proved: 'success',
@@ -31,7 +32,7 @@ export function ConnectivityTab() {
 
   return (
     <>
-      <Section title="STUN">
+      <Section title="STUN" icon={<Radio size={16} strokeWidth={1.75} />}>
         {stun.length === 0 ? (
           <Empty>尚未配置 STUN 服务器，未做反射观测。</Empty>
         ) : (
@@ -39,7 +40,7 @@ export function ConnectivityTab() {
             <FactRow key={`${observation.socket}-${observation.server}`} label={observation.server} mono>
               <span className="flex flex-wrap items-center gap-x-3">
                 <span>{observation.external}</span>
-                <span className="text-[11px] text-[var(--muted-fg)]">
+                <span className="text-[12.5px] text-[var(--muted-fg)]">
                   {observerDelay(observation.observed_at, observation.expires_at)}
                 </span>
               </span>
@@ -48,7 +49,7 @@ export function ConnectivityTab() {
         )}
       </Section>
 
-      <Section title="映射">
+      <Section title="映射" icon={<Compass size={16} strokeWidth={1.75} />}>
         {mapping ? (
           <>
             <FactRow label="协议">udp</FactRow>
@@ -70,6 +71,7 @@ export function ConnectivityTab() {
           <Button
             variant="secondary"
             size="sm"
+            icon={<RefreshCw size={16} strokeWidth={1.75} />}
             disabled={!dht.enabled || rotate.isPending || rotateQueued}
             onClick={() => rotate.mutate()}
           >
@@ -77,7 +79,7 @@ export function ConnectivityTab() {
           </Button>
         }
       >
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>{dht.enabled ? '已启用' : '未启用'}</span>
           <span className="text-[var(--muted-fg)]">
             {dht.local ?? '本地地址未知'}
@@ -99,7 +101,7 @@ export function ConnectivityTab() {
         </div>
       </Section>
 
-      <Section title="打洞">
+      <Section title="打洞" icon={<ArrowLeftRight size={16} strokeWidth={1.75} />}>
         {status.punch.length === 0 ? (
           <Empty>没有打洞事务。</Empty>
         ) : (
@@ -107,19 +109,19 @@ export function ConnectivityTab() {
             {status.punch.map((round) => (
               <li
                 key={`${round.peer}-${round.transaction}`}
-                className="flex min-h-8 items-center gap-3 border-b border-[var(--border)] py-1 last:border-b-0"
+                className="flex min-h-8 items-center gap-3"
               >
-                <span className="w-[104px] shrink-0 font-mono text-[11px] text-[var(--subtle-fg)]">
+                <span className="w-[104px] shrink-0 font-mono text-[12.5px] text-[var(--subtle-fg)]">
                   {formatUnixSeconds(round.announcement ?? Math.floor(round.deadline_ms / 1000))}
                 </span>
                 <Dot tone={OUTCOME_TONE[round.state] ?? 'idle'} />
-                <span className="min-w-0 flex-1 truncate text-[13px]">
+                <span className="min-w-0 flex-1 truncate">
                   {round.reason === 'none' ? round.state : round.reason}
-                  <span className="ml-2 text-[11px] text-[var(--muted-fg)]">
+                  <span className="ml-2 text-[12.5px] text-[var(--muted-fg)]">
                     sent {round.sent} · recv {round.received}
                   </span>
                 </span>
-                <span className="shrink-0 font-mono text-[11px] text-[var(--subtle-fg)]">
+                <span className="shrink-0 font-mono text-[12.5px] text-[var(--subtle-fg)]">
                   gen {round.generation}
                 </span>
               </li>
@@ -128,21 +130,19 @@ export function ConnectivityTab() {
         )}
       </Section>
 
-      <Section title="自治探针" divided={false}>
+      <Section title="自治探针" icon={<Activity size={16} strokeWidth={1.75} />} meta={REFRESH_INTERVALS.connectivity}>
         {status.direct_probe_events.length === 0 ? (
           <Empty>没有直接探测事件。</Empty>
         ) : (
           <ul className="flex flex-col gap-1">
             {status.direct_probe_events.slice(-6).map((event, index) => (
-              <li key={`${event}-${index}`} className="font-mono text-[11px] text-[var(--muted-fg)]">
+              <li key={`${event}-${index}`} className="font-mono text-[12.5px] text-[var(--muted-fg)]">
                 {event}
               </li>
             ))}
           </ul>
         )}
       </Section>
-
-      <Caption>{REFRESH_INTERVALS.connectivity}</Caption>
     </>
   )
 }

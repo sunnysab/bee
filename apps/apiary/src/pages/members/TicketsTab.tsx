@@ -1,3 +1,4 @@
+import { FileSearch, Ticket } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { z } from 'zod'
@@ -8,7 +9,7 @@ import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button } from '../../shell/controls'
 import { Drawer } from '../../shell/Drawer'
-import { Caption, Dot, Empty, Section } from '../../shell/primitives'
+import { Dot, Empty, Section } from '../../shell/primitives'
 
 const ONE_DAY = 24 * 3600 * 1000
 
@@ -72,14 +73,14 @@ export function TicketsTab({
       id: 'node',
       header: 'node',
       meta: { width: '200px' },
-      cell: ({ row }) => <span className="font-mono text-[12px]">{shortHex(row.original.node, 6, 6)}</span>,
+      cell: ({ row }) => <span className="font-mono">{shortHex(row.original.node, 6, 6)}</span>,
     },
     {
       id: 'expires',
       header: '到期',
       meta: { width: '160px' },
       cell: ({ row }) => (
-        <span className="font-mono text-[11px] text-[var(--muted-fg)]">
+        <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
           {formatUnixSeconds(Math.floor(row.original.expiresMs / 1000))}
         </span>
       ),
@@ -90,7 +91,6 @@ export function TicketsTab({
       meta: { width: '120px', align: 'right' },
       cell: ({ row }) => (
         <span
-          className="text-[12px]"
           style={{
             color:
               row.original.state === 'expiring'
@@ -109,7 +109,7 @@ export function TicketsTab({
       header: 'relay/data',
       meta: { width: '96px' },
       cell: ({ row }) => (
-        <span className="text-[12px] text-[var(--muted-fg)]">
+        <span className="text-[var(--muted-fg)]">
           {row.original.relay ? 'relay' : '—'} · {row.original.data ? 'data' : '—'}
         </span>
       ),
@@ -119,7 +119,7 @@ export function TicketsTab({
       header: '状态',
       meta: { width: '96px' },
       cell: ({ row }) => (
-        <span className="flex items-center gap-1.5 text-[12px]">
+        <span className="flex items-center gap-1.5">
           <Dot
             tone={
               row.original.state === 'valid'
@@ -142,13 +142,19 @@ export function TicketsTab({
         meta={`${expiring.length} 张 24 小时内过期`}
         actions={
           <>
-            <Button variant="secondary" size="sm" onClick={() => setInspectOpen(true)}>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<FileSearch size={16} strokeWidth={1.75} />}
+              onClick={() => setInspectOpen(true)}
+            >
               检查票据
             </Button>
             <Button
               variant="primary"
               size="sm"
               title="票据签发由本机运维用 bee admin tickets issue 完成，接口不向 GUI 开放"
+              icon={<Ticket size={16} strokeWidth={1.75} />}
               onClick={() => setIssueOpen(true)}
             >
               签发（运维执行）
@@ -163,11 +169,11 @@ export function TicketsTab({
             {expiring.map((row) => (
               <li
                 key={row.node}
-                className="flex min-h-11 items-center gap-3 border-b border-[var(--border)] py-2 last:border-b-0"
+                className="flex min-h-11 items-center gap-3"
               >
                 <Dot tone="warning" />
-                <span className="font-mono text-[12px]">{shortHex(row.node, 6, 6)}</span>
-                <span className="ml-auto text-[12px] text-[var(--warning-text)]">
+                <span className="font-mono">{shortHex(row.node, 6, 6)}</span>
+                <span className="ml-auto text-[var(--warning-text)]">
                   还剩 {formatRemaining(row.expiresMs - now)}
                 </span>
                 <Button
@@ -184,18 +190,13 @@ export function TicketsTab({
         )}
       </Section>
 
-      <Section title="全部票据">
+      <Section title="全部票据" icon={<Ticket size={16} strokeWidth={1.75} />} meta="TTL 上限 3600s · 签发与撤销由本机运维执行">
         {rows.length === 0 ? (
           <Empty>没有成员声明，因此没有可展示的票据窗口。</Empty>
         ) : (
           <DataTable columns={columns} data={rows} empty="没有成员声明。" />
         )}
       </Section>
-
-      <Caption>
-        TTL 上限 3600s · 撤销票据不带 relay/data · 本机 API 不枚举票据正本。票据签发与撤销由本机运维用
-        bee admin tickets issue|revoke 完成，特权桥刻意不转发这两个方法。
-      </Caption>
 
       <InspectDrawer open={inspectOpen} onClose={() => setInspectOpen(false)} />
       <IssueDrawer
@@ -231,6 +232,7 @@ function InspectDrawer({ open, onClose }: { open: boolean; onClose: () => void }
           <Button
             variant="primary"
             size="sm"
+            icon={<FileSearch size={16} strokeWidth={1.75} />}
             disabled={ticket.trim().length === 0 || inspect.isPending}
             onClick={() => inspect.mutate(ticket.trim())}
           >
@@ -244,11 +246,11 @@ function InspectDrawer({ open, onClose }: { open: boolean; onClose: () => void }
         onChange={(event) => setTicket(event.target.value)}
         rows={6}
         spellCheck={false}
-        className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[11.5px]"
+        className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[12.5px]"
         placeholder="TCKT…"
       />
       {inspect.isError ? (
-        <p className="mt-2 text-[12px] text-[var(--destructive-text)]">{inspect.error.message}</p>
+        <p className="mt-2 text-[var(--destructive-text)]">{inspect.error.message}</p>
       ) : null}
       {result ? (
         <dl className="mt-3 flex flex-col">
@@ -314,6 +316,7 @@ function IssueDrawer({
           <Button
             variant="primary"
             size="sm"
+            icon={<Ticket size={16} strokeWidth={1.75} />}
             disabled={issue.isPending}
             onClick={() => {
               const parsed = claimsSchema.safeParse(values)
@@ -367,7 +370,7 @@ function IssueDrawer({
           />
         </div>
         <div className="flex items-center gap-4 pt-1">
-          <label className="flex items-center gap-2 text-[12px]">
+          <label className="flex items-center gap-2">
             <input
               type="checkbox"
               checked={values.relay}
@@ -376,7 +379,7 @@ function IssueDrawer({
             />
             relay
           </label>
-          <label className="flex items-center gap-2 text-[12px]">
+          <label className="flex items-center gap-2">
             <input
               type="checkbox"
               checked={values.data}
@@ -387,20 +390,20 @@ function IssueDrawer({
           </label>
         </div>
       </div>
-      {error ? <p className="mt-2 text-[12px] text-[var(--destructive-text)]">{error}</p> : null}
+      {error ? <p className="mt-2 text-[var(--destructive-text)]">{error}</p> : null}
       {issue.isError ? (
-        <p className="mt-2 text-[12px] text-[var(--destructive-text)]">{issue.error.message}</p>
+        <p className="mt-2 text-[var(--destructive-text)]">{issue.error.message}</p>
       ) : null}
       {issue.isSuccess ? (
         <div className="mt-3">
-          <p className="text-[12px] text-[var(--success-text)]">
+          <p className="text-[var(--success-text)]">
             已签发 revision {issue.data.revision}；sha256 {shortHex(issue.data.ticket_sha256, 8, 8)}
           </p>
           <textarea
             readOnly
             value={issue.data.ticket}
             rows={5}
-            className="mt-2 w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[11px]"
+            className="mt-2 w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-2 font-mono text-[12.5px]"
           />
         </div>
       ) : null}
@@ -433,12 +436,12 @@ function Field({
 }) {
   return (
     <label className="flex flex-col gap-1">
-      <span className="t-label text-[var(--muted-fg)]">{label}</span>
+      <span className="text-[12.5px] text-[var(--muted-fg)]">{label}</span>
       <input
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        className={`h-7 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[12px] ${
-          mono ? 'font-mono text-[11.5px]' : ''
+        className={`h-[34px] rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 ${
+          mono ? 'font-mono text-[12.5px]' : ''
         }`}
       />
     </label>
@@ -447,9 +450,9 @@ function Field({
 
 function Fact({ label, mono, children }: { label: string; mono?: boolean; children: React.ReactNode }) {
   return (
-    <div className="flex items-start gap-3 border-b border-[var(--border)] py-1.5 last:border-b-0">
-      <dt className="t-label w-[84px] shrink-0 text-[var(--muted-fg)]">{label}</dt>
-      <dd className={`min-w-0 flex-1 break-all text-[12px] ${mono ? 'font-mono text-[11.5px]' : ''}`}>
+    <div className="flex items-start gap-3">
+      <dt className="text-[12.5px] w-[84px] shrink-0 text-[var(--muted-fg)]">{label}</dt>
+      <dd className={`min-w-0 flex-1 break-all ${mono ? 'font-mono text-[12.5px]' : ''}`}>
         {children}
       </dd>
     </div>

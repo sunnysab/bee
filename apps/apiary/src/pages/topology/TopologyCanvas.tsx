@@ -43,8 +43,8 @@ function TopoNodeView({ data }: NodeProps<TopoFlowNode>) {
     >
       <span className="size-1.5 shrink-0 rounded-full bg-[var(--success)]" aria-hidden />
       <span className="flex min-w-0 flex-col leading-tight">
-        <span className="truncate text-[12px] font-medium">{data.label}</span>
-        <span className="truncate text-[11px] text-[var(--muted-fg)]">{data.sublabel}</span>
+        <span className="truncate font-medium">{data.label}</span>
+        <span className="truncate text-[12.5px] text-[var(--muted-fg)]">{data.sublabel}</span>
       </span>
       <Handle id="left" type="source" position={Position.Left} className="topo-handle" />
       <Handle id="right" type="source" position={Position.Right} className="topo-handle" />
@@ -125,8 +125,8 @@ export function TopologyCanvas({
   onSelect,
   className,
 }: TopologyCanvasProps) {
-  const nodeWidth = compact ? 112 : 132
-  const nodeHeight = compact ? 36 : 40
+  const nodeWidth = compact ? 148 : 172
+  const nodeHeight = compact ? 46 : 50
   const graph = useMemo(
     () =>
       buildTopologyGraph({

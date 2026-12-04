@@ -40,7 +40,7 @@ export function ConfigSyncPage() {
           <Button
             variant="secondary"
             size="sm"
-            icon={<RefreshCw size={13} strokeWidth={1.75} />}
+            icon={<RefreshCw size={16} strokeWidth={1.75} />}
             onClick={() => {
               void commits.refetch()
               void head.refetch()

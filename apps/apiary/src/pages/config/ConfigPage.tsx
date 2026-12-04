@@ -1,3 +1,4 @@
+import { CheckCircle2, History, PenLine, RefreshCw, RotateCcw, Server } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { api } from '../../api/client'
@@ -7,7 +8,6 @@ import { parseToml, stringifyToml, topLevelPatch } from '../../lib/toml'
 import type { TomlObject } from '../../lib/toml'
 import { Button, TextButton } from '../../shell/controls'
 import {
-  Caption,
   Dot,
   Empty,
   Section,
@@ -114,6 +114,7 @@ export function ConfigPage() {
             <Button
               variant="secondary"
               size="sm"
+              icon={<CheckCircle2 size={16} strokeWidth={1.75} />}
               disabled={!config.data || validate.isPending}
               onClick={() => {
                 setDraft(text)
@@ -125,6 +126,7 @@ export function ConfigPage() {
             <Button
               variant="primary"
               size="sm"
+              icon={<RefreshCw size={16} strokeWidth={1.75} />}
               disabled={!config.data || reload.isPending || diff.changed.length === 0}
               onClick={() => reload.mutate()}
             >
@@ -138,7 +140,7 @@ export function ConfigPage() {
         <NotConnected method="config.get" />
       ) : (
         <>
-          <Section title="本机配置" meta={state ? `状态 ${state}` : undefined}>
+          <Section title="本机配置" icon={<Server size={16} strokeWidth={1.75} />} meta={state ? `状态 ${state}` : undefined}>
             <div className="grid grid-cols-1 gap-x-8 md:grid-cols-2">
               <div>
                 <FactRow label="generation" mono>
@@ -203,16 +205,16 @@ export function ConfigPage() {
               }}
               rows={12}
               spellCheck={false}
-              className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[11.5px] leading-[1.5]"
+              className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[12.5px] leading-[1.5]"
             />
             {parseError ? (
-              <p className="flex items-center gap-2 text-[12px] text-[var(--destructive-text)]">
+              <p className="flex items-center gap-2 text-[var(--destructive-text)]">
                 <Dot tone="destructive" />
                 {parseError}
               </p>
             ) : null}
             {validation ? (
-              <p className="flex items-center gap-2 text-[12px]">
+              <p className="flex items-center gap-2">
                 <Dot tone={validation.valid ? 'success' : 'destructive'} />
                 {validation.valid ? '校验通过' : '校验失败'}
                 <span className="text-[var(--muted-fg)]">
@@ -226,7 +228,7 @@ export function ConfigPage() {
               </p>
             ) : null}
             {reload.data ? (
-              <p className="flex items-center gap-2 text-[12px]">
+              <p className="flex items-center gap-2">
                 <Dot
                   tone={
                     reload.data.state === 'active'
@@ -243,11 +245,11 @@ export function ConfigPage() {
               </p>
             ) : null}
             {reload.isError ? (
-              <p className="text-[12px] text-[var(--destructive-text)]">{reload.error.message}</p>
+              <p className="text-[var(--destructive-text)]">{reload.error.message}</p>
             ) : null}
           </Section>
 
-          <Section title="变更对比" meta={generation ? `base_generation ${generation} → ${Number(generation) + 1}` : undefined}>
+          <Section title="变更对比" icon={<History size={16} strokeWidth={1.75} />} meta={generation ? `base_generation ${generation} → ${Number(generation) + 1}` : undefined}>
             {diff.changed.length === 0 ? (
               <Empty>编辑区与当前声明一致。</Empty>
             ) : (
@@ -258,36 +260,35 @@ export function ConfigPage() {
             )}
           </Section>
 
-          <Section title="可热重载">
+          <Section title="可热重载" icon={<RotateCcw size={16} strokeWidth={1.75} />}>
             <div className="flex flex-col">
               {Object.keys(HOT_FIELDS).map((field) => (
                 <div
                   key={field}
-                  className="flex min-h-8 items-center gap-3 border-b border-[var(--border)] py-1 last:border-b-0"
+                  className="flex min-h-8 items-center gap-3"
                 >
-                  <span className="w-[280px] shrink-0 font-mono text-[11.5px] text-[var(--muted-fg)]">
+                  <span className="w-[280px] shrink-0 font-mono text-[12.5px] text-[var(--muted-fg)]">
                     {field}
                   </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--subtle-fg)]">
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-[var(--subtle-fg)]">
                     {readField(config.data?.config, field)}
                   </span>
-                  <span className="shrink-0 text-[11px] text-[var(--success-text)]">可热重载</span>
+                  <span className="shrink-0 text-[12.5px] text-[var(--success-text)]">可热重载</span>
                 </div>
               ))}
             </div>
           </Section>
 
-          <Section title="需重启" divided={false}>
+          <Section title="需重启" icon={<PenLine size={16} strokeWidth={1.75} />} meta="patch 只接受上表字段 · 需提交 base_generation">
             {READ_ONLY_FIELDS.map((field) => (
               <div key={field} className="flex min-h-8 items-center gap-2 py-0.5">
                 <Dot tone="warning" />
-                <span className="font-mono text-[11.5px]">{field}</span>
-                <span className="ml-auto text-[11px] text-[var(--muted-fg)]">需重启节点</span>
+                <span className="font-mono text-[12.5px]">{field}</span>
+                <span className="ml-auto text-[12.5px] text-[var(--muted-fg)]">需重启节点</span>
               </div>
             ))}
           </Section>
 
-          <Caption>重载受影响字段需提交 base_generation · patch 只接受上表字段。</Caption>
         </>
       )}
     </>
@@ -305,12 +306,12 @@ function DiffColumn({
 }) {
   return (
     <div className="min-w-0">
-      <p className="t-label mb-1 text-[var(--muted-fg)]">{title}</p>
+      <p className="text-[12.5px] mb-1 text-[var(--muted-fg)]">{title}</p>
       <div className="flex flex-col rounded-[var(--radius-control)] border border-[var(--border)]">
         {changed.slice(0, 6).map((field) => (
           <div
             key={field}
-            className="flex min-h-8 items-center gap-2 border-b border-[var(--border)] px-2 last:border-b-0"
+            className="flex min-h-10 items-center gap-2 px-2"
           >
             <span
               aria-hidden
@@ -320,10 +321,10 @@ function DiffColumn({
                   : 'h-4 w-0.5 shrink-0 bg-[var(--success)]'
               }
             />
-            <span className="w-[132px] shrink-0 truncate font-mono text-[11px] text-[var(--muted-fg)]">
+            <span className="w-[132px] shrink-0 truncate font-mono text-[12.5px] text-[var(--muted-fg)]">
               {field}
             </span>
-            <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+            <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">
               {compactValue(readField(source, field))}
             </span>
           </div>

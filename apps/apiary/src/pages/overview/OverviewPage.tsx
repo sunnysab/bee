@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router'
+import { ArrowUpDown, Gauge, Users, Waypoints } from 'lucide-react'
 import { useMemo } from 'react'
 import { useMembers, usePaths, useTelemetry, useTopology } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
@@ -6,7 +7,7 @@ import { formatMicros, formatRate, formatSince, shortHex } from '../../lib/forma
 import { counterTotal, dropRatio, histogramPercentile } from '../../lib/telemetry'
 import { useMediaQuery, useNow } from '../../lib/hooks'
 import { REFRESH_INTERVALS } from '../../lib/labels'
-import { Caption, Dot, Metric, MetricCell, MetricRow, NotConnected, Section, Empty } from '../../shell/primitives'
+import { Dot, Metric, MetricCell, MetricRow, NotConnected, Section, Empty } from '../../shell/primitives'
 import { TextButton } from '../../shell/controls'
 import { useAttention } from '../../shell/attention'
 import { TopologyCanvas } from '../topology/TopologyCanvas'
@@ -72,7 +73,7 @@ export function OverviewPage() {
     <>
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="t-title">概览</h1>
-        <span className="t-label text-[var(--muted-fg)]">
+        <span className="text-[12.5px] text-[var(--muted-fg)]">
           本机视角 · 最后刷新 {formatSince(members.dataUpdatedAt || undefined, now)}
         </span>
       </header>
@@ -98,14 +99,14 @@ export function OverviewPage() {
                 {attention.items.map((item) => (
                   <li
                     key={item.id}
-                    className="flex min-h-11 items-center gap-3 border-b border-[var(--border)] py-2 last:border-b-0"
+                    className="flex min-h-11 items-center gap-3"
                   >
                     <Dot tone={item.tone} />
-                    <span className="min-w-0 flex-1 text-[13px]">{item.text}</span>
+                    <span className="min-w-0 flex-1">{item.text}</span>
                     <Link
                       to={item.to}
                       {...(item.tab ? { search: { tab: item.tab } } : {})}
-                      className="shrink-0 text-[12px] text-[var(--muted-fg)] hover:text-[var(--fg)]"
+                      className="shrink-0 text-[var(--muted-fg)] hover:text-[var(--fg)]"
                     >
                       查看
                     </Link>
@@ -115,13 +116,13 @@ export function OverviewPage() {
             )}
           </Section>
 
-          <section className="flex flex-col gap-4 border-b border-[var(--border)] pb-5">
+          <section className="flex flex-col gap-5">
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <span className="t-title">{node.data?.alias ?? shortHex(node.data?.node_id)}</span>
-              <span className="font-mono text-[12px] text-[var(--muted-fg)]">
+              <span className="font-mono text-[var(--muted-fg)]">
                 {node.data?.node_ipv6 ?? node.data?.node_ipv4 ?? '—'}
               </span>
-              <span className="ml-auto flex items-center gap-2 text-[12px] text-[var(--muted-fg)]">
+              <span className="ml-auto flex items-center gap-2 text-[var(--muted-fg)]">
                 <span>本机视角</span>
                 <span aria-hidden>·</span>
                 <Dot tone={managedReady ? 'success' : 'warning'} />
@@ -136,6 +137,7 @@ export function OverviewPage() {
               <MetricCell>
                 <Metric
                   label="在线成员"
+                  icon={<Users size={16} strokeWidth={1.75} />}
                   value={`${online} / ${memberItems.length}`}
                   sub="本机视角"
                 />
@@ -143,6 +145,7 @@ export function OverviewPage() {
               <MetricCell>
                 <Metric
                   label="活跃路径"
+                  icon={<Waypoints size={16} strokeWidth={1.75} />}
                   value={pathItems.length}
                   sub={`direct ${directCount} · relay ${relayCount}`}
                 />
@@ -150,6 +153,7 @@ export function OverviewPage() {
               <MetricCell>
                 <Metric
                   label="吞吐"
+                  icon={<ArrowUpDown size={16} strokeWidth={1.75} />}
                   value={totalRate === null ? '—' : formatRate(totalRate)}
                   sub={`↑ ${sendRate === null ? '—' : formatRate(sendRate)} ↓ ${
                     receiveRate === null ? '—' : formatRate(receiveRate)
@@ -160,6 +164,7 @@ export function OverviewPage() {
               <MetricCell>
                 <Metric
                   label="RTT p95"
+                  icon={<Gauge size={16} strokeWidth={1.75} />}
                   value={rtt === null ? '—' : formatMicros(rtt)}
                   sub={`当前快照 · loss ${loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}`}
                 />
@@ -169,11 +174,12 @@ export function OverviewPage() {
 
           <Section
             title="全网拓扑"
-            meta={`${nodeItems.filter((item) => item.kind === 'node').length} 节点 · ${
+            icon={<Waypoints size={16} strokeWidth={1.75} />}
+            meta={`${REFRESH_INTERVALS.topology} · ${nodeItems.filter((item) => item.kind === 'node').length} 节点 · ${
               nodeItems.filter((item) => item.kind === 'link').length
             } 链路`}
             actions={
-              <Link to="/topology" className="text-[13px] text-[var(--muted-fg)] hover:text-[var(--fg)]">
+              <Link to="/topology" className="text-[var(--muted-fg)] hover:text-[var(--fg)]">
                 展开拓扑
               </Link>
             }
@@ -191,12 +197,11 @@ export function OverviewPage() {
                 heightClass={compactCanvas ? 'h-[200px]' : 'h-[280px]'}
               />
             )}
-            <Caption>{REFRESH_INTERVALS.topology}</Caption>
           </Section>
 
-          <Section title="配置同步" divided={false}>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
-              <span className="font-mono text-[11.5px] text-[var(--muted-fg)]">
+          <Section title="配置同步" meta="本机视角">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
                 {head ? `head ${head.seq} · ${shortHex(head.commit_id)}` : 'head 未知'}
               </span>
               <Dot tone={managedReady ? 'success' : 'warning'} />
