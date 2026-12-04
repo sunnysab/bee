@@ -363,6 +363,49 @@ export interface ConfigReloadResult {
   error?: string
 }
 
+/**
+ * `observability.routing` 的 `items[0].routing`，字段与 `runtime::routing_view` 一致。
+ * 全部可选：后端版本不同或缺字段时前端显示 `—`，不推导默认值。
+ */
+export interface RoutingCandidate {
+  prefix?: string
+  group?: string
+  advertiser?: Hex32
+  mode?: string
+  metric?: number
+  masquerade?: boolean
+  sequence?: number
+  status?: string
+  standbys?: string[]
+}
+
+export interface RoutingConflict {
+  prefix?: string
+  groups?: string[]
+}
+
+export interface RoutingExpiry {
+  prefix?: string
+  group?: string
+  advertiser?: Hex32
+  expires?: number
+}
+
+export interface RoutingObservation {
+  version?: number
+  materialized?: number
+  now_ms?: number
+  exit_node?: Hex32 | null
+  exit_allow_lan?: boolean
+  blocked_prefixes?: string[]
+  candidates?: RoutingCandidate[]
+  routes?: RoutingCandidate[]
+  conflicts?: RoutingConflict[]
+  expiries?: RoutingExpiry[]
+  withdrawn?: number
+  refused?: Record<string, number>
+}
+
 export interface TicketInspect {
   subject: Hex32
   network: Hex32

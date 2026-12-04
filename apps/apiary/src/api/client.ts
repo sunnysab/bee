@@ -21,6 +21,7 @@ import type {
   PathRecord,
   PrepareOpParams,
   PrepareOpResult,
+  RoutingObservation,
   StatisticsView,
   TicketClaims,
   TicketInspect,
@@ -77,6 +78,9 @@ export const api = {
     invoke<PrepareOpResult>('management.prepare_op', params),
   rotateDhtSecret: () => invoke<{ state: string; overlap_ms: number }>('connectivity.dht_secret_rotate', {}),
   inspectTicket: (ticket: string) => invoke<TicketInspect>('tickets.inspect', { ticket }),
+  /** 本机路由广告的运行时观察；一次快照，items 恒为 1 项。 */
+  routingObservation: () =>
+    invoke<Page<{ routing: RoutingObservation | null }>>('observability.routing', { limit: 1 }),
   /** 桥自己的方法：经 D-Bus 请求 systemd 启动 bee.service，不走 bee 的 RPC。 */
   nodeStart: () => invoke<UnitStartResult>('apiary.node.start'),
   /** 桥自己的方法：读取 bee.service 的单元状态。 */

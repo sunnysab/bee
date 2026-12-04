@@ -18,6 +18,7 @@ import type {
   Page,
   PageView,
   PathRecord,
+  RoutingObservation,
   Head,
   StatisticsSnapshot,
   StatisticsView,
@@ -138,6 +139,18 @@ export function useNodeLifecycle() {
     queryFn: api.nodeLifecycle,
     enabled: attached,
     refetchInterval: attached ? 5_000 : false,
+    retry: false,
+  })
+}
+
+/** 路由运行时观察与 topology 同档，10 秒。 */
+export function useRoutingObservation() {
+  const attached = useAttached()
+  return useQuery<Page<{ routing: RoutingObservation | null }>>({
+    queryKey: ['rpc', 'observability.routing'],
+    queryFn: () => api.routingObservation(),
+    enabled: attached,
+    refetchInterval: attached ? 10_000 : false,
     retry: false,
   })
 }
