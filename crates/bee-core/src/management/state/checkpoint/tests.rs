@@ -470,9 +470,23 @@ fn compaction_returns_the_whole_commit_budget() {
     }
     assert_eq!(state.commit_bytes, 8 * (2 + len));
     let before = state.image_size();
+    let material_before = state.usage().material_used;
     state.compact(&root()).unwrap();
     assert_eq!(state.commit_bytes, 0, "compaction clears the log budget");
     assert!(state.image_size() < before);
+    // Compaction releases the image budget only. `ops`, `commit_ids`, `authors` and the fact
+    // rows all survive, so the material budget — the one that binds first — is unchanged, and
+    // compaction can never recover a capacity latch.
+    assert_eq!(state.usage().material_used, material_before);
+    assert_eq!(state.usage().ops, 8);
+    eprintln!(
+        "compact: material {material_before} -> {} (limit {}), image {} -> {} (limit {})",
+        state.usage().material_used,
+        state.usage().material_limit,
+        before,
+        state.usage().image_used,
+        state.usage().image_limit
+    );
 }
 
 /// A restored image must carry the same counter, or the gate would miscount after recovery.
@@ -599,9 +613,10 @@ fn size_gate_counts_every_parent_of_a_sealed_commit() {
     let action = rule(1);
     let action_len = action.encode().unwrap().len();
     let mut state = fresh();
-    // Leave room for the commit body plus one spare byte: unparented it fits, with a full
-    // parent list it does not. `commit_bytes` feeds `image_size` one-to-one.
-    let plain = 2 + COMMIT_FIXED + action_len;
+    // Leave room for the commit body plus one spare byte, next to the reserved latch row:
+    // unparented it fits, with a full parent list it does not. `commit_bytes` feeds
+    // `image_size` one-to-one.
+    let plain = 2 + COMMIT_FIXED + action_len + DIAGNOSTIC_ROW;
     state.commit_bytes = MAX_IMAGE - state.image_size() - plain - 1;
     assert!(
         state.admits(super::PrincipalId([9; 32]), 0, action_len),
@@ -610,6 +625,35 @@ fn size_gate_counts_every_parent_of_a_sealed_commit() {
     assert!(
         !state.admits(super::PrincipalId([9; 32]), MAX_PARENTS, action_len),
         "a full parent list overflows the image and must be refused"
+    );
+}
+
+/// A latch at the image boundary must still be persistable: the row that records the reason
+/// is part of the image, and an image `encode_store` refuses would lose the reason *and*
+/// leave the plane unable to reopen. The gate therefore reserves one diagnostic row.
+#[test]
+fn a_latch_at_the_image_boundary_still_encodes_its_reason() {
+    let action = rule(1);
+    let action_len = action.encode().unwrap().len();
+    let mut state = fresh();
+    // Fill to exactly the last admitted commit, so only the reserved row is left.
+    let plain = 2 + COMMIT_FIXED + action_len + DIAGNOSTIC_ROW;
+    state.commit_bytes = MAX_IMAGE - state.image_size() - plain + 1;
+    assert!(
+        !state.admits(super::PrincipalId([9; 32]), 0, action_len),
+        "no further commit fits beside the reserve"
+    );
+    state.disable_fork([7; 32]);
+    let image = state.encode_store().unwrap();
+    assert!(
+        image.len() <= MAX_IMAGE,
+        "the latch row kept the image encodable"
+    );
+    let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
+    assert_eq!(restored.termination(), Some(super::Termination::Fork));
+    assert_eq!(
+        restored.diagnostics().last().unwrap().code,
+        "MANAGEMENT_ROOT_EQUIVOCATION"
     );
 }
 
@@ -691,4 +735,115 @@ fn parent_bearing_op_at_the_boundary_fails_closed_in_accept() {
         state.prepare(op, &root(), at),
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
+}
+
+/// `usage` must report the exact counters the gate decides on, so a client meter cannot
+/// drift from the write gate when the budget math changes.
+#[test]
+fn usage_reports_the_counters_the_gate_decides_on() {
+    let mut state = fresh();
+    assert_eq!(
+        state.usage(),
+        super::Usage {
+            ops: 0,
+            material_used: state.material_size(),
+            material_limit: MAX_MATERIAL,
+            image_used: state.image_size(),
+            image_limit: MAX_IMAGE,
+        }
+    );
+    append(&mut state, rule(1));
+    append(&mut state, rule(2));
+    let usage = state.usage();
+    assert_eq!(usage.ops, 2);
+    assert_eq!(usage.material_used, state.material_size());
+    assert_eq!(usage.image_used, state.encode_store().unwrap().len());
+    assert!(usage.image_used < usage.image_limit && usage.material_used < usage.material_limit);
+
+    // The reported numbers must be the gate's own arithmetic: a client that draws
+    // `material_used / material_limit` must see the same admit/refuse boundary.
+    let action_len = rule(3).encode().unwrap().len();
+    let author = super::PrincipalId([1; 32]);
+    let author_row = if state.authors.contains_key(&author) {
+        0
+    } else {
+        AUTHOR_FIXED
+    };
+    let material_extra = 3 * OPS_ROW + FACT_FIXED + action_len + author_row;
+    let image_extra = 2 + COMMIT_FIXED + action_len;
+    let fits = usage.material_used + material_extra <= usage.material_limit
+        && usage.image_used + image_extra <= usage.image_limit;
+    assert_eq!(fits, state.admits(author, 0, action_len));
+}
+
+/// A capacity refusal must leave a diagnostic and name its reason, and both must survive a
+/// restart even though `GOVL` gained no byte for it.
+#[test]
+fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
+    let mut state = fresh();
+    let first = append(&mut state, rule(1));
+    let parent = first.op.id().unwrap();
+    let action = rule(2);
+    let action_len = action.encode().unwrap().len();
+    let at = NOW + 2;
+    let op = Op::signed(
+        &root(),
+        Claims {
+            network: NET,
+            epoch: 1,
+            author_seq: 2,
+            issued: at,
+            expires: PERMANENT,
+            capability_proof: [0; 32],
+            parents: vec![parent],
+        },
+        action,
+    )
+    .unwrap();
+    let commit = state.prepare(op, &root(), at).unwrap();
+    let commit_id = commit.id().unwrap();
+    // Fill the image budget so the sealed commit cannot be retained.
+    state.commit_bytes += MAX_IMAGE - state.image_size() - 2 - COMMIT_FIXED - action_len + 1;
+    assert!(matches!(
+        state.accept(commit),
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+    ));
+    assert!(state.is_unavailable());
+    assert_eq!(state.termination(), Some(super::Termination::Capacity));
+    assert_eq!(
+        state.diagnostics().last().unwrap(),
+        &Diagnostic {
+            code: "MANAGEMENT_CAPACITY",
+            subject: commit_id,
+        }
+    );
+    // The image is still encodable, and the derived reason survives the round trip with no
+    // new `GOVL` byte standing for it.
+    let image = state.encode_store().unwrap();
+    let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
+    assert!(restored.is_unavailable());
+    assert_eq!(restored.termination(), Some(super::Termination::Capacity));
+    assert_eq!(
+        restored.diagnostics().last().unwrap().code,
+        "MANAGEMENT_CAPACITY"
+    );
+}
+
+/// A host withdrawal and a fork must not be reported as a capacity overflow.
+#[test]
+fn disable_reports_disabled_and_fork_reports_fork() {
+    let mut withdrawn = fresh();
+    withdrawn.disable();
+    assert_eq!(withdrawn.termination(), Some(super::Termination::Disabled));
+    let restored =
+        State::decode_store(&withdrawn.encode_store().unwrap(), NET, root().public(), 1).unwrap();
+    assert_eq!(restored.termination(), Some(super::Termination::Disabled));
+
+    let mut forked = fresh();
+    append(&mut forked, rule(1));
+    forked.disable_fork([4; 32]);
+    assert_eq!(forked.termination(), Some(super::Termination::Fork));
+    let restored =
+        State::decode_store(&forked.encode_store().unwrap(), NET, root().public(), 1).unwrap();
+    assert_eq!(restored.termination(), Some(super::Termination::Fork));
 }

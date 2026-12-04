@@ -2301,9 +2301,13 @@ impl Dispatcher {
         match method {
             "node.status" => {
                 fields(&params, &[])?;
+                // Every governance field below reads the published view directly, never
+                // `authorized()`: `node.status` is the one read that must still explain a
+                // frozen plane, and it is reachable from the member socket.
                 Ok(
                     json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,
                     "management_ready":node.management_ready(),"business_materialized":node.managed_business_ready(),
+                    "management":management_status(node),
                     "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),
                     "bind":node.addresses()?,"connectivity_summary":connectivity::status(node,now)}),
                 )
@@ -3643,6 +3647,48 @@ fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
         .management_view
         .as_ref()
         .map_or(wall, |view| wall.max(view.wall_at(Some(now))))
+}
+
+/// Governance capacity and the reason a plane is not ready, without touching an
+/// authorization gate. The codes are fixed strings so a client can branch on them:
+///
+/// - `ok` — configured and ready.
+/// - `busy` — not ready for a transient local reason: a durable write in flight, a pending
+///   member claim, or route advertisements not yet confirmed.
+/// - `capacity` — a valid sealed record no longer fits the encoded budgets or a table.
+///   Permanently latched; only a new epoch recovers.
+/// - `fork` — a root-signed record or checkpoint contradicted the committed history.
+/// - `corrupt` — the state file could not be opened or decoded at all.
+/// - `disabled` — no governance plane was configured, or the host withdrew the writer.
+pub(super) fn management_status(node: &Node) -> Value {
+    let usage = node.management_usage();
+    let reason = if !node.management_configured() {
+        "disabled"
+    } else if node.management_store_failed() {
+        "corrupt"
+    } else if let Some(termination) = node.management_termination() {
+        match termination {
+            bee_core::management::Termination::Fork => "fork",
+            bee_core::management::Termination::Capacity => "capacity",
+            bee_core::management::Termination::Disabled => "disabled",
+        }
+    } else if node.management_writer_lost() || node.management_materialization_failed() {
+        // A withheld writer or a refused address projection is a local stop, not a bad
+        // record. It never clears by itself in this process, but a restart may recover it.
+        "disabled"
+    } else if !node.management_ready() {
+        // Remaining not-ready causes are all transient: a durable write in flight, a pending
+        // member claim, or route advertisements not yet confirmed.
+        "busy"
+    } else {
+        "ok"
+    };
+    let capacity = usage.map_or(Value::Null, |usage| {
+        json!({"ops":usage.ops,"material_used":usage.material_used,"material_limit":usage.material_limit,
+            "image_used":usage.image_used,"image_limit":usage.image_limit})
+    });
+    json!({"enabled":node.management_configured(),"ready":node.management_ready(),
+        "unavailable_reason":reason,"capacity":capacity})
 }
 
 fn authorized(node: &Node) -> Result<&State> {

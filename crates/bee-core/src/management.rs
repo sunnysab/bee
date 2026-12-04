@@ -407,3 +407,35 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub subject: [u8; 32],
 }
+
+/// Byte-budget consumption of one state, from the counters the write gate decides on.
+///
+/// `material_used` is the gate's estimate: it counts one fact row per op ever committed, so
+/// it can over-state (never under-state) after an upsert replaced a subject. `image_used` is
+/// exact. The limits are the encoded budgets, not a derived op count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub ops: usize,
+    pub material_used: usize,
+    pub material_limit: usize,
+    pub image_used: usize,
+    pub image_limit: usize,
+}
+
+/// Why a state latched into the unavailable view. `unavailable` alone conflates a root fork,
+/// a refused record that could not be retained, and a host that withdrew the plane.
+///
+/// The `GOVL` image has no version field and no reserved bytes: its flag byte must be `0` or
+/// `1`, every count is exact and trailing bytes are rejected. Recording a new reason on disk
+/// would therefore make older binaries reject an image they can read today, so only
+/// [`Termination`] lives in memory and a restored image is classified from what it does
+/// carry (a persisted equivocation diagnostic means a fork; anything else means capacity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Termination {
+    /// Two root-signed records or checkpoints disagree with the committed history.
+    Fork,
+    /// A valid, authorized record did not fit the encoded budgets or a bounded table.
+    Capacity,
+    /// The host withdrew the plane (worker loss or a refused persist) and latched it.
+    Disabled,
+}

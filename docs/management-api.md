@@ -16,7 +16,7 @@
 
 | 方法 | 参数 | 使用 admin socket 所需权限及结果 |
 | --- | --- | --- |
-| `node.status` | `{}` | `DELEGATE_ADMIN`；节点、网络、监听、业务地址、治理与物化就绪状态 |
+| `node.status` | `{}` | `DELEGATE_ADMIN`；节点、网络、监听、业务地址、治理与物化就绪状态，以及治理容量与不可用原因（无 admin 身份时也可从 member socket 读到同一块，见[治理容量与不可用原因](#治理容量与不可用原因)） |
 | `connectivity.status` | `{}` | `MANAGE_PEERING`；本机发现、Mapping、STUN 与 Punch 观察，不证明可达 |
 | `management.head` | `{author_public?,capability_proof?}` | `DELEGATE_ADMIN`；本人查询可用当前有效的 `capability_proof`，返回 `next_author_seq`，不能查询他人的序号 |
 | `management.self` | `{}` | `DELEGATE_ADMIN`；只返回调用方自己的身份与授权，无参数可扩大范围 |
@@ -67,6 +67,38 @@
 | `principal` | 恒为 `null` |
 
 `resource` 由 NodeID 直接派生，永远可算。`principal` 则**无法**从成员声明派生：声明只存 `NodeID`，而 `NodeID = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向散列，拿不到公钥就算不出 `principal_id(公钥)`。因此授权表单里的主体仍需外部提供（CLI 的 `grant-capability` 输出，或用公钥自行计算），本机不会编造一个值。字段保留在响应里是为形状稳定。
+
+### 治理容量与不可用原因
+
+`node.status.result.management` 是本机治理面的容量与终态，**不走 `authorized()`**：`node.status` 在 member socket 上可用，因此治理面冻结后仍能读到。字段形状：
+
+```json
+"management": {
+  "enabled": true,
+  "ready": false,
+  "unavailable_reason": "capacity",
+  "capacity": {
+    "ops": 14364,
+    "material_used": 4194012,
+    "material_limit": 4194304,
+    "image_used": 5673472,
+    "image_limit": 8388564
+  }
+}
+```
+
+- `enabled`：本机是否配置了治理面（受管入网即配置）。状态文件打不开时仍为 `true`，但 `ready` 为 `false`、原因为 `corrupt`。
+- `ready`：与顶层 `management_ready` 同源（写入者空闲、物化完成、状态未冻结）。
+- `unavailable_reason`：`ok` / `busy` / `capacity` / `fork` / `corrupt` / `disabled`。
+  - `busy` 是瞬时的（写入在途或有待物化的成员声明）；其余除 `ok` 外都是终态。
+  - `capacity`：一条合法且已授权、已封签的记录不再放得下编码预算或某张有界表。**不可回滚**，重启无效，唯一恢复路径是换 epoch。
+  - `fork`：根签名的记录或检查点与已提交历史冲突。
+  - `corrupt`：配置了治理面但状态文件无法打开或解码（启动即失败，不会降级运行）。`disabled`：未配置治理面，或宿主撤下了写入者。
+- `capacity`：四个数与写入闸门 `State::admits` 同源，前端自己算消耗条，不依赖后端推导的 op 上限。`material_used` 是闸门用的估算值（每条 op 恒记一行 fact，替换主体后会高估、不会低估）；`image_used` 精确。`ops` 是已提交 op 数，`material_limit` / `image_limit` 是两个编码预算。
+
+两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**，实测一条 74 字节的 op 在 14_363 条处撞顶，`image_used` 只到约 5.67 MiB。`MAX_COMMITS = 26_051` 只是解码上限，不是写入门槛。
+
+`compact()` 只清 `commits` 与 `commit_bytes`，**不释放 material 预算**（`ops`/`commit_ids`/`authors`/fact 行都保留），所以它不能救容量耗尽；详见[运维](operations.md#治理日志容量与前向兼容)。
 
 ### 治理错误码
 

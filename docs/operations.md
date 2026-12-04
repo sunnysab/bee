@@ -38,7 +38,7 @@ Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到�
 
 两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**：每条 op 的 material 成本是 `120 + fact`（至少 `218`），image 成本是 `321 + 32·parents + action`，而 material 预算恰为 image 的一半，故对任意 action 长度都有 `material/op > image/op × 0.5`。结论：不会出现 image 先满而 material 尚余的镜像。
 
-容量耗尽后节点无法自救，只能换 epoch。`compact` 只释放 image 预算（实测 material 前后不变），而 image 预算永不先耗尽；`install_snapshot` 在不可用时拒绝，且后继快照的 `ops`/`commit_ids` 必须包含全部旧项（`ensure_successor`），所以根签发的 SNAP 也不能减少 material。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。
+容量耗尽会在 `node.status` 的 `management.unavailable_reason` 上报告为 `capacity`，并附四个预算数字（`management.capacity`）；这是 member socket 也读得到、冻结后仍可读的字段，见[管理 API](management-api.md#治理容量与不可用原因)。节点无法自救，只能换 epoch。`compact` 只释放 image 预算（实测 material 前后不变），而 image 预算永不先耗尽；`install_snapshot` 在不可用时拒绝，且后继快照的 `ops`/`commit_ids` 必须包含全部旧项（`ensure_successor`），所以根签发的 SNAP 也不能减少 material。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。
 
 ## 备份与恢复
 
