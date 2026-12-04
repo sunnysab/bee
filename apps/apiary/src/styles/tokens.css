@@ -119,19 +119,19 @@
   --font-ui: system-ui, -apple-system, 'Segoe UI', 'Noto Sans CJK SC', sans-serif;
   --font-mono: ui-monospace, 'JetBrains Mono', 'SF Mono', Menlo, monospace;
 
-  --text-metric: 1.75rem;
+  --text-metric: 2.125rem;
   --text-metric--line-height: 1.05;
   --text-metric--font-weight: 600;
-  --text-title: 0.9375rem;
-  --text-title--line-height: 1.35;
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.3;
   --text-title--font-weight: 600;
-  --text-body: 0.8125rem;
+  --text-body: 0.9375rem;
   --text-body--line-height: 1.5;
   --text-body--font-weight: 400;
-  --text-label: 0.6875rem;
+  --text-label: 0.78125rem;
   --text-label--line-height: 1.45;
   --text-label--font-weight: 500;
-  --text-code: 0.71875rem;
+  --text-code: 0.78125rem;
   --text-code--line-height: 1.45;
 
   --radius-control: 6px;

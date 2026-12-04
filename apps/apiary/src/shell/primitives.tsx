@@ -25,7 +25,7 @@ export function Dot({ tone, className }: { tone: DotTone; className?: string }) 
 
 export function StatusText({ tone, children }: { tone: DotTone; children: ReactNode }) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-[12px]">
+    <span className="inline-flex items-center gap-1.5">
       <Dot tone={tone} />
       <span className="text-[var(--fg)]">{children}</span>
     </span>
