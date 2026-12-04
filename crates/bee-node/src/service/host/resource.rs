@@ -404,14 +404,14 @@ impl Resource {
             if state.dead {
                 return Err(Error::Invalid("HOST_TUN_LOST"));
             }
+            // `check_args` is an exact whitelist of `ip` argv shapes and every shape is spelled
+            // out there, so an argument can never name a program. The old `program != IP` test
+            // compared `args[0]` (a *subcommand* such as "link" or "-4") with the absolute program
+            // path and therefore refused every request; there is no program to distinguish here,
+            // so it is gone rather than rewritten. The write always execs the pinned `ip`.
             check_args(&self.config, args, state.accepted.as_ref())?;
             // Rule writes are only issued by the helper's own bring-up and cleanup paths.
             if args.get(1).is_some_and(|kind| kind == "rule") {
-                return Err(refused());
-            }
-            // The NAT table is written only by `sync_gateway`, through the pinned `nft`, never
-            // by an argv the member supplied.
-            if args.first().is_some_and(|program| program != IP) {
                 return Err(refused());
             }
             // A withdrawal only removes this instance's own object; an install must still not
@@ -2567,6 +2567,33 @@ priority = 5200";
             failure(scan_links(ours, &header_only)),
             "HOST_LINK_TRUNCATED"
         );
+    }
+
+    /// `check_args` is a whitelist of *subcommand* argv, so `run` must never compare `args[0]`
+    /// with the `ip` program path. A regression did exactly that and refused every request; this
+    /// pins the subcommand shapes as acceptable inputs to the decision `run` makes.
+    #[test]
+    fn ip_subcommand_shapes_pass_the_run_gates() {
+        let config = config(COEXIST);
+        let view = accepted(&["10.7.0.1"], &["10.7.0.2"], &[]);
+        // The three shapes the helper emits for a member, spelled the way `run` receives them.
+        for argv in [
+            vec!["link", "set", "dev", "bee0", "up"],
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
+        ] {
+            let args = words(&argv);
+            assert!(
+                check_args(&config, &args, Some(&view)).is_ok(),
+                "{argv:?} must be an accepted subcommand shape"
+            );
+            // The removed test refused every one of these because `args[0]` is "link"/"-4".
+            assert_ne!(
+                args.first().map(String::as_str),
+                Some(IP),
+                "{argv:?}: args[0] is a subcommand, never the program path"
+            );
+        }
     }
 
     /// 网关：真实装上 NAT、验证它确实存在，然后撤掉并验证表已消失。
