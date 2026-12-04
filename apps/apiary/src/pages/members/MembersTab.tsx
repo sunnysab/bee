@@ -1,12 +1,9 @@
-import { useMutation } from '@tanstack/react-query'
 import { useState } from 'react'
-import { z } from 'zod'
-import { api } from '../../api/client'
 import type { MemberRecord } from '../../api/types'
 import { formatRemaining, formatUnixSeconds, shortHex } from '../../lib/format'
+import { PERMANENT } from '../../governance/model'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
-import { Button } from '../../shell/controls'
 import { Drawer } from '../../shell/Drawer'
 import { Dot, Empty } from '../../shell/primitives'
 
@@ -14,8 +11,6 @@ interface Row extends MemberRecord {
   expiresMs: number
   state: 'valid' | 'expiring' | 'expired'
 }
-
-const signedOpSchema = z.record(z.string(), z.unknown())
 
 export function MembersTab({
   members,
@@ -27,15 +22,11 @@ export function MembersTab({
   now: number
 }) {
   const [selected, setSelected] = useState<MemberRecord | null>(null)
-  const [addOpen, setAddOpen] = useState(false)
-  const [signedOpText, setSignedOpText] = useState('')
-  const [parseError, setParseError] = useState<string | null>(null)
-  const addMember = useMutation({
-    mutationFn: (signedOp: unknown) => api.addMember(signedOp),
-  })
 
   const rows: Row[] = members.map((member) => {
-    const expiresMs = Number(member.expires) * 1000
+    // `u64::MAX` 是「永久」，换算成毫秒会溢出成天文数字，不能拿去算剩余。
+    const permanent = member.expires === PERMANENT
+    const expiresMs = permanent ? Number.POSITIVE_INFINITY : Number(member.expires) * 1000
     const remaining = expiresMs - now
     return {
       ...member,
@@ -99,7 +90,9 @@ export function MembersTab({
                   : undefined,
           }}
         >
-          {formatRemaining(row.original.expiresMs - now)}
+          {row.original.expiresMs === Number.POSITIVE_INFINITY
+            ? '永久'
+            : formatRemaining(row.original.expiresMs - now)}
         </span>
       ),
     },
@@ -121,13 +114,6 @@ export function MembersTab({
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-end gap-3">
-        <span className="text-[12.5px] text-[var(--muted-fg)]">成员上限与槽位见成员配置</span>
-        <Button variant="secondary" size="sm" onClick={() => setAddOpen(true)}>
-          提交成员变更
-        </Button>
-      </div>
-
       {rows.length === 0 ? (
         <Empty>本机没有配置成员。</Empty>
       ) : (
@@ -150,76 +136,18 @@ export function MembersTab({
             </Row>
             <Row label="relay">{selected.relay ? '是' : '否'}</Row>
             <Row label="data">{selected.data ? '是' : '否'}</Row>
-            <Row label="票据到期">{formatUnixSeconds(selected.expires)}</Row>
-            <Row label="剩余">{formatRemaining(Number(selected.expires) * 1000 - now)}</Row>
+            <Row label="票据到期">
+              {selected.expires === PERMANENT ? '永久' : formatUnixSeconds(selected.expires)}
+            </Row>
+            <Row label="剩余">
+              {selected.expires === PERMANENT
+                ? '不过期'
+                : formatRemaining(Number(selected.expires) * 1000 - now)}
+            </Row>
           </dl>
         ) : null}
       </Drawer>
 
-      <Drawer
-        open={addOpen}
-        onClose={() => {
-          setAddOpen(false)
-          setSignedOpText('')
-          setParseError(null)
-        }}
-        title="添加成员"
-        subtitle="粘贴已签名的 add_member 操作 JSON"
-        footer={
-          <div className="flex items-center justify-end gap-2">
-            <Button variant="text" size="sm" onClick={() => setAddOpen(false)}>
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={addMember.isPending}
-              onClick={() => {
-                let parsed: unknown
-                try {
-                  parsed = JSON.parse(signedOpText)
-                } catch {
-                  setParseError('不是合法 JSON')
-                  return
-                }
-                const result = signedOpSchema.safeParse(parsed)
-                if (!result.success) {
-                  setParseError('操作必须是 JSON 对象')
-                  return
-                }
-                setParseError(null)
-                addMember.mutate(result.data)
-              }}
-            >
-              {addMember.isPending ? '提交中…' : '提交成员变更'}
-            </Button>
-          </div>
-        }
-      >
-        <p className="mb-2 text-[var(--muted-fg)]">
-          配置变更需要管理员签名；本页不持有私钥，只转发由外部签名器产出的
-          <span className="font-mono"> signed_op</span>。
-        </p>
-        <textarea
-          value={signedOpText}
-          onChange={(event) => setSignedOpText(event.target.value)}
-          rows={12}
-          spellCheck={false}
-          placeholder='{"claims":{…},"author_public":"…","action":{"type":"add_member",…},"signature":"…"}'
-          className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] p-2 font-mono text-[12.5px]"
-        />
-        {parseError ? (
-          <p className="mt-2 text-[var(--destructive-text)]">{parseError}</p>
-        ) : null}
-        {addMember.isError ? (
-          <p className="mt-2 text-[var(--destructive-text)]">{addMember.error.message}</p>
-        ) : null}
-        {addMember.isSuccess ? (
-          <p className="mt-2 text-[var(--success-text)]">
-            已提交：{addMember.data.state} · {shortHex(addMember.data.op_id)}
-          </p>
-        ) : null}
-      </Drawer>
     </>
   )
 }

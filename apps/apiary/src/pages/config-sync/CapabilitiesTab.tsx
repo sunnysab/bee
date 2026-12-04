@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import { useCapabilities, useConfig, useManagementHead } from '../../api/queries'
+import { useManagementSelf } from '../../state/connection'
 import type { PrepareOpResult } from '../../api/types'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { Button } from '../../shell/controls'
@@ -33,6 +34,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
   const capabilities = useCapabilities()
   const config = useConfig()
   const head = useManagementHead()
+  const self = useManagementSelf()
   const grants = capabilities.data?.items ?? []
   const [subject, setSubject] = useState<string>('')
   const activeSubject = subject || grants[0]?.subject || ''
@@ -47,8 +49,23 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
       actionParams: Record<string, unknown>
     }) => {
       if (!head.data) throw new Error('读不到网络配置版本')
+      if (!self.data) throw new Error('读不到本机身份与作者序号')
+      // 作者序号与 proof 都取自本机：猜一个值会触发 MANAGEMENT_AUTHOR_EQUIVOCATION，
+      // 代价是作者被永久隔离，所以缺任何一项都直接拒绝。
+      const root = self.data.root
+      const owners = self.data.grants.filter((grant) => grant.active)
+      const proof = root ? '0'.repeat(64) : owners[0]?.grant
+      if (!proof) throw new Error('非治理根身份没有可用授权，无法准备签名材料')
       return api.prepareOp({
-        claims: { network: head.data.network, epoch: head.data.epoch, parents: [] },
+        claims: {
+          network: head.data.network,
+          epoch: head.data.epoch,
+          author_seq: self.data.next_author_seq,
+          issued: String(Math.floor(Date.now() / 1000)),
+          expires: '18446744073709551615',
+          capability_proof: proof,
+          parents: proof === '0'.repeat(64) ? [] : [proof],
+        },
         author_public: input.authorPublic,
         action: { type: input.actionType, ...input.actionParams },
       })
@@ -177,7 +194,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
             variant="primary"
             size="sm"
             icon={<PenLine size={16} strokeWidth={1.75} />}
-            disabled={prepare.isPending || !head.data}
+            disabled={prepare.isPending || !head.data || !self.data}
             onClick={() => {
               if (!/^[0-9a-fA-F]{64}$/.test(authorPublic)) {
                 setFormError('作者公钥必须是 64 位十六进制')

@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import type { AclRule } from '../../api/types'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
+import { PERMANENT } from '../../governance/model'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button, Input, TextButton } from '../../shell/controls'
@@ -56,7 +57,8 @@ const columns: ReadonlyArray<ApiColumn<AclRule>> = [
     header: '条件',
     cell: ({ row }) => (
       <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
-        {row.original.kind === 'packet' ? 'packet' : 'node'} · 有效至 {formatUnixSeconds(row.original.valid_until)}
+        {row.original.kind === 'packet' ? 'packet' : 'node'} · 有效至{' '}
+        {row.original.valid_until === PERMANENT ? '永久' : formatUnixSeconds(row.original.valid_until)}
       </span>
     ),
   },
