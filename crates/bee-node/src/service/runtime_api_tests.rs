@@ -1850,3 +1850,201 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
         }
     });
 }
+
+/// "Not configured" and "configured but never opened" must not share one answer: an
+/// operator looking at `disabled` would stop looking, while `corrupt` is an incident.
+#[test]
+fn management_status_distinguishes_not_configured_from_never_opened() {
+    crate::runtime::handle().block_on(async {
+        let mut lab = make_lab();
+
+        // Enrolled, but the plane was never published: the state file failed to open.
+        lab.nodes[0].management_plane = None;
+        lab.nodes[0].access_gate.management_view = None;
+        let never_opened = super::mgmt_api::management_status(&lab.nodes[0]);
+        assert_eq!(never_opened["enabled"], json!(true), "{never_opened}");
+        assert_eq!(never_opened["ready"], json!(false), "{never_opened}");
+        assert_eq!(
+            never_opened["unavailable_reason"],
+            json!("corrupt"),
+            "{never_opened}"
+        );
+        assert_eq!(never_opened["capacity"], Value::Null, "{never_opened}");
+
+        // No enrollment at all: governance is simply not configured here.
+        let mut unmanaged = make_lab();
+        unmanaged.nodes[0].management_plane = None;
+        unmanaged.nodes[0].access_gate.management_view = None;
+        unmanaged.nodes[0].enrollment = None;
+        let unconfigured = super::mgmt_api::management_status(&unmanaged.nodes[0]);
+        assert_eq!(unconfigured["enabled"], json!(false), "{unconfigured}");
+        assert_eq!(
+            unconfigured["unavailable_reason"],
+            json!("disabled"),
+            "{unconfigured}"
+        );
+    });
+}
+
+/// `node.status.management` must explain a frozen plane and expose the exact counters the
+/// write gate uses — and it must do so from the member socket, which has no authorization.
+#[test]
+fn node_status_reports_management_capacity_without_authorization() {
+    crate::runtime::handle().block_on(async {
+        let mut lab = make_lab();
+        let mut rpc = dispatcher(&lab, 0, "");
+
+        // Unauthenticated member-socket read: the governance block must be present and the
+        // capacity numbers must be the live ones, not null.
+        let member = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            None,
+            false,
+            envelope("node.status", json!({}), None),
+        )
+        .await;
+        let management = &member["result"]["management"];
+        assert_eq!(management["enabled"], json!(true), "{member}");
+        assert_eq!(management["ready"], json!(true), "{member}");
+        assert_eq!(management["unavailable_reason"], json!("ok"), "{member}");
+        let state = lab.nodes[0].management_state().unwrap().clone();
+        let usage = state.usage();
+        assert_eq!(management["capacity"]["ops"], json!(usage.ops));
+        assert_eq!(
+            management["capacity"]["material_used"],
+            json!(usage.material_used)
+        );
+        assert_eq!(
+            management["capacity"]["material_limit"],
+            json!(usage.material_limit)
+        );
+        assert_eq!(
+            management["capacity"]["image_used"],
+            json!(usage.image_used)
+        );
+        assert_eq!(
+            management["capacity"]["image_limit"],
+            json!(usage.image_limit)
+        );
+        // The reported limit is the encoded budget, and the gate must agree: the same state
+        // that accepts one more op reports it has room for it.
+        assert!(usage.material_used < usage.material_limit);
+        assert!(usage.image_used < usage.image_limit);
+
+        // Freeze the plane exactly as an unretainable sealed record does: drive real sealed
+        // commits into a clone until one no longer fits. The same rule id keeps every table
+        // bounded, so only the byte budgets can close the gate.
+        let mut frozen = state.clone();
+        let mut at = WALL;
+        loop {
+            let seq = frozen.next_root_sequence().unwrap();
+            let action = gov::Action::PutAclRule(gov::PutAclRule {
+                rule: [9; 16],
+                subject: lab.nodes[1].id(),
+                resource: [3; 16],
+                effect: bee_core::management::Effect::Allow,
+                valid_until: gov::PERMANENT,
+            });
+            at += 1;
+            // `proposal` expires 60 wall seconds after `WALL`; this chain needs a far
+            // expiry, and the op is otherwise identical.
+            let op = Op::signed(
+                &lab.root,
+                Claims {
+                    network: NET,
+                    epoch: 1,
+                    author_seq: seq,
+                    issued: at,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+            .unwrap();
+            let commit = gov::Commit::signed(&lab.root, op, seq, frozen.head().1, at).unwrap();
+            if frozen.accept(commit).is_err() {
+                break;
+            }
+        }
+        assert!(frozen.is_unavailable(), "the clone latched on capacity");
+        assert_eq!(
+            frozen.termination(),
+            Some(gov::Termination::Capacity),
+            "an unretainable record is a capacity latch"
+        );
+        let usage = frozen.usage();
+        // The 74-byte rule op costs 292 material bytes, so the material budget — not the
+        // 8 MiB image — must be the one that closed: within one op of its limit.
+        assert!(
+            usage.material_used + 512 > usage.material_limit,
+            "material closed the gate: {} / {}",
+            usage.material_used,
+            usage.material_limit
+        );
+        assert!(usage.image_used < usage.image_limit, "the image budget never binds");
+        assert_eq!(
+            frozen.diagnostics().last().unwrap().code,
+            "MANAGEMENT_CAPACITY",
+            "the latch must name its cause"
+        );
+        // Nothing was published: the frozen head is the last accepted record, and the log
+        // still round-trips with no new `GOVL` byte for the reason.
+        let head = frozen.head();
+        let restored = State::decode_store(&frozen.encode_store().unwrap(), NET, lab.root.public(), 1)
+            .unwrap();
+        assert_eq!(restored.head(), head);
+        assert_eq!(restored.termination(), Some(gov::Termination::Capacity));
+
+        let frozen = std::sync::Arc::new(frozen);
+        let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
+        view.state = frozen;
+        view.ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        let frozen_read = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            None,
+            false,
+            envelope("node.status", json!({}), None),
+        )
+        .await;
+        let management = &frozen_read["result"]["management"];
+        assert_eq!(management["ready"], json!(false), "{frozen_read}");
+        assert_eq!(
+            management["unavailable_reason"],
+            json!("capacity"),
+            "{frozen_read}"
+        );
+        // Capacity stays readable while frozen, which is the whole point.
+        assert_eq!(management["capacity"]["ops"], json!(usage.ops), "{frozen_read}");
+        assert_eq!(
+            management["capacity"]["material_used"],
+            json!(usage.material_used),
+            "{frozen_read}"
+        );
+
+        // A root fork is a different reason, not capacity.
+        let mut forked = lab.nodes[0].management_state().unwrap().clone();
+        forked.disable_fork(lab.nodes[1].id());
+        let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
+        view.state = std::sync::Arc::new(forked);
+        let forked_read = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            None,
+            false,
+            envelope("node.status", json!({}), None),
+        )
+        .await;
+        assert_eq!(
+            forked_read["result"]["management"]["unavailable_reason"],
+            json!("fork"),
+            "{forked_read}"
+        );
+    });
+}

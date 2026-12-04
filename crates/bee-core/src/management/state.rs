@@ -78,6 +78,9 @@ pub struct State {
     root: [u8; 32],
     epoch: u64,
     unavailable: bool,
+    /// Why `unavailable` latched, in memory only: the `GOVL` image has no version or
+    /// reserved byte, so a restored image is classified by [`State::classify`].
+    termination: Option<Termination>,
     head: (u64, CommitId),
     head_at: u64,
     commits: BTreeMap<u64, Commit>,
@@ -120,6 +123,7 @@ impl State {
             root,
             epoch,
             unavailable: false,
+            termination: None,
             head: (0, [0; 32]),
             head_at: 0,
             commits: BTreeMap::new(),
@@ -361,12 +365,45 @@ impl State {
     }
 
     /// Host-side verified safety failures may only withdraw authorization, never grant it.
+    /// A cause already recorded (a fork or an overflow the host is now withdrawing over) is
+    /// kept: the more specific reason is the true one.
     pub fn disable(&mut self) {
         self.unavailable = true;
+        self.termination.get_or_insert(Termination::Disabled);
+    }
+
+    /// Latch a root fork observed outside [`State::accept`]: a signed checkpoint whose
+    /// digest contradicts the local head, or two distinct seals queued for one sequence.
+    /// `subject` is the conflicting public hash, so the reason survives a restart.
+    pub fn disable_fork(&mut self, subject: [u8; 32]) {
+        self.terminate(Termination::Fork);
+        self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", subject);
+    }
+
+    /// Latches an unretainable record and leaves a diagnostic naming what overflowed.
+    fn terminate(&mut self, termination: Termination) {
+        self.unavailable = true;
+        self.termination = Some(termination);
     }
 
     pub fn is_unavailable(&self) -> bool {
         self.unavailable
+    }
+    /// Why this state latched, if it has. `None` on a healthy state or one restored from an
+    /// image whose reason must be derived from its persisted diagnostics.
+    pub fn termination(&self) -> Option<Termination> {
+        self.termination
+            .or_else(|| self.unavailable.then(|| self.classify()))
+    }
+    /// Byte-budget usage from the same counters [`State::admits`] decides on.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            ops: self.ops.len(),
+            material_used: self.material_size(),
+            material_limit: checkpoint::MATERIAL_BUDGET,
+            image_used: self.image_size(),
+            image_limit: checkpoint::IMAGE_BUDGET,
+        }
     }
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
@@ -478,7 +515,7 @@ impl State {
             if self.commit_ids.get(&commit.seq) == Some(&commit_id) {
                 return Ok(Apply::Duplicate);
             }
-            self.unavailable = true;
+            self.terminate(Termination::Fork);
             self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", commit_id);
             return Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"));
         }
@@ -500,7 +537,10 @@ impl State {
         let action = commit.op.action.encode()?.len();
         if self.capacity(&commit.op, &id, action).is_err() {
             // A valid, authorized record that cannot be retained is persisting-unavailable.
-            self.unavailable = true;
+            // The diagnostic names the seal that overflowed so `node.status` can explain it
+            // after the fact; it costs one bounded row and never blocks the latch.
+            self.terminate(Termination::Capacity);
+            self.diagnose("MANAGEMENT_CAPACITY", commit_id);
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         let bytes = 2 + super::codec::commit_len(&commit.op, action);
@@ -716,6 +756,9 @@ impl State {
             .collect()
     }
 
+    /// Records a bounded latch reason. The row is part of the encoded image, which is why
+    /// [`State::admits`] always reserves one: a latch can then never leave a state the
+    /// encoder refuses to write, and the reason survives a restart.
     fn diagnose(&mut self, code: &'static str, subject: [u8; 32]) {
         if self.diagnostics.len() >= MAX_DIAGNOSTICS {
             self.diagnostics.remove(0);

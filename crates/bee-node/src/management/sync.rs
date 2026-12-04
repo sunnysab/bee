@@ -562,7 +562,7 @@ impl Sync {
                 // Only a verified root-signed checkpoint may prove a digest conflict.
                 if seq == local.0 && (id != local.1 || digest != state.digest()?) {
                     let mut fork = state.clone();
-                    fork.disable();
+                    fork.disable_fork(id);
                     return Ok(Effects {
                         candidate: Some(fork),
                         ..Default::default()
@@ -774,7 +774,7 @@ impl Sync {
             }
             // Two different valid seals for one seq are a root fork.
             let mut fork = state.clone();
-            fork.disable();
+            fork.disable_fork(id);
             return Ok(Effects {
                 candidate: Some(fork),
                 ..Default::default()
