@@ -18,6 +18,7 @@ import type { Head } from '../api/types'
 import { KIND_LABEL } from './model'
 import type { DraftItem } from './model'
 import { exportDraft, useDraftQueue } from './draft'
+import type { HungOp } from './authorSeq'
 import type { BatchOutcome, ItemState } from './draft'
 import { StatusStrip } from './StatusStrip'
 import type { StatusLayers } from './StatusStrip'
@@ -42,6 +43,8 @@ const STATE_TONE: Record<ItemState, 'success' | 'warning' | 'destructive' | 'idl
 }
 
 export interface QueueProps {
+  /** 悬挂项：上一批已发出、尚未确认落盘；按 `item_id` 对齐队列行。 */
+  hung: readonly HungOp[]
   /** 目标版本检查：返回过期原因，`null` 表示仍可提交。 */
   staleness: (item: DraftItem) => string | null
   /** 提交前对整批的预检结论。 */
@@ -54,7 +57,16 @@ export interface QueueProps {
   localRoot: boolean
 }
 
-export function DraftQueue({ staleness, preflight, busy, onSubmit, head, submitDisabledReason, localRoot }: QueueProps) {
+export function DraftQueue({
+  staleness,
+  preflight,
+  busy,
+  onSubmit,
+  head,
+  submitDisabledReason,
+  localRoot,
+  hung,
+}: QueueProps) {
   const items = useDraftQueue((state) => state.items)
   const states = useDraftQueue((state) => state.states)
   const batch = useDraftQueue((state) => state.batch)
@@ -73,7 +85,10 @@ export function DraftQueue({ staleness, preflight, busy, onSubmit, head, submitD
     )
   }
 
-  const staleCount = items.filter((item) => staleness(item) !== null).length
+  // 在途项已经发出去了，不算进「本批」——否则表头会比实际能提交的多。
+  const hungIds = new Set(hung.map((entry) => entry.item_id))
+  const pending = items.filter((item) => !hungIds.has(item.id))
+  const staleCount = pending.filter((item) => staleness(item) !== null).length
   const blocked = submitDisabledReason ?? preflight
 
   return (
@@ -82,7 +97,7 @@ export function DraftQueue({ staleness, preflight, busy, onSubmit, head, submitD
       meta={
         <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>
-            本批 <span className="tabular-nums text-[var(--fg)]">{items.length}</span> 个 op
+            本批 <span className="tabular-nums text-[var(--fg)]">{pending.length}</span> 个 op
           </span>
           {staleCount > 0 ? (
             <span className="text-[var(--warning-text)]">{staleCount} 项已过期</span>
@@ -112,8 +127,14 @@ export function DraftQueue({ staleness, preflight, busy, onSubmit, head, submitD
     >
       {blocked ? (
         <InfoBar
-          tone={staleCount > 0 ? 'warning' : 'denied'}
-          title={staleCount > 0 ? '草稿中有过期项，整批暂停提交' : '提交已禁用'}
+          tone={hung.length > 0 ? 'warning' : staleCount > 0 ? 'warning' : 'denied'}
+          title={
+            hung.length > 0
+              ? '上一批未确认落盘，暂停提交'
+              : staleCount > 0
+                ? '草稿中有过期项，整批暂停提交'
+                : '提交已禁用'
+          }
         >
           {blocked}
         </InfoBar>
@@ -125,7 +146,7 @@ export function DraftQueue({ staleness, preflight, busy, onSubmit, head, submitD
 
       <ul className="flex flex-col gap-2">
         {items.map((item, index) => {
-          const state = stateOf(item, states, batch, stoppedAt)
+          const state = stateOf(item, states, batch, stoppedAt, hung)
           const stale = staleness(item)
           return (
             <li
@@ -183,8 +204,13 @@ export function DraftQueue({ staleness, preflight, busy, onSubmit, head, submitD
           >
             导出 JSON
           </Button>
-          <Button variant="primary" size="sm" disabled={items.length === 0 || blocked !== null || busy} onClick={onSubmit}>
-            {busy ? '提交中…' : `提交本批（${items.length}）`}
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={pending.length === 0 || blocked !== null || busy}
+            onClick={onSubmit}
+          >
+            {busy ? '提交中…' : `提交本批（${pending.length}）`}
           </Button>
         </div>
       </div>
@@ -197,9 +223,12 @@ function stateOf(
   states: Record<string, ItemState>,
   batch: BatchOutcome[] | null,
   stoppedAt: number | null,
+  hung: readonly HungOp[],
 ): ItemState {
   const known = states[item.id]
   if (known !== undefined) return known
+  // 悬挂账本是持久化的：刷新后内存态归零，但这条 op 已经发出去了，不能显示成「待提交」。
+  if (hung.some((entry) => entry.item_id === item.id)) return 'queued'
   if (!batch) return 'draft'
   const outcome = batch.find((entry) => entry.item.id === item.id)
   if (!outcome) return 'draft'

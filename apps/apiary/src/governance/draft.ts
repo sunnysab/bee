@@ -11,6 +11,8 @@
 
 import { create } from 'zustand'
 import type { DraftItem } from './model'
+import { gateHung, nextAuthorSeq, seqRange } from './authorSeq'
+import type { HungGate, HungOp, HungVerdict } from './authorSeq'
 
 const PREFIX = 'apiary.governance.draft'
 const PENDING = `${PREFIX}.pending`
@@ -28,6 +30,9 @@ export type ItemState = 'draft' | 'pending' | 'committed' | 'queued' | 'stale' |
  */
 const WATERMARK = `${PREFIX}.author_seq`
 
+/** 悬挂账本：已发出、尚未观察到落盘的 op，按 op_id 去重。 */
+const HUNG = `${PREFIX}.hung`
+
 /** 一次批次的结果，留在内存里供回执展示；只存 op_id 与状态。 */
 export interface BatchOutcome {
   index: number
@@ -41,13 +46,24 @@ interface DraftState {
   /** 已用掉的最高 `author_seq`；`0` 表示还没有记录。 */
   authorSeqHigh: number
   /**
-   * 认领一段作者序号：起点是 `max(链上, 水位) + 1`，并把水位推进 `count`。
+   * 认领一段作者序号：起点取链上值、本地水位、悬挂序号三者中的最大值。
    *
    * 一次认领整批（而不是每项认一次）：即使批次中途停下，后面没提交的序号也一起作废，
    * 下一批从更后面开始。序号空号是合法的（服务端只拒绝「同号不同 op」），复用才是
    * 致命的——所以宁可留洞。
+   *
+   * `nextFromChain` 是本批开始时**重读**的 `management.self.next_author_seq`，不是
+   * 挂载时的旧值。
    */
-  claimAuthorSeq: (nextFromChain: string, count: number) => string | null
+  claimAuthorSeq: (nextFromChain: string | null, count: number) => string | null
+  /** 悬挂账本：本次会话可见的未确认 op。 */
+  hung: HungOp[]
+  /** 把一项记进悬挂账本（提交受理后、观察落盘前）。 */
+  recordHung: (entry: Omit<HungOp, 'id'>) => void
+  /** 用 `op_status` 的结果结算悬挂项；仍 queued/unknown 的保留。 */
+  settleHung: (verdicts: Readonly<Record<string, HungVerdict>>) => HungGate
+  /** 清空悬挂账本（用户明确核对后）。 */
+  clearHung: () => void
   /** 当前草稿键里的 network；空串表示还没读到。 */
   network: string
   epoch: string
@@ -128,21 +144,87 @@ function writeWatermark(value: number): void {
   }
 }
 
+function readHung(): HungOp[] {
+  try {
+    const raw = window.localStorage.getItem(HUNG)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((value): value is HungOp => {
+      if (typeof value !== 'object' || value === null) return false
+      const entry = value as Record<string, unknown>
+      return (
+        typeof entry.id === 'string' &&
+        typeof entry.item_id === 'string' &&
+        typeof entry.op_id === 'string' &&
+        typeof entry.author_seq === 'string' &&
+        typeof entry.batch === 'number' &&
+        typeof entry.at === 'number'
+      )
+    })
+  } catch {
+    return []
+  }
+}
+
+function writeHung(hung: readonly HungOp[]): void {
+  try {
+    if (hung.length === 0) window.localStorage.removeItem(HUNG)
+    else window.localStorage.setItem(HUNG, JSON.stringify(hung))
+  } catch {
+    // 同上：内存账本仍生效，只是刷新后会丢。
+  }
+}
+
+function highestHung(hung: readonly HungOp[]): number {
+  let high = 0
+  for (const entry of hung) {
+    const sequence = Number(entry.author_seq)
+    if (Number.isSafeInteger(sequence) && sequence > high) high = sequence
+  }
+  return high
+}
+
 export const useDraftQueue = create<DraftState>((set, get) => ({
   network: '',
   epoch: '',
   items: readStorage(PENDING),
   authorSeqHigh: readWatermark(),
+  hung: readHung(),
   claimAuthorSeq: (nextFromChain, count) => {
-    const fromChain = Number(nextFromChain)
-    if (!Number.isSafeInteger(fromChain) || fromChain <= 0) return null
-    if (!Number.isSafeInteger(count) || count <= 0) return null
-    const sequence = Math.max(fromChain, get().authorSeqHigh + 1)
-    const high = sequence + count - 1
-    if (!Number.isSafeInteger(high) || high <= 0) return null
-    writeWatermark(high)
-    set({ authorSeqHigh: high })
-    return String(sequence)
+    const start = nextAuthorSeq(
+      nextFromChain,
+      get().authorSeqHigh,
+      highestHung(get().hung),
+    )
+    if (start === null) return null
+    const range = seqRange(start, count)
+    if (range === null) return null
+    writeWatermark(range.high)
+    set({ authorSeqHigh: range.high })
+    return String(range.start)
+  },
+  recordHung: (entry) => {
+    const next = [
+      ...get().hung.filter((known) => known.op_id !== entry.op_id),
+      { ...entry, id: entry.op_id },
+    ]
+    writeHung(next)
+    set({ hung: next })
+  },
+  settleHung: (verdicts) => {
+    const gate = gateHung(get().hung, verdicts)
+    const settled = new Set(gate.settled)
+    const next = get().hung.filter((entry) => !settled.has(entry.id))
+    if (next.length !== get().hung.length) {
+      writeHung(next)
+      set({ hung: next })
+    }
+    return gate
+  },
+  clearHung: () => {
+    writeHung([])
+    set({ hung: [] })
   },
   states: {},
   batch: null,

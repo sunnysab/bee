@@ -38,6 +38,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
   const setState = useDraftQueue((state) => state.setState)
   const setBatch = useDraftQueue((state) => state.setBatch)
   const dropSubmitted = useDraftQueue((state) => state.dropSubmitted)
+  const recordHung = useDraftQueue((state) => state.recordHung)
 
   const run = useCallback(
     async (options: SubmitOptions) => {
@@ -61,7 +62,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
         const result = await submitBatch(
           options.items,
           context,
-          (event) => {
+          (event, meta) => {
             const index = options.items.findIndex((item) => item.id === event.item.id)
             switch (event.kind) {
               case 'accepted':
@@ -94,6 +95,14 @@ export function useGovernanceSubmit(): UseSubmitResult {
                   detail: event.status.committed
                     ? '已受理，但本机尚未物化'
                     : '已受理，等待治理根',
+                })
+                // 已发出但未观察到落盘：记进悬挂账本，下次提交前必须先结算。
+                recordHung({
+                  item_id: event.item.id,
+                  op_id: event.opId,
+                  author_seq: meta.authorSeq,
+                  batch: index + 1,
+                  at: Date.now(),
                 })
                 setBatch([...outcomes], null)
                 break
@@ -145,7 +154,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
         abort.current = null
       }
     },
-    [dropSubmitted, setBatch, setState],
+    [dropSubmitted, recordHung, setBatch, setState],
   )
 
   return { busy, run, failure }

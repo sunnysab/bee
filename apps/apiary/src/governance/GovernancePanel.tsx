@@ -6,7 +6,8 @@
  * `PERMISSION_DENIED` 绝不渲染成「暂无数据」。
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { api } from '../api/client'
 import { useGovernanceContext } from './context'
 import type { GovernanceKind } from './model'
 import { KIND_LABEL } from './model'
@@ -17,6 +18,7 @@ import { MemberForm } from './MemberForm'
 import { InfoBar } from './Fields'
 import { preflight, staleness } from './submit'
 import type { Snapshot } from './submit'
+import type { HungVerdict } from './authorSeq'
 import { useGovernanceSubmit } from './useSubmit'
 import type { MemberRecord, AclRule } from '../api/types'
 
@@ -40,6 +42,8 @@ export function GovernancePanel({
   const epoch = useDraftQueue((state) => state.epoch)
   const boundCrossEpoch = useDraftQueue((state) => state.crossEpoch)
   const claimAuthorSeq = useDraftQueue((state) => state.claimAuthorSeq)
+  const hung = useDraftQueue((state) => state.hung)
+  const settleHung = useDraftQueue((state) => state.settleHung)
   const [feedback, setFeedback] = useState<string | null>(null)
 
   const head = context.snapshot.head
@@ -48,8 +52,12 @@ export function GovernancePanel({
   }, [bind, head])
 
   const crossEpoch = boundCrossEpoch || checkEpoch(epoch, head?.epoch)
-  // 已在途（等待治理根）的项不再参与下一批：它们的 op 已经发出去了。
-  const pendingItems = items.filter((item) => states[item.id] !== 'queued')
+  // 已在途（等待治理根）的项不再参与下一批：它们的 op 已经发出去了。悬挂账本是
+  // 持久化的，所以刷新后也能把这条挡住，而不是只看内存里的 `states`。
+  const hungItemIds = new Set(hung.map((entry) => entry.item_id))
+  const pendingItems = items.filter(
+    (item) => states[item.id] !== 'queued' && !hungItemIds.has(item.id),
+  )
   const snapshot: Snapshot = useMemo(
     () => ({
       head,
@@ -74,6 +82,14 @@ export function GovernancePanel({
   const writeBlocked = pageProof === null
   const canDraft = draftBlocked === null
 
+  // 悬挂项：上一批已发出、尚未确认落盘。提交前必须结算，否则新批次可能复用同一格序号。
+  const hungBlocked = hung.length > 0
+  const hungReason = hungBlocked
+    ? `上一批仍有 ${hung.length} 项未确认落盘（op ${hung
+        .map((entry) => entry.op_id.slice(0, 8))
+        .join('、')}…）。提交前请先核对——此时重提可能复用同一个作者序号。`
+    : null
+
   // 逐项解析 proof：同一批草稿可能跨两种动作与不同资源。
   const proofFor = (item: (typeof items)[number]): string | null => {
     const choice = context.proofFor(item.kind, item.resource)
@@ -86,8 +102,39 @@ export function GovernancePanel({
       ? `当前身份缺少 ${capability}。GUI 只能以桥的 admin 密钥身份提交，不能换人代签。`
       : null)
     ?? (crossEpoch ? '草稿来自另一个 epoch，已整批失效，只允许查看或导出。' : null)
+    ?? hungReason
 
-  const batchPreflight = crossEpoch ? '跨 epoch，草稿已失效' : preflight(pendingItems, snapshot)
+  /**
+   * 结算悬挂项：逐条查 `op_status`，已落盘的从账本摘掉，其余保持阻断。
+   *
+   * 这一步用 `management.op_status`（成员 socket 免认证），任何身份都能查自己的 op。
+   */
+  const settle = useCallback(async () => {
+    if (hung.length === 0) return true
+    const verdicts: Record<string, HungVerdict> = {}
+    for (const entry of hung) {
+      try {
+        const status = await api.opStatus(entry.op_id)
+        verdicts[entry.op_id] =
+          status.state === 'committed' ? 'committed' : status.state === 'queued' ? 'queued' : 'unknown'
+      } catch {
+        // 读失败不能当成已落盘：保持 unknown，继续阻断。
+        verdicts[entry.op_id] = 'unknown'
+      }
+    }
+    const gate = settleHung(verdicts)
+    if (gate.blocked) {
+      setFeedback(gate.reason)
+      return false
+    }
+    return true
+  }, [hung, settleHung])
+
+  const batchPreflight = crossEpoch
+    ? '跨 epoch，草稿已失效'
+    : hungBlocked
+      ? hungReason
+      : preflight(pendingItems, snapshot)
   const draftStaleness = (item: (typeof items)[number]) => {
     const stale = staleness(item, snapshot)
     if (!stale) return null
@@ -144,27 +191,43 @@ export function GovernancePanel({
         preflight={batchPreflight}
         busy={submit.busy}
         onSubmit={() => {
-          if (!context.self) return
-          // 作者序号从本地水位认领：批次受理但未落盘时，链上序号不会前进，
-          // 直接复用它会让两批 op 撞同一个序号，作者被永久隔离。
-          const authorSeq = claimAuthorSeq(context.self.next_author_seq, pendingItems.length)
-          if (authorSeq === null) {
-            setFeedback('无法认领作者序号，暂不能提交')
-            return
-          }
-          setFeedback(null)
-          void submit.run({
-            items: pendingItems,
-            snapshot,
-            authorPublic: context.self.public,
-            authorSeq,
-            proofFor,
-            preflight: submitReason ?? batchPreflight,
-          })
+          const self = context.self
+          if (!self) return
+          void (async () => {
+            // 1. 先结算悬挂项；任一仍为 queued/unknown 就停在这里。
+            if (!(await settle())) return
+
+            // 2. 重读链上序号：挂载时的 `self` 可能是几十秒前的快照。链上值在排队期间
+            //    不前进，但一旦落盘就跳到最新；用旧值会白白浪费序号（还算安全），用错
+            //    方向则会复用——所以每次提交都现读一次。
+            let chainNext: string | null = null
+            try {
+              chainNext = (await api.managementSelf()).next_author_seq
+            } catch {
+              // 读不到就交给水位兜底；两者都缺时 claimAuthorSeq 一律返回 null。
+            }
+
+            // 3. 认领序号：链上值、本地水位、悬挂序号取最大者。
+            const authorSeq = claimAuthorSeq(chainNext, pendingItems.length)
+            if (authorSeq === null) {
+              setFeedback('无法确定安全的作者序号（链上与本地都没有基线），暂不能提交')
+              return
+            }
+            setFeedback(null)
+            void submit.run({
+              items: pendingItems,
+              snapshot,
+              authorPublic: self.public,
+              authorSeq,
+              proofFor,
+              preflight: submitReason ?? batchPreflight,
+            })
+          })()
         }}
         head={head}
         submitDisabledReason={submitReason}
         localRoot={head?.local_root === true}
+        hung={hung}
       />
 
       {network ? null : (

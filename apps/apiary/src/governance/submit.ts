@@ -50,6 +50,16 @@ export interface SubmitContext {
   issued: string
 }
 
+/**
+ * 每项发出时的 `author_seq`，供调用方记入悬挂账本。
+ *
+ * 放在回调的第二个参数而不是事件体里：事件里已经有一份 `item`，再塞序号会让
+ * 「哪些事件需要它」变得含糊。所有事件都带上，调用方按需取。
+ */
+export interface SubmitMeta {
+  authorSeq: string
+}
+
 export type SubmitEvent =
   | { kind: 'prepared'; item: DraftItem }
   | { kind: 'signed'; item: DraftItem }
@@ -120,7 +130,7 @@ function parentsOf(item: DraftItem, proof: string): string[] {
 export async function submitBatch(
   items: readonly DraftItem[],
   context: SubmitContext,
-  onEvent: (event: SubmitEvent) => void,
+  onEvent: (event: SubmitEvent, meta: SubmitMeta) => void,
   options: { signal?: AbortSignal } = {},
 ): Promise<RunResult> {
   const accepted: RunResult['accepted'] = []
@@ -136,19 +146,24 @@ export async function submitBatch(
     if (options.signal?.aborted) {
       return { accepted, stoppedAt: index, statuses }
     }
+    // 本项将占用的序号；预检失败时不推进，所以先算出候选值，构造 op 时才提交到计数器。
+    const meta: SubmitMeta = { authorSeq: String(authorSeq) }
     const stale = staleness(item, context.snapshot)
     if (stale) {
-      onEvent({ kind: 'stale', item, reason: stale })
+      onEvent({ kind: 'stale', item, reason: stale }, meta)
       return { accepted, stoppedAt: index, statuses }
     }
     const proof = context.proofFor(item)
     if (proof === null) {
-      onEvent({
-        kind: 'failed',
-        item,
-        reason: `当前身份缺少 ${requiredCapability(item.kind).label}，不能提交该项`,
-        code: 'PERMISSION_DENIED',
-      })
+      onEvent(
+        {
+          kind: 'failed',
+          item,
+          reason: `当前身份缺少 ${requiredCapability(item.kind).label}，不能提交该项`,
+          code: 'PERMISSION_DENIED',
+        },
+        meta,
+      )
       return { accepted, stoppedAt: index, statuses }
     }
 
@@ -176,30 +191,36 @@ export async function submitBatch(
       signingInput = prepared.signing_input_base64
       prepareToken = prepared.prepare_token
     } catch (error) {
-      onEvent({
-        kind: 'failed',
-        item,
-        reason: `权限预检未通过：${messageOf(error)}`,
-        code: codeOf(error),
-      })
+      onEvent(
+        {
+          kind: 'failed',
+          item,
+          reason: `权限预检未通过：${messageOf(error)}`,
+          code: codeOf(error),
+        },
+        meta,
+      )
       return { accepted, stoppedAt: index, statuses }
     }
-    onEvent({ kind: 'prepared', item })
+    onEvent({ kind: 'prepared', item }, meta)
 
     let signature: string
     try {
       const signed = await api.signOp(signingInput)
       signature = signed.signature
     } catch (error) {
-      onEvent({
-        kind: 'failed',
-        item,
-        reason: `本机签名不可用：${messageOf(error)}`,
-        code: codeOf(error),
-      })
+      onEvent(
+        {
+          kind: 'failed',
+          item,
+          reason: `本机签名不可用：${messageOf(error)}`,
+          code: codeOf(error),
+        },
+        meta,
+      )
       return { accepted, stoppedAt: index, statuses }
     }
-    onEvent({ kind: 'signed', item })
+    onEvent({ kind: 'signed', item }, meta)
 
     const op: SignedOp = {
       claims,
@@ -217,28 +238,31 @@ export async function submitBatch(
       opId = receipt.op_id
       state = receipt.state
     } catch (error) {
-      onEvent({
-        kind: 'failed',
-        item,
-        reason: `提交未成功：${messageOf(error)}`,
-        code: codeOf(error),
-      })
+      onEvent(
+        {
+          kind: 'failed',
+          item,
+          reason: `提交未成功：${messageOf(error)}`,
+          code: codeOf(error),
+        },
+        meta,
+      )
       return { accepted, stoppedAt: index, statuses }
     }
     accepted.push({ id: item.id, opId })
-    onEvent({ kind: 'accepted', item, opId, state })
+    onEvent({ kind: 'accepted', item, opId, state }, meta)
 
     const status = await pollStatus(opId, options)
     statuses[opId] = status
     if (status === null) {
-      onEvent({ kind: 'queued', item, opId, status: placeholderStatus(opId, head) })
+      onEvent({ kind: 'queued', item, opId, status: placeholderStatus(opId, head) }, meta)
       // 排队超时不是失败，但也不继续下一项：依赖顺序只在链前进后才有意义。
       return { accepted, stoppedAt: index + 1 < items.length ? index + 1 : null, statuses }
     }
     if (status.state === 'committed') {
-      onEvent({ kind: 'committed', item, opId, status })
+      onEvent({ kind: 'committed', item, opId, status }, meta)
     } else {
-      onEvent({ kind: 'queued', item, opId, status })
+      onEvent({ kind: 'queued', item, opId, status }, meta)
       return {
         accepted,
         stoppedAt: index + 1 < items.length ? index + 1 : null,
