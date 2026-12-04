@@ -2423,6 +2423,39 @@ impl Dispatcher {
                 }
                 Ok(head)
             }
+            "management.self" => {
+                fields(&params, &[])?;
+                let state = authorized(node)?;
+                let admin = admin.ok_or(DENIED)?;
+                let principal = principal_id(&admin.public);
+                // Only this subject's own grants; another admin's rows stay invisible, so
+                // the method cannot be used to enumerate the capability table.
+                let grants: Vec<Value> = state
+                    .configured_capabilities()
+                    .filter(|(_, grant, _)| grant.subject == principal)
+                    .map(|(id, grant, revoked)| {
+                        json!({
+                            "grant": hex(&id),
+                            "mask": grant.mask,
+                            "scope": ScopeDto::from(grant.scope),
+                            "not_before": grant.not_before.to_string(),
+                            "expires": grant.expires.to_string(),
+                            "revoked_by": revoked.map(|id| hex(&id)),
+                            "active": state.capability(&id, wall).is_some(),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "public": hex(&admin.public),
+                    "principal": hex(&principal.0),
+                    "root": admin.public == state.root(),
+                    "local_root": node.config_root_local(),
+                    "next_author_seq": state
+                        .next_author_sequence(principal)?
+                        .to_string(),
+                    "grants": grants,
+                }))
+            }
             "management.op_status" => {
                 fields(&params, &["op_id"])?;
                 op_status(node, &key(&params, "op_id")?)
@@ -3189,6 +3222,7 @@ fn known_method(method: &str) -> bool {
             | "config.reload"
             | "config.reload_status"
             | "management.head"
+            | "management.self"
             | "management.op_status"
             | "management.prepare_op"
             | "management.submit_op"
@@ -3357,6 +3391,11 @@ fn authorize(
             } else {
                 false
             }
+        }
+        "management.self" => {
+            // Only the caller's own identity and grants; no parameter can widen it, so the
+            // admin itself is the whole authorization subject.
+            network(DELEGATE_ADMIN)
         }
         "management.prepare_op" | "management.submit_op" | "members.add" | "members.remove" => {
             if matches!(method, "members.add" | "members.remove") && !network(MANAGE_MEMBERS) {

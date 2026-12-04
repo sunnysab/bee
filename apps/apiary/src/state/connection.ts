@@ -3,7 +3,7 @@ import { create } from 'zustand'
 import { api } from '../api/client'
 import { getBridge } from '../api/bridge'
 import type { BridgeInfo, UpstreamRef } from '../api/bridge'
-import type { NodeStatus } from '../api/types'
+import type { ManagementSelf, NodeStatus } from '../api/types'
 import { DISCONNECTED_LABEL } from '../lib/labels'
 
 const LOCAL_UPSTREAM: UpstreamRef = {
@@ -187,6 +187,21 @@ export function useNodeStatus() {
     queryFn: api.nodeStatus,
     enabled: attached,
     refetchInterval: attached ? 10_000 : false,
+    retry: false,
+  })
+}
+
+/**
+ * 当前签名者与自己的授权（`management.self`）。授权失败或桥未接入时按「不可读」处理，
+ * 界面据此显示未连接而不是伪造身份。
+ */
+export function useManagementSelf() {
+  const attached = useConnection((state) => state.attached)
+  return useQuery<ManagementSelf>({
+    queryKey: ['management.self'],
+    queryFn: api.managementSelf,
+    enabled: attached,
+    refetchInterval: attached ? 30_000 : false,
     retry: false,
   })
 }

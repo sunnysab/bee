@@ -304,6 +304,134 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
     });
 }
 
+/// `management.self` 只回调用方自己的身份与授权：主体由公钥派生，根标志与治理根比较，
+/// grants 按 subject 过滤，绝不回别人的行。方法本身要 `DELEGATE_ADMIN`。
+#[test]
+fn management_self_reports_only_the_callers_identity_and_grants() {
+    crate::runtime::handle().block_on(async {
+        let entitled = Identity::generate().unwrap();
+        let stranger = Identity::generate().unwrap();
+        let entitled_principal = gov::principal_id(&entitled.public());
+        let stranger_principal = gov::principal_id(&stranger.public());
+        let (mut lab, _) = managed_with(
+            move |_| {
+                vec![
+                    // 能调用本方法：DELEGATE_ADMIN。
+                    Action::GrantCapability(gov::GrantCapability {
+                        subject: entitled_principal,
+                        mask: gov::DELEGATE_ADMIN,
+                        scope: gov::Scope::Network,
+                        not_before: 0,
+                        expires: PERMANENT,
+                    }),
+                    // 同主体的第二条，用于证明过滤按 subject 而非「第一条」。
+                    Action::GrantCapability(gov::GrantCapability {
+                        subject: entitled_principal,
+                        mask: gov::MANAGE_ACL,
+                        scope: gov::Scope::Network,
+                        not_before: 0,
+                        expires: PERMANENT,
+                    }),
+                    // 别人的授权：不得出现在 entitled 的响应里。
+                    Action::GrantCapability(gov::GrantCapability {
+                        subject: stranger_principal,
+                        mask: gov::MANAGE_MEMBERS,
+                        scope: gov::Scope::Network,
+                        not_before: 0,
+                        expires: PERMANENT,
+                    }),
+                ]
+            },
+            true,
+        );
+        let mut rpc = dispatcher(&lab, 0, "");
+
+        // 治理根本人：root=true，principal 与 principal_id(public) 一致。
+        let as_root = root(&mut lab, &mut rpc, "management.self", json!({}), None).await;
+        let body = &as_root["result"];
+        assert_eq!(body["public"], json!(Hex(lab.root.public())));
+        assert_eq!(
+            body["principal"],
+            json!(Hex(gov::principal_id(&lab.root.public()).0)),
+            "principal 必须由公钥按治理域派生"
+        );
+        assert_eq!(body["root"], json!(true), "该密钥就是治理根");
+        assert_eq!(body["local_root"], json!(true), "本机持有根签名密钥");
+        assert!(body["next_author_seq"].is_string(), "作者序号是十进制字符串");
+        assert_eq!(body["grants"], json!([]), "根没有自有授权条目");
+
+        // 非根但持 DELEGATE_ADMIN：root=false，只看到自己那两条。
+        let as_entitled = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            Some(&entitled),
+            false,
+            envelope("management.self", json!({}), None),
+        )
+        .await;
+        let body = &as_entitled["result"];
+        assert_eq!(body["public"], json!(Hex(entitled.public())));
+        assert_eq!(body["principal"], json!(Hex(entitled_principal.0)));
+        assert_eq!(body["root"], json!(false), "非治理根");
+        let grants = body["grants"].as_array().expect("grants 必须是数组");
+        assert_eq!(grants.len(), 2, "只回自己的授权，不含别人的");
+        let masks: Vec<u64> = grants.iter().map(|g| g["mask"].as_u64().unwrap()).collect();
+        assert!(masks.contains(&u64::from(gov::MANAGE_ACL)));
+        assert!(masks.contains(&u64::from(gov::DELEGATE_ADMIN)));
+        assert!(
+            !masks.contains(&u64::from(gov::MANAGE_MEMBERS)),
+            "另一主体的授权绝不能出现"
+        );
+        for grant in grants {
+            assert_eq!(grant["scope"], json!({"kind": "network"}));
+            assert_eq!(grant["active"], json!(true));
+            assert!(grant["grant"].is_string() && grant["not_before"].is_string());
+        }
+
+        // 无 DELEGATE_ADMIN 的主体：DENIED，不泄漏任何身份。
+        check_error(
+            &call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                Some(&stranger),
+                false,
+                envelope("management.self", json!({}), None),
+            )
+            .await,
+            "PERMISSION_DENIED",
+        );
+
+        // 未认证的成员 socket：同样不提供。
+        check_error(
+            &call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                None,
+                false,
+                envelope("management.self", json!({}), None),
+            )
+            .await,
+            "UNSUPPORTED",
+        );
+
+        // 带参数一律 INVALID_ARGUMENT：这个方法不接受任何参数。
+        check_error(
+            &root(
+                &mut lab,
+                &mut rpc,
+                "management.self",
+                json!({"subject": Hex([1; 32])}),
+                None,
+            )
+            .await,
+            "INVALID_ARGUMENT",
+        );
+    });
+}
+
 #[test]
 fn member_proposals_and_authorized_lookup_keep_durable_distinct_method_results() {
     crate::runtime::handle().block_on(async {

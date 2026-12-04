@@ -17,6 +17,7 @@ import type {
   NeighborRecord,
   NodeStatus,
   ObservabilityNode,
+  ManagementSelf,
   Page,
   PathRecord,
   PrepareOpParams,
@@ -30,6 +31,20 @@ import type {
   UnitStartResult,
   UnitState,
 } from './types'
+
+/**
+ * 幂等键：16–128 个可打印 ASCII 字节，与服务端 `valid_request_key` 同一规则。
+ * 随机 UUID 是 36 个十六进制与连字符，恒在区间内。
+ */
+export function newIdempotencyKey(): string {
+  if (typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  // 浏览器兜底：16 字节随机数转 hex，得到一个 32 字符的可打印键。
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
 
 function paged<T>(method: string, limit = 100) {
   return async (cursor?: string | null): Promise<Page<T>> =>
@@ -63,8 +78,12 @@ export const api = {
   audit: async (cursor?: string | null): Promise<Page<AuditRecord>> =>
     invoke<Page<AuditRecord>>('audit.list', cursor ? { limit: 100, cursor } : { limit: 100 }),
   configGet: () => invoke<ConfigView>('config.get'),
-  addMember: (signedOp: unknown) =>
-    invoke<{ op_id: string; state: string; committed: boolean }>('members.add', { signed_op: signedOp }),
+  addMember: (signedOp: unknown, idempotencyKey = newIdempotencyKey()) =>
+    invoke<{ op_id: string; state: string; committed: boolean }>(
+      'members.add',
+      { signed_op: signedOp },
+      idempotencyKey,
+    ),
   configValidate: (baseGeneration: string, patch: Record<string, unknown>) =>
     invoke<ConfigValidateResult>('config.validate', { base_generation: baseGeneration, patch }),
   configReload: (baseGeneration: string, patch: Record<string, unknown>, durable: boolean) =>
@@ -76,6 +95,15 @@ export const api = {
   disconnectPeer: (peer: string) => invoke<{ peer: string; state: string }>('node.disconnect', { peer }),
   prepareOp: (params: PrepareOpParams) =>
     invoke<PrepareOpResult>('management.prepare_op', params),
+  /** 本机管理员身份与自身授权；不需要参数，服务端只回调用方自己的数据。 */
+  managementSelf: () => invoke<ManagementSelf>('management.self'),
+  /** 提交一个已签名治理 op；服务端强制要求幂等键。 */
+  submitOp: (op: unknown, prepareToken?: string, idempotencyKey = newIdempotencyKey()) =>
+    invoke<{ op_id: string; state: string; committed: boolean }>(
+      'management.submit_op',
+      prepareToken ? { op, prepare_token: prepareToken } : { op },
+      idempotencyKey,
+    ),
   rotateDhtSecret: () => invoke<{ state: string; overlap_ms: number }>('connectivity.dht_secret_rotate', {}),
   inspectTicket: (ticket: string) => invoke<TicketInspect>('tickets.inspect', { ticket }),
   /** 本机路由广告的运行时观察；一次快照，items 恒为 1 项。 */

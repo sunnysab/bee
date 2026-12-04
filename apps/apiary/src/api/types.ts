@@ -352,6 +352,29 @@ export interface CapabilityGrant {
   active: boolean
 }
 
+/** `management.self`：调用方自己的身份与授权，不含其他主体。 */
+export interface ManagementSelfGrant {
+  grant: Hex32
+  mask: number
+  scope: { kind: 'network' } | { kind: 'resource'; resource_id: Hex16 }
+  not_before: Decimal
+  expires: Decimal
+  revoked_by: Hex32 | null
+  active: boolean
+}
+
+export interface ManagementSelf {
+  public: Hex32
+  /** BLAKE3("mesh-principal-v1\0" ‖ public)，治理授权的真正主体。 */
+  principal: Hex32
+  /** 该密钥是否就是治理根。 */
+  root: boolean
+  /** 本机节点是否持有根签名密钥；与 `root` 是两件事。 */
+  local_root: boolean
+  next_author_seq: Decimal
+  grants: ManagementSelfGrant[]
+}
+
 export interface AuditRecord {
   seq: Decimal
   wall: Decimal

@@ -74,6 +74,7 @@ const ADMIN_READS: &[&str] = &[
     "config.validate",
     "management.capabilities",
     "management.commits",
+    "management.self",
     "management.connectivity_policies",
     "management.wait_commit",
     "members.list",

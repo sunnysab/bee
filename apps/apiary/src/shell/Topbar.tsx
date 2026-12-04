@@ -17,7 +17,7 @@ import {
 import { useEffect, useState } from 'react'
 import { cn } from '../lib/cn'
 import { shortHex } from '../lib/format'
-import { useConnection, useNodeStatus } from '../state/connection'
+import { useConnection, useManagementSelf, useNodeStatus } from '../state/connection'
 import { applyTheme, useTheme } from '../state/theme'
 import { useAttention } from './attention'
 import { DISCONNECTED_LABEL } from '../lib/labels'
@@ -87,6 +87,7 @@ export function Topbar() {
           <span className="hidden text-[12.5px] text-[var(--warning-text)] md:inline">只读</span>
         ) : null}
         <CopyNodeId nodeId={node.data?.node_id} />
+        <SignerChip />
         <button
           type="button"
           title={status === 'connected' ? '已连接本机特权桥；点击重新探测' : (reason ?? '点击重新探测')}
@@ -212,6 +213,33 @@ function IconButton({
     >
       {children}
     </button>
+  )
+}
+
+/**
+ * 当前签名者：桥用哪把 admin 私钥认证，op 就必须由同一把公钥签署，所以这里显示的是
+ * 「GUI 能签的身份」，不是本机节点身份。非治理根时说明只能做自己权限内的动作。
+ */
+function SignerChip() {
+  const self = useManagementSelf()
+  const identity = self.data
+  if (!identity) return null
+  return (
+    <span
+      title={
+        identity.root
+          ? `当前以治理根身份签署：${identity.public}`
+          : `当前签名者 ${identity.public}（非治理根，只能提交自己权限内的动作）`
+      }
+      className="hidden shrink-0 items-center gap-1 px-1 font-mono text-[11px] text-[var(--subtle-fg)] md:flex"
+    >
+      <span>签署 {shortHex(identity.public)}</span>
+      {identity.root ? (
+        <span className="rounded-[3px] border border-[var(--border-strong)] px-1 text-[10px] not-italic text-[var(--warning-text)]">
+          治理根
+        </span>
+      ) : null}
+    </span>
   )
 }
 

@@ -19,6 +19,7 @@
 | `node.status` | `{}` | `DELEGATE_ADMIN`；节点、网络、监听、业务地址、治理与物化就绪状态 |
 | `connectivity.status` | `{}` | `MANAGE_PEERING`；本机发现、Mapping、STUN 与 Punch 观察，不证明可达 |
 | `management.head` | `{author_public?,capability_proof?}` | `DELEGATE_ADMIN`；本人查询可用当前有效的 `capability_proof`，返回 `next_author_seq`，不能查询他人的序号 |
+| `management.self` | `{}` | `DELEGATE_ADMIN`；只返回调用方自己的身份与授权，无参数可扩大范围 |
 | `management.op_status` | `{op_id}` | `DELEGATE_ADMIN`；本机对指定治理操作的认识，排队、持久提交和物化是不同事实 |
 | `management.commits` | `page` | `DELEGATE_ADMIN`；本机保留的提交，不保证完整历史 |
 | `management.capabilities` | `page` | `DELEGATE_ADMIN`；能力授权、范围、有效性与撤销引用 |
@@ -55,6 +56,37 @@
 ```
 
 `version` 是解析版本，`materialized` 是数据面已安装的版本；`materialized < version` 表示内核转发表尚未跟上。`refused` 的键是固定的六个拒绝原因，不含 peer 或前缀。该视图只读，不触发探测、不改路由，也不代表远端状态。修改 `[routing]` 仍需重启 `bee.service`（`config.reload` 对 `routing` 返回 `RESTART_REQUIRED`）。
+
+### 本机签名者与自身授权
+
+`management.self {}` 返回调用方（`admin_public_key`）自己的身份与授权，不接受任何参数。它以 `DELEGATE_ADMIN` 授权，且只按调用方主体过滤——不存在能读取他人身份的入口，因此它不扩大暴露面。
+
+```json
+{
+  "public": "hex32",
+  "principal": "hex32",
+  "root": false,
+  "local_root": true,
+  "next_author_seq": "12",
+  "grants": [
+    { "grant": "hex32", "mask": 64,
+      "scope": { "kind": "network" },
+      "not_before": "0", "expires": "18446744073709551615",
+      "revoked_by": null, "active": true }
+  ]
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `public` | 本机 admin 公钥，即 GUI 提交时 op 的 `author_public` 必须等于的值 |
+| `principal` | `BLAKE3("mesh-principal-v1\0" ‖ public)`；治理授权的真正主体，与 NodeID 不同 |
+| `root` | 该 admin 公钥是否等于治理根 `governance_public` |
+| `local_root` | 本机节点是否持有根签名密钥（`config_root_local`）；与 `root` 独立 |
+| `next_author_seq` | 该主体的下一个作者序号（与 `management.head {author_public}` 同源） |
+| `grants[]` | 仅 `subject == principal` 的授权条目；`active` 是当前时刻有效性，不含 scope 覆盖判定 |
+
+`root` 为假表示这把密钥只能提交其授权范围内的动作；界面据此提示「非治理根」而不是隐藏入口。`grants` 只含自有条目，因此不能用它枚举能力表——那需要 `management.capabilities`。
 
 ### 成员治理
 

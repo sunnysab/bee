@@ -8,6 +8,7 @@ import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
 import { CommitsTab } from './CommitsTab'
 import { AuditTab } from './AuditTab'
 import { CapabilitiesTab } from './CapabilitiesTab'
+import { SignerSection } from './SignerSection'
 
 const TABS = [
   { value: 'commits' as const, label: '提交' },
@@ -50,6 +51,8 @@ export function ConfigSyncPage() {
           </Button>
         }
       />
+
+      <SignerSection />
 
       <Tabs
         items={TABS}
