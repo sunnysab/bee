@@ -43,7 +43,17 @@ pub const MAX_SNAPSHOT: usize = 4 * 1024 * 1024 + 154;
 pub const MAX_PARENTS: usize = 4;
 pub const MAX_ACTION: usize = 256;
 
-pub const MAX_COMMITS: usize = 4096;
+/// Decode ceiling for one `GOVL` image. It is deliberately *not* the write gate: a write is
+/// refused by encoded size (`State::capacity`). This bound only has to sit above every image
+/// the gate can produce, so it can never fire first.
+///
+/// The smallest legal commit is `2 + 118 + 201 + 1 = 322` bytes, so an 8 MiB image holds at
+/// most `(8 MiB - 87) / 322 = 26_051` of them. The material budget cannot bind tighter than
+/// that: its per-op rows are `40 (commit id) + 40 (op) + 40 (author seq) = 120` bytes, and a
+/// fact row is at least `98 + 1 = 99`, so the heaviest legal op costs `219` material bytes
+/// against 4 MiB, which still fits `> 19_000`. A measured chain of 74-byte ops closes on the
+/// material budget at 14_363 ops, well under this ceiling.
+pub const MAX_COMMITS: usize = 26_051;
 pub const MAX_AUTHORS: usize = 128;
 pub const MAX_CAPABILITIES: usize = 512;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};

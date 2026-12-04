@@ -9,6 +9,26 @@ const SNAPSHOT_DOMAIN: &[u8] = b"mesh-config-snapshot-v1\0";
 const CHECKPOINT_DOMAIN: &[u8] = b"mesh-config-checkpoint-v1\0";
 const SNAPSHOT_SCHEMA: u16 = 2;
 
+/// `GOVL` bytes outside the optional snapshot and the commit log: magic, network, root,
+/// epoch, the snapshot length, the commit count, the unavailable flag and the two tail
+/// counts written by [`State::encode_store`].
+const IMAGE_FIXED: usize = 4 + 32 + 32 + 8 + 4 + 2 + 1 + 2 + 2;
+/// One isolated principal.
+const ISOLATED_ROW: usize = 32;
+/// One diagnostic: a one-byte code and a 32-byte subject.
+const DIAGNOSTIC_ROW: usize = 33;
+
+/// `material_data` bytes outside the tables: the head clock and the four counts.
+const MATERIAL_FIXED: usize = 8 + 2 + 2 + 2 + 2;
+/// One `ops` fingerprint (`op_id` and `seq`) or one per-author sequence row, both `32 + 8`.
+const OPS_ROW: usize = 40;
+/// One materialized fact before its action body: `op_id`, author, proof and `u16` length.
+pub(super) const FACT_FIXED: usize = 32 + 32 + 32 + 2;
+/// One author table row before its sequence rows: the principal and their count.
+const AUTHOR_FIXED: usize = 32 + 2;
+/// One sealed commit before its action body: `COMMIT_OVERHEAD + OP_FIXED` from the codec.
+const COMMIT_FIXED: usize = 118 + 201;
+
 fn ensure(condition: bool) -> Result<()> {
     if condition {
         Ok(())
@@ -138,6 +158,7 @@ impl State {
         sign(root, SNAPSHOT_DOMAIN, &mut out);
         self.checkpoint = Some(out.clone());
         self.commits.clear();
+        self.commit_bytes = 0;
         Ok(out)
     }
     pub fn install_snapshot(&mut self, bytes: &[u8]) -> Result<()> {
@@ -321,6 +342,53 @@ impl State {
         } else {
             ensure(self.ops.get(&new) > self.ops.get(&removed.unwrap_or(old)))
         }
+    }
+
+    /// Exact `GOVL` image length this state would encode to, computed from the
+    /// incrementally maintained counters so the capacity gate never walks the log.
+    pub(super) fn image_size(&self) -> usize {
+        let snapshot = self.checkpoint.as_deref().map_or(0, <[u8]>::len);
+        IMAGE_FIXED
+            + snapshot
+            + self.commit_bytes
+            + ISOLATED_ROW * self.isolated.len()
+            + DIAGNOSTIC_ROW * self.diagnostics.len()
+    }
+
+    /// Approximate length of `material_data`, the signed payload a compacted snapshot
+    /// carries. It is one `commit_ids` row, one `ops` row and one per-author sequence row
+    /// per op, plus one fact row per op ever committed. That last term over-states once a
+    /// later op replaces a subject, so this never under-counts.
+    pub(super) fn material_size(&self) -> usize {
+        MATERIAL_FIXED
+            + 3 * OPS_ROW * self.ops.len()
+            + AUTHOR_FIXED * self.authors.len()
+            + self.fact_bytes
+    }
+
+    /// Whether one more op by `author` with `action_len` action bytes still fits both
+    /// budgets. This is the only capacity that can refuse a write; the decode ceiling is
+    /// above both.
+    ///
+    /// The material estimate counts one fact row per op ever committed. A fact row vanishes
+    /// when a later op replaces its subject, so the estimate can only over-state: it may
+    /// close the gate slightly early on an upsert-heavy history, never too late. Both
+    /// budgets stay `O(1)` and, for realistic action sizes, the material budget is what
+    /// closes the gate before the 8 MiB image does.
+    pub(super) fn admits(&self, author: PrincipalId, action_len: usize) -> bool {
+        if !matches!(action_len, 1..=MAX_ACTION) {
+            return false;
+        }
+        if self.image_size() + 2 + COMMIT_FIXED + action_len > MAX_IMAGE {
+            return false;
+        }
+        let author_row = if self.authors.contains_key(&author) {
+            0
+        } else {
+            AUTHOR_FIXED
+        };
+        let extra = 3 * OPS_ROW + FACT_FIXED + action_len + author_row;
+        self.material_size() + extra <= MAX_MATERIAL
     }
 
     /// Local image has no authority of its own: positive facts come from signed records.

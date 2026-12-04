@@ -250,3 +250,328 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
         "MANAGEMENT_ROOT_EQUIVOCATION"
     );
 }
+
+/// Encoded commit payload length, measured from a real signed commit.
+fn commit_len(action: Action) -> usize {
+    let op = Op::signed(
+        &root(),
+        Claims {
+            network: NET,
+            epoch: 1,
+            author_seq: 1,
+            issued: NOW,
+            expires: PERMANENT,
+            capability_proof: [0; 32],
+            parents: vec![],
+        },
+        action,
+    )
+    .unwrap();
+    Commit::signed(&root(), op, 1, [0; 32], NOW)
+        .unwrap()
+        .encode()
+        .unwrap()
+        .len()
+}
+
+fn rule(id: u8) -> Action {
+    Action::PutAclRule(PutAclRule {
+        rule: [id; 16],
+        subject: [7; 32],
+        resource: [8; 16],
+        effect: Effect::Allow,
+        valid_until: PERMANENT,
+    })
+}
+
+
+fn signed(seq: u64, action: Action) -> Op {
+    let at = NOW + seq;
+    Op::signed(
+        &root(),
+        Claims {
+            network: NET,
+            epoch: 1,
+            author_seq: seq,
+            issued: at,
+            expires: PERMANENT,
+            capability_proof: [0; 32],
+            parents: vec![],
+        },
+        action,
+    )
+    .unwrap()
+}
+
+/// Fill the counters as if `rows` ops had been committed, without signing each one.
+fn preload(state: &mut State, rows: usize, action_len: usize) {
+    let row = 2 + COMMIT_FIXED + action_len;
+    state.commit_bytes = rows * row;
+    // Unique ids, otherwise the maps collapse and the counters disagree with the tables.
+    let id = |i: usize| {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        id
+    };
+    state.ops = (0..rows).map(|i| (id(i), i as u64 + 1)).collect();
+    state.commit_ids = (0..rows).map(|i| (i as u64 + 1, id(i))).collect();
+    state.authors.insert(
+        super::PrincipalId([9; 32]),
+        (0..rows).map(|i| (i as u64 + 1, id(i))).collect(),
+    );
+}
+
+/// The gate's arithmetic must never run short, or it would admit an op the encoder then
+/// overflows. Check both budgets against the real encoded sizes after every accept, for a
+/// brand-new author (the only case where the author row is extra) and an existing one.
+#[test]
+fn size_gate_never_underestimates_the_encoded_image() {
+    let action = rule(1);
+    let mut state = fresh();
+    for seq in 1..=64u64 {
+        let at = NOW + seq;
+        let op = signed(seq, action.clone());
+        let action_len = action.encode().unwrap().len();
+        let author = op.principal();
+        let commit = state.prepare(op, &root(), at).unwrap();
+        assert!(state.admits(author, action_len), "the gate admitted the op");
+        state.accept(commit).unwrap();
+        // The image counter is exact; the material counter may only ever over-state, so it
+        // can close the gate early but never admit an op whose payload overflows.
+        assert_eq!(
+            state.image_size(),
+            state.encode_store().unwrap().len(),
+            "image accounting drifted at {seq}"
+        );
+        assert!(
+            state.material_size() >= state.material_data().unwrap().len(),
+            "material accounting ran short at {seq}"
+        );
+    }
+}
+
+/// The gate is the encoded size, so at the exact fill level the next row that fits must be
+/// admitted and the one after it refused, leaving the refused state fail-closed.
+#[test]
+fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
+    let action = rule(1);
+    let action_len = action.encode().unwrap().len();
+    let mut state = fresh();
+    // Largest row count the gate still accepts; `preload` is monotone in `rows`.
+    let (mut lo, mut hi) = (0usize, MAX_COMMITS);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        preload(&mut state, mid, action_len);
+        if state.admits(super::PrincipalId([9; 32]), action_len) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let fits = lo;
+    preload(&mut state, fits, action_len);
+    assert!(state.admits(super::PrincipalId([9; 32]), action_len), "the recovering row is admitted");
+    preload(&mut state, fits + 1, action_len);
+    assert!(!state.admits(super::PrincipalId([9; 32]), action_len), "one more row is refused");
+    eprintln!("size gate admits {fits} rows of a {action_len}-byte action");
+
+    // The same filled state rejects a real op through `accept`, and never publishes it.
+    preload(&mut state, fits + 1, action_len);
+    let head = state.head();
+    let op = signed(head.0 + 1, action);
+    let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
+    assert!(matches!(
+        state.accept(commit),
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+    ));
+    assert!(state.is_unavailable(), "an unretainable record is fail-closed");
+    assert_eq!(state.head(), head, "nothing was published");
+}
+
+/// The incrementally maintained total must equal a full re-encode of every row, and the
+/// predicted image length must equal the real one: a counter that runs short would let
+/// `accept` publish a state `encode_store` then refuses to write.
+#[test]
+fn incremental_commit_bytes_match_the_encoded_image() {
+    let mut state = fresh();
+    for (seq, id) in (1..=6u64).zip([1u8, 2, 3, 4, 5, 6]) {
+        let at = NOW + seq;
+        let op = Op::signed(
+            &root(),
+            Claims {
+                network: NET,
+                epoch: 1,
+                author_seq: seq,
+                issued: at,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            if id == 6 {
+                Action::AddMember(AddMember {
+                    node: [5; 32],
+                    expires: PERMANENT,
+                    relay: true,
+                    data: true,
+                })
+            } else {
+                rule(id)
+            },
+        )
+        .unwrap();
+        let commit = state.prepare(op, &root(), at).unwrap();
+        state.accept(commit).unwrap();
+        assert_eq!(
+            state.commit_bytes,
+            state
+                .commits
+                .values()
+                .map(|c| 2 + c.encode().unwrap().len())
+                .sum::<usize>()
+        );
+        assert_eq!(state.image_size(), state.encode_store().unwrap().len());
+    }
+}
+
+/// Compaction empties the log, so the gate must see that budget return.
+#[test]
+fn compaction_returns_the_whole_commit_budget() {
+    let len = commit_len(rule(1));
+    let mut state = fresh();
+    for seq in 1..=8u64 {
+        let at = NOW + seq;
+        let op = Op::signed(
+            &root(),
+            Claims {
+                network: NET,
+                epoch: 1,
+                author_seq: seq,
+                issued: at,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            rule(1),
+        )
+        .unwrap();
+        let commit = state.prepare(op, &root(), at).unwrap();
+        state.accept(commit).unwrap();
+    }
+    assert_eq!(state.commit_bytes, 8 * (2 + len));
+    let before = state.image_size();
+    state.compact(&root()).unwrap();
+    assert_eq!(state.commit_bytes, 0, "compaction clears the log budget");
+    assert!(state.image_size() < before);
+}
+
+/// A restored image must carry the same counter, or the gate would miscount after recovery.
+#[test]
+fn restored_images_rebuild_the_commit_byte_counter() {
+    let mut state = fresh();
+    for (seq, id) in (1..=5u64).zip([1u8, 2, 3, 4, 5]) {
+        let at = NOW + seq;
+        let op = Op::signed(
+            &root(),
+            Claims {
+                network: NET,
+                epoch: 1,
+                author_seq: seq,
+                issued: at,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            rule(id),
+        )
+        .unwrap();
+        let commit = state.prepare(op, &root(), at).unwrap();
+        state.accept(commit).unwrap();
+    }
+    let image = state.encode_store().unwrap();
+    assert_eq!(image.len(), state.image_size());
+    let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
+    assert_eq!(restored.commit_bytes, state.commit_bytes);
+    assert_eq!(restored.image_size(), image.len());
+    let compacted = {
+        let mut copy = state.clone();
+        copy.compact(&root()).unwrap();
+        State::decode_store(&copy.encode_store().unwrap(), NET, root().public(), 1).unwrap()
+    };
+    assert_eq!(compacted.commit_bytes, 0);
+}
+
+/// The decode ceiling exists only so a legal image can always be read back; it must sit above
+/// anything the size gate can admit, or a peer could publish an image we cannot decode.
+#[test]
+fn decode_ceiling_is_above_anything_the_size_gate_admits() {
+    let smallest = commit_len(Action::SetGuestPolicy(SetGuestPolicy {
+        resource: [4; 16],
+        enabled: true,
+        max_lease_secs: 60,
+    }));
+    let mut smallest = smallest;
+    for action in [
+        rule(1),
+        Action::AddMember(AddMember {
+            node: [5; 32],
+            expires: PERMANENT,
+            relay: true,
+            data: true,
+        }),
+        connectivity([5; 32]),
+    ] {
+        smallest = smallest.min(commit_len(action));
+    }
+    let mut state = fresh();
+    state.commit_bytes = 0;
+    let room = MAX_IMAGE - state.image_size() - 40 - 88;
+    let per_op = 2 + smallest + 40 + 40;
+    let rows = room / per_op;
+    assert!(
+        rows < MAX_COMMITS,
+        "size gate ({rows}) must bind before the decode ceiling ({MAX_COMMITS})"
+    );
+    eprintln!("size gate admits at most {rows} rows of the smallest legal action");
+}
+
+/// The gate must let a real chain grow far past the old fixed count before it closes, and
+/// close exactly at the byte budget, not earlier. This drives real signed ops through
+/// `prepare`/`accept` rather than preloading counters, so it measures the actual limit.
+#[test]
+fn real_chain_grows_past_the_old_count_and_closes_on_bytes() {
+    let action = rule(1);
+    let action_len = action.encode().unwrap().len();
+    let mut state = fresh();
+    let mut ops = 0u64;
+    loop {
+        let seq = state.head().0 + 1;
+        let at = NOW + seq;
+        let op = signed(seq, action.clone());
+        let Ok(commit) = state.prepare(op, &root(), at) else {
+            break;
+        };
+        if state.accept(commit).is_err() {
+            break;
+        }
+        ops += 1;
+    }
+    eprintln!(
+        "committed {ops} ops of {action_len} bytes; image {} / {MAX_IMAGE}",
+        state.image_size()
+    );
+    // The old fixed count was 4096; the byte budget must allow far more than that.
+    assert!(ops > 4096 * 2, "the byte budget must exceed the old count");
+    // And it must stop because a byte budget is spent, not an unrelated table limit.
+    let over_image = state.image_size() + 2 + COMMIT_FIXED + action_len > MAX_IMAGE;
+    let over_material = state.material_size() + 3 * OPS_ROW + FACT_FIXED + action_len
+        > MAX_MATERIAL;
+    assert!(over_image || over_material, "a byte budget closed the gate");
+    // A proposal is refused at `prepare`, before any seal exists, so the committed state is
+    // untouched and still readable. `unavailable` only latches once a *sealed* commit is
+    // refused, which this loop cannot reach.
+    assert!(!state.is_unavailable(), "no sealed commit was refused");
+    let image = state.encode_store().unwrap();
+    assert_eq!(image.len(), state.image_size(), "the image still round-trips");
+    let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
+    assert_eq!(restored.commit_bytes, state.commit_bytes);
+}

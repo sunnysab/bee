@@ -26,6 +26,12 @@ const COMMIT_OVERHEAD: usize = 118;
 /// A future `issued` is tolerated for at most five seconds.
 const MAX_SKEW: u64 = 5;
 
+/// Exact sealed length of one commit: `COMMIT_OVERHEAD + OP_FIXED + parents + action`.
+/// The caller passes the already encoded action, so the gate never encodes it twice.
+pub(super) fn commit_len(op: &Op, action_len: usize) -> usize {
+    COMMIT_OVERHEAD + OP_FIXED + 32 * op.claims.parents.len() + action_len
+}
+
 fn exact(actual: usize, wanted: usize) -> Result<()> {
     if actual == wanted {
         Ok(())

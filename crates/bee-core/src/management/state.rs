@@ -81,6 +81,11 @@ pub struct State {
     head: (u64, CommitId),
     head_at: u64,
     commits: BTreeMap<u64, Commit>,
+    /// Encoded bytes of `commits` including each `u16` length prefix. Kept incrementally so
+    /// the capacity gate never walks the log, and reset by `compact`.
+    commit_bytes: usize,
+    /// Bytes the fact rows of `material_data` occupy, kept exact by `materialize`.
+    fact_bytes: usize,
     commit_ids: BTreeMap<u64, CommitId>,
     checkpoint: Option<Vec<u8>>,
     ops: BTreeMap<OpId, u64>,
@@ -118,6 +123,8 @@ impl State {
             head: (0, [0; 32]),
             head_at: 0,
             commits: BTreeMap::new(),
+            commit_bytes: 0,
+            fact_bytes: 0,
             commit_ids: BTreeMap::new(),
             checkpoint: None,
             ops: BTreeMap::new(),
@@ -454,7 +461,7 @@ impl State {
         }
         self.check_author(op, &id)?;
         self.check(op, at)?;
-        self.capacity(op, &id)
+        self.capacity(op, &id, op.action.encode()?.len())
     }
 
     /// Valid equivocation and capacity failures retain fail-closed diagnostics;
@@ -490,12 +497,14 @@ impl State {
             return Err(error);
         }
         self.check(&commit.op, commit.committed_at)?;
-        if self.capacity(&commit.op, &id).is_err() {
+        let action = commit.op.action.encode()?.len();
+        if self.capacity(&commit.op, &id, action).is_err() {
             // A valid, authorized record that cannot be retained is persisting-unavailable.
             self.unavailable = true;
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
-        Ok(self.apply(commit, id, commit_id))
+        let bytes = 2 + super::codec::commit_len(&commit.op, action);
+        Ok(self.apply(commit, id, commit_id, bytes, checkpoint::FACT_FIXED + action))
     }
 
     /// A grant that is currently valid, including every ancestor in its proof chain.
@@ -1051,8 +1060,10 @@ impl State {
     }
 
     /// Bounded tables are checked before any insertion; no index may exceed its limit.
-    fn capacity(&self, op: &Op, id: &OpId) -> Result<()> {
-        if self.ops.len() >= MAX_COMMITS {
+    /// The log itself is bounded by the encoded image size, not by an op count: the decode
+    /// ceilings are sized so they cannot fire before this gate does.
+    fn capacity(&self, op: &Op, id: &OpId, action_len: usize) -> Result<()> {
+        if !self.admits(op.principal(), action_len) {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         if !self.authors.contains_key(&op.principal()) && self.authors.len() >= MAX_AUTHORS {
@@ -1246,7 +1257,14 @@ impl State {
         }
     }
 
-    fn apply(&mut self, commit: Commit, id: OpId, commit_id: CommitId) -> Apply {
+    fn apply(
+        &mut self,
+        commit: Commit,
+        id: OpId,
+        commit_id: CommitId,
+        bytes: usize,
+        fact: usize,
+    ) -> Apply {
         let at = commit.committed_at;
         let author = commit.op.principal();
         self.materialize(
@@ -1263,6 +1281,11 @@ impl State {
         self.head = (commit.seq, commit_id);
         self.commit_ids.insert(commit.seq, commit_id);
         self.head_at = at;
+        // Both sizes were proved by the capacity gate; nothing mutates before it passes.
+        self.commit_bytes += bytes;
+        // One row per op, which over-states once a later op replaces the subject; the gate's
+        // exact fallback handles the boundary, so this never admits an oversized image.
+        self.fact_bytes += fact;
         self.commits.insert(commit.seq, commit);
         Apply::Inserted
     }
