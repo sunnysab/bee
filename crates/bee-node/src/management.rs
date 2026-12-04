@@ -1412,6 +1412,47 @@ impl Node {
             .as_ref()
             .is_some_and(|view| view.ready.load(Ordering::Acquire) && !view.state.is_unavailable())
     }
+
+    /// Whether governance is configured for this node at all. Enrollment carries the
+    /// immutable governance binding, so an enrolled node is configured even if its plane
+    /// never opened.
+    pub fn management_configured(&self) -> bool {
+        self.enrollment.is_some() || self.access_gate.management_view.is_some()
+    }
+
+    /// Configured, but no usable view was ever opened: the state file or its context did not
+    /// decode. `enable_management` fails hard at startup, so this reports the failure that
+    /// stopped the process rather than a degraded mode.
+    pub fn management_store_failed(&self) -> bool {
+        self.management_configured() && self.access_gate.management_view.is_none()
+    }
+
+    /// The host withdrew the writer (worker loss, refused persist) without the state itself
+    /// being latched. Losing the worker is irreversible for this process.
+    pub fn management_writer_lost(&self) -> bool {
+        self.management_plane
+            .as_ref()
+            .is_some_and(|plane| plane.disabled)
+    }
+
+    /// The host refused to publish the address projection of a durable state. That is a
+    /// host-side stop, not a bad record, so `node.status` must not call it `ok`.
+    pub fn management_materialization_failed(&self) -> bool {
+        self.management_plane
+            .as_ref()
+            .is_some_and(|plane| plane.materialization_failed)
+    }
+
+    /// Why the governance view latched, if it did. Read from the published state, so it
+    /// answers while the plane is frozen and needs no authorization.
+    pub fn management_termination(&self) -> Option<bee_core::management::Termination> {
+        self.management_state()?.termination()
+    }
+
+    /// Byte-budget usage of the published governance state, if one was ever opened.
+    pub fn management_usage(&self) -> Option<bee_core::management::Usage> {
+        Some(self.management_state()?.usage())
+    }
     fn management_peers(&self, wall: u64, now: u64) -> Vec<NodeId> {
         let Some(enrollment) = self.enrollment.as_ref() else {
             return Vec::new();

@@ -5,6 +5,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 const MAX_MATERIAL: usize = MAX_SNAPSHOT - 154;
 const MAX_IMAGE: usize = 8 * 1024 * 1024 - 44;
+/// The two write budgets as reported by [`State::usage`]; the gate in [`State::admits`] and
+/// the reported limit must be the same numbers or a client would draw a false meter.
+pub(super) const MATERIAL_BUDGET: usize = MAX_MATERIAL;
+pub(super) const IMAGE_BUDGET: usize = MAX_IMAGE;
 const SNAPSHOT_DOMAIN: &[u8] = b"mesh-config-snapshot-v1\0";
 const CHECKPOINT_DOMAIN: &[u8] = b"mesh-config-checkpoint-v1\0";
 const SNAPSHOT_SCHEMA: u16 = 2;
@@ -16,7 +20,7 @@ const IMAGE_FIXED: usize = 4 + 32 + 32 + 8 + 4 + 2 + 1 + 2 + 2;
 /// One isolated principal.
 const ISOLATED_ROW: usize = 32;
 /// One diagnostic: a one-byte code and a 32-byte subject.
-const DIAGNOSTIC_ROW: usize = 33;
+pub(super) const DIAGNOSTIC_ROW: usize = 33;
 
 /// `material_data` bytes outside the tables: the head clock and the four counts.
 const MATERIAL_FIXED: usize = 8 + 2 + 2 + 2 + 2;
@@ -383,7 +387,13 @@ impl State {
         if !matches!(action_len, 1..=MAX_ACTION) || parents > MAX_PARENTS {
             return false;
         }
-        if self.image_size() + 2 + COMMIT_FIXED + 32 * parents + action_len > MAX_IMAGE {
+        // One diagnostic row is always kept in reserve: a fork or an overflow latches the
+        // plane and writes its reason, and that row must fit the image the encoder then
+        // writes. Without the reserve a latch at the boundary would leave an image that
+        // `encode_store` refuses, taking the reason (and recovery) with it.
+        if self.image_size() + 2 + COMMIT_FIXED + 32 * parents + action_len + DIAGNOSTIC_ROW
+            > MAX_IMAGE
+        {
             return false;
         }
         let author_row = if self.authors.contains_key(&author) {
@@ -393,6 +403,19 @@ impl State {
         };
         let extra = 3 * OPS_ROW + FACT_FIXED + action_len + author_row;
         self.material_size() + extra <= MAX_MATERIAL
+    }
+
+    /// A restored image carries only the `unavailable` bit and its diagnostics, so the
+    /// reason is derived from the row written at the latch. Only a latch writes a diagnostic
+    /// (an isolated author does not), so the newest row names the cause; no row at all means
+    /// the host withdrew the plane itself. No new byte is added to `GOVL`.
+    pub(super) fn classify(&self) -> Termination {
+        match self.diagnostics.last().map(|row| row.code) {
+            Some("MANAGEMENT_ROOT_EQUIVOCATION") => Termination::Fork,
+            Some("MANAGEMENT_CAPACITY") => Termination::Capacity,
+            // A refused persist, or an image written before the capacity diagnostic existed.
+            _ => Termination::Disabled,
+        }
     }
 
     /// Local image has no authority of its own: positive facts come from signed records.
@@ -420,6 +443,7 @@ impl State {
             out.push(match diagnostic.code {
                 "MANAGEMENT_ROOT_EQUIVOCATION" => 1,
                 "MANAGEMENT_AUTHOR_EQUIVOCATION" => 2,
+                "MANAGEMENT_CAPACITY" => 3,
                 _ => return Err(Error::Invalid("MANAGEMENT_BAD_DIAGNOSTIC")),
             });
             out.extend(diagnostic.subject);
@@ -460,6 +484,7 @@ impl State {
             let code = match r.array::<1>()?[0] {
                 1 => "MANAGEMENT_ROOT_EQUIVOCATION",
                 2 => "MANAGEMENT_AUTHOR_EQUIVOCATION",
+                3 => "MANAGEMENT_CAPACITY",
                 _ => return Err(Error::Invalid("MANAGEMENT_BAD_DIAGNOSTIC")),
             };
             state.diagnostics.push(Diagnostic {
