@@ -3392,11 +3392,10 @@ fn authorize(
                 false
             }
         }
-        "management.self" => {
-            // Only the caller's own identity and grants; no parameter can widen it, so the
-            // admin itself is the whole authorization subject.
-            network(DELEGATE_ADMIN)
-        }
+        // Any authenticated admin may read its own identity: the response is filtered to the
+        // caller's own principal and takes no parameters, so it widens no exposure. Requiring
+        // a capability here would hide "what may I do" from exactly the admins who need it.
+        "management.self" => true,
         "management.prepare_op" | "management.submit_op" | "members.add" | "members.remove" => {
             if matches!(method, "members.add" | "members.remove") && !network(MANAGE_MEMBERS) {
                 return Err(DENIED);

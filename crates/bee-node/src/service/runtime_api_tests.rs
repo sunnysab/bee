@@ -389,19 +389,39 @@ fn management_self_reports_only_the_callers_identity_and_grants() {
             assert!(grant["grant"].is_string() && grant["not_before"].is_string());
         }
 
-        // 无 DELEGATE_ADMIN 的主体：DENIED，不泄漏任何身份。
-        check_error(
-            &call(
-                &mut rpc,
-                &mut lab.nodes[0],
-                &lab.dir,
-                Some(&stranger),
-                false,
-                envelope("management.self", json!({}), None),
-            )
-            .await,
-            "PERMISSION_DENIED",
-        );
+        // 已认证、无 DELEGATE_ADMIN 但持有 MANAGE_MEMBERS 的主体：仍能读到自己的身份，
+        // 且只看到自己那一条。这正是本方法的用途——「我能做什么」对每个持钥管理员可见。
+        let as_stranger = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            Some(&stranger),
+            false,
+            envelope("management.self", json!({}), None),
+        )
+        .await;
+        let body = &as_stranger["result"];
+        assert_eq!(body["public"], json!(Hex(stranger.public())));
+        assert_eq!(body["principal"], json!(Hex(stranger_principal.0)));
+        assert_eq!(body["root"], json!(false));
+        let grants = body["grants"].as_array().expect("grants 必须是数组");
+        assert_eq!(grants.len(), 1, "只回自己那一条，不含 entitled 的两条");
+        assert_eq!(grants[0]["mask"], json!(u64::from(gov::MANAGE_MEMBERS)));
+
+        // 完全没有授权的已认证主体：能读到身份，grants 为空。
+        let outsider = Identity::generate().unwrap();
+        let as_outsider = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            Some(&outsider),
+            false,
+            envelope("management.self", json!({}), None),
+        )
+        .await;
+        let body = &as_outsider["result"];
+        assert_eq!(body["public"], json!(Hex(outsider.public())));
+        assert_eq!(body["grants"], json!([]), "无授权主体看到空列表，不是别人的行");
 
         // 未认证的成员 socket：同样不提供。
         check_error(
@@ -428,6 +448,76 @@ fn management_self_reports_only_the_callers_identity_and_grants() {
             )
             .await,
             "INVALID_ARGUMENT",
+        );
+    });
+}
+
+/// 被撤销的授权必须带上 `revoked_by` 的 OpId，而不是恒为 `null`：字段来自
+/// `configured_capabilities()` 的第三项 `Option<OpId>`，界面据此显示撤销来源。
+#[test]
+fn management_self_reports_the_revoking_op_of_a_revoked_grant() {
+    crate::runtime::handle().block_on(async {
+        let subject = Identity::generate().unwrap();
+        let principal = gov::principal_id(&subject.public());
+        let (mut lab, _) = managed_with(
+            move |_| {
+                vec![Action::GrantCapability(gov::GrantCapability {
+                    subject: principal,
+                    mask: gov::DELEGATE_ADMIN,
+                    scope: gov::Scope::Network,
+                    not_before: 0,
+                    expires: PERMANENT,
+                })]
+            },
+            true,
+        );
+        // 找到这条授权，再以治理根撤销它。
+        let state = lab.nodes[0].authorized_config().unwrap().clone();
+        let grant = state
+            .configured_capabilities()
+            .find(|(_, g, _)| g.subject == principal)
+            .map(|(id, _, _)| id)
+            .expect("fixture 里应有该授权");
+        let revoke = proposal(
+            &lab.root,
+            state.next_root_sequence().unwrap(),
+            Action::RevokeCapability(gov::RevokeCapability { grant }),
+        );
+        let revoke_id = revoke.id().unwrap();
+        lab.nodes[0].submit_config(revoke, WALL, NOW).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                lab.nodes[0].management_tick(WALL, NOW).unwrap();
+                if lab.nodes[0]
+                    .authorized_config()
+                    .is_ok_and(|state| state.has_op(&revoke_id))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut rpc = dispatcher(&lab, 0, "");
+        let reply = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            Some(&subject),
+            false,
+            envelope("management.self", json!({}), None),
+        )
+        .await;
+        let grants = reply["result"]["grants"].as_array().expect("grants 数组");
+        assert_eq!(grants.len(), 1, "撤销不删除条目");
+        assert_eq!(grants[0]["grant"], json!(Hex(grant)));
+        assert_eq!(grants[0]["active"], json!(false), "撤销后不再当前有效");
+        assert_eq!(
+            grants[0]["revoked_by"],
+            json!(Hex(revoke_id)),
+            "被撤销的授权必须带上撤销它的 OpId"
         );
     });
 }
