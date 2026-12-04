@@ -5,7 +5,10 @@
 //! decoding nor reachability grants authority.
 //! This module makes no OS routing changes and does not perform masquerading.
 
-use crate::{Error, NodeId, Result};
+use crate::{
+    Error, NetworkId, NodeId, Result,
+    identity::{Identity, node_id},
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -48,6 +51,56 @@ impl CidrPrefix {
         }
     }
 
+    /// `self` is the same family as `other` and any address of `other` also belongs to `self`.
+    /// An authority that publishes a covering prefix may delegate a more specific one.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.addr.is_ipv4() == other.addr.is_ipv4()
+            && self.len <= other.len
+            && self.contains(other.addr)
+    }
+
+    /// Whether a route for this prefix may steer unicast traffic. The default route is the one
+    /// shape allowed to cover everything; every other prefix must stay clear of loopback,
+    /// link-local, multicast, broadcast and the unspecified address.
+    pub fn routable(&self) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        // `overlaps` is symmetric, so one comparison against each forbidden range refuses a
+        // prefix both inside it and wider than it.
+        let forbidden_v4: [(Ipv4Addr, u8); 4] = [
+            (Ipv4Addr::UNSPECIFIED, 8),
+            (Ipv4Addr::new(127, 0, 0, 0), 8),
+            (Ipv4Addr::new(169, 254, 0, 0), 16),
+            (Ipv4Addr::new(224, 0, 0, 0), 3),
+        ];
+        match self.addr {
+            IpAddr::V4(_) => forbidden_v4.iter().all(|&(network, len)| {
+                !self.overlaps(&Self {
+                    addr: IpAddr::V4(network),
+                    len,
+                })
+            }),
+            // `ff00::/8` is multicast; one octet comparison covers the whole block. `fe80::/10`
+            // is link-local and `::1/128` loopback.
+            IpAddr::V6(address) => {
+                address.octets()[0] != 0xff
+                    && !self.overlaps(&Self {
+                        addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                        len: 128,
+                    })
+                    && !self.overlaps(&Self {
+                        addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                        len: 128,
+                    })
+                    && !self.overlaps(&Self {
+                        addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
+                        len: 10,
+                    })
+            }
+        }
+    }
+
     // Callers provide a length already bounded by the address family.
     fn covering(addr: IpAddr, len: u8) -> Self {
         let addr = match (addr, len) {
@@ -66,6 +119,13 @@ impl CidrPrefix {
 
 fn address_bits(ip: IpAddr) -> u8 {
     if ip.is_ipv4() { 32 } else { 128 }
+}
+
+impl std::fmt::Display for CidrPrefix {
+    /// Canonical `address/length`, the one spelling every `ip route` argv is compared against.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.addr, self.len)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +247,204 @@ impl RouteAdvertisement {
             ),
         })
     }
+}
+
+/// Wire magic of one signed route record.
+pub const ROUTE_RECORD_MAGIC: [u8; 4] = *b"RTAD";
+const ROUTE_RECORD_VERSION: u8 = 1;
+const ROUTE_RECORD_DOMAIN: &[u8] = b"bee-route-advertisement-v1\0";
+const ROUTE_RECORD_HEADER: usize = 4 + 1 + 32 + 32 + 16 + 8 + 8 + 1 + 2;
+/// Maximum encoded length of one signed record (IPv6 prefix and a full-length group).
+pub const MAX_ROUTE_RECORD_BYTES: usize = ROUTE_RECORD_HEADER + MAX_ADV_BYTES + 64;
+/// Longest validity window a record may declare, in UNIX seconds.
+pub const MAX_ADVERTISEMENT_TTL_SECS: u64 = 600;
+/// Tolerated clock lead of a publisher, in UNIX seconds.
+pub const ADVERTISEMENT_CLOCK_SKEW_SECS: u64 = 60;
+
+/// One advertisement signed by its original advertiser, not by the forwarding neighbour.
+///
+/// The enclosing CONTROL frame only proves the direct neighbour that delivered the record;
+/// the envelope here proves who advertised it, which network it belongs to and that the
+/// receiver may treat it as a fresh version of one prefix. A withdrawal carries the same
+/// signed fields with `withdraw` set and a strictly higher sequence; receivers keep the
+/// sequence floor even after the record expires so an older version can never come back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteRecord {
+    pub network: NetworkId,
+    pub publisher: [u8; 32],
+    pub boot: [u8; 16],
+    pub issued: u64,
+    pub expires: u64,
+    pub withdraw: bool,
+    pub advertisement: RouteAdvertisement,
+    signature: [u8; 64],
+}
+
+impl RouteRecord {
+    pub fn sign(
+        advertisement: RouteAdvertisement,
+        identity: &Identity,
+        network: NetworkId,
+        boot: [u8; 16],
+        issued: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        Self::sign_with(
+            advertisement,
+            identity,
+            network,
+            boot,
+            issued,
+            expires,
+            false,
+        )
+    }
+
+    pub fn withdraw(
+        advertisement: RouteAdvertisement,
+        identity: &Identity,
+        network: NetworkId,
+        boot: [u8; 16],
+        issued: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        Self::sign_with(
+            advertisement,
+            identity,
+            network,
+            boot,
+            issued,
+            expires,
+            true,
+        )
+    }
+
+    fn sign_with(
+        advertisement: RouteAdvertisement,
+        identity: &Identity,
+        network: NetworkId,
+        boot: [u8; 16],
+        issued: u64,
+        expires: u64,
+        withdraw: bool,
+    ) -> Result<Self> {
+        let mut record = Self {
+            network,
+            publisher: identity.public(),
+            boot,
+            issued,
+            expires,
+            withdraw,
+            advertisement,
+            signature: [0; 64],
+        };
+        record.check_window()?;
+        if node_id(&record.publisher) != record.advertisement.advertiser {
+            return Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"));
+        }
+        let mut input = ROUTE_RECORD_DOMAIN.to_vec();
+        input.extend(record.unsigned()?);
+        record.signature = identity.sign(&input);
+        Ok(record)
+    }
+
+    pub fn advertiser(&self) -> NodeId {
+        node_id(&self.publisher)
+    }
+
+    fn check_window(&self) -> Result<()> {
+        if self.expires <= self.issued {
+            return Err(Error::Invalid("ROUTE_BAD_VALIDITY_WINDOW"));
+        }
+        if self.expires - self.issued > MAX_ADVERTISEMENT_TTL_SECS {
+            return Err(Error::Invalid("ROUTE_TTL_TOO_LONG"));
+        }
+        Ok(())
+    }
+
+    fn unsigned(&self) -> Result<Vec<u8>> {
+        let advertisement = self.advertisement.encode();
+        let length =
+            u16::try_from(advertisement.len()).map_err(|_| Error::Invalid("ROUTE_BAD_LENGTH"))?;
+        let mut out = Vec::with_capacity(ROUTE_RECORD_HEADER + advertisement.len());
+        out.extend(ROUTE_RECORD_MAGIC);
+        out.push(ROUTE_RECORD_VERSION);
+        out.extend(self.network);
+        out.extend(self.publisher);
+        out.extend(self.boot);
+        out.extend(self.issued.to_be_bytes());
+        out.extend(self.expires.to_be_bytes());
+        out.push(u8::from(self.withdraw));
+        out.extend(length.to_be_bytes());
+        out.extend(advertisement);
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = self.unsigned()?;
+        out.extend(self.signature);
+        Ok(out)
+    }
+
+    /// Rejects unknown flags, foreign magic/version, truncated fields and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < ROUTE_RECORD_HEADER + 64 || bytes.len() > MAX_ROUTE_RECORD_BYTES {
+            return Err(Error::Invalid("ROUTE_BAD_RECORD_LENGTH"));
+        }
+        if bytes[..4] != ROUTE_RECORD_MAGIC || bytes[4] != ROUTE_RECORD_VERSION {
+            return Err(Error::Invalid("ROUTE_BAD_RECORD_MAGIC"));
+        }
+        let flags = bytes[101];
+        if flags & !1 != 0 {
+            return Err(Error::Invalid("ROUTE_BAD_RECORD_FLAGS"));
+        }
+        let advertisement_len = usize::from(u16::from_be_bytes([bytes[102], bytes[103]]));
+        let signature_offset = ROUTE_RECORD_HEADER + advertisement_len;
+        if advertisement_len == 0 || signature_offset + 64 != bytes.len() {
+            return Err(Error::Invalid("ROUTE_BAD_RECORD_LENGTH"));
+        }
+        Ok(Self {
+            network: bytes[5..37].try_into().expect("fixed network field"),
+            publisher: bytes[37..69].try_into().expect("fixed publisher field"),
+            boot: bytes[69..85].try_into().expect("fixed boot field"),
+            issued: u64::from_be_bytes(bytes[85..93].try_into().expect("fixed issued field")),
+            expires: u64::from_be_bytes(bytes[93..101].try_into().expect("fixed expiry field")),
+            withdraw: flags & 1 != 0,
+            advertisement: RouteAdvertisement::decode(
+                &bytes[ROUTE_RECORD_HEADER..signature_offset],
+            )?,
+            signature: bytes[signature_offset..]
+                .try_into()
+                .expect("checked signature width"),
+        })
+    }
+
+    /// Signature, network, window and advertiser binding. Membership and prefix authority
+    /// remain the caller's decision: a valid signature never grants either.
+    pub fn verify_origin(&self, network: NetworkId, wall: u64) -> Result<()> {
+        if self.network != network {
+            return Err(Error::Invalid("ROUTE_BAD_NETWORK"));
+        }
+        if self.advertisement.advertiser != node_id(&self.publisher) {
+            return Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"));
+        }
+        self.check_window()?;
+        if self.issued > wall.saturating_add(ADVERTISEMENT_CLOCK_SKEW_SECS) {
+            return Err(Error::Invalid("ROUTE_ISSUED_IN_FUTURE"));
+        }
+        if self.expires <= wall {
+            return Err(Error::Invalid("ROUTE_ADVERTISEMENT_EXPIRED"));
+        }
+        let mut input = ROUTE_RECORD_DOMAIN.to_vec();
+        input.extend(self.unsigned()?);
+        crate::identity::verify_signature(&self.publisher, &input, &self.signature)
+            .map_err(|_| Error::Invalid("ROUTE_BAD_SIGNATURE"))
+    }
+}
+
+/// Whether these bytes claim to be a signed route record.
+pub fn is_route_record(bytes: &[u8]) -> bool {
+    bytes.starts_with(&ROUTE_RECORD_MAGIC)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,7 +721,7 @@ impl ForwardingTable {
     /// Conflict intersections cannot fall through to a covering route or an exit default.
     pub fn lookup(&self, ip: IpAddr) -> ForwardingDecision<'_> {
         use ForwardingDecision::*;
-        if reserved(ip)
+        if reserved_destination(ip)
             || self
                 .blocked_prefixes
                 .iter()
@@ -502,15 +760,36 @@ impl ForwardingTable {
     }
 }
 
-fn is_lan(ip: IpAddr) -> bool {
+/// Whether `ip` is not reachable as ordinary public unicast: RFC 1918 private, carrier-grade NAT
+/// (`100.64.0.0/10`), or IPv6 unique-local. This is the space an exit node reaches only with an
+/// explicit local grant, and never merely because it publishes a default route.
+///
+/// `Ipv4Addr::is_private` deliberately excludes CGNAT, because it is not an RFC 1918 private
+/// network; it is nonetheless inside a carrier's network and never a public destination. Letting
+/// an exit default carry it would let a member probe the operator's shared address space through
+/// a gateway that has no business routing there.
+pub fn is_lan(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V4(ip) => ip.is_private() || is_cgnat(ip),
+        // `fc00::/7` is ULA. `fec0::/10` used to be site-local and was deprecated by RFC 3879;
+        // it is not in use and must not appear as a destination here, so it is *not* treated as a
+        // LAN either: `reserved_destination`'s prefix rules already keep it out of routable
+        // advertisements, and widening `is_lan` would silently make it an exit exception.
         IpAddr::V6(ip) => ip.is_unique_local(),
     }
 }
 
-// Reject host-local and non-unicast destinations, and IPv6 aliases of IPv4 addresses.
-fn reserved(ip: IpAddr) -> bool {
+/// `100.64.0.0/10`, the shared address space of RFC 6598.
+fn is_cgnat(ip: Ipv4Addr) -> bool {
+    let bits = u32::from(ip);
+    bits & 0xffc0_0000 == 0x6440_0000
+}
+
+/// Reject host-local and non-unicast destinations, and IPv6 aliases of IPv4 addresses.
+///
+/// Public so a gateway predicate can apply the same rule to a published prefix before it sends a
+/// member's packet to the underlay, instead of re-deriving the forbidden ranges.
+pub fn reserved_destination(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             ip.is_loopback() || ip.is_link_local() || matches!(ip.octets()[0], 0 | 224..=255)

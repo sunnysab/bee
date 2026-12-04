@@ -1,0 +1,28 @@
+[package]
+name = "apiary"
+version = "0.1.0"
+description = "bee mesh 的桌面管理端"
+edition = "2024"
+rust-version = "1.99"
+license = "GPL-3.0-only"
+
+# 本目录是独立工作区：仓库根的 Cargo.toml 不包含它，
+# 但错误码复用仓库内的 bee-apiary-core，不复制字符串字面量。
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+async-trait = "0.1"
+bee-apiary-core = { path = "../../../crates/bee-apiary-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13", features = [] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+# 只用到本机 Unix socket 传输与期限；Tauri 自带 tokio 运行时，这里不另建。
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "time"] }
+
+[dev-dependencies]
+tauri = { version = "2.13", features = ["test"] }

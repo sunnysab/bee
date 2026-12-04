@@ -27,6 +27,16 @@ const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
 const MAX_LOCAL_LINKS: usize = 16;
 
+/// 逐邻居发送一条记录。路由广告有自己的专用载荷；把它们塞进 Autonomy 会让
+/// 接收方仅按“拓扑/票据记录”解析，且违反“路由广告不得随 bond 泛洪”的约定。
+fn record_payload(bytes: Vec<u8>) -> Payload {
+    if bee_core::routing::is_route_record(&bytes) {
+        Payload::Route { record: bytes }
+    } else {
+        Payload::Autonomy { record: bytes }
+    }
+}
+
 type LinkKey = (NodeId, TransportKind);
 type LinkFact = ([u8; 16], [u8; 32]);
 #[derive(Clone, PartialEq, Eq)]
@@ -131,6 +141,10 @@ impl State {
 
     pub(crate) fn request_refresh(&mut self) {
         self.next_publish = 0;
+    }
+    /// 本进程的公开启动标识，用于区分一次重启前后的路由广告。
+    pub(crate) fn boot_id(&self) -> [u8; 16] {
+        self.boot
     }
     pub(crate) fn restore_authority(&mut self, ticket: Ticket) -> Result<()> {
         self.check_ticket(&ticket)?;
@@ -781,15 +795,7 @@ impl Node {
             .remember(ticket.clone(), ticket.claims.revoked, false, true)?;
         if changed && id != self.id() && self.gossip_peers(now).contains(&id) {
             // Best effort before closing the subject's transport; safety never depends on delivery.
-            let _ = self.send_new(
-                id,
-                id,
-                &Payload::Autonomy {
-                    record: ticket.encode()?,
-                },
-                wall,
-                now,
-            );
+            let _ = self.send_new(id, id, &record_payload(ticket.encode()?), wall, now);
         }
         if ticket.claims.revoked || id == self.id() {
             self.admit_member_ticket(ticket.clone(), wall, now)?;
@@ -1376,7 +1382,8 @@ impl Node {
                 Key::Node(origin) => Record::decode(&bytes).ok().map(|r| (origin, r.sequence)),
                 _ => None,
             };
-            let result = self.send_new(peer, peer, &Payload::Autonomy { record: bytes }, wall, now);
+            let payload = record_payload(bytes);
+            let result = self.send_new(peer, peer, &payload, wall, now);
             match &result {
                 Ok(_) => self.enrollment.as_mut().expect("present").autonomy.sent += 1,
                 Err(_) => self.stats.control_errors += 1,

@@ -5,7 +5,7 @@
 //! creates no device, installs no address or route, starts no process and speaks no parent/child
 //! protocol. Member identity, tickets and durable state stay with the unprivileged side, so
 //! `member_config` is validated as a path and never opened here.
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, routing::CidrPrefix};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -59,6 +59,8 @@ const HOST_PREFIX_OVERLAP: &str = "HOST_PREFIX_OVERLAP";
 const HOST_ADDRESS_LIMIT: &str = "HOST_ADDRESS_LIMIT";
 const HOST_ROUTE_LIMIT: &str = "HOST_ROUTE_LIMIT";
 const HOST_ENDPOINT_LIMIT: &str = "HOST_ENDPOINT_LIMIT";
+const HOST_NAT_LIMIT: &str = "HOST_NAT_LIMIT";
+const HOST_FORWARD_LIMIT: &str = "HOST_FORWARD_LIMIT";
 const HOST_VIEW_OVERLAP: &str = "HOST_VIEW_OVERLAP";
 const HOST_VIEW_OUTSIDE: &str = "HOST_VIEW_OUTSIDE";
 const HOST_ENDPOINT_CONFLICT: &str = "HOST_ENDPOINT_CONFLICT";
@@ -299,12 +301,106 @@ impl Config {
         })
     }
 
-    /// Trust boundary for one desired view: the parent checks the whole set before touching the
-    /// kernel, and never installs an address that is also a route or a real underlay endpoint.
+    /// Trust boundary for the address half of one view: the parent checks the whole set before
+    /// touching the kernel, and never installs an address that is also a route or a real underlay
+    /// endpoint. The gateway half is checked separately by [`Self::check_gateway`].
     pub(super) fn check_addresses(
         &self,
         addresses: &BTreeSet<IpAddr>,
-        routes: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<CidrPrefix>,
+        endpoints: &BTreeSet<IpAddr>,
+    ) -> Result<()> {
+        self.check_limits(addresses, routes, endpoints)?;
+        for address in addresses {
+            if !self
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| prefix.contains(*address))
+            {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+            // An address equal to the transport endpoint would steer the member's own
+            // underlying traffic into the TUN.
+            if endpoints.contains(address) {
+                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
+            }
+            // 本机地址同时被一条路由覆盖，会让它既本地又远端。
+            if routes.iter().any(|route| route.contains(*address)) {
+                return Err(Error::Invalid(HOST_VIEW_OVERLAP));
+            }
+        }
+        Ok(())
+    }
+
+    /// The gateway half: prefixes, the masqueraded subset and whether forwarding is asked for.
+    ///
+    /// A transit prefix learned from an advertisement is outside the administrator's private
+    /// grant by nature, so it is admitted only when this node actually acts as a gateway. Every
+    /// other prefix must stay inside `allowed_prefixes`, exactly as before.
+    pub(super) fn check_gateway(
+        &self,
+        routes: &BTreeSet<CidrPrefix>,
+        masquerade: &BTreeSet<CidrPrefix>,
+        forward: bool,
+        endpoints: &BTreeSet<IpAddr>,
+    ) -> Result<()> {
+        if routes.len() > MAX_ENTRIES {
+            return Err(Error::Invalid(HOST_ROUTE_LIMIT));
+        }
+        // 伪装的前缀是本机 *自己发布* 的前缀，按设计不进 `routes`（那是「通往别处」
+        // 的集合），所以不能要求子集关系。但它仍必须有上界：本机被授权处理的地址范围
+        // 之外的前缀一旦进入 NAT，成员就能借它访问管理员从未授权的网络。
+        // 「有 NAT 必须有转发」另由 `Desired::validate` 在每次下发时判一次。
+        if masquerade.len() > MAX_ENTRIES {
+            return Err(Error::Invalid(HOST_NAT_LIMIT));
+        }
+        // 没有转发就没有需要伪装的流量，二者是同一个网关状态的两面。
+        if !masquerade.is_empty() && !forward {
+            return Err(Error::Invalid(HOST_FORWARD_LIMIT));
+        }
+        for prefix in masquerade {
+            // The default route is the exit role, not a network this host is addressed in:
+            // `allowed_prefixes` names the private ranges the helper may *own*, and a grant can
+            // never contain `/0` because the parser requires a private prefix of length ≥ 1.
+            // Requiring it inside a grant would make publishing an exit impossible. What keeps it
+            // safe instead is that it needs `forward` above and that the data plane refuses every
+            // LAN destination through a default (`exit_blocked`), so it NATs public unicast only.
+            // `/0` covers every endpoint by definition, so neither the grant nor the endpoint
+            // check can apply to it: it is not a network this host is addressed in, only the role
+            // that lets public traffic leave. `forward` is the one condition it must satisfy.
+            if prefix.is_default() {
+                continue;
+            }
+            let inside = self.allowed_prefixes.iter().any(|allowed| {
+                allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len()
+            });
+            if !inside {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+            if endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
+                return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+            }
+        }
+        for route in routes {
+            let inside = self
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| prefix.contains(route.addr()) && prefix.length <= route.prefix_len());
+            if !inside && !forward {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+            if endpoints.iter().any(|endpoint| route.contains(*endpoint)) {
+                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded sets, before either half looks at a single entry.
+    fn check_limits(
+        &self,
+        addresses: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<CidrPrefix>,
         endpoints: &BTreeSet<IpAddr>,
     ) -> Result<()> {
         if addresses.len() > MAX_ENTRIES {
@@ -315,24 +411,6 @@ impl Config {
         }
         if endpoints.len() > MAX_ENTRIES {
             return Err(Error::Invalid(HOST_ENDPOINT_LIMIT));
-        }
-        if !addresses.is_disjoint(routes) {
-            // Such an address would be local and remote at the same time.
-            return Err(Error::Invalid(HOST_VIEW_OVERLAP));
-        }
-        for address in addresses.iter().chain(routes.iter()) {
-            if !self
-                .allowed_prefixes
-                .iter()
-                .any(|prefix| prefix.contains(*address))
-            {
-                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
-            }
-            // A host route or address equal to the transport endpoint would steer the member's
-            // own underlying traffic into the TUN.
-            if endpoints.contains(address) {
-                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
-            }
         }
         Ok(())
     }
@@ -765,14 +843,15 @@ mod tests {
             );
             let config = Config::parse(text.as_bytes()).expect("an accepted document");
             assert_eq!(config.allowed_prefixes.len(), 2);
-            let empty = BTreeSet::new();
+            let empty: BTreeSet<IpAddr> = BTreeSet::new();
+            let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
             assert!(
                 config
-                    .check_addresses(&set(&["10.64.3.4", "fd00::abcd"]), &empty, &empty)
+                    .check_addresses(&set(&["10.64.3.4", "fd00::abcd"]), &no_routes, &empty)
                     .is_ok()
             );
             assert_eq!(
-                rejection(config.check_addresses(&set(&["8.8.8.8"]), &empty, &empty)),
+                rejection(config.check_addresses(&set(&["8.8.8.8"]), &no_routes, &empty)),
                 HOST_VIEW_OUTSIDE
             );
         }
@@ -1036,32 +1115,65 @@ mod tests {
             .collect()
     }
 
+    fn routes(values: &BTreeSet<IpAddr>) -> BTreeSet<CidrPrefix> {
+        values
+            .iter()
+            .map(|address| {
+                let len = if address.is_ipv4() { 32 } else { 128 };
+                CidrPrefix::new(*address, len).unwrap()
+            })
+            .collect()
+    }
+
+    fn routes_of(values: &[&str]) -> BTreeSet<CidrPrefix> {
+        // `10.64.0.0/16` and `fd00::/8` are prefixes here, not host addresses: parse the length
+        // that is written, defaulting to a full-length host only when none is given.
+        values
+            .iter()
+            .map(|value| {
+                let (address, len) = value.split_once('/').unwrap_or((value, ""));
+                let address: IpAddr = address.parse().unwrap();
+                let len = if len.is_empty() {
+                    if address.is_ipv4() { 32 } else { 128 }
+                } else {
+                    len.parse().unwrap()
+                };
+                CidrPrefix::new(address, len).unwrap()
+            })
+            .collect()
+    }
+
     #[test]
     fn the_requested_view_is_bounded_and_disjoint() {
         let config = Config::parse(&standard()).unwrap();
-        let empty = BTreeSet::new();
-        assert!(config.check_addresses(&empty, &empty, &empty).is_ok());
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        assert!(config.check_addresses(&empty, &no_routes, &empty).is_ok());
         let addresses = counted(10, 64, MAX_ENTRIES);
-        let routes = counted(10, 64, MAX_ENTRIES);
+        let route_set = routes(&counted(10, 64, MAX_ENTRIES));
         let endpoints = counted(198, 51, MAX_ENTRIES);
-        assert!(config.check_addresses(&addresses, &empty, &empty).is_ok());
-        assert!(config.check_addresses(&empty, &routes, &empty).is_ok());
-        assert!(config.check_addresses(&empty, &empty, &endpoints).is_ok());
+        assert!(config.check_addresses(&addresses, &no_routes, &empty).is_ok());
+        assert!(config.check_addresses(&empty, &route_set, &empty).is_ok());
+        assert!(config.check_addresses(&empty, &no_routes, &endpoints).is_ok());
         assert_eq!(
-            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &empty, &empty)),
+            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &no_routes, &empty)),
             HOST_ADDRESS_LIMIT
         );
         assert_eq!(
-            rejection(config.check_addresses(&empty, &counted(10, 64, MAX_ENTRIES + 1), &empty)),
+            rejection(config.check_addresses(
+                &empty,
+                &routes(&counted(10, 64, MAX_ENTRIES + 1)),
+                &empty
+            )),
             HOST_ROUTE_LIMIT
         );
         assert_eq!(
-            rejection(config.check_addresses(&empty, &empty, &counted(198, 51, MAX_ENTRIES + 1))),
+            rejection(config.check_addresses(&empty, &no_routes, &counted(198, 51, MAX_ENTRIES + 1))),
             HOST_ENDPOINT_LIMIT
         );
         let shared = set(&["10.64.0.1"]);
         assert_eq!(
-            rejection(config.check_addresses(&shared, &shared, &empty)),
+            rejection(config.check_addresses(&shared, &routes(&shared), &empty)),
             HOST_VIEW_OVERLAP
         );
     }
@@ -1069,26 +1181,28 @@ mod tests {
     #[test]
     fn the_view_stays_inside_the_administered_prefixes() {
         let config = Config::parse(&standard()).unwrap();
-        let empty = BTreeSet::new();
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
         for value in ["10.65.0.1", "11.0.0.1", "fc00::1", "2001:db8::1", "fe80::1"] {
             assert_eq!(
-                rejection(config.check_addresses(&set(&[value]), &empty, &empty)),
+                rejection(config.check_addresses(&set(&[value]), &no_routes, &empty)),
                 HOST_VIEW_OUTSIDE,
                 "{value}"
             );
             assert_eq!(
-                rejection(config.check_addresses(&empty, &set(&[value]), &empty)),
+                rejection(config.check_gateway(&routes_of(&[value]), &no_routes, false, &empty)),
                 HOST_VIEW_OUTSIDE,
                 "{value}"
             );
         }
         assert!(
             config
-                .check_addresses(
-                    &set(&["10.64.3.4", "fd00::abcd"]),
-                    &set(&["10.64.255.255"]),
-                    &empty
-                )
+                .check_addresses(&set(&["10.64.3.4", "fd00::abcd"]), &no_routes, &empty)
+                .is_ok()
+        );
+        assert!(
+            config
+                .check_gateway(&routes_of(&["10.64.9.9", "fd00::9"]), &no_routes, false, &empty)
                 .is_ok()
         );
     }
@@ -1103,7 +1217,12 @@ mod tests {
             HOST_ENDPOINT_CONFLICT
         );
         assert_eq!(
-            rejection(config.check_addresses(&none, &set(&["fd00::9"]), &endpoints)),
+            rejection(config.check_gateway(
+                &routes_of(&["fd00::9"]),
+                &BTreeSet::new(),
+                false,
+                &endpoints
+            )),
             HOST_ENDPOINT_CONFLICT
         );
         // An endpoint that is not installed is the normal case.
@@ -1111,10 +1230,103 @@ mod tests {
             config
                 .check_addresses(
                     &set(&["10.64.9.8"]),
-                    &set(&["10.64.9.7"]),
+                    &routes_of(&["10.64.9.7"]),
                     &set(&["192.0.2.7", "fd00::9"])
                 )
                 .is_ok()
+        );
+    }
+
+    /// A published prefix is deliberately *not* in `routes` (that set is "routes to somewhere
+    /// else"), so masquerade can never be a subset of it. The policy only bounds the set; the
+    /// NAT-without-forward pairing is enforced once in `Desired::validate`.
+    #[test]
+    fn a_published_prefix_may_be_masqueraded_without_being_a_route() {
+        let config = Config::parse(&standard()).unwrap();
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        // Masquerade present while routes is empty: allowed, because the prefix is the node's own.
+        assert!(
+            config
+                .check_gateway(&no_routes, &routes_of(&["10.64.0.0"]), true, &empty)
+                .is_ok()
+        );
+        // NAT without forwarding is still refused here.
+        assert_eq!(
+            rejection(config.check_gateway(
+                &no_routes,
+                &routes_of(&["10.64.0.0"]),
+                false,
+                &empty
+            )),
+            HOST_FORWARD_LIMIT
+        );
+        // The bound still applies.
+        let too_many: BTreeSet<CidrPrefix> = (0..=MAX_ENTRIES)
+            .map(|index| {
+                let address = std::net::Ipv4Addr::new(
+                    10,
+                    64,
+                    u8::try_from(index / 256).unwrap(),
+                    u8::try_from(index % 256).unwrap(),
+                );
+                CidrPrefix::new(IpAddr::V4(address), 32).unwrap()
+            })
+            .collect();
+        assert_eq!(too_many.len(), MAX_ENTRIES + 1);
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &too_many, true, &empty)),
+            HOST_NAT_LIMIT
+        );
+    }
+
+    /// Masquerade is not a subset of `routes`, so it needs its own bound: a prefix outside the
+    /// administrator's grant would let a member reach a network this host was never allowed to
+    /// touch, and NAT would silently make it work.
+    #[test]
+    fn a_masqueraded_prefix_must_stay_inside_the_host_grant() {
+        let config = Config::parse(&standard()).unwrap();
+        let empty: BTreeSet<IpAddr> = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        // Inside the grant: allowed. This is the gateway's own LAN.
+        assert!(
+            config
+                .check_gateway(&no_routes, &routes_of(&["10.64.0.0/16"]), true, &empty)
+                .is_ok()
+        );
+        // Outside it: refused, even though forwarding is on.
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &routes_of(&["10.99.0.0/16"]), true, &empty)),
+            HOST_VIEW_OUTSIDE
+        );
+        // A wider prefix that merely contains a granted address is not inside the grant.
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &routes_of(&["10.0.0.0/8"]), true, &empty)),
+            HOST_VIEW_OUTSIDE
+        );
+        // The default route is the exit role: a grant can never contain it, so it is admitted by
+        // `forward` alone. Without forwarding it is still refused (nothing to masquerade).
+        assert!(
+            config
+                .check_gateway(&no_routes, &routes_of(&["0.0.0.0/0"]), true, &empty)
+                .is_ok(),
+            "an exit node must be able to publish the default route"
+        );
+        let default_only = routes_of(&["0.0.0.0/0"]);
+        assert_eq!(
+            rejection(config.check_gateway(&no_routes, &default_only, false, &empty)),
+            HOST_FORWARD_LIMIT
+        );
+        // An endpoint inside a masqueraded prefix is a conflict: the broad NAT prefix would
+        // swallow this host's own real endpoint.
+        assert_eq!(
+            rejection(config.check_gateway(
+                &no_routes,
+                &routes_of(&["10.64.0.0/16"]),
+                true,
+                &set(&["10.64.3.9"])
+            )),
+            HOST_ENDPOINT_CONFLICT
         );
     }
 

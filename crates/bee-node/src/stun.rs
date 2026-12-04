@@ -436,6 +436,8 @@ impl Node {
         Ok(())
     }
 
+    /// 撤销 STUN 目标只由 Linux 的服务连接路径（`service/connectivity`）调用。
+    #[cfg(target_os = "linux")]
     pub(crate) fn withdraw_stun_target(&mut self, socket: usize, server: SocketAddr) {
         let _ = self.cancel_stun(socket, server);
         self.stun.observations.remove(&(socket as u32, server));

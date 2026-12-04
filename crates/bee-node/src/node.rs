@@ -82,6 +82,11 @@ pub(crate) struct PmtuKey {
     pub(crate) hop_epoch: EpochId,
 }
 
+/// 一次值得被内核错误引用的发送。
+///
+/// 引用比对只发生在 `IP_RECVERR` 的错误队列上；Android 没有该队列，也就无从引用，
+/// 因此这条记录连同 [`NeighborTransports::pmtu_sent`] 一起只在 Linux 上存在。
+#[cfg(target_os = "linux")]
 pub(crate) struct PmtuSent {
     pub(crate) key: PmtuKey,
     pub(crate) sent_at: u64,
@@ -253,6 +258,10 @@ pub struct Node {
     pub(crate) enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
     pub(crate) service_plane: Option<service::Plane>,
+    #[cfg(target_os = "linux")]
+    pub(crate) routing: Option<routing::Routes>,
+    #[cfg(target_os = "linux")]
+    pub(crate) routing_store: Option<routing::Store>,
     #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
     pub(crate) port_mapping: Option<connectivity::mapping::PortMapping>,
     /// Monotonic generation source of this Node's mapping slots; a new enable never reuses one.
@@ -369,6 +378,10 @@ impl Node {
     ///
     /// The permit answers every transport question and is the only handle the native sockets are
     /// opened through, so the policy and the sockets can never come from different declarations.
+    ///
+    /// Android 没有 permit 这种内核声明（权限由 VpnService 与文件属主承担），因此该入口
+    /// 只存在于 Linux；Android 走 [`Self::bind_with_policy`]，不存在「空 permit」的伪装。
+    #[cfg(target_os = "linux")]
     pub fn bind_with_permit(
         identity: Identity,
         trust: Trust,
@@ -393,7 +406,7 @@ impl Node {
         require_hop_auth: bool,
         limits: Limits,
         policy: Arc<dyn TransportPolicy>,
-        permit: Option<permit::HostPermit>,
+        permit: Option<HostPermit>,
     ) -> Result<Self> {
         policy.check_alive()?;
         if !(1..=MAX_BIND_ADDRESSES).contains(&addresses.len())
@@ -417,6 +430,7 @@ impl Node {
         // A permit is a declaration about one network and one node. Binding it elsewhere would
         // let a permit issued for one identity answer for every later transport decision of
         // another, so the binding is checked on every entry point, not only the member loader.
+        #[cfg(target_os = "linux")]
         if let Some(permit) = &permit
             && (permit.network_id() != trust.network || permit.local_node_id() != identity.id())
         {
@@ -443,17 +457,27 @@ impl Node {
             challenge_ttl_ms: REBIND_CHALLENGE_TTL_MS,
             cooldown_ms: RebindConfig::default().cooldown_ms,
         };
+        // 只有 Linux 的 permit 能成为重绑定观察的内核凭据；Android 只有直接策略。
+        #[cfg(target_os = "linux")]
         let rebindings = match &permit {
             Some(permit) => Rebindings::new_native(rebind_config, permit.core().clone())?,
             None => Rebindings::new(rebind_config)?,
         };
+        #[cfg(not(target_os = "linux"))]
+        let rebindings = Rebindings::new(rebind_config)?;
         let mut sockets = Vec::new();
         for address in addresses {
+            // Linux 的外层 socket 由 permit 声明并在创建后开启 PMTU 错误归属；
+            // Android 没有 permit，也没有 `IP_RECVERR` 错误队列，直接建普通 UDP socket。
+            #[cfg(target_os = "linux")]
             let socket = match &permit {
                 Some(permit) => native::bind_udp(permit, *address)?,
                 None => UdpSocket::bind(address)?,
             };
+            #[cfg(not(target_os = "linux"))]
+            let socket = UdpSocket::bind(address)?;
             socket.set_nonblocking(true)?;
+            #[cfg(target_os = "linux")]
             native::configure_mesh_pmtu(&socket)?;
             sockets.push(socket.into());
         }
@@ -472,6 +496,10 @@ impl Node {
             enrollment: None,
             #[cfg(target_os = "linux")]
             service_plane: None,
+            #[cfg(target_os = "linux")]
+            routing: None,
+            #[cfg(target_os = "linux")]
+            routing_store: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             port_mapping: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
@@ -1341,6 +1369,7 @@ impl Node {
             if sent != bytes.len() {
                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));
             }
+            #[cfg(target_os = "linux")]
             if let Some(key) = key {
                 self.remember_udp_send(key, bytes, now);
             }
@@ -1472,6 +1501,9 @@ impl Node {
         }
         Ok(packet)
     }
+    /// `send_new` 的唯一非测试调用方是 Linux 的自治/管理路径（`autonomy`、`management`、
+    /// `routing`、`service`）；Android 不组装这类自命名的既有信封。
+    #[cfg(any(test, feature = "lab", target_os = "linux"))]
     pub(crate) fn send_new(
         &mut self,
         next: NodeId,
@@ -1482,6 +1514,8 @@ impl Node {
     ) -> Result<Datagram> {
         self.send_new_with(next, recipient, payload, wall, now, false)
     }
+    /// 与 [`Self::send_new`] 同一组调用方，因此使用同一条平台门控。
+    #[cfg(any(test, feature = "lab", target_os = "linux"))]
     fn send_new_with(
         &mut self,
         next: NodeId,
@@ -1965,6 +1999,8 @@ impl Node {
         self.transports
             .next_hop_budget(peer, now, &self.session_engine.hop_preferred)
     }
+    /// 只有 Linux 的 `IP_RECVERR` 引用会回读发送内容，记录才有意义。
+    #[cfg(target_os = "linux")]
     fn remember_udp_send(&mut self, key: PmtuKey, bytes: &[u8], now: u64) {
         self.transports.remember_udp_send(key, bytes, now);
     }
@@ -1984,12 +2020,12 @@ impl Node {
         self.transports
             .expire_udp_pmtu(now, &self.session_engine.hop_preferred);
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn lower_udp_pmtu(&mut self, key: PmtuKey, limit: usize, now: u64) {
         self.transports
             .lower_udp_pmtu(key, limit, now, &self.session_engine.hop_preferred);
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn apply_udp_error(
         &mut self,
         socket: usize,
@@ -2005,6 +2041,11 @@ impl Node {
             &self.session_engine.hop_preferred,
         );
     }
+    /// Drains the kernel's queued per-datagram errors.
+    ///
+    /// Android 没有 `IP_RECVERR` 错误队列，[`native::mesh_udp_error`] 也无从存在；这里的
+    /// 平台分支因此什么都不排空，而 PMTU 观测只能来自显式的 [`Self::lower_udp_pmtu`]。
+    #[cfg(target_os = "linux")]
     fn drain_udp_errors(
         &mut self,
         socket: usize,
@@ -2013,6 +2054,15 @@ impl Node {
     ) -> bool {
         self.transports
             .drain_udp_errors(socket, now, failed, &self.session_engine.hop_preferred)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn drain_udp_errors(
+        &mut self,
+        _socket: usize,
+        _now: u64,
+        _failed: Option<(PmtuKey, usize)>,
+    ) -> bool {
+        false
     }
     pub(crate) fn check_path_budget(&self, request: &Request, now: u64) -> Result<()> {
         request.validate()?;
@@ -2320,6 +2370,8 @@ impl Node {
             .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
     }
 
+    /// 管理面拓扑投影的调用方只有 `autonomy` 与 `controller`（均为 linux-only）。
+    #[cfg(target_os = "linux")]
     pub(crate) fn project_management_graph(
         &self,
         graph: &mut bee_core::topology::GraphSnapshot,
@@ -2372,8 +2424,26 @@ impl Node {
         packet: &[u8],
         now: Option<u64>,
     ) -> Result<()> {
-        self.access_gate
-            .check_management_packet(self.id(), peer, outgoing, packet, now)
+        let checked =
+            self.access_gate
+                .check_management_packet(self.id(), peer, outgoing, packet, now);
+        // 路由转发只在启用了路由模块的平台存在；其它平台保持原检查的拒绝语义。
+        #[cfg(target_os = "linux")]
+        {
+            match checked {
+                // 直连成员地址的伪造仍然被原检查拒绝；只有经授权的子网/出口转发可以例外。
+                Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+                    if self.routing_authorizes_packet(peer, outgoing, packet, now) =>
+                {
+                    Ok(())
+                }
+                other => other,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            checked
+        }
     }
 
     /// Replace the local packet policy. Local rules can only restrict access.
@@ -2524,22 +2594,32 @@ impl Node {
                     node.record_drop(error);
                     continue;
                 }
+                // 入队之后、交付之前的最后一次授权：路由表、成员租约与策略都可能已经变化。
                 #[cfg(target_os = "linux")]
-                {
-                    let now = node
-                        .enrollment
+                let queued_at = Some(
+                    node.enrollment
                         .as_ref()
-                        .map_or(0, |state| state.current_now());
-                    if node.check_member_lease(packet.peer, now, true).is_err() {
-                        node.stats.dropped += 1;
-                        node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
-                        continue;
-                    }
+                        .map_or(0, |state| state.current_now()),
+                );
+                #[cfg(not(target_os = "linux"))]
+                let queued_at: Option<u64> = None;
+                #[cfg(target_os = "linux")]
+                if queued_at.is_some_and(|now| {
+                    node.check_member_lease(packet.peer, now, true).is_err()
+                }) {
+                    node.stats.dropped += 1;
+                    node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
+                    continue;
                 }
                 if node
-                    .check_management_access(packet.peer, false, None)
+                    .check_management_access(packet.peer, false, queued_at)
                     .and_then(|()| {
-                        node.check_management_packet(packet.peer, false, &packet.packet, None)
+                        node.check_management_packet(
+                            packet.peer,
+                            false,
+                            &packet.packet,
+                            queued_at,
+                        )
                     })
                     .is_err()
                 {
@@ -2682,6 +2762,8 @@ impl Node {
         }
         self.retire_member(peer, wall, now);
     }
+    /// 成员退役只在 Linux 的授权/自治路径上发生；Android 没有可退役的成员声明。
+    #[cfg(any(test, feature = "lab", target_os = "linux"))]
     pub(crate) fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(all(
             target_os = "linux",
@@ -2994,6 +3076,12 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.autonomy_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        // 本机发布与过期清理；未配置路由时是一次常量检查。
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.routing_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
@@ -3648,6 +3736,7 @@ impl Node {
                 let autonomy = matches!(
                     envelope.payload,
                     Payload::Autonomy { .. }
+                        | Payload::Route { .. }
                         | Payload::ServiceObject { .. }
                         | Payload::Management { .. }
                 );
@@ -4102,6 +4191,20 @@ impl Node {
                 Ok(Vec::new())
             }
             #[cfg(target_os = "linux")]
+            Payload::Route { record } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self
+                        .validated_until(ingress, endpoint)
+                        .is_some_and(|until| until > now)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("ROUTE_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_route_record(ingress, record, wall, now)?;
+                Ok(Vec::new())
+            }
+            #[cfg(target_os = "linux")]
             Payload::ServiceObject {
                 record,
                 historical_ticket,
@@ -4249,9 +4352,15 @@ impl Node {
                 self.pending.remove(&message_id);
                 self.challenges.remove(id);
                 self.refresh_validated_transport(ingress, endpoint, now)?;
+                // 反射观测定义在 `autonomy::reflection`，其前提是 Linux 的 permit 声明、
+                // 成员租约与 DHT 种子集合。Android 不做反射观测：这里不记录任何外部地址，
+                // 也就不会把未经声明的地址当作可发布的端点。
+                #[cfg(target_os = "linux")]
                 if udp_arrival && let Ok(external) = socket_address(*family, *port, *ip) {
                     self.observe_bootstrap_address(ingress, endpoint, external, now);
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (family, port, ip);
                 self.path_runtime.policy.live_neighbors.insert(ingress);
                 Ok(Vec::new())
             }
@@ -4694,9 +4803,16 @@ impl Node {
                     Vec::new()
                 };
                 let effects = self.session_engine.sent(prepared, keep_udp_epoch);
-                #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+                // 消费这份握手效果的两处都在 Linux：DHT 的成员就绪通知与映射的入向证据。
+                #[cfg(all(
+                    target_os = "linux",
+                    any(feature = "connectivity-dht", feature = "connectivity-mapping")
+                ))]
                 let h = effects.handshake.expect("committed READY");
-                #[cfg(not(any(feature = "connectivity-dht", feature = "connectivity-mapping")))]
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(feature = "connectivity-dht", feature = "connectivity-mapping")
+                )))]
                 let _ = effects.handshake;
                 if publish_route {
                     self.path_runtime.routes.insert(e.origin, e.origin);
@@ -4937,6 +5053,8 @@ impl Node {
             if self.enrollment.is_some() && result.is_err() {
                 self.stats.control_errors += 1;
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = result;
         }
         Ok(())
     }

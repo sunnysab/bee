@@ -128,6 +128,13 @@ fn minimal_samples() -> Vec<(&'static str, u8, Payload)> {
             0x12,
             Payload::Autonomy { record: vec![0xa5] },
         ),
+        (
+            "route_min",
+            0x16,
+            Payload::Route {
+                record: b"ROUT".to_vec(),
+            },
+        ),
         ("signal_min", 0x01, signal(1, None)),
         ("session_ready_min", 0x02, session_ready(false)),
         (
@@ -338,9 +345,9 @@ fn field_at(payload: &Payload, mut offset: usize) -> &'static str {
             ("entries", entries.len() * 27),
         ],
         Payload::Management { message } => vec![("message length", 2), ("message", message.len())],
-        Payload::ServiceObject { record, .. } | Payload::Autonomy { record } => {
-            vec![("record length", 2), ("record", record.len())]
-        }
+        Payload::ServiceObject { record, .. }
+        | Payload::Autonomy { record }
+        | Payload::Route { record } => vec![("record length", 2), ("record", record.len())],
         Payload::Signal { noise, .. } => vec![
             ("id", 16),
             ("step", 1),
@@ -511,8 +518,8 @@ fn golden_truncated_payloads() {
 
 #[test]
 fn golden_trailing_payloads() {
-    // This pins the CURRENT behavior, not a proposed stricter policy: all 21
-    // variants reject a byte outside the declared extension block.
+    // This pins the CURRENT behavior, not a proposed stricter policy: every
+    // variant rejects a byte outside the declared extension block.
     for (name, _, payload) in minimal_samples() {
         let mut encoded = payload.encode().unwrap();
         encoded.push(0xa5);

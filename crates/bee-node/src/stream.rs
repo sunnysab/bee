@@ -15,6 +15,9 @@ pub const MAX_QUEUE: usize = 64;
 /// Whole queued wire bytes, including every two-byte prefix.
 pub const MAX_QUEUE_BYTES: usize = 120 * 1024;
 /// Guest DATA leaves eight existing queue slots for signed control progress.
+///
+/// Guest 数据面由 Linux 的 `service/guest` 承担；Android 上还没有 Guest 接入通道。
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) const GUEST_DATA_QUEUE: usize = MAX_QUEUE - 8;
 const PARTIAL_MS: u64 = 5000;
 /// Permit one missed probe interval plus scheduling/network grace before closing an idle stream.
@@ -108,6 +111,7 @@ impl<S: StreamIo> Framed<S> {
     }
     /// Converts a Member lab/native constructor result to the Guest reliable carrier budget.
     /// Native listener/connect callers choose this explicitly; default constructors stay Member.
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn into_guest(mut self) -> Self {
         self.guest = true;
         self
@@ -130,6 +134,7 @@ impl<S: StreamIo> Framed<S> {
     ) -> io::Result<()> {
         self.enqueue_tagged(frame, None, Some(sequence))
     }
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         self.output.retain(|frame| {
             frame.offset > 0 || frame.publication.is_none() || frame.publication == current
@@ -355,6 +360,7 @@ impl Framed<crate::runtime::Io<TcpStream>> {
         Framed::new(socket.into(), now)
     }
     /// Explicit Guest-only constructor; both endpoints must remain on loopback.
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn guest(socket: TcpStream, now: u64) -> io::Result<Self> {
         if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
             return Err(error(
@@ -413,6 +419,7 @@ impl DirectTcpListener {
             listener: listener.into(),
         })
     }
+    #[cfg(target_os = "linux")]
     pub(crate) fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,

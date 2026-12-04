@@ -16,8 +16,35 @@ const MAX_QUEUED_BYTES: usize = 128 * 1024;
 /// Reserved room for one next TUN read, so a full queue stops reading instead of dropping.
 const MAX_TUN_PACKET: usize = 65_535;
 
+/// The one-host prefix an IPAM member address is installed as. A member address is never a
+/// subnet, so this can never widen into one.
+fn host_prefix(address: IpAddr) -> bee_core::routing::CidrPrefix {
+    let len = if address.is_ipv4() { 32 } else { 128 };
+    bee_core::routing::CidrPrefix::new(address, len).expect("host length fits the family")
+}
+
 pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
     flow::tcp_flow(packet)
+}
+
+/// One monotonic version for a `Desired` built from two independent sources.
+///
+/// The address view and the route resolution each carry their own counter, and either can move
+/// while the other stays put, so neither alone identifies the desired content. The pair is folded
+/// into one ordered key — the address version high, the routing version low — so the content can
+/// only change when this number changes. `Routes::check_version` then refuses a same-number
+/// rewrite in exactly one place instead of asking two sources to stay in step.
+///
+/// This keeps a single monotonic truth rather than two separate version fields: the address
+/// advance that carries no routing change is *not* a conflict, it is a new version whose route
+/// content happens to be identical, and `Routes::apply` returns early on equal content.
+///
+/// The low half is masked so the two never interleave: an address advance outranks any routing
+/// value. Both are per-process counters that cannot reach 2^32, so a wrap is unreachable; if one
+/// ever did wrap, the colliding version would be refused as `OWNED_ROUTES_VERSION_CONFLICT`
+/// rather than silently applied.
+fn desired_version(address: u64, routing: u64) -> u64 {
+    (address << 32) | (routing & 0xffff_ffff)
 }
 
 #[derive(Default, Debug, Clone)]
@@ -37,36 +64,49 @@ struct Queued {
     peer: NodeId,
     flow: FlowKey,
     epoch: Option<EpochId>,
+    /// Route resolution this packet was admitted under; a changed version re-authorizes it.
+    routing: u64,
     packet: Vec<u8>,
 }
+/// Current authorization facts for one queued packet.
+struct Facts<'a> {
+    epoch: Option<EpochId>,
+    routing: u64,
+    eligible: bool,
+    local: &'a [IpAddr],
+    mapped_peer: Option<NodeId>,
+    lease_ok: bool,
+    own: NodeId,
+}
+
 impl Queued {
-    fn new(peer: NodeId, flow: FlowKey, epoch: Option<EpochId>, mut packet: Vec<u8>) -> Self {
+    fn new(
+        peer: NodeId,
+        flow: FlowKey,
+        epoch: Option<EpochId>,
+        routing: u64,
+        mut packet: Vec<u8>,
+    ) -> Self {
         // A read buffer or a cloned large Vec must not be charged only by its shortened length.
         packet.shrink_to_fit();
         Self {
             peer,
             flow,
             epoch,
+            routing,
             packet,
         }
     }
     /// Current authorization facts only; the packet is still reparsed by the caller before this.
-    fn live(
-        &self,
-        epoch: Option<EpochId>,
-        eligible: bool,
-        local: &[IpAddr],
-        mapped_peer: Option<NodeId>,
-        lease_ok: bool,
-        own: NodeId,
-    ) -> bool {
+    fn live(&self, facts: Facts<'_>) -> bool {
         self.epoch.is_some()
-            && self.epoch == epoch
-            && eligible
-            && local.contains(&self.flow.source)
-            && mapped_peer == Some(self.peer)
-            && lease_ok
-            && self.peer != own
+            && self.epoch == facts.epoch
+            && self.routing == facts.routing
+            && facts.eligible
+            && facts.local.contains(&self.flow.source)
+            && facts.mapped_peer == Some(self.peer)
+            && facts.lease_ok
+            && self.peer != facts.own
     }
 }
 
@@ -128,6 +168,80 @@ impl SendQueue {
 }
 
 type AddressView = (Vec<IpAddr>, BTreeMap<IpAddr, NodeId>);
+
+/// Next hop for one destination: exact members and routed subnets come from the same table.
+fn routed_peer(
+    node: &Node,
+    addresses: &BTreeMap<IpAddr, NodeId>,
+    destination: IpAddr,
+) -> Option<NodeId> {
+    if node.routing_enabled() {
+        match node.routing_next_hop(destination) {
+            Some(crate::routing::RoutingNextHop::Peer(peer)) => Some(peer),
+            _ => None,
+        }
+    } else {
+        addresses.get(&destination).copied()
+    }
+}
+
+/// An inbound packet's source is either the deliverer's own member address, or a subnet or
+/// exit return this receiver authorized. A member address of another peer is never both.
+fn source_allowed(
+    node: &Node,
+    addresses: &BTreeMap<IpAddr, NodeId>,
+    ingress: NodeId,
+    source: IpAddr,
+    destination: IpAddr,
+    now: u64,
+) -> bool {
+    addresses.get(&source) == Some(&ingress)
+        || node.routing_authorizes_ingress(ingress, source, destination, now)
+}
+
+/// Which half one authorized inbound packet belongs to.
+///
+/// This is the decision the receive loop makes after `source_allowed` lets the packet through, so
+/// it can be read and tested without a TUN. The two halves are governed by different policies:
+/// a packet for one of our own addresses is *delivered* here and this host's service ACL applies;
+/// a packet for a prefix we publish is *forwarded* to the underlay, where the port belongs to the
+/// LAN service and our own ACL has nothing to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Inbound {
+    /// Neither our address nor a published prefix: refuse it.
+    Refused,
+    /// One of our own addresses. The local service ACL governs it.
+    Delivered,
+    /// Inside a prefix we publish. Forwarded; the route's authorization already decided it.
+    Forwarded,
+}
+
+fn inbound(
+    destination: IpAddr,
+    local: bool,
+    published: Option<bee_core::routing::CidrPrefix>,
+) -> Inbound {
+    if local {
+        return Inbound::Delivered;
+    }
+    let Some(prefix) = published else {
+        return Inbound::Refused;
+    };
+    // The forwarded half restates the "not the network or broadcast address" rule rather than
+    // inheriting it from the management gate. Relying on that gate meant the guarantee held only
+    // as long as the other module was consulted first, which this function cannot see.
+    if crate::routing::network_or_broadcast(prefix, destination) {
+        return Inbound::Refused;
+    }
+    Inbound::Forwarded
+}
+
+impl Inbound {
+    /// Only a delivered packet is subject to this host's service ACL.
+    fn service_gated(self) -> bool {
+        self == Self::Delivered
+    }
+}
 
 pub struct Bridge {
     tun: Tun,
@@ -236,9 +350,10 @@ impl Bridge {
         peer: NodeId,
         flow: FlowKey,
         epoch: Option<EpochId>,
+        routing: u64,
         packet: Vec<u8>,
     ) -> bool {
-        let queued = Queued::new(peer, flow, epoch, packet);
+        let queued = Queued::new(peer, flow, epoch, routing, packet);
         let queued_ok = self.queue.push(queued);
         self.sync_queue_stats();
         queued_ok
@@ -253,16 +368,17 @@ impl Bridge {
     ) {
         let removed = self.queue.discard_stale(|queued| {
             let flow_matches = ip_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
-            queued.live(
-                node.session_epoch(queued.peer),
-                flow_matches
+            queued.live(Facts {
+                epoch: node.session_epoch(queued.peer),
+                routing: node.routing_version(),
+                eligible: flow_matches
                     && node.is_aggregate_flow(queued.flow)
                     && node.mesh_target_registered(queued.peer),
                 local,
-                addresses.get(&queued.flow.destination).copied(),
-                node.check_member_lease(queued.peer, now, true).is_ok(),
-                node.id(),
-            )
+                mapped_peer: routed_peer(node, addresses, queued.flow.destination),
+                lease_ok: node.check_member_lease(queued.peer, now, true).is_ok(),
+                own: node.id(),
+            })
         });
         if removed > 0 {
             self.stats.dropped += removed as u64;
@@ -273,23 +389,34 @@ impl Bridge {
                 break;
             };
             let flow_matches = ip_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
-            let live = queued.live(
-                node.session_epoch(queued.peer),
-                flow_matches
+            let live = queued.live(Facts {
+                epoch: node.session_epoch(queued.peer),
+                routing: node.routing_version(),
+                eligible: flow_matches
                     && node.is_aggregate_flow(queued.flow)
                     && node.mesh_target_registered(queued.peer),
                 local,
-                addresses.get(&queued.flow.destination).copied(),
-                node.check_member_lease(queued.peer, now, true).is_ok(),
-                node.id(),
-            );
+                mapped_peer: routed_peer(node, addresses, queued.flow.destination),
+                lease_ok: node.check_member_lease(queued.peer, now, true).is_ok(),
+                own: node.id(),
+            });
             if !live {
                 self.stats.dropped += 1;
                 self.sync_queue_stats();
                 continue;
             }
             match node.send_mesh(queued.peer, queued.flow, &queued.packet, 8, now) {
-                Ok(_) => self.stats.sent += 1,
+                Ok(_) => {
+                    self.stats.sent += 1;
+                    // A retained packet may leave long after it was queued; the return window
+                    // starts at the actual send, not at the earlier enqueue.
+                    node.routing_note_egress(
+                        queued.peer,
+                        queued.flow.source,
+                        queued.flow.destination,
+                        now,
+                    );
+                }
                 Err(error) if Self::is_pacing(&error) => {
                     self.stats.paced += 1;
                     self.queue.push_front(queued);
@@ -330,14 +457,70 @@ impl Bridge {
                 local.push(entry.address);
             }
         }
+        let mut routes: BTreeSet<bee_core::routing::CidrPrefix> = addresses
+            .iter()
+            .filter(|(_, owner)| **owner != node.id())
+            .map(|(ip, _)| host_prefix(*ip))
+            .collect();
+        // 有路由模块的节点都要把「判定有效的转接前缀」装进下发链路：客户端借别人的子网要装，
+        // 网关转发自己发布的前缀也要装远端前缀。只有发布前缀的节点才会转发并对自己的前缀做
+        // NAT，所以客户端那次 install 不带 masquerade/forward。
+        let mut masquerade = BTreeSet::new();
+        let mut forward = false;
+        // The plan is exactly what `syscall`s once per materialization; extending `routes` with the
+        // steered prefixes clones only those, never the masquerade set the plan also hands over.
+        // A remote advertiser can claim a prefix that covers this node's own address or a real
+        // endpoint. Validating that as a desired state fails the whole pump, which would let one
+        // authorized advertiser take a receiver down merely by publishing. Such entries are
+        // dropped and counted here, and the rest of the view still materializes.
+        let mut conflicting = 0u64;
+        if let Some(plan) = node.routing_plan() {
+            let endpoints = node.host_endpoints()?;
+            for prefix in &plan.routes {
+                if local.iter().any(|address| prefix.contains(*address))
+                    || endpoints.iter().any(|endpoint| prefix.contains(*endpoint))
+                {
+                    conflicting = conflicting.saturating_add(1);
+                    continue;
+                }
+                routes.insert(*prefix);
+            }
+            // A masqueraded prefix must not be the overlay's own member space: `172.29.0.0/16`
+            // is in `allowed_prefixes` (the helper may own addresses there), so publishing it
+            // with NAT would put this node's TUN address inside its own NAT prefix and blur
+            // "member address" against "LAN host" for both gateway predicates.
+            //
+            // Checked here because this is the only layer holding both sets: `local` is exactly
+            // this node's overlay addresses from the address view, while the helper's policy only
+            // knows the grant. A gateway is legitimately addressed *inside* the LAN it NATs, so
+            // containing another interface's address must stay allowed; containing a TUN address
+            // must not.
+            //
+            // Assigned first: `masquerade` starts as the empty set that a non-gateway returns, so
+            // filtering it before this line silently dropped every masqueraded prefix and the
+            // helper was asked to NAT nothing.
+            masquerade = plan.masquerade.clone();
+            masquerade.retain(|prefix: &bee_core::routing::CidrPrefix| {
+                if prefix.is_default() || !local.iter().any(|address| prefix.contains(*address)) {
+                    return true;
+                }
+                conflicting = conflicting.saturating_add(1);
+                false
+            });
+            forward = plan.forward;
+        }
+        if conflicting > 0 {
+            node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
+        }
         let desired = crate::management::routes::Desired {
-            version: view.version,
+            // 地址视图与路由解析是两个独立的版本来源，同一个 `Desired` 版本号下内容可以变化。
+            // 这里把它折成一个单调的组合键：两次输入任一变，版本就变，冲突检测因此只有一处
+            // 真相（`Routes::check_version`），而不是要求两个来源各自对齐。
+            version: desired_version(view.version, node.routing_version()),
             addresses: local.iter().copied().collect(),
-            routes: addresses
-                .iter()
-                .filter(|(_, owner)| **owner != node.id())
-                .map(|(ip, _)| *ip)
-                .collect(),
+            routes,
+            masquerade,
+            forward,
         };
         if self.host.is_some() {
             if !self.materialize_host(node, &desired)? {
@@ -350,7 +533,7 @@ impl Bridge {
                 .as_mut()
                 .ok_or(Error::Invalid("MANAGEMENT_OWNED_ROUTES_REQUIRED"))?;
             routes.apply(&desired)?;
-            if routes.version() != Some(view.version) {
+            if routes.version() != Some(desired.version) {
                 return Err(Error::Invalid("MANAGEMENT_ROUTES_NOT_MATERIALIZED"));
             }
         }
@@ -369,7 +552,10 @@ impl Bridge {
         node: &mut Node,
         desired: &crate::management::routes::Desired,
     ) -> Result<bool> {
-        let protected: BTreeSet<_> = desired.addresses.union(&desired.routes).copied().collect();
+        let mut protected: BTreeSet<_> = desired.addresses.clone();
+        protected.extend(desired.routes.iter().map(|prefix| prefix.addr()));
+        // 广前缀不能把本机真实端点吞进链路；端点仍按地址逐个保护。
+        protected.extend(desired.masquerade.iter().map(|prefix| prefix.addr()));
         node.protect_host_routes(protected.clone(), true)?;
         let endpoints = node.host_endpoints()?;
         let ready = self
@@ -390,6 +576,11 @@ impl Bridge {
         let Some((local, addresses)) = self.materialize(node)? else {
             return Ok(());
         };
+        // The routing table is rebuilt from the same address view and neighbour set the data
+        // plane is about to use, so a queued packet is re-authorized against what is current.
+        if node.routing_enabled() {
+            node.routing_observe_members(addresses.clone(), now);
+        }
         node.check_member_lease(node.id(), now, true)?;
         self.reading = true;
         self.flush(node, &addresses, &local, now);
@@ -413,24 +604,30 @@ impl Bridge {
                     continue;
                 }
             };
-            if !local.contains(&flow.source) {
+            // 网关还要把内网回包送回 mesh：此时源是它自己发布前缀内的地址，不是本机地址。
+            // 只有本机 publish 能给出这个判断，远端广告的 masquerade 位永远不会。
+            if !local.contains(&flow.source)
+                && node.routing_publishes(flow.source).is_none()
+            {
                 self.stats.dropped += 1;
                 continue;
             }
-            let Some(peer) = addresses.get(&flow.destination).copied() else {
+            let Some(peer) = routed_peer(node, &addresses, flow.destination) else {
                 self.stats.dropped += 1;
                 continue;
             };
-            if peer == node.id() {
+            if peer == node.id() || local.contains(&flow.destination) {
                 self.stats.dropped += 1;
                 continue;
             }
+            // Only a subnet or exit transit creates an expected return flow.
+            node.routing_note_egress(peer, flow.source, flow.destination, now);
             node.connect_mesh(peer)?;
             if node.is_aggregate_flow(flow) {
                 // Never let a later packet of a queued flow overtake its retained head.
                 if self.queue.has_flow(flow) {
                     let epoch = node.session_epoch(peer);
-                    if !self.enqueue(peer, flow, epoch, packet) {
+                    if !self.enqueue(peer, flow, epoch, node.routing_version(), packet) {
                         self.stats.dropped += 1;
                         node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
                     }
@@ -441,7 +638,7 @@ impl Bridge {
                     Err(error) if Self::is_pacing(&error) => {
                         self.stats.paced += 1;
                         let epoch = node.session_epoch(peer);
-                        if !self.enqueue(peer, flow, epoch, packet) {
+                        if !self.enqueue(peer, flow, epoch, node.routing_version(), packet) {
                             self.stats.dropped += 1;
                             node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
                         }
@@ -476,14 +673,35 @@ impl Bridge {
                     continue;
                 }
             };
+            // 网关收下「目的在自己发布前缀内」的包，交给内核转发到真实内网；
+            // 客户端只收自己的地址。
             if node.check_member_lease(received.peer, now, true).is_err()
-                || addresses.get(&flow.source) != Some(&received.peer)
-                || !local.contains(&flow.destination)
+                || !source_allowed(
+                    node,
+                    &addresses,
+                    received.peer,
+                    flow.source,
+                    flow.destination,
+                    now,
+                )
             {
                 self.stats.dropped += 1;
                 continue;
             }
-            if flow.protocol == 6 {
+            // A destination that is one of our own addresses is delivered here and this host's
+            // service ACL governs it. A destination inside a prefix we publish is forwarded to the
+            // underlay: that port belongs to the LAN service, so applying our own ACL would both
+            // misread the port and refuse traffic the route already authorized.
+            let inbound = inbound(
+                flow.destination,
+                local.contains(&flow.destination),
+                node.routing_publishes(flow.destination),
+            );
+            if inbound == Inbound::Refused {
+                self.stats.dropped += 1;
+                continue;
+            }
+            if inbound.service_gated() && flow.protocol == 6 {
                 let error =
                     match node.service_tcp_allowed(received.peer, flow.destination_port, wall, now)
                     {
@@ -540,6 +758,123 @@ mod tests {
         payload[2..4].copy_from_slice(&destination.to_be_bytes());
         payload[4..6].copy_from_slice(&8u16.to_be_bytes());
         payload
+    }
+
+    /// The service ACL belongs to this host's own endpoints. A forwarded packet's destination
+    /// port is the LAN service's, so gating it with our ACL would both misread the port and
+    /// refuse traffic the route already authorized — while a delivered packet must still be
+    /// gated. This is the exact decision the receive loop makes.
+    ///
+    /// The forwarded half also refuses the network and broadcast address itself, instead of
+    /// depending on the management gate having been consulted first.
+    #[test]
+    fn only_a_delivered_destination_is_gated_by_the_service_acl() {
+        let published =
+            bee_core::routing::CidrPrefix::new("10.20.0.0".parse().unwrap(), 24).unwrap();
+        let host: IpAddr = "10.20.0.5".parse().unwrap();
+        // Our own address: delivered, gated.
+        assert_eq!(inbound(host, true, None), Inbound::Delivered);
+        assert!(inbound(host, true, None).service_gated());
+        // One of our addresses that is also inside a published prefix is still delivered: local
+        // delivery wins, exactly as the address view does.
+        assert_eq!(inbound(host, true, Some(published)), Inbound::Delivered);
+        assert!(inbound(host, true, Some(published)).service_gated());
+        // A host inside a published prefix, not ours: forwarded, never gated.
+        assert_eq!(inbound(host, false, Some(published)), Inbound::Forwarded);
+        assert!(!inbound(host, false, Some(published)).service_gated());
+        // Neither our address nor a published prefix: refused.
+        assert_eq!(
+            inbound("8.8.8.8".parse().unwrap(), false, None),
+            Inbound::Refused
+        );
+        assert!(!inbound(host, false, None).service_gated());
+        // The network and broadcast addresses of the published prefix are refused here, on this
+        // function's own authority.
+        for special in ["10.20.0.0", "10.20.0.255"] {
+            assert_eq!(
+                inbound(special.parse().unwrap(), false, Some(published)),
+                Inbound::Refused,
+                "{special} is not a deliverable host"
+            );
+        }
+        // A wider prefix covers the same two addresses, so the rule is about the matched prefix.
+        let wide = bee_core::routing::CidrPrefix::new("10.0.0.0".parse().unwrap(), 8).unwrap();
+        for address in ["10.0.0.0", "10.255.255.255"] {
+            assert_eq!(
+                inbound(address.parse().unwrap(), false, Some(wide)),
+                Inbound::Refused,
+                "{address} is not a deliverable host of {wide}"
+            );
+        }
+        // A host route publishes its single address as both network and broadcast; it is not a
+        // reachable host either, which `network_or_broadcast` already encodes.
+        //
+        // Both families are pinned. A `/32` or `/128` has no host bits: the broadcast half must be
+        // guarded by a length check that short-circuits *before* the shift, because
+        // `u32::MAX >> 32` / `u128::MAX >> 128` panic with "attempt to shift right with overflow".
+        // The V4 case alone would leave the V6 arm unverified, so each is asserted separately.
+        let single = bee_core::routing::CidrPrefix::new(host, 32).unwrap();
+        assert_eq!(inbound(host, false, Some(single)), Inbound::Refused);
+        let host6: IpAddr = "fd42:6::5".parse().unwrap();
+        let single6 = bee_core::routing::CidrPrefix::new(host6, 128).unwrap();
+        assert_eq!(inbound(host6, false, Some(single6)), Inbound::Refused);
+    }
+
+    /// A masqueraded prefix must not be the overlay's own member space. `172.29.0.0/16` is in the
+    /// helper's `allowed_prefixes` (the helper may own addresses there), so publishing it with NAT
+    /// passed every policy check and put this node's TUN address inside its own NAT prefix — the
+    /// very thing that blurs "member address" against "LAN host" for both gateway predicates.
+    ///
+    /// A gateway is legitimately addressed *inside* the LAN it NATs, so containing another
+    /// interface's address must remain allowed; only containing a TUN address disqualifies.
+    #[test]
+    fn a_masqueraded_prefix_never_covers_the_overlay_member_space() {
+        let local: Vec<IpAddr> = vec!["172.29.0.1".parse().unwrap()];
+        // The exact predicate `materialize` applies to every masqueraded prefix.
+        let keeps = |address: &str, len: u8| {
+            let prefix = bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap();
+            prefix.is_default() || !local.iter().any(|own| prefix.contains(*own))
+        };
+        // The overlay's own member space, and a host route to our own address: refused.
+        assert!(!keeps("172.29.0.0", 16));
+        assert!(!keeps("172.29.0.1", 32));
+        // The LAN this node is a host in: allowed, because `local` does not cover it.
+        assert!(keeps("10.20.0.0", 24));
+        // Another granted private block that is not ours: allowed.
+        assert!(keeps("172.30.0.0", 16));
+        // The default route is the exit role, not a network we are addressed in.
+        assert!(keeps("0.0.0.0", 0));
+
+        // The filter runs on the plan's set. Filtering the empty set a non-gateway starts with
+        // dropped every masqueraded prefix while `forward` stayed true: a gateway that told the
+        // helper to NAT nothing.
+        let cidr = |address: &str, len: u8| {
+            bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap()
+        };
+        let plan = crate::routing::RoutingPlan {
+            routes: BTreeSet::new(),
+            masquerade: [cidr("0.0.0.0", 0), cidr("10.20.0.0", 24)].into_iter().collect(),
+            forward: true,
+        };
+        let mut filtered = plan.masquerade.clone();
+        filtered.retain(|prefix: &bee_core::routing::CidrPrefix| {
+            prefix.is_default() || !local.iter().any(|own| prefix.contains(*own))
+        });
+        assert_eq!(filtered.len(), 2, "both prefixes survive the overlay-space filter");
+        assert!(filtered.contains(&cidr("0.0.0.0", 0)));
+    }
+
+    #[test]
+    fn desired_version_combines_both_inputs_monotonically() {
+        // A route change alone moves the version even when the address view is unchanged.
+        assert_ne!(desired_version(7, 1), desired_version(7, 2));
+        // An address change alone moves it even when routing stays put: the regression was an
+        // address bump that reused `view.version` and looked like a same-version rewrite.
+        assert_ne!(desired_version(7, 1), desired_version(8, 1));
+        // Both unchanged stays equal, so `Desired` equality still short-circuits.
+        assert_eq!(desired_version(7, 1), desired_version(7, 1));
+        // The key is ordered: an address advance always outranks any routing-only advance.
+        assert!(desired_version(8, 0) > desired_version(7, u64::MAX));
     }
 
     #[test]
@@ -709,6 +1044,7 @@ mod tests {
             [1; 32],
             tcp_flow(&self::packet()).unwrap(),
             Some([2; 16]),
+            4,
             packet,
         )
     }
@@ -759,6 +1095,7 @@ mod tests {
             peer: [1; 32],
             flow: tcp_flow(&self::packet()).unwrap(),
             epoch: Some([2; 16]),
+            routing: 4,
             packet,
         };
         assert!(queue.push(queued));
@@ -771,6 +1108,7 @@ mod tests {
             peer: [1; 32],
             flow: tcp_flow(&self::packet()).unwrap(),
             epoch: Some([2; 16]),
+            routing: 4,
             packet: second,
         }));
         assert_eq!(queue.len(), 1);
@@ -797,14 +1135,35 @@ mod tests {
     fn changed_epoch_lost_eligibility_or_mapping_makes_a_queued_packet_stale() {
         let local: IpAddr = "172.29.1.1".parse().unwrap();
         let peer = [3; 32];
-        let queued = Queued::new(peer, tcp_flow(&packet()).unwrap(), Some([9; 16]), packet());
+        let queued = Queued::new(
+            peer,
+            tcp_flow(&packet()).unwrap(),
+            Some([9; 16]),
+            4,
+            packet(),
+        );
         let local = &[local, "fd42:6::1".parse().unwrap()];
-        assert!(queued.live(Some([9; 16]), true, local, Some(peer), true, [4; 32]));
-        assert!(!queued.live(Some([10; 16]), true, local, Some(peer), true, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), false, local, Some(peer), true, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), true, local, Some([5; 32]), true, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), true, local, Some(peer), false, [4; 32]));
-        assert!(!queued.live(Some([9; 16]), true, local, Some(peer), true, peer));
+        let facts = |epoch: Option<EpochId>,
+                     routing: u64,
+                     eligible: bool,
+                     mapped_peer: Option<NodeId>,
+                     lease_ok: bool,
+                     own: NodeId| Facts {
+            epoch,
+            routing,
+            eligible,
+            local,
+            mapped_peer,
+            lease_ok,
+            own,
+        };
+        assert!(queued.live(facts(Some([9; 16]), 4, true, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([10; 16]), 4, true, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 5, true, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, false, Some(peer), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, true, Some([5; 32]), true, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, true, Some(peer), false, [4; 32])));
+        assert!(!queued.live(facts(Some([9; 16]), 4, true, Some(peer), true, peer)));
 
         let mut queue = SendQueue::default();
         assert!(queue.push(queued));
@@ -816,17 +1175,21 @@ mod tests {
             peer,
             tcp_flow(&packet()).unwrap(),
             Some([9; 16]),
+            4,
             packet(),
         )));
         assert_eq!(
-            queue.discard_stale(|queued| queued.live(
-                Some([10; 16]),
-                true,
-                local,
-                Some(peer),
-                true,
-                [4; 32],
-            )),
+            queue.discard_stale(|queued| {
+                queued.live(Facts {
+                    epoch: Some([10; 16]),
+                    routing: 4,
+                    eligible: true,
+                    local,
+                    mapped_peer: Some(peer),
+                    lease_ok: true,
+                    own: [4; 32],
+                })
+            }),
             1
         );
         assert!(queue.pop_front().is_none());
@@ -834,17 +1197,21 @@ mod tests {
             peer,
             tcp_flow(&packet()).unwrap(),
             Some([9; 16]),
+            4,
             packet(),
         )));
         assert_eq!(
-            queue.discard_stale(|queued| queued.live(
-                Some([9; 16]),
-                false,
-                local,
-                Some(peer),
-                true,
-                [4; 32],
-            )),
+            queue.discard_stale(|queued| {
+                queued.live(Facts {
+                    epoch: Some([9; 16]),
+                    routing: 4,
+                    eligible: false,
+                    local,
+                    mapped_peer: Some(peer),
+                    lease_ok: true,
+                    own: [4; 32],
+                })
+            }),
             1
         );
     }

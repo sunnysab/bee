@@ -29,7 +29,32 @@
 | `ipam.claims`、`ipam.addresses` | `page` | `ALLOCATE_ADDRESSES`；分别读治理声明和本机地址视图，不代表全网状态或业务可用 |
 | `observability.statistics` | `{}` | `DELEGATE_ADMIN`；读本机已有遥测，不主动采样 |
 | `observability.paths`、`observability.neighbors`、`observability.topology` | `page` | `DELEGATE_ADMIN`；本机已有路径、邻接及公告，不能替代远端观测 |
+| `observability.routing` | `page` | `DELEGATE_ADMIN`；本机路由广告的运行时观察。与 `config.get` 的 `[routing]` 声明不同，这是解析结果：一次快照、`items` 恒为 1 项、不分页。`items[0].routing` 为 `null` 表示本机未启用路由广告 |
 | `network.export` | `page` | `DELEGATE_ADMIN`、`MANAGE_MEMBERS`、`MANAGE_ACL`、`MANAGE_IP_POOLS`、`ALLOCATE_ADDRESSES`、`MANAGE_PEERING`；顺次拼接 `items[].toml`，得到治理声明，不是入网 profile |
+
+### 路由观察
+
+`observability.routing` 返回 `items[0].routing`，一次快照、不分页（`next_cursor` 恒为 `null`）。字段形状由 `crates/bee-node/src/service/runtime.rs` 的 `routing_view` 生成，与 `bee_node::routing::Observation` 同源：
+
+```json
+{
+  "version": 1,
+  "materialized": 1,
+  "now_ms": 1500,
+  "exit_node": "hex32 | null",
+  "exit_allow_lan": false,
+  "blocked_prefixes": ["10.0.0.0/8"],
+  "candidates": [{ "prefix": "10.4.0.0/24", "group": "site", "advertiser": "hex32",
+                   "mode": "exclusive|failover", "metric": 0, "masquerade": false, "sequence": 1 }],
+  "routes": [{ "…同上": "…", "status": "active|conflict_suppressed", "standbys": ["hex32"] }],
+  "conflicts": [{ "prefix": "10.4.0.0/24", "groups": ["site", "lab"] }],
+  "expiries": [{ "prefix": "10.4.0.0/24", "group": "site", "advertiser": "hex32", "expires": 1800000030 }],
+  "withdrawn": 0,
+  "refused": { "signature": 0, "unauthorized": 0, "stale": 0, "versioned": 0, "expired": 0, "capacity": 0 }
+}
+```
+
+`version` 是解析版本，`materialized` 是数据面已安装的版本；`materialized < version` 表示内核转发表尚未跟上。`refused` 的键是固定的六个拒绝原因，不含 peer 或前缀。该视图只读，不触发探测、不改路由，也不代表远端状态。修改 `[routing]` 仍需重启 `bee.service`（`config.reload` 对 `routing` 返回 `RESTART_REQUIRED`）。
 
 ### 成员治理
 

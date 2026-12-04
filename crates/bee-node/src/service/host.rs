@@ -10,7 +10,7 @@
 //! | --- | --- |
 //! | `preflight_ready` | `deadline_ns` |
 //! | `tun_received` | `name`, `index`, `vnet_hdr`, `deadline_ns` |
-//! | `apply` | `version`, `addresses`, `routes`, `endpoints`, `deadline_ns` |
+//! | `apply` | `version`, `addresses`, `routes`, `masquerade`, `forward`, `endpoints`, `deadline_ns` |
 //! | `fence` | `deadline_ns` |
 //! | `stopping` | `deadline_ns` |
 //!
@@ -28,12 +28,18 @@
 //! `vnet_hdr` is the read-side frame format the parent created: 0 for plain IP packets, 10 for
 //! packets prefixed by `struct virtio_net_hdr`. Both ends repeat it and require it to be equal.
 //!
+//! A prefix set is encoded as a count followed by `family(1) + prefix_len(1) + address(4|16)`;
+//! an address set keeps `family(1) + address(4|16)`. Both are compact binary, never text, and a
+//! frame carrying three maximal prefix sets still fits the 64 KiB record limit. `forward` is a
+//! single byte that must be 0 or 1.
+//!
 //! `deadline_ns` is CLOCK_MONOTONIC nanoseconds. The parent never grants a fresh budget: it
 //! dispatches with `min(child deadline, receive time + 5 s)` and refuses an already expired one.
 //! No shell, argv, path or interface name is ever accepted.
 
 pub(crate) mod guard;
 mod ipc;
+mod nat;
 pub(crate) mod policy;
 pub(crate) mod resource;
 
@@ -811,7 +817,9 @@ fn verify_demotion() -> Result<()> {
 struct View {
     version: u64,
     addresses: BTreeSet<IpAddr>,
-    routes: BTreeSet<IpAddr>,
+    routes: BTreeSet<bee_core::routing::CidrPrefix>,
+    masquerade: BTreeSet<bee_core::routing::CidrPrefix>,
+    forward: bool,
     endpoints: BTreeSet<IpAddr>,
 }
 
@@ -980,6 +988,8 @@ impl Client {
             version: desired.version,
             addresses: desired.addresses.clone(),
             routes: desired.routes.clone(),
+            masquerade: desired.masquerade.clone(),
+            forward: desired.forward,
             endpoints: endpoints.clone(),
         };
         self.check_health()?;
@@ -1099,13 +1109,16 @@ impl Client {
         };
         self.confirmed = None;
         let message = match &request {
-            Request::Apply(view) => Encoder::apply(
-                view.version,
-                &view.addresses,
-                &view.routes,
-                &view.endpoints,
-                ns,
-            )?,
+            Request::Apply(view) => {
+                let desired = Desired {
+                    version: view.version,
+                    addresses: view.addresses.clone(),
+                    routes: view.routes.clone(),
+                    masquerade: view.masquerade.clone(),
+                    forward: view.forward,
+                };
+                Encoder::apply(&desired, &view.endpoints, ns)?
+            }
             Request::Fence => Frame::Fence.encode(ns)?,
         };
         let job = tokio::task::spawn_blocking(move || exchange(channel, message, deadline));
@@ -1237,7 +1250,9 @@ impl Frame {
                 desired: Desired {
                     version: decoder.u64("version")?,
                     addresses: decoder.set("addresses")?,
-                    routes: decoder.set("routes")?,
+                    routes: decoder.prefixes("routes")?,
+                    masquerade: decoder.prefixes("masquerade")?,
+                    forward: decoder.flag("forward")?,
                 },
                 endpoints: decoder.set("endpoints")?,
             },
@@ -1256,13 +1271,7 @@ impl Frame {
             Self::Preflight => 0x01,
             Self::TunReceived { .. } => 0x02,
             Self::Apply { desired, endpoints } => {
-                return Encoder::apply(
-                    desired.version,
-                    &desired.addresses,
-                    &desired.routes,
-                    endpoints,
-                    ns,
-                );
+                return Encoder::apply(desired, endpoints, ns);
             }
             Self::Fence => 0x04,
             Self::Stopping => 0x05,
@@ -1411,6 +1420,44 @@ impl<'a> Decoder<'a> {
         Ok(addresses)
     }
 
+    /// A prefix set: count, then `family + length + address`. The length is bounded by the
+    /// family and the address must already be canonical, so two spellings never both decode.
+    fn prefixes(&mut self, field: &'static str) -> Result<BTreeSet<bee_core::routing::CidrPrefix>> {
+        let count = usize::from(self.u16(field)?);
+        if count > MAX_ENTRIES {
+            return Err(protocol(self.op, field, Fault::TooManyEntries));
+        }
+        let mut prefixes = BTreeSet::new();
+        for _ in 0..count {
+            // Wire order is family, length, address, exactly as the encoder writes it.
+            let (address, length) = match self.u8(field)? {
+                4 => {
+                    let length = self.u8(field)?;
+                    (IpAddr::from(self.array::<4>(field)?), length)
+                }
+                6 => {
+                    let length = self.u8(field)?;
+                    (IpAddr::from(self.array::<16>(field)?), length)
+                }
+                _ => return Err(protocol(self.op, field, Fault::InvalidFamily)),
+            };
+            let prefix = bee_core::routing::CidrPrefix::new(address, length)
+                .map_err(|_| protocol(self.op, field, Fault::InvalidValue))?;
+            if !prefixes.insert(prefix) {
+                return Err(protocol(self.op, field, Fault::DuplicateAddress));
+            }
+        }
+        Ok(prefixes)
+    }
+
+    fn flag(&mut self, field: &'static str) -> Result<bool> {
+        match self.u8(field)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(protocol(self.op, field, Fault::InvalidValue)),
+        }
+    }
+
     fn finish(self) -> Result<()> {
         if !self.remaining.is_empty() {
             return Err(protocol(self.op, "trailing", Fault::TrailingBytes));
@@ -1469,17 +1516,40 @@ impl Encoder {
         Ok(())
     }
 
-    fn apply(
-        version: u64,
-        addresses: &BTreeSet<IpAddr>,
-        routes: &BTreeSet<IpAddr>,
-        endpoints: &BTreeSet<IpAddr>,
-        ns: u64,
-    ) -> Result<Vec<u8>> {
+    fn prefixes(
+        &mut self,
+        field: &'static str,
+        prefixes: &BTreeSet<bee_core::routing::CidrPrefix>,
+    ) -> Result<()> {
+        if prefixes.len() > MAX_ENTRIES {
+            return Err(protocol(self.op, field, Fault::TooManyEntries));
+        }
+        self.bytes
+            .extend_from_slice(&(prefixes.len() as u16).to_be_bytes());
+        for prefix in prefixes {
+            match prefix.addr() {
+                IpAddr::V4(address) => {
+                    self.bytes.push(4);
+                    self.bytes.push(prefix.prefix_len());
+                    self.bytes.extend_from_slice(&address.octets());
+                }
+                IpAddr::V6(address) => {
+                    self.bytes.push(6);
+                    self.bytes.push(prefix.prefix_len());
+                    self.bytes.extend_from_slice(&address.octets());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(desired: &Desired, endpoints: &BTreeSet<IpAddr>, ns: u64) -> Result<Vec<u8>> {
         let mut encoder = Self::new(0x03);
-        encoder.bytes.extend_from_slice(&version.to_be_bytes());
-        encoder.set("addresses", addresses)?;
-        encoder.set("routes", routes)?;
+        encoder.bytes.extend_from_slice(&desired.version.to_be_bytes());
+        encoder.set("addresses", &desired.addresses)?;
+        encoder.prefixes("routes", &desired.routes)?;
+        encoder.prefixes("masquerade", &desired.masquerade)?;
+        encoder.bytes.push(u8::from(desired.forward));
         encoder.set("endpoints", endpoints)?;
         encoder.bytes.extend_from_slice(&ns.to_be_bytes());
         Ok(encoder.bytes)
@@ -1539,11 +1609,28 @@ mod tests {
             .block_on(future)
     }
 
+    fn prefixes(values: &[&str]) -> BTreeSet<bee_core::routing::CidrPrefix> {
+        values
+            .iter()
+            .map(|value| {
+                let (address, len) = value.split_once('/').unwrap_or((value, ""));
+                let len = if len.is_empty() {
+                    if address.contains(':') { 128 } else { 32 }
+                } else {
+                    len.parse().unwrap()
+                };
+                bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap()
+            })
+            .collect()
+    }
+
     fn desired(version: u64, addresses: &[&str], routes: &[&str]) -> Desired {
         Desired {
             version,
             addresses: ips(addresses),
-            routes: ips(routes),
+            routes: prefixes(routes),
+            masquerade: BTreeSet::new(),
+            forward: false,
         }
     }
 
@@ -1708,17 +1795,37 @@ mod tests {
             [0x81, 0, 4, b'b', b'e', b'e', b'0', 1, 2, 3, 4, 0, 0, 0, 10]
         );
         let frame = Encoder::apply(
-            1,
-            &ips(&["1.2.3.4", "::1"]),
-            &BTreeSet::new(),
+            &Desired {
+                version: 1,
+                addresses: ips(&["1.2.3.4", "::1"]),
+                routes: BTreeSet::new(),
+                masquerade: BTreeSet::new(),
+                forward: false,
+            },
             &BTreeSet::new(),
             ns,
         )
         .unwrap();
-        let mut expected = vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 4, 1, 2, 3, 4, 6];
-        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        expected.extend_from_slice(&[0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        // op, version, two addresses, empty routes, empty masquerade, forwarding flag, empty
+        // endpoints, deadline. Every integer is big-endian and every set is count-first.
+        let mut expected = vec![3];
+        expected.extend_from_slice(&1u64.to_be_bytes());
+        expected.extend_from_slice(&2u16.to_be_bytes());
+        expected.extend_from_slice(&[4, 1, 2, 3, 4]);
+        expected.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        expected.push(0);
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        expected.extend_from_slice(&ns.to_be_bytes());
         assert_eq!(frame, expected);
+        let (Frame::Apply { desired, endpoints }, _) = Frame::parse(&frame).unwrap() else {
+            panic!("expected apply");
+        };
+        assert_eq!(desired.version, 1);
+        assert_eq!(desired.addresses, ips(&["1.2.3.4", "::1"]));
+        assert!(desired.routes.is_empty() && desired.masquerade.is_empty());
+        assert!(!desired.forward && endpoints.is_empty());
     }
 
     #[test]
@@ -1778,20 +1885,64 @@ mod tests {
         let full: BTreeSet<IpAddr> = (0..512u128)
             .map(|index| IpAddr::V6(std::net::Ipv6Addr::from(index)))
             .collect();
-        let bytes = Encoder::apply(u64::MAX, &full, &full, &full, live()).unwrap();
+        let prefixes = prefixes(&["10.0.0.0/8", "fd00::/64"]);
+        let view = Desired {
+            version: u64::MAX,
+            addresses: full.clone(),
+            routes: prefixes.clone(),
+            masquerade: BTreeSet::new(),
+            forward: true,
+        };
+        let bytes = Encoder::apply(&view, &full, live()).unwrap();
         let (Frame::Apply { desired, endpoints }, _) = Frame::parse(&bytes).unwrap() else {
             panic!("expected apply");
         };
         assert_eq!(desired.version, u64::MAX);
         assert_eq!(desired.addresses, full);
-        assert_eq!(desired.routes, full);
+        assert_eq!(desired.routes, prefixes);
+        assert!(desired.masquerade.is_empty());
+        assert!(desired.forward);
         assert_eq!(endpoints, full);
+
+        // Three maximal prefix sets still fit the 64 KiB record limit.
+        let all: BTreeSet<bee_core::routing::CidrPrefix> = (0..512u128)
+            .map(|index| {
+                bee_core::routing::CidrPrefix::new(
+                    IpAddr::V6(std::net::Ipv6Addr::from(index)),
+                    128,
+                )
+                .unwrap()
+            })
+            .collect();
+        let largest = Desired {
+            version: 1,
+            addresses: full.clone(),
+            routes: all.clone(),
+            masquerade: all.clone(),
+            forward: true,
+        };
+        let bytes = Encoder::apply(&largest, &full, live()).unwrap();
+        assert!(bytes.len() <= 64 * 1024 - 4, "{}", bytes.len());
+        assert!(Frame::parse(&bytes).is_ok());
+
         let mut over = full.clone();
         over.insert("ffff::1".parse().unwrap());
-        for (index, field) in ["addresses", "routes", "endpoints"].into_iter().enumerate() {
+        let mut over_prefixes = all.clone();
+        over_prefixes.insert(
+            bee_core::routing::CidrPrefix::new("ffff::1".parse().unwrap(), 128).unwrap(),
+        );
+        // Every set field is bounded before any element is read. The bytes before each field are
+        // the preceding empty sets and the forwarding flag, so each case is a real prefix of a
+        // well-formed frame.
+        for (field, before) in [
+            ("addresses", vec![]),
+            ("routes", vec![0, 0]),
+            ("masquerade", vec![0, 0, 0, 0]),
+            ("endpoints", vec![0, 0, 0, 0, 0, 0, 0]),
+        ] {
             let mut prefix = vec![3];
             prefix.extend_from_slice(&1u64.to_be_bytes());
-            prefix.extend_from_slice(&[0; 4][..index * 2]);
+            prefix.extend_from_slice(&before);
             let mut bytes = prefix.clone();
             bytes.extend_from_slice(&513u16.to_be_bytes());
             assert_fault(Frame::parse(&bytes), 3, field, Fault::TooManyEntries);
@@ -1800,18 +1951,30 @@ mod tests {
                 bytes.extend_from_slice(&[0, 1, family]);
                 assert_fault(Frame::parse(&bytes), 3, field, Fault::InvalidFamily);
             }
-            for (family, address) in [(4, vec![10, 0, 0, 1]), (6, vec![0; 16])] {
-                let mut bytes = prefix.clone();
-                bytes.extend_from_slice(&[0, 2]);
-                for _ in 0..2 {
-                    bytes.push(family);
-                    bytes.extend_from_slice(&address);
-                }
-                assert_fault(Frame::parse(&bytes), 3, field, Fault::DuplicateAddress);
-            }
-            let mut encoder = Encoder::new(3);
-            assert_fault(encoder.set(field, &over), 3, field, Fault::TooManyEntries);
         }
+        // A duplicate route is refused, and a set beyond the bound never encodes.
+        let mut bytes = vec![3];
+        bytes.extend_from_slice(&1u64.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&2u16.to_be_bytes());
+        for _ in 0..2 {
+            bytes.extend_from_slice(&[4, 8, 10, 0, 0, 0]);
+        }
+        assert_fault(Frame::parse(&bytes), 3, "routes", Fault::DuplicateAddress);
+        let mut encoder = Encoder::new(3);
+        assert_fault(
+            encoder.set("addresses", &over),
+            3,
+            "addresses",
+            Fault::TooManyEntries,
+        );
+        let mut encoder = Encoder::new(3);
+        assert_fault(
+            encoder.prefixes("routes", &over_prefixes),
+            3,
+            "routes",
+            Fault::TooManyEntries,
+        );
     }
 
     #[test]
@@ -2150,6 +2313,8 @@ mod tests {
                 .map(|value| IpAddr::V6(std::net::Ipv6Addr::from(value)))
                 .collect(),
             routes: BTreeSet::new(),
+            masquerade: BTreeSet::new(),
+            forward: false,
         };
         assert_fault(
             client.apply(&view, &BTreeSet::new()),

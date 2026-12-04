@@ -1,0 +1,164 @@
+/**
+ * Apiary 与本机 bee-node 之间的桥。
+ *
+ * 嵌入入口（未来由 bee-node 注入）在页面加载前后设置：
+ *   window.__apiary = {
+ *     invoke(method, params) { ... },   // 返回管理 RPC 的 result 对象
+ *     info()   { ... },                 // 可选：版本与已配置上游
+ *     subscribe(listener) { ... },      // 可选：连接状态变化事件
+ *   }
+ *
+ * 在 Tauri 外壳里没有注入也会用默认桥：命令转发到 Rust 的 `apiary_rpc` /
+ * `apiary_info`，连接事件来自 `tauri://apiary/connection`。Rust 侧经
+ * `/run/apiary/apiary.sock` 连特权桥；桥未运行时两个命令回 `MANAGEMENT_UNAVAILABLE`
+ * 并带上可读原因，界面据此显示「未连接节点」与「重新检测」。
+ *
+ * 纯浏览器环境下不注入就抛 NotConnectedError。这里不内置任何演示数据。
+ */
+import { invoke as tauriInvoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+
+export type JsonObject = object
+
+export interface UpstreamRef {
+  id: string
+  label: string
+  kind: 'local' | 'ssh'
+  readOnly: boolean
+}
+
+export interface BridgeInfo {
+  version: string
+  socket: string
+  upstreams?: UpstreamRef[]
+}
+
+export interface BridgeEvent {
+  type: string
+  payload?: unknown
+}
+
+export interface ApiaryBridge {
+  invoke<T = unknown>(method: string, params?: object): Promise<T>
+  info?: () => Promise<BridgeInfo>
+  subscribe?: (listener: (event: BridgeEvent) => void) => () => void
+}
+
+declare global {
+  interface Window {
+    __apiary?: ApiaryBridge
+  }
+}
+
+export class NotConnectedError extends Error {
+  readonly code = 'NOT_CONNECTED'
+
+  constructor() {
+    super('未连接节点')
+    this.name = 'NotConnectedError'
+  }
+}
+
+export class RpcError extends Error {
+  readonly code: string
+  readonly retryable: boolean
+
+  constructor(code: string, message: string, retryable = false) {
+    super(message)
+    this.name = 'RpcError'
+    this.code = code
+    this.retryable = retryable
+  }
+}
+
+/** 连接状态事件的线上名字；Rust 侧尚未实现广播，前端先按住名字对齐。 */
+const CONNECTION_EVENT = 'tauri://apiary/connection'
+
+/** 把事件负载归一成 BridgeEvent；负载不是对象时按未知类型上报。 */
+function toBridgeEvent(payload: unknown): BridgeEvent {
+  if (typeof payload === 'object' && payload !== null && 'type' in payload) {
+    const { type } = payload
+    if (typeof type === 'string') return { ...payload, type }
+  }
+  return { type: 'unknown', payload }
+}
+
+/**
+ * Tauri 外壳下的默认桥：命令走 Rust 的 `apiary_rpc` / `apiary_info`。
+ *
+ * Rust 侧还没有接入节点，因此这些调用会回 `MANAGEMENT_UNAVAILABLE`；
+ * 这里如实把错误交给调用方，不伪造结果。
+ */
+function createTauriBridge(): ApiaryBridge {
+  return {
+    invoke<T = unknown>(method: string, params: object = {}): Promise<T> {
+      return tauriInvoke<T>('apiary_rpc', { method, params })
+    },
+    info(): Promise<BridgeInfo> {
+      return tauriInvoke<BridgeInfo>('apiary_info')
+    },
+    subscribe(listener: (event: BridgeEvent) => void): () => void {
+      let unlisten: (() => void) | null = null
+      let disposed = false
+      void listen(CONNECTION_EVENT, (event) => {
+        listener(toBridgeEvent(event.payload))
+      })
+        .then((stop) => {
+          if (disposed) stop()
+          else unlisten = stop
+        })
+        .catch(() => {
+          // 监听失败时没有可用事件源；调用方仍可通过 info() 判断连接状态。
+        })
+      return () => {
+        disposed = true
+        unlisten?.()
+        unlisten = null
+      }
+    },
+  }
+}
+
+let tauriBridge: ApiaryBridge | null = null
+
+export function getBridge(): ApiaryBridge | null {
+  if (typeof window === 'undefined') return null
+  if (window.__apiary) return window.__apiary
+  // Tauri 注入 __TAURI_INTERNALS__，不按 UA 判断；纯浏览器这里保持 null。
+  if (!('__TAURI_INTERNALS__' in window)) return null
+  tauriBridge ??= createTauriBridge()
+  return tauriBridge
+}
+
+export function requireBridge(): ApiaryBridge {
+  const bridge = getBridge()
+  if (!bridge) throw new NotConnectedError()
+  return bridge
+}
+
+/** 把桥抛出的错误归一成 RpcError；不认识的错误原样返回。 */
+function normalizeError(error: unknown): Error {
+  if (typeof error !== 'object' || error === null) {
+    return new Error(typeof error === 'string' ? error : '管理接口调用失败')
+  }
+  if (!('code' in error) || typeof error.code !== 'string') {
+    return error instanceof Error ? error : new Error('管理接口调用失败')
+  }
+  const code = error.code
+  const message =
+    'message' in error && typeof error.message === 'string' && error.message.length > 0
+      ? error.message
+      : code
+  const retryable = 'retryable' in error && error.retryable === true
+  return new RpcError(code, message, retryable)
+}
+
+/** 调用管理 RPC；桥缺失时同步抛出 NotConnectedError。 */
+export async function invoke<T>(method: string, params: object = {}): Promise<T> {
+  const bridge = requireBridge()
+  try {
+    return await bridge.invoke<T>(method, params)
+  } catch (error) {
+    throw normalizeError(error)
+  }
+}

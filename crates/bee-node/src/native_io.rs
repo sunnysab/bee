@@ -2,18 +2,18 @@ use super::*;
 
 /// The capability and policy behind this Node's transport I/O. Transaction depth and
 /// cross-component retirement remain owned by `Node`.
+///
+/// `native` 在 Linux 上是 permit 句柄，在 Android 上是 `Option<Infallible>`：没有声明
+/// 就没有受它管辖的 socket，所有 permit 分支在 Android 上编译期即不存在。
 pub(super) struct NativeIo {
-    pub(super) native: Option<permit::HostPermit>,
+    pub(super) native: Option<HostPermit>,
     policy: Arc<dyn TransportPolicy>,
     #[cfg(target_os = "linux")]
     pub(super) host_guard: Option<service::host::guard::Guard>,
 }
 
 impl NativeIo {
-    pub(super) fn new(
-        native: Option<permit::HostPermit>,
-        policy: Arc<dyn TransportPolicy>,
-    ) -> Self {
+    pub(super) fn new(native: Option<HostPermit>, policy: Arc<dyn TransportPolicy>) -> Self {
         Self {
             native,
             policy,
@@ -23,42 +23,49 @@ impl NativeIo {
     }
 
     pub(super) fn transport_policy(&self) -> &dyn TransportPolicy {
-        match &self.native {
-            Some(permit) => permit,
-            None => &*self.policy,
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native {
+            return permit;
         }
+        &*self.policy
     }
 
     pub(super) fn policy_name(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
         if self.native.is_some() {
-            "file"
-        } else {
-            "direct"
+            return "file";
         }
+        "direct"
     }
 
     /// Probe authority without retiring Node-owned state; the outer transaction decides when
     /// to stop mapping and discard transport metadata.
     pub(super) fn check_alive(&self) -> Result<()> {
-        match &self.native {
-            Some(permit) => permit.check(),
-            None => self.transport_policy().check_alive(),
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native {
+            return permit.check();
         }
+        self.transport_policy().check_alive()
     }
 
     pub(super) fn close(&self) {
+        #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
             permit.close();
         }
     }
 
     pub(super) fn check_sockets(&self, transports: &NeighborTransports) -> Result<()> {
+        // 只有 permit 管辖的 socket 需要按声明复核；Android 没有声明，socket 就是它自己。
+        #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
             transports
                 .sockets
                 .iter()
                 .try_for_each(|socket| native::check_udp_socket(permit, socket).map(|_| ()))?;
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = transports;
         Ok(())
     }
 
@@ -105,29 +112,46 @@ impl NativeIo {
         address: SocketAddr,
         bytes: &[u8],
     ) -> Result<usize> {
+        #[cfg(target_os = "linux")]
         if self.native.is_none() {
-            // DATA charges bytes; control charges a datagram attempt and one control object.
-            let policy = self.transport_policy();
-            if classify(bytes) == FrameKind::Data {
-                policy
-                    .check_peer(
-                        bee_core::native::Protocol::Udp,
-                        peer.ok_or(Error::Invalid("NATIVE_PEER_REQUIRED"))?,
-                        address,
-                    )
-                    .and_then(|()| policy.charge_bytes(bytes.len()))?;
-            } else {
-                match peer {
-                    Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address),
-                    None => policy.check_endpoint(bee_core::native::Protocol::Udp, address),
-                }
-                .and_then(|()| policy.charge_datagram(bytes.len()))?;
-            }
+            self.charge_direct_send(peer, address, bytes)?;
         }
-        socket.try_core(tokio::io::Interest::WRITABLE, |socket| match &self.native {
-            Some(permit) => native::send_udp(permit, socket, peer, address, bytes),
-            None => socket.send_to(bytes, address).map_err(Into::into),
+        // Android 上没有 permit：直接策略为每一次发送计价，和 Linux 的直连路径一致。
+        #[cfg(not(target_os = "linux"))]
+        self.charge_direct_send(peer, address, bytes)?;
+        socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &self.native {
+                return native::send_udp(permit, socket, peer, address, bytes);
+            }
+            socket.send_to(bytes, address).map_err(Into::into)
         })
+    }
+
+    /// Charges one datagram to the direct policy: DATA pays bytes, control pays an attempt.
+    fn charge_direct_send(
+        &self,
+        peer: Option<NodeId>,
+        address: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<()> {
+        // DATA charges bytes; control charges a datagram attempt and one control object.
+        let policy = self.transport_policy();
+        if classify(bytes) == FrameKind::Data {
+            policy
+                .check_peer(
+                    bee_core::native::Protocol::Udp,
+                    peer.ok_or(Error::Invalid("NATIVE_PEER_REQUIRED"))?,
+                    address,
+                )
+                .and_then(|()| policy.charge_bytes(bytes.len()))
+        } else {
+            match peer {
+                Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address),
+                None => policy.check_endpoint(bee_core::native::Protocol::Udp, address),
+            }
+            .and_then(|()| policy.charge_datagram(bytes.len()))
+        }
     }
 
     pub(super) fn recv_udp(
@@ -135,9 +159,12 @@ impl NativeIo {
         socket: &runtime::Io<UdpSocket>,
         buffer: &mut [u8],
     ) -> Result<(usize, SocketAddr)> {
-        socket.try_core(tokio::io::Interest::READABLE, |socket| match &self.native {
-            Some(permit) => native::recv_udp(permit, socket, buffer),
-            None => socket.recv_from(buffer).map_err(Into::into),
+        socket.try_core(tokio::io::Interest::READABLE, |socket| {
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &self.native {
+                return native::recv_udp(permit, socket, buffer);
+            }
+            socket.recv_from(buffer).map_err(Into::into)
         })
     }
 
@@ -254,6 +281,7 @@ impl Node {
         }
         self.transports.neighbors.clear();
         self.transports.pmtu_egress.clear();
+        #[cfg(target_os = "linux")]
         self.transports.pmtu_sent.clear();
         self.path_runtime.routes.clear();
         self.inbox.clear();
@@ -267,9 +295,14 @@ impl Node {
         self.path_runtime.source_paths.clear();
         self.path_runtime.policy.live_neighbors.clear();
         self.path_runtime.policy.allow_relay = false;
-        self.enrollment = None;
-        self.service_plane = None;
-        self.management_plane = None;
+        // 这三个 plane 只在 Linux 上存在：它们的前提是 permit 声明、systemd 激活与
+        // `ip` 路由物化，Android 没有对应物，因此也没有可释放的状态。
+        #[cfg(target_os = "linux")]
+        {
+            self.enrollment = None;
+            self.service_plane = None;
+            self.management_plane = None;
+        }
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         {
             // Dropping the handle only signals; the worker closes its own actor thread.

@@ -25,6 +25,9 @@ impl ManagementView {
         self.wall
             .saturating_add(elapsed.max(self.observed.elapsed().as_secs()))
     }
+    /// 地址归属查询只服务于 Linux 的管理面与业务代理；Android 的地址由 VpnService 声明，
+    /// 这里没有可以按成员核对的所有权视图。
+    #[cfg(target_os = "linux")]
     pub(crate) fn address_for(
         &self,
         peer: NodeId,
@@ -100,6 +103,8 @@ impl AccessGate {
         Ok(())
     }
 
+    /// 拓扑投影只由 `autonomy` 与 `controller` 的 Linux 治理路径调用。
+    #[cfg(target_os = "linux")]
     pub(crate) fn project_management_graph(
         &self,
         graph: &mut bee_core::topology::GraphSnapshot,

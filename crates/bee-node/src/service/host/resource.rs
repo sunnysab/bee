@@ -26,8 +26,9 @@
 //! are ever written, and only in the main table. Optional fwmark prohibit rules are scoped to
 //! the administrator's allowed prefixes and are independent of the child's address/route view.
 
+use super::nat::{self, Ownership};
 use super::policy::{Coexist, Config, Prefix, parse_mark};
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, routing::CidrPrefix};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -38,7 +39,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::MetadataExt,
     },
-    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -69,6 +70,12 @@ const POLL: Duration = Duration::from_millis(5);
 /// The fixed, verified program, pinned once through [`super::policy::executable`] and then executed
 /// through that descriptor, so neither `PATH` nor a replaced file can change what runs.
 const IP: &str = "/usr/bin/ip";
+/// The fixed, verified `nft` program, pinned the same way as [`IP`].
+const NFT: &str = "/usr/bin/nft";
+/// One procfs switch each. Written as text (`1\n`) and never read back for a decision, only to
+/// skip a redundant write.
+const FORWARD_V4: &str = "/proc/sys/net/ipv4/ip_forward";
+const FORWARD_V6: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
 
 /// One exact local link and the policy that bounds what may be installed on it.
 pub(crate) struct Resource {
@@ -83,6 +90,8 @@ pub(crate) struct Resource {
     /// The verified `ip` object pinned by the host policy. The path is only a way to reach this
     /// exact inode.
     pin: File,
+    /// The verified `nft` object, pinned once so no replaced file or `PATH` entry can run.
+    nft: File,
     /// The host policy handed over by the parent; the parent no longer needs it.
     config: Config,
     // 旧入口会主动停止自己的子进程；激活入口还须在有界收尾期间服务另一单元。
@@ -107,6 +116,12 @@ impl std::fmt::Debug for Resource {
 struct State {
     /// Set once and never cleared: the recorded object can no longer be trusted.
     dead: bool,
+    /// The forwarding switches this instance wrote from `0` to `1`, by procfs path.
+    ///
+    /// Recorded per switch, not once: `enable_forwarding` writes v4 and then v6, and a v6 failure
+    /// used to leave v4 already on with no way to learn that. Only a switch this instance actually
+    /// enabled is restored on teardown; one the administrator had already enabled is left alone.
+    forwarding_written: BTreeSet<&'static str>,
     /// The bounded sets of the last successful [`Resource::validate`], used to re-check an add
     /// against the same endpoint snapshot the conflict check ran with.
     accepted: Option<Accepted>,
@@ -115,7 +130,9 @@ struct State {
 #[derive(Debug, Clone)]
 struct Accepted {
     addresses: BTreeSet<IpAddr>,
-    routes: BTreeSet<IpAddr>,
+    routes: BTreeSet<CidrPrefix>,
+    masquerade: BTreeSet<CidrPrefix>,
+    forward: bool,
     endpoints: BTreeSet<IpAddr>,
 }
 
@@ -177,6 +194,36 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
     })
 }
 
+/// What one `nft` invocation is for, which decides whether it needs a runnable member.
+///
+/// Only [`NatCall::Install`] writes a new table and must therefore be refused once the member is
+/// stopping. Both reads and the deletion belong to teardown and have to keep working while the
+/// stop signal is already set, or the table outlives the process that owns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NatCall {
+    Install,
+    Inspect,
+    TearDown,
+}
+
+impl NatCall {
+    /// Whether this call is allowed while the member is stopping. Only teardown's two calls are:
+    /// inspecting the table we own and deleting it. An install still needs a runnable member.
+    fn allows_stop(self) -> bool {
+        self != Self::Install
+    }
+}
+
+/// The one place the "may still start" gate is applied to an `nft` call, with the stop state as a
+/// parameter rather than a read of the process flag. `nft_call` passes [`super::stopping`]; tests
+/// drive both sides of this decision without mutating a process-wide atomic.
+fn nft_gate(call: NatCall, stopping: bool) -> Result<()> {
+    if stopping && !call.allows_stop() {
+        return Err(Error::Invalid("HOST_STOPPING"));
+    }
+    Ok(())
+}
+
 impl Resource {
     /// Subscribes to link notifications, creates the exclusive device and records its identity.
     /// Returns the one and only TUN `File` after any coexistence rules are in place.
@@ -189,6 +236,10 @@ impl Resource {
         // could already be replaced by the time the first notification is queued.
         let watcher = watch()?;
         let pin = pin_ip()?;
+        let nft = pin_nft()?;
+        // A same-named table this helper did not create is never adopted or overwritten: that
+        // would hand an attacker's rules this helper's authority.
+        check_nat_ownership(&nft, deadline)?;
         let name = config.tun_name.clone();
         // The namespace recorded below must be the one the device was created in, so a change
         // around the creation is refused rather than attributed to the wrong namespace.
@@ -221,6 +272,7 @@ impl Resource {
             netns: namespace,
             watcher,
             pin,
+            nft,
             config,
             stop_on_signal,
             owned_rules: Vec::new(),
@@ -350,16 +402,20 @@ impl Resource {
     pub(crate) fn validate(
         &self,
         addresses: &BTreeSet<IpAddr>,
-        routes: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<CidrPrefix>,
+        masquerade: &BTreeSet<CidrPrefix>,
+        forward: bool,
         endpoints: &BTreeSet<IpAddr>,
         deadline: Instant,
     ) -> Result<()> {
         // The independent host grant is checked first, including its 512-entry limits; no snapshot
         // is taken for a view outside it.
         self.config.check_addresses(addresses, routes, endpoints)?;
+        self.config
+            .check_gateway(routes, masquerade, forward, endpoints)?;
         self.check()?;
         let observation = self.observe(deadline)?;
-        conflicts(&observation, addresses, routes, endpoints)?;
+        conflicts(&observation, addresses, routes, masquerade, endpoints)?;
         let mut state = self.lock();
         if state.dead {
             return Err(Error::Invalid("HOST_TUN_LOST"));
@@ -367,6 +423,8 @@ impl Resource {
         state.accepted = Some(Accepted {
             addresses: addresses.clone(),
             routes: routes.clone(),
+            masquerade: masquerade.clone(),
+            forward,
             endpoints: endpoints.clone(),
         });
         Ok(())
@@ -382,6 +440,11 @@ impl Resource {
             if state.dead {
                 return Err(Error::Invalid("HOST_TUN_LOST"));
             }
+            // `check_args` is an exact whitelist of `ip` argv shapes and every shape is spelled
+            // out there, so an argument can never name a program. The old `program != IP` test
+            // compared `args[0]` (a *subcommand* such as "link" or "-4") with the absolute program
+            // path and therefore refused every request; there is no program to distinguish here,
+            // so it is gone rather than rewritten. The write always execs the pinned `ip`.
             check_args(&self.config, args, state.accepted.as_ref())?;
             // Rule writes are only issued by the helper's own bring-up and cleanup paths.
             if args.get(1).is_some_and(|kind| kind == "rule") {
@@ -396,14 +459,21 @@ impl Resource {
             }
         };
         self.check()?;
-        if let Some(accepted) = install {
+        if let Some(accepted) = &install {
             let observation = self.observe(deadline)?;
             conflicts(
                 &observation,
                 &accepted.addresses,
                 &accepted.routes,
+                &accepted.masquerade,
                 &accepted.endpoints,
             )?;
+            // 伪装只能属于一个打开了转发的版本；两者是同一个网关状态的两面。
+            // NAT 表的归属由 `sync_gateway` 自己核验，那里才是唯一会写这张表的地方；
+            // 这里不能要求它「已经存在」，因为地址与路由的安装先于该调用。
+            if !accepted.masquerade.is_empty() && !accepted.forward {
+                return Err(Error::Invalid("HOST_FORWARD_LIMIT"));
+            }
         }
         let result = self
             .check_signal()
@@ -417,6 +487,188 @@ impl Resource {
             (_, Err(error)) => Err(error),
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) => Err(error),
+        }
+    }
+
+    /// Converges kernel forwarding and the one NAT table to the gateway half of one version.
+    ///
+    /// Forwarding is a one-way switch: it is turned on when a gateway version asks for it and is
+    /// never turned back off, because other services on this host may rely on it and the member
+    /// never owned that setting. The NAT table is exactly this helper's, so it is replaced
+    /// atomically while it is needed and deleted when it is not.
+    pub(crate) fn sync_gateway(
+        &self,
+        forward: bool,
+        masquerade: &BTreeSet<CidrPrefix>,
+        deadline: Instant,
+    ) -> Result<()> {
+        if forward {
+            self.enable_forwarding()?;
+        }
+        if masquerade.is_empty() {
+            self.remove_nat(deadline)
+        } else {
+            self.install_nat(masquerade, deadline)
+        }
+    }
+
+    /// Enables both procfs switches when they are not already on, recording which ones this
+    /// instance turned on so teardown can put exactly those back.
+    ///
+    /// A read failure is not treated as "off": the write is attempted anyway and its own error is
+    /// what surfaces. A failure part-way through keeps the switches already written recorded, so
+    /// the `Drop` that follows a failed start still restores them.
+    fn enable_forwarding(&self) -> Result<()> {
+        for path in [FORWARD_V4, FORWARD_V6] {
+            if std::fs::read_to_string(path).is_ok_and(|value| !needs_enable(&value)) {
+                continue;
+            }
+            // Recorded before the write is attempted: if it succeeds we must restore it, and if it
+            // fails the value did not change, so restoring is a no-op that cannot make it worse.
+            self.lock().forwarding_written.insert(path);
+            std::fs::write(path, b"1\n")
+                .map_err(|_| Error::Invalid("HOST_FORWARD_WRITE"))?;
+        }
+        Ok(())
+    }
+
+    /// Puts back only the forwarding switches this instance turned on. A switch the administrator
+    /// already had on was never recorded, so it keeps its value; this never disables forwarding
+    /// this instance is not responsible for.
+    fn restore_forwarding(&self) {
+        for path in [FORWARD_V4, FORWARD_V6] {
+            let written = {
+                let mut state = self.lock();
+                state.forwarding_written.remove(path)
+            };
+            // Only a value this instance set to 1 is restored to 0. If something else changed it
+            // in the meantime, leave it alone rather than clobber an external decision.
+            let value = std::fs::read_to_string(path).unwrap_or_default();
+            if !should_restore(written, &value) {
+                continue;
+            }
+            if std::fs::write(path, b"0\n").is_err() {
+                eprintln!("HOST_FORWARD_RESTORE_FAILED: {path}");
+            }
+        }
+    }
+
+    fn install_nat(&self, masquerade: &BTreeSet<CidrPrefix>, deadline: Instant) -> Result<()> {
+        // Ownership is re-read on every install: a foreign table that appeared after startup is
+        // refused here instead of being overwritten.
+        let ownership = self.nat_ownership(deadline)?;
+        if ownership == Ownership::Foreign {
+            return Err(Error::Invalid("HOST_NAT_FOREIGN"));
+        }
+        let ruleset = nat::ruleset(&self.name, masquerade)?;
+        // `destroy` + create in one transaction is the atomic replacement: the table never
+        // exists in a half-written state, and `nft -f -` applies the whole document or nothing.
+        let document = if ownership == Ownership::Ours {
+            format!("destroy table {} {}\n{ruleset}", nat::FAMILY, nat::TABLE)
+        } else {
+            ruleset
+        };
+        self.nft_run("HOST_NAT_WRITE", &document, deadline)
+    }
+
+    fn remove_nat(&self, deadline: Instant) -> Result<()> {
+        let Some(statement) = nat::deletion(self.nat_ownership(deadline)?)? else {
+            return Ok(());
+        };
+        self.nft_delete("HOST_NAT_DELETE", &statement, deadline)
+    }
+
+    fn nat_ownership(&self, deadline: Instant) -> Result<Ownership> {
+        let document = self.nft_capture("HOST_NAT_LIST", &["-j", "list", "tables"], deadline)?;
+        let value: Value = serde_json::from_slice(&document)
+            .map_err(|_| Error::Invalid("HOST_NAT_SNAPSHOT_MALFORMED"))?;
+        nat::ownership(&value)
+    }
+
+    /// Runs one `nft` invocation with a ruleset on stdin. The program is the pinned descriptor,
+    /// the stdin write is bounded by the same deadline as the wait, and a non-zero exit is an
+    /// error rather than a warning.
+    fn nft_run(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
+        self.nft_call(kind, &["-f", "-"], Some(document), Some(deadline), NatCall::Install)
+            .map(|_| ())
+    }
+
+    fn nft_capture(
+        &self,
+        kind: &'static str,
+        args: &[&str],
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        self.nft_call(kind, args, None, Some(deadline), NatCall::Inspect)
+    }
+
+    /// The delete half of the ruleset. It is deliberately *not* gated on "may still start".
+    fn nft_delete(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
+        self.nft_call(kind, &["-f", "-"], Some(document), Some(deadline), NatCall::TearDown)
+            .map(|_| ())
+    }
+
+    /// One `nft` invocation through the pinned descriptor.
+    ///
+    /// `call` decides whether this invocation still needs the member to be allowed to start.
+    /// Inspection and deletion never do: they must remain possible while stopping, otherwise
+    /// teardown is blocked by the very check that guards startup. That was the defect — `Drop`
+    /// called `remove_nat`, which reached `check_signal`, which returned `HOST_STOPPING` forever
+    /// once the stop signal arrived, so `inet bee_nat` outlived the member.
+    fn nft_call(
+        &self,
+        kind: &'static str,
+        args: &[&str],
+        stdin: Option<&str>,
+        deadline: Option<Instant>,
+        call: NatCall,
+    ) -> Result<Vec<u8>> {
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + super::TIMEOUT);
+        if Instant::now() >= deadline {
+            return Err(Error::Invalid("HOST_NAT_DEADLINE"));
+        }
+        // Teardown must run after the stop signal; only an install needs a runnable member.
+        nft_gate(call, super::stopping())?;
+        if !call.allows_stop() {
+            self.check_signal()?;
+        }
+        let mut command = Command::new(format!("/proc/self/fd/{}", self.nft.as_raw_fd()));
+        command
+            .args(args)
+            .env_clear()
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::null())
+            .stdout(if stdin.is_none() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        let mut child = command
+            .spawn()
+            .map_err(|_| Error::Invalid("HOST_NAT_SPAWN"))?;
+        if let Some(document) = stdin {
+            let Some(pipe) = child.stdin.take() else {
+                abandon(&mut child, "HOST_NAT_STDIN");
+                return Err(Error::Invalid("HOST_NAT_STDIN"));
+            };
+            if let Err(error) = write_document(pipe, document, deadline) {
+                abandon(&mut child, "HOST_NAT_STDIN");
+                return Err(error);
+            }
+        }
+        let output = if stdin.is_none() {
+            collect(&mut child, deadline)?
+        } else {
+            (supervise(&mut child, deadline)?, Vec::new())
+        };
+        if output.0.success() {
+            Ok(output.1)
+        } else {
+            Err(Error::Invalid(kind))
         }
     }
 
@@ -588,6 +840,14 @@ impl Drop for Resource {
         // One bounded window for teardown (also on partial startup failure), even if the TUN
         // already disappeared. Policy rules belong to the namespace, not to the interface.
         let deadline = Instant::now() + super::TIMEOUT;
+        // NAT 是全局表而不是链路对象：接口消失不会带走它，必须在同一个拆除窗口里删掉。
+        // 删除只删注释标记属于本进程的表；外来的同名表保持不动并报错。
+        if let Err(error) = self.remove_nat(deadline) {
+            eprintln!("HOST_NAT_CLEANUP_FAILED: {error}");
+        }
+        // The forwarding switches are process-global, not link-scoped: a value this instance set
+        // outlives its device unless it is put back here.
+        self.restore_forwarding();
         for family in ["-4", "-6"] {
             if self
                 .owned_rules
@@ -598,6 +858,66 @@ impl Drop for Resource {
                 eprintln!("HOST_COEXIST_CLEANUP_FAILED {family}: {error}");
             }
         }
+    }
+}
+
+/// Writes one complete ruleset to `nft -f -`, bounded by the request deadline. The pipe is
+/// dropped at the end, which is what tells `nft` the document is complete.
+fn write_document(mut pipe: ChildStdin, document: &str, deadline: Instant) -> Result<()> {
+    use std::io::Write;
+    let mut written = 0;
+    while written < document.len() {
+        if Instant::now() >= deadline {
+            return Err(Error::Invalid("HOST_NAT_DEADLINE"));
+        }
+        match pipe.write(&document.as_bytes()[written..]) {
+            Ok(0) => return Err(Error::Invalid("HOST_NAT_STDIN")),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(POLL);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn pin_nft() -> Result<File> {
+    super::policy::executable(std::path::Path::new(NFT))
+}
+
+/// Refuses startup when a table of this name already exists without this helper's marker.
+fn check_nat_ownership(nft: &File, deadline: Instant) -> Result<()> {
+    let document = run_capture(nft, "HOST_NAT_LIST", &["-j", "list", "tables"], deadline)?;
+    let value: Value = serde_json::from_slice(&document)
+        .map_err(|_| Error::Invalid("HOST_NAT_SNAPSHOT_MALFORMED"))?;
+    match nat::ownership(&value)? {
+        Ownership::Foreign => Err(Error::Invalid("HOST_NAT_FOREIGN")),
+        Ownership::Absent | Ownership::Ours => Ok(()),
+    }
+}
+
+/// One `nft` read through a descriptor that is not part of a `Resource` yet.
+fn run_capture(
+    nft: &File,
+    kind: &'static str,
+    args: &[&str],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let mut child = Command::new(format!("/proc/self/fd/{}", nft.as_raw_fd()))
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| Error::Invalid("HOST_NAT_SPAWN"))?;
+    let (status, output) = collect(&mut child, deadline)?;
+    if status.success() {
+        Ok(output)
+    } else {
+        Err(Error::Invalid(kind))
     }
 }
 
@@ -829,6 +1149,20 @@ fn created_vnet_hdr(gso: bool) -> u32 {
     if gso { VNET_HDR } else { 0 }
 }
 
+/// Whether a forwarding switch read as `value` still has to be written to 1.
+///
+/// A switch read as exactly `1` is already forwarding and belongs to whoever set it; anything
+/// else (including a value that could not be read) is written, and its own error surfaces.
+fn needs_enable(value: &str) -> bool {
+    value.trim() != "1"
+}
+
+/// Whether a switch this instance wrote must be put back to 0: only if it recorded the write and
+/// the switch is still 1. A value that changed underneath is an external decision.
+fn should_restore(written: bool, value: &str) -> bool {
+    written && value.trim() == "1"
+}
+
 fn netns() -> Result<(u64, u64)> {
     let metadata = std::fs::metadata("/proc/self/ns/net")
         .map_err(|_| Error::Invalid("HOST_NETNS_UNAVAILABLE"))?;
@@ -929,17 +1263,22 @@ fn check_args(config: &Config, args: &[String], accepted: Option<&Accepted>) -> 
                 _ => Err(refused()),
             }
         }
+        // A route is a whole prefix, from `/0` through a host route. No `via`, `metric`, `table`,
+        // `proto`, `src` or any other argument is ever accepted: the shape is exactly this.
         [family, "route", operation, prefix, "dev", device] => {
-            let target = host_prefix(family, prefix)?;
+            let target = route_prefix(family, prefix)?;
             if *device != name {
                 return Err(refused());
             }
             match *operation {
                 "add" => route_add(target, accepted),
+                // A withdrawal only removes an object of this device; it needs no view.
                 "del" => Ok(()),
                 _ => Err(refused()),
             }
         }
+        // Read-only observation, used by the helper's own checks and by tests. No operands.
+        ["-4" | "-6", "route", "show"] => Ok(()),
         _ => Err(refused()),
     }
 }
@@ -956,6 +1295,24 @@ fn installs(args: &[String]) -> bool {
         text.as_slice(),
         [_, "address", "add", ..] | [_, "route", "add", ..]
     )
+}
+
+/// One route prefix whose family flag agrees with its address, in canonical form. `ip` accepts
+/// the bare `default` spelling for `/0`; that alias is refused here so a caller can never express
+/// a prefix the validated view did not contain verbatim.
+fn route_prefix(family: &str, text: &str) -> Result<CidrPrefix> {
+    let (address, bits) = text.split_once('/').ok_or_else(refused)?;
+    let address = address.parse::<IpAddr>().map_err(|_| refused())?;
+    if (family == "-4") != address.is_ipv4() {
+        return Err(refused());
+    }
+    let prefix = CidrPrefix::new(address, bits.parse::<u8>().map_err(|_| refused())?)?;
+    // Only the canonical spelling is accepted, so the view lookup cannot succeed for a second
+    // textual form of the same prefix.
+    if prefix.to_string() != text {
+        return Err(refused());
+    }
+    Ok(prefix)
 }
 
 /// A single-host prefix whose family flag agrees with the address. Anything else, including
@@ -985,12 +1342,18 @@ fn address_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
     Ok(())
 }
 
-fn route_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
+/// A route install or withdrawal must name a prefix from the last validated view, and no
+/// endpoint may be captured by it.
+fn route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
     let accepted = accepted.ok_or(Error::Invalid("HOST_VIEW_NOT_VALIDATED"))?;
-    if !accepted.routes.contains(&address) {
+    if !accepted.routes.contains(&prefix) {
         return Err(Error::Invalid("HOST_ROUTE_UNPLANNED"));
     }
-    if accepted.endpoints.contains(&address) {
+    if accepted
+        .endpoints
+        .iter()
+        .any(|endpoint| prefix.contains(*endpoint))
+    {
         return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
     }
     Ok(())
@@ -1186,15 +1549,27 @@ fn covers(prefix: (IpAddr, u8), address: IpAddr) -> bool {
 fn conflicts(
     observation: &Observation,
     addresses: &BTreeSet<IpAddr>,
-    routes: &BTreeSet<IpAddr>,
+    routes: &BTreeSet<CidrPrefix>,
+    masquerade: &BTreeSet<CidrPrefix>,
     endpoints: &BTreeSet<IpAddr>,
 ) -> Result<()> {
+    // A default route covers every endpoint by construction, so it is exempt from the endpoint
+    // check just as it is exempt from the grant check: it is the exit role, not a network this
+    // host is addressed in. Everything it carries is already bounded by `exit_blocked`.
     if addresses.iter().any(|address| endpoints.contains(address))
-        || routes.iter().any(|route| endpoints.contains(route))
+        || routes
+            .iter()
+            .chain(masquerade.iter().filter(|prefix| !prefix.is_default()))
+            .any(|prefix| endpoints.iter().any(|endpoint| prefix.contains(*endpoint)))
     {
         return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
     }
-    for address in addresses.iter().chain(routes.iter()) {
+    // `masquerade` gets the endpoint check only, never the local-address or foreign-route ones.
+    // A gateway is *addressed inside the LAN it masquerades*: its own `10.20.0.1` and that LAN's
+    // connected `10.20.0.0/24` route both have to overlap the published prefix, by definition.
+    // Applying those two checks here would reject every working gateway. 网关必须站在自己所
+    // 发布的网段里才能转发它,所以这里只查端点。
+    for address in addresses {
         if observation.local.contains(address) {
             return Err(Error::Invalid("HOST_LOCAL_CONFLICT"));
         }
@@ -1206,7 +1581,34 @@ fn conflicts(
             return Err(Error::Invalid("HOST_ROUTE_CONFLICT"));
         }
     }
+    // 一条前缀不能吞掉别的接口的本地地址或路由，否则它会把本机真实流量拉进 TUN。
+    for route in routes {
+        for local in &observation.local {
+            if route.contains(*local) {
+                return Err(Error::Invalid("HOST_LOCAL_CONFLICT"));
+            }
+        }
+        if observation
+            .routes
+            .iter()
+            .any(|&prefix| overlaps(prefix, *route))
+        {
+            return Err(Error::Invalid("HOST_ROUTE_CONFLICT"));
+        }
+    }
     Ok(())
+}
+
+/// Whether a `(address, length)` snapshot prefix and a validated prefix share any address.
+fn overlaps(prefix: (IpAddr, u8), other: CidrPrefix) -> bool {
+    let (network, bits) = prefix;
+    let same_family = network.is_ipv4() == other.addr().is_ipv4();
+    if !same_family {
+        return false;
+    }
+    let snapshot = CidrPrefix::new(network, bits.min(if network.is_ipv4() { 32 } else { 128 }))
+        .expect("snapshot lengths are bounded by the family");
+    snapshot.overlaps(&other)
 }
 
 /// Waits for exit without reading any output, killing and reaping at the request deadline.
@@ -1340,10 +1742,28 @@ mod tests {
         parts.iter().map(|part| (*part).to_owned()).collect()
     }
 
+    /// Host prefixes for the test's route strings, so the same text can stay in the fixtures.
+    fn prefixes(names: &[&str]) -> BTreeSet<CidrPrefix> {
+        names
+            .iter()
+            .map(|name| {
+                let (address, len) = name.split_once('/').unwrap_or((name, ""));
+                let len = if len.is_empty() {
+                    if address.contains(':') { 128 } else { 32 }
+                } else {
+                    len.parse().unwrap()
+                };
+                CidrPrefix::new(address.parse().unwrap(), len).unwrap()
+            })
+            .collect()
+    }
+
     fn accepted(addresses: &[&str], routes: &[&str], endpoints: &[&str]) -> Accepted {
         Accepted {
             addresses: set(addresses),
-            routes: set(routes),
+            routes: prefixes(routes),
+            masquerade: BTreeSet::new(),
+            forward: false,
             endpoints: set(endpoints),
         }
     }
@@ -1445,11 +1865,11 @@ mod tests {
             vec!["-4", "address", "flush", "10.7.0.1/32", "dev", "bee0"],
             vec!["-4", "route", "append", "10.7.0.2/32", "dev", "bee0"],
             vec!["-4", "address", "add", "10.7.0.0/24", "dev", "bee0"],
-            vec!["-4", "route", "add", "10.7.0.0/24", "dev", "bee0"],
+            // A prefix is a route only, never an address. `default` is refused so only the
+            // canonical spelling can match the validated view; `0.0.0.0/0` is a well-formed
+            // route and is refused below for being outside this view.
             vec!["-4", "route", "add", "default", "dev", "bee0"],
-            vec!["-4", "route", "add", "0.0.0.0/0", "dev", "bee0"],
             vec!["-6", "route", "add", "default", "dev", "bee0"],
-            vec!["-6", "route", "add", "fd00::/64", "dev", "bee0"],
             vec!["-4", "address", "add", "10.7.0.1", "dev", "bee0"],
             vec!["-6", "address", "add", "fd00::1", "dev", "bee0"],
             vec![
@@ -1527,6 +1947,38 @@ mod tests {
                 failure(check_args(&config, &words(&refused), Some(&view))),
                 "HOST_COMMAND_REFUSED",
                 "{refused:?}"
+            );
+        }
+        // A prefix outside the accepted view is refused as unplanned, not as malformed: the
+        // shape is valid, the authority is missing.
+        for unplanned in [
+            vec!["-4", "route", "add", "10.7.0.0/24", "dev", "bee0"],
+            vec!["-6", "route", "add", "fd00::/64", "dev", "bee0"],
+            vec!["-4", "route", "add", "0.0.0.0/0", "dev", "bee0"],
+        ] {
+            assert_eq!(
+                failure(check_args(&config, &words(&unplanned), Some(&view))),
+                "HOST_ROUTE_UNPLANNED",
+                "{unplanned:?}"
+            );
+        }
+        // The same shapes are accepted once the accepted view carries them, including a default.
+        let gateway = accepted(
+            &[],
+            &["10.7.0.0/24", "fd00::/64", "0.0.0.0/0"],
+            &[],
+        );
+        for planned in [
+            vec!["-4", "route", "add", "10.7.0.0/24", "dev", "bee0"],
+            vec!["-6", "route", "add", "fd00::/64", "dev", "bee0"],
+            vec!["-4", "route", "add", "0.0.0.0/0", "dev", "bee0"],
+            vec!["-4", "route", "del", "10.7.0.0/24", "dev", "bee0"],
+            vec!["-4", "route", "show"],
+            vec!["-6", "route", "show"],
+        ] {
+            assert!(
+                check_args(&config, &words(&planned), Some(&gateway)).is_ok(),
+                "{planned:?}"
             );
         }
     }
@@ -1913,12 +2365,15 @@ priority = 5200";
             routes: v4.into_iter().chain(v6).collect(),
         };
         let empty = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        let no_masquerade: BTreeSet<CidrPrefix> = BTreeSet::new();
         assert!(
             conflicts(
                 &observation,
                 &set(&["10.7.0.1", "fd00::1"]),
                 // fdff::1/128 is this instance's own host route on the recorded device.
-                &set(&["10.7.0.2", "fd00::2", "fdff::1"]),
+                &prefixes(&["10.7.0.2", "fd00::2", "fdff::1"]),
+                &no_masquerade,
                 &empty
             )
             .is_ok()
@@ -1928,7 +2383,8 @@ priority = 5200";
             failure(conflicts(
                 &observation,
                 &set(&["192.168.1.5"]),
-                &empty,
+                &no_routes,
+                &no_masquerade,
                 &empty
             )),
             "HOST_LOCAL_CONFLICT"
@@ -1937,7 +2393,7 @@ priority = 5200";
         // all coverage.
         for covered in ["192.168.1.60", "fd00:99::2", "198.18.1.1"] {
             assert_eq!(
-                failure(conflicts(&observation, &set(&[covered]), &empty, &empty)),
+                failure(conflicts(&observation, &empty, &prefixes(&[covered]), &no_masquerade, &empty)),
                 "HOST_ROUTE_CONFLICT",
                 "{covered}"
             );
@@ -1947,7 +2403,8 @@ priority = 5200";
             failure(conflicts(
                 &observation,
                 &empty,
-                &set(&["10.99.0.9"]),
+                &prefixes(&["10.99.0.9"]),
+                &no_masquerade,
                 &empty
             )),
             "HOST_ROUTE_CONFLICT"
@@ -1961,7 +2418,8 @@ priority = 5200";
             failure(conflicts(
                 &policy_table,
                 &set(&["198.18.1.1"]),
-                &empty,
+                &no_routes,
+                &no_masquerade,
                 &empty
             )),
             "HOST_ROUTE_CONFLICT"
@@ -1971,8 +2429,48 @@ priority = 5200";
             failure(conflicts(
                 &observation,
                 &empty,
-                &set(&["10.7.0.2"]),
+                &prefixes(&["10.7.0.2"]),
+                &no_masquerade,
                 &set(&["10.7.0.2"])
+            )),
+            "HOST_ENDPOINT_CONFLICT"
+        );
+    }
+
+    /// A masqueraded prefix is the gateway's *own* LAN: it must overlap this host's address and
+    /// that LAN's connected route, so the local-address and foreign-route checks cannot apply to
+    /// it. What does apply is the endpoint check, because an endpoint is a real socket this host
+    /// serves, never a network the gateway forwards.
+    #[test]
+    fn a_masqueraded_prefix_is_a_lan_not_a_foreign_route() {
+        let (foreign, v4, v6) = snapshot();
+        let observation = Observation {
+            local: foreign,
+            routes: v4.into_iter().chain(v6).collect(),
+        };
+        let empty = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        // The normal gateway shape: the prefix contains another interface's address and overlaps
+        // a connected route, and that is exactly what makes it a LAN rather than a conflict.
+        assert!(
+            conflicts(
+                &observation,
+                &empty,
+                &no_routes,
+                &prefixes(&["192.168.1.0/24"]),
+                &empty
+            )
+            .is_ok(),
+            "a gateway's own LAN must not be refused as a local conflict"
+        );
+        // An endpoint inside it is still a conflict: that socket is this host's own listener.
+        assert_eq!(
+            failure(conflicts(
+                &observation,
+                &empty,
+                &no_routes,
+                &prefixes(&["192.168.1.0/24"]),
+                &set(&["192.168.1.5"])
             )),
             "HOST_ENDPOINT_CONFLICT"
         );
@@ -2017,22 +2515,25 @@ priority = 5200";
             {"type": "throw", "dst": "fd00::2", "dev": "lo", "table": 220},
             {"dst": "fd00:99::/64", "dev": "vpn0"}
         ]);
-        let prefixes = routes_of("bee0", &mirrored, true).expect("route snapshot");
-        assert_eq!(prefixes, vec![("fd00:99::".parse().unwrap(), 64u8)]);
+        let captured = routes_of("bee0", &mirrored, true).expect("route snapshot");
+        assert_eq!(captured, vec![("fd00:99::".parse().unwrap(), 64u8)]);
         let observation = Observation {
             local: BTreeSet::new(),
-            routes: prefixes,
+            routes: captured,
         };
         let empty = BTreeSet::new();
+        let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
+        let no_masquerade: BTreeSet<CidrPrefix> = BTreeSet::new();
         // The mirrored host route is installable as an address and as a route of its own table.
-        assert!(conflicts(&observation, &set(&["fd00::2"]), &empty, &empty).is_ok());
-        assert!(conflicts(&observation, &empty, &set(&["fd00::2"]), &empty).is_ok());
+        assert!(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &no_masquerade, &empty).is_ok());
+        assert!(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &no_masquerade, &empty).is_ok());
         // The capturing prefix of the same snapshot still refuses, so only `throw` was dropped.
         assert_eq!(
             failure(conflicts(
                 &observation,
                 &set(&["fd00:99::5"]),
-                &empty,
+                &no_routes,
+                &no_masquerade,
                 &empty
             )),
             "HOST_ROUTE_CONFLICT"
@@ -2055,12 +2556,12 @@ priority = 5200";
                 routes: routes_of("bee0", &beside, true).expect("mixed snapshot"),
             };
             assert_eq!(
-                failure(conflicts(&observation, &set(&["fd00::2"]), &empty, &empty)),
+                failure(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &no_masquerade, &empty)),
                 "HOST_ROUTE_CONFLICT",
                 "{kind}"
             );
             assert_eq!(
-                failure(conflicts(&observation, &empty, &set(&["fd00::2"]), &empty)),
+                failure(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &no_masquerade, &empty)),
                 "HOST_ROUTE_CONFLICT",
                 "{kind}"
             );
@@ -2219,5 +2720,182 @@ priority = 5200";
             failure(scan_links(ours, &header_only)),
             "HOST_LINK_TRUNCATED"
         );
+    }
+
+    /// The argv shapes the helper actually emits are subcommands — `["link","set",…]`,
+    /// `["-4","address","add",…]` — never a program path. A check comparing `args[0]` with the
+    /// pinned `ip` path therefore refused every request, and testing `check_args` alone could not
+    /// catch it: `check_args` was always the correct half.
+    ///
+    /// This drives `run()` itself, the function that had the defect, with the real pinned `ip`
+    /// and the real `lo` interface. Nothing needs root: the point is which error comes back. A
+    /// gate that refuses returns HOST_COMMAND_REFUSED before any child exists; an accepted shape
+    /// reaches `execve`, so it can only come back Ok or with the child's own exit code
+    /// (`HOST_IP_TEST`, here EPERM for a link write). Those are the only two outcomes a spawned
+    /// child can produce, which is what makes "the gate passed" observable.
+    #[test]
+    fn run_drives_the_three_subcommand_shapes_without_refusing() {
+        let name = String::from("lo");
+        let index = index_of(&name).unwrap();
+        let mut config = config("");
+        config.tun_name = name.clone();
+        let resource = Resource {
+            name,
+            index,
+            vnet_hdr: 0,
+            netns: netns().unwrap(),
+            watcher: watch().unwrap(),
+            pin: File::open(IP).unwrap(),
+            nft: File::open(NFT).unwrap(),
+            config,
+            stop_on_signal: false,
+            owned_rules: Vec::new(),
+            state: Mutex::new(State {
+                dead: false,
+                forwarding_written: BTreeSet::new(),
+                accepted: Some(Accepted {
+                    addresses: set(&["10.7.0.1"]),
+                    routes: prefixes(&["10.7.0.2/32"]),
+                    masquerade: BTreeSet::new(),
+                    forward: false,
+                    endpoints: set(&[]),
+                }),
+            }),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for argv in [
+            vec!["link", "set", "dev", "lo", "up"],
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "lo"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "lo"],
+        ] {
+            let result = resource.run("HOST_IP_TEST", &words(&argv), deadline);
+            // The regression refused all three before anything was spawned.
+            assert!(
+                !matches!(&result, Err(Error::Invalid("HOST_COMMAND_REFUSED"))),
+                "{argv:?} must reach the pinned executable, got {result:?}"
+            );
+            // Reaching exec is the claim: either it ran and succeeded, or it ran and the child
+            // reported its own failure. A spawn failure would be HOST_IP_SPAWN, and a missing or
+            // replaced object HOST_TUN_*, neither of which may appear here.
+            assert!(
+                matches!(&result, Ok(()) | Err(Error::Invalid("HOST_IP_TEST"))),
+                "{argv:?} must reach a child, got {result:?}"
+            );
+        }
+        // The gates still reject a shape the helper never emits, so the loop above is not
+        // passing merely because everything is accepted.
+        assert!(matches!(
+            resource.run(
+                "HOST_IP_TEST",
+                &words(&["link", "set", "dev", "other0", "up"]),
+                deadline
+            ),
+            Err(Error::Invalid("HOST_COMMAND_REFUSED"))
+        ));
+    }
+
+    /// The forwarding switches are process-global: a value this instance wrote outlives its
+    /// device, and only a switch this instance turned on may be put back. A switch that was
+    /// already 1 belongs to the administrator, so restoring it would silently disable forwarding
+    /// nothing here is responsible for.
+    ///
+    /// The decision is a pure function over the observed value so it can be pinned without a
+    /// writable procfs; `enable_forwarding` uses the same predicate to decide what to write.
+    #[test]
+    fn only_a_switch_this_instance_enabled_is_restored() {
+        // A switch already on is neither written nor recorded.
+        assert!(!needs_enable("1"));
+        // Anything else (0, or a value we could not read as 1) is written and recorded.
+        assert!(needs_enable("0"));
+        assert!(needs_enable(""));
+        assert!(needs_enable(" 0 "));
+        // Trailing whitespace on an already-on switch still counts as on.
+        assert!(!needs_enable("1\n"));
+
+        // Restoring puts back only recorded switches, and only while they are still 1.
+        assert!(should_restore(true, "1"));
+        assert!(should_restore(true, "1\n"));
+        // Not recorded: never touched, whatever the value.
+        assert!(!should_restore(false, "1"));
+        // Recorded, but something else changed it: leave that decision alone.
+        assert!(!should_restore(true, "0"));
+        assert!(!should_restore(true, ""));
+    }
+
+    /// Only an install needs a runnable member. Inspection and teardown run while stopping, which
+    /// is what lets `Drop` delete `inet bee_nat` after the stop signal.
+    ///
+    /// This drives the exact gate `nft_call` applies with `stopping = true` — the call that used
+    /// to return `HOST_STOPPING` and leave the table behind — without touching the process flag.
+    #[test]
+    fn teardown_calls_are_not_gated_on_starting() {
+        // While running, every call is allowed.
+        for call in [NatCall::Install, NatCall::Inspect, NatCall::TearDown] {
+            assert!(nft_gate(call, false).is_ok(), "{call:?} while running");
+        }
+        // While stopping, an install is refused but the delete that `Drop` issues is allowed.
+        assert!(matches!(
+            nft_gate(NatCall::Install, true),
+            Err(Error::Invalid("HOST_STOPPING"))
+        ));
+        assert!(nft_gate(NatCall::Inspect, true).is_ok());
+        assert!(nft_gate(NatCall::TearDown, true).is_ok());
+        // The exact document `remove_nat` passes to `TearDown`.
+        assert_eq!(
+            nat::deletion(Ownership::Ours).unwrap().as_deref(),
+            Some("delete table inet bee_nat\n")
+        );
+    }
+
+    /// 网关：真实装上 NAT、验证它确实存在，然后撤掉并验证表已消失。
+    ///
+    /// 这一条补的是 `sync_gateway` 的端到端路径——单元测试只比字符串，`nft` 是否接受
+    /// 生成的规则集、表是否真被创建与删除，只有真的跑一次才知道。需要 root。
+    #[test]
+    #[ignore = "requires root and a fresh unshare --net namespace with /dev/net/tun"]
+    fn gateway_installs_and_removes_the_nat_table() {
+        let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
+        assert_ne!(
+            parent,
+            std::fs::read_link("/proc/self/ns/net")
+                .unwrap()
+                .to_string_lossy()
+        );
+        let deadline = || Instant::now() + super::super::TIMEOUT;
+        let (resource, _file) = Resource::create(config(COEXIST), true, deadline()).unwrap();
+        let table_exists = || {
+            std::process::Command::new("nft")
+                .args(["list", "table", nat::FAMILY, nat::TABLE])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!table_exists(), "the namespace starts without a bee_nat table");
+
+        let mut masquerade = BTreeSet::new();
+        masquerade.insert(CidrPrefix::new("10.8.0.0".parse().unwrap(), 16).unwrap());
+        resource.sync_gateway(true, &masquerade, deadline()).unwrap();
+        assert!(table_exists(), "a gateway version must install the nat table");
+        let listing = String::from_utf8(
+            std::process::Command::new("nft")
+                .args(["list", "table", nat::FAMILY, nat::TABLE])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            listing.contains("masquerade"),
+            "the installed table must carry the masquerade rule:\n{listing}"
+        );
+        assert!(
+            listing.contains("type nat hook postrouting"),
+            "masquerade is only valid in a nat chain:\n{listing}"
+        );
+
+        // 撤掉网关：表必须真的消失，否则停止后规则还在改写宿主流量。
+        resource.sync_gateway(false, &BTreeSet::new(), deadline()).unwrap();
+        assert!(!table_exists(), "withdrawing the gateway must delete the table");
     }
 }

@@ -1534,3 +1534,75 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         host.close(&mut lab.nodes[0], wall, now + 2_100);
     });
 }
+
+#[test]
+fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
+    crate::runtime::handle().block_on(async {
+        let mut lab = make_lab();
+        let mut rpc = dispatcher(&lab, 0, "");
+
+        // 未启用路由广告：item 仍在，`routing` 是 null，不是整个 item 消失。
+        let disabled = root(&mut lab, &mut rpc, "observability.routing", json!({"limit":1}), None).await;
+        assert_eq!(
+            disabled["result"]["items"].as_array().map(Vec::len),
+            Some(1),
+            "{disabled}"
+        );
+        assert_eq!(disabled["result"]["items"][0]["routing"], Value::Null);
+        assert_eq!(disabled["result"]["next_cursor"], Value::Null);
+
+        // 授权级别与 observability.topology 一致：只读但必须 DELEGATE_ADMIN。
+        let stranger = Identity::generate().unwrap();
+        check_error(
+            &call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                Some(&stranger),
+                true,
+                envelope("observability.routing", json!({"limit":1}), None),
+            )
+            .await,
+            "PERMISSION_DENIED",
+        );
+
+        // 启用后返回同一份单元素快照，且带解析结果。
+        lab.nodes[0]
+            .enable_routing(
+                crate::routing::Config {
+                    accept: bee_core::routing::AcceptPolicy {
+                        accept_subnets: true,
+                        ..bee_core::routing::AcceptPolicy::default()
+                    },
+                    grants: Vec::new(),
+                    publish: Vec::new(),
+                    interval_ms: 1_000,
+                },
+                None,
+                NOW,
+            )
+            .unwrap();
+        let enabled = root(&mut lab, &mut rpc, "observability.routing", json!({"limit":1}), None).await;
+        let items = enabled["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{enabled}");
+        let view = &items[0]["routing"];
+        assert_eq!(view["version"], json!(0));
+        assert_eq!(view["materialized"], json!(0));
+        assert_eq!(view["candidates"], json!([]));
+        assert_eq!(view["routes"], json!([]));
+        assert_eq!(view["conflicts"], json!([]));
+        assert_eq!(view["withdrawn"], json!(0));
+        assert_eq!(view["exit_allow_lan"], json!(false));
+        assert_eq!(view["exit_node"], Value::Null);
+        // 拒绝计数只按固定原因名累计；没有拒绝时是空表，不补 0。
+        let refused = view["refused"].as_object().expect("{enabled}");
+        for (reason, count) in refused {
+            assert!(
+                ["signature", "unauthorized", "stale", "versioned", "expired", "capacity"]
+                    .contains(&reason.as_str()),
+                "unexpected refusal reason {reason}"
+            );
+            assert!(count.as_u64().is_some(), "{enabled}");
+        }
+    });
+}

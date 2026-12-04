@@ -5,6 +5,10 @@
 //! payload ends with `ExtensionsLen:u16_be` followed by its TLV bytes, even when
 //! there are none. UDP's payload budget is enforced by the Envelope assembler
 //! before it writes length fields; this codec supports stream payloads. This is not a frozen wire version.
+//!
+//! `ROUTE` (0x16) carries one signed route advertisement hop by hop. It is not an
+//! ANNOUNCE: the envelope must address exactly one direct neighbour, so a route
+//! record never uses the broadcast recipient and is never forwarded unchanged.
 
 use crate::envelope::{STREAM_PAYLOAD_MAX, UDP_PAYLOAD_MAX};
 use crate::{DATA_FRAME_MAX, DATA_FRAME_MIN};
@@ -27,6 +31,18 @@ pub const FRAGMENT_CAPABILITY: [u8; 5] = {
 const FRAGMENT_CAPABILITY_TLV: u16 = 0x8004;
 pub const FRAME_BUDGET_TLV: u16 = 0x8005;
 pub const AUTONOMY_RECORD_MAX: usize = 800;
+/// Maximum bytes of one `ROUTE` record: twice [`AUTONOMY_RECORD_MAX`] (1600).
+///
+/// A route record must hold one signed advertisement, not just its raw bytes. The
+/// canonical `ROUT` advertisement is at most 58 + 16 + 32 = 106 bytes (fixed header,
+/// longest IPv6 prefix and 32-byte group name), while the signed topology record that
+/// authenticates it adds a 95-byte prefix and a 64-byte signature. Budgeting two
+/// `AUTONOMY_RECORD_MAX` spans gives the advertisement plus its signing envelope room
+/// to grow within the same per-record bound the autonomy carrier already uses, without
+/// opening this carrier to bulk transfers. Records above [`UDP_PAYLOAD_MAX`] simply
+/// cannot be framed in a UDP datagram; the codec's own ceiling stays
+/// [`TCP_PAYLOAD_MAX`].
+pub const ROUTE_RECORD_MAX: usize = AUTONOMY_RECORD_MAX * 2;
 pub const MEMBERSHIP_TICKET_TLV: u16 = 0x8006;
 pub const MEMBERSHIP_TICKET_LEN: usize = 189;
 /// service opaque signed objects; cryptographic and role checks belong to the receiver.
@@ -186,6 +202,10 @@ pub enum Payload {
     Autonomy {
         record: Vec<u8>,
     },
+    /// One signed route advertisement for the addressed direct neighbour; never broadcast.
+    Route {
+        record: Vec<u8>,
+    },
     Signal {
         mode: SessionMode,
         id: [u8; 16],
@@ -299,6 +319,7 @@ impl Payload {
             Self::Management { .. } => 0x14,
             Self::ServiceObject { .. } => 0x13,
             Self::Autonomy { .. } => 0x12,
+            Self::Route { .. } => 0x16,
             Self::Signal { .. } => 0x01,
             Self::SessionReady { .. } => 0x02,
             Self::Candidate { .. } => 0x03,
@@ -329,6 +350,10 @@ impl Payload {
                 | Self::Management { .. }
                 | Self::ServiceObject { .. }
                 | Self::Autonomy { .. }
+                // Route records are periodic and idempotent: an ACK per hop would
+                // multiply traffic along every neighbour, so retransmission stays
+                // on the sender's own schedule.
+                | Self::Route { .. }
                 | Self::Ack { .. }
                 | Self::ProbeAck { .. }
                 | Self::NodeAnnounce { .. }
@@ -406,6 +431,10 @@ impl Payload {
                 }
             }
             Self::Autonomy { record } => {
+                b.extend(u16_len(record.len())?.to_be_bytes());
+                b.extend(record);
+            }
+            Self::Route { record } => {
                 b.extend(u16_len(record.len())?.to_be_bytes());
                 b.extend(record);
             }
@@ -931,6 +960,15 @@ impl Payload {
                     record: c.take(len)?.to_vec(),
                 }
             }
+            0x16 => {
+                let len = c.u16()? as usize;
+                if !(1..=ROUTE_RECORD_MAX).contains(&len) {
+                    return Err(invalid("route record length"));
+                }
+                Self::Route {
+                    record: c.take(len)?.to_vec(),
+                }
+            }
             _ => return Err(ControlError::UnknownCode(code)),
         };
         let ext_len = c.u16()? as usize;
@@ -1147,6 +1185,11 @@ impl Payload {
             Self::Autonomy { record } => {
                 if !(1..=AUTONOMY_RECORD_MAX).contains(&record.len()) {
                     return Err(invalid("autonomy record length"));
+                }
+            }
+            Self::Route { record } => {
+                if !(1..=ROUTE_RECORD_MAX).contains(&record.len()) {
+                    return Err(invalid("route record length"));
                 }
             }
             Self::NodeAnnounce { .. } => {}
