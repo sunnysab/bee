@@ -20,14 +20,17 @@ import type {
   ManagementSelf,
   Page,
   PathRecord,
+  OpStatus,
   PrepareOpParams,
   PrepareOpResult,
   RoutingObservation,
+  SignOpResult,
   StatisticsView,
   TicketClaims,
   TicketInspect,
   TicketIssueResult,
   TopologyItem,
+  SubmitReceipt,
   UnitStartResult,
   UnitState,
 } from './types'
@@ -79,11 +82,9 @@ export const api = {
     invoke<Page<AuditRecord>>('audit.list', cursor ? { limit: 100, cursor } : { limit: 100 }),
   configGet: () => invoke<ConfigView>('config.get'),
   addMember: (signedOp: unknown, idempotencyKey = newIdempotencyKey()) =>
-    invoke<{ op_id: string; state: string; committed: boolean }>(
-      'members.add',
-      { signed_op: signedOp },
-      idempotencyKey,
-    ),
+    invoke<SubmitReceipt>('members.add', { signed_op: signedOp }, idempotencyKey),
+  removeMember: (signedOp: unknown, idempotencyKey = newIdempotencyKey()) =>
+    invoke<SubmitReceipt>('members.remove', { signed_op: signedOp }, idempotencyKey),
   configValidate: (baseGeneration: string, patch: Record<string, unknown>) =>
     invoke<ConfigValidateResult>('config.validate', { base_generation: baseGeneration, patch }),
   configReload: (baseGeneration: string, patch: Record<string, unknown>, durable: boolean) =>
@@ -97,9 +98,14 @@ export const api = {
     invoke<PrepareOpResult>('management.prepare_op', params),
   /** 本机管理员身份与自身授权；不需要参数，服务端只回调用方自己的数据。 */
   managementSelf: () => invoke<ManagementSelf>('management.self'),
+  /** 用桥里的 admin 私钥签治理 op 的签名输入（准备字节由 `prepare_op` 产出）。 */
+  signOp: (signingInputBase64: string) =>
+    invoke<SignOpResult>('apiary.sign_op', { signing_input_base64: signingInputBase64 }),
+  /** 已签名 op 的本机状态；成员 socket 免认证，1 秒一次的轮询用它。 */
+  opStatus: (opId: string) => invoke<OpStatus>('management.op_status', { op_id: opId }),
   /** 提交一个已签名治理 op；服务端强制要求幂等键。 */
   submitOp: (op: unknown, prepareToken?: string, idempotencyKey = newIdempotencyKey()) =>
-    invoke<{ op_id: string; state: string; committed: boolean }>(
+    invoke<SubmitReceipt>(
       'management.submit_op',
       prepareToken ? { op, prepare_token: prepareToken } : { op },
       idempotencyKey,
@@ -109,6 +115,10 @@ export const api = {
   /** 本机路由广告的运行时观察；一次快照，items 恒为 1 项。 */
   routingObservation: () =>
     invoke<Page<{ routing: RoutingObservation | null }>>('observability.routing', { limit: 1 }),
+  /** 桥自己的方法：健康快照，含 `signer_ready` 与 `signer_state`。 */
+  health: () => invoke<{ signer_ready?: boolean; signer_state?: string; signer_path?: string }>(
+    'apiary.health',
+  ),
   /** 桥自己的方法：经 D-Bus 请求 systemd 启动 bee.service，不走 bee 的 RPC。 */
   nodeStart: () => invoke<UnitStartResult>('apiary.node.start'),
   /** 桥自己的方法：读取 bee.service 的单元状态。 */
