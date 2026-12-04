@@ -115,13 +115,19 @@ pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>) -> Res
     // `masquerade` is a NAT statement: nftables only accepts it in a `type nat` chain, and a
     // `type filter` chain rejects the whole ruleset with "Operation not supported".
     document.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
-    // The overlay device is named, never inferred: a rule that only matched "not the underlay"
-    // would also rewrite traffic this host sends on its own behalf.
+    // Returning traffic is not translated: a reply that already left the LAN must not be
+    // rewritten again on its way back out through the overlay.
     document.push_str(&format!("    oifname {quoted} return\n"));
     for prefix in masquerade {
         let family = if prefix.addr().is_ipv4() { "ip" } else { "ip6" };
-        // Member traffic keeps its overlay source; the LAN is the destination.
-        document.push_str(&format!("    {family} daddr {prefix} masquerade\n"));
+        // Each rule is pinned to the overlay ingress *and* the destination. The destination alone
+        // is not enough: this table is `inet` and lives in the host namespace, so a bare
+        // `daddr <prefix> masquerade` matches traffic this host sends itself, over any interface,
+        // and rewrites its source to the LAN address — the machine's own egress becomes the
+        // gateway's. `iifname` is what makes the rule about *forwarded member traffic only*.
+        document.push_str(&format!(
+            "    iifname {quoted} {family} daddr {prefix} masquerade\n"
+        ));
     }
     document.push_str("  }\n");
     document.push_str("}\n");
@@ -160,22 +166,21 @@ mod tests {
             .collect()
     }
 
+    /// Splits one generated ruleset into its non-empty, trimmed lines.
+    fn lines(document: &str) -> Vec<&str> {
+        document
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
     #[test]
     fn a_ruleset_names_the_table_marker_and_selects_the_published_destination() {
         let document = ruleset("bee0", &prefixes(&["10.5.0.0/16", "fd00::/64"])).unwrap();
         assert!(document.starts_with("table inet bee_nat {\n"));
         assert!(document.contains("comment \"bee-nat-v1\""));
         assert!(document.contains("oifname \"bee0\" return"));
-        // A member's packet keeps its overlay source, so only the destination identifies the
-        // traffic that must be masqueraded on the way to the LAN.
-        assert!(document.contains("ip daddr 10.5.0.0/16 masquerade"));
-        assert!(document.contains("ip6 daddr fd00::/64 masquerade"));
-        // The source selector is the defect this test pins: it can never match a member's own
-        // overlay address, so the packet would leave un-NATed.
-        assert!(
-            !document.contains(" saddr "),
-            "masquerade must select the destination prefix, not the source:\n{document}"
-        );
         // masquerade 是 NAT 语句，只有 `type nat` 链接受它；`type filter` 会让整份规则集
         // 在 nft 里以 "Operation not supported" 整份失败。
         assert!(
@@ -183,6 +188,93 @@ mod tests {
             "the postrouting chain must be a nat chain, or nft rejects the masquerade statement"
         );
         assert!(!document.contains("type filter"));
+    }
+
+    /// Every masquerade rule must be confined to the overlay ingress.
+    ///
+    /// `inet bee_nat` is a host-wide table: without `iifname`, `ip daddr 0.0.0.0/0 masquerade`
+    /// matches traffic this host sends itself over *any* interface and rewrites its source to the
+    /// LAN address. The machine's own egress becomes the gateway's.
+    ///
+    /// Checked line by line, not by `contains("masquerade")`: the assertion is about the exact
+    /// order and presence of selectors in each rule, and a weak substring test would accept a
+    /// rule with only `daddr`.
+    #[test]
+    fn every_masquerade_rule_is_confined_to_the_overlay_ingress() {
+        let interface = "bee0";
+        let quoted = format!("iifname \"{interface}\"");
+        let document = ruleset(interface, &prefixes(&["10.5.0.0/16", "fd00::/64"])).unwrap();
+        let mut rules = 0;
+        for line in lines(&document) {
+            if !line.contains("masquerade") {
+                continue;
+            }
+            rules += 1;
+            // `iifname "<tun>"` must come first, before the family and destination selectors.
+            let ingress = line.find(&quoted);
+            let destination = line.find("daddr");
+            assert!(
+                ingress.is_some(),
+                "masquerade rule has no ingress selector, so it also rewrites this host's own \
+                 traffic:\n{line}\n{document}"
+            );
+            assert!(
+                destination.is_some(),
+                "masquerade rule names no destination prefix:\n{line}"
+            );
+            assert!(
+                ingress < destination,
+                "the ingress selector must precede the destination selector:\n{line}"
+            );
+            assert!(
+                line.starts_with(&quoted),
+                "the rule must begin with the ingress selector:\n{line}"
+            );
+            // The source selector is a different defect, pinned separately: a member's packet
+            // keeps its overlay source, so only the destination identifies it.
+            assert!(!line.contains(" saddr "), "masquerade must not select saddr:\n{line}");
+        }
+        assert_eq!(rules, 2, "one rule per masqueraded prefix:\n{document}");
+        // The generated document must contain no masquerade rule outside the loop above.
+        assert_eq!(
+            document.matches("masquerade").count(),
+            rules,
+            "every masquerade occurrence must be a full rule:\n{document}"
+        );
+    }
+
+    /// A ruleset builder that emitted only the destination must fail the check above. This pins
+    /// the *test itself*, so the previous test cannot silently weaken into a substring match.
+    #[test]
+    fn a_rule_without_an_ingress_selector_is_rejected_by_the_check() {
+        let interface = "bee0";
+        let quoted = format!("iifname \"{interface}\"");
+        // Exactly the defect shape: destination only.
+        let defective = "  ip daddr 10.5.0.0/16 masquerade\n";
+        let line = defective.trim();
+        assert!(line.contains("masquerade"));
+        assert!(
+            line.find(&quoted).is_none(),
+            "the defective rule must not carry an ingress selector"
+        );
+        // The same predicate the test above applies, in the negative direction.
+        let accepted = line
+            .find(&quoted)
+            .zip(line.find("daddr"))
+            .is_some_and(|(ingress, destination)| ingress < destination);
+        assert!(!accepted, "a destination-only rule must be refused: {line}");
+        // And the real output is accepted by that same predicate.
+        let document = ruleset(interface, &prefixes(&["10.5.0.0/16"])).unwrap();
+        let rule = lines(&document)
+            .into_iter()
+            .find(|line| line.contains("masquerade"))
+            .expect("one rule");
+        assert!(
+            rule.find(&quoted)
+                .zip(rule.find("daddr"))
+                .is_some_and(|(ingress, destination)| ingress < destination),
+            "{rule}"
+        );
     }
 
     #[test]
