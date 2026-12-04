@@ -2568,4 +2568,56 @@ priority = 5200";
             "HOST_LINK_TRUNCATED"
         );
     }
+
+    /// 网关：真实装上 NAT、验证它确实存在，然后撤掉并验证表已消失。
+    ///
+    /// 这一条补的是 `sync_gateway` 的端到端路径——单元测试只比字符串，`nft` 是否接受
+    /// 生成的规则集、表是否真被创建与删除，只有真的跑一次才知道。需要 root。
+    #[test]
+    #[ignore = "requires root and a fresh unshare --net namespace with /dev/net/tun"]
+    fn gateway_installs_and_removes_the_nat_table() {
+        let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
+        assert_ne!(
+            parent,
+            std::fs::read_link("/proc/self/ns/net")
+                .unwrap()
+                .to_string_lossy()
+        );
+        let deadline = || Instant::now() + super::super::TIMEOUT;
+        let (resource, _file) = Resource::create(config(COEXIST), true, deadline()).unwrap();
+        let table_exists = || {
+            std::process::Command::new("nft")
+                .args(["list", "table", nat::FAMILY, nat::TABLE])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!table_exists(), "the namespace starts without a bee_nat table");
+
+        let mut masquerade = BTreeSet::new();
+        masquerade.insert(CidrPrefix::new("10.8.0.0".parse().unwrap(), 16).unwrap());
+        resource.sync_gateway(true, &masquerade, deadline()).unwrap();
+        assert!(table_exists(), "a gateway version must install the nat table");
+        let listing = String::from_utf8(
+            std::process::Command::new("nft")
+                .args(["list", "table", nat::FAMILY, nat::TABLE])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            listing.contains("masquerade"),
+            "the installed table must carry the masquerade rule:\n{listing}"
+        );
+        assert!(
+            listing.contains("type nat hook postrouting"),
+            "masquerade is only valid in a nat chain:\n{listing}"
+        );
+
+        // 撤掉网关：表必须真的消失，否则停止后规则还在改写宿主流量。
+        resource.sync_gateway(false, &BTreeSet::new(), deadline()).unwrap();
+        assert!(!table_exists(), "withdrawing the gateway must delete the table");
+    }
 }
