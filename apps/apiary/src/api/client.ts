@@ -26,6 +26,8 @@ import type {
   TicketInspect,
   TicketIssueResult,
   TopologyItem,
+  UnitStartResult,
+  UnitState,
 } from './types'
 
 function paged<T>(method: string, limit = 100) {
@@ -75,6 +77,10 @@ export const api = {
     invoke<PrepareOpResult>('management.prepare_op', params),
   rotateDhtSecret: () => invoke<{ state: string; overlap_ms: number }>('connectivity.dht_secret_rotate', {}),
   inspectTicket: (ticket: string) => invoke<TicketInspect>('tickets.inspect', { ticket }),
+  /** 桥自己的方法：经 D-Bus 请求 systemd 启动 bee.service，不走 bee 的 RPC。 */
+  nodeStart: () => invoke<UnitStartResult>('apiary.node.start'),
+  /** 桥自己的方法：读取 bee.service 的单元状态。 */
+  nodeLifecycle: () => invoke<UnitState>('apiary.node.lifecycle'),
   issueTicket: (authorityRef: string, claims: TicketClaims) =>
     invoke<TicketIssueResult>('tickets.issue', { authority_ref: authorityRef, claims }),
   revokeTicket: (authorityRef: string, claims: TicketClaims) =>

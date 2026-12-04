@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react'
-import { Download, RefreshCw } from 'lucide-react'
+import { useMutation } from '@tanstack/react-query'
+import { Download, Play, RefreshCw } from 'lucide-react'
 import { useNavigate, useSearch } from '@tanstack/react-router'
-import { useNeighbors, useObservabilityNodes, usePaths } from '../../api/queries'
+import { api } from '../../api/client'
+import { useNeighbors, useNodeLifecycle, useObservabilityNodes, usePaths } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { downloadJson } from '../../lib/download'
 import { formatSince } from '../../lib/format'
@@ -40,6 +42,19 @@ export function NodesPage() {
   const nodes = useObservabilityNodes()
   const neighbors = useNeighbors()
   const paths = usePaths()
+  const lifecycle = useNodeLifecycle()
+  const start = useMutation({
+    mutationFn: () => api.nodeStart(),
+    // 启动请求被受理后 systemd 还要拉起进程，就地重新读取单元状态。
+    onSuccess: () => void lifecycle.refetch(),
+  })
+  const canStart =
+    lifecycle.data?.active_state === 'inactive' || lifecycle.data?.active_state === 'failed'
+  // `Result` 在正常退出时也是 success，只在失败或非成功结果时才提示。
+  const unitResult =
+    lifecycle.data && lifecycle.data.result && lifecycle.data.result !== 'success'
+      ? lifecycle.data.result
+      : null
   const now = useNow(1000)
   const [roleFilter, setRoleFilter] = useState<'all' | 'relay' | 'data'>('all')
   const [onlineOnly, setOnlineOnly] = useState(false)
@@ -145,9 +160,43 @@ export function NodesPage() {
     <>
       <PageHeader
         title="节点"
-        meta={node.data ? `${onlineCount} 在线 / ${rows.length} 成员` : undefined}
+        meta={
+          node.data ? (
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span>{`${onlineCount} 在线 / ${rows.length} 成员`}</span>
+              {lifecycle.data ? (
+                <span className="flex items-center gap-1.5 font-mono">
+                  <Dot
+                    tone={
+                      lifecycle.data.active_state === 'active'
+                        ? 'success'
+                        : lifecycle.data.active_state === 'failed'
+                          ? 'destructive'
+                          : lifecycle.data.active_state === 'inactive'
+                            ? 'idle'
+                            : 'warning'
+                    }
+                  />
+                  {lifecycle.data.active_state} / {lifecycle.data.sub_state}
+                  {lifecycle.data.main_pid ? ` · pid ${lifecycle.data.main_pid}` : ''}
+                </span>
+              ) : null}
+            </span>
+          ) : undefined
+        }
         actions={
           <>
+            {canStart ? (
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Play size={13} strokeWidth={1.75} />}
+                disabled={start.isPending}
+                onClick={() => start.mutate()}
+              >
+                {start.isPending ? '启动中…' : '启动节点'}
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               size="sm"
@@ -175,6 +224,23 @@ export function NodesPage() {
           </>
         }
       />
+
+      {unitResult ? (
+        <p className="text-[12px] text-[var(--destructive-text)]">
+          单元上次退出原因：{unitResult}
+          {unitResult === 'start-limit-hit'
+            ? ' · 执行 systemctl reset-failed bee.service 后再启动。'
+            : ''}
+        </p>
+      ) : null}
+      {start.isError ? (
+        <p className="text-[12px] text-[var(--destructive-text)]">{start.error.message}</p>
+      ) : null}
+      {start.isSuccess ? (
+        <p className="text-[12px] text-[var(--success-text)]">
+          已受理启动请求（job {start.data.job}）。
+        </p>
+      ) : null}
 
       <Tabs
         items={TABS}

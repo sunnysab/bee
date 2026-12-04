@@ -45,6 +45,21 @@ export interface NodeStatus {
   connectivity_summary: ConnectivitySummary
 }
 
+/** `apiary.node.lifecycle` 的结果：systemd 的 `bee.service` 单元快照。 */
+export interface UnitState {
+  active_state: string
+  sub_state: string
+  /** 服务单元的 `Result`；非服务单元为 null。 */
+  result: string | null
+  main_pid: number | null
+}
+
+/** `apiary.node.start` 的结果：systemd 受理的启动任务。 */
+export interface UnitStartResult {
+  unit: string
+  job: string
+}
+
 export interface DiscoveryView {
   enabled: boolean
   feature_available?: boolean
