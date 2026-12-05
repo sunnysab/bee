@@ -1,0 +1,52 @@
+# Maintainer: Bee Mesh contributors
+pkgname=bee-cli
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Bee Mesh member and host network helper'
+arch=('x86_64' 'aarch64')
+url='https://github.com/sunnysab/bee'
+license=('GPL-3.0-only')
+depends_x86_64=('glibc>=2.39' 'systemd' 'iproute2')
+depends_aarch64=('systemd' 'iproute2')
+# 原包名是 bee。改名后靠 provides/replaces 让 `pacman -Syu` 把已装的 bee 换成
+# bee-cli；依赖 `bee` 的第三方配方仍由本包满足。
+provides=('bee')
+replaces=('bee')
+options=('!strip')
+install=bee-cli.install
+
+# 这些文件不是副本，而是指向仓库内唯一一份源文件的符号链接：makepkg 只接受与
+# PKGBUILD 同目录（不含子目录或 ..）的文件名，但它会跟随符号链接取内容，所以既
+# 满足 makepkg 的布局要求，又不会和 packaging/systemd/、packaging/sysusers/ 漂移。
+source=('bee.sysusers' 'bee.service' 'bee-host.socket' 'bee-host@.service'
+        'LICENSE')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+source_x86_64=('bee')
+source_aarch64=('bee-aarch64')
+
+# 二进制的散列由 packaging/arch/prepare.sh 写入 SHA256SUMS；缺失时给出可执行的提示，
+# 而不是让 makepkg 报一个看不出下一步的 "not found in the build directory"。
+if [[ ! -f SHA256SUMS ]]; then
+    printf 'bee-cli: 缺少 SHA256SUMS，先运行 packaging/arch/prepare.sh\n' >&2
+    return 1
+fi
+sum_of() { awk -v f="$1" '$2 == f { print $1 }' SHA256SUMS; }
+sha256sums_x86_64=("$(sum_of bee)")
+sha256sums_aarch64=("$(sum_of bee-aarch64)")
+
+package() {
+    local binary
+    case "$CARCH" in
+        x86_64) binary=bee ;;
+        aarch64) binary=bee-aarch64 ;;
+        *) printf 'bee-cli: 不支持的架构 %s\n' "$CARCH" >&2; exit 1 ;;
+    esac
+    install -Dm755 "$srcdir/$binary" "$pkgdir/usr/local/libexec/bee/bee"
+    install -dm755 "$pkgdir/usr/local/bin"
+    ln -s /usr/local/libexec/bee/bee "$pkgdir/usr/local/bin/bee"
+    install -Dm644 "$srcdir/bee.sysusers" "$pkgdir/usr/lib/sysusers.d/bee.conf"
+    for unit in bee.service bee-host.socket bee-host@.service; do
+        install -Dm644 "$srcdir/$unit" "$pkgdir/usr/lib/systemd/system/$unit"
+    done
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,24 @@
+post_install() {
+    systemd-sysusers /usr/lib/sysusers.d/bee.conf
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo 'Bee CLI 已安装，但服务未启用、未启动。'
+    echo '准备 /etc/bee/member/member.toml 与已有成员状态，再执行：'
+    echo '  sudo systemctl enable --now bee.service'
+    echo '部署步骤见仓库 docs/deployment.md。'
+}
+
+post_upgrade() {
+    systemd-sysusers /usr/lib/sysusers.d/bee.conf
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo 'Bee CLI 已升级；本包不会启用或重启正在运行的服务。'
+}
+
+pre_remove() {
+    systemctl stop bee.service bee-host.socket >/dev/null 2>&1 || true
+    systemctl disable bee.service >/dev/null 2>&1 || true
+}
+
+post_remove() {
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo '已移除 Bee CLI。bee 账户、/etc/bee 与 /var/lib/bee 保留。'
+}
