@@ -5,7 +5,8 @@ mod ipam_auto;
 mod partition;
 use crate::autonomy::tests::Lab;
 use bee_core::management::{
-    Action, AddMember, Claims, Effect, OpId, PERMANENT, PutAclRule, RemoveAclRule, node_resource,
+    Action, AddMember, Claims, Commit, Effect, MAX_POOLS, OpId, PERMANENT, PoolKind, PutAclRule,
+    RemoveAclRule, SetIpPool, Termination, node_resource,
 };
 use std::time::Duration;
 
@@ -1239,6 +1240,112 @@ fn runtime_failures_do_not_swallow_retries_or_reopen_a_dead_worker() {
     assert!(!lab.nodes[0].management_ready());
     assert!(plane.disabled);
     lab.nodes[0].management_plane = Some(plane);
+}
+
+/// A root-signed plane with its own store, so the local signing path is exercised.
+fn root_plane(lab: &Lab, root: Identity, name: &str) -> (Plane, PathBuf) {
+    let path = lab.dir.join(name);
+    let plane = Plane::open(
+        Config {
+            state_file: path.clone(),
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        },
+        [7; 32],
+        lab.nodes[0].id(),
+        Some(root),
+        WALL,
+        0,
+        Arc::new(crate::telemetry::Registry::default()),
+    )
+    .unwrap();
+    (plane, path)
+}
+
+#[track_caller]
+fn drain_persist(plane: &mut Plane) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while plane.busy {
+        plane.tick(&[], WALL, 2000).unwrap();
+        assert!(Instant::now() < deadline, "management worker did not publish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn pool_action(index: u8) -> Action {
+    Action::SetIpPool(SetIpPool {
+        pool: [index; 16],
+        realm: [1; 16],
+        address: std::net::Ipv4Addr::new(10, 0, index, 0).into(),
+        prefix_len: 24,
+        kind: PoolKind::Member,
+        lease_secs: 3600,
+    })
+}
+
+#[test]
+fn local_root_capacity_refusal_persists_the_latch() {
+    let lab = Lab::new(1);
+    let root = Identity::generate().unwrap();
+    let operations: Vec<_> = (1..=MAX_POOLS)
+        .map(|index| op(&root, index as u64, pool_action(index as u8), vec![]))
+        .collect();
+    let overflow = op(&root, MAX_POOLS as u64 + 1, pool_action(99), vec![]);
+    let public = root.public();
+    let (mut plane, path) = root_plane(&lab, root, "capacity-latch.state");
+    for operation in operations {
+        plane.proposals.push_back(operation);
+        plane.tick(&[], WALL, 2000).unwrap();
+        drain_persist(&mut plane);
+    }
+    assert_eq!(plane.state.pools().len(), MAX_POOLS);
+    // Bypass `submit`, which already refuses at the same gate; `tick` must still turn the
+    // refusal into a durable terminal state rather than silently dropping the op.
+    plane.proposals.push_back(overflow);
+    let error = plane.tick(&[], WALL, 3000).unwrap_err();
+    assert!(matches!(error, Error::Invalid("MANAGEMENT_CAPACITY")), "{error:?}");
+    drain_persist(&mut plane);
+    assert!(plane.state.is_unavailable());
+    drop(plane);
+    let reopened =
+        store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
+    let durable = reopened.state().unwrap();
+    assert!(durable.is_unavailable(), "the latch must reach the disk");
+    assert_eq!(durable.termination(), Some(Termination::Capacity));
+}
+
+#[test]
+fn local_root_accept_latch_is_persisted() {
+    let lab = Lab::new(1);
+    let root = Identity::generate().unwrap();
+    let first = op(&root, 1, member(lab.nodes[0].id()), vec![]);
+    // A different root seal at the same sequence is an accept-time fork, not a `prepare`
+    // failure: the candidate latches inside `accept` and must still be written.
+    let fork = Commit::signed(&root, op(&root, 1, member([9; 32]), vec![]), 1, [0; 32], WALL)
+        .unwrap();
+    let public = root.public();
+    let (mut plane, path) = root_plane(&lab, root, "fork-latch.state");
+    plane.proposals.push_back(first);
+    plane.tick(&[], WALL, 2000).unwrap();
+    drain_persist(&mut plane);
+    assert_eq!(plane.state.head().0, 1);
+    let error = plane.settle(fork).unwrap_err();
+    assert!(
+        matches!(error, Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION")),
+        "{error:?}"
+    );
+    drain_persist(&mut plane);
+    assert!(plane.state.is_unavailable());
+    drop(plane);
+    let reopened =
+        store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
+    assert_eq!(
+        reopened.state().unwrap().termination(),
+        Some(Termination::Fork),
+        "the fork latch must reach the disk"
+    );
 }
 
 #[test]

@@ -13,7 +13,7 @@ use bee_core::{
     Error, NodeId, Result,
     identity::Identity,
     ipam::{self, Claim},
-    management::{Op, State},
+    management::{Commit, Op, State},
 };
 use std::{
     collections::VecDeque,
@@ -337,6 +337,26 @@ impl Plane {
     fn flood(&mut self, peers: &[NodeId], packet: Vec<u8>) {
         for peer in peers.iter().take(QUEUE) {
             self.queue(*peer, packet.clone());
+        }
+    }
+    /// Applies one root-signed commit and durably records any latch it causes.
+    ///
+    /// `accept` mutates the candidate before failing: it latches a capacity overflow or a
+    /// fork, and isolates an equivocating author. The op has already left the proposal
+    /// queue, so dropping the candidate would leave `node.status` reporting `ok` while
+    /// every write is refused. Persist those facts before returning the refusal.
+    fn settle(&mut self, commit: Commit) -> Result<()> {
+        let mut candidate = (*self.state).clone();
+        match candidate.accept(commit) {
+            Ok(_) => self.persist(candidate),
+            Err(error) => {
+                if candidate.is_unavailable()
+                    || matches!(error, Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
+                {
+                    self.persist(candidate)?;
+                }
+                Err(error)
+            }
         }
     }
     fn persist(&mut self, candidate: State) -> Result<()> {
@@ -824,10 +844,18 @@ impl Plane {
             if !self.state.has_op(&id) {
                 self.validate_resources(&op)?;
                 if let Some(root) = self.signer.as_ref() {
-                    let commit = self.state.prepare(op, root, wall)?;
-                    let mut candidate = (*self.state).clone();
-                    candidate.accept(commit)?;
-                    self.persist(candidate)?;
+                    match self.state.prepare(op.clone(), root, wall) {
+                        Ok(commit) => self.settle(commit)?,
+                        // `prepare` is pure: a full budget refuses the proposal without
+                        // recording why. The op is already off the queue, so latch through
+                        // `accept` — the one place that owns the diagnostic and reason.
+                        Err(Error::Invalid("MANAGEMENT_CAPACITY")) => {
+                            let (sequence, previous) = self.state.head();
+                            let commit = Commit::signed(root, op, sequence + 1, previous, wall)?;
+                            self.settle(commit)?;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     self.state.validate_proposal(&op, wall)?;
                     let packet = self.packet(Message::Proposal(op.clone()))?;
