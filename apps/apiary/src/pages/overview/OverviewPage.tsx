@@ -16,7 +16,7 @@ import { TopologyCanvas } from '../topology/TopologyCanvas'
 import { Sparkline } from './Sparkline'
 
 /**
- * 概览：需要关注 → 本机身份 → 四指标 → 拓扑缩略 → 配置同步。
+ * 概览：需要关注 → 本机身份 → 四指标 → 拓扑缩略 → 本机治理视图。
  * 不放吞吐大图与计数器列表。
  */
 export function OverviewPage() {
@@ -143,7 +143,7 @@ export function OverviewPage() {
                 <span>本机视角</span>
                 <span aria-hidden>·</span>
                 <Dot tone={managedReady ? 'success' : 'warning'} />
-                <span>{managedReady ? '配置已同步' : '配置未同步'}</span>
+                <span>{managedReady ? '本机治理视图已就绪' : '本机治理视图未就绪'}</span>
                 <span aria-hidden>·</span>
                 <Dot tone={businessReady ? 'success' : 'idle'} />
                 <span>{businessReady ? '业务已物化' : '业务未物化'}</span>
@@ -218,13 +218,13 @@ export function OverviewPage() {
             )}
           </Section>
 
-          <Section title="配置同步" meta="本机视角">
+          <Section title="治理视图" meta="本机视角">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
                 {head ? `head ${head.seq} · ${shortHex(head.commit_id)}` : 'head 未知'}
               </span>
               <Dot tone={managedReady ? 'success' : 'warning'} />
-              <span>{managedReady ? '配置已同步' : '配置未同步'}</span>
+              <span>{managedReady ? '本机治理视图已就绪' : '本机治理视图未就绪'}</span>
               <span className="ml-auto flex items-center gap-2">
                 {counterTotal(telemetry.data, ['config_submit_accepted_total']) === null ? null : (
                   <span className="text-[var(--muted-fg)]">

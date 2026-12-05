@@ -61,8 +61,9 @@ export function useAttention(): { items: AttentionItem[]; loading: boolean } {
       })
     }
 
-    // 「没配治理面」与「配了但没同步」是两件事：前者没有任何写操作可恢复，文案不能
-    // 说成「稍等」，也不该指向提交日志（那里同样读不到）。
+    // 「没配治理面」与「本机视图未就绪」是两件事：前者没有任何写操作可恢复，文案
+    // 不能说成「稍等」，也不该指向提交日志（那里同样读不到）。`management_ready`
+    // 只描述本机，不断言其他成员是否收到，所以这里也不写「已同步/已扩散」。
     if (node.data?.management?.enabled === false) {
       result.push({
         id: 'management-disabled',
@@ -74,7 +75,7 @@ export function useAttention(): { items: AttentionItem[]; loading: boolean } {
       result.push({
         id: 'management-unready',
         tone: 'destructive',
-        text: '配置尚未同步，写操作不可用',
+        text: '本机治理视图未就绪，写操作不可用',
         to: '/config-sync',
         tab: 'commits',
       })
