@@ -24,6 +24,13 @@ import type { HungVerdict } from './authorSeq'
 import { useGovernanceSubmit } from './useSubmit'
 import type { AclRule, IpamClaim, IpamPool, MemberRecord } from '../api/types'
 
+/** 从桥/节点的错误对象里读 RPC 错误码。 */
+function codeOf(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' ? code : undefined
+}
+
 export function GovernancePanel({
   scope,
   members,
@@ -153,9 +160,11 @@ export function GovernancePanel({
         const status = await api.opStatus(entry.op_id)
         verdicts[entry.op_id] =
           status.state === 'committed' ? 'committed' : status.state === 'queued' ? 'queued' : 'unknown'
-      } catch {
-        // 读失败不能当成已落盘：保持 unknown，继续阻断。
-        verdicts[entry.op_id] = 'unknown'
+      } catch (error) {
+        // 读失败不能当成已落盘。治理面冻结与「本机没见过」是两件事：前者连查询
+        // 都无法完成，后者是查询成功但状态为 unknown。
+        verdicts[entry.op_id] =
+          codeOf(error) === 'MANAGEMENT_UNAVAILABLE' ? 'frozen' : 'unknown'
       }
     }
     const gate = settleHung(verdicts)

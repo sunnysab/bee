@@ -82,8 +82,11 @@ export interface HungOp {
   at: number
 }
 
-/** `op_status` 的三种观察结果。 */
-export type HungVerdict = 'committed' | 'queued' | 'unknown'
+/**
+ * `op_status` 的观察结果。`frozen` 是查询本身失败且错误码为
+ * `MANAGEMENT_UNAVAILABLE`：治理面已冻结，连「本机见没见过」都无法确认。
+ */
+export type HungVerdict = 'committed' | 'queued' | 'unknown' | 'frozen'
 
 /**
  * 悬挂账本对提交的裁决。
@@ -109,6 +112,7 @@ export function gateHung(
   const settled: string[] = []
   let queued = 0
   let unknown = 0
+  let frozen = 0
   let high = 0
   for (const entry of hung) {
     const verdict = verdicts[entry.op_id] ?? 'unknown'
@@ -116,10 +120,19 @@ export function gateHung(
       settled.push(entry.id)
       continue
     }
-    if (verdict === 'queued') queued += 1
+    if (verdict === 'frozen') frozen += 1
+    else if (verdict === 'queued') queued += 1
     else unknown += 1
     const sequence = Number(entry.author_seq)
     if (Number.isSafeInteger(sequence) && sequence > high) high = sequence
+  }
+  if (frozen > 0) {
+    return {
+      blocked: true,
+      reason: `治理面已冻结，上一批有 ${frozen} 项操作状态无法确认——可能已落盘，也可能未落盘。先恢复治理面，再用 ${'`management.commits`'} 核对；不要重提。`,
+      settled,
+      high,
+    }
   }
   if (queued > 0) {
     return {
