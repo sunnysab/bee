@@ -2847,7 +2847,13 @@ impl Dispatcher {
         };
         let view = state.map(|state| -> Result<Value> {
             let (seq, id) = state.head();
-            Ok(json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)}))
+            let mut view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)});
+            // 压缩清空原生日志但保留检查点：只报「保留窗口从哪开始」，让读取方能区分
+            // 「压缩到 seq N」与「从未提交」。它进入视图摘要，所以压缩后旧游标必然过期。
+            if method == "management.commits" {
+                view["retained_from"] = json!(state.retained_from().to_string());
+            }
+            Ok(view)
         }).transpose()?.unwrap_or(Value::Null);
         let mut binding = Sha256::new();
         binding.update(admin.network);

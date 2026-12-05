@@ -7,7 +7,7 @@ import { useNodeStatus } from '../../state/connection'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
-import { Dot, Empty, Metric, MetricCell, MetricRow, Section } from '../../shell/primitives'
+import { Dot, Empty, FactRow, Metric, MetricCell, MetricRow, Section } from '../../shell/primitives'
 import { cn } from '../../lib/cn'
 
 const ACTION_LABELS: Record<string, string> = {
@@ -94,6 +94,10 @@ export function CommitsTab() {
   const config = useConfig()
   const node = useNodeStatus()
   const items = commits.data?.items ?? []
+  // `retained_from > 1` 说明本机日志被压缩过：空表不是「读失败」，也不是「从未提交」。
+  const retainedFrom = Number(commits.data?.view?.retained_from ?? '1')
+  const compacted = retainedFrom > 1
+  const headSeq = Number(commits.data?.view?.head_seq ?? node.data?.head?.seq ?? '0')
 
   const actionCounts = useMemo(() => {
     const counts = new Map<string, number>()
@@ -136,11 +140,38 @@ export function CommitsTab() {
         </MetricCell>
       </MetricRow>
 
-      <Section title="提交记录" icon={<GitCommitHorizontal size={16} strokeWidth={1.75} />} meta="写操作需 Ed25519 签名">
+      <Section
+        title="提交记录"
+        icon={<GitCommitHorizontal size={16} strokeWidth={1.75} />}
+        meta={compacted ? `保留窗口从 seq ${retainedFrom} 起` : '写操作需 Ed25519 签名'}
+      >
         {items.length === 0 ? (
-          <Empty>本机没有保留提交。</Empty>
+          <div className="flex flex-col gap-3">
+            <p className="text-[15px] text-[var(--muted-fg)]">
+              {compacted
+                ? `本机已压缩至 seq ${retainedFrom - 1}，更早的提交不再保留原始记录。压缩只清本机日志与 image 预算，不释放 material 额度；治理事实（成员、ACL、池、声明）仍以检查点为基线生效。`
+                : '本机没有保留提交。'}
+            </p>
+            {compacted ? (
+              <div className="flex flex-col">
+                <FactRow label="已压缩至" mono>
+                  seq {retainedFrom - 1}
+                </FactRow>
+                <FactRow label="保留起点" mono>
+                  seq {retainedFrom}
+                </FactRow>
+                <FactRow label="当前 head" mono>
+                  seq {headSeq}
+                </FactRow>
+              </div>
+            ) : null}
+          </div>
         ) : (
-          <DataTable columns={columns} data={items} empty="本机没有保留提交。" />
+          <DataTable
+            columns={columns}
+            data={items}
+            empty={compacted ? '压缩后还没有新提交。' : '本机没有保留提交。'}
+          />
         )}
       </Section>
 
