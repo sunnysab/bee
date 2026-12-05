@@ -22,7 +22,7 @@ use crate::path_policy::{Enforcement, PathFamily, RoutePolicy};
 use crate::{NetworkId, NodeId};
 use std::net::IpAddr;
 
-pub use state::State;
+pub use state::{Salvage, State};
 
 pub type OpId = [u8; 32];
 pub type CommitId = [u8; 32];

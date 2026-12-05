@@ -27,6 +27,14 @@ const LENGTH: usize = PREFIX + 2 * SLOT;
 const DOMAIN: &[u8] = b"mesh-management-store-v1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub network: NetworkId,
+    pub owner: NodeId,
+    pub root: [u8; 32],
+    pub epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Health {
     Healthy,
     /// A write may have reached the inactive slot but its outcome is not known. Reads and
@@ -116,6 +124,93 @@ fn read_slot(
 }
 
 impl Store {
+    /// Reads a `management.state` without owning it: read-only, no lock taken, no byte written.
+    ///
+    /// This is the offline inspection path. The running member holds an exclusive `try_lock`
+    /// on its file for its whole life, so opening read-only would not prove the owner is
+    /// stopped; the caller must have stopped it. Both slots are still validated exactly as
+    /// [`Store::open`] validates them, because a rotor needs the same guarantee that a torn or
+    /// cross-context slot can never masquerade as a trustworthy state.
+    ///
+    /// Returns the newest decoded state and the context read from the file's prefix. The
+    /// prefix is returned rather than taken from arguments so a caller can use the file's own
+    /// network, root and epoch to open other files bound to the same context.
+    pub fn open_read_only(path: &Path) -> Result<(State, Context)> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => Error::Invalid("MANAGEMENT_STATE_REQUIRED"),
+                _ => Error::from(error),
+            })?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no arguments and only returns the effective uid.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"));
+        }
+        if metadata.len() != LENGTH as u64 {
+            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+        }
+        let mut prefix = [0; PREFIX];
+        file.read_exact(&mut prefix)?;
+        if prefix[..4] != *b"GOVS" {
+            return Err(Error::Invalid("MANAGEMENT_STATE_FORMAT_INCOMPATIBLE"));
+        }
+        let context = Context {
+            network: prefix[4..36].try_into().expect("fixed prefix"),
+            owner: prefix[36..68].try_into().expect("fixed prefix"),
+            root: prefix[68..100].try_into().expect("fixed prefix"),
+            epoch: u64::from_be_bytes(prefix[100..108].try_into().expect("fixed prefix")),
+        };
+        let mut buffer = vec![0; SLOT];
+        let first = read_slot(
+            &mut file,
+            &prefix,
+            context.network,
+            context.root,
+            context.epoch,
+            0,
+            &mut buffer,
+        );
+        let second = read_slot(
+            &mut file,
+            &prefix,
+            context.network,
+            context.root,
+            context.epoch,
+            1,
+            &mut buffer,
+        );
+        // A read-only view cannot recover an ambiguous pair, and an older slot could
+        // resurrect a revocation, so only a complete pair is accepted — same rule as `open`.
+        let (newer, older) = match (first, second) {
+            (Ok(first), Ok(second)) => {
+                if first.0 > second.0 {
+                    (first, second)
+                } else {
+                    (second, first)
+                }
+            }
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+            }
+            (Err(_), Err(_)) => return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT")),
+        };
+        if older.0.checked_add(1) != Some(newer.0) {
+            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+        }
+        newer
+            .1
+            .ensure_successor(&older.1)
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_CORRUPT"))?;
+        Ok((newer.1, context))
+    }
+
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file;
     /// otherwise a missing file is `MANAGEMENT_STATE_REQUIRED` and an existing one is loaded.
     pub fn open(

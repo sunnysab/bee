@@ -405,6 +405,20 @@ impl State {
             image_limit: checkpoint::IMAGE_BUDGET,
         }
     }
+    /// A latched state's committed declarations, read straight from the tables.
+    ///
+    /// Every normal accessor returns empty or `Deny` once [`State::is_unavailable`] latches,
+    /// deliberately: a latched chain must not authorize anything. That same guard also hides
+    /// the facts from the one offline operation that needs them, rebuilding governance under
+    /// a new epoch. This view skips only that guard. It never authorizes on its own — callers
+    /// must treat it as a starting point for a new root-signed chain, not as a decision.
+    ///
+    /// The tables are consistent because `accept` returns before `apply` when it latches, so a
+    /// latched state holds exactly the last commit it successfully applied.
+    pub fn salvage(&self) -> Salvage<'_> {
+        Salvage { state: self }
+    }
+
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
@@ -1354,5 +1368,147 @@ fn covers(outer: Scope, inner: Scope) -> bool {
         (Scope::Network, _) => true,
         (Scope::Resource(outer), Scope::Resource(inner)) => outer == inner,
         (Scope::Resource(_), Scope::Network) => false,
+    }
+}
+
+/// Read-only view of a latched state's committed declarations, for rebuilding governance
+/// under a new epoch. See [`State::salvage`] for why the normal accessors cannot serve this.
+///
+/// It borrows the state and allocates only the rows it returns, so it never copies a table it
+/// does not need. Empty results are ambiguous between "never set" and "all removed", exactly
+/// as the live accessors are: a removed row has no declaration to carry into the new epoch.
+pub struct Salvage<'a> {
+    state: &'a State,
+}
+
+impl Salvage<'_> {
+    /// The state that was read, latched or not.
+    pub fn state(&self) -> &State {
+        self.state
+    }
+
+    /// Committed, non-removed members, including expired entries.
+    pub fn members(&self) -> Vec<MemberView> {
+        self.state
+            .members
+            .iter()
+            .filter(|(_, entry)| entry.removed.is_none())
+            .map(|(node, entry)| MemberView {
+                node: *node,
+                expires: entry.member.expires,
+                relay: entry.member.relay,
+                data: entry.member.data,
+                op: entry.op,
+            })
+            .collect()
+    }
+
+    /// Committed, non-deleted node ACL rules, including expired terms.
+    pub fn rules(&self) -> Vec<RuleView> {
+        self.state
+            .rules
+            .iter()
+            .filter(|(_, entry)| entry.deleted.is_none())
+            .map(|(rule, entry)| RuleView {
+                rule: *rule,
+                subject: entry.rule.subject,
+                resource: entry.rule.resource,
+                effect: entry.rule.effect,
+                valid_until: entry.rule.valid_until,
+                op: entry.op,
+            })
+            .collect()
+    }
+
+    /// Committed, non-deleted packet ACL rules, including expired terms.
+    pub fn packet_rules(&self) -> Vec<&PacketFilterRule> {
+        self.state
+            .packet_rules
+            .values()
+            .filter(|entry| entry.deleted.is_none())
+            .map(|entry| &entry.rule)
+            .collect()
+    }
+
+    /// Declared address pools. There is no governance action to delete one.
+    pub fn pools(&self) -> Vec<PoolView> {
+        self.state
+            .pools
+            .iter()
+            .map(|(pool, entry)| PoolView {
+                pool: *pool,
+                realm: entry.pool.realm,
+                address: entry.pool.address,
+                prefix_len: entry.pool.prefix_len,
+                kind: entry.pool.kind,
+                lease_secs: entry.pool.lease_secs,
+                op: entry.op,
+            })
+            .collect()
+    }
+
+    /// Non-released address reservations.
+    pub fn claims(&self) -> Vec<ClaimView> {
+        self.state
+            .claims
+            .iter()
+            .filter(|(_, entry)| entry.released.is_none())
+            .map(|(claim, entry)| ClaimView {
+                claim: *claim,
+                realm: entry.claim.realm,
+                pool: entry.claim.pool,
+                node: entry.claim.node,
+                address: entry.claim.address,
+                kind: entry.claim.kind,
+                generation: entry.claim.generation,
+                valid_until: entry.claim.valid_until,
+                op: entry.op,
+            })
+            .collect()
+    }
+
+    pub fn guest_policies(&self) -> Vec<GuestPolicyView> {
+        self.state
+            .guests
+            .iter()
+            .map(|(resource, entry)| GuestPolicyView {
+                resource: *resource,
+                enabled: entry.policy.enabled,
+                max_lease_secs: entry.policy.max_lease_secs,
+                op: entry.op,
+            })
+            .collect()
+    }
+
+    pub fn connectivity_policies(&self) -> Vec<ConnectivityPolicyView> {
+        self.state
+            .connectivity
+            .iter()
+            .map(|(node, entry)| ConnectivityPolicyView {
+                node: *node,
+                mapping_allow: entry.policy.mapping_allow,
+                dht_allow: entry.policy.dht_allow,
+                op: entry.op,
+            })
+            .collect()
+    }
+
+    /// Live directed path policies; removed keys carry no declaration to restore.
+    pub fn path_policies(&self) -> Vec<&PathPolicyEntry> {
+        self.state
+            .path_policies
+            .values()
+            .filter(|entry| entry.deleted.is_none())
+            .collect()
+    }
+
+    /// Grants the chain has seen, with the op that revoked each (`None` when still live).
+    /// Revocation is a governance fact of the old epoch; the new one starts without it.
+    pub fn capabilities(&self) -> Vec<(OpId, &GrantCapability, Option<OpId>)> {
+        self.state
+            .capabilities
+            .iter()
+            .map(|(id, entry)| (*id, &entry.grant, self.state.revocations.get(id).copied()))
+            .collect()
     }
 }
