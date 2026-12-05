@@ -37,6 +37,7 @@ struct Options {
     realm: Option<[u8; 16]>,
     output: Option<PathBuf>,
     confirm: Option<String>,
+    force_reason: Option<String>,
     json: bool,
 }
 
@@ -49,6 +50,7 @@ fn parse(arguments: &[String]) -> Result<Options> {
         realm: None,
         output: None,
         confirm: None,
+        force_reason: None,
         json: false,
     };
     let mut iter = arguments.iter().map(String::as_str);
@@ -81,6 +83,9 @@ fn parse(arguments: &[String]) -> Result<Options> {
             }
             "--output" if options.output.is_none() => options.output = Some(PathBuf::from(value)),
             "--confirm" if options.confirm.is_none() => options.confirm = Some(value.to_owned()),
+            "--force-reason" if options.force_reason.is_none() => {
+                options.force_reason = Some(value.to_owned())
+            }
             _ => return Err(BAD.into()),
         }
     }
@@ -156,6 +161,15 @@ fn print_plan(options: &Options) -> Result<()> {
     for file in plan.inspection.preserved() {
         text.push_str(&format!("    = {}\n", file.path.display()));
     }
+    if let Some(reason) = plan.inspection.rotation_reason()
+        && reason != "capacity"
+    {
+        text.push_str(&format!(
+            "\nwarning: the store latched for `{reason}`, not capacity. That reason may have a\n\
+             cheaper recovery path; deleting every governance fact is irreversible. epoch-apply\n\
+             requires --force-reason {reason} to proceed.\n"
+        ));
+    }
     text.push_str(
         "\nThis only lists the plan; nothing was written. Back up with epoch-backup,\n\
          then repeat with epoch-apply --confirm rotate-epoch.\n",
@@ -186,11 +200,18 @@ fn backup(options: &Options) -> Result<()> {
 fn apply(options: &Options) -> Result<()> {
     let plan = build_plan(options)?;
     let confirmation = options.confirm.as_deref().unwrap_or_default();
-    let removed = epoch::reset(&plan, confirmation)?;
-    let text = format!(
+    let reason = plan.inspection.rotation_reason();
+    let removed = epoch::reset(&plan, confirmation, options.force_reason.as_deref())?;
+    let mut text = format!(
         "removed {} epoch-bound file(s); start the member with the new [management].epoch to create a fresh state\n",
         removed.len()
     );
+    if reason != Some("capacity") {
+        text.push_str(&format!(
+            "warning: the store latched for `{}`, not capacity; --force-reason overrode a reason that may have a cheaper recovery path\n",
+            reason.unwrap_or("unavailable")
+        ));
+    }
     emit(
         options,
         &json!({

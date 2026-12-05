@@ -241,7 +241,7 @@ static ROOT: Command = group(
                         ),
                         leaf(
                             "epoch-apply",
-                            "<STATE_FILE> --backup-dir DIR --epoch N --confirm rotate-epoch [--json]",
+                            "<STATE_FILE> --backup-dir DIR --epoch N --confirm rotate-epoch [--force-reason REASON] [--json]",
                             "Offline: drop verified epoch-bound files for a new epoch",
                         ),
                     ],

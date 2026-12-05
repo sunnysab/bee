@@ -257,7 +257,11 @@ pub fn plan(state_file: &Path, backup_dir: &Path, epoch: u64) -> Result<ResetPla
 /// (so a changed file cannot slip between plan and delete), nothing is removed unless every
 /// digest matches, and the function never creates the new epoch's state — a member's next
 /// start does that with `initialize = true`.
-pub fn reset(approved: &ResetPlan, confirmation: &str) -> Result<Vec<PathBuf>> {
+pub fn reset(
+    approved: &ResetPlan,
+    confirmation: &str,
+    force_reason: Option<&str>,
+) -> Result<Vec<PathBuf>> {
     if confirmation != CONFIRM {
         return Err(Error::Invalid("MANAGEMENT_RESET_NOT_CONFIRMED"));
     }
@@ -267,6 +271,13 @@ pub fn reset(approved: &ResetPlan, confirmation: &str) -> Result<Vec<PathBuf>> {
         &approved.backup_dir,
         approved.inspection.context.epoch + 1,
     )?;
+    // Deleting every governance fact is irreversible. Only a capacity latch has no cheaper
+    // recovery path; a fork, a disabled writer, or a corrupt file may. Require the operator
+    // to name the reason they are overriding, and match the reason read from disk now.
+    let reason = current.inspection.rotation_reason();
+    if reason != Some("capacity") && force_reason != reason {
+        return Err(Error::Invalid("MANAGEMENT_ROTATION_NOT_CAPACITY"));
+    }
     if current.files.len() != approved.files.len() {
         return Err(Error::Invalid("MANAGEMENT_RESET_PLAN_CHANGED"));
     }

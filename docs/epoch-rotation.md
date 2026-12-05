@@ -20,13 +20,15 @@ bee member status --json | jq '.management'
 
 同一字段的其他取值不要换 epoch：
 
-| `unavailable_reason` | 含义 | 处理 |
-| --- | --- | --- |
-| `capacity` | 一条合法且已授权的记录再也放不下编码预算或某张有界表 | **本文** |
-| `fork` | 两个根签名记录或检查点与已提交历史矛盾 | 先查分叉来源，不是容量问题 |
-| `corrupt` | `state_file` 根本打不开或解码失败 | 先按[备份与恢复](operations.md#备份与恢复)核对文件 |
-| `disabled` | 未配置治理面，或宿主撤走了写入者 | 重启通常可恢复 |
-| `busy` / `ok` | 暂态或健康 | 等待即可 |
+| `unavailable_reason` | 含义 | 处理 | `epoch-apply` |
+| --- | --- | --- | --- |
+| `capacity` | 一条合法且已授权的记录再也放不下编码预算或某张有界表 | **本文** | 允许 |
+| `fork` | 两个根签名记录或检查点与已提交历史矛盾 | 先查分叉来源，不是容量问题 | 需 `--force-reason fork` |
+| `corrupt` | `state_file` 根本打不开或解码失败 | 先按[备份与恢复](operations.md#备份与恢复)核对文件 | 不适用：工具读不到文件，无法制定计划 |
+| `disabled` | 未配置治理面，或宿主撤走了写入者 | 重启通常可恢复 | 需 `--force-reason disabled` |
+| `busy` / `ok` | 暂态或健康 | 等待即可 | 拒绝（`MANAGEMENT_STORE_HEALTHY`） |
+
+`epoch-plan` 与 `epoch-backup` 对任何已锁死的状态都可用；只有不可逆的 `epoch-apply` 默认只接受 `capacity`。其他原因必须用 `--force-reason <reason>` 显式覆盖，且该值必须与工具从磁盘读到的原因一致。
 
 `management.capacity` 会附四个预算数字（`ops`、`material_used`/`material_limit`、`image_used`/`image_limit`），用来说明撞在哪个预算上，但**判定只看 `unavailable_reason`**。
 
@@ -55,12 +57,12 @@ bee member status --json | jq '.management'
 | 导出旧治理声明 | 能 | `epoch-export`，**锁死状态下也能跑** |
 | 停全网成员 | **不能** | 需要人工协调；工具不会连网 |
 | 每台备份并校验 | 能 | `epoch-backup`，逐文件 SHA-256 比对 |
-| 删除 epoch 绑定文件 | 能，但需显式确认 | `epoch-apply --confirm rotate-epoch`，先验证备份 |
+| 删除 epoch 绑定文件 | 能，但需显式确认 | `epoch-apply --confirm rotate-epoch`，先验证备份；非 `capacity` 原因还需 `--force-reason <reason>` |
 | 改 `[management].epoch` | **不能** | 需要改成员 toml，工具只生成建议值 |
 | 重建成员表 / ACL / IPAM | 部分 | 从导出的 TOML 用 `network apply` 重新提交，**签名与逐条审批要人做** |
 | 重新 bootstrap 与验证收敛 | 部分 | 启动与观察能自动化，收敛判定要人看 |
 
-工具**不会**删除任何东西，除非同时满足：给了绝对路径的 `--backup-dir`、备份逐文件 SHA-256 校验通过、命令行带 `--confirm rotate-epoch`。它不做网络操作，也不改成员 toml。
+工具**不会**删除任何东西，除非同时满足：给了绝对路径的 `--backup-dir`、备份逐文件 SHA-256 校验通过、命令行带 `--confirm rotate-epoch`。若原因不是 `capacity`，还必须用 `--force-reason <reason>` 明确覆盖——工具不会把「先查分叉」或「重启试试」当成已完成的判断。它不做网络操作，也不改成员 toml。
 
 ## 分步操作
 
@@ -173,6 +175,16 @@ bee admin governance epoch-apply /var/lib/bee/state/management.state \
   --backup-dir /root/epoch-<OLD>/backup --epoch <NEW> --confirm rotate-epoch
 ```
 
+原因不是 `capacity` 时，`epoch-plan` 会先打印警告，`epoch-apply` 也会拒绝，直到你补上与磁盘一致的原因：
+
+```bash
+bee admin governance epoch-apply /var/lib/bee/state/management.state \
+  --backup-dir /root/epoch-<OLD>/backup --epoch <NEW> --confirm rotate-epoch \
+  --force-reason disabled
+```
+
+这是刻意的摩擦：`fork` 应先查分叉来源，`disabled` 往往重启即可恢复。`--force-reason` 只覆盖这一个判断，不跳过备份校验。
+
 ```text
 removed 1 epoch-bound file(s); start the member with the new [management].epoch to create a fresh state
 ```
@@ -261,6 +273,7 @@ bee admin ipam pools               # 重建后的地址池
 | `IPAM_CONTEXT` | `.ipam` 的前缀（多一个 `realm`）不符 | 同上的 `.ipam` 版本：确认 `management.state.ipam` 已删 |
 | `MANAGEMENT_STATE_EXISTS` | `initialize = true` 但文件已存在 | 上一步没删干净，或成员被启动了两次 |
 | `MANAGEMENT_STORE_HEALTHY` | 对健康链执行 `epoch-plan`/`epoch-apply` | 工具拒绝用删文件代替治理。健康的链用 `network apply` 前进 |
+| `MANAGEMENT_ROTATION_NOT_CAPACITY` | 对非 `capacity` 原因执行 `epoch-apply`，且没有提供匹配的 `--force-reason` | 先按上表确认该原因没有更便宜的恢复路径；确实要删时补 `--force-reason <reason>` |
 | `BACKUP_MISSING` / `BACKUP_DIGEST_MISMATCH` | 备份不存在或与原件不一致 | 先补做 `epoch-backup`。不要跳过校验强行删 |
 | `MANAGEMENT_RESET_NOT_CONFIRMED` | `--confirm` 不是 `rotate-epoch` | 这是刻意的：防止脚本或手滑误删 |
 | `MANAGEMENT_EPOCH_NOT_ADVANCED` | `--epoch` 不大于文件里的 epoch | 新 epoch 必须严格更大 |
@@ -296,6 +309,6 @@ bee admin ipam pools               # 重建后的地址池
 
 ## 工具边界
 
-`bee admin governance epoch-*` 全部**离线**运行：不连 socket、不读写除目标文件外的任何持久状态。`epoch-inspect`、`epoch-export`、`epoch-plan` 是只读的，随时可跑；`epoch-backup` 只写 `--backup-dir`；只有 `epoch-apply` 会删文件，且必须同时具备备份、哈希校验和确认短语。
+`bee admin governance epoch-*` 全部**离线**运行：不连 socket、不读写除目标文件外的任何持久状态。`epoch-inspect`、`epoch-export`、`epoch-plan` 是只读的，随时可跑；`epoch-backup` 只写 `--backup-dir`；只有 `epoch-apply` 会删文件，且必须同时具备备份、哈希校验、确认短语，以及（非 `capacity` 原因时）匹配的 `--force-reason`。
 
 它们**不做**的事：停进程、改成员 toml、连网、签名、提交治理、判断收敛。这些需要人工协调与治理根签名。

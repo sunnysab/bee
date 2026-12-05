@@ -175,6 +175,66 @@ fn a_reset_refuses_until_a_verified_backup_exists_and_never_writes_a_plan() {
 }
 
 #[test]
+fn a_non_capacity_latch_requires_the_matching_force_reason() {
+    let lab = Lab::new("force");
+    // A disabled latch may recover by restart, so the destructive tool must not treat it
+    // like a capacity exhaustion that has no other path.
+    let root = Identity::generate().unwrap();
+    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    state.disable();
+    let mut store = Store::open(&lab.state(), [7; 32], [3; 32], root.public(), 1, true).unwrap();
+    store.commit(state).unwrap();
+    drop(store);
+    let state = lab.state();
+    let state = state.to_str().unwrap();
+    let backup = lab.0.join("backup");
+    let backup = backup.to_str().unwrap();
+
+    let plan = run(&[
+        "admin", "governance", "epoch-plan", state, "--backup-dir", backup, "--epoch", "2",
+    ]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    assert!(
+        String::from_utf8_lossy(&plan.stdout).contains("--force-reason disabled"),
+        "{}",
+        String::from_utf8_lossy(&plan.stdout)
+    );
+    let backup_run = run(&["admin", "governance", "epoch-backup", state, "--backup-dir", backup]);
+    assert!(backup_run.status.success(), "{}", stderr(&backup_run));
+
+    let unforced = run(&[
+        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
+        "--confirm", "rotate-epoch",
+    ]);
+    assert_eq!(unforced.status.code(), Some(1));
+    assert!(
+        stderr(&unforced).contains("MANAGEMENT_ROTATION_NOT_CAPACITY"),
+        "{}",
+        stderr(&unforced)
+    );
+    assert!(Path::new(state).exists(), "an unforced reset must not delete");
+
+    let wrong = run(&[
+        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
+        "--confirm", "rotate-epoch", "--force-reason", "fork",
+    ]);
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(
+        stderr(&wrong).contains("MANAGEMENT_ROTATION_NOT_CAPACITY"),
+        "{}",
+        stderr(&wrong)
+    );
+    assert!(Path::new(state).exists());
+
+    let forced = run(&[
+        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
+        "--confirm", "rotate-epoch", "--force-reason", "disabled",
+    ]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert!(!Path::new(state).exists());
+}
+
+#[test]
 fn a_healthy_store_is_not_rotated_by_deleting_its_log() {
     let lab = Lab::new("healthy");
     // Build a store that never latched.

@@ -151,15 +151,26 @@ fn plan_and_reset_require_a_verified_backup_and_an_unlatched_store_is_refused() 
         Err(Error::Invalid("MANAGEMENT_EPOCH_NOT_ADVANCED"))
     ));
     let plan = plan(&temp.state(), &backup, EPOCH + 1).unwrap();
-    // No backup was written, so the reset refuses before unlinking anything.
+    // A disabled latch may have a cheaper recovery path (a restart), so deleting the whole
+    // history needs the operator to name that reason explicitly.
     assert!(matches!(
-        reset(&plan, CONFIRM),
+        reset(&plan, CONFIRM, None),
+        Err(Error::Invalid("MANAGEMENT_ROTATION_NOT_CAPACITY"))
+    ));
+    assert!(matches!(
+        reset(&plan, CONFIRM, Some("fork")),
+        Err(Error::Invalid("MANAGEMENT_ROTATION_NOT_CAPACITY"))
+    ));
+    assert!(temp.state().exists(), "nothing may be removed without a backup");
+    // No backup was written, so a forced reset still refuses before unlinking anything.
+    assert!(matches!(
+        reset(&plan, CONFIRM, Some("disabled")),
         Err(Error::Invalid("BACKUP_MISSING"))
     ));
     assert!(temp.state().exists(), "nothing may be removed without a backup");
     // An unconfirmed reset never removes anything either.
     assert!(matches!(
-        reset(&plan, "yes"),
+        reset(&plan, "yes", Some("disabled")),
         Err(Error::Invalid("MANAGEMENT_RESET_NOT_CONFIRMED"))
     ));
     assert!(temp.state().exists());
@@ -187,7 +198,11 @@ fn a_complete_backup_lets_the_reset_remove_exactly_the_bound_files() {
     for file in &plan.files {
         backup_file(&temp.state(), &backup, &file.path).unwrap();
     }
-    let removed = reset(&plan, CONFIRM).unwrap();
+    assert!(matches!(
+        reset(&plan, CONFIRM, None),
+        Err(Error::Invalid("MANAGEMENT_ROTATION_NOT_CAPACITY"))
+    ));
+    let removed = reset(&plan, CONFIRM, Some("disabled")).unwrap();
     assert_eq!(removed.len(), 2);
     assert!(!temp.state().exists());
     assert!(!auth.exists());
