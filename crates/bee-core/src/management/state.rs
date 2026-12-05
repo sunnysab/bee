@@ -1101,9 +1101,6 @@ impl State {
                 if policy.expected_op != expected {
                     return Err(Error::Invalid("PATH_POLICY_VERSION_CONFLICT"));
                 }
-                if current.is_none() && self.path_policies.len() >= MAX_PATH_POLICIES {
-                    return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
-                }
             }
             Action::RemovePathPolicy(remove) => {
                 require(mask, MANAGE_PEERING)?;
@@ -1178,10 +1175,16 @@ impl State {
                 MAX_CONNECTIVITY_POLICIES,
                 self.connectivity.contains_key(&policy.node),
             ),
+            // A tombstone keeps the key, so re-putting a deleted pair does not consume a row.
+            Action::PutPathPolicy(policy) => (
+                self.path_policies.len(),
+                MAX_PATH_POLICIES,
+                self.path_policies
+                    .contains_key(&(policy.node, policy.peer)),
+            ),
             Action::RemoveMember(_)
             | Action::RemoveAclRule(_)
             | Action::RemovePacketAclRule(_)
-            | Action::PutPathPolicy(_)
             | Action::RemovePathPolicy(_)
             | Action::ReleaseAddress(_) => (0, usize::MAX, true),
         };
