@@ -15,25 +15,49 @@ export const PERMANENT = '18446744073709551615'
 export const CAPABILITY = {
   manageMembers: 1,
   manageAcl: 2,
+  allocateAddresses: 4,
+  manageIpPools: 8,
 } as const
 
-export type GovernanceKind = 'member.add' | 'member.remove' | 'acl.put' | 'acl.remove'
+export type GovernanceKind =
+  | 'member.add'
+  | 'member.remove'
+  | 'acl.put'
+  | 'acl.remove'
+  | 'ipam.pool'
+  | 'ipam.release'
 
 export const KIND_LABEL: Record<GovernanceKind, string> = {
   'member.add': '添加成员',
   'member.remove': '移除成员',
   'acl.put': '写入 ACL 规则',
   'acl.remove': '删除 ACL 规则',
+  'ipam.pool': '设置地址池',
+  'ipam.release': '释放地址',
 }
 
-/** 每种动作需要的 capability 与作用域。成员动作恒为全网；ACL 跟随规则资源。 */
+/**
+ * 每种动作需要的 capability 与作用域。
+ *
+ * 成员动作恒为全网；ACL 跟随规则资源；地址池跟池 ID；释放地址跟已提交声明所在的池
+ * （服务端按 `entry.claim.pool` 判定，调用方猜的池不作数）。
+ */
 export function requiredCapability(kind: GovernanceKind): {
   mask: number
   label: string
 } {
-  return kind === 'member.add' || kind === 'member.remove'
-    ? { mask: CAPABILITY.manageMembers, label: 'MANAGE_MEMBERS' }
-    : { mask: CAPABILITY.manageAcl, label: 'MANAGE_ACL' }
+  switch (kind) {
+    case 'member.add':
+    case 'member.remove':
+      return { mask: CAPABILITY.manageMembers, label: 'MANAGE_MEMBERS' }
+    case 'acl.put':
+    case 'acl.remove':
+      return { mask: CAPABILITY.manageAcl, label: 'MANAGE_ACL' }
+    case 'ipam.pool':
+      return { mask: CAPABILITY.manageIpPools, label: 'MANAGE_IP_POOLS' }
+    case 'ipam.release':
+      return { mask: CAPABILITY.allocateAddresses, label: 'ALLOCATE_ADDRESSES' }
+  }
 }
 
 /** 一个草稿项：一个 op 的全部输入，已经冻结成可直接提交的形状。 */

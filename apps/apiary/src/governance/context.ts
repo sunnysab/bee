@@ -18,11 +18,11 @@ import { useQuery } from '@tanstack/react-query'
 import { useCallback, useMemo } from 'react'
 import { api } from '../api/client'
 import { RpcError } from '../api/bridge'
-import type { AclRule, Head, ManagementSelf, MemberRecord } from '../api/types'
+import type { AclRule, Head, IpamClaim, IpamPool, ManagementSelf, MemberRecord } from '../api/types'
 import type { Page } from '../api/types'
-import { useAclRules, useManagementHead, useMembers } from '../api/queries'
+import { useAclRules, useIpamClaims, useIpamPools, useManagementHead, useMembers } from '../api/queries'
 import { useConnection, useManagementSelf } from '../state/connection'
-import { chooseProof } from './model'
+import { chooseProof, requiredCapability } from './model'
 import type { GovernanceKind, ProofChoice } from './model'
 
 /** 桥健康快照；`signer_ready` 决定写方法是否可用。 */
@@ -51,9 +51,11 @@ export type ReadAccess<T> =
   | { kind: 'error'; error: Error }
 
 export interface GovernanceSnapshot {
-  head: (Head & { network: string; epoch: string; local_root?: boolean }) | null
+  head: (Head & { network: string; epoch: string; local_root?: boolean; realm?: string | null }) | null
   members: readonly MemberRecord[]
   rules: readonly AclRule[]
+  claims: readonly IpamClaim[]
+  pools: readonly IpamPool[]
 }
 
 export interface GovernanceContext {
@@ -64,6 +66,8 @@ export interface GovernanceContext {
   snapshot: GovernanceSnapshot
   membersAccess: ReadAccess<readonly MemberRecord[]>
   rulesAccess: ReadAccess<readonly AclRule[]>
+  claimsAccess: ReadAccess<readonly IpamClaim[]>
+  poolsAccess: ReadAccess<readonly IpamPool[]>
   /** 写方法是否可用：桥在、签名密钥就绪。 */
   canSign: boolean
   /** 不能签名时的原因；可签名时为 `null`。 */
@@ -97,6 +101,8 @@ export function useGovernanceContext(): GovernanceContext {
   const head = useManagementHead()
   const members = useMembers()
   const rules = useAclRules()
+  const claims = useIpamClaims()
+  const pools = useIpamPools()
 
   const selfData = self.data
   const canSign = health.data?.signer_ready !== false
@@ -118,6 +124,8 @@ export function useGovernanceContext(): GovernanceContext {
 
   const membersAccess = accessOf<Page<MemberRecord>>(members, 'MANAGE_MEMBERS')
   const rulesAccess = accessOf<Page<AclRule>>(rules, 'MANAGE_ACL')
+  const claimsAccess = accessOf<Page<IpamClaim>>(claims, 'ALLOCATE_ADDRESSES')
+  const poolsAccess = accessOf<Page<IpamPool>>(pools, 'MANAGE_IP_POOLS')
 
   // `CapabilityGrant` 与 `ManagementSelfGrant` 形状相同，这里只用授权判定需要的字段。
   const grants = selfData?.grants ?? []
@@ -125,8 +133,7 @@ export function useGovernanceContext(): GovernanceContext {
   const proofFor = useCallback(
     (kind: GovernanceKind, resource: string | null): ProofChoice | null => {
       if (!selfData) return null
-      const isMember = kind === 'member.add' || kind === 'member.remove'
-      return chooseProof(selfData.root, grants, isMember ? 1 : 2, resource)
+      return chooseProof(selfData.root, grants, requiredCapability(kind).mask, resource)
     },
     [selfData, grants],
   )
@@ -140,6 +147,8 @@ export function useGovernanceContext(): GovernanceContext {
       head: head.data ?? null,
       members: membersAccess.kind === 'ok' ? membersAccess.data.items : [],
       rules: rulesAccess.kind === 'ok' ? rulesAccess.data.items : [],
+      claims: claimsAccess.kind === 'ok' ? claimsAccess.data.items : [],
+      pools: poolsAccess.kind === 'ok' ? poolsAccess.data.items : [],
     },
     membersAccess:
       membersAccess.kind === 'ok'
@@ -147,6 +156,10 @@ export function useGovernanceContext(): GovernanceContext {
         : membersAccess,
     rulesAccess:
       rulesAccess.kind === 'ok' ? { kind: 'ok', data: rulesAccess.data.items } : rulesAccess,
+    claimsAccess:
+      claimsAccess.kind === 'ok' ? { kind: 'ok', data: claimsAccess.data.items } : claimsAccess,
+    poolsAccess:
+      poolsAccess.kind === 'ok' ? { kind: 'ok', data: poolsAccess.data.items } : poolsAccess,
     canSign,
     signerBlockedReason,
     draftBlockedReason,
