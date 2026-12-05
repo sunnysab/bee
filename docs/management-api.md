@@ -92,7 +92,9 @@
     "material_used": 4194012,
     "material_limit": 4194304,
     "image_used": 5673472,
-    "image_limit": 8388564
+    "image_limit": 8388564,
+    "exhausted": "material",
+    "table": null
   }
 }
 ```
@@ -101,12 +103,15 @@
 - `ready`：与顶层 `management_ready` 同源（写入者空闲、物化完成、状态未冻结）。
 - `unavailable_reason`：`ok` / `busy` / `capacity` / `fork` / `corrupt` / `disabled`。
   - `busy` 是瞬时的（写入在途或有待物化的成员声明）；其余除 `ok` 外都是终态。
-  - `capacity`：一条合法且已授权、已封签的记录不再放得下编码预算或某张有界表。**不可回滚**，重启无效，唯一恢复路径是换 epoch。
+  - `capacity`：一条合法且已授权、已封签的记录不再放得下编码预算或某张有界表（成员、ACL、地址池、路径策略等共用这一个原因）。**不可回滚**，重启无效，唯一恢复路径是换 epoch。
   - `fork`：根签名的记录或检查点与已提交历史冲突。
   - `corrupt`：配置了治理面但状态文件无法打开或解码（启动即失败，不会降级运行）。`disabled`：未配置治理面，或宿主撤下了写入者。
 - `capacity`：四个数与写入闸门 `State::admits` 同源，前端自己算消耗条，不依赖后端推导的 op 上限。`material_used` 是闸门用的估算值（每条 op 恒记一行 fact，替换主体后会高估、不会低估）；`image_used` 精确。`ops` 是已提交 op 数，`material_limit` / `image_limit` 是两个编码预算。
+- `exhausted` / `table`：只在 `unavailable_reason` 为 `capacity` 时有值，说明是哪一项耗尽：`"material"`、`"image"`，或 `"table"` 加 `table` 里的表名（`members`、`rules`、`pools`、`path_policies` 等）。`exhausted` 为 `null` 表示重启后无法还原具体原因——`GOVL` 只存了 `MANAGEMENT_CAPACITY` 一个短码；`table` 只在 `exhausted` 为 `"table"` 时非空。
 
 两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**，实测一条 74 字节的 op 在 14_363 条处撞顶，`image_used` 只到约 5.67 MiB。`MAX_COMMITS = 26_051` 只是解码上限，不是写入门槛。
+
+14_363 相对旧版本的 4096 条硬上限只有约 3.5 倍，这是**推迟**而不是消除：同样的历史继续增长仍会撞顶，只是更晚。且前向兼容不可逆——旧二进制读到超过 4096 条提交的 `state_file` 会拒绝启动（见[运维](operations.md#治理日志容量与前向兼容)），一旦越过 4096 条，降级前必须先备份并回到未越界的旧状态。
 
 `compact()` 只清 `commits` 与 `commit_bytes`，**不释放 material 预算**（`ops`/`commit_ids`/`authors`/fact 行都保留），所以它不能救容量耗尽；详见[运维](operations.md#治理日志容量与前向兼容)。
 
