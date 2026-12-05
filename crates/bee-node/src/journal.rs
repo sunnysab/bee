@@ -5,24 +5,25 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
 const MAGIC: &[u8; 4] = b"SEQJ";
 const SERVICE_SCHEMA: u16 = 1;
+#[cfg(target_os = "linux")]
 const MEMBER_SCHEMA: u16 = 3;
 const PREFIX: usize = 4 + 2 + 32 + 32;
 const SLOT: usize = 48;
 #[cfg(test)]
 const LENGTH: usize = PREFIX + 2 * SLOT;
+#[cfg(target_os = "linux")]
 const MAX_STATE_PATH: usize = 4096;
+#[cfg(target_os = "linux")]
 const MEMBER_CONTEXT: usize = 32 + 8 + 16 + 2;
 const MAX_RESERVATION: u64 = 65_536;
 const DOMAIN: &[u8] = b"mesh-sequence-journal-v1\0";
+#[cfg(target_os = "linux")]
 const MEMBER_DOMAIN: &[u8] = b"mesh-sequence-journal-v3\0";
 
 pub struct Journal {
@@ -32,6 +33,7 @@ pub struct Journal {
     next: u64,
     active: usize,
     poisoned: bool,
+    /// 创建标记决定状态是否允许初始化；成员授权 floor 只在 Linux 上使用它。
     created: bool,
 }
 fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
@@ -39,11 +41,20 @@ fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
     bytes[8..16].copy_from_slice(&next.to_be_bytes());
     let mut hash = Sha256::new();
-    hash.update(if prefix[4..6] == MEMBER_SCHEMA.to_be_bytes() {
+    // 成员日志（v3）只在 Linux 存在：它的前缀绑定治理状态文件，而治理面是 Linux 的。
+    // Android 的日志只有服务 schema，走同一个 `DOMAIN`。
+    #[cfg(target_os = "linux")]
+    let domain = if prefix[4..6] == MEMBER_SCHEMA.to_be_bytes() {
         MEMBER_DOMAIN
     } else {
         DOMAIN
-    });
+    };
+    #[cfg(not(target_os = "linux"))]
+    let domain = {
+        let _ = prefix;
+        DOMAIN
+    };
+    hash.update(domain);
     hash.update(prefix);
     hash.update(&bytes[..16]);
     bytes[16..].copy_from_slice(&hash.finalize());
@@ -58,7 +69,8 @@ fn decode(prefix: &[u8], bytes: &[u8]) -> Result<(u64, u64)> {
     Ok((generation, next))
 }
 impl Journal {
-    #[cfg(test)]
+    /// 唯一用它的用例绑定治理上下文，只在 Linux 上存在。
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn use_read_only_descriptor_for_test(&mut self, path: &Path) {
         self.file = File::open(path).expect("test-owned journal");
     }
@@ -69,11 +81,16 @@ impl Journal {
     }
 
     /// Opens an existing journal without initializing a missing store.
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn open_existing(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
         Self::open_inner(path, network, owner, false, None)
     }
 
     /// Member journals bind every sequence reservation to one immutable governance context.
+    ///
+    /// 治理上下文只在 Linux 存在；Android 的成员日志没有可绑定的治理状态，因此这个入口
+    /// 不存在，而不是伪造一个「空治理」的等价物。
+    #[cfg(target_os = "linux")]
     pub(crate) fn open_member(
         path: &Path,
         network: NetworkId,
@@ -89,26 +106,32 @@ impl Journal {
         network: NetworkId,
         owner: NodeId,
         allow_create: bool,
-        management: Option<&crate::management::Config>,
+        #[cfg(target_os = "linux")] management: Option<&crate::management::Config>,
+        #[cfg(not(target_os = "linux"))] management: Option<&std::convert::Infallible>,
     ) -> Result<Self> {
         if network == [0; 32] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SEQUENCE_CONTEXT"));
         }
+        #[cfg(target_os = "linux")]
         let member = management.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let member = {
+            let _ = management;
+            false
+        };
         let mut expected = Vec::with_capacity(PREFIX);
         expected.extend_from_slice(MAGIC);
-        expected.extend_from_slice(
-            &if member {
-                MEMBER_SCHEMA
-            } else {
-                SERVICE_SCHEMA
-            }
-            .to_be_bytes(),
-        );
+        #[cfg(target_os = "linux")]
+        let schema = if member { MEMBER_SCHEMA } else { SERVICE_SCHEMA };
+        #[cfg(not(target_os = "linux"))]
+        let schema = SERVICE_SCHEMA;
+        expected.extend_from_slice(&schema.to_be_bytes());
         expected.extend_from_slice(&network);
         expected.extend_from_slice(&owner);
+        #[cfg(target_os = "linux")]
         if let Some(config) = management {
             let config = crate::management::mode::normalize(config)?;
+            use std::os::unix::ffi::OsStrExt;
             let path = config.state_file.as_os_str().as_bytes();
             if path.len() > MAX_STATE_PATH {
                 return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
@@ -219,6 +242,7 @@ impl Journal {
     pub(crate) fn was_created(&self) -> bool {
         self.created
     }
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn is_pristine(&self) -> bool {
         self.generation == 1 && self.next == 1
     }
@@ -424,6 +448,7 @@ mod tests {
         assert!(Journal::open(&path, [1; 32], [2; 32]).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     fn management(t: &Temp) -> crate::management::Config {
         crate::management::Config {
             state_file: t.0.join("governance.state"),
@@ -434,6 +459,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn old_member_schemas_are_rejected_without_rewriting_any_bytes() {
         let t = Temp::new();
@@ -455,6 +481,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn managed_context_and_sequence_floors_survive_restart() {
         let t = Temp::new();
@@ -480,6 +507,7 @@ mod tests {
         assert_eq!(journal.reserve(7).unwrap(), 101..108);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn managed_slots_fail_closed_on_torn_writes_and_sequence_regression() {
         let t = Temp::new();
@@ -511,6 +539,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn failed_member_reservation_poisons_the_live_journal() {
         let t = Temp::new();

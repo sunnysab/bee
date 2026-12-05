@@ -518,7 +518,7 @@ impl Node {
             limits,
             label_rates: BTreeMap::new(),
             transports: NeighborTransports::new(sockets, require_hop_auth, rebindings),
-            native_io: NativeIo::new(permit.clone(), policy),
+            native_io: NativeIo::new(permit, policy),
             native_depth: 0,
             signer: ControlSender::default(),
             replay: ControlReplay::default(),

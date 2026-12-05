@@ -5,21 +5,15 @@
 //! 落点、以及把 panic 挡在 FFI 边界之内。运行时的行为一概由 bee-node 自己决定，本模块不
 //! 复制它的判断。
 //!
-//! # Android 目标上还没有嵌入式运行时
+//! # Android 上的嵌入式运行时
 //!
-//! `serve_embedded` 位于 `service` 控制面，而[平台清单](../../../docs/apiary-platform.md)
-//! 把 `service/` 整体列为 Android 不可用：systemd fd 3 激活、`setns` 进入业务命名空间、
-//! 降权 `setuid` 都是它的前提，其中没有一项在 Android 上有等价物。更根本的是 `Node` 的
-//! 治理面——成员资格、地址视图、服务面——整套字段与方法同样只存在于 Linux；控制面缺了
-//! 它们，连一次地址物化都走不完。把 `service` 直接放宽到 Android 实测会新增三百余条编译
-//! 错误，且几乎全部落在这些治理面引用上。
+//! [`nativeStart`] 交给 [`crate::android`]：那里是不依赖 Linux 网络命名空间与 Linux 治理面
+//! 状态的成员运行时。它建出普通的 [`crate::Node`]，在独立线程里推进，能完成 NeighborAuth、
+//! 收发签名的 CONTROL，并为已配置的成员转发加密的 DATA。它**没有** TUN，也没有成员地址
+//! 视图，因此不交付 IP 包；[`nativeSetTunFd`] 会明确失败并关闭描述符，而不是假装隧道可用。
 //!
-//! 所以本目标上的[`nativeStart`]不启动线程、不建状态机，直接以
-//! [`E_EMBEDDED_RUNTIME_UNAVAILABLE`] 失败，并由 [`nativeLastError`] 给出可操作的原因。
-//! 这刻意不是「Android 不支持」：缺的是一套不依赖 Linux 网络命名空间与 Linux 治理面状态的
-//! 运行时，那是独立的一步，不是这里的开关。其余入口仍然真实工作——[`nativeProtect`] 走
-//! VpnService 回调，[`nativeStop`] 幂等，[`nativeSetTunFd`] 立刻接管并关闭描述符，
-//! [`nativeOnNetworkChanged`] 维护代次水位。
+//! `service` 控制面仍然是 Linux-only：systemd fd 3 激活、`setns` 进入业务命名空间、降权
+//! `setuid` 在 Android 上都没有等价物。这里是另一条路径，不是那个开关。
 
 use jni::{
     JNIEnv,
@@ -43,9 +37,9 @@ const E_STALE_GENERATION: jint = 3;
 /// 入口内部错误：捕获到 panic，或无法持有 Java 侧回调。
 const E_INTERNAL: jint = 4;
 
-/// 嵌入式运行时缺失时给调用方的说明；面向人，且指出下一步该看哪里。
-const UNAVAILABLE_REASON: &str = "节点运行时尚未编入 Android 目标：控制面依赖 Linux 治理状态。\
-界面功能可用，数据通路来自桥接。";
+/// TUN 描述符还接不上数据面时给调用方的说明。
+const TUN_UNWIRED_REASON: &str = "Android 数据面尚未接入：没有成员地址视图，IP 包无处投递。\
+隧道描述符已由 native 关闭，界面应继续使用桥接的数据通路。";
 
 /// JNI 侧需要跨调用保存的全部状态。
 #[derive(Default)]
@@ -105,8 +99,8 @@ fn guard<T: Copy>(fallback: T, body: impl FnOnce() -> T) -> T {
 
 /// `NativeBridge.nativeStart(configPath: String): Int`
 ///
-/// 当前 Android 目标不启动运行时，见模块文档；参数仍然校验，好让调用方区分「路径错了」
-/// 与「运行时缺失」。
+/// 启动一个无 TUN 的成员：已启动时幂等返回成功；配置或票据被拒绝时返回
+/// [`E_INVALID_ARGUMENT`] 并留下可读原因，运行期失败由 [`nativeLastError`] 报出。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart(
     mut env: JNIEnv,
@@ -114,26 +108,32 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart(
     config_path: JString,
 ) -> jint {
     guard(E_INTERNAL, || {
-        match read_string(&mut env, &config_path) {
-            Some(path) if !path.is_empty() => {}
-            _ => return fail(E_INVALID_ARGUMENT, "nativeStart：configPath 为空或不是合法字符串"),
+        let Some(path) = read_string(&mut env, &config_path) else {
+            return fail(E_INVALID_ARGUMENT, "nativeStart：configPath 为空或不是合法字符串");
+        };
+        if path.is_empty() {
+            return fail(E_INVALID_ARGUMENT, "nativeStart：configPath 为空或不是合法字符串");
         }
-        // 接上真实运行时的那一步要同时放宽 `service` 的门控；在那之前这里不建线程、
-        // 不建状态机，免得留下一个「启动了但什么都不做」的半成品。
-        fail(E_EMBEDDED_RUNTIME_UNAVAILABLE, UNAVAILABLE_REASON)
+        match crate::android::start(std::path::Path::new(&path)) {
+            Ok(()) => OK,
+            Err(error) => fail(E_INVALID_ARGUMENT, format!("nativeStart：{error}")),
+        }
     })
 }
 
 /// `NativeBridge.nativeStop(): Int`
 ///
-/// 幂等：没有运行中的节点时同样返回成功。停机只走控制通道的 `node.stop`，这里不另造
-/// 取消通道；运行时存在之前也没有描述符或线程需要在这里释放。
+/// 幂等：没有运行中的节点时同样返回成功。停机置位取消标志并等待运行时线程退出，
+/// 因此返回之后不会再有 native 侧的状态在推进。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStop(
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    guard(E_INTERNAL, || OK)
+    guard(E_INTERNAL, || match crate::android::stop() {
+        Ok(()) => OK,
+        Err(error) => fail(E_INTERNAL, format!("nativeStop：{error}")),
+    })
 }
 
 /// `NativeBridge.nativeSetTunFd(fd: Int, generation: Long): Int`
@@ -170,12 +170,15 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
                 false
             }
         };
-        // 这个目标上没有运行时接管它；描述符在这里关掉，而不是留着等人来读。
-        drop(owned);
         if stale {
+            drop(owned);
             return fail(E_STALE_GENERATION, "nativeSetTunFd：代次已过期，描述符已关闭");
         }
-        fail(E_EMBEDDED_RUNTIME_UNAVAILABLE, UNAVAILABLE_REASON)
+        // 运行时存在，但还没有可投递的地址视图；描述符由 `android::set_tun` 关闭。
+        match crate::android::set_tun(owned) {
+            Ok(()) => OK,
+            Err(_) => fail(E_EMBEDDED_RUNTIME_UNAVAILABLE, TUN_UNWIRED_REASON),
+        }
     })
 }
 
@@ -216,8 +219,8 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeProtect
 
 /// `NativeBridge.nativeOnNetworkChanged(generation: Long): Int`
 ///
-/// 只记录代次水位：这个目标上没有运行时需要被通知，但代次语义现在就成立，后续接上运行时
-/// 时不必另建一套时序保护。
+/// 记录代次水位。外层 socket 已经由 `VpnService.protect` 保护，网络切换后内核会重选
+/// 源地址；这里不重建任何状态，只推进水位以拒绝迟到的回调。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeOnNetworkChanged(
     _env: JNIEnv,
@@ -273,7 +276,10 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeLastErr
     _class: JClass,
 ) -> jstring {
     guard(std::ptr::null_mut(), || {
-        let Some(message) = state().last_error.clone() else {
+        // 运行期的失败比最后一次调用失败更重要：线程已经退出时，Kotlin 需要看到原因，
+        // 而不是一个成功返回留下的空值。
+        let message = crate::android::last_error().or_else(|| state().last_error.clone());
+        let Some(message) = message else {
             return std::ptr::null_mut();
         };
         match env.new_string(message) {

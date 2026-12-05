@@ -234,7 +234,7 @@ impl Node {
     /// just ended, so keeping any of them would keep acting without it.
     pub(crate) fn check_native(&mut self) -> Result<()> {
         if let Err(error) = self.native_io.check_alive() {
-            #[cfg(feature = "connectivity-mapping")]
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             self.port_mapping_stop_native();
             self.native_io.close();
             self.transports.sockets.clear();

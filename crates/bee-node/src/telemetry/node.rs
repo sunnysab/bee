@@ -52,7 +52,7 @@ impl Node {
             .set_counter(Counter::RebindProbeSucceeded, self.stats.rebind_commits);
         // A mapping is active only while a publishable answer of this slot exists, and verified only
         // by an inbound authenticated path of that generation; an answer alone proves neither.
-        #[cfg(feature = "connectivity-mapping")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         {
             let observation = self.port_mapping_observation();
             self.telemetry

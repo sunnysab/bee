@@ -154,11 +154,45 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 `stop_sigint_sigterm_cleanup_and_restart`）。这是脚本自身的竞态，不在本次改动范围内，
 未修改脚本。
 
-## F. Android 侧尚未实现的部分
+## F. Android 运行时：已实现到哪一步
 
-`platform.rs` 已经定义了契约，但 `Platform for VpnService` 的具体实现需要在 Android 工程里
-写（VpnService.Builder、`protect`、fd 交接），本仓库不包含该工程。`bee-node` 现在可以在
-`aarch64-linux-android` 上编译；在真实 Android 上运行成员还差 VpnService 实现本身。
+`crates/bee-node/src/android/`（`cfg(target_os = "android")`）是 JNI 背后真实的运行时。
+它**不复用** `service` 控制面，因为后者的每一项前提在 Android 上都不存在：
+
+| Linux 控制面依赖 | Android 的替代 |
+|---|---|
+| systemd fd 3 激活、`setns` 进入业务命名空间、`setuid` 降权 | 无；运行时只跑在应用自己的进程与 UID 里。 |
+| 治理状态（`management`）、票据授权落盘（`authorization`）、自治/控制器 | 无；成员集合来自配置里静态列出的票据，被签名的票据只作为**已知**邻居的凭证。 |
+| IPAM 地址视图与 `ip` 命令物化的路由 | 无；没有成员地址就没有 IP 业务。 |
+| `/dev/net/tun` | VpnService 交付的描述符，见下文「TUN 交接」。 |
+
+**能做什么**（已在 Android 目标编译，未在真机运行）：
+
+- 加载一份最小本机配置（`identity_file`、`ticket_file`、`roots`、`state_dir`、`bind`、
+  `bootstraps`、`routes`），用普通 `Node::bind_policy` + `DirectPolicy` 建出节点；
+- 与配置里的邻居完成 NeighborAuth（`begin_neighbor`），收发签名的 CONTROL；
+- 为**已知**成员按 `routes` 转发加密的 DATA / 转发 CONTROL；
+- 在序号租约用尽前续租，序号日志的文件锁保证一份状态只有一个实例。
+
+**不能做什么**（编译期或运行期明确拒绝，不是静默跳过）：
+
+- 为未知成员准入：那需要治理面（Members + 授权的持久 floor），Android 没有；
+- 交付 IP 包：没有地址视图，`receive_ip` 的每个包都记为
+  `IP_DELIVERY_WITHOUT_DEVICE` 丢弃；
+- 读写 TUN：`nativeSetTunFd` 一律关闭描述符并返回 `EMBEDDED_RUNTIME_UNAVAILABLE`。
+
+`platform.rs` 的 `Platform for VpnService` 仍然只在契约层：`Attached` 已能在两个平台接管
+已建好的描述符，但 Android 侧没有地址计划可物化，也就没有实现它的必要。
+
+### 第一档：Android 编译
+
+`cargo check` 之外的实际门控改动：
+
+| 位置 | 改动 |
+|---|---|
+| `lib.rs` | `journal` 从 `cfg(linux)` 放宽到 `cfg(any(linux, android))`；新增 `cfg(android) mod android`。 |
+| `journal.rs` | 成员 schema（v3）、`open_member`、`MAX_STATE_PATH`、`open_existing`、`is_pristine` 收紧到 Linux；`created` 字段放行给 Android 的首次启动判定。服务 schema（v1）在两端共用。 |
+| `telemetry/node.rs`、`native_io.rs` | `connectivity-mapping` 的即时观测/停机回调从 `cfg(feature)` 收紧为 `cfg(all(linux, feature))`。此前特性被 workspace 统一打开时，Android 会引用不存在的 `port_mapping_*` 方法。 |
 
 ## G. JNI 入口与「Android 缺的不是端口，是治理面」
 
@@ -172,25 +206,65 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 `CallBooleanMethod`），因为 Rust 侧无法直接调用 Java 方法；未注册时一律返回 `false`，
 调用方必须据此放弃该 socket。这是 VpnService 语义的一部分，不是 bee-node 的功能。
 
-`nativeStart` 在当前 Android 目标上以 `EMBEDDED_RUNTIME_UNAVAILABLE` 失败，
-**不启动线程、不建状态机**。原因不是「Android 不支持」，而是 `serve_embedded` 位于
-`service` 控制面，而控制面依赖 Linux 治理面状态：
+`nativeStart(configPath)` 现在启动 [`crate::android`] 的无 TUN 成员：已启动时幂等返回
+成功；配置、票据或绑定被拒绝时返回 `E_INVALID_ARGUMENT`，并把可读原因写进
+`nativeLastError`。运行期失败（例如策略关闭）会让线程退出，原因同样由 `nativeLastError`
+给出，且优先于最后一次调用的错误。
 
-| 缺失项 | 说明 |
+`nativeStop` 置位取消标志并 `join` 运行时线程，返回之后不会再有 native 侧状态在推进。
+
+**关于`service` 为什么仍然不适用于 Android**：实测把 `pub mod service;` 放宽到 Android 会
+新增三百余条编译错误（E0599 方法不存在约 154 条、E0609 字段不存在约 93 条、E0433 模块
+不存在 34 条）。根因不是门控写法，而是 `Node` 的治理面整套缺席。`android.rs` 走的是另一
+条路径——普通节点 + 静态配置，而不是 `serve_embedded`。
+
+### TUN 交接（第三档，未实现）
+
+Kotlin 侧的顺序已经就位（`BeeVpnService.begin()`）：`prepare` → `Builder.establish()` →
+`registerProtect` → `nativeStart` → `detachFd()` → `nativeSetTunFd(fd, generation)`。
+Rust 侧接收后**关闭描述符**并返回错误，因为即使接管了 fd 也没有消费者：
+
+1. 成员地址来自 IPAM（治理面），Android 上没有 `Desired`，`Bridge::materialize` 无从取值；
+2. `Bridge::pump` 依赖 `Node::{send_mesh, receive_ip, routing_*}` 这一整组治理面方法。
+
+所以真正的阻塞点不是 VpnService 或 fd 交接（`platform::Attached` 已验证两平台都能接管已
+打开的 fd），而是**成员地址视图**：它属于 E/F 节说的治理面，是独立的一步。
+
+## H. 本轮实测（Android 运行时）
+
+| 检查 | 结果 |
 |---|---|
-| `Node::{enrollment, service_plane, management_plane}` | 三个治理面字段整体 `cfg(linux)`；它们是成员资格、服务注册与治理提交的载体。 |
-| `Node::{check_member_lease, address_view, managed_business_ready, send_mesh, …}` | 治理面的读取与推进方法，同样只存在于 Linux。 |
-| `tun`、`permit`、`bind`、`enrollment`、`journal`、`rejoin` | `service` 的 crate 级依赖，全部是 C 类模块。 |
+| `cargo check -p bee-node --lib`（宿主 Linux） | 通过，0 warning。 |
+| `cargo test -p bee-node --lib`（宿主 Linux） | 见下节；日志门控收紧后保持全绿。 |
+| `cargo check --target aarch64-linux-android -p bee-node` | **通过，0 error，0 warning**（需要 NDK clang，见下）。 |
+| `cargo check --target aarch64-linux-android -p bee-node --features connectivity,connectivity-dht --locked`（APK 打包用的同一组特性） | 通过，仅 `unused dependency mainline` 一条清单警告（原本就有）。 |
+| `cargo check --target aarch64-linux-android --workspace --all-targets` | `bee-node` lib 通过；唯一失败是 `examples/native-udp-probe.rs` 与 `examples/dht-private-lab.rs` 在非 Linux 上没有 `main`（`#![cfg(target_os = "linux")]` 本来就把它们排除，属于既有状态）。 |
 
-实测把 `pub mod service;` 放宽到 Android 会新增三百余条编译错误（E0599 方法不存在约
-154 条、E0609 字段不存在约 93 条、E0433 模块不存在 34 条，其余为函数缺失、import 失败与
-类型不匹配）。根因不是门控写法，而是 `Node` 的治理面整套缺席。因此这不是「放宽几个类型」
-能收的活，而是需要**一套不依赖 Linux 网络命名空间与 Linux 治理面状态的 Android 运行时**：
-成员准入、票据验证、IPAM 地址分配、治理提交，以及与之配套的 `Platform for VpnService`。
-`Bridge::materialize` 也拿不到 `Desired`——没有地址视图就没有可物化的意图。这是独立的一步。
+构建前置：Android 目标需要 NDK 的 clang，仓库的 `.cargo/config.toml` 只配了 musl 链接器。
+`blake3` 的 C 构建脚本是第一个卡点，缺 `aarch64-linux-android-clang` 时会以
+`error occurred in cc-rs: failed to find tool` 失败。可用的组合（与
+`gen/android/app/build.gradle.kts` 一致，minSdk 26）：
 
-其余四个入口在 Android 上仍然真实工作：`nativeStop` 幂等返回成功（停机只走控制通道的
-`node.stop`，不另造取消通道）；`nativeSetTunFd` 立即接管描述符并在返回前关闭它，代次早于
-水位时报 `STALE_GENERATION`；`nativeOnNetworkChanged` 维护代次水位；`nativeProtect` 如上。
-`bee-node` 目前没有网络变化通知入口，因此该函数只记录代次，不发明 Rust 侧还不支持的通知
-机制。
+```bash
+export NDK=$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin
+export CC_aarch64_linux_android=$NDK/aarch64-linux-android26-clang
+export AR_aarch64_linux_android=$NDK/llvm-ar
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
+```
+
+**未在真机验证**：本轮没有可用设备，也没有跑 Gradle/APK 构建。`android.rs` 的线程启动、
+NeighborAuth 与转发只在编译层面成立。
+
+### 第三档调研：VpnService 的 fd 交接
+
+Kotlin 侧 `BeeVpnService` 已经完整：`prepare` 授权 → `Builder.establish()`（含 MTU 1280、
+`addDisallowedApplication(packageName)` 避免回流）→ `registerProtect(this)` →
+`nativeStart(node.toml)` → `detachFd()` 交给 `nativeSetTunFd`。唯一的前台服务约束是
+`establish()` 必须在 `startForeground` 之后，而这条 Kotlin 已经不违反。
+
+阻塞点在 Rust 侧，且不是 fd：`platform::Attached::adopt` 只做 `fcntl(F_GETFL)` 的
+非阻塞核验，两个平台都能接管已打开的 TUN；`Tun::from_host_file` 只在 Linux 的 permit
+路径使用。真正缺的是**包的去向**——`Bridge::pump` 需要的 `Node::{address_view,
+check_member_lease, routing_publish/next_hop, send_mesh, receive_ip}` 全部来自治理面，
+而治理面的持久 floor（`authorization` + `members`）在 Android 上没有。因此「接上 TUN」
+等价于「在 Android 上重建成员地址视图」，与第二档不在同一量级。
