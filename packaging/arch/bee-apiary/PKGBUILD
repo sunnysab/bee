@@ -14,22 +14,27 @@ depends=('bee-cli' 'systemd' 'polkit' 'gtk3' 'webkit2gtk-4.1' 'glib2'
 options=('!strip')
 install=bee-apiary.install
 
-# 文本文件是指向 packaging/ 下唯一源文件的符号链接，makepkg 会跟随链接取内容，
-# 因此不存在“副本忘了同步”的漂移；二进制与图标是 prepare.sh 复制/生成的构建产物。
+# 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
+# core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
+# prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
 source=('apiary' 'bee-apiary-bridge' 'bee-apiary.socket' 'bee-apiary@.service'
         'apiary.conf' 'bee-apiary.conf' '50-bee-apiary.rules' 'apiary.desktop'
         '32x32.png' '128x128.png' '256x256.png' '512x512.png' 'apiary.svg'
         'apiary-install.md' 'LICENSE')
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP'
-            'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
-
-if [[ ! -f SHA256SUMS ]]; then
-    printf 'bee-apiary: 缺少 SHA256SUMS，先运行 packaging/arch/prepare.sh\n' >&2
+if [[ ! -f SOURCES ]]; then
+    printf 'bee-apiary: 缺少 SOURCES，先运行 packaging/arch/prepare.sh\n' >&2
     return 1
 fi
-sum_of() { awk -v f="$1" '$2 == f { print $1 }' SHA256SUMS; }
-sha256sums[0]="$(sum_of apiary)"
-sha256sums[1]="$(sum_of bee-apiary-bridge)"
+sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
+# 与 source 数组同序。
+sha256sums=("$(sum_of apiary)" "$(sum_of bee-apiary-bridge)" \
+            "$(sum_of bee-apiary.socket)" "$(sum_of bee-apiary@.service)" \
+            "$(sum_of apiary.conf)" "$(sum_of bee-apiary.conf)" \
+            "$(sum_of 50-bee-apiary.rules)" "$(sum_of apiary.desktop)" \
+            "$(sum_of 32x32.png)" "$(sum_of 128x128.png)" \
+            "$(sum_of 256x256.png)" "$(sum_of 512x512.png)" \
+            "$(sum_of apiary.svg)" "$(sum_of apiary-install.md)" \
+            "$(sum_of LICENSE)")
 
 package() {
     install -Dm755 "$srcdir/apiary" "$pkgdir/usr/bin/apiary"

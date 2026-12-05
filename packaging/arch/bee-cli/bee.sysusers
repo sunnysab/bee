@@ -1,1 +1,1 @@
-../../sysusers/bee.conf
+u bee - "Bee Mesh" /var/lib/bee /usr/bin/nologin

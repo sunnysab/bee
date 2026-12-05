@@ -1,1 +1,22 @@
-../../systemd/bee-host@.service
+[Unit]
+Description=Bee host network helper
+# 同一停机事务中，先给成员机会完成路由和 TUN 收尾。
+Before=bee.service
+
+[Service]
+Type=exec
+# 成员通过内核对端凭据识别 root 监听者；套接字路径必须与 bee-host.socket 一致。
+User=root
+Group=root
+ExecStart=/usr/local/libexec/bee/bee __host-helper /etc/bee/host.toml /run/bee-host/helper.sock
+StandardInput=null
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectHome=yes
+ProtectSystem=strict
+# 已接受的连接不能重放，成员重连时由 socket 单元拉起新实例。
+Restart=no
+TimeoutStopSec=35s

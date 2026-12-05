@@ -37,7 +37,7 @@ WebKitGTK/pnpm 依赖塞进 CLI 的构建环境，两个包依赖与架构面（
 `packaging/arch/prepare.sh` 准备：
 
 ```sh
-packaging/arch/prepare.sh --build     # cargo build + pnpm tauri build，然后写入 SHA256SUMS
+packaging/arch/prepare.sh --build     # cargo build + pnpm tauri build，然后复制输入并写入 SOURCES
 (cd packaging/arch/bee-cli    && makepkg -f)
 (cd packaging/arch/bee-apiary && makepkg -f)
 ```
@@ -47,10 +47,14 @@ packaging/arch/prepare.sh --build     # cargo build + pnpm tauri build，然后�
 arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；缺失时 `bee-cli`
 的 aarch64 源校验失败，不会误装 x86_64 二进制。
 
-单元、sysusers/tmpfiles、polkit 规则、许可证与图标在两个打包目录里都是**指向仓库唯一
-源文件的相对符号链接**（`bee-cli/bee.service -> ../../systemd/bee.service` 等），
-`makepkg` 跟随链接取内容并打包解析后的内容。这样既满足“source 必须与 PKGBUILD 同目录”
-的限制，又不存在需要手工同步的第二份副本；`prepare.sh` 只负责二进制与 `SHA256SUMS`。
+单元、sysusers/tmpfiles、polkit 规则、许可证与图标都由 `prepare.sh` 从仓库里的唯一
+源文件复制到打包目录（`makepkg` 不接受子目录或 `..` 形式的 source），并逐项记进
+`SOURCES`。PKGBUILD 的 `sha256sums` 只从 `SOURCES` 读取：改了源文件却忘了重跑
+`prepare.sh` 时，`makepkg` 会在校验阶段直接失败，而不会静默打包旧内容。
+
+这里用普通复制而不是符号链接：本仓库设置了 `core.symlinks=false`，符号链接在全新
+检出里会变成内容为链接目标字符串的几字节文本文件，`makepkg` 会把它当成单元文件打进包。
+`prepare.sh` 是刷新副本的唯一入口。
 
 安装：
 

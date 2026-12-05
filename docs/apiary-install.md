@@ -44,7 +44,7 @@ replaces=('bee')
 打包分开后，`makepkg` 只做可重复的装配。
 
 ```sh
-# 1. 构建产物（Rust 与前端），并把产物与校验和写入 packaging/arch/{bee-cli,bee-apiary}
+# 1. 构建产物（Rust 与前端），复制打包输入并写入校验和清单
 packaging/arch/prepare.sh --build
 
 # 2. 打两个包
@@ -58,9 +58,10 @@ packaging/arch/prepare.sh --build
 （musl 静态链接）；没有它时 `bee-cli` 的 aarch64 源标记为 `SKIP`，在 arm64 上
 `makepkg` 会因校验失败而拒绝打包，而不是装错架构的二进制。
 
-单元、sysusers/tmpfiles、polkit 规则、许可证与图标在两个打包目录里都是**指向仓库
-唯一源文件的相对符号链接**，`makepkg` 跟随链接取内容，因此不存在“副本忘了同步”的
-漂移；`prepare.sh` 只负责二进制与 `SHA256SUMS`。
+单元、sysusers/tmpfiles、polkit 规则、许可证与图标都由 `prepare.sh` 复制到打包目录，
+副本的 SHA-256 记在 `SOURCES` 里并由 PKGBUILD 校验；改了仓库里的源文件却没重跑
+`prepare.sh` 时，`makepkg` 会直接报校验失败，而不是静默打出旧内容。用复制而非符号
+链接，是因为本仓库的 `core.symlinks=false` 会让符号链接在新检出里变成文本文件。
 
 ## 安装
 

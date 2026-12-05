@@ -15,24 +15,31 @@ replaces=('bee')
 options=('!strip')
 install=bee-cli.install
 
-# 这些文件不是副本，而是指向仓库内唯一一份源文件的符号链接：makepkg 只接受与
-# PKGBUILD 同目录（不含子目录或 ..）的文件名，但它会跟随符号链接取内容，所以既
-# 满足 makepkg 的布局要求，又不会和 packaging/systemd/、packaging/sysusers/ 漂移。
+# 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
+# core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
+# prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
 source=('bee.sysusers' 'bee.service' 'bee-host.socket' 'bee-host@.service'
         'LICENSE')
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 source_x86_64=('bee')
 source_aarch64=('bee-aarch64')
 
-# 二进制的散列由 packaging/arch/prepare.sh 写入 SHA256SUMS；缺失时给出可执行的提示，
-# 而不是让 makepkg 报一个看不出下一步的 "not found in the build directory"。
-if [[ ! -f SHA256SUMS ]]; then
-    printf 'bee-cli: 缺少 SHA256SUMS，先运行 packaging/arch/prepare.sh\n' >&2
+if [[ ! -f SOURCES ]]; then
+    printf 'bee-cli: 缺少 SOURCES，先运行 packaging/arch/prepare.sh\n' >&2
     return 1
 fi
-sum_of() { awk -v f="$1" '$2 == f { print $1 }' SHA256SUMS; }
+sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
+sha256sums=("$(sum_of bee.sysusers)" "$(sum_of bee.service)" \
+            "$(sum_of bee-host.socket)" "$(sum_of bee-host@.service)" \
+            "$(sum_of LICENSE)")
 sha256sums_x86_64=("$(sum_of bee)")
-sha256sums_aarch64=("$(sum_of bee-aarch64)")
+# 没有 aarch64 产物时数组留 SKIP 只是为了在 x86_64 上可解析；CARCH=aarch64 时下面
+# 的检查会先报出该怎么准备它，而不是让 makepkg 报 "not found in the build directory"。
+aarch64_sum=$(sum_of bee-aarch64)
+sha256sums_aarch64=("${aarch64_sum:-SKIP}")
+if [[ $CARCH == aarch64 && -z $aarch64_sum ]]; then
+    printf 'bee-cli: 缺少 aarch64 的 bee；先运行 scripts/package-arm64.sh 和 packaging/arch/prepare.sh\n' >&2
+    return 1
+fi
 
 package() {
     local binary
