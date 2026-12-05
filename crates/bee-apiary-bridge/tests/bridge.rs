@@ -392,6 +392,8 @@ fn writes_are_only_allowed_when_listed() {
         "services.instance_put",
         "services.policy_put",
         "services.withdraw",
+        "tickets.issue",
+        "tickets.revoke",
     ] {
         assert_eq!(policy::route(method), Route::AdminWrite, "{method}");
     }
@@ -402,6 +404,8 @@ fn writes_are_only_allowed_when_listed() {
         "node.bench_start",
         "connectivity.seeds_replace",
         "guest.grant",
+        "tickets.admit",
+        "rejoin.prepare",
         "rejoin.import",
         "observability.future",
         "services.list.extra",

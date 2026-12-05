@@ -123,17 +123,32 @@ export const api = {
   nodeStart: () => invoke<UnitStartResult>('apiary.node.start'),
   /** 桥自己的方法：读取 bee.service 的单元状态。 */
   nodeLifecycle: () => invoke<UnitState>('apiary.node.lifecycle'),
-  issueTicket: (authorityRef: string, claims: TicketClaims) =>
-    invoke<TicketIssueResult>('tickets.issue', { authority_ref: authorityRef, claims }),
-  revokeTicket: (authorityRef: string, claims: TicketClaims) =>
-    invoke<TicketIssueResult>('tickets.revoke', {
-      authority_ref: authorityRef,
-      claims: {
-        network: claims.network,
-        subject: claims.subject,
-        revision: claims.revision,
-        valid_from: claims.valid_from,
-        expires: claims.expires,
+  /**
+   * 签发 / 撤销票据。
+   *
+   * 两者都在 bee 的 `audit::Method` 里，服务端强制要求幂等键：不带键会直接回
+   * `INVALID_ARGUMENT`。撤销不得携带 `relay`/`data`（`admin_artifacts::issuance`
+   * 对它们报 `BAD`），所以这里显式剔除。
+   */
+  issueTicket: (authorityRef: string, claims: TicketClaims, idempotencyKey = newIdempotencyKey()) =>
+    invoke<TicketIssueResult>(
+      'tickets.issue',
+      { authority_ref: authorityRef, claims },
+      idempotencyKey,
+    ),
+  revokeTicket: (authorityRef: string, claims: TicketClaims, idempotencyKey = newIdempotencyKey()) =>
+    invoke<TicketIssueResult>(
+      'tickets.revoke',
+      {
+        authority_ref: authorityRef,
+        claims: {
+          network: claims.network,
+          subject: claims.subject,
+          revision: claims.revision,
+          valid_from: claims.valid_from,
+          expires: claims.expires,
+        },
       },
-    }),
+      idempotencyKey,
+    ),
 }

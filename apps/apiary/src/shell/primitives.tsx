@@ -299,7 +299,7 @@ export function Empty({ children }: { children: ReactNode }) {
 }
 
 /** 数据区失败：错误码与重试。 */
-export function ErrorNote({ message, code }: { message: string; code?: string }) {
+export function ErrorNote({ message, code }: { message: string; code?: string | undefined }) {
   return (
     <div className="flex items-start gap-2 py-2 text-[15px] text-[var(--destructive-text)]">
       <Dot tone="destructive" className="mt-1.5" />
