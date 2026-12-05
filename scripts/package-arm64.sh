@@ -29,4 +29,4 @@ out=$(mktemp -d "$target_dir/bee-arm64.XXXXXXXX")
 archive="$out/bee-aarch64-unknown-linux-musl.tar.gz"
 tar -C "$(dirname "$binary")" -czf "$archive" bee
 printf 'SHA-256: %s\nBinary: %s\nArchive: %s\n' "$binary_sha" "$binary" "$archive"
-printf 'Arch package: use packaging/arch/PKGBUILD (supports CARCH=aarch64); copy %s to packaging/arch/bee-aarch64 before packaging.\n' "$binary"
+printf 'Arch package: `packaging/arch/prepare.sh` copies %s to packaging/arch/bee-cli/bee-aarch64; then run makepkg in packaging/arch/bee-cli.\n' "$binary"

@@ -1,0 +1,31 @@
+post_install() {
+    if ! getent passwd bee >/dev/null; then
+        echo '警告：未找到 bee 账户。apiary.conf 的 "m bee apiary" 需要它；'
+        echo '请先安装 bee-cli，再执行：'
+        echo '  sudo systemd-sysusers /usr/lib/sysusers.d/apiary.conf'
+    else
+        systemd-sysusers /usr/lib/sysusers.d/apiary.conf
+    fi
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-apiary.conf
+    systemctl daemon-reload >/dev/null 2>&1 || true
+
+    echo 'Apiary 已安装，但桥未启用、未启动。'
+    echo '把需要运行 Apiary 的用户加入 apiary 组（重新登录后生效）：'
+    echo '  sudo usermod -aG apiary <user>'
+    echo '然后启用桥：'
+    echo '  sudo systemctl enable --now bee-apiary.socket'
+    echo '管理密钥与成员配置见 /usr/share/doc/bee-apiary/apiary-install.md。'
+}
+
+post_upgrade() {
+    post_install
+}
+
+pre_remove() {
+    systemctl disable --now bee-apiary.socket >/dev/null 2>&1 || true
+}
+
+post_remove() {
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo '已移除 Apiary。apiary 组、/run/apiary 与 /var/lib/bee/apiary 保留。'
+}

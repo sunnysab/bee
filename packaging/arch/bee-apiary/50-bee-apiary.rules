@@ -1,0 +1,23 @@
+// 只放行桥进程启动 bee.service。
+//
+// 桥以 User=bee 运行，并通过 sysusers 成为 apiary 组成员，所以 polkit 记录的调用者
+// 是 bee，而不是触发请求的桌面用户；规则按桥的身份判定，桌面用户拿不到直接调用
+// StartUnit 的权限。
+//
+// 只匹配 start：停止走 bee 自己的 node.stop RPC，不经过 systemd 的 manage-units
+// 授权，因此 stop/restart 在这里一律 NOT_HANDLED，交给默认策略拒绝。
+polkit.addRule(function(action, subject) {
+    if (action.id != "org.freedesktop.systemd1.manage-units") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (!subject.isInGroup("apiary")) {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.lookup("unit") != "bee.service") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.lookup("verb") != "start") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    return polkit.Result.YES;
+});

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=Utility;
+Comment=bee mesh 的图形管理端
+Exec=apiary
+StartupWMClass=apiary
+Icon=apiary
+Name=Apiary
+Terminal=false
+Type=Application

@@ -22,10 +22,17 @@ __pycache__/
 !/fuzz/corpus/control/ctrl_header.bin
 !/fuzz/corpus/dht_record/secr_record.bin
 
-# makepkg working directories
-/packaging/arch/pkg/
-/packaging/arch/src/
-/packaging/arch/*.pkg.tar.zst
+# makepkg working directories, the binaries prepare.sh copies, and the SOURCES
+# manifest of every copied input (all regenerated, never edited by hand)
+/packaging/arch/*/src/
+/packaging/arch/*/pkg/
+/packaging/arch/*/*.pkg.tar.zst
+/packaging/arch/bee-cli/bee
+/packaging/arch/bee-cli/bee-aarch64
+/packaging/arch/bee-cli/SOURCES
+/packaging/arch/bee-apiary/apiary
+/packaging/arch/bee-apiary/bee-apiary-bridge
+/packaging/arch/bee-apiary/SOURCES
 
 # OpenPencil 设计稿（本地）
 /design/

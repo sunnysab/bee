@@ -1,0 +1,65 @@
+# Maintainer: Bee Mesh contributors
+pkgname=bee-apiary
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Apiary desktop management GUI for Bee Mesh'
+# 只有 x86_64 提供桌面 GUI；Android 走 APK，不经过此包。
+arch=('x86_64')
+url='https://github.com/sunnysab/bee'
+license=('GPL-3.0-only')
+# bee-cli 提供 bee 账户、/run/bee/*.sock 与 bee.service；polkit 是 apiary.node.start
+# 的授权方；其余是 Tauri 二进制的直接 NEEDED .so 所属包。
+depends=('bee-cli' 'systemd' 'polkit' 'gtk3' 'webkit2gtk-4.1' 'glib2'
+         'gdk-pixbuf2' 'cairo' 'dbus' 'libsoup3')
+options=('!strip')
+install=bee-apiary.install
+
+# 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
+# core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
+# prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
+source=('apiary' 'bee-apiary-bridge' 'bee-apiary.socket' 'bee-apiary@.service'
+        'apiary.conf' 'bee-apiary.conf' '50-bee-apiary.rules' 'apiary.desktop'
+        '32x32.png' '128x128.png' '256x256.png' '512x512.png' 'apiary.svg'
+        'apiary-install.md' 'LICENSE')
+if [[ ! -f SOURCES ]]; then
+    printf 'bee-apiary: 缺少 SOURCES，先运行 packaging/arch/prepare.sh\n' >&2
+    return 1
+fi
+sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
+# 与 source 数组同序。
+sha256sums=("$(sum_of apiary)" "$(sum_of bee-apiary-bridge)" \
+            "$(sum_of bee-apiary.socket)" "$(sum_of bee-apiary@.service)" \
+            "$(sum_of apiary.conf)" "$(sum_of bee-apiary.conf)" \
+            "$(sum_of 50-bee-apiary.rules)" "$(sum_of apiary.desktop)" \
+            "$(sum_of 32x32.png)" "$(sum_of 128x128.png)" \
+            "$(sum_of 256x256.png)" "$(sum_of 512x512.png)" \
+            "$(sum_of apiary.svg)" "$(sum_of apiary-install.md)" \
+            "$(sum_of LICENSE)")
+
+package() {
+    install -Dm755 "$srcdir/apiary" "$pkgdir/usr/bin/apiary"
+    install -Dm755 "$srcdir/bee-apiary-bridge" \
+        "$pkgdir/usr/local/libexec/bee/bee-apiary-bridge"
+
+    install -Dm644 "$srcdir/bee-apiary.socket" \
+        "$pkgdir/usr/lib/systemd/system/bee-apiary.socket"
+    install -Dm644 "$srcdir/bee-apiary@.service" \
+        "$pkgdir/usr/lib/systemd/system/bee-apiary@.service"
+    install -Dm644 "$srcdir/apiary.conf" "$pkgdir/usr/lib/sysusers.d/apiary.conf"
+    install -Dm644 "$srcdir/bee-apiary.conf" "$pkgdir/usr/lib/tmpfiles.d/bee-apiary.conf"
+    install -Dm644 "$srcdir/50-bee-apiary.rules" \
+        "$pkgdir/usr/share/polkit-1/rules.d/50-bee-apiary.rules"
+
+    install -Dm644 "$srcdir/apiary.desktop" "$pkgdir/usr/share/applications/apiary.desktop"
+    for size in 32 128 256 512; do
+        install -Dm644 "$srcdir/${size}x${size}.png" \
+            "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/apiary.png"
+    done
+    install -Dm644 "$srcdir/apiary.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/apiary.svg"
+
+    install -Dm644 "$srcdir/apiary-install.md" \
+        "$pkgdir/usr/share/doc/$pkgname/apiary-install.md"
+
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -16,27 +16,59 @@ v0.1.0 只提供软件包，不再提供裸二进制资产；重打包时从对�
 
 ## Arch Linux
 
-前置：x86_64 或 aarch64 Arch Linux，已安装 `base-devel`、`systemd` 和 `iproute2`；x86_64 还需要 glibc 2.39 以上。PKGBUILD 使用本目录中的 systemd 单元和 GPL 第 3 版许可证副本，避免 source 路径跨出构建目录。修改 `packaging/systemd/` 中的单元或仓库根目录的 `LICENSE` 后，须同步副本：
+Arch 现在打**两个包**，取代原来的单个 `bee`：
+
+| 包 | 内容 |
+| --- | --- |
+| `bee-cli` | `bee` 二进制、`bee.service`、`bee-host.socket`、`bee-host@.service`、`bee` 系统账户、许可证 |
+| `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary@.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
+
+`bee-apiary` 依赖 `bee-cli`（桥以 `bee` 账户运行，`apiary.conf` 用 `m bee apiary` 建立
+组成员关系）。`bee-cli` 声明 `provides=('bee')` 与 `replaces=('bee')`：已安装旧 `bee`
+的机器 `pacman -Syu` 时由 pacman 自动换成 `bee-cli`，依赖 `bee` 的第三方配方也仍被满足。
+只有一个 `PKGBUILD`、靠 `pkgname=('bee-cli' 'bee-apiary')` 多包输出会把 GUI 的
+WebKitGTK/pnpm 依赖塞进 CLI 的构建环境，两个包依赖与架构面（GUI 只有 x86_64）也不同，
+所以分成 `packaging/arch/bee-cli/` 与 `packaging/arch/bee-apiary/` 两个目录。
+
+前置：`base-devel`、`systemd`；`bee-cli` 另需 `iproute2`，x86_64 还需 glibc 2.39 以上；
+`bee-apiary` 运行时要 GTK3、WebKitGTK 4.1、polkit。
+
+两个 PKGBUILD 都是**预编译**配方，不编译 Rust/前端。构建产物与校验和由
+`packaging/arch/prepare.sh` 准备：
 
 ```sh
-install -m644 packaging/systemd/bee.service packaging/systemd/bee-host.socket \
-  packaging/systemd/bee-host@.service LICENSE packaging/arch/
+packaging/arch/prepare.sh --build     # cargo build + pnpm tauri build，然后复制输入并写入 SOURCES
+(cd packaging/arch/bee-cli    && makepkg -f)
+(cd packaging/arch/bee-apiary && makepkg -f)
 ```
 
-在普通用户下从 `packaging/arch` 运行 `makepkg`。PKGBUILD 只使用本地输入并校验预编译二进制的固定 SHA-256，不依赖裸二进制发布资产；本地单元、sysusers 声明和许可证不校验散列。例如先下载对应的 Arch 包，在仓库根目录提取二进制：
+不带参数运行 `prepare.sh` 只复制已有产物（`target/release/bee`、
+`target/release/bee-apiary-bridge`、`apps/apiary/src-tauri/target/release/apiary`）。
+arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；缺失时 `bee-cli`
+的 aarch64 源校验失败，不会误装 x86_64 二进制。
+
+单元、sysusers/tmpfiles、polkit 规则、许可证与图标都由 `prepare.sh` 从仓库里的唯一
+源文件复制到打包目录（`makepkg` 不接受子目录或 `..` 形式的 source），并逐项记进
+`SOURCES`。PKGBUILD 的 `sha256sums` 只从 `SOURCES` 读取：改了源文件却忘了重跑
+`prepare.sh` 时，`makepkg` 会在校验阶段直接失败，而不会静默打包旧内容。
+
+这里用普通复制而不是符号链接：本仓库设置了 `core.symlinks=false`，符号链接在全新
+检出里会变成内容为链接目标字符串的几字节文本文件，`makepkg` 会把它当成单元文件打进包。
+`prepare.sh` 是刷新副本的唯一入口。
+
+安装：
 
 ```sh
-case "$(uname -m)" in
-  x86_64) arch=x86_64; binary=bee ;;
-  aarch64) arch=aarch64; binary=bee-aarch64 ;;
-  *) echo '不支持的架构' >&2; exit 1 ;;
-esac
-bsdtar -xOf "bee-0.1.0-1-$arch.pkg.tar.zst" usr/local/libexec/bee/bee > "packaging/arch/$binary"
-cd packaging/arch
-makepkg
+sudo pacman -U bee-cli-0.1.0-1-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-`makepkg --nodeps` 可在已确认依赖的构建环境中跳过依赖检查，但不替代目标系统的依赖准备。包只重用预编译二进制，不能从 Rust 源码独立重建它；确认来源后用系统包管理器手动安装，安装行为不会自动启动 Bee。
+两个包都不启用、不启动服务；`bee-cli` 的钩子只创建账户并 `daemon-reload`，
+`bee-apiary` 的钩子创建 `apiary` 组、建好 `/run/apiary` 并提示把用户加组。之后的人工
+步骤见[docs/apiary-install.md](../docs/apiary-install.md)。
+
+与安装脚本的差异：软件包不校验既有 `bee` 账户或路径，也不备份被替换的旧二进制和单元；
+用 `scripts/install-bee.sh` 装过的机器上，那些文件不属于任何包，首次 `pacman -U` 需要
+`--overwrite` 接管 `/usr/local/bin/bee`、`/usr/local/libexec/bee/bee` 与三个单元。
 
 ## Debian / Ubuntu
 

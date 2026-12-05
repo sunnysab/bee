@@ -11,7 +11,7 @@ use bee_apiary_bridge::{
 };
 use std::{
     env,
-    os::fd::FromRawFd,
+    os::fd::{FromRawFd, OwnedFd, RawFd},
     os::unix::net::UnixStream,
     path::PathBuf,
     process::ExitCode,
@@ -39,7 +39,7 @@ fn run() -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     };
-    let stream = activated_stream()?;
+    let fd = activated_fd()?;
     let config = BridgeConfig {
         member_socket: arguments.member_socket,
         admin_socket: arguments.admin_socket,
@@ -53,9 +53,15 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|error| format!("无法创建异步运行时: {error}"))?;
     let bridge = Bridge::new(bee, SystemdUnit::bee(), key, config);
-    runtime
-        .block_on(bridge.serve(stream))
-        .map_err(|error| format!("连接处理失败: {error}"))
+    runtime.block_on(async move {
+        // `tokio::net::UnixStream::from_std` 要把描述符注册到 reactor，只能在
+        // 运行时内部调用；在运行时外调用会 panic 而不是返回错误。
+        let stream = adopt(fd)?;
+        bridge
+            .serve(stream)
+            .await
+            .map_err(|error| format!("连接处理失败: {error}"))
+    })
 }
 
 /// 命令行参数；`None` 表示只需要打印用法。
@@ -91,12 +97,12 @@ impl Arguments {
     }
 }
 
-/// 从 fd 3 接管 systemd 传入的已接受连接。
+/// 确认 systemd 把已接受的连接放在 fd 3，并返回该描述符。
 ///
 /// `bee-apiary@.service` 用 `Accept=yes` 起实例，systemd 设置 `LISTEN_PID`/
-/// `LISTEN_FDS` 并把连接固定放在 fd 3。fd 3 从未被本进程打开过，接管后由
-/// `UnixStream` 负责关闭。
-fn activated_stream() -> Result<tokio::net::UnixStream, String> {
+/// `LISTEN_FDS` 并把连接固定放在 fd 3。这里只做所有权与存在性检查，不碰 reactor：
+/// 描述符的接管由 [`adopt`] 在运行时内部完成。
+fn activated_fd() -> Result<RawFd, String> {
     let pid = env::var("LISTEN_PID")
         .ok()
         .and_then(|value| value.parse::<u32>().ok());
@@ -110,11 +116,78 @@ fn activated_stream() -> Result<tokio::net::UnixStream, String> {
     if unsafe { libc::fcntl(3, libc::F_GETFD) } < 0 {
         return Err("fd 3 未打开".to_owned());
     }
-    // SAFETY: fd 3 由 systemd 按 LISTEN_FDS=1 传入，本进程此前没有打开过它。
-    let stream = unsafe { UnixStream::from_raw_fd(3) };
+    Ok(3)
+}
+
+/// 在运行时内部把 fd 3 变成 tokio 流。
+///
+/// `tokio::net::UnixStream::from_std` 必须运行在 reactor 里；在没有运行时的线程上
+/// 调用它会 panic（"there is no reactor running"），而这里把它变成可诊断的错误。
+/// 成功时 `UnixStream` 接管描述符并在 drop 时关闭它；所有权只转移一次。
+fn adopt(fd: RawFd) -> Result<tokio::net::UnixStream, String> {
+    // 先接管所有权：后面任何一条错误路径都由 `OwnedFd` 关闭描述符，不会泄漏。
+    // SAFETY: fd 由 `activated_fd` 确认要由本进程接管，且此前没有别处持有它。
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err("接管 fd 3 需要在 tokio 运行时内进行".to_owned());
+    }
+    let stream = UnixStream::from(owned);
     stream
         .set_nonblocking(true)
-        .map_err(|error| format!("无法把 fd 3 设为非阻塞: {error}"))?;
+        .map_err(|error| format!("无法把 fd {fd} 设为非阻塞: {error}"))?;
     tokio::net::UnixStream::from_std(stream)
-        .map_err(|error| format!("fd 3 不是可用的 Unix 套接字: {error}"))
+        .map_err(|error| format!("fd {fd} 不是可用的 Unix 套接字: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归测试：描述符的接管必须在运行时内完成。
+    ///
+    /// 旧实现先 `tokio::net::UnixStream::from_std` 再建运行时，`socat` 一连就 panic
+    /// （"there is no reactor running"），`apiary.health` 永远没有响应。这里在**没有
+    /// 运行时**的测试线程上调用 `adopt`：它必须返回错误而不是 panic；同一路径若被改
+    /// 回运行时外转换，这个测试会直接 panic 失败。
+    #[test]
+    fn adopting_outside_a_runtime_reports_an_error_instead_of_panicking() {
+        let (stream, _peer) = UnixStream::pair().expect("Unix socket pair");
+        let fd = {
+            use std::os::fd::IntoRawFd;
+            stream.into_raw_fd()
+        };
+        assert!(tokio::runtime::Handle::try_current().is_err(), "测试线程不应有运行时");
+        let error = adopt(fd).expect_err("运行时外接管必须失败");
+        assert!(error.contains("运行时"), "{error}");
+    }
+
+    /// 运行时内接管成功，且接过来的流真的能用：写入的数据从对端读出。
+    #[test]
+    fn adopting_inside_a_runtime_moves_the_descriptor() {
+        use std::io::Read;
+
+        let (stream, peer) = UnixStream::pair().expect("Unix socket pair");
+        let fd = {
+            use std::os::fd::IntoRawFd;
+            stream.into_raw_fd()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("运行时");
+        let mut adopted = runtime.block_on(async { adopt(fd).expect("运行时内接管") });
+        runtime.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            adopted.write_all(b"ping\n").await.expect("写入");
+            adopted.flush().await.expect("刷新");
+        });
+
+        // 对端是阻塞流；读回来确认描述符确实指向同一个套接字。
+        let mut peer = peer;
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("读超时");
+        let mut buffer = [0u8; 5];
+        peer.read_exact(&mut buffer).expect("读回写入的数据");
+        assert_eq!(&buffer, b"ping\n");
+    }
 }

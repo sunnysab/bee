@@ -27,7 +27,22 @@ target/release/bee --help
 
 Apiary 是 bee 的桌面与移动管理端，Tauri 2 + React。它连本机的特权桥 `/run/apiary/apiary.sock`（由 `packaging/systemd/bee-apiary.socket` 创建），经桥访问 bee-node 的成员与 admin socket，不在界面进程里内嵌 bee 成员。
 
-开发模式需要本机已启用桥，并让当前用户属于 `apiary` 组：
+### 装包后使用
+
+Arch Linux 上 `bee-apiary` 包装着 GUI、桥、socket 单元与启动器；`bee-cli` 提供
+`bee` 账户与 `/run/bee/*.sock`。安装后需要三步人工操作：把用户加入 `apiary` 组、
+生成 admin 密钥、启用 `bee-apiary.socket`。完整步骤、密钥格式、polkit 判定与排障见
+[安装 Apiary](docs/apiary-install.md)。
+
+```bash
+sudo usermod -aG apiary "$USER"        # 重新登录后生效
+sudo systemctl enable --now bee-apiary.socket
+apiary                                  # 或从应用菜单启动
+```
+
+### 从源码开发
+
+开发模式同样需要本机已启用桥，并让当前用户属于 `apiary` 组：
 
 ```bash
 sudo systemctl enable --now bee-apiary.socket
@@ -53,7 +68,8 @@ pnpm dev
 | 无法继续使用原身份，安全重新入网 | [以新身份重新入网](docs/member-rejoin.md) |
 | 理解授权、会话、转发与治理 | [协议行为](docs/protocol.md)；具体字节格式见[协议编码](docs/protocol-encoding.md) |
 | 修改代码、选择检查或搭建测试拓扑 | [开发与测试](docs/development.md)、[集成工具](scripts/harness/README.md) |
-| 用桌面或安卓界面管理本节点 | [管理界面](#管理界面)；桥与打包见[开发与测试](docs/development.md) |
+| 安装桌面管理端并配置密钥、组与桥 | [安装 Apiary](docs/apiary-install.md) |
+| 开发桌面或安卓界面 | [管理界面](#管理界面)；构建见[开发与测试](docs/development.md) |
 
 ## 许可
 
