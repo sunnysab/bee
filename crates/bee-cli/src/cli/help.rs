@@ -219,6 +219,31 @@ static ROOT: Command = group(
                             "[--timeout MS] [--require-materialized] <OP_ID>",
                             "Wait for a governance operation to commit",
                         ),
+                        leaf(
+                            "epoch-inspect",
+                            "<STATE_FILE> [--backup-dir DIR] [--json]",
+                            "Offline: report an epoch-bound governance store",
+                        ),
+                        leaf(
+                            "epoch-export",
+                            "<STATE_FILE> [--realm HEX] [--output FILE] [--json]",
+                            "Offline: export declarations from a latched store",
+                        ),
+                        leaf(
+                            "epoch-plan",
+                            "<STATE_FILE> --backup-dir DIR --epoch N [--json]",
+                            "Offline: list the files a rotation would drop",
+                        ),
+                        leaf(
+                            "epoch-backup",
+                            "<STATE_FILE> --backup-dir DIR [--json]",
+                            "Offline: copy the rotation's files and verify each by SHA-256",
+                        ),
+                        leaf(
+                            "epoch-apply",
+                            "<STATE_FILE> --backup-dir DIR --epoch N --confirm rotate-epoch [--json]",
+                            "Offline: drop verified epoch-bound files for a new epoch",
+                        ),
                     ],
                 ),
                 group(

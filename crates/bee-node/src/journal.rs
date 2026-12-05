@@ -541,3 +541,62 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod epoch_rotation_tests {
+    use super::*;
+
+    fn temp() -> std::path::PathBuf {
+        let id = u64::from_be_bytes(bee_core::random().unwrap());
+        let path = std::env::temp_dir().join(format!("bee-journal-rot-{}-{id:x}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn config(dir: &Path, epoch: u64) -> crate::management::Config {
+        crate::management::Config {
+            state_file: dir.join("management.state"),
+            governance_public: [5; 32],
+            epoch,
+            realm: [6; 16],
+            initialize: true,
+        }
+    }
+
+    /// The member journal's prefix carries the governance epoch, so an epoch change alone is
+    /// `MANAGEMENT_BINDING_CONFLICT` — not a new epoch's journal. Rotating therefore has to
+    /// drop this file; rewriting its prefix would forge a sequence floor.
+    #[test]
+    fn an_epoch_change_conflicts_with_the_existing_member_journal() {
+        let dir = temp();
+        let path = dir.join("member.sequence");
+        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 1)).unwrap();
+        journal.reserve(10).unwrap();
+        drop(journal);
+        let original = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Journal::open_member(&path, [1; 32], [2; 32], false, &config(&dir, 2)),
+            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original, "a conflict writes nothing");
+        // The same epoch but a different state file is the same conflict. The name is the
+        // same length so the length check cannot fire first: the binding really is compared.
+        let mut other = config(&dir, 1);
+        other.state_file = dir.join("governance.statX");
+        assert_eq!(
+            other.state_file.as_os_str().len(),
+            config(&dir, 1).state_file.as_os_str().len()
+        );
+        assert!(matches!(
+            Journal::open_member(&path, [1; 32], [2; 32], false, &other),
+            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
+        ));
+        // Dropping the file is the only way to bind the new context.
+        std::fs::remove_file(&path).unwrap();
+        let mut fresh = Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 2)).unwrap();
+        assert!(fresh.was_created());
+        assert_eq!(fresh.reserve(1).unwrap(), 1..2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

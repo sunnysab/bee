@@ -373,3 +373,24 @@ fn planning_checks_context_and_changed_reservation_references() {
     unavailable.disable();
     assert!(export_network_toml(&unavailable, NETWORK, EPOCH, None).is_err());
 }
+
+#[test]
+fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
+    let root = Identity::generate().unwrap();
+    let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
+    let desired = parse(&full_toml());
+    let plan = plan_network_changes(&desired, &state).unwrap();
+    apply_actions(&mut state, &root, &plan.actions, 10);
+    let live = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
+    // The live accessors all refuse once latched; the salvage view must still reproduce the
+    // exact bytes, because the new epoch is rebuilt from them.
+    let mut latched = state.clone();
+    latched.disable();
+    assert!(export_network_toml(&latched, NETWORK, EPOCH, Some(REALM)).is_err());
+    assert_eq!(
+        export_salvaged_toml(latched.salvage(), NETWORK, EPOCH, Some(REALM)).unwrap(),
+        live
+    );
+    // And it parses back to declarations a fresh chain can plan against.
+    assert_eq!(parse(&live), NetworkConfig { description: None, ..desired });
+}

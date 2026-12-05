@@ -1,5 +1,6 @@
 //! CLI routing and arguments for typed local management.
 mod client;
+mod epoch;
 mod governance;
 mod operations;
 
@@ -324,6 +325,30 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
 }
 
 pub(super) fn dispatch(args: &[String]) -> ExitCode {
+    // The epoch tools read the governance file directly, so they work with no socket and on
+    // a stopped member. They must run before `Args::parse`, which requires a socket path.
+    let mut words = Vec::new();
+    let mut rest = Vec::new();
+    let mut skipping = true;
+    let mut iter = args.iter();
+    while let Some(word) = iter.next() {
+        if skipping && matches!(word.as_str(), "--json") {
+            continue;
+        }
+        if skipping && matches!(word.as_str(), "--socket" | "--admin-key") {
+            iter.next();
+            continue;
+        }
+        skipping = false;
+        if words.len() < 2 {
+            words.push(word.as_str());
+        } else {
+            rest.push(word.clone());
+        }
+    }
+    if let Some(exit) = epoch::dispatch(&words, &rest) {
+        return exit;
+    }
     exit(Args::parse(args).and_then(|(client, args)| run_command(&client, args)))
 }
 

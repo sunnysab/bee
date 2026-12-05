@@ -974,6 +974,139 @@ pub fn export_network_toml(
 ) -> Result<String> {
     let mut c = Committed::read(state, network, epoch)?.config;
     sort_packets(&mut c.packet_acl);
+    render_document(&c, network, epoch, realm)
+}
+
+/// Render declarations salvaged from a latched state into the same document as an export.
+///
+/// A latched chain refuses every live accessor, so [`export_network_toml`] cannot read it.
+/// The bytes are identical for identical declarations; only the source view differs.
+pub fn export_salvaged_toml(
+    salvaged: Salvage<'_>,
+    network: NetworkId,
+    epoch: u64,
+    realm: Option<RealmId>,
+) -> Result<String> {
+    let mut c = NetworkConfig {
+        network,
+        epoch,
+        realm: None,
+        description: None,
+        members: salvaged
+            .members()
+            .into_iter()
+            .map(|m| {
+                (
+                    m.node,
+                    AddMember {
+                        node: m.node,
+                        expires: m.expires,
+                        relay: m.relay,
+                        data: m.data,
+                    },
+                )
+            })
+            .collect(),
+        acl: salvaged
+            .rules()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.rule,
+                    PutAclRule {
+                        rule: r.rule,
+                        subject: r.subject,
+                        resource: r.resource,
+                        effect: r.effect,
+                        valid_until: r.valid_until,
+                    },
+                )
+            })
+            .collect(),
+        packet_acl: {
+            let mut specs: Vec<PacketAclSpec> = salvaged
+                .packet_rules()
+                .into_iter()
+                .map(|rule| rule.clone().into())
+                .collect();
+            sort_packets(&mut specs);
+            specs
+        },
+        ip_pools: salvaged
+            .pools()
+            .into_iter()
+            .map(|p| {
+                (
+                    p.pool,
+                    SetIpPool {
+                        pool: p.pool,
+                        realm: p.realm,
+                        address: p.address,
+                        prefix_len: p.prefix_len,
+                        kind: p.kind,
+                        lease_secs: p.lease_secs,
+                    },
+                )
+            })
+            .collect(),
+        ip_reservations: salvaged
+            .claims()
+            .into_iter()
+            .map(|c| {
+                (
+                    c.claim,
+                    ReserveAddress {
+                        claim: c.claim,
+                        realm: c.realm,
+                        pool: c.pool,
+                        node: c.node,
+                        address: c.address,
+                        kind: c.kind,
+                        generation: c.generation,
+                        valid_until: c.valid_until,
+                    },
+                )
+            })
+            .collect(),
+        guest_policies: salvaged
+            .guest_policies()
+            .into_iter()
+            .map(|g| {
+                (
+                    g.resource,
+                    SetGuestPolicy {
+                        resource: g.resource,
+                        enabled: g.enabled,
+                        max_lease_secs: g.max_lease_secs,
+                    },
+                )
+            })
+            .collect(),
+        connectivity_policies: salvaged
+            .connectivity_policies()
+            .into_iter()
+            .map(|p| {
+                (
+                    p.node,
+                    SetConnectivityPolicy {
+                        node: p.node,
+                        mapping_allow: p.mapping_allow,
+                        dht_allow: p.dht_allow,
+                    },
+                )
+            })
+            .collect(),
+    };
+    sort_packets(&mut c.packet_acl);
+    render_document(&c, network, epoch, realm)
+}
+
+fn render_document(
+    c: &NetworkConfig,
+    network: NetworkId,
+    epoch: u64,
+    realm: Option<RealmId>,
+) -> Result<String> {
     let mut doc = DocumentMut::new();
     doc["network"] = value(hex(&network));
     doc["epoch"] = unsigned(epoch);
