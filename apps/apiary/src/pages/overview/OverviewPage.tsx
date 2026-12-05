@@ -29,7 +29,9 @@ export function OverviewPage() {
   /* 治理面停止时，全局横幅已经把「写操作不可用」说清楚了；这里不再重复同一条。 */
   const managementStopped = useManagementStop() !== null
   const attentionItems = managementStopped
-    ? attention.items.filter((item) => item.id !== 'management-unready')
+    ? attention.items.filter(
+        (item) => item.id !== 'management-unready' && item.id !== 'management-disabled',
+      )
     : attention.items
   const now = useNow(1000)
   const compactCanvas = useMediaQuery('(max-width: 767px)')

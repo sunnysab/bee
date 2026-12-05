@@ -28,7 +28,12 @@ export function useCapacity(): CapacityState | null {
   return capacityOf(useNodeStatus().data?.management?.capacity)
 }
 
-export type ManagementStopKind = 'node-unreadable' | 'reason'
+/**
+ * `unconfigured`：本机根本没配治理面（`management.enabled === false`）。这不是故障，
+ * 也没有可处置的动作——所有管理读取都会被拒，但没有东西坏掉。
+ * `node-unreadable` / `reason`：配了，但停了或坏了。
+ */
+export type ManagementStopKind = 'node-unreadable' | 'reason' | 'unconfigured'
 
 export interface ManagementStop {
   kind: ManagementStopKind
@@ -36,13 +41,21 @@ export interface ManagementStop {
   reason: string
 }
 
+export const MANAGEMENT_STOP_TITLE: Record<ManagementStopKind, string> = {
+  unconfigured: '治理面未配置',
+  'node-unreadable': '治理状态不可用',
+  reason: '治理状态不可用',
+}
+
 /**
  * 治理面是否已停止。
  *
  * 判定仍要求 `management.head` 报 `MANAGEMENT_UNAVAILABLE`：只有这一条能证明管理
  * 读取真的停了（`node.status` 的 `ready` 只描述本机视图）。原因则直接取
- * `node.status.management.unavailable_reason`，不再靠 `management_ready` 猜：
- * `capacity` 与 `fork` 都是终态，处置方式不同，必须分开说。
+ * `node.status.management`，不再靠 `management_ready` 猜：
+ *
+ * - `enabled === false` 是「没配」，与「配了但坏了」处置完全不同；
+ * - `capacity` 与 `fork` 都是终态，处置方式也不同，必须分开说。
  *
  * 其他错误（例如 PERMISSION_DENIED）不是「停止」，交给各页面自己的错误处理，
  * 不画全局横幅——否则一个没有 DELEGATE_ADMIN 的签署者会看到假警报。
@@ -65,6 +78,13 @@ export function useManagementStop(): ManagementStop | null {
       reason: node.data.management_ready
         ? '本机节点报告治理视图就绪，但 management.head 仍被拒绝。'
         : '本机节点在线，但本机治理视图不可用。',
+    }
+  }
+  if (!status.enabled) {
+    return {
+      kind: 'unconfigured',
+      reason:
+        '本机没有配置治理面（node.status.management.enabled = false）。成员、ACL、IPAM、提交日志都读不到，也没有可以提交的写操作；修配置或重新入网后才能使用这些页面。',
     }
   }
   return {
@@ -252,9 +272,18 @@ export function ManagementBanner() {
     >
       {/* 窄屏：标题与按钮一行，原因另起一行整宽；宽屏三者同排。 */}
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <span className="flex min-w-0 flex-1 items-center gap-2 text-[15px] font-medium text-[var(--destructive-text)] md:flex-none">
+        <span
+          className={cn(
+            'flex min-w-0 flex-1 items-center gap-2 text-[15px] font-medium md:flex-none',
+            stop.kind === 'unconfigured'
+              ? 'text-[var(--warning-text)]'
+              : 'text-[var(--destructive-text)]',
+          )}
+        >
           <TriangleAlert size={18} strokeWidth={2} aria-hidden className="shrink-0" />
-          治理状态不可用：所有管理读取与提交已停止
+          {stop.kind === 'unconfigured'
+            ? '治理面未配置：管理读取与写入都不可用'
+            : '治理状态不可用：所有管理读取与提交已停止'}
         </span>
         <Button
           variant="text"
@@ -270,7 +299,20 @@ export function ManagementBanner() {
         </span>
       </div>
 
-      {expanded ? (
+      {expanded && stop.kind === 'unconfigured' ? (
+        <div className="mt-2 flex max-w-[80ch] flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
+          <p>
+            本机节点没有治理面：<span className="font-mono">node.status.management.enabled</span>
+            为 <span className="font-mono">false</span>。这不是故障，也没有需要清理的终态——
+            成员、ACL、IPAM 与提交日志在本机都没有可读的来源。
+          </p>
+          <p>
+            恢复方式是让这个节点进入受管网络（写好
+            <span className="mx-1 font-mono">[management]</span>
+            并重新启动），而不是重启当前的 bee.service 或换 epoch。
+          </p>
+        </div>
+      ) : expanded ? (
         <div className="mt-2 flex max-w-[80ch] flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
           <p>
             停止的是治理面：head、提交、op 状态与成员、ACL 等管理读取全部返回
