@@ -400,6 +400,17 @@ impl State {
         if !matches!(action_len, 1..=MAX_ACTION) || parents > MAX_PARENTS {
             return false;
         }
+        self.exhausted(author, parents, action_len).is_none()
+    }
+
+    /// Which encoded budget refuses a structurally valid record. Image is checked first,
+    /// mirroring the order [`Self::admits`] has always used.
+    pub(super) fn exhausted(
+        &self,
+        author: PrincipalId,
+        parents: usize,
+        action_len: usize,
+    ) -> Option<CapacityKind> {
         // One diagnostic row is always kept in reserve: a fork or an overflow latches the
         // plane and writes its reason, and that row must fit the image the encoder then
         // writes. Without the reserve a latch at the boundary would leave an image that
@@ -407,7 +418,7 @@ impl State {
         if self.image_size() + 2 + COMMIT_FIXED + 32 * parents + action_len + DIAGNOSTIC_ROW
             > MAX_IMAGE
         {
-            return false;
+            return Some(CapacityKind::Image);
         }
         let author_row = if self.authors.contains_key(&author) {
             0
@@ -415,7 +426,7 @@ impl State {
             AUTHOR_FIXED
         };
         let extra = 3 * OPS_ROW + FACT_FIXED + action_len + author_row;
-        self.material_size() + extra <= MAX_MATERIAL
+        (self.material_size() + extra > MAX_MATERIAL).then_some(CapacityKind::Material)
     }
 
     /// A restored image carries only the `unavailable` bit and its diagnostics, so the
@@ -425,7 +436,7 @@ impl State {
     pub(super) fn classify(&self) -> Termination {
         match self.diagnostics.last().map(|row| row.code) {
             Some("MANAGEMENT_ROOT_EQUIVOCATION") => Termination::Fork,
-            Some("MANAGEMENT_CAPACITY") => Termination::Capacity,
+            Some("MANAGEMENT_CAPACITY") => Termination::Capacity(CapacityKind::Unknown),
             // A refused persist, or an image written before the capacity diagnostic existed.
             _ => Termination::Disabled,
         }

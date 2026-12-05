@@ -3668,14 +3668,15 @@ fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
 /// - `disabled` — no governance plane was configured, or the host withdrew the writer.
 pub(super) fn management_status(node: &Node) -> Value {
     let usage = node.management_usage();
+    let termination = node.management_termination();
     let reason = if !node.management_configured() {
         "disabled"
     } else if node.management_store_failed() {
         "corrupt"
-    } else if let Some(termination) = node.management_termination() {
+    } else if let Some(termination) = termination {
         match termination {
             bee_core::management::Termination::Fork => "fork",
-            bee_core::management::Termination::Capacity => "capacity",
+            bee_core::management::Termination::Capacity(_) => "capacity",
             bee_core::management::Termination::Disabled => "disabled",
         }
     } else if node.management_writer_lost() || node.management_materialization_failed() {
@@ -3689,9 +3690,24 @@ pub(super) fn management_status(node: &Node) -> Value {
     } else {
         "ok"
     };
+    // A restored image carries only the short diagnostic, so the finer cause degrades to
+    // `null` rather than guessing a budget or table.
+    let (exhausted, table) = match termination {
+        Some(bee_core::management::Termination::Capacity(
+            bee_core::management::CapacityKind::Material,
+        )) => (Some("material"), None),
+        Some(bee_core::management::Termination::Capacity(
+            bee_core::management::CapacityKind::Image,
+        )) => (Some("image"), None),
+        Some(bee_core::management::Termination::Capacity(
+            bee_core::management::CapacityKind::Table(table),
+        )) => (Some("table"), Some(table)),
+        _ => (None, None),
+    };
     let capacity = usage.map_or(Value::Null, |usage| {
         json!({"ops":usage.ops,"material_used":usage.material_used,"material_limit":usage.material_limit,
-            "image_used":usage.image_used,"image_limit":usage.image_limit})
+            "image_used":usage.image_used,"image_limit":usage.image_limit,
+            "exhausted":exhausted,"table":table})
     });
     json!({"enabled":node.management_configured(),"ready":node.management_ready(),
         "unavailable_reason":reason,"capacity":capacity})

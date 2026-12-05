@@ -1972,7 +1972,7 @@ fn node_status_reports_management_capacity_without_authorization() {
         assert!(frozen.is_unavailable(), "the clone latched on capacity");
         assert_eq!(
             frozen.termination(),
-            Some(gov::Termination::Capacity),
+            Some(gov::Termination::Capacity(gov::CapacityKind::Material)),
             "an unretainable record is a capacity latch"
         );
         let usage = frozen.usage();
@@ -1996,7 +1996,11 @@ fn node_status_reports_management_capacity_without_authorization() {
         let restored = State::decode_store(&frozen.encode_store().unwrap(), NET, lab.root.public(), 1)
             .unwrap();
         assert_eq!(restored.head(), head);
-        assert_eq!(restored.termination(), Some(gov::Termination::Capacity));
+        assert_eq!(
+            restored.termination(),
+            Some(gov::Termination::Capacity(gov::CapacityKind::Unknown)),
+            "the restored image cannot recover the finer cause"
+        );
 
         let frozen = std::sync::Arc::new(frozen);
         let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
@@ -2026,6 +2030,39 @@ fn node_status_reports_management_capacity_without_authorization() {
             json!(usage.material_used),
             "{frozen_read}"
         );
+        assert_eq!(
+            management["capacity"]["exhausted"],
+            json!("material"),
+            "{frozen_read}"
+        );
+        assert_eq!(management["capacity"]["table"], json!(null), "{frozen_read}");
+
+        // A restart keeps the reason but cannot recover which budget or table closed.
+        let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
+        view.state = std::sync::Arc::new(restored);
+        view.ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        let restored_read = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            None,
+            false,
+            envelope("node.status", json!({}), None),
+        )
+        .await;
+        let management = &restored_read["result"]["management"];
+        assert_eq!(
+            management["unavailable_reason"],
+            json!("capacity"),
+            "{restored_read}"
+        );
+        assert_eq!(
+            management["capacity"]["exhausted"],
+            json!(null),
+            "{restored_read}"
+        );
+        assert_eq!(management["capacity"]["table"], json!(null), "{restored_read}");
 
         // A root fork is a different reason, not capacity.
         let mut forked = lab.nodes[0].management_state().unwrap().clone();

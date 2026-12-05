@@ -5,8 +5,8 @@ mod ipam_auto;
 mod partition;
 use crate::autonomy::tests::Lab;
 use bee_core::management::{
-    Action, AddMember, Claims, Commit, Effect, MAX_POOLS, OpId, PERMANENT, PoolKind, PutAclRule,
-    RemoveAclRule, SetIpPool, Termination, node_resource,
+    Action, AddMember, CapacityKind, Claims, Commit, Effect, MAX_POOLS, OpId, PERMANENT, PoolKind,
+    PutAclRule, RemoveAclRule, SetIpPool, Termination, node_resource,
 };
 use std::time::Duration;
 
@@ -1308,12 +1308,20 @@ fn local_root_capacity_refusal_persists_the_latch() {
     assert!(matches!(error, Error::Invalid("MANAGEMENT_CAPACITY")), "{error:?}");
     drain_persist(&mut plane);
     assert!(plane.state.is_unavailable());
+    assert_eq!(
+        plane.state.termination(),
+        Some(Termination::Capacity(CapacityKind::Table("pools")))
+    );
     drop(plane);
     let reopened =
         store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
     let durable = reopened.state().unwrap();
     assert!(durable.is_unavailable(), "the latch must reach the disk");
-    assert_eq!(durable.termination(), Some(Termination::Capacity));
+    assert_eq!(
+        durable.termination(),
+        Some(Termination::Capacity(CapacityKind::Unknown)),
+        "the restored image cannot recover the table"
+    );
 }
 
 #[test]

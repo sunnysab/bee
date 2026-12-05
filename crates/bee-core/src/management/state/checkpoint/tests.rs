@@ -826,7 +826,10 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
     assert!(state.is_unavailable());
-    assert_eq!(state.termination(), Some(super::Termination::Capacity));
+    assert_eq!(
+        state.termination(),
+        Some(super::Termination::Capacity(super::CapacityKind::Image))
+    );
     assert_eq!(
         state.diagnostics().last().unwrap(),
         &Diagnostic {
@@ -839,7 +842,10 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
     let image = state.encode_store().unwrap();
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert!(restored.is_unavailable());
-    assert_eq!(restored.termination(), Some(super::Termination::Capacity));
+    assert_eq!(
+        restored.termination(),
+        Some(super::Termination::Capacity(super::CapacityKind::Unknown))
+    );
     assert_eq!(
         restored.diagnostics().last().unwrap().code,
         "MANAGEMENT_CAPACITY"

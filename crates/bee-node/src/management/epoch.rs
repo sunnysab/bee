@@ -96,7 +96,7 @@ impl Inspection {
     /// Why this store needs a rotation, or `None` when it is still healthy.
     pub fn rotation_reason(&self) -> Option<&'static str> {
         match self.termination {
-            Some(Termination::Capacity) => Some("capacity"),
+            Some(Termination::Capacity(_)) => Some("capacity"),
             Some(Termination::Fork) => Some("fork"),
             Some(Termination::Disabled) => Some("disabled"),
             None if self.unavailable => Some("unavailable"),

@@ -435,7 +435,21 @@ pub enum Termination {
     /// Two root-signed records or checkpoints disagree with the committed history.
     Fork,
     /// A valid, authorized record did not fit the encoded budgets or a bounded table.
-    Capacity,
+    Capacity(CapacityKind),
     /// The host withdrew the plane (worker loss or a refused persist) and latched it.
     Disabled,
+}
+
+/// What a capacity latch refused. `GOVL` carries only the short diagnostic code, so a
+/// restored image reports [`CapacityKind::Unknown`] rather than guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityKind {
+    /// The compacted material payload budget.
+    Material,
+    /// The encoded image budget.
+    Image,
+    /// A bounded table, named for operators (`members`, `pools`, `path_policies`, ...).
+    Table(&'static str),
+    /// Restored from disk; the short diagnostic cannot recover the finer cause.
+    Unknown,
 }

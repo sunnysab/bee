@@ -418,7 +418,10 @@ fn path_policy_table_full_latches_like_every_other_bounded_table() {
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
     assert!(state.is_unavailable());
-    assert_eq!(state.termination(), Some(Termination::Capacity));
+    assert_eq!(
+        state.termination(),
+        Some(Termination::Capacity(CapacityKind::Table("path_policies")))
+    );
 }
 
 #[test]
