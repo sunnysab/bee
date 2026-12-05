@@ -27,12 +27,18 @@ import type { DraftItem } from './model'
  * 残缺的列表去赌 `expected` 没变。
  */
 export interface Snapshot {
-  head: (Head & { network: string; epoch: string; local_root?: boolean }) | null
+  head: (Head & { network: string; epoch: string; local_root?: boolean; realm?: string | null }) | null
   members: readonly { node: string; op: string }[]
   rules: readonly AclRule[]
+  /** 地址声明：释放地址按 claim 核对，名额与作用域都来自已提交的声明。 */
+  claims: readonly { claim: string; pool: string }[]
+  /** 地址池：同 realm 重叠预检用；不代表服务端一定接受。 */
+  pools: readonly { pool: string; realm: string; address: string; prefix_len: number }[]
   grants: readonly ManagementSelfGrant[]
   membersRead: boolean
   rulesRead: boolean
+  claimsRead: boolean
+  poolsRead: boolean
 }
 
 /**
@@ -107,6 +113,16 @@ export function staleness(item: DraftItem, snapshot: Snapshot): string | null {
     }
     return null
   }
+  if (item.kind === 'ipam.release') {
+    if (!snapshot.claimsRead) return '读不到地址声明，无法核对要释放的地址'
+    const claim = item.action.claim
+    if (typeof claim !== 'string') return '草稿缺少声明 ID'
+    if (!snapshot.claims.some((candidate) => candidate.claim === claim)) {
+      return '该声明已不存在或已释放'
+    }
+    return null
+  }
+  // 设置池是「按 pool ID 覆盖」：没有可核对的版本；重叠与容量交给 prepare_op。
   return null
 }
 
@@ -117,6 +133,8 @@ export function staleness(item: DraftItem, snapshot: Snapshot): string | null {
  * `MANAGEMENT_RULE_EXPECTED_NOT_PARENT`；`capability_proof` 也必须在父依赖里。
  */
 function parentsOf(item: DraftItem, proof: string): string[] {
+  // 只有删除 ACL 规则要求目标版本在父依赖里；释放地址由服务端按已提交声明判定作用域，
+  // 设置池按 pool ID 覆盖，两者都不带 expected。
   const expected = item.kind === 'acl.remove' ? item.expectedOp : null
   return buildParents(expected, proof)
 }

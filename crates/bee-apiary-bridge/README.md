@@ -132,11 +132,18 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 - 允许的写：`node.stop`、`node.disconnect`、`config.reload`、
   `management.prepare_op`、`management.submit_op`、`members.add`、
   `members.remove`、`services.definition_put`、`services.instance_put`、
-  `services.policy_put`、`services.withdraw`。
+  `services.policy_put`、`services.withdraw`、`tickets.issue`、`tickets.revoke`。
 
-`events.subscribe` 这类流式方法、票据/设备重入/访客与暴露类写操作不在白名单里；它们
-要么不适合一行一响应的协议，要么应当留在本机运维流程。新增方法只需改
-`src/policy.rs` 的一行，并同步本节。
+`events.subscribe` 这类流式方法、设备重入（`rejoin.*`、`tickets.admit`）、访客与暴露类
+写操作不在白名单里；它们要么不适合一行一响应的协议，要么要求 `admin.local_operator`
+（本机 root 流程）。新增方法只需改 `src/policy.rs` 的一行，并同步本节。
+
+票据签发与撤销为什么在写名单里：bee 的 `authorize()` 对
+`tickets.inspect | tickets.issue | tickets.revoke` 只要求 `MANAGE_MEMBERS`，与成员增删
+同一档，没有 `local_operator` 门控；票据有效期硬性 ≤ 3600 秒，`authority_ref` 必须是
+本机 `[admin_authority].signer_file` 对应的公钥，签发只写入本机签发账本，不改变准入
+floor，也不新增对外监听。两者都要求幂等键（`audit::Method::parse` 返回 `Some`），缺少
+时服务端回 `INVALID_ARGUMENT`，所以调用方必须带 `idempotency_key`。
 
 方法名一致不代表参数集一致：bee 的成员 socket 拒绝匿名调用者携带
 `management.head` 的 `author_public` 与 `capability_proof`，桥在转发前本地回

@@ -116,6 +116,19 @@ impl State {
             )
         })
     }
+    /// First seq whose raw commit record is still retained locally.
+    ///
+    /// After [`State::compact`] the log is empty but the checkpoint still names the
+    /// compacted head, so the window restarts above it. A read-only client can therefore
+    /// tell "compacted to seq N" (`retained_from > 1`, no items) from "nothing was ever
+    /// committed" (`retained_from == 1`).
+    pub fn retained_from(&self) -> u64 {
+        self.commits
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or_else(|| self.base().0.saturating_add(1))
+    }
     pub fn checkpoint_bytes(&self) -> Option<&[u8]> {
         self.checkpoint.as_deref()
     }

@@ -444,6 +444,23 @@ fn incremental_commit_bytes_match_the_encoded_image() {
     }
 }
 
+/// The retained window must let a read-only client distinguish "compacted to N" from
+/// "nothing was ever committed"; both have an empty log.
+#[test]
+fn retained_from_reports_the_compacted_floor() {
+    let mut state = fresh();
+    assert_eq!(state.retained_from(), 1, "a fresh log retains from seq 1");
+    for value in 1..=3u32 {
+        append(&mut state, policy(value));
+    }
+    assert_eq!(state.retained_from(), 1);
+    state.compact(&root()).unwrap();
+    assert_eq!(state.retained_commit_count(), 0);
+    assert_eq!(state.retained_from(), 4, "window restarts above the checkpoint");
+    append(&mut state, policy(9));
+    assert_eq!(state.retained_from(), 4, "the next commit resumes at seq 4");
+}
+
 /// Compaction empties the log, so the gate must see that budget return.
 #[test]
 fn compaction_returns_the_whole_commit_budget() {

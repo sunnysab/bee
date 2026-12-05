@@ -21,7 +21,7 @@
 | `management.head` | `{author_public?,capability_proof?}` | `DELEGATE_ADMIN`；本人查询可用当前有效的 `capability_proof`，返回 `next_author_seq`，不能查询他人的序号 |
 | `management.self` | `{}` | `DELEGATE_ADMIN`；只返回调用方自己的身份与授权，无参数可扩大范围 |
 | `management.op_status` | `{op_id}` | `DELEGATE_ADMIN`；本机对指定治理操作的认识，排队、持久提交和物化是不同事实 |
-| `management.commits` | `page` | `DELEGATE_ADMIN`；本机保留的提交，不保证完整历史 |
+| `management.commits` | `page` | `DELEGATE_ADMIN`；本机保留的提交，不保证完整历史。`view.retained_from` 是保留窗口的第一条 `seq`：压缩后它大于 1，而 `items` 为空——据此区分「已压缩到 seq N」与「从未提交」 |
 | `management.capabilities` | `page` | `DELEGATE_ADMIN`；能力授权、范围、有效性与撤销引用 |
 | `management.connectivity_policies` | `page` | `MANAGE_PEERING`；节点的映射与 DHT 治理开关 |
 | `members.get`、`members.list` | `{node}`；`page` | `MANAGE_MEMBERS`；分别读当前成员与配置表。`get` 无当前记录时 `NOT_FOUND` |
@@ -32,6 +32,16 @@
 | `observability.paths`、`observability.neighbors`、`observability.topology` | `page` | `DELEGATE_ADMIN`；本机已有路径、邻接及公告，不能替代远端观测 |
 | `observability.routing` | `page` | `DELEGATE_ADMIN`；本机路由广告的运行时观察。与 `config.get` 的 `[routing]` 声明不同，这是解析结果：一次快照、`items` 恒为 1 项、不分页。`items[0].routing` 为 `null` 表示本机未启用路由广告 |
 | `network.export` | `page` | `DELEGATE_ADMIN`、`MANAGE_MEMBERS`、`MANAGE_ACL`、`MANAGE_IP_POOLS`、`ALLOCATE_ADDRESSES`、`MANAGE_PEERING`；顺次拼接 `items[].toml`，得到治理声明，不是入网 profile |
+
+### 提交日志的保留窗口
+
+`management.commits` 的 `view` 在通用五个键（`network`/`epoch`/`head_seq`/`head_id`/`digest`）之外多一个 `retained_from`：本机保留的第一条 `seq`（十进制字符串）。语义：
+
+- 从未压缩过：`retained_from` 为 `"1"`，`items` 从 seq 1 开始。
+- 压缩过：本机原生提交日志被清空，`retained_from` 是检查点 head 之后的第一条，`items` 可能为空。`retained_from - 1` 就是「已压缩到」的 `seq`。
+- 它进入游标的视图绑定，所以压缩后旧游标必然返回 `CURSOR_EXPIRED`；按文档要求重读即可，不要拼接两轮的条目。
+
+压缩只清本机日志与 image 预算，不释放 material 额度（见「治理容量与不可用原因」），也不影响检查点里已被压缩的治理事实。
 
 ### 路由观察
 

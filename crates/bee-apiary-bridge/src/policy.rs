@@ -104,10 +104,23 @@ const ADMIN_READS: &[&str] = &[
 
 /// 显式允许的写方法。
 ///
-/// 只收 GUI 日常管理需要的动作：节点启停、断连、配置重载、治理提交、成员增删与
-/// 服务发布。票据签发、设备重入、访客与暴露类写操作不在其中：它们要么需要 root
-/// 流程，要么会扩大对外暴露面，应由本机运维完成。`node.stop` 还需要 bee 侧配置
+/// 只收 GUI 日常管理需要的动作：节点启停、断连、配置重载、治理提交、成员增删、
+/// 服务发布与票据签发/撤销。设备重入、访客与暴露类写操作不在其中：它们要么需要
+/// root 流程，要么会扩大对外暴露面，应由本机运维完成。`node.stop` 还需要 bee 侧配置
 /// `admin_local_operator = true`，见 README。
+///
+/// 票据写操作放行的依据（逐条对照 `crates/bee-node/src/service/mgmt_api.rs`）：
+///
+/// - 权限只要求 `network(MANAGE_MEMBERS)`（`authorize()` 的
+///   `"tickets.inspect" | "tickets.issue" | "tickets.revoke"` 分支），与
+///   `members.add`/`members.remove` 同一档，没有额外的 `local_operator` 门控；
+/// - 需要 admin 签名，也就是桥已经持有的那把 `admin_public_key`；桥的签名只落在
+///   `tickets.issue` 的票据正本上，不改变准入 floor，也不新增监听端口；
+/// - 票据有效期硬性 ≤ 3600 秒、`authority_ref` 必须是本机配置的 Authority 公钥
+///   （`admin_artifacts::issuance`），所以放行不能伪造任意签发者，也不能签发长期凭证。
+///
+/// `tickets.admit`、`rejoin.prepare`、`rejoin.import` 仍不放行：它们要求
+/// `admin.local_operator`，属于本机 root 流程。
 const ADMIN_WRITES: &[&str] = &[
     "node.stop",
     "node.disconnect",
@@ -120,6 +133,8 @@ const ADMIN_WRITES: &[&str] = &[
     "services.instance_put",
     "services.policy_put",
     "services.withdraw",
+    "tickets.issue",
+    "tickets.revoke",
 ];
 
 /// bee 成员 socket 上不可用的参数。

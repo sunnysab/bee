@@ -1,8 +1,9 @@
 /**
  * 治理表单的共用控件：字段（含来源标注与本地校验）、期限输入、只读提示条。
  *
- * 所有文案都只出现在这三处之一，页面不再各自发明一套。字段来源固定标注为三种：
- * `来自 members.list` / `来自 acl.rules` / `手填` / `派生`。
+ * 所有文案都只出现在这三处之一，页面不再各自发明一套。字段来源是固定词汇：
+ * `来自 members.list` / `来自 acl.rules` / `来自 ipam.pools` / `来自 ipam.claims` /
+ * `手填` / `派生` / `随机生成`。
  */
 
 import { Info } from 'lucide-react'
@@ -11,8 +12,15 @@ import { cn } from '../lib/cn'
 import { Input, Select } from '../shell/controls'
 import { PERMANENT, isTerm, localInputToSeconds, secondsToLocalInput } from './model'
 
-/** 字段来源标注；三种来源是治理表单的固定词汇，不要新增。 */
-export type FieldSource = '来自 members.list' | '来自 acl.rules' | '手填' | '派生' | '随机生成'
+/** 字段来源标注：治理表单的固定词汇，新增来源时同步这里。 */
+export type FieldSource =
+  | '来自 members.list'
+  | '来自 acl.rules'
+  | '来自 ipam.pools'
+  | '来自 ipam.claims'
+  | '手填'
+  | '派生'
+  | '随机生成'
 
 export function SourceTag({ source }: { source: FieldSource }) {
   return <span className="text-[12.5px] text-[var(--subtle-fg)]">{source}</span>

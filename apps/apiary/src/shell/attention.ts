@@ -61,7 +61,16 @@ export function useAttention(): { items: AttentionItem[]; loading: boolean } {
       })
     }
 
-    if (node.data?.management_ready === false) {
+    // 「没配治理面」与「配了但没同步」是两件事：前者没有任何写操作可恢复，文案不能
+    // 说成「稍等」，也不该指向提交日志（那里同样读不到）。
+    if (node.data?.management?.enabled === false) {
+      result.push({
+        id: 'management-disabled',
+        tone: 'warning',
+        text: '本机未配置治理面，管理读写全部不可用',
+        to: '/config',
+      })
+    } else if (node.data?.management_ready === false) {
       result.push({
         id: 'management-unready',
         tone: 'destructive',

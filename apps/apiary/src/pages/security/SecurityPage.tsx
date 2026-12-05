@@ -1,13 +1,16 @@
 import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { useAclRules, useIpamPools, useMembers } from '../../api/queries'
+import { useAclRules, useIpamClaims, useIpamPools, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { Button } from '../../shell/controls'
 import { ErrorNote, NotConnected, PageHeader, Tabs } from '../../shell/primitives'
 import { RpcError } from '../../api/bridge'
 import { AclTab } from './AclTab'
 import { IpamTab } from './IpamTab'
+import type { IpamRequest } from './IpamTab'
 import { GovernancePanel } from '../../governance/GovernancePanel'
+import type { IpamFocus } from '../../governance/IpamForm'
 import { ReadDenied as ReadDeniedPanel } from '../../governance/Fields'
 
 function isPermissionDenied(error: Error | null): boolean {
@@ -31,7 +34,14 @@ export function SecurityPage() {
   const node = useNodeStatus()
   const acl = useAclRules()
   const pools = useIpamPools()
+  const claims = useIpamClaims()
   const members = useMembers()
+  const [ipamFocus, setIpamFocus] = useState<IpamFocus | null>(null)
+  const focusSeq = useRef(0)
+  const requestIpam = (request: IpamRequest) => {
+    focusSeq.current += 1
+    setIpamFocus({ ...request, nonce: focusSeq.current })
+  }
 
   return (
     <>
@@ -82,7 +92,18 @@ export function SecurityPage() {
           />
         </>
       ) : (
-        <IpamTab pools={pools.data?.items ?? []} />
+        <>
+          <IpamTab pools={pools.data?.items ?? []} onRequest={requestIpam} />
+          <GovernancePanel
+            scope="ipam"
+            members={members.data?.items ?? []}
+            rules={[]}
+            claims={claims.data?.items ?? []}
+            pools={pools.data?.items ?? []}
+            ipamFocus={ipamFocus ?? undefined}
+            localNodeId={node.data?.node_id ?? null}
+          />
+        </>
       )}
     </>
   )

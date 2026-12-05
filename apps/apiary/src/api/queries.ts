@@ -2,6 +2,7 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import type { InfiniteData } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { api } from './client'
+import { loadAllPages } from './paging'
 import type {
   AclRule,
   AuditRecord,
@@ -27,22 +28,42 @@ import type {
 } from './types'
 import { useConnection } from '../state/connection'
 
-export type HeadState = Head & { network: string; epoch: string }
+/**
+ * `management.head` 的完整返回。`realm` 只在本机配置了 realm 时非空，是声明地址池
+ * 唯一可读的 realm 来源。
+ */
+export type HeadState = Head & {
+  network: string
+  epoch: string
+  governance_public?: string
+  realm?: string | null
+  digest?: string
+  ready?: boolean
+  local_root?: boolean
+}
 
 /** 未连接时不发请求；桥注入后自动开始。 */
 function useAttached(): boolean {
   return useConnection((state) => state.attached)
 }
 
+/**
+ * 一个列表方法的查询。
+ *
+ * `all` 为真时按 `next_cursor` 聚合全部页（`MAX_RULES=1024` / `MAX_MEMBERS=256` /
+ * `ipam.claims=1024` 都超过单页 100）；游标失效时整轮重来，不返回部分数据。其余列表
+ * 保持单页：观测类数据量大且只取最近窗口，全量拉取没有意义。
+ */
 function usePaged<T>(
   key: string,
   load: (cursor?: string | null) => Promise<Page<T>>,
   interval: number | false,
+  all = false,
 ) {
   const attached = useAttached()
   return useQuery<Page<T>>({
     queryKey: ['rpc', key],
-    queryFn: () => load(null),
+    queryFn: () => (all ? loadAllPages(load) : load(null)),
     enabled: attached,
     refetchInterval: attached ? interval : false,
     retry: false,
@@ -66,19 +87,19 @@ export function useTopology() {
 }
 
 export function useMembers() {
-  return usePaged<MemberRecord>('members.list', api.members, 10_000)
+  return usePaged<MemberRecord>('members.list', api.members, 10_000, true)
 }
 
 export function useAclRules() {
-  return usePaged<AclRule>('acl.rules', api.aclRules, 30_000)
+  return usePaged<AclRule>('acl.rules', api.aclRules, 30_000, true)
 }
 
 export function useIpamPools() {
-  return usePaged<IpamPool>('ipam.pools', api.ipamPools, 30_000)
+  return usePaged<IpamPool>('ipam.pools', api.ipamPools, 30_000, true)
 }
 
 export function useIpamClaims() {
-  return usePaged<IpamClaim>('ipam.claims', api.ipamClaims, 30_000)
+  return usePaged<IpamClaim>('ipam.claims', api.ipamClaims, 30_000, true)
 }
 
 export function useIpamAddresses() {

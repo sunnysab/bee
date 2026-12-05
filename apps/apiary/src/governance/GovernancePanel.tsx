@@ -10,27 +10,35 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api/client'
 import { useGovernanceContext } from './context'
 import type { GovernanceKind } from './model'
-import { KIND_LABEL } from './model'
+import { KIND_LABEL, requiredCapability } from './model'
 import { checkEpoch, useDraftQueue } from './draft'
 import { DraftQueue } from './DraftQueue'
 import { AclForm } from './AclForm'
+import { IpamForm } from './IpamForm'
+import type { IpamFocus } from './IpamForm'
 import { MemberForm } from './MemberForm'
 import { InfoBar } from './Fields'
 import { preflight, staleness } from './submit'
 import type { Snapshot } from './submit'
 import type { HungVerdict } from './authorSeq'
 import { useGovernanceSubmit } from './useSubmit'
-import type { MemberRecord, AclRule } from '../api/types'
+import type { AclRule, IpamClaim, IpamPool, MemberRecord } from '../api/types'
 
 export function GovernancePanel({
   scope,
   members,
   rules,
+  claims = [],
+  pools = [],
+  ipamFocus,
   localNodeId,
 }: {
-  scope: 'members' | 'acl'
+  scope: 'members' | 'acl' | 'ipam'
   members: readonly MemberRecord[]
   rules: readonly AclRule[]
+  claims?: readonly IpamClaim[]
+  pools?: readonly IpamPool[]
+  ipamFocus?: IpamFocus | undefined
   localNodeId: string | null
 }) {
   const context = useGovernanceContext()
@@ -51,6 +59,10 @@ export function GovernancePanel({
     if (head) bind(head.network, head.epoch)
   }, [bind, head])
 
+  // 页面上的草稿由多个表单产生；ACL/IPAM 各自有自己的 proof 需求，这里按页面选一个
+  // 「代表动作」只用于说明文案与默认档位，逐项 proof 仍走 proofFor。
+  const previewKind: GovernanceKind =
+    scope === 'members' ? 'member.add' : scope === 'acl' ? 'acl.put' : 'ipam.pool'
   const crossEpoch = boundCrossEpoch || checkEpoch(epoch, head?.epoch)
   // 已在途（等待治理根）的项不再参与下一批：它们的 op 已经发出去了。悬挂账本是
   // 持久化的，所以刷新后也能把这条挡住，而不是只看内存里的 `states`。
@@ -63,21 +75,45 @@ export function GovernancePanel({
       head,
       members,
       rules,
+      claims: claims.map((claim) => ({ claim: claim.claim, pool: claim.pool })),
+      pools: pools.map((pool) => ({
+        pool: pool.pool,
+        realm: pool.realm,
+        address: pool.address,
+        prefix_len: pool.prefix_len,
+      })),
       grants: context.self?.grants ?? [],
       // 「读到了，而且确实是空的」才算可核对；只读·无权时列表是空数组但不能当事实。
       membersRead: context.membersAccess.kind === 'ok',
       rulesRead: context.rulesAccess.kind === 'ok',
+      claimsRead: context.claimsAccess.kind === 'ok',
+      poolsRead: context.poolsAccess.kind === 'ok',
     }),
-    [head, members, rules, context.self, context.membersAccess, context.rulesAccess],
+    [
+      head,
+      members,
+      rules,
+      claims,
+      pools,
+      context.self,
+      context.membersAccess,
+      context.rulesAccess,
+      context.claimsAccess,
+      context.poolsAccess,
+    ],
   )
 
   // 只读档位：先看硬阻断（未接入 / 作者序号），再看动作所需的 capability。
-  const kind: GovernanceKind = scope === 'members' ? 'member.add' : 'acl.put'
-  const capability = scope === 'members' ? 'MANAGE_MEMBERS' : 'MANAGE_ACL'
-  // 本页动作的最小资源：成员恒为全网，ACL 需要覆盖任一条目的资源。
+  const kind = previewKind
+  const capability = requiredCapability(kind).label
+  // 本页动作的最小资源：成员恒为全网，ACL 需要覆盖任一条目的资源，池跟池 ID。
   const pageProof = context.proofFor(kind, null)
   const readDenied =
-    scope === 'members' ? context.membersAccess.kind === 'denied' : context.rulesAccess.kind === 'denied'
+    scope === 'members'
+      ? context.membersAccess.kind === 'denied'
+      : scope === 'acl'
+        ? context.rulesAccess.kind === 'denied'
+        : context.poolsAccess.kind === 'denied'
   const draftBlocked = context.draftBlockedReason
   const writeBlocked = pageProof === null
   const canDraft = draftBlocked === null
@@ -169,7 +205,7 @@ export function GovernancePanel({
           canDraft={canDraft}
           onDrafted={() => setFeedback(`已加入草稿：${KIND_LABEL['member.add']}`)}
         />
-      ) : (
+      ) : scope === 'acl' ? (
         <AclForm
           rules={rules}
           members={members}
@@ -177,6 +213,17 @@ export function GovernancePanel({
           draftBlockedReason={draftBlocked}
           canDraft={canDraft}
           onDrafted={() => setFeedback(`已加入草稿：${KIND_LABEL['acl.put']}`)}
+        />
+      ) : (
+        <IpamForm
+          pools={pools}
+          claims={claims}
+          realm={context.snapshot.head?.realm ?? null}
+          nowSeconds={context.nowSeconds}
+          draftBlockedReason={draftBlocked}
+          canDraft={canDraft}
+          focus={ipamFocus}
+          onDrafted={() => setFeedback('已加入草稿：IPAM 变更')}
         />
       )}
 
