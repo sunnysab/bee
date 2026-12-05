@@ -19,6 +19,8 @@ export interface PageView {
   head_id: Hex32
   digest: Hex32
   observed_at?: Decimal
+  /** 仅 `management.commits`：本机保留的第一条 seq。`> 1` 表示日志已被压缩。 */
+  retained_from?: Decimal
 }
 
 export interface Page<T> {
