@@ -468,7 +468,10 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
         }
         self.check_action(op, at, mask, scope)?;
-        self.check_parents(op)
+        self.check_parents(op)?;
+        // The preflight also reports a full budget or table, so a caller does not sign a
+        // proposal that `accept` must refuse. It never latches: this state is not advanced.
+        self.capacity(op, &op.id()?, op.action.encode()?.len())
     }
 
     /// 重新检查已记录提案的原 proof 当前是否仍有效且属于原作者。
@@ -549,11 +552,11 @@ impl State {
         }
         self.check(&commit.op, commit.committed_at)?;
         let action = commit.op.action.encode()?.len();
-        if self.capacity(&commit.op, &id, action).is_err() {
+        if let Some(kind) = self.capacity_refusal(&commit.op, &id, action) {
             // A valid, authorized record that cannot be retained is persisting-unavailable.
             // The diagnostic names the seal that overflowed so `node.status` can explain it
             // after the fact; it costs one bounded row and never blocks the latch.
-            self.terminate(Termination::Capacity);
+            self.terminate(Termination::Capacity(kind));
             self.diagnose("MANAGEMENT_CAPACITY", commit_id);
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
@@ -1123,57 +1126,80 @@ impl State {
     /// The log itself is bounded by the encoded image size, not by an op count: the decode
     /// ceilings are sized so they cannot fire before this gate does.
     fn capacity(&self, op: &Op, id: &OpId, action_len: usize) -> Result<()> {
-        if !self.admits(op.principal(), op.claims.parents.len(), action_len) {
+        if !self.admits(op.principal(), op.claims.parents.len(), action_len)
+            || self.table_refusal(op, id).is_some()
+        {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
+        Ok(())
+    }
+
+    /// The same refusal as [`Self::capacity`], with the exhausted budget or table named for
+    /// the latch. Structural rejects are not capacity and return `None`; `accept` verifies
+    /// the seal before this gate, so they cannot reach here.
+    fn capacity_refusal(&self, op: &Op, id: &OpId, action_len: usize) -> Option<CapacityKind> {
+        self.exhausted(op.principal(), op.claims.parents.len(), action_len)
+            .or_else(|| self.table_refusal(op, id))
+    }
+
+    fn table_refusal(&self, op: &Op, id: &OpId) -> Option<CapacityKind> {
         if !self.authors.contains_key(&op.principal()) && self.authors.len() >= MAX_AUTHORS {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            return Some(CapacityKind::Table("authors"));
         }
-        let (len, limit, present) = match &op.action {
+        let (len, limit, present, table) = match &op.action {
             Action::GrantCapability(_) => (
                 self.capabilities.len(),
                 MAX_CAPABILITIES,
                 self.capabilities.contains_key(id),
+                "capabilities",
             ),
             Action::RevokeCapability(revoke) => (
                 self.revocations.len(),
                 MAX_REVOCATIONS,
                 self.revocations.contains_key(&revoke.grant),
+                "revocations",
             ),
             Action::AddMember(member) => (
                 self.members.len(),
                 MAX_MEMBERS,
                 self.members.contains_key(&member.node),
+                "members",
             ),
             Action::PutAclRule(rule) => (
                 self.rules.len(),
                 MAX_RULES,
                 self.rules.contains_key(&rule.rule),
+                "rules",
             ),
             Action::PutPacketAclRule(rule) => (
                 self.packet_rules.len(),
                 MAX_PACKET_RULES,
                 self.packet_rules.contains_key(&rule.rule),
+                "packet_rules",
             ),
             Action::SetIpPool(pool) => (
                 self.pools.len(),
                 MAX_POOLS,
                 self.pools.contains_key(&pool.pool),
+                "pools",
             ),
             Action::ReserveAddress(claim) => (
                 self.claims.len(),
                 MAX_CLAIMS,
                 self.claims.contains_key(&claim.claim),
+                "claims",
             ),
             Action::SetGuestPolicy(policy) => (
                 self.guests.len(),
                 MAX_GUEST_POLICIES,
                 self.guests.contains_key(&policy.resource),
+                "guest_policies",
             ),
             Action::SetConnectivityPolicy(policy) => (
                 self.connectivity.len(),
                 MAX_CONNECTIVITY_POLICIES,
                 self.connectivity.contains_key(&policy.node),
+                "connectivity_policies",
             ),
             // A tombstone keeps the key, so re-putting a deleted pair does not consume a row.
             Action::PutPathPolicy(policy) => (
@@ -1181,17 +1207,15 @@ impl State {
                 MAX_PATH_POLICIES,
                 self.path_policies
                     .contains_key(&(policy.node, policy.peer)),
+                "path_policies",
             ),
             Action::RemoveMember(_)
             | Action::RemoveAclRule(_)
             | Action::RemovePacketAclRule(_)
             | Action::RemovePathPolicy(_)
-            | Action::ReleaseAddress(_) => (0, usize::MAX, true),
+            | Action::ReleaseAddress(_) => (0, usize::MAX, true, ""),
         };
-        if !present && len >= limit {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
-        }
-        Ok(())
+        (!present && len >= limit).then_some(CapacityKind::Table(table))
     }
 
     fn materialize(&mut self, action: &Action, id: OpId, author: PrincipalId, proof: OpId) {
