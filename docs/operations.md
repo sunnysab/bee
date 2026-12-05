@@ -16,15 +16,15 @@
 
 | 文件 | 作用及上限 |
 | --- | --- |
-| `member.sequence` 及相邻 `.auth` | CONTROL 序号预留与接收授权 floor；`SEQJ` schema 2 成员日志保存不可降级 managed 位，floor 最多 512 项，满时不驱逐 |
+| `member.sequence` 及相邻 `.auth` | CONTROL 序号预留与接收授权 floor；floor 最多 512 项，满时不驱逐。`SEQJ` schema 3 是成员日志，前缀绑定治理上下文（见下一行）；schema 1 只留给 `service.sequence` |
 | `state_dir/service/service.state` 与 `state_dir/service/service.sequence` | 服务事实与签发序号成对；服务事实每槽最多 4096 行，满或持久状态不可用时不接受新事实 |
 | `state_dir/service/guest.budget` | Guest 字节预留账本；重启不返还已预留字节，不能单独重建 |
 | Guest `sequence_file` 附加 `.credential-<index>` | 各能力凭证拉取的持久 floor，防止已接受的凭证版本和撤销状态回退；须与 Guest 身份及序号文件一起保存，不能单独重建 |
-| `member.sequence.management-mode` | 不可变管理绑定，记治理公钥、epoch、realm 与原 `state_file` 绝对路径 |
+| `member.sequence`（`SEQJ` schema 3） | 前缀含不可变管理绑定：治理公钥、epoch、realm 与原 `state_file` 规范绝对路径。早期版本的独立 `.management-mode` 绑定文件已被并入前缀，不再单独存在 |
 | `management.state_file` 指向的文件（如 `management.state`）与追加 `.ipam` 的文件 | 治理状态双槽，每槽 8 MiB（镜像最多 8,388,564 字节）；地址状态独立双槽，每槽 1 MiB |
 | `state_dir/management-requests/` 和可配置的审计目录 | 持久请求日志及可选审计；恢复时也要核对绑定、权限与锁，见[管理 API](management-api.md#幂等写入与审计) |
 
-双槽更新不靠恢复旧槽修复。槽损坏、末尾多余字节、generation 关系不符或跨上下文绑定都拒绝；部分写入或目录同步不确定时，保留原文件并独占重开校验，不能通过删除或重算校验恢复。管理绑定不是双槽，存在与否须与 `SEQJ` schema 2 的 managed 位一致。缺绑定、缺成员序号、缺 floor 或缺服务状态对时，分别检查 `MANAGEMENT_BINDING_REQUIRED`、`SEQUENCE_JOURNAL_REQUIRED`、`AUTHORIZATION_STORE_REQUIRED`、`SERVICE_STATE_REQUIRED`，不要补建。受管时先打开管理状态，再创建 Service / Guest / Exposure；SDK 已开服务时不能首次开启管理，持久提升途中失败则应销毁该 Node 并核对磁盘。
+双槽更新不靠恢复旧槽修复。槽损坏、末尾多余字节、generation 关系不符或跨上下文绑定都拒绝；部分写入或目录同步不确定时，保留原文件并独占重开校验，不能通过删除或重算校验恢复。管理绑定不是独立的双槽文件，而是 `SEQJ` schema 3 成员日志前缀的一部分：成员日志不存在或版本不符时绑定额外无从表达。配置的治理公钥、epoch、realm 或 `state_file` 与既有前缀不一致会以 `MANAGEMENT_BINDING_CONFLICT` 拒绝，且不改写任何字节。缺成员序号、缺 floor 或缺服务状态对时，分别检查 `SEQUENCE_JOURNAL_REQUIRED`、`AUTHORIZATION_STORE_REQUIRED`、`SERVICE_STATE_REQUIRED`，不要补建。受管时先打开管理状态，再创建 Service / Guest / Exposure；SDK 已开服务时不能首次开启管理，持久提升途中失败则应销毁该 Node 并核对磁盘。
 
 旧魔数的持久文件不支持原地迁移。遇到 `*_FORMAT_INCOMPATIBLE` 或 `BAD_*_MAGIC` 时保留原文件；不要改文件头、重算摘要、重建序号日志或清空账本。`BDGT` schema 1 到 schema 2 的迁移仅适用于带新魔数且完整校验通过的双槽文件，不是旧文件的迁移入口。
 
@@ -38,7 +38,7 @@ Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到�
 
 两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**：每条 op 的 material 成本是 `120 + fact`（至少 `218`），image 成本是 `321 + 32·parents + action`，而 material 预算恰为 image 的一半，故对任意 action 长度都有 `material/op > image/op × 0.5`。结论：不会出现 image 先满而 material 尚余的镜像。
 
-容量耗尽会在 `node.status` 的 `management.unavailable_reason` 上报告为 `capacity`，并附四个预算数字（`management.capacity`）；这是 member socket 也读得到、冻结后仍可读的字段，见[管理 API](management-api.md#治理容量与不可用原因)。节点无法自救，只能换 epoch。`compact` 只释放 image 预算（实测 material 前后不变），而 image 预算永不先耗尽；`install_snapshot` 在不可用时拒绝，且后继快照的 `ops`/`commit_ids` 必须包含全部旧项（`ensure_successor`），所以根签发的 SNAP 也不能减少 material。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。
+容量耗尽会在 `node.status` 的 `management.unavailable_reason` 上报告为 `capacity`，并附四个预算数字（`management.capacity`）；这是 member socket 也读得到、冻结后仍可读的字段，见[管理 API](management-api.md#治理容量与不可用原因)。节点无法自救，只能换 epoch。`compact` 只释放 image 预算（实测 material 前后不变），而 image 预算永不先耗尽；`install_snapshot` 在不可用时拒绝，且后继快照的 `ops`/`commit_ids` 必须包含全部旧项（`ensure_successor`），所以根签发的 SNAP 也不能减少 material。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。具体步骤、能自动化的边界与回滚见[换 epoch](epoch-rotation.md)；离线工具为 `bee admin governance epoch-inspect`、`epoch-export`、`epoch-plan`、`epoch-backup`、`epoch-apply`。
 
 ## 备份与恢复
 
