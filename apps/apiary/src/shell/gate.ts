@@ -3,6 +3,7 @@
  *
  * 这里不碰 DOM 与 React，`node --test` 可以直接覆盖。判定只认错误码，不猜消息文本。
  */
+import type { SessionUser } from '../api/bridge'
 import type { ConnectionFailure, ConnectionStatus } from '../state/connection'
 
 /** 管理桥的控制 socket；与 Rust 侧 `link::BRIDGE_SOCKET` 同一路径。 */
@@ -27,8 +28,8 @@ export function joinGroupCommand(user: string | null | undefined): string {
  */
 export const AUTHORIZER = 'wheel 组成员'
 
-/** 门禁的三种失败来源，决定卡片文案与可做的动作。 */
-export type BlockedKind = 'group' | 'bridge-down' | 'other'
+/** 门禁的失败来源，决定卡片文案与可做的动作。 */
+export type BlockedKind = 'group' | 'stale-group' | 'bridge-down' | 'other'
 
 /** 卡片要展示的事实与动作；文案集中在这里，组件只排版。 */
 export interface GateCopy {
@@ -38,6 +39,10 @@ export interface GateCopy {
   reason: string
   /** 「谁能授权」事实行的值；不需要授权时为 `null`。 */
   authorizer: string | null
+  /** 「恢复」事实行的值；没有可执行的恢复步骤时为 `null`。 */
+  recovery: string | null
+  /** 「影响」事实行的值；不需要额外说明时为 `null`。 */
+  impact: string | null
   /** 「手动命令」事实行的值；没有可执行命令时为 `null`。 */
   command: string | null
   /** 命令下方的一行事实（谁能跑它）；无需限定时为 `null`。 */
@@ -46,6 +51,8 @@ export interface GateCopy {
   canJoin: boolean
   /** 是否提供「重新检测」。 */
   canRetry: boolean
+  /** 是否提供「退出 Apiary」。 */
+  canExit: boolean
 }
 
 export type GateState =
@@ -62,7 +69,7 @@ export type GateState =
 export function gateState(
   status: ConnectionStatus,
   failure: ConnectionFailure | null,
-  user: string | null,
+  user: SessionUser | null,
 ): GateState {
   if (status === 'probing') return { kind: 'probing' }
   if (status === 'connected') return { kind: 'ready' }
@@ -70,6 +77,51 @@ export function gateState(
   const code = failure?.code ?? ''
 
   if (code === 'PERMISSION_DENIED') {
+    const configured = user?.apiaryConfigured === true
+    const active = user?.apiaryActive === true
+
+    // 组已在会话里却仍被拒绝：不能再归因成「不在组里」，否则用户会反复加入一个
+    // 本来就存在的组。把排查方向指向 socket 的属组与权限。
+    if (configured && active) {
+      return {
+        kind: 'blocked',
+        blocked: 'other',
+        copy: {
+          title: '无法连接本机管理桥',
+          reason: ACTIVE_STILL_DENIED_REASON,
+          authorizer: null,
+          recovery: null,
+          impact: null,
+          command: null,
+          commandNote: null,
+          canJoin: false,
+          canRetry: true,
+          canExit: false,
+        },
+      }
+    }
+
+    // 组成员数据库里已有，但本进程的补充组还是登录时的快照。任何重试都不会
+    // 改变：补充组在 exec 时就固定了。
+    if (configured) {
+      return {
+        kind: 'blocked',
+        blocked: 'stale-group',
+        copy: {
+          title: STALE_TITLE,
+          reason: STALE_REASON,
+          authorizer: null,
+          recovery: STALE_RECOVERY,
+          impact: STALE_IMPACT,
+          command: STALE_COMMAND,
+          commandNote: null,
+          canJoin: false,
+          canRetry: false,
+          canExit: true,
+        },
+      }
+    }
+
     return {
       kind: 'blocked',
       blocked: 'group',
@@ -77,11 +129,14 @@ export function gateState(
         title: '无法连接本机管理桥',
         reason: '当前用户不在 apiary 组',
         authorizer: AUTHORIZER,
-        command: joinGroupCommand(user),
+        recovery: null,
+        impact: null,
+        command: joinGroupCommand(user?.name ?? null),
         // 不承诺这条命令对谁都成立：sudo 只接受 wheel 组账户的密码。
         commandNote: '这条命令需要 wheel 组的账户执行；不在 wheel 组的用户请让管理员代跑',
         canJoin: true,
         canRetry: true,
+        canExit: false,
       },
     }
   }
@@ -94,10 +149,13 @@ export function gateState(
         title: '本机管理桥未运行',
         reason: `控制 socket ${APIARY_SOCKET} 未在监听`,
         authorizer: null,
+        recovery: null,
+        impact: null,
         command: 'systemctl start bee-apiary.socket',
         commandNote: null,
         canJoin: false,
         canRetry: true,
+        canExit: false,
       },
     }
   }
@@ -109,10 +167,13 @@ export function gateState(
       title: '无法连接本机管理桥',
       reason: failure?.message?.trim() || `控制 socket ${APIARY_SOCKET} 没有应答`,
       authorizer: null,
+      recovery: null,
+      impact: null,
       command: null,
       commandNote: null,
       canJoin: false,
       canRetry: true,
+      canExit: false,
     },
   }
 }
@@ -162,6 +223,23 @@ export function joinFailureCopy(code: string, message: string): JoinFailure {
  */
 export const RETRY_STILL_BLOCKED = '仍无法连接。补充组在登录时固定，请注销后重新登录。'
 
-/** 组加入成功后的生效方式：注销重登，或在终端里换一个新的组上下文。 */
+/** 组加入成功后的生效方式：本进程不会继承新组，必须换一个登录会话。 */
 export const RELOGIN_HINT =
-  '注销并重新登录后生效。或在终端执行 newgrp apiary，然后从该终端启动 Apiary'
+  '需要重新登录才会被本进程继承；或从执行 newgrp apiary 的终端启动 Apiary'
+
+/**
+ * `stale-group` 的文案：磁盘上已有组，但本进程的补充组在登录时固定。
+ *
+ * 这类失败不能给「加入 apiary 组」（只会得到 already），也不能给「重新检测」
+ * （同一进程内必然失败）。能做的只有退出，让用户在新会话里重开。
+ */
+export const STALE_TITLE = '已加入 apiary 组，当前会话未生效'
+export const STALE_REASON = '进程的补充组在登录时固定；磁盘上已有 apiary 组'
+export const STALE_RECOVERY =
+  '注销并重新登录。或在终端执行 newgrp apiary，然后从该终端启动 Apiary'
+export const STALE_IMPACT = '本进程无法获得新组；重新打开 Apiary 也会复用旧实例'
+export const STALE_COMMAND = 'newgrp apiary'
+
+/** 会话已含 apiary 组却仍被拒绝时的排查方向；不要归因成「不在组里」。 */
+export const ACTIVE_STILL_DENIED_REASON =
+  '当前会话已含 apiary 组，但仍被拒绝；检查 /run/apiary 的属组与 socket 权限'

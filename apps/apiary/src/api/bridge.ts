@@ -44,6 +44,18 @@ export interface JoinGroupOutcome {
   user: string
 }
 
+/**
+ * 登录用户与 `apiary` 组的两个层面成员关系；与 Rust 侧 `SessionUser` 对应。
+ *
+ * `apiaryConfigured` 取自 NSS 组成员数据库（下次登录才继承），`apiaryActive`
+ * 取自当前进程的补充组（exec 时已固定）。
+ */
+export interface SessionUser {
+  name: string
+  apiaryConfigured: boolean
+  apiaryActive: boolean
+}
+
 export interface ApiaryBridge {
   invoke<T = unknown>(
     method: string,
@@ -53,8 +65,8 @@ export interface ApiaryBridge {
   info?: () => Promise<BridgeInfo>
   /** 把登录用户加入 apiary 组；外壳没有这个能力时省略。 */
   joinGroup?: () => Promise<JoinGroupOutcome>
-  /** 当前登录用户名；读不到时 `null`。 */
-  sessionUser?: () => Promise<string | null>
+  /** 当前登录用户与 `apiary` 组成员关系；读不到时 `null`。 */
+  sessionUser?: () => Promise<SessionUser | null>
   /** 退出应用；门禁页在加入组后使用。 */
   exit?: () => Promise<void>
   subscribe?: (listener: (event: BridgeEvent) => void) => () => void
@@ -124,8 +136,8 @@ function createTauriBridge(): ApiaryBridge {
     joinGroup(): Promise<JoinGroupOutcome> {
       return tauriInvoke<JoinGroupOutcome>('apiary_join_group')
     },
-    sessionUser(): Promise<string | null> {
-      return tauriInvoke<string | null>('apiary_session_user')
+    sessionUser(): Promise<SessionUser | null> {
+      return tauriInvoke<SessionUser | null>('apiary_session_user')
     },
     exit(): Promise<void> {
       return tauriInvoke<void>('apiary_exit')

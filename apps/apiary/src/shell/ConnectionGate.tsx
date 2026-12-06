@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { getBridge } from '../api/bridge'
-import type { JoinGroupOutcome } from '../api/bridge'
+import type { JoinGroupOutcome, SessionUser } from '../api/bridge'
 import { copyToClipboard } from '../lib/format'
 import { cn } from '../lib/cn'
 import { useConnection } from '../state/connection'
@@ -45,7 +45,7 @@ export function ConnectionGate({
   user,
 }: {
   state: Extract<GateState, { kind: 'blocked' }>
-  user: string | null
+  user: SessionUser | null
 }) {
   const { copy: text, blocked } = state
   const probe = useConnection((s) => s.probe)
@@ -127,9 +127,19 @@ export function ConnectionGate({
                 {text.authorizer}
               </FactRow>
             ) : null}
+            {text.recovery ? (
+              <FactRow label="恢复" labelWidth="96px">
+                {text.recovery}
+              </FactRow>
+            ) : null}
+            {text.impact ? (
+              <FactRow label="影响" labelWidth="96px">
+                {text.impact}
+              </FactRow>
+            ) : null}
             {blocked === 'group' ? (
               <FactRow label="登录用户" labelWidth="96px" mono>
-                {user ?? '<你的用户名>'}
+                {user?.name ?? '<你的用户名>'}
               </FactRow>
             ) : null}
           </div>
@@ -137,7 +147,9 @@ export function ConnectionGate({
 
         {phase.kind === 'done' ? (
           <div className="flex flex-col gap-3">
-            <p className="text-[15px]">{RELOGIN_HINT}</p>
+            <FactRow label="生效" labelWidth="96px">
+              {RELOGIN_HINT}
+            </FactRow>
             <Button variant="primary" onClick={exit}>
               退出 Apiary
             </Button>
@@ -197,6 +209,11 @@ export function ConnectionGate({
                     onClick={() => void retry()}
                   >
                     重新检测
+                  </Button>
+                ) : null}
+                {text.canExit ? (
+                  <Button variant="secondary" onClick={exit}>
+                    退出 Apiary
                   </Button>
                 ) : null}
               </div>

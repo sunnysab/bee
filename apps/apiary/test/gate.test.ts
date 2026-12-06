@@ -20,15 +20,19 @@ import {
 
 const denied = { code: 'PERMISSION_DENIED', message: '当前用户不在 apiary 组' }
 
+const notMember = { name: 'alice', apiaryConfigured: false, apiaryActive: false }
+const staleSession = { name: 'alice', apiaryConfigured: true, apiaryActive: false }
+const activeSession = { name: 'alice', apiaryConfigured: true, apiaryActive: true }
+
 test('探测中与已连接：门禁不放行页面的判定', () => {
-  assert.equal(gateState('probing', null, 'alice').kind, 'probing')
-  assert.equal(gateState('connected', null, 'alice').kind, 'ready')
+  assert.equal(gateState('probing', null, notMember).kind, 'probing')
+  assert.equal(gateState('connected', null, notMember).kind, 'ready')
   // 已连接时即使残留旧失败也不拦。
-  assert.equal(gateState('connected', denied, 'alice').kind, 'ready')
+  assert.equal(gateState('connected', denied, notMember).kind, 'ready')
 })
 
 test('权限拒绝：拦在门外，给出事实行与可做的动作', () => {
-  const gate = gateState('unavailable', denied, 'alice')
+  const gate = gateState('unavailable', denied, notMember)
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'group')
@@ -41,13 +45,72 @@ test('权限拒绝：拦在门外，给出事实行与可做的动作', () => {
   assert.match(gate.copy.commandNote ?? '', /管理员代跑/)
   assert.equal(gate.copy.canJoin, true)
   assert.equal(gate.copy.canRetry, true)
+  assert.equal(gate.copy.canExit, false)
+  // 这个分支没有恢复/影响说明，只有授权与命令。
+  assert.equal(gate.copy.recovery, null)
+  assert.equal(gate.copy.impact, null)
+})
+
+test('组已写入但会话未刷新：不给加入与重试，只给退出与复制命令', () => {
+  const gate = gateState('unavailable', denied, staleSession)
+  assert.equal(gate.kind, 'blocked')
+  if (gate.kind !== 'blocked') return
+  assert.equal(gate.blocked, 'stale-group')
+  assert.equal(gate.copy.title, '已加入 apiary 组，当前会话未生效')
+  assert.equal(gate.copy.reason, '进程的补充组在登录时固定；磁盘上已有 apiary 组')
+  assert.equal(
+    gate.copy.recovery,
+    '注销并重新登录。或在终端执行 newgrp apiary，然后从该终端启动 Apiary',
+  )
+  assert.equal(gate.copy.impact, '本进程无法获得新组；重新打开 Apiary 也会复用旧实例')
+  assert.equal(gate.copy.command, 'newgrp apiary')
+  assert.equal(gate.copy.commandNote, null)
+  // 已在组里，再点「加入」只会得到 already；同一进程内重试也不可能成功。
+  assert.equal(gate.copy.canJoin, false)
+  assert.equal(gate.copy.canRetry, false)
+  assert.equal(gate.copy.canExit, true)
+})
+
+test('会话已含 apiary 组却仍被拒绝：不归因成「不在组里」', () => {
+  const gate = gateState('unavailable', denied, activeSession)
+  assert.equal(gate.kind, 'blocked')
+  if (gate.kind !== 'blocked') return
+  assert.equal(gate.blocked, 'other')
+  assert.equal(gate.copy.title, '无法连接本机管理桥')
+  assert.equal(
+    gate.copy.reason,
+    '当前会话已含 apiary 组，但仍被拒绝；检查 /run/apiary 的属组与 socket 权限',
+  )
+  assert.equal(gate.copy.canJoin, false)
+  assert.equal(gate.copy.canRetry, true)
+  assert.equal(gate.copy.canExit, false)
+})
+
+test('会话有、配置无：按「不在组里」处理，不 panic', () => {
+  const gate = gateState('unavailable', denied, {
+    name: 'alice',
+    apiaryConfigured: false,
+    apiaryActive: true,
+  })
+  assert.equal(gate.kind, 'blocked')
+  if (gate.kind !== 'blocked') return
+  assert.equal(gate.blocked, 'group')
+  assert.equal(gate.copy.canJoin, true)
+})
+
+test('读不到登录用户时仍走「不在组里」的保守分支', () => {
+  const gate = gateState('unavailable', denied, null)
+  assert.equal(gate.kind, 'blocked')
+  if (gate.kind !== 'blocked') return
+  assert.equal(gate.blocked, 'group')
+  assert.equal(gate.copy.command, 'sudo usermod -aG apiary <你的用户名>')
 })
 
 test('桥未运行：不提供加入组，只给启动命令', () => {
   const gate = gateState(
     'unavailable',
     { code: 'BRIDGE_DOWN', message: 'socket 不存在' },
-    'alice',
+    notMember,
   )
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
@@ -106,10 +169,9 @@ test('未知失败保留可读消息，不吞掉原因', () => {
 test('重新检测的文案点明「重新登录」，成功文案说清 newgrp 的终端前提', () => {
   assert.match(RETRY_STILL_BLOCKED, /重新登录/)
   assert.doesNotMatch(RETRY_STILL_BLOCKED, /newgrp/)
-  assert.match(RELOGIN_HINT, /注销并重新登录后生效/)
-  assert.match(RELOGIN_HINT, /newgrp apiary/)
-  // newgrp 只影响它开出的子 shell，所以必须写明「从该终端启动」。
-  assert.match(RELOGIN_HINT, /从该终端启动/)
+  // 成功加入组不等于本进程立刻可用：必须说清「重新登录继承」或「从终端启动」。
+  assert.match(RELOGIN_HINT, /需要重新登录才会被本进程继承/)
+  assert.match(RELOGIN_HINT, /从执行 newgrp apiary 的终端启动/)
   assert.equal(AUTHORIZER, 'wheel 组成员')
 })
 

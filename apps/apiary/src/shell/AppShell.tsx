@@ -5,6 +5,7 @@ import { useConnection } from '../state/connection'
 import { Sidebar } from './Sidebar'
 import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
 import { getBridge } from '../api/bridge'
+import type { SessionUser } from '../api/bridge'
 import { ManagementBanner, useManagementStop } from './capacity'
 import { ConnectionGate, ConnectionGateProbing } from './ConnectionGate'
 import { ManagedGate } from './ManagedGate'
@@ -31,7 +32,7 @@ export function AppShell() {
   const status = useConnection((state) => state.status)
   const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
-  const [user, setUser] = useState<string | null>(null)
+  const [user, setUser] = useState<SessionUser | null>(null)
   const [moreOpen, setMoreOpen] = useState(false)
 
   useEffect(() => {
@@ -67,13 +68,14 @@ export function AppShell() {
     }
   }, [probe])
 
-  // 门禁页要显示真实登录名；读不到时退回占位符。只在挂载时读一次。
+  // 门禁页要显示真实登录名与 apiary 组成员关系；读不到时退回占位符。
+  // 只在挂载时读一次：补充组在进程启动时就固定了，重读不会改变判定。
   useEffect(() => {
     let live = true
     void getBridge()
       ?.sessionUser?.()
-      .then((name) => {
-        if (live) setUser(name)
+      .then((session) => {
+        if (live) setUser(session)
       })
       .catch(() => {})
     return () => {
