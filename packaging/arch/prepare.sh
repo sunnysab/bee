@@ -3,11 +3,11 @@
 #
 # makepkg resolves a `source` entry by its basename inside the build directory:
 # a subdirectory, a `..` path and a directory are all rejected, so the units,
-# sysusers/tmpfiles declarations, polkit rule, licenses, icons and install guide
-# have to sit next to the PKGBUILD. `prepare.sh` copies them from their single
-# source in the repository and records every SHA-256 it copies in `SOURCES`; the
-# PKGBUILDs verify against that file, so an un-refreshed copy fails `makepkg`
-# instead of silently packaging stale bytes.
+# sysusers/tmpfiles declarations, polkit rule and join-group action, licenses,
+# icons and install guide have to sit next to the PKGBUILD. `prepare.sh` copies
+# them from their single source in the repository and records every SHA-256 it
+# copies in `SOURCES`; the PKGBUILDs verify against that file, so an un-refreshed
+# copy fails `makepkg` instead of silently packaging stale bytes.
 #
 # The copies are committed as regular files rather than as symlinks: git's
 # `core.symlinks=false` (set in this repository) materialises a symlink as a
@@ -26,7 +26,7 @@ build=0
 for arg in "$@"; do
     case $arg in
         --build) build=1 ;;
-        -h|--help) sed -n '2,24p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) printf 'prepare.sh: 未知参数：%s\n' "$arg" >&2; exit 1 ;;
     esac
 done
@@ -55,6 +55,10 @@ copy_source "$repo/packaging/systemd/bee-apiary@.service" "$here/bee-apiary/bee-
 copy_source "$repo/packaging/sysusers/apiary.conf"        "$here/bee-apiary/apiary.conf"
 copy_source "$repo/packaging/tmpfiles/bee-apiary.conf"    "$here/bee-apiary/bee-apiary.conf"
 copy_source "$repo/packaging/polkit/50-bee-apiary.rules"  "$here/bee-apiary/50-bee-apiary.rules"
+copy_source "$repo/packaging/polkit/io.github.sunnysab.apiary.policy" \
+    "$here/bee-apiary/io.github.sunnysab.apiary.policy"
+# 助手以 root 运行，必须保留可执行位。
+install -Dm755 -- "$repo/packaging/bee-apiary/join-group" "$here/bee-apiary/join-group"
 copy_source "$repo/docs/apiary-install.md"                "$here/bee-apiary/apiary-install.md"
 copy_source "$repo/LICENSE"                           "$here/bee-apiary/LICENSE"
 
@@ -114,7 +118,8 @@ fi
 (
     cd "$here/bee-apiary"
     sha256sum apiary bee-apiary-bridge bee-apiary.socket bee-apiary@.service \
-        apiary.conf bee-apiary.conf 50-bee-apiary.rules apiary.desktop \
+        apiary.conf bee-apiary.conf 50-bee-apiary.rules \
+        io.github.sunnysab.apiary.policy join-group apiary.desktop \
         apiary-install.md 32x32.png 128x128.png 256x256.png 512x512.png apiary.svg \
         LICENSE > SOURCES
 )

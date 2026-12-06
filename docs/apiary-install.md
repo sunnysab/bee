@@ -75,17 +75,41 @@ sudo pacman -U bee-cli-0.1.0-1-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.
 
 `bee-cli` 的安装钩子创建 `bee` 系统账户并提示准备 `/etc/bee/member/member.toml`。
 `bee-apiary` 的安装钩子创建 `apiary` 组、把 `bee` 加进该组、建好 `/run/apiary`
-（`root:apiary 0750`），然后提示把 GUI 用户加入组。
+（`root:apiary 0750`），然后提示把 GUI 用户加入组。提示里的命令会写入安装钩子推断
+出的登录用户名：优先取 `SUDO_USER`（`sudo pacman -U` 时存在），其次
+`PKEXEC_UID`（`pkexec` 安装时），再次 `logname`；都取不到时才退回 `<user>` 占位符。
 
-## 运行前的人工步骤
+## 加入 `apiary` 组
 
-### 1. 把 GUI 用户加入 `apiary` 组
+桥 socket `/run/apiary/apiary.sock` 是 `bee:apiary 0660`，所以运行 Apiary 的登录
+用户必须在 `apiary` 组里。装包**不会**修改任何用户账户，只打印命令；两种加入方式
+任选其一。
+
+### 命令行
 
 ```sh
 sudo usermod -aG apiary "$USER"
 ```
 
-需要重新登录（或 `newgrp apiary`）才生效；组关系在登录会话里是快照。
+重新登录（或对当前终端 `newgrp apiary`）后才生效，因为组关系是登录会话里的快照。
+`id -nG` 可以查看当前会话的组。
+
+### Apiary 界面按钮
+
+当前用户不在 `apiary` 组时，Apiary 界面会提示并提供「加入 apiary 组」按钮。按钮经
+polkit action `io.github.sunnysab.apiary.join-group` 调用
+`/usr/lib/bee-apiary/join-group`，不需要在终端里输入命令。
+
+该 action 使用 `auth_admin`：把用户加入 `apiary` 组等于授予本地管理桥的访问权
+（桥能读写 bee 的 admin socket），属于权限提升，需要管理员密码，而不是由用户自己
+确认。helper 只读取 `pkexec` 设置的 `PKEXEC_UID`、不接受任何参数，因此不能被当作
+任意命令执行器。加入成功后同样需要重新登录，新会话才会带上 `apiary` 组。
+
+## 运行前的人工步骤
+
+### 1. 加入 `apiary` 组
+
+见上一节。完成后重新登录。
 
 ### 2. 生成 admin 密钥
 
