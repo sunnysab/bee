@@ -10,6 +10,8 @@ import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Button } from '../../shell/controls'
 import { Empty, FactRow, Section } from '../../shell/primitives'
 import { cn } from '../../lib/cn'
+import { failureOf } from '../../lib/query'
+import { QueryFallback } from '../../shell/queryState'
 
 /**
  * 连通性四段：STUN / 映射 / DHT / 打洞。
@@ -37,7 +39,18 @@ export function ConnectivityTab() {
   }, [now, telemetry.data, telemetry.dataUpdatedAt])
 
   const status = connectivity.data
-  if (!status) return <Empty>读取本机连通性快照…</Empty>
+  // 读不到时不能永远停在「读取中」，也不能画四段空表。
+  const failure = failureOf(connectivity)
+  if (failure !== 'ready' || !status) {
+    return (
+      <QueryFallback
+        failure={failure === 'ready' ? 'error' : failure}
+        error={connectivity.error}
+        capability="MANAGE_PEERING"
+        loading="读取本机连通性快照…"
+      />
+    )
+  }
 
   const dht = status.dht
   const mapping = status.mapping

@@ -24,11 +24,12 @@ import {
   Metric,
   MetricCell,
   MetricRow,
-  NotConnected,
   PageHeader,
   Section,
 } from '../../shell/primitives'
 import { byteRateSeries, dropRatio, histogramPercentile } from '../../lib/telemetry'
+import { failureOf } from '../../lib/query'
+import { QueryFallback, ReadGate } from '../../shell/queryState'
 
 const RANGES = [
   { value: '1h', label: '1h', ms: 3600_000 },
@@ -113,6 +114,8 @@ export function ObservabilityPage() {
     return `${formatMicros(lower)}–${formatMicros(upper)}`
   })
   const maxBucket = Math.max(1, ...buckets)
+  const telemetryFailure = failureOf(telemetry)
+  const pathsFailure = failureOf(paths)
 
   return (
     <>
@@ -159,9 +162,7 @@ export function ObservabilityPage() {
         }
       />
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected method="observability.statistics" />
-      ) : (
+      <ReadGate query={node} method="observability.statistics" loading="读取本机遥测视图…">
         <>
           <MetricRow>
             <MetricCell>
@@ -178,8 +179,8 @@ export function ObservabilityPage() {
               <Metric
                 label="活跃路径"
                 icon={<Waypoints size={16} strokeWidth={1.75} />}
-                value={paths.data?.items.length ?? '—'}
-                sub="本机快照"
+                value={pathsFailure === 'ready' ? paths.data?.items.length ?? '—' : '—'}
+                sub={pathsFailure === 'ready' ? '本机快照' : '读不到本机路径'}
               />
             </MetricCell>
             <MetricCell>
@@ -287,7 +288,14 @@ export function ObservabilityPage() {
             icon={<Activity size={16} strokeWidth={1.75} />}
             meta="自启动累计 · 速率按两次采样差分"
           >
-            {counters.length === 0 ? (
+            {telemetryFailure !== 'ready' ? (
+              <QueryFallback
+                failure={telemetryFailure}
+                error={telemetry.error}
+                capability="DELEGATE_ADMIN"
+                loading="读取遥测快照…"
+              />
+            ) : counters.length === 0 ? (
               <Empty>尚未读到遥测快照。</Empty>
             ) : (
               <div className="grid grid-cols-1 gap-x-8 md:grid-cols-2">
@@ -329,7 +337,7 @@ export function ObservabilityPage() {
           </Section>
 
         </>
-      )}
+      </ReadGate>
     </>
   )
 }
