@@ -122,7 +122,11 @@ impl Journal {
         let mut expected = Vec::with_capacity(PREFIX);
         expected.extend_from_slice(MAGIC);
         #[cfg(target_os = "linux")]
-        let schema = if member { MEMBER_SCHEMA } else { SERVICE_SCHEMA };
+        let schema = if member {
+            MEMBER_SCHEMA
+        } else {
+            SERVICE_SCHEMA
+        };
         #[cfg(not(target_os = "linux"))]
         let schema = SERVICE_SCHEMA;
         expected.extend_from_slice(&schema.to_be_bytes());
@@ -577,7 +581,8 @@ mod epoch_rotation_tests {
 
     fn temp() -> std::path::PathBuf {
         let id = u64::from_be_bytes(bee_core::random().unwrap());
-        let path = std::env::temp_dir().join(format!("bee-journal-rot-{}-{id:x}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("bee-journal-rot-{}-{id:x}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
@@ -600,7 +605,8 @@ mod epoch_rotation_tests {
     fn an_epoch_change_conflicts_with_the_existing_member_journal() {
         let dir = temp();
         let path = dir.join("member.sequence");
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 1)).unwrap();
+        let mut journal =
+            Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 1)).unwrap();
         journal.reserve(10).unwrap();
         drop(journal);
         let original = std::fs::read(&path).unwrap();
@@ -608,7 +614,11 @@ mod epoch_rotation_tests {
             Journal::open_member(&path, [1; 32], [2; 32], false, &config(&dir, 2)),
             Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
         ));
-        assert_eq!(std::fs::read(&path).unwrap(), original, "a conflict writes nothing");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "a conflict writes nothing"
+        );
         // The same epoch but a different state file is the same conflict. The name is the
         // same length so the length check cannot fire first: the binding really is compared.
         let mut other = config(&dir, 1);
@@ -623,7 +633,8 @@ mod epoch_rotation_tests {
         ));
         // Dropping the file is the only way to bind the new context.
         std::fs::remove_file(&path).unwrap();
-        let mut fresh = Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 2)).unwrap();
+        let mut fresh =
+            Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 2)).unwrap();
         assert!(fresh.was_created());
         assert_eq!(fresh.reserve(1).unwrap(), 1..2);
         let _ = std::fs::remove_dir_all(&dir);

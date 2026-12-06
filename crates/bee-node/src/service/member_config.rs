@@ -511,9 +511,9 @@ fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
     };
     if let Some(field) = value.optional("accepted_groups") {
         for item in field.array(1..=64)? {
-            accept
-                .accepted_groups
-                .insert(bee_core::routing::AdvertiseGroup::new(item.text()?).map_err(|_| item.invalid())?);
+            accept.accepted_groups.insert(
+                bee_core::routing::AdvertiseGroup::new(item.text()?).map_err(|_| item.invalid())?,
+            );
         }
     }
     if let Some(field) = value.optional("blocked_prefixes") {
@@ -556,7 +556,14 @@ fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
                 .array(0..=32)?
                 .iter()
                 .map(|item| {
-                    item.keys(&["prefix", "group", "mode", "metric", "masquerade", "ttl_secs"])?;
+                    item.keys(&[
+                        "prefix",
+                        "group",
+                        "mode",
+                        "metric",
+                        "masquerade",
+                        "ttl_secs",
+                    ])?;
                     let mode = match item.child("mode").text()? {
                         "failover" => bee_core::routing::AdvertiseMode::Failover,
                         "exclusive" => bee_core::routing::AdvertiseMode::Exclusive,
@@ -569,7 +576,9 @@ fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
                         mode,
                         metric: item
                             .optional("metric")
-                            .map(|field| u16::try_from(field.number()?).map_err(|_| field.invalid()))
+                            .map(|field| {
+                                u16::try_from(field.number()?).map_err(|_| field.invalid())
+                            })
                             .transpose()?
                             .unwrap_or(0),
                         masquerade: item

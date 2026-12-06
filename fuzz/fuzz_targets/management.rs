@@ -1,11 +1,11 @@
 #![no_main]
 //! management parsers and recovery images; fixtures contain public keys and invalid zero signatures.
-use libfuzzer_sys::fuzz_target;
 use bee_core::{
     identity::node_id,
     ipam,
     management::{self, Action, AddMember, ClaimKind, Claims, Commit, Op, PERMANENT},
 };
+use libfuzzer_sys::fuzz_target;
 use std::sync::LazyLock;
 
 const NET: [u8; 32] = [7; 32];

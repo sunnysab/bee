@@ -121,10 +121,7 @@ impl Attached {
         let file = std::fs::File::from(spec.fd);
         let flags = unsafe {
             // SAFETY: fcntl 只读取这个已拥有描述符的状态位，不保留任何指针。
-            libc::fcntl(
-                std::os::fd::AsRawFd::as_raw_fd(&file),
-                libc::F_GETFL,
-            )
+            libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_GETFL)
         };
         if flags < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -224,12 +221,7 @@ impl Platform for Linux {
             .map_err(|_| bee_core::Error::Invalid("PLATFORM_DEVICE_NAME"))?;
         // SAFETY: name 在调用期间保持有效；if_nametoindex 只读取它，不保留指针。
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        crate::tun::Tun::from_host_file(
-            std::fs::File::from(spec.fd),
-            &spec.name,
-            index,
-            spec.vnet,
-        )
+        crate::tun::Tun::from_host_file(std::fs::File::from(spec.fd), &spec.name, index, spec.vnet)
     }
 
     fn apply_routes(&mut self, plan: &AddressPlan) -> Result<Applied> {
@@ -244,9 +236,7 @@ impl Platform for Linux {
         self.routes.apply(&desired)?;
         // 版本没到就说明这次应用没有完整落地，不能返回确认。
         if self.routes.version() != Some(plan.version) {
-            return Err(bee_core::Error::Invalid(
-                "PLATFORM_ROUTES_NOT_MATERIALIZED",
-            ));
+            return Err(bee_core::Error::Invalid("PLATFORM_ROUTES_NOT_MATERIALIZED"));
         }
         Ok(Applied {
             version: plan.version,

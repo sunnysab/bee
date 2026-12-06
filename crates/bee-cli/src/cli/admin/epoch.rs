@@ -7,18 +7,18 @@
 use super::{BAD, CliError, Result};
 use bee_node::management::epoch::{self, Inspection, ResetPlan};
 use serde_json::json;
-use std::{
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
-    path::PathBuf,
-    process::ExitCode,
-};
+use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, process::ExitCode};
 
 pub(super) fn dispatch(words: &[&str], rest: &[String]) -> Option<ExitCode> {
     let (command, arguments) = match (words, rest) {
-        (["governance", command @ ("epoch-inspect" | "epoch-export" | "epoch-plan" | "epoch-backup" | "epoch-apply")], arguments) => {
-            (*command, arguments)
-        }
+        (
+            [
+                "governance",
+                command @ ("epoch-inspect" | "epoch-export" | "epoch-plan" | "epoch-backup"
+                | "epoch-apply"),
+            ],
+            arguments,
+        ) => (*command, arguments),
         _ => return None,
     };
     Some(match run(command, arguments) {
@@ -68,7 +68,10 @@ fn parse(arguments: &[String]) -> Result<Options> {
             }
             continue;
         }
-        let value = iter.next().filter(|value| !value.starts_with("--")).ok_or(BAD)?;
+        let value = iter
+            .next()
+            .filter(|value| !value.starts_with("--"))
+            .ok_or(BAD)?;
         match word {
             "--backup-dir" if options.backup_dir.is_none() => {
                 options.backup_dir = Some(PathBuf::from(value))
@@ -77,9 +80,8 @@ fn parse(arguments: &[String]) -> Result<Options> {
                 options.epoch = Some(value.parse().map_err(|_| CliError::from(BAD))?)
             }
             "--realm" if options.realm.is_none() => {
-                options.realm = Some(
-                    bee_node::management_rpc::decode(value).map_err(|_| CliError::from(BAD))?,
-                )
+                options.realm =
+                    Some(bee_node::management_rpc::decode(value).map_err(|_| CliError::from(BAD))?)
             }
             "--output" if options.output.is_none() => options.output = Some(PathBuf::from(value)),
             "--confirm" if options.confirm.is_none() => options.confirm = Some(value.to_owned()),
@@ -194,7 +196,11 @@ fn backup(options: &Options) -> Result<()> {
         copied.len(),
         plan.backup_dir.display()
     );
-    emit(options, &json!({"backup_dir":plan.backup_dir.to_string_lossy(),"files":copied}), &text)
+    emit(
+        options,
+        &json!({"backup_dir":plan.backup_dir.to_string_lossy(),"files":copied}),
+        &text,
+    )
 }
 
 fn apply(options: &Options) -> Result<()> {
@@ -236,15 +242,17 @@ fn build_plan(options: &Options) -> Result<ResetPlan> {
 
 fn summary(inspection: &Inspection) -> serde_json::Value {
     let mut value = epoch::describe(inspection);
-    value["files"] = json!(inspection
-        .files
-        .iter()
-        .map(|file| json!({
-            "path":file.path.to_string_lossy(),
-            "reason":file.reason,
-            "size":file.size,
-        }))
-        .collect::<Vec<_>>());
+    value["files"] = json!(
+        inspection
+            .files
+            .iter()
+            .map(|file| json!({
+                "path":file.path.to_string_lossy(),
+                "reason":file.reason,
+                "size":file.size,
+            }))
+            .collect::<Vec<_>>()
+    );
     value
 }
 

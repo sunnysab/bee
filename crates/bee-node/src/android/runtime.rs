@@ -5,10 +5,7 @@
 use super::config;
 use crate::{Limits, Node, journal::Journal};
 use bee_core::{
-    Error, NetworkId, NodeId, Result,
-    identity::Trust,
-    membership::Members,
-    policy::DirectPolicy,
+    Error, NetworkId, NodeId, Result, identity::Trust, membership::Members, policy::DirectPolicy,
 };
 use std::{
     path::Path,
@@ -187,9 +184,8 @@ fn run(
             node.poll(wall, now)?;
             // 序号租约用尽前续租：控制帧的序号必须严格递增，重放窗口代价是永久的。
             if node.signer.remaining() < LOW_WATER {
-                node.signer = bee_core::control::ControlSender::with_sequence_range(
-                    journal.reserve(LEASE)?,
-                )?;
+                node.signer =
+                    bee_core::control::ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
             }
             // 没有 TUN 就没有投递目的地。丢弃会计入统计，而不是当成「已送达」。
             while node.receive_ip().is_some() {

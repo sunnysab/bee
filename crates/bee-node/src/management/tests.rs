@@ -1269,7 +1269,10 @@ fn drain_persist(plane: &mut Plane) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while plane.busy {
         plane.tick(&[], WALL, 2000).unwrap();
-        assert!(Instant::now() < deadline, "management worker did not publish");
+        assert!(
+            Instant::now() < deadline,
+            "management worker did not publish"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -1305,7 +1308,10 @@ fn local_root_capacity_refusal_persists_the_latch() {
     // refusal into a durable terminal state rather than silently dropping the op.
     plane.proposals.push_back(overflow);
     let error = plane.tick(&[], WALL, 3000).unwrap_err();
-    assert!(matches!(error, Error::Invalid("MANAGEMENT_CAPACITY")), "{error:?}");
+    assert!(
+        matches!(error, Error::Invalid("MANAGEMENT_CAPACITY")),
+        "{error:?}"
+    );
     drain_persist(&mut plane);
     assert!(plane.state.is_unavailable());
     assert_eq!(
@@ -1313,8 +1319,7 @@ fn local_root_capacity_refusal_persists_the_latch() {
         Some(Termination::Capacity(CapacityKind::Table("pools")))
     );
     drop(plane);
-    let reopened =
-        store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
+    let reopened = store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
     let durable = reopened.state().unwrap();
     assert!(durable.is_unavailable(), "the latch must reach the disk");
     assert_eq!(
@@ -1331,8 +1336,14 @@ fn local_root_accept_latch_is_persisted() {
     let first = op(&root, 1, member(lab.nodes[0].id()), vec![]);
     // A different root seal at the same sequence is an accept-time fork, not a `prepare`
     // failure: the candidate latches inside `accept` and must still be written.
-    let fork = Commit::signed(&root, op(&root, 1, member([9; 32]), vec![]), 1, [0; 32], WALL)
-        .unwrap();
+    let fork = Commit::signed(
+        &root,
+        op(&root, 1, member([9; 32]), vec![]),
+        1,
+        [0; 32],
+        WALL,
+    )
+    .unwrap();
     let public = root.public();
     let (mut plane, path) = root_plane(&lab, root, "fork-latch.state");
     plane.proposals.push_back(first);
@@ -1347,8 +1358,7 @@ fn local_root_accept_latch_is_persisted() {
     drain_persist(&mut plane);
     assert!(plane.state.is_unavailable());
     drop(plane);
-    let reopened =
-        store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
+    let reopened = store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
     assert_eq!(
         reopened.state().unwrap().termination(),
         Some(Termination::Fork),

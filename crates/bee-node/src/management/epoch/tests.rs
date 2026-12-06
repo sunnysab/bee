@@ -17,10 +17,8 @@ struct Temp(PathBuf);
 impl Temp {
     fn new(label: &str) -> Self {
         let id = u64::from_be_bytes(bee_core::random().unwrap());
-        let path = std::env::temp_dir().join(format!(
-            "bee-epoch-{label}-{}-{id:x}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("bee-epoch-{label}-{}-{id:x}", std::process::id()));
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         Self(path)
@@ -73,7 +71,11 @@ fn inspect_reads_a_healthy_store_without_writing_it() {
     let state = seeded(&temp, &root, 3);
     let before = fs::read(temp.state()).unwrap();
     let inspection = inspect(&temp.state()).unwrap();
-    assert_eq!(fs::read(temp.state()).unwrap(), before, "inspect must not write");
+    assert_eq!(
+        fs::read(temp.state()).unwrap(),
+        before,
+        "inspect must not write"
+    );
     assert_eq!(inspection.context.network, NET);
     assert_eq!(inspection.context.owner, OWNER);
     assert_eq!(inspection.context.root, root.public());
@@ -102,7 +104,8 @@ fn salvage_toml_recovers_declarations_the_live_export_refuses() {
     let temp = Temp::new("salvage");
     let root = Identity::generate().unwrap();
     let mut state = seeded(&temp, &root, 2);
-    let live = crate::network_config::export_network_toml(&state, NET, EPOCH, Some([9; 16])).unwrap();
+    let live =
+        crate::network_config::export_network_toml(&state, NET, EPOCH, Some([9; 16])).unwrap();
     state.disable();
     assert!(
         crate::network_config::export_network_toml(&state, NET, EPOCH, Some([9; 16])).is_err(),
@@ -111,7 +114,10 @@ fn salvage_toml_recovers_declarations_the_live_export_refuses() {
     let mut store = Store::open(&temp.state(), NET, OWNER, root.public(), EPOCH, false).unwrap();
     store.commit(state).unwrap();
     let text = salvage_toml(&temp.state(), Some([9; 16])).unwrap();
-    assert_eq!(text, live, "salvage must reproduce the live export byte for byte");
+    assert_eq!(
+        text, live,
+        "salvage must reproduce the live export byte for byte"
+    );
     assert!(text.contains("[[members]]"));
     let parsed = crate::network_config::NetworkConfig::parse(text.as_bytes()).unwrap();
     assert_eq!(parsed.members.len(), 2);
@@ -133,15 +139,9 @@ fn plan_and_reset_require_a_verified_backup_and_an_unlatched_store_is_refused() 
     ));
     // The epoch must actually advance.
     let state = temp.state();
-    let mut latched = crate::management::store::Store::open(
-        &state,
-        NET,
-        OWNER,
-        root.public(),
-        EPOCH,
-        false,
-    )
-    .unwrap();
+    let mut latched =
+        crate::management::store::Store::open(&state, NET, OWNER, root.public(), EPOCH, false)
+            .unwrap();
     let mut next = latched.state().unwrap().clone();
     next.disable();
     latched.commit(next).unwrap();
@@ -161,13 +161,19 @@ fn plan_and_reset_require_a_verified_backup_and_an_unlatched_store_is_refused() 
         reset(&plan, CONFIRM, Some("fork")),
         Err(Error::Invalid("MANAGEMENT_ROTATION_NOT_CAPACITY"))
     ));
-    assert!(temp.state().exists(), "nothing may be removed without a backup");
+    assert!(
+        temp.state().exists(),
+        "nothing may be removed without a backup"
+    );
     // No backup was written, so a forced reset still refuses before unlinking anything.
     assert!(matches!(
         reset(&plan, CONFIRM, Some("disabled")),
         Err(Error::Invalid("BACKUP_MISSING"))
     ));
-    assert!(temp.state().exists(), "nothing may be removed without a backup");
+    assert!(
+        temp.state().exists(),
+        "nothing may be removed without a backup"
+    );
     // An unconfirmed reset never removes anything either.
     assert!(matches!(
         reset(&plan, "yes", Some("disabled")),
@@ -277,9 +283,18 @@ fn the_ipam_file_is_epoch_bound_so_a_rotation_drops_it_too() {
     let inspection = inspect(&temp.state()).unwrap();
     let names: Vec<_> = inspection
         .epoch_bound()
-        .map(|file| file.path.file_name().unwrap().to_string_lossy().into_owned())
+        .map(|file| {
+            file.path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
-    assert!(names.contains(&("management.state.ipam".to_owned())), "{names:?}");
+    assert!(
+        names.contains(&("management.state.ipam".to_owned())),
+        "{names:?}"
+    );
 }
 
 #[test]

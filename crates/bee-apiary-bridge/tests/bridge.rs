@@ -423,7 +423,12 @@ fn writes_are_only_allowed_when_listed() {
 async fn member_request_and_response_round_trip_byte_for_byte() {
     let bee = FakeBee::new();
     bee.lock().member_reply = Some(result_frame("check-1", json!({"state": "running"})));
-    let bridge = Bridge::new(bee.clone(), FakeLifecycle::default(), KeyState::Missing, config());
+    let bridge = Bridge::new(
+        bee.clone(),
+        FakeLifecycle::default(),
+        KeyState::Missing,
+        config(),
+    );
 
     let response = decode(bridge.handle(REQUEST).await);
     assert_eq!(response.id().map(Id::as_str), Some("check-1"));
@@ -442,7 +447,12 @@ async fn member_request_and_response_round_trip_byte_for_byte() {
 #[tokio::test]
 async fn member_parameter_violations_are_rejected_without_forwarding() {
     let bee = FakeBee::new();
-    let bridge = Bridge::new(bee.clone(), FakeLifecycle::default(), KeyState::Missing, config());
+    let bridge = Bridge::new(
+        bee.clone(),
+        FakeLifecycle::default(),
+        KeyState::Missing,
+        config(),
+    );
 
     let response = decode(
         bridge
@@ -455,15 +465,15 @@ async fn member_parameter_violations_are_rejected_without_forwarding() {
     );
     assert_eq!(response.id().map(Id::as_str), Some("head-1"));
     assert_eq!(error_code(&response), "INVALID_ARGUMENT");
-    assert_eq!(
-        bee.calls().len(),
-        0,
-        "参数命中时不得产生任何转发"
-    );
+    assert_eq!(bee.calls().len(), 0, "参数命中时不得产生任何转发");
 
     // 同样的方法不带这两个参数仍然直通成员 socket。
     bee.lock().member_reply = Some(result_frame("head-2", json!({"seq": "7"})));
-    let response = decode(bridge.handle(&request("head-2", "management.head", json!({}))).await);
+    let response = decode(
+        bridge
+            .handle(&request("head-2", "management.head", json!({})))
+            .await,
+    );
     assert!(response.error_body().is_none());
     assert_eq!(bee.calls().len(), 1);
 }
@@ -471,7 +481,12 @@ async fn member_parameter_violations_are_rejected_without_forwarding() {
 #[tokio::test]
 async fn unknown_methods_are_unsupported_and_not_forwarded() {
     let bee = FakeBee::new();
-    let bridge = Bridge::new(bee.clone(), FakeLifecycle::default(), KeyState::Missing, config());
+    let bridge = Bridge::new(
+        bee.clone(),
+        FakeLifecycle::default(),
+        KeyState::Missing,
+        config(),
+    );
 
     let response = decode(bridge.handle(&request("u1", "frobnicate", json!({}))).await);
     assert_eq!(response.id().map(Id::as_str), Some("u1"));
@@ -489,7 +504,10 @@ fn signing_matches_the_fixed_vector() {
         "{SIGNATURE} {}\n",
         std::str::from_utf8(REQUEST).expect("请求是 UTF-8")
     );
-    assert_eq!(String::from_utf8(frame.clone()).expect("帧是 UTF-8"), expected);
+    assert_eq!(
+        String::from_utf8(frame.clone()).expect("帧是 UTF-8"),
+        expected
+    );
 
     let recovered = auth::authenticate(&frame, &fixed_challenge(), &key.public()).expect("验签");
     assert_eq!(recovered, REQUEST);
@@ -498,7 +516,12 @@ fn signing_matches_the_fixed_vector() {
 #[tokio::test]
 async fn writes_without_a_signer_are_rejected_before_forwarding() {
     let bee = FakeBee::new();
-    let bridge = Bridge::new(bee.clone(), FakeLifecycle::default(), KeyState::Missing, config());
+    let bridge = Bridge::new(
+        bee.clone(),
+        FakeLifecycle::default(),
+        KeyState::Missing,
+        config(),
+    );
 
     for method in ["node.stop", "members.list"] {
         let response = decode(bridge.handle(&request("w1", method, json!({}))).await);
@@ -564,7 +587,12 @@ async fn bee_errors_are_rebased_on_the_client_id() {
 #[tokio::test]
 async fn malformed_requests_are_invalid_argument() {
     let bee = FakeBee::new();
-    let bridge = Bridge::new(bee.clone(), FakeLifecycle::default(), KeyState::Missing, config());
+    let bridge = Bridge::new(
+        bee.clone(),
+        FakeLifecycle::default(),
+        KeyState::Missing,
+        config(),
+    );
 
     let response = decode(bridge.handle(b"{not json}").await);
     assert_eq!(error_code(&response), "INVALID_ARGUMENT");
@@ -590,7 +618,11 @@ async fn health_reports_reachability_and_signer_state() {
         config(),
     );
 
-    let response = decode(bridge.handle(&request("h1", "apiary.health", json!({}))).await);
+    let response = decode(
+        bridge
+            .handle(&request("h1", "apiary.health", json!({})))
+            .await,
+    );
     let value = result_of(&response);
     assert_eq!(value["signer_ready"], json!(false));
     assert_eq!(value["signer_state"], json!("missing"));
@@ -606,7 +638,11 @@ async fn health_reports_reachability_and_signer_state() {
         KeyState::Ready(key),
         config(),
     );
-    let response = decode(bridge.handle(&request("h2", "apiary.health", json!({}))).await);
+    let response = decode(
+        bridge
+            .handle(&request("h2", "apiary.health", json!({})))
+            .await,
+    );
     assert_eq!(result_of(&response)["signer_ready"], json!(true));
     assert_eq!(result_of(&response)["signer_state"], json!("ready"));
 }
@@ -623,14 +659,22 @@ async fn node_lifecycle_uses_the_systemd_backend() {
     });
     let bridge = Bridge::new(bee.clone(), lifecycle.clone(), KeyState::Missing, config());
 
-    let started = decode(bridge.handle(&request("s1", "apiary.node.start", json!({}))).await);
+    let started = decode(
+        bridge
+            .handle(&request("s1", "apiary.node.start", json!({})))
+            .await,
+    );
     assert_eq!(result_of(&started)["unit"], json!("bee.service"));
     assert_eq!(
         result_of(&started)["job"],
         json!("/org/freedesktop/systemd1/job/7")
     );
 
-    let state = decode(bridge.handle(&request("s2", "apiary.node.lifecycle", json!({}))).await);
+    let state = decode(
+        bridge
+            .handle(&request("s2", "apiary.node.lifecycle", json!({})))
+            .await,
+    );
     assert_eq!(
         result_of(&state),
         &json!({
@@ -652,7 +696,11 @@ async fn systemd_failures_keep_their_codes() {
         KeyState::Missing,
         config(),
     );
-    let response = decode(bridge.handle(&request("s3", "apiary.node.start", json!({}))).await);
+    let response = decode(
+        bridge
+            .handle(&request("s3", "apiary.node.start", json!({})))
+            .await,
+    );
     assert_eq!(error_code(&response), "PERMISSION_DENIED");
 
     let bridge = Bridge::new(
@@ -661,7 +709,11 @@ async fn systemd_failures_keep_their_codes() {
         KeyState::Missing,
         config(),
     );
-    let response = decode(bridge.handle(&request("l1", "apiary.node.lifecycle", json!({}))).await);
+    let response = decode(
+        bridge
+            .handle(&request("l1", "apiary.node.lifecycle", json!({})))
+            .await,
+    );
     assert_eq!(error_code(&response), "NOT_FOUND");
 }
 
@@ -829,7 +881,11 @@ async fn sign_op_produces_a_signature_bee_accepts() {
         KeyState::Ready(key),
         config(),
     );
-    let response = decode(bridge.handle(&request("g1", "apiary.sign_op", request_body)).await);
+    let response = decode(
+        bridge
+            .handle(&request("g1", "apiary.sign_op", request_body))
+            .await,
+    );
     let value = result_of(&response);
     assert_eq!(value["public"], json!(hex(&public)));
 
@@ -856,7 +912,11 @@ async fn sign_op_rejects_malformed_input_and_missing_signer() {
     // 密钥未就绪：与其它写方法一样是 SIGNER_UNAVAILABLE，且不泄露任何输入回显。
     let response = decode(
         bridge
-            .handle(&request("g2", "apiary.sign_op", json!({"signing_input_base64": "AAAA"})))
+            .handle(&request(
+                "g2",
+                "apiary.sign_op",
+                json!({"signing_input_base64": "AAAA"}),
+            ))
             .await,
     );
     assert_eq!(error_code(&response), "SIGNER_UNAVAILABLE");

@@ -2604,9 +2604,9 @@ impl Node {
                 #[cfg(not(target_os = "linux"))]
                 let queued_at: Option<u64> = None;
                 #[cfg(target_os = "linux")]
-                if queued_at.is_some_and(|now| {
-                    node.check_member_lease(packet.peer, now, true).is_err()
-                }) {
+                if queued_at
+                    .is_some_and(|now| node.check_member_lease(packet.peer, now, true).is_err())
+                {
                     node.stats.dropped += 1;
                     node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
                     continue;
@@ -2614,12 +2614,7 @@ impl Node {
                 if node
                     .check_management_access(packet.peer, false, queued_at)
                     .and_then(|()| {
-                        node.check_management_packet(
-                            packet.peer,
-                            false,
-                            &packet.packet,
-                            queued_at,
-                        )
+                        node.check_management_packet(packet.peer, false, &packet.packet, queued_at)
                     })
                     .is_err()
                 {

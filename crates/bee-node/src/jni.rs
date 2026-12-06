@@ -109,10 +109,16 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart(
 ) -> jint {
     guard(E_INTERNAL, || {
         let Some(path) = read_string(&mut env, &config_path) else {
-            return fail(E_INVALID_ARGUMENT, "nativeStart：configPath 为空或不是合法字符串");
+            return fail(
+                E_INVALID_ARGUMENT,
+                "nativeStart：configPath 为空或不是合法字符串",
+            );
         };
         if path.is_empty() {
-            return fail(E_INVALID_ARGUMENT, "nativeStart：configPath 为空或不是合法字符串");
+            return fail(
+                E_INVALID_ARGUMENT,
+                "nativeStart：configPath 为空或不是合法字符串",
+            );
         }
         match crate::android::start(std::path::Path::new(&path)) {
             Ok(()) => OK,
@@ -150,7 +156,10 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
 ) -> jint {
     guard(E_INTERNAL, || {
         if fd < 0 {
-            return fail(E_INVALID_ARGUMENT, "nativeSetTunFd：描述符编号为负，没有可接管的描述符");
+            return fail(
+                E_INVALID_ARGUMENT,
+                "nativeSetTunFd：描述符编号为负，没有可接管的描述符",
+            );
         }
         let Ok(generation) = u64::try_from(generation) else {
             // 负代次不可能出现在任何一次真实交接里；不碰描述符之外的状态。
@@ -172,7 +181,10 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
         };
         if stale {
             drop(owned);
-            return fail(E_STALE_GENERATION, "nativeSetTunFd：代次已过期，描述符已关闭");
+            return fail(
+                E_STALE_GENERATION,
+                "nativeSetTunFd：代次已过期，描述符已关闭",
+            );
         }
         // 运行时存在，但还没有可投递的地址视图；描述符由 `android::set_tun` 关闭。
         match crate::android::set_tun(owned) {
@@ -204,7 +216,11 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeProtect
         match env.call_method(&callback, "protect", "(I)Z", &[JValue::Int(fd)]) {
             Ok(value) => match value.z() {
                 Ok(protected) => {
-                    if protected { JNI_TRUE } else { JNI_FALSE }
+                    if protected {
+                        JNI_TRUE
+                    } else {
+                        JNI_FALSE
+                    }
                 }
                 Err(_) => JNI_FALSE,
             },
@@ -260,7 +276,10 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeRegiste
             }
             Err(_) => {
                 let _ = env.exception_clear();
-                fail(E_INTERNAL, "nativeRegisterProtectCallback：无法持有回调的全局引用")
+                fail(
+                    E_INTERNAL,
+                    "nativeRegisterProtectCallback：无法持有回调的全局引用",
+                )
             }
         }
     })

@@ -103,25 +103,25 @@ pub(crate) type HostPermit = std::convert::Infallible;
 mod native_io;
 mod node;
 use native_io::NativeIo;
-pub(crate) use node::{Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, RebindProbe};
 /// 引用的记录只服务于 Linux 的 `IP_RECVERR` 错误队列比对；Android 没有错误队列。
 #[cfg(target_os = "linux")]
 pub(crate) use node::PmtuSent;
-#[cfg(any(test, feature = "lab", target_os = "linux"))]
-pub(crate) use node::{address_fields, socket_address};
+pub(crate) use node::{Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, RebindProbe};
 #[cfg(test)]
 use node::{Cached, Pending};
 pub use node::{Node, ReadyTransport, Received, Resources, Stats};
+#[cfg(any(test, feature = "lab", target_os = "linux"))]
+pub(crate) use node::{address_fields, socket_address};
 #[cfg(test)]
 mod neighbor_tests;
 mod neighbor_transports;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
 pub mod network_config;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub mod platform;
 #[cfg(test)]
 mod packet_acl_tests;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod platform;
 use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;
 #[cfg(target_os = "linux")]
@@ -133,13 +133,13 @@ mod routing;
 use path_policy_runtime::PathPolicyRuntime;
 mod session_engine;
 use session_engine::SessionEngine;
+#[cfg(target_os = "android")]
+mod jni;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;
 #[cfg(target_os = "linux")]
 pub mod service;
-#[cfg(target_os = "android")]
-mod jni;
 #[cfg(test)]
 mod stabilization_tests;
 pub mod stream;

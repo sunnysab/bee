@@ -145,10 +145,8 @@ const ADMIN_WRITES: &[&str] = &[
 /// `management.head` 的 `author_public`/`capability_proof` 只能用 admin 签名读取：
 /// 见 `crates/bee-node/src/service/mgmt_api.rs:3265-3271`，匿名分支对这两个参数直接
 /// 返回 `BAD`。
-const MEMBER_FORBIDDEN_PARAMS: &[(&str, &[&str])] = &[(
-    "management.head",
-    &["author_public", "capability_proof"],
-)];
+const MEMBER_FORBIDDEN_PARAMS: &[(&str, &[&str])] =
+    &[("management.head", &["author_public", "capability_proof"])];
 
 /// 检查成员 socket 是否接受该请求的参数。
 ///

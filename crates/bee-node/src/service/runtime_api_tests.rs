@@ -357,7 +357,10 @@ fn management_self_reports_only_the_callers_identity_and_grants() {
         );
         assert_eq!(body["root"], json!(true), "该密钥就是治理根");
         assert_eq!(body["local_root"], json!(true), "本机持有根签名密钥");
-        assert!(body["next_author_seq"].is_string(), "作者序号是十进制字符串");
+        assert!(
+            body["next_author_seq"].is_string(),
+            "作者序号是十进制字符串"
+        );
         assert_eq!(body["grants"], json!([]), "根没有自有授权条目");
 
         // 非根但持 DELEGATE_ADMIN：root=false，只看到自己那两条。
@@ -421,7 +424,11 @@ fn management_self_reports_only_the_callers_identity_and_grants() {
         .await;
         let body = &as_outsider["result"];
         assert_eq!(body["public"], json!(Hex(outsider.public())));
-        assert_eq!(body["grants"], json!([]), "无授权主体看到空列表，不是别人的行");
+        assert_eq!(
+            body["grants"],
+            json!([]),
+            "无授权主体看到空列表，不是别人的行"
+        );
 
         // 未认证的成员 socket：同样不提供。
         check_error(
@@ -529,7 +536,14 @@ fn member_rows_expose_the_acl_resource_and_no_principal() {
     crate::runtime::handle().block_on(async {
         let (mut lab, _) = managed(&[], true);
         let mut rpc = dispatcher(&lab, 0, "");
-        let reply = root(&mut lab, &mut rpc, "members.list", json!({"limit": 100}), None).await;
+        let reply = root(
+            &mut lab,
+            &mut rpc,
+            "members.list",
+            json!({"limit": 100}),
+            None,
+        )
+        .await;
         let items = reply["result"]["items"].as_array().expect("items 数组");
         assert!(!items.is_empty(), "fixture 里至少有一个成员");
         for row in items {
@@ -1786,7 +1800,14 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
         let mut rpc = dispatcher(&lab, 0, "");
 
         // 未启用路由广告：item 仍在，`routing` 是 null，不是整个 item 消失。
-        let disabled = root(&mut lab, &mut rpc, "observability.routing", json!({"limit":1}), None).await;
+        let disabled = root(
+            &mut lab,
+            &mut rpc,
+            "observability.routing",
+            json!({"limit":1}),
+            None,
+        )
+        .await;
         assert_eq!(
             disabled["result"]["items"].as_array().map(Vec::len),
             Some(1),
@@ -1826,7 +1847,14 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
                 NOW,
             )
             .unwrap();
-        let enabled = root(&mut lab, &mut rpc, "observability.routing", json!({"limit":1}), None).await;
+        let enabled = root(
+            &mut lab,
+            &mut rpc,
+            "observability.routing",
+            json!({"limit":1}),
+            None,
+        )
+        .await;
         let items = enabled["result"]["items"].as_array().unwrap();
         assert_eq!(items.len(), 1, "{enabled}");
         let view = &items[0]["routing"];
@@ -1842,8 +1870,15 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
         let refused = view["refused"].as_object().expect("{enabled}");
         for (reason, count) in refused {
             assert!(
-                ["signature", "unauthorized", "stale", "versioned", "expired", "capacity"]
-                    .contains(&reason.as_str()),
+                [
+                    "signature",
+                    "unauthorized",
+                    "stale",
+                    "versioned",
+                    "expired",
+                    "capacity"
+                ]
+                .contains(&reason.as_str()),
                 "unexpected refusal reason {reason}"
             );
             assert!(count.as_u64().is_some(), "{enabled}");
@@ -1984,7 +2019,10 @@ fn node_status_reports_management_capacity_without_authorization() {
             usage.material_used,
             usage.material_limit
         );
-        assert!(usage.image_used < usage.image_limit, "the image budget never binds");
+        assert!(
+            usage.image_used < usage.image_limit,
+            "the image budget never binds"
+        );
         assert_eq!(
             frozen.diagnostics().last().unwrap().code,
             "MANAGEMENT_CAPACITY",
@@ -1993,8 +2031,9 @@ fn node_status_reports_management_capacity_without_authorization() {
         // Nothing was published: the frozen head is the last accepted record, and the log
         // still round-trips with no new `GOVL` byte for the reason.
         let head = frozen.head();
-        let restored = State::decode_store(&frozen.encode_store().unwrap(), NET, lab.root.public(), 1)
-            .unwrap();
+        let restored =
+            State::decode_store(&frozen.encode_store().unwrap(), NET, lab.root.public(), 1)
+                .unwrap();
         assert_eq!(restored.head(), head);
         assert_eq!(
             restored.termination(),
@@ -2024,7 +2063,11 @@ fn node_status_reports_management_capacity_without_authorization() {
             "{frozen_read}"
         );
         // Capacity stays readable while frozen, which is the whole point.
-        assert_eq!(management["capacity"]["ops"], json!(usage.ops), "{frozen_read}");
+        assert_eq!(
+            management["capacity"]["ops"],
+            json!(usage.ops),
+            "{frozen_read}"
+        );
         assert_eq!(
             management["capacity"]["material_used"],
             json!(usage.material_used),
@@ -2035,7 +2078,11 @@ fn node_status_reports_management_capacity_without_authorization() {
             json!("material"),
             "{frozen_read}"
         );
-        assert_eq!(management["capacity"]["table"], json!(null), "{frozen_read}");
+        assert_eq!(
+            management["capacity"]["table"],
+            json!(null),
+            "{frozen_read}"
+        );
 
         // A restart keeps the reason but cannot recover which budget or table closed.
         let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
@@ -2062,7 +2109,11 @@ fn node_status_reports_management_capacity_without_authorization() {
             json!(null),
             "{restored_read}"
         );
-        assert_eq!(management["capacity"]["table"], json!(null), "{restored_read}");
+        assert_eq!(
+            management["capacity"]["table"],
+            json!(null),
+            "{restored_read}"
+        );
 
         // A root fork is a different reason, not capacity.
         let mut forked = lab.nodes[0].management_state().unwrap().clone();

@@ -560,7 +560,9 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     let mut corrupted = bytes.clone();
     *corrupted.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        RouteRecord::decode(&corrupted).unwrap().verify_origin([7; 32], 100),
+        RouteRecord::decode(&corrupted)
+            .unwrap()
+            .verify_origin([7; 32], 100),
         Err(Error::Invalid("ROUTE_BAD_SIGNATURE"))
     ));
     // 一个广告者不能签下另一个广告者的前缀。

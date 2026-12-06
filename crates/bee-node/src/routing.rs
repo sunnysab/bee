@@ -15,8 +15,8 @@ use bee_core::{
     identity::{Identity, Trust},
     routing::{
         AcceptPolicy, AdvertiseGroup, AdvertiseMode, CidrPrefix, ForwardingDecision,
-        ForwardingTable, MAX_ADVERTISEMENT_TTL_SECS, PeerHealth, RouteAdvertisement,
-        RouteConflict, RouteRecord, RouteResolution, RouteStatus, SubnetRoute, resolve_routes,
+        ForwardingTable, MAX_ADVERTISEMENT_TTL_SECS, PeerHealth, RouteAdvertisement, RouteConflict,
+        RouteRecord, RouteResolution, RouteStatus, SubnetRoute, resolve_routes,
     },
 };
 use sha2::{Digest, Sha256};
@@ -103,7 +103,10 @@ impl Config {
                     .iter()
                     .any(|candidate| candidate.overlaps(prefix))
         };
-        if self.publish.iter().any(|published| blocked(&published.prefix))
+        if self
+            .publish
+            .iter()
+            .any(|published| blocked(&published.prefix))
             || self.grants.iter().any(|grant| blocked(&grant.prefix))
         {
             return Err(Error::Invalid("ROUTE_BLOCKED_CONFLICT"));
@@ -324,9 +327,10 @@ impl Routes {
                 if idempotent {
                     return Ok(());
                 }
-                return Err(
-                    self.refuse(Error::Invalid("ROUTE_SEQUENCE_CONFLICT"), Refusal::Versioned)
-                );
+                return Err(self.refuse(
+                    Error::Invalid("ROUTE_SEQUENCE_CONFLICT"),
+                    Refusal::Versioned,
+                ));
             }
         }
         if record.withdraw {
@@ -652,10 +656,16 @@ impl Routes {
                 .entry(key)
                 .and_modify(|floor| {
                     if sequence > floor.sequence {
-                        *floor = Floor { sequence, withdrawn };
+                        *floor = Floor {
+                            sequence,
+                            withdrawn,
+                        };
                     }
                 })
-                .or_insert(Floor { sequence, withdrawn });
+                .or_insert(Floor {
+                    sequence,
+                    withdrawn,
+                });
         }
     }
 }
@@ -949,7 +959,10 @@ fn fingerprint(
         hash.update([u8::from(peer.reachable)]);
         hash.update(peer.rtt_us.unwrap_or(u64::MAX).to_be_bytes());
     }
-    hash.update([u8::from(accept.accept_subnets), u8::from(accept.exit_allow_lan)]);
+    hash.update([
+        u8::from(accept.accept_subnets),
+        u8::from(accept.exit_allow_lan),
+    ]);
     for group in &accept.accepted_groups {
         hash.update(group.as_str().as_bytes());
         hash.update([0]);
@@ -1030,8 +1043,7 @@ impl Store {
                 .map_err(|_| Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"))?;
             // One row keeps fixed columns, so the padding after the group is never a name.
             let advertiser: NodeId = row[51..83].try_into().expect("fixed advertiser");
-            let sequence =
-                u64::from_be_bytes(row[83..91].try_into().expect("fixed sequence"));
+            let sequence = u64::from_be_bytes(row[83..91].try_into().expect("fixed sequence"));
             let withdrawn = row[91] & 1 != 0;
             rows.push((
                 (
@@ -1182,11 +1194,7 @@ impl Node {
     }
 
     /// Reuse an address view the caller already materialized, so one pump allocates it once.
-    pub(crate) fn routing_observe_members(
-        &mut self,
-        members: BTreeMap<IpAddr, NodeId>,
-        now: u64,
-    ) {
+    pub(crate) fn routing_observe_members(&mut self, members: BTreeMap<IpAddr, NodeId>, now: u64) {
         if self.routing.is_none() {
             return;
         }

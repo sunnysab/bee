@@ -18,11 +18,7 @@ use bee_apiary_core::{
     rpc::{self, Hex, Id, MAX_INPUT, Request, Response},
 };
 use serde_json::json;
-use std::{
-    io,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{io, path::PathBuf, time::Duration};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -86,16 +82,14 @@ impl<B: Bee, L: Lifecycle> Bridge<B, L> {
         let (read, mut write) = tokio::io::split(stream);
         let mut reader = BufReader::new(read);
         loop {
-            let incoming = match tokio::time::timeout(
-                self.config.idle,
-                read_frame(&mut reader, MAX_INPUT),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                // 空闲超时：正常退出，让 systemd 回收本实例。
-                Err(_) => return Ok(()),
-            };
+            let incoming =
+                match tokio::time::timeout(self.config.idle, read_frame(&mut reader, MAX_INPUT))
+                    .await
+                {
+                    Ok(result) => result?,
+                    // 空闲超时：正常退出，让 systemd 回收本实例。
+                    Err(_) => return Ok(()),
+                };
             let (response, close) = match incoming {
                 Incoming::Closed => return Ok(()),
                 Incoming::TooLarge => (
@@ -284,11 +278,7 @@ fn relay(outcome: Result<Result<Vec<u8>, Error>, Error>, id: Id) -> Response {
             Ok(response) if response.id() == Some(&id) => response,
             Ok(response) => match response.error_body() {
                 // bee 认证失败时回 `id: null`;把错误体挂回客户端自己的 id 上。
-                Some(error) => Response::error(
-                    Some(id),
-                    error.code.clone(),
-                    error.message.clone(),
-                ),
+                Some(error) => Response::error(Some(id), error.code.clone(), error.message.clone()),
                 None => Response::error(
                     Some(id),
                     ErrorCode::Internal,

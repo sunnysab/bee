@@ -232,7 +232,10 @@ mod tests {
             );
             // The source selector is a different defect, pinned separately: a member's packet
             // keeps its overlay source, so only the destination identifies it.
-            assert!(!line.contains(" saddr "), "masquerade must not select saddr:\n{line}");
+            assert!(
+                !line.contains(" saddr "),
+                "masquerade must not select saddr:\n{line}"
+            );
         }
         assert_eq!(rules, 2, "one rule per masqueraded prefix:\n{document}");
         // The generated document must contain no masquerade rule outside the loop above.

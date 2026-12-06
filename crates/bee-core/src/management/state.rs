@@ -1205,8 +1205,7 @@ impl State {
             Action::PutPathPolicy(policy) => (
                 self.path_policies.len(),
                 MAX_PATH_POLICIES,
-                self.path_policies
-                    .contains_key(&(policy.node, policy.peer)),
+                self.path_policies.contains_key(&(policy.node, policy.peer)),
                 "path_policies",
             ),
             Action::RemoveMember(_)

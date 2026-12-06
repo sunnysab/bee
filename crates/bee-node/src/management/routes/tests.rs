@@ -213,7 +213,13 @@ fn desired_accepts_host_unicast_and_unique_local_six_only() {
         )
     }
     // A wider prefix and a default are routable; a global IPv6 prefix is a legitimate exit.
-    for good in ["10.20.0.0/16", "0.0.0.0/0", "fd00::/64", "::/0", "2001:db8::/32"] {
+    for good in [
+        "10.20.0.0/16",
+        "0.0.0.0/0",
+        "fd00::/64",
+        "::/0",
+        "2001:db8::/32",
+    ] {
         assert!(desired(1, &[], &[good]).validate().is_ok(), "{good}");
     }
 }
@@ -399,7 +405,10 @@ fn an_address_only_advance_is_not_a_same_version_rewrite() {
     };
     assert!(routes.check_version(&same).is_ok());
     // A new number with identical route content is a fresh version, never a conflict.
-    let bumped = Desired { version: 8, ..same.clone() };
+    let bumped = Desired {
+        version: 8,
+        ..same.clone()
+    };
     assert!(routes.check_version(&bumped).is_ok());
     // The conflict is only content changing under one number.
     let rewritten = Desired {
@@ -551,9 +560,7 @@ fn gateway_routes_skip_published_prefixes_and_the_default_route() {
     let selected: BTreeSet<_> = advertised
         .iter()
         .copied()
-        .filter(|prefix| {
-            !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
-        })
+        .filter(|prefix| !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix)))
         .collect();
     assert_eq!(
         selected.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -609,12 +616,13 @@ fn gateway_prefixes_are_routable_but_reserved_ones_are_not() {
 /// 主机前缀的 argv 拼写必须与改动前逐字相同：既有部署的 `ip route` 行为不能变。
 #[test]
 fn host_prefix_spelling_is_unchanged() {
-    for (address, expected) in [
-        ("10.20.0.1", "10.20.0.1/32"),
-        ("fc00::1", "fc00::1/128"),
-    ] {
+    for (address, expected) in [("10.20.0.1", "10.20.0.1/32"), ("fc00::1", "fc00::1/128")] {
         assert_eq!(host_prefix(address.parse().unwrap()), expected);
-        let prefix = CidrPrefix::new(address.parse().unwrap(), if address.contains(':') { 128 } else { 32 }).unwrap();
+        let prefix = CidrPrefix::new(
+            address.parse().unwrap(),
+            if address.contains(':') { 128 } else { 32 },
+        )
+        .unwrap();
         assert_eq!(prefix.to_string(), expected);
     }
 }

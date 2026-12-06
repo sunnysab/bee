@@ -606,9 +606,7 @@ impl Bridge {
             };
             // 网关还要把内网回包送回 mesh：此时源是它自己发布前缀内的地址，不是本机地址。
             // 只有本机 publish 能给出这个判断，远端广告的 masquerade 位永远不会。
-            if !local.contains(&flow.source)
-                && node.routing_publishes(flow.source).is_none()
-            {
+            if !local.contains(&flow.source) && node.routing_publishes(flow.source).is_none() {
                 self.stats.dropped += 1;
                 continue;
             }
@@ -853,14 +851,20 @@ mod tests {
         };
         let plan = crate::routing::RoutingPlan {
             routes: BTreeSet::new(),
-            masquerade: [cidr("0.0.0.0", 0), cidr("10.20.0.0", 24)].into_iter().collect(),
+            masquerade: [cidr("0.0.0.0", 0), cidr("10.20.0.0", 24)]
+                .into_iter()
+                .collect(),
             forward: true,
         };
         let mut filtered = plan.masquerade.clone();
         filtered.retain(|prefix: &bee_core::routing::CidrPrefix| {
             prefix.is_default() || !local.iter().any(|own| prefix.contains(*own))
         });
-        assert_eq!(filtered.len(), 2, "both prefixes survive the overlay-space filter");
+        assert_eq!(
+            filtered.len(),
+            2,
+            "both prefixes survive the overlay-space filter"
+        );
         assert!(filtered.contains(&cidr("0.0.0.0", 0)));
     }
 

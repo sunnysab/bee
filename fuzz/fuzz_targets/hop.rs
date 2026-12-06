@@ -1,8 +1,8 @@
 #![no_main]
 //! Fixed public test keys exercise ingress parsing and authentication-before-commit.
-use libfuzzer_sys::fuzz_target;
 use bee_core::hop::{HopKey, IngressAuth, derive};
 use bee_wire::DataHeader;
+use libfuzzer_sys::fuzz_target;
 use std::sync::{Arc, LazyLock};
 
 const PATH: [u8; 16] = [0x33; 16];

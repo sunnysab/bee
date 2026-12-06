@@ -83,9 +83,7 @@ pub struct Inspection {
 impl Inspection {
     /// The files a new epoch must not reuse, with the reason each one is dropped.
     pub fn epoch_bound(&self) -> impl Iterator<Item = &BoundFile> {
-        self.files
-            .iter()
-            .filter(|file| file.reason != "preserved")
+        self.files.iter().filter(|file| file.reason != "preserved")
     }
 
     /// Files that are reported but never dropped by a reset.
@@ -282,7 +280,11 @@ pub fn reset(
         return Err(Error::Invalid("MANAGEMENT_RESET_PLAN_CHANGED"));
     }
     for file in &current.files {
-        let backup = backup_path(&approved.backup_dir, &current.inspection.state_file, &file.path);
+        let backup = backup_path(
+            &approved.backup_dir,
+            &current.inspection.state_file,
+            &file.path,
+        );
         verify_backup(&file.path, &backup)?;
     }
     let mut removed = Vec::with_capacity(current.files.len());

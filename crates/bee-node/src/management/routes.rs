@@ -11,10 +11,7 @@
 //! a subnet gateway or exit node needs the wider form. Kernel forwarding and masquerade are a
 //! separate, opt-in part of the same version: only a node that publishes a prefix asks for them.
 use crate::tun::in_owned_namespace;
-use bee_core::{
-    Error, Result,
-    routing::CidrPrefix,
-};
+use bee_core::{Error, Result, routing::CidrPrefix};
 use std::{
     collections::BTreeSet,
     net::IpAddr,
@@ -69,11 +66,11 @@ impl Desired {
             return Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"));
         }
         // 一个地址同时是本机地址与该链路的目标会自相矛盾。
-        if self
-            .routes
-            .iter()
-            .any(|route| self.addresses.iter().any(|address| route.contains(*address)))
-        {
+        if self.routes.iter().any(|route| {
+            self.addresses
+                .iter()
+                .any(|address| route.contains(*address))
+        }) {
             return Err(Error::Invalid("OWNED_ROUTES_OVERLAP"));
         }
         // 转发与 NAT 只属于网关角色：没有转发就没有可伪装的流量。
@@ -92,11 +89,7 @@ struct Delta {
     new_routes: Vec<CidrPrefix>,
 }
 
-fn delta(
-    addresses: &BTreeSet<IpAddr>,
-    routes: &BTreeSet<CidrPrefix>,
-    desired: &Desired,
-) -> Delta {
+fn delta(addresses: &BTreeSet<IpAddr>, routes: &BTreeSet<CidrPrefix>, desired: &Desired) -> Delta {
     Delta {
         stale_routes: routes.difference(&desired.routes).copied().collect(),
         stale_addresses: addresses.difference(&desired.addresses).copied().collect(),

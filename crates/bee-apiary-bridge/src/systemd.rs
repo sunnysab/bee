@@ -62,9 +62,7 @@ pub struct SystemdUnit {
 impl SystemdUnit {
     /// 操作指定单元。
     pub fn new(unit: impl Into<String>) -> Self {
-        Self {
-            unit: unit.into(),
-        }
+        Self { unit: unit.into() }
     }
 
     /// 操作 `bee.service`。
@@ -159,10 +157,7 @@ fn dbus_error(error: zbus::Error) -> Error {
                     "systemd or polkit refused the operation",
                 )
             } else {
-                Error::rejected(
-                    ErrorCode::Internal,
-                    format!("systemd call failed: {name}"),
-                )
+                Error::rejected(ErrorCode::Internal, format!("systemd call failed: {name}"))
             }
         }
         zbus::Error::InputOutput(_)

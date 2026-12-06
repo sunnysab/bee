@@ -392,5 +392,11 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
         live
     );
     // And it parses back to declarations a fresh chain can plan against.
-    assert_eq!(parse(&live), NetworkConfig { description: None, ..desired });
+    assert_eq!(
+        parse(&live),
+        NetworkConfig {
+            description: None,
+            ..desired
+        }
+    );
 }

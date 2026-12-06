@@ -1,7 +1,7 @@
 #![no_main]
 //! Pre-auth fragment bytes may be decoded, but cannot construct the private authenticated token.
-use libfuzzer_sys::fuzz_target;
 use bee_wire::fragment::FragmentHeader;
+use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     if let Ok((header, chunk)) = FragmentHeader::decode(data) {
         assert_eq!(header.encode(chunk).unwrap(), data);

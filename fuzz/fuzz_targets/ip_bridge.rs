@@ -3,8 +3,8 @@
 #[path = "../../crates/bee-node/src/service/bridge/flow.rs"]
 mod flow;
 
-use libfuzzer_sys::fuzz_target;
 use bee_path::manager::FlowKey;
+use libfuzzer_sys::fuzz_target;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 fn word(bytes: &[u8]) -> u16 {

@@ -310,9 +310,7 @@ fn failure(id: Value, failure: Error) -> Value {
             | "MANAGEMENT_PROOF_DEPTH",
         ) => "PERMISSION_DENIED",
         Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER") => "NOT_FOUND",
-        Error::Invalid("MANAGEMENT_MEMBER_REMOVED" | "MANAGEMENT_CAPABILITY_REVOKED") => {
-            "CONFLICT"
-        }
+        Error::Invalid("MANAGEMENT_MEMBER_REMOVED" | "MANAGEMENT_CAPABILITY_REVOKED") => "CONFLICT",
         Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
         Error::Invalid(
             "DHT_BOOTSTRAP_NOT_PERMITTED"

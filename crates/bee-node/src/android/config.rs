@@ -8,10 +8,6 @@
 
 use crate::MAX_BIND_ADDRESSES;
 use bee_core::{Error, Result};
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-};
 #[cfg(target_os = "android")]
 use std::{
     fs::OpenOptions,
@@ -19,6 +15,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
+use std::{net::SocketAddr, path::PathBuf};
 
 /// 配置上限；与 `service::member_config` 的同类边界保持同一量级。
 #[cfg(target_os = "android")]
@@ -116,10 +113,7 @@ pub(super) fn hex32(text: &str) -> Result<[u8; 32]> {
 
 #[cfg(target_os = "android")]
 pub(super) fn read_ticket(path: &Path) -> Result<bee_core::membership::Ticket> {
-    bee_core::membership::Ticket::decode(&protected(
-        path,
-        bee_core::membership::TICKET_LEN,
-    )?)
+    bee_core::membership::Ticket::decode(&protected(path, bee_core::membership::TICKET_LEN)?)
 }
 
 /// 解析监听项。Android 不做接口枚举，因此只接受字面单播地址；端口 0 由内核选择，是合法的。
@@ -165,7 +159,13 @@ mod tests {
     #[test]
     fn hex_ids_reject_everything_but_thirty_two_lowercase_bytes() {
         assert!(hex32(&"ab".repeat(32)).is_ok());
-        for bad in ["", "ab", &"ab".repeat(31), &"ab".repeat(33), &"zz".repeat(32)] {
+        for bad in [
+            "",
+            "ab",
+            &"ab".repeat(31),
+            &"ab".repeat(33),
+            &"zz".repeat(32),
+        ] {
             assert!(matches!(hex32(bad), Err(Error::Invalid("BAD_NODE_ID"))));
         }
     }
@@ -195,10 +195,7 @@ mod tests {
 
     #[test]
     fn peer_endpoints_must_be_unicast_targets() {
-        assert_eq!(
-            endpoints(&["192.0.2.7:51830".to_owned()]).unwrap().len(),
-            1
-        );
+        assert_eq!(endpoints(&["192.0.2.7:51830".to_owned()]).unwrap().len(), 1);
         for bad in [
             vec!["192.0.2.7:0".to_owned()],
             vec!["0.0.0.0:51830".to_owned()],
@@ -246,7 +243,13 @@ next = "dd"
         );
         assert_eq!(config.bootstraps[0].endpoints, ["192.0.2.8:51830"]);
         assert_eq!(config.routes.len(), 1);
-        assert_eq!((config.routes[0].node.as_str(), config.routes[0].next.as_str()), ("cc", "dd"));
+        assert_eq!(
+            (
+                config.routes[0].node.as_str(),
+                config.routes[0].next.as_str()
+            ),
+            ("cc", "dd")
+        );
         assert_eq!(
             endpoints(&config.bootstraps[0].endpoints).unwrap()[0].port(),
             51830

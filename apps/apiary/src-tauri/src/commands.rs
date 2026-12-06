@@ -305,7 +305,11 @@ fn parse_join_stdout(stdout: &str, session_user: Option<&str>) -> Option<JoinOut
 
 /// stderr 只取第一行、限长，避免把助手的整段日志塞进界面。
 fn join_detail(stderr: &str) -> String {
-    let line = stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
     line.chars().take(300).collect()
 }
 

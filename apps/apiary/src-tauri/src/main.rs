@@ -134,8 +134,20 @@ fn build_menu(app: &AppHandle<Wry>) -> tauri::Result<Menu<Wry>> {
     let edit = Submenu::with_items(app, "编辑", true, &[&copy, &paste, &select_all])?;
 
     let reload = MenuItem::with_id(app, menu_ids::RELOAD, "重新加载", true, Some("CmdOrCtrl+R"))?;
-    let actual = MenuItem::with_id(app, menu_ids::ACTUAL_SIZE, "实际大小", true, Some("CmdOrCtrl+0"))?;
-    let zoom_in = MenuItem::with_id(app, menu_ids::ZOOM_IN, "放大", true, Some("CmdOrCtrl+Equal"))?;
+    let actual = MenuItem::with_id(
+        app,
+        menu_ids::ACTUAL_SIZE,
+        "实际大小",
+        true,
+        Some("CmdOrCtrl+0"),
+    )?;
+    let zoom_in = MenuItem::with_id(
+        app,
+        menu_ids::ZOOM_IN,
+        "放大",
+        true,
+        Some("CmdOrCtrl+Equal"),
+    )?;
     let zoom_out = MenuItem::with_id(app, menu_ids::ZOOM_OUT, "缩小", true, Some("CmdOrCtrl+-"))?;
     let divider = PredefinedMenuItem::separator(app)?;
     let view = Submenu::with_items(

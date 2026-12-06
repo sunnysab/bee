@@ -456,7 +456,11 @@ fn retained_from_reports_the_compacted_floor() {
     assert_eq!(state.retained_from(), 1);
     state.compact(&root()).unwrap();
     assert_eq!(state.retained_commit_count(), 0);
-    assert_eq!(state.retained_from(), 4, "window restarts above the checkpoint");
+    assert_eq!(
+        state.retained_from(),
+        4,
+        "window restarts above the checkpoint"
+    );
     append(&mut state, policy(9));
     assert_eq!(state.retained_from(), 4, "the next commit resumes at seq 4");
 }

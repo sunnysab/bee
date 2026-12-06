@@ -1,10 +1,10 @@
 //! Shared single-thread Tokio executor and lazy registration of owned nonblocking descriptors.
+use std::io;
 #[cfg(any(test, target_os = "linux"))]
 use std::{
     future::pending,
     sync::{LazyLock, mpsc},
 };
-use std::io;
 #[cfg(any(test, target_os = "linux"))]
 use tokio::runtime::Handle;
 

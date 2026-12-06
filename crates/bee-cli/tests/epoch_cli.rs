@@ -4,9 +4,7 @@
 
 use bee_core::{
     identity::Identity,
-    management::{
-        Action, Claims, Commit, Op, PERMANENT, PoolKind, SetIpPool, State, MAX_POOLS,
-    },
+    management::{Action, Claims, Commit, MAX_POOLS, Op, PERMANENT, PoolKind, SetIpPool, State},
 };
 use bee_node::management::store::Store;
 use std::{
@@ -17,7 +15,10 @@ use std::{
 };
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_bee")).args(args).output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_bee"))
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 struct Lab(PathBuf);
@@ -139,35 +140,89 @@ fn a_reset_refuses_until_a_verified_backup_exists_and_never_writes_a_plan() {
     let backup = backup.to_str().unwrap();
 
     // Planning writes nothing at all.
-    let plan = run(&["admin", "governance", "epoch-plan", state, "--backup-dir", backup, "--epoch", "2"]);
+    let plan = run(&[
+        "admin",
+        "governance",
+        "epoch-plan",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
+    ]);
     assert!(plan.status.success(), "{}", stderr(&plan));
     assert!(Path::new(state).exists());
-    assert!(!Path::new(backup).exists(), "a plan must not create the backup tree");
+    assert!(
+        !Path::new(backup).exists(),
+        "a plan must not create the backup tree"
+    );
 
     // A wrong confirmation is refused.
     let wrong = run(&[
-        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
-        "--confirm", "yes",
+        "admin",
+        "governance",
+        "epoch-apply",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
+        "--confirm",
+        "yes",
     ]);
     assert_eq!(wrong.status.code(), Some(1));
-    assert!(stderr(&wrong).contains("MANAGEMENT_RESET_NOT_CONFIRMED"), "{}", stderr(&wrong));
+    assert!(
+        stderr(&wrong).contains("MANAGEMENT_RESET_NOT_CONFIRMED"),
+        "{}",
+        stderr(&wrong)
+    );
     assert!(Path::new(state).exists());
 
     // The right phrase without a backup is refused for a different, explicit reason.
     let unbacked = run(&[
-        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
-        "--confirm", "rotate-epoch",
+        "admin",
+        "governance",
+        "epoch-apply",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
+        "--confirm",
+        "rotate-epoch",
     ]);
     assert_eq!(unbacked.status.code(), Some(1));
-    assert!(stderr(&unbacked).contains("BACKUP_MISSING"), "{}", stderr(&unbacked));
-    assert!(Path::new(state).exists(), "no byte may be removed without a backup");
+    assert!(
+        stderr(&unbacked).contains("BACKUP_MISSING"),
+        "{}",
+        stderr(&unbacked)
+    );
+    assert!(
+        Path::new(state).exists(),
+        "no byte may be removed without a backup"
+    );
 
     // With the backup written and verified, the same command removes the file.
-    let backup_run = run(&["admin", "governance", "epoch-backup", state, "--backup-dir", backup]);
+    let backup_run = run(&[
+        "admin",
+        "governance",
+        "epoch-backup",
+        state,
+        "--backup-dir",
+        backup,
+    ]);
     assert!(backup_run.status.success(), "{}", stderr(&backup_run));
     let applied = run(&[
-        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
-        "--confirm", "rotate-epoch",
+        "admin",
+        "governance",
+        "epoch-apply",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
+        "--confirm",
+        "rotate-epoch",
     ]);
     assert!(applied.status.success(), "{}", stderr(&applied));
     assert!(!Path::new(state).exists());
@@ -191,7 +246,14 @@ fn a_non_capacity_latch_requires_the_matching_force_reason() {
     let backup = backup.to_str().unwrap();
 
     let plan = run(&[
-        "admin", "governance", "epoch-plan", state, "--backup-dir", backup, "--epoch", "2",
+        "admin",
+        "governance",
+        "epoch-plan",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
     ]);
     assert!(plan.status.success(), "{}", stderr(&plan));
     assert!(
@@ -199,12 +261,27 @@ fn a_non_capacity_latch_requires_the_matching_force_reason() {
         "{}",
         String::from_utf8_lossy(&plan.stdout)
     );
-    let backup_run = run(&["admin", "governance", "epoch-backup", state, "--backup-dir", backup]);
+    let backup_run = run(&[
+        "admin",
+        "governance",
+        "epoch-backup",
+        state,
+        "--backup-dir",
+        backup,
+    ]);
     assert!(backup_run.status.success(), "{}", stderr(&backup_run));
 
     let unforced = run(&[
-        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
-        "--confirm", "rotate-epoch",
+        "admin",
+        "governance",
+        "epoch-apply",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
+        "--confirm",
+        "rotate-epoch",
     ]);
     assert_eq!(unforced.status.code(), Some(1));
     assert!(
@@ -212,11 +289,24 @@ fn a_non_capacity_latch_requires_the_matching_force_reason() {
         "{}",
         stderr(&unforced)
     );
-    assert!(Path::new(state).exists(), "an unforced reset must not delete");
+    assert!(
+        Path::new(state).exists(),
+        "an unforced reset must not delete"
+    );
 
     let wrong = run(&[
-        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
-        "--confirm", "rotate-epoch", "--force-reason", "fork",
+        "admin",
+        "governance",
+        "epoch-apply",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
+        "--confirm",
+        "rotate-epoch",
+        "--force-reason",
+        "fork",
     ]);
     assert_eq!(wrong.status.code(), Some(1));
     assert!(
@@ -227,8 +317,18 @@ fn a_non_capacity_latch_requires_the_matching_force_reason() {
     assert!(Path::new(state).exists());
 
     let forced = run(&[
-        "admin", "governance", "epoch-apply", state, "--backup-dir", backup, "--epoch", "2",
-        "--confirm", "rotate-epoch", "--force-reason", "disabled",
+        "admin",
+        "governance",
+        "epoch-apply",
+        state,
+        "--backup-dir",
+        backup,
+        "--epoch",
+        "2",
+        "--confirm",
+        "rotate-epoch",
+        "--force-reason",
+        "disabled",
     ]);
     assert!(forced.status.success(), "{}", stderr(&forced));
     assert!(!Path::new(state).exists());
@@ -246,10 +346,20 @@ fn a_healthy_store_is_not_rotated_by_deleting_its_log() {
     let path = lab.state();
     let backup = lab.0.join("backup");
     let output = run(&[
-        "admin", "governance", "epoch-plan", path.to_str().unwrap(),
-        "--backup-dir", backup.to_str().unwrap(), "--epoch", "2",
+        "admin",
+        "governance",
+        "epoch-plan",
+        path.to_str().unwrap(),
+        "--backup-dir",
+        backup.to_str().unwrap(),
+        "--epoch",
+        "2",
     ]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("MANAGEMENT_STORE_HEALTHY"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("MANAGEMENT_STORE_HEALTHY"),
+        "{}",
+        stderr(&output)
+    );
     assert!(path.exists());
 }

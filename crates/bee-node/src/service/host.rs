@@ -1545,7 +1545,9 @@ impl Encoder {
 
     fn apply(desired: &Desired, endpoints: &BTreeSet<IpAddr>, ns: u64) -> Result<Vec<u8>> {
         let mut encoder = Self::new(0x03);
-        encoder.bytes.extend_from_slice(&desired.version.to_be_bytes());
+        encoder
+            .bytes
+            .extend_from_slice(&desired.version.to_be_bytes());
         encoder.set("addresses", &desired.addresses)?;
         encoder.prefixes("routes", &desired.routes)?;
         encoder.prefixes("masquerade", &desired.masquerade)?;
@@ -1907,11 +1909,8 @@ mod tests {
         // Three maximal prefix sets still fit the 64 KiB record limit.
         let all: BTreeSet<bee_core::routing::CidrPrefix> = (0..512u128)
             .map(|index| {
-                bee_core::routing::CidrPrefix::new(
-                    IpAddr::V6(std::net::Ipv6Addr::from(index)),
-                    128,
-                )
-                .unwrap()
+                bee_core::routing::CidrPrefix::new(IpAddr::V6(std::net::Ipv6Addr::from(index)), 128)
+                    .unwrap()
             })
             .collect();
         let largest = Desired {
@@ -1928,9 +1927,8 @@ mod tests {
         let mut over = full.clone();
         over.insert("ffff::1".parse().unwrap());
         let mut over_prefixes = all.clone();
-        over_prefixes.insert(
-            bee_core::routing::CidrPrefix::new("ffff::1".parse().unwrap(), 128).unwrap(),
-        );
+        over_prefixes
+            .insert(bee_core::routing::CidrPrefix::new("ffff::1".parse().unwrap(), 128).unwrap());
         // Every set field is bounded before any element is read. The bytes before each field are
         // the preceding empty sets and the forwarding flag, so each case is a real prefix of a
         // well-formed frame.

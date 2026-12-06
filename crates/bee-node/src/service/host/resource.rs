@@ -526,8 +526,7 @@ impl Resource {
             // Recorded before the write is attempted: if it succeeds we must restore it, and if it
             // fails the value did not change, so restoring is a no-op that cannot make it worse.
             self.lock().forwarding_written.insert(path);
-            std::fs::write(path, b"1\n")
-                .map_err(|_| Error::Invalid("HOST_FORWARD_WRITE"))?;
+            std::fs::write(path, b"1\n").map_err(|_| Error::Invalid("HOST_FORWARD_WRITE"))?;
         }
         Ok(())
     }
@@ -589,23 +588,30 @@ impl Resource {
     /// the stdin write is bounded by the same deadline as the wait, and a non-zero exit is an
     /// error rather than a warning.
     fn nft_run(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
-        self.nft_call(kind, &["-f", "-"], Some(document), Some(deadline), NatCall::Install)
-            .map(|_| ())
+        self.nft_call(
+            kind,
+            &["-f", "-"],
+            Some(document),
+            Some(deadline),
+            NatCall::Install,
+        )
+        .map(|_| ())
     }
 
-    fn nft_capture(
-        &self,
-        kind: &'static str,
-        args: &[&str],
-        deadline: Instant,
-    ) -> Result<Vec<u8>> {
+    fn nft_capture(&self, kind: &'static str, args: &[&str], deadline: Instant) -> Result<Vec<u8>> {
         self.nft_call(kind, args, None, Some(deadline), NatCall::Inspect)
     }
 
     /// The delete half of the ruleset. It is deliberately *not* gated on "may still start".
     fn nft_delete(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
-        self.nft_call(kind, &["-f", "-"], Some(document), Some(deadline), NatCall::TearDown)
-            .map(|_| ())
+        self.nft_call(
+            kind,
+            &["-f", "-"],
+            Some(document),
+            Some(deadline),
+            NatCall::TearDown,
+        )
+        .map(|_| ())
     }
 
     /// One `nft` invocation through the pinned descriptor.
@@ -1963,11 +1969,7 @@ mod tests {
             );
         }
         // The same shapes are accepted once the accepted view carries them, including a default.
-        let gateway = accepted(
-            &[],
-            &["10.7.0.0/24", "fd00::/64", "0.0.0.0/0"],
-            &[],
-        );
+        let gateway = accepted(&[], &["10.7.0.0/24", "fd00::/64", "0.0.0.0/0"], &[]);
         for planned in [
             vec!["-4", "route", "add", "10.7.0.0/24", "dev", "bee0"],
             vec!["-6", "route", "add", "fd00::/64", "dev", "bee0"],
@@ -2393,7 +2395,13 @@ priority = 5200";
         // all coverage.
         for covered in ["192.168.1.60", "fd00:99::2", "198.18.1.1"] {
             assert_eq!(
-                failure(conflicts(&observation, &empty, &prefixes(&[covered]), &no_masquerade, &empty)),
+                failure(conflicts(
+                    &observation,
+                    &empty,
+                    &prefixes(&[covered]),
+                    &no_masquerade,
+                    &empty
+                )),
                 "HOST_ROUTE_CONFLICT",
                 "{covered}"
             );
@@ -2525,8 +2533,26 @@ priority = 5200";
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
         let no_masquerade: BTreeSet<CidrPrefix> = BTreeSet::new();
         // The mirrored host route is installable as an address and as a route of its own table.
-        assert!(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &no_masquerade, &empty).is_ok());
-        assert!(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &no_masquerade, &empty).is_ok());
+        assert!(
+            conflicts(
+                &observation,
+                &set(&["fd00::2"]),
+                &no_routes,
+                &no_masquerade,
+                &empty
+            )
+            .is_ok()
+        );
+        assert!(
+            conflicts(
+                &observation,
+                &empty,
+                &prefixes(&["fd00::2"]),
+                &no_masquerade,
+                &empty
+            )
+            .is_ok()
+        );
         // The capturing prefix of the same snapshot still refuses, so only `throw` was dropped.
         assert_eq!(
             failure(conflicts(
@@ -2556,12 +2582,24 @@ priority = 5200";
                 routes: routes_of("bee0", &beside, true).expect("mixed snapshot"),
             };
             assert_eq!(
-                failure(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &no_masquerade, &empty)),
+                failure(conflicts(
+                    &observation,
+                    &set(&["fd00::2"]),
+                    &no_routes,
+                    &no_masquerade,
+                    &empty
+                )),
                 "HOST_ROUTE_CONFLICT",
                 "{kind}"
             );
             assert_eq!(
-                failure(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &no_masquerade, &empty)),
+                failure(conflicts(
+                    &observation,
+                    &empty,
+                    &prefixes(&["fd00::2"]),
+                    &no_masquerade,
+                    &empty
+                )),
                 "HOST_ROUTE_CONFLICT",
                 "{kind}"
             );
@@ -2871,12 +2909,20 @@ priority = 5200";
                 .status
                 .success()
         };
-        assert!(!table_exists(), "the namespace starts without a bee_nat table");
+        assert!(
+            !table_exists(),
+            "the namespace starts without a bee_nat table"
+        );
 
         let mut masquerade = BTreeSet::new();
         masquerade.insert(CidrPrefix::new("10.8.0.0".parse().unwrap(), 16).unwrap());
-        resource.sync_gateway(true, &masquerade, deadline()).unwrap();
-        assert!(table_exists(), "a gateway version must install the nat table");
+        resource
+            .sync_gateway(true, &masquerade, deadline())
+            .unwrap();
+        assert!(
+            table_exists(),
+            "a gateway version must install the nat table"
+        );
         let listing = String::from_utf8(
             std::process::Command::new("nft")
                 .args(["list", "table", nat::FAMILY, nat::TABLE])
@@ -2895,7 +2941,12 @@ priority = 5200";
         );
 
         // 撤掉网关：表必须真的消失，否则停止后规则还在改写宿主流量。
-        resource.sync_gateway(false, &BTreeSet::new(), deadline()).unwrap();
-        assert!(!table_exists(), "withdrawing the gateway must delete the table");
+        resource
+            .sync_gateway(false, &BTreeSet::new(), deadline())
+            .unwrap();
+        assert!(
+            !table_exists(),
+            "withdrawing the gateway must delete the table"
+        );
     }
 }

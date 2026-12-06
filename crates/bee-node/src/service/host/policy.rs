@@ -1152,11 +1152,23 @@ mod tests {
         let addresses = counted(10, 64, MAX_ENTRIES);
         let route_set = routes(&counted(10, 64, MAX_ENTRIES));
         let endpoints = counted(198, 51, MAX_ENTRIES);
-        assert!(config.check_addresses(&addresses, &no_routes, &empty).is_ok());
+        assert!(
+            config
+                .check_addresses(&addresses, &no_routes, &empty)
+                .is_ok()
+        );
         assert!(config.check_addresses(&empty, &route_set, &empty).is_ok());
-        assert!(config.check_addresses(&empty, &no_routes, &endpoints).is_ok());
+        assert!(
+            config
+                .check_addresses(&empty, &no_routes, &endpoints)
+                .is_ok()
+        );
         assert_eq!(
-            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &no_routes, &empty)),
+            rejection(config.check_addresses(
+                &counted(10, 64, MAX_ENTRIES + 1),
+                &no_routes,
+                &empty
+            )),
             HOST_ADDRESS_LIMIT
         );
         assert_eq!(
@@ -1168,7 +1180,11 @@ mod tests {
             HOST_ROUTE_LIMIT
         );
         assert_eq!(
-            rejection(config.check_addresses(&empty, &no_routes, &counted(198, 51, MAX_ENTRIES + 1))),
+            rejection(config.check_addresses(
+                &empty,
+                &no_routes,
+                &counted(198, 51, MAX_ENTRIES + 1)
+            )),
             HOST_ENDPOINT_LIMIT
         );
         let shared = set(&["10.64.0.1"]);
@@ -1202,7 +1218,12 @@ mod tests {
         );
         assert!(
             config
-                .check_gateway(&routes_of(&["10.64.9.9", "fd00::9"]), &no_routes, false, &empty)
+                .check_gateway(
+                    &routes_of(&["10.64.9.9", "fd00::9"]),
+                    &no_routes,
+                    false,
+                    &empty
+                )
                 .is_ok()
         );
     }
@@ -1253,12 +1274,7 @@ mod tests {
         );
         // NAT without forwarding is still refused here.
         assert_eq!(
-            rejection(config.check_gateway(
-                &no_routes,
-                &routes_of(&["10.64.0.0"]),
-                false,
-                &empty
-            )),
+            rejection(config.check_gateway(&no_routes, &routes_of(&["10.64.0.0"]), false, &empty)),
             HOST_FORWARD_LIMIT
         );
         // The bound still applies.
@@ -1296,7 +1312,12 @@ mod tests {
         );
         // Outside it: refused, even though forwarding is on.
         assert_eq!(
-            rejection(config.check_gateway(&no_routes, &routes_of(&["10.99.0.0/16"]), true, &empty)),
+            rejection(config.check_gateway(
+                &no_routes,
+                &routes_of(&["10.99.0.0/16"]),
+                true,
+                &empty
+            )),
             HOST_VIEW_OUTSIDE
         );
         // A wider prefix that merely contains a granted address is not inside the grant.

@@ -3,12 +3,7 @@
 //! 生产环境里这个进程只由 `bee-apiary@.service` 的 `Accept=yes` 实例拉起，参数全部
 //! 使用默认值；三个 socket 路径参数只供本机调试。
 
-use bee_apiary_bridge::{
-    Bridge, BridgeConfig,
-    bee::SocketBee,
-    key,
-    systemd::SystemdUnit,
-};
+use bee_apiary_bridge::{Bridge, BridgeConfig, bee::SocketBee, key, systemd::SystemdUnit};
 use std::{
     env,
     os::fd::{FromRawFd, OwnedFd, RawFd},
@@ -156,7 +151,10 @@ mod tests {
             use std::os::fd::IntoRawFd;
             stream.into_raw_fd()
         };
-        assert!(tokio::runtime::Handle::try_current().is_err(), "测试线程不应有运行时");
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "测试线程不应有运行时"
+        );
         let error = adopt(fd).expect_err("运行时外接管必须失败");
         assert!(error.contains("运行时"), "{error}");
     }

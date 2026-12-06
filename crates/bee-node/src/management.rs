@@ -1,7 +1,7 @@
 //! Management host plane. Only durable, complete states reach the data-path view.
+pub mod epoch;
 mod ipam_store;
 pub(crate) mod mode;
-pub mod epoch;
 pub(crate) mod routes;
 pub mod store;
 pub mod sync;
