@@ -178,6 +178,17 @@ export function gateState(
   }
 }
 
+/**
+ * 该失败原因的分支依赖登录用户的组成员关系；`user` 未落定时不能下结论。
+ *
+ * `PERMISSION_DENIED` 要区分「不在组里」「组已写入但会话未刷新」「会话已有却仍被拒」
+ * 三种情况，三种文案互不相同。在 `sessionUser()` 返回前按 `user === null` 判定，
+ * 会先把用户错误地归到「不在 apiary 组」——那正是本轮要消除的假事实。
+ */
+export function needsSessionUser(failure: ConnectionFailure | null): boolean {
+  return failure?.code === 'PERMISSION_DENIED'
+}
+
 /** 加入组失败后的展示：一句可执行的说明，以及是否把「复制命令」提为主按钮。 */
 export interface JoinFailure {
   message: string

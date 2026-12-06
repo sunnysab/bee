@@ -14,6 +14,7 @@ import {
   gateState,
   joinFailureCopy,
   joinGroupCommand,
+  needsSessionUser,
   RETRY_STILL_BLOCKED,
   RELOGIN_HINT,
 } from '../src/shell/gate.ts'
@@ -104,6 +105,14 @@ test('读不到登录用户时仍走「不在组里」的保守分支', () => {
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'group')
   assert.equal(gate.copy.command, 'sudo usermod -aG apiary <你的用户名>')
+})
+
+test('只有权限拒绝分支需要等登录用户落定', () => {
+  // 三种 PermissionDenied 组合都依赖组成员关系，落定前不能渲染任何一张卡片。
+  assert.equal(needsSessionUser({ code: 'PERMISSION_DENIED', message: '无权限' }), true)
+  assert.equal(needsSessionUser({ code: 'BRIDGE_DOWN', message: 'socket 不存在' }), false)
+  assert.equal(needsSessionUser({ code: 'INTERNAL', message: '桥崩了' }), false)
+  assert.equal(needsSessionUser(null), false)
 })
 
 test('桥未运行：不提供加入组，只给启动命令', () => {
