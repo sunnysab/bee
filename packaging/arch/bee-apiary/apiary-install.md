@@ -96,14 +96,21 @@ sudo usermod -aG apiary "$USER"
 
 ### Apiary 界面按钮
 
-当前用户不在 `apiary` 组时，Apiary 界面会提示并提供「加入 apiary 组」按钮。按钮经
-polkit action `io.github.sunnysab.apiary.join-group` 调用
-`/usr/lib/bee-apiary/join-group`，不需要在终端里输入命令。
+Apiary 界面检测到当前用户不在 `apiary` 组时会在连接错误里提示。界面提供「加入
+apiary 组」入口时，它经 polkit action `io.github.sunnysab.apiary.join-group` 调用
+`/usr/lib/bee-apiary/join-group`，不需要在终端里输入命令；界面版本没有该入口时用
+上面的命令行方式。两种方式改的都是同一个组关系，且都只把**发起请求的登录用户**
+加入组。
 
 该 action 使用 `auth_admin`：把用户加入 `apiary` 组等于授予本地管理桥的访问权
-（桥能读写 bee 的 admin socket），属于权限提升，需要管理员密码，而不是由用户自己
-确认。helper 只读取 `pkexec` 设置的 `PKEXEC_UID`、不接受任何参数，因此不能被当作
-任意命令执行器。加入成功后同样需要重新登录，新会话才会带上 `apiary` 组。
+（桥能读写 bee 的 admin socket），属于权限提升，而不是由用户自己确认即可。默认的
+`50-default.rules` 把管理员身份定为 `unix-group:wheel`，因此**能完成这次授权的只有
+wheel 组账户的凭据**：wheel 用户输入自己的密码即可；非 wheel 用户在授权对话框里必须
+提供一台 wheel 账户的凭据，否则请走上面的命令行方式。
+
+无论谁提供凭据，被加入组的都是发起请求的登录用户——helper 只读 `pkexec` 设置的
+`PKEXEC_UID`，不接受任何参数，因此它既不能替别人加组，也不能被当作任意命令执行器。
+加入成功后同样需要重新登录，新会话才会带上 `apiary` 组。
 
 ## 运行前的人工步骤
 
