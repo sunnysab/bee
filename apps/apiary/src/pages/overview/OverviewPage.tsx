@@ -11,8 +11,8 @@ import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Dot, Metric, MetricCell, MetricRow, Section, Empty } from '../../shell/primitives'
 import { TextButton } from '../../shell/controls'
 import { useAttention } from '../../shell/attention'
-import { attentionEmptyText, withoutManagementStop } from '../../lib/attention'
-import { CapacityBrief, useManagementStop } from '../../shell/capacity'
+import { attentionEmptyText } from '../../lib/attention'
+import { CapacityBrief } from '../../shell/capacity'
 import { failureOf } from '../../lib/query'
 import { ReadGate } from '../../shell/queryState'
 import { TopologyCanvas } from '../topology/TopologyCanvas'
@@ -29,9 +29,7 @@ export function OverviewPage() {
   const topology = useTopology()
   const telemetry = useTelemetry()
   const attention = useAttention()
-  /* 治理面停止时，全局横幅已经把「写操作不可用」说清楚了；这里不再重复同一条。 */
-  const managementStop = useManagementStop()
-  const attentionItems = withoutManagementStop(attention.items, managementStop)
+  const attentionItems = attention.items
   const now = useNow(1000)
   const compactCanvas = useMediaQuery('(max-width: 767px)')
 
@@ -104,7 +102,7 @@ export function OverviewPage() {
               <Empty>
                 {attentionEmptyText({
                   loading: attention.loading,
-                  governanceStopped: managementStop !== null,
+                  governanceStopped: attention.governanceStopped,
                   unreadable: attention.unreadable,
                 })}
               </Empty>

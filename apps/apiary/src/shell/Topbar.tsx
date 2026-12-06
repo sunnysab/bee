@@ -20,6 +20,7 @@ import { shortHex } from '../lib/format'
 import { useConnection, useManagementSelf, useNodeStatus } from '../state/connection'
 import { applyTheme, useTheme } from '../state/theme'
 import { useAttention } from './attention'
+import { attentionEmptyText } from '../lib/attention'
 import { DISCONNECTED_LABEL } from '../lib/labels'
 import { Dot } from './primitives'
 import { ALL_NAV_ITEMS, activeNavItem } from './nav'
@@ -43,6 +44,7 @@ export function Topbar() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [bellOpen, setBellOpen] = useState(false)
   const [overflowOpen, setOverflowOpen] = useState(false)
+  // 条目已在 `useAttention` 里按治理面是否停止裁过一次：横幅与铃说同一件事。
   const attention = useAttention()
 
   useEffect(() => {
@@ -163,11 +165,11 @@ export function Topbar() {
               <p className="px-1 py-2 text-[15px] text-[var(--muted-fg)]">
                 {!attached
                   ? DISCONNECTED_LABEL
-                  : attention.loading
-                    ? '读取中…'
-                    : attention.unreadable
-                      ? '部分本机事实读不到，无法判断是否有需要处理的事项。'
-                      : '没有需要处理的事项。'}
+                  : attentionEmptyText({
+                      loading: attention.loading,
+                      governanceStopped: attention.governanceStopped,
+                      unreadable: attention.unreadable,
+                    })}
               </p>
             ) : (
               <ul className="flex flex-col">

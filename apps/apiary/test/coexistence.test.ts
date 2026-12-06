@@ -13,6 +13,7 @@ import { failureOf } from '../src/lib/query.ts'
 import {
   attentionEmptyText,
   attentionItemsOf,
+  visibleAttentionItems,
   withoutManagementStop,
 } from '../src/lib/attention.ts'
 import type { AttentionFacts } from '../src/lib/attention.ts'
@@ -77,7 +78,7 @@ test('第 1 行：治理终态停止 → 整屏门禁，重复条目被裁掉', 
   // 即便某条渲染路径漏了门禁，也不会重复报「治理面未就绪」。
   const items = attentionItemsOf(facts({ node: capacityNode }))
   assert.ok(items.some((item) => item.id === 'management-unready'))
-  const visible = withoutManagementStop(items, stop)
+  const visible = withoutManagementStop(items)
   assert.equal(visible.some((item) => item.id === 'management-unready'), false)
   assert.equal(visible.some((item) => item.id === 'management-disabled'), false)
 
@@ -98,18 +99,17 @@ test('第 2 行：治理 busy → 页面渲染，横幅说原因，attention 只
   const members = { isPending: false, error: DENIED, data: undefined }
   assert.equal(failureOf(members), 'denied')
 
-  const items = attentionItemsOf(
-    facts({
-      node: busyNode,
-      members: { data: undefined, error: DENIED },
-      paths: { data: undefined, error: DENIED },
-    }),
-  )
+  const stoppedFacts = facts({
+    node: busyNode,
+    members: { data: undefined, error: DENIED },
+    paths: { data: undefined, error: DENIED },
+  })
+  const items = attentionItemsOf(stoppedFacts)
   // 读不到就是读不到：两条都要在。
   assert.ok(items.some((item) => item.id === 'members-unreadable'))
   assert.ok(items.some((item) => item.id === 'paths-unreadable'))
   // 判据仍会推出「治理视图未就绪」，但横幅已经说了，页面不重复。
-  const visible = withoutManagementStop(items, stop)
+  const visible = withoutManagementStop(items)
   assert.equal(visible.some((item) => item.id === 'management-unready'), false)
   // 关键：裁剪只针对治理面条目，读不到的条目不能被一起吞掉。
   assert.ok(visible.some((item) => item.id === 'members-unreadable'))
@@ -135,8 +135,8 @@ test('第 3 行：治理正常 + 成员权限拒绝 → 指标无值，attention
     ['members-unreadable'],
   )
   assert.equal(items[0]?.tone, 'destructive')
-  // 没有停止，裁剪不应生效；空列表也不该说「没有问题」。
-  assert.deepEqual(withoutManagementStop(items, null), items)
+  // 没有停止时同样不该裁掉读不到的条目。
+  assert.deepEqual(withoutManagementStop(items), items)
   assert.equal(
     attentionEmptyText({ loading: false, governanceStopped: false, unreadable: true }),
     '部分本机事实读不到，无法判断是否有需要处理的事项。',
@@ -163,7 +163,7 @@ test('四种停止原因都不吞掉「读不到成员」', () => {
     const stop = managementStopOf(UNREADABLE, stopped)
     assert.ok(stop, reason)
     const items = attentionItemsOf(facts({ node: stopped, members: { error: DENIED } }))
-    const visible = withoutManagementStop(items, stop)
+    const visible = withoutManagementStop(items)
     assert.ok(
       visible.some((item) => item.id === 'members-unreadable'),
       `${reason} 下「读不到成员」必须保留`,
@@ -189,9 +189,61 @@ test('未配置治理面：门禁是终态，条目被裁掉但读不到成员�
   assert.equal(stop.terminal, true)
 
   const items = attentionItemsOf(facts({ node: unconfigured, members: { error: DENIED } }))
-  const visible = withoutManagementStop(items, stop)
+  const visible = withoutManagementStop(items)
   assert.deepEqual(
     visible.map((item) => item.id),
-    ['management-disabled', 'members-unreadable'].filter((id) => id !== 'management-disabled'),
+    ['members-unreadable'],
   )
+})
+
+test('截断在裁剪之后：治理面条目不能白占名额把合法条目挤掉', () => {
+  // 四条候选：读不到成员 / 读不到路径 / 治理视图未就绪（都会在前三）/ 票据到期。
+  const members = {
+    data: {
+      items: [
+        {
+          node: 'e5'.repeat(32),
+          resource: 'ab'.repeat(16),
+          principal: null,
+          expires: String(Math.floor(Date.now() / 1000) + 3600),
+          relay: true,
+          data: true,
+          op: 'd4'.repeat(32),
+        },
+      ],
+      next_cursor: null,
+      view: null,
+    },
+    error: DENIED,
+  }
+  const stopped = node({
+    management_ready: false,
+    management: { enabled: true, ready: false, unavailable_reason: 'busy', capacity: null },
+  })
+  const stop = managementStopOf(UNREADABLE, stopped)
+  assert.ok(stop)
+  const sample = facts({
+    node: stopped,
+    members: { data: undefined, error: DENIED },
+    paths: { data: undefined, error: DENIED },
+  })
+
+  const all = attentionItemsOf(sample)
+  assert.deepEqual(
+    all.map((item) => item.id),
+    ['members-unreadable', 'paths-unreadable', 'management-unready'],
+  )
+
+  const withTicket = facts({
+    node: stopped,
+    members,
+    paths: { data: undefined, error: DENIED },
+  })
+  // 先裁剪再截断：三条都保留，且没有治理面那一条。
+  assert.deepEqual(
+    visibleAttentionItems(withTicket, stop !== null).map((item) => item.id),
+    ['members-unreadable', 'paths-unreadable', 'tickets-expiring'],
+  )
+  // 未停止时依然只留三条，多出的一条按 tone 排名丢弃。
+  assert.equal(visibleAttentionItems(withTicket, false).length, 3)
 })

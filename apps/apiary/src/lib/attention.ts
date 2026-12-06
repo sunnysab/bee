@@ -1,10 +1,9 @@
 /**
- * 「需要关注」的纯逻辑：从已读取的本机事实构造条目，以及治理面停止时的裁剪。
+ * 「需要关注」的纯逻辑：从已读取的本机事实构造条目，并按治理面是否停止裁剪。
  *
  * 不碰 React：`node --test` 直接覆盖组合场景。页面与顶栏铃只做排版。
  */
 import type { ConfigView, MemberRecord, NodeStatus, Page, PathRecord, StatisticsView } from '../api/types'
-import type { ManagementStop } from './capacity'
 import type { DotTone } from '../shell/primitives'
 
 export interface AttentionItem {
@@ -24,6 +23,9 @@ export interface AttentionFacts {
   telemetry: { data?: StatisticsView | undefined }
 }
 
+/** 「需要关注」最多三条；多出的按 tone 排名丢弃。 */
+const MAX_ITEMS = 3
+
 const RANK: Record<DotTone, number> = {
   destructive: 0,
   warning: 1,
@@ -33,7 +35,7 @@ const RANK: Record<DotTone, number> = {
 }
 
 /**
- * 「需要关注」只从已读取的本机事实推导，最多三条；没有可操作项时为空。
+ * 全部候选条目，已按 tone 排名排序、**未截断**。
  *
  * 成员与路径读不到时不会静默吞掉：各出一条「读不到」的条目，而不是让页面显示
  * 「没有需要处理的事项」。这两份数据是「到期票据 / 策略回落 / 无路径」的全部依据，
@@ -137,24 +139,40 @@ export function attentionItemsOf(
     })
   }
 
-  return result.sort((a, b) => RANK[a.tone] - RANK[b.tone]).slice(0, 3)
+  // 稳定排序：同 tone 的相对顺序即上面的 push 顺序。
+  return result.sort((a, b) => RANK[a.tone] - RANK[b.tone])
+}
+
+/** 治理面自身的条目；横幅或整屏门禁已经在说同一件事。 */
+const GOVERNANCE_IDS: Record<string, true> = {
+  'management-unready': true,
+  'management-disabled': true,
 }
 
 /**
- * 概览页的裁剪：治理面停止（终态或 `busy`）时，全局横幅／整屏门禁已经把「写操作
- * 不可用」说清楚了，页面不再重复「未就绪 / 未配置」这两条。
+ * 裁掉治理面自身的条目。
  *
- * 只裁治理面自身的条目：「读不到本机成员 / 路径」是独立事实，横幅不能替代，
- * 任何停止原因下都必须保留。
+ * 只裁这两条：「读不到本机成员 / 路径」是独立事实，横幅不能替代，任何停止原因下
+ * 都必须保留。
  */
-export function withoutManagementStop(
-  items: AttentionItem[],
-  stop: ManagementStop | null,
+export function withoutManagementStop(items: AttentionItem[]): AttentionItem[] {
+  return items.filter((item) => GOVERNANCE_IDS[item.id] !== true)
+}
+
+/**
+ * 页面与铃实际展示的条目。
+ *
+ * 先裁再截断：治理面停止时若先 `slice(0, 3)`，被裁掉的治理面条目会白占一个名额，
+ * 把第四条合法条目挤出去，于是页面上出现「少了一项」而不是「少了一条重复」。
+ */
+export function visibleAttentionItems(
+  facts: AttentionFacts,
+  governanceStopped: boolean,
+  now = Date.now() / 1000,
 ): AttentionItem[] {
-  if (!stop) return items
-  return items.filter(
-    (item) => item.id !== 'management-unready' && item.id !== 'management-disabled',
-  )
+  const candidates = attentionItemsOf(facts, now)
+  const kept = governanceStopped ? withoutManagementStop(candidates) : candidates
+  return kept.slice(0, MAX_ITEMS)
 }
 
 /**
