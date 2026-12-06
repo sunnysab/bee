@@ -141,13 +141,13 @@ export function AclTab({ rules }: { rules: readonly AclRule[] }) {
             <Input
               value={subject}
               onChange={(event) => setSubject(event.target.value)}
-              placeholder="主体 principal（64 hex）"
+              placeholder="主体 principal · 64 hex"
               className="w-full font-mono sm:w-[240px]"
             />
             <Input
               value={resource}
               onChange={(event) => setResource(event.target.value)}
-              placeholder="资源 ID（32 hex）"
+              placeholder="资源 ID · 32 hex"
               className="w-full font-mono sm:w-[240px]"
             />
             <Button

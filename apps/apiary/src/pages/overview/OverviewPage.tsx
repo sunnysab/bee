@@ -104,7 +104,7 @@ export function OverviewPage() {
                 {attention.loading
                   ? '读取中…'
                   : managementStopped
-                    ? '治理面已停止，见上方横幅。'
+                    ? '治理面暂不可用，见上方横幅。'
                     : '没有需要处理的事项。'}
               </Empty>
             ) : (

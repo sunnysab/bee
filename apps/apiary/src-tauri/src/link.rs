@@ -168,10 +168,13 @@ impl BridgeLink {
     }
 
     /// 连接失败的可读原因：缺 socket、缺权限与未监听是最常见的三种环境问题。
+    ///
+    /// 桥未运行（socket 不存在或不在监听）单独成码：界面据此把「启动桥」与「加入组」
+    /// 两种完全不同的处置分开，而不是笼统地说「未连接」。
     fn connect_error(&self, error: &std::io::Error) -> ApiaryError {
         let socket = self.socket.display();
         match error.kind() {
-            std::io::ErrorKind::NotFound => ApiaryError::management_unavailable(format!(
+            std::io::ErrorKind::NotFound => ApiaryError::bridge_down(format!(
                 "控制 socket {socket} 不存在，桥未运行；请执行 \
                  systemctl start bee-apiary.socket"
             )),
@@ -182,7 +185,7 @@ impl BridgeLink {
                      请把登录用户加入 apiary 组后重新登录"
                 ),
             ),
-            std::io::ErrorKind::ConnectionRefused => ApiaryError::management_unavailable(format!(
+            std::io::ErrorKind::ConnectionRefused => ApiaryError::bridge_down(format!(
                 "控制 socket {socket} 未在监听，桥未运行；请执行 \
                  systemctl start bee-apiary.socket"
             )),
@@ -484,7 +487,7 @@ mod tests {
                 .call("node.status", json!({}), None)
                 .await
                 .expect_err("没有 socket 时调用必须失败");
-            assert_eq!(error.code, ErrorCode::ManagementUnavailable);
+            assert_eq!(error.code, ErrorCode::from_wire("BRIDGE_DOWN"));
             assert!(error.retryable);
             assert!(
                 error.message.contains(&path.display().to_string()),
@@ -493,7 +496,7 @@ mod tests {
             );
 
             let probe_error = link.info().await.expect_err("没有 socket 时 info 必须失败");
-            assert_eq!(probe_error.code, ErrorCode::ManagementUnavailable);
+            assert_eq!(probe_error.code, ErrorCode::from_wire("BRIDGE_DOWN"));
         });
     }
 

@@ -151,9 +151,9 @@ export function ConnectivityTab() {
             ) : null}
           </div>
         ) : (
-          <p className="text-[15px] text-[var(--muted-fg)]">
-            DHT 未启用{dht.feature_available === false ? '（本机构建没有 connectivity-dht）' : ''}。
-          </p>
+          <span className="text-[15px] text-[var(--muted-fg)]">
+            DHT 未启用{dht.feature_available === false ? '，本机构建没有 connectivity-dht' : ''}
+          </span>
         )}
       </Section>
 
@@ -255,7 +255,7 @@ function RoundRow({ round, nodeNow }: { round: PunchStatus; nodeNow: number | nu
 /** 租约：有节点时钟时本地每秒递减；只有授予值可用时如实显示，不伪装剩余。 */
 function leaseText(expiresAt: number, observedAt: number, nodeNow: number | null): string {
   if (nodeNow === null) {
-    return `${formatRemaining(expiresAt - observedAt)}（授予值）`
+    return `授予值 ${formatRemaining(expiresAt - observedAt)}`
   }
   return formatRemaining(expiresAt - nodeNow)
 }

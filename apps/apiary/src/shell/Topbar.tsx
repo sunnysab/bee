@@ -32,7 +32,7 @@ export function Topbar() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const current = activeNavItem(pathname)
   const status = useConnection((state) => state.status)
-  const reason = useConnection((state) => state.reason)
+  const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
   const attached = status === 'connected'
   const upstream = useConnection((state) =>
@@ -92,7 +92,13 @@ export function Topbar() {
         <SignerChip />
         <button
           type="button"
-          title={status === 'connected' ? '已连接本机特权桥；点击重新探测' : (reason ?? '点击重新探测')}
+          title={
+            status === 'connected'
+              ? '已连接本机特权桥；点击重新探测'
+              : failure
+                ? failure.message
+                : '点击重新探测'
+          }
           onClick={() => {
             void probe()
           }}
@@ -231,7 +237,7 @@ function SignerChip() {
       title={
         identity.root
           ? `当前以治理根身份签署：${identity.public}`
-          : `当前签名者 ${identity.public}（非治理根，只能提交自己权限内的动作）`
+          : `当前签名者 ${identity.public} · 非治理根，只能提交自己权限内的动作`
       }
       className="hidden shrink-0 items-center gap-1 px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] md:flex"
     >
@@ -275,7 +281,6 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
 
 function UpstreamMenu() {
   const [open, setOpen] = useState(false)
-  const attached = useConnection((state) => state.attached)
   const upstreams = useConnection((state) => state.upstreams)
   const activeId = useConnection((state) => state.activeUpstreamId)
   const setActive = useConnection((state) => state.setActiveUpstream)
@@ -341,16 +346,7 @@ function UpstreamMenu() {
                 ) : null}
               </button>
             ))}
-            {!attached ? (
-              <p className="px-2 py-1.5 text-[12.5px] text-[var(--subtle-fg)]">
-                未连接节点，只显示本机项。
-              </p>
-            ) : null}
-            {upstreams.some((upstream) => upstream.kind !== 'local') ? (
-              <p className="px-2 pt-1.5 pb-1 text-[12.5px] text-[var(--subtle-fg)]">
-                远端上游二选一：只读。
-              </p>
-            ) : null}
+
           </div>
         </>
       ) : null}

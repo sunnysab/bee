@@ -4,9 +4,11 @@ import { cn } from '../lib/cn'
 import { useConnection } from '../state/connection'
 import { Sidebar } from './Sidebar'
 import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
-import { Button } from './controls'
-import { Dot } from './primitives'
-import { ManagementBanner } from './capacity'
+import { getBridge } from '../api/bridge'
+import { ManagementBanner, useManagementStop } from './capacity'
+import { ConnectionGate, ConnectionGateProbing } from './ConnectionGate'
+import { ManagedGate } from './ManagedGate'
+import { gateState } from './gate'
 
 /**
  * 未连接时的复探节奏。
@@ -18,10 +20,18 @@ import { ManagementBanner } from './capacity'
  */
 const PROBE_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000]
 
-/** 应用骨架：侧栏 + 顶栏 + 可滚动内容区；未连接时显示一条只读提示。 */
+/**
+ * 应用骨架。
+ *
+ * 连不上本机管理桥时，整个界面换成一张门禁页：此时所有导航项点了都是同一个错误，
+ * 给侧栏与页面只会让每条页面各报一次同一条错误。`ManagementBanner` 只在已连接后
+ * 出现——那是「节点连上了但治理面冻结」，与门禁不是一回事。
+ */
 export function AppShell() {
   const status = useConnection((state) => state.status)
+  const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
+  const [user, setUser] = useState<string | null>(null)
   const [moreOpen, setMoreOpen] = useState(false)
 
   useEffect(() => {
@@ -57,6 +67,30 @@ export function AppShell() {
     }
   }, [probe])
 
+  // 门禁页要显示真实登录名；读不到时退回占位符。只在挂载时读一次。
+  useEffect(() => {
+    let live = true
+    void getBridge()
+      ?.sessionUser?.()
+      .then((name) => {
+        if (live) setUser(name)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [])
+
+  const gate = gateState(status, failure, user)
+  // 钩子必须在早返回之前调用；未连接时查询是 disabled 的，判定只会得到 null。
+  const stop = useManagementStop()
+
+  if (gate.kind === 'probing') return <ConnectionGateProbing />
+  if (gate.kind === 'blocked') return <ConnectionGate state={gate} user={user} />
+  // 第二道门禁：治理面终态停止时，9 个路由的读都会被拒绝，照常渲染只会画假空表。
+  // `busy` 与读不到 node.status 不是终态，继续渲染页面，只保留横幅。
+  if (stop?.terminal) return <ManagedGate stop={stop} />
+
   return (
     <div
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
@@ -68,38 +102,6 @@ export function AppShell() {
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar />
         <ManagementBanner />
-        {status === 'probing' ? (
-          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
-            <span className="flex items-center gap-2 text-[15px] font-medium">
-              <Dot tone="idle" />
-              正在连接…
-            </span>
-            <span className="text-[12.5px] text-[var(--muted-fg)]">
-              正在探测本机特权桥 <span className="font-mono">/run/apiary/apiary.sock</span>。
-            </span>
-          </div>
-        ) : null}
-        {status === 'unavailable' ? (
-          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
-            <span className="flex items-center gap-2 text-[15px] font-medium">
-              <Dot tone="idle" />
-              未连接节点
-            </span>
-            <span className="text-[12.5px] text-[var(--muted-fg)]">
-              本机没有可用的节点链路，页面只显示本机骨架；原因见下方提示。
-            </span>
-            <Button
-              variant="text"
-              size="sm"
-              className="ml-auto text-[12.5px] text-[var(--honey-text)]"
-              onClick={() => {
-                void probe()
-              }}
-            >
-              重新检测
-            </Button>
-          </div>
-        ) : null}
         <main className="min-h-0 flex-1 overflow-y-auto">
           <div
             className={cn(

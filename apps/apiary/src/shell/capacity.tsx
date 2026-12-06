@@ -2,20 +2,13 @@ import { TriangleAlert } from 'lucide-react'
 import { useState } from 'react'
 import { useManagementHead } from '../api/queries'
 import { useNodeStatus } from '../state/connection'
-import { capacityOf, formatOps, REASON_TEXT } from '../lib/capacity'
-import type { CapacityState } from '../lib/capacity'
+import { capacityOf, formatOps, managementStopOf } from '../lib/capacity'
+import type { CapacityState, ManagementStop } from '../lib/capacity'
 import { formatBytes } from '../lib/format'
 import { cn } from '../lib/cn'
 import { Button } from './controls'
 import { Drawer } from './Drawer'
 import { FactRow, Section } from './primitives'
-
-/** 从任意错误里读 RPC 错误码；桥与 Node 的错误对象都带 `code`。 */
-function codeOf(error: unknown): string | null {
-  if (typeof error !== 'object' || error === null) return null
-  const code = Reflect.get(error, 'code')
-  return typeof code === 'string' ? code : null
-}
 
 /**
  * 当前治理容量。
@@ -32,14 +25,10 @@ export function useCapacity(): CapacityState | null {
  * `unconfigured`：本机根本没配治理面（`management.enabled === false`）。这不是故障，
  * 也没有可处置的动作——所有管理读取都会被拒，但没有东西坏掉。
  * `node-unreadable` / `reason`：配了，但停了或坏了。
+ * 判定与 `terminal` 都在 [`lib/capacity.ts`](../lib/capacity.ts) 的
+ * `managementStopOf`，那里同时供门禁页使用。
  */
-export type ManagementStopKind = 'node-unreadable' | 'reason' | 'unconfigured'
-
-export interface ManagementStop {
-  kind: ManagementStopKind
-  /** 横幅第二行：为什么管理面停了。 */
-  reason: string
-}
+export type ManagementStopKind = ManagementStop['kind']
 
 export const MANAGEMENT_STOP_TITLE: Record<ManagementStopKind, string> = {
   unconfigured: '治理面未配置',
@@ -48,49 +37,15 @@ export const MANAGEMENT_STOP_TITLE: Record<ManagementStopKind, string> = {
 }
 
 /**
- * 治理面是否已停止。
+ * 治理面是否已停止。判定见 [`managementStopOf`](../lib/capacity.ts)。
  *
- * 判定仍要求 `management.head` 报 `MANAGEMENT_UNAVAILABLE`：只有这一条能证明管理
- * 读取真的停了（`node.status` 的 `ready` 只描述本机视图）。原因则直接取
- * `node.status.management`，不再靠 `management_ready` 猜：
- *
- * - `enabled === false` 是「没配」，与「配了但坏了」处置完全不同；
- * - `capacity` 与 `fork` 都是终态，处置方式也不同，必须分开说。
- *
- * 其他错误（例如 PERMISSION_DENIED）不是「停止」，交给各页面自己的错误处理，
+ * 其他错误（例如 PERMISSION_DENIED）不是「停止」，交给连接门禁或页面自己的错误处理，
  * 不画全局横幅——否则一个没有 DELEGATE_ADMIN 的签署者会看到假警报。
  */
 export function useManagementStop(): ManagementStop | null {
   const head = useManagementHead()
   const node = useNodeStatus()
-  if (codeOf(head.error) !== 'MANAGEMENT_UNAVAILABLE') return null
-  if (!node.data) {
-    return {
-      kind: 'node-unreadable',
-      reason: '本机节点状态（node.status）也不可达，无法判断本机治理视图是否仍在。',
-    }
-  }
-  const status = node.data.management
-  if (!status) {
-    // 旧节点没有 management 块：只能退回顶层布尔值，说明局限。
-    return {
-      kind: 'reason',
-      reason: node.data.management_ready
-        ? '本机节点报告治理视图就绪，但 management.head 仍被拒绝。'
-        : '本机节点在线，但本机治理视图不可用。',
-    }
-  }
-  if (!status.enabled) {
-    return {
-      kind: 'unconfigured',
-      reason:
-        '本机没有配置治理面（node.status.management.enabled = false）。成员、ACL、IPAM、提交日志都读不到，也没有可以提交的写操作；修配置或重新入网后才能使用这些页面。',
-    }
-  }
-  return {
-    kind: 'reason',
-    reason: `${REASON_TEXT[status.unavailable_reason]}（${status.unavailable_reason}）`,
-  }
+  return managementStopOf(head.error, node.data)
 }
 
 /**
@@ -115,7 +70,7 @@ export function CapacityChip() {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`治理容量已用 ${percent}%，查看详情`}
-        title={`治理容量：material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）· ${formatOps.format(capacity.ops)} op；点击查看详情`}
+        title={`治理容量：material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}% · ${formatOps.format(capacity.ops)} op；点击查看详情`}
         onClick={() => setOpen(true)}
         className={cn(
           'hidden h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] px-1.5 transition-colors hover:bg-[var(--hover)] min-[1400px]:flex',
@@ -173,7 +128,7 @@ export function CapacityBrief() {
   )
 }
 
-function CapacityDrawer({
+export function CapacityDrawer({
   open,
   onClose,
   capacity,
@@ -187,7 +142,7 @@ function CapacityDrawer({
     <Drawer
       open={open}
       title="治理容量"
-      subtitle={`material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）`}
+      subtitle={`material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}%`}
       onClose={onClose}
     >
       <div className="flex flex-col gap-6">
@@ -205,7 +160,7 @@ function CapacityDrawer({
             </div>
             <div className="flex flex-col">
               <FactRow label="material 预算">
-                {`${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）`}
+                {`${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}%`}
               </FactRow>
               <FactRow label="image 预算">
                 {`${formatBytes(capacity.imageUsed)} / ${formatBytes(capacity.imageLimit)}`}
@@ -221,7 +176,7 @@ function CapacityDrawer({
           <div className="flex flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
             <p>
               上面的四个数与写入闸门 State::admits 同源。治理状态是两个 8 MiB 槽，写入按编码后的镜像字节判定，不是按提交条数。
-              镜像（8 MiB）与 material（4 MiB）两套预算同时生效，material 的每 op 成本
+              镜像 8 MiB 与 material 4 MiB 两套预算同时生效，material 的每 op 成本
               总高于 image 的一半，所以 material 先耗尽——它是真正的闸门。
             </p>
             <p>
@@ -263,7 +218,8 @@ function CapacityDrawer({
 export function ManagementBanner() {
   const stop = useManagementStop()
   const [expanded, setExpanded] = useState(false)
-  if (!stop) return null
+  // 终态停止由整屏门禁接管，横幅只在页面照常渲染时出现（`busy` 等）。
+  if (!stop || stop.terminal) return null
 
   return (
     <div
@@ -283,7 +239,10 @@ export function ManagementBanner() {
           <TriangleAlert size={18} strokeWidth={2} aria-hidden className="shrink-0" />
           {stop.kind === 'unconfigured'
             ? '治理面未配置：管理读取与写入都不可用'
-            : '治理状态不可用：所有管理读取与提交已停止'}
+            : stop.cause === 'busy'
+              ? // 瞬时：不写成「已停止」，否则用户会以为要人工处置。
+                '治理面写入中：管理读取暂不可用'
+              : '治理状态不可用：所有管理读取与提交已停止'}
         </span>
         <Button
           variant="text"
@@ -299,36 +258,14 @@ export function ManagementBanner() {
         </span>
       </div>
 
-      {expanded && stop.kind === 'unconfigured' ? (
-        <div className="mt-2 flex max-w-[80ch] flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
-          <p>
-            本机节点没有治理面：<span className="font-mono">node.status.management.enabled</span>
-            为 <span className="font-mono">false</span>。这不是故障，也没有需要清理的终态——
-            成员、ACL、IPAM 与提交日志在本机都没有可读的来源。
-          </p>
-          <p>
-            恢复方式是让这个节点进入受管网络（写好
-            <span className="mx-1 font-mono">[management]</span>
-            并重新启动），而不是重启当前的 bee.service 或换 epoch。
-          </p>
-        </div>
-      ) : expanded ? (
-        <div className="mt-2 flex max-w-[80ch] flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
-          <p>
-            停止的是治理面：head、提交、op 状态与成员、ACL 等管理读取全部返回
-            <span className="mx-1 font-mono">MANAGEMENT_UNAVAILABLE</span>
-            。节点进程本身仍在运行，重启不会恢复管理接口。
-          </p>
-          <p>
-            如果原因是治理容量耗尽，那么它是永久的：重启只是重新读到同一份已满的治理
-            状态，不释放任何容量。唯一的恢复路径是换 epoch——由治理根发布新的 epoch，
-            全部成员按新 epoch 重建；删除旧提交、compact 或安装快照都不能减少 material
-            占用。
-          </p>
-          <p>
-            如果这是「写入进行中」，稍等即可，横幅会在写入完成后消失。其他原因（分叉、
-            状态文件损坏、治理面被宿主停止）需要人工处置，重启同样无效。
-          </p>
+      {expanded ? (
+        <div className="mt-2 flex max-w-[80ch] flex-col">
+          <FactRow label="恢复">
+            {stop.kind === 'unconfigured'
+              ? '在本机写好 [management] 并重新启动 bee.service'
+              : '需人工处置；重启 bee.service 不会恢复，容量耗尽只能由治理根换 epoch'}
+          </FactRow>
+          <FactRow label="影响">head、提交与全部管理读取都返回 MANAGEMENT_UNAVAILABLE</FactRow>
         </div>
       ) : null}
     </div>

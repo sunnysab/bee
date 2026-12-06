@@ -213,7 +213,7 @@ function SetPool({
         label="地址 / 前缀"
         source="手填"
         error={cidrError}
-        hint="必须是网络前缀（无主机位）。v6 只接受 ULA fd00::/8 且前缀不小于 48。"
+        hint="必须是网络前缀，不带主机位。v6 只接受 ULA fd00::/8 且前缀不小于 48。"
       >
         <Input
           value={cidrText}
@@ -246,7 +246,7 @@ function SetPool({
       </Field>
 
       <Field
-        label="租期（秒）"
+        label="租期 秒"
         source="手填"
         error={leaseError}
         hint="声明里的租期上限；成员实际申请与续租仍由本机策略决定。"
@@ -319,7 +319,7 @@ function ReleaseClaim({
   if (claims.length === 0) {
     return (
       <Empty>
-        本机没有可释放的地址声明。释放只针对已提交的声明（`ipam.claims`）；地址池本身没有删除动作。
+        本机没有可释放的地址声明。释放只针对已提交的声明，可从 ipam.claims 查看；地址池本身没有删除动作。
       </Empty>
     )
   }
@@ -347,7 +347,7 @@ function ReleaseClaim({
           <span className="break-all font-mono text-[12.5px]">{selected.pool}</span>
           <span className="text-[12.5px] text-[var(--muted-fg)]">
             有效至 {selected.valid_until === PERMANENT ? '永久' : formatUnixSeconds(selected.valid_until)}
-            {expired ? '（已过期；释放仍是安全的收尾）' : ''}
+            {expired ? ' · 已过期；释放仍是安全的收尾' : ''}
           </span>
         </div>
       ) : null}
@@ -365,7 +365,7 @@ function ReleaseClaim({
               action: releaseAddressAction(selected.claim),
               expectedOp: null,
               resource: selected.pool,
-              summary: `释放 ${selected.address}（${shortHex(selected.claim, 4, 4)}）`,
+              summary: `释放 ${selected.address} · ${shortHex(selected.claim, 4, 4)}`,
               before: `声明有效至 ${selected.valid_until}`,
               createdAt: Date.now(),
             })

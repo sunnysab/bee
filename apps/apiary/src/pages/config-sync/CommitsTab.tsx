@@ -147,11 +147,11 @@ export function CommitsTab() {
       >
         {items.length === 0 ? (
           <div className="flex flex-col gap-3">
-            <p className="text-[15px] text-[var(--muted-fg)]">
+            <span className="text-[15px] text-[var(--muted-fg)]">
               {compacted
-                ? `本机已压缩至 seq ${retainedFrom - 1}，更早的提交不再保留原始记录。压缩只清本机日志与 image 预算，不释放 material 额度；治理事实（成员、ACL、池、声明）仍以检查点为基线生效。`
-                : '本机没有保留提交。'}
-            </p>
+                ? `本机已压缩至 seq ${retainedFrom - 1}；更早的原始记录不再保留，治理事实仍以检查点为基线`
+                : '本机没有保留提交'}
+            </span>
             {compacted ? (
               <div className="flex flex-col">
                 <FactRow label="已压缩至" mono>

@@ -18,7 +18,7 @@ const LOCAL_UPSTREAM: UpstreamRef = {
  *
  * - `probing`：正在向桥询问身份；首次加载与手动重试时都会先进入它。
  * - `connected`：桥应答了 `info()`（或桥没有 `info` 但确实被注入）。
- * - `unavailable`：桥不存在或探测失败；`reason` 是给人看的原因。
+ * - `unavailable`：桥不存在或探测失败；`failure` 同时保留错误码与给人看的原因。
  */
 export type ConnectionStatus = 'probing' | 'connected' | 'unavailable'
 
@@ -30,12 +30,25 @@ export type ConnectionStatus = 'probing' | 'connected' | 'unavailable'
  */
 const PROBING_MIN_MS = 300
 
+/**
+ * 一次探测失败的结构化原因。
+ *
+ * `code` 供界面分派（例如权限拒绝时引导到「加入 apiary 组」面板），`message`
+ * 是给人看的那句；两者都来自 Rust 侧的错误体，不在前端重编。
+ */
+export interface ConnectionFailure {
+  /** 线上错误码，如 `PERMISSION_DENIED`；纯浏览器无桥时为 `NO_BRIDGE`。 */
+  code: string
+  /** 面向人的说明，不含参数与凭证。 */
+  message: string
+}
+
 interface ConnectionState {
   status: ConnectionStatus
   /** 兼容字段：等同于 `status === 'connected'`，页面按它决定是否发请求。 */
   attached: boolean
-  /** 失败原因，人类可读；已连接时为 `null`。 */
-  reason: string | null
+  /** 探测失败的结构化原因；已连接时为 `null`。 */
+  failure: ConnectionFailure | null
   /** 上游选择：远端上游只读。 */
   upstreams: UpstreamRef[]
   /** 当前实际连上的控制 socket；未连接时为空串。由页脚展示。 */
@@ -80,26 +93,41 @@ function text(value: unknown, key: string): string {
  * `code` 只用来选择展示形态；桥给出的 `message` 优先——Rust 侧已经写清 socket 路径
  * 与下一步操作，这里不再另编原因。没有可读消息时才退回分码文案。
  */
-export function describeFailure(error: unknown): string {
-  const code = text(error, 'code')
+export function describeFailure(error: unknown): ConnectionFailure {
+  const code = text(error, 'code') || 'NOT_CONNECTED'
   const message = text(error, 'message').trim()
   const readable = message.length > 0 && message !== code
 
   switch (code) {
     case 'NO_BRIDGE':
-      return '当前页面没有注入节点桥：Apiary 需要运行在 Tauri 外壳内，浏览器预览只显示本机骨架'
+      return {
+        code,
+        message:
+          '当前页面没有注入节点桥：Apiary 需要运行在 Tauri 外壳内，浏览器预览只显示本机骨架',
+      }
     case 'PERMISSION_DENIED':
-      return readable
-        ? message
-        : '当前用户不在 apiary 组，无法连接特权桥；请把登录用户加入 apiary 组后重新登录'
+      return {
+        code,
+        message: readable
+          ? message
+          : '当前用户不在 apiary 组，无法连接特权桥；请把登录用户加入 apiary 组后重新登录',
+      }
+    case 'BRIDGE_DOWN':
+      return {
+        code,
+        message: readable
+          ? message
+          : `${DISCONNECTED_LABEL}：特权桥未运行，请执行 systemctl start bee-apiary.socket`,
+      }
     case 'MANAGEMENT_UNAVAILABLE':
-      return readable
-        ? message
-        : `${DISCONNECTED_LABEL}：特权桥未运行，请执行 systemctl start bee-apiary.socket`
-    case 'NOT_CONNECTED':
-      return readable ? message : DISCONNECTED_LABEL
+      return {
+        code,
+        message: readable
+          ? message
+          : `${DISCONNECTED_LABEL}：特权桥未运行，请执行 systemctl start bee-apiary.socket`,
+      }
     default:
-      return readable ? message : DISCONNECTED_LABEL
+      return { code, message: readable ? message : DISCONNECTED_LABEL }
   }
 }
 
@@ -116,7 +144,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
   return {
     status: 'probing',
     attached: false,
-    reason: null,
+    failure: null,
     upstreams: [LOCAL_UPSTREAM],
     socket: '',
     activeUpstreamId: LOCAL_UPSTREAM.id,
@@ -125,7 +153,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
       set({
         status: 'connected',
         attached: true,
-        reason: null,
+        failure: null,
         upstreams:
           info.upstreams && info.upstreams.length > 0 ? info.upstreams : [LOCAL_UPSTREAM],
         socket: info.socket,
@@ -135,7 +163,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
       const started = Date.now()
       const connected = get().status === 'connected'
       // 静默复探且已连接时不改状态文案，避免状态点闪动。
-      if (!silent) set({ status: 'probing', attached: false, reason: null })
+      if (!silent) set({ status: 'probing', attached: false, failure: null })
 
       const bridge = getBridge()
       let outcome: ProbeOutcome
@@ -167,7 +195,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
         status: 'unavailable',
         attached: false,
         socket: '',
-        reason: describeFailure(outcome.error),
+        failure: describeFailure(outcome.error),
       })
     },
   }
