@@ -155,7 +155,7 @@ const GOVERNANCE_IDS: Record<string, true> = {
  * 只裁这两条：「读不到本机成员 / 路径」是独立事实，横幅不能替代，任何停止原因下
  * 都必须保留。
  */
-export function withoutManagementStop(items: AttentionItem[]): AttentionItem[] {
+export function withoutGovernanceItems(items: AttentionItem[]): AttentionItem[] {
   return items.filter((item) => GOVERNANCE_IDS[item.id] !== true)
 }
 
@@ -171,7 +171,7 @@ export function visibleAttentionItems(
   now = Date.now() / 1000,
 ): AttentionItem[] {
   const candidates = attentionItemsOf(facts, now)
-  const kept = governanceStopped ? withoutManagementStop(candidates) : candidates
+  const kept = governanceStopped ? withoutGovernanceItems(candidates) : candidates
   return kept.slice(0, MAX_ITEMS)
 }
 

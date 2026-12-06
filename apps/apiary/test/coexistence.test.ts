@@ -2,7 +2,7 @@
  * 两条分支共存后的判定：门禁与「读不到 ≠ 没有」必须同时成立。
  *
  * 组合点全在纯函数上——`managementStopOf`（门禁）、`failureOf`（指标能否给数）、
- * `attentionItemsOf` / `withoutManagementStop` / `attentionEmptyText`（关注列表）。
+ * `attentionItemsOf` / `withoutGovernanceItems` / `attentionEmptyText`（关注列表）。
  * `node --test` 直接跑，不渲染 React。
  */
 
@@ -14,7 +14,7 @@ import {
   attentionEmptyText,
   attentionItemsOf,
   visibleAttentionItems,
-  withoutManagementStop,
+  withoutGovernanceItems,
 } from '../src/lib/attention.ts'
 import type { AttentionFacts } from '../src/lib/attention.ts'
 import type { NodeStatus } from '../src/api/types.ts'
@@ -78,7 +78,7 @@ test('第 1 行：治理终态停止 → 整屏门禁，重复条目被裁掉', 
   // 即便某条渲染路径漏了门禁，也不会重复报「治理面未就绪」。
   const items = attentionItemsOf(facts({ node: capacityNode }))
   assert.ok(items.some((item) => item.id === 'management-unready'))
-  const visible = withoutManagementStop(items)
+  const visible = withoutGovernanceItems(items)
   assert.equal(visible.some((item) => item.id === 'management-unready'), false)
   assert.equal(visible.some((item) => item.id === 'management-disabled'), false)
 
@@ -109,7 +109,7 @@ test('第 2 行：治理 busy → 页面渲染，横幅说原因，attention 只
   assert.ok(items.some((item) => item.id === 'members-unreadable'))
   assert.ok(items.some((item) => item.id === 'paths-unreadable'))
   // 判据仍会推出「治理视图未就绪」，但横幅已经说了，页面不重复。
-  const visible = withoutManagementStop(items)
+  const visible = withoutGovernanceItems(items)
   assert.equal(visible.some((item) => item.id === 'management-unready'), false)
   // 关键：裁剪只针对治理面条目，读不到的条目不能被一起吞掉。
   assert.ok(visible.some((item) => item.id === 'members-unreadable'))
@@ -136,7 +136,7 @@ test('第 3 行：治理正常 + 成员权限拒绝 → 指标无值，attention
   )
   assert.equal(items[0]?.tone, 'destructive')
   // 没有停止时同样不该裁掉读不到的条目。
-  assert.deepEqual(withoutManagementStop(items), items)
+  assert.deepEqual(withoutGovernanceItems(items), items)
   assert.equal(
     attentionEmptyText({ loading: false, governanceStopped: false, unreadable: true }),
     '部分本机事实读不到，无法判断是否有需要处理的事项。',
@@ -163,7 +163,7 @@ test('四种停止原因都不吞掉「读不到成员」', () => {
     const stop = managementStopOf(UNREADABLE, stopped)
     assert.ok(stop, reason)
     const items = attentionItemsOf(facts({ node: stopped, members: { error: DENIED } }))
-    const visible = withoutManagementStop(items)
+    const visible = withoutGovernanceItems(items)
     assert.ok(
       visible.some((item) => item.id === 'members-unreadable'),
       `${reason} 下「读不到成员」必须保留`,
@@ -189,7 +189,7 @@ test('未配置治理面：门禁是终态，条目被裁掉但读不到成员�
   assert.equal(stop.terminal, true)
 
   const items = attentionItemsOf(facts({ node: unconfigured, members: { error: DENIED } }))
-  const visible = withoutManagementStop(items)
+  const visible = withoutGovernanceItems(items)
   assert.deepEqual(
     visible.map((item) => item.id),
     ['members-unreadable'],
