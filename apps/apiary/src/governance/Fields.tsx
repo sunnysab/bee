@@ -187,7 +187,7 @@ export function ReadDenied({
         <>
           <span className="font-mono">PERMISSION_DENIED</span> 与本机「没有记录」是两件事，这里只
           说明是权限问题。需治理根提交一条 <span className="font-mono">grant_capability</span>
-          （mask 覆盖该能力，scope 全网），或由已获授权者在其范围内向下授权。
+          授权，mask 覆盖该能力、scope 覆盖全网，或由已获授权者在其范围内向下授权。
         </>
       )}
     </InfoBar>

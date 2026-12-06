@@ -67,7 +67,7 @@ export function useManagementStop(): ManagementStop | null {
   if (!node.data) {
     return {
       kind: 'node-unreadable',
-      reason: '本机节点状态（node.status）也不可达，无法判断本机治理视图是否仍在。',
+      reason: '本机节点状态 node.status 也不可达，无法判断本机治理视图是否仍在。',
     }
   }
   const status = node.data.management
@@ -84,12 +84,12 @@ export function useManagementStop(): ManagementStop | null {
     return {
       kind: 'unconfigured',
       reason:
-        '本机没有配置治理面（node.status.management.enabled = false）。成员、ACL、IPAM、提交日志都读不到，也没有可以提交的写操作；修配置或重新入网后才能使用这些页面。',
+        '本机没有配置治理面，node.status.management.enabled = false。成员、ACL、IPAM、提交日志都读不到，也没有可以提交的写操作；修配置或重新入网后才能使用这些页面。',
     }
   }
   return {
     kind: 'reason',
-    reason: `${REASON_TEXT[status.unavailable_reason]}（${status.unavailable_reason}）`,
+    reason: `${REASON_TEXT[status.unavailable_reason]} · ${status.unavailable_reason}`,
   }
 }
 
@@ -115,7 +115,7 @@ export function CapacityChip() {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`治理容量已用 ${percent}%，查看详情`}
-        title={`治理容量：material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）· ${formatOps.format(capacity.ops)} op；点击查看详情`}
+        title={`治理容量：material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}% · ${formatOps.format(capacity.ops)} op；点击查看详情`}
         onClick={() => setOpen(true)}
         className={cn(
           'hidden h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] px-1.5 transition-colors hover:bg-[var(--hover)] min-[1400px]:flex',
@@ -187,7 +187,7 @@ function CapacityDrawer({
     <Drawer
       open={open}
       title="治理容量"
-      subtitle={`material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）`}
+      subtitle={`material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}%`}
       onClose={onClose}
     >
       <div className="flex flex-col gap-6">
@@ -205,7 +205,7 @@ function CapacityDrawer({
             </div>
             <div className="flex flex-col">
               <FactRow label="material 预算">
-                {`${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}（${percent}%）`}
+                {`${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}%`}
               </FactRow>
               <FactRow label="image 预算">
                 {`${formatBytes(capacity.imageUsed)} / ${formatBytes(capacity.imageLimit)}`}
@@ -221,7 +221,7 @@ function CapacityDrawer({
           <div className="flex flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
             <p>
               上面的四个数与写入闸门 State::admits 同源。治理状态是两个 8 MiB 槽，写入按编码后的镜像字节判定，不是按提交条数。
-              镜像（8 MiB）与 material（4 MiB）两套预算同时生效，material 的每 op 成本
+              镜像 8 MiB 与 material 4 MiB 两套预算同时生效，material 的每 op 成本
               总高于 image 的一半，所以 material 先耗尽——它是真正的闸门。
             </p>
             <p>
@@ -299,36 +299,14 @@ export function ManagementBanner() {
         </span>
       </div>
 
-      {expanded && stop.kind === 'unconfigured' ? (
-        <div className="mt-2 flex max-w-[80ch] flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
-          <p>
-            本机节点没有治理面：<span className="font-mono">node.status.management.enabled</span>
-            为 <span className="font-mono">false</span>。这不是故障，也没有需要清理的终态——
-            成员、ACL、IPAM 与提交日志在本机都没有可读的来源。
-          </p>
-          <p>
-            恢复方式是让这个节点进入受管网络（写好
-            <span className="mx-1 font-mono">[management]</span>
-            并重新启动），而不是重启当前的 bee.service 或换 epoch。
-          </p>
-        </div>
-      ) : expanded ? (
-        <div className="mt-2 flex max-w-[80ch] flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
-          <p>
-            停止的是治理面：head、提交、op 状态与成员、ACL 等管理读取全部返回
-            <span className="mx-1 font-mono">MANAGEMENT_UNAVAILABLE</span>
-            。节点进程本身仍在运行，重启不会恢复管理接口。
-          </p>
-          <p>
-            如果原因是治理容量耗尽，那么它是永久的：重启只是重新读到同一份已满的治理
-            状态，不释放任何容量。唯一的恢复路径是换 epoch——由治理根发布新的 epoch，
-            全部成员按新 epoch 重建；删除旧提交、compact 或安装快照都不能减少 material
-            占用。
-          </p>
-          <p>
-            如果这是「写入进行中」，稍等即可，横幅会在写入完成后消失。其他原因（分叉、
-            状态文件损坏、治理面被宿主停止）需要人工处置，重启同样无效。
-          </p>
+      {expanded ? (
+        <div className="mt-2 flex max-w-[80ch] flex-col">
+          <FactRow label="恢复">
+            {stop.kind === 'unconfigured'
+              ? '在本机写好 [management] 并重新启动 bee.service'
+              : '需人工处置；重启 bee.service 不会恢复，容量耗尽只能由治理根换 epoch'}
+          </FactRow>
+          <FactRow label="影响">head、提交与全部管理读取都返回 MANAGEMENT_UNAVAILABLE</FactRow>
         </div>
       ) : null}
     </div>

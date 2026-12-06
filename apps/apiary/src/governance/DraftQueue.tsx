@@ -210,7 +210,7 @@ export function DraftQueue({
             disabled={pending.length === 0 || blocked !== null || busy}
             onClick={onSubmit}
           >
-            {busy ? '提交中…' : `提交本批（${pending.length}）`}
+            {busy ? '提交中…' : `提交本批 ${pending.length} 项`}
           </Button>
         </div>
       </div>
@@ -289,10 +289,9 @@ function Preview({
           )
         })}
       </div>
-      <p className="text-[12.5px] text-[var(--muted-fg)]">
-        预览基于本机 head <span className="font-mono">{head?.seq ?? '—'}</span>。提交时若 head
-        已前进，涉及删除/撤销的项会因目标版本变化被拒绝——这是保护，不是错误。
-      </p>
+      <span className="text-[15px] text-[var(--muted-fg)]">
+        基于本机 head <span className="font-mono">{head?.seq ?? '—'}</span>；head 前进后涉及版本核对的项会被拒绝
+      </span>
     </div>
   )
 }
@@ -360,9 +359,9 @@ function Receipt({
         })}
       </ul>
       {stoppedAt !== null ? (
-        <p className="text-[12.5px] text-[var(--muted-fg)]">
-          整批在第 {stoppedAt + 1} 项停止；其余项仍留在草稿里，未提交。不自动重试。
-        </p>
+        <span className="text-[15px] text-[var(--warning-text)]">
+          整批在第 {stoppedAt + 1} 项停止；其余项仍在草稿里，不自动重试
+        </span>
       ) : null}
     </Section>
   )

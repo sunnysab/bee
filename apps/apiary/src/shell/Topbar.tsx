@@ -26,7 +26,6 @@ import { ALL_NAV_ITEMS, activeNavItem } from './nav'
 import type { NavItem } from './nav'
 import { CommandPalette } from './CommandPalette'
 import { CapacityChip } from './capacity'
-import { isGroupPermissionFailure, requestGroupJoinFocus } from './groupJoin'
 
 /** 顶栏 44：上游切换、面包屑、搜索、本机标识、连接状态、刷新、铃。窄屏另起一行结构，见 [`MobileTopbar`]。 */
 export function Topbar() {
@@ -97,13 +96,11 @@ export function Topbar() {
             status === 'connected'
               ? '已连接本机特权桥；点击重新探测'
               : failure
-                ? `${failure.message}${isGroupPermissionFailure(failure) ? '（点击查看解决办法）' : ''}`
+                ? failure.message
                 : '点击重新探测'
           }
           onClick={() => {
-            // 权限拒绝不会因为再探测一次而改变；把用户带到可操作的加入组面板。
-            if (isGroupPermissionFailure(failure)) requestGroupJoinFocus()
-            else void probe()
+            void probe()
           }}
           className="flex size-11 items-center justify-center gap-2 rounded-[var(--radius-control)] text-[12.5px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] md:h-auto md:w-auto md:px-1.5"
         >
@@ -240,7 +237,7 @@ function SignerChip() {
       title={
         identity.root
           ? `当前以治理根身份签署：${identity.public}`
-          : `当前签名者 ${identity.public}（非治理根，只能提交自己权限内的动作）`
+          : `当前签名者 ${identity.public} · 非治理根，只能提交自己权限内的动作`
       }
       className="hidden shrink-0 items-center gap-1 px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] md:flex"
     >
@@ -284,7 +281,6 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
 
 function UpstreamMenu() {
   const [open, setOpen] = useState(false)
-  const attached = useConnection((state) => state.attached)
   const upstreams = useConnection((state) => state.upstreams)
   const activeId = useConnection((state) => state.activeUpstreamId)
   const setActive = useConnection((state) => state.setActiveUpstream)
@@ -350,16 +346,7 @@ function UpstreamMenu() {
                 ) : null}
               </button>
             ))}
-            {!attached ? (
-              <p className="px-2 py-1.5 text-[12.5px] text-[var(--subtle-fg)]">
-                未连接节点，只显示本机项。
-              </p>
-            ) : null}
-            {upstreams.some((upstream) => upstream.kind !== 'local') ? (
-              <p className="px-2 pt-1.5 pb-1 text-[12.5px] text-[var(--subtle-fg)]">
-                远端上游二选一：只读。
-              </p>
-            ) : null}
+
           </div>
         </>
       ) : null}

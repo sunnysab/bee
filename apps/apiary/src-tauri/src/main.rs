@@ -93,7 +93,8 @@ fn main() {
             commands::apiary_rpc,
             commands::apiary_info,
             commands::apiary_join_group,
-            commands::apiary_session_user
+            commands::apiary_session_user,
+            commands::apiary_exit
         ])
         .menu(build_menu)
         .on_menu_event(|app, event| match event.id().as_ref() {

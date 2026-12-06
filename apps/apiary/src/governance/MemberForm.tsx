@@ -138,7 +138,7 @@ function AddMember({
         label="目标节点 NodeId"
         source="手填"
         error={nodeError}
-        hint="目标节点的 NodeID（对方 bee member status 输出）；不是公钥。"
+        hint="目标节点的 NodeID，来自对方 bee member status 的输出；不是公钥。"
       >
         <HexInput value={node} onChange={setNode} bytes={32} disabled={!canDraft} />
       </Field>
@@ -189,7 +189,7 @@ function AddMember({
       >
         加入草稿
       </Button>
-      <span className="text-[12.5px] text-[var(--muted-fg)]">{KIND_LABEL['member.add']} · 需要 MANAGE_MEMBERS（全网）</span>
+      <span className="text-[12.5px] text-[var(--muted-fg)]">{KIND_LABEL['member.add']} · 需要全网范围的 MANAGE_MEMBERS</span>
     </FormStack>
   )
 }
@@ -228,7 +228,7 @@ function RemoveMember({
       {selected ? (
         <div className="flex flex-col gap-1 rounded-[var(--radius-control)] bg-[var(--panel)] px-3 py-2">
           <span className="text-[12.5px] text-[var(--muted-fg)]">
-            目标版本（写进 claims.parents）
+            目标版本，写进 claims.parents
           </span>
           <span className="break-all font-mono text-[12.5px]">{shortHex(selected.op, 10, 8)}</span>
           {expired ? (
@@ -262,7 +262,7 @@ function RemoveMember({
           加入草稿
         </Button>
         <span className="text-[12.5px] text-[var(--muted-fg)]">
-          {KIND_LABEL['member.remove']} · 不释放成员槽位（槽位按曾声明的 NodeID 计）
+          {KIND_LABEL['member.remove']} · 不释放成员槽位；槽位按曾声明的 NodeID 计
         </span>
       </div>
     </FormStack>

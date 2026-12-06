@@ -151,10 +151,9 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
       </Section>
 
       <Section title="提交变更" icon={<Signature size={16} strokeWidth={1.75} />} meta="权限位固定 7 个 · 地址池与票据需各自权限">
-        <p className="text-[var(--muted-fg)]">
-          本页只准备签名材料：生成 base64 signing input 交给外部管理员密钥签名，随后由
-          <span className="font-mono"> management.submit_op</span> 提交。
-        </p>
+        <span className="text-[15px] text-[var(--muted-fg)]">
+          只准备签名材料；签名与 <span className="font-mono">management.submit_op</span> 由外部完成
+        </span>
         <div className="grid gap-2 md:grid-cols-2">
           <label className="flex flex-col gap-1">
             <span className="text-[12.5px] text-[var(--muted-fg)]">动作</span>
@@ -171,7 +170,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
             </select>
           </label>
           <label className="flex flex-col gap-1">
-            <span className="text-[12.5px] text-[var(--muted-fg)]">作者公钥（64 hex）</span>
+            <span className="text-[12.5px] text-[var(--muted-fg)]">作者公钥 · 64 hex</span>
             <input
               value={authorPublic}
               onChange={(event) => setAuthorPublic(event.target.value)}
@@ -180,7 +179,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
           </label>
         </div>
         <label className="flex flex-col gap-1">
-          <span className="text-[12.5px] text-[var(--muted-fg)]">动作参数（JSON）</span>
+          <span className="text-[12.5px] text-[var(--muted-fg)]">动作参数 · JSON</span>
           <textarea
             value={paramsText}
             onChange={(event) => setParamsText(event.target.value)}

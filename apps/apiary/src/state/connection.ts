@@ -112,6 +112,13 @@ export function describeFailure(error: unknown): ConnectionFailure {
           ? message
           : '当前用户不在 apiary 组，无法连接特权桥；请把登录用户加入 apiary 组后重新登录',
       }
+    case 'BRIDGE_DOWN':
+      return {
+        code,
+        message: readable
+          ? message
+          : `${DISCONNECTED_LABEL}：特权桥未运行，请执行 systemctl start bee-apiary.socket`,
+      }
     case 'MANAGEMENT_UNAVAILABLE':
       return {
         code,

@@ -128,9 +128,9 @@ export function GovernancePanel({
   // 悬挂项：上一批已发出、尚未确认落盘。提交前必须结算，否则新批次可能复用同一格序号。
   const hungBlocked = hung.length > 0
   const hungReason = hungBlocked
-    ? `上一批仍有 ${hung.length} 项未确认落盘（op ${hung
+    ? `上一批仍有 ${hung.length} 项未确认落盘，op ${hung
         .map((entry) => entry.op_id.slice(0, 8))
-        .join('、')}…）。提交前请先核对——此时重提可能复用同一个作者序号。`
+        .join('、')}…。提交前请先核对——此时重提可能复用同一个作者序号。`
     : null
 
   // 逐项解析 proof：同一批草稿可能跨两种动作与不同资源。
@@ -199,8 +199,8 @@ export function GovernancePanel({
           title={`当前身份对本页只读：缺少 ${capability}`}
         >
           表单可填、草稿可保存与导出，但提交按钮禁用。需治理根提交一条{' '}
-          <span className="font-mono">grant_capability</span>（mask 覆盖该能力，scope 全网），或由已获
-          授权者在其范围内向下授权。
+          <span className="font-mono">grant_capability</span> 授权，mask 覆盖该能力、scope
+          覆盖全网，或由已获授权者在其范围内向下授权。
         </InfoBar>
       ) : null}
 
@@ -266,7 +266,7 @@ export function GovernancePanel({
             // 3. 认领序号：链上值、本地水位、悬挂序号取最大者。
             const authorSeq = claimAuthorSeq(chainNext, pendingItems.length)
             if (authorSeq === null) {
-              setFeedback('无法确定安全的作者序号（链上与本地都没有基线），暂不能提交')
+              setFeedback('无法确定安全的作者序号：链上与本地都没有基线，暂不能提交')
               return
             }
             setFeedback(null)

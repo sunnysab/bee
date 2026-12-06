@@ -237,7 +237,7 @@ export function NodesPage() {
       ) : null}
       {start.isSuccess ? (
         <p className="text-[var(--success-text)]">
-          已受理启动请求（job {start.data.job}）。
+          已受理启动请求，job {start.data.job}。
         </p>
       ) : null}
 

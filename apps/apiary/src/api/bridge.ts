@@ -55,6 +55,8 @@ export interface ApiaryBridge {
   joinGroup?: () => Promise<JoinGroupOutcome>
   /** 当前登录用户名；读不到时 `null`。 */
   sessionUser?: () => Promise<string | null>
+  /** 退出应用；门禁页在加入组后使用。 */
+  exit?: () => Promise<void>
   subscribe?: (listener: (event: BridgeEvent) => void) => () => void
 }
 
@@ -124,6 +126,9 @@ function createTauriBridge(): ApiaryBridge {
     },
     sessionUser(): Promise<string | null> {
       return tauriInvoke<string | null>('apiary_session_user')
+    },
+    exit(): Promise<void> {
+      return tauriInvoke<void>('apiary_exit')
     },
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let unlisten: (() => void) | null = null

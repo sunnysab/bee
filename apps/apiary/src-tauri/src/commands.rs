@@ -49,6 +49,18 @@ impl ApiaryError {
         Self::new(ErrorCode::ManagementUnavailable, message)
     }
 
+    /// 桥没有运行（socket 不存在或不在监听）。
+    ///
+    /// 与 `MANAGEMENT_UNAVAILABLE` 相同的可重试判定，但码不同：界面要能区分「启动桥」
+    /// 与「加入 apiary 组」这两种处置。码只在本机使用，不进 `bee-apiary-core` 的线上表。
+    pub fn bridge_down(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::from_wire("BRIDGE_DOWN"),
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
     /// 按桥回的线上错误体构造。`retryable` 沿用 `ErrorBody` 的判定（已知码以
     /// 权威表为准），不再采信对端布尔值。
     pub fn from_error_body(body: &bee_apiary_core::rpc::ErrorBody) -> Self {
@@ -431,6 +443,13 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
 #[tauri::command]
 pub fn apiary_session_user() -> Option<String> {
     session_user()
+}
+
+/// 退出应用。门禁页在加入组之后没有可用的重启用例（补充组要重新登录才更新），
+/// 所以只提供「退出」，由用户自己重新启动。
+#[tauri::command]
+pub fn apiary_exit(app: tauri::AppHandle) {
+    app.exit(0);
 }
 
 /// 以 `getpwuid_r` 查询当前 UID 的用户名。

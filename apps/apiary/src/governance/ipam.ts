@@ -132,7 +132,7 @@ export function parseCidr(text: string): { ok: true; cidr: Cidr } | { ok: false;
   if (v4 !== null) {
     if (prefixLen > 32) return { ok: false, reason: 'IPv4 前缀不能大于 32' }
     if (!hostBitsClear(v4, 32, prefixLen)) {
-      return { ok: false, reason: '地址带主机位；地址池必须是网络前缀（如 10.88.0.0/24）' }
+      return { ok: false, reason: '地址带主机位；地址池必须是网络前缀，例如 10.88.0.0/24' }
     }
     return { ok: true, cidr: { address: formatIPv4(v4), prefixLen, family: 4, bits: v4 } }
   }
@@ -142,7 +142,7 @@ export function parseCidr(text: string): { ok: true; cidr: Cidr } | { ok: false;
   if (prefixLen > 128) return { ok: false, reason: 'IPv6 前缀不能大于 128' }
   const bits = groupsToBits(groups)
   if (!hostBitsClear(bits, 128, prefixLen)) {
-    return { ok: false, reason: '地址带主机位；地址池必须是网络前缀（如 fd00:42::/64）' }
+    return { ok: false, reason: '地址带主机位；地址池必须是网络前缀，例如 fd00:42::/64' }
   }
   return { ok: true, cidr: { address: formatIPv6(groups), prefixLen, family: 6, bits } }
 }
@@ -184,13 +184,13 @@ export function poolProblem(
       return 'IPv4 地址不能是未指定、广播、组播、回环或链路本地'
     }
     if (overlaps(cidr, { address: '198.18.0.0', prefixLen: 16, family: 4, bits: VIP4_BITS })) {
-      return '不能与 198.18.0.0/16（服务 VIP）重叠'
+      return '不能与 198.18.0.0/16 服务 VIP 段重叠'
     }
   } else {
-    if ((cidr.bits >> 120n) !== 0xfdn) return 'IPv6 地址池必须是 ULA（fd00::/8）'
+    if ((cidr.bits >> 120n) !== 0xfdn) return 'IPv6 地址池必须是 ULA，即 fd00::/8'
     if (cidr.prefixLen < 48) return 'IPv6 前缀不能小于 48'
     if (overlaps(cidr, { address: 'fd6e:6d36::', prefixLen: 96, family: 6, bits: VIP6_BITS })) {
-      return '不能与 fd6e:6d36::/96（服务 VIP）重叠'
+      return '不能与 fd6e:6d36::/96 服务 VIP 段重叠'
     }
   }
   for (const other of existing) {

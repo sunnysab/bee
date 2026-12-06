@@ -278,7 +278,7 @@ export function NotConnected({ method }: { method?: string }) {
         <Dot tone="idle" />
         <span className="font-medium">未连接节点</span>
       </div>
-      <p className="text-[15px] text-[var(--muted-fg)]">{failure?.message ?? '本机的节点桥不可达。'}</p>
+      <p className="text-[15px]">{failure?.message ?? '本机的节点桥不可达。'}</p>
       <div className="flex items-center gap-3">
         <Button variant="text" size="sm" className="text-[15px]" onClick={() => void probe()}>
           重新检测

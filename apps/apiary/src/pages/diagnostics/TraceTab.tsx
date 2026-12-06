@@ -127,7 +127,7 @@ export function TraceTab({
         <label className="flex items-center gap-3">
           <span className="text-[12.5px] text-[var(--muted-fg)]">从</span>
           <Select value={localId ?? ''} disabled className="w-[200px]">
-            <option value={localId ?? ''}>{alias}（本机）</option>
+            <option value={localId ?? ''}>{alias} · 本机</option>
           </Select>
         </label>
         <span aria-hidden className="text-[var(--subtle-fg)]">→</span>
@@ -209,8 +209,8 @@ export function TraceTab({
             {/* 节点口径：路径本身没有丢包字段，因此单独成行并写明范围。 */}
             <FactRow label="节点丢包" labelWidth="140px">
               {nodeLoss === null || nodeDrops === null || nodeDrops.delivered === null
-                ? '—（还没有计数）'
-                : `${(nodeLoss * 100).toFixed(2)}%（自启动累计：dropped ${nodeDrops.dropped} / delivered ${nodeDrops.delivered}）`}
+                ? '— 还没有计数'
+                : `${(nodeLoss * 100).toFixed(2)}% · 自启动累计 dropped ${nodeDrops.dropped} / delivered ${nodeDrops.delivered}`}
             </FactRow>
           </Section>
 
