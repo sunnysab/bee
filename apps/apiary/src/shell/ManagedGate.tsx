@@ -5,6 +5,7 @@ import { useCapacity } from './capacity'
 import { CapacityDrawer } from './capacity'
 import { Button } from './controls'
 import { FactRow } from './primitives'
+import { Brandmark } from './Brandmark'
 import type { ReactNode } from 'react'
 
 /** 五种终态的卡片文案；措辞取 `REASON_TEXT`，不另造一套。 */
@@ -72,10 +73,7 @@ function GateCard({
       }}
     >
       <div className="flex w-full max-w-[520px] min-w-0 flex-col gap-6 rounded-[var(--radius-group)] border border-[var(--border)] bg-[var(--panel)] p-5 md:p-7">
-        <div className="flex items-center gap-2">
-          <span className="size-1.5 rounded-full bg-[var(--honey)]" />
-          <span className="text-[20px] font-semibold tracking-tight">apiary</span>
-        </div>
+        <Brandmark />
         <h1 className="flex items-start gap-2 text-[20px] font-semibold">
           <TriangleAlert
             size={20}

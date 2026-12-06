@@ -1,4 +1,3 @@
-import { Hexagon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { getBridge } from '../api/bridge'
 import type { JoinGroupOutcome } from '../api/bridge'
@@ -8,6 +7,7 @@ import { useConnection } from '../state/connection'
 import { Button } from './controls'
 import { Dot, FactRow } from './primitives'
 import type { GateState } from './gate'
+import { Brandmark } from './Brandmark'
 import {
   joinFailureCopy,
   RELOGIN_HINT,
@@ -107,11 +107,7 @@ export function ConnectionGate({
       style={{ paddingTop: 'calc(var(--safe-top) + 32px)', paddingBottom: 'calc(var(--safe-bottom) + 32px)' }}
     >
       <div className="flex w-full max-w-[520px] min-w-0 flex-col gap-6 rounded-[var(--radius-group)] border border-[var(--border)] bg-[var(--panel)] p-5 md:p-7">
-        <div className="flex items-center gap-2">
-          <Hexagon size={20} strokeWidth={2} aria-hidden className="text-[var(--honey)]" />
-          <span className="text-[20px] font-semibold tracking-tight">apiary</span>
-          <span className="ml-1 size-1.5 rounded-full bg-[var(--honey)]" />
-        </div>
+        <Brandmark />
 
         <h1 className="text-[20px] font-semibold">
           {phase.kind === 'done'
