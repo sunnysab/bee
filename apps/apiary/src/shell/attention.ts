@@ -11,11 +11,23 @@ export interface AttentionItem {
   tab?: string
 }
 
+/** 「需要关注」的数据源就绪情况：读不到时概览与铃都不能说「没有需要处理的事项」。 */
+export interface AttentionState {
+  items: AttentionItem[]
+  loading: boolean
+  /** 至少一份依据读不到（含权限拒绝）；此时空列表不等于「没有问题」。 */
+  unreadable: boolean
+}
+
 /**
  * 「需要关注」只从已读取的本机事实推导，最多三条；没有可操作项时为空。
  * 概览与顶栏铃共用同一来源。
+ *
+ * 成员与路径读不到时不会静默吞掉：各出一条「读不到」的条目，而不是让页面显示
+ * 「没有需要处理的事项」。这两份数据是「到期票据 / 策略回落 / 无路径」的全部依据，
+ * 缺任何一份，空列表都不再是事实。
  */
-export function useAttention(): { items: AttentionItem[]; loading: boolean } {
+export function useAttention(): AttentionState {
   const node = useNodeStatus()
   const members = useMembers()
   const paths = usePaths()
@@ -27,6 +39,24 @@ export function useAttention(): { items: AttentionItem[]; loading: boolean } {
     const now = Date.now() / 1000
     const memberItems = members.data?.items ?? []
     const pathItems = paths.data?.items ?? []
+    // 读不到 ≠ 没有：权限拒绝与读取失败都在这里转成一条可操作（点进对应页）的条目。
+    if (members.error) {
+      result.push({
+        id: 'members-unreadable',
+        tone: 'destructive',
+        text: '读不到本机成员：到期票据与成员概况无法判断',
+        to: '/members',
+      })
+    }
+    if (paths.error) {
+      result.push({
+        id: 'paths-unreadable',
+        tone: 'destructive',
+        text: '读不到本机路径：回落与活跃路径无法判断',
+        to: '/nodes',
+        tab: 'paths',
+      })
+    }
     const expiring = memberItems.filter((member) => {
       const expires = Number(member.expires)
       return Number.isFinite(expires) && expires > 0 && expires - now <= 24 * 3600
@@ -108,9 +138,18 @@ export function useAttention(): { items: AttentionItem[]; loading: boolean } {
       idle: 4,
     }
     return result.sort((a, b) => rank[a.tone] - rank[b.tone]).slice(0, 3)
-  }, [config.data, members.data, node.data, paths.data, telemetry.data])
+  }, [
+    config.data,
+    members.data,
+    members.error,
+    node.data,
+    paths.data,
+    paths.error,
+    telemetry.data,
+  ])
 
   const loading =
     node.isLoading || members.isLoading || paths.isLoading || config.isLoading || telemetry.isLoading
-  return { items, loading }
+  const unreadable = members.error !== null || paths.error !== null
+  return { items, loading, unreadable }
 }

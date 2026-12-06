@@ -155,7 +155,13 @@ export function Topbar() {
             </div>
             {attention.items.length === 0 ? (
               <p className="px-1 py-2 text-[15px] text-[var(--muted-fg)]">
-                {attached ? '没有需要处理的事项。' : DISCONNECTED_LABEL}
+                {!attached
+                  ? DISCONNECTED_LABEL
+                  : attention.loading
+                    ? '读取中…'
+                    : attention.unreadable
+                      ? '部分本机事实读不到，无法判断是否有需要处理的事项。'
+                      : '没有需要处理的事项。'}
               </p>
             ) : (
               <ul className="flex flex-col">

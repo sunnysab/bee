@@ -7,8 +7,18 @@ import { useNodeStatus } from '../../state/connection'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
-import { Dot, Empty, FactRow, Metric, MetricCell, MetricRow, Section } from '../../shell/primitives'
+import {
+  Dot,
+  Empty,
+  FactRow,
+  Metric,
+  MetricCell,
+  MetricRow,
+  Section,
+} from '../../shell/primitives'
 import { cn } from '../../lib/cn'
+import { failureOf } from '../../lib/query'
+import { QueryFallback } from '../../shell/queryState'
 
 const ACTION_LABELS: Record<string, string> = {
   add_member: '添加成员',
@@ -93,6 +103,7 @@ export function CommitsTab() {
   const commits = useCommits()
   const config = useConfig()
   const node = useNodeStatus()
+  const failure = failureOf(commits)
   const items = commits.data?.items ?? []
   // `retained_from > 1` 说明本机日志被压缩过：空表不是「读失败」，也不是「从未提交」。
   const retainedFrom = Number(commits.data?.view?.retained_from ?? '1')
@@ -107,6 +118,18 @@ export function CommitsTab() {
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
   }, [items])
+
+  // 读不到时绝不落到「本机没有保留提交」：先区分读取中、权限拒绝与读取失败。
+  if (failure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={failure}
+        error={commits.error}
+        capability="DELEGATE_ADMIN"
+        loading="读取本机提交记录…"
+      />
+    )
+  }
 
   return (
     <>

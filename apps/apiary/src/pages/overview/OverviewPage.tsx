@@ -8,10 +8,12 @@ import { formatMicros, formatRate, formatSince, shortHex } from '../../lib/forma
 import { counterTotal, dropRatio, histogramPercentile } from '../../lib/telemetry'
 import { useMediaQuery, useNow } from '../../lib/hooks'
 import { REFRESH_INTERVALS } from '../../lib/labels'
-import { Dot, Metric, MetricCell, MetricRow, NotConnected, Section, Empty } from '../../shell/primitives'
+import { Dot, Metric, MetricCell, MetricRow, Section, Empty } from '../../shell/primitives'
 import { TextButton } from '../../shell/controls'
 import { useAttention } from '../../shell/attention'
 import { CapacityBrief, useManagementStop } from '../../shell/capacity'
+import { failureOf } from '../../lib/query'
+import { ReadGate } from '../../shell/queryState'
 import { TopologyCanvas } from '../topology/TopologyCanvas'
 import { Sparkline } from './Sparkline'
 
@@ -42,6 +44,10 @@ export function OverviewPage() {
   const relayCount = pathItems.filter((path) => path.kind === 'relay').length
   const online = memberItems.filter((member) => Number(member.expires) * 1000 > now).length
   const nodeItems = topology.data?.items ?? []
+  // 「读不到」与「确实是 0」必须分开：指标位显示 `—`，不画 `0 / 0`。
+  const membersFailure = failureOf(members)
+  const pathsFailure = failureOf(paths)
+  const topologyFailure = failureOf(topology)
 
   const ratePoints = useMemo(() => {
     const latest = telemetry.samples[telemetry.samples.length - 1]
@@ -87,9 +93,7 @@ export function OverviewPage() {
         </span>
       </header>
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected method="node.status" />
-      ) : (
+      <ReadGate query={node} method="node.status">
         <>
           <Section
             title="需要关注"
@@ -105,7 +109,9 @@ export function OverviewPage() {
                   ? '读取中…'
                   : managementStopped
                     ? '治理面已停止，见上方横幅。'
-                    : '没有需要处理的事项。'}
+                    : attention.unreadable
+                      ? '部分本机事实读不到，无法判断是否有需要处理的事项。'
+                      : '没有需要处理的事项。'}
               </Empty>
             ) : (
               /* 单行高度由内容决定；只有 1–2 项时整块收窄到 2/3，右侧留白。 */
@@ -155,16 +161,34 @@ export function OverviewPage() {
                 <Metric
                   label="在线成员"
                   icon={<Users size={16} strokeWidth={1.75} />}
-                  value={`${online} / ${memberItems.length}`}
-                  sub="本机视角"
+                  value={
+                    membersFailure === 'ready' ? `${online} / ${memberItems.length}` : '—'
+                  }
+                  sub={
+                    membersFailure === 'ready'
+                      ? '本机视角'
+                      : membersFailure === 'denied'
+                        ? '权限不足，读不到本机成员'
+                        : membersFailure === 'loading'
+                          ? '读取中…'
+                          : '读取失败，读不到本机成员'
+                  }
                 />
               </MetricCell>
               <MetricCell>
                 <Metric
                   label="活跃路径"
                   icon={<Waypoints size={16} strokeWidth={1.75} />}
-                  value={pathItems.length}
-                  sub={`direct ${directCount} · relay ${relayCount}`}
+                  value={pathsFailure === 'ready' ? pathItems.length : '—'}
+                  sub={
+                    pathsFailure === 'ready'
+                      ? `direct ${directCount} · relay ${relayCount}`
+                      : pathsFailure === 'denied'
+                        ? '权限不足，读不到本机路径'
+                        : pathsFailure === 'loading'
+                          ? '读取中…'
+                          : '读取失败，读不到本机路径'
+                  }
                 />
               </MetricCell>
               <MetricCell>
@@ -194,16 +218,30 @@ export function OverviewPage() {
           <Section
             title="全网拓扑"
             icon={<Waypoints size={16} strokeWidth={1.75} />}
-            meta={`${REFRESH_INTERVALS.topology} · ${nodeItems.filter((item) => item.kind === 'node').length} 节点 · ${
-              nodeItems.filter((item) => item.kind === 'link').length
-            } 链路`}
+            meta={
+              topologyFailure === 'ready'
+                ? `${REFRESH_INTERVALS.topology} · ${nodeItems.filter((item) => item.kind === 'node').length} 节点 · ${
+                    nodeItems.filter((item) => item.kind === 'link').length
+                  } 链路`
+                : topologyFailure === 'loading'
+                  ? '读取中…'
+                  : '读不到拓扑'
+            }
             actions={
               <Link to="/topology" className="text-[var(--muted-fg)] hover:text-[var(--fg)]">
                 展开拓扑
               </Link>
             }
           >
-            {nodeItems.length === 0 ? (
+            {topologyFailure !== 'ready' ? (
+              <Empty>
+                {topologyFailure === 'loading'
+                  ? '读取本机拓扑公告…'
+                  : topologyFailure === 'denied'
+                    ? '权限不足，读不到本机拓扑公告。'
+                    : '读取失败，读不到本机拓扑公告。'}
+              </Empty>
+            ) : nodeItems.length === 0 ? (
               <Empty>尚无拓扑公告。公告到达后自动出现。</Empty>
             ) : (
               <TopologyCanvas
@@ -236,7 +274,7 @@ export function OverviewPage() {
             </div>
           </Section>
         </>
-      )}
+      </ReadGate>
     </>
   )
 }

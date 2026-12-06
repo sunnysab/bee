@@ -6,6 +6,8 @@ import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button } from '../../shell/controls'
 import { Dot, Empty, Section } from '../../shell/primitives'
+import { failureOf } from '../../lib/query'
+import { QueryFallback } from '../../shell/queryState'
 
 interface AuditRow {
   seq: string
@@ -119,6 +121,19 @@ export function AuditTab() {
       ),
     },
   ]
+
+  // 读不到审计日志与「日志为空/未启用」是两件事：先分清读取中、权限拒绝与读取失败。
+  const failure = failureOf(audit)
+  if (failure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={failure}
+        error={audit.error}
+        capability="DELEGATE_ADMIN"
+        loading="读取本机审计日志…"
+      />
+    )
+  }
 
   return (
     <>
