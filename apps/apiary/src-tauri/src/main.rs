@@ -91,7 +91,10 @@ fn main() {
         .plugin(tauri_plugin_window_state::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::apiary_rpc,
-            commands::apiary_info
+            commands::apiary_info,
+            commands::apiary_join_group,
+            commands::apiary_session_user,
+            commands::apiary_exit
         ])
         .menu(build_menu)
         .on_menu_event(|app, event| match event.id().as_ref() {

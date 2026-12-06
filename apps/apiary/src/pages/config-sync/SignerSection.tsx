@@ -17,9 +17,7 @@ export function SignerSection() {
   if (self.isError) {
     return (
       <Section title="当前签名者" icon={<ShieldCheck size={16} strokeWidth={1.75} />}>
-        <span className="text-[15px] text-[var(--muted-fg)]">
-          读不到本机身份：需要已认证的 admin 密钥；未连接桥时此处为空。
-        </span>
+        <FactRow label="状态">读不到本机身份，需要已认证的 admin 密钥</FactRow>
       </Section>
     )
   }

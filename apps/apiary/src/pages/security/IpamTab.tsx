@@ -6,6 +6,7 @@ import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button } from '../../shell/controls'
 import { Dot, Empty, Section } from '../../shell/primitives'
+import { failureOf } from '../../lib/query'
 
 /** 行内「编辑 / 释放」把动作交给页脚的治理表单，而不是各自再开一套写路径。 */
 export interface IpamRequest {
@@ -92,6 +93,8 @@ export function IpamTab({
   const addresses = useIpamAddresses()
   const claimItems = claims.data?.items ?? []
   const addressItems = addresses.data?.items ?? []
+  // 地址视图读不到时计数保持未知，不写成 0。
+  const addressesFailure = failureOf(addresses)
 
   const usageFor = (pool: IpamPool) =>
     claimItems.filter((claim) => claim.pool === pool.pool).length
@@ -146,7 +149,11 @@ export function IpamTab({
 
       <Section
         title="已分配地址"
-        meta={`${addressItems.length} 条本机地址视图 · 声明不代表业务可用`}
+        meta={
+          addressesFailure === 'ready'
+            ? `${addressItems.length} 条本机地址视图 · 声明不代表业务可用`
+            : '读不到本机地址视图'
+        }
         icon={<Network size={16} strokeWidth={1.75} />}
       >
         {claimItems.length === 0 ? (

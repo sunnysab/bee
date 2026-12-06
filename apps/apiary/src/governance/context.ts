@@ -108,7 +108,7 @@ export function useGovernanceContext(): GovernanceContext {
   const canSign = health.data?.signer_ready !== false
   const signerBlockedReason = useMemo(() => {
     if (health.data?.signer_ready !== false) return null
-    return `桥没有可用的 admin 签名密钥（signer_state: ${health.data?.signer_state ?? 'unknown'}）。写操作会被拒绝：SIGNER_UNAVAILABLE。`
+    return `桥没有可用的 admin 签名密钥，signer_state: ${health.data?.signer_state ?? 'unknown'}。写操作会被拒绝：SIGNER_UNAVAILABLE。`
   }, [health.data])
 
   const draftBlockedReason = useMemo(() => {

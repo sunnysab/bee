@@ -4,22 +4,14 @@ import { RefreshCw } from 'lucide-react'
 import { useAclRules, useIpamClaims, useIpamPools, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { Button } from '../../shell/controls'
-import { ErrorNote, NotConnected, PageHeader, Tabs } from '../../shell/primitives'
-import { RpcError } from '../../api/bridge'
+import { PageHeader, Tabs } from '../../shell/primitives'
+import { failureOf } from '../../lib/query'
+import { QueryFallback, ReadGate } from '../../shell/queryState'
 import { AclTab } from './AclTab'
 import { IpamTab } from './IpamTab'
 import type { IpamRequest } from './IpamTab'
 import { GovernancePanel } from '../../governance/GovernancePanel'
 import type { IpamFocus } from '../../governance/IpamForm'
-import { ReadDenied as ReadDeniedPanel } from '../../governance/Fields'
-
-function isPermissionDenied(error: Error | null): boolean {
-  return error instanceof RpcError && error.code === 'PERMISSION_DENIED'
-}
-
-function errorCode(error: Error | null): string {
-  return error instanceof RpcError ? error.code : 'ERROR'
-}
 
 const TABS = [
   { value: 'acl' as const, label: 'ACL' },
@@ -42,6 +34,10 @@ export function SecurityPage() {
     focusSeq.current += 1
     setIpamFocus({ ...request, nonce: focusSeq.current })
   }
+  // 两份读取在 tab 之间共用；任一失败都不该被另一个 tab 的空表掩盖。
+  const aclFailure = failureOf(acl)
+  const poolsFailure = failureOf(pools)
+  const claimsFailure = failureOf(claims)
 
   return (
     <>
@@ -49,7 +45,9 @@ export function SecurityPage() {
         title="安全"
         meta={
           node.data
-            ? `${acl.data?.items.length ?? '—'} 条规则 · ${pools.data?.items.length ?? '—'} 个地址池`
+            ? `${aclFailure === 'ready' ? acl.data?.items.length ?? '—' : '—'} 条规则 · ${
+                poolsFailure === 'ready' ? pools.data?.items.length ?? '—' : '—'
+              } 个地址池`
             : undefined
         }
         actions={
@@ -74,13 +72,19 @@ export function SecurityPage() {
         hideFrom="lg"
       />
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected method={tab === 'acl' ? 'acl.rules' : 'ipam.pools'} />
-      ) : tab === 'acl' && isPermissionDenied(acl.error) ? (
+      <ReadGate
+        query={node}
+        method={tab === 'acl' ? 'acl.rules' : 'ipam.pools'}
+        loading="读取本机节点视图…"
+      >
+      {tab === 'acl' && aclFailure !== 'ready' ? (
         // 权限拒绝与「本机没有规则」是两件事：这里必须说清是哪种，不能画空表。
-        <ReadDeniedPanel capability="MANAGE_ACL" />
-      ) : tab === 'acl' && acl.error ? (
-        <ErrorNote message={acl.error.message} code={errorCode(acl.error)} />
+        <QueryFallback
+          failure={aclFailure}
+          error={acl.error}
+          capability="MANAGE_ACL"
+          loading="读取 ACL 规则…"
+        />
       ) : tab === 'acl' ? (
         <>
           <AclTab rules={acl.data?.items ?? []} />
@@ -91,6 +95,21 @@ export function SecurityPage() {
             localNodeId={node.data?.node_id ?? null}
           />
         </>
+      ) : poolsFailure !== 'ready' ? (
+        // IPAM 权限拒绝时列表为空，但下方表单会引导起草；这里必须先说清读不到。
+        <QueryFallback
+          failure={poolsFailure}
+          error={pools.error}
+          capability="MANAGE_IP_POOLS"
+          loading="读取地址池…"
+        />
+      ) : claimsFailure !== 'ready' ? (
+        <QueryFallback
+          failure={claimsFailure}
+          error={claims.error}
+          capability="ALLOCATE_ADDRESSES"
+          loading="读取地址声明…"
+        />
       ) : (
         <>
           <IpamTab pools={pools.data?.items ?? []} onRequest={requestIpam} />
@@ -105,6 +124,7 @@ export function SecurityPage() {
           />
         </>
       )}
+      </ReadGate>
     </>
   )
 }

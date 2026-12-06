@@ -137,7 +137,7 @@ function ThemeCycle() {
   return (
     <button
       type="button"
-      title={`主题：${mode === 'system' ? '跟随系统' : mode === 'light' ? '亮色' : '暗色'}（点击切换）`}
+      title={`主题：${mode === 'system' ? '跟随系统' : mode === 'light' ? '亮色' : '暗色'}`}
       aria-label="切换主题"
       onClick={() => {
         setMode(next)

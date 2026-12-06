@@ -11,10 +11,10 @@ import {
   Dot,
   Empty,
   Section,
-  NotConnected,
   PageHeader,
   FactRow,
 } from '../../shell/primitives'
+import { ReadGate } from '../../shell/queryState'
 
 /** 可热重载的顶层字段，与 config.reload 接受的 patch 一致。 */
 const HOT_FIELDS: Record<string, true> = {
@@ -136,9 +136,11 @@ export function ConfigPage() {
         }
       />
 
-      {!config.data && !config.isLoading ? (
-        <NotConnected method="config.get" />
-      ) : (
+      <ReadGate
+        query={config}
+        method="config.get"
+        loading="读取本机配置…"
+      >
         <>
           <Section title="本机配置" icon={<Server size={16} strokeWidth={1.75} />} meta={state ? `状态 ${state}` : undefined}>
             <div className="grid grid-cols-1 gap-x-8 md:grid-cols-2">
@@ -290,7 +292,7 @@ export function ConfigPage() {
           </Section>
 
         </>
-      )}
+      </ReadGate>
     </>
   )
 }

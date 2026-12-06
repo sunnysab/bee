@@ -6,7 +6,8 @@ import { formatSince } from '../../lib/format'
 import { useNow } from '../../lib/hooks'
 import { downloadJson } from '../../lib/download'
 import { Button } from '../../shell/controls'
-import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
+import { PageHeader, Tabs } from '../../shell/primitives'
+import { ReadGate } from '../../shell/queryState'
 import { TraceTab } from './TraceTab'
 import { ConnectivityTab } from './ConnectivityTab'
 import { RoutingTab } from './RoutingTab'
@@ -71,22 +72,28 @@ export function DiagnosticsPage() {
         hideFrom="lg"
       />
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected
-          method={
-            tab === 'trace'
-              ? 'observability.paths'
-              : tab === 'routing'
-                ? 'config.get'
-                : 'connectivity.status'
-          }
-        />
-      ) : tab === 'trace' ? (
-        <TraceTab paths={paths.data?.items ?? []} localId={node.data?.node_id ?? null} alias={node.data?.alias ?? '本机'} />
+      {tab === 'trace' ? (
+        // 追踪结果全部来自 `observability.paths`：读不到时不能画「没有可追踪的对端」。
+        <ReadGate
+          query={paths}
+          method="observability.paths"
+          capability="DELEGATE_ADMIN"
+          loading="读取本机路径…"
+        >
+          <TraceTab
+            paths={paths.data?.items ?? []}
+            localId={node.data?.node_id ?? null}
+            alias={node.data?.alias ?? '本机'}
+          />
+        </ReadGate>
       ) : tab === 'routing' ? (
-        <RoutingTab />
+        <ReadGate query={node} method="config.get" loading="读取中…">
+          <RoutingTab />
+        </ReadGate>
       ) : (
-        <ConnectivityTab />
+        <ReadGate query={node} method="connectivity.status" loading="读取中…">
+          <ConnectivityTab />
+        </ReadGate>
       )}
     </>
   )

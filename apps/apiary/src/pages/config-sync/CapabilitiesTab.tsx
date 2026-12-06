@@ -9,6 +9,8 @@ import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { Button } from '../../shell/controls'
 import { Dot, Empty, Section } from '../../shell/primitives'
 import { cn } from '../../lib/cn'
+import { failureOf } from '../../lib/query'
+import { QueryFallback } from '../../shell/queryState'
 
 const PERMISSIONS: ReadonlyArray<{ name: string; bit: number }> = [
   { name: 'MANAGE_MEMBERS', bit: 1 },
@@ -35,6 +37,11 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
   const config = useConfig()
   const head = useManagementHead()
   const self = useManagementSelf()
+  // 三份读取各自失败都会让本页画出假事实：空授权列表、假「未配置」密钥、静默禁用的提交。
+  const grantsFailure = failureOf(capabilities)
+  const headFailure = failureOf(head)
+  const selfFailure = failureOf(self)
+  const configFailure = failureOf(config)
   const grants = capabilities.data?.items ?? []
   const [subject, setSubject] = useState<string>('')
   const activeSubject = subject || grants[0]?.subject || ''
@@ -82,14 +89,49 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
     return [...unique.entries()]
   }, [grants])
 
+  // 三份读取任一失败都不继续画：授权列表为空、签名密钥「未配置」、提交按钮静默禁用
+  // 都会变成假事实，用户会以为「确实没有 / 确实不能」。
+  if (grantsFailure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={grantsFailure}
+        error={capabilities.error}
+        capability="DELEGATE_ADMIN"
+        loading="读取能力授权…"
+      />
+    )
+  }
+  if (selfFailure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={selfFailure}
+        error={self.error}
+        capability="admin 认证"
+        loading="读取本机签名者…"
+      />
+    )
+  }
+  if (headFailure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={headFailure}
+        error={head.error}
+        capability="DELEGATE_ADMIN"
+        loading="读取治理 head…"
+      />
+    )
+  }
+
   return (
     <>
       <Section title="权限概览" icon={<ShieldCheck size={16} strokeWidth={1.75} />}>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span>{grants.length} 个能力授权</span>
           <span className={cn('flex items-center gap-1.5')}>
-            <Dot tone={signingKeyConfigured ? 'success' : 'idle'} />
-            本机签名密钥 {signingKeyConfigured ? '已配置' : '未配置'}
+            <Dot tone={configFailure === 'ready' && signingKeyConfigured ? 'success' : 'idle'} />
+            {configFailure === 'ready'
+              ? `本机签名密钥 ${signingKeyConfigured ? '已配置' : '未配置'}`
+              : '本机签名密钥读不到（config.get 失败）'}
           </span>
           <span className="text-[var(--muted-fg)]">
             网络 {network ? shortHex(network) : '—'}
@@ -151,10 +193,9 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
       </Section>
 
       <Section title="提交变更" icon={<Signature size={16} strokeWidth={1.75} />} meta="权限位固定 7 个 · 地址池与票据需各自权限">
-        <p className="text-[var(--muted-fg)]">
-          本页只准备签名材料：生成 base64 signing input 交给外部管理员密钥签名，随后由
-          <span className="font-mono"> management.submit_op</span> 提交。
-        </p>
+        <span className="text-[15px] text-[var(--muted-fg)]">
+          只准备签名材料；签名与 <span className="font-mono">management.submit_op</span> 由外部完成
+        </span>
         <div className="grid gap-2 md:grid-cols-2">
           <label className="flex flex-col gap-1">
             <span className="text-[12.5px] text-[var(--muted-fg)]">动作</span>
@@ -171,7 +212,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
             </select>
           </label>
           <label className="flex flex-col gap-1">
-            <span className="text-[12.5px] text-[var(--muted-fg)]">作者公钥（64 hex）</span>
+            <span className="text-[12.5px] text-[var(--muted-fg)]">作者公钥 · 64 hex</span>
             <input
               value={authorPublic}
               onChange={(event) => setAuthorPublic(event.target.value)}
@@ -180,7 +221,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
           </label>
         </div>
         <label className="flex flex-col gap-1">
-          <span className="text-[12.5px] text-[var(--muted-fg)]">动作参数（JSON）</span>
+          <span className="text-[12.5px] text-[var(--muted-fg)]">动作参数 · JSON</span>
           <textarea
             value={paramsText}
             onChange={(event) => setParamsText(event.target.value)}

@@ -2,7 +2,9 @@ import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useManagementHead, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { useNow } from '../../lib/hooks'
-import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
+import { PageHeader, Tabs } from '../../shell/primitives'
+import { failureOf } from '../../lib/query'
+import { QueryFallback, ReadGate } from '../../shell/queryState'
 import { MembersTab } from './MembersTab'
 import { TicketsTab } from './TicketsTab'
 import { GovernancePanel } from '../../governance/GovernancePanel'
@@ -24,12 +26,20 @@ export function MembersPage() {
 
   const memberItems = members.data?.items ?? []
   const online = memberItems.filter((member) => Number(member.expires) * 1000 > now).length
+  // 成员列表是成员页与票据页的共同依据；读不到时两页都不能画成「没有成员」。
+  const membersFailure = failureOf(members)
 
   return (
     <>
       <PageHeader
         title="成员"
-        meta={node.data ? `${memberItems.length} 成员 · ${online} 持有效票据` : undefined}
+        meta={
+          node.data
+            ? membersFailure === 'ready'
+              ? `${memberItems.length} 成员 · ${online} 持有效票据`
+              : '读不到成员列表'
+            : undefined
+        }
       />
 
       <Tabs
@@ -39,8 +49,14 @@ export function MembersPage() {
         hideFrom="lg"
       />
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected method="members.list" />
+      <ReadGate query={node} method="members.list" loading="读取本机成员视图…">
+      {membersFailure !== 'ready' ? (
+        <QueryFallback
+          failure={membersFailure}
+          error={members.error}
+          capability="MANAGE_MEMBERS"
+          loading="读取成员列表…"
+        />
       ) : tab === 'members' ? (
         <>
           <MembersTab members={memberItems} localId={node.data?.node_id ?? null} now={now} />
@@ -58,6 +74,7 @@ export function MembersPage() {
           now={now}
         />
       )}
+      </ReadGate>
     </>
   )
 }

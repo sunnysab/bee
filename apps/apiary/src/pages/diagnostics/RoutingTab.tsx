@@ -5,6 +5,8 @@ import { formatRemaining, shortHex } from '../../lib/format'
 import { readRouting } from '../../lib/routing'
 import type { RoutingObservation } from '../../api/types'
 import { Empty, Metric, MetricCell, MetricRow, Section, StatusText } from '../../shell/primitives'
+import { failureOf } from '../../lib/query'
+import { QueryFallback } from '../../shell/queryState'
 
 /**
  * 路由：运行时候选/冲突在上，本机 `[routing]` 声明在下。
@@ -18,16 +20,34 @@ export function RoutingTab() {
   const observation = useRoutingObservation()
   const routing = config.data ? readRouting(config.data.config) : null
   const runtime = observation.data?.items?.[0]?.routing ?? null
+  const configFailure = failureOf(config)
+  const observationFailure = failureOf(observation)
 
-  if (!config.data) return <Empty>读取本机配置…</Empty>
+  // 读不到配置时不能说「本机没有 [routing] 段」；读不到观察时不能说「本机未启用路由广告」。
+  if (configFailure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={configFailure}
+        error={config.error}
+        capability="MANAGE_PEERING"
+        loading="读取本机配置…"
+      />
+    )
+  }
+  if (observationFailure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={observationFailure}
+        error={observation.error}
+        capability="DELEGATE_ADMIN"
+        loading="读取路由运行时观察…"
+      />
+    )
+  }
 
   return (
     <>
-      <RuntimeSection
-        observation={runtime}
-        loading={observation.isLoading}
-        receivedAt={observation.dataUpdatedAt}
-      />
+      <RuntimeSection observation={runtime} receivedAt={observation.dataUpdatedAt} />
 
       {routing === null ? (
         <Empty>
@@ -128,17 +148,16 @@ export function RoutingTab() {
 /** 运行时：候选/选择/冲突/期限/物化。字段缺失一律显示 `—`。 */
 function RuntimeSection({
   observation,
-  loading,
   receivedAt,
 }: {
   observation: RoutingObservation | null
-  loading: boolean
   receivedAt: number
 }) {
+  // 走到这里查询已经成功：`routing: null` 是节点自己报告的「未启用」，不是读失败。
   if (!observation) {
     return (
       <Section title="运行时" icon={<GitCompareArrows size={16} strokeWidth={1.75} />}>
-        <Empty>{loading ? '读取路由运行时观察…' : '本机未启用路由广告，没有运行时数据。'}</Empty>
+        <Empty>本机未启用路由广告，没有运行时数据。</Empty>
       </Section>
     )
   }

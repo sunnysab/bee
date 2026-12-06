@@ -7,8 +7,18 @@ import { useNodeStatus } from '../../state/connection'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
-import { Dot, Empty, FactRow, Metric, MetricCell, MetricRow, Section } from '../../shell/primitives'
+import {
+  Dot,
+  Empty,
+  FactRow,
+  Metric,
+  MetricCell,
+  MetricRow,
+  Section,
+} from '../../shell/primitives'
 import { cn } from '../../lib/cn'
+import { failureOf } from '../../lib/query'
+import { QueryFallback } from '../../shell/queryState'
 
 const ACTION_LABELS: Record<string, string> = {
   add_member: '添加成员',
@@ -93,6 +103,7 @@ export function CommitsTab() {
   const commits = useCommits()
   const config = useConfig()
   const node = useNodeStatus()
+  const failure = failureOf(commits)
   const items = commits.data?.items ?? []
   // `retained_from > 1` 说明本机日志被压缩过：空表不是「读失败」，也不是「从未提交」。
   const retainedFrom = Number(commits.data?.view?.retained_from ?? '1')
@@ -107,6 +118,18 @@ export function CommitsTab() {
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
   }, [items])
+
+  // 读不到时绝不落到「本机没有保留提交」：先区分读取中、权限拒绝与读取失败。
+  if (failure !== 'ready') {
+    return (
+      <QueryFallback
+        failure={failure}
+        error={commits.error}
+        capability="DELEGATE_ADMIN"
+        loading="读取本机提交记录…"
+      />
+    )
+  }
 
   return (
     <>
@@ -147,11 +170,11 @@ export function CommitsTab() {
       >
         {items.length === 0 ? (
           <div className="flex flex-col gap-3">
-            <p className="text-[15px] text-[var(--muted-fg)]">
+            <span className="text-[15px] text-[var(--muted-fg)]">
               {compacted
-                ? `本机已压缩至 seq ${retainedFrom - 1}，更早的提交不再保留原始记录。压缩只清本机日志与 image 预算，不释放 material 额度；治理事实（成员、ACL、池、声明）仍以检查点为基线生效。`
-                : '本机没有保留提交。'}
-            </p>
+                ? `本机已压缩至 seq ${retainedFrom - 1}；更早的原始记录不再保留，治理事实仍以检查点为基线`
+                : '本机没有保留提交'}
+            </span>
             {compacted ? (
               <div className="flex flex-col">
                 <FactRow label="已压缩至" mono>

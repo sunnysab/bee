@@ -235,7 +235,7 @@ function PutRule({
               resource,
               4,
               4,
-            )}${existing ? '' : `（rule ${shortHex(rule, 4, 4)}）`}`,
+            )}${existing ? '' : ` · rule ${shortHex(rule, 4, 4)}`}`,
             before: existing ? `${existing.effect === 'allow' ? '允许' : '拒绝'} · 有效至 ${existing.valid_until}` : '无',
             createdAt: Date.now(),
           })
@@ -274,7 +274,7 @@ function RemoveRule({
       <Field
         label="规则"
         source="来自 acl.rules"
-        hint="删除时必须冻结该规则当前的 op（写进 claims.parents），否则服务端回 MANAGEMENT_RULE_EXPECTED_NOT_PARENT。"
+        hint="删除时必须冻结该规则当前的 op，写进 claims.parents；否则服务端回 MANAGEMENT_RULE_EXPECTED_NOT_PARENT。"
       >
         <Select value={ruleId} onChange={(event) => setRuleId(event.target.value)} disabled={!canDraft}>
           <option value="">选择规则</option>
@@ -289,7 +289,7 @@ function RemoveRule({
 
       {selected ? (
         <div className="flex flex-col gap-1 rounded-[var(--radius-control)] bg-[var(--panel)] px-3 py-2">
-          <span className="text-[12.5px] text-[var(--muted-fg)]">冻结的当前版本（expected）</span>
+          <span className="text-[12.5px] text-[var(--muted-fg)]">冻结的当前版本 expected</span>
           <span className="break-all font-mono text-[12.5px]">{selected.op}</span>
           <span className="text-[12.5px] text-[var(--muted-fg)]">
             提交前会重读 acl.rules 核对；版本变了就把该项标「已过期」，不提交。

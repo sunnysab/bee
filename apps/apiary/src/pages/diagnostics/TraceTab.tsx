@@ -8,6 +8,7 @@ import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Dot, Empty, FactRow, Section } from '../../shell/primitives'
 import { Button, Select } from '../../shell/controls'
 import { cn } from '../../lib/cn'
+import { failureOf } from '../../lib/query'
 
 const KIND_LABEL: Record<PathKind, string> = { direct: '直连', relay: '中继' }
 
@@ -30,6 +31,8 @@ export function TraceTab({
   const connectivity = useConnectivity()
   const [chosen, setChosen] = useState<string | null>(null)
   const [traced, setTraced] = useState<string | null>(null)
+  const neighborsFailure = failureOf(neighbors)
+  const connectivityFailure = failureOf(connectivity)
 
   const labels = useMemo(() => {
     const map = new Map<string, string>()
@@ -127,7 +130,7 @@ export function TraceTab({
         <label className="flex items-center gap-3">
           <span className="text-[12.5px] text-[var(--muted-fg)]">从</span>
           <Select value={localId ?? ''} disabled className="w-[200px]">
-            <option value={localId ?? ''}>{alias}（本机）</option>
+            <option value={localId ?? ''}>{alias} · 本机</option>
           </Select>
         </label>
         <span aria-hidden className="text-[var(--subtle-fg)]">→</span>
@@ -149,8 +152,12 @@ export function TraceTab({
         <Button variant="primary" type="submit" disabled={!target}>
           开始追踪
         </Button>
-        {candidates.length === 0 ? (
+        {candidates.length === 0 && neighborsFailure === 'ready' ? (
           <span className="text-[12.5px] text-[var(--muted-fg)]">本机没有可追踪的对端。</span>
+        ) : neighborsFailure !== 'ready' ? (
+          <span className="text-[12.5px] text-[var(--muted-fg)]">
+            读不到邻居表，对端只有路径里出现过的节点。
+          </span>
         ) : null}
       </form>
 
@@ -209,8 +216,8 @@ export function TraceTab({
             {/* 节点口径：路径本身没有丢包字段，因此单独成行并写明范围。 */}
             <FactRow label="节点丢包" labelWidth="140px">
               {nodeLoss === null || nodeDrops === null || nodeDrops.delivered === null
-                ? '—（还没有计数）'
-                : `${(nodeLoss * 100).toFixed(2)}%（自启动累计：dropped ${nodeDrops.dropped} / delivered ${nodeDrops.delivered}）`}
+                ? '— 还没有计数'
+                : `${(nodeLoss * 100).toFixed(2)}% · 自启动累计 dropped ${nodeDrops.dropped} / delivered ${nodeDrops.delivered}`}
             </FactRow>
           </Section>
 
@@ -231,6 +238,10 @@ export function TraceTab({
                     <Dot tone="success" />有反向探测
                   </span>
                 </>
+              ) : connectivityFailure !== 'ready' ? (
+                <span className="ml-auto inline-flex items-center gap-1.5 text-[var(--muted-fg)]">
+                  <Dot tone="idle" />读不到连通性快照，无法判断反向探测
+                </span>
               ) : (
                 <span className="ml-auto inline-flex items-center gap-1.5 text-[var(--muted-fg)]">
                   <Dot tone="idle" />无反向证据

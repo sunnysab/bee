@@ -145,7 +145,7 @@ export function gateHung(
   if (unknown > 0) {
     return {
       blocked: true,
-      reason: `上一批有 ${unknown} 项本机未见过（既未落盘、也不在队列）。可能是节点进程重启丢失了内存队列；请先用 ${'`management.commits`'} 核对，再决定是否重提。`,
+      reason: `上一批有 ${unknown} 项本机未见过：既未落盘，也不在队列。可能是节点进程重启丢失了内存队列；请先用 ${'`management.commits`'} 核对，再决定是否重提。`,
       settled,
       high,
     }

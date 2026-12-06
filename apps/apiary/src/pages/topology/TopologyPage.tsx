@@ -10,9 +10,10 @@ import {
   Dot,
   Empty,
   FactRow,
-  NotConnected,
   PageHeader,
 } from '../../shell/primitives'
+import { failureOf } from '../../lib/query'
+import { QueryFallback, ReadGate } from '../../shell/queryState'
 import { Select, TextButton } from '../../shell/controls'
 import { TopologyCanvas } from './TopologyCanvas'
 import type { TopologyFilter } from './TopologyCanvas'
@@ -42,6 +43,8 @@ export function TopologyPage() {
   const nodeCount = items.filter((item) => item.kind === 'node').length
   const linkCount = items.filter((item) => item.kind === 'link').length
   const localId = node.data?.node_id ?? null
+  const topologyFailure = failureOf(topology)
+  const pathsFailure = failureOf(paths)
 
   const detail = useMemo(() => {
     if (!selected) return null
@@ -64,7 +67,13 @@ export function TopologyPage() {
     <>
       <PageHeader
         title="全网拓扑"
-        meta={node.data ? `${REFRESH_INTERVALS.topology} · ${nodeCount} 节点 · ${linkCount} 链路` : undefined}
+        meta={
+          node.data
+            ? topologyFailure === 'ready'
+              ? `${REFRESH_INTERVALS.topology} · ${nodeCount} 节点 · ${linkCount} 链路`
+              : '读不到拓扑公告'
+            : undefined
+        }
         actions={
           <>
             <label className="flex items-center gap-2 text-[var(--muted-fg)]">
@@ -100,8 +109,22 @@ export function TopologyPage() {
         }
       />
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected method="observability.topology" />
+      <ReadGate query={node} method="observability.topology" loading="读取本机拓扑视图…">
+      {topologyFailure !== 'ready' ? (
+        <QueryFallback
+          failure={topologyFailure}
+          error={topology.error}
+          capability="DELEGATE_ADMIN"
+          loading="读取拓扑公告…"
+        />
+      ) : pathsFailure !== 'ready' ? (
+        // 画布把路径的 RTT 写进节点副标题：路径读不到时不能画成「没有路径」。
+        <QueryFallback
+          failure={pathsFailure}
+          error={paths.error}
+          capability="DELEGATE_ADMIN"
+          loading="读取路径…"
+        />
       ) : items.length === 0 ? (
         <Empty>尚无拓扑公告；采集到节点与链路后在此绘制。</Empty>
       ) : (
@@ -206,6 +229,7 @@ export function TopologyPage() {
           </div>
         </div>
       )}
+      </ReadGate>
     </>
   )
 }
