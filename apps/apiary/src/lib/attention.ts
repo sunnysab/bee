@@ -37,11 +37,14 @@ const RANK: Record<DotTone, number> = {
 /**
  * 全部候选条目，已按 tone 排名排序、**未截断**。
  *
+ * 私有：调用方只拿得到 [`visibleAttentionItems`]，那个函数已经把顺序与上限定死。
+ * 这里返回未截断的列表，是为了让裁剪发生在截断之前（见后者的注释）。
+ *
  * 成员与路径读不到时不会静默吞掉：各出一条「读不到」的条目，而不是让页面显示
  * 「没有需要处理的事项」。这两份数据是「到期票据 / 策略回落 / 无路径」的全部依据，
  * 缺任何一份，空列表都不再是事实。
  */
-export function attentionItemsOf(
+function attentionItemsOf(
   facts: AttentionFacts,
   now = Date.now() / 1000,
 ): AttentionItem[] {
@@ -153,17 +156,24 @@ const GOVERNANCE_IDS: Record<string, true> = {
  * 裁掉治理面自身的条目。
  *
  * 只裁这两条：「读不到本机成员 / 路径」是独立事实，横幅不能替代，任何停止原因下
- * 都必须保留。
+ * 都必须保留。私有：裁剪永远与截断同一个入口，见 [`visibleAttentionItems`]。
  */
-export function withoutGovernanceItems(items: AttentionItem[]): AttentionItem[] {
+function withoutGovernanceItems(items: AttentionItem[]): AttentionItem[] {
   return items.filter((item) => GOVERNANCE_IDS[item.id] !== true)
 }
 
 /**
- * 页面与铃实际展示的条目。
+ * 页面与铃实际展示的条目：已排序、已裁剪、已截断到 [`MAX_ITEMS`] 条。
  *
- * 先裁再截断：治理面停止时若先 `slice(0, 3)`，被裁掉的治理面条目会白占一个名额，
- * 把第四条合法条目挤出去，于是页面上出现「少了一项」而不是「少了一条重复」。
+ * 先裁再截断。顺序反过来（旧实现）会让被裁掉的治理面条目白占一个名额，把第四条
+ * 合法条目挤出去：页面上于是「少了一项」而不是「少了一条重复」。
+ *
+ * 时序上的一个已知窗口：`node.status` 与 `management.head` 是两次独立读取，前者
+ * 先到、且报告 `management_ready === false` 时，`governanceStopped` 仍为 `false`，
+ * 于是 `management-unready` 可以先出现一帧。那不是编造——它就是 `node.status`
+ * 当刻报告的事实，而且 `busy` 下「写操作不可用」也成立；若最终是 `capacity` 之类
+ * 终态，整屏门禁会接管，这一帧随页面一起消失。所以门禁**不**等待 `head` 的
+ * pending 状态，这里也不为此加特例。
  */
 export function visibleAttentionItems(
   facts: AttentionFacts,
