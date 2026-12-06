@@ -8,9 +8,10 @@ arch=('x86_64')
 url='https://github.com/sunnysab/bee'
 license=('GPL-3.0-only')
 # bee-cli 提供 bee 账户、/run/bee/*.sock 与 bee.service；polkit 是 apiary.node.start
-# 的授权方；其余是 Tauri 二进制的直接 NEEDED .so 所属包。
-depends=('bee-cli' 'systemd' 'polkit' 'gtk3' 'webkit2gtk-4.1' 'glib2'
-         'gdk-pixbuf2' 'cairo' 'dbus' 'libsoup3')
+# 与 join-group action 的授权方；shadow 提供助手用的 usermod；其余是 Tauri
+# 二进制的直接 NEEDED .so 所属包。
+depends=('bee-cli' 'systemd' 'polkit' 'shadow' 'gtk3' 'webkit2gtk-4.1'
+         'glib2' 'gdk-pixbuf2' 'cairo' 'dbus' 'libsoup3')
 options=('!strip')
 install=bee-apiary.install
 
@@ -18,7 +19,8 @@ install=bee-apiary.install
 # core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
 # prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
 source=('apiary' 'bee-apiary-bridge' 'bee-apiary.socket' 'bee-apiary@.service'
-        'apiary.conf' 'bee-apiary.conf' '50-bee-apiary.rules' 'apiary.desktop'
+        'apiary.conf' 'bee-apiary.conf' '50-bee-apiary.rules'
+        'io.github.sunnysab.apiary.policy' 'join-group' 'apiary.desktop'
         '32x32.png' '128x128.png' '256x256.png' '512x512.png' 'apiary.svg'
         'apiary-install.md' 'LICENSE')
 if [[ ! -f SOURCES ]]; then
@@ -30,7 +32,9 @@ sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
 sha256sums=("$(sum_of apiary)" "$(sum_of bee-apiary-bridge)" \
             "$(sum_of bee-apiary.socket)" "$(sum_of bee-apiary@.service)" \
             "$(sum_of apiary.conf)" "$(sum_of bee-apiary.conf)" \
-            "$(sum_of 50-bee-apiary.rules)" "$(sum_of apiary.desktop)" \
+            "$(sum_of 50-bee-apiary.rules)" \
+            "$(sum_of io.github.sunnysab.apiary.policy)" "$(sum_of join-group)" \
+            "$(sum_of apiary.desktop)" \
             "$(sum_of 32x32.png)" "$(sum_of 128x128.png)" \
             "$(sum_of 256x256.png)" "$(sum_of 512x512.png)" \
             "$(sum_of apiary.svg)" "$(sum_of apiary-install.md)" \
@@ -49,6 +53,9 @@ package() {
     install -Dm644 "$srcdir/bee-apiary.conf" "$pkgdir/usr/lib/tmpfiles.d/bee-apiary.conf"
     install -Dm644 "$srcdir/50-bee-apiary.rules" \
         "$pkgdir/usr/share/polkit-1/rules.d/50-bee-apiary.rules"
+    install -Dm644 "$srcdir/io.github.sunnysab.apiary.policy" \
+        "$pkgdir/usr/share/polkit-1/actions/io.github.sunnysab.apiary.policy"
+    install -Dm755 "$srcdir/join-group" "$pkgdir/usr/lib/bee-apiary/join-group"
 
     install -Dm644 "$srcdir/apiary.desktop" "$pkgdir/usr/share/applications/apiary.desktop"
     for size in 32 128 256 512; do

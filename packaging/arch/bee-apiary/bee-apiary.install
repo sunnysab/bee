@@ -9,9 +9,32 @@ post_install() {
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-apiary.conf
     systemctl daemon-reload >/dev/null 2>&1 || true
 
+    # pacman -U 由 sudo 发起时 SUDO_USER 仍在环境里；pkexec 则留下 PKEXEC_UID。
+    # logname 查的是控制终端的登录名，作为 root 直接装包时的最后兜底。
+    login_user=
+    if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]] && \
+       getent passwd "$SUDO_USER" >/dev/null 2>&1; then
+        login_user=$SUDO_USER
+    elif [[ -n ${PKEXEC_UID:-} && $PKEXEC_UID != 0 ]] && \
+         login_user=$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1) && \
+         [[ -n $login_user ]]; then
+        :
+    elif login_user=$(logname 2>/dev/null) && [[ $login_user != root ]] && \
+         getent passwd "$login_user" >/dev/null 2>&1; then
+        :
+    else
+        login_user=
+    fi
+
     echo 'Apiary 已安装，但桥未启用、未启动。'
     echo '把需要运行 Apiary 的用户加入 apiary 组（重新登录后生效）：'
-    echo '  sudo usermod -aG apiary <user>'
+    if [[ -n $login_user ]]; then
+        echo "  sudo usermod -aG apiary $login_user"
+    else
+        echo '  sudo usermod -aG apiary <user>'
+        echo '（安装时未检测到登录用户；可在自己的图形会话里执行上面的命令）'
+    fi
+    echo '也可以在 Apiary 界面点击「加入 apiary 组」，经管理员授权后自动完成。'
     echo '然后启用桥：'
     echo '  sudo systemctl enable --now bee-apiary.socket'
     echo '管理密钥与成员配置见 /usr/share/doc/bee-apiary/apiary-install.md。'
