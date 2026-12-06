@@ -26,13 +26,14 @@ import { ALL_NAV_ITEMS, activeNavItem } from './nav'
 import type { NavItem } from './nav'
 import { CommandPalette } from './CommandPalette'
 import { CapacityChip } from './capacity'
+import { isGroupPermissionFailure, requestGroupJoinFocus } from './groupJoin'
 
 /** 顶栏 44：上游切换、面包屑、搜索、本机标识、连接状态、刷新、铃。窄屏另起一行结构，见 [`MobileTopbar`]。 */
 export function Topbar() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const current = activeNavItem(pathname)
   const status = useConnection((state) => state.status)
-  const reason = useConnection((state) => state.reason)
+  const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
   const attached = status === 'connected'
   const upstream = useConnection((state) =>
@@ -92,9 +93,17 @@ export function Topbar() {
         <SignerChip />
         <button
           type="button"
-          title={status === 'connected' ? '已连接本机特权桥；点击重新探测' : (reason ?? '点击重新探测')}
+          title={
+            status === 'connected'
+              ? '已连接本机特权桥；点击重新探测'
+              : failure
+                ? `${failure.message}${isGroupPermissionFailure(failure) ? '（点击查看解决办法）' : ''}`
+                : '点击重新探测'
+          }
           onClick={() => {
-            void probe()
+            // 权限拒绝不会因为再探测一次而改变；把用户带到可操作的加入组面板。
+            if (isGroupPermissionFailure(failure)) requestGroupJoinFocus()
+            else void probe()
           }}
           className="flex size-11 items-center justify-center gap-2 rounded-[var(--radius-control)] text-[12.5px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] md:h-auto md:w-auto md:px-1.5"
         >

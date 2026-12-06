@@ -38,6 +38,12 @@ export interface BridgeEvent {
   payload?: unknown
 }
 
+/** 「加入 apiary 组」的结果；与 Rust 侧 `JoinOutcome` 对应。 */
+export interface JoinGroupOutcome {
+  outcome: 'joined' | 'already'
+  user: string
+}
+
 export interface ApiaryBridge {
   invoke<T = unknown>(
     method: string,
@@ -45,6 +51,10 @@ export interface ApiaryBridge {
     idempotencyKey?: string,
   ): Promise<T>
   info?: () => Promise<BridgeInfo>
+  /** 把登录用户加入 apiary 组；外壳没有这个能力时省略。 */
+  joinGroup?: () => Promise<JoinGroupOutcome>
+  /** 当前登录用户名；读不到时 `null`。 */
+  sessionUser?: () => Promise<string | null>
   subscribe?: (listener: (event: BridgeEvent) => void) => () => void
 }
 
@@ -108,6 +118,12 @@ function createTauriBridge(): ApiaryBridge {
     },
     info(): Promise<BridgeInfo> {
       return tauriInvoke<BridgeInfo>('apiary_info')
+    },
+    joinGroup(): Promise<JoinGroupOutcome> {
+      return tauriInvoke<JoinGroupOutcome>('apiary_join_group')
+    },
+    sessionUser(): Promise<string | null> {
+      return tauriInvoke<string | null>('apiary_session_user')
     },
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       let unlisten: (() => void) | null = null

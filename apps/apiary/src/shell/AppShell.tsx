@@ -7,6 +7,8 @@ import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
 import { Button } from './controls'
 import { Dot } from './primitives'
 import { ManagementBanner } from './capacity'
+import { GroupJoinPanel } from './GroupJoinPanel'
+import { isGroupPermissionFailure } from './groupJoin'
 
 /**
  * 未连接时的复探节奏。
@@ -21,7 +23,9 @@ const PROBE_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000]
 /** 应用骨架：侧栏 + 顶栏 + 可滚动内容区；未连接时显示一条只读提示。 */
 export function AppShell() {
   const status = useConnection((state) => state.status)
+  const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
+  const groupJoin = status === 'unavailable' && isGroupPermissionFailure(failure)
   const [moreOpen, setMoreOpen] = useState(false)
 
   useEffect(() => {
@@ -68,6 +72,11 @@ export function AppShell() {
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar />
         <ManagementBanner />
+        {groupJoin ? (
+          <div className="min-h-0 shrink overflow-y-auto">
+            <GroupJoinPanel />
+          </div>
+        ) : null}
         {status === 'probing' ? (
           <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
             <span className="flex items-center gap-2 text-[15px] font-medium">
@@ -86,7 +95,9 @@ export function AppShell() {
               未连接节点
             </span>
             <span className="text-[12.5px] text-[var(--muted-fg)]">
-              本机没有可用的节点链路，页面只显示本机骨架；原因见下方提示。
+              {groupJoin
+                ? '本机没有可用的节点链路，页面只显示本机骨架。'
+                : '本机没有可用的节点链路，页面只显示本机骨架；原因见下方提示。'}
             </span>
             <Button
               variant="text"

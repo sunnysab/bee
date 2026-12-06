@@ -265,7 +265,7 @@ export function FactRow({
  */
 export function NotConnected({ method }: { method?: string }) {
   const status = useConnection((state) => state.status)
-  const reason = useConnection((state) => state.reason)
+  const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
 
   if (status === 'probing') {
@@ -278,7 +278,7 @@ export function NotConnected({ method }: { method?: string }) {
         <Dot tone="idle" />
         <span className="font-medium">未连接节点</span>
       </div>
-      <p className="text-[15px] text-[var(--muted-fg)]">{reason ?? '本机的节点桥不可达。'}</p>
+      <p className="text-[15px] text-[var(--muted-fg)]">{failure?.message ?? '本机的节点桥不可达。'}</p>
       <div className="flex items-center gap-3">
         <Button variant="text" size="sm" className="text-[15px]" onClick={() => void probe()}>
           重新检测
