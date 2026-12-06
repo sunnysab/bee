@@ -440,13 +440,43 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
     }
 }
 
-/// 当前登录用户；读不到时前端显示 `<你的用户名>` 占位。
+/// 登录用户的身份，以及 `apiary` 组在两个不同数据库里的成员关系。
 ///
-/// 走 `getuid` + `getpwuid_r`，不读 `$USER`：后者可由环境伪造，复制出来的命令
-/// 会指向错误的账户。
+/// 「配置」是 NSS 组成员数据库（`/etc/group`、LDAP 等）里的成员关系，下次登录
+/// 才会被继承；「活动」是当前进程的补充组，在 `exec` 时就固定了。两者分开上报，
+/// 界面才能区分「确实不在组里」与「组已写入但本会话未刷新」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUser {
+    /// 登录用户名。
+    pub name: String,
+    /// 按 NSS 的组成员数据库，登录用户是否在 `apiary` 组。
+    pub apiary_configured: bool,
+    /// 当前进程的补充组里是否含 `apiary` 组。
+    pub apiary_active: bool,
+}
+
+/// 当前登录用户与两个层面的 `apiary` 组成员关系。
+///
+/// 用户名走 `getuid` + `getpwuid_r`，不读 `$USER`：后者可由环境伪造，复制出来的
+/// 命令会指向错误的账户。组成员关系分别走 `getgrouplist` 与
+/// `getgroups`/`getegid`，不解析 `/etc/group` 文本。
+///
+/// 组查询失败时按「不在组里」上报是保守取向：界面会落到「加入 apiary 组」分支。
+/// 对确实在组里的用户，这最多是一次无用的授权提示（助手回 `already`），
+/// 好过伪造「已在组里」让用户以为只能注销重登。
 #[tauri::command]
-pub fn apiary_session_user() -> Option<String> {
-    session_user()
+pub fn apiary_session_user() -> Option<SessionUser> {
+    let (name, primary_gid) = session_passwd()?;
+    let configured = configured_groups(&name, primary_gid).unwrap_or_default();
+    let active = active_groups();
+    let (apiary_configured, apiary_active) =
+        group_membership(apiary_gid(), configured, active);
+    Some(SessionUser {
+        name,
+        apiary_configured,
+        apiary_active,
+    })
 }
 
 /// 退出应用。门禁页在加入组之后没有可用的重启用例（补充组要重新登录才更新），
@@ -456,8 +486,8 @@ pub fn apiary_exit(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-/// 以 `getpwuid_r` 查询当前 UID 的用户名。
-fn session_user() -> Option<String> {
+/// 登录用户及其主组；两者都取自同一条 `passwd` 记录。
+fn session_passwd() -> Option<(String, u32)> {
     use std::ffi::CStr;
 
     let uid = unsafe { libc::getuid() };
@@ -481,9 +511,106 @@ fn session_user() -> Option<String> {
             return None;
         }
         let name = unsafe { CStr::from_ptr(record.pw_name) };
-        return name.to_str().ok().map(str::to_owned);
+        return name
+            .to_str()
+            .ok()
+            .map(|name| (name.to_owned(), record.pw_gid as u32));
     }
     None
+}
+
+/// 登录用户名；读不到时前端显示 `<你的用户名>` 占位。
+fn session_user() -> Option<String> {
+    session_passwd().map(|(name, _)| name)
+}
+
+/// 两个 `apiary` 成员判定的纯逻辑：`apiary_gid` 为 `None` 表示组不存在。
+///
+/// 输入分别是组成员数据库里的 gid 列表与当前进程的有效 gid 列表；只做包含判断，
+/// 不碰任何 NSS 调用，因此可以直接单测。
+fn group_membership(
+    apiary_gid: Option<u32>,
+    configured: Vec<u32>,
+    active: Vec<u32>,
+) -> (bool, bool) {
+    match apiary_gid {
+        Some(gid) => (configured.contains(&gid), active.contains(&gid)),
+        None => (false, false),
+    }
+}
+
+/// `apiary` 组的 gid；组不存在时 `None`。
+///
+/// `getgrnam` 返回 libc 的静态存储，下一次同名调用会覆盖它，所以这里立即复制 gid。
+fn apiary_gid() -> Option<u32> {
+    let name = std::ffi::CString::new("apiary").ok()?;
+    let group = unsafe { libc::getgrnam(name.as_ptr()) };
+    if group.is_null() {
+        return None;
+    }
+    Some(unsafe { (*group).gr_gid as u32 })
+}
+
+/// 登录用户在 NSS 组成员数据库里的 gid 列表（含主组）。
+///
+/// `getgrouplist` 缓冲区不够时返回 -1，并把所需长度写回 `ngroups`；按它重新分配
+/// 后再问一次，不假定组成员的数量。
+fn configured_groups(name: &str, primary_gid: u32) -> Option<Vec<u32>> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let primary_gid = primary_gid as libc::gid_t;
+    let mut count: libc::c_int = 32;
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    let mut status = unsafe {
+        libc::getgrouplist(
+            name.as_ptr(),
+            primary_gid,
+            groups.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if status < 0 {
+        if count <= 0 {
+            return None;
+        }
+        groups.resize(count as usize, 0);
+        status = unsafe {
+            libc::getgrouplist(
+                name.as_ptr(),
+                primary_gid,
+                groups.as_mut_ptr(),
+                &mut count,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+    }
+    groups.truncate(count.max(0) as usize);
+    Some(groups.into_iter().collect())
+}
+
+/// 当前进程的有效 gid 列表：`getgroups` 的补充组加上 `getegid`。
+///
+/// POSIX 不要求 `getgroups` 一定包含有效 gid，所以补上后再做包含判断。查询失败
+/// 时返回空列表，由 [`group_membership`] 按「会话里没有」处理。
+fn active_groups() -> Vec<u32> {
+    let mut groups: Vec<u32> = Vec::new();
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count > 0 {
+        groups.resize(count as usize, 0);
+        let written = unsafe { libc::getgroups(count, groups.as_mut_ptr().cast::<libc::gid_t>()) };
+        if written < 0 {
+            groups.clear();
+        } else {
+            groups.truncate(written as usize);
+        }
+    }
+    // `getegid` 可能不在 `getgroups` 的结果里，补上后「活动组」才完整。
+    let effective = unsafe { libc::getegid() } as u32;
+    if !groups.contains(&effective) {
+        groups.push(effective);
+    }
+    groups
 }
 
 /// 把当前登录用户加入 `apiary` 组。
@@ -536,5 +663,47 @@ mod tests {
     fn keeps_only_the_first_error_line() {
         assert_eq!(join_detail("\n  用户不存在  \nmore"), "用户不存在");
         assert_eq!(join_detail(""), "");
+    }
+
+    // —— apiary 组成员判定 ——
+
+    #[test]
+    fn missing_group_is_never_a_member() {
+        // `getgrnam` 返回 NULL：组不存在，两个层面都不算成员。
+        assert_eq!(group_membership(None, vec![940], vec![940]), (false, false));
+    }
+
+    #[test]
+    fn configured_without_active_is_stale() {
+        // 磁盘上已有组，但本进程的补充组还是登录时的快照。
+        assert_eq!(
+            group_membership(Some(940), vec![1000, 940], vec![1000, 998]),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn configured_and_active_is_a_member() {
+        assert_eq!(
+            group_membership(Some(940), vec![940], vec![940]),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn neither_layer_has_the_group() {
+        assert_eq!(
+            group_membership(Some(940), vec![1000], vec![1000]),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn active_without_configured_reports_the_facts() {
+        // 异常但可能出现（组在会话期间被移出数据库）：按实际返回，不 panic。
+        assert_eq!(
+            group_membership(Some(940), vec![1000], vec![1000, 940]),
+            (false, true)
+        );
     }
 }

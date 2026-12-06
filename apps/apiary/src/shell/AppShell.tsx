@@ -5,10 +5,11 @@ import { useConnection } from '../state/connection'
 import { Sidebar } from './Sidebar'
 import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
 import { getBridge } from '../api/bridge'
+import type { SessionUser } from '../api/bridge'
 import { ManagementBanner, useManagementStop } from './capacity'
 import { ConnectionGate, ConnectionGateProbing } from './ConnectionGate'
 import { ManagedGate } from './ManagedGate'
-import { gateState } from './gate'
+import { gateState, needsSessionUser } from './gate'
 
 /**
  * 未连接时的复探节奏。
@@ -31,7 +32,8 @@ export function AppShell() {
   const status = useConnection((state) => state.status)
   const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
-  const [user, setUser] = useState<string | null>(null)
+  // `undefined` = 尚未读到；`null` = 已落定但读不到。两者不能混用：前者不能下结论。
+  const [user, setUser] = useState<SessionUser | null | undefined>(undefined)
   const [moreOpen, setMoreOpen] = useState(false)
 
   useEffect(() => {
@@ -67,26 +69,38 @@ export function AppShell() {
     }
   }, [probe])
 
-  // 门禁页要显示真实登录名；读不到时退回占位符。只在挂载时读一次。
+  // 门禁页要显示真实登录名与 apiary 组成员关系；读不到时退回占位符。
+  // 只在挂载时读一次：补充组在进程启动时就固定了，重读不会改变判定。
+  // 无论桥缺失、成功还是失败都必须落定，否则门禁会永远停在「正在连接…」。
   useEffect(() => {
     let live = true
-    void getBridge()
-      ?.sessionUser?.()
-      .then((name) => {
-        if (live) setUser(name)
+    const bridge = getBridge()
+    if (!bridge?.sessionUser) {
+      setUser(null) // 浏览器预览 / 外壳没有这个能力
+      return
+    }
+    bridge
+      .sessionUser()
+      .then((session) => {
+        if (live) setUser(session ?? null)
       })
-      .catch(() => {})
+      .catch(() => {
+        if (live) setUser(null)
+      })
     return () => {
       live = false
     }
   }, [])
 
-  const gate = gateState(status, failure, user)
+  const gate = gateState(status, failure, user ?? null)
   // 钩子必须在早返回之前调用；未连接时查询是 disabled 的，判定只会得到 null。
   const stop = useManagementStop()
 
+  // 组判定尚未落定时，不能先渲染「不在组里」——那是假事实。`probing` 的整屏
+  // 占位只显示「正在连接…」，与门禁自身的探测态一致。
+  if (needsSessionUser(failure) && user === undefined) return <ConnectionGateProbing />
   if (gate.kind === 'probing') return <ConnectionGateProbing />
-  if (gate.kind === 'blocked') return <ConnectionGate state={gate} user={user} />
+  if (gate.kind === 'blocked') return <ConnectionGate state={gate} user={user ?? null} />
   // 第二道门禁：治理面终态停止时，9 个路由的读都会被拒绝，照常渲染只会画假空表。
   // `busy` 与读不到 node.status 不是终态，继续渲染页面，只保留横幅。
   if (stop?.terminal) return <ManagedGate stop={stop} />
