@@ -161,6 +161,7 @@ dependencies = [
  "bee-path",
  "bee-wire",
  "hmac",
+ "jni",
  "libc",
  "mainline",
  "serde",
