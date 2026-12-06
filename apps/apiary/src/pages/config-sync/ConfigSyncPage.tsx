@@ -4,7 +4,8 @@ import { useCommits, useManagementHead } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { shortHex } from '../../lib/format'
 import { Button } from '../../shell/controls'
-import { NotConnected, PageHeader, Tabs } from '../../shell/primitives'
+import { PageHeader, Tabs } from '../../shell/primitives'
+import { ReadGate } from '../../shell/queryState'
 import { CommitsTab } from './CommitsTab'
 import { AuditTab } from './AuditTab'
 import { CapabilitiesTab } from './CapabilitiesTab'
@@ -59,23 +60,25 @@ export function ConfigSyncPage() {
         hideFrom="lg"
       />
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected
-          method={
-            tab === 'commits'
-              ? 'management.commits'
-              : tab === 'audit'
-                ? 'audit.list'
-                : 'management.capabilities'
-          }
-        />
-      ) : tab === 'commits' ? (
+      <ReadGate
+        query={node}
+        method={
+          tab === 'commits'
+            ? 'management.commits'
+            : tab === 'audit'
+              ? 'audit.list'
+              : 'management.capabilities'
+        }
+        loading="读取本机节点视图…"
+      >
+      {tab === 'commits' ? (
         <CommitsTab />
       ) : tab === 'audit' ? (
         <AuditTab />
       ) : (
         <CapabilitiesTab network={head.data?.network ?? null} />
       )}
+      </ReadGate>
     </>
   )
 }

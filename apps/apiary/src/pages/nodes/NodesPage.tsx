@@ -10,13 +10,9 @@ import { formatSince } from '../../lib/format'
 import { useNow } from '../../lib/hooks'
 import { cn } from '../../lib/cn'
 import { Button } from '../../shell/controls'
-import {
-  Dot,
-  Empty,
-  NotConnected,
-  PageHeader,
-  Tabs,
-} from '../../shell/primitives'
+import { Dot, Empty, PageHeader, Tabs } from '../../shell/primitives'
+import { failureOf } from '../../lib/query'
+import { QueryFallback, ReadGate } from '../../shell/queryState'
 import { NodeTable } from './NodeTable'
 import { PathTable } from './PathTable'
 import type { NodeRow } from './NodeTable'
@@ -154,6 +150,10 @@ export function NodesPage() {
   ])
 
   const onlineCount = rows.filter((row) => row.reachable).length
+  // 「可达」与「路径」都是从 observability.paths 推出来的：读不到时它们不是 0，而是未知。
+  const nodesFailure = failureOf(nodes)
+  const pathsFailure = failureOf(paths)
+  const listReady = tab === 'nodes' ? nodesFailure === 'ready' && pathsFailure === 'ready' : pathsFailure === 'ready'
 
   return (
     <>
@@ -162,7 +162,15 @@ export function NodesPage() {
         meta={
           node.data ? (
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span>{`${onlineCount} 在线 / ${rows.length} 成员`}</span>
+              <span>
+                {listReady
+                  ? `${onlineCount} 在线 / ${rows.length} 成员`
+                  : tab === 'nodes'
+                    ? nodesFailure !== 'ready'
+                      ? '读不到节点列表'
+                      : '读不到路径，可达性未知'
+                    : '读不到路径'}
+              </span>
               {lifecycle.data ? (
                 <span className="flex items-center gap-1.5 font-mono">
                   <Dot
@@ -248,8 +256,21 @@ export function NodesPage() {
         hideFrom="lg"
       />
 
-      {!node.data && !node.isLoading ? (
-        <NotConnected method="observability.nodes" />
+      <ReadGate query={node} method="observability.nodes" loading="读取本机节点视图…">
+      {tab === 'nodes' && nodesFailure !== 'ready' ? (
+        <QueryFallback
+          failure={nodesFailure}
+          error={nodes.error}
+          capability="DELEGATE_ADMIN"
+          loading="读取节点列表…"
+        />
+      ) : tab === 'nodes' && pathsFailure !== 'ready' ? (
+        <QueryFallback
+          failure={pathsFailure}
+          error={paths.error}
+          capability="DELEGATE_ADMIN"
+          loading="读取路径…"
+        />
       ) : tab === 'nodes' ? (
         <>
           <div className="flex flex-wrap items-center gap-3">
@@ -313,9 +334,17 @@ export function NodesPage() {
             </span>
           </div>
         </>
+      ) : pathsFailure !== 'ready' ? (
+        <QueryFallback
+          failure={pathsFailure}
+          error={paths.error}
+          capability="DELEGATE_ADMIN"
+          loading="读取路径…"
+        />
       ) : (
         <PathTable paths={pathItems} localId={node.data?.node_id ?? null} />
       )}
+      </ReadGate>
     </>
   )
 }
