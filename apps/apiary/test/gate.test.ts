@@ -8,6 +8,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { managementStopOf, REASON_TEXT } from '../src/lib/capacity.ts'
 import {
   AUTHORIZER,
   gateState,
@@ -110,4 +111,60 @@ test('重新检测的文案点明「重新登录」，成功文案说清 newgrp 
   // newgrp 只影响它开出的子 shell，所以必须写明「从该终端启动」。
   assert.match(RELOGIN_HINT, /从该终端启动/)
   assert.equal(AUTHORIZER, 'wheel 组成员')
+})
+
+// —— 第二道门禁：治理面停止 ——
+
+const headDown = { code: 'MANAGEMENT_UNAVAILABLE', message: '治理面不可用' }
+
+function stopped(reason: string, enabled = true) {
+  return managementStopOf(headDown, {
+    management: {
+      enabled,
+      ready: false,
+      unavailable_reason: reason as never,
+      capacity: null,
+    },
+    management_ready: false,
+  })
+}
+
+test('busy 是瞬时：不门禁，只留横幅', () => {
+  const stop = stopped('busy')
+  assert.equal(stop?.terminal, false)
+  assert.equal(stop?.cause, 'busy')
+})
+
+test('四种终态都门禁', () => {
+  for (const reason of ['capacity', 'fork', 'corrupt', 'disabled']) {
+    const stop = stopped(reason)
+    assert.equal(stop?.terminal, true, reason)
+    assert.equal(stop?.cause, reason, reason)
+  }
+})
+
+test('未配置治理面也是终态', () => {
+  const stop = stopped('ok', false)
+  assert.equal(stop?.terminal, true)
+  assert.equal(stop?.cause, 'unconfigured')
+  assert.equal(stop?.kind, 'unconfigured')
+})
+
+test('读不到 node.status 不是终态，交给连接门禁', () => {
+  const stop = managementStopOf(headDown, undefined)
+  assert.equal(stop?.terminal, false)
+  assert.equal(stop?.kind, 'node-unreadable')
+})
+
+test('治理面正常或别的错误不构成停止', () => {
+  assert.equal(managementStopOf(null, undefined), null)
+  assert.equal(
+    managementStopOf({ code: 'PERMISSION_DENIED', message: '无权限' }, { management: null }),
+    null,
+  )
+})
+
+test('终态的文案取 REASON_TEXT，不另造口径', () => {
+  const stop = stopped('capacity')
+  assert.match(stop?.reason ?? '', new RegExp(REASON_TEXT.capacity.slice(0, 6)))
 })

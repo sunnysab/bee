@@ -5,8 +5,9 @@ import { useConnection } from '../state/connection'
 import { Sidebar } from './Sidebar'
 import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
 import { getBridge } from '../api/bridge'
-import { ManagementBanner } from './capacity'
+import { ManagementBanner, useManagementStop } from './capacity'
 import { ConnectionGate, ConnectionGateProbing } from './ConnectionGate'
+import { ManagedGate } from './ManagedGate'
 import { gateState } from './gate'
 
 /**
@@ -81,9 +82,14 @@ export function AppShell() {
   }, [])
 
   const gate = gateState(status, failure, user)
+  // 钩子必须在早返回之前调用；未连接时查询是 disabled 的，判定只会得到 null。
+  const stop = useManagementStop()
 
   if (gate.kind === 'probing') return <ConnectionGateProbing />
   if (gate.kind === 'blocked') return <ConnectionGate state={gate} user={user} />
+  // 第二道门禁：治理面终态停止时，9 个路由的读都会被拒绝，照常渲染只会画假空表。
+  // `busy` 与读不到 node.status 不是终态，继续渲染页面，只保留横幅。
+  if (stop?.terminal) return <ManagedGate stop={stop} />
 
   return (
     <div
