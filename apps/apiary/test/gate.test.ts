@@ -35,6 +35,9 @@ test('权限拒绝：拦在门外，给出事实行与可做的动作', () => {
   assert.equal(gate.copy.reason, '当前用户不在 apiary 组')
   assert.equal(gate.copy.authorizer, 'wheel 组成员')
   assert.equal(gate.copy.command, 'sudo usermod -aG apiary alice')
+  // 不承诺这条命令对谁都成立：sudo 只接受 wheel 组账户的密码。
+  assert.match(gate.copy.commandNote ?? '', /wheel/)
+  assert.match(gate.copy.commandNote ?? '', /管理员代跑/)
   assert.equal(gate.copy.canJoin, true)
   assert.equal(gate.copy.canRetry, true)
 })
@@ -50,6 +53,7 @@ test('桥未运行：不提供加入组，只给启动命令', () => {
   assert.equal(gate.blocked, 'bridge-down')
   assert.equal(gate.copy.title, '本机管理桥未运行')
   assert.equal(gate.copy.command, 'systemctl start bee-apiary.socket')
+  assert.equal(gate.copy.commandNote, null)
   assert.equal(gate.copy.canJoin, false)
 })
 
@@ -60,6 +64,7 @@ test('其他失败：保留桥给的可读原因，不编造命令', () => {
   assert.equal(gate.blocked, 'other')
   assert.equal(gate.copy.reason, '桥崩了')
   assert.equal(gate.copy.command, null)
+  assert.equal(gate.copy.commandNote, null)
   assert.equal(gate.copy.canJoin, false)
 })
 
@@ -97,8 +102,12 @@ test('未知失败保留可读消息，不吞掉原因', () => {
   assert.match(blank.message, /失败/)
 })
 
-test('重新检测的文案点明「重新登录」，成功文案给出 newgrp 路径', () => {
+test('重新检测的文案点明「重新登录」，成功文案说清 newgrp 的终端前提', () => {
   assert.match(RETRY_STILL_BLOCKED, /重新登录/)
+  assert.doesNotMatch(RETRY_STILL_BLOCKED, /newgrp/)
+  assert.match(RELOGIN_HINT, /注销并重新登录后生效/)
   assert.match(RELOGIN_HINT, /newgrp apiary/)
+  // newgrp 只影响它开出的子 shell，所以必须写明「从该终端启动」。
+  assert.match(RELOGIN_HINT, /从该终端启动/)
   assert.equal(AUTHORIZER, 'wheel 组成员')
 })

@@ -163,6 +163,9 @@ export function ConnectionGate({
                   <span className="min-w-0 break-all rounded-[var(--radius-control)] bg-[var(--surface)] px-2 py-1 font-mono text-[15px]">
                     {text.command}
                   </span>
+                  {text.commandNote ? (
+                    <span className="text-[12.5px] text-[var(--muted-fg)]">{text.commandNote}</span>
+                  ) : null}
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                   {canJoin && phase.kind !== 'failed' ? (

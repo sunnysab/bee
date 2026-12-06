@@ -40,6 +40,8 @@ export interface GateCopy {
   authorizer: string | null
   /** 「手动命令」事实行的值；没有可执行命令时为 `null`。 */
   command: string | null
+  /** 命令下方的一行事实（谁能跑它）；无需限定时为 `null`。 */
+  commandNote: string | null
   /** 是否提供「加入 apiary 组」主按钮。 */
   canJoin: boolean
   /** 是否提供「重新检测」。 */
@@ -76,6 +78,8 @@ export function gateState(
         reason: '当前用户不在 apiary 组',
         authorizer: AUTHORIZER,
         command: joinGroupCommand(user),
+        // 不承诺这条命令对谁都成立：sudo 只接受 wheel 组账户的密码。
+        commandNote: '这条命令需要 wheel 组的账户执行；不在 wheel 组的用户请让管理员代跑',
         canJoin: true,
         canRetry: true,
       },
@@ -91,6 +95,7 @@ export function gateState(
         reason: `控制 socket ${APIARY_SOCKET} 未在监听`,
         authorizer: null,
         command: 'systemctl start bee-apiary.socket',
+        commandNote: null,
         canJoin: false,
         canRetry: true,
       },
@@ -105,6 +110,7 @@ export function gateState(
       reason: failure?.message?.trim() || `控制 socket ${APIARY_SOCKET} 没有应答`,
       authorizer: null,
       command: null,
+      commandNote: null,
       canJoin: false,
       canRetry: true,
     },
@@ -154,7 +160,8 @@ export function joinFailureCopy(code: string, message: string): JoinFailure {
  * 组权限场景下「重新检测」必然失败：进程的补充组在登录时就固定了。
  * 第一次点过之后用这句替换按钮旁的提示，避免用户反复点一个不可能成功的按钮。
  */
-export const RETRY_STILL_BLOCKED = '仍无法连接。补充组在登录时固定，请注销后重新登录，或执行 newgrp apiary。'
+export const RETRY_STILL_BLOCKED = '仍无法连接。补充组在登录时固定，请注销后重新登录。'
 
 /** 组加入成功后的生效方式：注销重登，或在终端里换一个新的组上下文。 */
-export const RELOGIN_HINT = '注销并重新登录后生效，或在终端执行 newgrp apiary 后重新启动 Apiary'
+export const RELOGIN_HINT =
+  '注销并重新登录后生效。或在终端执行 newgrp apiary，然后从该终端启动 Apiary'
