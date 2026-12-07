@@ -488,7 +488,7 @@ static ROOT: Command = group(
                 ),
             ],
         ),
-        #[cfg(any(target_os = "linux", feature = "lab"))]
+        #[cfg(any(target_os = "linux", feature = "test-harness"))]
         group(
             "tools",
             "Low-level commands and optional local lab tools",
@@ -499,13 +499,13 @@ static ROOT: Command = group(
                     "<socket> <command-json>",
                     "Submit a local control command (exit 3 rejected, 4 result unknown)",
                 ),
-                #[cfg(all(target_os = "linux", feature = "lab"))]
+                #[cfg(all(target_os = "linux", feature = "test-harness"))]
                 leaf(
                     "fixture",
                     "<dir> <count>",
                     "Create local test identities (2 to 4 nodes)",
                 ),
-                #[cfg(feature = "lab")]
+                #[cfg(feature = "test-harness")]
                 leaf(
                     "scenario",
                     "[--json] <scenario|all>",
@@ -644,7 +644,7 @@ pub(super) fn print(command: &Resolved<'_>) {
             _ => {}
         }
     }
-    #[cfg(feature = "lab")]
+    #[cfg(feature = "test-harness")]
     if command.domain == "tools" && *name == "scenario" {
         println!(
             "\nScenarios: {}",

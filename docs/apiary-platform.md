@@ -142,7 +142,7 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 | `cargo clippy -p bee-node --all-targets --locked -- -D warnings` | 通过 |
 | `cargo test -p bee-node --lib --locked` | **841 passed / 0 failed / 23 ignored**，与本轮改动前完全一致。 |
 | `cargo check -p bee-node --lib --target aarch64-linux-android --no-default-features --features connectivity,connectivity-dht --locked` | **通过，0 error，0 warning**。此前 25 条 `dead_code` 已按「调用者是否被门控掉」逐条处理：调用者只在 Linux 的被调用项一并收回 linux-only（见 A2），没有新增任何 `#[allow]`。 |
-| `cargo build -p bee-cli --features lab --locked` | 通过 |
+| `cargo build -p bee-cli --features test-harness --locked` | 通过 |
 | `scripts/member-daemon-check.py --run` | 通过（所有用例），但需先与成员 VIP 物化同步，见下。 |
 
 `member-daemon-check.py` 在干净基线上同样会以 `OWNED_CHILD_EXITED` 失败：脚本在

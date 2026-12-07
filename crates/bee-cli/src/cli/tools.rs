@@ -1,14 +1,14 @@
 use super::bad_arguments;
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 use crate::{build_commit, build_dirty};
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 use bee_node::experiment::{SCENARIOS, run};
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 use serde_json::json;
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use std::{io::Write, path::Path};
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -19,7 +19,7 @@ pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     match (command, args) {
         #[cfg(target_os = "linux")]
         ("control", [socket, command]) => control(Path::new(socket), command),
-        #[cfg(all(target_os = "linux", feature = "lab"))]
+        #[cfg(all(target_os = "linux", feature = "test-harness"))]
         ("fixture", [directory, count]) => {
             match count.parse::<usize>().ok().and_then(|count| {
                 bee_node::service::fixture::create(Path::new(directory), count).ok()
@@ -31,7 +31,7 @@ pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
                 }
             }
         }
-        #[cfg(feature = "lab")]
+        #[cfg(feature = "test-harness")]
         ("scenario", args) => {
             let (name, structured) = match args {
                 [name] => (name.as_str(), false),
@@ -80,7 +80,7 @@ pub(super) fn control(socket: &Path, command: &str) -> ExitCode {
 /// 场景用 `Node::bind` 时逐跳认证开着（`HOP_AUTH`），用 `Node::bind_trusted_lab` 时它关着
 /// （`TRUSTED_LAB`）。这两个姿势不能都写成 `direct`：那是没有策略文件的成员入口的名字，
 /// 与一个关闭了逐跳认证的本地实验不是一回事。
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 fn transport_policy(evidence: &serde_json::Value) -> &'static str {
     match evidence.get("mode").and_then(serde_json::Value::as_str) {
         Some("HOP_AUTH") => "direct",
@@ -89,7 +89,7 @@ fn transport_policy(evidence: &serde_json::Value) -> &'static str {
     }
 }
 
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
     output
@@ -98,7 +98,7 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 fn run_scenarios(name: &str, structured: bool) -> std::process::ExitCode {
     let scenarios = if name == "all" {
         SCENARIOS

@@ -10,11 +10,11 @@ crate-type = ["cdylib", "rlib"]
 
 [[example]]
 name = "single-path-baseline"
-required-features = ["lab"]
+required-features = ["test-harness"]
 
 [[example]]
 name = "network-fixture"
-required-features = ["lab"]
+required-features = ["test-harness"]
 test = true
 
 [[example]]
@@ -23,21 +23,21 @@ required-features = ["isolated-kernel-fixture"]
 
 [[example]]
 name = "dht-private-lab"
-required-features = ["lab", "connectivity-dht"]
+required-features = ["test-harness", "connectivity-dht"]
 
 [[example]]
 name = "native-udp-probe"
-required-features = ["lab"]
+required-features = ["test-harness"]
 
 [[test]]
 name = "recovery"
-required-features = ["lab"]
+required-features = ["test-harness"]
 
 [features]
 connectivity = ["dep:zeroize"]
 connectivity-dht = ["dep:mainline", "connectivity"]
 connectivity-mapping = ["connectivity", "dep:portmapper"]
-lab = []
+test-harness = []
 fuzzing = ["connectivity"]
 isolated-kernel-fixture = ["bee-core/isolated-kernel-fixture"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]

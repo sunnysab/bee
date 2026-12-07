@@ -11,7 +11,7 @@ mod internal;
 mod member;
 #[cfg(target_os = "linux")]
 mod provision;
-#[cfg(any(target_os = "linux", feature = "lab"))]
+#[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
 
 fn bad_arguments() -> ExitCode {
@@ -55,7 +55,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "admin" => admin::dispatch(&args[1..]),
-        #[cfg(any(target_os = "linux", feature = "lab"))]
+        #[cfg(any(target_os = "linux", feature = "test-harness"))]
         "tools" => tools::dispatch(leaf, command.tail),
         _ => unreachable!("leaf without a command domain"),
     }

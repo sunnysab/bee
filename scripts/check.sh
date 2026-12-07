@@ -45,8 +45,8 @@ cargo test -p bee-core -p bee-path -p bee-wire -p bee-cli --all-features --locke
 echo '== test (bee-node, default features)'
 cargo test -p bee-node --locked
 
-echo '== test (bee-node lab targets)'
-cargo test -p bee-node --features lab --locked --test recovery --example network-fixture
+echo '== test (bee-node test-harness targets)'
+cargo test -p bee-node --features test-harness --locked --test recovery --example network-fixture
 
 # `bee-node` integration tests with all features exercise the connectivity backends end to end.
 echo '== test (bee-node integration, all features)'

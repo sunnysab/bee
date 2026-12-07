@@ -10,11 +10,11 @@
 set -euo pipefail
 export TMPDIR="$(mktemp -d /tmp/bee-lab.XXXXXX)"
 trap 'rmdir "$TMPDIR"' EXIT
-cargo build -p bee-cli --features lab --locked
+cargo build -p bee-cli --features test-harness --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 ```
 
-`--run` 是显式执行开关。使用短的私有 `TMPDIR` 以避免 Unix socket 路径超限。成功退出 0 并报告 `PASS_OWNED_DAEMON`，失败时查看 stderr；成功仅说明此隔离拓扑中的结果。不要将测试身份、票据或 `lab` 二进制用于长期运行。
+`--run` 是显式执行开关。使用短的私有 `TMPDIR` 以避免 Unix socket 路径超限。成功退出 0 并报告 `PASS_OWNED_DAEMON`，失败时查看 stderr；成功仅说明此隔离拓扑中的结果。不要将测试身份、票据或 `test-harness` 二进制用于长期运行。
 
 ## 用自己的两份票据
 
