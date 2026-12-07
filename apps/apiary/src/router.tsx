@@ -9,6 +9,7 @@ import { MembersPage } from './pages/members/MembersPage'
 import { ConfigSyncPage } from './pages/config-sync/ConfigSyncPage'
 import { SecurityPage } from './pages/security/SecurityPage'
 import { ConfigPage } from './pages/config/ConfigPage'
+import { NetworkToolsPage } from './pages/network/NetworkToolsPage'
 
 /** 页内 tab 走 search 参数，便于深链，且不改变路由层级。 */
 const tabSearch = (allowed: readonly string[], fallback: string) => (search: Record<string, unknown>) => {
@@ -73,6 +74,12 @@ const configRoute = createRoute({
   component: ConfigPage,
 })
 
+const networkToolsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/network-tools',
+  component: NetworkToolsPage,
+})
+
 const notFoundRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/$',
@@ -91,6 +98,7 @@ const routeTree = rootRoute.addChildren([
   configSyncRoute,
   securityRoute,
   configRoute,
+  networkToolsRoute,
   notFoundRoute,
 ])
 

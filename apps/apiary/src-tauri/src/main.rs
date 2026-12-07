@@ -10,6 +10,7 @@
 
 mod commands;
 mod link;
+mod network;
 
 use std::sync::Mutex;
 
@@ -89,12 +90,18 @@ fn main() {
             focus_main_window(app);
         }))
         .plugin(tauri_plugin_window_state::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::apiary_rpc,
             commands::apiary_info,
             commands::apiary_join_group,
             commands::apiary_session_user,
-            commands::apiary_exit
+            commands::apiary_exit,
+            network::apiary_network_create,
+            network::apiary_network_member_add,
+            network::apiary_package_member,
+            network::apiary_network_member_refresh,
+            network::apiary_member_join
         ])
         .menu(build_menu)
         .on_menu_event(|app, event| match event.id().as_ref() {

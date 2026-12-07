@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Link } from '@tanstack/react-router'
 import { getBridge } from '../api/bridge'
 import type { JoinGroupOutcome, SessionUser } from '../api/bridge'
 import { copyToClipboard } from '../lib/format'
@@ -108,6 +109,7 @@ export function ConnectionGate({
     >
       <div className="flex w-full max-w-[520px] min-w-0 flex-col gap-6 rounded-[var(--radius-group)] border border-[var(--border)] bg-[var(--panel)] p-5 md:p-7">
         <Brandmark />
+        <Link to="/network-tools" className="text-lg font-semibold text-[var(--honey-text)]">网络管理</Link>
 
         <h1 className="text-[20px] font-semibold">
           {phase.kind === 'done'
