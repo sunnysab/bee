@@ -19,7 +19,7 @@ Linux 成员运行在前台，不安装服务、不后台 fork。按业务 TUN �
 | `identity_file`、`ticket_file`、`roots` | 本机身份、189 字节票据、1–4 个受信 Authority 公钥（32 字节小写十六进制），必须含本机签发者 |
 | `state_dir`、`initialize` | 预先准备的状态目录；首次创建才用 `true`，其他情况严格 existing-only，见[备份与恢复](operations.md#备份与恢复) |
 | `alias` | 本机别名，缺省 `bee`；1–128 字节 ASCII 字母、数字或 `_-.`。`status` 输出该值 |
-| `bind`、`bootstraps` | 1–4 个 Mesh UDP 监听条目，可用 `IP:PORT` 或 `IFACE:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。启动时接口展开为其当时所有全局单播 IPv4 和 IPv6 地址，含私网 IPv4 与 IPv6 ULA，不含回环、链路本地和组播；按声明顺序、接口内地址排序并去重，展开后最多 8 个地址。接口没有合适地址返回 `BIND_INTERFACE_EMPTY`，展开过多返回 `TOO_MANY_BIND_ADDRESSES`。0–4 个 bootstrap `{ticket_file,endpoints}`，每项 1–4 个字面候选地址。字面地址要求单播、非通配，端口均非零 |
+| `bind`、`bootstraps` | 1–4 个 Mesh UDP 监听条目，可用 `IFACE:PORT`（首选，随接口地址变化自动跟随）或字面 `IP:PORT`（仅当地址稳定且需钉住某一地址时）；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。启动时接口展开为其当时所有全局单播 IPv4 和 IPv6 地址，含私网 IPv4 与 IPv6 ULA，不含回环、链路本地和组播；按声明顺序、接口内地址排序并去重，展开后最多 8 个地址。接口没有合适地址返回 `BIND_INTERFACE_EMPTY`，展开过多返回 `TOO_MANY_BIND_ADDRESSES`。0–4 个 bootstrap `{ticket_file,endpoints}`，每项 1–4 个字面候选地址。字面地址要求单播、非通配，端口均非零 |
 | `[auto_claim]` | 可选的自动成员地址申请策略，仅受管成员可配置：`enabled` 默认 `true`；`prefer_v4`、`prefer_v6` 可选非未指定的首选 IPv4、IPv6 地址；`strict_preferred` 默认 `false`，控制首选地址不可用时是否拒绝回退。详见[地址分配](member-connectivity.md) |
 | `business_pid`、`business_inode` | `once` / `daemon` 必填；业务 namespace 的活 keeper 与成员进程必须同父、同 user namespace 与 UID 映射；宿主模式禁止 |
 | `guest_bind`、`exposure_enabled` | 默认不启用；前者用于[GuestHost](guest-runtime.md)，宿主模式禁止；Exposure 默认 `false`，静态开关 |
@@ -68,7 +68,7 @@ bee member stop --socket PATH
 
 ## 宿主 TUN 入口
 
-`bee member host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... <output>` 以 root 运行，从 NSS 读取非特权 `bee` UID/GID，向 root 所有且不可被其他用户写入的目录独占创建 0600 文件。成员路径缺省 `/var/lib/bee/member.toml`；随包服务应显式指定 `/etc/bee/member/member.toml`。手工宿主配置需 `member_config`（绝对路径）、非零 `runtime_uid` / `runtime_gid`、`tun_name`（1–15 ASCII 字母数字或 `_-`）、`allowed_prefixes`（1–16 个互不重叠、无主机位的私有 IPv4 / ULA 前缀；默认 `172.29.0.0/16` 与 `fd42:6::/64`）。
+`bee member host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... <output>` 以 root 运行，从 NSS 读取非特权 `bee` UID/GID，向 root 所有且不可被其他用户写入的目录独占创建 0600 文件。成员路径缺省 `/etc/bee/member/member.toml`，与 `bee.service` 的 `ExecStart` 一致；二者仍须逐字相同，早期版本生成过 `member_config = "/var/lib/bee/member.toml"` 的 `host.toml`，命令又拒绝覆盖已存在的输出，升级后必须核对这一行或重新生成。手工宿主配置需 `member_config`（绝对路径）、非零 `runtime_uid` / `runtime_gid`、`tun_name`（1–15 ASCII 字母数字或 `_-`）、`allowed_prefixes`（1–16 个互不重叠、无主机位的私有 IPv4 / ULA 前缀；默认 `172.29.0.0/16` 与 `fd42:6::/64`）。
 
 助手需要 root、`/dev/net/tun`、`CAP_NET_ADMIN`；它验证配置后独占创建 MTU 1280 的 TUN，安装已确认的业务地址及路由，不设默认路由。已有同名接口或冲突路由时拒绝；两个地址族都必须在允许范围内。协议子进程清空补充组及能力，设置 `no_new_privs`。宿主成员配置禁止 `business_pid`、`business_inode`、`duration_seconds`、`guest_bind` 与 `dns`。
 

@@ -1,16 +1,73 @@
+# bee.service 以 ProtectSystem=strict 启动，只把 /etc/bee/member 列为 ReadWritePaths；
+# 该目录必须在第一次启动前就存在，否则 systemd 以 226/NAMESPACE 拒绝启动。目录由
+# tmpfiles 声明（/usr/lib/tmpfiles.d/bee-cli.conf），安装与升级两条路径都执行一次。
+
+# 逐条核对 tmpfiles 的期望：存在、是普通目录、属主与权限一致。任一项不符都打印实际值
+# 并返回非零，不让安装「看起来成功」。
+verify_directories() {
+    local failed=0 path want actual
+    while read -r path want; do
+        if [[ ! -d $path || -L $path ]]; then
+            printf 'bee-cli: %s 不是普通目录（tmpfiles 未创建或路径被替换）。\n' "$path" >&2
+            failed=1
+            continue
+        fi
+        if ! actual=$(stat -c '%U:%G %a' -- "$path" 2>/dev/null); then
+            printf 'bee-cli: 无法读取 %s 的属主与权限。\n' "$path" >&2
+            failed=1
+            continue
+        fi
+        if [[ $actual != "$want" ]]; then
+            printf 'bee-cli: %s 为 %s，应为 %s。\n' "$path" "$actual" "$want" >&2
+            failed=1
+        fi
+    done <<'PATHS'
+/etc/bee root:root 755
+/etc/bee/member bee:bee 700
+/var/lib/bee bee:bee 700
+PATHS
+    return "$failed"
+}
+
+# tmpfiles 失败时同样要报告：这些目录缺失会让 bee.service 直接起不来。
+create_directories() {
+    if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf; then
+        printf 'bee-cli: systemd-tmpfiles 执行失败，/etc/bee/member 等目录可能没有创建。\n' >&2
+        return 1
+    fi
+    return 0
+}
+
+report_directories() {
+    if create_directories && verify_directories; then
+        return 0
+    fi
+    printf '修正后重新执行：\n' >&2
+    printf '  sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf\n' >&2
+    printf '然后用 ls -ld /etc/bee /etc/bee/member /var/lib/bee 核对属主和权限。\n' >&2
+    return 1
+}
+
 post_install() {
     systemd-sysusers /usr/lib/sysusers.d/bee.conf
     systemctl daemon-reload >/dev/null 2>&1 || true
-    echo 'Bee CLI 已安装，但服务未启用、未启动。'
-    echo '准备 /etc/bee/member/member.toml 与已有成员状态，再执行：'
-    echo '  sudo systemctl enable --now bee.service'
-    echo '部署步骤见仓库 docs/deployment.md。'
+    if report_directories; then
+        echo 'Bee CLI 已安装，但服务未启用、未启动。'
+        echo '已建好 /etc/bee/member（bee:bee 0700）与 /var/lib/bee；准备成员配置与已有成员状态后执行：'
+        echo '  sudo systemctl enable --now bee.service'
+        if [[ -f /usr/share/doc/bee-apiary/apiary-install.md ]]; then
+            echo '身份、管理员密钥与 member.toml 的完整引导（含每步验证）见 /usr/share/doc/bee-apiary/apiary-install.md。'
+        fi
+    fi
 }
 
 post_upgrade() {
     systemd-sysusers /usr/lib/sysusers.d/bee.conf
     systemctl daemon-reload >/dev/null 2>&1 || true
-    echo 'Bee CLI 已升级；本包不会启用或重启正在运行的服务。'
+    # 升级可能是第一次引入这些目录（旧包完全没有 tmpfiles），因此与安装同样执行并核对。
+    if report_directories; then
+        echo 'Bee CLI 已升级；本包不会启用或重启正在运行的服务。'
+    fi
 }
 
 pre_remove() {

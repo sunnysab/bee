@@ -36,19 +36,21 @@ bee ticket issue --authority FILE --network HEX --subject HEX --out FILE \
 
 为每台设备分别生成 profile：`--bind` 是设备本机监听地址，`--endpoint` 是钉住的 bootstrap 的远端地址，不是本机的外部地址。
 
+`--bind` 首选 `IFACE:PORT`（例 `eno1:47817`）：成员在启动时把接口展开为该接口当时的全局单播地址，前缀轮换、地址增减都不需要改配置。只有当地址确实稳定且必须精确钉住某一个时才写字面 `IP:PORT`——内网固定地址，或带公网固定地址的机器；其余情况（尤其 DHCP、SLAAC、上联前缀会轮换的主机）写死字面地址会在换址后拒绝启动，例如对着已轮换掉的 IPv6 前缀启动会报 `Cannot assign requested address`。
+
 ```bash
 bee network profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
   --bind ADDR [--bind ADDR]... --endpoint HOST:PORT [--endpoint HOST:PORT]... \
   [--dht-bootstrap ROUTER]... [--alias NAME] <output>
 ```
 
-地址只接受有效单播形状（非通配、非组播且端口非零）。监听和 endpoint 分别限 1–4 项；监听可用字面 `IP:PORT` 或 `IFACE:PORT`，接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。成员启动时将接口展开为其当时所有全局单播 IPv4 和 IPv6 地址（含私网和 ULA，不含回环、链路本地与组播），按声明顺序、接口内地址排序并去重，展开后最多 8 个地址；接口无合适地址或展开过多会拒绝启动。endpoint 可用可解析的域名，解析结果最终限 1–4 个。DHT bootstrap 最多八项，可用 IPv4 字面地址或 `HOST:PORT`，运行条件见[连通性](member-connectivity.md#dht-查询与公告)。`--alias` 缺省 `bee`，允许 1–128 个 ASCII 字母、数字或 `_-.`。生成器从 Authority 派生 `network`，将公钥写入 `authorities`，并写入 `bootstrap.public`、`bootstrap.ticket_file`、`bind`、`bootstrap_endpoints` 和可选 `dht_bootstrap`。输入的对端票据路径在设备上也须指向正确的本地副本；两端目录布局不同则由管理员在交付前调整。
+地址只接受有效单播形状（非通配、非组播且端口非零）。监听和 endpoint 分别限 1–4 项；监听既接受 `IFACE:PORT`，也接受字面 `IP:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。接口条目保留到成员启动时才展开为其当时所有全局单播 IPv4 和 IPv6 地址（含私网和 ULA，不含回环、链路本地与组播），按声明顺序、接口内地址排序并去重，展开后最多 8 个地址；接口无合适地址返回 `BIND_INTERFACE_EMPTY`，展开过多返回 `TOO_MANY_BIND_ADDRESSES`。字面地址则在启动时直接使用，不跟随接口变化。endpoint 可用可解析的域名，解析结果最终限 1–4 个。DHT bootstrap 最多八项，可用 IPv4 字面地址或 `HOST:PORT`，运行条件见[连通性](member-connectivity.md#dht-查询与公告)。`--alias` 缺省 `bee`，允许 1–128 个 ASCII 字母、数字或 `_-.`。生成器从 Authority 派生 `network`，将公钥写入 `authorities`，并写入 `bootstrap.public`、`bootstrap.ticket_file`、`bind`、`bootstrap_endpoints` 和可选 `dht_bootstrap`。输入的对端票据路径在设备上也须指向正确的本地副本；两端目录布局不同则由管理员在交付前调整。
 
 profile 本身须是 root 或调用方所有、权限 0600、≤64 KiB 的普通文件；命令不会跟随符号链接。受信任 Authority 列表为 1–4 个去重的公开密钥。可选 `announce = true` 表达 DHT 公告意愿，不等于取得公告资格，见[连通性](member-connectivity.md)。profile 不含宿主配置、治理 ACL 或管理员密钥。
 
 ## 写出设备配置
 
-`bee member join --ticket FILE --network PROFILE <state-dir>` 读取 `<state-dir>/identity`；先核实目录为本用户所有的 0700 目录。可用 `--bind IP:PORT` 或 `--bind IFACE:PORT`（最多四项）与 `--bootstrap HOST:PORT` 分别整体覆盖监听和候选列表。接口条目保留到成员启动时展开；旧版 `scope = "loopback"` profile 的监听只接受 loopback 字面地址。域名只在生成本机配置时解析，不是运行期 watcher。配置 `dht_bootstrap` 时先执行 `bee member discovery`，再运行 `join`；密钥和种子的分发见[部署指南](deployment.md#准备并接入两台设备)。
+`bee member join --ticket FILE --network PROFILE <state-dir>` 读取 `<state-dir>/identity`；先核实目录为本用户所有的 0700 目录。可用 `--bind IFACE:PORT` 或 `--bind IP:PORT`（最多四项，优先接口）与 `--bootstrap HOST:PORT` 分别整体覆盖监听和候选列表。接口条目保留到成员启动时展开；旧版 `scope = "loopback"` profile 的监听只接受 loopback 字面地址。域名只在生成本机配置时解析，不是运行期 watcher。配置 `dht_bootstrap` 时先执行 `bee member discovery`，再运行 `join`；密钥和种子的分发见[部署指南](deployment.md#准备并接入两台设备)。
 
 `join` 验证本机票据、网络与身份，检查 bootstrap 公钥及已有票据；启用发现时 bootstrap 票据和发现材料必须存在。它将 profile 的 `alias` 写入成员 TOML 顶层，只生成本机配置，不启动进程或修改治理。缺省输出 `<state-dir>/member.toml`；`--node-config` 改用 `node.toml`，`--config-output PATH` 允许指定规范的绝对路径，两者互斥。直接运行所需字段见[成员配置](member-daemon.md)，安装后的服务路径和替换规则见[部署指南](deployment.md)。
 
