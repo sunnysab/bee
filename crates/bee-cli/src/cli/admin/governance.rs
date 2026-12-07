@@ -202,7 +202,7 @@ fn packet_action(args: &mut Args<'_>) -> Result<Action> {
 
 fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
     let action = if grant {
-        let subject = Hex(decode(args.get("--subject")?).map_err(|_| BAD)?);
+        let subject = Hex(decode(args.get("--principal")?).map_err(|_| BAD)?);
         let mask = number(args.get("--mask")?)?;
         let network = args.flag("--scope-network");
         let resource = args.take("--scope-resource");
@@ -286,12 +286,12 @@ fn governance_action(
                 .take("--realm")
                 .or_else(|| head["realm"].as_str())
                 .ok_or(BAD)?;
-            json!({"type":"reserve_address","claim":args.get("--claim")?,"realm":realm,"pool":args.get("--pool")?,"node":args.get("--node")?,
+            json!({"type":"reserve_address","claim":args.get("--claim")?,"realm":realm,"pool":args.get("--pool")?,"node":args.get("--node-id")?,
                 "address":args.get("--address")?,"kind":"static","generation":args.take("--generation").unwrap_or("1"),"valid_until":term(args.take("--valid-until"))?.to_string()})
         }
         ["ipam", "release"] => json!({"type":"release_address","claim":args.get("--claim")?}),
-        ["connectivity", "set", node] => {
-            json!({"type":"set_connectivity_policy","node":node,"mapping_allow":number::<bool>(args.get("--mapping")?)?,"dht_allow":args.get("--dht")?})
+        ["connectivity", "set"] => {
+            json!({"type":"set_connectivity_policy","node":args.get("--node-id")?,"mapping_allow":number::<bool>(args.get("--mapping")?)?,"dht_allow":args.get("--dht")?})
         }
         _ => return Err(BAD.into()),
     };
@@ -362,11 +362,11 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
     let member = match words {
         ["member", "add"] => Some((
             "members.add",
-            json!({"type":"add_member","node":args.get("--node")?,"relay":args.flag("--relay"),"data":args.flag("--data"),"expires":term(args.take("--expires"))?.to_string()}),
+            json!({"type":"add_member","node":args.get("--node-id")?,"relay":args.flag("--relay"),"data":args.flag("--data"),"expires":term(args.take("--expires"))?.to_string()}),
         )),
         ["member", "remove"] => Some((
             "members.remove",
-            json!({"type":"remove_member","node":args.get("--node")?}),
+            json!({"type":"remove_member","node":args.get("--node-id")?}),
         )),
         _ => None,
     };
@@ -406,7 +406,7 @@ mod tests {
         let resource = "22".repeat(16);
         let grant = action(
             &[
-                "--subject",
+                "--principal",
                 &subject,
                 "--mask",
                 "4",
@@ -445,7 +445,7 @@ mod tests {
             "--timeout".to_owned(),
             "500".to_owned(),
             "--json".to_owned(),
-            "--subject".to_owned(),
+            "--principal".to_owned(),
             subject.clone(),
             "--mask".to_owned(),
             "4".to_owned(),
@@ -499,7 +499,14 @@ mod tests {
     fn grant_requires_exactly_one_scope_and_valid_values() {
         let subject = "11".repeat(32);
         let resource = "22".repeat(16);
-        let base = ["--subject", &subject, "--mask", "4", "--not-before", "100"];
+        let base = [
+            "--principal",
+            &subject,
+            "--mask",
+            "4",
+            "--not-before",
+            "100",
+        ];
         assert!(action(&base, true).is_err());
         let mut args = base.to_vec();
         args.extend(["--scope-network", "--scope-resource", &resource]);
@@ -511,14 +518,14 @@ mod tests {
         assert_eq!(value["expires"], PERMANENT.to_string());
         assert!(
             action(
-                &["--subject", &subject, "--mask", "0", "--scope-network"],
+                &["--principal", &subject, "--mask", "0", "--scope-network"],
                 true
             )
             .is_err()
         );
         assert!(
             action(
-                &["--subject", "bad", "--mask", "4", "--scope-network"],
+                &["--principal", "bad", "--mask", "4", "--scope-network"],
                 true
             )
             .is_err()

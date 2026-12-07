@@ -159,7 +159,7 @@ static ROOT: Command = group(
             "Issue membership tickets",
             &[leaf(
                 "issue",
-                "<config.toml> | bee ticket issue --authority FILE --network HEX --subject HEX --out FILE [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]",
+                "<config.toml> | bee ticket issue --authority FILE --network HEX --public HEX --out FILE [--revision N] [--valid-seconds 1..3600] [--relay] [--no-data] [--revoked]",
                 "Issue a membership ticket for a device's public key",
             )],
         ),
@@ -208,7 +208,7 @@ static ROOT: Command = group(
                         leaf("commits", "", "List governance commits"),
                         leaf(
                             "grant-capability",
-                            "--signer FILE --subject HEX --mask N (--scope-network | --scope-resource HEX) [--not-before SECS] [--expires SECS|never] [--proof OP_ID] [--wait [--timeout MS]]",
+                            "--signer FILE --principal HEX --mask N (--scope-network | --scope-resource HEX) [--not-before SECS] [--expires SECS|never] [--proof OP_ID] [--wait [--timeout MS]]",
                             "Grant a principal a capability",
                         ),
                         leaf(
@@ -260,10 +260,10 @@ static ROOT: Command = group(
                         leaf("list", "", "List members"),
                         leaf(
                             "add",
-                            "--node HEX [--relay] [--data] [--expires SECONDS]",
+                            "--node-id HEX [--relay] [--data] [--expires UNIX_SECONDS|permanent]",
                             "Grant membership",
                         ),
-                        leaf("remove", "--node HEX", "Revoke membership"),
+                        leaf("remove", "--node-id HEX", "Revoke membership"),
                     ],
                 ),
                 group(
@@ -358,7 +358,7 @@ static ROOT: Command = group(
                         ),
                         leaf(
                             "reserve",
-                            "--claim ID --pool ID --node HEX --address IP [--generation N]",
+                            "--claim ID --pool ID --node-id HEX --address IP [--generation N]",
                             "Reserve an address",
                         ),
                         leaf("release", "--claim ID", "Release an address claim"),
@@ -371,7 +371,7 @@ static ROOT: Command = group(
                         leaf("list", "", "List declared connectivity policies"),
                         leaf(
                             "set",
-                            "<NODE> --mapping true|false --dht off|lookup|announce",
+                            "--node-id HEX --mapping true|false --dht off|lookup|announce",
                             "Set a member's connectivity policy",
                         ),
                         leaf(
@@ -623,9 +623,16 @@ pub(super) fn print(command: &Resolved<'_>) {
             "  --socket PATH    Socket override (defaults to /run/bee/admin.sock with\n                   --admin-key, /run/bee/member.sock otherwise)\n  --admin-key FILE Authenticate with this admin identity\n  --json           Emit machine-readable JSON"
         );
     }
+    if path == "bee ticket issue" {
+        println!("\n--valid-seconds is a duration of 1–3600 seconds; omitted means no expiry.");
+    } else if path == "bee admin member add" {
+        println!(
+            "\n--expires is a Unix timestamp in seconds or permanent; omitted means permanent."
+        );
+    }
     if command.domain == "admin" {
         println!(
-            "\nGovernance writes require --signer FILE, matching --admin-key if supplied.\nDelegated signers require --proof OP_ID. Use --wait [--timeout MS] to wait for a commit."
+            "\nThree key files appear in admin commands:\n  --authority FILE  Signs membership tickets (network creation and admission)\n  --signer FILE     Signs governance operations (membership, ACL, IPAM changes)\n  --admin-key FILE  Authenticates to a running member's admin socket\nGovernance writes require --signer FILE, matching --admin-key if supplied.\nDelegated signers require --proof OP_ID. Use --wait [--timeout MS] to wait for a commit."
         );
     }
     #[cfg(target_os = "linux")]
@@ -635,7 +642,7 @@ pub(super) fn print(command: &Resolved<'_>) {
             MANAGE_PEERING, PUBLISH_SERVICES,
         };
         println!(
-            "\nSubject is a principal ID, not a NodeID. Times are Unix seconds; not-before defaults to now, expires to never.\nMask bits (combine by addition or bitwise OR):\n  MANAGE_MEMBERS {MANAGE_MEMBERS}\n  MANAGE_ACL {MANAGE_ACL}\n  ALLOCATE_ADDRESSES {ALLOCATE_ADDRESSES}\n  MANAGE_IP_POOLS {MANAGE_IP_POOLS}\n  PUBLISH_SERVICES {PUBLISH_SERVICES}\n  MANAGE_PEERING {MANAGE_PEERING}\n  DELEGATE_ADMIN {DELEGATE_ADMIN}"
+            "\nPrincipal is a principal ID, not a NodeID. Times are Unix seconds; not-before defaults to now, expires to never.\nMask bits (combine by addition or bitwise OR):\n  MANAGE_MEMBERS {MANAGE_MEMBERS}\n  MANAGE_ACL {MANAGE_ACL}\n  ALLOCATE_ADDRESSES {ALLOCATE_ADDRESSES}\n  MANAGE_IP_POOLS {MANAGE_IP_POOLS}\n  PUBLISH_SERVICES {PUBLISH_SERVICES}\n  MANAGE_PEERING {MANAGE_PEERING}\n  DELEGATE_ADMIN {DELEGATE_ADMIN}"
         );
     }
     #[cfg(target_os = "linux")]

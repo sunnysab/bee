@@ -385,7 +385,7 @@ fn issue_options(authority: &Path, network: &str, subject: &Value) -> Vec<String
         authority.to_string_lossy().into_owned(),
         "--network".into(),
         network.into(),
-        "--subject".into(),
+        "--public".into(),
         subject["public"].as_str().unwrap().into(),
     ]
 }
@@ -587,7 +587,7 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
                 &network,
                 "--authority",
                 authority.to_str().unwrap(),
-                "--subject",
+                "--public",
                 device["public"].as_str().unwrap(),
                 "--out",
                 out,

@@ -316,7 +316,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         ["member", "add" | "remove"]
         | ["acl", "put" | "remove" | "put-packet" | "remove-packet"]
         | ["ipam", "set-pool" | "reserve" | "release"]
-        | ["connectivity", "set", _] => {
+        | ["connectivity", "set"] => {
             return governance::mutate(client, &mut args, &words);
         }
         _ => return operations::run(client, &mut args, &words),
