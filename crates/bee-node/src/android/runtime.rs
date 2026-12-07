@@ -22,8 +22,6 @@ const LEASE: u64 = 65_536;
 const LOW_WATER: u64 = 16_384;
 /// 一次 poll 批次的间隔。没有 TUN 与业务队列，空闲期的代价只有一次非阻塞读。
 const TICK: Duration = Duration::from_millis(10);
-/// 对尚未建立 Hop 的成员重新发起的间隔；已有的重传由 `Node::maintain` 负责。
-const DIAL_INTERVAL_MS: u64 = 5_000;
 
 /// 运行中的节点。停机只清标志，线程自己退出；`JoinHandle` 在 [`stop`] 里回收。
 struct Running {
@@ -195,7 +193,7 @@ fn run(
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     let started = Instant::now();
-    let mut last_dial = u64::MAX;
+    let mut last_dial = None;
     let mut failure = None;
     while !stop.load(Ordering::Acquire) {
         let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -216,8 +214,7 @@ fn run(
             while node.receive_ip().is_some() {
                 node.record_drop(Error::Invalid("IP_DELIVERY_WITHOUT_DEVICE"));
             }
-            if now.saturating_sub(last_dial) >= DIAL_INTERVAL_MS {
-                let wall = unix_wall()?;
+            super::dial_if_due(&mut last_dial, now, || {
                 for peer in &peers {
                     if node.neighbor_epoch(*peer).is_some() {
                         continue;
@@ -229,8 +226,7 @@ fn run(
                         node.record_drop(error);
                     }
                 }
-                last_dial = now;
-            }
+            });
             Ok(())
         })();
         if let Err(error) = outcome {

@@ -16,3 +16,35 @@ pub use view::test_snapshot_access;
 mod runtime;
 #[cfg(target_os = "android")]
 pub(crate) use runtime::{last_error, set_tun, start, stop};
+
+/// Dial immediately on the first tick, then at most once per interval.
+#[cfg(any(target_os = "android", test))]
+fn dial_if_due(last_dial: &mut Option<u64>, now: u64, dial: impl FnOnce()) {
+    const DIAL_INTERVAL_MS: u64 = 5_000;
+    if last_dial.is_none_or(|last| now.saturating_sub(last) >= DIAL_INTERVAL_MS) {
+        dial();
+        *last_dial = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dial_if_due;
+
+    #[test]
+    fn first_tick_dials_immediately_and_retries_only_after_the_interval() {
+        let mut last_dial = None;
+        let mut attempts = Vec::new();
+        dial_if_due(&mut last_dial, 0, || attempts.push(0));
+        assert_eq!(attempts, [0], "the first runtime tick must dial");
+        dial_if_due(&mut last_dial, 4_999, || attempts.push(4_999));
+        assert_eq!(attempts, [0]);
+        dial_if_due(&mut last_dial, 5_000, || attempts.push(5_000));
+        assert_eq!(attempts, [0, 5_000]);
+        dial_if_due(&mut last_dial, 4_000, || attempts.push(4_000));
+        dial_if_due(&mut last_dial, 9_999, || attempts.push(9_999));
+        assert_eq!(attempts, [0, 5_000]);
+        dial_if_due(&mut last_dial, 10_000, || attempts.push(10_000));
+        assert_eq!(attempts, [0, 5_000, 10_000]);
+    }
+}
