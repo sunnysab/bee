@@ -56,7 +56,9 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         #[cfg(target_os = "linux")]
         "network" if leaf == "create" => network::dispatch(command.tail),
         #[cfg(target_os = "linux")]
-        "network" if leaf == "add" => network::member::dispatch(command.tail),
+        "network" if matches!(leaf, "add" | "refresh") => {
+            network::member::dispatch(leaf, command.tail)
+        }
         #[cfg(target_os = "linux")]
         "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
