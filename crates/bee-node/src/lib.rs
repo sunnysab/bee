@@ -36,6 +36,9 @@ mod admission_tests;
 pub(crate) mod android;
 #[cfg(feature = "test-harness")]
 #[doc(hidden)]
+pub use android::test_android_config;
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
 pub use android::test_snapshot_access;
 #[cfg(test)]
 mod audit_tests;

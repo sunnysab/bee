@@ -1,0 +1,167 @@
+use super::{verify::verify_package, write_new};
+use crate::onboarding_common::{checked_directory, hex, path_text};
+use bee_core::{Error, NodeId, Result};
+use bee_node::network_config::Cidr;
+use std::{
+    ffi::CString,
+    fs::{self, DirBuilder, File},
+    net::{IpAddr, SocketAddr},
+    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    path::{Path, PathBuf},
+};
+
+/// A statically configured Android neighbour.
+#[derive(Clone, Debug)]
+pub struct AndroidBootstrap {
+    pub ticket_file: PathBuf,
+    pub endpoints: Vec<SocketAddr>,
+}
+
+/// A static route through an Android neighbour.
+#[derive(Clone, Debug)]
+pub struct AndroidRoute {
+    pub node: NodeId,
+    pub next: NodeId,
+}
+
+/// Inputs not contained in a member package.
+#[derive(Clone, Debug, Default)]
+pub struct AndroidOptions {
+    pub bind: Vec<SocketAddr>,
+    pub bootstraps: Vec<AndroidBootstrap>,
+    pub routes: Vec<AndroidRoute>,
+    pub dns: Vec<IpAddr>,
+    pub lan: Vec<Cidr>,
+}
+
+/// Paths published for an Android member.
+pub struct AndroidJoined {
+    pub config_path: PathBuf,
+    pub tunnel_path: PathBuf,
+    pub ticket_path: PathBuf,
+    pub snapshot_path: PathBuf,
+}
+
+/// Verify and publish an Android node configuration, snapshot and tunnel profile.
+/// Existing destination files are never replaced.
+pub fn join_android_package(
+    package: &Path,
+    directory: &Path,
+    options: &AndroidOptions,
+) -> Result<AndroidJoined> {
+    let verified = verify_package(package, directory)?;
+    let directory = checked_directory(directory)?;
+    let address = verified
+        .address
+        .ok_or(Error::Invalid("JOIN_STATIC_ADDRESS_REQUIRED"))?;
+    let prefix = verified
+        .prefix_len
+        .ok_or(Error::Invalid("JOIN_STATIC_POOL_REQUIRED"))?;
+    let pool = verified
+        .pool_address
+        .ok_or(Error::Invalid("JOIN_STATIC_POOL_REQUIRED"))?;
+    let state_path = directory.join("state");
+    let config_path = directory.join("member.toml");
+    let tunnel_path = directory.join("tunnel.conf");
+    let ticket_path = state_path.join("member.tckt");
+    let snapshot_path = state_path.join("governance.snap");
+    if [&state_path, &config_path, &tunnel_path]
+        .iter()
+        .any(|path| fs::symlink_metadata(path).is_ok())
+    {
+        return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
+    }
+    let root = hex(&verified.root);
+    let mut config = toml_edit::DocumentMut::new();
+    config["identity_file"] = toml_edit::value(path_text(&directory.join("identity")));
+    config["ticket_file"] = toml_edit::value(path_text(&ticket_path));
+    let mut roots = toml_edit::Array::new();
+    roots.push(root.as_str());
+    config["roots"] = toml_edit::value(roots);
+    config["state_dir"] = toml_edit::value(path_text(&state_path));
+    let mut bind = toml_edit::Array::new();
+    for address in &options.bind {
+        bind.push(address.to_string());
+    }
+    config["bind"] = toml_edit::value(bind);
+    config["initialize"] = toml_edit::value(true);
+    if !options.bootstraps.is_empty() {
+        let mut bootstraps = toml_edit::ArrayOfTables::new();
+        for peer in &options.bootstraps {
+            let mut table = toml_edit::Table::new();
+            table["ticket_file"] = toml_edit::value(path_text(&peer.ticket_file));
+            let mut endpoints = toml_edit::Array::new();
+            for endpoint in &peer.endpoints {
+                endpoints.push(endpoint.to_string());
+            }
+            table["endpoints"] = toml_edit::value(endpoints);
+            bootstraps.push(table);
+        }
+        config["bootstraps"] = toml_edit::Item::ArrayOfTables(bootstraps);
+    }
+    if !options.routes.is_empty() {
+        let mut routes = toml_edit::ArrayOfTables::new();
+        for route in &options.routes {
+            let mut table = toml_edit::Table::new();
+            table["node"] = toml_edit::value(hex(&route.node));
+            table["next"] = toml_edit::value(hex(&route.next));
+            routes.push(table);
+        }
+        config["routes"] = toml_edit::Item::ArrayOfTables(routes);
+    }
+    let mut management = toml_edit::Table::new();
+    management["snapshot_file"] = toml_edit::value(path_text(&snapshot_path));
+    management["root"] = toml_edit::value(root);
+    management["epoch"] = toml_edit::value(
+        i64::try_from(verified.epoch).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?,
+    );
+    management["realm"] = toml_edit::value(hex(&verified.realm));
+    config["management"] = toml_edit::Item::Table(management);
+    let config = config.to_string();
+    let mut tunnel = format!("address={address}/{prefix}\nroute={pool}/{prefix}\n");
+    for dns in &options.dns {
+        tunnel.push_str(&format!("dns={dns}\n"));
+    }
+    for lan in &options.lan {
+        tunnel.push_str(&format!("lan={lan}\n"));
+    }
+    let stage = directory.join(format!(".bee-join-{}", hex(&bee_core::random::<16>()?)));
+    DirBuilder::new().mode(0o700).create(&stage)?;
+    let result = (|| {
+        write_new(&stage.join("member.tckt"), &verified.certificate.encode()?)?;
+        write_new(&stage.join("governance.snap"), &verified.snapshot)?;
+        File::open(&stage)?.sync_all()?;
+        let from = CString::new(stage.as_os_str().as_bytes())
+            .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
+        let to = CString::new(state_path.as_os_str().as_bytes())
+            .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
+        bee_node::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
+        let published = (|| {
+            write_new(&config_path, config.as_bytes())?;
+            if let Err(error) = write_new(&tunnel_path, tunnel.as_bytes()) {
+                let _ = fs::remove_file(&config_path);
+                return Err(error);
+            }
+            if let Err(error) = File::open(&directory).and_then(|dir| dir.sync_all()) {
+                let _ = fs::remove_file(&config_path);
+                let _ = fs::remove_file(&tunnel_path);
+                return Err(error.into());
+            }
+            Ok(())
+        })();
+        if published.is_err() {
+            let _ = fs::remove_dir_all(&state_path);
+        }
+        published
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result?;
+    Ok(AndroidJoined {
+        config_path,
+        tunnel_path,
+        ticket_path,
+        snapshot_path,
+    })
+}

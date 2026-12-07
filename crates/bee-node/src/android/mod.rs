@@ -3,13 +3,26 @@
 //! 该快照不会在线同步，也不能防止首次导入旧快照；治理变更须重新导入刷新的成员包。
 //! TUN 仍未接通，不能据此声称 IP 隧道可用。
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", test, feature = "test-harness"))]
+#[cfg_attr(
+    all(feature = "test-harness", not(any(target_os = "android", test))),
+    allow(dead_code)
+)]
 mod config;
 mod view;
 
 #[cfg(feature = "test-harness")]
 #[doc(hidden)]
 pub use view::test_snapshot_access;
+
+/// Parse the same node configuration accepted by the Android runtime.
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub fn test_android_config(bytes: &[u8]) -> bee_core::Result<()> {
+    let _: config::Config = crate::toml_config::deserialize(bytes)
+        .map_err(|_| bee_core::Error::Invalid("BAD_ANDROID_CONFIG"))?;
+    Ok(())
+}
 
 // 运行时本体只在 Android 目标上存在；配置解析与判定在宿主测试轮次也编译。
 #[cfg(target_os = "android")]
