@@ -2,6 +2,8 @@
 
 本指南安装 `bee.service` 与 socket 激活的宿主助手，在两台实际主机上建立认证路径并确认业务。需要 Linux、systemd 为 PID 1、`/dev/net/tun`、`CAP_NET_ADMIN`、实际可运行的 `/usr/bin/ip` 和两台同步到约 1 秒的时钟。成员外层 UDP 地址必须可出向；接受直接连接还需对应入向规则或有效网关映射。只开放配置所需 tuple，别把 Bee 业务地址用作未规划的外层 endpoint。[成员连通性](member-connectivity.md)说明 NAT、中继和诊断；[本机隔离教程](two-member-quickstart.md)不代替部署验证。
 
+启用端口映射时，Bee 会验证所选本地 IPv4 地址和接口到网关的实际路由；策略路由使该路径无法验证时，映射会被拒绝或撤销，额外的策略路由本身不一定导致失败。
+
 ## 构建与安装
 
 用 Rust 1.99 或更新版本构建，不启用 `test-harness`、`fuzzing` 或 `isolated-kernel-fixture`。在目标发行版构建，或核实目标机 glibc 满足产物依赖的符号版本。将匹配源码的 `scripts/` 与 `packaging/` 随二进制放入已核验的 root 私有发布目录，两者保持相对位置：
