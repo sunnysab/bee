@@ -139,6 +139,7 @@ pub(super) fn issuance(
         || c.network.0 != network
         || c.subject.0 == [0; 32]
         || c.revision.0 == 0
+        // Online issuance stays time-limited; permanent certificates are issued offline.
         || c.expires.0 == u64::MAX
         || c.expires.0 <= c.valid_from.0
         || c.expires.0 - c.valid_from.0 > 3600

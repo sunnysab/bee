@@ -1,4 +1,5 @@
 use super::bad_arguments;
+pub(super) mod member;
 use bee_core::{
     Error, Result,
     identity::network_id,

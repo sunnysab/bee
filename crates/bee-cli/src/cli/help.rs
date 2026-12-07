@@ -76,8 +76,8 @@ static ROOT: Command = group(
                 ),
                 leaf(
                     "join",
-                    "--ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind IP:PORT|IFACE:PORT]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir> (1–4 bind entries)",
-                    "Write member configuration from a ticket and trusted profile",
+                    "--package DIR [--config-output PATH] <state-dir> | --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind IP:PORT|IFACE:PORT]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir>",
+                    "Join with a package or a ticket and trusted profile; an old package still exposes its permanent certificate",
                 ),
                 leaf(
                     "host-config",
@@ -133,6 +133,15 @@ static ROOT: Command = group(
                     "profile",
                     "--authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind IP:PORT|IFACE:PORT... --endpoint HOST:PORT... [--dht-bootstrap ROUTER]... [--alias NAME] <output>",
                     "Write a trusted network profile (1–4 binds, IP:PORT or IFACE:PORT; up to 4 endpoints and 8 DHT routers)",
+                ),
+                group(
+                    "member",
+                    "Create offline member packages",
+                    &[leaf(
+                        "add",
+                        "--network DIR --public HEX [--address IP] [--relay] [--no-data] [--valid-seconds SECONDS] [--out DIR]",
+                        "Issue a member package; possession of an old package still grants its permanent certificate",
+                    )],
                 ),
             ],
         ),

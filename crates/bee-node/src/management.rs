@@ -48,6 +48,19 @@ pub struct Config {
     pub initialize: bool,
 }
 
+/// Initialize a new member's durable governance and IPAM stores from a verified snapshot.
+/// The caller must publish the containing directory only after this succeeds.
+pub fn initialize_from_snapshot(
+    config: &Config,
+    network: bee_core::NetworkId,
+    owner: NodeId,
+    snapshot: &[u8],
+) -> Result<()> {
+    let mut state = State::new(network, config.governance_public, config.epoch)?;
+    state.install_snapshot(snapshot)?;
+    initialize_rejoin(config, network, owner, state)
+}
+
 /// Import only a verified rejoin snapshot into a new owner's unpublished directory.
 pub(crate) fn initialize_rejoin(
     config: &Config,
