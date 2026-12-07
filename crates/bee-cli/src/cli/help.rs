@@ -491,7 +491,7 @@ static ROOT: Command = group(
         #[cfg(any(target_os = "linux", feature = "test-harness"))]
         group(
             "tools",
-            "Low-level commands and optional local lab tools",
+            "Low-level commands and optional local test tools",
             &[
                 #[cfg(target_os = "linux")]
                 leaf(

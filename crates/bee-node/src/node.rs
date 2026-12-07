@@ -420,7 +420,7 @@ impl Node {
         #[cfg(not(any(test, feature = "test-harness")))]
         assert!(
             require_hop_auth,
-            "trusted ingress is only available in lab builds"
+            "trusted ingress is only available in test-harness builds"
         );
         // Trusted mode is loopback-only for the same reason it exists: without HopAuth there is
         // no authenticated ingress, so a non-loopback listener would be reachable unauthenticated.

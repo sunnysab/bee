@@ -46,7 +46,7 @@ Android 侧的实际调用者；没有调用者的模块已经收回 linux-only�
 | `access_gate::ManagementView::address_for` | 只服务于 Linux 的管理面与业务代理（`management`、`service/proxy`）。 |
 | `access_gate::AccessGate::project_management_graph` | 只由 `autonomy` 与 `controller` 的 Linux 治理路径调用。 |
 | `Node::project_management_graph` | 同上。 |
-| `Node::send_new` / `send_new_with` | 调用方是 `autonomy`、`management`、`routing`、`service` 与 `lab` 实验，全部 Linux。 |
+| `Node::send_new` / `send_new_with` | 调用方是 `autonomy`、`management`、`routing`、`service` 与 `test-harness` 下的实验，全部 Linux。 |
 | `Node::retire_member` | 只在 Linux 的授权/自治路径上退役成员。 |
 | `stun::withdraw_stun_target` | 只由 Linux 的服务连接路径（`service/connectivity`）调用。 |
 | `runtime::handle` | 同步消费者的共享执行器，使用者全是 Linux 服务面与测试。 |
