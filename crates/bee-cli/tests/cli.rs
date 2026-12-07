@@ -168,7 +168,7 @@ fn help_lists_only_immediate_commands() {
         ),
         (&["member", "rejoin"], &["begin", "issue"]),
         (&["guest"], &["run", "key-create"]),
-        (&["network"], &["profile"]),
+        (&["network"], &["create", "profile"]),
         (&["identity"], &["create", "show"]),
         (&["ticket"], &["issue"]),
         (
