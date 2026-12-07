@@ -90,7 +90,10 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
         .unwrap();
     assert_eq!(member.expires, u64::MAX);
     let claims = initial.claims();
-    let claim = claims.iter().find(|claim| claim.node == first.id()).unwrap();
+    let claim = claims
+        .iter()
+        .find(|claim| claim.node == first.id())
+        .unwrap();
     assert_eq!(claim.address.to_string(), "10.94.0.1");
     assert_eq!(claim.kind, ClaimKind::Static);
     assert_eq!(claim.valid_until, u64::MAX);
