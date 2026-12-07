@@ -625,7 +625,9 @@ fn verified_ticket_admission_and_authority_issuance_are_separate_and_durable() {
             "valid_from":WALL.to_string(),"expires":(WALL+600).to_string()}});
         let revoked = root(&mut lab,&mut rpc,"tickets.revoke",revoke_params.clone(),Some(KEY)).await;
         assert_eq!(revoked["result"]["state"],"revoked");
-        assert_eq!(lab.nodes[0].enrollment.as_ref().unwrap().authorization.entry(&subject.id()).unwrap().unwrap().ticket.claims.revision,1);
+        let entry = lab.nodes[0].enrollment.as_ref().unwrap().authorization.entry(&subject.id()).unwrap().unwrap();
+        assert_eq!(entry.ticket.claims.revision, 2);
+        assert!(entry.ticket.claims.revoked);
         drop(rpc);
         let mut rpc = dispatcher(&lab,0,"");
         rpc.install_authority(super::super::admin_artifacts::Authority::open(&lab.dir,NET,copy_key(&lab.root),false).unwrap());

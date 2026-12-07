@@ -21,6 +21,14 @@ bee identity show /absolute/device/identity
 
 输出的 `public` 是签发所需公钥，`node` 是派生 NodeID。只有用某公钥作为创网根时，输出的 `network` 才是所建网络的 NetworkID；设备身份输出该字段不表示设备已加入网络。不要传输私钥。用入网 profile 创建设备身份的命令为 `bee member init <profile> <state-dir>`，它在该目录内创建 `identity`。
 
+## 离线成员包
+
+管理员从设备取得公钥后，执行 `bee network member add --network /absolute/admin/network --public HEX --out /absolute/member-package`。可选 `--address IP`、`--relay`、`--no-data` 与 `--valid-seconds N`（1–3600，默认 3600）。命令推进签名治理快照并保留地址；未指定地址时按成员池 ID 和池内地址顺序选第一个可用地址。包目录为 0700，包含 0600 的 `invite.tckt`、`member.tckt`、`governance.snap`、`network.toml` 和 `member.toml.template`，不含 Authority 私钥。管理员离线后设备仍可兑换。设备目录必须已有受保护的 `identity`，使用 `bee member join --package /absolute/member-package /absolute/device`；配置默认写到该目录的 `member.toml`，也可用 `--config-output` 指定绝对路径。兑换后请按设备实际接口和对端编辑监听地址与 bootstrap。
+
+**安全限制：**包内同时包含限时邀请票和永久证书。邀请过期只会阻止正常兑换，不能阻止持有旧包的人直接使用其中的永久证书；必须保护、销毁旧包并在需要时发布撤销。入网仍要求证明设备私钥的持有权，但没有在线裁决：同一设备私钥的多份副本可以同时使用同一证书。在线管理接口的 `tickets.issue` 仍仅签发限时票据。
+
+撤销通过签名票据在网络中传播。票据本身有有效期（最长 1 小时），因此只有在该窗口内收到票据的节点才会执行撤销。离线超过该窗口的节点无法再验收这条撤销，永久证书仍可能被这些节点接受。需要可靠撤销时，应让节点在窗口内定期与网络同步，或使用治理链的 `RemoveMember`（要求在线同步）。当前没有持久撤销同步：让撤销事实进入治理链并要求离线节点重新上线时先同步治理状态再接受业务，是独立的后续能力。
+
 ## 签发、更新与撤销票据
 
 ```bash

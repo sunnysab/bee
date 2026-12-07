@@ -4,6 +4,7 @@
 //! 和一张 Authority 签发的票据，写出身份与成员配置；不建立成员连接或 TUN。profile 里的域名
 //! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
 //! 不从票据参数或 DNS 结果推断。
+mod package;
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
@@ -1077,6 +1078,9 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
 /// `--node-config` 或 `--config-output PATH`，最后是状态目录。
 /// 缺失、重复的地址、多余或顺序错全部拒绝。
 pub fn join_arguments(args: &[String]) -> Result<Value> {
+    if args.first().is_some_and(|arg| arg == "--package") {
+        return package::join_arguments(args);
+    }
     let (ticket, rest) = option(args, "--ticket")?;
     let (profile, rest) = option(rest, "--network")?;
     let (bootstrap, rest) = optional(rest, "--bootstrap")?;

@@ -11,6 +11,7 @@ use crate::{Node, management_rpc::*, network_config};
 use bee_core::{
     Error, NodeId, Result,
     management::*,
+    membership::{TICKET_LEN, Ticket},
     service::{
         exposure::Lease,
         grant::{Grant, Revocation},
@@ -1821,7 +1822,21 @@ impl Dispatcher {
                         if let Some(authority) = authority {
                             self.authority = Some(authority);
                         }
-                        result
+                        result.and_then(|value| {
+                            if method == "tickets.revoke" {
+                                let encoded = value["ticket"].as_str().ok_or(INTERNAL)?;
+                                let bytes = decode_base64(encoded, TICKET_LEN)?;
+                                let ticket = Ticket::decode(&bytes)?;
+                                context.wall =
+                                    management_wall(context.node, context.wall, context.now);
+                                context.node.publish_member_ticket(
+                                    ticket,
+                                    context.wall,
+                                    context.now,
+                                )?;
+                            }
+                            Ok(value)
+                        })
                     }
                     Err(_) => Err(Error::Invalid("RESULT_UNKNOWN")),
                 };
