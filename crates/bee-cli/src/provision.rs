@@ -1,7 +1,7 @@
 //! Explicit offline identity creation and Authority ticket issuance.
 //!
 //! Two operator-facing shapes share the same checks: `ticket issue <config>` reads one TOML
-//! document, and `ticket issue --authority … --network … --subject … --out …` takes the same
+//! document, and `ticket issue --authority … --network … --public … --out …` takes the same
 //! fields as options, so a ticket can be signed without writing a TOML file by hand. Both build
 //! one `TicketClaims`, then sign, self-verify and publish through the same code.
 //!
@@ -237,7 +237,7 @@ fn issue(path: &Path) -> Result<Value> {
     )
 }
 
-/// `ticket issue --authority FILE --network HEX --subject HEX --out FILE`
+/// `ticket issue --authority FILE --network HEX --public HEX --out FILE`
 /// `[--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]`.
 ///
 /// The four required options are positional; every optional one may follow in any order, and a
@@ -245,7 +245,7 @@ fn issue(path: &Path) -> Result<Value> {
 fn issue_arguments(arguments: &[String]) -> Result<Value> {
     let (authority, rest) = option(arguments, "--authority")?;
     let (network, rest) = option(rest, "--network")?;
-    let (subject, rest) = option(rest, "--subject")?;
+    let (subject, rest) = option(rest, "--public")?;
     let (output, rest) = option(rest, "--out")?;
     let mut revision = None;
     let mut valid_seconds = None;
