@@ -1,7 +1,7 @@
 //! One-shot CLI responses must be written before process exit.
 //! Help and version answer from arguments and build-time constants alone.
 #![cfg(target_os = "linux")]
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 mod common;
 
 use std::{fs, path::Path, process::Command};
@@ -95,9 +95,9 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
         (&["admin", "bench", "status"], "<RUN_ID>"),
         (&["admin", "observability", "nodes"], "--cursor"),
         (&["tools", "control"], "<command-json>"),
-        #[cfg(feature = "lab")]
+        #[cfg(feature = "test-harness")]
         (&["tools", "fixture"], "<count>"),
-        #[cfg(feature = "lab")]
+        #[cfg(feature = "test-harness")]
         (&["tools", "scenario"], "--json"),
     ] {
         for flag in ["-h", "--help"] {
@@ -201,9 +201,9 @@ fn help_lists_only_immediate_commands() {
             &["tools"],
             &[
                 "control",
-                #[cfg(feature = "lab")]
+                #[cfg(feature = "test-harness")]
                 "fixture",
-                #[cfg(feature = "lab")]
+                #[cfg(feature = "test-harness")]
                 "scenario",
             ],
         ),
@@ -225,7 +225,7 @@ fn help_lists_only_immediate_commands() {
     }
 }
 
-#[cfg(not(feature = "lab"))]
+#[cfg(not(feature = "test-harness"))]
 #[test]
 fn production_help_and_dispatch_exclude_lab_commands() {
     for args in [
@@ -239,7 +239,7 @@ fn production_help_and_dispatch_exclude_lab_commands() {
     }
 }
 
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 #[test]
 fn fixture_command_creates_local_test_identities() {
     let directory = common::OwnedDir::new("bee-cli");
@@ -255,7 +255,7 @@ fn fixture_command_creates_local_test_identities() {
     assert_eq!(public["authority_private_exported"], false);
 }
 
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 #[test]
 fn scenario_requires_one_name_and_does_not_enable_root_options() {
     for args in [
@@ -272,7 +272,7 @@ fn scenario_requires_one_name_and_does_not_enable_root_options() {
     }
 }
 
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 #[test]
 fn explicit_loopback_scenarios_still_report_json() {
     for (command, expected) in [
@@ -298,7 +298,7 @@ fn explicit_loopback_scenarios_still_report_json() {
 ///
 /// 开了逐跳认证的场景报 `direct`（生产默认策略的名字），关掉它的可信实验报
 /// `trusted_lab`；两者不能写成同一个值。
-#[cfg(feature = "lab")]
+#[cfg(feature = "test-harness")]
 #[test]
 fn experiment_json_reports_the_policy_each_scenario_actually_used() {
     let output = run_in(Path::new("/"), &["tools", "scenario", "all", "--json"]);

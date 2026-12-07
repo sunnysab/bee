@@ -18,15 +18,15 @@ bash scripts/check.sh
 
 检查脚本覆盖格式、Clippy、默认和全 feature 测试、裁剪默认 feature 的 CLI、独立 fuzz workspace、shell 语法与生产二进制的命令表。[CI](../.github/workflows/rust.yml) 检查连通性 feature 组合，并提供独立 loopback 环境。行为修改优先运行受影响 crate 或测试目标；需要真实 TUN、跨网络或网关的用例独立运行。
 
-默认构建启用 `connectivity`、`connectivity-dht`、`connectivity-mapping`；`otel` 按需启用。构建测试工具时单独启用 `lab`，不要发布这份二进制：
+默认构建启用 `connectivity`、`connectivity-dht`、`connectivity-mapping`；`otel` 按需启用。构建测试工具时单独启用 `test-harness`，不要发布这份二进制：
 
 ```bash
-cargo build -p bee-cli --features lab --locked
+cargo build -p bee-cli --features test-harness --locked
 target/debug/bee tools scenario direct
 target/debug/bee tools scenario --json all
 ```
 
-`tools scenario` 使用 loopback，不创建 TUN 或路由；`tools fixture` 生成本机测试身份和票据。`network-fixture`、`native-udp-probe` 与 `single-path-baseline` examples 需要 `lab`，`dht-private-lab` 还需要 `connectivity-dht`，`device-joint` 则需要 `isolated-kernel-fixture`。[模糊测试](../fuzz/README.md)使用独立 workspace 的 `fuzzing` feature。
+`tools scenario` 使用 loopback，不创建 TUN 或路由；`tools fixture` 生成本机测试身份和票据。`network-fixture`、`native-udp-probe` 与 `single-path-baseline` examples 需要 `test-harness`，`dht-private-lab` 还需要 `connectivity-dht`，`device-joint` 则需要 `isolated-kernel-fixture`。[模糊测试](../fuzz/README.md)使用独立 workspace 的 `fuzzing` feature。
 
 `bee --version` 与场景 JSON 使用编译期的版本、编译器、提交号和已跟踪文件变更标记；运行时不调用 Git。构建无法识别仓库时提交及变更字段为空，不借用外层工作区身份；dirty 标记不是产物哈希。
 

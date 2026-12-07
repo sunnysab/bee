@@ -315,7 +315,7 @@ pub struct Node {
 }
 impl Node {
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
-    #[cfg(any(test, feature = "lab"))]
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn require_tcp(&mut self) {
         self.transports.tcp_only = true;
     }
@@ -328,7 +328,7 @@ impl Node {
     /// Every address must be loopback: a Node that skips HopAuth has no authenticated ingress,
     /// so it may never be reachable from off-host. The gate is enforced here, at the one place
     /// that can turn the mode on, instead of being re-derived by each caller.
-    #[cfg(any(test, feature = "lab"))]
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn bind_trusted_lab(
         identity: Identity,
         trust: Trust,
@@ -417,10 +417,10 @@ impl Node {
         {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
-        #[cfg(not(any(test, feature = "lab")))]
+        #[cfg(not(any(test, feature = "test-harness")))]
         assert!(
             require_hop_auth,
-            "trusted ingress is only available in lab builds"
+            "trusted ingress is only available in test-harness builds"
         );
         // Trusted mode is loopback-only for the same reason it exists: without HopAuth there is
         // no authenticated ingress, so a non-loopback listener would be reachable unauthenticated.
@@ -1180,7 +1180,7 @@ impl Node {
     // Unattributed lab fault injection; normal DATA uses transmit_data or send_packet.
     #[cfg(any(
         test,
-        feature = "lab",
+        feature = "test-harness",
         all(target_os = "linux", feature = "isolated-kernel-fixture")
     ))]
     pub(crate) fn transmit_bytes(
@@ -1503,7 +1503,7 @@ impl Node {
     }
     /// `send_new` 的唯一非测试调用方是 Linux 的自治/管理路径（`autonomy`、`management`、
     /// `routing`、`service`）；Android 不组装这类自命名的既有信封。
-    #[cfg(any(test, feature = "lab", target_os = "linux"))]
+    #[cfg(any(test, feature = "test-harness", target_os = "linux"))]
     pub(crate) fn send_new(
         &mut self,
         next: NodeId,
@@ -1515,7 +1515,7 @@ impl Node {
         self.send_new_with(next, recipient, payload, wall, now, false)
     }
     /// 与 [`Self::send_new`] 同一组调用方，因此使用同一条平台门控。
-    #[cfg(any(test, feature = "lab", target_os = "linux"))]
+    #[cfg(any(test, feature = "test-harness", target_os = "linux"))]
     fn send_new_with(
         &mut self,
         next: NodeId,
@@ -1948,7 +1948,7 @@ impl Node {
 
     /// Effective PMTU of one explicitly configured, actual socket/remote transport.
     /// Unknown and rebound tuples remain at the conservative 1200-byte default.
-    #[cfg(any(test, feature = "lab"))]
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn set_transport_mtu(
         &mut self,
         peer: NodeId,
@@ -2103,7 +2103,7 @@ impl Node {
     }
 
     /// Install an explicit frame budget in a controlled lab topology.
-    #[cfg(any(test, feature = "lab"))]
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn install_with_budget(
         &mut self,
         hops: Vec<NodeId>,
@@ -2742,7 +2742,7 @@ impl Node {
         }
     }
 
-    #[cfg(any(test, feature = "lab"))]
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
         if let Some(e) = self.enrollment.as_mut()
@@ -2758,7 +2758,7 @@ impl Node {
         self.retire_member(peer, wall, now);
     }
     /// 成员退役只在 Linux 的授权/自治路径上发生；Android 没有可退役的成员声明。
-    #[cfg(any(test, feature = "lab", target_os = "linux"))]
+    #[cfg(any(test, feature = "test-harness", target_os = "linux"))]
     pub(crate) fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(all(
             target_os = "linux",
@@ -5072,7 +5072,7 @@ impl Node {
     }
 
     /// Record a host-confirmed application probe, never an unauthenticated peer claim.
-    #[cfg(any(test, feature = "lab"))]
+    #[cfg(any(test, feature = "test-harness"))]
     pub fn record_path_probe(&mut self, path: PathId, rtt_us: Option<u32>, now: u64) -> Result<()> {
         self.native_operation(|node| {
             let route = node

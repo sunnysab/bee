@@ -6,7 +6,7 @@ mod connectivity;
 mod control;
 pub mod dns;
 pub mod exposure;
-#[cfg(any(test, feature = "lab"))]
+#[cfg(any(test, feature = "test-harness"))]
 pub mod fixture;
 mod guest;
 pub(crate) mod host;

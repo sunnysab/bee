@@ -58,11 +58,11 @@ mod device_fault_tests;
 mod egress_tests;
 #[cfg(target_os = "linux")]
 pub mod enrollment;
-#[cfg(any(test, feature = "lab"))]
+#[cfg(any(test, feature = "test-harness"))]
 pub mod experiment;
 #[cfg(any(
     test,
-    feature = "lab",
+    feature = "test-harness",
     all(target_os = "linux", feature = "isolated-kernel-fixture")
 ))]
 mod fixture_packet;
@@ -110,7 +110,7 @@ pub(crate) use node::{Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, 
 #[cfg(test)]
 use node::{Cached, Pending};
 pub use node::{Node, ReadyTransport, Received, Resources, Stats};
-#[cfg(any(test, feature = "lab", target_os = "linux"))]
+#[cfg(any(test, feature = "test-harness", target_os = "linux"))]
 pub(crate) use node::{address_fields, socket_address};
 #[cfg(test)]
 mod neighbor_tests;

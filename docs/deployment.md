@@ -4,7 +4,7 @@
 
 ## 构建与安装
 
-用 Rust 1.99 或更新版本构建，不启用 `lab`、`fuzzing` 或 `isolated-kernel-fixture`。在目标发行版构建，或核实目标机 glibc 满足产物依赖的符号版本。将匹配源码的 `scripts/` 与 `packaging/` 随二进制放入已核验的 root 私有发布目录，两者保持相对位置：
+用 Rust 1.99 或更新版本构建，不启用 `test-harness`、`fuzzing` 或 `isolated-kernel-fixture`。在目标发行版构建，或核实目标机 glibc 满足产物依赖的符号版本。将匹配源码的 `scripts/` 与 `packaging/` 随二进制放入已核验的 root 私有发布目录，两者保持相对位置：
 
 ```bash
 cargo build -p bee-cli --release --locked

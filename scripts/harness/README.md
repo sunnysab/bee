@@ -7,7 +7,7 @@
 ```bash
 python3 -B scripts/harness/native-mapping.py --selfcheck
 python3 -B scripts/guest-kernel-lab.py --self-test
-cargo run -p bee-cli --features lab --locked -- tools scenario direct
+cargo run -p bee-cli --features test-harness --locked -- tools scenario direct
 ```
 
 前两条核对脚本逻辑，不操作网关；第三条验证 loopback 协议收发，不开 TUN，不改路由。[开发指南](../../docs/development.md)列出构建与功能组合。
@@ -29,7 +29,7 @@ cargo run -p bee-cli --features lab --locked -- tools scenario direct
 需要 STUN、NAT 拓扑或 TUN 的场景还可使用独立 example：
 
 ```bash
-cargo build -p bee-node --features lab --locked --example network-fixture
+cargo build -p bee-node --features test-harness --locked --example network-fixture
 target/debug/examples/network-fixture --help
 target/debug/examples/network-fixture tun-forwarding "$a_pid" "$a_inode" "$b_pid" "$b_inode"
 ```

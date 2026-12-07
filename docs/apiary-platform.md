@@ -46,7 +46,7 @@ Android 侧的实际调用者；没有调用者的模块已经收回 linux-only�
 | `access_gate::ManagementView::address_for` | 只服务于 Linux 的管理面与业务代理（`management`、`service/proxy`）。 |
 | `access_gate::AccessGate::project_management_graph` | 只由 `autonomy` 与 `controller` 的 Linux 治理路径调用。 |
 | `Node::project_management_graph` | 同上。 |
-| `Node::send_new` / `send_new_with` | 调用方是 `autonomy`、`management`、`routing`、`service` 与 `lab` 实验，全部 Linux。 |
+| `Node::send_new` / `send_new_with` | 调用方是 `autonomy`、`management`、`routing`、`service` 与 `test-harness` 下的实验，全部 Linux。 |
 | `Node::retire_member` | 只在 Linux 的授权/自治路径上退役成员。 |
 | `stun::withdraw_stun_target` | 只由 Linux 的服务连接路径（`service/connectivity`）调用。 |
 | `runtime::handle` | 同步消费者的共享执行器，使用者全是 Linux 服务面与测试。 |
@@ -142,7 +142,7 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 | `cargo clippy -p bee-node --all-targets --locked -- -D warnings` | 通过 |
 | `cargo test -p bee-node --lib --locked` | **841 passed / 0 failed / 23 ignored**，与本轮改动前完全一致。 |
 | `cargo check -p bee-node --lib --target aarch64-linux-android --no-default-features --features connectivity,connectivity-dht --locked` | **通过，0 error，0 warning**。此前 25 条 `dead_code` 已按「调用者是否被门控掉」逐条处理：调用者只在 Linux 的被调用项一并收回 linux-only（见 A2），没有新增任何 `#[allow]`。 |
-| `cargo build -p bee-cli --features lab --locked` | 通过 |
+| `cargo build -p bee-cli --features test-harness --locked` | 通过 |
 | `scripts/member-daemon-check.py --run` | 通过（所有用例），但需先与成员 VIP 物化同步，见下。 |
 
 `member-daemon-check.py` 在干净基线上同样会以 `OWNED_CHILD_EXITED` 失败：脚本在
