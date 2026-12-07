@@ -141,12 +141,12 @@ static ROOT: Command = group(
                         leaf(
                             "add",
                             "--network DIR --public HEX [--address IP] [--relay] [--no-data] [--valid-seconds SECONDS] [--out DIR]",
-                            "Issue a member package; possession of an old package still grants its permanent certificate",
+                            "Issue a member package and mutual allow ACLs; an old package still grants its permanent certificate",
                         ),
                         leaf(
                             "refresh",
                             "--network DIR --public HEX --out DIR",
-                            "Refresh the member package of an existing member with the current governance snapshot",
+                            "Refresh an earlier member's package after adding members; --out must be a new directory",
                         ),
                     ],
                 ),
@@ -643,7 +643,7 @@ pub(super) fn print(command: &Resolved<'_>) {
         println!("\n--valid-seconds is a duration of 1–3600 seconds; omitted means no expiry.");
     } else if path == "bee network member refresh" {
         println!(
-            "\nUse this after other members were added, so an earlier member learns about them."
+            "\nUse this after other members were added, so an earlier member learns about them.\n--out must be a new directory; an existing directory fails with File exists."
         );
     } else if path == "bee admin member add" {
         println!(

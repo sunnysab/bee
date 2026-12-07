@@ -12,9 +12,28 @@ Bee 是用 Rust 实现的点对点 Mesh 网络。Linux 成员经 TUN 交换 IP �
 cargo build -p bee-cli --release --locked
 target/release/bee --help
 ```
+最短的离线入网流程如下。以下变量均为绝对路径，目录父级须已存在；`DEVICE` 为已有 0700 目录，`NET`、`PKG` 和 `PKG_NEW` 均不存在。`PUBLIC` 是设备执行 `bee identity create "$DEVICE/identity"` 输出的 `public`，通过可信渠道交给管理员。先在设备创建身份，管理员执行三条建网和签发命令：
 
-- [在本机隔离环境运行两个成员](docs/two-member-quickstart.md)：验证真实 TCP、UDP 与 ICMP 往返。测试构建不得用于部署。
-- [部署两台 Linux 主机](docs/deployment.md)：用安装脚本安装 systemd 单元，准备身份与票据，再启动服务。
+```bash
+bee network create --name two --cidr 10.95.0.0/24 "$NET"
+bee network member add --network "$NET" --public "$PUBLIC" --out "$PKG"
+bee network member refresh --network "$NET" --public "$PUBLIC" --out "$PKG_NEW"
+```
+
+将新包安全交付设备。设备入网需要身份和包；身份已在签发前创建，以下给出完整的两条设备准备命令，请勿重复创建已有身份：
+
+```bash
+bee identity create "$DEVICE/identity"  # 签发前执行一次
+bee member join --package "$PKG_NEW" "$DEVICE"
+```
+
+按[双成员快速开始](docs/two-member-quickstart.md)配置 namespace、监听、对端票据和 bootstrap 后启动：
+
+```bash
+bee member run --mode daemon "$DEVICE/member.toml"
+```
+
+先签发的成员须在后续成员加入后重新 refresh 才能认识它们；单次 refresh 后新加入的成员不会自动出现在旧包中。两台 Linux 主机的安装和宿主模式见[部署指南](docs/deployment.md)。
 
 ## 命令入口
 
