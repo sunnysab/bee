@@ -33,7 +33,22 @@ export function failureOf(query: QueryLike): QueryFailure {
   return 'ready'
 }
 
+/**
+ * 少数错误码在界面上必须说人话。
+ *
+ * 桥给出的 `message` 是英文诊断（含原始帧的字节长度与前缀），直接显示会把
+ * 「上游版本不匹配」读成一次可以重试的故障。这里只补第一句可执行的中文，
+ * 原始诊断原样附在后面：不删证据，也不改写桥已经说明的原因。
+ */
+const CODE_HINTS: Record<string, string> = {
+  UPSTREAM_PROTOCOL_MISMATCH:
+    '本机节点与管理接口版本不匹配，请升级或重启节点；重启后仍报此错，说明正在运行的 bee 二进制与管理 API 不是同一代',
+}
+
 /** 错误消息：不是 `Error` 时给一句可读的兜底，不渲染空字符串。 */
 export function errorMessage(error: unknown, fallback = '读取失败'): string {
-  return error instanceof Error && error.message.length > 0 ? error.message : fallback
+  const message = error instanceof Error && error.message.length > 0 ? error.message : null
+  const hint = CODE_HINTS[rpcCode(error) ?? '']
+  if (!hint) return message ?? fallback
+  return message === null ? hint : `${hint}；上游原话：${message}`
 }

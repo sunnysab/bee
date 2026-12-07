@@ -445,6 +445,39 @@ async fn member_request_and_response_round_trip_byte_for_byte() {
 }
 
 #[tokio::test]
+async fn an_unparseable_reply_is_reported_as_an_upstream_protocol_mismatch() {
+    let bee = FakeBee::new();
+    // 旧构建对未知方法回的就是这一行：没有 `v`，带 `event`/`reason` 两个未知字段。
+    // `Response::decode` 因此必然失败，桥必须把「协议对不上」如实报出来。
+    const LEGACY: &[u8] = br#"{"event":"command_error","reason":"BAD_SERVICE_CONFIG_OR_COMMAND"}"#;
+    bee.lock().member_reply = Some(LEGACY.to_vec());
+    let bridge = Bridge::new(
+        bee.clone(),
+        FakeLifecycle::default(),
+        KeyState::Missing,
+        config(),
+    );
+
+    let response = decode(bridge.handle(REQUEST).await);
+    assert_eq!(response.id().map(Id::as_str), Some("check-1"));
+    // 关键：不是 RESULT_UNKNOWN。那个码断言「结果可能已经发生」，界面上会被当成可重试，
+    // 而这里的事实是上游版本不匹配，重试同一个请求永远不会成功。
+    assert_eq!(error_code(&response), "UPSTREAM_PROTOCOL_MISMATCH");
+    let body = response.error_body().expect("错误响应");
+    assert!(!body.is_retryable());
+    // 消息必须带上原始帧的长度与前缀；否则运维无从判断上游到底发了什么。
+    assert_eq!(
+        body.message,
+        format!(
+            "bee replied with a frame that is not management RPC v1: {} bytes, prefix {}...",
+            LEGACY.len(),
+            hex(&LEGACY[..24])
+        )
+    );
+    assert_eq!(bee.calls().len(), 1, "仍然只转发一次，不重试");
+}
+
+#[tokio::test]
 async fn member_parameter_violations_are_rejected_without_forwarding() {
     let bee = FakeBee::new();
     let bridge = Bridge::new(

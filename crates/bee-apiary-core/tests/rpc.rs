@@ -473,6 +473,7 @@ fn retryable_table_is_complete_and_matches_the_server() {
         ("RATE_LIMITED", true),
         ("MISSING_DEPENDENCY", true),
         ("UNAUTHENTICATED", false),
+        ("UPSTREAM_PROTOCOL_MISMATCH", false),
     ];
     assert_eq!(
         ErrorCode::KNOWN,

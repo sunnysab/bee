@@ -13,6 +13,9 @@ macro_rules! codes {
         /// 覆盖 `crates/bee-node/src/service/mgmt_api.rs` 的 `failure` 归一化表
         /// （194–322 行）产出的 19 个值，加上 `control.rs:510` 在 admin 挑战失败时
         /// 直接发出的 `UNAUTHENTICATED`；`runtime.rs` 只复用 `RESULT_UNKNOWN`。
+        ///
+        /// `UPSTREAM_PROTOCOL_MISMATCH` 不来自 bee：它是桥自己的判定，表示上游应答帧
+        /// 不是本版本的 JSON-RPC v1 管理协议（例如上游是只认 `{"op":...}` 的旧构建）。
         /// 客户端从 [`ErrorCode::KNOWN`] 取完整表，不要复制字符串字面量。
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
         pub enum ErrorCode {
@@ -83,6 +86,7 @@ codes! {
     RateLimited = "RATE_LIMITED", true;
     MissingDependency = "MISSING_DEPENDENCY", true;
     Unauthenticated = "UNAUTHENTICATED", false;
+    UpstreamProtocolMismatch = "UPSTREAM_PROTOCOL_MISMATCH", false;
 }
 
 impl fmt::Display for ErrorCode {

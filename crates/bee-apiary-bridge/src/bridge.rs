@@ -29,6 +29,12 @@ use tokio::io::{
 /// 重复一份，但只在本地做形状门控，真正的结构校验仍由 bee 完成。
 const SIGNING_INPUT_LIMIT: usize = 20 + 800;
 
+/// 诊断上游协议不匹配时回显的应答前缀字节数。
+///
+/// 足以覆盖 `{"v":1,...}` 与旧构建的 `{"event":"command_error",...}` 两种开头，
+/// 又不会把一条长响应整段塞进错误消息。
+const FRAME_PREFIX: usize = 24;
+
 /// 桥的运行时配置。
 pub struct BridgeConfig {
     /// 桥自己的监听路径；只用于健康报告，socket 由 systemd 单元创建并传递。
@@ -285,14 +291,37 @@ fn relay(outcome: Result<Result<Vec<u8>, Error>, Error>, id: Id) -> Response {
                     "bee replied with a different request id",
                 ),
             },
+            // 解码失败只说明一件事：这一行不是本版本的管理协议帧。桥不猜原因——`ResultUnknown`
+            // 会让界面把「版本不匹配」读成「结果未知」，于是用户重试而不是去看二进制版本。
             Err(_) => Response::error(
                 Some(id),
-                ErrorCode::ResultUnknown,
-                "bee replied with an unreadable frame",
+                ErrorCode::UpstreamProtocolMismatch,
+                format!(
+                    "bee replied with a frame that is not management RPC v1: {} bytes, prefix {}",
+                    reply.len(),
+                    frame_prefix(&reply)
+                ),
             ),
         },
         Ok(Err(error)) | Err(error) => failure(id, &error),
     }
+}
+
+/// 应答帧前 [`FRAME_PREFIX`] 字节的十六进制，供运维对照上游实际发出的内容。
+///
+/// 只取前缀：应答可能很大，而首字节已经足够区分 `{"event":"command_error"...}`
+/// 与合法响应；不在这里做任何解码或转义，避免对不可信字节做额外处理。
+fn frame_prefix(reply: &[u8]) -> String {
+    let take = reply.len().min(FRAME_PREFIX);
+    let mut text = String::with_capacity(take * 2 + 3);
+    for byte in &reply[..take] {
+        text.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        text.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
+    if reply.len() > take {
+        text.push_str("...");
+    }
+    text
 }
 
 /// 把内部失败变成错误响应。
