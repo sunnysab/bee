@@ -261,7 +261,10 @@ node = "cc"
 next = "dd"
 "#;
         let config: Config = crate::toml_config::deserialize(text.as_bytes()).unwrap();
-        assert_eq!(config.management.snapshot_file, PathBuf::from("/a/governance.snap"));
+        assert_eq!(
+            config.management.snapshot_file,
+            PathBuf::from("/a/governance.snap")
+        );
         assert_eq!(config.management.root, "aa");
         assert_eq!(config.management.epoch, 1);
         assert_eq!(config.management.realm, "bb");

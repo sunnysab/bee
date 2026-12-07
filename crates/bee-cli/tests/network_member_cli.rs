@@ -69,31 +69,111 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     let mut state = State::new(config.network, root.public(), config.epoch).unwrap();
     let snapshot = fs::read(package.join("governance.snap")).unwrap();
     state.install_snapshot(&snapshot).unwrap();
-    let mut actual: Vec<_> = state.claims().into_iter()
+    let mut actual: Vec<_> = state
+        .claims()
+        .into_iter()
         .filter(|claim| claim.kind == ClaimKind::Static)
         .map(|claim| {
-            println!("node={} address={} kind={:?} realm={}", hex(&claim.node), claim.address, claim.kind, hex(&claim.realm));
-            (claim.claim, claim.node, claim.address, claim.realm, claim.kind, claim.valid_until)
-        }).collect();
-    let mut expected: Vec<_> = config.ip_reservations.values()
+            println!(
+                "node={} address={} kind={:?} realm={}",
+                hex(&claim.node),
+                claim.address,
+                claim.kind,
+                hex(&claim.realm)
+            );
+            (
+                claim.claim,
+                claim.node,
+                claim.address,
+                claim.realm,
+                claim.kind,
+                claim.valid_until,
+            )
+        })
+        .collect();
+    let mut expected: Vec<_> = config
+        .ip_reservations
+        .values()
         .filter(|claim| claim.kind == ClaimKind::Static)
-        .map(|claim| (claim.claim, claim.node, claim.address, claim.realm, claim.kind, claim.valid_until))
+        .map(|claim| {
+            (
+                claim.claim,
+                claim.node,
+                claim.address,
+                claim.realm,
+                claim.kind,
+                claim.valid_until,
+            )
+        })
         .collect();
     actual.sort_by_key(|claim| claim.0);
     expected.sort_by_key(|claim| claim.0);
     assert_eq!(actual, expected);
     assert_eq!(actual.len(), 2);
-    assert!(state.configured_members().iter().any(|member| member.node == first.id()));
-    assert!(state.configured_members().iter().any(|member| member.node == second.id()));
-    let context = (config.network, root.public(), config.epoch, config.realm.unwrap());
+    assert!(
+        state
+            .configured_members()
+            .iter()
+            .any(|member| member.node == first.id())
+    );
+    assert!(
+        state
+            .configured_members()
+            .iter()
+            .any(|member| member.node == second.id())
+    );
+    let context = (
+        config.network,
+        root.public(),
+        config.epoch,
+        config.realm.unwrap(),
+    );
     let wall = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let first_address = actual.iter().find(|claim| claim.1 == first.id()).unwrap().2;
-    let second_address = actual.iter().find(|claim| claim.1 == second.id()).unwrap().2;
-    assert_eq!(bee_node::test_snapshot_access(context, &snapshot, first.id(), second.id(), second_address, wall).unwrap(), second.id());
-    assert_eq!(bee_node::test_snapshot_access(context, &snapshot, second.id(), first.id(), first_address, wall).unwrap(), first.id());
+    let second_address = actual
+        .iter()
+        .find(|claim| claim.1 == second.id())
+        .unwrap()
+        .2;
+    assert_eq!(
+        bee_node::test_snapshot_access(
+            context,
+            &snapshot,
+            first.id(),
+            second.id(),
+            second_address,
+            wall
+        )
+        .unwrap(),
+        second.id()
+    );
+    assert_eq!(
+        bee_node::test_snapshot_access(
+            context,
+            &snapshot,
+            second.id(),
+            first.id(),
+            first_address,
+            wall
+        )
+        .unwrap(),
+        first.id()
+    );
     let unknown = Identity::generate().unwrap().id();
-    assert!(matches!(bee_node::test_snapshot_access(context, &snapshot, first.id(), unknown, second_address, wall), Err(bee_core::Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))));
+    assert!(matches!(
+        bee_node::test_snapshot_access(
+            context,
+            &snapshot,
+            first.id(),
+            unknown,
+            second_address,
+            wall
+        ),
+        Err(bee_core::Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))
+    ));
     println!("CLI snapshot: A->B allowed, B->A allowed, unknown: MANAGEMENT_MEMBER_DATA_DENIED");
 }
 #[test]

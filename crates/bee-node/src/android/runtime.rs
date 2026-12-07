@@ -144,11 +144,13 @@ fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, Journal)> {
         bee_core::management::MAX_SNAPSHOT,
     )?;
     node.access_gate.management_view = Some(view::from_snapshot(
-        network,
+        view::SnapshotContext {
+            network,
+            root,
+            epoch: config.management.epoch,
+            realm: config::realm(&config.management.realm)?,
+        },
         node.id(),
-        root,
-        config.management.epoch,
-        config::realm(&config.management.realm)?,
         &snapshot,
         wall,
         0,
@@ -200,7 +202,10 @@ fn run(
         let outcome = (|| -> Result<()> {
             let wall = unix_wall()?;
             view::advance(
-                node.access_gate.management_view.as_mut().ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?,
+                node.access_gate
+                    .management_view
+                    .as_mut()
+                    .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?,
                 wall,
                 now,
             )?;
@@ -231,7 +236,11 @@ fn run(
         })();
         if let Err(error) = outcome {
             // A failed governance reconciliation fences the view and must stop the runtime.
-            if node.access_gate.management_view.as_ref().is_none_or(|view| !view.active())
+            if node
+                .access_gate
+                .management_view
+                .as_ref()
+                .is_none_or(|view| !view.active())
                 || matches!(&error, Error::Invalid(text) if text.starts_with("NATIVE_"))
             {
                 failure = Some(error.to_string());
