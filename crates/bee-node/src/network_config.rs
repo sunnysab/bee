@@ -16,6 +16,8 @@ pub struct NetworkConfig {
     pub network: NetworkId,
     pub epoch: u64,
     pub realm: Option<RealmId>,
+    /// Document metadata only; the name is neither diffed nor stored on the governance chain.
+    pub name: Option<String>,
     pub description: Option<String>,
     pub members: BTreeMap<bee_core::NodeId, AddMember>,
     pub acl: BTreeMap<RuleId, PutAclRule>,
@@ -56,6 +58,7 @@ impl NetworkConfig {
             network: raw.network.0,
             epoch: raw.epoch.0,
             realm: raw.realm.map(|id| id.0),
+            name: raw.name,
             description: raw.description,
             members: index(
                 raw.members.into_iter().map(|m| AddMember {
@@ -123,6 +126,16 @@ impl NetworkConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.name.as_ref().is_some_and(|name| {
+            name.is_empty()
+                || name.len() > 64
+                || name.starts_with('-')
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        }) {
+            return Err(Error::Invalid("BAD_NETWORK_CONFIG_NAME"));
+        }
         if self.network == [0; 32] || self.epoch == 0 || self.realm == Some([0; 16]) {
             return Err(BAD);
         }
@@ -302,6 +315,7 @@ struct RawNetwork {
     network: Hex<32>,
     epoch: Unsigned,
     realm: Option<Hex<16>>,
+    name: Option<String>,
     description: Option<String>,
     #[serde(default)]
     members: Vec<RawMember>,
@@ -821,6 +835,7 @@ impl Committed {
                 network,
                 epoch,
                 realm: None,
+                name: None,
                 description: None,
                 packet_acl: packets.into_iter().map(|(r, _)| r.into()).collect(),
                 members: state
@@ -966,6 +981,7 @@ fn section(
 }
 
 /// Export committed declarations, including expired terms and inactive connectivity policies.
+/// Document metadata such as the name is not stored in governance and cannot be exported.
 pub fn export_network_toml(
     state: &State,
     network: NetworkId,
@@ -991,6 +1007,7 @@ pub fn export_salvaged_toml(
         network,
         epoch,
         realm: None,
+        name: None,
         description: None,
         members: salvaged
             .members()

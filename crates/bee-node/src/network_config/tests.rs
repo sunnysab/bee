@@ -234,6 +234,31 @@ fn removals_precede_member_changes_and_can_be_committed_in_order() {
 }
 
 #[test]
+fn name_is_validated_document_metadata_not_a_governance_change() {
+    for name in ["a", "Test-net_1.2", &"a".repeat(64)] {
+        let config = parse(&format!("{}name = '{name}'\n", header()));
+        assert_eq!(config.name.as_deref(), Some(name));
+        let root = Identity::generate().unwrap();
+        let state = State::new(NETWORK, root.public(), EPOCH).unwrap();
+        assert!(
+            plan_network_changes(&config, &state)
+                .unwrap()
+                .actions
+                .is_empty()
+        );
+        let exported = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
+        assert_eq!(parse(&exported).name, None);
+    }
+    for name in ["", "-bad", "bad name", "é", &"a".repeat(65)] {
+        let text = format!("{}name = '{name}'\n", header());
+        assert!(matches!(
+            NetworkConfig::parse(text.as_bytes()),
+            Err(Error::Invalid("BAD_NETWORK_CONFIG_NAME"))
+        ));
+    }
+}
+
+#[test]
 fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
     for (suffix, code) in [
         ("epoch = 2\n", "DUPLICATE_NETWORK_CONFIG_KEY"),
