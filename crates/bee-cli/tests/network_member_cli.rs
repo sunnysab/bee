@@ -1,7 +1,11 @@
 #![cfg(target_os = "linux")]
 mod common;
 
-use bee_core::{identity::Identity, management::State, membership::Ticket};
+use bee_core::{
+    identity::Identity,
+    management::{ClaimKind, State},
+    membership::Ticket,
+};
 use bee_node::network_config::NetworkConfig;
 use common::{OwnedDir, bee_command, hex, mode};
 use std::{fs, path::Path, process::Output};
@@ -39,6 +43,7 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     let dir = OwnedDir::new("bee-member-package");
     let net = dir.path().join("net");
     create(&net, "10.94.0.0/24");
+    let initial_head = snapshot(&net).head().0;
     let first = Identity::generate().unwrap();
     let second = Identity::generate().unwrap();
     let first_out = dir.path().join("first");
@@ -58,6 +63,12 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     let certificate = Ticket::decode(&fs::read(first_out.join("member.tckt")).unwrap()).unwrap();
     assert_eq!(certificate.claims.revision, invite.claims.revision + 1);
     assert_eq!(certificate.claims.expires, u64::MAX);
+    assert_eq!(invite.claims.expires - invite.claims.not_before, 3600);
+    assert_eq!(certificate.claims.not_before, invite.claims.not_before);
+    assert_eq!(certificate.claims.subject, invite.claims.subject);
+    assert_eq!(certificate.issuer, invite.issuer);
+    assert_eq!(certificate.claims.relay, invite.claims.relay);
+    assert_eq!(certificate.claims.data, invite.claims.data);
     let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     assert!(config.members.contains_key(&first.id()));
     assert_eq!(
@@ -71,13 +82,18 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
         "10.94.0.1"
     );
     let initial = snapshot(&net);
-    assert!(
-        initial
-            .configured_members()
-            .iter()
-            .any(|m| m.node == first.id())
-    );
-    assert_eq!(initial.claims()[0].address.to_string(), "10.94.0.1");
+    assert_eq!(initial.head().0, initial_head + 2);
+    let member = initial
+        .configured_members()
+        .into_iter()
+        .find(|m| m.node == first.id())
+        .unwrap();
+    assert_eq!(member.expires, u64::MAX);
+    let claims = initial.claims();
+    let claim = claims.iter().find(|claim| claim.node == first.id()).unwrap();
+    assert_eq!(claim.address.to_string(), "10.94.0.1");
+    assert_eq!(claim.kind, ClaimKind::Static);
+    assert_eq!(claim.valid_until, u64::MAX);
     let output = add(&net, &second.public(), &dir.path().join("second"));
     assert!(output.status.success(), "{output:?}");
     let next = snapshot(&net);
