@@ -34,9 +34,9 @@ pub struct AndroidOptions {
     pub lan: Vec<Cidr>,
 }
 
-/// Paths published for an Android member.
+/// Paths published for an Android member. The Android service reads `node.toml`.
 pub struct AndroidJoined {
-    pub config_path: PathBuf,
+    pub node_config_path: PathBuf,
     pub tunnel_path: PathBuf,
     pub ticket_path: PathBuf,
     pub snapshot_path: PathBuf,
@@ -60,8 +60,20 @@ pub fn join_android_package(
     let pool = verified
         .pool_address
         .ok_or(Error::Invalid("JOIN_STATIC_POOL_REQUIRED"))?;
+    // Overlay routes must not capture nearly all device traffic. These conservative
+    // floors exclude IPv4 prefixes wider than /8 and IPv6 prefixes wider than /16.
+    const MIN_V4_PREFIX: u8 = 8;
+    const MIN_V6_PREFIX: u8 = 16;
+    if prefix
+        < match pool {
+            IpAddr::V4(_) => MIN_V4_PREFIX,
+            IpAddr::V6(_) => MIN_V6_PREFIX,
+        }
+    {
+        return Err(Error::Invalid("ANDROID_POOL_PREFIX_TOO_WIDE"));
+    }
     let state_path = directory.join("state");
-    let config_path = directory.join("member.toml");
+    let config_path = directory.join("node.toml");
     let tunnel_path = directory.join("tunnel.conf");
     let ticket_path = state_path.join("member.tckt");
     let snapshot_path = state_path.join("governance.snap");
@@ -118,6 +130,7 @@ pub fn join_android_package(
     management["realm"] = toml_edit::value(hex(&verified.realm));
     config["management"] = toml_edit::Item::Table(management);
     let config = config.to_string();
+    bee_node::validate_android_config(config.as_bytes())?;
     let mut tunnel = format!("address={address}/{prefix}\nroute={pool}/{prefix}\n");
     for dns in &options.dns {
         tunnel.push_str(&format!("dns={dns}\n"));
@@ -159,7 +172,7 @@ pub fn join_android_package(
     }
     result?;
     Ok(AndroidJoined {
-        config_path,
+        node_config_path: config_path,
         tunnel_path,
         ticket_path,
         snapshot_path,

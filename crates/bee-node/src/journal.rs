@@ -34,6 +34,7 @@ pub struct Journal {
     active: usize,
     poisoned: bool,
     /// 创建标记决定状态是否允许初始化；成员授权 floor 只在 Linux 上使用它。
+    #[cfg(any(test, target_os = "linux"))]
     created: bool,
 }
 fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
@@ -81,7 +82,7 @@ impl Journal {
     }
 
     /// Opens an existing journal without initializing a missing store.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", target_os = "android"))]
     pub(crate) fn open_existing(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
         Self::open_inner(path, network, owner, false, None)
     }
@@ -240,9 +241,11 @@ impl Journal {
             next: newer.1,
             active,
             poisoned: false,
+            #[cfg(any(test, target_os = "linux"))]
             created,
         })
     }
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn was_created(&self) -> bool {
         self.created
     }

@@ -77,6 +77,7 @@ pub(crate) fn verify_with_identity(
         || cert.claims.network != config.network
         || cert.claims.revoked
         || cert.issuer != invite.issuer
+        || cert.claims.not_before != invite.claims.not_before
         || cert.claims.expires != u64::MAX
         || invite.claims.revision.checked_add(1) != Some(cert.claims.revision)
         || cert.claims.data != invite.claims.data

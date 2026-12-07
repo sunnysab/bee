@@ -113,8 +113,20 @@ fn verified_package_produces_android_config_and_tunnel() {
     };
     let joined =
         bee_cli::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
-    let config = fs::read(&joined.config_path).unwrap();
+    assert_eq!(joined.node_config_path.file_name().unwrap(), "node.toml");
+    let config = fs::read(&joined.node_config_path).unwrap();
     bee_node::test_android_config(&config).unwrap();
+    bee_node::test_android_startup(&joined.node_config_path).unwrap();
+    bee_node::test_android_startup(&joined.node_config_path).unwrap();
+    let journal = fixture.device.join("state/android.sequence");
+    fs::remove_file(&journal).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            bee_node::test_android_startup(&joined.node_config_path),
+            Err(bee_core::Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+        ));
+        assert!(!journal.exists());
+    }
     let doc: toml_edit::DocumentMut = std::str::from_utf8(&config).unwrap().parse().unwrap();
     assert_eq!(
         doc["identity_file"].as_str(),
@@ -184,7 +196,7 @@ fn android_config_keeps_caller_supplied_network_settings() {
     };
     let joined =
         bee_cli::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
-    let config = fs::read(&joined.config_path).unwrap();
+    let config = fs::read(&joined.node_config_path).unwrap();
     bee_node::test_android_config(&config).unwrap();
     let doc: toml_edit::DocumentMut = std::str::from_utf8(&config).unwrap().parse().unwrap();
     assert_eq!(
@@ -197,6 +209,162 @@ fn android_config_keeps_caller_supplied_network_settings() {
     );
     let tunnel = fs::read_to_string(joined.tunnel_path).unwrap();
     assert!(tunnel.ends_with("dns=192.0.2.53\nlan=192.168.4.0/24\n"));
+}
+
+#[test]
+fn android_rejects_invalid_runtime_options_before_publishing() {
+    let fixture = Fixture::new();
+    let valid = "192.0.2.10:51820".parse().unwrap();
+    let bad = [
+        (bee_cli::AndroidOptions::default(), "BAD_BIND_ADDRESSES"),
+        (
+            bee_cli::AndroidOptions {
+                bind: vec!["0.0.0.0:51820".parse().unwrap()],
+                ..Default::default()
+            },
+            "BAD_BIND_ADDRESSES",
+        ),
+        (
+            bee_cli::AndroidOptions {
+                bind: vec![valid, valid],
+                ..Default::default()
+            },
+            "BAD_BIND_ADDRESSES",
+        ),
+        (
+            bee_cli::AndroidOptions {
+                bind: (1..=5)
+                    .map(|port| format!("192.0.2.10:{port}").parse().unwrap())
+                    .collect(),
+                ..Default::default()
+            },
+            "BAD_BIND_ADDRESSES",
+        ),
+        (
+            bee_cli::AndroidOptions {
+                bind: vec![valid],
+                bootstraps: vec![bee_cli::AndroidBootstrap {
+                    ticket_file: fixture.device.join("peer"),
+                    endpoints: vec!["192.0.2.1:0".parse().unwrap()],
+                }],
+                ..Default::default()
+            },
+            "BAD_BOOTSTRAP_ENDPOINT",
+        ),
+        (
+            bee_cli::AndroidOptions {
+                bind: vec![valid],
+                routes: vec![bee_cli::AndroidRoute {
+                    node: [1; 32],
+                    next: [1; 32],
+                }],
+                ..Default::default()
+            },
+            "BAD_ANDROID_ROUTE",
+        ),
+    ];
+    for (options, expected) in bad {
+        assert!(
+            matches!(bee_cli::join_android_package(&fixture.package, &fixture.device, &options), Err(bee_core::Error::Invalid(code)) if code == expected)
+        );
+        assert!(!fixture.device.join("node.toml").exists());
+        assert!(!fixture.device.join("state").exists());
+    }
+}
+
+#[test]
+fn runtime_config_validation_rejects_invalid_bind_and_route() {
+    let fixture = Fixture::new();
+    let options = bee_cli::AndroidOptions {
+        bind: vec!["192.0.2.10:51820".parse().unwrap()],
+        ..Default::default()
+    };
+    let joined =
+        bee_cli::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
+    let text = fs::read_to_string(joined.node_config_path).unwrap();
+    assert!(bee_node::test_android_config(text.as_bytes()).is_ok());
+    let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+    doc["bind"] = toml_edit::value(toml_edit::Array::new());
+    assert!(matches!(
+        bee_node::test_android_config(doc.to_string().as_bytes()),
+        Err(bee_core::Error::Invalid("BAD_BIND_ADDRESSES"))
+    ));
+    let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+    let mut routes = toml_edit::ArrayOfTables::new();
+    let mut route = toml_edit::Table::new();
+    route["node"] = toml_edit::value(hex(&[1; 32]));
+    route["next"] = toml_edit::value(hex(&[1; 32]));
+    routes.push(route);
+    doc["routes"] = toml_edit::Item::ArrayOfTables(routes);
+    assert!(matches!(
+        bee_node::test_android_config(doc.to_string().as_bytes()),
+        Err(bee_core::Error::Invalid("BAD_ANDROID_ROUTE"))
+    ));
+}
+
+#[test]
+fn signed_default_route_pool_is_rejected() {
+    use bee_core::management::{Action, Claims, Op, PERMANENT, SetIpPool, State};
+    let fixture = Fixture::new();
+    let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let config = bee_node::network_config::NetworkConfig::parse(
+        &fs::read(fixture.package.join("network.toml")).unwrap(),
+    )
+    .unwrap();
+    let path = fixture.package.join("governance.snap");
+    let mut state = State::new(config.network, authority.public(), config.epoch).unwrap();
+    state.install_snapshot(&fs::read(&path).unwrap()).unwrap();
+    let pool = state.pools().into_iter().next().unwrap();
+    let now = common::wall();
+    let op = Op::signed(
+        &authority,
+        Claims {
+            network: config.network,
+            epoch: config.epoch,
+            author_seq: state.next_root_sequence().unwrap(),
+            issued: now,
+            expires: PERMANENT,
+            capability_proof: [0; 32],
+            parents: Vec::new(),
+        },
+        Action::SetIpPool(SetIpPool {
+            pool: pool.pool,
+            realm: pool.realm,
+            address: "0.0.0.0".parse().unwrap(),
+            prefix_len: 0,
+            kind: pool.kind,
+            lease_secs: pool.lease_secs,
+        }),
+    )
+    .unwrap();
+    let commit = state.prepare(op, &authority, now).unwrap();
+    state.accept(commit).unwrap();
+    rewrite(&path, &state.compact(&authority).unwrap());
+    let verified = bee_cli::verify_package(&fixture.package, &fixture.device).unwrap();
+    assert_eq!(verified.prefix_len, Some(0));
+    let options = bee_cli::AndroidOptions {
+        bind: vec!["192.0.2.10:51820".parse().unwrap()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        bee_cli::join_android_package(&fixture.package, &fixture.device, &options),
+        Err(bee_core::Error::Invalid("ANDROID_POOL_PREFIX_TOO_WIDE"))
+    ));
+    assert!(!fixture.device.join("node.toml").exists());
+}
+
+#[test]
+fn certificate_with_different_not_before_is_rejected() {
+    let fixture = Fixture::new();
+    let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let path = fixture.package.join("member.tckt");
+    let mut claims = Ticket::decode(&fs::read(&path).unwrap()).unwrap().claims;
+    claims.not_before -= 1;
+    rewrite(
+        &path,
+        &Ticket::sign(claims, &authority).unwrap().encode().unwrap(),
+    );
+    fixture.rejected("JOIN_CERTIFICATE_MISMATCH");
 }
 #[test]
 fn expired_invite_is_rejected() {
