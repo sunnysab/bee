@@ -24,20 +24,23 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(in crate::cli) fn dispatch(args: &[String]) -> ExitCode {
-    match add_arguments(args) {
+pub(in crate::cli) fn dispatch(command: &str, args: &[String]) -> ExitCode {
+    match add_arguments(args, command == "refresh") {
         Ok(path) => {
             println!("member package: {}", path.display());
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("NETWORK_MEMBER_ADD_FAILED: {error}");
+            eprintln!(
+                "NETWORK_MEMBER_{}_FAILED: {error}",
+                command.to_ascii_uppercase()
+            );
             ExitCode::FAILURE
         }
     }
 }
 
-fn add_arguments(args: &[String]) -> Result<PathBuf> {
+fn add_arguments(args: &[String], refresh: bool) -> Result<PathBuf> {
     let mut network = None;
     let mut public = None;
     let mut address = None;
@@ -60,7 +63,7 @@ fn add_arguments(args: &[String]) -> Result<PathBuf> {
                         .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?,
                 )
             }
-            "--address" if address.is_none() => {
+            "--address" if !refresh && address.is_none() => {
                 address = Some(
                     iter.next()
                         .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?
@@ -74,9 +77,9 @@ fn add_arguments(args: &[String]) -> Result<PathBuf> {
                         .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?,
                 ))
             }
-            "--relay" if !relay => relay = true,
-            "--no-data" if data => data = false,
-            "--valid-seconds" if valid.is_none() => {
+            "--relay" if !refresh && !relay => relay = true,
+            "--no-data" if !refresh && data => data = false,
+            "--valid-seconds" if !refresh && valid.is_none() => {
                 valid = Some(
                     iter.next()
                         .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?
@@ -104,13 +107,17 @@ fn add_arguments(args: &[String]) -> Result<PathBuf> {
         return Err(Error::Invalid("BAD_PUBLIC_KEY"));
     }
     let network = network.ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
-    let out = out.unwrap_or_else(|| PathBuf::from(format!("member-{}", hex(&node_id(&subject)))));
+    let out = if refresh {
+        out.ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?
+    } else {
+        out.unwrap_or_else(|| PathBuf::from(format!("member-{}", hex(&node_id(&subject)))))
+    };
     add(
+        refresh,
         Path::new(network),
         subject,
         address,
-        relay,
-        data,
+        (relay, data),
         valid,
         &out,
     )?;
@@ -170,15 +177,61 @@ fn publish_directory(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+// Reserve revisions before publishing tickets, so a failed publication cannot reuse them.
+fn reserve_revision(directory: &Path, node: &[u8; 32], existing: bool) -> Result<u64> {
+    let revisions = directory.join("members");
+    fs::create_dir_all(&revisions)?;
+    let path = revisions.join(format!("{}.revision", hex(node)));
+    let previous = match fs::read_to_string(&path) {
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| Error::Invalid("NETWORK_BAD_REVISION"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if existing {
+                2
+            } else {
+                0
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let invite = previous
+        .checked_add(1)
+        .ok_or(Error::Invalid("NETWORK_REVISION_EXHAUSTED"))?;
+    let certificate = invite
+        .checked_add(1)
+        .ok_or(Error::Invalid("NETWORK_REVISION_EXHAUSTED"))?;
+    let temporary =
+        super::Temporary(revisions.join(format!(".revision-{}", hex(&bee_core::random::<16>()?))));
+    write_file(&temporary.0, certificate.to_string().as_bytes())?;
+    fs::rename(&temporary.0, path)?;
+    File::open(&revisions)?.sync_all()?;
+    File::open(directory)?.sync_all()?;
+    Ok(invite)
+}
+
+fn issue_tickets(
+    authority: &bee_core::identity::Identity,
+    mut ticket: TicketClaims,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let invite = Ticket::sign(ticket.clone(), authority)?.encode()?;
+    ticket.revision += 1;
+    ticket.expires = PERMANENT;
+    let certificate = Ticket::sign(ticket, authority)?.encode()?;
+    Ok((invite, certificate))
+}
+
 fn add(
+    refresh: bool,
     directory: &Path,
     subject: [u8; 32],
     requested: Option<IpAddr>,
-    relay: bool,
-    data: bool,
+    permissions: (bool, bool),
     valid: u64,
     out: &Path,
 ) -> Result<()> {
+    let (relay, data) = permissions;
     let directory = fs::canonicalize(directory)?;
     let network_parent = directory
         .parent()
@@ -202,7 +255,8 @@ fn add(
         return Err(std::io::Error::last_os_error().into());
     }
     let authority = bee_node::identity::load(&directory.join("authority.identity"))?;
-    let config = NetworkConfig::parse(&fs::read(directory.join("network.toml"))?)?;
+    let original_config = fs::read(directory.join("network.toml"))?;
+    let config = NetworkConfig::parse(&original_config)?;
     if config.network != network_id(&authority.public()) {
         return Err(Error::Invalid("NETWORK_AUTHORITY_MISMATCH"));
     }
@@ -210,125 +264,143 @@ fn add(
         .realm
         .ok_or(Error::Invalid("NETWORK_REALM_REQUIRED"))?;
     let mut state = State::new(config.network, authority.public(), config.epoch)?;
-    state.install_snapshot(&fs::read(directory.join("genesis.snap"))?)?;
+    let original_snapshot = fs::read(directory.join("genesis.snap"))?;
+    state.install_snapshot(&original_snapshot)?;
     let node = node_id(&subject);
-    if state
+    let member = state
         .configured_members()
-        .iter()
-        .any(|member| member.node == node)
-    {
+        .into_iter()
+        .find(|member| member.node == node);
+    if refresh && member.is_none() {
+        return Err(Error::Invalid("NETWORK_MEMBER_NOT_FOUND"));
+    }
+    if !refresh && member.is_some() {
         return Err(Error::Invalid("NETWORK_MEMBER_EXISTS"));
     }
-    let claims = state.claims();
-    let mut pools = state.pools();
-    pools.sort_by_key(|pool| pool.pool);
-    let mut chosen = None;
-    for pool in pools
-        .iter()
-        .filter(|pool| pool.kind == PoolKind::Member && pool.realm == realm)
+    if refresh
+        && !state.claims().iter().any(|claim| {
+            claim.node == node && claim.realm == realm && claim.kind == ClaimKind::Static
+        })
     {
-        let cidr = Cidr::new(pool.address, pool.prefix_len)?;
-        let candidate = if let Some(address) = requested {
-            (cidr.usable(address)
-                && !claims
-                    .iter()
-                    .any(|c| c.address == address && c.realm == realm))
-            .then_some(address)
-        } else {
-            let (start, v4) = match pool.address {
-                IpAddr::V4(a) => (u128::from(u32::from(a)), true),
-                IpAddr::V6(a) => (u128::from(a), false),
-            };
-            (0..=claims.len() + 2)
-                .filter_map(|offset| start.checked_add(offset as u128))
-                .filter_map(|n| {
-                    if v4 {
-                        u32::try_from(n).ok().map(|n| IpAddr::V4(Ipv4Addr::from(n)))
-                    } else {
-                        Some(IpAddr::V6(Ipv6Addr::from(n)))
-                    }
-                })
-                .find(|address| {
-                    cidr.usable(*address)
-                        && !claims
-                            .iter()
-                            .any(|c| c.address == *address && c.realm == realm)
-                })
-        };
-        if let Some(address) = candidate {
-            chosen = Some((pool.pool, address));
-            break;
-        }
-    }
-    let (pool, address) = chosen.ok_or(Error::Invalid("NETWORK_NO_ADDRESS"))?;
-    let mut claim = bee_core::random::<32>()?;
-    while claim == [0; 32] || claims.iter().any(|c| c.claim == claim) {
-        claim = bee_core::random::<32>()?;
+        return Err(Error::Invalid("NETWORK_MEMBER_NO_ADDRESS"));
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))?
         .as_secs();
-    for action in [
-        Action::AddMember(AddMember {
-            node,
-            expires: PERMANENT,
+    if !refresh {
+        let claims = state.claims();
+        let mut pools = state.pools();
+        pools.sort_by_key(|pool| pool.pool);
+        let mut chosen = None;
+        for pool in pools
+            .iter()
+            .filter(|pool| pool.kind == PoolKind::Member && pool.realm == realm)
+        {
+            let cidr = Cidr::new(pool.address, pool.prefix_len)?;
+            let candidate = if let Some(address) = requested {
+                (cidr.usable(address)
+                    && !claims
+                        .iter()
+                        .any(|c| c.address == address && c.realm == realm))
+                .then_some(address)
+            } else {
+                let (start, v4) = match pool.address {
+                    IpAddr::V4(a) => (u128::from(u32::from(a)), true),
+                    IpAddr::V6(a) => (u128::from(a), false),
+                };
+                (0..=claims.len() + 2)
+                    .filter_map(|offset| start.checked_add(offset as u128))
+                    .filter_map(|n| {
+                        if v4 {
+                            u32::try_from(n).ok().map(|n| IpAddr::V4(Ipv4Addr::from(n)))
+                        } else {
+                            Some(IpAddr::V6(Ipv6Addr::from(n)))
+                        }
+                    })
+                    .find(|address| {
+                        cidr.usable(*address)
+                            && !claims
+                                .iter()
+                                .any(|c| c.address == *address && c.realm == realm)
+                    })
+            };
+            if let Some(address) = candidate {
+                chosen = Some((pool.pool, address));
+                break;
+            }
+        }
+        let (pool, address) = chosen.ok_or(Error::Invalid("NETWORK_NO_ADDRESS"))?;
+        let mut claim = bee_core::random::<32>()?;
+        while claim == [0; 32] || claims.iter().any(|c| c.claim == claim) {
+            claim = bee_core::random::<32>()?;
+        }
+        for action in [
+            Action::AddMember(AddMember {
+                node,
+                expires: PERMANENT,
+                relay,
+                data,
+            }),
+            Action::ReserveAddress(ReserveAddress {
+                claim,
+                realm,
+                pool,
+                node,
+                address,
+                kind: ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }),
+        ] {
+            let op = Op::signed(
+                &authority,
+                Claims {
+                    network: config.network,
+                    epoch: config.epoch,
+                    author_seq: state.next_root_sequence()?,
+                    issued: now,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: Vec::new(),
+                },
+                action,
+            )?;
+            let commit = state.prepare(op, &authority, now)?;
+            state.accept(commit)?;
+        }
+    }
+    let revision = reserve_revision(&directory, &node, refresh)?;
+    let (relay, data) = member.map_or((relay, data), |member| (member.relay, member.data));
+    let (invite, certificate) = issue_tickets(
+        &authority,
+        TicketClaims {
+            network: config.network,
+            subject,
+            revision,
+            not_before: now,
+            expires: now.checked_add(valid).ok_or(Error::Invalid("CLOCK"))?,
             relay,
             data,
-        }),
-        Action::ReserveAddress(ReserveAddress {
-            claim,
-            realm,
-            pool,
-            node,
-            address,
-            kind: ClaimKind::Static,
-            generation: 1,
-            valid_until: PERMANENT,
-        }),
-    ] {
-        let op = Op::signed(
-            &authority,
-            Claims {
-                network: config.network,
-                epoch: config.epoch,
-                author_seq: state.next_root_sequence()?,
-                issued: now,
-                expires: PERMANENT,
-                capability_proof: [0; 32],
-                parents: Vec::new(),
-            },
-            action,
-        )?;
-        let commit = state.prepare(op, &authority, now)?;
-        state.accept(commit)?;
-    }
-    let mut ticket = TicketClaims {
-        network: config.network,
-        subject,
-        revision: 1,
-        not_before: now,
-        expires: now.checked_add(valid).ok_or(Error::Invalid("CLOCK"))?,
-        relay,
-        data,
-        revoked: false,
+            revoked: false,
+        },
+    )?;
+    let (snapshot, config_bytes) = if refresh {
+        (original_snapshot, original_config)
+    } else {
+        let snapshot = state.compact(&authority)?;
+        let exported = export_network_toml(&state, config.network, config.epoch, Some(realm))?;
+        let mut doc = exported
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
+        if let Some(name) = config.name {
+            doc["name"] = toml_edit::value(name);
+        }
+        if let Some(description) = config.description {
+            doc["description"] = toml_edit::value(description);
+        }
+        (snapshot, doc.to_string().into_bytes())
     };
-    let invite = Ticket::sign(ticket.clone(), &authority)?.encode()?;
-    ticket.revision = 2;
-    ticket.expires = PERMANENT;
-    let certificate = Ticket::sign(ticket, &authority)?.encode()?;
-    let snapshot = state.compact(&authority)?;
-    let exported = export_network_toml(&state, config.network, config.epoch, Some(realm))?;
-    let mut doc = exported
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
-    if let Some(name) = config.name {
-        doc["name"] = toml_edit::value(name);
-    }
-    if let Some(description) = config.description {
-        doc["description"] = toml_edit::value(description);
-    }
-    let config_bytes = doc.to_string().into_bytes();
     let template = format!(
         "identity_file = \"/var/lib/bee/identity\"\nticket_file = \"/var/lib/bee/member.tckt\"\nroots = [\"{}\"]\nstate_dir = \"/var/lib/bee/state\"\nbind = [\"eth0:51820\"] # Replace with this device's interface and port.\ncontrol_socket = \"/run/bee/member.sock\"\ninitialize = true\nbootstraps = [] # Add peer tickets and endpoints for multiple members.\n\n[management]\nstate_file = \"/var/lib/bee/state/management.state\"\nroot = \"{}\"\nepoch = {}\nrealm = \"{}\"\ninitialize = false\n",
         hex(&authority.public()),
@@ -372,10 +444,12 @@ fn add(
         hex(&bee_core::random::<16>()?)
     )));
     copy_directory(&directory, &network_stage.0)?;
-    fs::remove_file(network_stage.0.join("genesis.snap"))?;
-    fs::remove_file(network_stage.0.join("network.toml"))?;
-    write_file(&network_stage.0.join("genesis.snap"), &snapshot)?;
-    write_file(&network_stage.0.join("network.toml"), &config_bytes)?;
+    if !refresh {
+        fs::remove_file(network_stage.0.join("genesis.snap"))?;
+        fs::remove_file(network_stage.0.join("network.toml"))?;
+        write_file(&network_stage.0.join("genesis.snap"), &snapshot)?;
+        write_file(&network_stage.0.join("network.toml"), &config_bytes)?;
+    }
     File::open(&network_stage.0)?.sync_all()?;
     if let Some(relative) = &within_network {
         let staged_parent = network_stage.0.join(relative);

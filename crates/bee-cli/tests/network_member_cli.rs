@@ -29,6 +29,18 @@ fn add(net: &Path, public: &[u8; 32], out: &Path) -> Output {
         .output()
         .unwrap()
 }
+fn refresh(net: &Path, public: &[u8; 32], out: &Path) -> Output {
+    bee_command()
+        .args(["network", "member", "refresh", "--network"])
+        .arg(net)
+        .arg("--public")
+        .arg(hex(public))
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap()
+}
+
 fn snapshot(net: &Path) -> State {
     let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     let root = bee_node::identity::load(&net.join("authority.identity")).unwrap();
@@ -90,7 +102,10 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
         .unwrap();
     assert_eq!(member.expires, u64::MAX);
     let claims = initial.claims();
-    let claim = claims.iter().find(|claim| claim.node == first.id()).unwrap();
+    let claim = claims
+        .iter()
+        .find(|claim| claim.node == first.id())
+        .unwrap();
     assert_eq!(claim.address.to_string(), "10.94.0.1");
     assert_eq!(claim.kind, ClaimKind::Static);
     assert_eq!(claim.valid_until, u64::MAX);
@@ -174,4 +189,82 @@ fn output_can_be_inside_the_network_directory() {
             .iter()
             .any(|m| m.node == identity.id())
     );
+}
+
+#[test]
+fn refresh_exports_latest_snapshot_without_advancing_governance() {
+    let dir = OwnedDir::new("bee-member-refresh");
+    let net = dir.path().join("net");
+    create(&net, "10.94.0.0/24");
+    let first = Identity::generate().unwrap();
+    let second = Identity::generate().unwrap();
+    let unknown = Identity::generate().unwrap();
+    let first_out = dir.path().join("first");
+    assert!(add(&net, &first.public(), &first_out).status.success());
+    let old = Ticket::decode(&fs::read(first_out.join("member.tckt")).unwrap()).unwrap();
+    assert!(
+        add(&net, &second.public(), &dir.path().join("second"))
+            .status
+            .success()
+    );
+    let before = snapshot(&net);
+    let head = before.head();
+    let claims = before.claims();
+    let address = claims
+        .iter()
+        .find(|claim| claim.node == first.id())
+        .unwrap()
+        .address;
+    let snapshot_bytes = fs::read(net.join("genesis.snap")).unwrap();
+    let config_bytes = fs::read(net.join("network.toml")).unwrap();
+    let mut revision = old.claims.revision;
+    for name in ["refresh1", "refresh2"] {
+        let out = dir.path().join(name);
+        let result = refresh(&net, &first.public(), &out);
+        assert!(result.status.success(), "{result:?}");
+        let certificate = Ticket::decode(&fs::read(out.join("member.tckt")).unwrap()).unwrap();
+        let invite = Ticket::decode(&fs::read(out.join("invite.tckt")).unwrap()).unwrap();
+        assert_eq!(invite.claims.revision, revision + 1);
+        assert_eq!(certificate.claims.revision, invite.claims.revision + 1);
+        assert_eq!(invite.claims.expires - invite.claims.not_before, 3600);
+        assert_eq!(certificate.claims.expires, u64::MAX);
+        revision = certificate.claims.revision;
+        assert_eq!(
+            fs::read(out.join("governance.snap")).unwrap(),
+            snapshot_bytes
+        );
+        assert_eq!(fs::read(out.join("network.toml")).unwrap(), config_bytes);
+        let state = snapshot(&net);
+        assert_eq!(state.head(), head);
+        assert_eq!(state.configured_members().len(), 2);
+        assert!(
+            state
+                .configured_members()
+                .iter()
+                .any(|member| member.node == first.id())
+        );
+        assert!(
+            state
+                .configured_members()
+                .iter()
+                .any(|member| member.node == second.id())
+        );
+        assert_eq!(
+            state
+                .claims()
+                .iter()
+                .find(|claim| claim.node == first.id())
+                .unwrap()
+                .address,
+            address
+        );
+        assert_eq!(fs::read(net.join("genesis.snap")).unwrap(), snapshot_bytes);
+        assert_eq!(fs::read(net.join("network.toml")).unwrap(), config_bytes);
+    }
+    let missing = refresh(&net, &unknown.public(), &dir.path().join("missing"));
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("NETWORK_MEMBER_NOT_FOUND"));
+    let duplicate = add(&net, &first.public(), &dir.path().join("duplicate"));
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("NETWORK_MEMBER_EXISTS"));
 }
