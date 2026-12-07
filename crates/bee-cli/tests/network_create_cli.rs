@@ -7,7 +7,8 @@ use bee_core::{
     identity::network_id,
     management::{PoolKind, State},
 };
-use common::{OwnedDir, bee_command, hex, mode};
+use bee_node::network_config::NetworkConfig;
+use common::{OwnedDir, bee_command, mode};
 use std::{fs, os::unix::process::CommandExt, path::Path, process::Output};
 
 fn create(dir: &Path, name: &str, cidrs: &[&str]) -> Output {
@@ -32,22 +33,15 @@ fn rejected(output: &Output, message: &str) {
 }
 
 fn snapshot(dir: &Path) -> State {
-    let config: toml_edit::DocumentMut = fs::read_to_string(dir.join("network.toml"))
-        .unwrap()
-        .parse()
-        .unwrap();
+    let config = NetworkConfig::parse(&fs::read(dir.join("network.toml")).unwrap()).unwrap();
     let authority = bee_node::identity::load(&dir.join("authority.identity")).unwrap();
     let network = network_id(&authority.public());
-    assert_eq!(config["network"].as_str(), Some(hex(&network).as_str()));
-    assert_eq!(
-        config["authority"].as_str(),
-        Some(hex(&authority.public()).as_str())
-    );
+    assert_eq!(config.network, network);
     let bytes = fs::read(dir.join("genesis.snap")).unwrap();
     assert_eq!(&bytes[..4], b"SNAP");
     let mut state = State::new(network, authority.public(), 1).unwrap();
     state.install_snapshot(&bytes).unwrap();
-    let expected_pools = config["pools"].as_array_of_tables().unwrap().len();
+    let expected_pools = config.ip_pools.len();
     assert_eq!(state.head().0, expected_pools as u64);
     assert_eq!(state.pools().len(), expected_pools);
     assert_eq!(state.retained_commit_count(), 0);
@@ -75,19 +69,20 @@ fn creates_private_identity_config_and_verified_snapshot() {
         assert_eq!(mode(&dir.join(file)), 0o600);
     }
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
-    let config: toml_edit::DocumentMut = fs::read_to_string(dir.join("network.toml"))
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(config["name"].as_str(), Some("test-net"));
-    assert_eq!(config["epoch"].as_integer(), Some(1));
-    let pools = config["pools"].as_array_of_tables().unwrap();
-    assert_eq!(pools.len(), 1);
-    let pool = pools.get(0).unwrap();
-    assert_eq!(pool["realm"].as_str(), config["realm"].as_str());
-    assert_ne!(config["realm"].as_str().unwrap(), "0".repeat(32));
-    assert_ne!(pool["pool"].as_str().unwrap(), "0".repeat(32));
-    assert_eq!(pool["cidr"].as_str(), Some("10.88.0.0/24"));
+    let text = fs::read_to_string(dir.join("network.toml")).unwrap();
+    let document: toml_edit::DocumentMut = text.parse().unwrap();
+    assert!(!document.contains_key("authority"));
+    assert!(!document.contains_key("pools"));
+    let config = NetworkConfig::parse(text.as_bytes()).unwrap();
+    assert_eq!(config.name.as_deref(), Some("test-net"));
+    assert_eq!(config.epoch, 1);
+    assert_eq!(config.ip_pools.len(), 1);
+    let pool = config.ip_pools.values().next().unwrap();
+    assert_eq!(Some(pool.realm), config.realm);
+    assert_ne!(pool.realm, [0; 16]);
+    assert_ne!(pool.pool, [0; 16]);
+    assert_eq!(pool.address.to_string(), "10.88.0.0");
+    assert_eq!(pool.prefix_len, 24);
     let state = snapshot(&dir);
     assert_eq!(state.head().0, 1);
     let pools = state.pools();
@@ -108,7 +103,7 @@ fn generates_ula_by_default_and_reports_copyable_cidr() {
         .unwrap()
         .parse()
         .unwrap();
-    let cidr = config["pools"][0]["cidr"].as_str().unwrap();
+    let cidr = config["ip_pools"][0]["cidr"].as_str().unwrap();
     assert!(cidr.starts_with("fd") && cidr.ends_with("/48"));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),

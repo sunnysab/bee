@@ -3,9 +3,11 @@ use bee_core::{
     Error, Result,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
-    management::{Action, Claims, Op, PERMANENT, PoolKind, SetIpPool, State},
+    management::{Claims, Op, PERMANENT, PoolKind, SetIpPool, State},
 };
+use bee_node::network_config::{NetworkConfig, export_network_toml, plan_network_changes};
 use std::{
+    collections::BTreeMap,
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::Write,
@@ -233,47 +235,64 @@ fn create(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))?
         .as_secs();
-    let mut state = State::new(network, authority.public(), 1)?;
-    let mut config = format!(
-        "name = \"{name}\"\nnetwork = \"{}\"\nauthority = \"{}\"\nepoch = 1\nrealm = \"{}\"\n",
-        hex(&network),
-        hex(&authority.public()),
-        hex(&realm)
-    );
-    let mut pool_ids = Vec::with_capacity(parsed.len());
-    for (index, (cidr, value)) in parsed.iter().zip(&values).enumerate() {
+    let mut ip_pools = BTreeMap::new();
+    for cidr in &parsed {
         let pool = loop {
             let pool = nonzero()?;
-            if !pool_ids.contains(&pool) {
-                pool_ids.push(pool);
+            if !ip_pools.contains_key(&pool) {
                 break pool;
             }
         };
-        let op = Op::signed(
-            &authority,
-            Claims {
-                network,
-                epoch: 1,
-                author_seq: index as u64 + 1,
-                issued: now,
-                expires: PERMANENT,
-                capability_proof: [0; 32],
-                parents: Vec::new(),
-            },
-            Action::SetIpPool(SetIpPool {
+        ip_pools.insert(
+            pool,
+            SetIpPool {
                 pool,
                 realm,
                 address: cidr.address(),
                 prefix_len: cidr.prefix_len(),
                 kind: PoolKind::Member,
                 lease_secs: 3600,
-            }),
+            },
+        );
+    }
+    let desired = NetworkConfig {
+        network,
+        epoch: 1,
+        realm: Some(realm),
+        name: Some(name.to_owned()),
+        description: None,
+        members: BTreeMap::new(),
+        acl: BTreeMap::new(),
+        packet_acl: Vec::new(),
+        ip_pools,
+        ip_reservations: BTreeMap::new(),
+        guest_policies: BTreeMap::new(),
+        connectivity_policies: BTreeMap::new(),
+    };
+    let mut state = State::new(network, authority.public(), 1)?;
+    let plan = plan_network_changes(&desired, &state)?;
+    for action in plan.actions {
+        let op = Op::signed(
+            &authority,
+            Claims {
+                network,
+                epoch: 1,
+                author_seq: state.next_root_sequence()?,
+                issued: now,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: Vec::new(),
+            },
+            action,
         )?;
         let commit = state.prepare(op, &authority, now)?;
         state.accept(commit)?;
-        use std::fmt::Write as _;
-        write!(config, "\n[[pools]]\npool = \"{}\"\nrealm = \"{}\"\ncidr = \"{value}\"\nkind = \"member\"\nlease_secs = 3600\n", hex(&pool), hex(&realm)).expect("writing to a string cannot fail");
     }
+    // The validated name is document metadata and is not present in committed state.
+    let config = format!(
+        "name = \"{name}\"\n{}",
+        export_network_toml(&state, network, 1, Some(realm))?
+    );
     let snapshot = state.compact(&authority)?;
     write_file(&temporary.0.join("network.toml"), config.as_bytes())?;
     write_file(&temporary.0.join("genesis.snap"), &snapshot)?;
