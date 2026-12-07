@@ -2,7 +2,7 @@
 //!
 //! 配置的形状与校验在 [`super::config`]；这里只关心节点怎么活。
 
-use super::config;
+use super::{config, view};
 use crate::{Limits, Node, journal::Journal};
 use bee_core::{
     Error, NetworkId, NodeId, Result, identity::Trust, membership::Members, policy::DirectPolicy,
@@ -92,9 +92,8 @@ pub(crate) fn last_error() -> Option<String> {
 
 /// 接管一个 VpnService 交付的 TUN 描述符。
 ///
-/// 描述符**总是**在返回前关闭：Android 的数据面还缺成员地址视图，没有任何东西能把一个 IP
-/// 包交给某个成员，因此保留一个没人读写的设备只会在内存里漏一个 fd，并让 Kotlin 误以为隧道
-/// 已经接通。这里不假装成功。
+/// 描述符**总是**在返回前关闭：虽然已有只读治理视图，TUN 的读写与路径建立尚未接入。
+/// 保留一个没人读写的设备会泄漏 fd，并让 Kotlin 误以为隧道已经接通。
 pub(crate) fn set_tun(fd: std::os::fd::OwnedFd) -> Result<()> {
     drop(fd);
     Err(Error::Invalid("TUN_NOT_WIRED"))
@@ -109,6 +108,10 @@ fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, Journal)> {
         .iter()
         .map(|text| config::hex32(text))
         .collect::<Result<Vec<_>>>()?;
+    let root = config::hex32(&config.management.root)?;
+    if !roots.contains(&root) {
+        return Err(Error::Invalid("UNKNOWN_AUTHORITY"));
+    }
     let network: NetworkId = own.claims.network;
     let mut members = Members::new(network, roots)?;
     let wall = unix_wall()?;
@@ -135,6 +138,23 @@ fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, Journal)> {
         Arc::new(DirectPolicy::default()),
         None,
     )?;
+
+    // Unlike Linux enable_management, this read-only view does not require enrollment or
+    // write management.state. It still feeds the ordinary AccessGate without bypassing ACL.
+    let snapshot = config::protected(
+        &config.management.snapshot_file,
+        bee_core::management::MAX_SNAPSHOT,
+    )?;
+    node.access_gate.management_view = Some(view::from_snapshot(
+        network,
+        node.id(),
+        root,
+        config.management.epoch,
+        config::realm(&config.management.realm)?,
+        &snapshot,
+        wall,
+        0,
+    )?);
 
     // 控制序号必须单调且跨重启有效：一次重放窗口就等于把旧的控制帧当成新的。
     let mut journal = Journal::open(
@@ -181,6 +201,11 @@ fn run(
         let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = (|| -> Result<()> {
             let wall = unix_wall()?;
+            view::advance(
+                node.access_gate.management_view.as_mut().ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?,
+                wall,
+                now,
+            )?;
             node.poll(wall, now)?;
             // 序号租约用尽前续租：控制帧的序号必须严格递增，重放窗口代价是永久的。
             if node.signer.remaining() < LOW_WATER {
@@ -209,8 +234,10 @@ fn run(
             Ok(())
         })();
         if let Err(error) = outcome {
-            // 策略关闭是终态：继续跑只会每个 tick 重复同一次失败。
-            if matches!(&error, Error::Invalid(text) if text.starts_with("NATIVE_")) {
+            // A failed governance reconciliation fences the view and must stop the runtime.
+            if node.access_gate.management_view.as_ref().is_none_or(|view| !view.active())
+                || matches!(&error, Error::Invalid(text) if text.starts_with("NATIVE_"))
+            {
                 failure = Some(error.to_string());
                 break;
             }

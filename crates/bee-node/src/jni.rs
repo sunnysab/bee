@@ -7,13 +7,9 @@
 //!
 //! # Android 上的嵌入式运行时
 //!
-//! [`nativeStart`] 交给 [`crate::android`]：那里是不依赖 Linux 网络命名空间与 Linux 治理面
-//! 状态的成员运行时。它建出普通的 [`crate::Node`]，在独立线程里推进，能完成 NeighborAuth、
-//! 收发签名的 CONTROL，并为已配置的成员转发加密的 DATA。它**没有** TUN，也没有成员地址
-//! 视图，因此不交付 IP 包；[`nativeSetTunFd`] 会明确失败并关闭描述符，而不是假装隧道可用。
-//!
-//! `service` 控制面仍然是 Linux-only：systemd fd 3 激活、`setns` 进入业务命名空间、降权
-//! `setuid` 在 Android 上都没有等价物。这里是另一条路径，不是那个开关。
+//! [`nativeStart`] 使用独立线程中的 Android 成员运行时；治理策略来自离线签名快照的
+//! 只读视图，TUN 仍未接入，故不会交付 IP 包。快照不在线同步，治理更新需要重新导入。
+//! Linux 的 systemd fd 3、`setns` 与 `setuid` 不在 Android 运行路径中。
 
 use jni::{
     JNIEnv,
@@ -38,8 +34,7 @@ const E_STALE_GENERATION: jint = 3;
 const E_INTERNAL: jint = 4;
 
 /// TUN 描述符还接不上数据面时给调用方的说明。
-const TUN_UNWIRED_REASON: &str = "Android 数据面尚未接入：没有成员地址视图，IP 包无处投递。\
-隧道描述符已由 native 关闭，界面应继续使用桥接的数据通路。";
+const TUN_UNWIRED_REASON: &str = "Android 数据面尚未接入 TUN；隧道描述符已由 native 关闭。";
 
 /// JNI 侧需要跨调用保存的全部状态。
 #[derive(Default)]
@@ -186,7 +181,7 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
                 "nativeSetTunFd：代次已过期，描述符已关闭",
             );
         }
-        // 运行时存在，但还没有可投递的地址视图；描述符由 `android::set_tun` 关闭。
+        // 描述符由 `android::set_tun` 关闭；TUN 尚未接入运行时。
         match crate::android::set_tun(owned) {
             Ok(()) => OK,
             Err(_) => fail(E_EMBEDDED_RUNTIME_UNAVAILABLE, TUN_UNWIRED_REASON),

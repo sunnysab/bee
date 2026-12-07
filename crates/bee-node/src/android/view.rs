@@ -1,0 +1,173 @@
+//! Read-only Android governance view. The signed offline snapshot cannot observe later
+//! governance changes; importing a refreshed member package is required to update it.
+
+use crate::access_gate::ManagementView;
+use bee_core::{Error, NetworkId, NodeId, Result, ipam, management};
+use std::{
+    net::IpAddr,
+    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
+    time::Instant,
+};
+
+/// Builds the same access-gate view as Linux without enabling its enrollment or store.
+/// Only snapshot-backed static reservations are available; dynamic claims require sync.
+pub(super) fn from_snapshot(
+    network: NetworkId,
+    owner: NodeId,
+    root: [u8; 32],
+    epoch: u64,
+    realm: management::RealmId,
+    snapshot: &[u8],
+    wall: u64,
+    now: u64,
+) -> Result<ManagementView> {
+    let mut state = management::State::new(network, root, epoch)?;
+    state.install_snapshot(snapshot)?;
+    let mut addresses = ipam::State::new(network, owner, realm)?;
+    addresses.tick(&state, wall, now)?;
+    Ok(ManagementView {
+        state: Arc::new(state),
+        ready: Arc::new(AtomicBool::new(true)),
+        version: Arc::new(AtomicU64::new(1)),
+        addresses: Arc::new(addresses),
+        routes_required: false,
+        routes_version: 0,
+        transport_version: 1,
+        wall,
+        now,
+        observed: Instant::now(),
+        #[cfg(test)]
+        simulated_clock: true,
+    })
+}
+
+/// Advance the same IPAM conflict and expiry rules that Linux uses. A failed update fences
+/// the existing view; no older authorization is left active after a reconciliation failure.
+pub(super) fn advance(view: &mut ManagementView, wall: u64, now: u64) -> Result<()> {
+    let effective_wall = view.wall_at(Some(now)).max(wall);
+    let addresses = Arc::make_mut(&mut view.addresses);
+    let revision = addresses.revision();
+    if let Err(error) = addresses.tick(&view.state, effective_wall, now) {
+        view.ready.store(false, Ordering::Release);
+        return Err(error);
+    }
+    if revision != addresses.revision() {
+        view.version.fetch_add(1, Ordering::AcqRel);
+    }
+    if wall > view.wall_at(Some(now)) {
+        view.wall = wall;
+        view.now = now;
+        view.observed = Instant::now();
+    }
+    Ok(())
+}
+
+/// Select a destination only from conflict-free, active, still-authorized IPAM claims.
+pub(super) fn destination(view: &ManagementView, address: IpAddr, now: u64) -> Result<NodeId> {
+    if !view.active() {
+        return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+    }
+    view.addresses
+        .owner_at(address, &view.state, view.wall_at(Some(now)))
+        .ok_or(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+}
+
+/// Exercise Android's actual access gate against an externally generated member snapshot.
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub fn test_snapshot_access(
+    context: (NetworkId, [u8; 32], u64, management::RealmId),
+    snapshot: &[u8],
+    local: NodeId,
+    peer: NodeId,
+    destination_address: IpAddr,
+    wall: u64,
+) -> Result<NodeId> {
+    let (network, root, epoch, realm) = context;
+    let mut view = from_snapshot(network, local, root, epoch, realm, snapshot, wall, 0)?;
+    advance(&mut view, wall, ipam::OBSERVE_MS)?;
+    let owner = destination(&view, destination_address, ipam::OBSERVE_MS)?;
+    let mut gate = crate::access_gate::AccessGate::new();
+    gate.management_view = Some(view);
+    gate.check_management_access(local, peer, true, Some(ipam::OBSERVE_MS))?;
+    Ok(owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_gate::AccessGate;
+    use bee_core::{identity::Identity, management::{
+        Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind,
+        PutAclRule, ReserveAddress, SetIpPool, node_resource,
+    }};
+
+    #[test]
+    fn snapshot_view_enforces_acl_and_uses_ipam_arbitration() {
+        let root = Identity::generate().unwrap();
+        let a = Identity::generate().unwrap().id();
+        let b = Identity::generate().unwrap().id();
+        let c = Identity::generate().unwrap().id();
+        let outsider = Identity::generate().unwrap().id();
+        let network = [7; 32];
+        let realm = [1; 16];
+        let pool = [2; 16];
+        let wall = 1_800_000_000;
+        let ip_a: IpAddr = "10.94.0.1".parse().unwrap();
+        let ip_b: IpAddr = "10.94.0.2".parse().unwrap();
+        let mut state = management::State::new(network, root.public(), 1).unwrap();
+        let mut actions: Vec<_> = [a, b, c].into_iter().map(|node| {
+            Action::AddMember(AddMember { node, expires: PERMANENT, relay: true, data: true })
+        }).collect();
+        actions.push(Action::SetIpPool(SetIpPool {
+            pool, realm, address: "10.94.0.0".parse().unwrap(), prefix_len: 24,
+            kind: PoolKind::Member, lease_secs: 3600,
+        }));
+        for (node, address, claim) in [(a, ip_a, [3; 32]), (b, ip_b, [4; 32])] {
+            actions.push(Action::ReserveAddress(ReserveAddress {
+                claim, realm, pool, node, address, kind: ClaimKind::Static,
+                generation: 1, valid_until: PERMANENT,
+            }));
+        }
+        for (subject, target, rule) in [(a, b, [5; 16]), (b, a, [6; 16])] {
+            actions.push(Action::PutAclRule(PutAclRule {
+                rule, subject, resource: node_resource(&target), effect: Effect::Allow,
+                valid_until: PERMANENT,
+            }));
+        }
+        for (index, action) in actions.into_iter().enumerate() {
+            let op = Op::signed(&root, Claims {
+                network, epoch: 1, author_seq: index as u64 + 1, issued: wall,
+                expires: PERMANENT, capability_proof: [0; 32], parents: vec![],
+            }, action).unwrap();
+            let commit = state.prepare(op, &root, wall).unwrap();
+            state.accept(commit).unwrap();
+        }
+        let snapshot = state.compact(&root).unwrap();
+        let mut view = from_snapshot(network, b, root.public(), 1, realm, &snapshot, wall, 0).unwrap();
+        let mut linux = ipam::State::new(network, b, realm).unwrap();
+        linux.tick(&state, wall, 0).unwrap();
+        assert!(destination(&view, ip_a, 0).is_err());
+        advance(&mut view, wall, ipam::OBSERVE_MS).unwrap();
+        linux.tick(&state, wall, ipam::OBSERVE_MS).unwrap();
+        for address in [ip_a, ip_b, "10.94.0.3".parse().unwrap()] {
+            assert_eq!(destination(&view, address, ipam::OBSERVE_MS).ok(), linux.owner_at(address, &state, wall));
+        }
+        assert_eq!(destination(&view, ip_a, ipam::OBSERVE_MS).unwrap(), a);
+        let mut gate = AccessGate::new();
+        gate.management_view = Some(view);
+        let mut packet = [0u8; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        packet[12..16].copy_from_slice(&[10, 94, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 94, 0, 2]);
+        assert!(gate.check_management_packet(b, a, false, &packet, Some(ipam::OBSERVE_MS)).is_ok());
+        packet[15] = 3;
+        assert!(matches!(gate.check_management_packet(b, a, false, &packet, Some(ipam::OBSERVE_MS)), Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))));
+        assert!(gate.check_management_access(b, a, false, Some(ipam::OBSERVE_MS)).is_ok());
+        assert!(gate.check_management_access(a, b, false, Some(ipam::OBSERVE_MS)).is_ok());
+        assert!(matches!(gate.check_management_access(b, outsider, false, Some(ipam::OBSERVE_MS)), Err(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))));
+        assert!(matches!(gate.check_management_access(b, c, false, Some(ipam::OBSERVE_MS)), Err(Error::Invalid("MANAGEMENT_ACL_DENIED"))));
+        println!("A->B: allowed; B->A: allowed; unknown: MANAGEMENT_MEMBER_DATA_DENIED; member without rule: MANAGEMENT_ACL_DENIED");
+    }
+}

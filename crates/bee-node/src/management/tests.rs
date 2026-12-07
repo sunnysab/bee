@@ -1433,12 +1433,13 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
 
 #[test]
 fn queued_delivery_rechecks_the_current_view_without_another_poll() {
-    let mut lab = Lab::new(2);
+    let mut lab = Lab::new(3);
     // The queued source must already have passed the ordinary membership admission.
     lab.pump(0, 1500);
     let root = Identity::generate().unwrap();
     let own = lab.nodes[0].id();
     let peer = lab.nodes[1].id();
+    let relay = lab.nodes[2].id();
     let mut state = State::new([7; 32], root.public(), 1).unwrap();
     for (i, action) in [
         member(own),
@@ -1485,7 +1486,8 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     });
     let received = || crate::Received {
         socket: 0,
-        ingress: peer,
+        // The previous hop has no ACL here: B must authorize the original source instead.
+        ingress: relay,
         peer,
         epoch: [1; 16],
         packet: packet(),

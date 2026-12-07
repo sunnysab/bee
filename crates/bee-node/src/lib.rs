@@ -32,8 +32,11 @@ mod admission;
 mod admission_tests;
 // 运行时的平台门控是 android；配置解析与判定与平台无关，因此它的测试在宿主上也编译，
 // 让断言真的会执行，而不是挂在一个永远跑不到的目标后面。
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", test, feature = "test-harness"))]
 pub(crate) mod android;
+#[cfg(feature = "test-harness")]
+#[doc(hidden)]
+pub use android::test_snapshot_access;
 #[cfg(test)]
 mod audit_tests;
 // 票据授权的持久化落盘只由 `service`、`enrollment` 与 `rejoin` 使用，三者都是 linux-only。

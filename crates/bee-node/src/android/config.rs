@@ -49,6 +49,17 @@ pub(super) struct Config {
     /// 静态路由：经哪个直接邻居到达哪个成员。中继必须靠它，因为 Android 没有控制器。
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Root-signed offline governance and the realm used to authorize addresses.
+    pub management: Management,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Management {
+    pub snapshot_file: PathBuf,
+    pub root: String,
+    pub epoch: u64,
+    pub realm: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -100,13 +111,26 @@ pub(super) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
 }
 
 pub(super) fn hex32(text: &str) -> Result<[u8; 32]> {
-    if text.len() != 64 {
+    if text.len() != 64 || !text.is_ascii() {
         return Err(Error::Invalid("BAD_NODE_ID"));
     }
     let mut out = [0u8; 32];
     for (index, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
             .map_err(|_| Error::Invalid("BAD_NODE_ID"))?;
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn realm(text: &str) -> Result<[u8; 16]> {
+    if text.len() != 32 || !text.is_ascii() {
+        return Err(Error::Invalid("BAD_REALM_ID"));
+    }
+    let mut out = [0; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+            .map_err(|_| Error::Invalid("BAD_REALM_ID"))?;
     }
     Ok(out)
 }
@@ -165,6 +189,7 @@ mod tests {
             &"ab".repeat(31),
             &"ab".repeat(33),
             &"zz".repeat(32),
+            &format!("aé{}", "a".repeat(61)),
         ] {
             assert!(matches!(hex32(bad), Err(Error::Invalid("BAD_NODE_ID"))));
         }
@@ -221,6 +246,12 @@ state_dir = "/a/state"
 bind = ["192.0.2.9:51830"]
 initialize = true
 
+[management]
+snapshot_file = "/a/governance.snap"
+root = "aa"
+epoch = 1
+realm = "bb"
+
 [[bootstraps]]
 ticket_file = "/a/peer.ticket"
 endpoints = ["192.0.2.8:51830"]
@@ -230,6 +261,10 @@ node = "cc"
 next = "dd"
 "#;
         let config: Config = crate::toml_config::deserialize(text.as_bytes()).unwrap();
+        assert_eq!(config.management.snapshot_file, PathBuf::from("/a/governance.snap"));
+        assert_eq!(config.management.root, "aa");
+        assert_eq!(config.management.epoch, 1);
+        assert_eq!(config.management.realm, "bb");
         assert_eq!(config.identity_file, PathBuf::from("/a/id"));
         assert_eq!(config.ticket_file, PathBuf::from("/a/ticket"));
         assert_eq!(config.roots, ["aa", "bb"]);
@@ -268,6 +303,11 @@ ticket_file = "/a/ticket"
 roots = ["aa"]
 state_dir = "/a/state"
 bind = ["192.0.2.9:51830"]
+[management]
+snapshot_file="/a/governance.snap"
+root="aa"
+epoch=1
+realm="bb"
 "#;
         assert!(toml_config_ok(good));
         for bad in [
