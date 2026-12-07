@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "主窗口的最小权限集：核心默认权限，加自绘顶栏拖动窗口所需的命令。",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-start-dragging"]
+  "permissions": ["core:default", "core:window:allow-start-dragging", "dialog:allow-open"]
 }

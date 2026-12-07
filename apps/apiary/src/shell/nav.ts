@@ -63,6 +63,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     id: 'network',
     items: [
+      { id: 'network-tools', label: '网络管理', path: '/network-tools', icon: Waypoints },
       {
         id: 'members',
         label: '成员',
