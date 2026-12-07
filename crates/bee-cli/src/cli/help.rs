@@ -122,12 +122,19 @@ static ROOT: Command = group(
         #[cfg(target_os = "linux")]
         group(
             "network",
-            "Provision a network profile",
-            &[leaf(
-                "profile",
-                "--authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind IP:PORT|IFACE:PORT... --endpoint HOST:PORT... [--dht-bootstrap ROUTER]... [--alias NAME] <output>",
-                "Write a trusted network profile (1–4 binds, IP:PORT or IFACE:PORT; up to 4 endpoints and 8 DHT routers)",
-            )],
+            "Create a network or provision a network profile",
+            &[
+                leaf(
+                    "create",
+                    "--name NAME [--cidr CIDR]... <absolute-output-directory>",
+                    "Create a network with up to four pools (defaults to a random IPv6 ULA /48)",
+                ),
+                leaf(
+                    "profile",
+                    "--authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind IP:PORT|IFACE:PORT... --endpoint HOST:PORT... [--dht-bootstrap ROUTER]... [--alias NAME] <output>",
+                    "Write a trusted network profile (1–4 binds, IP:PORT or IFACE:PORT; up to 4 endpoints and 8 DHT routers)",
+                ),
+            ],
         ),
         #[cfg(target_os = "linux")]
         group(

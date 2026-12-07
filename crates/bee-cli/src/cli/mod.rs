@@ -10,6 +10,8 @@ mod internal;
 #[cfg(target_os = "linux")]
 mod member;
 #[cfg(target_os = "linux")]
+mod network;
+#[cfg(target_os = "linux")]
 mod provision;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
@@ -51,6 +53,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         "member" => member::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "guest" => guest::dispatch(leaf, command.tail),
+        #[cfg(target_os = "linux")]
+        "network" if leaf == "create" => network::dispatch(command.tail),
         #[cfg(target_os = "linux")]
         "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]

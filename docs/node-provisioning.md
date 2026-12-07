@@ -4,12 +4,15 @@
 
 ## 创网与创建设备身份
 
+用 `bee network create --name NAME [--cidr CIDR]... /absolute/admin/network` 创建新网络；输出目录必须不存在，父目录必须已存在。命令生成 `authority.identity`、`network.toml` 和签名的 `genesis.snap`，其中同一管理员身份同时作为 Authority 和治理根；妥善备份并保护该私钥。初始快照没有成员、票据或 ACL，也不生成设备配置。
+
+可以指定最多四个不重叠的 IPv4 或 IPv6 地址池，支持双栈；未指定 `--cidr` 时自动生成随机 IPv6 ULA `/48`，每个地址池都会以 `CIDR: 地址/前缀` 输出，便于复制。地址必须是规范网络前缀，不能带主机位；IPv4 不允许默认路由、未指定、广播、组播、回环或链路本地地址，不能与保留 VIP 段重叠。IPv6 必须位于 `fd00::/8`，前缀长度至少为 `/48`，且不能与保留 VIP 段重叠。
+
 在各自的 Linux 主机上先建立受保护的目录（0700）。以下路径均为绝对路径；创建命令不补父目录、不覆盖已有文件。
 
 ```bash
-# Authority 主机，只创建一次
-bee identity create /absolute/admin/authority.identity
-bee identity show /absolute/admin/authority.identity
+# Authority 主机：查看由 network create 创建的管理员身份
+bee identity show /absolute/admin/network/authority.identity
 
 # 设备主机；可以用 member init 根据可信 profile 创建同一位置的身份
 bee identity create /absolute/device/identity
