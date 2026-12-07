@@ -32,6 +32,8 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/bee
 
    `join` 不启动服务，也不提交治理；若使用受管网络，先确保有健康的治理状态、签名成员、ACL 和地址分配。`host.toml` 仅供宿主助手；监听、bootstrap 与控制配置属于成员 TOML。
 
+   `join` 生成的成员配置**不含 `[management]` 段**：它的 `state_file`、`root`、`epoch`、`realm`（以及承担治理写入时的 `signer_file`）必须由管理员按治理方给出的值手工追加，缺了它 `bee.service` 以 `MANAGEMENT_REQUIRED` 拒绝启动。逐字段说明见[安装流程](apiary-install.md#手工补-management)。`bind` 写接口名（如 `--bind eno1:47822`）而非字面地址，换址后不需要改配置。
+
    受管网络可在治理节点的管理 socket 上先声明池，再为要自动分配地址的成员授权，最后查看本机地址视图。`PRINCIPAL` 是成员的 principal ID：BLAKE3(`mesh-principal-v1\0` || 成员 Ed25519 公钥)，不是 NodeID；`POOL` 是非零 16 字节池 ID。预先将这两个变量替换为对应的小写十六进制值，`ADMIN` 指配置的管理公钥对应的治理根身份文件：
 
    ```bash

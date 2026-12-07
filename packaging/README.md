@@ -2,7 +2,7 @@
 
 这两套配方使用 v0.1.0 预编译二进制，不编译 Rust：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 和可执行的 `/usr/bin/ip`。Debian 将 `iproute2` 列为推荐依赖，但实际运行时必须安装。更多网络与主机要求见[部署指南](../docs/deployment.md)。
 
-这两个包均不启用、不启动服务，也不在升级时主动重启已经运行的服务。安装钩子运行 `systemd-sysusers` 创建 `bee` 系统账户并执行 `systemctl daemon-reload`；需要运行中的 systemd。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
+这两个包均不启用、不启动服务，也不在升级时主动重启已经运行的服务。安装钩子运行 `systemd-sysusers` 创建 `bee` 系统账户、按 tmpfiles 规则建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主和权限，然后执行 `systemctl daemon-reload`；需要运行中的 systemd。`/etc/bee/member` 必须存在：`bee.service` 的 `ProtectSystem=strict` 只把它列为 `ReadWritePaths`，缺目录时 systemd 以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
 ## 下载发布包
 
@@ -20,7 +20,7 @@ Arch 现在打**两个包**，取代原来的单个 `bee`：
 
 | 包 | 内容 |
 | --- | --- |
-| `bee-cli` | `bee` 二进制、`bee.service`、`bee-host.socket`、`bee-host@.service`、`bee` 系统账户、许可证 |
+| `bee-cli` | `bee` 二进制、`bee.service`、`bee-host.socket`、`bee-host@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee` 的 tmpfiles、许可证 |
 | `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary@.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
 
 `bee-apiary` 依赖 `bee-cli`（桥以 `bee` 账户运行，`apiary.conf` 用 `m bee apiary` 建立
@@ -62,9 +62,10 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 sudo pacman -U bee-cli-0.1.0-1-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-两个包都不启用、不启动服务；`bee-cli` 的钩子只创建账户并 `daemon-reload`，
+两个包都不启用、不启动服务；`bee-cli` 的钩子创建账户、按 tmpfiles 建好
+`/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主权限，然后 `daemon-reload`；
 `bee-apiary` 的钩子创建 `apiary` 组、建好 `/run/apiary` 并提示把用户加组。之后的人工
-步骤见[docs/apiary-install.md](../docs/apiary-install.md)。
+步骤（含每步验证）见[docs/apiary-install.md](../docs/apiary-install.md)。
 
 与安装脚本的差异：软件包不校验既有 `bee` 账户或路径，也不备份被替换的旧二进制和单元；
 用 `scripts/install-bee.sh` 装过的机器上，那些文件不属于任何包，首次 `pacman -U` 需要
@@ -92,7 +93,15 @@ Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/u
 
 ## 安装后的人工步骤
 
-新安装时，脚本会创建 `/var/lib/bee` 和 `/etc/bee/member`，但软件包不会。`bee.service` 的 `StateDirectory`、`RuntimeDirectory`、`LogsDirectory` 在启动时分别管理 `/var/lib/bee`、`/run/bee`、`/var/log/bee`，**并不创建 `/etc/bee/member`**；生成身份和成员配置又必须发生在首次启动之前，因此管理员需先准备目录。以下只用于路径尚不存在的新安装；已有目录先核查属主、权限和内容，不要盲目覆盖或重设：
+软件包与安装脚本创建同一组目录。`bee-cli` 的 tmpfiles 规则
+`/usr/lib/tmpfiles.d/bee-cli.conf` 建立 `/etc/bee`（`root:root 0755`）、`/etc/bee/member`
+与 `/var/lib/bee`（`bee:bee 0700`），安装钩子在 `post_install` 与 `post_upgrade` 都执行
+一次并逐项核对；缺目录、属主或权限不符时报出实际值并返回非零。`bee.service` 的
+`StateDirectory`、`RuntimeDirectory`、`LogsDirectory` 仍只管理 `/var/lib/bee`、`/run/bee`、
+`/var/log/bee`，不创建 `/etc/bee/member`。
+
+只有在需要自建路径（例如把成员配置放到别处）时才手工建目录，且已有目录先核查属主、
+权限和内容，不要盲目覆盖或重设：
 
 ```sh
 sudo install -d -o root -g root -m 0755 /etc/bee
