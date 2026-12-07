@@ -5,11 +5,13 @@ use bee_core::{
     identity::{network_id, node_id},
     ipam::Cidr,
     management::{
-        Action, AddMember, ClaimKind, Claims, Op, PERMANENT, PoolKind, ReserveAddress, State,
+        Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
+        ReserveAddress, State, node_resource,
     },
     membership::{Ticket, TicketClaims},
 };
 use bee_node::network_config::{NetworkConfig, export_network_toml};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -221,6 +223,19 @@ fn issue_tickets(
     let certificate = Ticket::sign(ticket, authority)?.encode()?;
     Ok((invite, certificate))
 }
+fn member_acl(subject: [u8; 32], destination: [u8; 32]) -> Action {
+    let mut hash = Sha256::new();
+    hash.update(b"bee-member-acl-v1\0");
+    hash.update(subject);
+    hash.update(destination);
+    Action::PutAclRule(PutAclRule {
+        rule: hash.finalize()[..16].try_into().expect("fixed rule size"),
+        subject,
+        resource: node_resource(&destination),
+        effect: Effect::Allow,
+        valid_until: PERMANENT,
+    })
+}
 
 fn add(
     refresh: bool,
@@ -335,7 +350,8 @@ fn add(
         while claim == [0; 32] || claims.iter().any(|c| c.claim == claim) {
             claim = bee_core::random::<32>()?;
         }
-        for action in [
+        let peers = state.configured_members();
+        let actions = [
             Action::AddMember(AddMember {
                 node,
                 expires: PERMANENT,
@@ -352,7 +368,14 @@ fn add(
                 generation: 1,
                 valid_until: PERMANENT,
             }),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            peers
+                .into_iter()
+                .flat_map(|peer| [member_acl(node, peer.node), member_acl(peer.node, node)]),
+        );
+        for action in actions {
             let op = Op::signed(
                 &authority,
                 Claims {

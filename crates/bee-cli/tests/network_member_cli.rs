@@ -3,7 +3,7 @@ mod common;
 
 use bee_core::{
     identity::Identity,
-    management::{ClaimKind, State},
+    management::{Access, ClaimKind, State, node_resource},
     membership::Ticket,
 };
 use bee_node::network_config::NetworkConfig;
@@ -94,6 +94,7 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
         "10.94.0.1"
     );
     let initial = snapshot(&net);
+    assert_eq!(initial.rules().len(), 0);
     assert_eq!(initial.head().0, initial_head + 2);
     let member = initial
         .configured_members()
@@ -112,7 +113,18 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     let output = add(&net, &second.public(), &dir.path().join("second"));
     assert!(output.status.success(), "{output:?}");
     let next = snapshot(&net);
-    assert_eq!(next.head().0, initial.head().0 + 2);
+    assert_eq!(next.head().0, initial.head().0 + 4);
+    assert_eq!(next.rules().len(), 2);
+    assert_eq!(
+        next.acl(&first.id(), &node_resource(&second.id()), 0),
+        Access::Allow
+    );
+    assert_eq!(
+        next.acl(&second.id(), &node_resource(&first.id()), 0),
+        Access::Allow
+    );
+    let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
+    assert_eq!(config.acl.len(), 2);
     assert!(
         next.configured_members()
             .iter()
@@ -171,7 +183,7 @@ fn concurrent_additions_share_the_latest_head() {
     let state = snapshot(&net);
     assert_eq!(state.configured_members().len(), 2);
     assert_eq!(state.claims().len(), 2);
-    assert_eq!(state.head().0, 5);
+    assert_eq!(state.head().0, 7);
 }
 
 #[test]
@@ -267,4 +279,47 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
     let duplicate = add(&net, &first.public(), &dir.path().join("duplicate"));
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("NETWORK_MEMBER_EXISTS"));
+}
+
+#[test]
+fn third_member_gets_mutual_acl_without_changing_existing_rules_on_refresh() {
+    let dir = OwnedDir::new("bee-member-acl");
+    let net = dir.path().join("net");
+    create(&net, "10.94.0.0/24");
+    let members = [
+        Identity::generate().unwrap(),
+        Identity::generate().unwrap(),
+        Identity::generate().unwrap(),
+    ];
+    for (index, member) in members.iter().enumerate() {
+        let result = add(
+            &net,
+            &member.public(),
+            &dir.path().join(format!("member-{index}")),
+        );
+        assert!(result.status.success(), "{result:?}");
+        let state = snapshot(&net);
+        assert_eq!(state.rules().len(), index * (index + 1));
+        for source in &members[..=index] {
+            for destination in &members[..=index] {
+                let access = state.acl(&source.id(), &node_resource(&destination.id()), 0);
+                assert_eq!(
+                    access,
+                    if source.id() == destination.id() {
+                        Access::Absent
+                    } else {
+                        Access::Allow
+                    }
+                );
+            }
+        }
+    }
+    let before = snapshot(&net);
+    let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
+    assert_eq!(config.acl.len(), 6);
+    let result = refresh(&net, &members[0].public(), &dir.path().join("refreshed"));
+    assert!(result.status.success(), "{result:?}");
+    let after = snapshot(&net);
+    assert_eq!(after.head(), before.head());
+    assert_eq!(after.rules(), before.rules());
 }
