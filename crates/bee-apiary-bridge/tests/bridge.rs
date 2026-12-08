@@ -200,7 +200,7 @@ async fn missing_registry_is_empty_and_all_routed_methods_return_no_upstream() {
         assert_eq!(code(&response), "NO_UPSTREAM", "{method}");
     }
     let explicit = br#"{"v":1,"id":"x","method":"node.status","params":{},"upstreamId":"default"}"#;
-    assert_eq!(code(&bridge.handle(explicit).await), "NO_UPSTREAM");
+    assert_eq!(code(&bridge.handle(explicit).await), "NOT_FOUND");
 }
 
 #[tokio::test]

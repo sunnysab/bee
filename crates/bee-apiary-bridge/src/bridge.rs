@@ -163,20 +163,6 @@ impl Bridge {
         if request.method() == policy::UPSTREAMS {
             return Response::result(id, self.upstreams(&registry).await);
         }
-        if !registry.errors.is_empty() {
-            if !registry.networks.iter().any(|network| network.enabled) {
-                return Response::error(
-                    Some(id),
-                    ErrorCode::NoUpstream,
-                    "No enabled upstream is registered; call apiary.upstreams for registry errors",
-                );
-            }
-            return Response::error(
-                Some(id),
-                ErrorCode::InvalidArgument,
-                "Network registry contains invalid or duplicate entries; call apiary.upstreams for details",
-            );
-        }
         let selected = match select_network(&registry, upstream.as_deref()) {
             Ok(selected) => selected,
             Err((code, message)) => return Response::error(Some(id), code, message),
@@ -268,9 +254,6 @@ fn select_network<'a>(
     registry: &'a Registry,
     id: Option<&str>,
 ) -> Result<&'a Network, (ErrorCode, &'static str)> {
-    if !registry.networks.iter().any(|network| network.enabled) {
-        return Err((ErrorCode::NoUpstream, "No enabled upstream is registered"));
-    }
     if let Some(id) = id {
         return match registry
             .networks
@@ -287,6 +270,9 @@ fn select_network<'a>(
                 "The requested upstream is not registered",
             )),
         };
+    }
+    if !registry.networks.iter().any(|network| network.enabled) {
+        return Err((ErrorCode::NoUpstream, "No enabled upstream is registered"));
     }
     let mut enabled = registry.networks.iter().filter(|network| network.enabled);
     let network = enabled.next().expect("enabled network checked above");
@@ -659,6 +645,67 @@ mod registry_tests {
         assert_eq!(result["errors"][0]["message"], "invalid registry TOML");
     }
 
+    /// The registry loader requires root-owned entries; run this in a user namespace.
+    #[tokio::test]
+    #[ignore = "requires root or unshare --user --map-root-user"]
+    async fn invalid_registration_does_not_block_valid_member() {
+        use bee_core::{identity::Identity, membership::{Ticket, TicketClaims}};
+        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener};
+
+        let root = std::env::temp_dir().join(format!("bee-bridge-isolation-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let registry = root.join("registry");
+        std::fs::create_dir(&registry).unwrap();
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ticket_path = root.join("ticket");
+        let member_path = root.join("member.toml");
+        let socket_path = root.join("member.sock");
+        let issuer = Identity::generate().unwrap();
+        let ticket = Ticket::sign(TicketClaims {
+            network: [1; 32], subject: issuer.public(), revision: 1,
+            not_before: 1, expires: u64::MAX, relay: false, data: true, revoked: false,
+        }, &issuer).unwrap();
+        std::fs::write(&ticket_path, ticket.encode().unwrap()).unwrap();
+        std::fs::set_permissions(&ticket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&member_path, format!("ticket_file = '{}'\ncontrol_socket = '{}'\n", ticket_path.display(), socket_path.display())).unwrap();
+        std::fs::set_permissions(&member_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let valid = registry.join("home.toml");
+        std::fs::write(&valid, format!("instance = 'home'\nname = 'Home'\nnetwork = '{}'\nmember_config = '{}'\n", "01".repeat(32), member_path.display())).unwrap();
+        std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let bad = registry.join("bad.toml");
+        std::fs::write(&bad, "invalid = [").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    if BufReader::new(read).read_line(&mut line).await.unwrap() == 0 { return; }
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let response = json!({"v": 1, "id": request["id"], "result": {"network_id": "01".repeat(32), "marker": "home"}});
+                    write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let bridge = Bridge::new(BridgeConfig::default(), registry);
+        let list = bridge.handle(br#"{"v":1,"id":"list","method":"apiary.upstreams","params":{}}"#).await;
+        let list = list.result_value().unwrap();
+        assert_eq!(list["upstreams"].as_array().unwrap().len(), 1);
+        assert_eq!(list["upstreams"][0]["id"], "home");
+        assert_eq!(list["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(list["errors"][0]["instance"], "bad");
+        let status = bridge.handle(br#"{"v":1,"id":"status","method":"node.status","params":{},"upstreamId":"home"}"#).await;
+        assert_eq!(status.result_value().unwrap()["marker"], "home");
+        let implicit = bridge.handle(br#"{"v":1,"id":"implicit","method":"node.status","params":{}}"#).await;
+        assert_eq!(implicit.result_value().unwrap()["marker"], "home");
+        let missing = bridge.handle(br#"{"v":1,"id":"missing","method":"node.status","params":{},"upstreamId":"missing"}"#).await;
+        assert_eq!(missing.error_body().unwrap().code, ErrorCode::NotFound);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn partial_deadline_keeps_unfinished_upstreams_unknown() {
         let path = std::env::temp_dir().join(format!(
@@ -746,7 +793,11 @@ mod registry_tests {
         );
         assert_eq!(
             select_network(&registry, Some("home")).unwrap_err().0,
-            ErrorCode::NoUpstream
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            select_network(&registry, Some("missing")).unwrap_err().0,
+            ErrorCode::NotFound
         );
     }
 
