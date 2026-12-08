@@ -2620,6 +2620,14 @@ impl Dispatcher {
                 let _ = context.running.stop_proxy(service);
                 Ok(json!({"service":hex(&service),"state":"stopped"}))
             }
+            "services.definition_template" => {
+                fields(&params, &[])?;
+                Ok(json!({
+                    "network": hex(&node.trust.network),
+                    "member_public": hex(&node.identity.public()),
+                    "usage": "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)",
+                }))
+            }
             "services.list" | "services.candidates" => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
@@ -3063,6 +3071,25 @@ fn object_write_method(method: &str) -> bool {
             | "exposure.lease"
     )
 }
+fn service_definition(
+    dto: ServiceDefinitionPut,
+    node: &Node,
+) -> Result<(registry::Definition, u64)> {
+    let service = registry::service_id(
+        node.trust.network,
+        &node.identity.public(),
+        &dto.definition.namespace.0,
+    );
+    if dto
+        .definition
+        .service
+        .is_some_and(|provided| provided.0 != service)
+    {
+        return Err(BAD);
+    }
+    Ok(dto.definition.into_parts(service))
+}
+
 fn service_scope(
     method: &str,
     params: &Value,
@@ -3075,16 +3102,9 @@ fn service_scope(
     match method {
         "services.definition_put" => {
             let dto: ServiceDefinitionPut = typed(params.clone())?;
-            let (definition, expires) = dto.definition.into_parts();
+            let (definition, expires) = service_definition(dto, node)?;
             definition.encode_body().map_err(|_| BAD)?;
-            if definition.service
-                != registry::service_id(
-                    node.trust.network,
-                    &node.identity.public(),
-                    &definition.namespace,
-                )
-                || (!recorded && expires <= wall)
-            {
+            if !recorded && expires <= wall {
                 return Err(BAD);
             }
             Ok(Scope::Resource(definition.service))
@@ -3220,7 +3240,7 @@ fn submit_object(method: &str, params: Value, context: &mut Context<'_>) -> Resu
         }
         "services.definition_put" => {
             let dto: ServiceDefinitionPut = typed(params)?;
-            let (definition, expires) = dto.definition.into_parts();
+            let (definition, expires) = service_definition(dto, context.node)?;
             context
                 .node
                 .submit_service_definition(definition, expires, wall, now)
@@ -3294,6 +3314,7 @@ fn known_method(method: &str) -> bool {
             | "services.instance_put"
             | "services.withdraw"
             | "services.policy_put"
+            | "services.definition_template"
             | "services.list"
             | "services.candidates"
             | "audit.list"
@@ -3511,7 +3532,7 @@ fn authorize(
             let service = exposure_service(&id, node, running, wall)?;
             permits(PUBLISH_SERVICES, Scope::Resource(service))
         }
-        "services.list" => network(PUBLISH_SERVICES),
+        "services.list" | "services.definition_template" => network(PUBLISH_SERVICES),
         // 审计摘要窗口只读 admin socket 的本机日志：逐页按当前状态要求全网 DELEGATE_ADMIN。
         "audit.list" => network(DELEGATE_ADMIN),
         // 本机单类提交事件订阅：首帧与每帧发放都按当前全网 `DELEGATE_ADMIN` 鉴权。

@@ -278,6 +278,104 @@ async fn root(
 }
 
 #[test]
+fn service_definition_derives_id_and_template_describes_its_inputs() {
+    use bee_core::service::registry::service_id;
+
+    let (mut lab, _) = managed_with(
+        |identities| {
+            vec![Action::GrantCapability(gov::GrantCapability {
+                subject: gov::principal_id(&identities[0].public()),
+                mask: gov::PUBLISH_SERVICES,
+                scope: gov::Scope::Network,
+                not_before: WALL,
+                expires: PERMANENT,
+            })]
+        },
+        true,
+    );
+    lab.pump(0, 1000);
+    lab.nodes[0]
+        .enable_service_plane(&lab.dir.join("service"), true, WALL, NOW)
+        .unwrap();
+    lab.pump(1000, 2000);
+    crate::runtime::handle().block_on(async {
+        let mut rpc = dispatcher(&lab, 0, "");
+        let public = lab.nodes[0].identity.public();
+        let template = root(
+            &mut lab,
+            &mut rpc,
+            "services.definition_template",
+            json!({}),
+            None,
+        )
+        .await;
+        assert_eq!(template["result"]["network"], json!(Hex(NET)));
+        assert_eq!(template["result"]["member_public"], json!(Hex(public)));
+        assert_eq!(
+            template["result"]["usage"],
+            "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)"
+        );
+        let stranger = Identity::generate().unwrap();
+        check_error(
+            &call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                Some(&stranger),
+                false,
+                envelope("services.definition_template", json!({}), None),
+            )
+            .await,
+            "PERMISSION_DENIED",
+        );
+
+        let namespace = [0x68; 16];
+        let service = service_id(NET, &public, &namespace);
+        let mut params = json!({"definition":{
+            "namespace":Hex(namespace),"virtual_port":443,
+            "delegates":[{"node":Hex(lab.nodes[0].id()),"port":8080}],
+            "expires":(WALL + 120).to_string()
+        }});
+        let created = root(
+            &mut lab,
+            &mut rpc,
+            "services.definition_put",
+            params.clone(),
+            Some("definition-derived"),
+        )
+        .await;
+        assert!(created.get("result").is_some(), "{created}");
+        let listed = root(&mut lab, &mut rpc, "services.list", json!({}), None).await;
+        assert!(listed["result"]["items"].as_array().unwrap().iter().any(|item| {
+            item["namespace"] == json!(Hex(namespace)) && item["service"] == json!(Hex(service))
+        }), "{listed}");
+
+        params["definition"]["service"] = json!(Hex([0x42; 16]));
+        check_error(
+            &root(
+                &mut lab,
+                &mut rpc,
+                "services.definition_put",
+                params.clone(),
+                Some("definition-wrong"),
+            )
+            .await,
+            "INVALID_ARGUMENT",
+        );
+        params["definition"]["service"] = json!(Hex(service));
+        let explicit = root(
+            &mut lab,
+            &mut rpc,
+            "services.definition_put",
+            params,
+            Some("definition-explicit"),
+        )
+        .await;
+        assert!(explicit.get("result").is_some(), "{explicit}");
+    });
+}
+
+#[test]
 fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();

@@ -484,17 +484,17 @@ impl From<registry::Delegate> for ServiceDelegateDto {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDefinitionDto {
-    pub service: Hex<16>,
+    pub service: Option<Hex<16>>,
     pub namespace: Hex<16>,
     pub virtual_port: u16,
     pub delegates: Vec<ServiceDelegateDto>,
     pub expires: Decimal,
 }
 impl ServiceDefinitionDto {
-    pub fn into_parts(self) -> (registry::Definition, u64) {
+    pub fn into_parts(self, service: [u8; 16]) -> (registry::Definition, u64) {
         (
             registry::Definition {
-                service: self.service.0,
+                service,
                 namespace: self.namespace.0,
                 virtual_port: self.virtual_port,
                 delegates: self.delegates.into_iter().map(Into::into).collect(),
