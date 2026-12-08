@@ -6,9 +6,11 @@
 //! 纯解析与判定不依赖平台，因此在宿主测试轮次也会编译并执行；真正建节点与线程的部分留在
 //! [`super`]，只在 Android 目标上存在。
 
-use crate::MAX_BIND_ADDRESSES;
 use bee_core::{Error, Result};
-#[cfg(target_os = "android")]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", feature = "test-harness")
+))]
 use std::{
     fs::OpenOptions,
     io::Read,
@@ -18,10 +20,12 @@ use std::{
 use std::{net::SocketAddr, path::PathBuf};
 
 /// 配置上限；与 `service::member_config` 的同类边界保持同一量级。
-#[cfg(target_os = "android")]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", feature = "test-harness")
+))]
 pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
 /// 静态邻居上限，与监听地址上限同源。
-#[cfg(target_os = "android")]
 pub(super) const MAX_NEIGHBORS: usize = crate::MAX_BIND_ADDRESSES;
 /// 每个邻居的候选端点上限。
 pub(super) const MAX_ENDPOINTS: usize = crate::MAX_NEIGHBOR_ENDPOINTS;
@@ -78,14 +82,50 @@ pub(super) struct Route {
     pub next: String,
 }
 
-#[cfg(target_os = "android")]
+/// Parse and validate all configuration constraints that do not require device files.
+pub(super) fn parse(bytes: &[u8]) -> Result<Config> {
+    let config: Config =
+        crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid("BAD_ANDROID_CONFIG"))?;
+    addresses(&config.bind)?;
+    let roots = config
+        .roots
+        .iter()
+        .map(|root| hex32(root))
+        .collect::<Result<Vec<_>>>()?;
+    let root = hex32(&config.management.root)?;
+    if !roots.contains(&root) {
+        return Err(Error::Invalid("UNKNOWN_AUTHORITY"));
+    }
+    bee_core::membership::Members::new(bee_core::identity::network_id(&root), roots)?;
+    realm(&config.management.realm)?;
+    if config.bootstraps.len() > MAX_NEIGHBORS {
+        return Err(Error::Invalid("TOO_MANY_NEIGHBORS"));
+    }
+    for bootstrap in &config.bootstraps {
+        endpoints(&bootstrap.endpoints)?;
+    }
+    for route in &config.routes {
+        if hex32(&route.node)? == hex32(&route.next)? {
+            return Err(Error::Invalid("BAD_ANDROID_ROUTE"));
+        }
+    }
+    Ok(config)
+}
+
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", feature = "test-harness")
+))]
 pub(super) fn load(path: &Path) -> Result<Config> {
     let bytes = protected(path, MAX_CONFIG_BYTES)?;
-    crate::toml_config::deserialize(&bytes).map_err(|_| Error::Invalid("BAD_ANDROID_CONFIG"))
+    parse(&bytes)
 }
 
 /// 读取一份只对本 UID 开放、非符号链接的普通文件。
-#[cfg(target_os = "android")]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", feature = "test-harness")
+))]
 pub(super) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -122,7 +162,6 @@ pub(super) fn hex32(text: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-#[cfg(target_os = "android")]
 pub(super) fn realm(text: &str) -> Result<[u8; 16]> {
     if text.len() != 32 || !text.is_ascii() {
         return Err(Error::Invalid("BAD_REALM_ID"));
@@ -135,14 +174,17 @@ pub(super) fn realm(text: &str) -> Result<[u8; 16]> {
     Ok(out)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", feature = "test-harness")
+))]
 pub(super) fn read_ticket(path: &Path) -> Result<bee_core::membership::Ticket> {
     bee_core::membership::Ticket::decode(&protected(path, bee_core::membership::TICKET_LEN)?)
 }
 
 /// 解析监听项。Android 不做接口枚举，因此只接受字面单播地址；端口 0 由内核选择，是合法的。
 pub(super) fn addresses(fields: &[String]) -> Result<Vec<SocketAddr>> {
-    if fields.is_empty() || fields.len() > MAX_BIND_ADDRESSES {
+    if fields.is_empty() || fields.len() > 4 {
         return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
     }
     let mut out = Vec::with_capacity(fields.len());

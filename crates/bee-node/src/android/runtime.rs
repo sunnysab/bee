@@ -98,7 +98,7 @@ pub(crate) fn set_tun(fd: std::os::fd::OwnedFd) -> Result<()> {
 }
 
 /// 建节点，并返回需要周期性地重新发起 Hop 的邻居与必须活到线程结束的序号日志。
-fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, Journal)> {
+pub(super) fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, Journal)> {
     let identity = crate::identity::load(&config.identity_file)?;
     let own = config::read_ticket(&config.ticket_file)?;
     let roots = config
@@ -156,15 +156,10 @@ fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, Journal)> {
         0,
     )?);
 
-    // 控制序号必须单调且跨重启有效：一次重放窗口就等于把旧的控制帧当成新的。
-    let mut journal = Journal::open(
-        &config.state_dir.join("android.sequence"),
-        network,
-        node.id(),
-    )?;
-    if !config.initialize && journal.was_created() {
-        return Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"));
-    }
+    // The durable initialization marker is created before a journal may be created;
+    // subsequent starts must open an existing journal even if initialize stays true.
+    let mut journal =
+        super::sequence::open(&config.state_dir, network, node.id(), config.initialize)?;
     node.signer = bee_core::control::ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
 
     let mut peers = Vec::new();

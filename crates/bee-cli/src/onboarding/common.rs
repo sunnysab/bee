@@ -4,15 +4,15 @@ use bee_core::{
 };
 use std::{
     fs::{self, OpenOptions},
-    io::{ErrorKind, Read},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(target_os = "linux")]
+use std::{io::ErrorKind, os::unix::ffi::OsStrExt};
 /// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee` 提供的固定路径。
+#[cfg(target_os = "linux")]
 pub(crate) const CONTROL_SOCKET: &str = "/run/bee/member.sock";
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 pub(crate) const MAX_MEMBER_CONFIG: usize = 64 * 1024;
@@ -125,6 +125,7 @@ pub(crate) fn checked_directory(path: &Path) -> Result<PathBuf> {
 ///
 /// 目标已存在时只能是普通文件：后面的新建与改写都用 `O_NOFOLLOW` 打开，这里提前给它一个
 /// 确定的错误码，不让符号链接或目录走成一次普通的 IO 失败。
+#[cfg(target_os = "linux")]
 pub(crate) fn checked_config_output(path: &Path) -> Result<()> {
     // 规范写法：`/` 开头、不以分隔符结尾，每段非空且不是 `.` 或 `..`；重复的分隔符同样
     // 留下空段，因此一并拒绝。
