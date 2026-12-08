@@ -24,7 +24,6 @@ import type {
   StatisticsSnapshot,
   StatisticsView,
   TopologyItem,
-  UnitState,
 } from './types'
 import { useConnection } from '../state/connection'
 
@@ -156,17 +155,6 @@ export function useConfig() {
   })
 }
 
-/** 本机单元状态：桥直连 systemd，轮询代价低，5 秒刷新一次即可。 */
-export function useNodeLifecycle() {
-  const attached = useAttached()
-  return useQuery<UnitState>({
-    queryKey: ['bridge', 'apiary.node.lifecycle'],
-    queryFn: api.nodeLifecycle,
-    enabled: attached,
-    refetchInterval: attached ? 5_000 : false,
-    retry: false,
-  })
-}
 
 /** 路由运行时观察与 topology 同档，10 秒。 */
 export function useRoutingObservation() {

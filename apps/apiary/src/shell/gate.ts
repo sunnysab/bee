@@ -58,21 +58,23 @@ export interface GateCopy {
 export type GateState =
   | { kind: 'probing' }
   | { kind: 'ready' }
+  | { kind: 'no-networks' }
   | { kind: 'blocked'; blocked: BlockedKind; copy: GateCopy }
 
 /**
  * 是否该拦在门外。
  *
  * `probing` 也拦：首次启动时不该先闪一下空骨架再跳转。
- * 只有 `connected` 才算通过；门禁页本身不发任何 RPC。
+ * 只有 `connected` 且未明确报告零网络时才放行；门禁页本身不发任何 RPC。
  */
 export function gateState(
   status: ConnectionStatus,
   failure: ConnectionFailure | null,
   user: SessionUser | null,
+  noNetworks = false,
 ): GateState {
   if (status === 'probing') return { kind: 'probing' }
-  if (status === 'connected') return { kind: 'ready' }
+  if (status === 'connected') return { kind: noNetworks ? 'no-networks' : 'ready' }
 
   const code = failure?.code ?? ''
 
