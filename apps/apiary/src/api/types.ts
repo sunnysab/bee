@@ -35,6 +35,20 @@ export interface ServiceDefinitionRecord {
   virtual_port: number
   delegates: Array<{ node: Hex32; port: number }>
 }
+export interface ServiceDefinitionInput {
+  namespace: Hex16
+  virtual_port: number
+  delegates: Array<{ node: Hex32; port: number }>
+  expires: Decimal
+}
+export interface ServiceInstanceInput {
+  service: Hex16
+  id: Hex16
+  definition: Hex32
+  target: Hex32
+  target_port: number
+  weight: 1
+}
 export interface ServiceCandidate { node: Hex32; port: number; definition: Hex32; instance: Hex32 }
 export interface ServiceReceipt { object_id: Hex32; state: 'committed' }
 

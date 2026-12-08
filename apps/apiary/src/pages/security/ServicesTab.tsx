@@ -9,12 +9,14 @@ import { errorMessage, failureOf, rpcCode } from '../../lib/query'
 import { Button, Input, Select } from '../../shell/controls'
 import { Empty, ErrorNote, NotConnected, PageHeader, Section } from '../../shell/primitives'
 import { QueryFallback } from '../../shell/queryState'
-import { useConnection } from '../../state/connection'
+import { DefinitionCreate, InstanceCreate } from './ServiceCreate'
+import { useConnection, useNodeStatus } from '../../state/connection'
 
 type WithdrawKind = 'definition' | 'instance'
 
 export function ServicesTab() {
   const attached = useConnection((state) => state.attached)
+  const node = useNodeStatus()
   const [serviceInput, setServiceInput] = useState('')
   const [service, setService] = useState('')
   const [kind, setKind] = useState<WithdrawKind>('definition')
@@ -92,6 +94,7 @@ export function ServicesTab() {
             ))}
           </ul>
         ) : <Empty>暂无服务定义</Empty>}
+        <DefinitionCreate key={node.data?.node_id ?? ''} localNode={node.data?.node_id ?? ''} onCreated={() => { void definitions.refetch() }} />
       </Section>
       <Section title="服务实例">
         <FormStack>
@@ -100,6 +103,7 @@ export function ServicesTab() {
           </Field>
           <Button className="self-start" icon={<Search size={16} />} disabled={!isNonZeroHex(serviceInput, 16)} onClick={() => selectService(serviceInput)}>查看实例</Button>
         </FormStack>
+        <InstanceCreate definitions={definitionFailure === 'ready' ? definitions.data?.items ?? [] : []} localNode={node.data?.node_id ?? ''} onCreated={() => { if (service) void candidates.refetch() }} />
         {service ? candidateFailure !== 'ready' ? (
           <QueryFallback failure={candidateFailure} error={candidates.error} capability="PUBLISH_SERVICES" />
         ) : candidates.data?.items.length ? (
