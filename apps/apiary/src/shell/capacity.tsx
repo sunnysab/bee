@@ -11,7 +11,7 @@ import { Drawer } from './Drawer'
 import { FactRow, Section } from './primitives'
 
 /**
- * 当前治理容量。
+ * 当前管理容量。
  *
  * 只读本机 `node.status.management.capacity`：它与写入闸门 `State::admits` 同源，
  * 且 `node.status` 免授权、冻结后仍可读。不再从 `management.head` 的 seq 推算——
@@ -22,7 +22,7 @@ export function useCapacity(): CapacityState | null {
 }
 
 /**
- * `unconfigured`：本机根本没配治理面（`management.enabled === false`）。这不是故障，
+ * `unconfigured`：本机根本没配管理面（`management.enabled === false`）。这不是故障，
  * 也没有可处置的动作——所有管理读取都会被拒，但没有东西坏掉。
  * `node-unreadable` / `reason`：配了，但停了或坏了。
  * 判定与 `terminal` 都在 [`lib/capacity.ts`](../lib/capacity.ts) 的
@@ -31,13 +31,13 @@ export function useCapacity(): CapacityState | null {
 export type ManagementStopKind = ManagementStop['kind']
 
 export const MANAGEMENT_STOP_TITLE: Record<ManagementStopKind, string> = {
-  unconfigured: '治理面未配置',
-  'node-unreadable': '治理状态不可用',
-  reason: '治理状态不可用',
+  unconfigured: '管理面未配置',
+  'node-unreadable': '管理状态不可用',
+  reason: '管理状态不可用',
 }
 
 /**
- * 治理面是否已停止。判定见 [`managementStopOf`](../lib/capacity.ts)。
+ * 管理面是否已停止。判定见 [`managementStopOf`](../lib/capacity.ts)。
  *
  * 其他错误（例如 PERMISSION_DENIED）不是「停止」，交给连接门禁或页面自己的错误处理，
  * 不画全局横幅——否则一个没有 DELEGATE_ADMIN 的签署者会看到假警报。
@@ -69,8 +69,8 @@ export function CapacityChip() {
         type="button"
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`治理容量已用 ${percent}%，查看详情`}
-        title={`治理容量：material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}% · ${formatOps.format(capacity.ops)} op；点击查看详情`}
+        aria-label={`管理容量已用 ${percent}%，查看详情`}
+        title={`管理容量：material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}% · ${formatOps.format(capacity.ops)} op；点击查看详情`}
         onClick={() => setOpen(true)}
         className={cn(
           'hidden h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] px-1.5 transition-colors hover:bg-[var(--hover)] min-[1400px]:flex',
@@ -100,7 +100,7 @@ export function CapacityBrief() {
   const danger = capacity.level === 'danger'
   return (
     <Section
-      title="治理容量"
+      title="管理容量"
       className="min-[1400px]:hidden"
       icon={
         <TriangleAlert
@@ -121,7 +121,7 @@ export function CapacityBrief() {
           {`${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)}`}
         </FactRow>
         <FactRow label="已提交 op">{formatOps.format(capacity.ops)}</FactRow>
-        <FactRow label="撞顶后果">全网永久冻结，只能由治理根换 epoch</FactRow>
+        <FactRow label="撞顶后果">全网永久冻结，只能由管理根换 epoch</FactRow>
       </div>
       <CapacityDrawer open={open} onClose={() => setOpen(false)} capacity={capacity} />
     </Section>
@@ -141,7 +141,7 @@ export function CapacityDrawer({
   return (
     <Drawer
       open={open}
-      title="治理容量"
+      title="管理容量"
       subtitle={`material ${formatBytes(capacity.used)} / ${formatBytes(capacity.limit)} · ${percent}%`}
       onClose={onClose}
     >
@@ -175,7 +175,7 @@ export function CapacityDrawer({
         <Section title="上限由什么决定">
           <div className="flex flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
             <p>
-              上面的四个数与写入闸门 State::admits 同源。治理状态是两个 8 MiB 槽，写入按编码后的镜像字节判定，不是按提交条数。
+              上面的四个数与写入闸门 State::admits 同源。管理状态是两个 8 MiB 槽，写入按编码后的镜像字节判定，不是按提交条数。
               镜像 8 MiB 与 material 4 MiB 两套预算同时生效，material 的每 op 成本
               总高于 image 的一半，所以 material 先耗尽——它是真正的闸门。
             </p>
@@ -191,15 +191,15 @@ export function CapacityDrawer({
         <Section title="撞顶以后">
           <div className="flex flex-col gap-2 text-[15px] text-[var(--muted-fg)]">
             <p>
-              治理链不再接受任何 op，全网一致：所有管理读取与提交返回
+              管理链不再接受任何 op，全网一致：所有管理读取与提交返回
               MANAGEMENT_UNAVAILABLE。节点进程本身不会因此退出。
             </p>
             <p>
-              这是永久状态：重启只是重新读到同一份已满的治理状态，不释放任何容量；
+              这是永久状态：重启只是重新读到同一份已满的管理状态，不释放任何容量；
               compact 只释放 image 预算，而 image 预算永远不会先耗尽。
             </p>
             <p>
-              唯一的恢复路径是换 epoch：由治理根发布新的 epoch，全部成员按新 epoch
+              唯一的恢复路径是换 epoch：由管理根发布新的 epoch，全部成员按新 epoch
               重建。删除旧提交或状态文件不能恢复，反而会让本机失去与网络的绑定。
             </p>
           </div>
@@ -213,7 +213,7 @@ export function CapacityDrawer({
  * 全局横幅：`management.head` 报 MANAGEMENT_UNAVAILABLE 时常驻在顶栏下方。
  *
  * 挂在 AppShell 而不是各页面里，所以任何页面都看得到。它不是「加载失败」，
- * 而是治理面已经停止的持久状态。
+ * 而是管理面已经停止的持久状态。
  */
 export function ManagementBanner() {
   const stop = useManagementStop()
@@ -238,11 +238,11 @@ export function ManagementBanner() {
         >
           <TriangleAlert size={18} strokeWidth={2} aria-hidden className="shrink-0" />
           {stop.kind === 'unconfigured'
-            ? '治理面未配置：管理读取与写入都不可用'
+            ? '管理面未配置：管理读取与写入都不可用'
             : stop.cause === 'busy'
               ? // 瞬时：不写成「已停止」，否则用户会以为要人工处置。
-                '治理面写入中：管理读取暂不可用'
-              : '治理状态不可用：所有管理读取与提交已停止'}
+                '管理面写入中：管理读取暂不可用'
+              : '管理状态不可用：所有管理读取与提交已停止'}
         </span>
         <Button
           variant="text"
@@ -263,7 +263,7 @@ export function ManagementBanner() {
           <FactRow label="恢复">
             {stop.kind === 'unconfigured'
               ? '在本机写好 [management] 并重新启动 bee.service'
-              : '需人工处置；重启 bee.service 不会恢复，容量耗尽只能由治理根换 epoch'}
+              : '需人工处置；重启 bee.service 不会恢复，容量耗尽只能由管理根换 epoch'}
           </FactRow>
           <FactRow label="影响">head、提交与全部管理读取都返回 MANAGEMENT_UNAVAILABLE</FactRow>
         </div>

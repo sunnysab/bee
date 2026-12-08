@@ -47,9 +47,9 @@ export interface ManagementCapacity {
 }
 
 /**
- * `node.status.management`：本机治理面的容量与终态。
+ * `node.status.management`：本机管理面的容量与终态。
  *
- * 这块不走 `authorized()`，所以治理面冻结后仍能读到——横幅正是靠它在
+ * 这块不走 `authorized()`，所以管理面冻结后仍能读到——横幅正是靠它在
  * `management.head` 已拒绝时判断原因。
  */
 export interface ManagementStatus {
@@ -57,7 +57,7 @@ export interface ManagementStatus {
   ready: boolean
   /** `ok` 正常；`busy` 瞬时；其余都是终态，见 [`REASON_TEXT`](../lib/capacity.ts)。 */
   unavailable_reason: 'ok' | 'busy' | 'capacity' | 'fork' | 'corrupt' | 'disabled'
-  /** 未启用治理面时为 null。 */
+  /** 未启用管理面时为 null。 */
   capacity: ManagementCapacity | null
 }
 
@@ -68,7 +68,7 @@ export interface NodeStatus {
   ready: boolean
   management_ready: boolean
   business_materialized: boolean
-  /** 本机治理面的容量与终态；旧节点没有这个字段，按缺失处理。 */
+  /** 本机管理面的容量与终态；旧节点没有这个字段，按缺失处理。 */
   management?: ManagementStatus
   head: Head | null
   node_ipv4: string | null
@@ -404,9 +404,9 @@ export interface ManagementSelfGrant {
 
 export interface ManagementSelf {
   public: Hex32
-  /** BLAKE3("mesh-principal-v1\0" ‖ public)，治理授权的真正主体。 */
+  /** BLAKE3("mesh-principal-v1\0" ‖ public)，管理授权的真正主体。 */
   principal: Hex32
-  /** 该密钥是否就是治理根。 */
+  /** 该密钥是否就是管理根。 */
   root: boolean
   /** 本机节点是否持有根签名密钥；与 `root` 是两件事。 */
   local_root: boolean
@@ -527,7 +527,7 @@ export interface PrepareOpResult {
   expires_at: Decimal
 }
 
-/** `apiary.sign_op`：用桥里的 admin 私钥签治理 op 的签名输入。 */
+/** `apiary.sign_op`：用桥里的 admin 私钥签管理 op 的签名输入。 */
 export interface SignOpResult {
   signature: string
   public: Hex32

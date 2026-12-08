@@ -1,7 +1,7 @@
 import type { ManagementCapacity, ManagementStatus } from '../api/types'
 
 /**
- * 治理容量的档位。
+ * 管理容量的档位。
  *
  * `node.status.management.capacity` 给出真实的字节预算：`material_used` 与
  * `material_limit` 就是写入闸门 `State::admits` 用的那两个数。两个预算里 material
@@ -55,19 +55,19 @@ export function capacityOf(capacity: ManagementCapacity | null | undefined): Cap
  * 但保留一条兜底以免出现空白。
  */
 export const REASON_TEXT: Record<ManagementStatus['unavailable_reason'], string> = {
-  ok: '治理面正常。',
+  ok: '管理面正常。',
   busy: '写入进行中，稍等。',
-  capacity: '治理容量已耗尽，需要换 epoch。',
-  fork: '治理历史出现分叉，需要人工处置。',
+  capacity: '管理容量已耗尽，需要换 epoch。',
+  fork: '管理历史出现分叉，需要人工处置。',
   corrupt: '状态文件损坏，需要从备份恢复。',
-  disabled: '治理面未配置或被宿主停止。',
+  disabled: '管理面未配置或被宿主停止。',
 }
 
 /** 千分位：`10500` → `10,500`。 */
 export const formatOps = new Intl.NumberFormat('zh-CN')
 
 /**
- * 治理面停止的处置类别。
+ * 管理面停止的处置类别。
  *
  * `busy` 是瞬时的，绝不能拿来拦页面；其余都是终态，重试不会好。
  */
@@ -81,7 +81,7 @@ export type ManagementStopCause =
   | 'late'
   | 'unknown'
 
-/** 治理面停止的描述；判定与文案都在这里，组件只排版。 */
+/** 管理面停止的描述；判定与文案都在这里，组件只排版。 */
 export interface ManagementStop {
   /** 旧判定的形状，横幅按它分色。 */
   kind: 'node-unreadable' | 'reason' | 'unconfigured'
@@ -101,7 +101,7 @@ const DETAIL_CAUSE: Partial<Record<ManagementStatus['unavailable_reason'], Manag
 }
 
 /**
- * 从 `management.head` 的错误与 `node.status` 判定治理面是否停止。
+ * 从 `management.head` 的错误与 `node.status` 判定管理面是否停止。
  *
  * 判定要求 `management.head` 报 `MANAGEMENT_UNAVAILABLE`——只有这一条能证明管理读取
  * 真的停了（`node.status.ready` 只描述本机视图）。原因取 `node.status.management`：
@@ -120,7 +120,7 @@ export function managementStopOf(
   if (!node) {
     return {
       kind: 'node-unreadable',
-      reason: '本机节点状态 node.status 也不可达，无法判断本机治理视图是否仍在。',
+      reason: '本机节点状态 node.status 也不可达，无法判断本机管理视图是否仍在。',
       terminal: false,
       cause: 'unknown',
     }
@@ -131,8 +131,8 @@ export function managementStopOf(
     return {
       kind: 'reason',
       reason: node.management_ready
-        ? '本机节点报告治理视图就绪，但 management.head 仍被拒绝。'
-        : '本机节点在线，但本机治理视图不可用。',
+        ? '本机节点报告管理视图就绪，但 management.head 仍被拒绝。'
+        : '本机节点在线，但本机管理视图不可用。',
       terminal: false,
       cause: 'late',
     }
@@ -140,7 +140,7 @@ export function managementStopOf(
   if (!status.enabled) {
     return {
       kind: 'unconfigured',
-      reason: '这一节点没有启用治理面，成员、ACL、IPAM 与提交日志都没有可读的来源。',
+      reason: '这一节点没有启用管理面，成员、ACL、IPAM 与提交日志都没有可读的来源。',
       terminal: true,
       cause: 'unconfigured',
     }

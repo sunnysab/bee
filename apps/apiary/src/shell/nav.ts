@@ -1,112 +1,36 @@
 import type { LucideIcon } from 'lucide-react'
-import {
-  Activity,
-  GitBranch,
-  LayoutGrid,
-  Server,
-  Settings,
-  Shield,
-  Stethoscope,
-  Users,
-  Waypoints,
-} from 'lucide-react'
+import { Activity, Settings, Shield, Stethoscope, Users, Waypoints } from 'lucide-react'
 
-export interface NavTab {
-  id: string
-  label: string
-}
+export interface NavTab { id: string; label: string }
+export interface NavItem { id: string; label: string; path: string; icon: LucideIcon; tabs?: NavTab[] }
+export interface NavGroup { id: string; label: string; items: NavItem[] }
 
-export interface NavItem {
-  id: string
-  label: string
-  path: string
-  icon: LucideIcon
-  tabs?: NavTab[]
-}
-
-export interface NavGroup {
-  id: string
-  items: NavItem[]
-}
-
-/** 9 个导航项、三组：观测 / 网络 / 系统。 */
 export const NAV_GROUPS: NavGroup[] = [
-  {
-    id: 'observe',
-    items: [
-      { id: 'overview', label: '概览', path: '/', icon: LayoutGrid },
-      { id: 'topology', label: '拓扑', path: '/topology', icon: Waypoints },
-      {
-        id: 'nodes',
-        label: '节点',
-        path: '/nodes',
-        icon: Server,
-        tabs: [
-          { id: 'nodes', label: '节点' },
-          { id: 'paths', label: '路径' },
-        ],
-      },
-      {
-        id: 'diagnostics',
-        label: '诊断',
-        path: '/diagnostics',
-        icon: Stethoscope,
-        tabs: [
-          { id: 'trace', label: '追踪' },
-          { id: 'connectivity', label: '连通性' },
-          { id: 'routing', label: '路由' },
-        ],
-      },
-      { id: 'observability', label: '观测', path: '/observability', icon: Activity },
-    ],
-  },
-  {
-    id: 'network',
-    items: [
-      { id: 'network-tools', label: '网络管理', path: '/network-tools', icon: Waypoints },
-      {
-        id: 'members',
-        label: '成员',
-        path: '/members',
-        icon: Users,
-        tabs: [
-          { id: 'members', label: '成员' },
-          { id: 'tickets', label: '票据' },
-        ],
-      },
-      {
-        id: 'config-sync',
-        label: '配置同步',
-        path: '/config-sync',
-        icon: GitBranch,
-        tabs: [
-          { id: 'commits', label: '提交' },
-          { id: 'audit', label: '审计' },
-          { id: 'capabilities', label: '能力' },
-        ],
-      },
-      {
-        id: 'security',
-        label: '安全',
-        path: '/security',
-        icon: Shield,
-        tabs: [
-          { id: 'acl', label: 'ACL' },
-          { id: 'ipam', label: 'IPAM' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'system',
-    items: [{ id: 'config', label: '配置', path: '/config', icon: Settings }],
-  },
+  { id: 'monitor', label: '监控', items: [
+    { id: 'overview', label: '概览', path: '/overview', icon: Activity },
+    { id: 'topology', label: '拓扑', path: '/topology', icon: Waypoints },
+  ] },
+  { id: 'members', label: '成员', items: [
+    { id: 'members', label: '成员', path: '/members', icon: Users, tabs: [
+      { id: 'members', label: '成员' }, { id: 'paths', label: '路径' }, { id: 'tickets', label: '票据' }, { id: 'packages', label: '成员包' },
+    ] },
+  ] },
+  { id: 'network', label: '网络配置', items: [
+    { id: 'management', label: '管理', path: '/management', icon: Shield, tabs: [
+      { id: 'acl', label: '访问规则' }, { id: 'ipam', label: '地址池' }, { id: 'commits', label: '提交历史' }, { id: 'audit', label: '审计' }, { id: 'capabilities', label: '权限' },
+    ] },
+  ] },
+  { id: 'local', label: '本机', items: [
+    { id: 'diagnostics', label: '诊断', path: '/diagnostics', icon: Stethoscope, tabs: [
+      { id: 'trace', label: '追踪' }, { id: 'connectivity', label: '连通性' }, { id: 'routing', label: '路由' },
+    ] },
+    { id: 'settings', label: '设置', path: '/settings', icon: Settings, tabs: [
+      { id: 'config', label: '节点配置' }, { id: 'create', label: '创建网络' }, { id: 'join', label: '加入网络' },
+    ] },
+  ] },
 ]
 
 export const ALL_NAV_ITEMS = NAV_GROUPS.flatMap((group) => group.items)
-
-/** 当前路径对应的导航项（最长前缀匹配）。 */
 export function activeNavItem(pathname: string): NavItem | undefined {
-  if (pathname === '/') return ALL_NAV_ITEMS.find((item) => item.path === '/')
-  return ALL_NAV_ITEMS.find((item) => item.path !== '/' && pathname.startsWith(item.path))
+  return ALL_NAV_ITEMS.find((item) => pathname.startsWith(item.path))
 }

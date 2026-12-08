@@ -1,4 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react'
+import { Info } from 'lucide-react'
 import { cn } from '../lib/cn'
 import { useConnection } from '../state/connection'
 import { Button } from './controls'
@@ -22,6 +23,15 @@ export function Dot({ tone, className }: { tone: DotTone; className?: string }) 
     />
   )
 }
+export function ReadDenied(_: { capability: string }) {
+  return (
+    <div className="flex flex-col gap-1 rounded-[var(--radius-group)] border-l-2 border-[var(--warning)] bg-[var(--surface)] px-4 py-3">
+      <div className="flex items-center gap-3"><Info size={16} aria-hidden /><span>没有权限查看</span></div>
+      <div>需要管理员授权。</div>
+    </div>
+  )
+}
+
 
 export function StatusText({ tone, children }: { tone: DotTone; children: ReactNode }) {
   return (
@@ -124,7 +134,7 @@ export function Tabs<T extends string>({
             aria-selected={active}
             onClick={() => onChange(item.value)}
             className={cn(
-              'flex items-center gap-2 border-b-2 pb-2 text-[15px] transition-colors duration-150',
+              'flex shrink-0 items-center gap-2 whitespace-nowrap border-b-2 pb-2 text-[15px] transition-colors duration-150',
               active
                 ? 'border-[var(--honey)] font-semibold text-[var(--fg)]'
                 : 'border-transparent text-[var(--muted-fg)] hover:text-[var(--fg)]',

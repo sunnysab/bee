@@ -4,7 +4,6 @@ import type { PathKind, PathRecord } from '../../api/types'
 import { useConnectivity, useNeighbors, useTelemetry } from '../../api/queries'
 import { formatMicros, shortHex } from '../../lib/format'
 import { counterValue, dropRatio } from '../../lib/telemetry'
-import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Dot, Empty, FactRow, Section } from '../../shell/primitives'
 import { Button, Select } from '../../shell/controls'
 import { cn } from '../../lib/cn'
@@ -216,8 +215,8 @@ export function TraceTab({
             {/* 节点口径：路径本身没有丢包字段，因此单独成行并写明范围。 */}
             <FactRow label="节点丢包" labelWidth="140px">
               {nodeLoss === null || nodeDrops === null || nodeDrops.delivered === null
-                ? '— 还没有计数'
-                : `${(nodeLoss * 100).toFixed(2)}% · 自启动累计 dropped ${nodeDrops.dropped} / delivered ${nodeDrops.delivered}`}
+                ? '—'
+                : `${(nodeLoss * 100).toFixed(2)}%`}
             </FactRow>
           </Section>
 
@@ -250,9 +249,6 @@ export function TraceTab({
             </div>
           </Section>
 
-          <p className="text-[12.5px] text-[var(--subtle-fg)]">
-            路径租约 {paths.length} · {REFRESH_INTERVALS.paths}
-          </p>
         </>
       )}
     </div>

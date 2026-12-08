@@ -1,26 +1,19 @@
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useSearch } from '@tanstack/react-router'
 import { RefreshCw } from 'lucide-react'
 import { useCommits, useManagementHead } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
-import { shortHex } from '../../lib/format'
 import { Button } from '../../shell/controls'
-import { PageHeader, Tabs } from '../../shell/primitives'
+import { PageHeader } from '../../shell/primitives'
 import { ReadGate } from '../../shell/queryState'
 import { CommitsTab } from './CommitsTab'
 import { AuditTab } from './AuditTab'
 import { CapabilitiesTab } from './CapabilitiesTab'
 import { SignerSection } from './SignerSection'
 
-const TABS = [
-  { value: 'commits' as const, label: '提交' },
-  { value: 'audit' as const, label: '审计' },
-  { value: 'capabilities' as const, label: '能力' },
-]
 
 /** 配置同步：提交 / 审计 / 能力。 */
 export function ConfigSyncPage() {
-  const search = useSearch({ from: '/config-sync' }) as { tab?: string }
-  const navigate = useNavigate()
+  const search = useSearch({ from: '/management' }) as { tab?: string }
   const tab =
     search.tab === 'audit' ? 'audit' : search.tab === 'capabilities' ? 'capabilities' : 'commits'
   const node = useNodeStatus()
@@ -30,12 +23,7 @@ export function ConfigSyncPage() {
   return (
     <>
       <PageHeader
-        title="网内配置同步"
-        meta={
-          head.data
-            ? `network ${shortHex(head.data.network, 6, 4)} · epoch ${head.data.epoch} · head ${shortHex(head.data.commit_id, 6, 4)}`
-            : undefined
-        }
+        title="管理"
         actions={
           <Button
             variant="secondary"
@@ -53,12 +41,6 @@ export function ConfigSyncPage() {
 
       <SignerSection />
 
-      <Tabs
-        items={TABS}
-        value={tab}
-        onChange={(value) => navigate({ to: '/config-sync', search: { tab: value } })}
-        hideFrom="lg"
-      />
 
       <ReadGate
         query={node}

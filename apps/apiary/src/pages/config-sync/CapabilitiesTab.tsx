@@ -62,7 +62,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
       const root = self.data.root
       const owners = self.data.grants.filter((grant) => grant.active)
       const proof = root ? '0'.repeat(64) : owners[0]?.grant
-      if (!proof) throw new Error('非治理根身份没有可用授权，无法准备签名材料')
+      if (!proof) throw new Error('非管理根身份没有可用授权，无法准备签名材料')
       return api.prepareOp({
         claims: {
           network: head.data.network,
@@ -117,7 +117,7 @@ export function CapabilitiesTab({ network }: { network: string | null }) {
         failure={headFailure}
         error={head.error}
         capability="DELEGATE_ADMIN"
-        loading="读取治理 head…"
+        loading="读取管理 head…"
       />
     )
   }

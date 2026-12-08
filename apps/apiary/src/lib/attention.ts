@@ -1,5 +1,5 @@
 /**
- * 「需要关注」的纯逻辑：从已读取的本机事实构造条目，并按治理面是否停止裁剪。
+ * 「需要关注」的纯逻辑：从已读取的本机事实构造条目，并按管理面是否停止裁剪。
  *
  * 不碰 React：`node --test` 直接覆盖组合场景。页面与顶栏铃只做排版。
  */
@@ -103,21 +103,21 @@ function attentionItemsOf(
     })
   }
 
-  // 「没配治理面」与「本机视图未就绪」是两件事：前者没有任何写操作可恢复，文案
+  // 「没配管理面」与「本机视图未就绪」是两件事：前者没有任何写操作可恢复，文案
   // 不能说成「稍等」，也不该指向提交日志（那里同样读不到）。`management_ready`
   // 只描述本机，不断言其他成员是否收到，所以这里也不写「已同步/已扩散」。
   if (facts.node?.management?.enabled === false) {
     result.push({
       id: 'management-disabled',
       tone: 'warning',
-      text: '本机未配置治理面，管理读写全部不可用',
+      text: '本机未配置管理面，管理读写全部不可用',
       to: '/config',
     })
   } else if (facts.node?.management_ready === false) {
     result.push({
       id: 'management-unready',
       tone: 'destructive',
-      text: '本机治理视图未就绪，写操作不可用',
+      text: '本机管理视图未就绪，写操作不可用',
       to: '/config-sync',
       tab: 'commits',
     })
@@ -146,14 +146,14 @@ function attentionItemsOf(
   return result.sort((a, b) => RANK[a.tone] - RANK[b.tone])
 }
 
-/** 治理面自身的条目；横幅或整屏门禁已经在说同一件事。 */
+/** 管理面自身的条目；横幅或整屏门禁已经在说同一件事。 */
 const GOVERNANCE_IDS: Record<string, true> = {
   'management-unready': true,
   'management-disabled': true,
 }
 
 /**
- * 裁掉治理面自身的条目。
+ * 裁掉管理面自身的条目。
  *
  * 只裁这两条：「读不到本机成员 / 路径」是独立事实，横幅不能替代，任何停止原因下
  * 都必须保留。私有：裁剪永远与截断同一个入口，见 [`visibleAttentionItems`]。
@@ -165,7 +165,7 @@ function withoutGovernanceItems(items: AttentionItem[]): AttentionItem[] {
 /**
  * 页面与铃实际展示的条目：已排序、已裁剪、已截断到 [`MAX_ITEMS`] 条。
  *
- * 先裁再截断。顺序反过来（旧实现）会让被裁掉的治理面条目白占一个名额，把第四条
+ * 先裁再截断。顺序反过来（旧实现）会让被裁掉的管理面条目白占一个名额，把第四条
  * 合法条目挤出去：页面上于是「少了一项」而不是「少了一条重复」。
  *
  * 时序上的一个已知窗口：`node.status` 与 `management.head` 是两次独立读取，前者
@@ -197,7 +197,7 @@ export function attentionEmptyText(state: {
   unreadable: boolean
 }): string {
   if (state.loading) return '读取中…'
-  if (state.governanceStopped) return '治理面暂不可用，见上方横幅。'
+  if (state.governanceStopped) return '管理面暂不可用，见上方横幅。'
   if (state.unreadable) return '部分本机事实读不到，无法判断是否有需要处理的事项。'
   return '没有需要处理的事项。'
 }

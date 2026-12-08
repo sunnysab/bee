@@ -1,10 +1,4 @@
-/**
- * 治理表单的共用控件：字段（含来源标注与本地校验）、期限输入、只读提示条。
- *
- * 所有文案都只出现在这三处之一，页面不再各自发明一套。字段来源是固定词汇：
- * `来自 members.list` / `来自 acl.rules` / `来自 ipam.pools` / `来自 ipam.claims` /
- * `手填` / `派生` / `随机生成`。
- */
+/** 管理表单的共用控件。 */
 
 import { Info } from 'lucide-react'
 import type { ReactNode } from 'react'
@@ -12,34 +6,19 @@ import { cn } from '../lib/cn'
 import { Input, Select } from '../shell/controls'
 import { PERMANENT, isTerm, localInputToSeconds, secondsToLocalInput } from './model'
 
-/** 字段来源标注：治理表单的固定词汇，新增来源时同步这里。 */
-export type FieldSource =
-  | '来自 members.list'
-  | '来自 acl.rules'
-  | '来自 ipam.pools'
-  | '来自 ipam.claims'
-  | '手填'
-  | '派生'
-  | '随机生成'
-
-export function SourceTag({ source }: { source: FieldSource }) {
-  return <span className="text-[12.5px] text-[var(--subtle-fg)]">{source}</span>
-}
 
 /**
- * 一个字段：标签 + 来源 + 输入 + 行内错误。
+ * 一个字段：标签、输入与行内错误。
  *
  * 错误只在该字段非空且不合法时出现，避免空表单一片红。
  */
 export function Field({
   label,
-  source,
   error,
   hint,
   children,
 }: {
   label: ReactNode
-  source?: FieldSource | undefined
   error?: string | null | undefined
   hint?: ReactNode
   children: ReactNode
@@ -48,7 +27,6 @@ export function Field({
     <label className="flex min-w-0 flex-col gap-1">
       <span className="flex flex-wrap items-baseline justify-between gap-x-3">
         <span className="text-[15px] text-[var(--fg)]">{label}</span>
-        {source ? <SourceTag source={source} /> : null}
       </span>
       {children}
       {hint ? <span className="text-[12.5px] text-[var(--muted-fg)]">{hint}</span> : null}
@@ -92,14 +70,12 @@ export function HexInput({
  */
 export function TermField({
   label,
-  source,
   value,
   onChange,
   nowSeconds,
   disabled,
 }: {
   label: ReactNode
-  source?: FieldSource | undefined
   value: string
   onChange: (value: string) => void
   nowSeconds: number
@@ -108,7 +84,7 @@ export function TermField({
   const permanent = value === PERMANENT
   const error = value === '' ? null : isTerm(value, nowSeconds) ? null : '必须是未来的时间，或「永久」'
   return (
-    <Field label={label} source={source} error={error}>
+    <Field label={label} error={error}>
       <div className="flex flex-wrap items-center gap-2">
         <Select
           value={permanent ? 'permanent' : 'timed'}
@@ -173,26 +149,6 @@ export function InfoBar({
   )
 }
 
-/** 只读原因：区分「本机没有这条记录」与「本机不给你看」。 */
-export function ReadDenied({
-  capability,
-  children,
-}: {
-  capability: string
-  children?: ReactNode
-}) {
-  return (
-    <InfoBar tone="denied" title={`本机不给这个身份读：缺少 ${capability}`}>
-      {children ?? (
-        <>
-          <span className="font-mono">PERMISSION_DENIED</span> 与本机「没有记录」是两件事，这里只
-          说明是权限问题。需治理根提交一条 <span className="font-mono">grant_capability</span>
-          授权，mask 覆盖该能力、scope 覆盖全网，或由已获授权者在其范围内向下授权。
-        </>
-      )}
-    </InfoBar>
-  )
-}
 
 /** 勾选：整行可点，触屏 44 高。 */
 export function Toggle({

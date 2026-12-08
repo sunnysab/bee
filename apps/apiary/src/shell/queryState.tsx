@@ -9,8 +9,7 @@ import type { ReactNode } from 'react'
 import { useConnection } from '../state/connection'
 import { errorMessage, failureOf, rpcCode } from '../lib/query'
 import type { QueryFailure, QueryLike } from '../lib/query'
-import { ReadDenied } from '../governance/Fields'
-import { Empty, ErrorNote, NotConnected } from './primitives'
+import { Empty, ErrorNote, NotConnected, ReadDenied } from './primitives'
 
 export interface QueryFallbackProps {
   failure: Exclude<QueryFailure, 'ready'>

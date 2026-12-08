@@ -6,7 +6,6 @@ import { useConnectivity, useTelemetry } from '../../api/queries'
 import type { DirectProbeEvent, PunchStatus } from '../../api/types'
 import { formatRemaining, shortHex } from '../../lib/format'
 import { useNow } from '../../lib/hooks'
-import { REFRESH_INTERVALS } from '../../lib/labels'
 import { Button } from '../../shell/controls'
 import { Empty, FactRow, Section } from '../../shell/primitives'
 import { cn } from '../../lib/cn'
@@ -213,7 +212,6 @@ export function ConnectivityTab() {
         )}
       </Section>
 
-      <p className="text-[12.5px] text-[var(--subtle-fg)]">{REFRESH_INTERVALS.connectivity}</p>
     </>
   )
 }

@@ -1,4 +1,4 @@
-import { Activity, ArrowUpDown, ChartLine, Download, Gauge, Waypoints } from 'lucide-react'
+import { Activity, ChartLine, Download, Gauge } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import {
   Area,
@@ -11,25 +11,37 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { usePaths, useTelemetry } from '../../api/queries'
+import type { TelemetryQuery } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { downloadJson } from '../../lib/download'
-import { formatCount, formatMicros, formatRate, formatSince } from '../../lib/format'
+import { formatCount, formatMicros, formatRate } from '../../lib/format'
 import { useNow } from '../../lib/hooks'
 import { cn } from '../../lib/cn'
 import { Button } from '../../shell/controls'
 import {
   BarRow,
   Empty,
-  Metric,
-  MetricCell,
-  MetricRow,
   PageHeader,
   Section,
 } from '../../shell/primitives'
-import { byteRateSeries, dropRatio, histogramPercentile } from '../../lib/telemetry'
+import { byteRateSeries, histogramPercentile } from '../../lib/telemetry'
 import { failureOf } from '../../lib/query'
 import { QueryFallback, ReadGate } from '../../shell/queryState'
+const COUNTER_LABELS: Record<string, string> = {
+  packets_sent_total: '发送数据包',
+  bytes_sent_total: '发送字节',
+  packets_received_total: '接收数据包',
+  bytes_received_total: '接收字节',
+  tcp_enqueued_total: 'TCP 排队数据包',
+  tcp_enqueued_bytes_total: 'TCP 排队字节',
+  delivered_packets_total: '已交付数据包',
+  delivered_bytes_total: '已交付字节',
+  forwarded_packets_total: '转发数据包',
+  path_quality_moves_total: '路径质量变化',
+  config_submit_accepted_total: '已接受配置提交',
+  config_submit_rejected_total: '已拒绝配置提交',
+}
+
 
 const RANGES = [
   { value: '1h', label: '1h', ms: 3600_000 },
@@ -40,10 +52,8 @@ const RANGES = [
 type Range = (typeof RANGES)[number]['value']
 
 /** 观测：速率口径为主，累计为辅；历史由本页轮询累积，无数据不画 0 线。 */
-export function ObservabilityPage() {
+export function ObservabilityPage({ telemetry }: { telemetry: TelemetryQuery }) {
   const node = useNodeStatus()
-  const paths = usePaths()
-  const telemetry = useTelemetry()
   const [range, setRange] = useState<Range>('1h')
   const now = useNow(1000)
 
@@ -79,15 +89,6 @@ export function ObservabilityPage() {
 
   const latest = samples[samples.length - 1]
   const latestRate = rateSeries[rateSeries.length - 1]?.value ?? null
-  const sendRate =
-    byteRateSeries(samples, ['bytes_sent_total']).slice(-1)[0]?.value ?? null
-  const receiveRate =
-    byteRateSeries(samples, ['bytes_received_total']).slice(-1)[0]?.value ?? null
-  const rttP95 =
-    latest && telemetry.data
-      ? histogramPercentile(latest.snapshot, 0, telemetry.data.histogram_bounds_us, 0.95)
-      : null
-  const loss = telemetry.data ? dropRatio(telemetry.data) : null
 
   const counters = useMemo(() => {
     if (!latest) return []
@@ -115,13 +116,11 @@ export function ObservabilityPage() {
   })
   const maxBucket = Math.max(1, ...buckets)
   const telemetryFailure = failureOf(telemetry)
-  const pathsFailure = failureOf(paths)
 
   return (
     <>
       <PageHeader
-        title="观测"
-        meta={node.data ? `本机快照 · 最后刷新 ${formatSince(telemetry.dataUpdatedAt || undefined, now)}` : undefined}
+        title="趋势"
         actions={
           <>
             <div className="flex items-center gap-3">
@@ -164,47 +163,11 @@ export function ObservabilityPage() {
 
       <ReadGate query={node} method="observability.statistics" loading="读取本机遥测视图…">
         <>
-          <MetricRow>
-            <MetricCell>
-              <Metric
-                label="吞吐"
-                icon={<Gauge size={16} strokeWidth={1.75} />}
-                value={latestRate === null ? '—' : formatRate(latestRate)}
-                sub={`↑ ${sendRate === null ? '—' : formatRate(sendRate)} ↓ ${
-                  receiveRate === null ? '—' : formatRate(receiveRate)
-                }`}
-              />
-            </MetricCell>
-            <MetricCell>
-              <Metric
-                label="活跃路径"
-                icon={<Waypoints size={16} strokeWidth={1.75} />}
-                value={pathsFailure === 'ready' ? paths.data?.items.length ?? '—' : '—'}
-                sub={pathsFailure === 'ready' ? '本机快照' : '读不到本机路径'}
-              />
-            </MetricCell>
-            <MetricCell>
-              <Metric
-                label="RTT p95"
-                icon={<Gauge size={16} strokeWidth={1.75} />}
-                value={rttP95 === null ? '—' : formatMicros(rttP95)}
-                sub="当前快照"
-              />
-            </MetricCell>
-            <MetricCell>
-              <Metric
-                label="节点丢包"
-                icon={<ArrowUpDown size={16} strokeWidth={1.75} />}
-                value={loss === null ? '—' : `${(loss * 100).toFixed(2)}%`}
-                sub={loss === null ? '还没有计数' : 'drops / (delivered + drops)'}
-              />
-            </MetricCell>
-          </MetricRow>
 
           <Section title="吞吐" icon={<Gauge size={16} strokeWidth={1.75} />} actions={<span className="font-mono">{latestRate === null ? '—' : formatRate(latestRate)}</span>}>
             {chartData.length < 2 ? (
               <div className="flex h-[180px] items-center justify-center text-[var(--muted-fg)]">
-                采样中，2 秒后出图
+                暂无数据
               </div>
             ) : (
               <div className="h-[180px] w-full">
@@ -266,7 +229,7 @@ export function ObservabilityPage() {
           >
             {latencyData.length < 2 ? (
               <div className="flex h-[120px] items-center justify-center text-[var(--muted-fg)]">
-                采样中，2 秒后出图
+                暂无数据
               </div>
             ) : (
               <div className="h-[120px] w-full">
@@ -286,7 +249,6 @@ export function ObservabilityPage() {
           <Section
             title="计数器"
             icon={<Activity size={16} strokeWidth={1.75} />}
-            meta="自启动累计 · 速率按两次采样差分"
           >
             {telemetryFailure !== 'ready' ? (
               <QueryFallback
@@ -299,13 +261,13 @@ export function ObservabilityPage() {
               <Empty>尚未读到遥测快照。</Empty>
             ) : (
               <div className="grid grid-cols-1 gap-x-8 md:grid-cols-2">
-                {counters.slice(0, 12).map((counter) => (
+                {counters.filter((counter) => COUNTER_LABELS[counter.name]).map((counter) => (
                   <div
                     key={counter.name}
                     className="flex min-h-6 items-center gap-3"
                   >
                     <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-[var(--muted-fg)]">
-                      {counter.name}
+                      {COUNTER_LABELS[counter.name]}
                     </span>
                     <span className="shrink-0 tabular-nums">
                       {formatCount(counter.total)}
@@ -319,7 +281,7 @@ export function ObservabilityPage() {
             )}
           </Section>
 
-          <Section title="RTT 分布" icon={<ChartLine size={16} strokeWidth={1.75} />} meta={`当前快照 · 采集 2s · 窗口 ${range}`}>
+          <Section title="RTT 分布" icon={<ChartLine size={16} strokeWidth={1.75} />}>
             {buckets.length === 0 ? (
               <Empty>尚无 RTT 采样。</Empty>
             ) : (

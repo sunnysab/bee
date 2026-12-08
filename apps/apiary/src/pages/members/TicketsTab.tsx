@@ -3,23 +3,19 @@ import { useEffect, useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { z } from 'zod'
 import { api } from '../../api/client'
-import { RpcError } from '../../api/bridge'
 import type { MemberRecord, TicketClaims, TicketInspect } from '../../api/types'
 import { formatRemaining, formatUnixSeconds, shortHex } from '../../lib/format'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button, Input } from '../../shell/controls'
 import { Drawer } from '../../shell/Drawer'
+import { ActionError } from '../../shell/ActionError'
 import { Dot, Empty, ErrorNote, FactRow, Section } from '../../shell/primitives'
-import { Field, FormStack, HexInput, InfoBar, TermField, Toggle } from '../../governance/Fields'
+import { Field, FormStack, HexInput, TermField, Toggle } from '../../governance/Fields'
 import { localInputToSeconds, secondsToLocalInput } from '../../governance/model'
 
 const ONE_DAY = 24 * 3600 * 1000
 
-/** 从错误里取 RPC 码；`ErrorNote` 用它区分失败种类。 */
-function codeOf(error: unknown): string | undefined {
-  return error instanceof RpcError ? error.code : undefined
-}
 
 interface TicketRow {
   node: string
@@ -34,12 +30,12 @@ const DECIMAL = /^[0-9]+$/
 
 const claimsSchema = z
   .object({
-    authority_ref: z.string().regex(HEX64, 'authority_ref 必须是 64 位十六进制'),
-    network: z.string().regex(HEX64, 'network 必须是 64 位十六进制'),
-    subject: z.string().regex(HEX64, 'subject 必须是 64 位十六进制'),
-    revision: z.string().regex(/^[1-9][0-9]*$/, 'revision 必须是非零十进制'),
-    valid_from: z.string().regex(DECIMAL, 'valid_from 必须是 Unix 秒'),
-    expires: z.string().regex(DECIMAL, 'expires 必须是 Unix 秒'),
+    authority_ref: z.string().regex(HEX64, '管理员公钥必须是 64 位十六进制字符'),
+    network: z.string().regex(HEX64, '网络标识无效'),
+    subject: z.string().regex(HEX64, '成员公钥必须是 64 位十六进制字符'),
+    revision: z.string().regex(/^[1-9][0-9]*$/, '版本号必须为正整数'),
+    valid_from: z.string().regex(DECIMAL, '生效时间无效'),
+    expires: z.string().regex(DECIMAL, '到期时间无效'),
     relay: z.boolean(),
     data: z.boolean(),
   })
@@ -131,11 +127,11 @@ export function TicketsTab({
     },
     {
       id: 'relay-data',
-      header: 'relay/data',
+      header: '角色',
       meta: { width: '96px' },
       cell: ({ row }) => (
         <span className="text-[var(--muted-fg)]">
-          {row.original.relay ? 'relay' : '—'} · {row.original.data ? 'data' : '—'}
+          {row.original.relay ? '中继' : '—'} · {row.original.data ? '数据' : '—'}
         </span>
       ),
     },
@@ -178,7 +174,6 @@ export function TicketsTab({
             <Button
               variant="primary"
               size="sm"
-              title="签发一张有效期不超过 3600 秒的票据；需要 MANAGE_MEMBERS 与本机 Authority"
               icon={<Ticket size={16} strokeWidth={1.75} />}
               onClick={() => {
                 setIssueSubject('')
@@ -304,7 +299,7 @@ function InspectDrawer({
         </label>
 
         {inspect.isError ? (
-          <ErrorNote message={inspect.error.message} code={codeOf(inspect.error)} />
+          <ActionError error={inspect.error} />
         ) : null}
 
         {result ? (
@@ -450,21 +445,16 @@ function IssueDrawer({
       }
     >
       <div className="flex flex-col gap-4">
-        <InfoBar tone="info" title="authority_ref 必须是本机配置的 Authority 公钥">
-          bee 只接受本机 <span className="font-mono">[admin_authority].signer_file</span> 对应的
-          公钥；取不到时签发会回 <span className="font-mono">SIGNER_UNAVAILABLE</span>。同一
-          subject 的 revision 只能前进，撤销后要再签发必须用更大的 revision。
-        </InfoBar>
 
         <FormStack>
-          <Field label="authority_ref" source="手填">
+          <Field label="管理员公钥">
             <HexInput
               value={values.authority_ref}
               bytes={32}
               onChange={(value) => setValues((current) => ({ ...current, authority_ref: value }))}
             />
           </Field>
-          <Field label="network" source="派生" hint="取自本机 head；票据只能签发给本机网络。">
+          <Field label="网络标识">
             {network ? (
               <span className="break-all font-mono text-[15px]">{network}</span>
             ) : (
@@ -473,14 +463,14 @@ function IssueDrawer({
               </span>
             )}
           </Field>
-          <Field label="subject" source="手填" hint="目标设备的 32 字节公钥，不是 NodeID。">
+          <Field label="成员公钥">
             <HexInput
               value={values.subject}
               bytes={32}
               onChange={(value) => setValues((current) => ({ ...current, subject: value }))}
             />
           </Field>
-          <Field label="revision" source="手填" hint="同一 subject 必须严格递增，否则 REVISION_CONFLICT。">
+          <Field label="版本号" hint="重新签发时需要使用更大的版本号。">
             <Input
               value={values.revision}
               inputMode="numeric"
@@ -492,15 +482,15 @@ function IssueDrawer({
           </Field>
           <TermField
             label="有效至"
-            source="手填"
+
             value={values.expires}
             onChange={(value) => setValues((current) => ({ ...current, expires: value }))}
             nowSeconds={Math.floor(now / 1000)}
           />
           <Field
             label="生效"
-            source="手填"
-            hint="服务端要求 生效 < 到期，且窗口不超过 3600 秒。"
+
+            hint="有效期最长一小时。"
           >
             <Input
               type="datetime-local"
@@ -515,12 +505,12 @@ function IssueDrawer({
           </Field>
           <div className="flex flex-wrap gap-6">
             <Toggle
-              label="relay"
+              label="中继"
               checked={values.relay}
               onChange={(checked) => setValues((current) => ({ ...current, relay: checked }))}
             />
             <Toggle
-              label="data"
+              label="数据"
               checked={values.data}
               onChange={(checked) => setValues((current) => ({ ...current, data: checked }))}
             />
@@ -535,10 +525,10 @@ function IssueDrawer({
 
         {error ? <ErrorNote message={error} /> : null}
         {issue.isError ? (
-          <ErrorNote message={issue.error.message} code={codeOf(issue.error)} />
+          <ActionError error={issue.error} />
         ) : null}
         {revoke.isError ? (
-          <ErrorNote message={revoke.error.message} code={codeOf(revoke.error)} />
+          <ActionError error={revoke.error} />
         ) : null}
 
         {issue.isSuccess ? (

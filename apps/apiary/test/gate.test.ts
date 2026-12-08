@@ -184,9 +184,9 @@ test('重新检测的文案点明「重新登录」，成功文案说清 newgrp 
   assert.equal(AUTHORIZER, 'wheel 组成员')
 })
 
-// —— 第二道门禁：治理面停止 ——
+// —— 第二道门禁：管理面停止 ——
 
-const headDown = { code: 'MANAGEMENT_UNAVAILABLE', message: '治理面不可用' }
+const headDown = { code: 'MANAGEMENT_UNAVAILABLE', message: '管理面不可用' }
 
 function stopped(reason: string, enabled = true) {
   return managementStopOf(headDown, {
@@ -214,7 +214,7 @@ test('四种终态都门禁', () => {
   }
 })
 
-test('未配置治理面也是终态', () => {
+test('未配置管理面也是终态', () => {
   const stop = stopped('ok', false)
   assert.equal(stop?.terminal, true)
   assert.equal(stop?.cause, 'unconfigured')
@@ -227,7 +227,7 @@ test('读不到 node.status 不是终态，交给连接门禁', () => {
   assert.equal(stop?.kind, 'node-unreadable')
 })
 
-test('治理面正常或别的错误不构成停止', () => {
+test('管理面正常或别的错误不构成停止', () => {
   assert.equal(managementStopOf(null, undefined), null)
   assert.equal(
     managementStopOf({ code: 'PERMISSION_DENIED', message: '无权限' }, { management: null }),

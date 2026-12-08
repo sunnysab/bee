@@ -1,5 +1,5 @@
 /**
- * 治理提交引擎：串行、一次一个 op、失败即停、不自动重试。
+ * 管理提交引擎：串行、一次一个 op、失败即停、不自动重试。
  *
  * 流程严格照 `governance-ui.md` §4.4：
  *
@@ -11,7 +11,7 @@
  *    本机已提交。第三层「对端未知」永远不可观测，界面不推断。
  *
  * 绝不并发：两个在途 op 用同一个 `author_seq` 会触发 `MANAGEMENT_AUTHOR_EQUIVOCATION`，
- * 然后把作者永久隔离——这是治理层最贵的错误。
+ * 然后把作者永久隔离——这是管理层最贵的错误。
  */
 
 import { api } from '../api/client'
@@ -20,7 +20,7 @@ import { KIND_LABEL, buildClaims, buildParents, requiredCapability } from './mod
 import type { DraftItem } from './model'
 
 /**
- * 本机现在的治理快照；提交前重读它核对目标版本。
+ * 本机现在的管理快照；提交前重读它核对目标版本。
  *
  * `membersRead` / `rulesRead` 记录那两页是否真的读到了（而不是被 `PERMISSION_DENIED`
  * 或未连接）。读不到就不能核对版本，删除类动作一律不提交——宁可停下，也不要拿一份
@@ -98,7 +98,7 @@ export function staleness(item: DraftItem, snapshot: Snapshot): string | null {
     const node = item.action.node
     if (typeof node !== 'string') return '草稿缺少目标节点'
     if (!snapshot.members.some((member) => member.node === node)) {
-      return '该成员已不在治理表中'
+      return '该成员已不在管理表中'
     }
     return null
   }
@@ -294,7 +294,7 @@ export async function submitBatch(
 /**
  * 1 秒一次、最多 35 次；`op_status` 在成员 socket 上免认证，任何身份都能轮询自己的
  * op。轮询期间 `state:"unknown"` 不是失败（进程重启会丢内存队列），继续等满 35 秒
- * 后如实返回 `null`，由界面标「等待治理根 / 结果未确认」。
+ * 后如实返回 `null`，由界面标「等待管理根 / 结果未确认」。
  */
 async function pollStatus(
   opId: string,

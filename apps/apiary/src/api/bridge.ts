@@ -4,7 +4,7 @@
  * 嵌入入口（未来由 bee-node 注入）在页面加载前后设置：
  *   window.__apiary = {
  *     invoke(method, params) { ... },   // 返回管理 RPC 的 result 对象
- *     info()   { ... },                 // 可选：版本与已配置上游
+ *     info()   { ... },                 // 可选：版本与控制 socket
  *     subscribe(listener) { ... },      // 可选：连接状态变化事件
  *   }
  *
@@ -20,17 +20,10 @@ import { listen } from '@tauri-apps/api/event'
 
 export type JsonObject = object
 
-export interface UpstreamRef {
-  id: string
-  label: string
-  kind: 'local' | 'ssh'
-  readOnly: boolean
-}
 
 export interface BridgeInfo {
   version: string
   socket: string
-  upstreams?: UpstreamRef[]
 }
 
 export interface BridgeEvent {

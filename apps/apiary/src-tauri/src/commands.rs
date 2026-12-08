@@ -82,8 +82,7 @@ impl std::error::Error for ApiaryError {}
 
 /// 桥自报的身份，对应前端的 `BridgeInfo`。
 ///
-/// `socket` 是实际连上的控制 socket；上游列表由后续实现按需补上，前端在没有
-/// `upstreams` 时按「本机」处理。
+/// `socket` 是实际连上的控制 socket。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Info {
@@ -98,12 +97,12 @@ pub struct Info {
 /// 命令层只依赖这个 trait，所以换成嵌入式 `bee-node` 时不需要改前端或命令签名。
 #[async_trait]
 pub trait NodeLink: Send + Sync + 'static {
-    /// 桥的身份与上游列表。
+    /// 桥的身份。
     async fn info(&self) -> Result<Info, ApiaryError>;
 
     /// 执行一次管理 RPC，返回未经包装的 `result`。
     ///
-    /// `key` 是可选幂等键；服务端对治理写方法（`management.submit_op`、`members.add`、
+    /// `key` 是可选幂等键；服务端对管理写方法（`management.submit_op`、`members.add`、
     /// `members.remove`）强制要求它。
     async fn call(
         &self,
@@ -470,8 +469,7 @@ pub fn apiary_session_user() -> Option<SessionUser> {
     let (name, primary_gid) = session_passwd()?;
     let configured = configured_groups(&name, primary_gid).unwrap_or_default();
     let active = active_groups();
-    let (apiary_configured, apiary_active) =
-        group_membership(apiary_gid(), configured, active);
+    let (apiary_configured, apiary_active) = group_membership(apiary_gid(), configured, active);
     Some(SessionUser {
         name,
         apiary_configured,
@@ -560,26 +558,15 @@ fn configured_groups(name: &str, primary_gid: u32) -> Option<Vec<u32>> {
     let primary_gid = primary_gid as libc::gid_t;
     let mut count: libc::c_int = 32;
     let mut groups = vec![0 as libc::gid_t; count as usize];
-    let mut status = unsafe {
-        libc::getgrouplist(
-            name.as_ptr(),
-            primary_gid,
-            groups.as_mut_ptr(),
-            &mut count,
-        )
-    };
+    let mut status =
+        unsafe { libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count) };
     if status < 0 {
         if count <= 0 {
             return None;
         }
         groups.resize(count as usize, 0);
         status = unsafe {
-            libc::getgrouplist(
-                name.as_ptr(),
-                primary_gid,
-                groups.as_mut_ptr(),
-                &mut count,
-            )
+            libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count)
         };
         if status < 0 {
             return None;

@@ -1,172 +1,89 @@
+import { useMutation } from '@tanstack/react-query'
+import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useState } from 'react'
+import { api } from '../../api/client'
+import { useAclRules, useIpamClaims, useNeighbors, usePaths } from '../../api/queries'
 import type { MemberRecord } from '../../api/types'
-import { formatRemaining, formatUnixSeconds, shortHex } from '../../lib/format'
-import { PERMANENT } from '../../governance/model'
-import { DataTable } from '../../shell/DataTable'
-import type { ApiColumn } from '../../shell/DataTable'
+import { useNodeStatus } from '../../state/connection'
+import { formatUnixSeconds, shortHex } from '../../lib/format'
+import { failureOf } from '../../lib/query'
+import { PERMANENT, memberRemoveAction, newDraftId } from '../../governance/model'
+import { useDraftQueue } from '../../governance/draft'
+import { useGovernanceContext } from '../../governance/context'
+import { ActionError } from '../../shell/ActionError'
+import { Button } from '../../shell/controls'
 import { Drawer } from '../../shell/Drawer'
-import { Dot, Empty } from '../../shell/primitives'
+import { QueryFallback } from '../../shell/queryState'
+import { Empty } from '../../shell/primitives'
 
-interface Row extends MemberRecord {
-  expiresMs: number
-  state: 'valid' | 'expiring' | 'expired'
-}
+export function MembersTab({ members, localId }: { members: readonly MemberRecord[]; localId: string | null }) {
+  const search = useSearch({ from: '/members' }) as { tab?: string; member?: string }
+  const navigate = useNavigate()
+  const neighbors = useNeighbors()
+  const paths = usePaths()
+  const claims = useIpamClaims()
+  const acl = useAclRules()
+  const local = useNodeStatus()
+  const addDraft = useDraftQueue((state) => state.add)
+  const { draftBlockedReason } = useGovernanceContext()
+  const [drafted, setDrafted] = useState(false)
+  const disconnect = useMutation({ mutationFn: (peer: string) => api.disconnectPeer(peer) })
+  const selected = members.find((member) => member.node === search.member)
+  const select = (member?: string) => {
+    setDrafted(false)
+    navigate({ to: '/members', search: { ...search, tab: 'members', member } })
+  }
+  const claimsFailure = failureOf(claims)
+  const aclFailure = failureOf(acl)
+  const pathsFailure = failureOf(paths)
+  const pathsKnown = failureOf(paths) === 'ready'
+  const neighborFor = (id: string) => neighbors.data?.items.find((item) => item.node === id)
+  const memberPaths = (id: string) => (paths.data?.items ?? []).filter((path) => path.peer === id)
+  const aliasFor = (id: string) => id === localId ? local.data?.alias : neighborFor(id)?.alias
+  const addressFor = (id: string) => id === localId
+    ? local.data?.node_ipv6 ?? local.data?.node_ipv4
+    : neighborFor(id)?.node_ipv6 ?? neighborFor(id)?.node_ipv4 ?? claims.data?.items.find((claim) => claim.node === id)?.address
+  const statusFor = (id: string) => id === localId ? '本机' : !pathsKnown ? '未知' : memberPaths(id).length ? '可达' : '不可达'
+  const kindFor = (id: string) => {
+    if (!pathsKnown) return '—'
+    const kinds = memberPaths(id)
+    return [kinds.some((path) => path.kind === 'direct') ? '直连' : '', kinds.some((path) => path.kind === 'relay') ? '中继' : ''].filter(Boolean).join(' / ') || '—'
+  }
+  const nameFor = (id: string) => aliasFor(id) || shortHex(id)
 
-export function MembersTab({
-  members,
-  localId,
-  now,
-}: {
-  members: readonly MemberRecord[]
-  localId: string | null
-  now: number
-}) {
-  const [selected, setSelected] = useState<MemberRecord | null>(null)
-
-  const rows: Row[] = members.map((member) => {
-    // `u64::MAX` 是「永久」，换算成毫秒会溢出成天文数字，不能拿去算剩余。
-    const permanent = member.expires === PERMANENT
-    const expiresMs = permanent ? Number.POSITIVE_INFINITY : Number(member.expires) * 1000
-    const remaining = expiresMs - now
-    return {
-      ...member,
-      expiresMs,
-      state: remaining <= 0 ? 'expired' : remaining <= 24 * 3600 * 1000 ? 'expiring' : 'valid',
-    }
-  })
-
-  const columns: ReadonlyArray<ApiColumn<Row>> = [
-    {
-      id: 'status',
-      header: '',
-      meta: { width: '28px' },
-      cell: ({ row }) => (
-        <Dot tone={row.original.state === 'valid' ? 'success' : row.original.state === 'expiring' ? 'warning' : 'idle'} />
-      ),
-    },
-    {
-      id: 'node',
-      header: '节点',
-      meta: { width: '220px' },
-      cell: ({ row }) => (
-        <span className="flex items-center gap-2">
-          <span className="font-mono">{shortHex(row.original.node)}</span>
-          {row.original.node === localId ? (
-            <span className="text-[12.5px] text-[var(--muted-fg)]">本机</span>
-          ) : null}
-        </span>
-      ),
-    },
-    {
-      id: 'revision',
-      header: 'revision',
-      meta: { width: '88px', align: 'right' },
-      cell: () => <span className="text-[var(--muted-fg)]">—</span>,
-    },
-    {
-      id: 'relay',
-      header: 'relay',
-      meta: { width: '64px' },
-      cell: ({ row }) => <span>{row.original.relay ? '是' : '—'}</span>,
-    },
-    {
-      id: 'data',
-      header: 'data',
-      meta: { width: '64px' },
-      cell: ({ row }) => <span>{row.original.data ? '是' : '—'}</span>,
-    },
-    {
-      id: 'expires',
-      header: '票据到期',
-      meta: { width: '140px' },
-      cell: ({ row }) => (
-        <span
-          style={{
-            color:
-              row.original.state === 'expiring'
-                ? 'var(--warning-text)'
-                : row.original.state === 'expired'
-                  ? 'var(--muted-fg)'
-                  : undefined,
-          }}
-        >
-          {row.original.expiresMs === Number.POSITIVE_INFINITY
-            ? '永久'
-            : formatRemaining(row.original.expiresMs - now)}
-        </span>
-      ),
-    },
-    {
-      id: 'actions',
-      header: '操作',
-      meta: { width: '64px', align: 'right' },
-      cell: ({ row }) => (
-        <button
-          type="button"
-          onClick={() => setSelected(row.original)}
-          className="text-[var(--muted-fg)] hover:text-[var(--fg)]"
-        >
-          详情
-        </button>
-      ),
-    },
-  ]
-
-  return (
-    <>
-      {rows.length === 0 ? (
-        <Empty>本机没有配置成员。</Empty>
-      ) : (
-        <DataTable columns={columns} data={rows} empty="本机没有配置成员。" />
-      )}
-
-      <Drawer
-        open={selected !== null}
-        onClose={() => setSelected(null)}
-        title={selected ? shortHex(selected.node) : ''}
-        subtitle={selected ? '本机成员视图' : undefined}
-      >
-        {selected ? (
-          <dl className="flex flex-col">
-            <Row label="NodeId" mono>
-              {selected.node}
-            </Row>
-            <Row label="操作引用" mono>
-              {selected.op}
-            </Row>
-            <Row label="relay">{selected.relay ? '是' : '否'}</Row>
-            <Row label="data">{selected.data ? '是' : '否'}</Row>
-            <Row label="票据到期">
-              {selected.expires === PERMANENT ? '永久' : formatUnixSeconds(selected.expires)}
-            </Row>
-            <Row label="剩余">
-              {selected.expires === PERMANENT
-                ? '不过期'
-                : formatRemaining(Number(selected.expires) * 1000 - now)}
-            </Row>
-          </dl>
-        ) : null}
-      </Drawer>
-
-    </>
-  )
-}
-
-function Row({
-  label,
-  mono,
-  children,
-}: {
-  label: string
-  mono?: boolean
-  children: React.ReactNode
-}) {
-  return (
-    <div className="flex items-start gap-3">
-      <dt className="text-[12.5px] w-[96px] shrink-0 text-[var(--muted-fg)]">{label}</dt>
-      <dd className={`min-w-0 flex-1 break-all ${mono ? 'font-mono text-[12.5px]' : ''}`}>
-        {children}
-      </dd>
-    </div>
-  )
+  return <>
+    {members.length === 0 ? <Empty>没有成员。</Empty> : <>
+      <div className="hidden overflow-x-auto md:block">
+        <table className="w-full text-left text-base">
+          <thead><tr className="border-b border-[var(--border)] text-[var(--muted-fg)]"><th className="p-3">别名</th><th className="p-3">地址</th><th className="p-3">可达状态</th><th className="p-3">连接</th><th className="p-3">路径数</th><th className="p-3">最后活跃</th></tr></thead>
+          <tbody>{members.map((member) => <tr key={member.node} className="border-b border-[var(--border)]">
+            <td className="p-3"><button className="text-[var(--honey-text)]" onClick={() => select(member.node)}>{nameFor(member.node)}</button></td>
+            <td className="break-all p-3">{addressFor(member.node) || '—'}</td><td className="p-3">{statusFor(member.node)}</td><td className="p-3">{kindFor(member.node)}</td><td className="p-3">{pathsKnown ? memberPaths(member.node).length : '—'}</td><td className="p-3">—</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      <div className="grid gap-3 md:hidden">{members.map((member) => <button type="button" key={member.node} onClick={() => select(member.node)} className="flex min-w-0 flex-col gap-2 rounded-xl bg-[var(--panel)] p-4 text-left text-base">
+        <span className="flex w-full justify-between gap-3"><strong>{nameFor(member.node)}</strong><span>{statusFor(member.node)}</span></span>
+        <span className="w-full break-all">{addressFor(member.node) || '—'}</span>
+        <span>{kindFor(member.node)} · 路径 {pathsKnown ? memberPaths(member.node).length : '—'} · 最后活跃 —</span>
+      </button>)}</div>
+    </>}
+    <Drawer open={!!search.member} onClose={() => select()} title={selected ? nameFor(selected.node) : '成员'}>
+      {selected ? <div className="flex flex-col gap-4 text-base">
+        <div className="break-all"><strong>NodeID</strong><div>{selected.node}</div></div>
+        <div className="break-all"><strong>地址</strong><div>{addressFor(selected.node) || '—'}</div></div>
+        <div><strong>可达状态</strong><div>{statusFor(selected.node)}</div></div>
+        <div><strong>票据有效期</strong><div>{selected.expires === PERMANENT ? '永久' : formatUnixSeconds(selected.expires)}</div></div>
+        <div><strong>地址保留</strong>{claimsFailure !== 'ready' ? <QueryFallback failure={claimsFailure} error={claims.error} capability="ALLOCATE_ADDRESSES" /> : claims.data?.items.filter((claim) => claim.node === selected.node).map((claim) => <div key={claim.claim} className="break-all">{claim.address}</div>)}{claimsFailure === 'ready' && !claims.data?.items.some((claim) => claim.node === selected.node) ? <div>—</div> : null}</div>
+        <div><strong>访问规则</strong>{aclFailure !== 'ready' ? <QueryFallback failure={aclFailure} error={acl.error} capability="MANAGE_ACL" /> : acl.data?.items.filter((rule) => rule.resource === selected.resource || rule.subject === selected.node).map((rule) => <div key={rule.rule} className="break-all">{rule.effect === 'allow' ? '允许' : rule.effect === 'deny' ? '拒绝' : rule.effect} · {shortHex(rule.subject)}</div>)}{aclFailure === 'ready' && !acl.data?.items.some((rule) => rule.resource === selected.resource || rule.subject === selected.node) ? <div>—</div> : null}</div>
+        <div><strong>路径</strong>{pathsFailure !== 'ready' ? <QueryFallback failure={pathsFailure} error={paths.error} capability="DELEGATE_ADMIN" /> : memberPaths(selected.node).map((path) => <div key={path.path} className="break-all">{path.kind === 'direct' ? '直连' : '中继'} · {path.remote}</div>)}{pathsKnown && memberPaths(selected.node).length === 0 ? <div>—</div> : null}</div>
+        {selected.node !== localId ? <div className="flex flex-wrap gap-3">
+          <Button disabled={disconnect.isPending} onClick={() => disconnect.mutate(selected.node)}>断开连接</Button>
+          <Button disabled={drafted || draftBlockedReason !== null} onClick={() => { addDraft({ id: newDraftId(), kind: 'member.remove', action: memberRemoveAction(selected.node), expectedOp: selected.op, resource: selected.resource, summary: `移除成员 ${shortHex(selected.node)}`, before: '现有成员', createdAt: Date.now() }); setDrafted(true) }}>{drafted ? '已加入草稿' : '移除成员'}</Button>
+        </div> : null}
+        {disconnect.isError ? <ActionError error={disconnect.error} /> : null}
+        {disconnect.isSuccess ? <div>已请求断开。</div> : null}
+      </div> : <Empty>未找到该成员。</Empty>}
+    </Drawer>
+  </>
 }

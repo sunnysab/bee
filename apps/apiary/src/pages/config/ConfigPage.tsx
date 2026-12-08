@@ -2,7 +2,8 @@ import { CheckCircle2, History, PenLine, RefreshCw, RotateCcw, Server } from 'lu
 import { useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { api } from '../../api/client'
-import { useConfig } from '../../api/queries'
+import { useConfig, useNodeLifecycle } from '../../api/queries'
+import { useNodeStatus } from '../../state/connection'
 import type { ConfigValidateResult } from '../../api/types'
 import { parseToml, stringifyToml, topLevelPatch } from '../../lib/toml'
 import type { TomlObject } from '../../lib/toml'
@@ -14,6 +15,8 @@ import {
   PageHeader,
   FactRow,
 } from '../../shell/primitives'
+import { ActionError } from '../../shell/ActionError'
+import { rpcCode } from '../../lib/query'
 import { ReadGate } from '../../shell/queryState'
 
 /** 可热重载的顶层字段，与 config.reload 接受的 patch 一致。 */
@@ -44,6 +47,9 @@ const READ_ONLY_FIELDS = [
 /** 配置：本机事实、等宽编辑、变更对比、热重载/重启字段清单。 */
 export function ConfigPage() {
   const config = useConfig()
+  const lifecycle = useNodeLifecycle()
+  const node = useNodeStatus()
+  const start = useMutation({ mutationFn: () => api.nodeStart(), onSuccess: () => void lifecycle.refetch() })
   const [draft, setDraft] = useState<string | null>(null)
   const [parseError, setParseError] = useState<string | null>(null)
   const [validation, setValidation] = useState<ConfigValidateResult | null>(null)
@@ -72,7 +78,7 @@ export function ConfigPage() {
     },
     onError: (error) => {
       setValidation(null)
-      setParseError(error.message)
+      setParseError(rpcCode(error) ? null : error.message)
     },
   })
 
@@ -83,7 +89,7 @@ export function ConfigPage() {
       const { patch } = topLevelPatch(config.data.config, parsed)
       return api.configReload(config.data.generation, patch, true)
     },
-    onError: (error) => setParseError(error.message),
+    onError: (error) => setParseError(rpcCode(error) ? null : error.message),
   })
 
   const diff = useMemo(() => {
@@ -103,14 +109,10 @@ export function ConfigPage() {
   return (
     <>
       <PageHeader
-        title="配置"
-        meta={
-          config.data
-            ? `generation ${config.data.generation} · ${config.data.effective.state}`
-            : undefined
-        }
+        title="设置"
         actions={
           <>
+            {(lifecycle.data?.active_state === 'inactive' || lifecycle.data?.active_state === 'failed') ? <Button variant="primary" size="sm" disabled={start.isPending} onClick={() => start.mutate()}>{start.isPending ? '启动中…' : '启动节点'}</Button> : null}
             <Button
               variant="secondary"
               size="sm"
@@ -135,6 +137,8 @@ export function ConfigPage() {
           </>
         }
       />
+      {node.data ? <div className="flex flex-wrap gap-4 text-base"><span className="break-all">网络 {node.data.network_id}</span><span className="break-all">地址 {node.data.node_ipv6 ?? node.data.node_ipv4 ?? '—'}</span></div> : null}
+      {start.isError ? <p className="text-[var(--destructive-text)]">{start.error.message}</p> : null}
 
       <ReadGate
         query={config}
@@ -215,6 +219,7 @@ export function ConfigPage() {
                 {parseError}
               </p>
             ) : null}
+            {validate.isError && rpcCode(validate.error) ? <ActionError error={validate.error} /> : null}
             {validation ? (
               <p className="flex items-center gap-2">
                 <Dot tone={validation.valid ? 'success' : 'destructive'} />
@@ -247,7 +252,7 @@ export function ConfigPage() {
               </p>
             ) : null}
             {reload.isError ? (
-              <p className="text-[var(--destructive-text)]">{reload.error.message}</p>
+              <ActionError error={reload.error} />
             ) : null}
           </Section>
 

@@ -1,5 +1,5 @@
 /**
- * 治理面板：把一个页面的表单、草稿队列与提交入口绑在一起。
+ * 管理面板：把一个页面的表单、草稿队列与提交入口绑在一起。
  *
  * 成员页与 ACL tab 各挂一个，输入不同但读同一份上下文与草稿队列。顶部信息条按
  * `governance-ui.md` §6 区分三种「不能改」：未接入 / 只读·无权 / 可读·不可写；
@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api/client'
 import { useGovernanceContext } from './context'
 import type { GovernanceKind } from './model'
-import { KIND_LABEL, requiredCapability } from './model'
+import { KIND_LABEL } from './model'
 import { checkEpoch, useDraftQueue } from './draft'
 import { DraftQueue } from './DraftQueue'
 import { AclForm } from './AclForm'
@@ -53,7 +53,6 @@ export function GovernancePanel({
   const items = useDraftQueue((state) => state.items)
   const bind = useDraftQueue((state) => state.bind)
   const states = useDraftQueue((state) => state.states)
-  const network = useDraftQueue((state) => state.network)
   const epoch = useDraftQueue((state) => state.epoch)
   const boundCrossEpoch = useDraftQueue((state) => state.crossEpoch)
   const claimAuthorSeq = useDraftQueue((state) => state.claimAuthorSeq)
@@ -71,7 +70,7 @@ export function GovernancePanel({
   const previewKind: GovernanceKind =
     scope === 'members' ? 'member.add' : scope === 'acl' ? 'acl.put' : 'ipam.pool'
   const crossEpoch = boundCrossEpoch || checkEpoch(epoch, head?.epoch)
-  // 已在途（等待治理根）的项不再参与下一批：它们的 op 已经发出去了。悬挂账本是
+  // 已在途（等待管理根）的项不再参与下一批：它们的 op 已经发出去了。悬挂账本是
   // 持久化的，所以刷新后也能把这条挡住，而不是只看内存里的 `states`。
   const hungItemIds = new Set(hung.map((entry) => entry.item_id))
   const pendingItems = items.filter(
@@ -112,15 +111,8 @@ export function GovernancePanel({
 
   // 只读档位：先看硬阻断（未接入 / 作者序号），再看动作所需的 capability。
   const kind = previewKind
-  const capability = requiredCapability(kind).label
   // 本页动作的最小资源：成员恒为全网，ACL 需要覆盖任一条目的资源，池跟池 ID。
   const pageProof = context.proofFor(kind, null)
-  const readDenied =
-    scope === 'members'
-      ? context.membersAccess.kind === 'denied'
-      : scope === 'acl'
-        ? context.rulesAccess.kind === 'denied'
-        : context.poolsAccess.kind === 'denied'
   const draftBlocked = context.draftBlockedReason
   const writeBlocked = pageProof === null
   const canDraft = draftBlocked === null
@@ -128,9 +120,7 @@ export function GovernancePanel({
   // 悬挂项：上一批已发出、尚未确认落盘。提交前必须结算，否则新批次可能复用同一格序号。
   const hungBlocked = hung.length > 0
   const hungReason = hungBlocked
-    ? `上一批仍有 ${hung.length} 项未确认落盘，op ${hung
-        .map((entry) => entry.op_id.slice(0, 8))
-        .join('、')}…。提交前请先核对——此时重提可能复用同一个作者序号。`
+    ? '上一批提交尚未确认，请稍后重试。'
     : null
 
   // 逐项解析 proof：同一批草稿可能跨两种动作与不同资源。
@@ -142,9 +132,9 @@ export function GovernancePanel({
 
   const submitReason = draftBlocked
     ?? (writeBlocked
-      ? `当前身份缺少 ${capability}。GUI 只能以桥的 admin 密钥身份提交，不能换人代签。`
+      ? '没有权限修改，需要管理员授权。'
       : null)
-    ?? (crossEpoch ? '草稿来自另一个 epoch，已整批失效，只允许查看或导出。' : null)
+    ?? (crossEpoch ? '网络配置已变化，请重新创建草稿。' : null)
     ?? hungReason
 
   /**
@@ -161,7 +151,7 @@ export function GovernancePanel({
         verdicts[entry.op_id] =
           status.state === 'committed' ? 'committed' : status.state === 'queued' ? 'queued' : 'unknown'
       } catch (error) {
-        // 读失败不能当成已落盘。治理面冻结与「本机没见过」是两件事：前者连查询
+        // 读失败不能当成已落盘。管理面冻结与「本机没见过」是两件事：前者连查询
         // 都无法完成，后者是查询成功但状态为 unknown。
         verdicts[entry.op_id] =
           codeOf(error) === 'MANAGEMENT_UNAVAILABLE' ? 'frozen' : 'unknown'
@@ -169,14 +159,14 @@ export function GovernancePanel({
     }
     const gate = settleHung(verdicts)
     if (gate.blocked) {
-      setFeedback(gate.reason)
+      setFeedback('上一批提交尚未确认，请稍后重试。')
       return false
     }
     return true
   }, [hung, settleHung])
 
   const batchPreflight = crossEpoch
-    ? '跨 epoch，草稿已失效'
+    ? '网络配置已变化，请重新创建草稿。'
     : hungBlocked
       ? hungReason
       : preflight(pendingItems, snapshot)
@@ -190,18 +180,11 @@ export function GovernancePanel({
   return (
     <div className="flex flex-col gap-8">
       {draftBlocked ? (
-        <InfoBar tone="denied" title="只读：本机暂不能签署治理操作">
+        <InfoBar tone="denied" title="只读：本机暂不能签署管理操作">
           {draftBlocked}
         </InfoBar>
       ) : writeBlocked ? (
-        <InfoBar
-          tone="denied"
-          title={`当前身份对本页只读：缺少 ${capability}`}
-        >
-          表单可填、草稿可保存与导出，但提交按钮禁用。需治理根提交一条{' '}
-          <span className="font-mono">grant_capability</span> 授权，mask 覆盖该能力、scope
-          覆盖全网，或由已获授权者在其范围内向下授权。
-        </InfoBar>
+        <InfoBar tone="denied" title="没有权限修改">需要管理员授权。</InfoBar>
       ) : null}
 
       {scope === 'members' ? (
@@ -210,7 +193,6 @@ export function GovernancePanel({
           localNodeId={localNodeId}
           nowSeconds={context.nowSeconds}
           draftBlockedReason={draftBlocked}
-          readDenied={readDenied}
           canDraft={canDraft}
           onDrafted={() => setFeedback(`已加入草稿：${KIND_LABEL['member.add']}`)}
         />
@@ -266,7 +248,7 @@ export function GovernancePanel({
             // 3. 认领序号：链上值、本地水位、悬挂序号取最大者。
             const authorSeq = claimAuthorSeq(chainNext, pendingItems.length)
             if (authorSeq === null) {
-              setFeedback('无法确定安全的作者序号：链上与本地都没有基线，暂不能提交')
+              setFeedback('暂时无法提交，请稍后重试。')
               return
             }
             setFeedback(null)
@@ -280,17 +262,11 @@ export function GovernancePanel({
             })
           })()
         }}
-        head={head}
         submitDisabledReason={submitReason}
         localRoot={head?.local_root === true}
         hung={hung}
       />
 
-      {network ? null : (
-        <span className="text-[12.5px] text-[var(--muted-fg)]">
-          尚未读到本机网络标识，草稿暂存在本地待绑定。
-        </span>
-      )}
     </div>
   )
 }

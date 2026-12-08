@@ -19,7 +19,7 @@ export function Sparkline({ samples }: { samples: readonly TelemetrySample[] }) 
   }
 
   if (points.length < 2) {
-    return <span className="inline-block h-5 w-[72px] text-[12.5px] text-[var(--subtle-fg)]">采样中</span>
+    return null
   }
 
   const max = Math.max(...points)

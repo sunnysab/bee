@@ -22,7 +22,7 @@ import { formatUnixSeconds, shortHex } from '../lib/format'
 import { Button, Input, Select } from '../shell/controls'
 import { Empty, Section } from '../shell/primitives'
 import { cn } from '../lib/cn'
-import { KIND_LABEL, PERMANENT, newDraftId, randomRuleId } from './model'
+import { PERMANENT, newDraftId, randomRuleId } from './model'
 import type { DraftItem } from './model'
 import { useDraftQueue } from './draft'
 import { Field, FormStack, InfoBar } from './Fields'
@@ -180,7 +180,7 @@ function SetPool({
 
       <Field
         label="修改已有池"
-        source="来自 ipam.pools"
+
         hint={
           existing
             ? '选择后按该 pool ID 覆盖全部字段；同一 pool ID 的重复声明是替换。'
@@ -211,7 +211,7 @@ function SetPool({
 
       <Field
         label="地址 / 前缀"
-        source="手填"
+
         error={cidrError}
         hint="必须是网络前缀，不带主机位。v6 只接受 ULA fd00::/8 且前缀不小于 48。"
       >
@@ -226,15 +226,15 @@ function SetPool({
         />
       </Field>
 
-      <Field label="池 ID" source={existing ? '来自 ipam.pools' : '随机生成'}>
+      <Field label="池 ID">
         <span className="break-all font-mono text-[15px]">{effectivePool}</span>
       </Field>
 
-      <Field label="realm" source="派生" error={realm === null ? '本机没有可用 realm' : null}>
+      <Field label="realm" error={realm === null ? '本机没有可用 realm' : null}>
         <span className="break-all font-mono text-[15px]">{realm ?? '—'}</span>
       </Field>
 
-      <Field label="类型" source="手填">
+      <Field label="类型">
         <Select
           value={kind}
           onChange={(event) => setKind(event.target.value === 'guest' ? 'guest' : 'member')}
@@ -247,7 +247,7 @@ function SetPool({
 
       <Field
         label="租期 秒"
-        source="手填"
+
         error={leaseError}
         hint="声明里的租期上限；成员实际申请与续租仍由本机策略决定。"
       >
@@ -289,9 +289,6 @@ function SetPool({
         >
           加入草稿
         </Button>
-        <span className="text-[12.5px] text-[var(--muted-fg)]">
-          {KIND_LABEL['ipam.pool']} · 需要 MANAGE_IP_POOLS 且 scope 覆盖该池；pool ID 保持不变即覆盖
-        </span>
       </div>
     </FormStack>
   )
@@ -328,7 +325,7 @@ function ReleaseClaim({
     <FormStack>
       <Field
         label="地址声明"
-        source="来自 ipam.claims"
+
         hint="释放只作用于该声明，不删除地址池；作用域由服务端按声明所在的池判定。"
       >
         <Select value={claimId} onChange={(event) => setClaimId(event.target.value)} disabled={!canDraft}>
@@ -374,9 +371,6 @@ function ReleaseClaim({
         >
           加入草稿
         </Button>
-        <span className="text-[12.5px] text-[var(--muted-fg)]">
-          {KIND_LABEL['ipam.release']} · 需要 ALLOCATE_ADDRESSES 且 scope 覆盖该池
-        </span>
       </div>
     </FormStack>
   )

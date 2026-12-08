@@ -10,11 +10,9 @@
 
 import { useState } from 'react'
 import { AlertTriangle, CheckCircle2, Download, Trash2, XCircle } from 'lucide-react'
-import { shortHex } from '../lib/format'
 import { Button } from '../shell/controls'
 import { Dot, Empty, Section } from '../shell/primitives'
 import { cn } from '../lib/cn'
-import type { Head } from '../api/types'
 import { KIND_LABEL } from './model'
 import type { DraftItem } from './model'
 import { exportDraft, useDraftQueue } from './draft'
@@ -27,8 +25,8 @@ import { InfoBar } from './Fields'
 const STATE_LABEL: Record<ItemState, string> = {
   draft: '待提交',
   pending: '提交中',
-  committed: '本机已提交',
-  queued: '等待治理根',
+  committed: '已提交',
+  queued: '等待确认',
   stale: '已过期',
   failed: '未提交',
 }
@@ -51,7 +49,6 @@ export interface QueueProps {
   preflight: string | null
   busy: boolean
   onSubmit: () => void
-  head: Head | null
   /** 提交按钮是否因只读被禁；与 `preflight` 分开，避免把权限问题说成版本问题。 */
   submitDisabledReason: string | null
   localRoot: boolean
@@ -62,7 +59,6 @@ export function DraftQueue({
   preflight,
   busy,
   onSubmit,
-  head,
   submitDisabledReason,
   localRoot,
   hung,
@@ -80,7 +76,7 @@ export function DraftQueue({
   if (items.length === 0 && !batch) {
     return (
       <Section title="草稿队列">
-        <Empty>草稿为空。在上方表单里起草，加入草稿后再一起提交。</Empty>
+        <Empty>暂无草稿。</Empty>
       </Section>
     )
   }
@@ -97,7 +93,7 @@ export function DraftQueue({
       meta={
         <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>
-            本批 <span className="tabular-nums text-[var(--fg)]">{pending.length}</span> 个 op
+            待提交 <span className="tabular-nums text-[var(--fg)]">{pending.length}</span> 项
           </span>
           {staleCount > 0 ? (
             <span className="text-[var(--warning-text)]">{staleCount} 项已过期</span>
@@ -141,7 +137,7 @@ export function DraftQueue({
       ) : null}
 
       {previewing && items.length > 0 ? (
-        <Preview items={items} head={head} staleness={staleness} />
+        <Preview items={items} staleness={staleness} />
       ) : null}
 
       <ul className="flex flex-col gap-2">
@@ -191,9 +187,6 @@ export function DraftQueue({
       {batch ? <Receipt batch={batch} stoppedAt={stoppedAt} localRoot={localRoot} /> : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <span className="text-[12.5px] text-[var(--muted-fg)]">
-          一次提交一个 op；失败即停，不自动重试。每项消耗 1 op 额度。
-        </span>
         <div className="flex items-center gap-2">
           <Button
             variant="secondary"
@@ -255,11 +248,9 @@ function queuedLayers(localRoot: boolean): StatusLayers {
 /** 一屏两列：左「提交前」右「提交后」，每行一条 op。 */
 function Preview({
   items,
-  head,
   staleness,
 }: {
   items: readonly DraftItem[]
-  head: Head | null
   staleness: (item: DraftItem) => string | null
 }) {
   return (
@@ -289,9 +280,6 @@ function Preview({
           )
         })}
       </div>
-      <span className="text-[15px] text-[var(--muted-fg)]">
-        基于本机 head <span className="font-mono">{head?.seq ?? '—'}</span>；head 前进后涉及版本核对的项会被拒绝
-      </span>
     </div>
   )
 }
@@ -331,11 +319,6 @@ function Receipt({
                 <span className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--muted-fg)]">
                   {entry.detail}
                 </span>
-                {entry.opId ? (
-                  <span className="shrink-0 font-mono text-[12.5px] text-[var(--muted-fg)]">
-                    op {shortHex(entry.opId)}
-                  </span>
-                ) : null}
               </div>
               {entry.state === 'committed' || entry.state === 'queued' ? (
                 <div className="pl-8">
@@ -360,7 +343,7 @@ function Receipt({
       </ul>
       {stoppedAt !== null ? (
         <span className="text-[15px] text-[var(--warning-text)]">
-          整批在第 {stoppedAt + 1} 项停止；其余项仍在草稿里，不自动重试
+          第 {stoppedAt + 1} 项未完成，其余变更仍在草稿中。
         </span>
       ) : null}
     </Section>

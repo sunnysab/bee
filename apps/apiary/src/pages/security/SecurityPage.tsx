@@ -1,10 +1,10 @@
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useSearch } from '@tanstack/react-router'
 import { useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { useAclRules, useIpamClaims, useIpamPools, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { Button } from '../../shell/controls'
-import { PageHeader, Tabs } from '../../shell/primitives'
+import { PageHeader } from '../../shell/primitives'
 import { failureOf } from '../../lib/query'
 import { QueryFallback, ReadGate } from '../../shell/queryState'
 import { AclTab } from './AclTab'
@@ -13,15 +13,10 @@ import type { IpamRequest } from './IpamTab'
 import { GovernancePanel } from '../../governance/GovernancePanel'
 import type { IpamFocus } from '../../governance/IpamForm'
 
-const TABS = [
-  { value: 'acl' as const, label: 'ACL' },
-  { value: 'ipam' as const, label: 'IPAM' },
-]
 
 /** 安全：ACL 与 IPAM。 */
 export function SecurityPage() {
-  const search = useSearch({ from: '/security' }) as { tab?: string }
-  const navigate = useNavigate()
+  const search = useSearch({ from: '/management' }) as { tab?: string }
   const tab = search.tab === 'ipam' ? 'ipam' : 'acl'
   const node = useNodeStatus()
   const acl = useAclRules()
@@ -42,7 +37,7 @@ export function SecurityPage() {
   return (
     <>
       <PageHeader
-        title="安全"
+        title="管理"
         meta={
           node.data
             ? `${aclFailure === 'ready' ? acl.data?.items.length ?? '—' : '—'} 条规则 · ${
@@ -65,12 +60,6 @@ export function SecurityPage() {
         }
       />
 
-      <Tabs
-        items={TABS}
-        value={tab}
-        onChange={(value) => navigate({ to: '/security', search: { tab: value } })}
-        hideFrom="lg"
-      />
 
       <ReadGate
         query={node}

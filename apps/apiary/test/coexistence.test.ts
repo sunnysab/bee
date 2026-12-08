@@ -65,7 +65,7 @@ const capacityNode = node({
   management: { enabled: true, ready: false, unavailable_reason: 'capacity', capacity: null },
 })
 
-test('第 1 行：治理终态停止 → 整屏门禁，重复条目被裁掉', () => {
+test('第 1 行：管理终态停止 → 整屏门禁，重复条目被裁掉', () => {
   const stop = managementStopOf(UNREADABLE, capacityNode)
   assert.ok(stop)
   // AppShell 只在 terminal 时换成 ManagedGate；此时页面根本不渲染。
@@ -73,7 +73,7 @@ test('第 1 行：治理终态停止 → 整屏门禁，重复条目被裁掉', 
   assert.equal(stop.cause, 'capacity')
   assert.match(stop.reason, new RegExp(REASON_TEXT.capacity))
 
-  // 事实本身成立：不裁剪时「治理视图未就绪」会出现。
+  // 事实本身成立：不裁剪时「管理视图未就绪」会出现。
   const unshown = facts({ node: capacityNode })
   assert.ok(visibleAttentionItems(unshown, false).some((item) => item.id === 'management-unready'))
 
@@ -82,11 +82,11 @@ test('第 1 行：治理终态停止 → 整屏门禁，重复条目被裁掉', 
 
   assert.equal(
     attentionEmptyText({ loading: false, governanceStopped: true, unreadable: false }),
-    '治理面暂不可用，见上方横幅。',
+    '管理面暂不可用，见上方横幅。',
   )
 })
 
-test('第 2 行：治理 busy → 页面渲染，横幅说原因，attention 只报读不到的数据', () => {
+test('第 2 行：管理 busy → 页面渲染，横幅说原因，attention 只报读不到的数据', () => {
   const stop = managementStopOf(UNREADABLE, busyNode)
   assert.ok(stop)
   // 瞬时：不拦页面，只留横幅。
@@ -103,22 +103,22 @@ test('第 2 行：治理 busy → 页面渲染，横幅说原因，attention 只
     paths: { data: undefined, error: DENIED },
   })
 
-  // 停止时：读不到就是读不到，两条都要在；治理面那条由横幅代言。
+  // 停止时：读不到就是读不到，两条都要在；管理面那条由横幅代言。
   assert.deepEqual(visibleAttentionItems(stoppedFacts, true).map((item) => item.id), [
     'members-unreadable',
     'paths-unreadable',
   ])
-  // 未停止时同样的数据会多出「治理视图未就绪」——说明裁剪才是移除它的原因。
+  // 未停止时同样的数据会多出「管理视图未就绪」——说明裁剪才是移除它的原因。
   assert.ok(visibleAttentionItems(stoppedFacts, false).some((item) => item.id === 'management-unready'))
 
   assert.equal(
     attentionEmptyText({ loading: false, governanceStopped: true, unreadable: true }),
-    '治理面暂不可用，见上方横幅。',
+    '管理面暂不可用，见上方横幅。',
   )
 })
 
-test('第 3 行：治理正常 + 成员权限拒绝 → 指标无值，attention 有「读不到成员」', () => {
-  // 治理面没有停止：管理读取的错误是 PERMISSION_DENIED，不是 MANAGEMENT_UNAVAILABLE。
+test('第 3 行：管理正常 + 成员权限拒绝 → 指标无值，attention 有「读不到成员」', () => {
+  // 管理面没有停止：管理读取的错误是 PERMISSION_DENIED，不是 MANAGEMENT_UNAVAILABLE。
   assert.equal(managementStopOf(DENIED, node()), null)
 
   const members = { isPending: false, error: DENIED, data: undefined }
@@ -166,12 +166,12 @@ test('四种停止原因都不吞掉「读不到成员」', () => {
     assert.equal(
       items.some((item) => item.id === 'management-unready' || item.id === 'management-disabled'),
       false,
-      `${reason} 下治理面条目应被裁掉`,
+      `${reason} 下管理面条目应被裁掉`,
     )
   }
 })
 
-test('未配置治理面：门禁是终态，条目被裁掉但读不到成员仍在', () => {
+test('未配置管理面：门禁是终态，条目被裁掉但读不到成员仍在', () => {
   const unconfigured = node({
     management_ready: false,
     management: { enabled: false, ready: false, unavailable_reason: 'disabled', capacity: null },
@@ -190,7 +190,7 @@ test('未配置治理面：门禁是终态，条目被裁掉但读不到成员�
   )
 })
 
-test('截断在裁剪之后：治理面条目不能白占名额，且对外列表永不超过三条', () => {
+test('截断在裁剪之后：管理面条目不能白占名额，且对外列表永不超过三条', () => {
   const members = {
     data: {
       items: [
@@ -221,7 +221,7 @@ test('截断在裁剪之后：治理面条目不能白占名额，且对外列�
     paths: { data: undefined, error: DENIED },
   })
 
-  // 旧顺序（先截断到三条再裁掉治理面条目）在这里只剩两条，票据到期被挤掉。
+  // 旧顺序（先截断到三条再裁掉管理面条目）在这里只剩两条，票据到期被挤掉。
   const unfiltered = visibleAttentionItems(withTicket, false).map((item) => item.id)
   assert.deepEqual(unfiltered, [
     'members-unreadable',
@@ -230,7 +230,7 @@ test('截断在裁剪之后：治理面条目不能白占名额，且对外列�
   ])
   assert.equal(unfiltered.includes('tickets-expiring'), false)
 
-  // 先裁再截断：三条都保留，且没有治理面那一条。
+  // 先裁再截断：三条都保留，且没有管理面那一条。
   assert.deepEqual(visibleAttentionItems(withTicket, true).map((item) => item.id), [
     'members-unreadable',
     'paths-unreadable',

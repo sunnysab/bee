@@ -63,7 +63,7 @@ test('悬挂项 unknown 与 queued 分开表述', () => {
   assert.match(gate.reason ?? '', /未见过/)
 })
 
-test('治理面冻结与 unknown 分开表述', () => {
+test('管理面冻结与 unknown 分开表述', () => {
   const gate = gateHung(
     [{ id: 'a', item_id: 'd', op_id: 'aa', author_seq: '7', batch: 1, at: 0 }],
     { aa: 'frozen' },

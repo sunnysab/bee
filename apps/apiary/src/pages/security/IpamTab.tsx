@@ -8,7 +8,7 @@ import { Button } from '../../shell/controls'
 import { Dot, Empty, Section } from '../../shell/primitives'
 import { failureOf } from '../../lib/query'
 
-/** 行内「编辑 / 释放」把动作交给页脚的治理表单，而不是各自再开一套写路径。 */
+/** 行内「编辑 / 释放」把动作交给页脚的管理表单，而不是各自再开一套写路径。 */
 export interface IpamRequest {
   mode: 'pool' | 'release'
   pool?: string
@@ -80,13 +80,13 @@ function claimColumns(
   ]
 }
 
-/** IPAM：地址池进度与已分配声明。写入都走同一页里的治理表单。 */
+/** IPAM：地址池进度与已分配声明。写入都走同一页里的管理表单。 */
 export function IpamTab({
   pools,
   onRequest,
 }: {
   pools: readonly IpamPool[]
-  /** 行内动作把目标交给同一页的治理表单，不在列表里各开一套写路径。 */
+  /** 行内动作把目标交给同一页的管理表单，不在列表里各开一套写路径。 */
   onRequest: (request: IpamRequest) => void
 }) {
   const claims = useIpamClaims()

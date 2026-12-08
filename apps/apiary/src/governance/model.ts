@@ -1,5 +1,5 @@
 /**
- * 治理操作的数据模型、本地校验与草稿项构造。
+ * 管理操作的数据模型、本地校验与草稿项构造。
  *
  * 这里只有「要不要让用户点提交」的判断：十六进制形状、期限范围、对象 ID 的生成与
  * 冻结。权限判定与对象约束最终仍由服务端的 `management.prepare_op` 给出，前端不做
@@ -11,7 +11,7 @@ import type { ActionDto, Hex16, Hex32, ManagementSelfGrant } from '../api/types'
 /** `u64::MAX` 的规范十进制写法：与 `bee-core` 的 `PERMANENT` 同一个值。 */
 export const PERMANENT = '18446744073709551615'
 
-/** 治理里用到的能力位；与 `bee-core::management` 的常量一一对应。 */
+/** 管理里用到的能力位；与 `bee-core::management` 的常量一一对应。 */
 export const CAPABILITY = {
   manageMembers: 1,
   manageAcl: 2,
@@ -185,7 +185,7 @@ export function aclRemoveAction(rule: Hex16, expected: Hex32): ActionDto {
  *
  * 结果严格升序、去重，最多 4 项。
  */
-/** 治理根的 `capability_proof`：64 个零。 */
+/** 管理根的 `capability_proof`：64 个零。 */
 export const ZERO_HEX32: Hex32 = '0'.repeat(64)
 
 export function buildParents(expectedOp: Hex32 | null, proof: Hex32): Hex32[] {
@@ -200,10 +200,10 @@ export function buildParents(expectedOp: Hex32 | null, proof: Hex32): Hex32[] {
 /* ------------------------------------------------------------------------- */
 
 export interface ProofChoice {
-  /** 写进 `claims.capability_proof`；治理根是 64 个零。 */
+  /** 写进 `claims.capability_proof`；管理根是 64 个零。 */
   proof: Hex32
   /** 为什么是这个来源，用于界面标注。 */
-  reason: '治理根' | '自身授权'
+  reason: '管理根' | '自身授权'
   /** 非根时命中的授权，用于展示范围与期限。 */
   grant: ManagementSelfGrant | null
 }
@@ -216,7 +216,7 @@ function scopeCovers(candidate: ManagementSelfGrant['scope'], resource: Hex16 | 
 /**
  * 从 `management.self.grants` 里挑一个能覆盖该动作的授权。
  *
- * 治理根不受能力表限制，`proof` 为零；非根必须带一个 `subject == 自己` 的授权，且
+ * 管理根不受能力表限制，`proof` 为零；非根必须带一个 `subject == 自己` 的授权，且
  * 掩码与作用域都要覆盖。挑不到就返回 `null`——界面据此进入只读态，而不是伪造一个
  * 注定被 `prepare_op` 拒绝的 op。
  */
@@ -227,7 +227,7 @@ export function chooseProof(
   resource: Hex16 | null,
 ): ProofChoice | null {
   if (root) {
-    return { proof: ZERO_HEX32, reason: '治理根', grant: null }
+    return { proof: ZERO_HEX32, reason: '管理根', grant: null }
   }
   const candidates = (grants ?? []).filter(
     (grant) =>

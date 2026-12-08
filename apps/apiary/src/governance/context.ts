@@ -1,5 +1,5 @@
 /**
- * 治理页共用的上下文：当前签名者、读权限、快照与「能不能提交」。
+ * 管理页共用的上下文：当前签名者、读权限、快照与「能不能提交」。
  *
  * 三种「不能改」在这里区分（`governance-ui.md` §6.1）：
  *
@@ -108,16 +108,16 @@ export function useGovernanceContext(): GovernanceContext {
   const canSign = health.data?.signer_ready !== false
   const signerBlockedReason = useMemo(() => {
     if (health.data?.signer_ready !== false) return null
-    return `桥没有可用的 admin 签名密钥，signer_state: ${health.data?.signer_state ?? 'unknown'}。写操作会被拒绝：SIGNER_UNAVAILABLE。`
-  }, [health.data])
+    return '当前无法签署操作，请联系管理员。'
+  }, [health.data?.signer_ready])
 
   const draftBlockedReason = useMemo(() => {
     if (signerBlockedReason) return signerBlockedReason
-    if (!head.data) return '读不到本机 head，暂不能起草'
-    if (!selfData) return '读不到本机身份，暂不能起草'
+    if (!head.data) return '暂时无法修改，请稍后重试。'
+    if (!selfData) return '暂时无法修改，请稍后重试。'
     const seq = Number(selfData.next_author_seq)
     if (!Number.isSafeInteger(seq) || seq <= 0) {
-      return '无法确定本机作者序号，暂不能起草。用 bee admin <动作> 提交。'
+      return '暂时无法修改，请稍后重试。'
     }
     return null
   }, [signerBlockedReason, head.data, selfData])

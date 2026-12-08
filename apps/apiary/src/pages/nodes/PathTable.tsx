@@ -24,7 +24,7 @@ function buildColumns(now: number): ReadonlyArray<ApiColumn<Row>> {
   return [
   {
     id: 'peer',
-    header: 'peer',
+    header: '成员',
     meta: { width: '140px' },
     cell: ({ row }) => <span className="font-mono text-[12.5px]">{shortHex(row.original.peer)}</span>,
   },
@@ -42,7 +42,7 @@ function buildColumns(now: number): ReadonlyArray<ApiColumn<Row>> {
     id: 'kind',
     header: '类型',
     meta: { width: '80px' },
-    cell: ({ row }) => <span>{row.original.kind}</span>,
+    cell: ({ row }) => <span>{row.original.kind === 'direct' ? '直连' : '中继'}</span>,
   },
   {
     id: 'transport',
@@ -103,7 +103,7 @@ function buildColumns(now: number): ReadonlyArray<ApiColumn<Row>> {
 }
 
 /** 路径 tab：指标 → 回落原因 → 表格（过期倒计时每秒本地递减）。 */
-export function PathTable({ paths, localId }: { paths: readonly PathRecord[]; localId: string | null }) {
+export function PathTable({ paths }: { paths: readonly PathRecord[] }) {
   const now = useNow(1000)
 
   const columns = useMemo(() => buildColumns(now), [now])
@@ -151,16 +151,16 @@ export function PathTable({ paths, localId }: { paths: readonly PathRecord[]; lo
     <>
       <MetricRow>
         <MetricCell>
-          <Metric label="活跃路径" icon={<Waypoints size={16} strokeWidth={1.75} />} value={paths.length} sub={`本机视角${localId ? ` · ${shortHex(localId)}` : ''}`} />
+          <Metric label="活跃路径" icon={<Waypoints size={16} strokeWidth={1.75} />} value={paths.length} />
         </MetricCell>
         <MetricCell>
-          <Metric label="direct" icon={<ArrowLeftRight size={16} strokeWidth={1.75} />} value={direct} sub="直连边" />
+          <Metric label="直连" icon={<ArrowLeftRight size={16} strokeWidth={1.75} />} value={direct} />
         </MetricCell>
         <MetricCell>
-          <Metric label="relay" icon={<Route size={16} strokeWidth={1.75} />} value={relay} sub="中继边" />
+          <Metric label="中继" icon={<Route size={16} strokeWidth={1.75} />} value={relay} />
         </MetricCell>
         <MetricCell>
-          <Metric label="RTT p95" icon={<Gauge size={16} strokeWidth={1.75} />} value={p95 === null ? '—' : formatMicros(p95)} sub="当前快照" />
+          <Metric label="RTT p95" icon={<Gauge size={16} strokeWidth={1.75} />} value={p95 === null ? '—' : formatMicros(p95)} />
         </MetricCell>
       </MetricRow>
 
