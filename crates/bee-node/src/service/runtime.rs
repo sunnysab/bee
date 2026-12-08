@@ -1173,9 +1173,53 @@ pub unsafe fn run_host_internal(
     unsafe { super::host::child(fd, config_path, permit_path) }
 }
 
-/// 常驻入口只接受由 `RuntimeDirectory=bee` 提供的固定控制 socket 路径。
+/// 常驻入口只接受 /run/bee/<instance>/member.sock；目录和 socket 不得是符号链接。
 fn resident_control_socket(cfg: &member_config::Config) -> bool {
-    cfg.control_socket.as_deref() == Some(Path::new("/run/bee/member.sock"))
+    let Some(path) = cfg.control_socket.as_deref() else {
+        return false;
+    };
+    if !resident_socket_path(path) {
+        return false;
+    }
+    let base = Path::new("/run/bee");
+    let parent = path.parent().expect("resident socket has a parent");
+    // SAFETY: geteuid/getegid return the effective identity without side effects.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let safe_directory = |directory: &Path, mode| {
+        fs::symlink_metadata(directory).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && metadata.uid() == uid
+                && metadata.gid() == gid
+                && metadata.mode() & 0o7777 == mode
+                && directory
+                    .canonicalize()
+                    .is_ok_and(|resolved| resolved == directory)
+        })
+    };
+    if !safe_directory(base, 0o755) {
+        return false;
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(_) if !safe_directory(parent, 0o700) => return false,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return false,
+        _ => {}
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => !metadata.file_type().is_symlink(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn resident_socket_path(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    path.file_name() == Some("member.sock".as_ref())
+        && parent.parent() == Some(Path::new("/run/bee"))
+        && parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(crate::network_registry::valid_instance)
 }
 
 /// 服务状态的首次启动标记，与状态放在同一目录。
@@ -1378,6 +1422,13 @@ async fn serve_loaded(
     host: Option<super::host::Client>,
     initialized: &mut bool,
 ) -> Result<()> {
+    // The instance directory outlives the socket guards and is only removed after a successful bind.
+    let mut runtime_directory = cfg
+        .control_socket
+        .as_deref()
+        .map(super::control::prepare_runtime_directory)
+        .transpose()?
+        .flatten();
     let mut inputs = match cfg.control_socket.as_deref() {
         Some(path) => Inputs::Control(super::control::Server::bind_pair(
             path,
@@ -1385,6 +1436,9 @@ async fn serve_loaded(
         )?),
         None => Inputs::Stdin(None),
     };
+    if let Some(directory) = &mut runtime_directory {
+        directory.mark_bound();
+    }
     let mut stop_reply = None;
     let result = serve_config(
         cfg,
@@ -3401,5 +3455,30 @@ mod tests {
         assert!(matches!(error, Error::Invalid("X")));
         assert!(!marker.exists());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+    #[test]
+    fn resident_socket_paths_are_limited_to_instance_runtime_directories() {
+        for path in [
+            "/run/bee/home/member.sock",
+            "/run/bee/work/member.sock",
+            "/run/bee/3-a/member.sock",
+        ] {
+            assert!(resident_socket_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/tmp/bee-home/member.sock",
+            "/run/anything/member.sock",
+            "/run/bee/home/../work/member.sock",
+            "/run/bee/home/nested/member.sock",
+            "/run/bee/home/admin.sock",
+            "/run/bee/-bad/member.sock",
+            "/run/bee/Home/member.sock",
+            "/run/bee/../member.sock",
+        ] {
+            assert!(!resident_socket_path(Path::new(path)), "{path}");
+        }
+        assert!(!resident_socket_path(
+            &Path::new("/run/bee").join("member.sock")
+        ));
     }
 }

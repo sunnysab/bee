@@ -56,7 +56,7 @@ bee member stats --socket PATH --json
 bee member stop --socket PATH
 ```
 
-服务缺省 socket `/run/bee/member.sock`。`bee tools control PATH '<JSON>'` 精确传入单条本机控制请求。普通连接最多八个；一行输入最多 64 KiB，输出 ≤256 KiB，客户端与服务端普通期限各为 5 秒。退出 0 表示结果送达且成功，1 为请求未提交的本地错误，3 为明确拒绝，4 为结果未知或交付失败；不要盲重放。`stats` 退出 5 时仍有状态文档但统计部分不可用；`bench` 的 5 表示测量不完整。
+服务缺省 socket `/run/bee/home/member.sock`。`bee tools control PATH '<JSON>'` 精确传入单条本机控制请求。普通连接最多八个；一行输入最多 64 KiB，输出 ≤256 KiB，客户端与服务端普通期限各为 5 秒。退出 0 表示结果送达且成功，1 为请求未提交的本地错误，3 为明确拒绝，4 为结果未知或交付失败；不要盲重放。`stats` 退出 5 时仍有状态文档但统计部分不可用；`bench` 的 5 表示测量不完整。
 
 用 `admin_socket` 与 `admin_public_key` 成对开启独立管理 socket；后者为非零 32 字节 Ed25519 公钥十六进制。`admin_local_operator` 默认 `false`，要求同时配置管理公钥。socket、权限、审计与热重载契约见[管理 API](management-api.md)。
 

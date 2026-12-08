@@ -69,7 +69,7 @@ sudo pacman -U bee-cli-0.1.0-1-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.
 
 与安装脚本的差异：软件包不校验既有 `bee` 账户或路径，也不备份被替换的旧二进制和单元；
 用 `scripts/install-bee.sh` 装过的机器上，那些文件不属于任何包，首次 `pacman -U` 需要
-`--overwrite` 接管 `/usr/local/bin/bee`、`/usr/local/libexec/bee/bee` 与三个单元。
+`--overwrite` 接管 `/usr/local/bin/bee`、`/usr/local/libexec/bee/bee`、三个单元和 `/usr/lib/tmpfiles.d/bee-cli.conf`。
 
 ## Debian / Ubuntu
 
@@ -93,12 +93,7 @@ Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/u
 
 ## 安装后的人工步骤
 
-软件包与安装脚本创建同一组目录。`bee-cli` 的 tmpfiles 规则
-`/usr/lib/tmpfiles.d/bee-cli.conf` 建立 `/etc/bee`（`root:root 0755`）、`/etc/bee/member`
-与 `/var/lib/bee`（`bee:bee 0700`），安装钩子在 `post_install` 与 `post_upgrade` 都执行
-一次并逐项核对；缺目录、属主或权限不符时报出实际值并返回非零。`bee.service` 的
-`StateDirectory`、`RuntimeDirectory`、`LogsDirectory` 仍只管理 `/var/lib/bee`、`/run/bee`、
-`/var/log/bee`，不创建 `/etc/bee/member`。
+`bee-cli` 的 tmpfiles 规则 `/usr/lib/tmpfiles.d/bee-cli.conf` 建立 `/etc/bee`（`root:root 0755`）、`/etc/bee/member` 与 `/var/lib/bee`（`bee:bee 0700`）以及 `/run/bee`（`bee:bee 0755`）。安装钩子在 `post_install` 与 `post_upgrade` 都执行一次并逐项核对；手工安装脚本安装同一规则，只对 `/run/bee` 执行 tmpfiles。`bee.service` 的 `StateDirectory`、`RuntimeDirectory`、`LogsDirectory` 分别管理 `/var/lib/bee`、`/run/bee/home`、`/var/log/bee`，不创建 `/etc/bee/member`。
 
 只有在需要自建路径（例如把成员配置放到别处）时才手工建目录，且已有目录先核查属主、
 权限和内容，不要盲目覆盖或重设：

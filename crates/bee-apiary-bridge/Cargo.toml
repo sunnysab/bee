@@ -12,12 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 bee-apiary-core = { path = "../bee-apiary-core" }
+bee-node = { path = "../bee-node" }
 ed25519-dalek = "3.0.0"
 libc = "0.2"
-serde_json = "1.0.154"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = { version = "0.11", default-features = false }
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "net", "rt", "time"] }
-zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 zeroize = "1.9"
 
 [dev-dependencies]

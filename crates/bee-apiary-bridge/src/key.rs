@@ -109,9 +109,9 @@ impl KeyState {
                 ErrorCode::SignerUnavailable,
                 "The admin signing key is not configured",
             )),
-            Self::Invalid(_) => Err(Error::rejected(
+            Self::Invalid(reason) => Err(Error::rejected(
                 ErrorCode::SignerUnavailable,
-                "The admin signing key is not usable",
+                format!("The admin signing key is not usable: {reason}"),
             )),
         }
     }

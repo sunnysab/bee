@@ -38,7 +38,7 @@ B_PUBLIC=$("$BEE" identity show "$LAB/b/identity" | python3 -c 'import json,sys;
 unshare --user --map-root-user bash
 ```
 
-在新 shell 复制执行以下命令。两个 keeper 与两个 daemon 都由该 shell 直接创建。示例使用 loopback 作为本机外层传输，两个实例使用不同 UDP 端口、state 目录和 `control_socket`。多实例不能共用默认的 `/run/bee/member.sock`。
+在新 shell 复制执行以下命令。两个 keeper 与两个 daemon 都由该 shell 直接创建。示例使用 loopback 作为本机外层传输，两个实例使用不同 UDP 端口、state 目录和 `control_socket`。多实例不能共用默认的 `/run/bee/home/member.sock`。
 
 ```bash
 set -eu

@@ -28,12 +28,13 @@ trap 'rm -rf -- "$root"' EXIT
 unit_dir=$root/units
 exec_dir=$root/exec
 bin_dir=$root/local-bin
+tmpfiles_dir=$root/tmpfiles
 state_dir=$root/state
 config_dir=$root/config
 run_dirs=$root/run-bee\ $root/run-bee-host
 log=$root/systemctl.log
 
-mkdir -p -- "$unit_dir" "$state_dir/service" "$config_dir" "$root/bin" "$bin_dir"
+mkdir -p -- "$unit_dir" "$state_dir/service" "$config_dir" "$root/bin" "$bin_dir" "$tmpfiles_dir"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexit 0\n' "$log" > "$root/bin/systemctl"
 chmod 0755 -- "$root/bin/systemctl"
 
@@ -41,6 +42,8 @@ for unit in bee.service bee-host.socket bee-host@.service unrelated.service; do
     printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
     chmod 0644 -- "$unit_dir/$unit"
 done
+printf 'd /run/bee 0755 bee bee -\n' > "$tmpfiles_dir/bee-cli.conf"
+chmod 0644 -- "$tmpfiles_dir/bee-cli.conf"
 printf 'state:member.sequence\n' > "$state_dir/member.sequence"
 printf 'state:auth\n' > "$state_dir/.auth"
 printf 'state:service.state\n' > "$state_dir/service/service.state"
@@ -76,6 +79,8 @@ make_previous() {
         printf '[Unit]\nDescription=old %s\n' "$unit" > "$unit_dir/$unit.previous"
         chmod 0644 -- "$unit_dir/$unit.previous"
     done
+    printf 'old tmpfiles\n' > "$tmpfiles_dir/bee-cli.conf.previous"
+    chmod 0644 -- "$tmpfiles_dir/bee-cli.conf.previous"
 }
 
 state_files=(member.sequence .auth service/service.state service/service.sequence service/guest.budget discovery.secret discovery.seeds)
@@ -92,7 +97,7 @@ run_uninstall() {
     local out=$root/out.$1
     shift
     BEE_UNIT_DIR=$unit_dir BEE_EXEC_DIR=$exec_dir BEE_BIN_DIR=$bin_dir BEE_STATE_DIR=$state_dir \
-        BEE_CONFIG_DIR=$config_dir BEE_RUN_DIRS=$run_dirs BEE_SYSTEMCTL=$root/bin/systemctl \
+        BEE_CONFIG_DIR=$config_dir BEE_RUN_DIRS=$run_dirs BEE_SYSTEMCTL=$root/bin/systemctl BEE_TMPFILES_DIR=$tmpfiles_dir \
         bash "$uninstall" "$@" >"$out" 2>&1
 }
 
@@ -100,7 +105,7 @@ expect_failure() {
     local label=$1 out=$root/out.fail.$RANDOM
     shift
     if BEE_UNIT_DIR=$unit_dir BEE_EXEC_DIR=$exec_dir BEE_BIN_DIR=$bin_dir BEE_STATE_DIR=$state_dir \
-        BEE_CONFIG_DIR=$config_dir BEE_RUN_DIRS=$run_dirs BEE_SYSTEMCTL=$root/bin/systemctl \
+        BEE_CONFIG_DIR=$config_dir BEE_RUN_DIRS=$run_dirs BEE_SYSTEMCTL=$root/bin/systemctl BEE_TMPFILES_DIR=$tmpfiles_dir \
         bash "$uninstall" "$@" >"$out" 2>&1; then
         printf '%s\n' '--- 失败片段 ---' >&2
         cat -- "$out" >&2
@@ -113,6 +118,7 @@ expect_failure() {
 
 # 1. 首次卸载
 run_uninstall first || { cat -- "$root/out.first" >&2; fail '首次卸载返回非零。'; }
+[[ ! -e $tmpfiles_dir/bee-cli.conf ]] || fail 'tmpfiles 配置未删除'
 cat -- "$root/out.first"
 for unit in bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit ]] || fail "单元未删除：$unit_dir/$unit"
@@ -181,6 +187,7 @@ chmod 0755 -- "$bin_dir/unrelated"
 run_uninstall previous || { cat -- "$root/out.previous" >&2; fail '删除升级备份时卸载返回非零。'; }
 cat -- "$root/out.previous"
 [[ ! -e $exec_dir/bee.previous ]] || fail "升级备份未删除：$exec_dir/bee.previous"
+[[ ! -e $tmpfiles_dir/bee-cli.conf.previous ]] || fail 'tmpfiles 升级备份未删除'
 [[ ! -e $bin_dir/bee ]] || fail "包装脚本未删除：$bin_dir/bee"
 for unit in bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit.previous ]] || fail "升级备份未删除：$unit_dir/$unit.previous"
@@ -205,7 +212,11 @@ expect_failure '单元 bee-host.socket.previous 权限为 0600'
 [[ -f $unit_dir/bee-host.socket.previous ]] || fail '拒绝后单元备份被删除。'
 [[ -x $exec_dir/bee ]] || fail '拒绝单元备份时删除了 bee。'
 chmod 0644 -- "$unit_dir/bee-host.socket.previous"
-rm -f -- "$unit_dir"/*.previous "$exec_dir"/bee.previous
+chmod 0600 -- "$tmpfiles_dir/bee-cli.conf.previous"
+expect_failure 'tmpfiles 升级备份权限为 0600'
+[[ -f $tmpfiles_dir/bee-cli.conf.previous && -x $exec_dir/bee ]] || fail '拒绝 tmpfiles 备份时删除了文件。'
+chmod 0644 -- "$tmpfiles_dir/bee-cli.conf.previous"
+rm -f -- "$unit_dir"/*.previous "$exec_dir"/bee.previous "$tmpfiles_dir"/bee-cli.conf.previous
 
 # 12. systemd 不可用时（容器）直接移除单元而不失败
 for unit in bee.service bee-host.socket bee-host@.service; do

@@ -1,9 +1,8 @@
 //! 桥的可执行入口：从 fd 3 接管 systemd 传入的连接，服务到空闲超时。
 //!
-//! 生产环境里这个进程只由 `bee-apiary@.service` 的 `Accept=yes` 实例拉起，参数全部
-//! 使用默认值；三个 socket 路径参数只供本机调试。
+//! 生产环境里这个进程只由 `bee-apiary@.service` 的 `Accept=yes` 实例拉起。
 
-use bee_apiary_bridge::{Bridge, BridgeConfig, bee::SocketBee, key, systemd::SystemdUnit};
+use bee_apiary_bridge::{Bridge, BridgeConfig};
 use std::{
     env,
     os::fd::{FromRawFd, OwnedFd, RawFd},
@@ -13,10 +12,10 @@ use std::{
 };
 
 const USAGE: &str = "\
-用法: bee-apiary-bridge [--member-socket PATH] [--admin-socket PATH] [--admin-key PATH]
+用法: bee-apiary-bridge [--registry-dir PATH]
 
 由 bee-apiary.socket (Accept=yes) 拉起,从 fd 3 接管已接受的连接。
-三个路径参数只用于本机调试,生产环境不需要。";
+路径参数只用于本机调试,生产环境使用默认路径。";
 
 /// 程序入口。
 fn main() -> ExitCode {
@@ -35,19 +34,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     };
     let fd = activated_fd()?;
-    let config = BridgeConfig {
-        member_socket: arguments.member_socket,
-        admin_socket: arguments.admin_socket,
-        admin_key: arguments.admin_key,
-        ..BridgeConfig::default()
-    };
-    let key = key::load(&config.admin_key);
-    let bee = SocketBee::new(config.member_socket.clone(), config.admin_socket.clone());
+    let config = BridgeConfig::default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("无法创建异步运行时: {error}"))?;
-    let bridge = Bridge::new(bee, SystemdUnit::bee(), key, config);
+    let bridge = Bridge::new(config, arguments.registry_dir);
     runtime.block_on(async move {
         // `tokio::net::UnixStream::from_std` 要把描述符注册到 reactor，只能在
         // 运行时内部调用；在运行时外调用会 panic 而不是返回错误。
@@ -61,25 +53,18 @@ fn run() -> Result<(), String> {
 
 /// 命令行参数；`None` 表示只需要打印用法。
 struct Arguments {
-    member_socket: PathBuf,
-    admin_socket: PathBuf,
-    admin_key: PathBuf,
+    registry_dir: PathBuf,
 }
 
 impl Arguments {
     fn parse(arguments: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
-        let defaults = BridgeConfig::default();
         let mut parsed = Self {
-            member_socket: defaults.member_socket,
-            admin_socket: defaults.admin_socket,
-            admin_key: defaults.admin_key,
+            registry_dir: PathBuf::from("/etc/bee/networks.d"),
         };
         let mut arguments = arguments;
         while let Some(argument) = arguments.next() {
             let target = match argument.as_str() {
-                "--member-socket" => &mut parsed.member_socket,
-                "--admin-socket" => &mut parsed.admin_socket,
-                "--admin-key" => &mut parsed.admin_key,
+                "--registry-dir" => &mut parsed.registry_dir,
                 "--help" | "-h" => return Ok(None),
                 _ => return Err(format!("未知参数 {argument}\n\n{USAGE}")),
             };

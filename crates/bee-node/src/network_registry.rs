@@ -1,0 +1,328 @@
+//! Trusted local network registry shared by the bridge and node tooling.
+use crate::service::runtime;
+use bee_core::membership::{TICKET_LEN, Ticket};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+
+const MAX_CONFIG: usize = 64 * 1024;
+
+/// One validated local member and the socket paths from its member configuration.
+#[derive(Debug, Clone)]
+pub struct Network {
+    pub instance: String,
+    pub name: String,
+    pub network: String,
+    pub member_config: PathBuf,
+    pub enabled: bool,
+    pub signer_file: Option<PathBuf>,
+    pub member_socket: PathBuf,
+    pub admin_socket: Option<PathBuf>,
+    pub admin_public_key: Option<[u8; 32]>,
+}
+
+/// An individual registry entry that could not safely be loaded.
+#[derive(Debug)]
+pub struct EntryError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Valid entries and per-entry failures from one scan.
+#[derive(Debug, Default)]
+pub struct Registry {
+    pub networks: Vec<Network>,
+    pub errors: Vec<EntryError>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNetwork {
+    #[serde(default)]
+    signer_file: Option<PathBuf>,
+    instance: String,
+    name: String,
+    network: String,
+    member_config: PathBuf,
+    #[serde(default = "enabled")]
+    enabled: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// Instance names are safe systemd/file components, with no escaping required.
+pub fn valid_instance(instance: &str) -> bool {
+    let bytes = instance.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn absolute_path(value: &serde_json::Value, field: &str) -> io::Result<PathBuf> {
+    let text = value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid(format!("missing {field}")))?;
+    let path = PathBuf::from(text);
+    if !path.is_absolute() || path.file_name().is_none() || text.as_bytes().contains(&0) {
+        return Err(invalid(format!("invalid {field}")));
+    }
+    Ok(path)
+}
+
+fn hex32(value: &str) -> io::Result<[u8; 32]> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid(
+            "network identifier must be 64 lowercase hexadecimal characters",
+        ));
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| invalid("invalid hexadecimal"))?;
+    }
+    Ok(bytes)
+}
+
+fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
+    let raw: RawNetwork =
+        crate::toml_config::deserialize(bytes).map_err(|_| invalid("invalid registry TOML"))?;
+    if !valid_instance(&raw.instance)
+        || path.file_name().and_then(|v| v.to_str()) != Some(&format!("{}.toml", raw.instance))
+    {
+        return Err(invalid(
+            "instance does not match its filename or has an invalid name",
+        ));
+    }
+    if raw.name.trim().is_empty() {
+        return Err(invalid("name is empty"));
+    }
+    let expected = hex32(&raw.network)?;
+    if !raw.member_config.is_absolute() || raw.member_config.file_name().is_none() {
+        return Err(invalid("member_config must be an absolute file path"));
+    }
+    let member = runtime::protected(&raw.member_config, MAX_CONFIG)
+        .map_err(|e| invalid(format!("member_config: {e}")))?;
+    let member: serde_json::Value = crate::toml_config::value_tree(&member)
+        .map_err(|_| invalid("invalid member configuration"))?;
+    let ticket_path = member
+        .get("ticket_file")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("missing ticket_file"))?;
+    let ticket = runtime::protected(Path::new(ticket_path), TICKET_LEN)
+        .map_err(|e| invalid(format!("ticket_file: {e}")))?;
+    let ticket = Ticket::decode(&ticket).map_err(|e| invalid(format!("invalid ticket: {e}")))?;
+    if ticket.claims.network != expected {
+        return Err(invalid("network does not match member ticket"));
+    }
+    let member_socket = absolute_path(&member, "control_socket")?;
+    let admin_socket = member
+        .get("admin_socket")
+        .map(|_| absolute_path(&member, "admin_socket"))
+        .transpose()?;
+    if raw
+        .signer_file
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute() || path.file_name().is_none())
+    {
+        return Err(invalid("signer_file must be an absolute file path"));
+    }
+    let admin_public_key = member
+        .get("admin_public_key")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| invalid("invalid admin_public_key"))
+                .and_then(hex32)
+        })
+        .transpose()?;
+    if admin_socket.is_some() != admin_public_key.is_some() {
+        return Err(invalid(
+            "admin_socket and admin_public_key must be configured together",
+        ));
+    }
+    Ok(Network {
+        instance: raw.instance,
+        name: raw.name,
+        network: raw.network,
+        member_config: raw.member_config,
+        enabled: raw.enabled,
+        signer_file: raw.signer_file,
+        member_socket,
+        admin_socket,
+        admin_public_key,
+    })
+}
+
+/// Load a root-owned 0755 directory of root-owned 0644 registry documents.
+/// The directory descriptor remains pinned during enumeration and reads.
+pub fn load(directory: &Path) -> io::Result<Registry> {
+    let directory_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory)?;
+    let metadata = directory_file.metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != 0
+        || metadata.gid() != 0
+        || metadata.mode() & 0o7777 != 0o755
+    {
+        return Err(invalid("registry directory must be root:root 0755"));
+    }
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory_file.as_raw_fd()));
+    let mut result = Registry::default();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for item in fs::read_dir(&pinned)? {
+        let item = match item {
+            Ok(item) => item,
+            Err(error) => {
+                result.errors.push(EntryError {
+                    path: directory.to_path_buf(),
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
+        let path = directory.join(item.file_name());
+        let parsed = (|| {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(pinned.join(item.file_name()))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.uid() != 0
+                || metadata.gid() != 0
+                || metadata.mode() & 0o7777 != 0o644
+                || metadata.len() > MAX_CONFIG as u64
+            {
+                return Err(invalid("registry file must be root:root 0644 and bounded"));
+            }
+            let mut bytes = Vec::new();
+            Read::by_ref(&mut file)
+                .take(MAX_CONFIG as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_CONFIG {
+                return Err(invalid("registry file too large"));
+            }
+            parse_entry(&path, &bytes)
+        })();
+        match parsed {
+            Ok(network) => {
+                if let Some(previous) = seen.get(&network.network).copied() {
+                    result.errors.push(EntryError {
+                        path: path.clone(),
+                        message: format!(
+                            "duplicate network also registered by {}",
+                            result.networks[previous].instance
+                        ),
+                    });
+                    result.errors.push(EntryError {
+                        path: directory
+                            .join(format!("{}.toml", result.networks[previous].instance)),
+                        message: format!(
+                            "duplicate network also registered by {}",
+                            network.instance
+                        ),
+                    });
+                    result.networks[previous].enabled = false;
+                } else {
+                    seen.insert(network.network.clone(), result.networks.len());
+                    result.networks.push(network);
+                }
+            }
+            Err(error) => result.errors.push(EntryError {
+                path,
+                message: error.to_string(),
+            }),
+        }
+    }
+    result.networks.sort_by(|a, b| a.instance.cmp(&b.instance));
+    result.errors.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bee_core::{identity::Identity, membership::TicketClaims};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn registry_checks_ticket_network_and_instance() {
+        let directory = std::env::temp_dir().join(format!(
+            "bee-network-registry-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(bee_core::random().unwrap())
+        ));
+        fs::create_dir(&directory).unwrap();
+        let ticket_path = directory.join("ticket");
+        let member_path = directory.join("member.toml");
+        let issuer = Identity::generate().unwrap();
+        let ticket = Ticket::sign(
+            TicketClaims {
+                network: [1; 32],
+                subject: issuer.public(),
+                revision: 1,
+                not_before: 1,
+                expires: u64::MAX,
+                relay: false,
+                data: true,
+                revoked: false,
+            },
+            &issuer,
+        )
+        .unwrap();
+        fs::write(&ticket_path, ticket.encode().unwrap()).unwrap();
+        fs::set_permissions(&ticket_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            &member_path,
+            format!(
+                "ticket_file = '{}'\ncontrol_socket = '/tmp/member.sock'\n",
+                ticket_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&member_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let entry = format!(
+            "instance = 'home'\nname = 'Home'\nnetwork = '{}'\nmember_config = '{}'\n",
+            "01".repeat(32),
+            member_path.display()
+        );
+        assert!(parse_entry(Path::new("home.toml"), entry.as_bytes()).is_ok());
+        assert!(parse_entry(Path::new("other.toml"), entry.as_bytes()).is_err());
+        assert!(
+            parse_entry(
+                Path::new("home.toml"),
+                entry.replace(&"01".repeat(32), &"02".repeat(32)).as_bytes()
+            )
+            .is_err()
+        );
+        assert!(!valid_instance("a/../b"));
+        assert!(!valid_instance("Upper"));
+        assert!(!valid_instance("-leading"));
+        assert!(!valid_instance(&"a".repeat(33)));
+        assert!(hex32(&"AA".repeat(32)).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

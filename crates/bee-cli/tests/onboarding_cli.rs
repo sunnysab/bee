@@ -279,7 +279,7 @@ fn join_writes_one_protected_member_configuration() {
     let config: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
     assert_eq!(config["alias"], "lab-home");
     assert_eq!(config["initialize"], json!(true));
-    assert_eq!(config["control_socket"], json!("/run/bee/member.sock"));
+    assert_eq!(config["control_socket"], json!("/run/bee/home/member.sock"));
     // 成员配置不再携带 `scope`：地址合法性由传输策略判断，不由部署范围标签判断。
     assert!(config.get("scope").is_none());
     assert_eq!(config["roots"], json!([hex(&lab.authority.public())]));

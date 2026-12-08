@@ -25,6 +25,7 @@ verify_directories() {
 /etc/bee root:root 755
 /etc/bee/member bee:bee 700
 /var/lib/bee bee:bee 700
+/run/bee bee:bee 755
 PATHS
     return "$failed"
 }
@@ -44,7 +45,7 @@ report_directories() {
     fi
     printf '修正后重新执行：\n' >&2
     printf '  sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf\n' >&2
-    printf '然后用 ls -ld /etc/bee /etc/bee/member /var/lib/bee 核对属主和权限。\n' >&2
+    printf '然后用 ls -ld /etc/bee /etc/bee/member /var/lib/bee /run/bee 核对属主和权限。\n' >&2
     return 1
 }
 
