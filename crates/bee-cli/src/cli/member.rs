@@ -7,6 +7,7 @@ use std::{path::Path, process::ExitCode};
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     match command {
         "run" => run(args),
+        "supervise" => super::supervise::run(args),
         "status" => admin::read_status(admin::Status::Node, args),
         "connectivity" => admin::read_status(admin::Status::Connectivity, args),
         "stop" => match inspect_options(args, false) {

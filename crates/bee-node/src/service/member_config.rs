@@ -1153,6 +1153,16 @@ impl Config {
         daemon: bool,
         host: bool,
     ) -> Result<Self> {
+        Self::load_with_business(path, permit_path, daemon, host, None)
+    }
+
+    pub(super) fn load_with_business(
+        path: &Path,
+        permit_path: Option<&Path>,
+        daemon: bool,
+        host: bool,
+        business_override: Option<(u32, u64)>,
+    ) -> Result<Self> {
         let bytes = runtime::protected(path, MAX_CONFIG_BYTES)?;
         let value = parse_toml(&bytes)?;
         let cfg = Field {
@@ -1197,6 +1207,11 @@ impl Config {
             "statistics",
             "routing",
         ])?;
+        if business_override.is_some()
+            && (value.get("business_pid").is_some() || value.get("business_inode").is_some())
+        {
+            return Err(Error::Invalid("SUPERVISE_BUSINESS_FIELDS_FORBIDDEN"));
+        }
         if host
             && [
                 "business_pid",
@@ -1407,6 +1422,11 @@ impl Config {
         let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, initial)?;
         let business = if host {
             None
+        } else if let Some((pid, inode)) = business_override {
+            if pid == 0 || inode == 0 {
+                return Err(Error::Invalid("SUPERVISE_BUSINESS_FACTS_INVALID"));
+            }
+            Some((pid, inode))
         } else {
             let pid = cfg.child("business_pid");
             let inode = cfg.child("business_inode");
@@ -1579,6 +1599,38 @@ mod routing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervised_business_facts_refuse_configured_fields() {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+        let path = std::env::temp_dir().join(format!(
+            "bee-supervised-config-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(bee_core::random().unwrap())
+        ));
+        for text in [
+            "business_pid = 1\n",
+            "business_inode = 1\n",
+            "business_pid = 1\nbusiness_inode = 1\n",
+        ] {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            drop(file);
+            let error = Config::load_with_business(&path, None, true, false, Some((1, 1)))
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "SUPERVISE_BUSINESS_FIELDS_FORBIDDEN");
+            let original = Config::load(&path, None, true, false).err().unwrap();
+            assert_ne!(original.to_string(), "SUPERVISE_BUSINESS_FIELDS_FORBIDDEN");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
 
     #[test]
     fn peer_policy_parsing_compiles_exact_constraints() {

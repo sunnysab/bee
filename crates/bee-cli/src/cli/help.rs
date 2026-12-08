@@ -42,6 +42,11 @@ static ROOT: Command = group(
                     "[--mode once|daemon|host] [--policy FILE] <config>",
                     "Run a member (mode defaults to daemon)",
                 ),
+                leaf(
+                    "supervise",
+                    "[--policy FILE] <config>",
+                    "Run a daemon with a managed business namespace",
+                ),
                 leaf("status", READ_ONLY, "Read node status"),
                 leaf(
                     "stop",

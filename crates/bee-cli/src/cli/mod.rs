@@ -13,6 +13,8 @@ mod member;
 mod network;
 #[cfg(target_os = "linux")]
 mod provision;
+#[cfg(target_os = "linux")]
+mod supervise;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
 
