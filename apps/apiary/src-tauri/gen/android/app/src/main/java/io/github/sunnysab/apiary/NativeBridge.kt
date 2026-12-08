@@ -57,7 +57,7 @@ class NativeBridge private constructor() {
         external fun nativeStop(): Int
 
         /**
-         * 交接 TUN 描述符。fd 的所有权在调用返回 0 后归 Rust 侧；
+         * 交接 TUN 描述符。进入 native 后所有权归 Rust，失败时也由 Rust 关闭；
          * `generation` 用于丢弃迟到的旧连接。
          */
         @JvmStatic

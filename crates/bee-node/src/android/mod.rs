@@ -1,7 +1,7 @@
 //! Android 嵌入式成员运行时。治理采用签名快照构造的只读视图，沿用数据面 ACL 与 IPAM。
 //!
 //! 该快照不会在线同步，也不能防止首次导入旧快照；治理变更须重新导入刷新的成员包。
-//! TUN 仍未接通，不能据此声称 IP 隧道可用。
+//! TUN 已接入设备层，但成员路径尚未接通，不能据此声称 IP 隧道可用。
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod config;
@@ -41,12 +41,12 @@ pub fn test_android_startup(path: &std::path::Path) -> bee_core::Result<()> {
 // 运行时本体只在 Android 目标上存在；配置解析与判定在宿主测试轮次也编译。
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", feature = "test-harness")
+    all(target_os = "linux", any(test, feature = "test-harness"))
 ))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod runtime;
 #[cfg(target_os = "android")]
-pub(crate) use runtime::{last_error, set_tun, start, stop};
+pub(crate) use runtime::{last_error, set_tun, start, stop, validate_tun_fd};
 
 /// Dial immediately on the first tick, then at most once per interval.
 #[cfg(any(

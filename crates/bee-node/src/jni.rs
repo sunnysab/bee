@@ -7,8 +7,8 @@
 //!
 //! # Android 上的嵌入式运行时
 //!
-//! [`nativeStart`] 使用独立线程中的 Android 成员运行时；治理策略来自离线签名快照的
-//! 只读视图，TUN 仍未接入，故不会交付 IP 包。快照不在线同步，治理更新需要重新导入。
+//! `nativeStart` 使用独立线程与离线签名快照的只读治理视图；TUN 设备已接管，但成员路径
+//! 尚未接通。快照不在线同步，治理更新需要重新导入。
 //! Linux 的 systemd fd 3、`setns` 与 `setuid` 不在 Android 运行路径中。
 
 use jni::{
@@ -32,9 +32,6 @@ const E_EMBEDDED_RUNTIME_UNAVAILABLE: jint = 2;
 const E_STALE_GENERATION: jint = 3;
 /// 入口内部错误：捕获到 panic，或无法持有 Java 侧回调。
 const E_INTERNAL: jint = 4;
-
-/// TUN 描述符还接不上数据面时给调用方的说明。
-const TUN_UNWIRED_REASON: &str = "Android 数据面尚未接入 TUN；隧道描述符已由 native 关闭。";
 
 /// JNI 侧需要跨调用保存的全部状态。
 #[derive(Default)]
@@ -139,9 +136,8 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStop(
 
 /// `NativeBridge.nativeSetTunFd(fd: Int, generation: Long): Int`
 ///
-/// 描述符的所有权在进入本函数时就转到 Rust：**无论结果如何**都由这次调用关闭它，
-/// 调用方返回之后不得再读写或关闭同一个编号。代次早于已见水位的交接是迟到的，
-/// 只关闭描述符并报 [`E_STALE_GENERATION`]。
+/// 描述符的所有权在进入本函数时转到 Rust：失败时关闭，成功时由运行时持有至替换或停机。
+/// 调用方返回之后不得再读写或关闭同一个编号。代次早于已见水位的交接只关闭并报错。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunFd(
     _env: JNIEnv,
@@ -150,11 +146,8 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
     generation: jlong,
 ) -> jint {
     guard(E_INTERNAL, || {
-        if fd < 0 {
-            return fail(
-                E_INVALID_ARGUMENT,
-                "nativeSetTunFd：描述符编号为负，没有可接管的描述符",
-            );
+        if let Err(error) = crate::android::validate_tun_fd(fd) {
+            return fail(E_INVALID_ARGUMENT, format!("nativeSetTunFd：{error}"));
         }
         let Ok(generation) = u64::try_from(generation) else {
             // 负代次不可能出现在任何一次真实交接里；不碰描述符之外的状态。
@@ -165,27 +158,24 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
         // SAFETY: 调用方按 Kotlin 侧的约定把描述符所有权交出来；fd 非负，且返回之后
         // 调用方不再持有它，因此这次是它唯一的所有者。
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let stale = {
+        let result = {
             let mut state = state();
             if generation < state.generation {
-                true
+                drop(owned);
+                state.last_error = Some("nativeSetTunFd：代次已过期，描述符已关闭".into());
+                E_STALE_GENERATION
             } else {
                 state.generation = generation;
-                false
+                match crate::android::set_tun(owned) {
+                    Ok(()) => OK,
+                    Err(error) => {
+                        state.last_error = Some(format!("nativeSetTunFd：{error}"));
+                        E_EMBEDDED_RUNTIME_UNAVAILABLE
+                    }
+                }
             }
         };
-        if stale {
-            drop(owned);
-            return fail(
-                E_STALE_GENERATION,
-                "nativeSetTunFd：代次已过期，描述符已关闭",
-            );
-        }
-        // 描述符由 `android::set_tun` 关闭；TUN 尚未接入运行时。
-        match crate::android::set_tun(owned) {
-            Ok(()) => OK,
-            Err(_) => fail(E_EMBEDDED_RUNTIME_UNAVAILABLE, TUN_UNWIRED_REASON),
-        }
+        result
     })
 }
 
