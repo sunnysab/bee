@@ -121,13 +121,15 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
     if !typed_only && envelope.get("v").is_none() {
         return None;
     }
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     Some(
-        serde_json::from_slice::<Request>(bytes)
+        serde_path_to_error::deserialize::<_, Request>(&mut deserializer)
+            .map_err(|err| log_parse_error("$", &err))
             .ok()
             .filter(|request| {
                 request.v == 1
                     && (1..=128).contains(&request.id.len())
-                    && request.method.len() <= 64
+                    && (1..=64).contains(&request.method.len())
                     && request.params.0.is_object()
                     && request
                         .idempotency_key
@@ -560,7 +562,7 @@ enum Emit {
 fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Result<(), Emit> {
     if let Err(err) = authorize(
         "events.subscribe",
-        &subscribe_value(),
+        (&subscribe_value(), &mut Authorized::default()),
         Some(stream.admin),
         node,
         wall,
@@ -688,9 +690,53 @@ pub(super) struct Dispatcher {
     statistics_mode: &'static str,
 }
 
+// A request keeps its authorization target across the durable-intent boundary.
+// Other parameters remain untouched until the existing execution checks.
+#[derive(Default)]
+enum Authorized {
+    #[default]
+    Unparsed,
+    Peer([u8; 32]),
+    Resource([u8; 16]),
+    AuthorPublic([u8; 32]),
+}
+
+impl Authorized {
+    fn peer(&mut self, params: &Value) -> Result<[u8; 32]> {
+        if matches!(self, Self::Unparsed) {
+            *self = Self::Peer(key(params, "peer")?);
+        }
+        match self {
+            Self::Peer(peer) => Ok(*peer),
+            _ => unreachable!("authorization target does not match method"),
+        }
+    }
+
+    fn resource(&mut self, params: &Value, field: &str) -> Result<[u8; 16]> {
+        if matches!(self, Self::Unparsed) {
+            *self = Self::Resource(key(params, field)?);
+        }
+        match self {
+            Self::Resource(resource) => Ok(*resource),
+            _ => unreachable!("authorization target does not match method"),
+        }
+    }
+
+    fn author_public(&mut self, params: &Value) -> Result<[u8; 32]> {
+        if matches!(self, Self::Unparsed) {
+            *self = Self::AuthorPublic(key(params, "author_public")?);
+        }
+        match self {
+            Self::AuthorPublic(public) => Ok(*public),
+            _ => unreachable!("authorization target does not match method"),
+        }
+    }
+}
+
 struct PendingRequest {
     method: String,
     params: Value,
+    authorized: Authorized,
     id: Value,
     reply: Sender<Value>,
     admin: Option<AdminAccess>,
@@ -964,14 +1010,110 @@ struct AuditParams {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GrantStatusParams {
-    resource: Hex<16>,
+struct GrantStatusPage {
     cursor: Option<String>,
     limit: Option<u8>,
 }
 
+// Serde errors can include input values, unknown field names, and enum variants.
+// Only fixed schema names are safe to print; all other path segments are redacted.
+fn safe_field(field: &str) -> bool {
+    matches!(
+        field,
+        "v" | "id"
+            | "method"
+            | "params"
+            | "idempotency_key"
+            | "peer"
+            | "service"
+            | "resource"
+            | "subject"
+            | "ipv6"
+            | "cursor"
+            | "limit"
+            | "grant"
+            | "index"
+            | "claims"
+            | "author_public"
+            | "action"
+            | "signature"
+            | "op"
+            | "signed_op"
+            | "prepare_token"
+            | "network"
+            | "epoch"
+            | "author_seq"
+            | "issued"
+            | "expires"
+            | "capability_proof"
+            | "parents"
+            | "definition"
+            | "instance"
+            | "policy"
+            | "lease"
+            | "exposure"
+            | "guest"
+            | "local_service"
+            | "kind"
+            | "target"
+            | "patch"
+            | "base_generation"
+            | "durable"
+            | "timeout_ms"
+            | "op_id"
+            | "event"
+            | "after_seq"
+    )
+}
+
+fn parse_diagnostic(prefix: &str, error: &serde_path_to_error::Error<serde_json::Error>) -> String {
+    use std::fmt::Write;
+    let message = error.inner().to_string();
+    let kind = if message.starts_with("missing field `") {
+        "missing_field"
+    } else if message.starts_with("unknown field `") {
+        "unknown_field"
+    } else if message.starts_with("invalid type:") {
+        "invalid_type"
+    } else if message.starts_with("invalid value:") {
+        "invalid_value"
+    } else if message.starts_with("duplicate field `") || message.starts_with("duplicate key") {
+        "duplicate_field"
+    } else {
+        "invalid"
+    };
+    let mut path = prefix.to_owned();
+    for segment in error.path() {
+        match segment {
+            serde_path_to_error::Segment::Map { key } if safe_field(key) => {
+                let _ = write!(path, ".{key}");
+            }
+            serde_path_to_error::Segment::Seq { index } => {
+                let _ = write!(path, "[{index}]");
+            }
+            _ => path.push_str(".*"),
+        }
+    }
+    if kind == "missing_field"
+        && let Some(field) = message
+            .strip_prefix("missing field `")
+            .and_then(|s| s.split('`').next())
+        && safe_field(field)
+    {
+        let _ = write!(path, ".{field}");
+    }
+    format!("MANAGEMENT_INVALID_ARGUMENT path={path} error={kind}")
+}
+
+fn log_parse_error(prefix: &str, error: &serde_path_to_error::Error<serde_json::Error>) {
+    eprintln!("{}", parse_diagnostic(prefix, error));
+}
+
 pub(super) fn typed<T: de::DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|_| BAD)
+    serde_path_to_error::deserialize(value).map_err(|err| {
+        log_parse_error("params", &err);
+        BAD
+    })
 }
 fn encode(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(|_| INTERNAL)
@@ -1160,9 +1302,10 @@ impl Dispatcher {
                 self.recorded(key, journal_wall)
                     .is_some_and(|record| record.digest == digest)
             });
+        let mut target = Authorized::default();
         if let Err(err) = authorize(
             &method,
-            &params,
+            (&params, &mut target),
             admin,
             context.node,
             context.wall,
@@ -1267,7 +1410,7 @@ impl Dispatcher {
                     }
                     if let Err(err) = authorize(
                         &method,
-                        &params,
+                        (&params, &mut target),
                         admin,
                         context.node,
                         context.wall,
@@ -1333,6 +1476,7 @@ impl Dispatcher {
                 request: PendingRequest {
                     method,
                     params,
+                    authorized: target,
                     id,
                     reply,
                     admin,
@@ -1349,7 +1493,7 @@ impl Dispatcher {
                 context,
             )
         } else {
-            self.execute(&method, params, admin, context)
+            self.execute(&method, params, &mut target, admin, context)
         };
         let response = match executed {
             Ok(value) => result(id.clone(), value),
@@ -1384,7 +1528,7 @@ impl Dispatcher {
         let entry = self.recorded(&key, journal_wall);
         authorize(
             &method,
-            &params,
+            (&params, &mut Authorized::default()),
             Some(admin),
             context.node,
             context.wall,
@@ -1428,6 +1572,7 @@ impl Dispatcher {
         let PendingRequest {
             method,
             params,
+            authorized: mut target,
             id,
             reply,
             admin,
@@ -1437,7 +1582,7 @@ impl Dispatcher {
         context.wall = management_wall(context.node, context.wall, context.now);
         let authorization = authorize(
             &method,
-            &params,
+            (&params, &mut target),
             admin,
             context.node,
             context.wall,
@@ -1579,7 +1724,7 @@ impl Dispatcher {
                 let (generation, patch) = connectivity_patch(&method, params, reload)?;
                 reload.apply(generation, &patch, false, context)
             } else {
-                self.execute(&method, params, admin, context)
+                self.execute(&method, params, &mut target, admin, context)
                     .map(reload::Apply::Complete)
             }
         });
@@ -2232,7 +2377,7 @@ impl Dispatcher {
                 self.waiters.swap_remove(index);
             } else if let Err(err) = authorize(
                 "management.wait_commit",
-                &json!({}),
+                (&json!({}), &mut Authorized::default()),
                 Some(waiter.admin),
                 node,
                 wall,
@@ -2305,6 +2450,7 @@ impl Dispatcher {
         &mut self,
         method: &str,
         params: Value,
+        target: &mut Authorized,
         admin: Option<AdminAccess>,
         context: &mut Context<'_>,
     ) -> Outcome {
@@ -2381,7 +2527,7 @@ impl Dispatcher {
             ),
             "node.disconnect" => {
                 fields(&params, &["peer"])?;
-                let peer = key(&params, "peer")?;
+                let peer = target.peer(&params)?;
                 if peer == node.id() {
                     return Err(BAD);
                 }
@@ -2448,7 +2594,7 @@ impl Dispatcher {
                 let state = authorized(node)?;
                 let mut head = head(node, state)?;
                 if params.get("author_public").is_some() {
-                    let public = key::<32>(&params, "author_public")?;
+                    let public = target.author_public(&params)?;
                     if admin.is_none_or(|access| access.public != public) {
                         return Err(DENIED);
                     }
@@ -2539,18 +2685,21 @@ impl Dispatcher {
             "acl.evaluate" => {
                 fields(&params, &["subject", "resource"])?;
                 let state = authorized(node)?;
-                let verdict =
-                    match state.acl(&key(&params, "subject")?, &key(&params, "resource")?, wall) {
-                        Access::Allow => "allow",
-                        Access::Deny => "deny",
-                        Access::Absent => "absent",
-                    };
+                let verdict = match state.acl(
+                    &key(&params, "subject")?,
+                    &target.resource(&params, "resource")?,
+                    wall,
+                ) {
+                    Access::Allow => "allow",
+                    Access::Deny => "deny",
+                    Access::Absent => "absent",
+                };
                 Ok(json!({"head":head_ref(state),"verdict":verdict}))
             }
             // 两个只读运行状态：只读本机当前运行表与既有租约索引。
             "proxy.status" => {
                 fields(&params, &["service"])?;
-                let service = key::<16>(&params, "service")?;
+                let service = target.resource(&params, "service")?;
                 if let Some(view) = running.proxy(&service) {
                     return Ok(view);
                 }
@@ -2562,7 +2711,7 @@ impl Dispatcher {
             }
             "exposure.status" => {
                 fields(&params, &["exposure"])?;
-                let id = key::<16>(&params, "exposure")?;
+                let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, running, wall)?;
                 Ok(running.exposure(&id).unwrap_or_else(|| {
                     json!({"exposure":hex(&id),"service":hex(&service),"running":false,"listening":false})
@@ -2577,7 +2726,7 @@ impl Dispatcher {
                     return Err(UNAVAILABLE);
                 }
                 fields(&params, &["resource"])?;
-                let resource = key::<16>(&params, "resource")?;
+                let resource = target.resource(&params, "resource")?;
                 let bindings = running
                     .guest_bindings(&resource)
                     .into_iter()
@@ -2589,7 +2738,7 @@ impl Dispatcher {
             // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
             "exposure.start" => {
                 fields(&params, &["exposure"])?;
-                let id = key::<16>(&params, "exposure")?;
+                let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, &context.running, wall)?;
                 context
                     .running
@@ -2599,14 +2748,14 @@ impl Dispatcher {
             // 已知但不在运行表时原位返回同一结果；未知仍由第一道授权按既有状态语义拒绝。
             "exposure.stop" => {
                 fields(&params, &["exposure"])?;
-                let id = key::<16>(&params, "exposure")?;
+                let id = target.resource(&params, "exposure")?;
                 context.running.stop_exposure(id);
                 Ok(json!({"exposure":hex(&id),"state":"stopped"}))
             }
             // 本机代理启停只改运行表：监听地址与 backend 全由既有 plan 派生，不接受自报。
             "proxy.start" => {
                 fields(&params, &["service", "ipv6"])?;
-                let service = key::<16>(&params, "service")?;
+                let service = target.resource(&params, "service")?;
                 let family6 = params.get("ipv6").and_then(Value::as_bool).ok_or(BAD)?;
                 let listen = context
                     .running
@@ -2616,7 +2765,7 @@ impl Dispatcher {
             // 已授权但当前不在运行表时同样报告 `stopped`：不以未命中运行表拒绝。
             "proxy.stop" => {
                 fields(&params, &["service"])?;
-                let service = key::<16>(&params, "service")?;
+                let service = target.resource(&params, "service")?;
                 let _ = context.running.stop_proxy(service);
                 Ok(json!({"service":hex(&service),"state":"stopped"}))
             }
@@ -2624,7 +2773,9 @@ impl Dispatcher {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
             "audit.list" => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
-            "guest.grant_status" => self.grant_status(params, admin.ok_or(DENIED)?, context),
+            "guest.grant_status" => {
+                self.grant_status(params, target, admin.ok_or(DENIED)?, context)
+            }
             // 本机固定形状的统计快照：直接读固定原子表，不触发主动采样，也不报告
             // endpoint、relay punch 事件或任何 peer、flow 个体内容。
             "observability.statistics" => {
@@ -2717,6 +2868,7 @@ impl Dispatcher {
     fn grant_status(
         &self,
         params: Value,
+        target: &mut Authorized,
         admin: AdminAccess,
         context: &mut Context<'_>,
     ) -> Outcome {
@@ -2724,23 +2876,22 @@ impl Dispatcher {
         let state = authorized(context.node)?;
         let (seq, id) = state.head();
         let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)});
-        let GrantStatusParams {
-            resource,
-            cursor,
-            limit,
-        } = typed(params)?;
+        let resource = target.resource(&params, "resource")?;
+        let mut params = params;
+        params.as_object_mut().ok_or(BAD)?.remove("resource");
+        let GrantStatusPage { cursor, limit } = typed(params)?;
         let limit = usize::from(limit.unwrap_or(50));
         if !(1..=100).contains(&limit) {
             return Err(BAD);
         }
-        let rows = context.node.guest_grant_status(resource.0, wall)?;
+        let rows = context.node.guest_grant_status(resource, wall)?;
         // `State::snapshot()` 已按对象 ID 顺序遍历事实，条目沿用该稳定顺序，不再二次排序。
         let items: Vec<Value> = rows
             .into_iter()
             .map(|row| {
                 json!({
                     "object_id":hex(&row.object_id),
-                    "resource":hex(&resource.0),
+                    "resource":hex(&resource),
                     "expires":row.expires.to_string(),
                     "expired":row.expired,
                     "revocation":row.revocation,
@@ -2752,7 +2903,7 @@ impl Dispatcher {
         binding.update(admin.network);
         binding.update(admin.public);
         binding.update(digest(&view));
-        binding.update(resource.0);
+        binding.update(resource);
         for item in &items {
             binding.update(digest(item));
         }
@@ -3323,13 +3474,14 @@ fn known_method(method: &str) -> bool {
 
 fn authorize(
     method: &str,
-    params: &Value,
+    input: (&Value, &mut Authorized),
     admin: Option<AdminAccess>,
     node: &Node,
     wall: u64,
     recorded: bool,
     running: Option<&runtime::Running<'_>>,
 ) -> Result<()> {
+    let (params, target) = input;
     if !known_method(method) {
         return Err(Error::Invalid("UNSUPPORTED"));
     }
@@ -3379,7 +3531,7 @@ fn authorize(
     let permitted = match method {
         "node.disconnect" => permits(
             MANAGE_PEERING,
-            Scope::Resource(node_resource(&key(params, "peer")?)),
+            Scope::Resource(node_resource(&target.peer(params)?)),
         ),
         "connectivity.status" | "management.connectivity_policies" => network(MANAGE_PEERING),
         "node.stop"
@@ -3411,14 +3563,17 @@ fn authorize(
             local()?;
             network(MANAGE_MEMBERS)
         }
-        "acl.evaluate" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
+        "acl.evaluate" => permits(
+            MANAGE_ACL,
+            Scope::Resource(target.resource(params, "resource")?),
+        ),
         "acl.rules" => network(MANAGE_ACL),
         "ipam.pools" => network(MANAGE_IP_POOLS),
         "ipam.addresses" | "ipam.claims" => network(ALLOCATE_ADDRESSES),
         "management.head" => {
-            if let Some(public) = params.get("author_public") {
-                let public: Hex<32> = typed(public.clone())?;
-                if public.0 != admin.public {
+            if params.get("author_public").is_some() {
+                let public = target.author_public(params)?;
+                if public != admin.public {
                     return Err(DENIED);
                 }
             }
@@ -3498,16 +3653,20 @@ fn authorize(
         }
         // 两个只读运行状态：授权只看治理 `PUBLISH_SERVICES` 的精确服务范围，未知与无权一致。
         // 运行项本身不解宽任何权限，也不代表服务可连通。
-        "proxy.status" => permits(PUBLISH_SERVICES, Scope::Resource(key(params, "service")?)),
+        "proxy.status" => permits(
+            PUBLISH_SERVICES,
+            Scope::Resource(target.resource(params, "service")?),
+        ),
         // 本机代理启停：管理员在精确服务资源上持有 `PUBLISH_SERVICES` 即可。启动的本机成员
         // 租约、治理 ACL、策略、监听地址和后端判定全留在既有 `service_proxy_plan` 路径，
         // 授权不提前检查对象是否存在。
-        "proxy.start" | "proxy.stop" => {
-            permits(PUBLISH_SERVICES, Scope::Resource(key(params, "service")?))
-        }
+        "proxy.start" | "proxy.stop" => permits(
+            PUBLISH_SERVICES,
+            Scope::Resource(target.resource(params, "service")?),
+        ),
         "exposure.status" => {
             let running = running.ok_or(DENIED)?;
-            let id = key::<16>(params, "exposure")?;
+            let id = target.resource(params, "exposure")?;
             let service = exposure_service(&id, node, running, wall)?;
             permits(PUBLISH_SERVICES, Scope::Resource(service))
         }
@@ -3519,9 +3678,15 @@ fn authorize(
         // The query performs the looked-up method's authorization before reading its outcome.
         "requests.get" => true,
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
-        "guest.grant_status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
+        "guest.grant_status" => permits(
+            MANAGE_ACL,
+            Scope::Resource(target.resource(params, "resource")?),
+        ),
         // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
-        "guest.status" => permits(MANAGE_ACL, Scope::Resource(key(params, "resource")?)),
+        "guest.status" => permits(
+            MANAGE_ACL,
+            Scope::Resource(target.resource(params, "resource")?),
+        ),
         "guest.resource" => permits(
             MANAGE_ACL,
             Scope::Resource(guest_resource(params, state.network())?),
@@ -3600,7 +3765,8 @@ fn authorize(
         // 读取运行表和已验签租约索引都不推进时钟。
         "exposure.start" => {
             let running = running.ok_or(DENIED)?;
-            let service = exposure_service(&key::<16>(params, "exposure")?, node, running, wall)?;
+            let service =
+                exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
             let scope = Scope::Resource(service);
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
@@ -3609,7 +3775,8 @@ fn authorize(
         // `local_operator` 例外；治理视图不可用时整条请求不可用。
         "exposure.stop" => {
             let running = running.ok_or(DENIED)?;
-            let service = exposure_service(&key::<16>(params, "exposure")?, node, running, wall)?;
+            let service =
+                exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
             permits(PUBLISH_SERVICES, Scope::Resource(service))
         }
         "network.export" => [
@@ -3850,6 +4017,61 @@ fn topology_values(node: &Node, wall: u64, now: u64) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod error_mapping_tests {
     use super::*;
+
+    #[test]
+    fn authorization_target_is_reused_for_execution() {
+        let mut target = Authorized::default();
+        let mut params = json!({"service": hex(&[1; 16]), "ipv6": false});
+        assert_eq!(target.resource(&params, "service").unwrap(), [1; 16]);
+        params["service"] = json!(hex(&[2; 16]));
+        assert_eq!(target.resource(&params, "service").unwrap(), [1; 16]);
+    }
+
+    #[test]
+    fn empty_method_is_rejected_in_the_envelope() {
+        let bytes = br#"{"v":1,"id":"x","method":"","params":{}}"#;
+        let response = match parse(bytes, true) {
+            Some(Err(response)) => response,
+            _ => panic!("empty method was not rejected"),
+        };
+        assert_eq!(response["error"]["code"], "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn parse_errors_report_only_safe_paths_and_categories() {
+        let cases = [
+            (json!({}), "params.service", "missing_field"),
+            (
+                json!({"service": hex(&[1; 16]), "limit": "secret-value"}),
+                "params.limit",
+                "invalid_type",
+            ),
+            (
+                json!({"service": hex(&[1; 16]), "secret-value": true}),
+                "params",
+                "unknown_field",
+            ),
+        ];
+        for (params, path, kind) in cases {
+            let error = serde_path_to_error::deserialize::<_, CandidateParams>(params.clone())
+                .err()
+                .expect("invalid parameters");
+            let diagnostic = parse_diagnostic("params", &error);
+            assert!(diagnostic.contains(&format!("path={path}")), "{diagnostic}");
+            assert!(
+                diagnostic.contains(&format!("error={kind}")),
+                "{diagnostic}"
+            );
+            assert!(!diagnostic.contains("secret-value"), "{diagnostic}");
+            let error = typed::<CandidateParams>(params)
+                .err()
+                .expect("invalid parameters");
+            assert_eq!(
+                failure(json!("x"), error)["error"]["code"],
+                "INVALID_ARGUMENT"
+            );
+        }
+    }
 
     /// `failure()` 的顶层码映射。治理写入的这些短码此前全部落进 `INVALID_ARGUMENT`
     /// 兜底，界面因此分不清「额度满」「版本过期」与「参数写错」。

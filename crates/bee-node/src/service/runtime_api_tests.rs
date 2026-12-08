@@ -304,6 +304,28 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
     });
 }
 
+#[test]
+fn proxy_start_denies_before_validating_unrelated_parameters() {
+    crate::runtime::handle().block_on(async {
+        let mut lab = make_lab();
+        let mut rpc = dispatcher(&lab, 0, "");
+        let stranger = Identity::generate().unwrap();
+        let params = json!({"service": Hex([12; 16]), "ipv6": "invalid"});
+        let denied = call(
+            &mut rpc,
+            &mut lab.nodes[0],
+            &lab.dir,
+            Some(&stranger),
+            false,
+            envelope("proxy.start", params.clone(), Some(KEY)),
+        )
+        .await;
+        check_error(&denied, "PERMISSION_DENIED");
+        let invalid = root(&mut lab, &mut rpc, "proxy.start", params, Some(KEY)).await;
+        check_error(&invalid, "INVALID_ARGUMENT");
+    });
+}
+
 /// `management.self` 只回调用方自己的身份与授权：主体由公钥派生，根标志与治理根比较，
 /// grants 按 subject 过滤，绝不回别人的行。方法本身要 `DELEGATE_ADMIN`。
 #[test]
