@@ -13,7 +13,7 @@ export interface TopoEdge {
   id: string
   source: string
   target: string
-  kind: 'direct' | 'relay'
+  kind: 'direct' | 'relay' | 'route'
 }
 
 export interface TopoGraph {
@@ -54,180 +54,116 @@ function place(count: number, index: number, from: number, to: number): number {
   return from + ((to - from) * index) / (count - 1)
 }
 
-/** 以本机为中心的确定性分层布局：直连在左、中继在上方、远端在下方。 */
+/** 按观测链路、已建立路径和路由构建确定性布局。 */
 export function buildTopologyGraph(options: LayoutOptions): TopoGraph {
-  const { items, paths, localId, localLabel, localSublabel, width, height } = options
-  const { nodeWidth, nodeHeight } = options
-  const nodeIds = items
-    .filter((item): item is Extract<TopologyItem, { kind: 'node' }> => item.kind === 'node')
-    .map((item) => item.node)
-  const routes = items.filter(
-    (item): item is Extract<TopologyItem, { kind: 'route' }> => item.kind === 'route',
-  )
-  const links = items.filter(
-    (item): item is Extract<TopologyItem, { kind: 'link' }> => item.kind === 'link',
-  )
-
+  const { items, paths, localId, localLabel, localSublabel, width, height, nodeWidth, nodeHeight } = options
   if (!localId) return { nodes: [], edges: [], width, height, nodeWidth, nodeHeight }
 
-  const minRtt = new Map<string, number>()
-  for (const path of paths) {
-    if (path.rtt_us === null) continue
-    const current = minRtt.get(path.peer)
-    if (current === undefined || path.rtt_us < current) minRtt.set(path.peer, path.rtt_us)
-  }
-
   const peers = new Set<string>()
-  for (const id of nodeIds) if (id !== localId) peers.add(id)
-  for (const route of routes) {
-    if (route.peer !== localId) peers.add(route.peer)
-    if (route.next !== localId) peers.add(route.next)
-  }
-  for (const link of links) {
-    if (link.a !== localId) peers.add(link.a)
-    if (link.b !== localId) peers.add(link.b)
+  const direct = new Set<string>()
+  const relayed = new Set<string>()
+  const relayFlag = new Set<string>()
+  const minRtt = new Map<string, number>()
+  const edges: TopoEdge[] = []
+  const seenEdges = new Set<string>()
+  const addPeer = (id: string) => { if (id !== localId) peers.add(id) }
+  const addEdge = (source: string, target: string, kind: TopoEdge['kind'], origin: string) => {
+    if (source === target) return
+    const id = `${origin}:${kind}:${source}:${target}`
+    if (seenEdges.has(id)) return
+    seenEdges.add(id)
+    edges.push({ id, source, target, kind })
   }
 
-  const nextByPeer = new Map<string, string>()
-  for (const route of routes) nextByPeer.set(route.peer, route.next)
-  const relayFlag = new Map<string, boolean>()
   for (const item of items) {
-    if (item.kind === 'node') relayFlag.set(item.node, item.relay)
-  }
-
-  const directPeers: string[] = []
-  const upperPeers: string[] = []
-  const lowerPeers: string[] = []
-  const ordered = [...peers].sort()
-  for (const peer of ordered) {
-    if (nextByPeer.has(peer) && nextByPeer.get(peer) === peer) {
-      directPeers.push(peer)
-      continue
+    if (item.kind === 'node') {
+      addPeer(item.node)
+      if (item.relay) relayFlag.add(item.node)
+    } else if (item.kind === 'link') {
+      addPeer(item.a)
+      addPeer(item.b)
+      if (item.a === localId) direct.add(item.b)
+      if (item.b === localId) direct.add(item.a)
+      addEdge(item.a, item.b, 'direct', 'link')
+    } else {
+      addPeer(item.peer)
+      addPeer(item.next)
+      if (item.peer !== item.next) {
+        relayed.add(item.peer)
+        addEdge(item.peer, item.next, 'route', 'route')
+      }
     }
-    if (relayFlag.get(peer) === true) upperPeers.push(peer)
-    else lowerPeers.push(peer)
+  }
+  for (const path of paths) {
+    addPeer(path.peer)
+    if (path.peer === localId) continue
+    if (path.kind === 'direct') direct.add(path.peer)
+    else relayed.add(path.peer)
+    addEdge(localId, path.peer, path.kind, 'path')
+    if (path.rtt_us !== null) {
+      const current = minRtt.get(path.peer)
+      if (current === undefined || path.rtt_us < current) minRtt.set(path.peer, path.rtt_us)
+    }
   }
 
+  const kindOf = (peer: string): TopoNode['kind'] =>
+    direct.has(peer) ? 'direct' : relayFlag.has(peer) ? 'relay' : 'remote'
+  const sublabelOf = (peer: string) => {
+    const reachability = direct.has(peer) ? '直连' : relayed.has(peer) ? '经中继 · 直连未知' : '直连未知'
+    const role = relayFlag.has(peer) ? ' · 中继' : ''
+    return `${reachability}${role} · ${rttLabel(minRtt.get(peer))}`
+  }
+  const ordered = [...peers].sort()
   const nodes: TopoNode[] = []
   const radial = options.mode === 'radial'
   const localX = radial ? width * 0.5 : width * 0.34
   const localY = height * 0.5
   nodes.push({
-    id: localId,
-    label: localLabel,
-    sublabel: localSublabel,
-    kind: 'local',
-    x: round(localX - nodeWidth / 2),
-    y: round(localY - nodeHeight / 2),
+    id: localId, label: localLabel, sublabel: localSublabel, kind: 'local',
+    x: round(localX - nodeWidth / 2), y: round(localY - nodeHeight / 2),
   })
+  const addNode = (peer: string, x: number, y: number) => {
+    nodes.push({ id: peer, label: labelOf(peer), sublabel: sublabelOf(peer), kind: kindOf(peer), x: round(x), y: round(y) })
+  }
 
   if (radial) {
-    const radiusX = width * 0.4
-    const radiusY = height * 0.4
     ordered.forEach((peer, index) => {
-      const angle = (Math.PI * 2 * index) / Math.max(ordered.length, 1) - Math.PI / 2
-      const next = nextByPeer.get(peer)
-      const kind: TopoNode['kind'] =
-        next === peer ? 'direct' : relayFlag.get(peer) === true ? 'relay' : 'remote'
-      nodes.push({
-        id: peer,
-        label: labelOf(peer),
-        sublabel: `${kind} ${rttLabel(minRtt.get(peer))}`,
-        kind,
-        x: round(localX + Math.cos(angle) * radiusX - nodeWidth / 2),
-        y: round(localY + Math.sin(angle) * radiusY - nodeHeight / 2),
-      })
+      const angle = (Math.PI * 2 * index) / ordered.length - Math.PI / 2
+      addNode(peer, localX + Math.cos(angle) * width * 0.4 - nodeWidth / 2, localY + Math.sin(angle) * height * 0.4 - nodeHeight / 2)
     })
-    const radialEdges: TopoEdge[] = []
-    for (const peer of ordered) {
-      const next = nextByPeer.get(peer)
-      const kind: TopoEdge['kind'] = next === undefined || next === peer ? 'direct' : 'relay'
-      radialEdges.push({ id: `${localId}-${peer}`, source: localId, target: peer, kind })
-    }
-    return {
-      nodes,
-      edges: radialEdges,
-      width,
-      height,
-      nodeWidth,
-      nodeHeight,
-    }
+    return { nodes, edges, width, height, nodeWidth, nodeHeight }
   }
 
   const columns = options.narrowColumns
   if (columns) {
-    /* 本机占顶行，对端按列数往下铺；坐标就是容器像素，无需整体缩放。 */
     const visible = options.narrowLimit ? ordered.slice(0, options.narrowLimit) : ordered
+    const visibleIds = new Set([localId, ...visible])
     const gapX = (width - nodeWidth * columns) / columns
     const cellY = nodeHeight + 14
     nodes[0] = { ...nodes[0]!, x: round((width - nodeWidth) / 2), y: 0 }
     visible.forEach((peer, index) => {
-      const next = nextByPeer.get(peer)
-      const kind: TopoNode['kind'] =
-        next === peer ? 'direct' : relayFlag.get(peer) === true ? 'relay' : 'remote'
-      nodes.push({
-        id: peer,
-        label: labelOf(peer),
-        sublabel: `${kind} ${rttLabel(minRtt.get(peer))}`,
-        kind,
-        x: round(gapX / 2 + (index % columns) * (nodeWidth + gapX)),
-        y: round(nodeHeight + 28 + Math.floor(index / columns) * cellY),
-      })
+      addNode(peer, gapX / 2 + (index % columns) * (nodeWidth + gapX), nodeHeight + 28 + Math.floor(index / columns) * cellY)
     })
     const rows = Math.ceil(visible.length / columns)
-    const gridEdges: TopoEdge[] = visible.map((peer) => {
-      const next = nextByPeer.get(peer)
-      const kind: TopoEdge['kind'] =
-        next === undefined || next === peer ? 'direct' : 'relay'
-      return { id: `${localId}-${peer}`, source: localId, target: peer, kind }
-    })
     return {
-      nodes,
-      edges: gridEdges,
-      width,
-      height: nodeHeight * 2 + 28 + rows * cellY,
-      nodeWidth,
-      nodeHeight,
+      nodes, edges: edges.filter((edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target)),
+      width, height: nodeHeight * 2 + 28 + rows * cellY, nodeWidth, nodeHeight,
     }
   }
 
+  const directPeers = ordered.filter((peer) => kindOf(peer) === 'direct')
+  const upperPeers = ordered.filter((peer) => kindOf(peer) === 'relay')
+  const lowerPeers = ordered.filter((peer) => kindOf(peer) === 'remote')
   directPeers.forEach((peer, index) => {
-    nodes.push({
-      id: peer,
-      label: labelOf(peer),
-      sublabel: `direct ${rttLabel(minRtt.get(peer))}`,
-      kind: 'direct',
-      x: round(width * 0.03 - nodeWidth / 2 + nodeWidth / 2),
-      y: round(place(directPeers.length, index, height * 0.14, height * 0.86) - nodeHeight / 2),
-    })
+    addNode(peer, width * 0.03, place(directPeers.length, index, height * 0.14, height * 0.86) - nodeHeight / 2)
   })
-
-  const placeRow = (list: string[], y: number, kind: 'relay' | 'remote') => {
+  const placeRow = (list: string[], y: number) => {
     list.forEach((peer, index) => {
-      nodes.push({
-        id: peer,
-        label: labelOf(peer),
-        sublabel: `${kind} ${rttLabel(minRtt.get(peer))}`,
-        kind,
-        x: round(place(list.length, index, width * 0.42, width * 0.97) - nodeWidth / 2),
-        y: round(y - nodeHeight / 2),
-      })
+      addNode(peer, place(list.length, index, width * 0.42, width * 0.97) - nodeWidth / 2, y - nodeHeight / 2)
     })
   }
-  placeRow(upperPeers, height * 0.12, 'relay')
-  placeRow(lowerPeers, height * 0.88, 'remote')
-
-  const edges: TopoEdge[] = []
-  const seen = new Set<string>()
-  const addEdge = (target: string) => {
-    if (target === localId || seen.has(target)) return
-    seen.add(target)
-    const next = nextByPeer.get(target)
-    const kind: TopoEdge['kind'] = next === undefined || next === target ? 'direct' : 'relay'
-    edges.push({ id: `${localId}-${target}`, source: localId, target, kind })
-  }
-  for (const peer of peers) addEdge(peer)
-
+  placeRow(upperPeers, height * 0.12)
+  placeRow(lowerPeers, height * 0.88)
   return { nodes, edges, width, height, nodeWidth, nodeHeight }
 }
 

@@ -40,10 +40,10 @@ function TopoNodeView({ data }: NodeProps<TopoFlowNode>) {
         data.dimmed ? 'opacity-60' : 'opacity-100',
       )}
     >
-      <span className="size-1.5 shrink-0 rounded-full bg-[var(--success)]" aria-hidden />
+      <span className={cn('size-1.5 shrink-0 rounded-full', local || data.kind === 'direct' ? 'bg-[var(--success)]' : 'bg-[var(--idle)]')} aria-hidden />
       <span className="flex min-w-0 flex-col leading-tight">
         <span className="truncate font-medium">{data.label}</span>
-        <span className="truncate text-[12.5px] text-[var(--muted-fg)]">{data.sublabel}</span>
+        <span className="truncate text-[12.5px] text-[var(--muted-fg)]" title={data.sublabel}>{data.sublabel}</span>
       </span>
       <Handle id="left" type="source" position={Position.Left} className="topo-handle" />
       <Handle id="right" type="source" position={Position.Right} className="topo-handle" />
@@ -62,13 +62,13 @@ function TopoEdgeView({
   data,
 }: EdgeProps) {
   const dimmed = data?.dimmed === true
-  const thickness = data?.active === true ? 1.5 : 1
-  const kind = data?.kind === 'relay' ? 'relay' : 'direct'
+  const kind = data?.kind === 'route' ? 'route' : data?.kind === 'relay' ? 'relay' : 'direct'
+  const thickness = kind === 'direct' ? 2 : data?.active === true ? 1.5 : 1
   const { path, arrow } = useMemo(
     () => edgeGeometry({ x: sourceX, y: sourceY }, { x: targetX, y: targetY }),
     [sourceX, sourceY, targetX, targetY],
   )
-  const stroke = kind === 'relay' ? 'var(--data-2)' : 'var(--border-strong)'
+  const stroke = kind === 'direct' ? 'var(--data-1)' : kind === 'relay' ? 'var(--data-2)' : 'var(--muted-fg)'
 
   return (
     <g style={{ opacity: dimmed ? 0.4 : 1 }}>
@@ -77,14 +77,14 @@ function TopoEdgeView({
         style={{
           stroke,
           strokeWidth: thickness,
-          strokeDasharray: kind === 'relay' ? '4 3' : undefined,
+          strokeDasharray: kind === 'relay' ? '4 3' : kind === 'route' ? '1 4' : undefined,
         }}
       />
-      <polygon
+      {kind === 'route' ? <polygon
         points="0,-3.2 6,0 0,3.2"
         transform={`translate(${arrow.x} ${arrow.y}) rotate(${arrow.angle})`}
         fill={stroke}
-      />
+      /> : null}
     </g>
   )
 }
@@ -108,7 +108,7 @@ interface TopologyCanvasProps {
 }
 
 /**
- * 拓扑画布：节点位置由本机视角的分层布局确定，边是三次贝塞尔曲线并带方向箭头。
+ * 拓扑画布：节点位置由本机视角的分层布局确定，路由边带方向箭头。
  * 画布本身不画点阵/网格背景，也不显示 minimap。
  */
 export function TopologyCanvas({
@@ -204,7 +204,7 @@ export function TopologyCanvas({
   const edges = useMemo<Edge[]>(
     () =>
       graph.edges
-        .filter((edge) => filter === 'all' || edge.kind === filter)
+        .filter((edge) => filter === 'all' || edge.kind === filter || (filter === 'relay' && edge.kind === 'route'))
         .map((edge) => {
           const source = graph.nodes.find((node) => node.id === edge.source)
           const target = graph.nodes.find((node) => node.id === edge.target)
@@ -235,6 +235,11 @@ export function TopologyCanvas({
       /* 网格布局的高度由行数决定：画布不留空白，也不会裁掉末行。 */
       style={gridColumns ? { height: graph.height } : undefined}
     >
+      {!compact ? <div className="pointer-events-none absolute right-3 top-3 z-10 flex gap-3 rounded-[var(--radius-control)] bg-[var(--panel)] px-2 py-1 text-xs text-[var(--muted-fg)]" aria-label="拓扑图例">
+        <span className="flex items-center gap-1"><svg width="22" height="8" aria-hidden="true"><path d="M0 4H22" stroke="var(--data-1)" strokeWidth="2" /></svg>直连</span>
+        <span className="flex items-center gap-1"><svg width="22" height="8" aria-hidden="true"><path d="M0 4H22" stroke="var(--data-2)" strokeDasharray="4 3" /></svg>中继</span>
+        <span className="flex items-center gap-1"><svg width="22" height="8" aria-hidden="true"><path d="M0 4H22" stroke="var(--muted-fg)" strokeDasharray="1 4" /></svg>路由</span>
+      </div> : null}
       <ReactFlow
         nodes={nodes}
         edges={edges}
