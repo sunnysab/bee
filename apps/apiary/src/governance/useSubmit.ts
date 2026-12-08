@@ -6,6 +6,8 @@
  */
 
 import { useCallback, useRef, useState } from 'react'
+import { actionError } from '../shell/ActionError'
+import { rpcCode } from '../lib/query'
 import { KIND_LABEL } from './model'
 import type { DraftItem } from './model'
 import { useDraftQueue } from './draft'
@@ -55,7 +57,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
         proofFor: options.proofFor,
         issued: String(Math.floor(Date.now() / 1000)),
       }
-      // 只把「本机已提交」的项移出草稿；「等待治理根」仍在队列里，计入在途。
+      // 只把「本机已提交」的项移出草稿；「等待管理根」仍在队列里，计入在途。
       const committedIds: string[] = []
       try {
         for (const item of options.items) setState(item.id, 'pending')
@@ -94,7 +96,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
                   state: 'queued',
                   detail: event.status.committed
                     ? '已受理，但本机尚未物化'
-                    : '已受理，等待治理根',
+                    : '已受理，等待管理根',
                 })
                 // 已发出但未观察到落盘：记进悬挂账本，下次提交前必须先结算。
                 recordHung({
@@ -124,11 +126,11 @@ export function useGovernanceSubmit(): UseSubmitResult {
                   item: event.item,
                   opId: null,
                   state: 'failed',
-                  detail: event.reason,
+                  detail: event.code ? actionError(event.code).message : event.reason,
                 })
                 setState(event.item.id, 'failed')
                 setBatch([...outcomes], index)
-                setFailure(`${KIND_LABEL[event.item.kind]}：${event.reason}`)
+                setFailure(event.code ? `${actionError(event.code).title}：${actionError(event.code).message}` : `${KIND_LABEL[event.item.kind]}：${event.reason}`)
                 break
               case 'prepared':
               case 'signed':
@@ -148,7 +150,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
         // 第二个 op；但界面不应把它再算进「本批」。
         if (committedIds.length > 0) dropSubmitted(committedIds)
       } catch (error) {
-        setFailure(error instanceof Error ? error.message : '提交失败')
+        setFailure(rpcCode(error) ? `${actionError(rpcCode(error)).title}：${actionError(rpcCode(error)).message}` : error instanceof Error ? error.message : '提交失败')
       } finally {
         setBusy(false)
         abort.current = null

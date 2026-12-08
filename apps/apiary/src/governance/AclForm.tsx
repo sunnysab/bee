@@ -23,7 +23,6 @@ import { Button, Select } from '../shell/controls'
 import { Empty, Section } from '../shell/primitives'
 import { cn } from '../lib/cn'
 import {
-  KIND_LABEL,
   PERMANENT,
   aclPutAction,
   aclRemoveAction,
@@ -143,7 +142,7 @@ function PutRule({
     <FormStack>
       <Field
         label="修改已有规则"
-        source="来自 acl.rules"
+
         hint="留空则新建；选择后按该 rule 覆写全部字段。"
       >
         <Select value={editing} onChange={(event) => setEditing(event.target.value)} disabled={!canDraft}>
@@ -168,7 +167,7 @@ function PutRule({
 
       <Field
         label="主体节点"
-        source="来自 members.list"
+
         hint={existing ? '修改既有规则时，主体锁定为规则现值。' : 'ACL 的 subject 是 NodeID。'}
       >
         {existing ? (
@@ -191,14 +190,14 @@ function PutRule({
 
       <Field
         label="资源 ID"
-        source="派生"
+
         error={resourceError}
         hint="成员行的 resource 是服务端派生的 node_resource(node)，ACL 规则直接用它，不需要手算 BLAKE3。"
       >
         <span className="break-all font-mono text-[15px]">{resource || '—'}</span>
       </Field>
 
-      <Field label="效果" source="手填">
+      <Field label="效果">
         <Select
           value={effect}
           onChange={(event) => setEffect(event.target.value === 'deny' ? 'deny' : 'allow')}
@@ -211,7 +210,7 @@ function PutRule({
 
       <TermField
         label="有效至"
-        source="手填"
+
         value={validUntil}
         onChange={setValidUntil}
         nowSeconds={nowSeconds}
@@ -245,9 +244,6 @@ function PutRule({
       >
         加入草稿
       </Button>
-      <span className="text-[12.5px] text-[var(--muted-fg)]">
-        {KIND_LABEL['acl.put']} · 需要 MANAGE_ACL 且 scope 覆盖该资源
-      </span>
     </FormStack>
   )
 }
@@ -273,7 +269,7 @@ function RemoveRule({
     <FormStack>
       <Field
         label="规则"
-        source="来自 acl.rules"
+
         hint="删除时必须冻结该规则当前的 op，写进 claims.parents；否则服务端回 MANAGEMENT_RULE_EXPECTED_NOT_PARENT。"
       >
         <Select value={ruleId} onChange={(event) => setRuleId(event.target.value)} disabled={!canDraft}>
@@ -323,9 +319,6 @@ function RemoveRule({
       >
         加入草稿
       </Button>
-      <span className="text-[12.5px] text-[var(--muted-fg)]">
-        {KIND_LABEL['acl.remove']} · 需要 MANAGE_ACL 且 scope 覆盖该资源
-      </span>
     </FormStack>
   )
 }

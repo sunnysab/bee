@@ -1,5 +1,6 @@
 import {
   BaseEdge,
+  Controls,
   Handle,
   Position,
   ReactFlow,
@@ -246,10 +247,10 @@ export function TopologyCanvas({
           minZoom: 0.2,
           maxZoom: 1,
         }}
-        panOnDrag={false}
-        zoomOnScroll={false}
-        zoomOnPinch={false}
-        zoomOnDoubleClick={false}
+        panOnDrag={!compact}
+        zoomOnScroll={!compact}
+        zoomOnPinch={!compact}
+        zoomOnDoubleClick={!compact}
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable={false}
@@ -258,7 +259,9 @@ export function TopologyCanvas({
         onNodeMouseEnter={(_, node) => setHovered(node.id)}
         onNodeMouseLeave={() => setHovered(null)}
         onPaneClick={() => onSelect?.(null)}
-      />
+      >
+        {!compact ? <Controls showInteractive={false} /> : null}
+      </ReactFlow>
     </div>
   )
 }

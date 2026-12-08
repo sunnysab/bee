@@ -82,8 +82,7 @@ impl std::error::Error for ApiaryError {}
 
 /// 桥自报的身份，对应前端的 `BridgeInfo`。
 ///
-/// `socket` 是实际连上的控制 socket；上游列表由后续实现按需补上，前端在没有
-/// `upstreams` 时按「本机」处理。
+/// `socket` 是实际连上的控制 socket。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Info {
@@ -98,12 +97,12 @@ pub struct Info {
 /// 命令层只依赖这个 trait，所以换成嵌入式 `bee-node` 时不需要改前端或命令签名。
 #[async_trait]
 pub trait NodeLink: Send + Sync + 'static {
-    /// 桥的身份与上游列表。
+    /// 桥的身份。
     async fn info(&self) -> Result<Info, ApiaryError>;
 
     /// 执行一次管理 RPC，返回未经包装的 `result`。
     ///
-    /// `key` 是可选幂等键；服务端对治理写方法（`management.submit_op`、`members.add`、
+    /// `key` 是可选幂等键；服务端对管理写方法（`management.submit_op`、`members.add`、
     /// `members.remove`）强制要求它。
     async fn call(
         &self,

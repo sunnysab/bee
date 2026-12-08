@@ -6,8 +6,8 @@ import { useManagementSelf } from '../../state/connection'
 /**
  * 当前签名者与本机授权，只读。
  *
- * 桥用哪把 admin 私钥认证，治理 op 就必须由同一把公钥签署，所以这里显示的是「GUI 能
- * 签的身份」。`root` 表示这把密钥就是治理根；`local_root` 表示本机节点自己持有根签名
+ * 桥用哪把 admin 私钥认证，管理 op 就必须由同一把公钥签署，所以这里显示的是「GUI 能
+ * 签的身份」。`root` 表示这把密钥就是管理根；`local_root` 表示本机节点自己持有根签名
  * 密钥——两者独立，决定「你能不能提交」与「提交能否自动落盘」。
  */
 export function SignerSection() {
@@ -31,7 +31,7 @@ export function SignerSection() {
       meta={
         <span className="flex items-center gap-1.5">
           <Dot tone={identity.root ? 'success' : 'idle'} />
-          {identity.root ? '治理根' : '非治理根 · 只能提交自己权限内的动作'}
+          {identity.root ? '管理根' : '非管理根 · 只能提交自己权限内的动作'}
         </span>
       }
     >
@@ -50,7 +50,7 @@ export function SignerSection() {
       <FactRow label="自身授权">
         {identity.grants.length === 0
           ? identity.root
-            ? '治理根不受能力表限制'
+            ? '管理根不受能力表限制'
             : '该主体没有任何授权'
           : `${active.length} / ${identity.grants.length} 项当前有效`}
       </FactRow>

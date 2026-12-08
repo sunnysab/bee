@@ -4,7 +4,7 @@ import { useLocation } from '@tanstack/react-router'
 import { cn } from '../lib/cn'
 import { useConnection } from '../state/connection'
 import { Sidebar } from './Sidebar'
-import { MobileMoreSheet, MobileNav, Topbar } from './Topbar'
+import { MobileNav, Topbar } from './Topbar'
 import { getBridge } from '../api/bridge'
 import type { SessionUser } from '../api/bridge'
 import { ManagementBanner, useManagementStop } from './capacity'
@@ -27,16 +27,15 @@ const PROBE_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000]
  *
  * 连不上本机管理桥时，整个界面换成一张门禁页：此时所有导航项点了都是同一个错误，
  * 给侧栏与页面只会让每条页面各报一次同一条错误。`ManagementBanner` 只在已连接后
- * 出现——那是「节点连上了但治理面冻结」，与门禁不是一回事。
+ * 出现——那是「节点连上了但管理面冻结」，与门禁不是一回事。
  */
 export function AppShell() {
   const status = useConnection((state) => state.status)
-  const offlineTools = useLocation({ select: (location) => location.pathname === '/network-tools' })
+  const offlineTools = useLocation({ select: (location) => location.pathname === '/network-tools' || (location.pathname === '/settings' && (location.search.tab === 'create' || location.search.tab === 'join')) })
   const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
   // `undefined` = 尚未读到；`null` = 已落定但读不到。两者不能混用：前者不能下结论。
   const [user, setUser] = useState<SessionUser | null | undefined>(undefined)
-  const [moreOpen, setMoreOpen] = useState(false)
 
   useEffect(() => {
     let stopped = false
@@ -103,7 +102,7 @@ export function AppShell() {
   if (!offlineTools && needsSessionUser(failure) && user === undefined) return <ConnectionGateProbing />
   if (!offlineTools && gate.kind === 'probing') return <ConnectionGateProbing />
   if (!offlineTools && gate.kind === 'blocked') return <ConnectionGate state={gate} user={user ?? null} />
-  // 第二道门禁：治理面终态停止时，9 个路由的读都会被拒绝，照常渲染只会画假空表。
+  // 第二道门禁：管理面终态停止时，9 个路由的读都会被拒绝，照常渲染只会画假空表。
   // `busy` 与读不到 node.status 不是终态，继续渲染页面，只保留横幅。
   if (!offlineTools && stop?.terminal) return <ManagedGate stop={stop} />
 
@@ -128,9 +127,8 @@ export function AppShell() {
             <Outlet />
           </div>
         </main>
-        <MobileNav onMore={() => setMoreOpen(true)} />
+        <MobileNav />
       </div>
-      <MobileMoreSheet open={moreOpen} onClose={() => setMoreOpen(false)} />
     </div>
   )
 }

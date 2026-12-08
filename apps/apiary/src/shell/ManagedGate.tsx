@@ -21,31 +21,31 @@ export interface ManagedStopCopy {
 
 const COPY: Record<ManagementStop['cause'], ManagedStopCopy | null> = {
   capacity: {
-    title: '治理面已停止：容量耗尽',
+    title: '管理面已停止：容量耗尽',
     cause: 'material 或 image 预算用尽',
     impact: '全网永久冻结，所有管理读取与提交都被拒绝',
     capacity: true,
   },
   fork: {
-    title: '治理面已停止：分叉',
+    title: '管理面已停止：分叉',
     cause: '本机提交日志与检查点不一致',
     impact: '所有管理读取与提交都被拒绝，需要人工处置',
     capacity: true,
   },
   corrupt: {
-    title: '治理面已停止：数据损坏',
-    cause: '本机治理数据无法读取',
+    title: '管理面已停止：数据损坏',
+    cause: '本机管理数据无法读取',
     impact: '所有管理读取与提交都被拒绝，需要从备份恢复',
     capacity: false,
   },
   disabled: {
-    title: '治理面已停止',
+    title: '管理面已停止',
     cause: '管理员显式停用',
     impact: '所有管理读取与提交都被拒绝',
     capacity: false,
   },
   unconfigured: {
-    title: '本机未配置治理面',
+    title: '本机未配置管理面',
     cause: '这一节点没有启用成员、ACL、IPAM',
     impact: '这些页面没有可读的数据来源；配置后重新启动 bee.service',
     capacity: false,
@@ -90,7 +90,7 @@ function GateCard({
 }
 
 /**
- * 治理面终态停止时的整屏门禁。
+ * 管理面终态停止时的整屏门禁。
  *
  * 只有 `terminal` 的停止才走到这里：此时 9 个路由的读都返回
  * `MANAGEMENT_UNAVAILABLE`，照常渲染只会让每页画一张假空表。`busy` 与读不到
@@ -101,7 +101,7 @@ export function ManagedGate({ stop }: { stop: ManagementStop }) {
   const [retried, setRetried] = useState(false)
   const capacity = useCapacity()
   const copy = COPY[stop.cause] ?? {
-    title: '治理面已停止',
+    title: '管理面已停止',
     cause: stop.reason,
     impact: '所有管理读取与提交都被拒绝',
     capacity: false,

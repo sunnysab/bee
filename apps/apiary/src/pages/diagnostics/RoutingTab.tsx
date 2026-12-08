@@ -58,7 +58,7 @@ export function RoutingTab() {
           <Section
             title="发布"
             icon={<Route size={16} strokeWidth={1.75} />}
-            meta={`${routing.publish.length} 条声明 · 启动时读取，不支持热重载`}
+            meta={`${routing.publish.length} 条声明`}
           >
             {routing.publish.length === 0 ? (
               <Empty>没有 publish 声明；本机不作为网关转发或伪装。</Empty>

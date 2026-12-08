@@ -1,151 +1,43 @@
 import { Link, useLocation } from '@tanstack/react-router'
-import { Monitor, Moon, Sun } from 'lucide-react'
-import { useMemo } from 'react'
+import { Monitor, Moon, PanelLeftClose, PanelLeftOpen, Sun } from 'lucide-react'
+import { useState } from 'react'
 import { cn } from '../lib/cn'
-import { useConnection } from '../state/connection'
+import { useConnection, useNodeStatus } from '../state/connection'
 import { applyTheme, useTheme } from '../state/theme'
 import { activeNavItem, NAV_GROUPS } from './nav'
-import type { NavItem } from './nav'
 
-/** 侧栏：208 宽 / 1024 以下收成 56 图标条；底部显示实际连接的控制 socket 与版本。 */
 export function Sidebar() {
   const pathname = useLocation({ select: (location) => location.pathname })
-  const pathSearch = useLocation({ select: (location) => location.search })
-  const socket = useConnection((state) => state.socket)
   const active = activeNavItem(pathname)
-
-  const activeTab = useMemo(() => {
-    if (typeof pathSearch === 'object' && pathSearch !== null && 'tab' in pathSearch) {
-      const tab = pathSearch.tab
-      if (typeof tab === 'string') return tab
-    }
-    return undefined
-  }, [pathSearch])
-
-  return (
-    <aside
-      aria-label="主导航"
-      className="flex h-full w-14 shrink-0 flex-col bg-[var(--panel)] lg:w-56"
-    >
-      <div className="flex h-14 shrink-0 items-center gap-2 px-3 lg:px-4">
-        <Link to="/" className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[20px] font-semibold tracking-tight">apiary</span>
-        </Link>
-        <span className="ml-auto hidden size-1.5 rounded-full bg-[var(--honey)] lg:inline-block" />
-      </div>
-
-      <nav className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-3">
-        {NAV_GROUPS.map((group, groupIndex) => (
-          <div key={group.id} className={cn('flex flex-col gap-0.5', groupIndex > 0 && 'mt-4')}>
-            {group.items.map((item) => (
-              <NavEntry
-                key={item.id}
-                item={item}
-                active={active?.id === item.id}
-                activeTab={active?.id === item.id ? activeTab : undefined}
-              />
-            ))}
-          </div>
-        ))}
-      </nav>
-
-      <div className="flex h-10 shrink-0 items-center gap-2 px-2 lg:px-4">
-        <span
-          className="hidden min-w-0 flex-1 truncate font-mono text-[12.5px] text-[var(--subtle-fg)] lg:block"
-          title={socket || undefined}
-        >
-          {socket || '未连接'}
-        </span>
-        <ThemeCycle />
-        <span className="ml-auto hidden font-mono text-[12.5px] text-[var(--subtle-fg)] lg:block">
-          {__APIARY_VERSION__}
-        </span>
-      </div>
-    </aside>
-  )
-}
-
-function NavEntry({
-  item,
-  active,
-  activeTab,
-}: {
-  item: NavItem
-  active: boolean
-  activeTab?: string | undefined
-}) {
-  const Icon = item.icon
-  return (
-    <div className="flex flex-col">
-      <Link
-        to={item.path}
-        aria-current={active ? 'page' : undefined}
-        title={item.label}
-        className={cn(
-          'group relative flex h-9 items-center gap-2.5 rounded-[var(--radius-control)] px-2 text-[15px] transition-colors duration-150',
-          'justify-center lg:justify-start lg:px-3',
-          active
-            ? 'bg-[var(--selected)] font-semibold text-[var(--fg)]'
-            : 'text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]',
-        )}
-      >
-        {active ? (
-          <span
-            aria-hidden
-            className="absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-full bg-[var(--honey)]"
-          />
-        ) : null}
-        <Icon size={18} strokeWidth={1.75} className="shrink-0" aria-hidden />
-        <span className="hidden truncate lg:block">{item.label}</span>
-        {active ? (
-          <span
-            aria-hidden
-            className="absolute right-2 hidden size-1.5 rounded-full bg-[var(--honey)] lg:inline-block"
-          />
-        ) : null}
-      </Link>
-      {active && item.tabs ? (
-        <div className="mt-1 ml-4 hidden flex-col gap-0.5 pl-2 lg:flex">
-          {item.tabs.map((tab) => (
-            <Link
-              key={tab.id}
-              to={item.path}
-              search={{ tab: tab.id }}
-              className={cn(
-                'flex h-8 items-center rounded-[var(--radius-control)] px-2 transition-colors duration-150',
-                activeTab === tab.id
-                  ? 'bg-[var(--selected)] font-medium text-[var(--fg)]'
-                  : 'text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]',
-              )}
-            >
-              {tab.label}
-            </Link>
-          ))}
-        </div>
-      ) : null}
+  const [collapsed, setCollapsed] = useState(false)
+  const node = useNodeStatus()
+  const status = useConnection((state) => state.status)
+  return <aside aria-label="主导航" className={cn('flex h-full shrink-0 flex-col bg-[var(--panel)] transition-[width]', collapsed ? 'w-20' : 'w-56')}>
+    <div className="flex h-16 items-center gap-2 px-4">
+      {!collapsed ? <Link to="/overview" className="flex-1 text-xl font-semibold">apiary</Link> : null}
+      <button type="button" aria-label={collapsed ? '展开侧栏' : '收起侧栏'} onClick={() => setCollapsed(!collapsed)} className="flex size-10 items-center justify-center rounded-lg text-[var(--muted-fg)] hover:bg-[var(--hover)]">{collapsed ? <PanelLeftOpen size={20} /> : <PanelLeftClose size={20} />}</button>
     </div>
-  )
+    <nav className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+      {NAV_GROUPS.map((group) => <div key={group.id} className="mb-4">
+        {collapsed ? <div className="mx-2 my-3 border-t border-[var(--border)]" /> : <div className="px-3 pb-2 pt-3 text-sm text-[var(--muted-fg)]">{group.label}</div>}
+        <div className="flex flex-col gap-1">{group.items.map((item) => {
+          const Icon = item.icon
+          const selected = active?.id === item.id
+          return <Link key={item.id} to={item.path} title={item.label} aria-current={selected ? 'page' : undefined} className={cn('flex h-11 items-center gap-3 rounded-lg px-3 text-base', collapsed && 'justify-center', selected ? 'bg-[var(--selected)] font-semibold text-[var(--fg)]' : 'text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)]')}><Icon size={20} aria-hidden />{!collapsed ? <span>{item.label}</span> : null}</Link>
+        })}</div>
+      </div>)}
+    </nav>
+    <div className={cn('flex shrink-0 items-center gap-3 px-4 py-4', collapsed && 'justify-center px-2')}>
+      {collapsed ? <span title="本机节点" className={cn('size-2 rounded-full', status === 'connected' ? 'bg-[var(--success)]' : 'bg-[var(--idle)]')} /> : <div className="min-w-0 flex-1"><div className="font-medium">本机节点</div><div className="flex items-center gap-2 text-[var(--muted-fg)]"><span className={cn('size-2 shrink-0 rounded-full', status === 'connected' ? 'bg-[var(--success)]' : 'bg-[var(--idle)]')} /><span className="break-all">{node.data?.node_ipv6 ?? node.data?.node_ipv4 ?? '—'}</span></div></div>}
+      {!collapsed ? <ThemeCycle /> : null}
+    </div>
+  </aside>
 }
 
-/** 主题：跟随系统 → 亮色 → 暗色 循环；图标即当前模式。 */
 function ThemeCycle() {
   const mode = useTheme((state) => state.mode)
   const setMode = useTheme((state) => state.setMode)
   const next = mode === 'system' ? 'light' : mode === 'light' ? 'dark' : 'system'
   const Icon = mode === 'system' ? Monitor : mode === 'light' ? Sun : Moon
-
-  return (
-    <button
-      type="button"
-      title={`主题：${mode === 'system' ? '跟随系统' : mode === 'light' ? '亮色' : '暗色'}`}
-      aria-label="切换主题"
-      onClick={() => {
-        setMode(next)
-        applyTheme(next)
-      }}
-      className="flex size-7 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-[var(--subtle-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
-    >
-      <Icon size={16} strokeWidth={1.75} />
-    </button>
-  )
+  return <button type="button" title="切换主题" aria-label="切换主题" onClick={() => { setMode(next); applyTheme(next) }} className="flex size-9 items-center justify-center rounded-lg text-[var(--muted-fg)] hover:bg-[var(--hover)]"><Icon size={18} /></button>
 }

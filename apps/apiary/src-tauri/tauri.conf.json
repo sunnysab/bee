@@ -32,7 +32,7 @@
     "targets": ["deb", "rpm"],
     "category": "Utility",
     "shortDescription": "bee mesh 的图形管理端",
-    "longDescription": "Apiary 是 bee mesh 的桌面管理端，通过本机管理 socket 查看节点、成员、路径与治理状态。",
+    "longDescription": "Apiary 是 bee mesh 的桌面管理端，通过本机管理 socket 查看成员、路径与管理状态。",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -28,8 +28,8 @@ function Folder({ label, path, set, disabled }: { label: string; path: string; s
   </div>
 }
 
-export function NetworkToolsPage() {
-  const [workflow, setWorkflow] = useState<(typeof workflows)[number]['id']>('create')
+export function NetworkToolsPage({ scope, initial }: { scope: 'settings' | 'members'; initial: 'create' | 'join' | 'add' | 'refresh' }) {
+  const [workflow, setWorkflow] = useState<(typeof workflows)[number]['id']>(initial)
   const [name, setName] = useState('')
   const [cidr, setCidr] = useState('')
   const [createParent, setCreateParent] = useState('')
@@ -60,10 +60,10 @@ export function NetworkToolsPage() {
   const validName = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/.test(name)
   const validPublic = /^[0-9a-fA-F]{64}$/.test(publicKey)
   return <>
-    <PageHeader title="网络管理" />
+    <PageHeader title={scope === 'members' ? '成员包' : '网络设置'} />
     <div className="flex max-w-4xl flex-col gap-6 p-4">
       <nav aria-label="网络操作" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {workflows.map(({ id, label, icon: Icon }) => (
+        {workflows.filter(({ id }) => scope === 'members' ? id === 'add' || id === 'refresh' : id === 'create' || id === 'join').map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"

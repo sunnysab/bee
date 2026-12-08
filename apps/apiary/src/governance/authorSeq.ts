@@ -1,7 +1,7 @@
 /**
  * 作者序号的本地水位与「悬挂项」账本。
  *
- * `author_seq` 是治理链的防重放序号。同一 `(principal, author_seq)` 对应两个不同的 op
+ * `author_seq` 是管理链的防重放序号。同一 `(principal, author_seq)` 对应两个不同的 op
  * 会被判 `MANAGEMENT_AUTHOR_EQUIVOCATION`，并且该主体被写进 `isolated`——此后所有
  * `permits()` 对它恒假。代价是永久性的，所以这里的规则只有一个：**序号可以留空，
  * 绝不能复用**。
@@ -71,7 +71,7 @@ export function seqRange(start: string, count: number): SeqRange | null {
  */
 export interface HungOp {
   id: string
-  /** 草稿项 id：把悬挂账本与队列行对上，刷新后仍能显示「等待治理根」。 */
+  /** 草稿项 id：把悬挂账本与队列行对上，刷新后仍能显示「等待管理根」。 */
   item_id: string
   op_id: string
   /** 该 op 占用的 `author_seq`。 */
@@ -84,7 +84,7 @@ export interface HungOp {
 
 /**
  * `op_status` 的观察结果。`frozen` 是查询本身失败且错误码为
- * `MANAGEMENT_UNAVAILABLE`：治理面已冻结，连「本机见没见过」都无法确认。
+ * `MANAGEMENT_UNAVAILABLE`：管理面已冻结，连「本机见没见过」都无法确认。
  */
 export type HungVerdict = 'committed' | 'queued' | 'unknown' | 'frozen'
 
@@ -129,7 +129,7 @@ export function gateHung(
   if (frozen > 0) {
     return {
       blocked: true,
-      reason: `治理面已冻结，上一批有 ${frozen} 项操作状态无法确认——可能已落盘，也可能未落盘。先恢复治理面，再用 ${'`management.commits`'} 核对；不要重提。`,
+      reason: `管理面已冻结，上一批有 ${frozen} 项操作状态无法确认——可能已落盘，也可能未落盘。先恢复管理面，再用 ${'`management.commits`'} 核对；不要重提。`,
       settled,
       high,
     }
@@ -137,7 +137,7 @@ export function gateHung(
   if (queued > 0) {
     return {
       blocked: true,
-      reason: `上一批仍有 ${queued} 项在本机提交队列中，尚未落盘。等待治理根签章或确认后再提交——此时重新提交会复用同一个作者序号。`,
+      reason: `上一批仍有 ${queued} 项在本机提交队列中，尚未落盘。等待管理根签章或确认后再提交——此时重新提交会复用同一个作者序号。`,
       settled,
       high,
     }

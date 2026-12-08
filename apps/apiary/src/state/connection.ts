@@ -2,16 +2,10 @@ import { useQuery } from '@tanstack/react-query'
 import { create } from 'zustand'
 import { api } from '../api/client'
 import { getBridge } from '../api/bridge'
-import type { BridgeInfo, UpstreamRef } from '../api/bridge'
+import type { BridgeInfo } from '../api/bridge'
 import type { ManagementSelf, NodeStatus } from '../api/types'
 import { DISCONNECTED_LABEL } from '../lib/labels'
 
-const LOCAL_UPSTREAM: UpstreamRef = {
-  id: 'local',
-  label: '本机',
-  kind: 'local',
-  readOnly: false,
-}
 
 /**
  * 连接状态。
@@ -49,12 +43,8 @@ interface ConnectionState {
   attached: boolean
   /** 探测失败的结构化原因；已连接时为 `null`。 */
   failure: ConnectionFailure | null
-  /** 上游选择：远端上游只读。 */
-  upstreams: UpstreamRef[]
   /** 当前实际连上的控制 socket；未连接时为空串。由页脚展示。 */
   socket: string
-  activeUpstreamId: string
-  setActiveUpstream: (id: string) => void
   /** 桥成功应答后调用；失败路径绝不能走这里。 */
   attach: (info: BridgeInfo) => void
   /**
@@ -134,7 +124,7 @@ export function describeFailure(error: unknown): ConnectionFailure {
 /**
  * 连接状态机。
  *
- * 桥由 Tauri 外壳提供（或外部注入），状态只反映探测结果与它报告的上游列表：
+ * 桥由 Tauri 外壳提供（或外部注入），连接状态由探测结果决定：
  * 探测失败就停在 `unavailable` 并带上原因，绝不补一个假的已连接。
  */
 export const useConnection = create<ConnectionState>((set, get) => {
@@ -145,17 +135,12 @@ export const useConnection = create<ConnectionState>((set, get) => {
     status: 'probing',
     attached: false,
     failure: null,
-    upstreams: [LOCAL_UPSTREAM],
     socket: '',
-    activeUpstreamId: LOCAL_UPSTREAM.id,
-    setActiveUpstream: (id) => set({ activeUpstreamId: id }),
     attach: (info) =>
       set({
         status: 'connected',
         attached: true,
         failure: null,
-        upstreams:
-          info.upstreams && info.upstreams.length > 0 ? info.upstreams : [LOCAL_UPSTREAM],
         socket: info.socket,
       }),
     probe: async (silent = false) => {
@@ -201,11 +186,6 @@ export const useConnection = create<ConnectionState>((set, get) => {
   }
 })
 
-export function useActiveUpstream(): UpstreamRef {
-  const upstreams = useConnection((state) => state.upstreams)
-  const activeId = useConnection((state) => state.activeUpstreamId)
-  return upstreams.find((upstream) => upstream.id === activeId) ?? upstreams[0] ?? LOCAL_UPSTREAM
-}
 
 /** 本机节点视图；未连接时不发请求。 */
 export function useNodeStatus() {

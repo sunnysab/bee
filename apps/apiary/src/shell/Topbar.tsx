@@ -2,17 +2,13 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation } from '@tanstack/react-router'
 import {
   Bell,
-  Check,
-  ChevronDown,
-  ChevronRight,
   Copy,
   Monitor,
   Moon,
-  MoreHorizontal,
+  Menu,
   RefreshCw,
   Search,
   Sun,
-  X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { cn } from '../lib/cn'
@@ -24,11 +20,10 @@ import { attentionEmptyText } from '../lib/attention'
 import { DISCONNECTED_LABEL } from '../lib/labels'
 import { Dot } from './primitives'
 import { ALL_NAV_ITEMS, activeNavItem } from './nav'
-import type { NavItem } from './nav'
 import { CommandPalette } from './CommandPalette'
 import { CapacityChip } from './capacity'
 
-/** 顶栏 44：上游切换、面包屑、搜索、本机标识、连接状态、刷新、铃。窄屏另起一行结构，见 [`MobileTopbar`]。 */
+/** 顶栏：搜索、连接状态与常用操作。 */
 export function Topbar() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const current = activeNavItem(pathname)
@@ -36,15 +31,12 @@ export function Topbar() {
   const failure = useConnection((state) => state.failure)
   const probe = useConnection((state) => state.probe)
   const attached = status === 'connected'
-  const upstream = useConnection((state) =>
-    state.upstreams.find((item) => item.id === state.activeUpstreamId),
-  )
   const node = useNodeStatus()
   const queryClient = useQueryClient()
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [bellOpen, setBellOpen] = useState(false)
   const [overflowOpen, setOverflowOpen] = useState(false)
-  // 条目已在 `useAttention` 里按治理面是否停止裁过一次：横幅与铃说同一件事。
+  // 条目已在 `useAttention` 里按管理面是否停止裁过一次：横幅与铃说同一件事。
   const attention = useAttention()
 
   useEffect(() => {
@@ -61,14 +53,12 @@ export function Topbar() {
   const alias = node.data?.alias
 
   return (
-    <header className="relative flex h-14 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-3 md:px-5">
-      {/* 窄屏：当前页名 + 连接点 + 溢出菜单。NodeId、搜索、上游、刷新都收进溢出菜单。 */}
+    <header className="relative flex shrink-0 flex-wrap items-center gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-3 py-2 md:px-5">
+      {/* 窄屏保留当前页名与常用操作。 */}
       <div className="flex min-w-0 items-center gap-1.5 md:gap-2">
         <span className="truncate text-[15px] font-medium text-[var(--fg)] md:hidden">
           {current?.label ?? 'apiary'}
         </span>
-        <UpstreamMenu />
-        <span className="hidden text-[15px] text-[var(--subtle-fg)] md:inline">/</span>
         <span className="hidden truncate text-[15px] text-[var(--muted-fg)] md:inline">
           {current?.label ?? 'apiary'}
         </span>
@@ -77,18 +67,16 @@ export function Topbar() {
       <button
         type="button"
         onClick={() => setPaletteOpen(true)}
-        className="mx-auto hidden h-9 w-64 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-left text-[15px] text-[var(--subtle-fg)] transition-colors hover:border-[var(--border-strong)] md:flex"
+        className="order-first flex h-11 w-full shrink-0 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-left text-[15px] text-[var(--subtle-fg)]"
       >
-        <span className="flex-1 truncate">搜索节点、路径、方法…</span>
-        <kbd className="rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[12.5px] text-[var(--subtle-fg)]">
+        <Search size={18} aria-hidden />
+        <span className="flex-1 truncate">搜索成员或页面</span>
+        <kbd className="hidden rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] md:block">
           ⌘K
         </kbd>
       </button>
 
       <div className="ml-auto flex shrink-0 items-center gap-1 md:gap-2">
-        {upstream?.readOnly ? (
-          <span className="hidden text-[12.5px] text-[var(--warning-text)] md:inline">只读</span>
-        ) : null}
         <CapacityChip />
         <CopyNodeId nodeId={node.data?.node_id} />
         <SignerChip />
@@ -133,12 +121,12 @@ export function Topbar() {
         </IconButton>
         <button
           type="button"
-          aria-label="更多操作"
+          aria-label="导航菜单"
           aria-expanded={overflowOpen}
           onClick={() => setOverflowOpen(true)}
           className="flex size-11 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)] md:hidden"
         >
-          <MoreHorizontal size={20} strokeWidth={1.75} />
+          <Menu size={20} strokeWidth={1.75} />
         </button>
       </div>
 
@@ -194,10 +182,6 @@ export function Topbar() {
       <MobileTopbarSheet
         open={overflowOpen}
         onClose={() => setOverflowOpen(false)}
-        onSearch={() => {
-          setOverflowOpen(false)
-          setPaletteOpen(true)
-        }}
       />
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
@@ -234,7 +218,7 @@ function IconButton({
 
 /**
  * 当前签名者：桥用哪把 admin 私钥认证，op 就必须由同一把公钥签署，所以这里显示的是
- * 「GUI 能签的身份」，不是本机节点身份。非治理根时说明只能做自己权限内的动作。
+ * 「GUI 能签的身份」，不是本机节点身份。非管理根时说明只能做自己权限内的动作。
  */
 function SignerChip() {
   const self = useManagementSelf()
@@ -244,15 +228,15 @@ function SignerChip() {
     <span
       title={
         identity.root
-          ? `当前以治理根身份签署：${identity.public}`
-          : `当前签名者 ${identity.public} · 非治理根，只能提交自己权限内的动作`
+          ? `当前以管理根身份签署：${identity.public}`
+          : `当前签名者 ${identity.public} · 非管理根，只能提交自己权限内的动作`
       }
       className="hidden shrink-0 items-center gap-1 px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] md:flex"
     >
       <span>签署 {shortHex(identity.public)}</span>
       {identity.root ? (
         <span className="rounded-[3px] border border-[var(--border-strong)] px-1 text-[12.5px] not-italic text-[var(--warning-text)]">
-          治理根
+          管理根
         </span>
       ) : null}
     </span>
@@ -287,93 +271,12 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
   )
 }
 
-function UpstreamMenu() {
-  const [open, setOpen] = useState(false)
-  const upstreams = useConnection((state) => state.upstreams)
-  const activeId = useConnection((state) => state.activeUpstreamId)
-  const setActive = useConnection((state) => state.setActiveUpstream)
-  const active = upstreams.find((item) => item.id === activeId) ?? upstreams[0]
-  const node = useNodeStatus()
-
-  const label = node.data?.alias
-    ? `${node.data.alias} · ${active?.kind === 'local' ? '本机' : (active?.label ?? '上游')}`
-    : (active?.label ?? '本机')
-
-  // 只有一个上游时没有可切换的对象：静态文本，不给下拉箭头。
-  if (upstreams.length <= 1) {
-    return (
-      <div className="hidden md:block">
-        <span className="flex h-9 max-w-[220px] items-center px-2 text-[15px] font-medium text-[var(--fg)]">
-          <span className="truncate">{label}</span>
-        </span>
-      </div>
-    )
-  }
-
-  return (
-    <div className="relative hidden md:block">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        className="flex h-9 max-w-[220px] items-center gap-2 rounded-[var(--radius-control)] px-2 text-[15px] font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
-      >
-        <span className="truncate">{label}</span>
-        <ChevronDown size={12} className="shrink-0 text-[var(--subtle-fg)]" />
-      </button>
-      {open ? (
-        <>
-          <button
-            type="button"
-            aria-label="关闭上游菜单"
-            className="fixed inset-0 z-30 cursor-default"
-            onClick={() => setOpen(false)}
-          />
-          <div
-            role="menu"
-            className="absolute left-0 top-8 z-40 w-64 rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] p-1 shadow-[var(--overlay-shadow)]"
-          >
-            {upstreams.map((upstream) => (
-              <button
-                key={upstream.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={upstream.id === activeId}
-                onClick={() => {
-                  setActive(upstream.id)
-                  setOpen(false)
-                }}
-                className={cn(
-                  'flex w-full items-center gap-2 rounded-[var(--radius-control)] px-2 py-2 text-left text-[15px] transition-colors hover:bg-[var(--hover)]',
-                  upstream.id === activeId && 'font-medium',
-                )}
-              >
-                <Dot tone={upstream.id === activeId ? 'success' : 'idle'} />
-                <span className="min-w-0 flex-1 truncate">{upstream.label}</span>
-                {upstream.readOnly ? (
-                  <span className="text-[12.5px] text-[var(--subtle-fg)]">只读</span>
-                ) : null}
-              </button>
-            ))}
-
-          </div>
-        </>
-      ) : null}
-    </div>
-  )
-}
 
 /** 底部 tab：概览 / 拓扑 / 节点 / 诊断 / 更多；56 + 安全区。 */
-export function MobileNav({ onMore }: { onMore: () => void }) {
+export function MobileNav() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const active = activeNavItem(pathname)
-  const tabs: NavItem[] = [
-    { id: 'overview', label: '概览', path: '/', icon: ALL_NAV_ITEMS[0]!.icon },
-    { id: 'topology', label: '拓扑', path: '/topology', icon: ALL_NAV_ITEMS[1]!.icon },
-    { id: 'nodes', label: '节点', path: '/nodes', icon: ALL_NAV_ITEMS[2]!.icon },
-    { id: 'diagnostics', label: '诊断', path: '/diagnostics', icon: ALL_NAV_ITEMS[3]!.icon },
-  ]
-  /* 不在前四个 tab 的页面都由「更多」承载，选中态跟着它走。 */
-  const moreSelected = active !== undefined && !tabs.some((item) => item.id === active.id)
+  const tabs = ALL_NAV_ITEMS.filter((item) => ['members', 'management', 'settings'].includes(item.id))
   const barHeight = 'h-[calc(56px_+_var(--safe-bottom))] pb-[var(--safe-bottom)]'
 
   return (
@@ -405,40 +308,20 @@ export function MobileNav({ onMore }: { onMore: () => void }) {
           </Link>
         )
       })}
-      <button
-        type="button"
-        onClick={onMore}
-        aria-current={moreSelected ? 'page' : undefined}
-        className={cn(
-          'relative flex flex-1 flex-col items-center justify-center gap-1 text-[12.5px]',
-          moreSelected ? 'text-[var(--honey-text)]' : 'text-[var(--muted-fg)]',
-        )}
-      >
-        {moreSelected ? (
-          <span aria-hidden className="absolute inset-x-2 top-0 h-0.5 rounded-full bg-[var(--honey)]" />
-        ) : null}
-        <MoreHorizontal size={22} strokeWidth={1.75} aria-hidden />
-        更多
-      </button>
     </nav>
   )
 }
 
-/** 溢出菜单：窄屏顶栏的搜索、刷新、上游、NodeId、主题。 */
+/** 窄屏页面导航与常用操作。 */
 function MobileTopbarSheet({
   open,
   onClose,
-  onSearch,
 }: {
   open: boolean
   onClose: () => void
-  onSearch: () => void
 }) {
   const queryClient = useQueryClient()
   const node = useNodeStatus()
-  const upstreams = useConnection((state) => state.upstreams)
-  const activeId = useConnection((state) => state.activeUpstreamId)
-  const setActive = useConnection((state) => state.setActiveUpstream)
   const mode = useTheme((state) => state.mode)
   const setMode = useTheme((state) => state.setMode)
   const [copied, setCopied] = useState(false)
@@ -464,15 +347,15 @@ function MobileTopbarSheet({
     <div className="md:hidden">
       <button
         type="button"
-        aria-label="关闭溢出菜单"
+        aria-label="关闭导航菜单"
         className="fixed inset-0 z-30 cursor-default"
         onClick={onClose}
       />
       <div
         role="menu"
-        className="absolute right-2 top-[calc(100%+4px)] z-40 w-[min(320px,calc(100vw-16px))] rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] p-1 shadow-[var(--overlay-shadow)]"
+        className="absolute right-2 top-[calc(100%+4px)] z-40 max-h-[70vh] w-[min(320px,calc(100vw-16px))] overflow-y-auto rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] p-1 shadow-[var(--overlay-shadow)]"
       >
-        <SheetRow icon={<Search size={18} strokeWidth={1.75} />} label="搜索" hint="节点、路径、方法" onClick={onSearch} />
+        {ALL_NAV_ITEMS.map((item) => { const Icon = item.icon; return <Link key={item.id} to={item.path} onClick={onClose} className="flex min-h-11 items-center gap-3 rounded-lg px-3 text-base hover:bg-[var(--hover)]"><Icon size={18} />{item.label}</Link> })}
         <SheetRow
           icon={<RefreshCw size={18} strokeWidth={1.75} />}
           label="刷新"
@@ -504,32 +387,6 @@ function MobileTopbarSheet({
           }}
         />
 
-        {upstreams.length > 1 ? (
-          <p className="px-2 pt-2 pb-1 text-[12.5px] font-medium text-[var(--muted-fg)]">上游</p>
-        ) : null}
-        {upstreams.length > 1 ? upstreams.map((upstream) => {
-          const selected = upstream.id === activeId
-          return (
-            <button
-              key={upstream.id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={selected}
-              onClick={() => {
-                setActive(upstream.id)
-                onClose()
-              }}
-              className="flex min-h-11 w-full items-center gap-2 rounded-[var(--radius-control)] px-2 text-left text-[15px] hover:bg-[var(--hover)]"
-            >
-              <Dot tone={selected ? 'success' : 'idle'} />
-              <span className="min-w-0 flex-1 truncate">{upstream.label}</span>
-              {upstream.readOnly ? (
-                <span className="text-[12.5px] text-[var(--subtle-fg)]">只读</span>
-              ) : null}
-              {selected ? <Check size={16} className="shrink-0 text-[var(--honey-text)]" /> : null}
-            </button>
-          )
-        }) : null}
       </div>
     </div>
   )
@@ -565,48 +422,3 @@ function SheetRow({
   )
 }
 
-/** 「更多」全屏抽屉：底部 4 项之外的 5 个页面。 */
-export function MobileMoreSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const pathname = useLocation({ select: (location) => location.pathname })
-  const rest = ALL_NAV_ITEMS.filter(
-    (item) => !['overview', 'topology', 'nodes', 'diagnostics'].includes(item.id),
-  )
-  if (!open) return null
-
-  return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[var(--panel)] pt-[var(--safe-top)] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)] md:hidden">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4">
-        <span className="text-[20px] font-semibold tracking-tight">apiary</span>
-        <button
-          type="button"
-          aria-label="关闭更多"
-          onClick={onClose}
-          className="flex size-11 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)]"
-        >
-          <X size={20} strokeWidth={1.75} />
-        </button>
-      </header>
-      <nav aria-label="更多页面" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-3">
-        {rest.map((item) => {
-          const Icon = item.icon
-          const selected = pathname === item.path || (item.path !== '/' && pathname.startsWith(item.path))
-          return (
-            <Link
-              key={item.id}
-              to={item.path}
-              onClick={onClose}
-              className={cn(
-                'flex h-14 items-center gap-3 border-b border-[var(--border)] text-[15px] transition-colors last:border-b-0',
-                selected ? 'font-semibold text-[var(--honey-text)]' : 'text-[var(--fg)]',
-              )}
-            >
-              <Icon size={20} strokeWidth={1.75} aria-hidden className="shrink-0 text-[var(--muted-fg)]" />
-              <span className="min-w-0 flex-1 truncate">{item.label}</span>
-              <ChevronRight size={18} strokeWidth={1.75} className="shrink-0 text-[var(--subtle-fg)]" />
-            </Link>
-          )
-        })}
-      </nav>
-    </div>
-  )
-}

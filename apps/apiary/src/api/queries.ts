@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import type { InfiniteData } from '@tanstack/react-query'
+import type { InfiniteData, UseQueryResult } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { api } from './client'
 import { loadAllPages } from './paging'
@@ -50,9 +50,8 @@ function useAttached(): boolean {
 /**
  * 一个列表方法的查询。
  *
- * `all` 为真时按 `next_cursor` 聚合全部页（`MAX_RULES=1024` / `MAX_MEMBERS=256` /
- * `ipam.claims=1024` 都超过单页 100）；游标失效时整轮重来，不返回部分数据。其余列表
- * 保持单页：观测类数据量大且只取最近窗口，全量拉取没有意义。
+ * `all` 为真时按 `next_cursor` 聚合全部页；成员、路径和拓扑用于完整列表与计数，
+ * 不能把未读取的后续页当成不存在。
  */
 function usePaged<T>(
   key: string,
@@ -71,11 +70,11 @@ function usePaged<T>(
 }
 
 export function usePaths() {
-  return usePaged<PathRecord>('observability.paths', api.paths, 5_000)
+  return usePaged<PathRecord>('observability.paths', api.paths, 5_000, true)
 }
 
 export function useNeighbors() {
-  return usePaged<NeighborRecord>('observability.neighbors', api.neighbors, 5_000)
+  return usePaged<NeighborRecord>('observability.neighbors', api.neighbors, 5_000, true)
 }
 
 export function useObservabilityNodes() {
@@ -83,7 +82,7 @@ export function useObservabilityNodes() {
 }
 
 export function useTopology() {
-  return usePaged<TopologyItem>('observability.topology', api.topology, 10_000)
+  return usePaged<TopologyItem>('observability.topology', api.topology, 10_000, true)
 }
 
 export function useMembers() {
@@ -133,7 +132,7 @@ export function useAudit() {
 }
 
 /**
- * 治理 head。`refetchInterval` 只在顶栏容量指示这类需要持续观察 seq 的地方传入：
+ * 管理 head。`refetchInterval` 只在顶栏容量指示这类需要持续观察 seq 的地方传入：
  * seq 只在提交 op 时变化，页面按刷新按钮即可，不必各自轮询。
  */
 export function useManagementHead(refetchInterval: number | false = false) {
@@ -202,6 +201,7 @@ export interface TelemetrySample {
   receivedAt: number
   counterNames: readonly string[]
 }
+export type TelemetryQuery = UseQueryResult<StatisticsView> & { samples: TelemetrySample[] }
 
 /**
  * 观测数据没有历史接口，速率必须由本进程内两次快照差分得到。

@@ -172,7 +172,7 @@ export function CommitsTab() {
           <div className="flex flex-col gap-3">
             <span className="text-[15px] text-[var(--muted-fg)]">
               {compacted
-                ? `本机已压缩至 seq ${retainedFrom - 1}；更早的原始记录不再保留，治理事实仍以检查点为基线`
+                ? `本机已压缩至 seq ${retainedFrom - 1}；更早的原始记录不再保留，管理事实仍以检查点为基线`
                 : '本机没有保留提交'}
             </span>
             {compacted ? (
