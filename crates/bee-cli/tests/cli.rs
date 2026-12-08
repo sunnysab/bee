@@ -153,6 +153,7 @@ fn help_lists_only_immediate_commands() {
             &["member"][..],
             &[
                 "run",
+                "supervise",
                 "status",
                 "stop",
                 "show",

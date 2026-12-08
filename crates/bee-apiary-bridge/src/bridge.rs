@@ -649,10 +649,17 @@ mod registry_tests {
     #[tokio::test]
     #[ignore = "requires root or unshare --user --map-root-user"]
     async fn invalid_registration_does_not_block_valid_member() {
-        use bee_core::{identity::Identity, membership::{Ticket, TicketClaims}};
-        use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, net::UnixListener};
+        use bee_core::{
+            identity::Identity,
+            membership::{Ticket, TicketClaims},
+        };
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
 
-        let root = std::env::temp_dir().join(format!("bee-bridge-isolation-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("bee-bridge-isolation-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let registry = root.join("registry");
         std::fs::create_dir(&registry).unwrap();
@@ -661,16 +668,42 @@ mod registry_tests {
         let member_path = root.join("member.toml");
         let socket_path = root.join("member.sock");
         let issuer = Identity::generate().unwrap();
-        let ticket = Ticket::sign(TicketClaims {
-            network: [1; 32], subject: issuer.public(), revision: 1,
-            not_before: 1, expires: u64::MAX, relay: false, data: true, revoked: false,
-        }, &issuer).unwrap();
+        let ticket = Ticket::sign(
+            TicketClaims {
+                network: [1; 32],
+                subject: issuer.public(),
+                revision: 1,
+                not_before: 1,
+                expires: u64::MAX,
+                relay: false,
+                data: true,
+                revoked: false,
+            },
+            &issuer,
+        )
+        .unwrap();
         std::fs::write(&ticket_path, ticket.encode().unwrap()).unwrap();
         std::fs::set_permissions(&ticket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::write(&member_path, format!("ticket_file = '{}'\ncontrol_socket = '{}'\n", ticket_path.display(), socket_path.display())).unwrap();
+        std::fs::write(
+            &member_path,
+            format!(
+                "ticket_file = '{}'\ncontrol_socket = '{}'\n",
+                ticket_path.display(),
+                socket_path.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&member_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let valid = registry.join("home.toml");
-        std::fs::write(&valid, format!("instance = 'home'\nname = 'Home'\nnetwork = '{}'\nmember_config = '{}'\n", "01".repeat(32), member_path.display())).unwrap();
+        std::fs::write(
+            &valid,
+            format!(
+                "instance = 'home'\nname = 'Home'\nnetwork = '{}'\nmember_config = '{}'\n",
+                "01".repeat(32),
+                member_path.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o644)).unwrap();
         let bad = registry.join("bad.toml");
         std::fs::write(&bad, "invalid = [").unwrap();
@@ -682,23 +715,36 @@ mod registry_tests {
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut line = String::new();
-                    if BufReader::new(read).read_line(&mut line).await.unwrap() == 0 { return; }
+                    if BufReader::new(read).read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
                     let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                     let response = json!({"v": 1, "id": request["id"], "result": {"network_id": "01".repeat(32), "marker": "home"}});
-                    write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+                    write
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
                 });
             }
         });
         let bridge = Bridge::new(BridgeConfig::default(), registry);
-        let list = bridge.handle(br#"{"v":1,"id":"list","method":"apiary.upstreams","params":{}}"#).await;
+        let list = bridge
+            .handle(br#"{"v":1,"id":"list","method":"apiary.upstreams","params":{}}"#)
+            .await;
         let list = list.result_value().unwrap();
         assert_eq!(list["upstreams"].as_array().unwrap().len(), 1);
         assert_eq!(list["upstreams"][0]["id"], "home");
         assert_eq!(list["errors"].as_array().unwrap().len(), 1);
         assert_eq!(list["errors"][0]["instance"], "bad");
-        let status = bridge.handle(br#"{"v":1,"id":"status","method":"node.status","params":{},"upstreamId":"home"}"#).await;
+        let status = bridge
+            .handle(
+                br#"{"v":1,"id":"status","method":"node.status","params":{},"upstreamId":"home"}"#,
+            )
+            .await;
         assert_eq!(status.result_value().unwrap()["marker"], "home");
-        let implicit = bridge.handle(br#"{"v":1,"id":"implicit","method":"node.status","params":{}}"#).await;
+        let implicit = bridge
+            .handle(br#"{"v":1,"id":"implicit","method":"node.status","params":{}}"#)
+            .await;
         assert_eq!(implicit.result_value().unwrap()["marker"], "home");
         let missing = bridge.handle(br#"{"v":1,"id":"missing","method":"node.status","params":{},"upstreamId":"missing"}"#).await;
         assert_eq!(missing.error_body().unwrap().code, ErrorCode::NotFound);
