@@ -11,6 +11,7 @@ import { ManagementBanner, useManagementStop } from './capacity'
 import { ConnectionGate, ConnectionGateProbing } from './ConnectionGate'
 import { ManagedGate } from './ManagedGate'
 import { gateState, needsSessionUser } from './gate'
+import { GateChrome } from './WindowControls'
 
 /**
  * 未连接时的复探节奏。
@@ -99,12 +100,12 @@ export function AppShell() {
 
   // 组判定尚未落定时，不能先渲染「不在组里」——那是假事实。`probing` 的整屏
   // 占位只显示「正在连接…」，与门禁自身的探测态一致。
-  if (!offlineTools && needsSessionUser(failure) && user === undefined) return <ConnectionGateProbing />
-  if (!offlineTools && gate.kind === 'probing') return <ConnectionGateProbing />
-  if (!offlineTools && gate.kind === 'blocked') return <ConnectionGate state={gate} user={user ?? null} />
+  if (!offlineTools && needsSessionUser(failure) && user === undefined) return <><GateChrome /><ConnectionGateProbing /></>
+  if (!offlineTools && gate.kind === 'probing') return <><GateChrome /><ConnectionGateProbing /></>
+  if (!offlineTools && gate.kind === 'blocked') return <><GateChrome /><ConnectionGate state={gate} user={user ?? null} /></>
   // 第二道门禁：管理面终态停止时，9 个路由的读都会被拒绝，照常渲染只会画假空表。
   // `busy` 与读不到 node.status 不是终态，继续渲染页面，只保留横幅。
-  if (!offlineTools && stop?.terminal) return <ManagedGate stop={stop} />
+  if (!offlineTools && stop?.terminal) return <><GateChrome /><ManagedGate stop={stop} /></>
 
   return (
     <div

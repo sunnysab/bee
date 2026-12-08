@@ -22,6 +22,7 @@ import { Dot } from './primitives'
 import { ALL_NAV_ITEMS, activeNavItem } from './nav'
 import { CommandPalette } from './CommandPalette'
 import { CapacityChip } from './capacity'
+import { WindowControls } from './WindowControls'
 
 /** 顶栏：搜索、连接状态与常用操作。 */
 export function Topbar() {
@@ -54,87 +55,41 @@ export function Topbar() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const alias = node.data?.alias
-
   return (
-    <header className="relative flex shrink-0 flex-wrap items-center gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-3 py-2 md:px-5">
-      {/* 窄屏保留当前页名与常用操作。 */}
-      <div className="flex min-w-0 items-center gap-1.5 md:gap-2">
-        <span className="truncate text-[15px] font-medium text-[var(--fg)] md:hidden">
-          {current?.label ?? 'apiary'}
-        </span>
-        <span className="hidden truncate text-[15px] text-[var(--muted-fg)] md:inline">
-          {current?.label ?? 'apiary'}
-        </span>
+    <header data-tauri-drag-region className="relative flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--bg)] px-3 py-2 md:flex-nowrap md:px-5">
+      <div data-tauri-drag-region className="hidden h-8 shrink-0 items-center gap-2 md:flex">
+        <span data-tauri-drag-region className="truncate text-[15px] text-[var(--muted-fg)]">{current?.label ?? 'apiary'}</span>
+        <span data-tauri-drag-region className="h-full w-6" aria-hidden />
       </div>
 
-      <button
-        type="button"
-        onClick={() => setPaletteOpen(true)}
-        className="order-first flex h-11 w-full shrink-0 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-left text-[15px] text-[var(--subtle-fg)]"
-      >
-        <Search size={18} aria-hidden />
-        <span className="flex-1 truncate">搜索成员或页面</span>
-        <kbd className="hidden rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] md:block">
-          ⌘K
-        </kbd>
-      </button>
-
-      <div className="ml-auto flex shrink-0 items-center gap-1 md:gap-2">
+      <div className="order-2 flex w-full shrink-0 items-center gap-1 md:order-none md:w-auto">
         <CapacityChip />
         <CopyNodeId nodeId={node.data?.node_id} />
         <SignerChip />
-        <button
-          type="button"
-          title={
-            status === 'connected'
-              ? '已连接本机特权桥；点击重新探测'
-              : failure
-                ? failure.message
-                : '点击重新探测'
-          }
-          onClick={() => {
-            void probe()
-          }}
-          className="flex size-11 items-center justify-center gap-2 rounded-[var(--radius-control)] text-[12.5px] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] md:h-auto md:w-auto md:px-1.5"
-        >
-          <Dot tone={status === 'connected' ? 'success' : 'idle'} />
-          <span className="hidden md:inline">
-            {status === 'connected'
-              ? `已连接${alias ? ` · ${alias}` : ''}`
-              : status === 'probing'
-                ? '正在连接…'
-                : DISCONNECTED_LABEL}
-          </span>
-        </button>
-        <IconButton
-          label="刷新"
-          onClick={() => {
-            void queryClient.invalidateQueries()
-          }}
-        >
+        <IconButton label="刷新" onClick={() => void queryClient.invalidateQueries()}>
           <RefreshCw size={17} strokeWidth={1.75} />
         </IconButton>
-        <IconButton
-          label="通知"
-          onClick={() => setBellOpen((open) => !open)}
-          className="max-md:hidden"
-        >
+        <IconButton label="通知" onClick={() => setBellOpen((open) => !open)} className="max-md:hidden">
           <Bell size={17} strokeWidth={1.75} />
         </IconButton>
         <IconButton label="切换主题" className="md:hidden" onClick={() => { setMode(nextMode); applyTheme(nextMode) }}>
           <ThemeIcon size={18} strokeWidth={1.75} />
         </IconButton>
-        <button
-          type="button"
-          aria-label="导航菜单"
-          aria-expanded={overflowOpen}
-          onClick={() => setOverflowOpen(true)}
-          className="flex size-11 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--fg)] md:hidden"
-        >
+        <button type="button" aria-label="导航菜单" aria-expanded={overflowOpen} onClick={() => setOverflowOpen(true)} className="ml-auto flex size-11 items-center justify-center rounded-[var(--radius-control)] text-[var(--muted-fg)] hover:bg-[var(--hover)] hover:text-[var(--fg)] md:hidden">
           <Menu size={20} strokeWidth={1.75} />
         </button>
       </div>
+
+      <button type="button" onClick={() => setPaletteOpen(true)} className="order-1 flex h-10 min-w-[160px] flex-1 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-left text-[15px] text-[var(--subtle-fg)] md:order-none">
+        <Search size={18} aria-hidden />
+        <span className="flex-1 truncate">搜索成员或页面</span>
+        <kbd className="hidden rounded-[3px] border border-[var(--border-strong)] px-1 font-mono text-[12.5px] text-[var(--subtle-fg)] md:block">⌘K</kbd>
+      </button>
+
+      <button type="button" aria-label={status === 'connected' ? '已连接，点击重新探测' : status === 'probing' ? '正在连接' : '未连接，点击重新探测'} title={status === 'connected' ? '已连接，点击重新探测' : failure ? failure.message : '点击重新探测'} onClick={() => void probe()} className="order-1 flex size-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] hover:bg-[var(--hover)] md:order-none">
+        <Dot tone={status === 'connected' ? 'success' : 'idle'} />
+      </button>
+      <WindowControls />
 
       {bellOpen ? (
         <>
