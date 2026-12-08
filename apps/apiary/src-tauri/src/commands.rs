@@ -113,6 +113,7 @@ pub trait NodeLink: Send + Sync + 'static {
         method: &str,
         params: Value,
         key: Option<IdempotencyKey>,
+        upstream_id: Option<&str>,
     ) -> Result<Value, ApiaryError>;
 }
 
@@ -156,6 +157,7 @@ impl NodeLink for UnlinkedNode {
         _method: &str,
         _params: Value,
         _key: Option<IdempotencyKey>,
+        _upstream_id: Option<&str>,
     ) -> Result<Value, ApiaryError> {
         Err(ApiaryError::management_unavailable(self.reason.clone()))
     }
@@ -231,6 +233,7 @@ pub async fn apiary_rpc(
     method: String,
     params: Value,
     idempotency_key: Option<String>,
+    upstream_id: Option<String>,
 ) -> Result<Value, ApiaryError> {
     // 与 bee 的 `valid_request_key` 同一规则：16–128 个可打印 ASCII 字节。本地拒绝，
     // 不把必然失败的请求转发给桥。
@@ -240,7 +243,7 @@ pub async fn apiary_rpc(
                 .map_err(|error| ApiaryError::new(error.code(), error.message().to_owned()))
         })
         .transpose()?;
-    state.link().call(&method, params, key).await
+    state.link().call(&method, params, key, upstream_id.as_deref()).await
 }
 
 /// 读取桥的身份；链路不可用时先尝试重连一次。

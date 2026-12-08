@@ -78,7 +78,7 @@ impl BridgeLink {
 
     /// 发一次请求并取回 `result`；错误码按桥回的线上值透传。
     async fn exchange(&self, method: &str, params: Value) -> Result<Value, ApiaryError> {
-        self.exchange_keyed(method, params, None).await
+        self.exchange_keyed(method, params, None, None).await
     }
 
     /// 带可选幂等键的往返。
@@ -91,6 +91,7 @@ impl BridgeLink {
         method: &str,
         params: Value,
         key: Option<IdempotencyKey>,
+        upstream_id: Option<&str>,
     ) -> Result<Value, ApiaryError> {
         let id = next_id();
         let method = Method::new(method).map_err(core_error)?;
@@ -98,7 +99,16 @@ impl BridgeLink {
         if let Some(key) = key {
             request = request.with_idempotency_key(key);
         }
-        let encoded = request.encode().map_err(core_error)?;
+        let mut encoded = request.encode().map_err(core_error)?;
+        if let Some(upstream_id) = upstream_id {
+            encoded.pop(); // Request::encode always returns a JSON object.
+            encoded.extend_from_slice(b",\"upstreamId\":");
+            encoded.extend_from_slice(&serde_json::to_vec(upstream_id).map_err(CoreError::from).map_err(core_error)?);
+            encoded.push(b'}');
+            if encoded.len() > rpc::MAX_INPUT {
+                return Err(ApiaryError::new(ErrorCode::RequestTooLarge, "The request exceeds the input limit"));
+            }
+        }
         let reply = rpc::within_deadline(request.method(), self.round_trip(&encoded))
             .await
             .map_err(core_error)??;
@@ -277,8 +287,9 @@ impl NodeLink for BridgeLink {
         method: &str,
         params: Value,
         key: Option<IdempotencyKey>,
+        upstream_id: Option<&str>,
     ) -> Result<Value, ApiaryError> {
-        self.exchange_keyed(method, params, key).await
+        self.exchange_keyed(method, params, key, upstream_id).await
     }
 }
 
@@ -358,7 +369,7 @@ mod tests {
             })
             .await;
             let result = BridgeLink::new(&path)
-                .call("node.status", json!({ "detail": true }), None)
+                .call("node.status", json!({ "detail": true }), None, None)
                 .await
                 .expect("桥应答正常时调用必须成功");
             assert_eq!(result["version"], json!(1), "信封版本必须是 1");
@@ -399,7 +410,7 @@ mod tests {
             let path = echo_request().await;
             let key = IdempotencyKey::new("apiary-test-key-0001").expect("合法键");
             let echoed = BridgeLink::new(&path)
-                .call("management.submit_op", json!({ "op": {} }), Some(key))
+                .call("management.submit_op", json!({ "op": {} }), Some(key), None)
                 .await
                 .expect("假桥必须应答");
             let wire = echoed.to_string();
@@ -416,7 +427,7 @@ mod tests {
             assert_eq!(decoded.method(), "management.submit_op");
 
             let plain = BridgeLink::new(&path)
-                .call("node.status", json!({}), None)
+                .call("node.status", json!({}), None, None)
                 .await
                 .expect("假桥必须应答");
             let decoded =
@@ -425,6 +436,25 @@ mod tests {
                 decoded.idempotency_key().is_none(),
                 "不带键的请求不得凭空出现键"
             );
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    #[test]
+    fn upstream_selector_is_only_present_when_requested() {
+        runtime().block_on(async {
+            let path = echo_request().await;
+            let link = BridgeLink::new(&path);
+            let key = IdempotencyKey::new("apiary-test-key-0001").expect("合法键");
+            let selected = link.call("management.submit_op", json!({"op": {}}), Some(key), Some("home"))
+                .await.expect("假桥必须应答");
+            assert_eq!(selected["upstreamId"], "home");
+            assert_eq!(selected["v"], 1);
+            assert!(selected["id"].is_string());
+            assert_eq!(selected["idempotency_key"], "apiary-test-key-0001");
+            let plain = link.call("node.status", json!({}), None, None)
+                .await.expect("假桥必须应答");
+            assert!(plain.get("upstreamId").is_none());
             let _ = std::fs::remove_file(&path);
         });
     }
@@ -465,7 +495,7 @@ mod tests {
             })
             .await;
             let error = BridgeLink::new(&path)
-                .call("config.get", json!({}), None)
+                .call("config.get", json!({}), None, None)
                 .await
                 .expect_err("错误回帧必须变成调用错误");
             assert_eq!(error.code, ErrorCode::PermissionDenied);
@@ -491,7 +521,7 @@ mod tests {
             })
             .await;
             let error = BridgeLink::new(&path)
-                .call("node.status", json!({}), None)
+                .call("node.status", json!({}), None, None)
                 .await
                 .expect_err("错误回帧必须变成调用错误");
             assert_eq!(error.code, ErrorCode::ManagementUnavailable);
@@ -506,7 +536,7 @@ mod tests {
             let path = socket_path();
             let link = BridgeLink::new(&path);
             let error = link
-                .call("node.status", json!({}), None)
+                .call("node.status", json!({}), None, None)
                 .await
                 .expect_err("没有 socket 时调用必须失败");
             assert_eq!(error.code, ErrorCode::from_wire("BRIDGE_DOWN"));
@@ -528,7 +558,7 @@ mod tests {
             // 路径不存在：如果本地没有先拒绝，错误会是连接失败而不是参数错误。
             let link = BridgeLink::new(socket_path());
             let error = link
-                .call("node.status", json!([1, 2, 3]), None)
+                .call("node.status", json!([1, 2, 3]), None, None)
                 .await
                 .expect_err("参数不是对象时必须失败");
             assert_eq!(error.code, ErrorCode::InvalidArgument);

@@ -58,6 +58,9 @@ function paged<T>(method: string, limit = 100) {
  */
 export const api = {
   nodeStatus: () => invoke<NodeStatus>('node.status'),
+  nodeStatusFor: (upstreamId: string) => invoke<NodeStatus>('node.status', {}, undefined, upstreamId),
+  topologyFor: (upstreamId: string, cursor?: string | null) => invoke<Page<TopologyItem>>('observability.topology', cursor ? { limit: 100, cursor } : { limit: 100 }, undefined, upstreamId),
+  pathsFor: (upstreamId: string, cursor?: string | null) => invoke<Page<PathRecord>>('observability.paths', cursor ? { limit: 100, cursor } : { limit: 100 }, undefined, upstreamId),
   managementHead: () => invoke<Head & { network: string; epoch: string }>('management.head'),
   connectivityStatus: () => invoke<ConnectivityStatus>('connectivity.status'),
   statistics: () => invoke<StatisticsView>('observability.statistics'),

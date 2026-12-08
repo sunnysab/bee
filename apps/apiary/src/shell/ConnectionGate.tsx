@@ -232,13 +232,16 @@ export function ConnectionGate({
 
 export function NoNetworksGate() {
   const probe = useConnection((state) => state.probe)
+  const disabled = useConnection((state) => state.noEnabledNetworks)
+  const errors = useConnection((state) => state.errors)
 
   return (
     <div className="flex min-h-dvh w-full items-center justify-center bg-[var(--bg)] px-4 text-[var(--fg)]">
       <div className="flex w-full max-w-[520px] flex-col gap-6 rounded-[var(--radius-group)] border border-[var(--border)] bg-[var(--panel)] p-5 md:p-7">
         <Brandmark />
-        <h1 className="text-[20px] font-semibold">没有已注册的网络</h1>
-        <p className="text-lg">本机还没有配置任何 bee 网络。</p>
+        <h1 className="text-[20px] font-semibold">{disabled ? '已配置但未启用' : errors.length > 0 ? '没有可用的网络配置' : '没有已注册的网络'}</h1>
+        <p className="text-lg">{disabled ? '本机已配置 bee 网络，但没有启用任何网络。' : errors.length > 0 ? '网络配置无法加载，请先修复下列错误。' : '本机还没有配置任何 bee 网络。'}</p>
+        {errors.length > 0 ? <div className="text-[var(--destructive-text)]">配置错误：{errors.map((error) => `${error.instance ?? error.path}: ${error.message}`).join('；')}</div> : null}
         <a className="text-lg font-semibold text-[var(--honey-text)] underline" href="https://github.com/sunnysab/bee/blob/master/docs/apiary-install.md" target="_blank" rel="noreferrer">查看安装文档</a>
         <div><Button variant="secondary" onClick={() => void probe()}>重新检测</Button></div>
       </div>

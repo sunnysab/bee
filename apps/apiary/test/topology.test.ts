@@ -72,3 +72,12 @@ test('limited grid does not reference hidden endpoints', () => {
   assert.ok(result.nodes.some((node) => node.id === a))
   assert.ok(!result.nodes.some((node) => node.id === b))
 })
+
+test('separate network canvases cannot create cross-network links', () => {
+  const home = buildTopologyGraph({ ...base, paths: [], items: [{ kind: 'link', a: local, b: a, transport: 'udp4' }] })
+  const work = buildTopologyGraph({ ...base, paths: [], items: [{ kind: 'link', a: local, b, transport: 'udp4' }] })
+  assert.deepEqual(home.edges.map(({ source, target }) => [source, target]), [[local, a]])
+  assert.deepEqual(work.edges.map(({ source, target }) => [source, target]), [[local, b]])
+  assert.ok(home.nodes.every((node) => node.id !== b))
+  assert.ok(work.nodes.every((node) => node.id !== a))
+})

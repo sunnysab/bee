@@ -22,6 +22,7 @@ import { preflight, staleness } from './submit'
 import type { Snapshot } from './submit'
 import type { HungVerdict } from './authorSeq'
 import { useGovernanceSubmit } from './useSubmit'
+import { useConnection } from '../state/connection'
 import type { AclRule, IpamClaim, IpamPool, MemberRecord } from '../api/types'
 
 /** 从桥/节点的错误对象里读 RPC 错误码。 */
@@ -231,35 +232,41 @@ export function GovernancePanel({
         onSubmit={() => {
           const self = context.self
           if (!self) return
+          if (useConnection.getState().switchBlocked) return
+          useConnection.getState().setSwitchBlocked(true)
           void (async () => {
-            // 1. 先结算悬挂项；任一仍为 queued/unknown 就停在这里。
-            if (!(await settle())) return
-
-            // 2. 重读链上序号：挂载时的 `self` 可能是几十秒前的快照。链上值在排队期间
-            //    不前进，但一旦落盘就跳到最新；用旧值会白白浪费序号（还算安全），用错
-            //    方向则会复用——所以每次提交都现读一次。
-            let chainNext: string | null = null
             try {
-              chainNext = (await api.managementSelf()).next_author_seq
-            } catch {
-              // 读不到就交给水位兜底；两者都缺时 claimAuthorSeq 一律返回 null。
-            }
+              // 1. 先结算悬挂项；任一仍为 queued/unknown 就停在这里。
+              if (!(await settle())) return
 
-            // 3. 认领序号：链上值、本地水位、悬挂序号取最大者。
-            const authorSeq = claimAuthorSeq(chainNext, pendingItems.length)
-            if (authorSeq === null) {
-              setFeedback('暂时无法提交，请稍后重试。')
-              return
+              // 2. 重读链上序号：挂载时的 `self` 可能是几十秒前的快照。链上值在排队期间
+              //    不前进，但一旦落盘就跳到最新；用旧值会白白浪费序号（还算安全），用错
+              //    方向则会复用——所以每次提交都现读一次。
+              let chainNext: string | null = null
+              try {
+                chainNext = (await api.managementSelf()).next_author_seq
+              } catch {
+                // 读不到就交给水位兜底；两者都缺时 claimAuthorSeq 一律返回 null。
+              }
+
+              // 3. 认领序号：链上值、本地水位、悬挂序号取最大者。
+              const authorSeq = claimAuthorSeq(chainNext, pendingItems.length)
+              if (authorSeq === null) {
+                setFeedback('暂时无法提交，请稍后重试。')
+                return
+              }
+              setFeedback(null)
+              await submit.run({
+                items: pendingItems,
+                snapshot,
+                authorPublic: self.public,
+                authorSeq,
+                proofFor,
+                preflight: submitReason ?? batchPreflight,
+              })
+            } finally {
+              useConnection.getState().setSwitchBlocked(false)
             }
-            setFeedback(null)
-            void submit.run({
-              items: pendingItems,
-              snapshot,
-              authorPublic: self.public,
-              authorSeq,
-              proofFor,
-              preflight: submitReason ?? batchPreflight,
-            })
           })()
         }}
         submitDisabledReason={submitReason}

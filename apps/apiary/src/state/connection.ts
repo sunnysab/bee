@@ -2,9 +2,12 @@ import { useQuery } from '@tanstack/react-query'
 import { create } from 'zustand'
 import { api } from '../api/client'
 import { getBridge } from '../api/bridge'
-import type { BridgeInfo } from '../api/bridge'
+import type { BridgeInfo, Upstream, UpstreamError } from '../api/bridge'
 import type { ManagementSelf, NodeStatus } from '../api/types'
 import { DISCONNECTED_LABEL } from '../lib/labels'
+import { queryClient } from './queryClient'
+import { activateUpstream, enabledUpstreams, selectUpstream } from './upstream'
+import { useDraftQueue } from '../governance/draft'
 
 
 /**
@@ -45,6 +48,13 @@ interface ConnectionState {
   failure: ConnectionFailure | null
   /** 桥明确报告没有已注册网络时为 true；旧桥未提供列表时为 false。 */
   noNetworks: boolean
+  noEnabledNetworks: boolean
+  upstreams: Upstream[]
+  errors: UpstreamError[]
+  activeUpstreamId: string | null
+  switchBlocked: boolean
+  setSwitchBlocked: (blocked: boolean) => void
+  setActiveUpstream: (id: string) => boolean
   /** 当前实际连上的控制 socket；未连接时为空串。由页脚展示。 */
   socket: string
   /** 桥成功应答后调用；失败路径绝不能走这里。 */
@@ -52,8 +62,8 @@ interface ConnectionState {
   /**
    * 探测桥并同步状态。
    *
-   * `silent` 用于后台复探：不改状态文案（不闪「正在连接…」），已连接时成功就
-   * 什么都不做；失败仍然如实回到 `unavailable` 并记下原因。
+   * `silent` 用于后台复探：不改状态文案（不闪「正在连接…」），成功后仍刷新网络列表；
+   * 失败如实回到 `unavailable` 并记下原因。
    */
   probe: (silent?: boolean) => Promise<void>
 }
@@ -138,21 +148,48 @@ export const useConnection = create<ConnectionState>((set, get) => {
     attached: false,
     failure: null,
     noNetworks: false,
+    noEnabledNetworks: false,
+    upstreams: [],
+    errors: [],
+    activeUpstreamId: null,
+    switchBlocked: false,
+    setSwitchBlocked: (blocked) => set({ switchBlocked: blocked }),
+    setActiveUpstream: (id) => {
+      const state = get()
+      if (state.activeUpstreamId === id) return true
+      if (state.switchBlocked || queryClient.isMutating() > 0) return false
+      if (!selectUpstream(state.upstreams, id, queryClient)) return false
+      if (state.activeUpstreamId !== null) useDraftQueue.getState().resetBinding()
+      set({ activeUpstreamId: id })
+      return true
+    },
     socket: '',
-    attach: (info) =>
+    attach: (info) => {
+      const upstreams = info.upstreams ?? []
+      const enabled = enabledUpstreams(upstreams)
+      const active = enabled.find((item) => item.id === get().activeUpstreamId)?.id ?? enabled[0]?.id ?? null
+      if (activateUpstream(active, queryClient) && get().activeUpstreamId !== null) {
+        useDraftQueue.getState().resetBinding()
+      }
       set({
         status: 'connected',
-        attached: info.upstreams?.length !== 0,
+        attached: info.upstreams === undefined || enabled.length > 0,
         failure: null,
         noNetworks: info.upstreams?.length === 0,
+        noEnabledNetworks: upstreams.length > 0 && enabled.length === 0,
+        upstreams,
+        errors: info.errors ?? [],
+        activeUpstreamId: active,
         socket: info.socket,
-      }),
+      })
+    },
     probe: async (silent = false) => {
+      const previous = get()
+      if ((previous.switchBlocked || queryClient.isMutating() > 0) && previous.status === 'connected') return
       const current = ++generation
       const started = Date.now()
-      const connected = get().status === 'connected'
       // 静默复探且已连接时不改状态文案，避免状态点闪动。
-      if (!silent) set({ status: 'probing', attached: false, failure: null, noNetworks: false })
+      if (!silent) set({ status: 'probing', attached: false, failure: null, noNetworks: false, noEnabledNetworks: false })
 
       const bridge = getBridge()
       let outcome: ProbeOutcome
@@ -173,9 +210,12 @@ export const useConnection = create<ConnectionState>((set, get) => {
       // 本地探测常在几毫秒内完成；等够最短展示时间，状态切换才看得见。
       await delay(PROBING_MIN_MS - (Date.now() - started))
       if (current !== generation) return
+      if (previous.status === 'connected' && (get().switchBlocked || queryClient.isMutating() > 0)) {
+        set({ status: previous.status, attached: previous.attached, failure: previous.failure, noNetworks: previous.noNetworks, noEnabledNetworks: previous.noEnabledNetworks })
+        return
+      }
 
       if (outcome.kind === 'connected') {
-        if (silent && connected && get().noNetworks === (outcome.info.upstreams?.length === 0)) return
         get().attach(outcome.info)
         return
       }
@@ -183,6 +223,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
         status: 'unavailable',
         attached: false,
         noNetworks: false,
+        noEnabledNetworks: false,
         socket: '',
         failure: describeFailure(outcome.error),
       })

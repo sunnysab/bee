@@ -1,4 +1,5 @@
 import { TriangleAlert } from 'lucide-react'
+import { Link } from '@tanstack/react-router'
 import { useState } from 'react'
 import type { ManagementStop } from '../lib/capacity'
 import { useCapacity } from './capacity'
@@ -6,6 +7,7 @@ import { CapacityDrawer } from './capacity'
 import { Button } from './controls'
 import { FactRow } from './primitives'
 import { Brandmark } from './Brandmark'
+import { NetworkSelector } from './Sidebar'
 import type { ReactNode } from 'react'
 
 /** 五种终态的卡片文案；措辞取 `REASON_TEXT`，不另造一套。 */
@@ -128,6 +130,8 @@ export function ManagedGate({ stop }: { stop: ManagementStop }) {
           重新检测
         </Button>
       </div>
+      <NetworkSelector />
+      <Link to="/topology" className="font-semibold text-[var(--honey-text)] underline">查看全部网络拓扑</Link>
 
       {retried ? (
         <FactRow label="结果" labelWidth="72px">
