@@ -436,6 +436,39 @@ async fn bind(zone: DnsZone) -> DnsServer {
 }
 
 #[tokio::test]
+async fn dynamic_bind_serves_tcp_and_udp_on_the_same_port() {
+    let server = bind(example_zone("bee")).await;
+    let addr = server.local_addr();
+    assert_ne!(addr.port(), 0);
+
+    let packet = query("desk.bee", A);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.connect(addr).await.unwrap();
+    udp_request(&udp, &packet)
+        .await
+        .assert_one(A, 42, &NODE4.octets());
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    tcp_request(&tcp, &packet)
+        .await
+        .assert_one(A, 42, &NODE4.octets());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fixed_bind_rejects_occupied_tcp_or_udp_port() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let result = DnsServer::bind(addr, example_zone("bee")).await;
+    assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::AddrInUse));
+    drop(tcp);
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    let result = DnsServer::bind(addr, example_zone("bee")).await;
+    assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::AddrInUse));
+}
+
+#[tokio::test]
 async fn udp_answers_mesh_names_services_and_reverse_owners() {
     let server = bind(example_zone("Bee")).await;
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();

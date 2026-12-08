@@ -442,10 +442,27 @@ pub struct DnsServer {
 
 impl DnsServer {
     pub async fn bind(addr: SocketAddr, zone: DnsZone) -> io::Result<Self> {
-        let tcp = TcpListener::bind(addr).await?;
-        let local_addr = tcp.local_addr()?;
-        let udp = UdpSocket::bind(local_addr).await?;
-        Self::start(tcp, udp, zone)
+        const DYNAMIC_BIND_ATTEMPTS: usize = 8;
+
+        for attempt in 1..=DYNAMIC_BIND_ATTEMPTS {
+            let tcp = TcpListener::bind(addr).await?;
+            let local_addr = tcp.local_addr()?;
+            match UdpSocket::bind(local_addr).await {
+                Ok(udp) => return Self::start(tcp, udp, zone),
+                Err(err) if addr.port() == 0 && err.kind() == io::ErrorKind::AddrInUse => {
+                    if attempt == DYNAMIC_BIND_ATTEMPTS {
+                        return Err(io::Error::new(
+                            err.kind(),
+                            format!(
+                                "DNS dynamic port binding failed after {attempt} attempts: {err}"
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("dynamic bind attempt count is nonzero")
     }
 
     /// Starts on listeners that were already bound, for a caller that had to open them in
