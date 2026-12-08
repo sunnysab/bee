@@ -76,7 +76,7 @@ member_config = "/etc/bee/member/home/member.toml"
 signer_file = "/etc/bee/member/home/admin.key"
 ```
 
-文件名必须是 `home.toml`；实例名只接受 1–32 个小写字母、数字或连字符，且首字符必须为小写字母或数字。`network` 必须与成员配置中 `ticket_file` 所引用票据的网络标识一致。可选 `enabled = false` 禁止路由该实例；缺省为启用。成员配置和票据必须为桥用户可读的受保护文件。`signer_file` 可省略，但省略时管理签名不可用；密钥须由桥用户拥有、不得为符号链接，且不能向组或其他用户开放权限。桥核对密钥公钥与成员配置的 `admin_public_key`，不匹配时报告 signer 不可用。多个网络应分别准备独立的 admin 签名密钥，不要共用同一把，也不要将治理根密钥当作日常 admin 密钥。
+文件名必须是 `home.toml`；实例名只接受 1–32 个小写字母、数字或连字符，且首字符必须为小写字母或数字。`network` 必须与成员配置中 `ticket_file` 所引用票据的网络标识一致。可选 `enabled = false` 禁止路由该实例；缺省为启用。成员配置和票据必须为桥用户可读的受保护文件。`signer_file` 可省略，但省略时该网络的管理写操作不可用，`apiary.upstreams` 报告 `signer: unavailable`；密钥须由桥用户拥有、不得为符号链接，且不能向组或其他用户开放权限。桥核对密钥公钥与成员配置的 `admin_public_key`，不匹配时报告 signer 不可用。多个网络应分别准备独立的 admin 签名密钥，不要共用同一把，也不要将治理根密钥当作日常 admin 密钥。
 
 `apiary.upstreams` 返回注册条目（包括禁用项）、探测状态及逐项错误。注册表不存在或没有有效条目时 `upstreams` 为空；没有启用实例时其他请求返回 `NO_UPSTREAM`。桥请求可带 `upstreamId`；不带时，只有恰好一个启用实例才能路由，未知或禁用实例不会回退。注册项损坏或重复时先修复错误，桥不会忽略错误后猜测路由。`apiary.health` 也接受 `upstreamId`。注册表可公开读取；只有 root 能修改是其信任边界。升级后的注册步骤见[安装指南](apiary-install.md#升级后注册已有网络)。
 

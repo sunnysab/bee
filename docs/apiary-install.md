@@ -427,7 +427,7 @@ sudo -u bee bee member status --socket /run/bee/home/member.sock --json | python
 
 或者从成员包的 `network.toml` 顶层 `network` 字段取得；`bee identity show` 输出的是该身份派生的标识，不能代替成员所属网络的标识。注册目录须为 `root:root 0755`，文件须为 `root:root 0644`。桥读取成员配置引用的票据并核对网络标识。
 
-需使用 admin 签名时，注册项还须指定 `signer_file = "/var/lib/bee/apiary/admin.key"`；该文件必须由 `bee` 拥有且组及其他用户不可访问，公钥必须与成员配置的 `admin_public_key` 一致。多网络应为每个实例准备独立的 admin 签名密钥，不要使用治理根密钥。
+注册项可指定该网络的 `signer_file`。省略时该网络的管理写操作不可用，`apiary.upstreams` 报告 `signer: unavailable`。需使用 admin 签名时，注册项还须指定 `signer_file = "/var/lib/bee/apiary/admin.key"`；该文件必须由 `bee` 拥有且组及其他用户不可访问，公钥必须与成员配置的 `admin_public_key` 一致。多网络应为每个实例准备独立的 admin 签名密钥，不要使用治理根密钥。
 先在受保护的位置编辑 `home.toml` 并填入实际网络标识，再安装注册项：
 
 ```sh
