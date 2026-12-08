@@ -12,6 +12,7 @@ import { SecurityPage } from './security/SecurityPage'
 import { ConfigSyncPage } from './config-sync/ConfigSyncPage'
 import { ConfigPage } from './config/ConfigPage'
 import { NetworkToolsPage } from './network/NetworkToolsPage'
+import { ServicesTab } from './security/ServicesTab'
 
 function AreaTabs({ area, tab }: { area: 'members' | 'management' | 'diagnostics' | 'settings'; tab: string }) {
   const navigate = useNavigate()
@@ -35,7 +36,7 @@ export function MembersArea() {
 
 export function ManagementArea() {
   const { tab = 'acl' } = useSearch({ strict: false }) as { tab?: string }
-  return <><AreaTabs area="management" tab={tab} />{tab === 'acl' || tab === 'ipam' ? <SecurityPage /> : <ConfigSyncPage />}</>
+  return <><AreaTabs area="management" tab={tab} />{tab === 'services' ? <ServicesTab /> : tab === 'acl' || tab === 'ipam' ? <SecurityPage /> : <ConfigSyncPage />}</>
 }
 
 export function DiagnosticsArea() {
