@@ -351,6 +351,54 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
         error
     })
 }
+/// Commit the authoritative removal before attempting the short-lived ticket flood.
+pub(super) fn revoke_member(client: &Client, args: &mut Args<'_>, params: Value) -> Result<()> {
+    let signing = SigningOptions::parse(args)?;
+    let key = args.take("--key");
+    if let Some(key) = key {
+        super::client::request_key(key)?;
+    }
+    args.finish()?;
+    let subject = decode::<32>(string(&params["claims"], "subject")?)?;
+    let node = bee_core::identity::node_id(&subject);
+    let mut writer = signing.open(client)?;
+    if decode::<32>(string(&params["claims"], "network")?)? != writer.network {
+        return Err(BAD.into());
+    }
+    let action = Action::RemoveMember(bee_core::management::RemoveMember { node });
+    let governance = match writer.submit(client, "members.remove", action, true) {
+        Ok((_, governance)) if governance["committed"] == true => governance,
+        Ok(_) => return Err(RESPONSE.into()),
+        Err(error) => {
+            client.output_mutation(&json!({
+                "governance":{"state":"not_confirmed","error":error.0},
+                "ticket":{"state":"not_attempted"}
+            }))?;
+            return Err(error);
+        }
+    };
+    match client.write("tickets.revoke", params, key) {
+        Ok(ticket) if ticket["ticket"].is_string() => {
+            client.output_mutation(&json!({"governance":governance,"ticket":ticket}))
+        }
+        Ok(ticket) => {
+            client.output_mutation(&json!({"governance":governance,"ticket":ticket}))?;
+            Err(CliError(
+                "MANAGEMENT_ARTIFACT_UNAVAILABLE: ticket".into(),
+                5,
+            ))
+        }
+        Err(error) => {
+            client.output_mutation(
+                &json!({"governance":governance,"ticket":{"state":"failed","error":error.0}}),
+            )?;
+            Err(CliError(
+                "TICKET_REVOCATION_FAILED: governance removal is committed".into(),
+                error.1,
+            ))
+        }
+    }
+}
 
 pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Result<()> {
     let signing = SigningOptions::parse(args)?;

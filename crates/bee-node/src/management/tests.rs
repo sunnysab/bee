@@ -503,6 +503,108 @@ fn submit_propagate_observe(
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+#[test]
+fn local_governance_removal_commits_offline_and_denies_business() {
+    let root = Identity::generate().unwrap();
+    let mut lab = governed_lab(1, root.public(), crate::Limits::default());
+    let local = lab.nodes[0].id();
+    let add = op(&root, 1, member(local), vec![]);
+    let removal = op(
+        &root,
+        2,
+        Action::RemoveMember(bee_core::management::RemoveMember { node: local }),
+        vec![],
+    );
+    let removal_id = removal.id().unwrap();
+    lab.nodes[0].attach_management_signer(root).unwrap();
+    let started = Instant::now();
+    let now = submit_propagate_observe(&mut lab, started, &[0], 1500, [add], 1, |_| true);
+    lab.nodes[0]
+        .submit_config(removal, WALL + now / 1000, now)
+        .unwrap();
+    let now = pump_until(&mut lab, started, &[0], |lab, _| {
+        lab.nodes[0].management_state().unwrap().has_op(&removal_id)
+    });
+    let state = lab.nodes[0].management_state().unwrap();
+    assert!(state.has_member_history(&local));
+    assert!(
+        state
+            .configured_members()
+            .iter()
+            .all(|member| member.node != local)
+    );
+    assert!(lab.nodes[0].trust.member(&local).is_ok());
+    assert!(
+        lab.nodes[0]
+            .check_management_access(local, true, Some(now))
+            .is_err()
+    );
+}
+
+#[test]
+fn committed_removal_still_allows_revocation_ticket_to_reach_other_members() {
+    let mut lab = managed_lab(3);
+    lab.pump(0, 1500);
+    let subject = lab.nodes[2].id();
+    let public = lab.nodes[2].identity.public();
+    let mut private = Vec::new();
+    lab.root.write_private(&mut private).unwrap();
+    let signer = Identity::read_private(&mut private.as_slice()).unwrap();
+    let sequence = lab.nodes[0]
+        .management_state()
+        .unwrap()
+        .next_root_sequence()
+        .unwrap();
+    let removal = op(
+        &lab.root,
+        sequence,
+        Action::RemoveMember(bee_core::management::RemoveMember { node: subject }),
+        vec![],
+    );
+    let id = removal.id().unwrap();
+    let head = lab.nodes[0].management_state().unwrap().head().0 + 1;
+    lab.nodes[0].attach_management_signer(signer).unwrap();
+    let started = Instant::now();
+    let now = submit_propagate_observe(&mut lab, started, &[0, 1], 1500, [removal], head, |lab| {
+        lab.nodes[0].management_state().unwrap().has_op(&id)
+            && lab.nodes[1].management_state().unwrap().has_op(&id)
+    });
+    assert!(
+        lab.nodes[1]
+            .management_state()
+            .unwrap()
+            .configured_members()
+            .iter()
+            .all(|member| member.node != subject)
+    );
+    let ticket = bee_core::membership::Ticket::sign(
+        bee_core::membership::TicketClaims {
+            network: [7; 32],
+            subject: public,
+            revision: 2,
+            not_before: WALL,
+            expires: WALL + 600,
+            relay: false,
+            data: false,
+            revoked: true,
+        },
+        &lab.root,
+    )
+    .unwrap();
+    lab.nodes[0]
+        .publish_member_ticket(ticket, WALL + now / 1000, now)
+        .unwrap();
+    pump_until(&mut lab, started, &[0, 1], |lab, _| {
+        lab.nodes[1]
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .authorization
+            .entry(&subject)
+            .unwrap()
+            .is_some_and(|entry| entry.ticket.claims.revoked)
+    });
+}
 
 #[test]
 fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {

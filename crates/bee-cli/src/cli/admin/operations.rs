@@ -67,15 +67,13 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
                 None,
             );
         }
-        ["tickets", action @ ("issue" | "revoke")] => {
-            let revoke = *action == "revoke";
-            let method = if revoke {
-                "tickets.revoke"
-            } else {
-                "tickets.issue"
-            };
-            let params = authority_claims(args, revoke)?;
-            return write(client, args, method, params, Some("ticket"));
+        ["tickets", "issue"] => {
+            let params = authority_claims(args, false)?;
+            return write(client, args, "tickets.issue", params, Some("ticket"));
+        }
+        ["tickets", "revoke"] => {
+            let params = authority_claims(args, true)?;
+            return super::governance::revoke_member(client, args, params);
         }
         ["rejoin", "prepare"] => {
             let mut params = json!({});
