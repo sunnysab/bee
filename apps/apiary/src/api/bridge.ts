@@ -17,14 +17,32 @@
  */
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { currentUpstream } from '../state/upstream.ts'
 
 export type JsonObject = object
 
 
+export interface Upstream {
+  id: string
+  label: string
+  networkId: string
+  enabled: boolean
+  status: { member: string; admin: string; signer: string; unit: string }
+  memberError: string | null
+  signerError: string | null
+}
+
+export interface UpstreamError {
+  instance: string | null
+  path: string
+  message: string
+}
+
 export interface BridgeInfo {
   version: string
   socket: string
-  upstreams?: unknown[]
+  upstreams?: Upstream[]
+  errors?: UpstreamError[]
 }
 
 export interface BridgeEvent {
@@ -55,6 +73,7 @@ export interface ApiaryBridge {
     method: string,
     params?: object,
     idempotencyKey?: string,
+    upstreamId?: string,
   ): Promise<T>
   info?: () => Promise<BridgeInfo>
   /** 把登录用户加入 apiary 组；外壳没有这个能力时省略。 */
@@ -105,23 +124,20 @@ function toBridgeEvent(payload: unknown): BridgeEvent {
   return { type: 'unknown', payload }
 }
 
-/**
- * Tauri 外壳下的默认桥：命令走 Rust 的 `apiary_rpc` / `apiary_info`。
- *
- * Rust 侧还没有接入节点，因此这些调用会回 `MANAGEMENT_UNAVAILABLE`；
- * 这里如实把错误交给调用方，不伪造结果。
- */
+/** Tauri 外壳通过 Rust 命令访问本机桥。 */
 function createTauriBridge(): ApiaryBridge {
   return {
     invoke<T = unknown>(
       method: string,
       params: object = {},
       idempotencyKey?: string,
+      upstreamId?: string,
     ): Promise<T> {
       return tauriInvoke<T>('apiary_rpc', {
         method,
         params,
         idempotencyKey: idempotencyKey ?? null,
+        upstreamId: upstreamId ?? null,
       })
     },
     info(): Promise<BridgeInfo> {
@@ -197,10 +213,16 @@ export async function invoke<T>(
   method: string,
   params: object = {},
   idempotencyKey?: string,
+  upstreamId?: string,
 ): Promise<T> {
   const bridge = requireBridge()
+  const target = currentUpstream()
   try {
-    return await bridge.invoke<T>(method, params, idempotencyKey)
+    const result = await bridge.invoke<T>(method, params, idempotencyKey, upstreamId ?? target.id ?? undefined)
+    if (upstreamId === undefined && currentUpstream().generation !== target.generation) {
+      throw new Error('网络已切换，已丢弃旧网络的响应')
+    }
+    return result
   } catch (error) {
     throw normalizeError(error)
   }

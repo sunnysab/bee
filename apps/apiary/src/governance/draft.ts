@@ -11,7 +11,7 @@
 
 import { create } from 'zustand'
 import type { DraftItem } from './model'
-import { gateHung, nextAuthorSeq, seqRange } from './authorSeq'
+import { gateHung, nextAuthorSeq, seqRange } from './authorSeq.ts'
 import type { HungGate, HungOp, HungVerdict } from './authorSeq'
 
 const PREFIX = 'apiary.governance.draft'
@@ -77,6 +77,7 @@ interface DraftState {
   /** 草稿是否与当前 head 的 epoch 不一致（跨 epoch 失效）。 */
   crossEpoch: boolean
   bind: (network: string, epoch: string) => void
+  resetBinding: () => void
   add: (item: DraftItem) => void
   remove: (id: string) => void
   clear: () => void
@@ -125,9 +126,14 @@ function keyOf(network: string, epoch: string): string {
   return network && epoch ? `${PREFIX}.${network}.${epoch}` : PENDING
 }
 
-function readWatermark(): number {
+function ledgerKey(base: string, network: string): string {
+  return network ? `${base}.${network}` : base
+}
+
+// Legacy ledgers had no network identity. Retain them as a conservative fallback.
+function readWatermark(network: string): number {
   try {
-    const raw = window.localStorage.getItem(WATERMARK)
+    const raw = window.localStorage.getItem(ledgerKey(WATERMARK, network)) ?? window.localStorage.getItem(WATERMARK)
     if (!raw) return 0
     const value = Number(raw)
     return Number.isSafeInteger(value) && value > 0 ? value : 0
@@ -136,17 +142,17 @@ function readWatermark(): number {
   }
 }
 
-function writeWatermark(value: number): void {
+function writeWatermark(network: string, value: number): void {
   try {
-    window.localStorage.setItem(WATERMARK, String(value))
+    window.localStorage.setItem(ledgerKey(WATERMARK, network), String(value))
   } catch {
     // 存不下就只能靠内存值；本次会话内仍然单调。
   }
 }
 
-function readHung(): HungOp[] {
+function readHung(network: string): HungOp[] {
   try {
-    const raw = window.localStorage.getItem(HUNG)
+    const raw = window.localStorage.getItem(ledgerKey(HUNG, network)) ?? window.localStorage.getItem(HUNG)
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
@@ -167,10 +173,11 @@ function readHung(): HungOp[] {
   }
 }
 
-function writeHung(hung: readonly HungOp[]): void {
+function writeHung(network: string, hung: readonly HungOp[]): void {
   try {
-    if (hung.length === 0) window.localStorage.removeItem(HUNG)
-    else window.localStorage.setItem(HUNG, JSON.stringify(hung))
+    const key = ledgerKey(HUNG, network)
+    if (!network && hung.length === 0) window.localStorage.removeItem(key)
+    else window.localStorage.setItem(key, JSON.stringify(hung))
   } catch {
     // 同上：内存账本仍生效，只是刷新后会丢。
   }
@@ -189,8 +196,8 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
   network: '',
   epoch: '',
   items: readStorage(PENDING),
-  authorSeqHigh: readWatermark(),
-  hung: readHung(),
+  authorSeqHigh: readWatermark(''),
+  hung: readHung(''),
   claimAuthorSeq: (nextFromChain, count) => {
     const start = nextAuthorSeq(
       nextFromChain,
@@ -200,7 +207,7 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
     if (start === null) return null
     const range = seqRange(start, count)
     if (range === null) return null
-    writeWatermark(range.high)
+    writeWatermark(get().network, range.high)
     set({ authorSeqHigh: range.high })
     return String(range.start)
   },
@@ -209,7 +216,7 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
       ...get().hung.filter((known) => known.op_id !== entry.op_id),
       { ...entry, id: entry.op_id },
     ]
-    writeHung(next)
+    writeHung(get().network, next)
     set({ hung: next })
   },
   settleHung: (verdicts) => {
@@ -217,19 +224,20 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
     const settled = new Set(gate.settled)
     const next = get().hung.filter((entry) => !settled.has(entry.id))
     if (next.length !== get().hung.length) {
-      writeHung(next)
+      writeHung(get().network, next)
       set({ hung: next })
     }
     return gate
   },
   clearHung: () => {
-    writeHung([])
+    writeHung(get().network, [])
     set({ hung: [] })
   },
   states: {},
   batch: null,
   stoppedAt: null,
   crossEpoch: false,
+  resetBinding: () => set({ network: '', epoch: '', items: [], authorSeqHigh: 0, hung: [], states: {}, batch: null, stoppedAt: null, crossEpoch: false }),
   bind: (network, epoch) => {
     const current = get()
     if (current.network === network && current.epoch === epoch) return
@@ -246,6 +254,8 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
         network,
         epoch,
         items: migrated,
+        authorSeqHigh: readWatermark(network),
+        hung: readHung(network),
         states: {},
         batch: null,
         stoppedAt: null,
@@ -253,6 +263,11 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
       })
       return
     }
+    if (current.network !== network) {
+      set({ network, epoch, items: readStorage(keyOf(network, epoch)), authorSeqHigh: readWatermark(network), hung: readHung(network), states: {}, batch: null, stoppedAt: null, crossEpoch: false })
+      return
+    }
+
 
     // 已经绑定过、但 epoch 变了：旧草稿不能改写进新键，否则会带着旧 epoch 的
     // 对象版本提交。保留旧项供查看/导出，整批标失效，禁止提交。
@@ -269,16 +284,6 @@ export const useDraftQueue = create<DraftState>((set, get) => ({
       return
     }
 
-    // 同一 epoch 但 network 变了（换上游）：读该键下已有的草稿。
-    set({
-      network,
-      epoch,
-      items: readStorage(keyOf(network, epoch)),
-      states: {},
-      batch: null,
-      stoppedAt: null,
-      crossEpoch: false,
-    })
   },
   add: (item) => {
     const { network, epoch, items, crossEpoch } = get()

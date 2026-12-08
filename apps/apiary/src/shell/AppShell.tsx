@@ -33,8 +33,10 @@ const PROBE_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000]
 export function AppShell() {
   const status = useConnection((state) => state.status)
   const offlineTools = useLocation({ select: (location) => location.pathname === '/network-tools' || (location.pathname === '/settings' && (location.search.tab === 'create' || location.search.tab === 'join')) })
+  const isTopology = useLocation({ select: (location) => location.pathname === '/topology' })
   const failure = useConnection((state) => state.failure)
   const noNetworks = useConnection((state) => state.noNetworks)
+  const noEnabledNetworks = useConnection((state) => state.noEnabledNetworks)
   const probe = useConnection((state) => state.probe)
   // `undefined` = 尚未读到；`null` = 已落定但读不到。两者不能混用：前者不能下结论。
   const [user, setUser] = useState<SessionUser | null | undefined>(undefined)
@@ -95,7 +97,7 @@ export function AppShell() {
     }
   }, [])
 
-  const gate = gateState(status, failure, user ?? null, noNetworks)
+  const gate = gateState(status, failure, user ?? null, noNetworks || noEnabledNetworks)
   // 钩子必须在早返回之前调用；未连接时查询是 disabled 的，判定只会得到 null。
   const stop = useManagementStop()
 
@@ -107,7 +109,7 @@ export function AppShell() {
   if (!offlineTools && gate.kind === 'no-networks') return <><GateChrome /><NoNetworksGate /></>
   // 第二道门禁：管理面终态停止时，9 个路由的读都会被拒绝，照常渲染只会画假空表。
   // `busy` 与读不到 node.status 不是终态，继续渲染页面，只保留横幅。
-  if (!offlineTools && stop?.terminal) return <><GateChrome /><ManagedGate stop={stop} /></>
+  if (!offlineTools && !isTopology && stop?.terminal) return <><GateChrome /><ManagedGate stop={stop} /></>
 
   return (
     <div
@@ -119,7 +121,7 @@ export function AppShell() {
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar />
-        <ManagementBanner />
+        {!isTopology ? <ManagementBanner /> : null}
         <main className="min-h-0 flex-1 overflow-y-auto">
           <div
             className={cn(

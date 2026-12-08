@@ -23,6 +23,7 @@ import { ALL_NAV_ITEMS, activeNavItem } from './nav'
 import { CommandPalette } from './CommandPalette'
 import { CapacityChip } from './capacity'
 import { WindowControls } from './WindowControls'
+import { NetworkSelector } from './Sidebar'
 
 /** 顶栏：搜索、连接状态与常用操作。 */
 export function Topbar() {
@@ -79,6 +80,7 @@ export function Topbar() {
           <Menu size={20} strokeWidth={1.75} />
         </button>
       </div>
+      <div className="order-2 w-full md:hidden"><NetworkSelector mobile /></div>
 
       <button type="button" onClick={() => setPaletteOpen(true)} className="order-1 flex h-10 min-w-[160px] flex-1 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-left text-[15px] text-[var(--subtle-fg)] md:order-none">
         <Search size={18} aria-hidden />

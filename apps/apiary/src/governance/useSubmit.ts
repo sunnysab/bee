@@ -13,6 +13,7 @@ import type { DraftItem } from './model'
 import { useDraftQueue } from './draft'
 import type { BatchOutcome } from './draft'
 import { submitBatch } from './submit'
+import { useConnection } from '../state/connection'
 import type { Snapshot, SubmitContext } from './submit'
 
 export interface SubmitOptions {
@@ -44,9 +45,10 @@ export function useGovernanceSubmit(): UseSubmitResult {
 
   const run = useCallback(
     async (options: SubmitOptions) => {
-      if (options.preflight || options.items.length === 0) return
+      if (options.preflight || options.items.length === 0 || abort.current) return
       const controller = new AbortController()
       abort.current = controller
+      useConnection.getState().setSwitchBlocked(true)
       setBusy(true)
       setFailure(null)
       const outcomes: BatchOutcome[] = []
@@ -153,6 +155,7 @@ export function useGovernanceSubmit(): UseSubmitResult {
         setFailure(rpcCode(error) ? `${actionError(rpcCode(error)).title}：${actionError(rpcCode(error)).message}` : error instanceof Error ? error.message : '提交失败')
       } finally {
         setBusy(false)
+        useConnection.getState().setSwitchBlocked(false)
         abort.current = null
       }
     },
