@@ -208,9 +208,15 @@ bee admin ipam addresses --admin-key "$ADMIN" --json
 | --- | --- |
 | `tickets.inspect` | `{ticket}`，无 key。返回 `{subject,network,revision,valid_from,expires,revoked,verified}`；`verified` 是对本机网络、Authority 集合、签名及当前时间的验证，不读取或更新接纳 floor。CLI：`bee admin tickets inspect FILE`，输入二进制 TCKT。 |
 | `tickets.admit` | `{ticket,subject_proof}`，需 key。proof 是票据主体的 Ed25519 签名：`"bee-admin-ticket-admit-v1\0" \|\| receiving_node_id[32] \|\| SHA-256(ticket_bytes)[32]`，RPC 传 64 字节小写十六进制。接受当前治理成员的有效非撤销票据，更新本机接纳，返回 `{node,revision,state:"admitted_local"}`；不提交治理成员变更。CLI：`bee admin tickets admit FILE --subject-proof FILE`，proof 文件是 64 个原始签名字节。 |
-| `tickets.issue`、`tickets.revoke` | `{authority_ref,claims}`，需 key。`authority_ref` 是所选 Authority 的 32 字节公钥。`claims` 含 `network,subject,revision,valid_from,expires`；network 是本机网络，subject 是 32 字节公钥，后三项为十进制字符串，revision 非零、有效窗口覆盖当前时刻且不超过 3600 秒。`issue` 必须附布尔 `relay,data`（CLI 取 `--relay`、`--data`，缺省为 false），`revoke` 不得附这两项。返回 `{ticket,ticket_sha256,revision,state}`，`state` 为 `issued` 或 `revoked`。CLI：`bee admin tickets issue` 或 `bee admin tickets revoke`，各字段用同名横线选项。 |
+| `tickets.issue`、`tickets.revoke` | `{authority_ref,claims}`，需 key。`authority_ref` 是所选 Authority 的 32 字节公钥。`claims` 含 `network,subject,revision,valid_from,expires`；network 是本机网络，subject 是 32 字节公钥，后三项为十进制字符串，revision 非零、有效窗口覆盖当前时刻且不超过 3600 秒。`issue` 必须附布尔 `relay,data`；`revoke` 不得附这两项。返回 `{ticket,ticket_sha256,revision,state}`。这两个底层 API 均不提交治理动作；`tickets.revoke` 只签发并传播短期撤销票。 |
 
-签发和撤销要求节点已配置受信的 `[admin_authority]`（`signer_file`，首次创建签发账本可显式设 `initialize = true`），不会修改接纳 floor。签发账本按主体记录 revision，不应把同一签发身份复制到多个独立签发节点。请求日志只存收据；同 key 回读只在票据还有效、账本仍持有该主体的相同正本时附带 `ticket`。`requests.get` 不返回正本。
+签发和撤销要求节点已配置受信的 `[admin_authority]`（`signer_file`，首次创建签发账本可显式设 `initialize = true`）。`issue` 不修改接纳 floor；`revoke` 发布时会更新本机接纳记录并传播。签发账本按主体记录 revision，不应把同一签发身份复制到多个独立签发节点。请求日志只存收据；同 key 回读只在票据还有效、账本仍持有该主体的相同正本时附带 `ticket`。`requests.get` 不返回正本。
+
+`bee admin tickets revoke` 在上述票据字段外要求 `--signer FILE`（委派时另给 `--proof OP_ID`），并始终等待 `members.remove` 的 `RemoveMember` 持久提交，然后才调用 `tickets.revoke`。`--timeout MS` 控制等待时间；`--key` 用于票据请求。输出分别包含 `governance` 和 `ticket` 结果。等待超时或提交失败时不会发票；超时不证明治理未提交，应按返回的 OpId 查询。票据失败时输出已提交的治理结果及票据错误，并以非零状态退出；可通过底层 `tickets.revoke` API 单独重试，不要重新提交移除。治理根签名器在本机时可无需网络提交；否则需要能够联系治理根。`bee admin member remove` 仍只提交治理动作。成员可由后续 `members.add` 重新添加，但还需要有效的成员票据。
+
+仍获授权的离线成员重新连接后，可通过治理同步获取别人的移除事实。被移除的节点若错过传播窗口，已更新的邻居会在发现阶段拒绝它，它不能经这些邻居建链并拉取自己的移除事实；它会继续尝试连接，但被已更新的成员拒绝，本机不会因此主动停止。要使它主动获知并退役，需要另行设计只允许拉取治理材料的受限同步入口及安全评审。
+
+在线节点若收到自己的移除，治理视图更新后即会拒绝其业务访问和新的发现连接，原生成员授权检查也会失败；治理变更本身不调用票据撤销所用的完整成员退役清理，也不停止进程。通过票据快速通道收到自身撤销时，现有票据退役路径会执行清理。
 
 ### Rejoin
 

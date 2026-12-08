@@ -217,6 +217,116 @@ fn completed_bench_with_missing_metrics_keeps_json_and_exits_incomplete() {
     );
 }
 
+#[test]
+fn ticket_revoke_waits_for_committed_removal_before_flood() {
+    for (commit, ticket_ok) in [(true, true), (false, false), (true, false)] {
+        let dir = OwnedDir::new("bee-revoke-governance");
+        let signer = dir.path().join("signer");
+        let root = bee_node::identity::create(&signer).unwrap();
+        let subject = bee_core::identity::Identity::generate().unwrap();
+        let subject_public = subject.public();
+        let network = [7u8; 32];
+        let socket = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        set_mode(&socket, 0o600);
+        let server = std::thread::spawn(move || {
+            let mut op_id = String::new();
+            for method in [
+                "management.head",
+                "members.remove",
+                "management.wait_commit",
+            ]
+            .into_iter()
+            .chain(commit.then_some("tickets.revoke"))
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], method);
+                let response = match method {
+                    "management.head" => {
+                        json!({"result":{"network":common::hex(&network),"epoch":"1","governance_public":common::hex(&root.public()),"next_author_seq":"1","local_root":true}})
+                    }
+                    "members.remove" => {
+                        let dto: bee_node::management_rpc::OpDto =
+                            serde_json::from_value(request["params"]["signed_op"].clone()).unwrap();
+                        let op: bee_core::management::Op = dto.into();
+                        assert!(
+                            matches!(&op.action, bee_core::management::Action::RemoveMember(remove) if remove.node == bee_core::identity::node_id(&subject_public))
+                        );
+                        op_id = common::hex(&op.id().unwrap());
+                        json!({"result":{"op_id":op_id,"committed":false,"state":"queued"}})
+                    }
+                    "management.wait_commit" if commit => {
+                        json!({"result":{"op_id":op_id,"committed":true,"state":"committed"}})
+                    }
+                    "management.wait_commit" => {
+                        json!({"error":{"code":"WAIT_TIMEOUT","message":"timeout"}})
+                    }
+                    "tickets.revoke" => {
+                        assert_eq!(
+                            request["params"]["claims"]["subject"],
+                            common::hex(&subject_public)
+                        );
+                        if ticket_ok {
+                            json!({"result":{"state":"revoked","ticket":"encoded"}})
+                        } else {
+                            json!({"error":{"code":"SIGNER_UNAVAILABLE","message":"missing"}})
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let mut response = response;
+                response["v"] = json!(1);
+                response["id"] = json!("bee-cli");
+                writeln!(stream, "{response}").unwrap();
+            }
+        });
+        let output = bee_command()
+            .args(["admin", "--json", "--socket"])
+            .arg(&socket)
+            .args(["tickets", "revoke", "--signer"])
+            .arg(&signer)
+            .args([
+                "--authority-ref",
+                &"11".repeat(32),
+                "--network",
+                &common::hex(&network),
+                "--subject",
+                &common::hex(&subject_public),
+                "--revision",
+                "2",
+                "--valid-from",
+                "1000",
+                "--expires",
+                "1600",
+            ])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            output.status.success(),
+            commit && ticket_ok,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if commit {
+            assert_eq!(value["governance"]["committed"], true);
+            assert_eq!(
+                value["ticket"]["state"],
+                if ticket_ok { "revoked" } else { "failed" }
+            );
+        } else {
+            assert_eq!(value["governance"]["state"], "not_confirmed");
+            assert_eq!(value["ticket"]["state"], "not_attempted");
+        }
+    }
+}
+
 fn rpc(dir: &Path, args: &[&str], result: Value) -> (std::process::Output, Value) {
     let socket = dir.join("admin.sock");
     let listener = UnixListener::bind(&socket).unwrap();
