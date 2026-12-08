@@ -1,6 +1,6 @@
 import { createRootRoute, createRoute, createRouter, redirect } from '@tanstack/react-router'
 import { AppShell } from './shell/AppShell'
-import { DiagnosticsArea, ManagementArea, MembersArea, OverviewArea, PackagesArea, SettingsArea } from './pages/Areas'
+import { DiagnosticsArea, ManagementArea, MembersArea, OverviewArea, SettingsArea } from './pages/Areas'
 import { TopologyPage } from './pages/topology/TopologyPage'
 
 const tabSearch = (allowed: readonly string[], fallback: string) => (search: Record<string, unknown>) => ({
@@ -9,7 +9,7 @@ const tabSearch = (allowed: readonly string[], fallback: string) => (search: Rec
 })
 const keepSearch = (search: Record<string, unknown>) => search
 const memberSearch = (search: Record<string, unknown>): { tab: string; member?: string | undefined; [key: string]: unknown } => ({
-  ...tabSearch(['members', 'tickets', 'paths'], 'members')(search),
+  ...tabSearch(['members', 'tickets', 'paths', 'packages'], 'members')(search),
   member: typeof search.member === 'string' ? search.member : undefined,
 })
 const legacyTab = (search: object, fallback: string): string => {
@@ -22,7 +22,7 @@ const overviewRoute = createRoute({ getParentRoute: () => rootRoute, path: '/ove
 const topologyRoute = createRoute({ getParentRoute: () => rootRoute, path: '/topology', validateSearch: keepSearch, component: TopologyPage })
 const membersRoute = createRoute({ getParentRoute: () => rootRoute, path: '/members', validateSearch: memberSearch, component: MembersArea })
 const managementRoute = createRoute({ getParentRoute: () => rootRoute, path: '/management', validateSearch: tabSearch(['acl', 'ipam', 'commits', 'audit', 'capabilities'], 'acl'), component: ManagementArea })
-const packagesRoute = createRoute({ getParentRoute: () => rootRoute, path: '/packages', validateSearch: keepSearch, component: PackagesArea })
+const packagesRoute = createRoute({ getParentRoute: () => rootRoute, path: '/packages', beforeLoad: ({ location }) => { throw redirect({ to: '/members', search: { ...location.search, tab: 'packages' } }) } })
 const diagnosticsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/diagnostics', validateSearch: tabSearch(['trace', 'connectivity', 'routing'], 'trace'), component: DiagnosticsArea })
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/settings', validateSearch: tabSearch(['config', 'create', 'join'], 'config'), component: SettingsArea })
 

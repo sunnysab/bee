@@ -469,8 +469,7 @@ pub fn apiary_session_user() -> Option<SessionUser> {
     let (name, primary_gid) = session_passwd()?;
     let configured = configured_groups(&name, primary_gid).unwrap_or_default();
     let active = active_groups();
-    let (apiary_configured, apiary_active) =
-        group_membership(apiary_gid(), configured, active);
+    let (apiary_configured, apiary_active) = group_membership(apiary_gid(), configured, active);
     Some(SessionUser {
         name,
         apiary_configured,
@@ -559,26 +558,15 @@ fn configured_groups(name: &str, primary_gid: u32) -> Option<Vec<u32>> {
     let primary_gid = primary_gid as libc::gid_t;
     let mut count: libc::c_int = 32;
     let mut groups = vec![0 as libc::gid_t; count as usize];
-    let mut status = unsafe {
-        libc::getgrouplist(
-            name.as_ptr(),
-            primary_gid,
-            groups.as_mut_ptr(),
-            &mut count,
-        )
-    };
+    let mut status =
+        unsafe { libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count) };
     if status < 0 {
         if count <= 0 {
             return None;
         }
         groups.resize(count as usize, 0);
         status = unsafe {
-            libc::getgrouplist(
-                name.as_ptr(),
-                primary_gid,
-                groups.as_mut_ptr(),
-                &mut count,
-            )
+            libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count)
         };
         if status < 0 {
             return None;

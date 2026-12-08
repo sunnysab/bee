@@ -29,7 +29,7 @@ export function MembersArea() {
   return <>
     {tab === 'members' ? <NetworkOverview /> : null}
     <AreaTabs area="members" tab={tab} />
-    {tab === 'paths' ? <NodesPage /> : <MembersPage />}
+    {tab === 'paths' ? <NodesPage /> : tab === 'packages' ? <NetworkToolsPage scope="members" initial="add" /> : <MembersPage />}
   </>
 }
 
@@ -48,6 +48,3 @@ export function SettingsArea() {
   return <><AreaTabs area="settings" tab={tab} />{tab === 'create' || tab === 'join' ? <NetworkToolsPage key={tab} scope="settings" initial={tab} /> : <ConfigPage />}</>
 }
 
-export function PackagesArea() {
-  return <NetworkToolsPage scope="members" initial="add" />
-}

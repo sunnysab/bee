@@ -149,10 +149,6 @@ export function InfoBar({
   )
 }
 
-/** 只读原因：区分「本机没有这条记录」与「本机不给你看」。 */
-export function ReadDenied(_: { capability: string }) {
-  return <InfoBar tone="denied" title="没有权限查看">需要管理员授权。</InfoBar>
-}
 
 /** 勾选：整行可点，触屏 44 高。 */
 export function Toggle({

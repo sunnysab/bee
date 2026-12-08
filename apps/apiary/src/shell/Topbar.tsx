@@ -33,6 +33,10 @@ export function Topbar() {
   const attached = status === 'connected'
   const node = useNodeStatus()
   const queryClient = useQueryClient()
+  const mode = useTheme((state) => state.mode)
+  const setMode = useTheme((state) => state.setMode)
+  const nextMode = mode === 'system' ? 'light' : mode === 'light' ? 'dark' : 'system'
+  const ThemeIcon = mode === 'system' ? Monitor : mode === 'light' ? Sun : Moon
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [bellOpen, setBellOpen] = useState(false)
   const [overflowOpen, setOverflowOpen] = useState(false)
@@ -108,7 +112,6 @@ export function Topbar() {
           onClick={() => {
             void queryClient.invalidateQueries()
           }}
-          className="max-md:hidden"
         >
           <RefreshCw size={17} strokeWidth={1.75} />
         </IconButton>
@@ -118,6 +121,9 @@ export function Topbar() {
           className="max-md:hidden"
         >
           <Bell size={17} strokeWidth={1.75} />
+        </IconButton>
+        <IconButton label="切换主题" className="md:hidden" onClick={() => { setMode(nextMode); applyTheme(nextMode) }}>
+          <ThemeIcon size={18} strokeWidth={1.75} />
         </IconButton>
         <button
           type="button"
@@ -256,6 +262,7 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
     <button
       type="button"
       disabled={!nodeId}
+      aria-label={copied ? '已复制 NodeId' : '复制 NodeId'}
       title={nodeId ? `复制完整 NodeId：${nodeId}` : DISCONNECTED_LABEL}
       onClick={() => {
         if (!nodeId) return
@@ -264,19 +271,20 @@ function CopyNodeId({ nodeId }: { nodeId: string | undefined }) {
           .then(() => setCopied(true))
           .catch(() => setCopied(false))
       }}
-      className="hidden max-w-[140px] shrink-0 truncate px-1 font-mono text-[11px] text-[var(--subtle-fg)] opacity-70 transition-opacity hover:text-[var(--muted-fg)] hover:opacity-100 disabled:cursor-default md:block"
+      className="flex size-11 shrink-0 items-center justify-center text-[var(--subtle-fg)] disabled:opacity-45 md:block md:h-auto md:w-auto md:max-w-[140px] md:truncate md:px-1 md:font-mono md:text-[11px]"
     >
-      {copied ? '已复制' : nodeId ? shortHex(nodeId) : '—'}
+      <Copy size={18} className="md:hidden" aria-hidden />
+      <span className="hidden md:inline">{copied ? '已复制' : nodeId ? shortHex(nodeId) : '—'}</span>
     </button>
   )
 }
 
 
-/** 底部 tab：概览 / 拓扑 / 节点 / 诊断 / 更多；56 + 安全区。 */
+/** 移动端底部导航。 */
 export function MobileNav() {
   const pathname = useLocation({ select: (location) => location.pathname })
   const active = activeNavItem(pathname)
-  const tabs = ALL_NAV_ITEMS.filter((item) => ['members', 'management', 'settings'].includes(item.id))
+  const tabs = ALL_NAV_ITEMS.filter((item) => ['overview', 'members', 'management', 'settings'].includes(item.id))
   const barHeight = 'h-[calc(56px_+_var(--safe-bottom))] pb-[var(--safe-bottom)]'
 
   return (
@@ -312,113 +320,19 @@ export function MobileNav() {
   )
 }
 
-/** 窄屏页面导航与常用操作。 */
-function MobileTopbarSheet({
-  open,
-  onClose,
-}: {
-  open: boolean
-  onClose: () => void
-}) {
-  const queryClient = useQueryClient()
-  const node = useNodeStatus()
-  const mode = useTheme((state) => state.mode)
-  const setMode = useTheme((state) => state.setMode)
-  const [copied, setCopied] = useState(false)
-
-  useEffect(() => {
-    if (!open) setCopied(false)
-  }, [open])
-
-  useEffect(() => {
-    if (!copied) return
-    const timer = window.setTimeout(() => setCopied(false), 1500)
-    return () => window.clearTimeout(timer)
-  }, [copied])
-
+/** 窄屏的其余页面。 */
+function MobileTopbarSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
   if (!open) return null
-
-  const nodeId = node.data?.node_id
-  const ThemeIcon = mode === 'system' ? Monitor : mode === 'light' ? Sun : Moon
-  const modeLabel = mode === 'system' ? '跟随系统' : mode === 'light' ? '亮色' : '暗色'
-  const nextMode = mode === 'system' ? 'light' : mode === 'light' ? 'dark' : 'system'
-
   return (
     <div className="md:hidden">
-      <button
-        type="button"
-        aria-label="关闭导航菜单"
-        className="fixed inset-0 z-30 cursor-default"
-        onClick={onClose}
-      />
-      <div
-        role="menu"
-        className="absolute right-2 top-[calc(100%+4px)] z-40 max-h-[70vh] w-[min(320px,calc(100vw-16px))] overflow-y-auto rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] p-1 shadow-[var(--overlay-shadow)]"
-      >
-        {ALL_NAV_ITEMS.map((item) => { const Icon = item.icon; return <Link key={item.id} to={item.path} onClick={onClose} className="flex min-h-11 items-center gap-3 rounded-lg px-3 text-base hover:bg-[var(--hover)]"><Icon size={18} />{item.label}</Link> })}
-        <SheetRow
-          icon={<RefreshCw size={18} strokeWidth={1.75} />}
-          label="刷新"
-          onClick={() => {
-            void queryClient.invalidateQueries()
-            onClose()
-          }}
-        />
-        <SheetRow
-          icon={<Copy size={18} strokeWidth={1.75} />}
-          label={copied ? '已复制 NodeId' : '复制 NodeId'}
-          hint={nodeId ? shortHex(nodeId) : '未连接'}
-          disabled={!nodeId}
-          onClick={() => {
-            if (!nodeId) return
-            navigator.clipboard
-              .writeText(nodeId)
-              .then(() => setCopied(true))
-              .catch(() => setCopied(false))
-          }}
-        />
-        <SheetRow
-          icon={<ThemeIcon size={18} strokeWidth={1.75} />}
-          label={`主题：${modeLabel}`}
-          onClick={() => {
-            setMode(nextMode)
-            applyTheme(nextMode)
-            onClose()
-          }}
-        />
-
+      <button type="button" aria-label="关闭导航菜单" className="fixed inset-0 z-30 cursor-default" onClick={onClose} />
+      <div role="menu" className="absolute right-2 top-[calc(100%+4px)] z-40 w-[min(320px,calc(100vw-16px))] rounded-[var(--radius-overlay)] border border-[var(--border)] bg-[var(--panel)] p-1 shadow-[var(--overlay-shadow)]">
+        {ALL_NAV_ITEMS.filter((item) => item.id === 'topology' || item.id === 'diagnostics').map((item) => {
+          const Icon = item.icon
+          return <Link key={item.id} role="menuitem" to={item.path} onClick={onClose} className="flex min-h-11 items-center gap-3 rounded-lg px-3 text-base hover:bg-[var(--hover)]"><Icon size={18} />{item.label}</Link>
+        })}
       </div>
     </div>
-  )
-}
-
-function SheetRow({
-  icon,
-  label,
-  hint,
-  disabled,
-  onClick,
-}: {
-  icon: React.ReactNode
-  label: string
-  hint?: string
-  disabled?: boolean
-  onClick: () => void
-}) {
-  return (
-    <button
-      type="button"
-      role="menuitem"
-      disabled={disabled}
-      onClick={onClick}
-      className="flex min-h-11 w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2 text-left text-[15px] text-[var(--fg)] transition-colors hover:bg-[var(--hover)] disabled:text-[var(--muted-fg)] disabled:hover:bg-transparent"
-    >
-      <span className="shrink-0 text-[var(--muted-fg)]">{icon}</span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {hint ? (
-        <span className="shrink-0 truncate font-mono text-[12.5px] text-[var(--subtle-fg)]">{hint}</span>
-      ) : null}
-    </button>
   )
 }
 

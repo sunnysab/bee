@@ -1,5 +1,5 @@
 import type { LucideIcon } from 'lucide-react'
-import { Activity, Package, Settings, Shield, Stethoscope, Users, Waypoints } from 'lucide-react'
+import { Activity, Settings, Shield, Stethoscope, Users, Waypoints } from 'lucide-react'
 
 export interface NavTab { id: string; label: string }
 export interface NavItem { id: string; label: string; path: string; icon: LucideIcon; tabs?: NavTab[] }
@@ -12,14 +12,13 @@ export const NAV_GROUPS: NavGroup[] = [
   ] },
   { id: 'members', label: '成员', items: [
     { id: 'members', label: '成员', path: '/members', icon: Users, tabs: [
-      { id: 'members', label: '成员' }, { id: 'paths', label: '路径' }, { id: 'tickets', label: '票据' },
+      { id: 'members', label: '成员' }, { id: 'paths', label: '路径' }, { id: 'tickets', label: '票据' }, { id: 'packages', label: '成员包' },
     ] },
   ] },
   { id: 'network', label: '网络配置', items: [
     { id: 'management', label: '管理', path: '/management', icon: Shield, tabs: [
       { id: 'acl', label: '访问规则' }, { id: 'ipam', label: '地址池' }, { id: 'commits', label: '提交历史' }, { id: 'audit', label: '审计' }, { id: 'capabilities', label: '权限' },
     ] },
-    { id: 'packages', label: '成员包', path: '/packages', icon: Package },
   ] },
   { id: 'local', label: '本机', items: [
     { id: 'diagnostics', label: '诊断', path: '/diagnostics', icon: Stethoscope, tabs: [

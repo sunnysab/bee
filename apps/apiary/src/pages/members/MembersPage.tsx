@@ -49,7 +49,7 @@ export function MembersPage() {
       ) : tab === 'members' ? (
         <>
           <MembersTab members={memberItems} localId={node.data?.node_id ?? null} />
-          <Link to="/packages" className="self-start rounded-lg bg-[var(--honey)] px-4 py-3 font-semibold text-[var(--primary-fg)]">离线添加并产包 / 刷新成员包</Link>
+          <Link to="/members" search={{ tab: 'packages' }} className="self-start rounded-lg bg-[var(--honey)] px-4 py-3 font-semibold text-[var(--primary-fg)]">离线添加并产包 / 刷新成员包</Link>
           <h2 className="text-xl font-semibold">在线添加成员</h2>
           <GovernancePanel
             scope="members"
