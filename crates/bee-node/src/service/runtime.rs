@@ -1129,6 +1129,24 @@ async fn finish_resident(result: Result<()>) -> Result<()> {
 
 /// Explicit process entry: owns SIGINT/SIGTERM handlers, unlike the embedded SDK runtime.
 pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
+    run_daemon_with_business(config_path, permit_path, None)
+}
+
+/// Runs a supervised daemon with an ephemeral keeper identity, without changing its config file.
+pub fn run_supervised_daemon(
+    config_path: &Path,
+    permit_path: Option<&Path>,
+    pid: u32,
+    inode: u64,
+) -> Result<()> {
+    run_daemon_with_business(config_path, permit_path, Some((pid, inode)))
+}
+
+fn run_daemon_with_business(
+    config_path: &Path,
+    permit_path: Option<&Path>,
+    business: Option<(u32, u64)>,
+) -> Result<()> {
     crate::runtime::handle().block_on(async {
         use tokio::signal::unix::{SignalKind, signal};
         // Register before loading configuration or allocating persistent/network state.
@@ -1136,7 +1154,20 @@ pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> 
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
         };
-        let result = serve(config_path, permit_path, Some(signals), None).await;
+        let result = if let Some(business) = business {
+            match member_config::Config::load_with_business(
+                config_path,
+                permit_path,
+                true,
+                false,
+                Some(business),
+            ) {
+                Ok(cfg) => serve_loaded(cfg, Some(signals), None, &mut false).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            serve(config_path, permit_path, Some(signals), None).await
+        };
         finish_resident(result).await
     })
 }
