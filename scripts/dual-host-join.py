@@ -314,7 +314,7 @@ def fixture_plane():
                 'JOIN_BOOTSTRAP_MISMATCH')
         require(config['scope'] == 'loopback', 'JOIN_SCOPE_MISMATCH')
         require(config['roots'] == public['roots'], 'JOIN_ROOTS_MISMATCH')
-        require(config['control_socket'] == '/run/bee/member.sock', 'JOIN_CONTROL_SOCKET')
+        require(config['control_socket'] == '/run/bee/home/member.sock', 'JOIN_CONTROL_SOCKET')
         require((directory / 'state').is_dir(), 'JOIN_STATE_MISSING')
         configs.append(config)
     CASES['join_from_admin_profile'] = {

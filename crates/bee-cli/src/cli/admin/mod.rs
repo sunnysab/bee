@@ -90,9 +90,9 @@ impl<'a> Args<'a> {
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(if admin.is_some() {
-                    "/run/bee/admin.sock"
+                    "/run/bee/home/admin.sock"
                 } else {
-                    "/run/bee/member.sock"
+                    "/run/bee/home/member.sock"
                 })
             });
         let json = parsed.flag("--json");

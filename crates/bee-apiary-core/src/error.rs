@@ -74,6 +74,7 @@ codes! {
     ResourceExhausted = "RESOURCE_EXHAUSTED", true;
     RestartRequired = "RESTART_REQUIRED", false;
     NotFound = "NOT_FOUND", false;
+    NoUpstream = "NO_UPSTREAM", false;
     Conflict = "CONFLICT", false;
     ManagementUnavailable = "MANAGEMENT_UNAVAILABLE", true;
     Unsupported = "UNSUPPORTED", false;

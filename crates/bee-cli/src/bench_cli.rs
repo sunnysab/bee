@@ -23,7 +23,7 @@ use std::{
 };
 
 /// 与 `show`/`stats` 相同的默认本地控制入口。
-const DEFAULT_SOCKET: &str = "/run/bee/member.sock";
+const DEFAULT_SOCKET: &str = "/run/bee/home/member.sock";
 /// 轮询间隔远短于 daemon 的单项时限；总等待覆盖 daemon 的 30 秒上限。
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WAIT_LIMIT: Duration = Duration::from_secs(35);

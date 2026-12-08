@@ -230,12 +230,11 @@ ls -l /etc/bee/member/member.toml
 # -rw------- 1 bee bee … /etc/bee/member/member.toml
 sudo -u bee grep -E '^(bind|control_socket|initialize)' /etc/bee/member/member.toml
 # bind = ["eno1:47822"]                        ← 接口名，不是字面地址
-# control_socket = "/run/bee/member.sock"      ← 必须是这个值
+# control_socket = "/run/bee/home/member.sock"      ← 必须是这个值
 # initialize = true
 ```
 
-`control_socket` 必须是 `/run/bee/member.sock`：随包单元以 `__host-service` 入口运行时只
-接受这个固定路径，其它值得到 `HOST_SERVICE_CONTROL_SOCKET_PATH`。
+随包的 `bee.service` 使用 `/run/bee/home/member.sock`。常驻宿主入口也允许形状为 `/run/bee/<instance>/member.sock` 的其他实例路径，但当前宿主助手仍只服务一个网络。
 
 ### 手工补 `[management]`
 
@@ -334,7 +333,7 @@ sudo -u bee python3 - /etc/bee/member/member.toml "$PUBLIC" <<'PY'
 import sys
 path, public = sys.argv[1], sys.argv[2]
 text = open(path).read()
-insert = f'admin_socket = "/run/bee/admin.sock"\nadmin_public_key = "{public}"\n'
+insert = f'admin_socket = "/run/bee/home/admin.sock"\nadmin_public_key = "{public}"\n'
 # 顶层键必须落在第一个 [table] 之前，否则会成为那张表的字段。
 cut = text.find("\n[")
 text = text.rstrip("\n") + "\n" + insert if cut < 0 else text[: cut + 1] + insert + text[cut + 1 :]
@@ -346,11 +345,11 @@ PY
 
 ```sh
 sudo -u bee grep -nE '^(admin_socket|admin_public_key)' /etc/bee/member/member.toml
-# 1:admin_socket = "/run/bee/admin.sock"
+# 1:admin_socket = "/run/bee/home/admin.sock"
 # 2:admin_public_key = "<…>"
 ```
 
-`/run/bee/admin.sock` 是管理 API 与桥的缺省路径，改它要同时改桥的参数。
+`/run/bee/home/admin.sock` 是随包单网络部署的管理 socket；桥从成员配置读取实际路径。
 `admin_local_operator = true` 只在需要经管理 API 停止本机节点（`node.stop`）时添加；
 默认关闭更安全。
 
@@ -379,7 +378,7 @@ sudo journalctl -u bee.service -u 'bee-host@*' -n 40 --no-pager
 | `MANAGEMENT_ZERO_REALM` | `realm` 全零或缺失 |
 | `MANAGEMENT_SIGNER_CONTEXT` | `signer_file` 的公钥不等于 `root` |
 | `UNSAFE_MEMBER_CONFIG_FILE` | 不是 `bee:bee 0600` 普通文件，或父链 `bee` 不可穿越 |
-| `HOST_SERVICE_CONTROL_SOCKET_PATH` | `control_socket` 不是 `/run/bee/member.sock` |
+| `HOST_SERVICE_CONTROL_SOCKET_PATH` | `control_socket` 不是 `/run/bee/home/member.sock` |
 | `Cannot assign requested address` | `bind` 写死了已不存在的字面地址；改成 `IFACE:PORT` |
 
 启动成功后用成员自己的报告确认，而不是只看 `is-active`：
@@ -387,7 +386,7 @@ sudo journalctl -u bee.service -u 'bee-host@*' -n 40 --no-pager
 ```sh
 sudo -u bee bee member show
 # interface: bee
-#   control socket: /run/bee/member.sock
+#   control socket: /run/bee/home/member.sock
 #   members: <非零>
 sudo -u bee bee member status --json | jq '.management'
 # {"enabled":true,"ready":true,"unavailable_reason":"ok","capacity":{…}}
@@ -395,6 +394,49 @@ sudo -u bee bee member status --json | jq '.management'
 
 `unavailable_reason` 为 `ok` 才说明治理面可用；`disabled` 表示没有可用治理面，`busy` 是
 尚未物化的暂态。
+
+### 升级后注册已有网络
+
+
+旧的单网络安装必须把成员配置顶层 `control_socket = "/run/bee/member.sock"` 改为 `control_socket = "/run/bee/home/member.sock"`，否则启动会报 `HOST_SERVICE_CONTROL_SOCKET_PATH`。如果配置了旧的 `/run/bee/admin.sock`，也要迁移到 `/run/bee/home/admin.sock`。先停服务，备份配置，再对使用标准双引号格式的旧配置执行：
+
+```sh
+sudo sed -i \
+  -e '1,/^[[:space:]]*\[/ s|^control_socket = "/run/bee/member.sock"\([[:space:]]*\(#.*\)\?\)$|control_socket = "/run/bee/home/member.sock"\1|' \
+  -e '1,/^[[:space:]]*\[/ s|^admin_socket = "/run/bee/admin.sock"\([[:space:]]*\(#.*\)\?\)$|admin_socket = "/run/bee/home/admin.sock"\1|' \
+  /etc/bee/member/member.toml
+sudo -u bee grep -nE '^(control_socket|admin_socket)' /etc/bee/member/member.toml
+```
+
+替换只作用于第一个 TOML 表之前、整行值恰为旧路径的顶层字段，并保留尾随注释；其他字段与表内同名文本不变。若原文件用不同空格或单引号，上述命令不会匹配，必须手工编辑后再次核对。先安装并应用 `bee-cli.conf` 的 tmpfiles 条目，确认 `/run/bee` 为 `bee:bee 0755`，再重启服务。运行中的成员可用下述 `network_id` 命令取得注册值。
+
+桥从 `/etc/bee/networks.d/*.toml` 读取本机网络。升级后必须创建至少一个注册项，否则 `apiary.upstreams` 返回空列表，其他请求返回 `NO_UPSTREAM`。单网络最小注册项保存为 `/etc/bee/networks.d/home.toml`：
+
+```toml
+instance = "home"
+name = "家庭网络"
+network = "<32 字节网络标识的小写十六进制>"
+member_config = "/etc/bee/member/member.toml"
+```
+
+成员已运行时，可由成员进程同 UID 的账户读取 `node.status` 的 `network_id`，例如：
+
+```sh
+sudo -u bee bee member status --socket /run/bee/home/member.sock --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["network_id"])'
+```
+
+或者从成员包的 `network.toml` 顶层 `network` 字段取得；`bee identity show` 输出的是该身份派生的标识，不能代替成员所属网络的标识。注册目录须为 `root:root 0755`，文件须为 `root:root 0644`。桥读取成员配置引用的票据并核对网络标识。
+
+需使用 admin 签名时，注册项还须指定 `signer_file = "/var/lib/bee/apiary/admin.key"`；该文件必须由 `bee` 拥有且组及其他用户不可访问，公钥必须与成员配置的 `admin_public_key` 一致。多网络应为每个实例准备独立的 admin 签名密钥，不要使用治理根密钥。
+先在受保护的位置编辑 `home.toml` 并填入实际网络标识，再安装注册项：
+
+```sh
+sudo install -d -o root -g root -m 0755 /etc/bee/networks.d
+sudo install -o root -g root -m 0644 home.toml /etc/bee/networks.d/home.toml
+```
+
+目前 GUI 尚未接入多网络枚举和空列表提示；请先用本节及 `apiary.upstreams` 检查注册状态。
+
 
 ### 启用桥并核对健康
 
@@ -412,7 +454,7 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 期望结果（字段齐全，值依本机而定）：
 
 ```json
-{"v":1,"id":"1","result":{"bridge":{"version":"0.1.0","pid":0,"socket":"/run/apiary/apiary.sock","idle_seconds":30},"bee":{"member_socket":"/run/bee/member.sock","member_reachable":true,"admin_socket":"/run/bee/admin.sock","admin_reachable":true},"signer_ready":true,"signer_path":"/var/lib/bee/apiary/admin.key","signer_state":"ready"}}
+{"v":1,"id":"1","result":{"bridge":{"version":"0.1.0","pid":0,"socket":"/run/apiary/apiary.sock","idle_seconds":30},"bee":{"member_socket":"/run/bee/home/member.sock","member_reachable":true,"admin_socket":"/run/bee/home/admin.sock","admin_reachable":true},"signer_ready":true,"signer_path":"/var/lib/bee/apiary/admin.key","signer_state":"ready"}}
 ```
 
 `member_reachable`、`admin_reachable` 为 `true` 且 `signer_state` 为 `ready` 才算桥这一层
@@ -434,14 +476,9 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 `member_reachable`/`admin_reachable` 为 `false`，`signer_state` 为 `missing` 也属正常
 ——桥本身是活的，缺的是它背后的东西。
 
-## polkit 规则为什么按桥的身份判定
+## 桥与生命周期
 
-`manage-units` 的授权对象是**发起 D-Bus 调用的进程**。桥以 `User=bee` 运行，因此
-polkit 看到的 subject 是 `bee`（带补充组 `apiary`），而不是发起 RPC 请求的桌面用户。
-规则因此检查 `subject.isInGroup("apiary")`、`action.lookup("unit") == "bee.service"`
-与 `action.lookup("verb") == "start"`，只放行启动；桌面用户自己在 polkit 里依旧没有
-`manage-units` 权限，拿不到绕过桥的入口。停止不经过 systemd：GUI 调 `node.stop` RPC，
-由 bee 自己处理，所以规则不授权 stop。
+桥不再通过 systemd 管理注册网络的生命周期。`apiary.node.start` 和 `apiary.node.lifecycle` 不受支持；管理员仍可直接管理现有 `bee.service`。注册网络的 `node.stop` 请求由对应成员处理。若此前手工安装过 `/usr/share/polkit-1/rules.d/50-bee-apiary.rules`，升级时由管理员删除这条旧的 Bee 授权规则；包管理器安装的旧规则则随包升级移除。
 
 ## 排障
 
@@ -451,7 +488,7 @@ polkit 看到的 subject 是 `bee`（带补充组 `apiary`），而不是发起 
 | `No such file or directory` 连不上 socket | `bee-apiary.socket` 未启动：`systemctl status bee-apiary.socket`。`/run/apiary` 由 tmpfiles 建，重装后执行 `sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-apiary.conf`。 |
 | `apiary.health` 里 `signer_state=permissions` | 密钥文件不是 `bee:bee 0600`。`sudo chown bee:bee /var/lib/bee/apiary/admin.key && sudo chmod 600 ...`。 |
 | 写操作返回 `SIGNER_UNAVAILABLE` | 未生成密钥，或公钥没写进 `member.toml` 的 `admin_public_key`，或写完没 `systemctl restart bee.service`。 |
-| `apiary.node.start` 被拒绝 | polkit 规则要求桥进程的组里有 `apiary`。`systemd-sysusers /usr/lib/sysusers.d/apiary.conf` 后 `systemctl restart bee-apiary.socket` 让新实例带上组；不要手工把 `bee` 移出 `apiary` 组。 |
+| `apiary.node.start` 返回 `UNSUPPORTED` | 桥不管理 systemd 生命周期；由管理员直接管理 `bee.service`。 |
 | 任务栏没有图标 / 显示成通用图标 | 启动器缺 `StartupWMClass`，或窗口 WM_CLASS 与它不一致。本包固定写 `apiary`；用 `xprop WM_CLASS` 核实窗口。 |
 | 卸载后组还在 | 这是有意的：`apiary` 组与 `/var/lib/bee/apiary` 保留，避免删包时丢掉密钥。真正清理由管理员手工做。 |
 

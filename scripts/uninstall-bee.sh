@@ -12,6 +12,7 @@ umask 022
 # 平时不要设置；install-bee.sh 不读它们。BEE_BIN_DIR 指向安装脚本发布包装脚本的目录。
 unit_dir=${BEE_UNIT_DIR:-/usr/lib/systemd/system}
 exec_dir=${BEE_EXEC_DIR:-/usr/local/libexec/bee}
+tmpfiles_dir=${BEE_TMPFILES_DIR:-/usr/lib/tmpfiles.d}
 bin_dir=${BEE_BIN_DIR:-/usr/local/bin}
 state_dir=${BEE_STATE_DIR:-/var/lib/bee}
 config_dir=${BEE_CONFIG_DIR:-/etc/bee}
@@ -58,9 +59,11 @@ done
 binary=$exec_dir/bee
 previous_binary=$exec_dir/bee.previous
 wrapper=$bin_dir/bee
+tmpfiles=$tmpfiles_dir/bee-cli.conf
+previous_tmpfiles=$tmpfiles.previous
 
 # 只移除安装脚本写入的文件。类型、属主或权限不符时拒绝并报出路径，不做猜测性删除。
-for path in "${unit_paths[@]}" "${unit_previous_paths[@]}"; do
+for path in "${unit_paths[@]}" "${unit_previous_paths[@]}" "$tmpfiles" "$previous_tmpfiles"; do
     [[ -e $path || -L $path ]] || continue
     [[ -f $path && ! -L $path && $(stat -c '%u:%g:%a' -- "$path") == 0:0:644 ]] ||
         fail "拒绝移除（不是 root 所有的 0644 普通文件）：$path"
@@ -105,7 +108,7 @@ systemctl_call disable --now bee.service
 systemctl_call disable --now bee-host.socket
 
 removed=()
-for path in "${unit_paths[@]}" "${unit_previous_paths[@]}" "$binary" "$previous_binary" "$wrapper"; do
+for path in "${unit_paths[@]}" "${unit_previous_paths[@]}" "$tmpfiles" "$previous_tmpfiles" "$binary" "$previous_binary" "$wrapper"; do
     if [[ -e $path || -L $path ]]; then
         rm -f -- "$path"
         removed+=("$path")

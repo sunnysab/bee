@@ -461,6 +461,7 @@ fn retryable_table_is_complete_and_matches_the_server() {
         ("RESOURCE_EXHAUSTED", true),
         ("RESTART_REQUIRED", false),
         ("NOT_FOUND", false),
+        ("NO_UPSTREAM", false),
         ("CONFLICT", false),
         ("MANAGEMENT_UNAVAILABLE", true),
         ("UNSUPPORTED", false),

@@ -17,7 +17,6 @@
 | --- | --- |
 | `packaging/systemd/bee-apiary.socket` | 监听 `/run/apiary/apiary.sock`，0660 `bee:apiary`，`Accept=yes` |
 | `packaging/systemd/bee-apiary@.service` | 每个连接一个实例，`User=bee`，从 fd 3 接管连接 |
-| `packaging/polkit/50-bee-apiary.rules` | 只放行桥启动 `bee.service` |
 | `packaging/sysusers/apiary.conf` | 创建 `apiary` 组并把 `bee` 加进去 |
 | `packaging/tmpfiles/bee-apiary.conf` | 以 `root:apiary 0750` 创建 `/run/apiary` |
 
@@ -36,10 +35,9 @@ sudo install -m0644 packaging/tmpfiles/bee-apiary.conf /usr/lib/tmpfiles.d/
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-apiary.conf
 
-# 3. socket 单元、实例单元与 polkit 规则
+# 3. socket 单元与实例单元
 sudo install -m0644 packaging/systemd/bee-apiary.socket \
   packaging/systemd/bee-apiary@.service /usr/lib/systemd/system/
-sudo install -m0644 packaging/polkit/50-bee-apiary.rules /usr/share/polkit-1/rules.d/
 sudo systemctl daemon-reload
 sudo systemctl enable --now bee-apiary.socket
 ```
@@ -50,8 +48,7 @@ GUI 用户必须加入 `apiary` 组，重新登录后生效：
 sudo usermod -aG apiary "$USER"
 ```
 
-`systemd-sysusers` 会把 `bee` 设为 `apiary` 的成员；这是 polkit 规则命中 `subject.isInGroup("apiary")`
-的前提，不要手工把 `bee` 移出该组。
+`systemd-sysusers` 会把 `bee` 设为 `apiary` 的成员以访问桥的 socket 目录；不要手工把 `bee` 移出该组。
 
 ## 生成 admin 密钥
 
@@ -70,15 +67,13 @@ Ed25519 种子文件。桥只使用其中的 Ed25519 种子，Noise 字段不参
 把公钥写进 bee 的成员配置 `/etc/bee/member/member.toml`：
 
 ```toml
-admin_socket = "/run/bee/admin.sock"
+admin_socket = "/run/bee/home/admin.sock"
 admin_public_key = "<上一步的 public>"
 # 可选：允许 node.stop（停止节点）。不开启时 bee 会拒绝该请求。
 admin_local_operator = true
 ```
 
-然后 `sudo systemctl restart bee.service`。密钥缺失或权限不安全时桥照常启动，但
-写操作会得到 `SIGNER_UNAVAILABLE`，`apiary.health` 会给出
-`signer_state`（`missing` / `permissions` / `checksum` / …）。
+然后 `sudo systemctl restart bee.service`，并在该网络注册项中设置 `signer_file = "/var/lib/bee/apiary/admin.key"`。密钥缺失、未指定或权限不安全时桥照常启动，但写操作会得到 `SIGNER_UNAVAILABLE`，`apiary.health` 给出 `signer_state`（`missing` / `permissions` / `checksum` / …）。
 
 ## 从 GUI 使用
 
@@ -89,21 +84,25 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
   socat - UNIX-CONNECT:/run/apiary/apiary.sock
 ```
 
+多网络部署与注册表权限见[部署指南](../../docs/deployment.md#本机多网络)。`apiary.upstreams` 枚举网络（包括禁用项）并报告逐项注册错误；请求可在原有 JSON-RPC 信封中增加 `upstreamId`，也可用 `idempotencyKey` 指定幂等键。多个实例启用时必须指定 `upstreamId`。注册表缺失时枚举为空；没有启用项时其余请求返回 `NO_UPSTREAM`。升级时必须[注册已有网络](../../docs/apiary-install.md#升级后注册已有网络)。
+
+`apiary.upstreams` 同时返回 `bridge` 身份信息（版本、PID、socket 和空闲期限）。桌面端 `apiary_info` 读取同一次枚举，将 `upstreams` 与注册表逐项 `errors` 原样返回给界面。注册表错误与已加载上游的探测错误分别报告。
+
+成员 socket 的 `node.status.network_id` 必须与所选注册项一致；不一致时请求拒绝，`apiary.upstreams` 将成员状态标为 `unreachable` 并在 `memberError` 给出原因，`apiary.health` 在 `bee.member_error` 给出原因。桥按连接和存活的成员进程缓存已核验身份，不能安全取得进程句柄时逐次核验。
+
 `apiary.health` 返回桥版本、两个 bee socket 的可达性与密钥状态，例如：
 
 ```json
 {"v":1,"id":"1","result":{
   "bridge":{"version":"0.1.0","pid":812,"socket":"/run/apiary/apiary.sock","idle_seconds":30},
-  "bee":{"member_socket":"/run/bee/member.sock","member_reachable":true,
-         "admin_socket":"/run/bee/admin.sock","admin_reachable":true},
+  "upstreamId":"home","networkId":"<network-id>",
+  "bee":{"member_socket":"/run/bee/home/member.sock","member_reachable":true,"member_error":null,
+         "admin_socket":"/run/bee/home/admin.sock","admin_reachable":true},
   "signer_ready":true,"signer_path":"/var/lib/bee/apiary/admin.key","signer_state":"ready"
 }}
 ```
 
-`apiary.node.start` 通过 D-Bus 调 `StartUnit("bee.service", "replace")`，返回
-`{"unit":"bee.service","job":"/org/freedesktop/systemd1/job/…"}`；
-`apiary.node.lifecycle` 返回 `{"active_state","sub_state","result","main_pid"}`，
-单元未安装时是 `NOT_FOUND`。
+桥不管理已注册网络的 systemd 生命周期；`apiary.node.start` 和 `apiary.node.lifecycle` 返回 `UNSUPPORTED`。现有 `bee.service` 仍可由管理员直接管理。
 
 `apiary.sign_op {signing_input_base64}` 用同一把 admin 私钥对治理 op 的签名输入做
 裸 Ed25519 签名，返回 `{"signature":<128 hex>,"public":<64 hex>}`。输入就是
@@ -127,8 +126,7 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
   `acl.rules`、`ipam.*`、`observability.*`、`audit.list`、`services.list`、
   `services.candidates`、`requests.get`、`network.export`、`proxy.status`、
   `exposure.status`、`guest.status`、`guest.grant_status`、`tickets.inspect`。
-- 桥本地：`apiary.health`、`apiary.node.start`、`apiary.node.lifecycle`、
-  `apiary.sign_op`。
+- 桥本地：`apiary.upstreams`、`apiary.health`、`apiary.sign_op`。
 - 允许的写：`node.stop`、`node.disconnect`、`config.reload`、
   `management.prepare_op`、`management.submit_op`、`members.add`、
   `members.remove`、`services.definition_put`、`services.instance_put`、
@@ -155,14 +153,9 @@ floor，也不新增对外监听。两者都要求幂等键（`audit::Method::pa
 里的方法都需要 admin 签名，`node.stop`（要求 `admin_local_operator`）只在写档，
 `events.subscribe` 不在任何名单里。
 
-## polkit 规则为什么按桥的身份判定
+## 生命周期
 
-`manage-units` 的授权对象是**发起 D-Bus 调用的进程**。桥以 `User=bee` 运行，因此
-polkit 看到的 subject 是 `bee`（带补充组 `apiary`），而不是发起 HTTP/RPC 请求的
-桌面用户。规则因此检查 `subject.isInGroup("apiary")` 与
-`action.lookup("unit") == "bee.service"`、`action.lookup("verb") == "start"`，只放行
-启动；桌面用户自己在 polkit 里依旧没有 `manage-units` 权限，拿不到绕过桥的入口。
-停止不经过 systemd：GUI 调 `node.stop` RPC，由 bee 自己处理，所以规则不授权 stop。
+桥不管理 systemd 单元。`node.stop` 仍由已选注册网络的成员处理；启动和单元状态由管理员直接管理。
 
 ## 构建与测试
 
@@ -172,5 +165,4 @@ cargo clippy -p bee-apiary-bridge --all-targets --locked -- -D warnings
 cargo build -p bee-apiary-bridge --release --locked
 ```
 
-测试全部使用假传输与假 systemd，不依赖真实 bee 进程或系统总线；固定签名向量来自
-`crates/bee-apiary-core/tests/auth.rs`。
+测试覆盖桥信封、注册选择、socket 帧与签名；固定签名向量来自 `crates/bee-apiary-core/tests/auth.rs`。

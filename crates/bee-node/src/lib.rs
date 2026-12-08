@@ -134,6 +134,8 @@ mod neighbor_transports;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
 pub mod network_config;
+#[cfg(target_os = "linux")]
+pub mod network_registry;
 #[cfg(test)]
 mod packet_acl_tests;
 #[cfg(any(target_os = "linux", target_os = "android"))]

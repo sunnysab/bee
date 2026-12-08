@@ -11,9 +11,9 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use std::{io::ErrorKind, os::unix::ffi::OsStrExt};
-/// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee` 提供的固定路径。
+/// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee/home` 提供的固定路径。
 #[cfg(target_os = "linux")]
-pub(crate) const CONTROL_SOCKET: &str = "/run/bee/member.sock";
+pub(crate) const CONTROL_SOCKET: &str = "/run/bee/home/member.sock";
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 pub(crate) const MAX_MEMBER_CONFIG: usize = 64 * 1024;
 pub(crate) fn hex(bytes: &[u8]) -> String {

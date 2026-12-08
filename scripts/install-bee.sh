@@ -2,8 +2,8 @@
 # 只以 root 执行已核验的安装包。保留 scripts/ 和 packaging/systemd/ 布局，
 # 将整套材料放在 root 独占的目录下，例如 /root/bee-release；不要用 sudo 运行普通用户的工作树。
 # 需要 systemd 的 /usr/lib/systemd/system 布局和不可由其他用户或组写入的 /usr/local。
-# 默认只安装、不启动。--upgrade 只替换 bee、三个单元与 /usr/local/bin/bee，
-# 旧二进制和旧单元备份为 *.previous；不创建、不改动 bee 账户、/etc/bee 与 /var/lib/bee。
+# 默认只安装、不启动。--upgrade 替换 bee、三个单元、tmpfiles 与 /usr/local/bin/bee，
+# 旧二进制、单元和 tmpfiles 备份为 *.previous；不改动 bee 账户、/etc/bee 与 /var/lib/bee。
 # 升级要求已存在符合新安装布局的 /etc/bee/member。
 # /etc/bee 须由 root 所有、组和其他不可写，并且组和其他都有搜索权限（如 0755 或 0711）；
 # bee 服务账户要穿过它才能读取 /etc/bee/member，不符合时脚本报错，不改已有目录的权限和归属。
@@ -37,7 +37,7 @@ while (( $# )); do
 done
 [[ -n $binary_arg ]] || fail "缺少二进制定位参数。$usage"
 
-for tool in id systemd-sysusers nologin getent stat cmp install mktemp ln realpath mkdir chown rm timeout; do
+for tool in id systemd-sysusers systemd-tmpfiles nologin getent stat cmp install mktemp ln realpath mkdir chown rm timeout; do
     command -v "$tool" >/dev/null || fail "缺少命令：$tool"
 done
 if (( upgrade )); then
@@ -52,6 +52,9 @@ binary=$(realpath -ms -- "$binary_arg")
 script=$(realpath -ms -- "$0")
 scripts_dir=${script%/*}
 units=${scripts_dir%/*}/packaging/systemd
+tmpfiles_source=${scripts_dir%/*}/packaging/tmpfiles/bee-cli.conf
+tmpfiles_target=/usr/lib/tmpfiles.d/bee-cli.conf
+previous_tmpfiles=$tmpfiles_target.previous
 unit_names=(bee.service bee-host.socket bee-host@.service)
 unit_dir=/usr/lib/systemd/system
 exec_dir=/usr/local/libexec/bee
@@ -104,18 +107,19 @@ root_file() {
 
 # 先检查父目录，再读取文件；受保护的文件也不能放在可被替换的目录里。
 root_dir /
-for path in "$scripts_dir" "${binary%/*}" "$units"; do
+for path in "$scripts_dir" "${binary%/*}" "$units" "${tmpfiles_source%/*}"; do
     root_dir_chain "$path"
 done
 root_file "$script"
 root_file "$binary"
+root_file "$tmpfiles_source"
 [[ -x $binary ]] || fail "二进制不可执行：$binary"
 for unit in "${unit_names[@]}"; do
     root_file "$units/$unit"
 done
 
 # /usr/local/bin 由安装包发布 bee 包装脚本，必须和 /usr/local 一样不可被替换。
-for path in /usr /usr/bin /usr/lib /usr/lib/systemd "$unit_dir" /usr/local "$bin_dir" /etc /var /var/lib; do
+for path in /usr /usr/bin /usr/lib /usr/lib/systemd /usr/lib/tmpfiles.d "$unit_dir" /usr/local "$bin_dir" /etc /run /var /var/lib; do
     root_dir "$path"
 done
 # 当前宿主助手固定从该路径打开 ip，不通过 PATH 或符号链接寻找它。
@@ -227,7 +231,7 @@ if (( upgrade )); then
         root_dir "$path"
     done
     # 更早的升级备份不能顺手覆盖，否则会丢掉上一版可回滚的文件。
-    for path in "$previous_binary" "${previous_units[@]}"; do
+    for path in "$previous_binary" "$previous_tmpfiles" "${previous_units[@]}"; do
         [[ ! -e $path && ! -L $path ]] ||
             fail "已存在更早的升级备份，拒绝覆盖；请人工确认后移除：$path"
     done
@@ -296,6 +300,7 @@ check_destination "$binary" "$exec_dir/bee" 755
 for unit in "${unit_names[@]}"; do
     check_destination "$units/$unit" "$unit_dir/$unit" 644
 done
+check_destination "$tmpfiles_source" "$tmpfiles_target" 644
 
 # 包装脚本内容固定，不带额外行。重装时通常已一致，先直接比较而不落临时文件；
 # 内容不同时只有 --upgrade 允许替换。
@@ -325,7 +330,7 @@ partial_state() {
         list='尚未替换任何文件'
     fi
     printf '\n已替换：%s' "$list"
-    printf '\n旧文件位置：%s 与 %s 下对应单元的 .previous' "$previous_binary" "$unit_dir"
+    printf '\n旧文件位置：%s、%s 与 %s 下对应单元的 .previous' "$previous_binary" "$previous_tmpfiles" "$unit_dir"
     case $reload_state in
         done) printf '\nsystemctl daemon-reload：已尝试并成功' ;;
         failed) printf '\nsystemctl daemon-reload：已尝试并失败' ;;
@@ -417,12 +422,18 @@ if (( upgrade )); then
     for unit in "${unit_names[@]}"; do
         backup_file "$unit_dir/$unit" "$unit_dir/$unit.previous" 644 "$units/$unit"
     done
+    backup_file "$tmpfiles_target" "$previous_tmpfiles" 644 "$tmpfiles_source"
 fi
 
 install_file "$binary" "$exec_dir/bee" 755
 for unit in "${unit_names[@]}"; do
     install_file "$units/$unit" "$unit_dir/$unit" 644
 done
+install_file "$tmpfiles_source" "$tmpfiles_target" 644
+# Limit tmpfiles to /run/bee: do not change preexisting /etc/bee or persistent state.
+systemd-tmpfiles --create --prefix=/run/bee "$tmpfiles_target" || fail "无法创建 /run/bee。$(partial_state)"
+[[ -d /run/bee && ! -L /run/bee && $(stat -c '%u:%g:%a' -- /run/bee) == "$uid:$gid:755" ]] ||
+    fail "运行目录必须为 bee:bee 0755 普通目录：/run/bee。$(partial_state)"
 if (( wrapper_pending )); then
     # 源内容在 root 独占的临时文件里生成后立即发布并删除，异常退出由 trap 兜底。
     # 临时文件与目标同目录，保证 ln -T 不跨文件系统。

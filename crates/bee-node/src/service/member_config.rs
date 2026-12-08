@@ -1975,10 +1975,10 @@ mod tests {
             options(&serde_json::json!({}), true).unwrap(),
             (None, vec![])
         );
-        let valid = serde_json::json!({ "admin_socket": "/run/bee/admin.sock" });
+        let valid = serde_json::json!({ "admin_socket": "/run/bee/home/admin.sock" });
         assert_eq!(
             options(&valid, true).unwrap().0,
-            Some(PathBuf::from("/run/bee/admin.sock"))
+            Some(PathBuf::from("/run/bee/home/admin.sock"))
         );
         assert!(options(&valid, false).is_err());
         for path in ["", "/", "relative.sock", "/admin\0.sock"] {

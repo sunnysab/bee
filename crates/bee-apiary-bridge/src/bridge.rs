@@ -8,20 +8,27 @@
 //! 连接拉起新实例。
 
 use crate::{
-    bee::Bee,
-    key::KeyState,
+    bee::{Bee, MemberCache, ProbeState, SocketBee},
+    envelope,
+    key::{self, KeyState},
     policy::{self, Route},
-    systemd::{self, Lifecycle},
 };
 use bee_apiary_core::{
     Error, ErrorCode,
     rpc::{self, Hex, Id, MAX_INPUT, Request, Response},
 };
+use bee_node::network_registry::{self, Network, Registry};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::json;
 use std::{io, path::PathBuf, time::Duration};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+
+// Each uncached member verification holds two connections; keep two of its eight slots free
+// even when several registrations point at the same member socket within this enumeration.
+const UPSTREAM_CONCURRENCY: usize = 3;
+const UPSTREAM_DEADLINE: Duration = Duration::from_secs(3);
 
 /// 治理 op 签名输入的上界：`OP_SIGN_DOMAIN`（20 字节）加 `MAX_OP`（800）。
 ///
@@ -39,12 +46,6 @@ const FRAME_PREFIX: usize = 24;
 pub struct BridgeConfig {
     /// 桥自己的监听路径；只用于健康报告，socket 由 systemd 单元创建并传递。
     pub socket: PathBuf,
-    /// bee 成员 socket。
-    pub member_socket: PathBuf,
-    /// bee admin socket。
-    pub admin_socket: PathBuf,
-    /// admin 签名密钥文件。
-    pub admin_key: PathBuf,
     /// 无请求多久后退出。
     pub idle: Duration,
 }
@@ -53,30 +54,25 @@ impl Default for BridgeConfig {
     fn default() -> Self {
         Self {
             socket: PathBuf::from("/run/apiary/apiary.sock"),
-            member_socket: PathBuf::from("/run/bee/member.sock"),
-            admin_socket: PathBuf::from("/run/bee/admin.sock"),
-            admin_key: PathBuf::from("/var/lib/bee/apiary/admin.key"),
             idle: Duration::from_secs(30),
         }
     }
 }
 
-/// 一个已接受连接的桥。
-pub struct Bridge<B, L> {
-    bee: B,
-    lifecycle: L,
-    key: KeyState,
+/// 一个已接受连接的桥，所有上游均来自注册表。
+pub struct Bridge {
     config: BridgeConfig,
+    registry: PathBuf,
+    member_cache: MemberCache,
 }
 
-impl<B: Bee, L: Lifecycle> Bridge<B, L> {
-    /// 组合传输、systemd 后端、密钥状态与配置。
-    pub fn new(bee: B, lifecycle: L, key: KeyState, config: BridgeConfig) -> Self {
+impl Bridge {
+    /// 创建使用指定注册表目录的桥。
+    pub fn new(config: BridgeConfig, registry: PathBuf) -> Self {
         Self {
-            bee,
-            lifecycle,
-            key,
             config,
+            registry,
+            member_cache: MemberCache::default(),
         }
     }
 
@@ -117,49 +113,6 @@ impl<B: Bee, L: Lifecycle> Bridge<B, L> {
         }
     }
 
-    /// 处理一帧请求原文（不含 LF），返回响应。
-    pub async fn handle(&self, body: &[u8]) -> Response {
-        let request = match rpc::decode_request(body) {
-            Ok(request) => request,
-            Err(rejected) => return Response::from(rejected),
-        };
-        match policy::route(request.method()) {
-            Route::Local => self.local(&request).await,
-            Route::Member => self.forward_member(&request).await,
-            Route::AdminRead | Route::AdminWrite => self.forward_admin(&request).await,
-            Route::Unsupported => Response::error(
-                Some(request.id().clone()),
-                ErrorCode::Unsupported,
-                "The apiary bridge does not expose this method",
-            ),
-        }
-    }
-
-    /// 桥自己的方法。
-    async fn local(&self, request: &Request) -> Response {
-        let id = request.id().clone();
-        match request.method() {
-            policy::HEALTH => Response::result(id, self.health().await),
-            policy::NODE_START => match self.lifecycle.start().await {
-                Ok(job) => Response::result(id, json!({ "unit": systemd::UNIT, "job": job })),
-                Err(error) => failure(id, &error),
-            },
-            policy::NODE_LIFECYCLE => match self.lifecycle.lifecycle().await {
-                Ok(state) => Response::result(id, state.to_json()),
-                Err(error) => failure(id, &error),
-            },
-            policy::SIGN_OP => match self.sign_op(request.params()) {
-                Ok(value) => Response::result(id, value),
-                Err(error) => failure(id, &error),
-            },
-            _ => Response::error(
-                Some(id),
-                ErrorCode::Unsupported,
-                "The apiary bridge does not expose this method",
-            ),
-        }
-    }
-
     /// 用 admin 私钥签治理 op 的签名输入。
     ///
     /// `signing_input_base64` 由 bee 的 `management.prepare_op` 产出，内容是
@@ -169,7 +122,7 @@ impl<B: Bee, L: Lifecycle> Bridge<B, L> {
     ///
     /// 输入上界取 `OP_SIGN_DOMAIN`（20 字节）+ `MAX_OP`（800）——`bee-core` 对 op 的
     /// 冻结上限；更长的输入必然不是合法签名输入，本地拒绝，避免桥成为任意字节的签名器。
-    fn sign_op(&self, params: &serde_json::Value) -> Result<serde_json::Value, Error> {
+    fn sign_op(params: &serde_json::Value, key: &KeyState) -> Result<serde_json::Value, Error> {
         let field = params
             .get("signing_input_base64")
             .and_then(serde_json::Value::as_str)
@@ -181,7 +134,7 @@ impl<B: Bee, L: Lifecycle> Bridge<B, L> {
                 "`signing_input_base64` is not a governance op signing input",
             ));
         }
-        let key = self.key.require()?;
+        let key = key.require()?;
         let signature = key.sign_bytes(&input);
         Ok(json!({
             "signature": Hex::<64>::new(signature).to_hex(),
@@ -189,56 +142,260 @@ impl<B: Bee, L: Lifecycle> Bridge<B, L> {
         }))
     }
 
-    /// 健康快照：桥自身、两个 bee socket 的可达性与密钥就绪情况。
-    async fn health(&self) -> serde_json::Value {
-        let reachable = self.bee.reachable().await;
-        json!({
-            "bridge": {
-                "version": env!("CARGO_PKG_VERSION"),
-                "pid": std::process::id(),
-                "socket": self.config.socket.display().to_string(),
-                "idle_seconds": self.config.idle.as_secs(),
-            },
-            "bee": {
-                "member_socket": self.config.member_socket.display().to_string(),
-                "member_reachable": reachable.member,
-                "admin_socket": self.config.admin_socket.display().to_string(),
-                "admin_reachable": reachable.admin,
-            },
-            "signer_ready": self.key.ready(),
-            "signer_path": self.config.admin_key.display().to_string(),
-            "signer_state": self.key.state(),
-        })
-    }
-
-    /// 成员 socket 直通；先本地拒绝成员 socket 不接受的参数。
-    async fn forward_member(&self, request: &Request) -> Response {
+    /// 处理一帧请求原文（不含 LF），返回响应。
+    pub async fn handle(&self, body: &[u8]) -> Response {
+        let (upstream, request) = match envelope::decode(body) {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
         let id = request.id().clone();
-        if let Some(message) = policy::member_param_error(request.method(), request.params()) {
-            return Response::error(Some(id), ErrorCode::InvalidArgument, message);
+        let registry = match network_registry::load(&self.registry) {
+            Ok(registry) => registry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Registry::default(),
+            Err(error) => {
+                return Response::error(
+                    Some(id),
+                    ErrorCode::ManagementUnavailable,
+                    format!("Cannot read network registry: {error}"),
+                );
+            }
+        };
+        if request.method() == policy::UPSTREAMS {
+            return Response::result(id, self.upstreams(&registry).await);
         }
-        let encoded = match request.encode() {
-            Ok(bytes) => bytes,
-            Err(error) => return failure(id, &error),
+        if !registry.errors.is_empty() {
+            if !registry.networks.iter().any(|network| network.enabled) {
+                return Response::error(
+                    Some(id),
+                    ErrorCode::NoUpstream,
+                    "No enabled upstream is registered; call apiary.upstreams for registry errors",
+                );
+            }
+            return Response::error(
+                Some(id),
+                ErrorCode::InvalidArgument,
+                "Network registry contains invalid or duplicate entries; call apiary.upstreams for details",
+            );
+        }
+        let selected = match select_network(&registry, upstream.as_deref()) {
+            Ok(selected) => selected,
+            Err((code, message)) => return Response::error(Some(id), code, message),
         };
-        let outcome = rpc::within_deadline(request.method(), self.bee.member(&encoded)).await;
-        relay(outcome, id)
+        let bee = network_bee(selected, &self.member_cache);
+        match policy::route(request.method()) {
+            Route::Member => forward_member_to(&bee, &request).await,
+            Route::AdminRead | Route::AdminWrite => {
+                let signer = network_signer(selected);
+                forward_admin_to(&bee, &signer, &selected.network, &request).await
+            }
+            Route::Local => match request.method() {
+                policy::HEALTH => {
+                    let signer = network_signer(selected);
+                    let reachable = bee.reachable().await;
+                    Response::result(
+                        id,
+                        json!({
+                            "bridge": self.bridge_info(),
+                            "upstreamId": selected.instance,
+                            "networkId": selected.network,
+                            "bee": {"member_socket": selected.member_socket, "member_reachable": reachable.member == ProbeState::Reachable, "member_error": reachable.member_error, "admin_socket": selected.admin_socket, "admin_reachable": reachable.admin == ProbeState::Reachable},
+                            "signer_ready": signer.ready(), "signer_state": signer.state(),
+                            "signer_path": selected.signer_file,
+                        }),
+                    )
+                }
+                policy::SIGN_OP => {
+                    let signer = network_signer(selected);
+                    match Self::sign_op(request.params(), &signer) {
+                        Ok(value) => Response::result(id, value),
+                        Err(error) => failure(id, &error),
+                    }
+                }
+                _ => Response::error(
+                    Some(id),
+                    ErrorCode::Unsupported,
+                    "Systemd lifecycle is not available for registered networks",
+                ),
+            },
+            Route::Unsupported => Response::error(
+                Some(id),
+                ErrorCode::Unsupported,
+                "The apiary bridge does not expose this method",
+            ),
+        }
     }
 
-    /// admin socket 签名转发；密钥未就绪时直接返回 `SIGNER_UNAVAILABLE`。
-    async fn forward_admin(&self, request: &Request) -> Response {
-        let id = request.id().clone();
-        let key = match self.key.require() {
-            Ok(key) => key,
-            Err(error) => return failure(id, &error),
-        };
-        let encoded = match request.encode() {
-            Ok(bytes) => bytes,
-            Err(error) => return failure(id, &error),
-        };
-        let outcome = rpc::within_deadline(request.method(), self.bee.admin(&encoded, key)).await;
-        relay(outcome, id)
+    fn bridge_info(&self) -> serde_json::Value {
+        json!({"version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "socket": self.config.socket, "idle_seconds": self.config.idle.as_secs()})
     }
+
+    async fn upstreams(&self, registry: &Registry) -> serde_json::Value {
+        let mut completed: Vec<Option<serde_json::Value>> = std::iter::repeat_with(|| None)
+            .take(registry.networks.len())
+            .collect();
+        let mut pending = registry.networks.iter().enumerate();
+        let mut probes = FuturesUnordered::new();
+        for (index, network) in pending.by_ref().take(UPSTREAM_CONCURRENCY) {
+            probes.push(probe_upstream(index, network, &self.member_cache));
+        }
+        let _ = tokio::time::timeout(UPSTREAM_DEADLINE, async {
+            while let Some((index, result)) = probes.next().await {
+                completed[index] = Some(result);
+                if let Some((next, network)) = pending.next() {
+                    probes.push(probe_upstream(next, network, &self.member_cache));
+                }
+            }
+        })
+        .await;
+        let upstreams: Vec<_> = registry.networks.iter().zip(completed).map(|(network, result)| {
+            result.unwrap_or_else(|| json!({
+                "id": network.instance, "label": network.name, "networkId": network.network,
+                "enabled": network.enabled,
+                "status": {"member": "unknown", "admin": "unknown", "signer": "unknown", "unit": "unknown"},
+                "memberError": "Upstream enumeration deadline exceeded", "signerError": null,
+            }))
+        }).collect();
+        let errors: Vec<_> = registry
+            .errors
+            .iter()
+            .map(|error| json!({"instance": if error.path.parent() == Some(self.registry.as_path()) { error.path.file_stem().and_then(|name| name.to_str()) } else { None }, "path": error.path, "message": error.message}))
+            .collect();
+        json!({"bridge": self.bridge_info(), "upstreams": upstreams, "errors": errors})
+    }
+}
+
+fn select_network<'a>(
+    registry: &'a Registry,
+    id: Option<&str>,
+) -> Result<&'a Network, (ErrorCode, &'static str)> {
+    if !registry.networks.iter().any(|network| network.enabled) {
+        return Err((ErrorCode::NoUpstream, "No enabled upstream is registered"));
+    }
+    if let Some(id) = id {
+        return match registry
+            .networks
+            .iter()
+            .find(|network| network.instance == id)
+        {
+            Some(network) if network.enabled => Ok(network),
+            Some(_) => Err((
+                ErrorCode::PermissionDenied,
+                "The requested upstream is disabled",
+            )),
+            None => Err((
+                ErrorCode::NotFound,
+                "The requested upstream is not registered",
+            )),
+        };
+    }
+    let mut enabled = registry.networks.iter().filter(|network| network.enabled);
+    let network = enabled.next().expect("enabled network checked above");
+    if enabled.next().is_some() {
+        return Err((
+            ErrorCode::InvalidArgument,
+            "Specify upstreamId when multiple upstreams are enabled",
+        ));
+    }
+    Ok(network)
+}
+
+fn network_bee<'a>(network: &'a Network, cache: &'a MemberCache) -> SocketBee<'a> {
+    SocketBee::new(
+        &network.member_socket,
+        network.admin_socket.as_deref(),
+        &network.network,
+        cache,
+    )
+}
+
+async fn probe_upstream(
+    index: usize,
+    network: &Network,
+    cache: &MemberCache,
+) -> (usize, serde_json::Value) {
+    let reachable = network_bee(network, cache).reachable().await;
+    let signer = network_signer(network);
+    (
+        index,
+        json!({
+            "id": network.instance, "label": network.name, "networkId": network.network,
+            "enabled": network.enabled,
+            "status": {
+                "member": reachable.member.as_str(),
+                "admin": reachable.admin.as_str(),
+                "signer": if signer.ready() { "ready" } else { "unavailable" },
+                "unit": "unknown"
+            },
+            "memberError": reachable.member_error,
+            "signerError": if signer.ready() { None } else { Some(signer.state()) },
+        }),
+    )
+}
+
+fn network_signer(network: &Network) -> KeyState {
+    let Some(path) = network.signer_file.as_deref() else {
+        return KeyState::Missing;
+    };
+    let state = key::load(path);
+    if matches!(&state, KeyState::Ready(key) if Some(key.public()) != network.admin_public_key) {
+        KeyState::Invalid("Signing key does not match the member configuration's admin_public_key")
+    } else {
+        state
+    }
+}
+
+async fn forward_member_to<B: Bee>(bee: &B, request: &Request) -> Response {
+    let id = request.id().clone();
+    if let Some(message) = policy::member_param_error(request.method(), request.params()) {
+        return Response::error(Some(id), ErrorCode::InvalidArgument, message);
+    }
+    let encoded = match request.encode() {
+        Ok(bytes) => bytes,
+        Err(error) => return failure(id, &error),
+    };
+    let outcome = rpc::within_deadline(request.method(), bee.member(&encoded)).await;
+    relay(outcome, id)
+}
+
+struct NetworkSigner<'a> {
+    key: &'a dyn key::Signer,
+    network: &'a str,
+}
+
+impl key::Signer for NetworkSigner<'_> {
+    fn sign(
+        &self,
+        challenge: &bee_apiary_core::auth::Challenge,
+        request: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        if challenge.network.to_hex() != self.network {
+            return Err(Error::rejected(
+                ErrorCode::Unauthenticated,
+                "Admin socket belongs to a different network",
+            ));
+        }
+        self.key.sign(challenge, request)
+    }
+}
+
+async fn forward_admin_to<B: Bee>(
+    bee: &B,
+    key: &KeyState,
+    network: &str,
+    request: &Request,
+) -> Response {
+    let id = request.id().clone();
+    let key = match key.require() {
+        Ok(key) => key,
+        Err(error) => return failure(id, &error),
+    };
+    let encoded = match request.encode() {
+        Ok(bytes) => bytes,
+        Err(error) => return failure(id, &error),
+    };
+    let signer = NetworkSigner { key, network };
+    let outcome = rpc::within_deadline(request.method(), bee.admin(&encoded, &signer)).await;
+    relay(outcome, id)
 }
 
 /// 一次读取的结果。
@@ -386,4 +543,274 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestBee {
+        calls: AtomicUsize,
+        reply: Vec<u8>,
+    }
+
+    impl Bee for TestBee {
+        async fn member(&self, _: &[u8]) -> Result<Vec<u8>, Error> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.reply.clone())
+        }
+
+        async fn admin(&self, _: &[u8], _: &dyn key::Signer) -> Result<Vec<u8>, Error> {
+            Err(Error::invalid("unexpected admin call"))
+        }
+
+        async fn reachable(&self) -> crate::bee::Reachability {
+            crate::bee::Reachability::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn member_forwarding_refuses_invalid_params_and_malformed_responses() {
+        let bee = TestBee {
+            calls: AtomicUsize::new(0),
+            reply: b"not an RPC frame".to_vec(),
+        };
+        let invalid = Request::new(
+            Id::new("x").unwrap(),
+            rpc::Method::new("management.head").unwrap(),
+            json!({"author_public":"abc"}),
+        )
+        .unwrap();
+        assert_eq!(
+            forward_member_to(&bee, &invalid)
+                .await
+                .error_body()
+                .unwrap()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(bee.calls.load(Ordering::Relaxed), 0);
+        let valid = Request::new(
+            Id::new("x").unwrap(),
+            rpc::Method::new("node.status").unwrap(),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            forward_member_to(&bee, &valid)
+                .await
+                .error_body()
+                .unwrap()
+                .code,
+            ErrorCode::UpstreamProtocolMismatch
+        );
+        assert_eq!(bee.calls.load(Ordering::Relaxed), 1);
+    }
+
+    fn network(instance: &str) -> Network {
+        Network {
+            instance: instance.into(),
+            name: instance.into(),
+            network: "01".repeat(32),
+            member_config: "/tmp/member.toml".into(),
+            enabled: true,
+            signer_file: None,
+            member_socket: "/tmp/member.sock".into(),
+            admin_socket: Some("/tmp/admin.sock".into()),
+            admin_public_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn all_disabled_registrations_remain_visible() {
+        let mut item = network("home");
+        item.enabled = false;
+        item.member_socket = "/dev/null/member.sock".into();
+        item.admin_socket = None;
+        let registry = Registry {
+            networks: vec![item],
+            errors: vec![],
+        };
+        let bridge = Bridge::new(BridgeConfig::default(), "/registry".into());
+        let result = bridge.upstreams(&registry).await;
+        assert_eq!(result["upstreams"][0]["id"], "home");
+        assert_eq!(result["upstreams"][0]["enabled"], false);
+        assert_eq!(result["errors"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn valid_registration_and_registry_errors_are_both_reported() {
+        let mut item = network("home");
+        item.member_socket = "/dev/null/member.sock".into();
+        item.admin_socket = None;
+        let registry = Registry {
+            networks: vec![item],
+            errors: vec![network_registry::EntryError {
+                path: "/registry/bad.toml".into(),
+                message: "invalid registry TOML".into(),
+            }],
+        };
+        let bridge = Bridge::new(BridgeConfig::default(), "/registry".into());
+        let result = bridge.upstreams(&registry).await;
+        assert_eq!(result["upstreams"][0]["id"], "home");
+        assert_eq!(result["errors"][0]["instance"], "bad");
+        assert_eq!(result["errors"][0]["message"], "invalid registry TOML");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_deadline_keeps_unfinished_upstreams_unknown() {
+        let path = std::env::temp_dir().join(format!(
+            "bee-stall-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let registry = Registry {
+            networks: (0..64)
+                .map(|index| {
+                    let mut item = network(&format!("net-{index}"));
+                    item.member_socket = if index == 0 {
+                        "/dev/null/member.sock".into()
+                    } else {
+                        path.clone()
+                    };
+                    item.admin_socket = None;
+                    item
+                })
+                .collect(),
+            errors: vec![],
+        };
+        let bridge = Bridge::new(BridgeConfig::default(), "/registry".into());
+        let started = tokio::time::Instant::now();
+        let result = bridge.upstreams(&registry).await;
+        let elapsed = started.elapsed();
+        let entries = result["upstreams"].as_array().unwrap();
+        assert_eq!(entries.len(), 64);
+        assert!(elapsed <= UPSTREAM_DEADLINE);
+        assert_eq!(entries[0]["status"]["member"], "unreachable");
+        assert!(
+            entries
+                .iter()
+                .skip(1)
+                .all(|entry| entry["status"]["member"] == "unknown")
+        );
+        let attempted = entries
+            .iter()
+            .filter(|entry| entry["memberError"] == "Member network verification timed out")
+            .count();
+        let unfinished = entries
+            .iter()
+            .filter(|entry| entry["memberError"] == "Upstream enumeration deadline exceeded")
+            .count();
+        assert!(
+            attempted >= UPSTREAM_CONCURRENCY,
+            "concurrent probes must make progress: {attempted}"
+        );
+        assert!(unfinished > 0, "deadline must preserve unfinished entries");
+        println!(
+            "PARTIAL_TIMEOUT completed=unreachable attempted={attempted} unfinished={unfinished} elapsed={elapsed:?}"
+        );
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn implicit_selection_requires_exactly_one_enabled_network() {
+        let mut registry = Registry::default();
+        registry.networks.push(network("home"));
+        assert_eq!(select_network(&registry, None).unwrap().instance, "home");
+        registry.networks.push(network("work"));
+        assert_eq!(
+            select_network(&registry, None).unwrap_err().0,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            select_network(&registry, Some("missing")).unwrap_err().0,
+            ErrorCode::NotFound
+        );
+        registry.networks[1].enabled = false;
+        assert_eq!(select_network(&registry, None).unwrap().instance, "home");
+        assert_eq!(
+            select_network(&registry, Some("work")).unwrap_err().0,
+            ErrorCode::PermissionDenied
+        );
+        registry.networks[0].enabled = false;
+        assert_eq!(
+            select_network(&registry, None).unwrap_err().0,
+            ErrorCode::NoUpstream
+        );
+        assert_eq!(
+            select_network(&registry, Some("home")).unwrap_err().0,
+            ErrorCode::NoUpstream
+        );
+    }
+
+    #[test]
+    fn each_signer_must_match_its_network_public_key() {
+        let directory =
+            std::env::temp_dir().join(format!("bee-bridge-signers-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let a = directory.join("a");
+        let b = directory.join("b");
+        std::fs::write(&a, [1u8; 32]).unwrap();
+        std::fs::write(&b, [2u8; 32]).unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut item = network("home");
+        item.admin_public_key = Some(key::load(&a).require().unwrap().public());
+        item.signer_file = Some(a.clone());
+        assert!(network_signer(&item).ready());
+        let state = network_signer(&item);
+        let signed =
+            Bridge::sign_op(&json!({"signing_input_base64": "ZXhhbXBsZQ=="}), &state).unwrap();
+        let signature = signed["signature"].as_str().unwrap();
+        let bytes: Vec<u8> = (0..64)
+            .map(|index| u8::from_str_radix(&signature[index * 2..index * 2 + 2], 16).unwrap())
+            .collect();
+        let signature = ed25519_dalek::Signature::from_slice(&bytes).unwrap();
+        let public =
+            ed25519_dalek::VerifyingKey::from_bytes(&item.admin_public_key.unwrap()).unwrap();
+        assert!(public.verify_strict(b"example", &signature).is_ok());
+        let mismatched = NetworkSigner {
+            key: state.require().unwrap(),
+            network: &item.network,
+        };
+        assert!(
+            key::Signer::sign(
+                &mismatched,
+                &bee_apiary_core::auth::Challenge::new([2; 32], [0; 32]),
+                b"{}"
+            )
+            .is_err()
+        );
+        for body in [
+            json!({}),
+            json!({"signing_input_base64": "not base64!"}),
+            json!({"signing_input_base64": ""}),
+        ] {
+            assert_eq!(
+                Bridge::sign_op(&body, &state).unwrap_err().code(),
+                ErrorCode::InvalidArgument
+            );
+        }
+        item.signer_file = Some(b.clone());
+        assert!(network_signer(&item).state().contains("does not match"));
+        item.signer_file = None;
+        assert!(!network_signer(&item).ready());
+        assert_eq!(
+            Bridge::sign_op(
+                &json!({"signing_input_base64": "ZXhhbXBsZQ=="}),
+                &network_signer(&item)
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::SignerUnavailable
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

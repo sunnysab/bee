@@ -14,7 +14,7 @@ use std::{
         fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
     path::{Path, PathBuf},
@@ -81,6 +81,132 @@ fn invalid(reason: &'static str) -> Error {
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or side effects.
     unsafe { libc::geteuid() }
+}
+
+/// A pinned instance directory is removed only after this process successfully bound its socket.
+pub(super) struct RuntimeDirectory {
+    parent: File,
+    name: CString,
+    device: u64,
+    inode: u64,
+    created: bool,
+    bound: bool,
+}
+
+impl RuntimeDirectory {
+    fn create(base: &Path, name: &str) -> Result<Self> {
+        if !crate::network_registry::valid_instance(name) || base.canonicalize()? != base {
+            return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
+        }
+        let parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(base)?;
+        let metadata = parent.metadata()?;
+        // SAFETY: geteuid/getegid return the current effective identity without side effects.
+        let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if !metadata.is_dir()
+            || metadata.uid() != user
+            || metadata.gid() != group
+            || metadata.mode() & 0o7777 != 0o755
+        {
+            return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
+        }
+        let anchored = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name);
+        let open_directory = || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&anchored)
+        };
+        // systemd may make the parent read-only while separately exposing its existing
+        // RuntimeDirectory as writable. Never attempt mkdir when that directory already exists.
+        let (directory, created) = match open_directory() {
+            Ok(directory) => (directory, false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let created = match std::fs::DirBuilder::new().mode(0o700).create(&anchored) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                    Err(error) => return Err(error.into()),
+                };
+                (open_directory()?, created)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir()
+            || metadata.uid() != user
+            || metadata.gid() != group
+            || metadata.mode() & 0o7777 != 0o700
+        {
+            return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
+        }
+        let current = std::fs::symlink_metadata(&anchored)?;
+        if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+            return Err(invalid("CONTROL_DIRECTORY_CHANGED"));
+        }
+        Ok(Self {
+            parent,
+            name: CString::new(name).map_err(|_| invalid("UNSAFE_RUNTIME_DIRECTORY"))?,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created,
+            bound: false,
+        })
+    }
+
+    pub(super) fn mark_bound(&mut self) {
+        self.bound = true;
+    }
+}
+
+impl Drop for RuntimeDirectory {
+    fn drop(&mut self) {
+        if !self.bound || !self.created {
+            return;
+        }
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the pinned parent and NUL-terminated name are live; fstatat initializes stat on success.
+        let status = unsafe {
+            libc::fstatat(
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if status == 0 {
+            // SAFETY: a successful fstatat initialized the structure.
+            let stat = unsafe { stat.assume_init() };
+            if stat.st_dev == self.device && stat.st_ino == self.inode {
+                // SAFETY: unlinkat removes only the same now-empty directory; nonempty directories are kept.
+                unsafe {
+                    libc::unlinkat(
+                        self.parent.as_raw_fd(),
+                        self.name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Prepare only the standard per-instance runtime path; other daemon paths retain their own lifecycle.
+pub(super) fn prepare_runtime_directory(path: &Path) -> Result<Option<RuntimeDirectory>> {
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    if path.file_name() != Some("member.sock".as_ref())
+        || parent.parent() != Some(Path::new("/run/bee"))
+    {
+        return Ok(None);
+    }
+    let name = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(invalid("UNSAFE_RUNTIME_DIRECTORY"))?;
+    RuntimeDirectory::create(Path::new("/run/bee"), name).map(Some)
 }
 
 /// Holds the checked parent open so a path rename cannot redirect bind or cleanup.
@@ -909,6 +1035,62 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future);
+    }
+
+    #[test]
+    fn instance_directory_is_removed_only_after_our_successful_bind() {
+        run(async {
+            let root = Directory::new();
+            std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = root.0.join("home/member.sock");
+            let mut guard = RuntimeDirectory::create(&root.0, "home").unwrap();
+            let mut server = Server::bind(&path).unwrap();
+            guard.mark_bound();
+            server.close().await.unwrap();
+            drop(server);
+            drop(guard);
+            assert!(!path.parent().unwrap().exists());
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path.parent().unwrap())
+                .unwrap();
+            let mut existing = RuntimeDirectory::create(&root.0, "home").unwrap();
+            let mut server = Server::bind(&path).unwrap();
+            existing.mark_bound();
+            server.close().await.unwrap();
+            drop(server);
+            drop(existing);
+            assert!(
+                path.parent().unwrap().is_dir(),
+                "preexisting directory must survive"
+            );
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
+
+            let guard = RuntimeDirectory::create(&root.0, "home").unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            assert!(matches!(
+                Server::bind(&path),
+                Err(Error::Invalid("CONTROL_SOCKET_EXISTS"))
+            ));
+            drop(guard);
+            assert!(
+                path.exists(),
+                "a failed bind must not remove an existing socket"
+            );
+            drop(listener);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
+
+            std::fs::create_dir(root.0.join("target")).unwrap();
+            std::os::unix::fs::symlink(root.0.join("target"), root.0.join("home")).unwrap();
+            assert!(RuntimeDirectory::create(&root.0, "home").is_err());
+            assert!(
+                std::fs::symlink_metadata(root.0.join("home"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        });
     }
 
     #[test]

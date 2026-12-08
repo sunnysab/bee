@@ -109,9 +109,9 @@ impl KeyState {
                 ErrorCode::SignerUnavailable,
                 "The admin signing key is not configured",
             )),
-            Self::Invalid(_) => Err(Error::rejected(
+            Self::Invalid(reason) => Err(Error::rejected(
                 ErrorCode::SignerUnavailable,
-                "The admin signing key is not usable",
+                format!("The admin signing key is not usable: {reason}"),
             )),
         }
     }
@@ -127,9 +127,17 @@ pub fn load(path: &Path) -> KeyState {
 }
 
 fn read(path: &Path) -> Result<Option<Box<AdminKey>>, &'static str> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("io"),
+    };
+    if !metadata.is_file() {
+        return Err("type");
+    }
     let mut file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
     {
         Ok(file) => file,

@@ -636,7 +636,7 @@ pub(super) fn print(command: &Resolved<'_>) {
         || command.domain == "member" && matches!(*name, "status" | "connectivity")
     {
         println!(
-            "  --socket PATH    Socket override (defaults to /run/bee/admin.sock with\n                   --admin-key, /run/bee/member.sock otherwise)\n  --admin-key FILE Authenticate with this admin identity\n  --json           Emit machine-readable JSON"
+            "  --socket PATH    Socket override (defaults to /run/bee/home/admin.sock with\n                   --admin-key, /run/bee/home/member.sock otherwise)\n  --admin-key FILE Authenticate with this admin identity\n  --json           Emit machine-readable JSON"
         );
     }
     if path == "bee ticket issue" {

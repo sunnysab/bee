@@ -55,7 +55,6 @@ copy_source "$repo/packaging/systemd/bee-apiary.socket"   "$here/bee-apiary/bee-
 copy_source "$repo/packaging/systemd/bee-apiary@.service" "$here/bee-apiary/bee-apiary@.service"
 copy_source "$repo/packaging/sysusers/apiary.conf"        "$here/bee-apiary/apiary.conf"
 copy_source "$repo/packaging/tmpfiles/bee-apiary.conf"    "$here/bee-apiary/bee-apiary.conf"
-copy_source "$repo/packaging/polkit/50-bee-apiary.rules"  "$here/bee-apiary/50-bee-apiary.rules"
 copy_source "$repo/packaging/polkit/io.github.sunnysab.apiary.policy" \
     "$here/bee-apiary/io.github.sunnysab.apiary.policy"
 # 助手以 root 运行，必须保留可执行位。
@@ -119,7 +118,7 @@ fi
 (
     cd "$here/bee-apiary"
     sha256sum apiary bee-apiary-bridge bee-apiary.socket bee-apiary@.service \
-        apiary.conf bee-apiary.conf 50-bee-apiary.rules \
+        apiary.conf bee-apiary.conf \
         io.github.sunnysab.apiary.policy join-group apiary.desktop \
         apiary-install.md 32x32.png 128x128.png 256x256.png 512x512.png apiary.svg \
         LICENSE > SOURCES
