@@ -17,7 +17,7 @@ export const NAV_GROUPS: NavGroup[] = [
   ] },
   { id: 'network', label: '网络配置', items: [
     { id: 'management', label: '管理', path: '/management', icon: Shield, tabs: [
-      { id: 'acl', label: '访问规则' }, { id: 'ipam', label: '地址池' }, { id: 'commits', label: '提交历史' }, { id: 'audit', label: '审计' }, { id: 'capabilities', label: '权限' },
+      { id: 'acl', label: '访问规则' }, { id: 'ipam', label: '地址池' }, { id: 'commits', label: '提交历史' }, { id: 'audit', label: '审计' }, { id: 'capabilities', label: '权限' }, { id: 'services', label: '服务' },
     ] },
   ] },
   { id: 'local', label: '本机', items: [

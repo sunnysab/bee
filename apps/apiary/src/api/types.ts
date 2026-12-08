@@ -28,6 +28,30 @@ export interface Page<T> {
   next_cursor: string | null
   view: PageView | null
 }
+export interface ServiceDefinitionRecord {
+  object_id: Hex32
+  service: Hex16
+  namespace: Hex16
+  virtual_port: number
+  delegates: Array<{ node: Hex32; port: number }>
+}
+export interface ServiceDefinitionInput {
+  namespace: Hex16
+  virtual_port: number
+  delegates: Array<{ node: Hex32; port: number }>
+  expires: Decimal
+}
+export interface ServiceInstanceInput {
+  service: Hex16
+  id: Hex16
+  definition: Hex32
+  target: Hex32
+  target_port: number
+  weight: 1
+}
+export interface ServiceCandidate { node: Hex32; port: number; definition: Hex32; instance: Hex32 }
+export interface ServiceReceipt { object_id: Hex32; state: 'committed' }
+
 
 export interface ConnectivitySummary {
   [field: string]: unknown

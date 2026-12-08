@@ -31,6 +31,11 @@ import type {
   TicketIssueResult,
   TopologyItem,
   SubmitReceipt,
+  ServiceCandidate,
+  ServiceDefinitionRecord,
+  ServiceDefinitionInput,
+  ServiceInstanceInput,
+  ServiceReceipt,
 } from './types'
 
 /**
@@ -78,6 +83,15 @@ export const api = {
   ipamClaims: paged<IpamClaim>('ipam.claims'),
   ipamAddresses: paged<IpamAddress>('ipam.addresses'),
   commits: paged<ManagementCommit>('management.commits'),
+  services: paged<ServiceDefinitionRecord>('services.list'),
+  serviceCandidates: (service: string, cursor?: string | null) =>
+    invoke<Page<ServiceCandidate>>('services.candidates', cursor ? { service, limit: 100, cursor } : { service, limit: 100 }),
+  servicesDefinitionPut: (definition: ServiceDefinitionInput, key = newIdempotencyKey()) =>
+    invoke<ServiceReceipt>('services.definition_put', { definition }, key),
+  servicesInstancePut: (instance: ServiceInstanceInput, key = newIdempotencyKey()) =>
+    invoke<ServiceReceipt>('services.instance_put', { instance }, key),
+  servicesWithdraw: (kind: 'definition' | 'instance', target: string, key = newIdempotencyKey()) =>
+    invoke<ServiceReceipt>('services.withdraw', { kind, target }, key),
   capabilities: paged<CapabilityGrant>('management.capabilities'),
   audit: async (cursor?: string | null): Promise<Page<AuditRecord>> =>
     invoke<Page<AuditRecord>>('audit.list', cursor ? { limit: 100, cursor } : { limit: 100 }),
