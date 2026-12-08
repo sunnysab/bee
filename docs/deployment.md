@@ -78,7 +78,7 @@ signer_file = "/etc/bee/member/home/admin.key"
 
 文件名必须是 `home.toml`；实例名只接受 1–32 个小写字母、数字或连字符，且首字符必须为小写字母或数字。`network` 必须与成员配置中 `ticket_file` 所引用票据的网络标识一致。可选 `enabled = false` 禁止路由该实例；缺省为启用。成员配置和票据必须为桥用户可读的受保护文件。`signer_file` 可省略，但省略时管理签名不可用；密钥须由桥用户拥有、不得为符号链接，且不能向组或其他用户开放权限。桥核对密钥公钥与成员配置的 `admin_public_key`，不匹配时报告 signer 不可用。多个网络应分别准备独立的 admin 签名密钥，不要共用同一把，也不要将治理根密钥当作日常 admin 密钥。
 
-`apiary.upstreams` 返回注册条目、探测状态及逐项错误。注册表不存在或没有启用实例时返回空的 `upstreams`，其他请求返回 `NO_UPSTREAM`。桥请求可带 `upstreamId`；不带时，只有恰好一个启用实例才能路由，未知或禁用实例不会回退。注册项损坏或重复时先修复错误，桥不会忽略错误后猜测路由。`apiary.health` 也接受 `upstreamId`。注册表可公开读取；只有 root 能修改是其信任边界。升级后的注册步骤见[安装指南](apiary-install.md#升级后注册已有网络)。
+`apiary.upstreams` 返回注册条目（包括禁用项）、探测状态及逐项错误。注册表不存在或没有有效条目时 `upstreams` 为空；没有启用实例时其他请求返回 `NO_UPSTREAM`。桥请求可带 `upstreamId`；不带时，只有恰好一个启用实例才能路由，未知或禁用实例不会回退。注册项损坏或重复时先修复错误，桥不会忽略错误后猜测路由。`apiary.health` 也接受 `upstreamId`。注册表可公开读取；只有 root 能修改是其信任边界。升级后的注册步骤见[安装指南](apiary-install.md#升级后注册已有网络)。
 
 多个网络可按[双成员建网教程](two-member-quickstart.md)的 namespace 方式分别运行 `bee member run --mode daemon`，为每个实例配置独立的状态、监听端口和 `/run/bee/<instance>/member.sock`。父目录由 tmpfiles 创建为 `bee:bee 0755`；daemon 创建或核验自己 `bee:bee 0700` 的实例目录，在成功绑定后退出时只删除自己创建的 socket 并尝试移除空目录，不覆盖已有 socket。业务 namespace keeper 和 daemon 必须同父、位于相同的非初始 user namespace 并拥有相同 UID 映射；业务 network namespace 必须与 daemon 自己所在的 network namespace 不同。目前没有多网络 systemd 模板或 keeper 编排层，注册网络的桥不管理 systemd 生命周期；现有 `bee.service` 使用 `RuntimeDirectory=bee/home`。
 

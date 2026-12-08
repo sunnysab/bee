@@ -141,6 +141,7 @@ dependencies = [
  "bee-core",
  "bee-node",
  "ed25519-dalek",
+ "futures-util",
  "libc",
  "serde",
  "serde_json",

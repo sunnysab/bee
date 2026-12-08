@@ -30,12 +30,11 @@ use crate::commands::{ApiaryError, Info, NodeLink};
 /// 桥的控制 socket；由 `packaging/systemd/bee-apiary.socket` 创建。
 pub const BRIDGE_SOCKET: &str = "/run/apiary/apiary.sock";
 
-/// 桥自报健康的方法名。
-const HEALTH_METHOD: &str = "apiary.health";
+/// 桥的网络枚举及桥身份。
+const UPSTREAMS_METHOD: &str = "apiary.upstreams";
 
-/// 启动探测的期限。桥是本地 socket，正常应答在毫秒级；超过这个值按不可达处理，
-/// 应用照常启动并显示「未连接节点」，不阻塞窗口。
-pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// 留出时间给成员探测，仍早于普通 RPC 的五秒期限。
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// 请求 id 的进程内递增序列。桥按连接逐帧处理，id 只用于把响应配回请求，
 /// 进程重启后从 1 重新开始没有影响。
@@ -65,7 +64,7 @@ impl BridgeLink {
         &self.socket
     }
 
-    /// 短期限探测：读一次 `apiary.health`，确认桥可达且协议正确。
+    /// 有界探测：读取网络枚举并确认桥可达且协议正确。
     pub async fn probe(&self) -> Result<Info, ApiaryError> {
         match timeout(PROBE_TIMEOUT, self.info()).await {
             Ok(result) => result,
@@ -224,11 +223,11 @@ impl BridgeLink {
 #[async_trait]
 impl NodeLink for BridgeLink {
     async fn info(&self) -> Result<Info, ApiaryError> {
-        let health = self.exchange(HEALTH_METHOD, json!({})).await?;
-        let bridge = health.get("bridge").ok_or_else(|| {
+        let mut listing = self.exchange(UPSTREAMS_METHOD, json!({})).await?;
+        let bridge = listing.get("bridge").ok_or_else(|| {
             ApiaryError::new(
                 ErrorCode::ResultUnknown,
-                "apiary.health 的响应缺少 bridge 字段",
+                "apiary.upstreams 的响应缺少 bridge 字段",
             )
         })?;
         let version = bridge
@@ -237,16 +236,39 @@ impl NodeLink for BridgeLink {
             .ok_or_else(|| {
                 ApiaryError::new(
                     ErrorCode::ResultUnknown,
-                    "apiary.health 的响应缺少 bridge.version",
+                    "apiary.upstreams 的响应缺少 bridge.version",
                 )
-            })?;
+            })?
+            .to_owned();
         let socket = bridge
             .get("socket")
             .and_then(Value::as_str)
             .map_or_else(|| self.socket().display().to_string(), str::to_owned);
+        let errors = listing
+            .get_mut("errors")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .ok_or_else(|| {
+                ApiaryError::new(
+                    ErrorCode::ResultUnknown,
+                    "apiary.upstreams 的响应缺少 errors 列表",
+                )
+            })?;
+        let upstreams = listing
+            .get_mut("upstreams")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .ok_or_else(|| {
+                ApiaryError::new(
+                    ErrorCode::ResultUnknown,
+                    "apiary.upstreams 的响应缺少 upstreams 列表",
+                )
+            })?;
         Ok(Info {
-            version: version.to_owned(),
+            version,
             socket,
+            upstreams,
+            errors,
         })
     }
 
@@ -514,47 +536,64 @@ mod tests {
     }
 
     #[test]
-    fn info_reads_the_health_report() {
+    fn info_returns_the_bridge_upstream_list_without_changing_entries() {
         runtime().block_on(async {
-            let path = fake_bridge(|request| {
-                ok(
-                    request,
-                    json!({
-                        "bridge": {
-                            "version": "0.1.0",
-                            "pid": 812,
-                            "socket": "/run/apiary/apiary.sock",
-                            "idle_seconds": 30,
-                        },
-                        "bee": { "member_reachable": true },
-                    }),
-                )
-            })
-            .await;
-            let info = BridgeLink::new(&path)
-                .info()
-                .await
-                .expect("健康报告可读时 info 必须成功");
+            let expected = json!([
+                {"id":"home", "networkId":"a", "enabled":true, "status":{"member":"reachable"}},
+                {"id":"work", "networkId":"b", "enabled":false, "status":{"member":"unreachable"}}
+            ]);
+            let supplied = expected.clone();
+            let path = fake_bridge(move |request| {
+                assert_eq!(request["method"], "apiary.upstreams");
+                ok(request, json!({"bridge":{"version":"0.1.0","socket":"/run/apiary/apiary.sock"}, "upstreams":supplied, "errors":[]}))
+            }).await;
+            let info = BridgeLink::new(&path).info().await.expect("upstream enumeration must be readable");
             assert_eq!(info.version, "0.1.0");
             assert_eq!(info.socket, "/run/apiary/apiary.sock");
+            assert_eq!(serde_json::to_value(&info).unwrap()["upstreams"], expected);
             let _ = std::fs::remove_file(&path);
         });
     }
 
     #[test]
-    fn probe_returns_a_link_when_the_bridge_answers_health() {
+    fn info_preserves_valid_upstreams_and_registry_errors() {
         runtime().block_on(async {
             let path = fake_bridge(|request| {
                 ok(
                     request,
-                    json!({ "bridge": { "version": "0.1.0", "socket": "x" } }),
+                    json!({
+                        "bridge":{"version":"0.1.0"},
+                        "upstreams":[{"id":"home", "enabled":true}],
+                        "errors":[{"instance":"bad","message":"invalid registry TOML"}]
+                    }),
+                )
+            })
+            .await;
+            let info = BridgeLink::new(&path).info().await.unwrap();
+            assert_eq!(info.upstreams, vec![json!({"id":"home", "enabled":true})]);
+            assert_eq!(
+                info.errors,
+                vec![json!({"instance":"bad", "message":"invalid registry TOML"})]
+            );
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    #[test]
+    fn probe_returns_empty_upstreams_when_the_bridge_has_no_networks() {
+        runtime().block_on(async {
+            let path = fake_bridge(|request| {
+                ok(
+                    request,
+                    json!({ "bridge": { "version": "0.1.0", "socket": "x" }, "upstreams": [], "errors": [] }),
                 )
             })
             .await;
             let link = BridgeLink::new(&path);
-            let info = link.probe().await.expect("桥应答健康报告时探测必须成功");
+            let info = link.probe().await.expect("桥应答网络枚举时探测必须成功");
             assert_eq!(info.version, "0.1.0");
             assert_eq!(info.socket, "x");
+            assert!(info.upstreams.is_empty());
             assert_eq!(link.socket(), path);
             let _ = std::fs::remove_file(&path);
         });
@@ -568,7 +607,7 @@ mod tests {
             let listener = UnixListener::bind(&path).expect("必须能绑定临时 socket");
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
-                    // 收下连接但永不响应：探测必须在短期限内放弃，而不是等 5 秒期限。
+                    // 收下连接但永不响应：探测必须在有限期限内放弃。
                     tokio::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                         drop(stream);
@@ -583,7 +622,7 @@ mod tests {
             assert_eq!(error.code, ErrorCode::ManagementUnavailable);
             assert!(error.message.contains("超时"), "{}", error.message);
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
+                started.elapsed() < PROBE_TIMEOUT + std::time::Duration::from_secs(1),
                 "探测必须在短期限内结束，实际 {:?}",
                 started.elapsed()
             );

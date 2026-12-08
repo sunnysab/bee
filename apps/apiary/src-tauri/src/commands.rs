@@ -90,6 +90,10 @@ pub struct Info {
     pub version: String,
     /// 实际连上的控制 socket。
     pub socket: String,
+    /// 与 `apiary.upstreams` 一致的已注册网络列表。
+    pub upstreams: Vec<Value>,
+    /// 注册表中无法加载的逐项错误，与上游探测错误分开。
+    pub errors: Vec<Value>,
 }
 
 /// 管理 RPC 的真实执行入口。

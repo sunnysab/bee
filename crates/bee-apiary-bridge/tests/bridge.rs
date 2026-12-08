@@ -153,6 +153,28 @@ fn signing_and_key_permissions_preserve_the_existing_contract() {
     assert_eq!(key::load(&corrupt).state(), "checksum");
 }
 
+#[test]
+fn fifo_and_directory_signers_are_rejected_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new();
+    let fifo = dir.0.join("signer.fifo");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is NUL terminated and points into the test-owned temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        send.send(key::load(&fifo).state()).unwrap();
+    });
+    assert_eq!(
+        receive
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO signer must not block"),
+        "type"
+    );
+    worker.join().unwrap();
+    assert_eq!(key::load(&dir.0).state(), "type");
+}
+
 #[tokio::test]
 async fn missing_registry_is_empty_and_all_routed_methods_return_no_upstream() {
     let dir = TempDir::new();
@@ -160,6 +182,14 @@ async fn missing_registry_is_empty_and_all_routed_methods_return_no_upstream() {
     let listing = bridge.handle(&request("u", "apiary.upstreams")).await;
     assert_eq!(result(&listing)["upstreams"], json!([]));
     assert_eq!(result(&listing)["errors"], json!([]));
+    assert_eq!(
+        result(&listing)["bridge"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        result(&listing)["bridge"]["socket"],
+        "/run/apiary/apiary.sock"
+    );
     for method in [
         "apiary.health",
         "node.status",

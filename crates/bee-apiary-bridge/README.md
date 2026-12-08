@@ -84,7 +84,9 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
   socat - UNIX-CONNECT:/run/apiary/apiary.sock
 ```
 
-多网络部署与注册表权限见[部署指南](../../docs/deployment.md#本机多网络)。`apiary.upstreams` 枚举网络并报告逐项注册错误；请求可在原有 JSON-RPC 信封中增加 `upstreamId`，也可用 `idempotencyKey` 指定幂等键。多个实例启用时必须指定 `upstreamId`。注册表缺失或没有启用项时，枚举为空，其余请求返回 `NO_UPSTREAM`；升级时必须[注册已有网络](../../docs/apiary-install.md#升级后注册已有网络)。
+多网络部署与注册表权限见[部署指南](../../docs/deployment.md#本机多网络)。`apiary.upstreams` 枚举网络（包括禁用项）并报告逐项注册错误；请求可在原有 JSON-RPC 信封中增加 `upstreamId`，也可用 `idempotencyKey` 指定幂等键。多个实例启用时必须指定 `upstreamId`。注册表缺失时枚举为空；没有启用项时其余请求返回 `NO_UPSTREAM`。升级时必须[注册已有网络](../../docs/apiary-install.md#升级后注册已有网络)。
+
+`apiary.upstreams` 同时返回 `bridge` 身份信息（版本、PID、socket 和空闲期限）。桌面端 `apiary_info` 读取同一次枚举，将 `upstreams` 与注册表逐项 `errors` 原样返回给界面。注册表错误与已加载上游的探测错误分别报告。
 
 成员 socket 的 `node.status.network_id` 必须与所选注册项一致；不一致时请求拒绝，`apiary.upstreams` 将成员状态标为 `unreachable` 并在 `memberError` 给出原因，`apiary.health` 在 `bee.member_error` 给出原因。桥按连接和存活的成员进程缓存已核验身份，不能安全取得进程句柄时逐次核验。
 

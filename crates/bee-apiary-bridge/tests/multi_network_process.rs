@@ -198,7 +198,31 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
     for socket in &sockets {
         wait_for("member socket", || socket.exists());
     }
-    let bridge = Bridge::new(BridgeConfig::default(), registry);
+    let bridge = Bridge::new(BridgeConfig::default(), registry.clone());
+    for (index, name) in ["a", "b"].into_iter().enumerate() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut last_response = None;
+        let ready = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, ask(&bridge, "node.status", Some(name), None))
+                .await
+            {
+                Ok(status) if status["result"]["network_id"] == networks[index] => break true,
+                Ok(status) => last_response = Some(status),
+                Err(_) => break false,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        if !ready {
+            panic!(
+                "member {name} was not ready; last response: {last_response:?}; daemon log: {}",
+                fs::read_to_string(lab.root.join(name).join("daemon.log")).unwrap_or_default()
+            );
+        }
+    }
     let listing = ask(&bridge, "apiary.upstreams", None, None).await;
     println!("UPSTREAMS {listing}");
     let upstreams = listing["result"]["upstreams"].as_array().unwrap();
@@ -224,6 +248,68 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
         ask(&bridge, "node.status", None, None).await["error"]["code"],
         "INVALID_ARGUMENT"
     );
+    let entry_a = registry.join("a.toml");
+    let entry_b = registry.join("b.toml");
+    let original_a = fs::read_to_string(&entry_a).unwrap();
+    let original_b = fs::read_to_string(&entry_b).unwrap();
+    fs::write(&entry_a, format!("{original_a}enabled = false\n")).unwrap();
+    fs::write(&entry_b, format!("{original_b}enabled = false\n")).unwrap();
+    let disabled = ask(&bridge, "apiary.upstreams", None, None).await;
+    let entries = disabled["result"]["upstreams"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{disabled}");
+    assert!(
+        entries.iter().all(|entry| entry["enabled"] == false),
+        "{disabled}"
+    );
+    println!("ALL_DISABLED {disabled}");
+    fs::write(&entry_a, &original_a).unwrap();
+    fs::write(&entry_b, &original_b).unwrap();
+    let invalid = registry.join("bad.toml");
+    fs::write(&invalid, "invalid = [").unwrap();
+    fs::set_permissions(&invalid, fs::Permissions::from_mode(0o644)).unwrap();
+    let mixed = ask(&bridge, "apiary.upstreams", None, None).await;
+    assert_eq!(
+        mixed["result"]["upstreams"].as_array().unwrap().len(),
+        2,
+        "{mixed}"
+    );
+    assert_eq!(mixed["result"]["errors"][0]["instance"], "bad", "{mixed}");
+    println!("MIXED_REGISTRY {mixed}");
+    fs::remove_file(invalid).unwrap();
+    let fifo = lab.root.join("signer.fifo");
+    let c_fifo = std::ffi::CString::new(string(&fifo)).unwrap();
+    // SAFETY: the NUL-terminated path is inside the test-owned directory.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let authority = lab.root.join("net-a/authority.identity");
+    fs::write(
+        &entry_a,
+        original_a.replace(string(&authority), string(&fifo)),
+    )
+    .unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let registry_copy = registry.clone();
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let bridge = Bridge::new(BridgeConfig::default(), registry_copy);
+        let result = runtime.block_on(ask(&bridge, "apiary.upstreams", None, None));
+        send.send(result).unwrap();
+    });
+    let fifo_result = receive
+        .recv_timeout(Duration::from_secs(4))
+        .expect("FIFO signer must not block enumeration");
+    worker.join().unwrap();
+    let entry = fifo_result["result"]["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "a")
+        .unwrap();
+    assert_eq!(entry["signerError"], "type", "{fifo_result}");
+    println!("FIFO_SIGNER {fifo_result}");
+    fs::write(&entry_a, original_a).unwrap();
     // Keep A's ticket and registry identity but point its config at B's live socket.
     let config = lab.root.join("a/member.toml");
     let original = fs::read_to_string(&config).unwrap();

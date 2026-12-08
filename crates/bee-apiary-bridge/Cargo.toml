@@ -14,6 +14,7 @@ path = "src/main.rs"
 bee-apiary-core = { path = "../bee-apiary-core" }
 bee-node = { path = "../bee-node" }
 ed25519-dalek = "3.0.0"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
@@ -23,4 +24,4 @@ zeroize = "1.9"
 
 [dev-dependencies]
 bee-core = { path = "../bee-core" }
-tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }

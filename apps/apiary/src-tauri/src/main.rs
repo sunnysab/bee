@@ -63,7 +63,7 @@ fn probe_bridge(app: AppHandle<Wry>) {
                     CONNECTION_EVENT,
                     json!({
                         "type": "connected",
-                        "payload": { "version": info.version, "socket": info.socket },
+                        "payload": info,
                     }),
                 );
             }

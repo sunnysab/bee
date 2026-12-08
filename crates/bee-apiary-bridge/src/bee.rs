@@ -27,13 +27,36 @@ use tokio::{
 /// 健康探测连接单个 socket 的期限。
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// 可连接、明确不可连接与探测期限内无法判断。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProbeState {
+    /// 连接成功且对端身份符合要求。
+    Reachable,
+    /// 连接或身份检查明确失败。
+    Unreachable,
+    /// 探测未在期限内完成。
+    #[default]
+    Unknown,
+}
+
+impl ProbeState {
+    /// 枚举 API 的状态值。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::Unreachable => "unreachable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// bee 两个 socket 的可达性。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reachability {
     /// 成员 socket 可连接且网络身份匹配。
-    pub member: bool,
+    pub member: ProbeState,
     /// admin socket 可连接且属于当前 UID。
-    pub admin: bool,
+    pub admin: ProbeState,
     /// 成员 socket 不可达或网络不匹配的原因。
     pub member_error: Option<String>,
 }
@@ -225,21 +248,23 @@ impl Bee for SocketBee<'_> {
     }
 
     async fn reachable(&self) -> Reachability {
-        let member = match tokio::time::timeout(PROBE_TIMEOUT, self.checked_member()).await {
-            Ok(result) => result.map(|_| ()),
-            Err(_) => Err(Error::rejected(
-                ErrorCode::ManagementUnavailable,
-                "Member network verification timed out",
-            )),
-        };
+        let (member, member_error) =
+            match tokio::time::timeout(PROBE_TIMEOUT, self.checked_member()).await {
+                Ok(Ok(_)) => (ProbeState::Reachable, None),
+                Ok(Err(error)) => (ProbeState::Unreachable, Some(error.message().to_owned())),
+                Err(_) => (
+                    ProbeState::Unknown,
+                    Some("Member network verification timed out".to_owned()),
+                ),
+            };
         let admin = match self.admin {
             Some(path) => probe(path).await,
-            None => false,
+            None => ProbeState::Unreachable,
         };
         Reachability {
-            member: member.is_ok(),
+            member,
             admin,
-            member_error: member.err().map(|error| error.message().to_owned()),
+            member_error,
         }
     }
 }
@@ -323,13 +348,18 @@ async fn read_line(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, Err
 }
 
 /// 探测单个 socket：能连上且对端 UID 与当前进程一致才算可达。
-async fn probe(path: &Path) -> bool {
+async fn probe(path: &Path) -> ProbeState {
     match rpc::with_timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
         // SAFETY: geteuid 只返回本进程的有效 UID，没有指针参数。
-        Ok(Ok(stream)) => stream
-            .peer_cred()
-            .is_ok_and(|cred| cred.uid() == unsafe { libc::geteuid() }),
-        Ok(Err(_)) | Err(_) => false,
+        Ok(Ok(stream))
+            if stream
+                .peer_cred()
+                .is_ok_and(|cred| cred.uid() == unsafe { libc::geteuid() }) =>
+        {
+            ProbeState::Reachable
+        }
+        Ok(_) => ProbeState::Unreachable,
+        Err(_) => ProbeState::Unknown,
     }
 }
 
@@ -418,7 +448,7 @@ mod tests {
                 .contains("does not match")
         );
         let state = wrong_bee.reachable().await;
-        assert!(!state.member);
+        assert_eq!(state.member, ProbeState::Unreachable);
         assert!(state.member_error.unwrap().contains("does not match"));
         server.abort();
         std::fs::remove_file(path).unwrap();

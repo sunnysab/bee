@@ -8,7 +8,7 @@
 //! 连接拉起新实例。
 
 use crate::{
-    bee::{Bee, MemberCache, SocketBee},
+    bee::{Bee, MemberCache, ProbeState, SocketBee},
     envelope,
     key::{self, KeyState},
     policy::{self, Route},
@@ -18,11 +18,17 @@ use bee_apiary_core::{
     rpc::{self, Hex, Id, MAX_INPUT, Request, Response},
 };
 use bee_node::network_registry::{self, Network, Registry};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::json;
 use std::{io, path::PathBuf, time::Duration};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+
+// Each uncached member verification holds two connections; keep two of its eight slots free
+// even when several registrations point at the same member socket within this enumeration.
+const UPSTREAM_CONCURRENCY: usize = 3;
+const UPSTREAM_DEADLINE: Duration = Duration::from_secs(3);
 
 /// 治理 op 签名输入的上界：`OP_SIGN_DOMAIN`（20 字节）加 `MAX_OP`（800）。
 ///
@@ -189,10 +195,10 @@ impl Bridge {
                     Response::result(
                         id,
                         json!({
-                            "bridge": {"version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "socket": self.config.socket, "idle_seconds": self.config.idle.as_secs()},
+                            "bridge": self.bridge_info(),
                             "upstreamId": selected.instance,
                             "networkId": selected.network,
-                            "bee": {"member_socket": selected.member_socket, "member_reachable": reachable.member, "member_error": reachable.member_error, "admin_socket": selected.admin_socket, "admin_reachable": reachable.admin},
+                            "bee": {"member_socket": selected.member_socket, "member_reachable": reachable.member == ProbeState::Reachable, "member_error": reachable.member_error, "admin_socket": selected.admin_socket, "admin_reachable": reachable.admin == ProbeState::Reachable},
                             "signer_ready": signer.ready(), "signer_state": signer.state(),
                             "signer_path": selected.signer_file,
                         }),
@@ -219,38 +225,42 @@ impl Bridge {
         }
     }
 
+    fn bridge_info(&self) -> serde_json::Value {
+        json!({"version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(), "socket": self.config.socket, "idle_seconds": self.config.idle.as_secs()})
+    }
+
     async fn upstreams(&self, registry: &Registry) -> serde_json::Value {
-        if !registry.networks.iter().any(|network| network.enabled) {
-            let errors: Vec<_> = registry
-                .errors
-                .iter()
-                .map(|error| json!({"path": error.path, "message": error.message}))
-                .collect();
-            return json!({"upstreams": [], "errors": errors});
+        let mut completed: Vec<Option<serde_json::Value>> = std::iter::repeat_with(|| None)
+            .take(registry.networks.len())
+            .collect();
+        let mut pending = registry.networks.iter().enumerate();
+        let mut probes = FuturesUnordered::new();
+        for (index, network) in pending.by_ref().take(UPSTREAM_CONCURRENCY) {
+            probes.push(probe_upstream(index, network, &self.member_cache));
         }
-        let mut upstreams = Vec::with_capacity(registry.networks.len());
-        for network in &registry.networks {
-            let reachable = network_bee(network, &self.member_cache).reachable().await;
-            let signer = network_signer(network);
-            upstreams.push(json!({
+        let _ = tokio::time::timeout(UPSTREAM_DEADLINE, async {
+            while let Some((index, result)) = probes.next().await {
+                completed[index] = Some(result);
+                if let Some((next, network)) = pending.next() {
+                    probes.push(probe_upstream(next, network, &self.member_cache));
+                }
+            }
+        })
+        .await;
+        let upstreams: Vec<_> = registry.networks.iter().zip(completed).map(|(network, result)| {
+            result.unwrap_or_else(|| json!({
                 "id": network.instance, "label": network.name, "networkId": network.network,
                 "enabled": network.enabled,
-                "status": {
-                    "member": if reachable.member { "reachable" } else { "unreachable" },
-                    "admin": if reachable.admin { "reachable" } else { "unreachable" },
-                    "signer": if signer.ready() { "ready" } else { "unavailable" },
-                    "unit": "unknown"
-                },
-                "memberError": reachable.member_error,
-                "signerError": if signer.ready() { None } else { Some(signer.state()) },
-            }));
-        }
+                "status": {"member": "unknown", "admin": "unknown", "signer": "unknown", "unit": "unknown"},
+                "memberError": "Upstream enumeration deadline exceeded", "signerError": null,
+            }))
+        }).collect();
         let errors: Vec<_> = registry
             .errors
             .iter()
-            .map(|error| json!({"path": error.path, "message": error.message}))
+            .map(|error| json!({"instance": if error.path.parent() == Some(self.registry.as_path()) { error.path.file_stem().and_then(|name| name.to_str()) } else { None }, "path": error.path, "message": error.message}))
             .collect();
-        json!({"upstreams": upstreams, "errors": errors})
+        json!({"bridge": self.bridge_info(), "upstreams": upstreams, "errors": errors})
     }
 }
 
@@ -295,6 +305,30 @@ fn network_bee<'a>(network: &'a Network, cache: &'a MemberCache) -> SocketBee<'a
         network.admin_socket.as_deref(),
         &network.network,
         cache,
+    )
+}
+
+async fn probe_upstream(
+    index: usize,
+    network: &Network,
+    cache: &MemberCache,
+) -> (usize, serde_json::Value) {
+    let reachable = network_bee(network, cache).reachable().await;
+    let signer = network_signer(network);
+    (
+        index,
+        json!({
+            "id": network.instance, "label": network.name, "networkId": network.network,
+            "enabled": network.enabled,
+            "status": {
+                "member": reachable.member.as_str(),
+                "admin": reachable.admin.as_str(),
+                "signer": if signer.ready() { "ready" } else { "unavailable" },
+                "unit": "unknown"
+            },
+            "memberError": reachable.member_error,
+            "signerError": if signer.ready() { None } else { Some(signer.state()) },
+        }),
     )
 }
 
@@ -587,6 +621,102 @@ mod registry_tests {
             admin_socket: Some("/tmp/admin.sock".into()),
             admin_public_key: None,
         }
+    }
+
+    #[tokio::test]
+    async fn all_disabled_registrations_remain_visible() {
+        let mut item = network("home");
+        item.enabled = false;
+        item.member_socket = "/dev/null/member.sock".into();
+        item.admin_socket = None;
+        let registry = Registry {
+            networks: vec![item],
+            errors: vec![],
+        };
+        let bridge = Bridge::new(BridgeConfig::default(), "/registry".into());
+        let result = bridge.upstreams(&registry).await;
+        assert_eq!(result["upstreams"][0]["id"], "home");
+        assert_eq!(result["upstreams"][0]["enabled"], false);
+        assert_eq!(result["errors"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn valid_registration_and_registry_errors_are_both_reported() {
+        let mut item = network("home");
+        item.member_socket = "/dev/null/member.sock".into();
+        item.admin_socket = None;
+        let registry = Registry {
+            networks: vec![item],
+            errors: vec![network_registry::EntryError {
+                path: "/registry/bad.toml".into(),
+                message: "invalid registry TOML".into(),
+            }],
+        };
+        let bridge = Bridge::new(BridgeConfig::default(), "/registry".into());
+        let result = bridge.upstreams(&registry).await;
+        assert_eq!(result["upstreams"][0]["id"], "home");
+        assert_eq!(result["errors"][0]["instance"], "bad");
+        assert_eq!(result["errors"][0]["message"], "invalid registry TOML");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_deadline_keeps_unfinished_upstreams_unknown() {
+        let path = std::env::temp_dir().join(format!(
+            "bee-stall-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let registry = Registry {
+            networks: (0..64)
+                .map(|index| {
+                    let mut item = network(&format!("net-{index}"));
+                    item.member_socket = if index == 0 {
+                        "/dev/null/member.sock".into()
+                    } else {
+                        path.clone()
+                    };
+                    item.admin_socket = None;
+                    item
+                })
+                .collect(),
+            errors: vec![],
+        };
+        let bridge = Bridge::new(BridgeConfig::default(), "/registry".into());
+        let started = tokio::time::Instant::now();
+        let result = bridge.upstreams(&registry).await;
+        let elapsed = started.elapsed();
+        let entries = result["upstreams"].as_array().unwrap();
+        assert_eq!(entries.len(), 64);
+        assert!(elapsed <= UPSTREAM_DEADLINE);
+        assert_eq!(entries[0]["status"]["member"], "unreachable");
+        assert!(
+            entries
+                .iter()
+                .skip(1)
+                .all(|entry| entry["status"]["member"] == "unknown")
+        );
+        let attempted = entries
+            .iter()
+            .filter(|entry| entry["memberError"] == "Member network verification timed out")
+            .count();
+        let unfinished = entries
+            .iter()
+            .filter(|entry| entry["memberError"] == "Upstream enumeration deadline exceeded")
+            .count();
+        assert!(
+            attempted >= UPSTREAM_CONCURRENCY,
+            "concurrent probes must make progress: {attempted}"
+        );
+        assert!(unfinished > 0, "deadline must preserve unfinished entries");
+        println!(
+            "PARTIAL_TIMEOUT completed=unreachable attempted={attempted} unfinished={unfinished} elapsed={elapsed:?}"
+        );
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
