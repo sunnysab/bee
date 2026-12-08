@@ -89,6 +89,7 @@ const ADMIN_READS: &[&str] = &[
     "observability.statistics",
     "observability.nodes",
     "audit.list",
+    "services.definition_template",
     "services.list",
     "services.candidates",
     "requests.get",

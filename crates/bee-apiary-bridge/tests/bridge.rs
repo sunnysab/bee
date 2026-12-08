@@ -80,6 +80,7 @@ fn policy_only_exposes_explicit_read_and_write_methods() {
         "acl.rules",
         "ipam.pools",
         "observability.topology",
+        "services.definition_template",
         "config.get",
     ] {
         assert_eq!(policy::route(name), Route::AdminRead, "{name}");

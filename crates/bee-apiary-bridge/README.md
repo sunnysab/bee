@@ -123,8 +123,8 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 - admin 只读：`config.get`、`config.reload_status`、`config.validate`、
   `management.capabilities`、`management.commits`、
   `management.connectivity_policies`、`management.wait_commit`、`members.list`、
-  `acl.rules`、`ipam.*`、`observability.*`、`audit.list`、`services.list`、
-  `services.candidates`、`requests.get`、`network.export`、`proxy.status`、
+  `acl.rules`、`ipam.*`、`observability.*`、`audit.list`、`services.definition_template`、
+  `services.list`、`services.candidates`、`requests.get`、`network.export`、`proxy.status`、
   `exposure.status`、`guest.status`、`guest.grant_status`、`tickets.inspect`。
 - 桥本地：`apiary.upstreams`、`apiary.health`、`apiary.sign_op`。
 - 允许的写：`node.stop`、`node.disconnect`、`config.reload`、
