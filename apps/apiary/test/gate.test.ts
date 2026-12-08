@@ -32,6 +32,12 @@ test('探测中与已连接：门禁不放行页面的判定', () => {
   assert.equal(gateState('connected', denied, notMember).kind, 'ready')
 })
 
+test('只有桥明确报告没有网络时才显示空态', () => {
+  assert.equal(gateState('connected', null, notMember, true).kind, 'no-networks')
+  assert.equal(gateState('connected', null, notMember, false).kind, 'ready')
+  assert.equal(gateState('probing', null, notMember, true).kind, 'probing')
+})
+
 test('权限拒绝：拦在门外，给出事实行与可做的动作', () => {
   const gate = gateState('unavailable', denied, notMember)
   assert.equal(gate.kind, 'blocked')

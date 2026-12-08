@@ -24,6 +24,7 @@ export type JsonObject = object
 export interface BridgeInfo {
   version: string
   socket: string
+  upstreams?: unknown[]
 }
 
 export interface BridgeEvent {

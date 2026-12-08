@@ -39,10 +39,12 @@ export interface ConnectionFailure {
 
 interface ConnectionState {
   status: ConnectionStatus
-  /** 兼容字段：等同于 `status === 'connected'`，页面按它决定是否发请求。 */
+  /** 是否可以向已注册网络发送请求。 */
   attached: boolean
   /** 探测失败的结构化原因；已连接时为 `null`。 */
   failure: ConnectionFailure | null
+  /** 桥明确报告没有已注册网络时为 true；旧桥未提供列表时为 false。 */
+  noNetworks: boolean
   /** 当前实际连上的控制 socket；未连接时为空串。由页脚展示。 */
   socket: string
   /** 桥成功应答后调用；失败路径绝不能走这里。 */
@@ -135,12 +137,14 @@ export const useConnection = create<ConnectionState>((set, get) => {
     status: 'probing',
     attached: false,
     failure: null,
+    noNetworks: false,
     socket: '',
     attach: (info) =>
       set({
         status: 'connected',
-        attached: true,
+        attached: info.upstreams?.length !== 0,
         failure: null,
+        noNetworks: info.upstreams?.length === 0,
         socket: info.socket,
       }),
     probe: async (silent = false) => {
@@ -148,7 +152,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
       const started = Date.now()
       const connected = get().status === 'connected'
       // 静默复探且已连接时不改状态文案，避免状态点闪动。
-      if (!silent) set({ status: 'probing', attached: false, failure: null })
+      if (!silent) set({ status: 'probing', attached: false, failure: null, noNetworks: false })
 
       const bridge = getBridge()
       let outcome: ProbeOutcome
@@ -171,14 +175,14 @@ export const useConnection = create<ConnectionState>((set, get) => {
       if (current !== generation) return
 
       if (outcome.kind === 'connected') {
-        // 已连接时静默复探成功不必重建状态，避免无谓的重渲染。
-        if (silent && connected) return
+        if (silent && connected && get().noNetworks === (outcome.info.upstreams?.length === 0)) return
         get().attach(outcome.info)
         return
       }
       set({
         status: 'unavailable',
         attached: false,
+        noNetworks: false,
         socket: '',
         failure: describeFailure(outcome.error),
       })

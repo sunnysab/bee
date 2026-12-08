@@ -31,8 +31,6 @@ import type {
   TicketIssueResult,
   TopologyItem,
   SubmitReceipt,
-  UnitStartResult,
-  UnitState,
 } from './types'
 
 /**
@@ -119,10 +117,6 @@ export const api = {
   health: () => invoke<{ signer_ready?: boolean; signer_state?: string; signer_path?: string }>(
     'apiary.health',
   ),
-  /** 桥自己的方法：经 D-Bus 请求 systemd 启动 bee.service，不走 bee 的 RPC。 */
-  nodeStart: () => invoke<UnitStartResult>('apiary.node.start'),
-  /** 桥自己的方法：读取 bee.service 的单元状态。 */
-  nodeLifecycle: () => invoke<UnitState>('apiary.node.lifecycle'),
   /**
    * 签发 / 撤销票据。
    *

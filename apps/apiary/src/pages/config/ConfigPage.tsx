@@ -2,7 +2,7 @@ import { CheckCircle2, History, PenLine, RefreshCw, RotateCcw, Server } from 'lu
 import { useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { api } from '../../api/client'
-import { useConfig, useNodeLifecycle } from '../../api/queries'
+import { useConfig } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import type { ConfigValidateResult } from '../../api/types'
 import { parseToml, stringifyToml, topLevelPatch } from '../../lib/toml'
@@ -47,9 +47,7 @@ const READ_ONLY_FIELDS = [
 /** 配置：本机事实、等宽编辑、变更对比、热重载/重启字段清单。 */
 export function ConfigPage() {
   const config = useConfig()
-  const lifecycle = useNodeLifecycle()
   const node = useNodeStatus()
-  const start = useMutation({ mutationFn: () => api.nodeStart(), onSuccess: () => void lifecycle.refetch() })
   const [draft, setDraft] = useState<string | null>(null)
   const [parseError, setParseError] = useState<string | null>(null)
   const [validation, setValidation] = useState<ConfigValidateResult | null>(null)
@@ -112,7 +110,6 @@ export function ConfigPage() {
         title="设置"
         actions={
           <>
-            {(lifecycle.data?.active_state === 'inactive' || lifecycle.data?.active_state === 'failed') ? <Button variant="primary" size="sm" disabled={start.isPending} onClick={() => start.mutate()}>{start.isPending ? '启动中…' : '启动节点'}</Button> : null}
             <Button
               variant="secondary"
               size="sm"
@@ -138,7 +135,7 @@ export function ConfigPage() {
         }
       />
       {node.data ? <div className="flex flex-wrap gap-4 text-base"><span className="break-all">网络 {node.data.network_id}</span><span className="break-all">地址 {node.data.node_ipv6 ?? node.data.node_ipv4 ?? '—'}</span></div> : null}
-      {start.isError ? <p className="text-[var(--destructive-text)]">{start.error.message}</p> : null}
+      {node.data ? <p className="text-base">节点状态：{node.data.ready ? '已就绪' : '未就绪'}</p> : node.isError ? <p className="text-base">节点状态不可读取</p> : null}
 
       <ReadGate
         query={config}

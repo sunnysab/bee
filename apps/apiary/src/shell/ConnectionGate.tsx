@@ -230,6 +230,22 @@ export function ConnectionGate({
   )
 }
 
+export function NoNetworksGate() {
+  const probe = useConnection((state) => state.probe)
+
+  return (
+    <div className="flex min-h-dvh w-full items-center justify-center bg-[var(--bg)] px-4 text-[var(--fg)]">
+      <div className="flex w-full max-w-[520px] flex-col gap-6 rounded-[var(--radius-group)] border border-[var(--border)] bg-[var(--panel)] p-5 md:p-7">
+        <Brandmark />
+        <h1 className="text-[20px] font-semibold">没有已注册的网络</h1>
+        <p className="text-lg">本机还没有配置任何 bee 网络。</p>
+        <a className="text-lg font-semibold text-[var(--honey-text)] underline" href="https://github.com/sunnysab/bee/blob/master/docs/apiary-install.md" target="_blank" rel="noreferrer">查看安装文档</a>
+        <div><Button variant="secondary" onClick={() => void probe()}>重新检测</Button></div>
+      </div>
+    </div>
+  )
+}
+
 /** 门禁的探测态：居中一行，同样不渲染任何页面。 */
 export function ConnectionGateProbing() {
   return (
