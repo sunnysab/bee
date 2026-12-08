@@ -161,6 +161,7 @@ class BeeVpnService : VpnService() {
     private fun buildTunnel(profile: TunnelProfile): android.os.ParcelFileDescriptor {
         val builder = Builder()
             .setSession("Apiary")
+            .setBlocking(false)
             .setMtu(TunnelProfile.MTU)
             // 本应用（含 :bee 进程）的流量必须绕过隧道，否则管理通道会绕回 TUN。
             .addDisallowedApplication(packageName)
@@ -317,7 +318,7 @@ class BeeVpnService : VpnService() {
         }
 
         data class Ready(val generation: Long, val lanPrefixes: Int) : State {
-            override val summary: String get() = "已就绪，隧道由节点接管"
+            override val summary: String get() = "TUN 已接入；成员路径不可用，流量无法送达"
         }
 
         data class Unauthorized(override val summary: String) : State

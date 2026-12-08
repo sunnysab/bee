@@ -162,8 +162,8 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 | Linux 控制面依赖 | Android 的替代 |
 |---|---|
 | systemd fd 3 激活、`setns` 进入业务命名空间、`setuid` 降权 | 无；运行时只跑在应用自己的进程与 UID 里。 |
-| 治理状态（`management`）、票据授权落盘（`authorization`）、自治/控制器 | 无；成员集合来自配置里静态列出的票据，被签名的票据只作为**已知**邻居的凭证。 |
-| IPAM 地址视图与 `ip` 命令物化的路由 | 无；没有成员地址就没有 IP 业务。 |
+| 治理状态、票据授权落盘、自治/控制器 | 只读签名快照与静态票据；无持久授权 floor、在线同步或成员控制器。 |
+| IPAM 地址视图与 `ip` 命令物化的路由 | 快照构造只读 IPAM 视图；VpnService 建立时配置地址和路由，不等于动态路由版本确认。 |
 | `/dev/net/tun` | VpnService 交付的描述符，见下文「TUN 交接」。 |
 
 **能做什么**（已在 Android 目标编译，未在真机运行）：
@@ -177,12 +177,10 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 **不能做什么**（编译期或运行期明确拒绝，不是静默跳过）：
 
 - 为未知成员准入：那需要治理面（Members + 授权的持久 floor），Android 没有；
-- 交付 IP 包：没有地址视图，`receive_ip` 的每个包都记为
-  `IP_DELIVERY_WITHOUT_DEVICE` 丢弃；
-- 读写 TUN：`nativeSetTunFd` 一律关闭描述符并返回 `EMBEDDED_RUNTIME_UNAVAILABLE`。
+- 创建端到端成员路径：当前没有 `send_mesh` 所需的目标管理、会话和路径控制器；
+- 转发应用流量：TUN 读到的帧记为 `IP_DELIVERY_WITHOUT_PATH` 后丢弃，接收队列若有经现有门禁授权的包则写回 TUN；这不构成可用 IP 隧道。
 
-`platform.rs` 的 `Platform for VpnService` 仍然只在契约层：`Attached` 已能在两个平台接管
-已建好的描述符，但 Android 侧没有地址计划可物化，也就没有实现它的必要。
+`platform::Attached` 接管非阻塞 VpnService 描述符；`Platform for VpnService` 的动态地址计划确认仍未实现。
 
 ### 第一档：Android 编译
 
@@ -218,17 +216,36 @@ Android 没有 permit 与 `IP_RECVERR`，因此下列能力在**编译期**就�
 不存在 34 条）。根因不是门控写法，而是 `Node` 的治理面整套缺席。`android.rs` 走的是另一
 条路径——普通节点 + 静态配置，而不是 `serve_embedded`。
 
-### TUN 交接（第三档，未实现）
+### TUN 设备层与成员控制面缺口
 
-Kotlin 侧的顺序已经就位（`BeeVpnService.begin()`）：`prepare` → `Builder.establish()` →
-`registerProtect` → `nativeStart` → `detachFd()` → `nativeSetTunFd(fd, generation)`。
-Rust 侧接收后**关闭描述符**并返回错误，因为即使接管了 fd 也没有消费者：
+Kotlin 的顺序是 `prepare` → `Builder.establish()` → `registerProtect` → `nativeStart` →
+`detachFd()` → `nativeSetTunFd(fd, generation)`。Builder 显式选择非阻塞模式；Rust 用
+`Attached` 接管无 virtio 头的设备，停机或替换时关闭 fd。设备每轮读取的帧都丢弃并计数，
+已由现有接收授权通过的包可以写回。**这不是可用连接：进入 VPN 路由的流量不能出站。**
 
-1. 成员地址来自 IPAM（治理面），Android 上没有 `Desired`，`Bridge::materialize` 无从取值；
-2. `Bridge::pump` 依赖 `Node::{send_mesh, receive_ip, routing_*}` 这一整组治理面方法。
+缺口在 `connect_mesh` → `enrollment.controller`：目标注册、规划与维护 READY 路径、
+Noise 会话协商、成员租约核验、过期和失效处理必须共同工作。`send_mesh` 依赖这整条链，
+并非只要从 IPAM 找到目的成员就能发送。Android 当前通过静态票据和签名快照建立只读视图，
+但没有 Linux enrollment 的持久授权 floor、controller 和 autonomy。
 
-所以真正的阻塞点不是 VpnService 或 fd 交接（`platform::Attached` 已验证两平台都能接管已
-打开的 fd），而是**成员地址视图**：它属于 E/F 节说的治理面，是独立的一步。
+不能仅放宽 `controller.rs` 的 `cfg`：它持有 enrollment 的 controller 状态，调用成员租约、
+自治拓扑和治理状态，还使用 Linux 的 bind/native permit 及宿主能力；enrollment 本身依赖
+Linux 管理配置和授权持久化。也不能伪造 enrollment 或绕过 ACL。
+
+后续需要分层实现并分别验证：
+
+1. **成员信任与时钟**：定义 Android 的票据准入、过期、撤销和抗回滚持久状态，以及快照刷新；
+   在出站、入站和队列重验处接入真正的租约检查，保留现有治理 ACL。
+2. **控制器内核**：从 Linux enrollment 解耦目标生命周期、规划、会话握手、路径安装、重试、
+   失效和 READY 选择；明确拓扑与平台网络能力输入，不复制 Linux 命名空间实现。
+3. **平台适配**：使用 Android 受保护的外层 socket 和网络变更事件；对 VpnService 配置版本
+   与设备代次建立真实的地址/路由物化确认，不把创建 fd 当作确认。
+4. **数据面**：共享 IP 解析、成员选路、地址来源校验和入站分类，先明确服务 ACL、租约与
+   队列的跨平台契约，再以现有授权链连接发送与接收；LAN 转发和在线治理同步另行设计。
+5. **验证**：覆盖租约到期、撤销、路径切换与 ACL 拒绝，再用双成员真机验证出入站及生命周期。
+
+当前接收路径沿用 `receive_ip` 的治理与包 ACL，但没有 Linux 的独立服务 ACL；后续任何使
+入站路径真正可达的工作都必须先补齐其授权契约。
 
 ## H. 本轮实测（Android 运行时）
 
@@ -255,16 +272,3 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
 **未在真机验证**：本轮没有可用设备，也没有跑 Gradle/APK 构建。`android.rs` 的线程启动、
 NeighborAuth 与转发只在编译层面成立。
 
-### 第三档调研：VpnService 的 fd 交接
-
-Kotlin 侧 `BeeVpnService` 已经完整：`prepare` 授权 → `Builder.establish()`（含 MTU 1280、
-`addDisallowedApplication(packageName)` 避免回流）→ `registerProtect(this)` →
-`nativeStart(node.toml)` → `detachFd()` 交给 `nativeSetTunFd`。唯一的前台服务约束是
-`establish()` 必须在 `startForeground` 之后，而这条 Kotlin 已经不违反。
-
-阻塞点在 Rust 侧，且不是 fd：`platform::Attached::adopt` 只做 `fcntl(F_GETFL)` 的
-非阻塞核验，两个平台都能接管已打开的 TUN；`Tun::from_host_file` 只在 Linux 的 permit
-路径使用。真正缺的是**包的去向**——`Bridge::pump` 需要的 `Node::{address_view,
-check_member_lease, routing_publish/next_hop, send_mesh, receive_ip}` 全部来自治理面，
-而治理面的持久 floor（`authorization` + `members`）在 Android 上没有。因此「接上 TUN」
-等价于「在 Android 上重建成员地址视图」，与第二档不在同一量级。

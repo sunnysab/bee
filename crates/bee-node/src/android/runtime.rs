@@ -3,11 +3,12 @@
 //! 配置的形状与校验在 [`super::config`]；这里只关心节点怎么活。
 
 use super::{config, view};
-use crate::{Limits, Node, journal::Journal};
+use crate::{Limits, Node, journal::Journal, platform};
 use bee_core::{
     Error, NetworkId, NodeId, Result, identity::Trust, membership::Members, policy::DirectPolicy,
 };
 use std::{
+    os::fd::{AsRawFd, OwnedFd},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -20,13 +21,14 @@ use std::{
 const LEASE: u64 = 65_536;
 /// 重新预留的触发水位。
 const LOW_WATER: u64 = 16_384;
-/// 一次 poll 批次的间隔。没有 TUN 与业务队列，空闲期的代价只有一次非阻塞读。
+/// 一次 poll 批次的间隔；TUN 必须是非阻塞的。
 const TICK: Duration = Duration::from_millis(10);
 
 /// 运行中的节点。停机只清标志，线程自己退出；`JoinHandle` 在 [`stop`] 里回收。
 struct Running {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    tun: Arc<Mutex<Option<platform::Attached>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -47,18 +49,21 @@ pub(crate) fn start(config_path: &Path) -> Result<()> {
     let config = config::load(config_path)?;
     let (node, peers, journal) = build_node(&config)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let tun = Arc::new(Mutex::new(None));
     let last_error = Arc::new(Mutex::new(None));
     let thread = {
         let stop = Arc::clone(&stop);
         let last_error = Arc::clone(&last_error);
+        let tun = Arc::clone(&tun);
         std::thread::Builder::new()
             .name("bee-android".into())
-            .spawn(move || run((node, peers, journal), stop, last_error))
+            .spawn(move || run((node, peers, journal), stop, tun, last_error))
             .map_err(|_| Error::Invalid("RUNTIME_THREAD_SPAWN_FAILED"))?
     };
     *slot = Some(Running {
         stop,
         thread: Some(thread),
+        tun,
         last_error,
     });
     Ok(())
@@ -74,6 +79,11 @@ pub(crate) fn stop() -> Result<()> {
     if let Some(thread) = running.thread.take() {
         let _ = thread.join();
     }
+    running
+        .tun
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
     Ok(())
 }
 
@@ -88,13 +98,48 @@ pub(crate) fn last_error() -> Option<String> {
     })
 }
 
-/// 接管一个 VpnService 交付的 TUN 描述符。
-///
-/// 描述符**总是**在返回前关闭：虽然已有只读治理视图，TUN 的读写与路径建立尚未接入。
-/// 保留一个没人读写的设备会泄漏 fd，并让 Kotlin 误以为隧道已经接通。
-pub(crate) fn set_tun(fd: std::os::fd::OwnedFd) -> Result<()> {
-    drop(fd);
-    Err(Error::Invalid("TUN_NOT_WIRED"))
+/// Validate the JNI integer before constructing an owned descriptor.
+pub(crate) fn validate_tun_fd(fd: i32) -> Result<()> {
+    // SAFETY: F_GETFD only inspects the descriptor and takes no pointer.
+    if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(Error::Invalid("TUN_FD_INVALID"));
+    }
+    Ok(())
+}
+
+/// 接管非阻塞的 VpnService TUN；替换旧设备时立即关闭旧描述符。
+/// 失败时关闭传入的描述符，不改变已接管的设备。
+pub(crate) fn set_tun(fd: OwnedFd) -> Result<()> {
+    let slot = runtime();
+    let running = slot.as_ref().ok_or(Error::Invalid("RUNTIME_NOT_RUNNING"))?;
+    if running
+        .thread
+        .as_ref()
+        .is_some_and(|thread| thread.is_finished())
+    {
+        return Err(Error::Invalid("RUNTIME_NOT_RUNNING"));
+    }
+    // Android TUN is a character device; datagram sockets are supported for host tests.
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fd is owned and stat points to writable storage for one stat structure.
+    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: successful fstat initialized the entire structure.
+    let kind = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
+    if kind != libc::S_IFCHR && kind != libc::S_IFSOCK {
+        return Err(Error::Invalid("PLATFORM_DEVICE_TYPE"));
+    }
+    let device = platform::Attached::adopt(platform::DeviceSpec {
+        fd,
+        name: "bee0".into(),
+        vnet: false,
+    })?;
+    *running
+        .tun
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(device);
+    Ok(())
 }
 
 /// 建节点，并返回需要周期性地重新发起 Hop 的邻居与必须活到线程结束的序号日志。
@@ -187,11 +232,13 @@ fn unix_wall() -> Result<u64> {
 fn run(
     (mut node, peers, mut journal): (Node, Vec<NodeId>, Journal),
     stop: Arc<AtomicBool>,
+    tun: Arc<Mutex<Option<platform::Attached>>>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     let started = Instant::now();
     let mut last_dial = None;
     let mut failure = None;
+    let mut buffer = [0u8; 65_536];
     while !stop.load(Ordering::Acquire) {
         let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = (|| -> Result<()> {
@@ -210,10 +257,29 @@ fn run(
                 node.signer =
                     bee_core::control::ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
             }
-            // 没有 TUN 就没有投递目的地。丢弃会计入统计，而不是当成「已送达」。
-            while node.receive_ip().is_some() {
-                node.record_drop(Error::Invalid("IP_DELIVERY_WITHOUT_DEVICE"));
+            let mut device = tun.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(device) = device.as_mut() {
+                // Bound each tick so continuous TUN traffic cannot starve control or stop.
+                for _ in 0..16 {
+                    if device.read_frame(&mut buffer)?.is_none() {
+                        break;
+                    }
+                    node.record_drop(Error::Invalid("IP_DELIVERY_WITHOUT_PATH"));
+                }
+                for _ in 0..32 {
+                    let Some(received) = node.receive_ip() else {
+                        break;
+                    };
+                    if let Err(error) = device.write_frame(&received.packet) {
+                        node.record_drop(error);
+                    }
+                }
+            } else {
+                while node.receive_ip().is_some() {
+                    node.record_drop(Error::Invalid("IP_DELIVERY_WITHOUT_DEVICE"));
+                }
             }
+            drop(device);
             super::dial_if_due(&mut last_dial, now, || {
                 for peer in &peers {
                     if node.neighbor_epoch(*peer).is_some() {
@@ -245,7 +311,64 @@ fn run(
         }
         std::thread::sleep(TICK);
     }
+    tun.lock().unwrap_or_else(|error| error.into_inner()).take();
     if let Ok(mut slot) = last_error.lock() {
         *slot = failure;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::File, os::unix::net::UnixDatagram};
+
+    #[test]
+    fn tun_handoff_reads_writes_rejects_bad_descriptors_and_closes_on_stop() {
+        let (tun, peer) = UnixDatagram::pair().unwrap();
+        tun.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let tun_slot = Arc::new(Mutex::new(None));
+        *runtime() = Some(Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            tun: Arc::clone(&tun_slot),
+            last_error: Arc::new(Mutex::new(None)),
+        });
+        set_tun(tun.into()).unwrap();
+        peer.send(b"outbound IP").unwrap();
+        {
+            let mut slot = tun_slot.lock().unwrap();
+            let device = slot.as_mut().unwrap();
+            let mut buffer = [0; 64];
+            let size = device.read_frame(&mut buffer).unwrap().unwrap();
+            assert_eq!(&buffer[..size], b"outbound IP");
+            device.write_frame(b"inbound IP").unwrap();
+        }
+        let mut buffer = [0; 64];
+        let size = peer.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..size], b"inbound IP");
+
+        let (blocking, _) = UnixDatagram::pair().unwrap();
+        assert!(matches!(
+            set_tun(blocking.into()),
+            Err(Error::Invalid("PLATFORM_DEVICE_BLOCKING"))
+        ));
+        let regular_file = File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(matches!(
+            set_tun(regular_file.into()),
+            Err(Error::Invalid("PLATFORM_DEVICE_TYPE"))
+        ));
+        assert!(matches!(
+            validate_tun_fd(-1),
+            Err(Error::Invalid("TUN_FD_INVALID"))
+        ));
+
+        stop().unwrap();
+        assert!(peer.send(b"closed").is_err());
+        let (unattached, _) = UnixDatagram::pair().unwrap();
+        assert!(matches!(
+            set_tun(unattached.into()),
+            Err(Error::Invalid("RUNTIME_NOT_RUNNING"))
+        ));
     }
 }
