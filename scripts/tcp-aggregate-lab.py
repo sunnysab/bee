@@ -138,18 +138,27 @@ def validate_flow_fields(value, members, mode):
     return expected
 
 
+def member_bind(mode, index):
+    port = FIXED_PORTS[index]
+    bind4, bind6 = f'127.0.0.1:{port}', f'[::1]:{port}'
+    if mode == 'single4':
+        return [bind4]
+    if mode == 'single6':
+        return [bind6]
+    return [bind4, bind6]
+
+
 def member_profile(mode, profile, index, members):
     require(mode in MODES, 'UNKNOWN_MODE')
     require(profile in PROFILES, 'UNKNOWN_PROFILE')
-    port = FIXED_PORTS[index]
-    if mode == 'single4':
-        bind, path_mode = [f'127.0.0.1:{port}'], 'failover'
-    elif mode == 'single6':
-        bind, path_mode = [f'[::1]:{port}'], 'failover'
-    else:
-        bind = [f'127.0.0.1:{port}', f'[::1]:{port}']
+    path_mode = 'failover'
+    if mode == 'aggregate':
         path_mode = 'aggregate' if index == 0 else 'flow_balance'
-    result = {'path_mode': path_mode, 'bind': bind, 'exposure_enabled': False}
+    result = {
+        'path_mode': path_mode,
+        'bind': member_bind(mode, index),
+        'exposure_enabled': False,
+    }
     if mode == 'aggregate' and index == 0:
         result['aggregate'] = {
             **expected_flow(mode, members),
@@ -947,6 +956,8 @@ def run_case(ctx, analysis):
 
 def execute(binary, output, mode, profile):
     global MODE, PROFILE
+    for index in range(len(FIXED_PORTS)):
+        FLOW.reject_loopback_bind(member_bind(mode, index))
     MODE, PROFILE = mode, profile
     require(not output.exists(), 'OUTPUT_ALREADY_EXISTS')
     namespace = FLOW.require_owned_namespace()
