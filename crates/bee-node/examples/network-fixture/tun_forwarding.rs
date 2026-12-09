@@ -168,20 +168,20 @@ pub fn run(args: &[String]) -> Result<()> {
         let _ = std::io::stdin().lock().take(16).read_line(&mut line);
         let _ = tx.send(());
     });
-    while !tun_is_up(&control_a)? || !tun_is_up(&control_b)? {
-        if rx.try_recv().is_ok() {
-            return Err(Error::Invalid("TUN_FORWARDING_STOPPED_BEFORE_READY"));
+    let tun_ready = loop {
+        if Instant::now() >= deadline || rx.try_recv().is_ok() {
+            break false;
         }
-        if Instant::now() >= deadline {
-            return Err(Error::Invalid("TUN_READY_DEADLINE"));
+        if tun_is_up(&control_a)? && tun_is_up(&control_b)? {
+            break true;
         }
         pump(&mut nodes, start)?;
         std::thread::sleep(Duration::from_millis(1));
-    }
+    };
     drop((control_a, control_b));
     let mut invalid = 0u64;
     let mut writes = [0u64; 2];
-    while Instant::now() < deadline && rx.try_recv().is_err() {
+    while tun_ready && Instant::now() < deadline && rx.try_recv().is_err() {
         let now = start.elapsed().as_millis() as u64;
         for (index, tun, path) in [(0, &mut tun_a, ab), (2, &mut tun_b, ba)] {
             for _ in 0..16 {
