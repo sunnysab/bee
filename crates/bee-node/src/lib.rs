@@ -6,7 +6,7 @@
 use bee_core::session::Handshake;
 use bee_core::transport::{PathChallenge, TransportKind, TransportPathId};
 use bee_core::{
-    EpochId, Error, NodeId, PathId, Result,
+    EpochId, Error, NodeId, PathId, Result, SessionScope,
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
     fragment::Reassembler,
     identity::{Identity, Trust},
@@ -142,6 +142,7 @@ mod packet_acl_tests;
 pub mod platform;
 use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;
+pub mod peering;
 #[cfg(target_os = "linux")]
 pub mod permit;
 #[cfg(target_os = "linux")]

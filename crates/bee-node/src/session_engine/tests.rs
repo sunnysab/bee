@@ -140,6 +140,7 @@ fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noi
         };
         let id = match mode {
             Mode::EndToEnd => a.begin_session(b.id(), WALL, 0),
+            Mode::Peering => unreachable!("仅覆盖成员会话"),
             Mode::NeighborAuth => a.begin_neighbor(b.id(), WALL, 0),
         }
         .unwrap();
@@ -187,6 +188,7 @@ fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noi
                 a.neighbor_epoch(b.id()).unwrap(),
                 b.neighbor_epoch(a.id()).unwrap()
             ),
+            Mode::Peering => unreachable!("仅覆盖成员会话"),
         }
     }
 }

@@ -175,22 +175,42 @@ impl Trust {
         remote_static: &[u8],
         now: u64,
     ) -> Result<()> {
-        if cert.len() != CERT_LEN || cert[..32] != self.network {
-            return Err(Error::Invalid("BAD_CERT_NETWORK_OR_LENGTH"));
-        }
-        let public: [u8; 32] = cert[32..64].try_into().expect("length checked");
-        let begin = u64::from_be_bytes(cert[96..104].try_into().expect("length checked"));
-        let end = u64::from_be_bytes(cert[104..112].try_into().expect("length checked"));
-        if begin > now || end <= now || remote_static != &cert[64..96] {
-            return Err(Error::Invalid("CERT_EXPIRED_OR_STATIC_MISMATCH"));
-        }
-        let mut input = b"mesh-identity-bind-v1\0".to_vec();
-        input.extend(&cert[..112]);
-        if self.verify(public, &input, &cert[112..])? != expected {
-            return Err(Error::Invalid("IDENTITY_MISMATCH"));
-        }
+        verify_certificate(
+            cert,
+            self.network,
+            remote_static,
+            now,
+            |public, input, signature| {
+                if self.verify(*public, input, signature)? != expected {
+                    return Err(Error::Invalid("IDENTITY_MISMATCH"));
+                }
+                Ok(())
+            },
+        )?;
         Ok(())
     }
+}
+
+pub(crate) fn verify_certificate(
+    cert: &[u8],
+    network: NetworkId,
+    remote_static: &[u8],
+    now: u64,
+    verify: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<()>,
+) -> Result<u64> {
+    if cert.len() != CERT_LEN || cert[..32] != network {
+        return Err(Error::Invalid("BAD_CERT_NETWORK_OR_LENGTH"));
+    }
+    let public = cert[32..64].try_into().expect("length checked");
+    let begin = u64::from_be_bytes(cert[96..104].try_into().expect("length checked"));
+    let end = u64::from_be_bytes(cert[104..112].try_into().expect("length checked"));
+    if begin > now || end <= now || remote_static != &cert[64..96] {
+        return Err(Error::Invalid("CERT_EXPIRED_OR_STATIC_MISMATCH"));
+    }
+    let mut input = b"mesh-identity-bind-v1\0".to_vec();
+    input.extend(&cert[..112]);
+    verify(&public, &input, &cert[112..])?;
+    Ok(end)
 }
 
 #[cfg(test)]

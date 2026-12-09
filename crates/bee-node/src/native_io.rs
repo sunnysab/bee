@@ -261,9 +261,9 @@ impl Node {
     /// the Node is rebuilt, so retiring them would turn a shutdown into a replay window.
     pub(crate) fn clear_closed_native(&mut self) {
         // The last observed Installer clock preserves quarantine and replay retention.
-        self.path_runtime
-            .paths
-            .retire_all(self.last_maintenance.unwrap_or(0) / 1000);
+        let last = self.last_maintenance.unwrap_or(0);
+        self.close_peering(last.saturating_mul(1000));
+        self.path_runtime.paths.retire_all(last / 1000);
         self.label_rates.clear();
         self.path_runtime.path_metrics.clear();
         self.reassembler = Reassembler::default();

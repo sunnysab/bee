@@ -1,6 +1,6 @@
 //! HopAuth primitives. Derivation alone does not authenticate a Neighbor.
 use crate::replay::Replay;
-use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result};
+use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope};
 use bee_wire::{HOP_TAG_LEN, MIN_LEN};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
@@ -22,7 +22,7 @@ pub(crate) fn mac(key: &[u8; 32], parts: &[&[u8]]) -> HmacSha256 {
 /// Never serialize or log this type; only authenticated Neighbor code may install it.
 pub struct HopKey {
     key: Zeroizing<[u8; 32]>,
-    network: NetworkId,
+    scope: SessionScope,
     epoch: EpochId,
 }
 
@@ -36,6 +36,25 @@ pub fn derive(
     contribution_i: &[u8; 32],
     contribution_r: &[u8; 32],
 ) -> Result<(HopKey, HopKey)> {
+    derive_scoped(
+        SessionScope::Member(network),
+        initiator,
+        responder,
+        hash,
+        contribution_i,
+        contribution_r,
+    )
+}
+
+pub(crate) fn derive_scoped(
+    scope: SessionScope,
+    initiator: NodeId,
+    responder: NodeId,
+    hash: &[u8; 32],
+    contribution_i: &[u8; 32],
+    contribution_r: &[u8; 32],
+) -> Result<(HopKey, HopKey)> {
+    let network = scope.bytes();
     if initiator == responder || initiator == [0; 32] || responder == [0; 32] {
         return Err(Error::Invalid("BAD_HOP_PEERS"));
     }
@@ -65,12 +84,12 @@ pub fn derive(
     Ok((
         HopKey {
             key: i_to_r,
-            network,
+            scope,
             epoch,
         },
         HopKey {
             key: r_to_i,
-            network,
+            scope,
             epoch,
         },
     ))
@@ -78,7 +97,10 @@ pub fn derive(
 
 impl HopKey {
     pub fn network(&self) -> NetworkId {
-        self.network
+        self.scope.bytes()
+    }
+    pub fn scope(&self) -> SessionScope {
+        self.scope
     }
     pub fn epoch(&self) -> EpochId {
         self.epoch
@@ -93,7 +115,7 @@ impl HopKey {
             &self.key,
             &[
                 b"mesh-hop-frame-v1\0",
-                &self.network,
+                &self.scope.bytes(),
                 &path,
                 &generation.to_be_bytes(),
                 &self.epoch,
@@ -224,7 +246,7 @@ mod tests {
     fn key_with_epoch(epoch: EpochId) -> Arc<HopKey> {
         Arc::new(HopKey {
             key: Zeroizing::new(std::array::from_fn(|i| i as u8)),
-            network: [0x11; 32],
+            scope: SessionScope::Member([0x11; 32]),
             epoch,
         })
     }
@@ -483,7 +505,7 @@ mod tests {
     fn hop_tag_matches_published_vector_and_covers_every_byte() {
         let key = HopKey {
             key: Zeroizing::new(std::array::from_fn(|i| i as u8)),
-            network: [0x11; 32],
+            scope: SessionScope::Member([0x11; 32]),
             epoch: [0x44; 16],
         };
         let frame = unhex::<32>("110800640000000000000001abcdef0155555555555555555555555555555555");
