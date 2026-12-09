@@ -1,6 +1,6 @@
 //! Owner-side compare-and-swap of the local TOML declaration.
 use super::{connectivity, member_config, runtime};
-use crate::Node;
+use crate::{Node, fs::protected};
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{
@@ -719,7 +719,7 @@ fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
         if !same_file()? {
             return Ok(false);
         }
-        match runtime::protected(&target, member_config::MAX_CONFIG_BYTES) {
+        match protected(&target, member_config::MAX_CONFIG_BYTES) {
             Ok(actual) => Ok(actual == expected),
             Err(error) => {
                 if !same_file()? {

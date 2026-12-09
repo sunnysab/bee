@@ -914,6 +914,9 @@ impl Sync {
         if let Some(candidate) = self.retire_published(state)? {
             return Ok(Some(candidate));
         }
+        if !self.waiting.contains_key(&(state.head().0 + 1)) {
+            return Ok(None);
+        }
         let mut candidate = state.clone();
         let mut accepted = 0;
         while accepted < MAX_RECORDS {

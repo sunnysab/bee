@@ -1,9 +1,5 @@
 //! Short Guest credential exchanges and the local rollback floor. No admin RPC or gossip.
-use crate::{
-    Node,
-    service::runtime::{protected, wall},
-    tcp::Carrier,
-};
+use crate::{Node, fs::protected, service::runtime::wall, tcp::Carrier};
 use bee_core::service::guest::{CredentialRevocation, credential_version};
 use bee_core::{
     Error, NetworkId, Result,
