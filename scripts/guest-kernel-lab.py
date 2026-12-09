@@ -98,8 +98,78 @@ def backend(address, port, label):
 
 def configure(index, config):
     config.pop('exposure_enabled', None)
-    if index == 1:
+    if index == 0:
+        config['admin_socket'] = str(Path(config['control_socket']).with_name('admin.sock'))
+        config['admin_public_key'] = config['management']['root']
+    elif index == 1:
         config['guest_bind'] = f'127.0.0.1:{PORT}'
+
+
+def fixture_admin(ctx):
+    control = Path(ctx['running'][0].control_argv[-1])
+    signer = ctx['public']['members'][0]['management']['signer_file']
+    return [str(ctx['binary']), 'admin', '--socket', str(control.with_name('admin.sock')),
+            '--admin-key', signer], signer
+
+
+def install_guest_pools(ctx):
+    admin, signer = fixture_admin(ctx)
+    # 沿用 fixture 的池 ID 与租约，把两个 Guest 池放在实验已允许的叶节点网段。
+    for pool, cidr in (('03' * 16, '10.240.0.0/24'), ('04' * 16, 'fd42:7::/64')):
+        submitted = json.loads(base.checked([*admin, 'ipam', 'set-pool', '--pool', pool,
+                                             '--cidr', cidr, '--kind', 'guest', '--lease-secs', '3600',
+                                             '--signer', signer]))
+        wait_governance(ctx, submitted['op_id'])
+
+
+def authorize_guest_resource(ctx, resource):
+    admin, signer = fixture_admin(ctx)
+    # 保留已有声明，只为当前 Guest resource 新增一项治理策略。
+    declaration = base.checked([*admin, 'network', 'export'])
+    path = ctx['work'] / f'guest-policy-{resource}.toml'
+    with open(path, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+        out.write(declaration + f'\n[[guest_policies]]\nresource = "{resource}"\n'
+                  'enabled = true\nmax_lease_secs = 120\n')
+    plan = json.loads(base.checked([*admin, '--json', 'network', 'plan', str(path)]))
+    require(plan['actions'] == [{'type': 'set_guest_policy', 'resource': resource,
+                                 'enabled': True, 'max_lease_secs': 120}], 'UNEXPECTED_GUEST_POLICY_PLAN')
+    submitted = json.loads(base.checked([*admin, 'network', 'apply', str(path), '--signer', signer]))
+    require(len(submitted['operations']) == 1, 'GUEST_POLICY_NOT_SUBMITTED')
+    wait_governance(ctx, submitted['operations'][0]['op_id'])
+
+
+def wait_governance(ctx, op):
+    running = ctx['running']
+    control = running[0].control_argv[-1]
+
+    def committed():
+        row = json.loads(base.checked([str(ctx['binary']), 'admin', '--socket', control,
+                                       'governance', 'op-status', op]))
+        return row['commit']['commit_id'] if row['state'] == 'committed' else None
+
+    head = base.wait_until(committed, f'Guest fixture governance commit {op}')
+
+    def materialized():
+        states = [actor.command({'op': 'config_status'}, 'config_status') for actor in running]
+        return all(row['head_id'] == head and row['acl_materialized'] for row in states)
+
+    base.wait_until(materialized, f'Guest fixture governance materialized on all Members: {op}')
+
+
+def guest_bundle(actor, grant_id, index):
+    def active():
+        try:
+            return actor.command({'op': 'guest_bundle', 'grant': grant_id, 'index': index},
+                                 'guest_bundle')['bundle']
+        except RuntimeError as error:
+            if str(error) not in ('MEMBER_COMMAND:MANAGEMENT_GUEST_ADDRESS_PENDING',
+                                  'MEMBER_COMMAND:GUEST_MANAGEMENT_UNAVAILABLE'):
+                raise
+            return None
+
+    bundle = base.wait_until(active, f'Guest Grant {grant_id} capability {index} ACTIVE addresses')
+    require('guest_addresses' in bundle, 'BUNDLE_MISSING_ACTIVE_ADDRESSES')
+    return bundle
 
 
 def scenario(ctx, faults=False):
@@ -117,6 +187,8 @@ def scenario(ctx, faults=False):
     resource = running[0].command({
         'op': 'guest_resource', 'guest': guest, 'local_service': LOCAL
     }, 'guest_resource')['id']
+    install_guest_pools(ctx)
+    authorize_guest_resource(ctx, resource)
     member = public['members'][1]
 
     def publish(body):
@@ -140,9 +212,7 @@ def scenario(ctx, faults=False):
     base.wait_until(lambda: all(
         part in state.read_bytes() for part in (epoch_body, forward_body, reverse_body, body)
     ), 'Guest signed grant and ACL gossip')
-    bundles = [running[1].command({
-        'op': 'guest_bundle', 'grant': grant_id, 'index': i
-    }, 'guest_bundle')['bundle'] for i in range(2)]
+    bundles = [guest_bundle(running[1], grant_id, i) for i in range(2)]
     require(all(len(b['tickets']) <= 2 and len(b['policies']) == 2 for b in bundles),
             'GUEST_DIRECTORY_DISCLOSURE')
     if faults:
@@ -323,9 +393,13 @@ def self_test():
     cap = capability('01' * 16, '02' * 32, 8080, 2, '03' * 32)
     require(len(cap) == 85 and len(policy('01' * 16, '02' * 32, 2)) == 54, 'FROZEN_WIDTHS')
     require(len(grant('01' * 32, '02' * 32, '03' * 32, [cap])) == 213, 'GRANT_PREFIX')
-    config = {'exposure_enabled': True}
+    config = {'exposure_enabled': True, 'control_socket': '/tmp/member.sock',
+              'management': {'root': '01' * 32}}
     configure(0, config)
-    require(config == {}, 'DEFAULT_NO_LISTENER')
+    require('exposure_enabled' not in config and 'guest_bind' not in config, 'DEFAULT_NO_LISTENER')
+    require(config['admin_socket'] == '/tmp/admin.sock' and config['admin_public_key'] == '01' * 32,
+            'FIXTURE_GOVERNANCE_ADMIN')
+    config = {}
     configure(1, config)
     require(config == {'guest_bind': f'127.0.0.1:{PORT}'}, 'FIXED_CARRIER')
     original_backend, original_guard = base.backend, base.owned_child

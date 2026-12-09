@@ -228,8 +228,7 @@ def scenario(ctx):
     def bundle(grant_id, bodies, count=2):
         base.wait_until(lambda: all(b in state.read_bytes() for b in bodies),
                         'Member1 has all signed policy/Grant records')
-        rows = [running[1].command({'op': 'guest_bundle', 'grant': grant_id, 'index': i},
-                                  'guest_bundle')['bundle'] for i in range(count)]
+        rows = [guest.guest_bundle(running[1], grant_id, i) for i in range(count)]
         require(all((len(b['tickets']) <= 2 and len(b['policies']) == 2) if count == 2
                     else (len(b['tickets']) == 3 and len(b['policies']) == 4) for b in rows),
                 'MINIMAL_GUEST_BUNDLE')
@@ -244,6 +243,7 @@ def scenario(ctx):
                                        '--backend', member['ipv6'], '8080', 'backend-1-v6'),
                        'member-v6-backend')
     v6_backend.wait('backend_ready')
+    guest.install_guest_pools(ctx)
     epoch_body = guest.policy('00' * 16, '00' * 32, 0)
     epoch = publish(epoch_body)
     for name in ('A', 'B'):
@@ -251,6 +251,7 @@ def scenario(ctx):
         key = json.loads(base.checked([str(ctx['binary']), 'guest', 'key-create', public['network'], str(key_path)]))
         resource = running[0].command({'op': 'guest_resource', 'guest': key['guest'],
                                       'local_service': guest.LOCAL}, 'guest_resource')['id']
+        guest.authorize_guest_resource(ctx, resource)
         bodies = [epoch_body, guest.policy(public['service']['id'], key['guest'], 2),
                   guest.policy(resource, member['node'], 3)]
         heads = [publish(b) for b in bodies[1:]]
@@ -408,8 +409,10 @@ def scenario(ctx):
     cases['09_reverse_deny'] = running[2].command(
         {'op': 'policy', 'body': deny_body.hex(), 'expires': int(time.time()) + 120}, 'policy')
     closed(reverse_watch, '09_reverse_closed', begun)
-    cases['09_current_policy_refusal'] = refused_current('A', 'GUEST_CAP_POLICY_NOT_CURRENT', [2])
-    require(sorted((b['guest'], b['direction']) for b in host()['bindings']) == sorted([
+    refusal = refused_current('A', 'GUEST_CAP_POLICY_NOT_CURRENT', [2])
+    cases['09_current_policy_refusal'] = refusal
+    # 同一快照中检查撤销范围，避免把两次查询之间的短暂停顿当作其他链路退役。
+    require(sorted((b['guest'], b['direction']) for b in refusal['bindings']) == sorted([
         (guests['A']['key']['guest'], 2), (guests['B']['key']['guest'], 3)]), 'DIRECTION_DENY_SCOPE')
     transfer('A', 2, '09_A_forward_survives')
     denied(reverse_watch[3], reverse_watch[1], reverse_watch[2], '09_old_reverse_refused', retired=True)
