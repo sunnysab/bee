@@ -11,6 +11,21 @@ pub struct Plan {
     pub policy_head: Option<[u8; 32]>,
 }
 impl Node {
+    /// 当前服务策略只识别本网主体；跨网来源只能交付给未设限的端口。
+    pub(crate) fn service_external_tcp_allowed(
+        &mut self,
+        port: u16,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        let own = self.id();
+        let Some(plane) = &mut self.service_plane else {
+            return Ok(true);
+        };
+        plane.advance(wall, now)?;
+        Ok(plane.registry.endpoint_restrictions(own, port).is_empty())
+    }
+
     /// Enforces retained local Service port restrictions at the authenticated member leaf.
     pub fn service_tcp_allowed(
         &mut self,

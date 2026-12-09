@@ -824,6 +824,28 @@ impl State {
         governance: &management::State,
         wall: u64,
     ) -> Option<NodeId> {
+        self.owner_slot_at(address, governance, wall)
+            .map(|slot| slot.claim.node)
+    }
+
+    /// 查询活动且经当前治理授权的非 Guest 成员地址所有者。
+    pub fn member_owner_at(
+        &self,
+        address: IpAddr,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<NodeId> {
+        self.owner_slot_at(address, governance, wall)
+            .filter(|slot| slot.claim.kind != ClaimKind::Guest)
+            .map(|slot| slot.claim.node)
+    }
+
+    fn owner_slot_at(
+        &self,
+        address: IpAddr,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<&Slot> {
         if governance.is_unavailable() {
             return None;
         }
@@ -839,12 +861,8 @@ impl State {
                         .is_some_and(|member| member.data),
                 }
         });
-        let first = matches.next()?.claim.node;
-        if matches.next().is_some() {
-            None
-        } else {
-            Some(first)
-        }
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     pub fn signed_claims(&self) -> Vec<Claim> {

@@ -108,6 +108,9 @@ pub enum DenyReason {
     Capacity,
 }
 
+mod related;
+pub use related::allows_related;
+
 #[must_use]
 pub enum Verdict<'a> {
     Allow {

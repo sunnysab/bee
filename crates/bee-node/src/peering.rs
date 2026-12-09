@@ -25,27 +25,40 @@ use std::{
 const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 
+#[cfg(target_os = "linux")]
+mod routes;
+#[cfg(target_os = "linux")]
+pub use routes::PeeringRoute;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_forwarding_mtu(member_fragmentation: bool) -> Result<()> {
+    let whole = usize::from(FRAME_BUDGET)
+        - bee_wire::HEADER_LEN
+        - bee_wire::TAG_LEN
+        - bee_wire::HOP_TAG_LEN;
+    let chunk = whole - bee_wire::fragment::HEADER_LEN;
+    if crate::tun::MTU > bee_wire::fragment::MAX_PACKET_LEN
+        || crate::tun::MTU.div_ceil(chunk) > bee_wire::fragment::MAX_FRAGMENTS
+        || (crate::tun::MTU > whole && !member_fragmentation)
+    {
+        return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
+    }
+    Ok(())
+}
+
 pub struct GatewayConfig {
     pub trust: PeeringTrust,
     pub endpoints: Vec<SocketAddr>,
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) struct PeeringRoute {
-    pub context: PeerContextId,
-    pub local_gateway: bee_core::NodeId,
-    pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
-    pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
-}
-
 #[derive(Default)]
 pub(crate) struct Peering {
-    #[cfg(target_os = "linux")]
-    routes: Vec<PeeringRoute>,
     peers: BTreeMap<[u8; 32], Peer>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
     own: Option<LocalTicket>,
+    #[cfg(target_os = "linux")]
+    routes: Vec<PeeringRoute>,
 }
 
 struct LocalTicket {
@@ -269,6 +282,10 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         self.check_native()?;
+        #[cfg(target_os = "linux")]
+        if !self.peering.routes.is_empty() {
+            return Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"));
+        }
         if self.peering.own.is_some()
             || !self.transports.require_hop_auth
             || self.transports.tcp_only
@@ -332,125 +349,8 @@ impl Node {
             deadline: now.saturating_add((claims.expires - wall).saturating_mul(1000)),
             ticket: local_ticket,
         });
-        #[cfg(target_os = "linux")]
-        {
-            state.routes = std::mem::take(&mut self.peering.routes);
-        }
         self.peering = state;
         Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn configure_peering_routes(&mut self, routes: Vec<PeeringRoute>) -> Result<()> {
-        let own = self.id();
-        if !self.peering.routes.is_empty()
-            || routes.iter().any(|route| {
-                (route.local_gateway == own)
-                    != self.peering.peers.contains_key(&route.context.bytes())
-            })
-        {
-            return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
-        }
-        self.peering.routes = routes;
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn peering_routes(&self) -> &[PeeringRoute] {
-        &self.peering.routes
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn peering_member_gateway(
-        &self,
-        destination: std::net::IpAddr,
-    ) -> Option<bee_core::NodeId> {
-        self.peering_route_for(destination)
-            .map(|(route, _)| route.local_gateway)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn peering_route_for(
-        &self,
-        remote: std::net::IpAddr,
-    ) -> Option<(&PeeringRoute, bee_core::routing::CidrPrefix)> {
-        let own = self.id();
-        self.peering
-            .routes
-            .iter()
-            .filter(|route| route.local_gateway != own)
-            .find_map(|route| {
-                let prefix = route
-                    .import_prefixes
-                    .iter()
-                    .find(|prefix| prefix.contains(remote))?;
-                Some((route, *prefix))
-            })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn peering_member_authorizes(
-        &self,
-        peer: bee_core::NodeId,
-        local: std::net::IpAddr,
-        remote: std::net::IpAddr,
-        now: u64,
-    ) -> Option<bool> {
-        let (route, prefix) = self.peering_route_for(remote)?;
-        let view = self.access_gate.management_view.as_ref()?;
-        let own = self.id();
-        let wall = view.wall_at(Some(now));
-        // 显式导入前缀由指定网关处理，拒绝时不走子网或出口的回退授权。
-        Some(
-            route.local_gateway == peer
-                && view.addresses.owner_at(remote, &view.state, wall).is_none()
-                && route
-                    .export_prefixes
-                    .iter()
-                    .any(|prefix| prefix.contains(local))
-                && (prefix.prefix_len() >= if remote.is_ipv4() { 31 } else { 127 }
-                    || !crate::routing::network_or_broadcast(prefix, remote))
-                && self.check_member_lease(peer, now, true).is_ok()
-                && view.active()
-                && view.addresses.owner_at(local, &view.state, wall) == Some(own)
-                && view.addresses.active().iter().any(|entry| {
-                    entry.address == local
-                        && entry.node == own
-                        && entry.kind != bee_core::management::ClaimKind::Guest
-                }),
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn peering_member_authorizes_ingress(
-        &self,
-        ingress: bee_core::NodeId,
-        source: std::net::IpAddr,
-        destination: std::net::IpAddr,
-        now: u64,
-    ) -> Option<bool> {
-        self.peering_member_authorizes(ingress, destination, source, now)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn peering_member_authorizes_packet(
-        &self,
-        peer: bee_core::NodeId,
-        outgoing: bool,
-        packet: &[u8],
-        now: Option<u64>,
-    ) -> Option<bool> {
-        if self.peering.routes.is_empty() {
-            return None;
-        }
-        let now = now?;
-        let (source, destination) = crate::routing::packet_addresses(packet).ok()?;
-        let (local, remote) = if outgoing {
-            (source, destination)
-        } else {
-            (destination, source)
-        };
-        self.peering_member_authorizes(peer, local, remote, now)
     }
 
     #[cfg(target_os = "linux")]
@@ -511,6 +411,49 @@ impl Node {
             .as_ref()
             .filter(|c| c.live(&peer.config.trust, ticket.claims.revision, wall, now))?;
         Some(&channel.keys.gateway)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peering_forwarding_session(
+        &self,
+        context: PeerContextId,
+        wall: u64,
+        now: u64,
+    ) -> Result<(bee_core::EpochId, u64, bee_core::NodeId)> {
+        let (ticket, local_deadline) = self.live_local_peering(wall, now)?;
+        let peer = self
+            .peering
+            .peers
+            .get(&context.bytes())
+            .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+        let channel = peer
+            .active
+            .as_ref()
+            .filter(|c| c.live(&peer.config.trust, ticket.claims.revision, wall, now))
+            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+        let (_, budget, remote_fragmentation) = channel.remote_ready.expect("active peering ready");
+        let whole = usize::from(budget.min(FRAME_BUDGET))
+            - bee_wire::HEADER_LEN
+            - bee_wire::TAG_LEN
+            - bee_wire::HOP_TAG_LEN;
+        if crate::tun::MTU > whole && !(channel.local_fragmentation && remote_fragmentation) {
+            return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
+        }
+        let deadline = channel
+            .lease
+            .min(local_deadline)
+            .min(channel.keys.gateway.deadline());
+        let expires = channel
+            .keys
+            .gateway
+            .expires()
+            .min(ticket.claims.expires)
+            .min(wall.saturating_add((deadline - now).div_ceil(1000)));
+        Ok((
+            channel.keys.data.epoch,
+            expires,
+            channel.keys.gateway.peer(),
+        ))
     }
 
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
