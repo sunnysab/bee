@@ -49,4 +49,4 @@ Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到�
 
 ### 只用于未投入使用的首启失败
 
-随包 systemd 使用 `state/service/.first-start` 区分首启与 existing-only，不受配置的 `initialize` 覆盖。全新实例缺 `/var/lib/bee/state` 时可以先建空目录（`bee` 及其主组、0700）；父目录缺失或标记不安全会报 `HOST_SERVICE_RESTORE_REQUIRED`。只在确认**该身份从未投入使用、从未对外发布持久事实、进程均已停止**时，才可保留失败现场并换一个空状态目录重新首启。任何正常使用过的成员丢失目录都是恢复事故，不删除标记或重建该身份的空目录。[部署指南](deployment.md)说明启动、地址变更和卸载。
+成员运行时使用 `state_dir/service/.first-start` 标记首启；初始化遇到不安全或不一致的标记时返回 `MEMBER_RESTORE_REQUIRED`。只在确认该身份从未投入使用、从未对外发布持久事实且进程均已停止时，才考虑使用空状态目录重新首启。已使用成员的状态缺失应按恢复事故处理，不通过重建空目录继续使用原身份。[部署指南](deployment.md)说明启动和停止。

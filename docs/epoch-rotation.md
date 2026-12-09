@@ -71,7 +71,7 @@ bee member status --json | jq '.management'
 ### 1. 停全网成员
 
 ```bash
-sudo systemctl stop bee.service bee-host.socket
+sudo systemctl stop bee.service
 ```
 
 确认进程真的退出（`systemctl status bee.service` 显示 inactive，且没有残留 `bee` 进程）。系统调用可能阻塞，停止响应超时不等于停止成功。
@@ -283,7 +283,7 @@ bee admin ipam pools               # 重建后的地址池
 
 只有在**备份完好**时才能回滚。工具删掉的是 epoch 绑定文件，备份目录里是它们的字节副本。
 
-1. 停成员：`sudo systemctl stop bee.service bee-host.socket`
+1. 停成员：`sudo systemctl stop bee.service`
 2. 把 `epoch-apply` 删掉的文件按原相对路径拷贝回去：
 
    ```bash

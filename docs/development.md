@@ -47,8 +47,8 @@ native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后�
 ## 选择验证环境
 
 - 编解码、签名域、重放窗口和持久化事务：运行相应 crate 的固定向量、属性测试和状态机测试。对照[协议行为](protocol.md)和[协议编码](protocol-encoding.md)，更新受影响的格式向量、恢复负例与文档；不声称独立实现互通。
-- 本机真实 socket、TUN 与内核业务：[双节点快速开始](two-member-quickstart.md)给出非特权隔离用例。需要覆盖安装、恢复、宿主助手和连通性后端时，选用[集成工具](../scripts/harness/README.md)的对应入口。
+- 本机真实 socket：[双成员快速开始](two-member-quickstart.md)使用 userspace 模式验证连接；TUN 与内核业务需要 Linux、`/dev/net/tun`、必要能力以及适当隔离环境，部署方式见[部署指南](deployment.md)。
 - 多台主机：按[部署](deployment.md)和[连通性](member-connectivity.md)核对实际外层路径、两端认证路由和应用往返。内部测试网、覆盖网络和公网的结果不能互相替代；涉及本机之外的设备、公共基础设施或网关状态时须先确认操作权限。
-- 受管 Guest 生命周期：[guest-managed-check.py](../scripts/guest-managed-check.py) 的 `--selfcheck` 只检查本机依赖与二进制，不启动实验；`--run --binary /绝对路径/bee` 在私有 user/network namespace 内执行，需 Linux、可用的非特权 namespace、TUN、`unshare`、`nsenter`、`ip`、`ss` 和 Bee 二进制。
+- 受管 Guest 生命周期需要 Linux、可用的非特权 namespace、TUN、`unshare`、`nsenter`、`ip`、`ss` 和 Bee 二进制。
 
 测试身份、私有策略文件、抓包与临时输出不纳入源码；用可信短路径作为 `TMPDIR`，避免 Unix socket 路径过长。
