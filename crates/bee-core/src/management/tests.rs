@@ -1,17 +1,15 @@
 //! Core positive and negative cases for the governance chain; no network, no files.
 
-use super::*;
+use super::{
+    test_support::{EPOCH, NET, add_member, claims, root, seal},
+    *,
+};
+use crate::Error;
 use crate::identity::{Identity, node_id};
-use crate::{Error, NetworkId, NodeId, Result};
 use std::net::{IpAddr, Ipv4Addr};
 
-const NET: NetworkId = [0x7a; 32];
-const EPOCH: u64 = 1;
 const NOW: u64 = 1_800_000_000;
 
-fn root() -> Identity {
-    Identity::fixture([0x11; 32], [0x22; 32], [0x33; 32])
-}
 fn admin() -> Identity {
     Identity::fixture([0x44; 32], [0x55; 32], [0x66; 32])
 }
@@ -59,28 +57,6 @@ fn member_history_and_root_author_floor_survive_signed_compaction() {
     assert_eq!(restored.head().0, 2);
 }
 
-fn claims(seq: u64, at: u64, proof: OpId, mut parents: Vec<OpId>) -> Claims {
-    parents.sort_unstable();
-    Claims {
-        network: NET,
-        epoch: EPOCH,
-        author_seq: seq,
-        issued: at,
-        expires: PERMANENT,
-        capability_proof: proof,
-        parents,
-    }
-}
-
-fn add_member(node: NodeId, expires: u64) -> Action {
-    Action::AddMember(AddMember {
-        node,
-        expires,
-        relay: true,
-        data: true,
-    })
-}
-
 fn grant_principal(subject: PrincipalId, mask: u16, scope: Scope, expires: u64) -> Action {
     Action::GrantCapability(GrantCapability {
         subject,
@@ -93,20 +69,6 @@ fn grant_principal(subject: PrincipalId, mask: u16, scope: Scope, expires: u64) 
 
 fn grant_to(subject: &Identity, mask: u16, scope: Scope, expires: u64) -> Action {
     grant_principal(principal_id(&subject.public()), mask, scope, expires)
-}
-
-/// The root signs the next sequence only after `prepare` verified the proposal.
-fn seal(
-    state: &mut State,
-    author: &Identity,
-    claims: Claims,
-    action: Action,
-    at: u64,
-) -> Result<Commit> {
-    let op = Op::signed(author, claims, action)?;
-    let commit = state.prepare(op, &root(), at)?;
-    state.accept(commit.clone())?;
-    Ok(commit)
 }
 
 /// Root-sealed bytes that skipped `prepare`, to prove `accept` re-checks permissions.

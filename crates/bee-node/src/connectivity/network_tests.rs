@@ -21,6 +21,7 @@ use crate::{
             Reachability, injected_discovery_watch,
             tests::{announced, bump_mapping_metrics},
         },
+        test_fixtures::member_ticket,
     },
     enrollment::Config,
     experiment::{WALL, ipv4, ipv6, path, pump, session},
@@ -30,7 +31,7 @@ use crate::{
 use bee_core::{
     EpochId, Error, NodeId, Result,
     identity::{Identity, Trust, network_id},
-    membership::{Ticket, TicketClaims},
+    membership::Ticket,
     transport::TransportKind,
 };
 use mainline::Testnet;
@@ -285,18 +286,12 @@ fn member_at(
     addresses: &[SocketAddr],
 ) -> Result<(Node, Ticket)> {
     let identity = read_identity(input, name)?;
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network: network_id(&root.public()),
-            subject: identity.public(),
-            revision: 1,
-            not_before: WALL,
-            expires: WALL + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
+    let ticket = member_ticket(
+        network_id(&root.public()),
+        identity.public(),
         root,
+        WALL,
+        WALL + 60,
     )?;
     let node = Node::bind_member(
         identity,

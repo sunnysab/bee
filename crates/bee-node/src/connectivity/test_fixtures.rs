@@ -1,10 +1,33 @@
-//! Signed governance fixtures shared by loopback connectivity tests.
+//! 供回环和隔离网络测试共享的成员票据与治理状态。
 use bee_core::{
     NetworkId, NodeId, Result,
     identity::Identity,
     management::{self as gov, Action, Claims, Op, PERMANENT, State},
+    membership::{Ticket, TicketClaims},
 };
 use std::{net::Ipv4Addr, path::PathBuf};
+
+pub(super) fn member_ticket(
+    network: NetworkId,
+    subject: [u8; 32],
+    authority: &Identity,
+    not_before: u64,
+    expires: u64,
+) -> Result<Ticket> {
+    Ticket::sign(
+        TicketClaims {
+            network,
+            subject,
+            revision: 1,
+            not_before,
+            expires,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        authority,
+    )
+}
 
 /// Grant only the listed members, with explicit packet addresses and connectivity permissions.
 pub(super) fn management_state(

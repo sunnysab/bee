@@ -2,9 +2,12 @@
 use super::*;
 use crate::{
     Limits,
-    connectivity::{DiscoverySeeds, NetworkProfile, discovery::Config, test_fixtures},
+    connectivity::{
+        DiscoverySeeds, NetworkProfile,
+        discovery::Config,
+        test_fixtures::{self, member_ticket},
+    },
 };
-use bee_core::membership::{Ticket, TicketClaims};
 use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, time::Instant};
 
 struct Fixture {
@@ -23,21 +26,8 @@ impl Fixture {
         let ai = crate::identity::create(&a.0.join("identity"))?;
         let bi = crate::identity::create(&b.0.join("identity"))?;
         let network = network_id(&root.public());
-        let ticket = |identity: &Identity| {
-            Ticket::sign(
-                TicketClaims {
-                    network,
-                    subject: identity.public(),
-                    revision: 1,
-                    not_before: WALL,
-                    expires: WALL + 60,
-                    relay: true,
-                    data: true,
-                    revoked: false,
-                },
-                &root,
-            )
-        };
+        let ticket =
+            |identity: &Identity| member_ticket(network, identity.public(), &root, WALL, WALL + 60);
         let at = ticket(&ai)?;
         let bt = ticket(&bi)?;
         for (dir, ticket) in [(&a, &at), (&b, &bt)] {
@@ -294,19 +284,7 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
     let other_root = Identity::generate()?;
     let peer = Identity::generate()?;
     let other_network = network_id(&other_root.public());
-    let foreign_ticket = Ticket::sign(
-        TicketClaims {
-            network: other_network,
-            subject: peer.public(),
-            revision: 1,
-            not_before: WALL,
-            expires: WALL + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &other_root,
-    )?;
+    let foreign_ticket = member_ticket(other_network, peer.public(), &other_root, WALL, WALL + 60)?;
     drop(DiscoverySeeds::create(
         &foreign.0.join("seeds"),
         other_network,

@@ -1251,30 +1251,13 @@ impl Node {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use bee_core::{
         control::Envelope, identity::Identity, membership::TicketClaims, routing::CidrPrefix,
     };
     use bee_wire::DataHeader;
 
     const WALL: u64 = 10_000;
-
-    struct StateDir(std::path::PathBuf);
-
-    impl StateDir {
-        fn new() -> Self {
-            let nonce = u64::from_be_bytes(bee_core::random().unwrap());
-            let path =
-                std::env::temp_dir().join(format!("bee-peering-{}-{nonce:x}", std::process::id()));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for StateDir {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
 
     fn bind_member(
         dir: &Path,
@@ -1373,8 +1356,8 @@ mod tests {
 
     #[test]
     fn peering_revocation_survives_node_restart_and_rejects_conflicting_revision() {
-        let dir = StateDir::new();
-        let ([mut a, mut b], context, root, old) = setup(&dir.0);
+        let dir = TempDir::new("bee-peering");
+        let ([mut a, mut b], context, root, old) = setup(dir.path());
         let key = context.bytes();
         for _ in 0..4 {
             a.poll(WALL, 0).unwrap();
@@ -1403,7 +1386,7 @@ mod tests {
         drop(b);
 
         let b_identity = Identity::read_private(&mut identity.as_slice()).unwrap();
-        let mut restarted = bind_member(&dir.0, b_identity, &local_ticket, local_root, "b");
+        let mut restarted = bind_member(dir.path(), b_identity, &local_ticket, local_root, "b");
         restarted
             .configure_peering(
                 vec![GatewayConfig {
@@ -1412,7 +1395,7 @@ mod tests {
                 }],
                 local_ticket,
                 &[local_root],
-                &dir.0,
+                dir.path(),
                 WALL,
                 0,
             )
@@ -1460,8 +1443,8 @@ mod tests {
 
     #[test]
     fn peering_ready_cannot_confirm_unadvertised_fragmentation() {
-        let dir = StateDir::new();
-        let ([mut a, mut b], context, _, _) = setup(&dir.0);
+        let dir = TempDir::new("bee-peering");
+        let ([mut a, mut b], context, _, _) = setup(dir.path());
         let key = context.bytes();
         for _ in 0..3 {
             a.poll(WALL, 0).unwrap();
@@ -1509,8 +1492,8 @@ mod tests {
 
     #[test]
     fn peering_endpoint_conflicts_with_member_route_before_installation() {
-        let dir = StateDir::new();
-        let ([mut a, _], context, root, ticket) = setup(&dir.0);
+        let dir = TempDir::new("bee-peering");
+        let ([mut a, _], context, root, ticket) = setup(dir.path());
         let pin = a.peering.peers[&context.bytes()].config.trust.clone();
         a.close_peering(0);
         a.enable_host_guard();
@@ -1524,7 +1507,7 @@ mod tests {
             }],
             ticket,
             &[root.public()],
-            &dir.0,
+            dir.path(),
             WALL,
             0,
         )
@@ -1538,8 +1521,8 @@ mod tests {
 
     #[test]
     fn direct_udp_peering_ready_data_rekey_and_revocation() {
-        let dir = StateDir::new();
-        let ([mut a, mut b], context, root, ticket) = setup(&dir.0);
+        let dir = TempDir::new("bee-peering");
+        let ([mut a, mut b], context, root, ticket) = setup(dir.path());
         let key = context.bytes();
         let a_addr = a.addresses().unwrap()[0];
         let b_addr = b.addresses().unwrap()[0];

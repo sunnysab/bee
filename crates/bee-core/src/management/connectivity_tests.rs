@@ -1,17 +1,15 @@
 //! Frozen action tag 11: one connectivity policy per node, authorized by `MANAGE_PEERING`.
 
-use super::*;
+use super::{
+    test_support::{EPOCH, NET, add_member, claims, root, seal},
+    *,
+};
 use crate::identity::Identity;
-use crate::{Error, NetworkId, NodeId, Result};
+use crate::{Error, NodeId};
 
-const NET: NetworkId = [0x7a; 32];
-const EPOCH: u64 = 1;
 const NOW: u64 = 1_800_000_000;
 const NODE: NodeId = [0x21; 32];
 
-fn root() -> Identity {
-    Identity::fixture([0x11; 32], [0x22; 32], [0x33; 32])
-}
 fn admin() -> Identity {
     Identity::fixture([0x44; 32], [0x55; 32], [0x66; 32])
 }
@@ -21,28 +19,6 @@ fn other() -> Identity {
 
 fn fresh() -> State {
     State::new(NET, root().public(), EPOCH).unwrap()
-}
-
-fn claims(seq: u64, at: u64, proof: OpId, mut parents: Vec<OpId>) -> Claims {
-    parents.sort_unstable();
-    Claims {
-        network: NET,
-        epoch: EPOCH,
-        author_seq: seq,
-        issued: at,
-        expires: PERMANENT,
-        capability_proof: proof,
-        parents,
-    }
-}
-
-fn add_member(node: NodeId, expires: u64) -> Action {
-    Action::AddMember(AddMember {
-        node,
-        expires,
-        relay: true,
-        data: true,
-    })
 }
 
 fn policy_for(node: NodeId, mapping_allow: bool, dht_allow: DhtMode) -> Action {
@@ -65,19 +41,6 @@ fn grant_to(subject: &Identity, mask: u16, scope: Scope) -> Action {
         not_before: NOW,
         expires: PERMANENT,
     })
-}
-
-fn seal(
-    state: &mut State,
-    author: &Identity,
-    claims: Claims,
-    action: Action,
-    at: u64,
-) -> Result<Commit> {
-    let op = Op::signed(author, claims, action)?;
-    let commit = state.prepare(op, &root(), at)?;
-    state.accept(commit.clone())?;
-    Ok(commit)
 }
 
 /// Root-sealed bytes that skipped `prepare`, to prove `accept` re-checks authority.
