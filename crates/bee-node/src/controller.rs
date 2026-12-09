@@ -757,7 +757,20 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<Selected> {
-        self.native_operation(|node| node.send_mesh_active(peer, flow, packet, ttl, now))
+        self.native_operation(|node| node.send_mesh_active(peer, flow, packet, ttl, now, None))
+    }
+
+    pub(crate) fn send_peering_to_member(
+        &mut self,
+        context: bee_core::PeerContextId,
+        peer: NodeId,
+        flow: FlowKey,
+        packet: &[u8],
+        now: u64,
+    ) -> Result<Selected> {
+        self.native_operation(|node| {
+            node.send_mesh_active(peer, flow, packet, 8, now, Some(context))
+        })
     }
 
     fn send_mesh_active(
@@ -767,6 +780,7 @@ impl Node {
         packet: &[u8],
         ttl: u8,
         now: u64,
+        peering: Option<bee_core::PeerContextId>,
     ) -> Result<Selected> {
         if matches!(
             self.path_runtime.effective_path_rule(peer),
@@ -877,7 +891,11 @@ impl Node {
         let endpoint = self
             .ready_data_endpoint(selected.next_hop, now, Some(ipv6))
             .ok();
-        let result = self.send_packet(selected.path, packet, ttl, Some(ipv6), now);
+        let result = if peering.is_some() {
+            self.send_packet_active(selected.path, packet, ttl, Some(ipv6), now, peering)
+        } else {
+            self.send_packet(selected.path, packet, ttl, Some(ipv6), now)
+        };
         if let Err(error) = result {
             self.check_native()?;
             if local_send_error(&error) {
@@ -1515,6 +1533,8 @@ fn local_send_error(error: &Error) -> bool {
                 | "PATH_MTU_EXCEEDED"
                 | "FRAGMENTATION_NOT_NEGOTIATED"
                 | "UDP_ASYNC_ERROR"
+                | "PEERING_MEMBER_EGRESS_DENIED"
+                | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
                 | "PACKET_ACL_DENIED"
         ),
         Error::Io(error) => {

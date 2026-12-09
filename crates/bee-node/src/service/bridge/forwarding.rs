@@ -1,0 +1,365 @@
+use super::{Bridge, HostIo, ip_flow};
+use crate::{Node, Received};
+use bee_core::{
+    EpochId, Error, NodeId, PeerContextId, Result, SessionScope,
+    conntrack::{self, Conntrack},
+    firewall::{self, Authorization, Direction, FirewallRule, Verdict},
+    management::CommitId,
+    packet::PacketView,
+};
+use bee_path::manager::FlowKey;
+use std::{collections::BTreeMap, net::IpAddr, sync::atomic::Ordering, time::Instant};
+
+mod hop;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardTo {
+    Refused,
+    Tun,
+    Lan,
+    Member(NodeId),
+    Peering(PeerContextId),
+}
+
+impl ForwardTo {
+    pub(super) fn service_gated(self) -> bool {
+        self == Self::Tun
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LocalIngress {
+    Tun,
+    Member(NodeId),
+}
+
+pub(super) struct Forwarding {
+    table: Conntrack,
+    scopes: BTreeMap<PeerContextId, Policy>,
+}
+
+struct Policy {
+    facts: (CommitId, u64, EpochId),
+    version: u64,
+    rules: Vec<FirewallRule>,
+}
+
+impl Default for Forwarding {
+    fn default() -> Self {
+        Self {
+            table: Conntrack::new(conntrack::MAX_ENTRIES),
+            scopes: BTreeMap::new(),
+        }
+    }
+}
+
+impl Forwarding {
+    fn policy(
+        &mut self,
+        node: &Node,
+        context: PeerContextId,
+        session: (EpochId, u64),
+        (wall, now): (u64, u64),
+    ) -> Result<(&mut Conntrack, &[FirewallRule], Authorization)> {
+        let state = node.authorized_config()?;
+        let view = node
+            .access_gate
+            .management_view
+            .as_ref()
+            .filter(|view| view.active())
+            .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+        let facts = (
+            state.head().1,
+            view.version.load(Ordering::Acquire),
+            session.0,
+        );
+        let new_rules = || {
+            state
+                .configured_firewall_rules(&context.bytes())
+                .into_iter()
+                .map(|(rule, _)| rule)
+                .collect()
+        };
+        let policy = self.scopes.entry(context).or_insert_with(|| Policy {
+            facts,
+            version: 1,
+            rules: new_rules(),
+        });
+        if policy.facts != facts {
+            policy.version = policy
+                .version
+                .checked_add(1)
+                .ok_or(Error::Invalid("PEERING_POLICY_VERSION_EXHAUSTED"))?;
+            // 只有治理头改变时，规则集合才可能改变。
+            if policy.facts.0 != facts.0 {
+                policy.rules = new_rules();
+            }
+            policy.facts = facts;
+        }
+        Ok((
+            &mut self.table,
+            &policy.rules,
+            Authorization {
+                wall_now: view.wall_at(Some(now)).max(wall),
+                valid_until: session.1,
+                version: policy.version,
+            },
+        ))
+    }
+}
+
+impl Bridge {
+    pub(super) fn local_peering(
+        &mut self,
+        node: &mut Node,
+        ingress: LocalIngress,
+        flow: FlowKey,
+        mut packet: Vec<u8>,
+        clock @ (wall, now): (u64, u64),
+    ) -> Result<()> {
+        let route = node
+            .peering_import(flow.destination)
+            .filter(|route| route.local_gateway == node.id())
+            .ok_or(Error::Invalid("PEERING_ROUTE_DENIED"))?;
+        let own = node.id();
+        let context = route.context;
+        let egress = match ingress {
+            LocalIngress::Tun
+                if route.exports(flow.source)
+                    && route.imports(flow.destination)
+                    && node.peering_is_member_address(flow.source, own, now)
+                    && node.peering_is_external(flow.destination, now) =>
+            {
+                ForwardTo::Peering(context)
+            }
+            LocalIngress::Member(peer)
+                if node.peering_gateway_member_shape(
+                    context,
+                    peer,
+                    flow.source,
+                    flow.destination,
+                    now,
+                ) =>
+            {
+                ForwardTo::Peering(context)
+            }
+            _ => ForwardTo::Refused,
+        };
+        let ForwardTo::Peering(context) = egress else {
+            return Err(Error::Invalid("PEERING_MEMBER_INGRESS_DENIED"));
+        };
+        check_len(&packet)?;
+        let (epoch, expires, remote) = node.peering_forwarding_session(context, wall, now)?;
+        if matches!(ingress, LocalIngress::Tun) {
+            node.check_packet_acl(remote, true, &packet, Some(now))?;
+        }
+        let (table, rules, authorization) =
+            self.forwarding
+                .policy(node, context, (epoch, expires), clock)?;
+        let instant = Instant::now();
+        let ip = PacketView::parse(&packet)?;
+        let Verdict::Allow { change, .. } = firewall::evaluate(
+            table,
+            context.bytes(),
+            ip,
+            Direction::LocalToRemote,
+            rules,
+            authorization,
+            instant,
+        ) else {
+            return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
+        };
+        if let LocalIngress::Member(peer) = ingress
+            && !hop::decrement(&mut packet)?
+        {
+            Self::return_time_exceeded(node, &packet, ForwardTo::Member(peer), context, clock)?;
+            self.stats.sent += 1;
+            return Err(Error::Invalid("PEERING_HOP_LIMIT_EXCEEDED"));
+        }
+        node.send_peering_ip(context, &packet, wall, now)?;
+        change.commit();
+        self.stats.sent += 1;
+        Ok(())
+    }
+
+    pub(super) fn remote_peering(
+        &mut self,
+        node: &mut Node,
+        mut received: Received,
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        clock @ (wall, now): (u64, u64),
+    ) -> Result<()> {
+        check_len(&received.packet)?;
+        let SessionScope::Peering(context) = received.scope else {
+            return Err(Error::Invalid("PEERING_WRONG_SCOPE"));
+        };
+        let ip = PacketView::parse(&received.packet)?;
+        let source = ip.source();
+        let destination = ip.destination();
+        let (epoch, expires, remote) = node.peering_forwarding_session(context, wall, now)?;
+        if epoch != received.epoch || remote != received.peer || remote != received.ingress {
+            return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+        }
+        let route = node
+            .peering_import(source)
+            .filter(|route| {
+                route.context == context
+                    && route.local_gateway == node.id()
+                    && route.imports(source)
+                    && route.exports(destination)
+            })
+            .ok_or(Error::Invalid("PEERING_PREFIX_DENIED"))?;
+        let own = node.id();
+        let egress = match addresses.get(&destination).copied() {
+            Some(owner)
+                if owner == own
+                    && node.peering_is_external(source, now)
+                    && node.peering_is_member_address(destination, own, now) =>
+            {
+                ForwardTo::Tun
+            }
+            Some(owner)
+                if node.peering_gateway_member_shape(context, owner, destination, source, now) =>
+            {
+                ForwardTo::Member(owner)
+            }
+            _ => return Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED")),
+        };
+        let flow = ip_flow(&received.packet)?;
+        let quote = hop::quoted_time_exceeded(ip, &received.packet);
+        let quoted = quote.as_deref().map(PacketView::parse).transpose()?;
+        if quoted.is_some_and(|quoted| {
+            quoted.source() != destination
+                || !route.imports(quoted.destination())
+                || !node.peering_is_external(quoted.destination(), now)
+        }) {
+            return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
+        }
+        if egress == ForwardTo::Tun {
+            node.check_packet_acl(remote, false, &received.packet, Some(now))?;
+            if flow.protocol == 6
+                && !node.service_external_tcp_allowed(flow.destination_port, wall, now)?
+            {
+                return Err(Error::Invalid("SERVICE_ACL_DENIED"));
+            }
+        }
+        let (table, rules, authorization) =
+            self.forwarding
+                .policy(node, context, (epoch, expires), clock)?;
+        let instant = Instant::now();
+        let change = if let Some(quoted) = quoted {
+            if !firewall::allows_related(
+                table,
+                context.bytes(),
+                quoted,
+                Direction::LocalToRemote,
+                rules,
+                authorization,
+                instant,
+            ) {
+                return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
+            }
+            None
+        } else {
+            let Verdict::Allow { change, .. } = firewall::evaluate(
+                table,
+                context.bytes(),
+                ip,
+                Direction::RemoteToLocal,
+                rules,
+                authorization,
+                instant,
+            ) else {
+                return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
+            };
+            Some(change)
+        };
+        match egress {
+            ForwardTo::Tun => write_tun(self.host.as_mut(), &received.packet)?,
+            ForwardTo::Member(peer) => {
+                if !hop::decrement(&mut received.packet)? {
+                    if quoted.is_none() {
+                        Self::return_time_exceeded(
+                            node,
+                            &received.packet,
+                            ForwardTo::Peering(context),
+                            context,
+                            clock,
+                        )?;
+                        self.stats.sent += 1;
+                    }
+                    return Err(Error::Invalid("PEERING_HOP_LIMIT_EXCEEDED"));
+                }
+                node.send_peering_to_member(context, peer, flow, &received.packet, now)?;
+            }
+            _ => unreachable!("peering ingress exits only on the local network"),
+        }
+        if let Some(change) = change {
+            change.commit();
+        }
+        match egress {
+            ForwardTo::Tun => self.stats.writes += 1,
+            _ => self.stats.sent += 1,
+        }
+        Ok(())
+    }
+
+    fn return_time_exceeded(
+        node: &mut Node,
+        original: &[u8],
+        reverse: ForwardTo,
+        context: PeerContextId,
+        (wall, now): (u64, u64),
+    ) -> Result<()> {
+        let ip = PacketView::parse(original)?;
+        let is_v6 = ip.source().is_ipv6();
+        let own = node.id();
+        let source = if reverse == ForwardTo::Peering(context) {
+            node.peering_import(ip.source()).and_then(|route| {
+                node.address_view()?.entries.into_iter().find_map(|entry| {
+                    (entry.node == own
+                        && entry.address.is_ipv6() == is_v6
+                        && route.exports(entry.address))
+                    .then_some(entry.address)
+                })
+            })
+        } else {
+            node.business_ip(own, is_v6, wall)
+        }
+        .ok_or(Error::Invalid("PEERING_ICMP_NO_SOURCE"))?;
+        let error = hop::time_exceeded(original, source, ip.source())?;
+        match reverse {
+            ForwardTo::Member(peer) => {
+                node.send_mesh(peer, ip_flow(&error)?, &error, 8, now)?;
+            }
+            ForwardTo::Peering(context) => {
+                let (_, _, remote) = node.peering_forwarding_session(context, wall, now)?;
+                node.check_packet_acl(remote, true, &error, Some(now))?;
+                node.send_peering_ip(context, &error, wall, now)?;
+            }
+            _ => unreachable!("a router sends time exceeded back through the ingress network"),
+        }
+        Ok(())
+    }
+}
+
+fn check_len(packet: &[u8]) -> Result<()> {
+    if packet.len() > crate::tun::MTU {
+        return Err(Error::Invalid("PEERING_MTU_EXCEEDED"));
+    }
+    Ok(())
+}
+
+fn write_tun(host: Option<&mut HostIo>, packet: &[u8]) -> Result<()> {
+    let host = host.ok_or(Error::Invalid("PEERING_NO_TUN"))?;
+    if host.write_blocked {
+        return Err(Error::Invalid("PEERING_TUN_BLOCKED"));
+    }
+    host.tun.write_packet(packet).inspect_err(|error| {
+        if matches!(error, Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock) {
+            host.write_blocked = true;
+        }
+    })
+}

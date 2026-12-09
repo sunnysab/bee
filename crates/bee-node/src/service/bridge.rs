@@ -1,5 +1,7 @@
 //! Complete member IP packets between an owned business TUN and existing authenticated end-to-end paths.
 mod flow;
+mod forwarding;
+use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
 use crate::{Node, tun::Tun};
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_path::manager::FlowKey;
@@ -178,6 +180,9 @@ fn routed_peer(
     addresses: &BTreeMap<IpAddr, NodeId>,
     destination: IpAddr,
 ) -> Option<NodeId> {
+    if !addresses.contains_key(&destination) && node.peering_import(destination).is_some() {
+        return node.peering_member_gateway(destination);
+    }
     if node.routing_enabled() {
         match node.routing_next_hop(destination) {
             Some(crate::routing::RoutingNextHop::Peer(peer)) => Some(peer),
@@ -198,52 +203,31 @@ fn source_allowed(
     destination: IpAddr,
     now: u64,
 ) -> bool {
-    addresses.get(&source) == Some(&ingress)
-        || node.routing_authorizes_ingress(ingress, source, destination, now)
+    if let Some(owner) = addresses.get(&source) {
+        return *owner == ingress;
+    }
+    if node.peering_import(source).is_some() {
+        return node.peering_member_authorizes_ingress(ingress, source, destination, now);
+    }
+    node.routing_authorizes_ingress(ingress, source, destination, now)
 }
 
-/// Which half one authorized inbound packet belongs to.
-///
-/// This is the decision the receive loop makes after `source_allowed` lets the packet through, so
-/// it can be read and tested without a TUN. The two halves are governed by different policies:
-/// a packet for one of our own addresses is *delivered* here and this host's service ACL applies;
-/// a packet for a prefix we publish is *forwarded* to the underlay, where the port belongs to the
-/// LAN service and our own ACL has nothing to say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Inbound {
-    /// Neither our address nor a published prefix: refuse it.
-    Refused,
-    /// One of our own addresses. The local service ACL governs it.
-    Delivered,
-    /// Inside a prefix we publish. Forwarded; the route's authorization already decided it.
-    Forwarded,
-}
-
+/// 本机交付和已有的 LAN 出口都使用 TUN，只有本机交付受本机服务 ACL 约束。
 fn inbound(
     destination: IpAddr,
     local: bool,
     published: Option<bee_core::routing::CidrPrefix>,
-) -> Inbound {
+) -> ForwardTo {
     if local {
-        return Inbound::Delivered;
+        return ForwardTo::Tun;
     }
     let Some(prefix) = published else {
-        return Inbound::Refused;
+        return ForwardTo::Refused;
     };
-    // The forwarded half restates the "not the network or broadcast address" rule rather than
-    // inheriting it from the management gate. Relying on that gate meant the guarantee held only
-    // as long as the other module was consulted first, which this function cannot see.
     if crate::routing::network_or_broadcast(prefix, destination) {
-        return Inbound::Refused;
+        return ForwardTo::Refused;
     }
-    Inbound::Forwarded
-}
-
-impl Inbound {
-    /// Only a delivered packet is subject to this host's service ACL.
-    fn service_gated(self) -> bool {
-        self == Self::Delivered
-    }
+    ForwardTo::Lan
 }
 
 struct HostIo {
@@ -261,6 +245,7 @@ pub struct Bridge {
     reading: bool,
     delivery_pending: bool,
     queue: SendQueue,
+    forwarding: Forwarding,
     pub stats: Stats,
 }
 impl Bridge {
@@ -550,6 +535,20 @@ impl Bridge {
                 masquerade.clear();
             }
         }
+        // 跨网路由只为本机 TUN 引流，不打开内核转发或 NAT。
+        for prefix in node
+            .peering_routes()
+            .iter()
+            .flat_map(|route| &route.import_prefixes)
+        {
+            if route_conflicts(*prefix, local, &endpoints)
+                || addresses.keys().any(|address| prefix.contains(*address))
+            {
+                conflicting = conflicting.saturating_add(1);
+            } else {
+                routes.insert(*prefix);
+            }
+        }
         if conflicting > 0 {
             node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
         }
@@ -606,23 +605,42 @@ impl Bridge {
         self.delivery_pending = false;
         node.check_host_routes()?;
         let view = self.refresh_view(node, now)?;
-        if self.host.is_none() || view.is_none() {
-            // 无本机交付路径时逐批消费。控制与运输仍在每批之间运行。
+        let peering = !node.peering_routes().is_empty();
+        if let Some((local, addresses)) = view.filter(|_| self.host.is_some() || peering) {
+            node.check_member_lease(node.id(), now, true)?;
+            if self.host.is_some() {
+                self.reading = true;
+                self.flush(node, &addresses, &local, now);
+                self.read_tun(node, &local, &addresses, (wall, now))?;
+            }
+            self.deliver_member(node, &local, &addresses, wall, now);
+            for _ in 0..32 {
+                let Some(received) = node.receive_peering_ip(wall, now) else {
+                    break;
+                };
+                if let Err(error) = self.remote_peering(node, received, &addresses, (wall, now)) {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+            }
+        } else {
+            // 无可用地址视图时逐批消费，控制与运输仍在批次之间运行。
             let count = node.inbox.len().min(32);
             node.inbox.drain(..count);
             self.stats.dropped += count as u64;
             if self.host.is_none() {
                 self.stats.no_tun += count as u64;
             }
-        } else if let Some((local, addresses)) = view {
-            node.check_member_lease(node.id(), now, true)?;
-            self.reading = true;
-            self.flush(node, &addresses, &local, now);
-            self.read_tun(node, &local, &addresses, now)?;
-            self.deliver_to_tun(node, &local, &addresses, wall, now);
+            for _ in 0..32 {
+                if node.receive_peering_ip(wall, now).is_none() {
+                    break;
+                }
+                self.stats.dropped += 1;
+            }
         }
-        self.delivery_pending =
-            !node.inbox.is_empty() && self.host.as_ref().is_none_or(|host| !host.write_blocked);
+        self.delivery_pending = node.peering.inbox_len() > 0
+            || (!node.inbox.is_empty()
+                && (peering || self.host.as_ref().is_none_or(|host| !host.write_blocked)));
         Ok(())
     }
 
@@ -631,7 +649,7 @@ impl Bridge {
         node: &mut Node,
         local: &[IpAddr],
         addresses: &BTreeMap<IpAddr, NodeId>,
-        now: u64,
+        clock @ (_, now): (u64, u64),
     ) -> Result<()> {
         for _ in 0..16 {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.
@@ -652,6 +670,18 @@ impl Bridge {
                     continue;
                 }
             };
+            if !addresses.contains_key(&flow.destination)
+                && node
+                    .peering_import(flow.destination)
+                    .is_some_and(|route| route.local_gateway == node.id())
+            {
+                if let Err(error) = self.local_peering(node, LocalIngress::Tun, flow, packet, clock)
+                {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+                continue;
+            }
             // 网关还要把内网回包送回 mesh：此时源是它自己发布前缀内的地址，不是本机地址。
             // 只有本机 publish 能给出这个判断，远端广告的 masquerade 位永远不会。
             if !local.contains(&flow.source) && node.routing_publishes(flow.source).is_none() {
@@ -666,8 +696,10 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
-            // Only a subnet or exit transit creates an expected return flow.
-            node.routing_note_egress(peer, flow.source, flow.destination, now);
+            // 跨网映射不使用旧子网路由的地址对返回窗口。
+            if node.peering_import(flow.destination).is_none() {
+                node.routing_note_egress(peer, flow.source, flow.destination, now);
+            }
             node.connect_mesh(peer)?;
             if node.is_aggregate_flow(flow) {
                 // Never let a later packet of a queued flow overtake its retained head.
@@ -711,7 +743,7 @@ impl Bridge {
         Ok(())
     }
 
-    fn deliver_to_tun(
+    fn deliver_member(
         &mut self,
         node: &mut Node,
         local: &[IpAddr],
@@ -719,12 +751,11 @@ impl Bridge {
         wall: u64,
         now: u64,
     ) {
-        let host = self.host.as_mut().expect("host mode");
-        if host.write_blocked && !node.inbox.is_empty() {
-            return;
-        }
-        host.write_blocked = false;
+        let peering = !node.peering_routes().is_empty();
         for _ in 0..32 {
+            if !peering && self.host.as_ref().is_some_and(|host| host.write_blocked) {
+                break;
+            }
             let Some(received) = node.receive_ip() else {
                 break;
             };
@@ -734,6 +765,28 @@ impl Bridge {
                     self.stats.dropped += 1;
                     continue;
                 }
+            };
+            if !addresses.contains_key(&flow.destination)
+                && node
+                    .peering_import(flow.destination)
+                    .is_some_and(|route| route.local_gateway == node.id())
+            {
+                if let Err(error) = self.local_peering(
+                    node,
+                    LocalIngress::Member(received.peer),
+                    flow,
+                    received.packet,
+                    (wall, now),
+                ) {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+                continue;
+            }
+            let Some(host) = &mut self.host else {
+                self.stats.no_tun += 1;
+                self.stats.dropped += 1;
+                continue;
             };
             // 网关收下「目的在自己发布前缀内」的包，交给内核转发到真实内网；
             // 客户端只收自己的地址。
@@ -759,18 +812,26 @@ impl Bridge {
                 local.contains(&flow.destination),
                 node.routing_publishes(flow.destination),
             );
-            if inbound == Inbound::Refused {
+            if inbound == ForwardTo::Refused || host.write_blocked {
                 self.stats.dropped += 1;
                 continue;
             }
             if inbound.service_gated() && flow.protocol == 6 {
-                let error =
-                    match node.service_tcp_allowed(received.peer, flow.destination_port, wall, now)
-                    {
-                        Ok(true) => None,
-                        Ok(false) => Some(Error::Invalid("SERVICE_ACL_DENIED")),
-                        Err(error) => Some(error),
-                    };
+                let allowed = if node.peering_member_authorizes_ingress(
+                    received.peer,
+                    flow.source,
+                    flow.destination,
+                    now,
+                ) {
+                    node.service_external_tcp_allowed(flow.destination_port, wall, now)
+                } else {
+                    node.service_tcp_allowed(received.peer, flow.destination_port, wall, now)
+                };
+                let error = match allowed {
+                    Ok(true) => None,
+                    Ok(false) => Some(Error::Invalid("SERVICE_ACL_DENIED")),
+                    Err(error) => Some(error),
+                };
                 if let Some(error) = error {
                     // The packet still fails closed. Preserve e.g. SERVICE_COMMIT_BUSY in the
                     // drop counters rather than treating an unavailable ACL as a policy denial.
@@ -783,8 +844,10 @@ impl Bridge {
                 Ok(()) => self.stats.writes += 1,
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     self.stats.dropped += 1;
-                    host.write_blocked = !node.inbox.is_empty();
-                    break;
+                    host.write_blocked = peering || !node.inbox.is_empty();
+                    if !peering {
+                        break;
+                    }
                 }
                 Err(_) => self.stats.dropped += 1,
             }
@@ -837,19 +900,19 @@ mod tests {
             bee_core::routing::CidrPrefix::new("10.20.0.0".parse().unwrap(), 24).unwrap();
         let host: IpAddr = "10.20.0.5".parse().unwrap();
         // Our own address: delivered, gated.
-        assert_eq!(inbound(host, true, None), Inbound::Delivered);
+        assert_eq!(inbound(host, true, None), ForwardTo::Tun);
         assert!(inbound(host, true, None).service_gated());
         // One of our addresses that is also inside a published prefix is still delivered: local
         // delivery wins, exactly as the address view does.
-        assert_eq!(inbound(host, true, Some(published)), Inbound::Delivered);
+        assert_eq!(inbound(host, true, Some(published)), ForwardTo::Tun);
         assert!(inbound(host, true, Some(published)).service_gated());
         // A host inside a published prefix, not ours: forwarded, never gated.
-        assert_eq!(inbound(host, false, Some(published)), Inbound::Forwarded);
+        assert_eq!(inbound(host, false, Some(published)), ForwardTo::Lan);
         assert!(!inbound(host, false, Some(published)).service_gated());
         // Neither our address nor a published prefix: refused.
         assert_eq!(
             inbound("8.8.8.8".parse().unwrap(), false, None),
-            Inbound::Refused
+            ForwardTo::Refused
         );
         assert!(!inbound(host, false, None).service_gated());
         // The network and broadcast addresses of the published prefix are refused here, on this
@@ -857,7 +920,7 @@ mod tests {
         for special in ["10.20.0.0", "10.20.0.255"] {
             assert_eq!(
                 inbound(special.parse().unwrap(), false, Some(published)),
-                Inbound::Refused,
+                ForwardTo::Refused,
                 "{special} is not a deliverable host"
             );
         }
@@ -866,7 +929,7 @@ mod tests {
         for address in ["10.0.0.0", "10.255.255.255"] {
             assert_eq!(
                 inbound(address.parse().unwrap(), false, Some(wide)),
-                Inbound::Refused,
+                ForwardTo::Refused,
                 "{address} is not a deliverable host of {wide}"
             );
         }
@@ -878,10 +941,10 @@ mod tests {
         // `u32::MAX >> 32` / `u128::MAX >> 128` panic with "attempt to shift right with overflow".
         // The V4 case alone would leave the V6 arm unverified, so each is asserted separately.
         let single = bee_core::routing::CidrPrefix::new(host, 32).unwrap();
-        assert_eq!(inbound(host, false, Some(single)), Inbound::Refused);
+        assert_eq!(inbound(host, false, Some(single)), ForwardTo::Refused);
         let host6: IpAddr = "fd42:6::5".parse().unwrap();
         let single6 = bee_core::routing::CidrPrefix::new(host6, 128).unwrap();
-        assert_eq!(inbound(host6, false, Some(single6)), Inbound::Refused);
+        assert_eq!(inbound(host6, false, Some(single6)), ForwardTo::Refused);
     }
 
     /// A masqueraded prefix must not be the overlay's own member space. `172.29.0.0/16` is in the

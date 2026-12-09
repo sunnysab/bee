@@ -25,6 +25,27 @@ use std::{
 const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 
+#[cfg(target_os = "linux")]
+mod routes;
+#[cfg(target_os = "linux")]
+pub use routes::PeeringRoute;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_forwarding_mtu(member_fragmentation: bool) -> Result<()> {
+    let whole = usize::from(FRAME_BUDGET)
+        - bee_wire::HEADER_LEN
+        - bee_wire::TAG_LEN
+        - bee_wire::HOP_TAG_LEN;
+    let chunk = whole - bee_wire::fragment::HEADER_LEN;
+    if crate::tun::MTU > bee_wire::fragment::MAX_PACKET_LEN
+        || crate::tun::MTU.div_ceil(chunk) > bee_wire::fragment::MAX_FRAGMENTS
+        || (crate::tun::MTU > whole && !member_fragmentation)
+    {
+        return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
+    }
+    Ok(())
+}
+
 pub struct GatewayConfig {
     pub trust: PeeringTrust,
     pub endpoints: Vec<SocketAddr>,
@@ -36,6 +57,8 @@ pub(crate) struct Peering {
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
     own: Option<LocalTicket>,
+    #[cfg(target_os = "linux")]
+    routes: Vec<PeeringRoute>,
 }
 
 struct LocalTicket {
@@ -350,6 +373,49 @@ impl Node {
             .as_ref()
             .filter(|c| c.live(&peer.config.trust, ticket.claims.revision, wall, now))?;
         Some(&channel.keys.gateway)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peering_forwarding_session(
+        &self,
+        context: PeerContextId,
+        wall: u64,
+        now: u64,
+    ) -> Result<(bee_core::EpochId, u64, bee_core::NodeId)> {
+        let (ticket, local_deadline) = self.live_local_peering(wall, now)?;
+        let peer = self
+            .peering
+            .peers
+            .get(&context.bytes())
+            .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+        let channel = peer
+            .active
+            .as_ref()
+            .filter(|c| c.live(&peer.config.trust, ticket.claims.revision, wall, now))
+            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+        let (_, budget, remote_fragmentation) = channel.remote_ready.expect("active peering ready");
+        let whole = usize::from(budget.min(FRAME_BUDGET))
+            - bee_wire::HEADER_LEN
+            - bee_wire::TAG_LEN
+            - bee_wire::HOP_TAG_LEN;
+        if crate::tun::MTU > whole && !(channel.local_fragmentation && remote_fragmentation) {
+            return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
+        }
+        let deadline = channel
+            .lease
+            .min(local_deadline)
+            .min(channel.keys.gateway.deadline());
+        let expires = channel
+            .keys
+            .gateway
+            .expires()
+            .min(ticket.claims.expires)
+            .min(wall.saturating_add((deadline - now).div_ceil(1000)));
+        Ok((
+            channel.keys.data.epoch,
+            expires,
+            channel.keys.gateway.peer(),
+        ))
     }
 
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {

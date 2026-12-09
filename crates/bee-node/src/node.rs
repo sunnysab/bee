@@ -2436,10 +2436,13 @@ impl Node {
         {
             match checked {
                 // 直连成员地址的伪造仍然被原检查拒绝；只有经授权的子网/出口转发可以例外。
-                Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
-                    if self.routing_authorizes_packet(peer, outgoing, packet, now) =>
-                {
-                    Ok(())
+                Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED")) => {
+                    let allowed = self
+                        .peering_member_authorizes_packet(peer, outgoing, packet, now)
+                        .unwrap_or_else(|| {
+                            self.routing_authorizes_packet(peer, outgoing, packet, now)
+                        });
+                    if allowed { Ok(()) } else { checked }
                 }
                 other => other,
             }
@@ -2456,7 +2459,7 @@ impl Node {
         self.access_gate.set_local_packet_acl(rules);
     }
 
-    fn check_packet_acl(
+    pub(crate) fn check_packet_acl(
         &self,
         peer: NodeId,
         outgoing: bool,
@@ -2480,16 +2483,27 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<Vec<u8>>> {
-        self.native_operation(|node| node.send_packet_active(path, packet, ttl, ipv6, now))
+        self.native_operation(|node| {
+            node.send_packet_active(
+                path,
+                packet,
+                ttl,
+                ipv6,
+                now,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+        })
     }
 
-    fn send_packet_active(
+    pub(crate) fn send_packet_active(
         &mut self,
         path: PathId,
         packet: &[u8],
         ttl: u8,
         ipv6: Option<bool>,
         now: u64,
+        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<Vec<Vec<u8>>> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
@@ -2503,6 +2517,22 @@ impl Node {
             .path_runtime
             .path_policy_family(path, ipv6, self.id())?;
         self.check_management_access(route.peer, true, Some(now))?;
+        #[cfg(target_os = "linux")]
+        if let Some(context) = peering {
+            let ip = bee_core::packet::PacketView::parse(packet)?;
+            if !self.peering_gateway_member_shape(
+                context,
+                route.peer,
+                ip.destination(),
+                ip.source(),
+                now,
+            ) {
+                return Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"));
+            }
+        } else {
+            self.check_management_packet(route.peer, true, packet, Some(now))?;
+        }
+        #[cfg(not(target_os = "linux"))]
         self.check_management_packet(route.peer, true, packet, Some(now))?;
         if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
             if matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
@@ -2531,6 +2561,11 @@ impl Node {
             .get(&route.next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
         let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
+        #[cfg(target_os = "linux")]
+        if peering.is_some() && endpoint.tcp {
+            // TCP 排队成功不等于包已投送，跨网连接跟踪只接受同步投送结果。
+            return Err(Error::Invalid("PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"));
+        }
         let budget =
             usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
         let session = self
