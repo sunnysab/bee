@@ -433,26 +433,21 @@ pub struct OpDto {
     pub action: ActionDto,
     pub signature: Hex<64>,
 }
-impl From<Op> for OpDto {
-    fn from(op: Op) -> Self {
-        Self {
-            claims: op.claims.into(),
-            author_public: Hex(op.author_public),
-            action: op.action.into(),
-            signature: Hex(op.signature),
+macro_rules! convert_fields {
+    ($dto:ty, $core:ty, $($field:ident),+ $(,)?) => {
+        impl From<$core> for $dto {
+            fn from(value: $core) -> Self {
+                Self { $($field: value.$field.into()),+ }
+            }
         }
-    }
-}
-impl From<OpDto> for Op {
-    fn from(op: OpDto) -> Self {
-        Self {
-            claims: op.claims.into(),
-            author_public: op.author_public.0,
-            action: op.action.into(),
-            signature: op.signature.0,
+        impl From<$dto> for $core {
+            fn from(value: $dto) -> Self {
+                Self { $($field: value.$field.into()),+ }
+            }
         }
-    }
+    };
 }
+convert_fields!(OpDto, Op, claims, author_public, action, signature);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -574,22 +569,7 @@ pub struct ServiceDelegateDto {
     pub node: Hex<32>,
     pub port: u16,
 }
-impl From<ServiceDelegateDto> for registry::Delegate {
-    fn from(value: ServiceDelegateDto) -> Self {
-        Self {
-            node: value.node.0,
-            port: value.port,
-        }
-    }
-}
-impl From<registry::Delegate> for ServiceDelegateDto {
-    fn from(value: registry::Delegate) -> Self {
-        Self {
-            node: Hex(value.node),
-            port: value.port,
-        }
-    }
-}
+convert_fields!(ServiceDelegateDto, registry::Delegate, node, port);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -630,30 +610,16 @@ pub struct ServiceInstanceDto {
     pub target_port: u16,
     pub weight: u16,
 }
-impl From<ServiceInstanceDto> for registry::Instance {
-    fn from(value: ServiceInstanceDto) -> Self {
-        Self {
-            service: value.service.0,
-            id: value.id.0,
-            definition: value.definition.0,
-            target: value.target.0,
-            target_port: value.target_port,
-            weight: value.weight,
-        }
-    }
-}
-impl From<registry::Instance> for ServiceInstanceDto {
-    fn from(value: registry::Instance) -> Self {
-        Self {
-            service: Hex(value.service),
-            id: Hex(value.id),
-            definition: Hex(value.definition),
-            target: Hex(value.target),
-            target_port: value.target_port,
-            weight: value.weight,
-        }
-    }
-}
+convert_fields!(
+    ServiceInstanceDto,
+    registry::Instance,
+    service,
+    id,
+    definition,
+    target,
+    target_port,
+    weight,
+);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

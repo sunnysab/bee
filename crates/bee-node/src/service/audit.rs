@@ -95,107 +95,57 @@ pub(super) struct Event {
     pub terminal: Option<Terminal>,
 }
 
-/// 会进入审计日志的 keyed 写方法；固定枚举，未知字符串一律拒绝。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Method {
-    NodeDisconnect,
-    NodeStop,
-    ConnectivityStun,
-    ConnectivityDhtSecretRotate,
-    ConnectivityMappingSet,
-    ConnectivityDhtSet,
-    ConnectivitySeedsReplace,
-    NodeBenchStart,
-    TicketsAdmit,
-    TicketsIssue,
-    TicketsRevoke,
-    RejoinPrepare,
-    RejoinImport,
-    ManagementSubmitOp,
-    MembersAdd,
-    MembersRemove,
-    ConfigReload,
-    ServicesDefinitionPut,
-    ServicesInstancePut,
-    ServicesPolicyPut,
-    ServicesWithdraw,
-    GuestGrant,
-    GuestRevoke,
-    ExposureStart,
-    ExposureStop,
-    ExposureLease,
-    ProxyStart,
-    ProxyStop,
+macro_rules! audit_methods {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// 会进入审计日志的 keyed 写方法；固定枚举，未知字符串一律拒绝。
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(super) enum Method { $($variant),+ }
+
+        impl Method {
+            /// 协议方法名到固定枚举的稳定映射。
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self { $(Self::$variant => $name),+ }
+            }
+        }
+    };
 }
 
-impl Method {
-    /// 协议方法名到固定枚举的稳定映射。
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "node.disconnect" => Self::NodeDisconnect,
-            "node.stop" => Self::NodeStop,
-            "connectivity.stun" => Self::ConnectivityStun,
-            "connectivity.dht_secret_rotate" => Self::ConnectivityDhtSecretRotate,
-            "connectivity.mapping_set" => Self::ConnectivityMappingSet,
-            "connectivity.dht_set" => Self::ConnectivityDhtSet,
-            "connectivity.seeds_replace" => Self::ConnectivitySeedsReplace,
-            "node.bench_start" => Self::NodeBenchStart,
-            "tickets.admit" => Self::TicketsAdmit,
-            "tickets.issue" => Self::TicketsIssue,
-            "tickets.revoke" => Self::TicketsRevoke,
-            "rejoin.prepare" => Self::RejoinPrepare,
-            "rejoin.import" => Self::RejoinImport,
-            "management.submit_op" => Self::ManagementSubmitOp,
-            "members.add" => Self::MembersAdd,
-            "members.remove" => Self::MembersRemove,
-            "config.reload" => Self::ConfigReload,
-            "services.definition_put" => Self::ServicesDefinitionPut,
-            "services.instance_put" => Self::ServicesInstancePut,
-            "services.policy_put" => Self::ServicesPolicyPut,
-            "services.withdraw" => Self::ServicesWithdraw,
-            "guest.grant" => Self::GuestGrant,
-            "guest.revoke" => Self::GuestRevoke,
-            "exposure.start" => Self::ExposureStart,
-            "exposure.stop" => Self::ExposureStop,
-            "exposure.lease" => Self::ExposureLease,
-            "proxy.start" => Self::ProxyStart,
-            "proxy.stop" => Self::ProxyStop,
-            _ => return None,
-        })
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::NodeDisconnect => "node.disconnect",
-            Self::NodeStop => "node.stop",
-            Self::ConnectivityStun => "connectivity.stun",
-            Self::ConnectivityDhtSecretRotate => "connectivity.dht_secret_rotate",
-            Self::ConnectivityMappingSet => "connectivity.mapping_set",
-            Self::ConnectivityDhtSet => "connectivity.dht_set",
-            Self::ConnectivitySeedsReplace => "connectivity.seeds_replace",
-            Self::NodeBenchStart => "node.bench_start",
-            Self::TicketsAdmit => "tickets.admit",
-            Self::TicketsIssue => "tickets.issue",
-            Self::TicketsRevoke => "tickets.revoke",
-            Self::RejoinPrepare => "rejoin.prepare",
-            Self::RejoinImport => "rejoin.import",
-            Self::ManagementSubmitOp => "management.submit_op",
-            Self::MembersAdd => "members.add",
-            Self::MembersRemove => "members.remove",
-            Self::ConfigReload => "config.reload",
-            Self::ServicesDefinitionPut => "services.definition_put",
-            Self::ServicesInstancePut => "services.instance_put",
-            Self::ServicesPolicyPut => "services.policy_put",
-            Self::ServicesWithdraw => "services.withdraw",
-            Self::GuestGrant => "guest.grant",
-            Self::GuestRevoke => "guest.revoke",
-            Self::ExposureStart => "exposure.start",
-            Self::ExposureStop => "exposure.stop",
-            Self::ExposureLease => "exposure.lease",
-            Self::ProxyStart => "proxy.start",
-            Self::ProxyStop => "proxy.stop",
-        }
-    }
+audit_methods! {
+    NodeDisconnect => "node.disconnect",
+    NodeStop => "node.stop",
+    ConnectivityStun => "connectivity.stun",
+    ConnectivityDhtSecretRotate => "connectivity.dht_secret_rotate",
+    ConnectivityMappingSet => "connectivity.mapping_set",
+    ConnectivityDhtSet => "connectivity.dht_set",
+    ConnectivitySeedsReplace => "connectivity.seeds_replace",
+    NodeBenchStart => "node.bench_start",
+    TicketsAdmit => "tickets.admit",
+    TicketsIssue => "tickets.issue",
+    TicketsRevoke => "tickets.revoke",
+    RejoinPrepare => "rejoin.prepare",
+    RejoinImport => "rejoin.import",
+    ManagementSubmitOp => "management.submit_op",
+    MembersAdd => "members.add",
+    MembersRemove => "members.remove",
+    ConfigReload => "config.reload",
+    ServicesDefinitionPut => "services.definition_put",
+    ServicesInstancePut => "services.instance_put",
+    ServicesPolicyPut => "services.policy_put",
+    ServicesWithdraw => "services.withdraw",
+    GuestGrant => "guest.grant",
+    GuestRevoke => "guest.revoke",
+    ExposureStart => "exposure.start",
+    ExposureStop => "exposure.stop",
+    ExposureLease => "exposure.lease",
+    ProxyStart => "proxy.start",
+    ProxyStop => "proxy.stop",
 }
 
 impl Serialize for Method {
