@@ -24,6 +24,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
+use toml_edit::DocumentMut;
 
 pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
@@ -49,16 +50,38 @@ fn key_path(parent: &str, key: &str) -> String {
     }
 }
 
-fn parse_toml(bytes: &[u8]) -> Result<Value> {
-    if let Ok(text) = std::str::from_utf8(bytes)
-        && let Err(error) = text.parse::<toml_edit::DocumentMut>()
-        && error.message().contains("duplicate key")
-    {
-        // Do not print the parser diagnostic: it can include configuration values. TOML's
-        // duplicate error does not expose a structured field path, so report the document root.
-        return Err(diagnostic("DUPLICATE_MEMBER_CONFIG_KEY", "$"));
+fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, Value)> {
+    let bad = || diagnostic("BAD_MEMBER_CONFIG_TOML", "$");
+    let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
+    let document = text.parse::<DocumentMut>().map_err(|error| {
+        if error.message().contains("duplicate key") {
+            // 只报告文档根路径，避免原始诊断泄露配置值。
+            diagnostic("DUPLICATE_MEMBER_CONFIG_KEY", "$")
+        } else {
+            bad()
+        }
+    })?;
+    let value = crate::toml_config::value_tree_from_document(&document).map_err(|_| bad())?;
+    Ok((document, value))
+}
+
+pub(super) struct Source {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+    pub document: DocumentMut,
+    pub value: Value,
+}
+
+impl Source {
+    pub(super) fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
+        let (document, value) = parse_toml(&bytes)?;
+        Ok(Self {
+            path,
+            bytes,
+            document,
+            value,
+        })
     }
-    crate::toml_config::value_tree(bytes).map_err(|_| diagnostic("BAD_MEMBER_CONFIG_TOML", "$"))
 }
 
 struct Field<'a> {
@@ -1251,7 +1274,7 @@ fn bootstraps(
 }
 
 pub(super) struct Config {
-    pub source: (PathBuf, Vec<u8>),
+    pub source: Source,
     pub identity: Identity,
     pub enrollment: enrollment::Config,
     pub alias: String,
@@ -1308,8 +1331,8 @@ impl Config {
         permit_path: Option<&Path>,
         mode: runtime::Mode,
     ) -> Result<Self> {
-        let bytes = protected(path, MAX_CONFIG_BYTES)?;
-        let value = parse_toml(&bytes)?;
+        let source = Source::parse(path.to_path_buf(), protected(path, MAX_CONFIG_BYTES)?)?;
+        let value = &source.value;
         let removed: Vec<_> = ["duration_seconds", "business_pid", "business_inode"]
             .into_iter()
             .filter(|key| value.get(key).is_some())
@@ -1322,7 +1345,7 @@ impl Config {
             ));
         }
         let cfg = Field {
-            value: &value,
+            value,
             path: "$".into(),
         };
         cfg.keys(&[
@@ -1459,6 +1482,7 @@ impl Config {
             .map(|_| routing_config(cfg.child("routing")))
             .transpose()?;
         let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
+        let statistics_endpoint = statistics_endpoint.map(str::to_owned);
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
         let exposure_enabled = cfg
@@ -1512,7 +1536,7 @@ impl Config {
         let listen_port = listen_port(&cfg)?;
         let family_preference = family_preference(&cfg)?;
         let mut expanded = expand_binds(&cfg, listen_port, bind::discover)?;
-        let (path_policy, governance) = path_policy_options(&value, identity.id())?;
+        let (path_policy, governance) = path_policy_options(value, identity.id())?;
         let limits = limits_config(value.get("limits"), &crate::Limits::default())?;
         let initialize = cfg.child("initialize").flag()?;
         let directory = cfg.child("state_dir").absolute_path()?;
@@ -1648,7 +1672,7 @@ impl Config {
             initial,
             control_socket,
             host_config,
-            source: (path.to_path_buf(), bytes),
+            source,
             admin_socket,
             admin_access,
             authority,
@@ -1659,7 +1683,7 @@ impl Config {
             tcp,
             connectivity,
             statistics_mode,
-            statistics_endpoint: statistics_endpoint.map(str::to_owned),
+            statistics_endpoint,
             path_mode,
             aggregate,
             exposure_enabled,
@@ -2341,7 +2365,7 @@ mod tests {
             )
         };
         let parse = |text: &str| {
-            let value = parse_toml(text.as_bytes())?;
+            let (_, value) = parse_toml(text.as_bytes())?;
             local_options(&Field {
                 value: &value,
                 path: "$".into(),
@@ -2442,8 +2466,17 @@ mod tests {
             let error = parse_toml(bytes).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
         }
-        let value = parse_toml(b"[[bootstraps]]\nendpoints = ['127.0.0.1:1']\n").unwrap();
+        let bytes = "# 引导节点\n[[bootstraps]]\n# 地址\nendpoints = ['127.0.0.1:1']\n".as_bytes();
+        let (document, value) = parse_toml(bytes).unwrap();
+        assert_eq!(document.to_string().as_bytes(), bytes);
         assert_eq!(value["bootstraps"][0]["endpoints"][0], "127.0.0.1:1");
+    }
+
+    #[test]
+    fn duplicate_toml_key_keeps_the_exact_diagnostic() {
+        let error = parse_toml(b"state_dir = '/var/lib/bee'\nstate_dir = '/var/lib/bee-alt'\n")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "I/O: DUPLICATE_MEMBER_CONFIG_KEY: $");
     }
 
     #[test]
@@ -2491,7 +2524,7 @@ mod tests {
             let text = format!(
                 "[connectivity.dht]\nsecret_file = '/tmp/discovery'\nbootstrap = {bootstrap}\n{options}"
             );
-            let value = parse_toml(text.as_bytes())?;
+            let (_, value) = parse_toml(text.as_bytes())?;
             let connectivity = Field {
                 value: &value["connectivity"],
                 path: "$.connectivity".into(),

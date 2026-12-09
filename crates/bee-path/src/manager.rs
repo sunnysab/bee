@@ -13,7 +13,25 @@ use bee_core::{
     path_policy::{Family, allows_family, allows_hop_count},
     transport::{TransportKind, TransportPathId},
 };
-use std::{collections::BTreeMap, net::IpAddr};
+use std::{collections::BTreeMap, fmt, io, net::IpAddr};
+
+/// 所有可用路径都达到了预发送节奏限制，调用方可以稍后重试。
+#[derive(Debug)]
+pub struct AggregatePacing;
+
+impl fmt::Display for AggregatePacing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AGGREGATE_PACING")
+    }
+}
+
+impl std::error::Error for AggregatePacing {}
+
+impl From<AggregatePacing> for Error {
+    fn from(error: AggregatePacing) -> Self {
+        io::Error::new(io::ErrorKind::WouldBlock, error).into()
+    }
+}
 
 /// Bound on distinct PathIDs across the path and cooldown tables together; both
 /// fail closed rather than evicting a live cooldown.
@@ -548,12 +566,7 @@ impl Manager {
             return Err(Error::Invalid("NO_VALIDATED_PATH"));
         }
         // Every usable path is already ahead of the lead budget: no binding, no advance.
-        let (_, path, finish) = best.ok_or_else(|| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "AGGREGATE_PACING",
-            ))
-        })?;
+        let (_, path, finish) = best.ok_or(AggregatePacing)?;
         let selected = self.bind(flow, path, peer, epoch, now, REASON_AGGREGATE)?;
         self.aggregate_session = Some((peer, epoch));
         self.aggregate_finish
@@ -2036,7 +2049,9 @@ mod tests {
         assert!(matches!(
             error,
             Error::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock
+                && io.get_ref().is_some_and(|source| source.is::<AggregatePacing>())
         ));
+        assert_eq!(error.to_string(), "I/O: AGGREGATE_PACING");
         // The rejected packet neither advanced virtual finish nor made a new binding.
         assert_eq!(m.aggregate_queue(0), queue);
         assert_eq!(m.flow_count(), flows);

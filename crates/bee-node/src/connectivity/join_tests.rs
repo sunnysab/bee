@@ -6,7 +6,11 @@
 //! inside `Node::poll`. The DHT only ever supplies an address: `Trust` keeps every identity
 //! decision, and no address observation writes `configured`, creates a member or grants a Hop key,
 //! Session, Path or business permission. All fixture values are public dummies.
-use super::{DiscoverySecret, dht::DhtBackend};
+use super::{
+    DiscoverySecret,
+    dht::DhtBackend,
+    discovery_tests::{pair, testnet},
+};
 #[cfg(all(test, feature = "connectivity-mapping"))]
 #[path = "automatic_join_tests.rs"]
 mod automatic_join_tests;
@@ -50,7 +54,6 @@ use bee_core::{
     Error, NetworkId, Result,
     identity::{Identity, Trust, network_id},
 };
-use mainline::Testnet;
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     os::unix::fs::PermissionsExt,
@@ -102,18 +105,6 @@ fn protected_key(scratch: &Scratch, network: NetworkId) -> Result<[u8; 20]> {
     Ok(loaded)
 }
 
-/// One private three-node testnet. Its bootstrap entries are literal DHT routers on loopback: they
-/// are never a mesh seed, and no name is ever resolved.
-fn testnet() -> (Testnet, Vec<SocketAddrV4>) {
-    let testnet = Testnet::builder(3).build().expect("private testnet");
-    let bootstrap = testnet
-        .bootstrap
-        .iter()
-        .map(|address| address.parse::<SocketAddrV4>().expect("literal bootstrap"))
-        .collect();
-    (testnet, bootstrap)
-}
-
 fn backend(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
     DhtBackend::open(Ipv4Addr::LOCALHOST, bootstrap)
 }
@@ -122,23 +113,6 @@ fn backend(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
 /// this file; no Node state is ever synchronized by sleeping.
 fn settle() {
     std::thread::sleep(Duration::from_millis(1000));
-}
-
-/// Two real HopAuth Nodes in one NetworkId, each trusting only the two known public keys.
-fn pair(a: Identity, b: Identity) -> Result<Vec<Node>> {
-    let mut trust = Trust::new(network_id(&a.public()));
-    trust.add(a.public(), true, true);
-    trust.add(b.public(), true, true);
-    [a, b]
-        .into_iter()
-        .map(|identity| {
-            Node::bind(
-                identity,
-                trust.clone(),
-                &[SocketAddr::from(([127, 0, 0, 1], 0))],
-            )
-        })
-        .collect()
 }
 
 /// The real bound UDP socket of a Node; an announce publishes exactly this tuple.

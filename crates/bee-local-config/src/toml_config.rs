@@ -31,18 +31,29 @@ fn allowed_item(item: &Item) -> bool {
 pub fn document(bytes: &[u8]) -> Result<DocumentMut, InvalidConfig> {
     let text = std::str::from_utf8(bytes).map_err(|_| InvalidConfig)?;
     let document = text.parse::<DocumentMut>().map_err(|_| InvalidConfig)?;
+    validate_values(&document)?;
+    Ok(document)
+}
+
+fn validate_values(document: &DocumentMut) -> Result<(), InvalidConfig> {
     if !document.iter().all(|(_, item)| allowed_item(item)) {
         return Err(InvalidConfig);
     }
-    Ok(document)
+    Ok(())
 }
 
 /// Deserialize after strict syntax and value checks; schema-specific unknown fields are rejected
 /// by the caller's `#[serde(deny_unknown_fields)]` types.
 pub fn deserialize<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, InvalidConfig> {
-    document(bytes)?;
-    let text = std::str::from_utf8(bytes).map_err(|_| InvalidConfig)?;
-    toml_edit::de::from_str(text).map_err(|_| InvalidConfig)
+    toml_edit::de::from_document(document(bytes)?).map_err(|_| InvalidConfig)
+}
+
+/// 从已解析的文档生成字段校验用的值树，保留原文档中的注释。
+pub fn value_tree_from_document(
+    document: &DocumentMut,
+) -> Result<serde_json::Value, InvalidConfig> {
+    validate_values(document)?;
+    toml_edit::de::from_document(document.clone()).map_err(|_| InvalidConfig)
 }
 
 /// Convert strictly parsed TOML into the existing JSON-shaped in-memory tree used by field
