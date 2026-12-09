@@ -19,6 +19,7 @@ pub mod native;
 pub mod packet;
 pub mod packetizer;
 pub mod path_policy;
+pub mod peering;
 pub mod policy;
 pub mod prefix;
 mod replay;
@@ -31,6 +32,7 @@ pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 32];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
+pub use peering::{PeerContextId, SessionScope};
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]

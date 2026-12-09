@@ -5,7 +5,7 @@ use crate::{
     network_config::{self, PacketAclSpec},
 };
 use bee_core::{
-    Error, Result,
+    Error, NetworkId, NodeId, Result,
     identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
     path_policy::{
@@ -482,6 +482,146 @@ fn routing_prefix(field: &Field<'_>) -> Result<bee_core::routing::CidrPrefix> {
     let address: std::net::IpAddr = address.parse().map_err(|_| field.invalid())?;
     let length: u8 = length.parse().map_err(|_| field.invalid())?;
     bee_core::routing::CidrPrefix::new(address, length).map_err(|_| field.invalid())
+}
+
+#[allow(dead_code, reason = "实际接线由成员运行时读取")]
+pub(super) struct PeeringMapping {
+    pub context: bee_core::PeerContextId,
+    pub local_gateway: NodeId,
+    pub remote: (NetworkId, NodeId),
+    pub gateway: Option<crate::peering::GatewayConfig>,
+    pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
+    pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
+}
+
+fn peering_config(
+    field: Field<'_>,
+    local: (NetworkId, NodeId),
+    routing: Option<&crate::routing::Config>,
+    underlay: impl IntoIterator<Item = std::net::IpAddr>,
+    permit: Option<&crate::permit::HostPermit>,
+) -> Result<Vec<PeeringMapping>> {
+    use bee_core::{PeerContextId, peering::PeeringTrust, routing::CidrPrefix};
+    let mut addresses: BTreeSet<_> = underlay.into_iter().map(|ip| ip.to_canonical()).collect();
+    let mut endpoints = BTreeSet::new();
+    let mut contexts = BTreeSet::new();
+    let mut prefixes = BTreeSet::<CidrPrefix>::new();
+    let mut mappings = Vec::new();
+    for item in field.array(1..=32)? {
+        item.keys(&[
+            "local_gateway",
+            "remote_gateway",
+            "remote_network",
+            "remote_authority",
+            "endpoints",
+            "export_prefixes",
+            "import_prefixes",
+        ])?;
+        let local_gateway = item.child("local_gateway").decode()?;
+        let remote = (
+            item.child("remote_network").decode()?,
+            item.child("remote_gateway").decode()?,
+        );
+        let pair_local = (local.0, local_gateway);
+        let context = PeerContextId::derive(pair_local, remote).map_err(|_| item.invalid())?;
+        if remote.1 == local.1 || !contexts.insert(context) {
+            return Err(item.error("PEERING_CONTEXT_COLLISION"));
+        }
+        let gateway = if local_gateway == local.1 {
+            let pin = item.child("remote_authority");
+            let trust =
+                PeeringTrust::new(pair_local, remote, pin.decode()?).map_err(|_| pin.invalid())?;
+            let endpoints = item
+                .child("endpoints")
+                .array(1..=crate::MAX_BIND_ADDRESSES)?
+                .iter()
+                .map(|field| {
+                    let address = field.parse::<SocketAddr>()?;
+                    if !bee_core::transport::is_unicast_target(address)
+                        || address.ip().to_canonical() != address.ip()
+                        || !endpoints.insert(address)
+                    {
+                        return Err(field.invalid());
+                    }
+                    if let Some(permit) = permit {
+                        permit.core().check_peer(
+                            bee_core::native::Protocol::Udp,
+                            remote.1,
+                            address,
+                        )?;
+                    }
+                    addresses.insert(address.ip());
+                    Ok(address)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(crate::peering::GatewayConfig { trust, endpoints })
+        } else {
+            for key in ["remote_authority", "endpoints"] {
+                if let Some(forbidden) = item.optional(key) {
+                    return Err(forbidden.invalid());
+                }
+            }
+            None
+        };
+        let mut read_prefixes = |key, import| -> Result<Vec<CidrPrefix>> {
+            item.child(key)
+                .array(1..=32)?
+                .iter()
+                .map(|field| {
+                    let prefix = routing_prefix(field)?;
+                    if prefix.is_default()
+                        || !prefix.routable()
+                        || prefix.addr().to_canonical() != prefix.addr()
+                        || prefix.to_string() != field.text()?
+                        || prefixes.iter().any(|other| other.overlaps(&prefix))
+                        || routing.is_some_and(|routing| {
+                            routing
+                                .accept
+                                .blocked_prefixes
+                                .iter()
+                                .any(|p| p.overlaps(&prefix))
+                                || routing
+                                    .grants
+                                    .iter()
+                                    .any(|g| !g.prefix.is_default() && g.prefix.overlaps(&prefix))
+                                || (import
+                                    && routing.publish.iter().any(|p| {
+                                        !p.prefix.is_default() && p.prefix.overlaps(&prefix)
+                                    }))
+                        })
+                    {
+                        return Err(field.error("PEERING_PREFIX_INVALID_OR_OVERLAPPING"));
+                    }
+                    prefixes.insert(prefix);
+                    Ok(prefix)
+                })
+                .collect()
+        };
+        let export_prefixes = read_prefixes("export_prefixes", false)?;
+        let import_prefixes = read_prefixes("import_prefixes", true)?;
+        for v4 in [true, false] {
+            let has_family =
+                |prefixes: &[CidrPrefix]| prefixes.iter().any(|p| p.addr().is_ipv4() == v4);
+            if has_family(&export_prefixes) != has_family(&import_prefixes) {
+                return Err(item.error("PEERING_PREFIX_FAMILY_MISMATCH"));
+            }
+        }
+        mappings.push(PeeringMapping {
+            context,
+            local_gateway,
+            remote,
+            gateway,
+            export_prefixes,
+            import_prefixes,
+        });
+    }
+    if prefixes
+        .iter()
+        .any(|prefix| addresses.iter().any(|&address| prefix.contains(address)))
+    {
+        return Err(field.error("PEERING_UNDERLAY_PREFIX_CONFLICT"));
+    }
+    Ok(mappings)
 }
 
 /// 声明本机发布、接收与授权规则。任何未知字段都会在各自层级被拒绝。
@@ -1119,6 +1259,8 @@ pub(super) struct Config {
     pub management: crate::management::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
     pub routing: Option<crate::routing::Config>,
+    #[allow(dead_code, reason = "解析与协议独立；运行时由调用方接入")]
+    pub peering: Vec<PeeringMapping>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
     pub guest_bind: Option<SocketAddr>,
@@ -1184,6 +1326,7 @@ impl Config {
             "management",
             "statistics",
             "routing",
+            "peering",
         ])?;
         if mode == runtime::Mode::Userspace
             && let Some(field) = cfg.optional("guest_bind")
@@ -1390,6 +1533,51 @@ impl Config {
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
         let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, initial)?;
+        let peering = cfg
+            .optional("peering")
+            .map(|field| {
+                let underlay = binds
+                    .iter()
+                    .chain(bootstraps.iter().flat_map(|(_, endpoints)| endpoints))
+                    .map(SocketAddr::ip)
+                    .chain(
+                        permit
+                            .iter()
+                            .flat_map(|permit| permit.core().interfaces())
+                            .flat_map(|interface| interface.addresses.iter().copied()),
+                    );
+                let mappings = peering_config(
+                    field,
+                    (network, local),
+                    routing.as_ref(),
+                    underlay,
+                    permit.as_ref(),
+                )?;
+                if mappings.iter().any(|mapping| mapping.gateway.is_some()) && !ticket.claims.data {
+                    return Err(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"));
+                }
+                let mut gateway_count = 0;
+                for gateway in mappings
+                    .iter()
+                    .filter_map(|mapping| mapping.gateway.as_ref())
+                {
+                    gateway_count += 1;
+                    if gateway.endpoints.iter().any(|address| {
+                        binds.contains(address)
+                            || bootstraps
+                                .iter()
+                                .any(|(_, endpoints)| endpoints.contains(address))
+                    }) {
+                        return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
+                    }
+                }
+                if gateway_count > limits.sessions.min(limits.handshakes) {
+                    return Err(Error::Invalid("PEERING_HANDSHAKE_RESOURCE_LIMITED"));
+                }
+                Ok(mappings)
+            })
+            .transpose()?
+            .unwrap_or_default();
         let guest_bind = cfg
             .optional("guest_bind")
             .map(|field| {
@@ -1460,6 +1648,7 @@ impl Config {
             exposure_enabled,
             management,
             routing,
+            peering,
             signer,
             bootstraps,
             guest_bind,
@@ -1477,6 +1666,49 @@ mod routing_tests {
             value: &value,
             path: "$.routing".into(),
         })
+    }
+
+    #[test]
+    fn peering_prefixes_require_unique_canonical_unicast_and_separate_underlay() {
+        let local_gateway = "01".repeat(32);
+        let remote_gateway = "02".repeat(32);
+        let remote_network = "04".repeat(32);
+        let mapping = serde_json::json!([{
+            "local_gateway": local_gateway, "remote_gateway": remote_gateway,
+            "remote_network": remote_network, "export_prefixes": ["10.1.0.0/24"],
+            "import_prefixes": ["10.2.0.0/24"],
+        }]);
+        let parse = |value: &Value| {
+            peering_config(
+                Field {
+                    value,
+                    path: "$.peering".into(),
+                },
+                ([3; 32], [5; 32]),
+                None,
+                ["192.0.2.10".parse().unwrap()],
+                None,
+            )
+        };
+        let accepted = parse(&mapping).unwrap();
+        assert_eq!(accepted[0].local_gateway, [1; 32]);
+        assert_eq!(accepted[0].remote, ([4; 32], [2; 32]));
+        assert!(accepted[0].gateway.is_none());
+        for prefix in [
+            "10.2.0.1/24",
+            "10.1.0.0/24",
+            "192.0.2.0/24",
+            "0.0.0.0/0",
+            "255.255.255.255/32",
+            "2001:db8::/64",
+        ] {
+            let mut bad = mapping.clone();
+            bad[0]["import_prefixes"][0] = serde_json::json!(prefix);
+            assert!(parse(&bad).is_err(), "{prefix}");
+        }
+        let mut bad = mapping;
+        bad[0]["endpoints"] = serde_json::json!(["192.0.2.21:51820"]);
+        assert!(parse(&bad).is_err());
     }
 
     #[test]

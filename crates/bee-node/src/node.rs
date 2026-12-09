@@ -176,6 +176,7 @@ pub struct Stats {
     pub drop_reasons: BTreeMap<&'static str, u64>,
 }
 pub struct Received {
+    pub scope: SessionScope,
     /// Index of the actual receiving UDP socket, not inferred from the inner packet.
     pub socket: usize,
     /// Authenticated immediate Neighbor of the final datagram (last fragment if reassembled).
@@ -296,6 +297,7 @@ pub struct Node {
     pub(crate) pending: BTreeMap<PathId, Pending>,
     pub(crate) responses: BTreeMap<(NodeId, PathId), Cached>,
     pub(crate) session_engine: SessionEngine,
+    pub(crate) peering: peering::Peering,
     pub(crate) reassembler: Reassembler,
     #[cfg(target_os = "linux")]
     pub(crate) bench: bench::State,
@@ -525,6 +527,7 @@ impl Node {
             pending: BTreeMap::new(),
             responses: BTreeMap::new(),
             session_engine: SessionEngine::new()?,
+            peering: peering::Peering::default(),
             reassembler: Reassembler::default(),
             #[cfg(target_os = "linux")]
             bench: bench::State::default(),
@@ -703,6 +706,7 @@ impl Node {
         }
         for address in &addresses {
             if (!self.transports.require_hop_auth && !address.ip().is_loopback())
+                || self.peering.occupies(*address)
                 || !self.peer_address_permitted(id, *address)
                 || address.port() == 0
                 || address.ip().is_unspecified()
@@ -1098,7 +1102,7 @@ impl Node {
             self.stats.rebind_rejected += 1;
             return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
         };
-        let usable = binding.network == self.trust.network
+        let usable = binding.scope == SessionScope::Member(self.trust.network)
             && matches!(binding.state, LabelState::Active | LabelState::Draining)
             && binding.lease_until > now / 1000
             && binding.ingress == challenge.peer
@@ -1806,7 +1810,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_member_lease(peer, now, mode == Mode::EndToEnd)?;
         self.session_engine
-            .check_begin_capacity(mode, &self.limits)?;
+            .check_begin_capacity(mode, &self.peering.member_limits(&self.limits))?;
         let next = if mode == Mode::NeighborAuth {
             peer
         } else {
@@ -2716,7 +2720,8 @@ impl Node {
         self.session_engine
             .handshakes
             .retain(|_, h| h.mode != Mode::EndToEnd || h.peer != peer);
-        self.reassembler.remove_peer(peer);
+        self.reassembler
+            .remove_scoped_peer(SessionScope::Member(self.trust.network), peer);
         self.inbox.retain(|r| r.peer != peer);
         self.challenges.retain(|_, c| c.peer != peer);
         self.responses.retain(|(origin, _), _| *origin != peer);
@@ -2823,9 +2828,11 @@ impl Node {
             .sessions
             .retain(|(owner, _), _| *owner != peer);
         if local_revoked {
-            self.reassembler = Reassembler::default();
+            self.reassembler
+                .retain_scoped_epochs(SessionScope::Member(self.trust.network), &BTreeSet::new());
         } else {
-            self.reassembler.remove_peer(peer);
+            self.reassembler
+                .remove_scoped_peer(SessionScope::Member(self.trust.network), peer);
         }
         self.session_engine.preferred.remove(&peer);
         self.mark_down(peer, wall, now);
@@ -2949,6 +2956,7 @@ impl Node {
         }
         self.rotate_cookies(now)?;
         self.admission.prune(now);
+        self.peering_tick(wall, now);
         self.path_runtime.policy.live_neighbors = self.live(now);
         self.path_runtime.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay)
             && self.management_relay_allowed(now);
@@ -3188,6 +3196,9 @@ impl Node {
         if local.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
+        if let Some(result) = self.peering_datagram(arrival, local, &kind, bytes, (wall, now)) {
+            return result;
+        }
         let known = if arrival.tcp {
             self.transports
                 .tcp
@@ -3300,6 +3311,15 @@ impl Node {
                 rebind = true;
             } else {
                 let payload = Payload::decode(1, parsed.payload)?;
+                if matches!(
+                    payload,
+                    Payload::Signal {
+                        mode: Mode::Peering,
+                        ..
+                    }
+                ) {
+                    return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE"));
+                }
                 let expected_response = match &payload {
                     Payload::Signal {
                         id, mode, step: 2, ..
@@ -3422,7 +3442,9 @@ impl Node {
                 let (_, label) = bee_wire::hop_fields(bytes)?;
                 let binding = self.path_runtime.paths.labels.get(label)?;
                 let (path, generation, mode) = (binding.path, binding.generation, binding.mode);
-                if binding.ingress != peer {
+                if binding.scope != SessionScope::Member(self.trust.network)
+                    || binding.ingress != peer
+                {
                     return Err(Error::Invalid("INGRESS_FORBIDDEN"));
                 }
                 self.check_data_access(path, peer, binding.action, now)?;
@@ -3459,7 +3481,7 @@ impl Node {
                         peer: source,
                         epoch,
                     } => {
-                        if self.inbox.len() >= self.limits.inbox {
+                        if self.inbox.len() + self.peering.inbox_len() >= self.limits.inbox {
                             return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
                         }
                         if !self.session_engine.sessions.contains_key(&(source, epoch)) {
@@ -3547,8 +3569,13 @@ impl Node {
                         let packet = match decoded {
                             E2ePayload::Packet(packet) => packet,
                             E2ePayload::Fragment(fragment) => {
-                                let Some(packet) =
-                                    self.reassembler.insert(source, epoch, fragment, now)?
+                                let Some(packet) = self.reassembler.insert_scoped(
+                                    SessionScope::Member(self.trust.network),
+                                    source,
+                                    epoch,
+                                    fragment,
+                                    now,
+                                )?
                                 else {
                                     return Ok(());
                                 };
@@ -3572,6 +3599,7 @@ impl Node {
                         };
                         self.check_management_packet(source, false, &packet, Some(now))?;
                         self.inbox.push_back(Received {
+                            scope: SessionScope::Member(self.trust.network),
                             socket: socket_index,
                             ingress: peer,
                             peer: source,
@@ -4385,6 +4413,13 @@ impl Node {
                 self.candidates.extend(staged);
                 Ok(Vec::new())
             }
+            Payload::Signal {
+                mode: Mode::Peering,
+                ..
+            }
+            | Payload::PeeringReady { .. } => {
+                Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE"))
+            }
             Payload::Signal { .. } | Payload::SessionReady { .. } => {
                 let neighbor_mode = matches!(
                     &e.payload,
@@ -4585,6 +4620,7 @@ impl Node {
         let (address, udp_arrival) = arrival;
         #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
         let _ = udp_arrival;
+        let limits = self.peering.member_limits(&self.limits);
         match &e.payload {
             Payload::Signal {
                 mode,
@@ -4595,10 +4631,7 @@ impl Node {
                 ticket,
                 ..
             } => {
-                if let Err(error) = self
-                    .session_engine
-                    .check_session_capacity(*mode, &self.limits)
-                {
+                if let Err(error) = self.session_engine.check_session_capacity(*mode, &limits) {
                     if noise_precharged {
                         self.admission.refund_handshake();
                     }
@@ -4666,7 +4699,7 @@ impl Node {
                         *mode,
                         address.is_some_and(|a| a.tcp),
                         *id,
-                        &self.limits,
+                        &limits,
                     ) {
                         if noise_precharged {
                             self.admission.refund_handshake();
@@ -4687,7 +4720,7 @@ impl Node {
                         address,
                         wall,
                         now,
-                        limits: &self.limits,
+                        limits: &limits,
                     })
                     .map_err(|failure| self.session_failure(failure))?;
                 if let Err(error) = self.authorize_session(*mode, e.origin, address) {
@@ -4749,7 +4782,7 @@ impl Node {
                             address,
                             now,
                             bench: peer_bench && self.bench_announce(),
-                            max_sessions: self.limits.sessions,
+                            max_sessions: limits.sessions,
                         })?;
                 let mode = prepared.mode();
                 if let Err(error) = self.authorize_session(mode, e.origin, address) {
@@ -5032,8 +5065,10 @@ impl Node {
             self.path_runtime.paths.hop_references(),
             &self.trust,
         );
-        self.reassembler
-            .retain_epochs(&self.session_engine.sessions.keys().copied().collect());
+        self.reassembler.retain_scoped_epochs(
+            SessionScope::Member(self.trust.network),
+            &self.session_engine.sessions.keys().copied().collect(),
+        );
         #[cfg(target_os = "linux")]
         let probe_interval = if self.enrollment.is_some() {
             5000
@@ -5101,15 +5136,15 @@ impl Node {
             #[cfg(target_os = "linux")]
             autonomy: self.autonomy_resources(),
             neighbors: self.transports.neighbors.len(),
-            handshakes: self.session_engine.handshakes.len(),
-            sessions: self.session_engine.sessions.len(),
+            handshakes: self.session_engine.handshakes.len() + self.peering.handshakes(),
+            sessions: self.session_engine.sessions.len() + self.peering.sessions(),
             hop_epochs: self.session_engine.hop_keys.len(),
             paths: self.path_runtime.paths.path_count(),
             labels: self.path_runtime.paths.labels.occupied(),
             path_metrics: self.path_runtime.path_metrics.len(),
             pending: self.pending.len(),
             responses: self.responses.len(),
-            inbox: self.inbox.len(),
+            inbox: self.inbox.len() + self.peering.inbox_len(),
             source_ips,
             prefixes,
             routes: self.path_runtime.routes.len(),
@@ -5253,7 +5288,7 @@ impl Node {
                 return Ok(());
             }
             self.session_engine
-                .check_initial_capacity(*id, &self.limits)?;
+                .check_initial_capacity(*id, &self.peering.member_limits(&self.limits))?;
             if self.pending.len() >= self.limits.pending {
                 return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
             }

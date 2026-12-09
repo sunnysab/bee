@@ -4,7 +4,7 @@
 //! Label/lease, E2E AEAD and replay all succeeded, so these bytes were never
 //! plaintext on the wire. Quotas reserve the *declared* group length, so a peer
 //! announcing a large packet and sending a single byte still pays for it.
-use crate::{EpochId, Error, NodeId, Result, session::validate_ip};
+use crate::{EpochId, Error, NodeId, Result, SessionScope, session::validate_ip};
 use bee_wire::fragment::{FragmentHeader, MAX_FRAGMENTS, MAX_PACKET_LEN};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,7 +105,7 @@ impl Group {
 /// [`crate::session::Session`].
 #[derive(Default)]
 pub struct Reassembler {
-    groups: BTreeMap<(NodeId, EpochId, u64), Group>,
+    groups: BTreeMap<(SessionScope, NodeId, EpochId, u64), Group>,
 }
 
 impl Reassembler {
@@ -117,7 +117,18 @@ impl Reassembler {
         fragment: AuthenticatedFragment,
         now: u64,
     ) -> Result<Option<Vec<u8>>> {
-        let key = (source, epoch, fragment.id);
+        self.insert_scoped(SessionScope::Member([0; 32]), source, epoch, fragment, now)
+    }
+
+    pub fn insert_scoped(
+        &mut self,
+        scope: SessionScope,
+        source: NodeId,
+        epoch: EpochId,
+        fragment: AuthenticatedFragment,
+        now: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = (scope, source, epoch, fragment.id);
         let start = usize::from(fragment.offset);
         let end = start + fragment.chunk.len();
         // Expiry first: a late fragment must not revive an expired group.
@@ -141,7 +152,7 @@ impl Reassembler {
                 if self.groups.len() >= MAX_GROUPS || self.reserved() + total > MAX_RESERVED {
                     return Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"));
                 }
-                let (groups, reserved) = self.source_usage(source);
+                let (groups, reserved) = self.source_usage(scope, source);
                 if groups >= MAX_SOURCE_GROUPS || reserved + total > MAX_SOURCE_RESERVED {
                     return Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"));
                 }
@@ -183,12 +194,30 @@ impl Reassembler {
 
     /// Member revocation and session teardown drop that source immediately.
     pub fn remove_peer(&mut self, peer: NodeId) {
-        self.groups.retain(|key, _| key.0 != peer);
+        self.remove_scoped_peer(SessionScope::Member([0; 32]), peer);
     }
 
-    /// Keeps exactly the `(source, epoch)` pairs that are still live.
+    pub fn remove_scoped_peer(&mut self, scope: SessionScope, peer: NodeId) {
+        self.groups.retain(|key, _| (key.0, key.1) != (scope, peer));
+    }
+
+    /// Keeps exactly the `(source, epoch)` pairs that are still live in this scope.
     pub fn retain_epochs(&mut self, live: &BTreeSet<(NodeId, EpochId)>) {
-        self.groups.retain(|key, _| live.contains(&(key.0, key.1)));
+        self.retain_scoped_epochs(SessionScope::Member([0; 32]), live);
+    }
+
+    pub fn retain_scoped_epochs(
+        &mut self,
+        scope: SessionScope,
+        live: &BTreeSet<(NodeId, EpochId)>,
+    ) {
+        self.groups
+            .retain(|key, _| key.0 != scope || live.contains(&(key.1, key.2)));
+    }
+
+    pub fn remove_epoch(&mut self, scope: SessionScope, peer: NodeId, epoch: EpochId) {
+        self.groups
+            .retain(|key, _| (key.0, key.1, key.2) != (scope, peer, epoch));
     }
 
     /// `(unfinished groups, reserved payload bytes)`.
@@ -203,11 +232,11 @@ impl Reassembler {
             .sum()
     }
 
-    fn source_usage(&self, source: NodeId) -> (usize, usize) {
+    fn source_usage(&self, scope: SessionScope, source: NodeId) -> (usize, usize) {
         let mut groups = 0;
         let mut reserved = 0;
-        for (key, group) in self.groups.range((source, [0; 16], 0)..) {
-            if key.0 != source {
+        for (key, group) in self.groups.range((scope, source, [0; 16], 0)..) {
+            if (key.0, key.1) != (scope, source) {
                 break;
             }
             groups += 1;

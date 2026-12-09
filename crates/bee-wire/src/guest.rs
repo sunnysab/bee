@@ -272,6 +272,9 @@ fn scan_signal(bytes: &[u8], payload_max: usize) -> Result<Initial<'_>, ControlE
     let grant = grant.ok_or(ControlError::Extensions("missing guest grant"))?;
     let binding = binding.ok_or(ControlError::Extensions("missing guest binding"))?;
     let mode = mode.ok_or(ControlError::Extensions("missing session mode"))?;
+    if mode == control::SessionMode::Peering {
+        return Err(ControlError::Invalid("peering forbidden on guest signal"));
+    }
     Ok(Initial {
         id: bytes[..16].try_into().expect("checked signal length"),
         cookie: bytes[17..33].try_into().expect("checked signal length"),

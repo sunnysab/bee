@@ -355,7 +355,7 @@ fn field_at(payload: &Payload, mut offset: usize) -> &'static str {
             ("noise length", 2),
             ("noise", noise.len()),
         ],
-        Payload::SessionReady { .. } => vec![
+        Payload::SessionReady { .. } | Payload::PeeringReady { .. } => vec![
             ("id", 16),
             ("epoch", 16),
             ("hash", 32),

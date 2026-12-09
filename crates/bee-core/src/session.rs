@@ -4,8 +4,10 @@ use crate::fragment::AuthenticatedFragment;
 use crate::identity::{Identity, NOISE, Trust};
 use crate::replay::Replay;
 use crate::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
     hop::{self, HopKey},
+    membership::Ticket,
+    peering::{PeeringTrust, VerifiedGateway},
     random,
 };
 use bee_wire::bench::BenchMessage;
@@ -33,8 +35,24 @@ pub fn prologue(
     handshake: PathId,
     mode: Mode,
 ) -> Vec<u8> {
+    scoped_prologue(
+        SessionScope::Member(network),
+        initiator,
+        responder,
+        handshake,
+        mode,
+    )
+}
+
+pub fn scoped_prologue(
+    scope: SessionScope,
+    initiator: NodeId,
+    responder: NodeId,
+    handshake: PathId,
+    mode: Mode,
+) -> Vec<u8> {
     let mut out = b"mesh-noise-v1\0".to_vec();
-    out.extend(network);
+    out.extend(scope.bytes());
     out.extend(initiator);
     out.extend(responder);
     out.extend(handshake);
@@ -49,15 +67,35 @@ pub fn epoch_context(hash: &[u8]) -> EpochId {
         .try_into()
         .expect("fixed size")
 }
-fn aad(network: NetworkId, i: NodeId, r: NodeId, direction: u8, epoch: EpochId) -> Vec<u8> {
-    let mut out = b"mesh-data-v1\0".to_vec();
-    out.push(0x11);
-    out.extend(network);
-    out.extend(i);
-    out.extend(r);
-    out.push(direction);
-    out.extend(epoch);
-    out
+const DATA_AAD_DOMAIN: &[u8] = b"mesh-data-v1\0";
+
+struct DataAad {
+    scope: SessionScope,
+    initiator: NodeId,
+    responder: NodeId,
+    send_direction: u8,
+    epoch: EpochId,
+}
+
+impl DataAad {
+    fn encode(&self, prefix: u8, direction: u8) -> [u8; DATA_AAD_DOMAIN.len() + 114] {
+        let mut out = [0; DATA_AAD_DOMAIN.len() + 114];
+        let mut tail = &mut out[..];
+        for field in [
+            DATA_AAD_DOMAIN,
+            &[prefix],
+            &self.scope.bytes(),
+            &self.initiator,
+            &self.responder,
+            &[direction],
+            &self.epoch,
+        ] {
+            let (head, rest) = tail.split_at_mut(field.len());
+            head.copy_from_slice(field);
+            tail = rest;
+        }
+        out
+    }
 }
 fn nonce(counter: u64) -> Nonce {
     let mut n = [0; 12];
@@ -68,10 +106,10 @@ fn nonce(counter: u64) -> Nonce {
 pub struct Handshake {
     noise: snow::HandshakeState,
     certificate: Vec<u8>,
-    network: NetworkId,
+    scope: SessionScope,
     initiator: NodeId,
     responder: NodeId,
-    peer_verified: bool,
+    peer_verified_until: Option<u64>,
     mode: Mode,
     contribution: Option<Zeroizing<[u8; 32]>>,
     peer_contribution: Option<Zeroizing<[u8; 32]>>,
@@ -132,12 +170,33 @@ impl Handshake {
         if mode == Mode::EndToEnd && (!remote.data || !own.data) {
             return Err(Error::Invalid("DATA_DENIED"));
         }
+        Self::build_scoped(
+            local,
+            (SessionScope::Member(trust.network), trust.network),
+            (peer, is_initiator),
+            handshake,
+            mode,
+            now,
+        )
+    }
+
+    fn build_scoped(
+        local: &Identity,
+        (scope, certificate_network): (SessionScope, NetworkId),
+        (peer, is_initiator): (NodeId, bool),
+        handshake: PathId,
+        mode: Mode,
+        now: u64,
+    ) -> Result<Self> {
+        if handshake == [0; 16] {
+            return Err(Error::Invalid("BAD_HANDSHAKE_CONTEXT"));
+        }
         let (i, r) = if is_initiator {
             (local.id(), peer)
         } else {
             (peer, local.id())
         };
-        let context = prologue(trust.network, i, r, handshake, mode);
+        let context = scoped_prologue(scope, i, r, handshake, mode);
         let builder = snow::Builder::new(NOISE.parse()?)
             .local_private_key(local.private())?
             .prologue(&context)?;
@@ -149,16 +208,16 @@ impl Handshake {
         Ok(Self {
             noise,
             certificate: local.certificate(
-                trust.network,
+                certificate_network,
                 now.saturating_sub(FUTURE_ISSUE_SKEW_SECS),
                 now.saturating_add(7200),
             ),
-            network: trust.network,
+            scope,
             initiator: i,
             responder: r,
-            peer_verified: false,
+            peer_verified_until: None,
             mode,
-            contribution: if mode == Mode::NeighborAuth {
+            contribution: if mode != Mode::EndToEnd {
                 Some(Zeroizing::new(random()?))
             } else {
                 None
@@ -188,7 +247,25 @@ impl Handshake {
     }
 
     pub fn read(&mut self, message: &[u8], trust: &Trust, now: u64) -> Result<()> {
-        if message.len() > 512 || trust.network != self.network {
+        if self.scope != SessionScope::Member(trust.network) {
+            return Err(Error::Invalid("BAD_SIGNAL"));
+        }
+        let mode = self.mode;
+        self.read_payload(message, |certificate, expected, remote| {
+            trust.verify_certificate(certificate, expected, remote, now)?;
+            if mode == Mode::EndToEnd && !trust.member(&expected)?.data {
+                return Err(Error::Invalid("DATA_DENIED"));
+            }
+            Ok(u64::MAX)
+        })
+    }
+
+    fn read_payload(
+        &mut self,
+        message: &[u8],
+        verify: impl FnOnce(&[u8], NodeId, &[u8]) -> Result<u64>,
+    ) -> Result<()> {
+        if message.len() > 512 {
             return Err(Error::Invalid("BAD_SIGNAL"));
         }
         let mut payload = Zeroizing::new([0; 256]);
@@ -199,11 +276,7 @@ impl Handshake {
             } else {
                 self.initiator
             };
-            let contribution_len = if self.mode == Mode::NeighborAuth {
-                32
-            } else {
-                0
-            };
+            let contribution_len = if self.mode != Mode::EndToEnd { 32 } else { 0 };
             let certificate_len = crate::identity::CERT_LEN;
             if n != 5 + certificate_len + contribution_len
                 || payload[0] != 1
@@ -213,10 +286,7 @@ impl Handshake {
             {
                 return Err(Error::Invalid("BAD_NOISE_PAYLOAD"));
             }
-            trust.verify_certificate(&payload[4..4 + certificate_len], expected, remote, now)?;
-            if self.mode == Mode::EndToEnd && !trust.member(&expected)?.data {
-                return Err(Error::Invalid("DATA_DENIED"));
-            }
+            let verified_until = verify(&payload[4..4 + certificate_len], expected, remote)?;
             if contribution_len != 0 {
                 self.peer_contribution = Some(Zeroizing::new(
                     payload[5 + certificate_len..n]
@@ -224,7 +294,7 @@ impl Handshake {
                         .expect("checked contribution length"),
                 ));
             }
-            self.peer_verified = true;
+            self.peer_verified_until = Some(verified_until);
         } else if n != 0 {
             return Err(Error::Invalid("MSG1_PAYLOAD_FORBIDDEN"));
         }
@@ -232,7 +302,10 @@ impl Handshake {
     }
 
     fn authenticated(&self, mode: Mode) -> Result<[u8; 32]> {
-        if !self.noise.is_handshake_finished() || !self.peer_verified || self.mode != mode {
+        if !self.noise.is_handshake_finished()
+            || self.peer_verified_until.is_none()
+            || self.mode != mode
+        {
             return Err(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"));
         }
         self.noise
@@ -243,6 +316,10 @@ impl Handshake {
 
     pub fn finish_neighbor(self) -> Result<NeighborSession> {
         let hash = self.authenticated(Mode::NeighborAuth)?;
+        self.hop_keys(hash)
+    }
+
+    fn hop_keys(&self, hash: [u8; 32]) -> Result<NeighborSession> {
         let own = self
             .contribution
             .as_ref()
@@ -254,7 +331,7 @@ impl Handshake {
         let initiator = self.noise.is_initiator();
         let (ci, cr) = if initiator { (own, peer) } else { (peer, own) };
         let (forward, reverse) =
-            hop::derive(self.network, self.initiator, self.responder, &hash, ci, cr)?;
+            hop::derive_scoped(self.scope, self.initiator, self.responder, &hash, ci, cr)?;
         let (send, receive) = if initiator {
             (forward, reverse)
         } else {
@@ -267,8 +344,12 @@ impl Handshake {
         })
     }
 
-    pub fn finish(mut self, now_monotonic: u64) -> Result<Session> {
+    pub fn finish(self, now_monotonic: u64) -> Result<Session> {
         let hash = self.authenticated(Mode::EndToEnd)?;
+        Ok(self.finish_data(hash, now_monotonic))
+    }
+
+    fn finish_data(mut self, hash: [u8; 32], now_monotonic: u64) -> Session {
         let epoch = epoch_context(&hash);
         // Standard Noise Split is required because snow transport doesn't expose custom AAD.
         let (i_key, r_key) = self.noise.dangerously_get_raw_split();
@@ -280,32 +361,121 @@ impl Handshake {
         } else {
             (r_key, i_key)
         };
-        Ok(Session {
+        Session {
             epoch,
             hash,
             send,
             recv,
-            send_aad: aad(
-                self.network,
-                self.initiator,
-                self.responder,
-                direction,
+            aad: DataAad {
+                scope: self.scope,
+                initiator: self.initiator,
+                responder: self.responder,
+                send_direction: direction,
                 epoch,
-            ),
-            recv_aad: aad(
-                self.network,
-                self.initiator,
-                self.responder,
-                1 - direction,
-                epoch,
-            ),
+            },
             counter: AtomicU64::new(0),
             replay: Replay::default(),
             born: now_monotonic,
             fragmentation: None,
             bench: None,
+        }
+    }
+}
+
+pub struct PeeringHandshake {
+    state: Handshake,
+    remote_ticket: Option<Ticket>,
+}
+
+impl PeeringHandshake {
+    pub fn new(
+        local: &Identity,
+        trust: &PeeringTrust,
+        is_initiator: bool,
+        id: PathId,
+        wall: u64,
+    ) -> Result<Self> {
+        if local.id() != trust.local().1 || is_initiator != trust.initiates() {
+            return Err(Error::Invalid("BAD_PEERING_ROLE"));
+        }
+        Ok(Self {
+            state: Handshake::build_scoped(
+                local,
+                (SessionScope::Peering(trust.context()), trust.local().0),
+                (trust.remote().1, is_initiator),
+                id,
+                Mode::Peering,
+                wall,
+            )?,
+            remote_ticket: None,
         })
     }
+
+    pub fn write(&mut self) -> Result<Vec<u8>> {
+        self.state.write()
+    }
+
+    pub fn read(
+        &mut self,
+        noise: &[u8],
+        trust: &PeeringTrust,
+        ticket: &Ticket,
+        wall: u64,
+    ) -> Result<()> {
+        let (network, expected) = trust.remote();
+        if self.state.scope != SessionScope::Peering(trust.context())
+            || self
+                .remote_ticket
+                .as_ref()
+                .is_some_and(|known| known != ticket)
+        {
+            return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
+        }
+        trust.eligible(ticket, wall)?;
+        self.state.read_payload(noise, |cert, peer, remote| {
+            if peer != expected {
+                return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+            }
+            crate::identity::verify_certificate(
+                cert,
+                network,
+                remote,
+                wall,
+                |public, input, sig| {
+                    if public != &ticket.claims.subject {
+                        return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+                    }
+                    crate::identity::verify_signature(public, input, sig)
+                },
+            )
+        })?;
+        self.remote_ticket = Some(ticket.clone());
+        Ok(())
+    }
+
+    pub fn finish(self, trust: &PeeringTrust, wall: u64, now: u64) -> Result<PeeringSession> {
+        let hash = self.state.authenticated(Mode::Peering)?;
+        if self.state.scope != SessionScope::Peering(trust.context()) {
+            return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
+        }
+        let gateway = trust.verified(
+            self.remote_ticket.as_ref().expect("authenticated ticket"),
+            self.state
+                .peer_verified_until
+                .expect("authenticated certificate"),
+            wall,
+            now,
+        )?;
+        let hop = self.state.hop_keys(hash)?;
+        let data = self.state.finish_data(hash, now / 1000);
+        Ok(PeeringSession { gateway, hop, data })
+    }
+}
+
+pub struct PeeringSession {
+    pub gateway: VerifiedGateway,
+    pub hop: NeighborSession,
+    pub data: Session,
 }
 
 /// Neighbor keys are deliberately not an end-to-end DATA Session.
@@ -320,8 +490,7 @@ pub struct Session {
     pub hash: [u8; 32],
     send: Zeroizing<[u8; 32]>,
     recv: Zeroizing<[u8; 32]>,
-    send_aad: Vec<u8>,
-    recv_aad: Vec<u8>,
+    aad: DataAad,
     counter: AtomicU64,
     replay: Replay,
     born: u64,
@@ -346,6 +515,9 @@ pub enum E2ePayload {
 impl Session {
     /// Check both READY capabilities without freezing either one.
     pub fn check_capabilities(&self, fragmentation: bool, bench: bool) -> Result<()> {
+        if bench && matches!(self.aad.scope, SessionScope::Peering(_)) {
+            return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN"));
+        }
         if self.fragmentation.is_some_and(|old| old != fragmentation)
             || self.bench.is_some_and(|old| old != bench)
         {
@@ -405,8 +577,7 @@ impl Session {
         .encode_with_prefix(prefix)?;
         let cipher = ChaCha20Poly1305::new_from_slice(&self.send[..])
             .map_err(|_| Error::Invalid("KEY_SIZE"))?;
-        let mut aad = self.send_aad.clone();
-        aad[b"mesh-data-v1\0".len()] = prefix;
+        let aad = self.aad.encode(prefix, self.aad.send_direction);
         let body = cipher
             .encrypt(
                 &nonce(counter),
@@ -511,8 +682,7 @@ impl Session {
         }
         let cipher = ChaCha20Poly1305::new_from_slice(&self.recv[..])
             .map_err(|_| Error::Invalid("KEY_SIZE"))?;
-        let mut aad = self.recv_aad.clone();
-        aad[b"mesh-data-v1\0".len()] = frame[0];
+        let aad = self.aad.encode(frame[0], 1 - self.aad.send_direction);
         let plaintext = cipher
             .decrypt(
                 &nonce(header.counter),
@@ -853,8 +1023,14 @@ pub(crate) mod tests {
             "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22"
         );
         assert_eq!(
-            hex(&i.send_aad),
+            hex(&i.aad.encode(bee_wire::DATA_PREFIX, i.aad.send_direction)),
             "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b008ec7d95479311d37348ce0c9b58ab3e9"
+        );
+        assert_eq!(
+            hex(&i
+                .aad
+                .encode(bee_wire::fragment::DATA_PREFIX, i.aad.send_direction)),
+            "6d6573682d646174612d76310012010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b008ec7d95479311d37348ce0c9b58ab3e9"
         );
         let encrypted = i.encrypt(&ip(), 100, 8, 0).unwrap();
         assert_eq!(
@@ -952,6 +1128,48 @@ mod handshake_tests {
     }
 
     #[test]
+    fn peering_requires_the_ticket_subjects_noise_static() {
+        use crate::membership::TicketClaims;
+        let local = Identity::generate().unwrap();
+        let peer = Identity::fixture([22; 32], [11; 32], [12; 32]);
+        let root = Identity::generate().unwrap();
+        let left = ([1; 32], local.id());
+        let right = ([2; 32], peer.id());
+        let pin = PeeringTrust::new(left, right, root.public()).unwrap();
+        let reverse = PeeringTrust::new(right, left, root.public()).unwrap();
+        let issue = |(network, _), subject| {
+            Ticket::sign(
+                TicketClaims {
+                    network,
+                    subject,
+                    revision: 1,
+                    not_before: 1,
+                    expires: 100,
+                    relay: false,
+                    data: true,
+                    revoked: false,
+                },
+                &root,
+            )
+            .unwrap()
+        };
+        let mut i = PeeringHandshake::new(&local, &pin, true, [1; 16], 10).unwrap();
+        let mut r = PeeringHandshake::new(&peer, &reverse, false, [1; 16], 10).unwrap();
+        r.read(
+            &i.write().unwrap(),
+            &reverse,
+            &issue(left, local.public()),
+            10,
+        )
+        .unwrap();
+        assert!(matches!(
+            i.read(&r.write().unwrap(), &pin, &issue(right, peer.public()), 10),
+            Err(Error::Invalid("CERT_EXPIRED_OR_STATIC_MISMATCH"))
+        ));
+        assert!(i.finish(&pin, 10, 0).is_err());
+    }
+
+    #[test]
     fn session_modes_cannot_be_interchanged() {
         let (trust, mut i, mut r) = pair(Mode::NeighborAuth);
         r.read(&i.write().unwrap(), &trust, 1000).unwrap();
@@ -1014,6 +1232,22 @@ mod handshake_tests {
         assert_ne!(
             context,
             prologue(network, a, b, [4; 16], Mode::NeighborAuth)
+        );
+        *expected.last_mut().unwrap() = 2;
+        assert_eq!(
+            prologue(network, a, b, [4; 16], Mode::NeighborAuth),
+            expected
+        );
+        let peering = crate::PeerContextId::derive((network, a), ([5; 32], b)).unwrap();
+        let mut peering_expected = b"mesh-noise-v1\0".to_vec();
+        peering_expected.extend(peering.bytes());
+        peering_expected.extend(a);
+        peering_expected.extend(b);
+        peering_expected.extend([4; 16]);
+        peering_expected.extend([1, 1, 3]);
+        assert_eq!(
+            scoped_prologue(SessionScope::Peering(peering), a, b, [4; 16], Mode::Peering),
+            peering_expected
         );
     }
 }

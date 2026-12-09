@@ -291,6 +291,9 @@ impl SessionEngine {
                 let constructor = match mode {
                     Mode::EndToEnd => Handshake::new,
                     Mode::NeighborAuth => Handshake::new_neighbor,
+                    Mode::Peering => {
+                        return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE").into());
+                    }
                 };
                 let mut state = constructor(identity, trust, e.origin, false, *id, wall)?;
                 state.read(noise, trust, wall)?;
@@ -369,6 +372,9 @@ impl SessionEngine {
                         let session = state.finish_neighbor()?;
                         let (epoch, hash) = (session.send.epoch(), session.hash);
                         (NoiseKeys::Neighbor(session), epoch, hash)
+                    }
+                    Mode::Peering => {
+                        return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE").into());
                     }
                 };
                 let payload = match outgoing {
@@ -455,6 +461,7 @@ impl SessionEngine {
         let expected_hash = match h.mode {
             Mode::EndToEnd => session.map(|session| session.hash),
             Mode::NeighborAuth => h.neighbor.as_ref().map(|session| session.hash),
+            Mode::Peering => return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE")),
         };
         if h.peer != e.origin
             || h.expected_epoch != Some(*epoch)
@@ -568,6 +575,7 @@ impl SessionEngine {
                                 .filter(|old| *old != epoch);
                         }
                     }
+                    Mode::Peering => unreachable!("会话分派已校验 scope"),
                 }
                 effects.handshake = Some(h);
             }
@@ -720,6 +728,7 @@ impl SessionEngine {
         let constructor = match mode {
             Mode::EndToEnd => Handshake::new,
             Mode::NeighborAuth => Handshake::new_neighbor,
+            Mode::Peering => return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE")),
         };
         let mut state = constructor(identity, trust, peer, true, id, wall)?;
         let noise = state.write()?;

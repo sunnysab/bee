@@ -61,6 +61,7 @@ pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
 pub const BENCH_CAPABILITY_TLV: u16 = 0x0001;
 /// Fixed `SESSION_READY` fields before `ExtensionsLen`.
 const SESSION_READY_FIXED: usize = 66;
+pub const PEERING_READY_TLV: u16 = 0x800a;
 /// The only accepted `BENCH_CAPABILITY_TLV` value, and its length is 1.
 const BENCH_CAPABILITY_VALUE: u8 = 1;
 
@@ -69,6 +70,7 @@ const BENCH_CAPABILITY_VALUE: u8 = 1;
 pub enum SessionMode {
     EndToEnd = 1,
     NeighborAuth = 2,
+    Peering = 3,
 }
 
 impl TryFrom<u8> for SessionMode {
@@ -77,6 +79,7 @@ impl TryFrom<u8> for SessionMode {
         match value {
             1 => Ok(Self::EndToEnd),
             2 => Ok(Self::NeighborAuth),
+            3 => Ok(Self::Peering),
             _ => Err(ControlError::Invalid("session mode")),
         }
     }
@@ -222,6 +225,16 @@ pub enum Payload {
         control_version: u8,
         fragmentation: bool,
     },
+    PeeringReady {
+        id: PathId,
+        epoch: [u8; 16],
+        hash: [u8; 32],
+        data_version: u8,
+        control_version: u8,
+        fragmentation: bool,
+        receive_label: u16,
+        frame_budget: u16,
+    },
     Candidate {
         batch: u64,
         entries: Vec<Candidate>,
@@ -321,7 +334,7 @@ impl Payload {
             Self::Autonomy { .. } => 0x12,
             Self::Route { .. } => 0x16,
             Self::Signal { .. } => 0x01,
-            Self::SessionReady { .. } => 0x02,
+            Self::SessionReady { .. } | Self::PeeringReady { .. } => 0x02,
             Self::Candidate { .. } => 0x03,
             Self::Probe { .. } => 0x04,
             Self::ProbeAck { .. } => 0x05,
@@ -467,6 +480,15 @@ impl Payload {
                 data_version,
                 control_version,
                 fragmentation,
+            }
+            | Self::PeeringReady {
+                id,
+                epoch,
+                hash,
+                data_version,
+                control_version,
+                fragmentation,
+                ..
             } => {
                 b.extend(id);
                 b.extend(epoch);
@@ -477,6 +499,17 @@ impl Payload {
                     tlv.extend(FRAGMENT_CAPABILITY_TLV.to_be_bytes());
                     tlv.extend((FRAGMENT_CAPABILITY.len() as u16).to_be_bytes());
                     tlv.extend(FRAGMENT_CAPABILITY);
+                }
+                if let Self::PeeringReady {
+                    receive_label,
+                    frame_budget,
+                    ..
+                } = self
+                {
+                    tlv.extend(PEERING_READY_TLV.to_be_bytes());
+                    tlv.extend(4u16.to_be_bytes());
+                    tlv.extend(receive_label.to_be_bytes());
+                    tlv.extend(frame_budget.to_be_bytes());
                 }
             }
             Self::Candidate { batch, entries } => {
@@ -703,6 +736,17 @@ impl Payload {
     }
 
     pub fn decode(code: u8, b: &[u8]) -> Result<Self, ControlError> {
+        Self::decode_in_scope(code, b, false)
+    }
+
+    pub fn decode_peering(code: u8, b: &[u8]) -> Result<Self, ControlError> {
+        if !matches!(code, 0x01 | 0x02) {
+            return Err(invalid("peering message type"));
+        }
+        Self::decode_in_scope(code, b, true)
+    }
+
+    fn decode_in_scope(code: u8, b: &[u8], peering: bool) -> Result<Self, ControlError> {
         if b.len() > TCP_PAYLOAD_MAX {
             return Err(ControlError::TooLong);
         }
@@ -779,6 +823,16 @@ impl Payload {
                     noise,
                 }
             }
+            0x02 if peering => Self::PeeringReady {
+                id: c.array()?,
+                epoch: c.array()?,
+                hash: c.array()?,
+                data_version: c.u8()?,
+                control_version: c.u8()?,
+                fragmentation: false,
+                receive_label: 0,
+                frame_budget: 0,
+            },
             0x02 => Self::SessionReady {
                 id: c.array()?,
                 epoch: c.array()?,
@@ -982,6 +1036,9 @@ impl Payload {
             return Err(ControlError::TrailingBytes);
         }
         payload.check()?;
+        if peering && matches!(payload, Self::Signal { mode, .. } if mode != SessionMode::Peering) {
+            return Err(invalid("peering session mode"));
+        }
         Ok(payload)
     }
 
@@ -1053,10 +1110,15 @@ impl Payload {
                 ticket,
                 ..
             } => {
-                if let Some(ticket) = ticket
-                    && (*mode != SessionMode::NeighborAuth
-                        || *step != 1
-                        || ticket.len() != MEMBERSHIP_TICKET_LEN)
+                let ticket_allowed = match mode {
+                    SessionMode::EndToEnd => false,
+                    SessionMode::NeighborAuth => *step == 1,
+                    SessionMode::Peering => *step <= 2,
+                };
+                if ticket
+                    .as_ref()
+                    .is_some_and(|t| !ticket_allowed || t.len() != MEMBERSHIP_TICKET_LEN)
+                    || (*mode == SessionMode::Peering && ticket_allowed && ticket.is_none())
                 {
                     return Err(invalid("membership ticket context or length"));
                 }
@@ -1081,6 +1143,25 @@ impl Payload {
             } => {
                 if *data_version != 1 || *control_version != 1 {
                     return Err(invalid("session version"));
+                }
+            }
+            Self::PeeringReady {
+                id,
+                epoch,
+                data_version,
+                control_version,
+                receive_label,
+                frame_budget,
+                ..
+            } => {
+                path_nonzero(*id)?;
+                if *epoch == NIL_PATH
+                    || *data_version != 1
+                    || *control_version != 1
+                    || *receive_label == 0
+                    || !(DATA_FRAME_MIN as u16..=DATA_FRAME_MAX as u16).contains(frame_budget)
+                {
+                    return Err(invalid("peering ready fields"));
                 }
             }
             Self::Candidate { entries, .. } => {
@@ -1401,11 +1482,33 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                 };
                 present = true;
             }
-            (FRAGMENT_CAPABILITY_TLV, Payload::SessionReady { fragmentation, .. }) => {
+            (
+                FRAGMENT_CAPABILITY_TLV,
+                Payload::SessionReady { fragmentation, .. }
+                | Payload::PeeringReady { fragmentation, .. },
+            ) => {
                 if value != FRAGMENT_CAPABILITY {
                     return Err(ControlError::Extensions("fragment capability"));
                 }
                 *fragmentation = true;
+            }
+            (
+                PEERING_READY_TLV,
+                Payload::PeeringReady {
+                    receive_label,
+                    frame_budget,
+                    ..
+                },
+            ) => {
+                let [a, b, c, d] = *value else {
+                    return Err(ControlError::Extensions("peering ready length"));
+                };
+                *receive_label = u16::from_be_bytes([a, b]);
+                *frame_budget = u16::from_be_bytes([c, d]);
+                present = true;
+            }
+            (BENCH_CAPABILITY_TLV, Payload::PeeringReady { .. }) => {
+                return Err(ControlError::Extensions("bench forbidden on peering ready"));
             }
             (BENCH_CAPABILITY_TLV, Payload::SessionReady { .. }) => {
                 if value != [BENCH_CAPABILITY_VALUE] {
@@ -1436,6 +1539,9 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
         }
         Payload::Signal { .. } if !present => {
             Err(ControlError::Extensions("missing session mode tlv"))
+        }
+        Payload::PeeringReady { .. } if !present => {
+            Err(ControlError::Extensions("missing peering ready tlv"))
         }
         Payload::Offer { .. } if !present => {
             Err(ControlError::Extensions("missing ingress binding tlv"))
@@ -1474,5 +1580,77 @@ impl<'a> Cursor<'a> {
 
     fn u64(&mut self) -> Result<u64, ControlError> {
         Ok(u64::from_be_bytes(self.array()?))
+    }
+}
+
+#[cfg(test)]
+mod peering_tests {
+    use super::*;
+
+    #[test]
+    fn tickets_are_required_on_the_first_two_peering_signals_only() {
+        for mode in [
+            SessionMode::EndToEnd,
+            SessionMode::NeighborAuth,
+            SessionMode::Peering,
+        ] {
+            for step in 1..=3 {
+                for with_ticket in [false, true] {
+                    let signal = Payload::Signal {
+                        mode,
+                        id: [1; 16],
+                        step,
+                        cookie: [0; 16],
+                        noise: vec![4; 32],
+                        ticket: with_ticket.then(|| vec![0; MEMBERSHIP_TICKET_LEN]),
+                    };
+                    let expected = match mode {
+                        SessionMode::EndToEnd => !with_ticket,
+                        SessionMode::NeighborAuth => !with_ticket || step == 1,
+                        SessionMode::Peering => with_ticket == (step != 3),
+                    };
+                    let encoded = signal.encode();
+                    assert_eq!(encoded.is_ok(), expected);
+                    if let Ok(encoded) = encoded {
+                        assert_eq!(Payload::decode(1, &encoded).unwrap(), signal);
+                        assert_eq!(
+                            Payload::decode_peering(1, &encoded).is_ok(),
+                            mode == SessionMode::Peering
+                        );
+                        if with_ticket {
+                            let mut duplicate = encoded.clone();
+                            duplicate.extend(&encoded[encoded.len() - 4 - MEMBERSHIP_TICKET_LEN..]);
+                            let ext_len = (duplicate.len() - 35 - 32 - 2) as u16;
+                            duplicate[67..69].copy_from_slice(&ext_len.to_be_bytes());
+                            assert!(Payload::decode(1, &duplicate).is_err());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peering_ready_uses_critical_fixed_width_extension() {
+        let ready = Payload::PeeringReady {
+            id: [1; 16],
+            epoch: [2; 16],
+            hash: [3; 32],
+            data_version: 1,
+            control_version: 1,
+            fragmentation: false,
+            receive_label: 42,
+            frame_budget: DATA_FRAME_MIN as u16,
+        };
+        let encoded = ready.encode().unwrap();
+        assert_eq!(&encoded[66..], &[0, 8, 0x80, 0x0a, 0, 4, 0, 42, 4, 176]);
+        assert_eq!(Payload::decode_peering(2, &encoded).unwrap(), ready);
+        assert!(Payload::decode(2, &encoded).is_err());
+        assert!(Payload::decode_peering(2, &[&encoded[..66], &[0, 0]].concat()).is_err());
+        for (at, value) in [(69, 0xff), (73, 0), (75, 0)] {
+            let mut bad = encoded.clone();
+            bad[at] = value;
+            assert!(Payload::decode_peering(2, &bad).is_err());
+        }
     }
 }

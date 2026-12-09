@@ -1,8 +1,10 @@
 //! 签名对象的结构化 JSON 适配；wire 编解码仍以 Core 为准。
 use bee_core::{
     Error, Result,
+    firewall::{Direction, FirewallRule},
     management::*,
     path_policy::{Enforcement, PathFamily, RoutePolicy},
+    routing::CidrPrefix,
     service::{
         exposure::{Lease, Source},
         grant::{Capability, Grant, Revocation},
@@ -135,6 +137,111 @@ macro_rules! names {
 }
 names!(EffectName, Effect { Allow, Deny });
 names!(
+    DirectionName,
+    Direction {
+        LocalToRemote,
+        RemoteToLocal
+    }
+);
+
+/// A canonical prefix carried as its `address/length` text form.
+#[derive(Clone, Copy, Serialize)]
+#[serde(transparent)]
+pub struct PrefixName(#[serde(serialize_with = "serialize_prefix")] CidrPrefix);
+impl From<CidrPrefix> for PrefixName {
+    fn from(value: CidrPrefix) -> Self {
+        Self(value)
+    }
+}
+impl From<PrefixName> for CidrPrefix {
+    fn from(value: PrefixName) -> Self {
+        value.0
+    }
+}
+fn serialize_prefix<S: serde::Serializer>(
+    prefix: &CidrPrefix,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    s.collect_str(prefix)
+}
+impl<'de> Deserialize<'de> for PrefixName {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let (address, len) = text
+            .split_once('/')
+            .ok_or_else(|| de::Error::custom("invalid prefix"))?;
+        let address: IpAddr = address
+            .parse()
+            .map_err(|_| de::Error::custom("invalid prefix"))?;
+        let len: u8 = len
+            .parse()
+            .map_err(|_| de::Error::custom("invalid prefix"))?;
+        CidrPrefix::new(address, len)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+/// One scoped flow rule as the management API renders it.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct FirewallRuleDto {
+    pub context: Hex<32>,
+    pub rule: Hex<16>,
+    pub priority: u16,
+    pub init_direction: DirectionName,
+    pub src: PrefixName,
+    pub dst: PrefixName,
+    pub protocol: u8,
+    pub src_port_start: u16,
+    pub src_port_end: u16,
+    pub dst_port_start: u16,
+    pub dst_port_end: u16,
+    pub icmp_type: u8,
+    pub icmp_code: u8,
+    pub effect: EffectName,
+    pub valid_until: Decimal,
+}
+impl From<FirewallRule> for FirewallRuleDto {
+    fn from(rule: FirewallRule) -> Self {
+        Self {
+            context: Hex(rule.context),
+            rule: Hex(rule.rule),
+            priority: rule.priority,
+            init_direction: rule.init_direction.into(),
+            src: rule.src.into(),
+            dst: rule.dst.into(),
+            protocol: rule.protocol,
+            src_port_start: rule.src_ports.0,
+            src_port_end: rule.src_ports.1,
+            dst_port_start: rule.dst_ports.0,
+            dst_port_end: rule.dst_ports.1,
+            icmp_type: rule.icmp_type,
+            icmp_code: rule.icmp_code,
+            effect: rule.effect.into(),
+            valid_until: Decimal(rule.valid_until),
+        }
+    }
+}
+impl From<FirewallRuleDto> for FirewallRule {
+    fn from(rule: FirewallRuleDto) -> Self {
+        Self {
+            context: rule.context.0,
+            rule: rule.rule.0,
+            priority: rule.priority,
+            init_direction: rule.init_direction.into(),
+            src: rule.src.into(),
+            dst: rule.dst.into(),
+            protocol: rule.protocol,
+            src_ports: (rule.src_port_start, rule.src_port_end),
+            dst_ports: (rule.dst_port_start, rule.dst_port_end),
+            icmp_type: rule.icmp_type,
+            icmp_code: rule.icmp_code,
+            effect: rule.effect.into(),
+            valid_until: rule.valid_until.0,
+        }
+    }
+}
+names!(
     PolicyEffectName,
     PolicyEffect {
         Allow,
@@ -257,6 +364,8 @@ actions! {
     RemovePacketAclRule => RemovePacketAclRule { rule: Hex<16>, expected: Hex<32> },
     PutPathPolicy => PutPathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32>, enforcement: EnforcementName, route: RoutePolicyName, family: PathFamilyName },
     RemovePathPolicy => RemovePathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32> },
+    PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Hex<32> },
+    RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Hex<16>, expected_op: Hex<32> },
 }
 
 #[derive(Clone, Serialize, Deserialize)]

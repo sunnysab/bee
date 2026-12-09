@@ -1,7 +1,8 @@
 //! A node-wide label space, shared across all networks and neighbors.
 use crate::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result,
+    EpochId, Error, NetworkId, NodeId, PathId, PeerContextId, Result, SessionScope,
     hop::{HopKey, IngressAuth},
+    peering::VerifiedGateway,
 };
 use bee_wire::control::IngressMode;
 use bee_wire::hop_fields;
@@ -41,7 +42,7 @@ pub enum Action {
 
 #[derive(Clone, Debug)]
 pub struct Binding {
-    pub network: NetworkId,
+    pub scope: SessionScope,
     pub path: PathId,
     pub generation: u32,
     pub ingress: NodeId,
@@ -87,8 +88,47 @@ impl Binding {
         mode: IngressMode,
         lease_until_ms: u64,
     ) -> Self {
+        Self::pending_scoped(
+            SessionScope::Member(network),
+            path,
+            generation,
+            ingress,
+            action,
+            mode,
+            lease_until_ms,
+        )
+    }
+
+    pub fn pending_peering(
+        context: PeerContextId,
+        path: PathId,
+        peer: NodeId,
+        epoch: EpochId,
+        hop_epoch: EpochId,
+        lease_until_ms: u64,
+    ) -> Self {
+        Self::pending_scoped(
+            SessionScope::Peering(context),
+            path,
+            1,
+            peer,
+            Action::Deliver { peer, epoch },
+            IngressMode::HopAuth { epoch: hop_epoch },
+            lease_until_ms,
+        )
+    }
+
+    fn pending_scoped(
+        scope: SessionScope,
+        path: PathId,
+        generation: u32,
+        ingress: NodeId,
+        action: Action,
+        mode: IngressMode,
+        lease_until_ms: u64,
+    ) -> Self {
         Self {
-            network,
+            scope,
             path,
             generation,
             ingress,
@@ -283,7 +323,7 @@ impl Labels {
             .and_then(Option::as_mut)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         let b = &slot.binding;
-        if b.mode != (IngressMode::HopAuth { epoch: key.epoch() }) || b.network != key.network() {
+        if b.mode != (IngressMode::HopAuth { epoch: key.epoch() }) || b.scope != key.scope() {
             return Err(Error::Invalid("HOP_KEY_MISMATCH"));
         }
         if slot.auth.is_some() {
@@ -351,6 +391,43 @@ impl Labels {
         })
     }
 
+    pub fn receive_peering(
+        &mut self,
+        gateway: &VerifiedGateway,
+        expected_label: u16,
+        frame: &[u8],
+        now: u64,
+    ) -> Result<(NodeId, EpochId, usize)> {
+        let (_, label) = hop_fields(frame)?;
+        if label != expected_label {
+            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+        }
+        let slot = self
+            .slots
+            .get_mut(label as usize)
+            .and_then(Option::as_mut)
+            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+        let b = &slot.binding;
+        if b.scope != SessionScope::Peering(gateway.context()) || b.ingress != gateway.peer() {
+            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+        }
+        if b.state != State::Active || b.lease_until_ms <= now || gateway.deadline() <= now {
+            return Err(Error::Invalid("PEERING_LABEL_INACTIVE"));
+        }
+        let Action::Deliver { peer, epoch } = b.action else {
+            return Err(Error::Invalid("PEERING_FORWARD_FORBIDDEN"));
+        };
+        if peer != gateway.peer() {
+            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+        }
+        let len = slot
+            .auth
+            .as_mut()
+            .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
+            .verify(frame)?;
+        Ok((peer, epoch, len))
+    }
+
     /// No Session or AEAD state is accessible to this function. A failed check never edits bytes.
     pub fn receive(
         &mut self,
@@ -396,7 +473,7 @@ impl Binding {
         if ingress.require_hop_auth && self.mode == IngressMode::TrustedLab {
             return Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"));
         }
-        if self.network != ingress.network || self.ingress != ingress.peer {
+        if self.scope != SessionScope::Member(ingress.network) || self.ingress != ingress.peer {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));
         }
         if !matches!(self.state, State::Active | State::Draining) {
@@ -466,7 +543,7 @@ mod tests {
         let b = binding();
         let label = labels
             .allocate(Binding::pending_ms(
-                b.network,
+                b.scope.bytes(),
                 b.path,
                 b.generation,
                 b.ingress,

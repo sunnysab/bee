@@ -15,6 +15,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 pub const FRAME_MAX: usize = DATA_FRAME_MAX;
 fn allowed(payload: &Payload) -> bool {
     match payload {
+        Payload::Signal {
+            mode: bee_wire::control::SessionMode::Peering,
+            ..
+        } => false,
         Payload::Signal { ticket: None, .. }
         | Payload::SessionReady {
             fragmentation: false,

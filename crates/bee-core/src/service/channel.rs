@@ -564,7 +564,7 @@ impl GuestNeighborSession {
     ) -> Result<()> {
         ctx.check(self.binding, wall, now_ms)?;
         let binding = labels.get(label)?;
-        if binding.network != self.binding.network
+        if binding.scope != crate::SessionScope::Member(self.binding.network)
             || binding.ingress != self.peer
             || binding.action
                 != (crate::label::Action::Deliver {

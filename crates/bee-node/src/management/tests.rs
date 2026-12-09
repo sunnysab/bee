@@ -1587,6 +1587,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
         simulated_clock: false,
     });
     let received = || crate::Received {
+        scope: bee_core::SessionScope::Member([7; 32]),
         socket: 0,
         // The previous hop has no ACL here: B must authorize the original source instead.
         ingress: relay,

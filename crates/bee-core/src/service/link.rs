@@ -327,7 +327,7 @@ impl Link {
     fn retire(&mut self, labels: &mut Labels, now: u64) {
         if let Some(path) = self.receive_path.take()
             && labels.get(path.label).is_ok_and(|binding| {
-                binding.network == self.selection.network
+                binding.scope == crate::SessionScope::Member(self.selection.network)
                     && binding.path == path.id
                     && binding.generation == 1
                     && binding.ingress == self.peer
@@ -390,6 +390,7 @@ impl Link {
                 GuestHandshake::new_neighbor(env.identity, ctx, true, id, wall, now)?
             }
             SessionMode::EndToEnd => GuestHandshake::new(env.identity, ctx, true, id, wall, now)?,
+            SessionMode::Peering => return Err(Error::Invalid("GUEST_PEERING_FORBIDDEN")),
         };
         let noise = crypto.write(ctx, wall, now)?;
         if noise.len() != 32 {
@@ -401,6 +402,7 @@ impl Link {
                 self.first_noise = Some(noise.as_slice().try_into().expect("checked Noise length"));
             }
             SessionMode::EndToEnd => self.session_id = id,
+            SessionMode::Peering => unreachable!("guest mode checked"),
         }
         self.exchange = Some(Exchange {
             id,
@@ -640,6 +642,7 @@ impl Link {
                             || id == self.neighbor_id
                             || cookie != [0; 16]
                     }
+                    SessionMode::Peering => true,
                 }
             {
                 return Err(Error::Invalid("GUEST_LINK_SIGNAL_PHASE"));
@@ -651,12 +654,14 @@ impl Link {
                 SessionMode::EndToEnd => {
                     GuestHandshake::new(env.identity, ctx, false, id, wall, now)?
                 }
+                SessionMode::Peering => return Err(Error::Invalid("GUEST_PEERING_FORBIDDEN")),
             };
             crypto.read(noise, ctx, wall, now)?;
             let reply = crypto.write(ctx, wall, now)?;
             match mode {
                 SessionMode::NeighborAuth => self.neighbor_id = id,
                 SessionMode::EndToEnd => self.session_id = id,
+                SessionMode::Peering => unreachable!("guest mode checked"),
             }
             self.exchange = Some(Exchange {
                 id,
@@ -720,6 +725,7 @@ impl Link {
                 self.session = Some(session);
                 facts
             }
+            SessionMode::Peering => return Err(Error::Invalid("GUEST_PEERING_FORBIDDEN")),
         };
         self.emit(
             env,
@@ -1055,7 +1061,7 @@ impl Link {
                     && b.lease_until_ms() > now
                     && b.path == p.id
                     && b.generation == 1
-                    && b.network == self.selection.network
+                    && b.scope == crate::SessionScope::Member(self.selection.network)
                     && b.ingress == self.peer
                     && b.action
                         == (Action::Deliver {

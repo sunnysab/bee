@@ -789,6 +789,7 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bee_core::SessionScope;
     fn member_packet(v4: bool, protocol: u8, payload: &[u8]) -> Vec<u8> {
         let offset = if v4 { 20 } else { 40 };
         let mut p = vec![0; offset + payload.len()];
@@ -1110,6 +1111,7 @@ mod tests {
         let node = &mut lab.nodes[0];
         for _ in 0..65 {
             node.inbox.push_back(crate::Received {
+                scope: SessionScope::Member(node.trust.network),
                 socket: 0,
                 ingress: peer,
                 peer,

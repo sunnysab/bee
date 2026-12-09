@@ -91,6 +91,35 @@ impl ControlSender {
         self.encode_with_limit(identity, network, recipient, payload, now, UDP_MAX)
     }
 
+    pub fn encode_peering(
+        &mut self,
+        identity: &Identity,
+        trust: &crate::peering::PeeringTrust,
+        payload: &Payload,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        if identity.id() != trust.local().1
+            || !matches!(
+                payload,
+                Payload::Signal {
+                    mode: SessionMode::Peering,
+                    ..
+                } | Payload::PeeringReady { .. }
+            )
+        {
+            return Err(Error::Invalid("BAD_PEERING_CONTROL"));
+        }
+        let mut frame = self.encode(
+            identity,
+            trust.context().bytes(),
+            trust.remote().1,
+            payload,
+            now,
+        )?;
+        frame[6] = 1;
+        Ok(frame)
+    }
+
     pub fn encode_with_limit(
         &mut self,
         identity: &Identity,
@@ -278,21 +307,27 @@ impl Envelope {
         if *parsed.network != trust.network {
             return Err(Error::Invalid("NETWORK_DENIED"));
         }
-        if parsed.sequence == 0
-            || parsed.expires <= now
-            || parsed.issued > now.saturating_add(FUTURE_ISSUE_SKEW_SECS)
-            || parsed.expires <= parsed.issued
-            || parsed.expires - parsed.issued > 300
-        {
-            return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
-        }
+        check_freshness(&parsed, now)?;
         let origin = trust.verify(
             *parsed.origin_public,
             &parsed.signature_input(),
             parsed.signature,
         )?;
         let payload = Payload::decode(parsed.header.message_type, parsed.payload)?;
-        Ok(Self {
+        if matches!(
+            payload,
+            Payload::Signal {
+                mode: SessionMode::Peering,
+                ..
+            }
+        ) {
+            return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE"));
+        }
+        Ok(Self::from_signed(&parsed, origin, payload))
+    }
+
+    pub(crate) fn from_signed(parsed: &SignedFrame<'_>, origin: NodeId, payload: Payload) -> Self {
+        Self {
             id: parsed.header.message_id,
             origin,
             recipient: *parsed.recipient,
@@ -301,7 +336,7 @@ impl Envelope {
             expires: parsed.expires,
             hop_limit: parsed.header.hop_limit,
             payload,
-        })
+        }
     }
     pub fn forward(frame: &[u8]) -> Result<Vec<u8>> {
         SignedFrame::decode(frame, STREAM_MAX)?;
@@ -312,6 +347,18 @@ impl Envelope {
         out[6] -= 1;
         Ok(out)
     }
+}
+
+pub(crate) fn check_freshness(parsed: &SignedFrame<'_>, now: u64) -> Result<()> {
+    if parsed.sequence == 0
+        || parsed.expires <= now
+        || parsed.issued > now.saturating_add(FUTURE_ISSUE_SKEW_SECS)
+        || parsed.expires <= parsed.issued
+        || parsed.expires - parsed.issued > 300
+    {
+        return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
+    }
+    Ok(())
 }
 
 // First eight fingerprints per origin use the reserved pool. Any additional
