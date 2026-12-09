@@ -2,7 +2,7 @@
 pkgname=bee-cli
 pkgver=0.1.0
 pkgrel=1
-pkgdesc='Bee Mesh member and host network helper'
+pkgdesc='Bee Mesh member'
 arch=('x86_64' 'aarch64')
 url='https://github.com/sunnysab/bee'
 license=('GPL-3.0-only')
@@ -18,8 +18,7 @@ install=bee-cli.install
 # 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
 # core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
 # prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
-source=('bee.sysusers' 'bee-cli.conf' 'bee.service' 'bee-host.socket'
-        'bee-host@.service' 'LICENSE')
+source=('bee.sysusers' 'bee-cli.conf' 'bee.service' 'LICENSE')
 source_x86_64=('bee')
 source_aarch64=('bee-aarch64')
 
@@ -29,8 +28,7 @@ if [[ ! -f SOURCES ]]; then
 fi
 sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
 sha256sums=("$(sum_of bee.sysusers)" "$(sum_of bee-cli.conf)" \
-            "$(sum_of bee.service)" "$(sum_of bee-host.socket)" \
-            "$(sum_of bee-host@.service)" "$(sum_of LICENSE)" \
+            "$(sum_of bee.service)" "$(sum_of LICENSE)" \
            )
 sha256sums_x86_64=("$(sum_of bee)")
 # 没有 aarch64 产物时数组留 SKIP 只是为了在 x86_64 上可解析；CARCH=aarch64 时下面
@@ -54,8 +52,6 @@ package() {
     ln -s /usr/local/libexec/bee/bee "$pkgdir/usr/local/bin/bee"
     install -Dm644 "$srcdir/bee.sysusers" "$pkgdir/usr/lib/sysusers.d/bee.conf"
     install -Dm644 "$srcdir/bee-cli.conf" "$pkgdir/usr/lib/tmpfiles.d/bee-cli.conf"
-    for unit in bee.service bee-host.socket bee-host@.service; do
-        install -Dm644 "$srcdir/$unit" "$pkgdir/usr/lib/systemd/system/$unit"
-    done
+    install -Dm644 "$srcdir/bee.service" "$pkgdir/usr/lib/systemd/system/bee.service"
     install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

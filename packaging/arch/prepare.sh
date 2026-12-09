@@ -45,8 +45,6 @@ copy_source() {
 }
 
 copy_source "$repo/packaging/systemd/bee.service"         "$here/bee-cli/bee.service"
-copy_source "$repo/packaging/systemd/bee-host.socket"     "$here/bee-cli/bee-host.socket"
-copy_source "$repo/packaging/systemd/bee-host@.service"   "$here/bee-cli/bee-host@.service"
 copy_source "$repo/packaging/sysusers/bee.conf"           "$here/bee-cli/bee.sysusers"
 copy_source "$repo/packaging/tmpfiles/bee-cli.conf"       "$here/bee-cli/bee-cli.conf"
 copy_source "$repo/LICENSE"                           "$here/bee-cli/LICENSE"
@@ -108,7 +106,7 @@ fi
 # prepare.sh 的手工修改都会在校验阶段失败。
 (
     cd "$here/bee-cli"
-    sha256sum bee bee.service bee-host.socket bee-host@.service bee.sysusers \
+    sha256sum bee bee.service bee.sysusers \
         bee-cli.conf LICENSE > SOURCES
     # 只有存在时才追加；`[[ ]] &&` 在没有该文件时返回 1，`set -e` 会中止整个脚本。
     if [[ -f bee-aarch64 ]]; then

@@ -2,7 +2,7 @@
 # 只以 root 执行已核验的安装包。保留 scripts/ 和 packaging/systemd/ 布局，
 # 将整套材料放在 root 独占的目录下，例如 /root/bee-release；不要用 sudo 运行普通用户的工作树。
 # 需要 systemd 的 /usr/lib/systemd/system 布局和不可由其他用户或组写入的 /usr/local。
-# 默认只安装、不启动。--upgrade 替换 bee、三个单元、tmpfiles 与 /usr/local/bin/bee，
+# 默认只安装、不启动。--upgrade 替换 bee、服务单元、tmpfiles 与 /usr/local/bin/bee，
 # 旧二进制、单元和 tmpfiles 备份为 *.previous；不改动 bee 账户、/etc/bee 与 /var/lib/bee。
 # 升级要求已存在符合新安装布局的 /etc/bee/member。
 # /etc/bee 须由 root 所有、组和其他不可写，并且组和其他都有搜索权限（如 0755 或 0711）；
@@ -55,7 +55,7 @@ units=${scripts_dir%/*}/packaging/systemd
 tmpfiles_source=${scripts_dir%/*}/packaging/tmpfiles/bee-cli.conf
 tmpfiles_target=/usr/lib/tmpfiles.d/bee-cli.conf
 previous_tmpfiles=$tmpfiles_target.previous
-unit_names=(bee.service bee-host.socket bee-host@.service)
+unit_names=(bee.service)
 unit_dir=/usr/lib/systemd/system
 exec_dir=/usr/local/libexec/bee
 bin_dir=/usr/local/bin
@@ -464,7 +464,7 @@ if (( upgrade )); then
         printf '%s' "${out:-无输出}"
     }
 
-    printf '已升级 Bee：已替换 bee、三个单元与 %s，已执行 systemctl daemon-reload，未启动服务。\n' "$wrapper"
+    printf '已升级 Bee：已替换 bee、服务单元与 %s，已执行 systemctl daemon-reload，未启动服务。\n' "$wrapper"
     printf '未改动 bee 账户、%s 与 %s。\n' "$config_dir" "$state_dir"
     if [[ -e $previous_binary ]]; then
         printf '旧二进制路径：%s\n' "$previous_binary"
@@ -479,5 +479,5 @@ if (( upgrade )); then
 else
     printf '已安装 Bee，未启动或启用服务。\n服务账户：bee（UID %s，GID %s）。\n' "$uid" "$gid"
     printf '命令：bee 已在 PATH 中（%s），它执行 %s/bee。\n' "$wrapper" "$exec_dir"
-    printf '请准备 /etc/bee/host.toml、/etc/bee/member/member.toml 和已有成员状态，再执行 systemctl daemon-reload 并启动 bee.service。\n'
+    printf '请准备 /etc/bee/member/member.toml 和已有成员状态，并根据需要更新 /etc/bee/host.toml，再执行 systemctl daemon-reload 并启动 bee.service。\n'
 fi

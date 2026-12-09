@@ -1,7 +1,6 @@
 [Unit]
 Description=Bee Mesh member
-Requires=bee-host.socket
-After=bee-host.socket network-online.target
+After=network-online.target
 Wants=network-online.target
 # 连续失败后由管理员排查；修复后执行 systemctl reset-failed bee.service，再启动。
 StartLimitIntervalSec=60s
@@ -9,11 +8,9 @@ StartLimitBurst=3
 
 [Service]
 Type=exec
-# /etc/bee/host.toml 的 runtime_uid/runtime_gid 必须与本机 bee 账户和主组一致。
+# 成员在当前网络命名空间中管理 TUN 与路由。
 User=bee
-# 成员配置只允许恢复已有身份，control_socket 固定为 /run/bee/home/member.sock。
-# ExecStart 的助手 socket 路径必须与 bee-host.socket 一致。
-ExecStart=/usr/local/libexec/bee/bee __host-service /etc/bee/member/member.toml /run/bee-host/helper.sock
+ExecStart=/usr/local/libexec/bee/bee member run --mode host /etc/bee/member/member.toml
 RuntimeDirectory=bee/home
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=no
@@ -23,8 +20,8 @@ LogsDirectory=bee
 LogsDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
-CapabilityBoundingSet=
-PrivateDevices=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
 ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/etc/bee/member
