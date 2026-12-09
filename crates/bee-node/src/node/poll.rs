@@ -474,9 +474,8 @@ impl Node {
         self.responses.retain(|_, c| c.expires > wall);
         // Keep old keys while labels or source paths still reference their Epoch.
         let mut needed = BTreeSet::new();
-        for label in 1..=u16::MAX {
-            if let Ok(b) = self.path_runtime.paths.labels.get(label)
-                && b.lease_until > now / 1000
+        for (_, b) in self.path_runtime.paths.labels.bindings() {
+            if b.lease_until > now / 1000
                 && let Action::Deliver { peer, epoch } = b.action
             {
                 needed.insert((peer, epoch));

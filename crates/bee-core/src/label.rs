@@ -159,6 +159,7 @@ struct Slot {
 pub struct Labels {
     slots: Vec<Option<Slot>>,
     cursor: u16,
+    occupied: usize,
 }
 
 impl Default for Labels {
@@ -166,6 +167,7 @@ impl Default for Labels {
         Self {
             slots: (0..=u16::MAX).map(|_| None).collect(),
             cursor: 1,
+            occupied: 0,
         }
     }
 }
@@ -189,6 +191,7 @@ impl Labels {
                     binding,
                     auth: None,
                 });
+                self.occupied += 1;
                 return Ok(label);
             }
         }
@@ -281,6 +284,9 @@ impl Labels {
     }
 
     pub fn reap_ms(&mut self, now: u64) {
+        if self.occupied == 0 {
+            return;
+        }
         for slot in &mut self.slots[1..] {
             if let Some(entry) = slot {
                 let b = &mut entry.binding;
@@ -294,21 +300,27 @@ impl Labels {
                 }
                 if b.state == State::Quarantine && now >= b.transition_at_ms {
                     *slot = None;
+                    self.occupied -= 1;
                 }
             }
         }
     }
-    /// Diagnostic snapshot iterator, not a DATA hot-path lookup.
+    /// 按 Label 顺序遍历仍占槽的绑定，包括隔离期内的绑定。
     pub fn bindings(&self) -> impl Iterator<Item = (u16, &Binding)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter_map(|(label, slot)| slot.as_ref().map(|entry| (label as u16, &entry.binding)))
+        let slots = if self.occupied == 0 {
+            &[]
+        } else {
+            &self.slots[1..]
+        };
+        slots.iter().enumerate().filter_map(|(index, slot)| {
+            slot.as_ref()
+                .map(|entry| (index as u16 + 1, &entry.binding))
+        })
     }
 
+    /// 隔离期结束并清空槽位后，绑定才从占用数中移除。
     pub fn occupied(&self) -> usize {
-        self.slots.iter().filter(|b| b.is_some()).count()
+        self.occupied
     }
 
     /// Installs exactly one replay owner while the label is still PENDING.
@@ -565,8 +577,10 @@ mod tests {
         assert_eq!(labels.get(label).unwrap().state, State::Quarantine);
         labels.reap_ms(DRAIN_MS + QUARANTINE_MS + 8_998);
         assert!(labels.get(label).is_ok());
+        assert_eq!(labels.occupied(), 1);
         labels.reap_ms(DRAIN_MS + QUARANTINE_MS + 8_999);
         assert!(labels.get(label).is_err());
+        assert_eq!(labels.occupied(), 0);
     }
     #[test]
     fn diagnostics_preserve_label_identity_and_lifecycle() {

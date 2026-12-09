@@ -1305,21 +1305,12 @@ impl Node {
     }
     pub fn address_view(&self) -> Option<AddressView> {
         let view = self.access_gate.management_view.as_ref()?;
-        if !view.ready.load(Ordering::Acquire) || view.state.is_unavailable() {
+        if !view.ready.load(Ordering::Acquire) {
             return None;
         }
-        let wall = view.wall_at(None);
-        let entries: Vec<_> = view
+        let entries = view
             .addresses
-            .active()
-            .into_iter()
-            .filter(|entry| entry.kind != bee_core::management::ClaimKind::Guest)
-            .collect();
-        if entries.iter().any(|entry| {
-            view.addresses.owner_at(entry.address, &view.state, wall) != Some(entry.node)
-        }) {
-            return None;
-        }
+            .validated_member_entries_at(&view.state, view.wall_at(None))?;
         Some(AddressView {
             version: view.version.load(Ordering::Acquire),
             realm: view.addresses.realm(),

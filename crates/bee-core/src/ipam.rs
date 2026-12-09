@@ -27,7 +27,7 @@ use crate::prefix::Prefix;
 use crate::service::channel::VerifiedGuestContext;
 use crate::{Error, NetworkId, NodeId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Exact signed claim size: the frozen field list, not the ADR's inconsistent total.
@@ -802,6 +802,45 @@ impl State {
             .collect()
     }
 
+    /// 返回按地址和声明 ID 排序的活动非 Guest 项。只要有一项无法验证唯一归属，
+    /// 就拒绝整个视图。有效的 Guest 声明也参与判重。
+    pub fn validated_member_entries_at(
+        &self,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<Vec<Entry>> {
+        if governance.is_unavailable() {
+            return None;
+        }
+        let wall = wall.max(self.wall);
+        let mut entries = Vec::new();
+        let mut owners = HashMap::new();
+        for slot in self
+            .claims
+            .values()
+            .filter(|slot| slot.phase == Phase::Active)
+        {
+            // 活动成员项先进入候选视图，再统一核对归属，避免跳过无效项后发布部分视图。
+            if slot.claim.kind != ClaimKind::Guest {
+                entries.push(slot.entry());
+            }
+            if self.slot_authorized_at(slot, governance, wall) {
+                owners
+                    .entry(slot.claim.address)
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(Some(slot.claim.node));
+            }
+        }
+        if entries
+            .iter()
+            .any(|entry| owners.get(&entry.address) != Some(&Some(entry.node)))
+        {
+            return None;
+        }
+        entries.sort_by_key(|entry| (entry.address, entry.id));
+        Some(entries)
+    }
+
     /// Exactly one ACTIVE owner for the address, or nothing.
     pub fn owner(&self, address: IpAddr) -> Option<NodeId> {
         let mut found = None;
@@ -853,16 +892,20 @@ impl State {
         let mut matches = self.claims.values().filter(|slot| {
             slot.phase == Phase::Active
                 && slot.claim.address == address
-                && slot.claim.valid_until > wall
-                && match slot.source {
-                    Source::Signed => self.authority(&slot.claim, governance, wall).is_ok(),
-                    Source::Static => governance
-                        .member(&slot.claim.node, wall)
-                        .is_some_and(|member| member.data),
-                }
+                && self.slot_authorized_at(slot, governance, wall)
         });
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
+    }
+
+    fn slot_authorized_at(&self, slot: &Slot, governance: &management::State, wall: u64) -> bool {
+        slot.claim.valid_until > wall
+            && match slot.source {
+                Source::Signed => self.authority(&slot.claim, governance, wall).is_ok(),
+                Source::Static => governance
+                    .member(&slot.claim.node, wall)
+                    .is_some_and(|member| member.data),
+            }
     }
 
     pub fn signed_claims(&self) -> Vec<Claim> {
