@@ -69,12 +69,12 @@ pub(super) struct Reload {
 }
 
 impl Reload {
-    pub fn new((path, disk): (PathBuf, Vec<u8>)) -> Result<Self> {
+    pub fn new(source: member_config::Source) -> Result<Self> {
         Ok(Self {
-            path: std::path::absolute(path)?,
-            document: crate::toml_config::document(&disk).map_err(|_| BAD)?,
-            value: crate::toml_config::value_tree(&disk).map_err(|_| BAD)?,
-            disk,
+            path: std::path::absolute(source.path)?,
+            document: source.document,
+            value: source.value,
+            disk: source.bytes,
             generation: 1,
             status: VecDeque::new(),
             pending: None,

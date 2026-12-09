@@ -171,8 +171,11 @@ fn make_lab() -> Lab {
 
 fn dispatcher(lab: &Lab, local: usize, declaration: &str) -> Dispatcher {
     std::fs::set_permissions(&lab.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source =
+        member_config::Source::parse(lab.dir.join("member.toml"), declaration.as_bytes().to_vec())
+            .unwrap();
     let mut rpc = Dispatcher::new(
-        Some(Reload::new((lab.dir.join("member.toml"), declaration.as_bytes().to_vec())).unwrap()),
+        Some(Reload::new(source).unwrap()),
         false,
         "off",
         lab.dir.clone(),

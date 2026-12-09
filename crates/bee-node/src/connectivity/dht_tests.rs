@@ -1,7 +1,8 @@
 //! Fixture tests for the optional DHT backend: real loopback actors only, no public network.
-use super::dht::{DhtBackend, MAX_RESULTS, ObservedWan, public_target, verify_announce};
-
-use mainline::Testnet;
+use super::{
+    dht::{DhtBackend, MAX_RESULTS, ObservedWan, public_target, verify_announce},
+    discovery_tests::testnet,
+};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
@@ -21,12 +22,7 @@ fn settle() {
 
 #[test]
 fn announce_is_key_scoped_and_never_borrows_the_dht_port() {
-    let testnet = Testnet::builder(3).build().expect("private testnet");
-    let bootstrap = testnet
-        .bootstrap
-        .iter()
-        .map(|address| address.parse::<SocketAddrV4>().expect("literal bootstrap"))
-        .collect::<Vec<_>>();
+    let (_testnet, bootstrap) = testnet();
     let announcer = backend(&bootstrap);
     let searcher = backend(&bootstrap);
     let mesh = SocketAddrV4::new(Ipv4Addr::LOCALHOST, MESH_PORT);

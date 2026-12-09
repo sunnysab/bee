@@ -6,13 +6,12 @@
 //! rotated-out key may keep existing on other nodes; BEP5 expiration is not asserted, and holding a
 //! key is never treated as authorization. Every secret in this file is a generated dummy that is
 //! never printed, and no user configuration is read.
-use super::{DISCOVERY_OVERLAP_MS_MAX, DiscoverySecret, dht::DhtBackend};
+use super::{DISCOVERY_OVERLAP_MS_MAX, DiscoverySecret, dht::DhtBackend, discovery_tests::testnet};
 use crate::{Node, experiment::WALL};
 use bee_core::{
     Error, Result,
     identity::{Identity, Trust, network_id},
 };
-use mainline::Testnet;
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     os::unix::fs::PermissionsExt,
@@ -41,17 +40,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-/// One private three-node testnet; its bootstrap entries are literal loopback DHT routers.
-fn testnet() -> (Testnet, Vec<SocketAddrV4>) {
-    let testnet = Testnet::builder(3).build().expect("private testnet");
-    let bootstrap = testnet
-        .bootstrap
-        .iter()
-        .map(|address| address.parse::<SocketAddrV4>().expect("literal bootstrap"))
-        .collect();
-    (testnet, bootstrap)
 }
 
 fn backend(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {

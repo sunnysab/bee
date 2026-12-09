@@ -4,7 +4,7 @@ mod forwarding;
 use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
 use crate::{Node, tun::Tun};
 use bee_core::{EpochId, Error, NodeId, Result};
-use bee_path::manager::FlowKey;
+use bee_path::manager::{AggregatePacing, FlowKey};
 #[cfg(not(feature = "fuzzing"))]
 use flow::ip_flow;
 #[cfg(feature = "fuzzing")]
@@ -355,7 +355,7 @@ impl Bridge {
     }
     fn is_pacing(error: &Error) -> bool {
         matches!(error, Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock
-            && error.to_string() == "AGGREGATE_PACING")
+            && error.get_ref().is_some_and(|source| source.is::<AggregatePacing>()))
     }
     fn enqueue(
         &mut self,
@@ -1339,11 +1339,11 @@ mod tests {
     }
     #[test]
     fn only_pre_encryption_pacing_can_retain_a_packet_for_retry() {
-        let pacing = Error::Io(std::io::Error::new(
+        assert!(Bridge::is_pacing(&AggregatePacing.into()));
+        assert!(!Bridge::is_pacing(&Error::Io(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
             "AGGREGATE_PACING",
-        ));
-        assert!(Bridge::is_pacing(&pacing));
+        ))));
         assert!(!Bridge::is_pacing(&Error::Io(
             std::io::ErrorKind::WouldBlock.into()
         )));
