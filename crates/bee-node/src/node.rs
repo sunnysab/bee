@@ -99,10 +99,61 @@ pub(crate) struct PmtuLimit {
     pub(crate) limit: usize,
 }
 
-struct ControlArrival {
+pub(super) struct AdmittedControl<'a> {
+    envelope: &'a Envelope,
+    raw: &'a [u8],
+    ingress: NodeId,
     endpoint: Endpoint,
+    // 只有显式的 UDP 承载才提供真实的 UDP 入向证据。
     udp_arrival: bool,
     noise_precharged: bool,
+}
+
+impl<'a> AdmittedControl<'a> {
+    fn envelope(&self) -> &'a Envelope {
+        self.envelope
+    }
+
+    fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    fn ingress(&self) -> NodeId {
+        self.ingress
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        self.endpoint
+    }
+
+    fn udp_arrival(&self) -> bool {
+        self.udp_arrival
+    }
+
+    fn noise_precharged(&self) -> bool {
+        self.noise_precharged
+    }
+}
+
+pub(super) struct AdmittedData<'a> {
+    bytes: &'a mut [u8],
+    data_len: usize,
+    path: PathId,
+    generation: u32,
+    mode: IngressMode,
+    target: AdmittedDataTarget,
+}
+
+enum AdmittedDataTarget {
+    Forward {
+        next: NodeId,
+        endpoint: Endpoint,
+        mode: IngressMode,
+    },
+    Deliver {
+        source: NodeId,
+        epoch: EpochId,
+    },
 }
 
 #[derive(Clone)]
@@ -3555,13 +3606,38 @@ impl Node {
                 self.telemetry
                     .rx(kind, bytes.len() + if tcp { 2 } else { 0 });
                 metrics.last_rx_ms = Some(now);
-                match action {
-                    Action::Forward {
+                let admitted = AdmittedData {
+                    bytes,
+                    data_len,
+                    path,
+                    generation,
+                    mode,
+                    target: match action {
+                        Action::Forward { next, mode, .. } => AdmittedDataTarget::Forward {
+                            next,
+                            endpoint: target.expect("checked forward endpoint"),
+                            mode,
+                        },
+                        Action::Deliver { peer, epoch } => AdmittedDataTarget::Deliver {
+                            source: peer,
+                            epoch,
+                        },
+                    },
+                };
+                let AdmittedData {
+                    bytes,
+                    data_len,
+                    path,
+                    generation,
+                    mode,
+                    target,
+                } = admitted;
+                match target {
+                    AdmittedDataTarget::Forward {
                         next,
+                        endpoint: target,
                         mode: outbound,
-                        ..
                     } => {
-                        let target = target.expect("checked forward endpoint");
                         match outbound {
                             IngressMode::TrustedLab => self.transmit_data(
                                 next,
@@ -3591,10 +3667,7 @@ impl Node {
                         self.stats.forwarded += 1;
                         self.telemetry.add(telemetry::Counter::ForwardedPackets, 1);
                     }
-                    Action::Deliver {
-                        peer: source,
-                        epoch,
-                    } => {
+                    AdmittedDataTarget::Deliver { source, epoch } => {
                         let decoded = self
                             .session_engine
                             .sessions
@@ -4065,14 +4138,14 @@ impl Node {
                     }
                 }
                 let result = self.control_admitted_at(
-                    &envelope,
-                    peer,
-                    ControlArrival {
+                    AdmittedControl {
+                        envelope: &envelope,
+                        raw: bytes,
+                        ingress: peer,
                         endpoint: arrival,
                         udp_arrival,
                         noise_precharged,
                     },
-                    bytes,
                     wall,
                     now,
                 );
@@ -4176,33 +4249,32 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Vec<Datagram>> {
+        // 单元测试直接提供业务分派的输入，生产入口仍需通过收包校验。
         self.control_admitted_at(
-            e,
-            ingress,
-            ControlArrival {
+            AdmittedControl {
+                envelope: e,
+                raw,
+                ingress,
                 endpoint,
                 udp_arrival,
                 noise_precharged: false,
             },
-            raw,
             wall,
             now,
         )
     }
     fn control_admitted_at(
         &mut self,
-        e: &Envelope,
-        ingress: NodeId,
-        arrival: ControlArrival,
-        raw: &[u8],
+        admitted: AdmittedControl<'_>,
         wall: u64,
         now: u64,
     ) -> Result<Vec<Datagram>> {
-        let ControlArrival {
-            endpoint,
-            udp_arrival,
-            noise_precharged,
-        } = arrival;
+        let e = admitted.envelope();
+        let raw = admitted.raw();
+        let ingress = admitted.ingress();
+        let endpoint = admitted.endpoint();
+        let udp_arrival = admitted.udp_arrival();
+        let noise_precharged = admitted.noise_precharged();
         let address = endpoint.address;
         match &e.payload {
             #[cfg(target_os = "linux")]
