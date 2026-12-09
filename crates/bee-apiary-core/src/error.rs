@@ -20,12 +20,12 @@ macro_rules! codes {
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
         pub enum ErrorCode {
             $($variant,)+
-            /// 未识别的码：保留原文，按不可重试处理。
+            /// 未识别的码：保留原文；本地构造错误时默认不可重试。
             Unknown(String),
         }
 
         impl ErrorCode {
-            /// 已知码及其 `retryable` 判定，顺序与本枚举一致。
+            /// 已知码及其默认 `retryable` 值，顺序与本枚举一致。
             pub const KNOWN: &'static [(&'static str, bool)] = &[$(($wire, $retryable)),+];
 
             /// 把线上字符串转成错误码；未识别时保留原文。
@@ -44,7 +44,7 @@ macro_rules! codes {
                 }
             }
 
-            /// 同一请求在原条件下是否可能成功。只有服务端可能在期限或配额释放后完成的码为真。
+            /// 本地构造错误时的默认重试值；收到响应时使用响应自身的 `retryable`。
             pub fn is_retryable(&self) -> bool {
                 match self {
                     $(Self::$variant => $retryable,)+
@@ -52,7 +52,7 @@ macro_rules! codes {
                 }
             }
 
-            /// 已知码的 `retryable`；未识别的码没有权威判定，返回 `None`。
+            /// 已知码的默认 `retryable` 值；未识别的码返回 `None`。
             pub fn known_retryable(&self) -> Option<bool> {
                 self.is_known().then(|| self.is_retryable())
             }

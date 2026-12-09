@@ -103,12 +103,14 @@ export class NotConnectedError extends Error {
 export class RpcError extends Error {
   readonly code: string
   readonly retryable: boolean
+  readonly details?: unknown
 
-  constructor(code: string, message: string, retryable = false) {
+  constructor(code: string, message: string, retryable = false, details?: unknown) {
     super(message)
     this.name = 'RpcError'
     this.code = code
     this.retryable = retryable
+    this.details = details
   }
 }
 
@@ -205,7 +207,8 @@ function normalizeError(error: unknown): Error {
       ? error.message
       : code
   const retryable = 'retryable' in error && error.retryable === true
-  return new RpcError(code, message, retryable)
+  const details = 'details' in error ? error.details : undefined
+  return new RpcError(code, message, retryable, details)
 }
 
 /** 调用管理 RPC；桥缺失时同步抛出 NotConnectedError。 */

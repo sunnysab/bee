@@ -506,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn known_codes_keep_the_authoritative_retryable_flag() {
+    fn known_codes_keep_the_upstream_retryable_flag() {
         runtime().block_on(async {
             let path = fake_bridge(|request| {
                 json!({
@@ -525,7 +525,40 @@ mod tests {
                 .await
                 .expect_err("错误回帧必须变成调用错误");
             assert_eq!(error.code, ErrorCode::ManagementUnavailable);
-            assert!(error.retryable, "已知码以权威表判定，不采信线上布尔值");
+            assert!(!error.retryable);
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    #[test]
+    fn wait_timeout_keeps_error_details() {
+        runtime().block_on(async {
+            let path = fake_bridge(|request| {
+                json!({
+                    "v": 1,
+                    "id": request["id"],
+                    "error": {
+                        "code": "WAIT_TIMEOUT",
+                        "message": "Commit not observed before the deadline",
+                        "retryable": true,
+                        "details": {"state": "queued"},
+                    },
+                })
+            })
+            .await;
+            let error = BridgeLink::new(&path)
+                .call(
+                    "management.wait_commit",
+                    json!({"op_id": "ab".repeat(32), "timeout_ms": 0}),
+                    None,
+                    None,
+                )
+                .await
+                .expect_err("错误回帧必须变成调用错误");
+            let frame = serde_json::to_value(error).unwrap();
+            assert_eq!(frame["code"], "WAIT_TIMEOUT");
+            assert_eq!(frame["retryable"], true);
+            assert_eq!(frame["details"], json!({"state": "queued"}));
             let _ = std::fs::remove_file(&path);
         });
     }

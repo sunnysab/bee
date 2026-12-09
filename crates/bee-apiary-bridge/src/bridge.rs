@@ -425,15 +425,13 @@ fn relay(outcome: Result<Result<Vec<u8>, Error>, Error>, id: Id) -> Response {
     match outcome {
         Ok(Ok(reply)) => match Response::decode(&reply) {
             Ok(response) if response.id() == Some(&id) => response,
-            Ok(response) => match response.error_body() {
-                // bee 认证失败时回 `id: null`;把错误体挂回客户端自己的 id 上。
-                Some(error) => Response::error(Some(id), error.code.clone(), error.message.clone()),
-                None => Response::error(
-                    Some(id),
-                    ErrorCode::Internal,
-                    "bee replied with a different request id",
-                ),
-            },
+            // bee 认证失败时回 `id: null`；保留完整错误体，关联客户端自己的 id。
+            Ok(response) if response.error_body().is_some() => response.with_id(id),
+            Ok(_) => Response::error(
+                Some(id),
+                ErrorCode::Internal,
+                "bee replied with a different request id",
+            ),
             // 解码失败只说明一件事：这一行不是本版本的管理协议帧。桥不猜原因——`ResultUnknown`
             // 会让界面把「版本不匹配」读成「结果未知」，于是用户重试而不是去看二进制版本。
             Err(_) => Response::error(
@@ -593,6 +591,49 @@ mod registry_tests {
             ErrorCode::UpstreamProtocolMismatch
         );
         assert_eq!(bee.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn relay_preserves_wait_timeout_and_operation_status() {
+        let frame = json!({
+            "v": 1,
+            "id": "wait",
+            "error": {
+                "code": "WAIT_TIMEOUT",
+                "message": "Commit not observed before the deadline",
+                "retryable": true,
+                "details": {
+                    "op_id": "ab".repeat(32), "state": "unknown", "committed": false,
+                    "commit": null, "materialized": false, "business_materialized": false,
+                    "head": {"ready": true}
+                }
+            }
+        });
+        let response = relay(
+            Ok(Ok(serde_json::to_vec(&frame).unwrap())),
+            Id::new("wait").unwrap(),
+        );
+        assert_eq!(response.error_body().unwrap().code, ErrorCode::WaitTimeout);
+        assert_eq!(serde_json::to_value(response).unwrap(), frame);
+    }
+
+    #[test]
+    fn relay_preserves_terminal_resource_exhaustion() {
+        for reply_id in [json!("write"), json!(null)] {
+            let mut frame = json!({
+                "v": 1,
+                "id": reply_id,
+                "error": {
+                    "code": "RESOURCE_EXHAUSTED", "message": "Request rejected", "retryable": false
+                }
+            });
+            let response = relay(
+                Ok(Ok(serde_json::to_vec(&frame).unwrap())),
+                Id::new("write").unwrap(),
+            );
+            frame["id"] = json!("write");
+            assert_eq!(serde_json::to_value(response).unwrap(), frame);
+        }
     }
 
     fn network(instance: &str) -> Network {

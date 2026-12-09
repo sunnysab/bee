@@ -269,6 +269,35 @@ async fn root(
 }
 
 #[test]
+fn wait_timeout_includes_the_current_operation_status() {
+    let mut lab = make_lab();
+    let mut rpc = dispatcher(&lab, 0, "");
+    let op_id = Hex([0xff; 32]);
+    crate::runtime::handle().block_on(async {
+        let response = root(
+            &mut lab,
+            &mut rpc,
+            "management.wait_commit",
+            json!({"op_id": op_id, "timeout_ms": 0}),
+            None,
+        )
+        .await;
+        check_error(&response, "WAIT_TIMEOUT");
+        assert_eq!(response["error"]["retryable"], true);
+        assert_eq!(response["error"]["details"]["state"], "unknown");
+        let status = root(
+            &mut lab,
+            &mut rpc,
+            "management.op_status",
+            json!({"op_id": op_id}),
+            None,
+        )
+        .await;
+        assert_eq!(response["error"]["details"], status["result"]);
+    });
+}
+
+#[test]
 fn service_definition_derives_id_and_template_describes_its_inputs() {
     use bee_core::service::registry::service_id;
 
