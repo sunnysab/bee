@@ -174,6 +174,19 @@ pub trait TransportPolicy: Send + Sync {
     /// Charge `amount` bytes against the shared send bucket.
     fn charge_bytes(&self, amount: usize) -> Result<()>;
 
+    /// Check peer authority before charging `amount` bytes against the shared send bucket.
+    /// Policies that share accounting and authority state can do both under one lock.
+    fn check_peer_and_charge_bytes(
+        &self,
+        protocol: Protocol,
+        peer: NodeId,
+        remote: SocketAddr,
+        amount: usize,
+    ) -> Result<()> {
+        self.check_peer(protocol, peer, remote)?;
+        self.charge_bytes(amount)
+    }
+
     /// Charge `amount` control objects against the shared control bucket.
     fn charge_control(&self, amount: usize) -> Result<()>;
 
@@ -277,6 +290,14 @@ impl DirectPolicy {
         Ok(state)
     }
 
+    fn require_identity(peer: NodeId) -> Result<()> {
+        require(peer != [0; 32], "POLICY_IDENTITY_DENIED")
+    }
+
+    fn require_endpoint(remote: SocketAddr) -> Result<()> {
+        require(is_unicast_target(remote), "POLICY_ENDPOINT_DENIED")
+    }
+
     /// Charge one bucket against `now`; test seams share the production arithmetic.
     fn charge(&self, amount: usize, control: bool, now: Instant) -> Result<()> {
         let mut state = self.advance(self.lock()?, now)?;
@@ -344,12 +365,12 @@ impl TransportPolicy for DirectPolicy {
 
     fn check_identity(&self, peer: NodeId) -> Result<()> {
         self.check_alive()?;
-        require(peer != [0; 32], "POLICY_IDENTITY_DENIED")
+        Self::require_identity(peer)
     }
 
     fn check_endpoint(&self, _protocol: Protocol, remote: SocketAddr) -> Result<()> {
         self.check_alive()?;
-        require(is_unicast_target(remote), "POLICY_ENDPOINT_DENIED")
+        Self::require_endpoint(remote)
     }
 
     fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
@@ -427,6 +448,19 @@ impl TransportPolicy for DirectPolicy {
 
     fn charge_bytes(&self, amount: usize) -> Result<()> {
         self.charge(amount, false, Instant::now())
+    }
+
+    fn check_peer_and_charge_bytes(
+        &self,
+        _protocol: Protocol,
+        peer: NodeId,
+        remote: SocketAddr,
+        amount: usize,
+    ) -> Result<()> {
+        let mut state = self.state()?;
+        Self::require_identity(peer)?;
+        Self::require_endpoint(remote)?;
+        spend(&mut state.bytes, amount, "POLICY_RATE_LIMIT")
     }
 
     fn charge_control(&self, amount: usize) -> Result<()> {
@@ -600,6 +634,38 @@ mod tests {
                 "{denied}"
             );
         }
+    }
+
+    #[test]
+    fn direct_policy_failed_peer_check_does_not_charge_bytes() {
+        let policy = policy();
+        let valid = SocketAddr::from((Ipv4Addr::LOCALHOST, 4000));
+        let invalid = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4000));
+        let full_bucket = limits().max_bytes_per_second as usize;
+        for (peer, endpoint, code) in [
+            ([0; 32], invalid, "POLICY_IDENTITY_DENIED"),
+            ([7; 32], invalid, "POLICY_ENDPOINT_DENIED"),
+        ] {
+            assert!(matches!(
+                policy.check_peer_and_charge_bytes(Protocol::Udp, peer, endpoint, full_bucket),
+                Err(Error::Invalid(actual)) if actual == code
+            ));
+            assert_eq!(policy.lock().unwrap().bytes, capacity_bytes(limits()));
+        }
+        assert!(matches!(
+            policy.check_peer_and_charge_bytes(Protocol::Udp, [7; 32], valid, full_bucket + 1),
+            Err(Error::Invalid("POLICY_RATE_LIMIT"))
+        ));
+        policy
+            .check_peer_and_charge_bytes(Protocol::Udp, [7; 32], valid, full_bucket)
+            .unwrap();
+        assert_eq!(policy.lock().unwrap().bytes, 0);
+
+        policy.close();
+        assert!(matches!(
+            policy.check_peer_and_charge_bytes(Protocol::Udp, [7; 32], valid, 0),
+            Err(Error::Invalid("POLICY_CLOSED"))
+        ));
     }
 
     #[test]

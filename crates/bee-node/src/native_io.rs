@@ -138,13 +138,12 @@ impl NativeIo {
         // DATA charges bytes; control charges a datagram attempt and one control object.
         let policy = self.transport_policy();
         if classify(bytes) == FrameKind::Data {
-            policy
-                .check_peer(
-                    bee_core::native::Protocol::Udp,
-                    peer.ok_or(Error::Invalid("NATIVE_PEER_REQUIRED"))?,
-                    address,
-                )
-                .and_then(|()| policy.charge_bytes(bytes.len()))
+            policy.check_peer_and_charge_bytes(
+                bee_core::native::Protocol::Udp,
+                peer.ok_or(Error::Invalid("NATIVE_PEER_REQUIRED"))?,
+                address,
+                bytes.len(),
+            )
         } else {
             match peer {
                 Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address),
