@@ -181,7 +181,9 @@ def scenario(ctx, faults=False):
     endpoint_port = PORT
     if faults:
         endpoint_port = 47824
-        fault_actor = base.Actor([sys.executable, '-B', str(Path(__file__).with_name('carrier-loss-proxy.py')), '--serve'], output, 'carrier-loss')
+        fault_actor = base.Actor(base.ns_command(
+            keepers[1], sys.executable, '-B', str(Path(__file__).with_name('carrier-loss-proxy.py')), '--serve'
+        ), output, 'carrier-loss')
         actors.append(fault_actor)
         cases['loss_helper'] = fault_actor.wait('carrier_fault_ready')
     config = {
@@ -198,7 +200,7 @@ def scenario(ctx, faults=False):
     path = work / 'guest.toml'
     path.write_text(config_toml(config), encoding='utf-8')
     path.chmod(0o600)
-    actor = base.Actor([str(ctx['binary']), 'guest', 'run', str(path)], output, 'guest')
+    actor = base.Actor(base.ns_command(keepers[1], str(ctx['binary']), 'guest', 'run', str(path)), output, 'guest')
     actors.append(actor)
     cases['guest_process'] = actor.wait('guest_ready')
 
@@ -219,7 +221,9 @@ def scenario(ctx, faults=False):
     ) if (row := running[1].command({'op': 'guest_status'}, 'guest_host_status')) else None,
         'authorized Member leaf backend health')
     cases['healthy_member'] = host
-    cases['live_carrier_sockets'] = base.checked(['ss', '-H', '-tnp', '( sport = :47823 or dport = :47823 or sport = :47824 or dport = :47824 )'])
+    cases['live_carrier_sockets'] = base.checked(base.ns_command(
+        keepers[1], 'ss', '-H', '-tnp',
+        '( sport = :47823 or dport = :47823 or sport = :47824 or dport = :47824 )'))
 
 
     def transfer(keeper, cap, target, port, name):

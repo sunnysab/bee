@@ -158,7 +158,7 @@ def inner(binary, outer_fd):
         member = {'node': identity['node'], 'identity_file': str(authority_file),
                   'ticket_file': str(ticket_file)}
         report['steps']['member_ticket'] = json_command([binary, 'ticket', 'issue',
-            '--authority', authority_file, '--network', public['network'], '--subject',
+            '--authority', authority_file, '--network', public['network'], '--public',
             identity['public'], '--out', ticket_file, '--valid-seconds', '600'])
         keeper = actor(['unshare', '--net', '--', sys.executable, '-B', BASE_PATH, '--hold'], 'member-keeper')
         member_ns = keeper.wait()
@@ -168,9 +168,8 @@ def inner(binary, outer_fd):
         control = work / 'control.sock'
         admin_socket = work / 'admin.sock'
         config = {'identity_file': member['identity_file'], 'ticket_file': member['ticket_file'],
-                  'roots': public['roots'], 'state_dir': str(state), 'scope': 'loopback',
+                  'roots': public['roots'], 'state_dir': str(state),
                   'bind': ['127.0.0.1:47817'], 'initialize': True, 'bootstraps': [],
-                  'business_pid': member_ns['pid'], 'business_inode': member_ns['inode'],
                   'guest_bind': '127.0.0.1:47823', 'control_socket': str(control),
                   'admin_socket': str(admin_socket), 'admin_public_key': authority['public'],
                   'admin_local_operator': True,
@@ -179,10 +178,14 @@ def inner(binary, outer_fd):
                                  'signer_file': str(authority_file)}}
         config_file = work / 'member.toml'
         write_private(config_file, config_toml(config))
-        daemon = actor([binary, 'member', 'run', '--mode', 'daemon', config_file], 'member')
-        daemon.process.stdin.close()
-        report['steps']['member_ready'] = daemon.wait('ready')
-        require(daemon.process.poll() is None, 'DAEMON_EXITED')
+        daemon = actor(base.ns_command(member_ns, str(binary), 'member', 'run',
+                                       '--mode', 'host', str(config_file)), 'member')
+        while True:
+            startup = daemon.wait()
+            if startup.get('event') in ('started', 'ready'):
+                report['steps']['member_' + startup['event']] = startup
+                break
+        require(daemon.process.poll() is None, 'MEMBER_EXITED')
 
         def admin(*args):
             return json_command([binary, 'admin', '--socket', admin_socket, '--admin-key',
@@ -328,7 +331,8 @@ def inner(binary, outer_fd):
                                               'credential_pin': identity['public']}]}
             guest_path = work / f'guest-{serial}.toml'
             write_private(guest_path, config_toml(guest_config))
-            process = actor([binary, 'guest', 'run', guest_path], f'guest-{serial}')
+            process = actor(base.ns_command(member_ns, str(binary), 'guest', 'run',
+                                            str(guest_path)), f'guest-{serial}')
             process.wait('guest_ready')
             def ready():
                 for line in process.output:
@@ -454,8 +458,17 @@ def main():
     if args.inner:
         require(args.outer_netns_fd is not None, 'OUTER_NAMESPACE_FD_REQUIRED')
         return inner(binary, args.outer_netns_fd)
+    mapping = ['--map-root-user']
+    launcher = []
+    metadata = Path(__file__).resolve().stat()
+    if os.geteuid() == 0 and metadata.st_uid != 0 and metadata.st_gid != 0:
+        mapping = ['--map-users=0:0:1', f'--map-users={metadata.st_uid}:{metadata.st_uid}:1',
+                   '--map-groups=0:0:1', f'--map-groups={metadata.st_gid}:{metadata.st_gid}:1']
+        launcher = ['setpriv', '--reuid', str(metadata.st_uid), '--regid', str(metadata.st_gid),
+                    '--clear-groups', '--inh-caps', '+sys_admin,+net_admin',
+                    '--ambient-caps', '+sys_admin,+net_admin', '--']
     with open('/proc/self/ns/net', 'rb') as outer:
-        process = subprocess.Popen(['unshare', '--user', '--map-root-user', '--net', '--',
+        process = subprocess.Popen(['unshare', '--user', *mapping, '--net', '--', *launcher,
                                     sys.executable, '-B', str(Path(__file__).resolve()), '--inner',
                                     '--binary', str(binary), '--outer-netns-fd', str(outer.fileno())],
                                    pass_fds=(outer.fileno(),), stdout=subprocess.PIPE,
