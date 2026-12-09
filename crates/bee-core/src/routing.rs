@@ -8,123 +8,80 @@
 use crate::{
     Error, NetworkId, NodeId, Result,
     identity::{Identity, node_id},
+    prefix::{Prefix, address_bits},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// An IPv4 or IPv6 network address with every host bit clear. Ordered by address, then length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CidrPrefix {
-    addr: IpAddr,
-    len: u8,
-}
+pub struct CidrPrefix(Prefix);
 
 impl CidrPrefix {
     pub fn new(addr: IpAddr, len: u8) -> Result<Self> {
-        if len > address_bits(addr) || Self::covering(addr, len).addr != addr {
-            return Err(Error::Invalid("ROUTE_BAD_PREFIX"));
-        }
-        Ok(Self { addr, len })
+        Prefix::new(addr, len)
+            .map(Self)
+            .ok_or(Error::Invalid("ROUTE_BAD_PREFIX"))
     }
 
     pub fn addr(&self) -> IpAddr {
-        self.addr
+        self.0.addr()
     }
 
     pub fn prefix_len(&self) -> u8 {
-        self.len
+        self.0.prefix_len()
     }
 
     pub fn is_default(&self) -> bool {
-        self.len == 0
+        self.0.is_default()
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        self.addr.is_ipv4() == ip.is_ipv4() && *self == Self::covering(ip, self.len)
+        self.0.contains(ip)
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
-        if self.len <= other.len {
-            self.contains(other.addr)
-        } else {
-            other.contains(self.addr)
-        }
+        self.0.overlaps(&other.0)
     }
 
     /// `self` is the same family as `other` and any address of `other` also belongs to `self`.
     /// An authority that publishes a covering prefix may delegate a more specific one.
     pub fn covers(&self, other: &Self) -> bool {
-        self.addr.is_ipv4() == other.addr.is_ipv4()
-            && self.len <= other.len
-            && self.contains(other.addr)
+        self.0.covers(&other.0)
     }
 
     /// Whether a route for this prefix may steer unicast traffic. The default route is the one
     /// shape allowed to cover everything; every other prefix must stay clear of loopback,
     /// link-local, multicast, broadcast and the unspecified address.
     pub fn routable(&self) -> bool {
-        if self.len == 0 {
+        if self.is_default() {
             return true;
         }
-        // `overlaps` is symmetric, so one comparison against each forbidden range refuses a
-        // prefix both inside it and wider than it.
-        let forbidden_v4: [(Ipv4Addr, u8); 4] = [
-            (Ipv4Addr::UNSPECIFIED, 8),
-            (Ipv4Addr::new(127, 0, 0, 0), 8),
-            (Ipv4Addr::new(169, 254, 0, 0), 16),
-            (Ipv4Addr::new(224, 0, 0, 0), 3),
+        const FORBIDDEN_V4: [Prefix; 4] = [
+            Prefix::covering(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8),
+            Prefix::covering(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8),
+            Prefix::covering(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16),
+            Prefix::covering(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 0)), 3),
         ];
-        match self.addr {
-            IpAddr::V4(_) => forbidden_v4.iter().all(|&(network, len)| {
-                !self.overlaps(&Self {
-                    addr: IpAddr::V4(network),
-                    len,
-                })
-            }),
-            // `ff00::/8` is multicast; one octet comparison covers the whole block. `fe80::/10`
-            // is link-local and `::1/128` loopback.
-            IpAddr::V6(address) => {
-                address.octets()[0] != 0xff
-                    && !self.overlaps(&Self {
-                        addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                        len: 128,
-                    })
-                    && !self.overlaps(&Self {
-                        addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
-                        len: 128,
-                    })
-                    && !self.overlaps(&Self {
-                        addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
-                        len: 10,
-                    })
-            }
-        }
-    }
-
-    // Callers provide a length already bounded by the address family.
-    fn covering(addr: IpAddr, len: u8) -> Self {
-        let addr = match (addr, len) {
-            (IpAddr::V4(_), 0) => Ipv4Addr::UNSPECIFIED.into(),
-            (IpAddr::V6(_), 0) => Ipv6Addr::UNSPECIFIED.into(),
-            (IpAddr::V4(ip), _) => {
-                Ipv4Addr::from_bits(ip.to_bits() & (u32::MAX << (32 - len))).into()
-            }
-            (IpAddr::V6(ip), _) => {
-                Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << (128 - len))).into()
-            }
+        const FORBIDDEN_V6: [Prefix; 3] = [
+            Prefix::covering(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 128),
+            Prefix::covering(IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+            Prefix::covering(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10),
+        ];
+        let forbidden: &[Prefix] = match self.addr() {
+            IpAddr::V4(_) => &FORBIDDEN_V4,
+            IpAddr::V6(address) if address.octets()[0] == 0xff => return false,
+            IpAddr::V6(_) => &FORBIDDEN_V6,
         };
-        Self { addr, len }
+        // A prefix may be inside a forbidden range or cover it entirely.
+        !forbidden.iter().any(|range| self.0.overlaps(range))
     }
-}
-
-fn address_bits(ip: IpAddr) -> u8 {
-    if ip.is_ipv4() { 32 } else { 128 }
 }
 
 impl std::fmt::Display for CidrPrefix {
     /// Canonical `address/length`, the one spelling every `ip route` argv is compared against.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}/{}", self.addr, self.len)
+        std::fmt::Display::fmt(&self.0, formatter)
     }
 }
 
@@ -181,12 +138,13 @@ impl RouteAdvertisement {
     /// Integers use big-endian order. Authentication belongs to the enclosing protocol.
     pub fn encode(&self) -> Vec<u8> {
         let group = self.group.as_str().as_bytes();
+        let addr = self.prefix.addr();
         let mut out = Vec::with_capacity(
-            ADV_HEADER_BYTES + usize::from(address_bits(self.prefix.addr) / 8) + group.len(),
+            ADV_HEADER_BYTES + usize::from(address_bits(addr) / 8) + group.len(),
         );
         out.extend(ADV_MAGIC);
-        out.push(if self.prefix.addr.is_ipv4() { 4 } else { 6 });
-        out.push(self.prefix.len);
+        out.push(if addr.is_ipv4() { 4 } else { 6 });
+        out.push(self.prefix.prefix_len());
         out.push(
             u8::from(self.mode == AdvertiseMode::Exclusive) | (u8::from(self.masquerade) << 1),
         );
@@ -195,7 +153,7 @@ impl RouteAdvertisement {
         out.extend(self.sequence.to_be_bytes());
         out.extend(self.expires_at_ms.to_be_bytes());
         out.extend(self.advertiser);
-        match self.prefix.addr {
+        match addr {
             IpAddr::V4(ip) => out.extend(ip.octets()),
             IpAddr::V6(ip) => out.extend(ip.octets()),
         }
@@ -654,7 +612,7 @@ fn suppress_conflicts(routes: &mut [SubnetRoute]) -> Vec<RouteConflict> {
         // In (address, length) order, descendants are consecutive and no ancestor follows us.
         for right in later
             .iter_mut()
-            .take_while(|r| a.prefix.contains(r.advertisement.prefix.addr))
+            .take_while(|r| a.prefix.contains(r.advertisement.prefix.addr()))
         {
             let b = &right.advertisement;
             let exclusive =
@@ -734,7 +692,7 @@ impl ForwardingTable {
         }
         let mut best = None;
         for len in (0..=address_bits(ip)).rev() {
-            let prefix = CidrPrefix::covering(ip, len);
+            let prefix = CidrPrefix(Prefix::covering(ip, len));
             if self.conflicts.contains(&prefix) {
                 return Rejected;
             }

@@ -17,6 +17,7 @@ pub mod native;
 pub mod packetizer;
 pub mod path_policy;
 pub mod policy;
+pub mod prefix;
 mod replay;
 pub mod routing;
 pub mod service;

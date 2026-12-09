@@ -17,7 +17,7 @@ pub use crate::policy::Limits;
 use crate::policy::{
     UNIT, capacity_bytes, capacity_control, refill, require, spend, spend_datagram,
 };
-use crate::{Error, NetworkId, NodeId, Result, identity::node_id};
+use crate::{Error, NetworkId, NodeId, Result, identity::node_id, prefix::Prefix};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -476,30 +476,20 @@ fn authority_topology(
     }
 }
 
+#[cfg(feature = "isolated-kernel-fixture")]
 fn ip_bits(ip: IpAddr) -> (u128, u8) {
     match ip {
         IpAddr::V4(v) => (u32::from(v) as u128, 32),
         IpAddr::V6(v) => (u128::from(v), 128),
     }
 }
-fn mask(bits: u8, prefix: u8) -> u128 {
-    if prefix == 0 {
-        0
-    } else {
-        u128::MAX >> (128 - prefix) << (bits - prefix)
-    }
-}
 impl Source {
     fn valid(&self) -> bool {
-        let (value, bits) = ip_bits(self.network);
-        self.prefix <= bits
-            && value & mask(bits, self.prefix) == value
+        Prefix::new(self.network, self.prefix).is_some()
             && !matches!(self.network, IpAddr::V6(v) if v.to_ipv4_mapped().is_some())
     }
     fn contains(&self, ip: IpAddr) -> bool {
-        let (value, bits) = ip_bits(ip);
-        let (network, own_bits) = ip_bits(self.network);
-        bits == own_bits && value & mask(bits, self.prefix) == network
+        Prefix::new(self.network, self.prefix).is_some_and(|prefix| prefix.contains(ip))
     }
     fn subset_of(&self, parent: &Self) -> bool {
         self.prefix >= parent.prefix && parent.contains(self.network)

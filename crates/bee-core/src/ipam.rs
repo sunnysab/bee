@@ -23,6 +23,7 @@ use crate::identity::{Identity, node_id};
 use crate::management::{
     self, ALLOCATE_ADDRESSES, ClaimId, ClaimKind, OpId, PoolId, PoolKind, PoolView, RealmId, Scope,
 };
+use crate::prefix::Prefix;
 use crate::service::channel::VerifiedGuestContext;
 use crate::{Error, NetworkId, NodeId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -64,14 +65,14 @@ pub const OBSERVE_MS: u64 = 2000;
 pub const MAX_STORE: usize = 512 * 1024;
 
 /// VIP space owned by Service Registry ServiceIDs; a normal pool never overlaps it.
-const VIP4: Cidr = Cidr {
-    address: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)),
-    prefix_len: 16,
-};
-const VIP6: Cidr = Cidr {
-    address: IpAddr::V6(Ipv6Addr::new(0xfd6e, 0x6d36, 0, 0, 0, 0, 0, 0)),
-    prefix_len: 96,
-};
+const VIP4: Cidr = Cidr(Prefix::covering(
+    IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)),
+    16,
+));
+const VIP6: Cidr = Cidr(Prefix::covering(
+    IpAddr::V6(Ipv6Addr::new(0xfd6e, 0x6d36, 0, 0, 0, 0, 0, 0)),
+    96,
+));
 
 /// The fields covered by the Node signature; the author key and signature are not here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,75 +297,32 @@ fn family(address: &IpAddr) -> u8 {
     }
 }
 
-fn mask32(bits: u32, prefix_len: u8) -> u32 {
-    if prefix_len == 0 {
-        0
-    } else {
-        bits & (u32::MAX << (32 - prefix_len))
-    }
-}
-
-fn mask128(bits: u128, prefix_len: u8) -> u128 {
-    if prefix_len == 0 {
-        0
-    } else {
-        bits & (u128::MAX << (128 - prefix_len))
-    }
-}
-
 /// One canonical network prefix. Overlap and realm policies live in [`validate_pool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cidr {
-    address: IpAddr,
-    prefix_len: u8,
-}
+pub struct Cidr(Prefix);
 
 impl Cidr {
     pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self> {
-        let cidr = Self {
-            address,
-            prefix_len,
-        };
-        if !cidr.canonical() {
-            return Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"));
-        }
-        Ok(cidr)
+        Prefix::new(address, prefix_len)
+            .map(Self)
+            .ok_or(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
     }
 
     pub fn address(&self) -> IpAddr {
-        self.address
+        self.0.addr()
     }
 
     pub fn prefix_len(&self) -> u8 {
-        self.prefix_len
+        self.0.prefix_len()
     }
 
     pub fn contains(&self, address: IpAddr) -> bool {
-        match (self.address, address) {
-            (IpAddr::V4(pool), IpAddr::V4(host)) => {
-                mask32(u32::from(pool), self.prefix_len) == mask32(u32::from(host), self.prefix_len)
-            }
-            (IpAddr::V6(pool), IpAddr::V6(host)) => {
-                mask128(u128::from(pool), self.prefix_len)
-                    == mask128(u128::from(host), self.prefix_len)
-            }
-            _ => false,
-        }
+        self.0.contains(address)
     }
 
     /// Two pools of one realm may not overlap; different realms never do.
     pub fn overlaps(&self, other: &Cidr) -> bool {
-        match (self.address, other.address) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                let prefix = self.prefix_len.min(other.prefix_len);
-                mask32(u32::from(a), prefix) == mask32(u32::from(b), prefix)
-            }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                let prefix = self.prefix_len.min(other.prefix_len);
-                mask128(u128::from(a), prefix) == mask128(u128::from(b), prefix)
-            }
-            _ => false,
-        }
+        self.0.overlaps(&other.0)
     }
 
     /// Network/broadcast are excluded for IPv4; the subnet base is excluded for IPv6.
@@ -373,7 +331,7 @@ impl Cidr {
         let Some((start, count)) = self.span() else {
             return false;
         };
-        match (self.address, address) {
+        match (self.address(), address) {
             (IpAddr::V4(_), IpAddr::V4(host)) => {
                 let bits = u128::from(u32::from(host));
                 bits >= start && bits - start < count
@@ -390,51 +348,27 @@ impl Cidr {
     fn candidate(&self, digest: &[u8; 32]) -> Result<IpAddr> {
         let (start, count) = self.span().ok_or(Error::Invalid("MANAGEMENT_BAD_PREFIX"))?;
         let offset = start + u128::from_be_bytes(fixed::<16>(&digest[..16])) % count;
-        match self.address {
+        match self.address() {
             IpAddr::V4(_) => Ok(IpAddr::V4(Ipv4Addr::from(offset as u32))),
             IpAddr::V6(_) => Ok(IpAddr::V6(Ipv6Addr::from(offset))),
         }
     }
 
-    fn canonical(&self) -> bool {
-        match self.address {
-            IpAddr::V4(v4) => {
-                self.prefix_len <= 32 && mask32(u32::from(v4), self.prefix_len) == u32::from(v4)
-            }
-            IpAddr::V6(v6) => {
-                self.prefix_len <= 128 && mask128(u128::from(v6), self.prefix_len) == u128::from(v6)
-            }
-        }
-    }
-
     fn span(&self) -> Option<(u128, u128)> {
-        match self.address {
+        let len = self.prefix_len();
+        match self.address() {
             IpAddr::V4(v4) => {
-                if self.prefix_len > 32 {
-                    return None;
-                }
-                let host = u32::from(self.prefix_len);
                 let base = u128::from(u32::from(v4));
-                match self.prefix_len {
+                match len {
                     32 => Some((base, 1)),
                     31 => Some((base, 2)),
-                    _ => Some((base + 1, (1u128 << (32 - host)) - 2)),
+                    _ => Some((base + 1, (1u128 << (32 - len)) - 2)),
                 }
             }
-            IpAddr::V6(_) => {
-                if self.prefix_len > 128 {
-                    return None;
-                }
-                let host = 128 - u32::from(self.prefix_len);
-                if host >= 128 {
-                    return None;
-                }
-                let base = match self.address {
-                    IpAddr::V6(v6) => u128::from(v6),
-                    IpAddr::V4(_) => unreachable!("family checked"),
-                };
-                let size = 1u128 << host;
-                if self.prefix_len >= 127 {
+            IpAddr::V6(v6) => {
+                let base = u128::from(v6);
+                let size = 1u128.checked_shl(u32::from(128 - len))?;
+                if len >= 127 {
                     Some((base, size))
                 } else {
                     Some((base + 1, size - 1))
