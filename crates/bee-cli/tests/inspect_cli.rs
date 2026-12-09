@@ -430,6 +430,30 @@ fn show_summarizes_observations_without_inventing_routes() {
 }
 
 #[test]
+fn show_reports_configured_peering_role_handshake_and_rejection() {
+    let control = FakeControl::new();
+    let mut current = status(5_000, "direct");
+    current["peering"] = json!({"configured":true,"mappings":[{
+        "context":node(0x33),"local_gateway":node(0x22),"role":"gateway",
+        "handshake":"handshaking","last_rejection":"PEERING_REVISION_CONFLICT",
+    }]});
+    let server = control.serve(vec![
+        line(&current),
+        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+    ]);
+    let output = show(control.socket());
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(&format!(
+        "peering: {} role=gateway gateway={} handshake=handshaking",
+        node(0x33),
+        node(0x22)
+    )));
+    assert!(text.contains("last rejection: PEERING_REVISION_CONFLICT"));
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
 fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
     let server = control.serve(vec![

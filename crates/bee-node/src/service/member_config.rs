@@ -484,7 +484,6 @@ fn routing_prefix(field: &Field<'_>) -> Result<bee_core::routing::CidrPrefix> {
     bee_core::routing::CidrPrefix::new(address, length).map_err(|_| field.invalid())
 }
 
-#[allow(dead_code, reason = "实际接线由成员运行时读取")]
 pub(super) struct PeeringMapping {
     pub context: bee_core::PeerContextId,
     pub local_gateway: NodeId,
@@ -1293,7 +1292,6 @@ pub(super) struct Config {
     pub management: crate::management::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
     pub routing: Option<crate::routing::Config>,
-    #[allow(dead_code, reason = "解析与协议独立；运行时由调用方接入")]
     pub peering: Vec<PeeringMapping>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,

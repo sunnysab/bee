@@ -915,6 +915,21 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     writeln!(out, "  native capability: {}", view.capability())?;
     writeln!(out, "  transport policy: {}", view.policy_line())?;
     show_connectivity(&status, out)?;
+    if let Some(mappings) = status["peering"]["mappings"].as_array() {
+        for mapping in mappings {
+            let context = text(mapping, "context", BAD)?;
+            let gateway = text(mapping, "local_gateway", BAD)?;
+            let role = text(mapping, "role", BAD)?;
+            let handshake = text(mapping, "handshake", BAD)?;
+            writeln!(
+                out,
+                "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
+            )?;
+            if let Some(reason) = mapping["last_rejection"].as_str() {
+                writeln!(out, "    last rejection: {reason}")?;
+            }
+        }
+    }
     for peer in &view.peers {
         writeln!(out)?;
         writeln!(out, "peer: {}", peer.node)?;

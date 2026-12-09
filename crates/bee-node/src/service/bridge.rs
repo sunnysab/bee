@@ -178,6 +178,11 @@ fn routed_peer(
     addresses: &BTreeMap<IpAddr, NodeId>,
     destination: IpAddr,
 ) -> Option<NodeId> {
+    if !addresses.contains_key(&destination)
+        && let Some(gateway) = node.peering_member_gateway(destination)
+    {
+        return Some(gateway);
+    }
     if node.routing_enabled() {
         match node.routing_next_hop(destination) {
             Some(crate::routing::RoutingNextHop::Peer(peer)) => Some(peer),
@@ -199,7 +204,9 @@ fn source_allowed(
     now: u64,
 ) -> bool {
     addresses.get(&source) == Some(&ingress)
-        || node.routing_authorizes_ingress(ingress, source, destination, now)
+        || node
+            .peering_member_authorizes_ingress(ingress, source, destination, now)
+            .unwrap_or_else(|| node.routing_authorizes_ingress(ingress, source, destination, now))
 }
 
 /// Which half one authorized inbound packet belongs to.
@@ -515,6 +522,18 @@ impl Bridge {
         // authorized advertiser take a receiver down merely by publishing. Such entries are
         // dropped and counted here, and the rest of the view still materializes.
         let mut conflicting = 0u64;
+        for prefix in node
+            .peering_routes()
+            .iter()
+            .filter(|route| route.local_gateway != node.id())
+            .flat_map(|route| route.import_prefixes.iter().copied())
+        {
+            if route_conflicts(prefix, local, &endpoints) {
+                conflicting = conflicting.saturating_add(1);
+            } else {
+                routes.insert(prefix);
+            }
+        }
         if let Some(plan) = node.routing_plan() {
             for prefix in &plan.routes {
                 if route_conflicts(*prefix, local, &endpoints) {
@@ -822,6 +841,115 @@ mod tests {
         payload[2..4].copy_from_slice(&destination.to_be_bytes());
         payload[4..6].copy_from_slice(&8u16.to_be_bytes());
         payload
+    }
+
+    #[test]
+    fn peering_member_accepts_first_packet_only_from_the_configured_gateway() {
+        use crate::{
+            autonomy::tests::Lab,
+            peering::PeeringRoute,
+            routing::{Config, Published},
+        };
+        use bee_core::routing::{AdvertiseGroup, AdvertiseMode, CidrPrefix};
+
+        let mut lab = Lab::new(3);
+        let [b1, b2, other] = [lab.nodes[0].id(), lab.nodes[1].id(), lab.nodes[2].id()];
+        let imported = CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap();
+        let exported = CidrPrefix::new("10.0.0.0".parse().unwrap(), 24).unwrap();
+        for sender in [0, 2] {
+            // 夹具通过已有发布地址形状发送同网加密报文，不依赖站间转发。
+            lab.nodes[sender]
+                .enable_routing(
+                    Config {
+                        accept: Default::default(),
+                        grants: vec![],
+                        publish: vec![Published {
+                            prefix: imported,
+                            group: AdvertiseGroup::new("test-gateway").unwrap(),
+                            mode: AdvertiseMode::Exclusive,
+                            metric: 1,
+                            masquerade: true,
+                            ttl_secs: 60,
+                        }],
+                        interval_ms: 1_000,
+                    },
+                    None,
+                    0,
+                )
+                .unwrap();
+            lab.nodes[sender].connect_mesh(b2).unwrap();
+        }
+        lab.pump(0, 6_000);
+        let mut packet = member_packet(true, 17, &udp_payload(42, 80));
+        packet[12..16].copy_from_slice(&[10, 1, 0, 5]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let flow = ip_flow(&packet).unwrap();
+        lab.nodes[0].send_mesh(b2, flow, &packet, 8, 6_000).unwrap();
+        lab.pump(6_000, 6_000);
+        assert!(lab.nodes[1].receive_ip().is_none());
+
+        let context =
+            bee_core::PeerContextId::derive((lab.nodes[1].trust.network, b1), ([8; 32], [9; 32]))
+                .unwrap();
+        lab.nodes[1]
+            .configure_peering_routes(vec![PeeringRoute {
+                context,
+                local_gateway: b1,
+                export_prefixes: vec![exported],
+                import_prefixes: vec![imported],
+            }])
+            .unwrap();
+        lab.nodes[0].send_mesh(b2, flow, &packet, 8, 6_000).unwrap();
+        lab.nodes[2].send_mesh(b2, flow, &packet, 8, 6_000).unwrap();
+        lab.pump(6_000, 6_000);
+        let node = &mut lab.nodes[1];
+        let received = node.receive_ip().unwrap();
+        assert_eq!((received.peer, received.packet), (b1, packet));
+        assert!(node.receive_ip().is_none());
+        let addresses = node
+            .address_view()
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| (entry.address, entry.node))
+            .collect();
+        assert!(source_allowed(
+            node,
+            &addresses,
+            b1,
+            flow.source,
+            flow.destination,
+            6_000
+        ));
+        assert!(!source_allowed(
+            node,
+            &addresses,
+            other,
+            flow.source,
+            flow.destination,
+            6_000
+        ));
+        assert!(!source_allowed(
+            node,
+            &addresses,
+            b1,
+            "10.1.0.255".parse().unwrap(),
+            flow.destination,
+            6_000
+        ));
+        assert!(!source_allowed(
+            node,
+            &addresses,
+            b1,
+            flow.source,
+            "10.0.0.3".parse().unwrap(),
+            6_000
+        ));
+        assert_eq!(routed_peer(node, &addresses, flow.source), Some(b1));
+        assert_eq!(
+            routed_peer(node, &addresses, "10.0.0.3".parse().unwrap()),
+            Some(other)
+        );
     }
 
     /// The service ACL belongs to this host's own endpoints. A forwarded packet's destination

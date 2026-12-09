@@ -2466,7 +2466,7 @@ impl Dispatcher {
                 Ok(
                     json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,
                     "management_ready":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
-                    "management":management_status(node),
+                    "management":management_status(node),"peering":super::runtime::peering_status(node,wall,now),
                     "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),
                     "bind":node.addresses()?,"connectivity_summary":connectivity::status(node,now)}),
                 )

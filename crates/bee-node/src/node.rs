@@ -2435,11 +2435,14 @@ impl Node {
         #[cfg(target_os = "linux")]
         {
             match checked {
-                // 直连成员地址的伪造仍然被原检查拒绝；只有经授权的子网/出口转发可以例外。
-                Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
-                    if self.routing_authorizes_packet(peer, outgoing, packet, now) =>
-                {
-                    Ok(())
+                // 两类路由授权均保留成员和包 ACL 的检查。
+                Err(error @ Error::Invalid("MANAGEMENT_ADDRESS_DENIED")) => {
+                    let allowed = self
+                        .peering_member_authorizes_packet(peer, outgoing, packet, now)
+                        .unwrap_or_else(|| {
+                            self.routing_authorizes_packet(peer, outgoing, packet, now)
+                        });
+                    if allowed { Ok(()) } else { Err(error) }
                 }
                 other => other,
             }

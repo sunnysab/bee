@@ -1224,6 +1224,72 @@ type StopReply = Option<(
     )>,
 )>;
 
+fn configure_member_peering(
+    node: &mut Node,
+    mappings: Vec<member_config::PeeringMapping>,
+    state_dir: &Path,
+    start: Instant,
+) -> Result<()> {
+    if mappings.is_empty() {
+        return Ok(());
+    }
+    let mut gateways = Vec::new();
+    let mut routes = Vec::with_capacity(mappings.len());
+    for mapping in mappings {
+        if let Some(gateway) = mapping.gateway {
+            if gateway.trust.remote() != mapping.remote
+                || gateway.trust.context() != mapping.context
+            {
+                return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
+            }
+            gateways.push(gateway);
+        }
+        routes.push(crate::peering::PeeringRoute {
+            context: mapping.context,
+            local_gateway: mapping.local_gateway,
+            export_prefixes: mapping.export_prefixes,
+            import_prefixes: mapping.import_prefixes,
+        });
+    }
+    if !gateways.is_empty() {
+        let enrollment = node
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"))?;
+        let ticket = enrollment.own.clone();
+        let roots = enrollment.roots.clone();
+        node.configure_peering(
+            gateways,
+            ticket,
+            &roots,
+            state_dir,
+            wall()?,
+            start.elapsed().as_millis() as u64,
+        )?;
+    }
+    node.configure_peering_routes(routes)
+}
+
+pub(super) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
+    let routes = node.peering_routes();
+    json!({
+        "configured": !routes.is_empty(),
+        "mappings": routes.iter().map(|route| {
+            let (role, handshake, rejection) = match node.peering_link_status(route.context, wall, now) {
+                Some((state, rejection)) => ("gateway", state, rejection),
+                None => ("member", "not_applicable", None),
+            };
+            json!({
+                "context": hex(&route.context.bytes()),
+                "local_gateway": hex(&route.local_gateway),
+                "role": role,
+                "handshake": handshake,
+                "last_rejection": rejection,
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
 async fn serve_config(
     cfg: member_config::Config,
     mut signals: Signals,
@@ -1266,6 +1332,7 @@ async fn serve_config(
         admin_audit_dir,
         management,
         routing,
+        peering,
         signer,
         bootstraps,
         guest_bind,
@@ -1389,11 +1456,13 @@ async fn serve_config(
         node.configure_aggregate(config)?;
     }
     node.set_path_mode(path_mode)?;
-    node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
+    let service_dir = directory.join("service");
+    node.enable_service_plane(&service_dir, initialize, initial, 0)?;
     let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
+        configure_member_peering(node, peering, &service_dir, host_start)?;
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
         let bridge = match host {
             Some(policy) => {
@@ -1628,6 +1697,7 @@ async fn serve_config(
                                 "closed":node.native_io.native.as_ref().is_some_and(|p|p.check().is_err()),
                             }),
                             "scheduler":scheduler_status(&node,now),
+                            "peering":peering_status(&node,wall,now),
                             "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
                             "path_metrics_total":node.resources().path_metrics,
                             "path_metrics_report_limit":64,
@@ -2216,6 +2286,196 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(protected(&file, 189).unwrap(), b"protected test data");
     }
+    fn member_peering_fixture(dir: &Dir) -> (Value, Value) {
+        let local = identity::create(&dir.0.join("node.id")).unwrap();
+        let root = Identity::generate().unwrap();
+        let remote_root = Identity::generate().unwrap();
+        let remote_gateway = Identity::generate().unwrap();
+        let now = wall().unwrap();
+        let ticket = Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject: local.public(),
+                revision: 1,
+                not_before: now.saturating_sub(1),
+                expires: now + 600,
+                data: true,
+                relay: true,
+                revoked: false,
+            },
+            &root,
+        )
+        .unwrap();
+        write_protected(&dir.0.join("node.ticket"), &ticket.encode().unwrap());
+        let config = json!({
+            "identity_file": dir.0.join("node.id"), "ticket_file": dir.0.join("node.ticket"),
+            "roots": [hex(&root.public())], "state_dir": dir.0,
+            "bind": ["127.0.0.1:0"], "bootstraps": [], "initialize": true,
+            "control_socket": dir.0.join("control.sock"),
+            "management": {"state_file": dir.0.join("management.state"),
+                "root": hex(&root.public()), "epoch": 1, "realm": hex(&[1; 16])},
+        });
+        let mapping = json!({
+            "local_gateway": hex(&local.id()), "remote_gateway": hex(&remote_gateway.id()),
+            "remote_network": hex(&[8; 32]), "remote_authority": hex(&remote_root.public()),
+            "endpoints": ["127.0.0.2:51820"],
+            "export_prefixes": ["10.2.0.0/24"], "import_prefixes": ["10.1.0.0/24"],
+        });
+        (config, mapping)
+    }
+
+    fn write_member_peering_fixture(dir: &Dir, config: &Value) -> PathBuf {
+        let path = dir.0.join("member.toml");
+        write_protected(&path, toml_edit::ser::to_string(config).unwrap().as_bytes());
+        path
+    }
+
+    fn userspace_peering_status(dir: &Dir, config: &Value) -> Value {
+        let path = write_member_peering_fixture(dir, config);
+        let socket = dir.0.join("control.sock");
+        crate::runtime::handle().block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let signals = Signals {
+                interrupt: signal(SignalKind::interrupt()).unwrap(),
+                terminate: signal(SignalKind::terminate()).unwrap(),
+            };
+            let client = async {
+                while !socket.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let status = super::super::control::client(&socket, r#"{"op":"status"}"#)
+                    .await
+                    .unwrap();
+                let typed = super::super::control::client(
+                    &socket,
+                    r#"{"v":1,"id":"peering","method":"node.status","params":{}}"#,
+                )
+                .await
+                .unwrap();
+                assert_eq!(typed["result"]["peering"], status["peering"]);
+                super::super::control::client(&socket, r#"{"op":"stop"}"#)
+                    .await
+                    .unwrap();
+                status
+            };
+            let (daemon, status) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(serve(&path, None, signals, Mode::Userspace), client)
+            })
+            .await
+            .unwrap();
+            daemon.unwrap();
+            status
+        })
+    }
+
+    #[test]
+    fn userspace_start_without_peering_keeps_the_peering_store_absent() {
+        let dir = Dir::new();
+        let (config, _) = member_peering_fixture(&dir);
+        let status = userspace_peering_status(&dir, &config);
+        assert_eq!(status["peering"], json!({"configured":false,"mappings":[]}));
+        assert_eq!(status["members"], 1);
+        assert!(!dir.0.join("service").read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"peering-")
+        }));
+    }
+
+    #[test]
+    fn userspace_start_configures_gateway_from_enrollment_and_private_service_state() {
+        let dir = Dir::new();
+        let (mut config, mut mapping) = member_peering_fixture(&dir);
+        let remote_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        remote_udp
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        mapping["endpoints"] = json!([remote_udp.local_addr().unwrap()]);
+        let local_gateway = decode(mapping["local_gateway"].as_str().unwrap()).unwrap();
+        let remote_gateway = decode(mapping["remote_gateway"].as_str().unwrap()).unwrap();
+        let local_root = decode(config["roots"][0].as_str().unwrap()).unwrap();
+        let peer_trust = bee_core::peering::PeeringTrust::new(
+            ([8; 32], remote_gateway),
+            ([7; 32], local_gateway),
+            local_root,
+        )
+        .unwrap();
+        let context = peer_trust.context();
+        let remote_authority = mapping["remote_authority"].as_str().unwrap().to_owned();
+        config["peering"] = json!([mapping]);
+        let status = userspace_peering_status(&dir, &config);
+        let entry = &status["peering"]["mappings"][0];
+        assert_eq!(entry["role"], "gateway");
+        assert_eq!(entry["context"], hex(&context.bytes()));
+        assert_eq!(entry["handshake"], "handshaking");
+        let lock = format!("peering-1-{}{remote_authority}.lock", hex(&context.bytes()));
+        assert!(dir.0.join("service").join(&lock).is_file());
+        assert!(!dir.0.join(lock).exists());
+        let mut datagram = [0; bee_wire::envelope::UDP_MAX];
+        let length = remote_udp.recv(&mut datagram).unwrap();
+        let signal = peer_trust
+            .decode_control(&datagram[..length], None, wall().unwrap())
+            .unwrap();
+        assert!(matches!(
+            signal.payload(),
+            bee_core::control::Payload::Signal { step: 1, .. }
+        ));
+        assert_eq!(
+            signal.ticket().encode().unwrap(),
+            protected(&dir.0.join("node.ticket"), 189).unwrap()
+        );
+    }
+
+    #[test]
+    fn userspace_start_keeps_member_mapping_without_opening_a_peering_session() {
+        let dir = Dir::new();
+        let (mut config, mut mapping) = member_peering_fixture(&dir);
+        mapping["local_gateway"] = json!(hex(&Identity::generate().unwrap().id()));
+        let fields = mapping.as_object_mut().unwrap();
+        fields.remove("endpoints");
+        fields.remove("remote_authority");
+        config["peering"] = json!([mapping]);
+        let status = userspace_peering_status(&dir, &config);
+        let entry = &status["peering"]["mappings"][0];
+        assert_eq!(entry["role"], "member");
+        assert_eq!(
+            entry["local_gateway"],
+            config["peering"][0]["local_gateway"]
+        );
+        assert_eq!(entry["handshake"], "not_applicable");
+    }
+
+    #[test]
+    fn contradictory_peering_and_userspace_tun_options_fail_before_start() {
+        let dir = Dir::new();
+        let (mut config, mut mapping) = member_peering_fixture(&dir);
+        let valid = mapping.clone();
+        mapping["import_prefixes"] = mapping["export_prefixes"].clone();
+        config["peering"] = json!([mapping]);
+        let path = write_member_peering_fixture(&dir, &config);
+        let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+        assert!(
+            error.contains("PEERING_PREFIX_INVALID_OR_OVERLAPPING"),
+            "{error}"
+        );
+        config["peering"] = json!([valid]);
+        config["guest_bind"] = json!("127.0.0.1:0");
+        let path = write_member_peering_fixture(&dir, &config);
+        let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+        assert!(error.contains("GUEST_HOST_REQUIRES_HOST_MODE"), "{error}");
+        config.as_object_mut().unwrap().remove("guest_bind");
+        config["routing"] = json!({"publish":[{
+            "prefix":"192.0.2.0/24", "group":"lan", "mode":"exclusive", "masquerade":true,
+        }]});
+        let path = write_member_peering_fixture(&dir, &config);
+        let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+        assert!(error.contains("GATEWAY_REQUIRES_HOST_MODE"), "{error}");
+        assert!(!dir.0.join("member.sequence").exists());
+        assert!(!dir.0.join("control.sock").exists());
+    }
+
     /// No pins and no permit both fail closed before any durable or OS resource exists. Only file
     /// metadata, JSON parsing and the permit loader run here: no namespace, capability or socket.
     #[test]

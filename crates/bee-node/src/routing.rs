@@ -1403,7 +1403,7 @@ impl Node {
     }
 }
 
-fn packet_addresses(packet: &[u8]) -> Result<(IpAddr, IpAddr)> {
+pub(crate) fn packet_addresses(packet: &[u8]) -> Result<(IpAddr, IpAddr)> {
     bee_core::session::validate_ip(packet)?;
     Ok(if packet[0] >> 4 == 4 {
         (
