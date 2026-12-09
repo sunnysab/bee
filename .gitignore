@@ -9,6 +9,7 @@ __pycache__/
 /.artifacts/
 /.tmp/
 /.worktrees/
+/.worktree/
 /.pi/
 /.agents/
 /AGENTS.md

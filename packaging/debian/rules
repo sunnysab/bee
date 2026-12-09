@@ -13,9 +13,7 @@ override_dh_auto_install:
 	install -Dm755 $(BEE_PREBUILT) debian/bee/usr/lib/bee/bee
 	install -d debian/bee/usr/bin debian/bee/usr/lib/systemd/system
 	ln -s /usr/lib/bee/bee debian/bee/usr/bin/bee
-	for unit in bee.service bee-host.socket bee-host@.service; do \
-		sed 's|/usr/local/libexec/bee/bee|/usr/lib/bee/bee|g' packaging/systemd/$$unit > debian/bee/usr/lib/systemd/system/$$unit; \
-	done
+	sed 's|/usr/local/libexec/bee/bee|/usr/lib/bee/bee|g' packaging/systemd/bee.service > debian/bee/usr/lib/systemd/system/bee.service
 	install -Dm644 debian/bee.sysusers debian/bee/usr/lib/sysusers.d/bee.conf
 
 # Preserve the prebuilt release binary byte for byte.
