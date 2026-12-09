@@ -1,0 +1,555 @@
+use super::{Endpoint, Node, Received};
+use crate::{
+    Action, E2ePayload, EpochId, Error, Ingress, IngressMode, NodeId, PathId, Result, SessionScope,
+    TransportKind, metrics, telemetry,
+};
+
+pub(super) struct AdmittedData<'a> {
+    bytes: &'a mut [u8],
+    data_len: usize,
+    path: PathId,
+    generation: u32,
+    mode: IngressMode,
+    ingress: NodeId,
+    socket: usize,
+    #[cfg(target_os = "linux")]
+    kind: TransportKind,
+    target: AdmittedDataTarget,
+}
+
+enum AdmittedDataTarget {
+    Forward {
+        next: NodeId,
+        endpoint: Endpoint,
+        mode: IngressMode,
+    },
+    Deliver {
+        source: NodeId,
+        epoch: EpochId,
+    },
+}
+
+impl Node {
+    pub(super) fn admit_data<'a>(
+        &mut self,
+        bytes: &'a mut [u8],
+        peer: NodeId,
+        arrival: Endpoint,
+        require_hop_auth: bool,
+        transport: Option<TransportKind>,
+        now: u64,
+    ) -> Result<AdmittedData<'a>> {
+        let (_, label) = bee_wire::hop_fields(bytes)?;
+        let binding = self.path_runtime.paths.labels.get(label)?;
+        let (path, generation, mode) = (binding.path, binding.generation, binding.mode);
+        if binding.scope != SessionScope::Member(self.trust.network) || binding.ingress != peer {
+            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+        }
+        self.check_data_access(path, peer, binding.action, now)?;
+        self.path_runtime
+            .path_policy_family(path, Some(arrival.address.is_ipv6()), self.id())?;
+        let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
+            bytes
+                .len()
+                .checked_sub(16)
+                .ok_or(Error::Invalid("BAD_HOP_FRAME_LENGTH"))?
+        } else {
+            bytes.len()
+        };
+        let target = match binding.action {
+            Action::Forward { next, mode, .. } => {
+                if let IngressMode::HopAuth { epoch } = mode
+                    && !self.session_engine.hop_keys.contains_key(&(next, epoch))
+                {
+                    return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
+                }
+                let len = data_len
+                    + if matches!(mode, IngressMode::HopAuth { .. }) {
+                        bee_wire::HOP_TAG_LEN
+                    } else {
+                        0
+                    };
+                let family = self
+                    .path_runtime
+                    .path_policy_family(path, None, self.id())?;
+                let endpoint = self.ready_forward_endpoint(next, now, len, family)?;
+                Some(endpoint)
+            }
+            Action::Deliver {
+                peer: source,
+                epoch,
+            } => {
+                if self.inbox.len() + self.peering.inbox_len() >= self.limits.inbox {
+                    return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
+                }
+                if !self.session_engine.sessions.contains_key(&(source, epoch)) {
+                    return Err(Error::Invalid("SESSION_NOT_FOUND"));
+                }
+                None
+            }
+        };
+        // 资源预检通过后才登记 Hop 重放并改写转发帧的 TTL/label。
+        let ingress = Ingress {
+            network: self.trust.network,
+            peer,
+            require_hop_auth,
+        };
+        let action = self.path_runtime.paths.labels.receive_ms(
+            ingress,
+            bytes,
+            now,
+            &self.path_runtime.policy,
+        )?;
+        let via_relay = match &action {
+            Action::Forward { .. } => true,
+            Action::Deliver { peer: origin, .. } => *origin != peer,
+        };
+        let metrics = self
+            .path_runtime
+            .path_metrics
+            .entry(path)
+            .or_insert_with(|| metrics::PathMetrics {
+                generation,
+                via_relay,
+                ..metrics::PathMetrics::default()
+            });
+        let tcp = arrival.tcp;
+        let kind = transport.unwrap_or_else(|| arrival.kind());
+        metrics.record_receive(kind, bytes.len());
+        self.telemetry
+            .rx(kind, bytes.len() + if tcp { 2 } else { 0 });
+        metrics.last_rx_ms = Some(now);
+        Ok(AdmittedData {
+            bytes,
+            data_len,
+            path,
+            generation,
+            mode,
+            ingress: peer,
+            socket: arrival.socket,
+            #[cfg(target_os = "linux")]
+            kind,
+            target: match action {
+                Action::Forward { next, mode, .. } => AdmittedDataTarget::Forward {
+                    next,
+                    endpoint: target.expect("checked forward endpoint"),
+                    mode,
+                },
+                Action::Deliver { peer, epoch } => AdmittedDataTarget::Deliver {
+                    source: peer,
+                    epoch,
+                },
+            },
+        })
+    }
+
+    pub(super) fn dispatch_data(&mut self, admitted: AdmittedData<'_>, now: u64) -> Result<()> {
+        let AdmittedData {
+            bytes,
+            data_len,
+            path,
+            generation,
+            mode,
+            ingress: peer,
+            socket: socket_index,
+            #[cfg(target_os = "linux")]
+            kind,
+            target,
+        } = admitted;
+        match target {
+            AdmittedDataTarget::Forward {
+                next,
+                endpoint: target,
+                mode: outbound,
+            } => {
+                match outbound {
+                    IngressMode::TrustedLab => {
+                        self.transmit_data(next, target, &bytes[..data_len], now, path, outbound)?
+                    }
+                    IngressMode::HopAuth { epoch } => {
+                        let key = self
+                            .session_engine
+                            .hop_keys
+                            .get(&(next, epoch))
+                            .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                        let tag = key.send.tag(path, generation, &bytes[..data_len])?;
+                        if bytes.len() == data_len + 16 {
+                            bytes[data_len..].copy_from_slice(&tag);
+                            self.transmit_data(next, target, bytes, now, path, outbound)?;
+                        } else {
+                            let mut output = bytes[..data_len].to_vec();
+                            output.extend(tag);
+                            self.transmit_data(next, target, &output, now, path, outbound)?;
+                        }
+                    }
+                }
+                self.stats.forwarded += 1;
+                self.telemetry.add(telemetry::Counter::ForwardedPackets, 1);
+            }
+            AdmittedDataTarget::Deliver { source, epoch } => {
+                let decoded = self
+                    .session_engine
+                    .sessions
+                    .get_mut(&(source, epoch))
+                    .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
+                    .decrypt_e2e(&bytes[..data_len])?;
+                let packet = match decoded {
+                    E2ePayload::Packet(packet) => packet,
+                    E2ePayload::Fragment(fragment) => {
+                        let Some(packet) = self.reassembler.insert_scoped(
+                            SessionScope::Member(self.trust.network),
+                            source,
+                            epoch,
+                            fragment,
+                            now,
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        packet
+                    }
+                    E2ePayload::Bench(message) => {
+                        if !matches!(mode, IngressMode::HopAuth { .. }) {
+                            return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            self.bench_deliver(source, epoch, peer, kind, message, now)?;
+                            return Ok(());
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = message;
+                            return Err(Error::Invalid("BENCH_UNSUPPORTED"));
+                        }
+                    }
+                };
+                self.check_management_packet(source, false, &packet, Some(now))?;
+                self.inbox.push_back(Received {
+                    scope: SessionScope::Member(self.trust.network),
+                    socket: socket_index,
+                    ingress: peer,
+                    peer: source,
+                    epoch,
+                    packet,
+                });
+                self.stats.delivered += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compatibility entry for callers expecting exactly one wire frame.
+    pub fn send_ip(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        self.native_operation(|node| node.send_ip_active(path, packet, ttl, ipv6, now))
+    }
+
+    fn send_ip_active(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        self.check_native()?;
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(
+            self.path_runtime.paths.route(path, now / 1000)?.peer,
+            now,
+            true,
+        )?;
+        let route = self.path_runtime.paths.route(path, now / 1000)?;
+        let ipv6 = self
+            .path_runtime
+            .path_policy_family(path, ipv6, self.id())?;
+        let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
+            44
+        } else {
+            28
+        };
+        self.transports
+            .neighbors
+            .get(&route.next)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
+        let budget =
+            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
+        if packet.len() + overhead > budget {
+            return Err(Error::Invalid("MTU_TOO_SMALL"));
+        }
+        self.send_packet(path, packet, ttl, ipv6, now)?
+            .pop()
+            .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
+    }
+
+    /// Complete IP packet entry; every output fragment uses the existing Session and Hop gates.
+    pub fn send_packet(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.native_operation(|node| {
+            node.send_packet_active(
+                path,
+                packet,
+                ttl,
+                ipv6,
+                now,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+        })
+    }
+
+    pub(crate) fn send_packet_active(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.check_native()?;
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(
+            self.path_runtime.paths.route(path, now / 1000)?.peer,
+            now,
+            true,
+        )?;
+        let route = self.path_runtime.paths.route(path, now / 1000)?;
+        let ipv6 = self
+            .path_runtime
+            .path_policy_family(path, ipv6, self.id())?;
+        self.check_management_access(route.peer, true, Some(now))?;
+        #[cfg(target_os = "linux")]
+        if let Some(context) = peering {
+            let ip = bee_core::packet::PacketView::parse(packet)?;
+            if !self.peering_gateway_member_shape(
+                context,
+                route.peer,
+                ip.destination(),
+                ip.source(),
+                now,
+            ) {
+                return Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"));
+            }
+        } else {
+            self.check_management_packet(route.peer, true, packet, Some(now))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.check_management_packet(route.peer, true, packet, Some(now))?;
+        if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
+            if matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                self.record_drop(Error::Invalid("PACKET_ACL_DENIED"));
+            }
+            return Err(error);
+        }
+        if self.access_gate.management_view.is_some() {
+            self.check_management_hops(
+                self.path_runtime
+                    .paths
+                    .hops(path)
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
+                now,
+            )?;
+        }
+        let hop_auth = matches!(route.mode, IngressMode::HopAuth { .. });
+        if self.transports.require_hop_auth && !hop_auth {
+            return Err(Error::Invalid("MODE_DOWNGRADE"));
+        }
+        if !self.trust.member(&route.peer)?.data || !self.trust.member(&self.id())?.data {
+            return Err(Error::Invalid("DATA_DENIED"));
+        }
+        self.transports
+            .neighbors
+            .get(&route.next)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
+        #[cfg(target_os = "linux")]
+        if peering.is_some() && endpoint.tcp {
+            // TCP 排队成功不等于包已投送，跨网连接跟踪只接受同步投送结果。
+            return Err(Error::Invalid("PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"));
+        }
+        let budget =
+            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
+        let session = self
+            .session_engine
+            .sessions
+            .get(&(route.peer, route.epoch))
+            .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
+        let mut frames =
+            session.encrypt_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
+        self.path_runtime
+            .path_metrics
+            .entry(path)
+            .or_insert_with(|| metrics::PathMetrics {
+                generation: route.generation,
+                via_relay: route.next != route.peer,
+                ..metrics::PathMetrics::default()
+            });
+        for frame in &mut frames {
+            if let IngressMode::HopAuth { epoch } = route.mode {
+                let key = self
+                    .session_engine
+                    .hop_keys
+                    .get(&(route.next, epoch))
+                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                frame.extend(key.send.tag(path, route.generation, frame)?);
+            }
+            self.transmit_data(route.next, endpoint, frame, now, path, route.mode)?;
+            self.stats.sent_data += 1;
+        }
+        Ok(frames)
+    }
+
+    pub fn receive_ip(&mut self) -> Option<Received> {
+        self.native_operation(|node| {
+            #[cfg(target_os = "linux")]
+            node.check_native_sockets()?;
+            while let Some(packet) = node.inbox.pop_front() {
+                let allowed = node
+                    .path_runtime
+                    .check_policy_distance(
+                        packet.peer,
+                        if packet.peer == packet.ingress { 1 } else { 2 },
+                    )
+                    .and_then(|()| {
+                        let ipv6 = node
+                            .transports
+                            .sockets
+                            .get(packet.socket)
+                            .ok_or(Error::Invalid("NO_SOCKET"))?
+                            .local_addr()?
+                            .is_ipv6();
+                        node.path_runtime.check_policy_family(packet.peer, ipv6)
+                    });
+                if let Err(error) = allowed {
+                    node.record_drop(error);
+                    continue;
+                }
+                // 入队之后、交付之前的最后一次授权：路由表、成员租约与策略都可能已经变化。
+                #[cfg(target_os = "linux")]
+                let queued_at = Some(
+                    node.enrollment
+                        .as_ref()
+                        .map_or(0, |state| state.current_now()),
+                );
+                #[cfg(not(target_os = "linux"))]
+                let queued_at: Option<u64> = None;
+                #[cfg(target_os = "linux")]
+                if queued_at
+                    .is_some_and(|now| node.check_member_lease(packet.peer, now, true).is_err())
+                {
+                    node.stats.dropped += 1;
+                    node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
+                    continue;
+                }
+                if node
+                    .check_management_access(packet.peer, false, queued_at)
+                    .and_then(|()| {
+                        node.check_management_packet(packet.peer, false, &packet.packet, queued_at)
+                    })
+                    .is_err()
+                {
+                    node.stats.dropped += 1;
+                    node.telemetry
+                        .record_drop("MANAGEMENT_QUEUED_ACCESS_REJECTED");
+                    continue;
+                }
+                if let Err(error) = node.check_packet_acl(packet.peer, false, &packet.packet, None)
+                {
+                    node.record_drop(error);
+                    continue;
+                }
+                node.telemetry.delivered(packet.packet.len());
+                return Ok(Some(packet));
+            }
+            Ok(None)
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub(super) fn check_data_access(
+        &self,
+        path: PathId,
+        ingress: NodeId,
+        action: Action,
+        now: u64,
+    ) -> Result<()> {
+        let hops = self.path_runtime.paths.hops(path);
+        let path_policy = hops.map_or(Ok(()), |hops| {
+            self.path_runtime.check_path_policy_hops(hops, self.id())
+        });
+        self.access_gate.check_data_access(
+            (self.id(), ingress),
+            action,
+            now,
+            (hops, path_policy),
+            &self.trust,
+            #[cfg(target_os = "linux")]
+            self.enrollment.as_ref(),
+        )
+    }
+
+    fn check_management_packet(
+        &self,
+        peer: NodeId,
+        outgoing: bool,
+        packet: &[u8],
+        now: Option<u64>,
+    ) -> Result<()> {
+        let checked =
+            self.access_gate
+                .check_management_packet(self.id(), peer, outgoing, packet, now);
+        // 路由转发只在启用了路由模块的平台存在；其它平台保持原检查的拒绝语义。
+        #[cfg(target_os = "linux")]
+        {
+            match checked {
+                // 只放宽地址归属；成员和包 ACL 仍由收发路径检查。
+                Err(error @ Error::Invalid("MANAGEMENT_ADDRESS_DENIED")) => {
+                    let allowed = self
+                        .peering_member_authorizes_packet(peer, outgoing, packet, now)
+                        .unwrap_or_else(|| {
+                            self.routing_authorizes_packet(peer, outgoing, packet, now)
+                        });
+                    if allowed { Ok(()) } else { Err(error) }
+                }
+                other => other,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            checked
+        }
+    }
+
+    /// Replace the local packet policy. Local rules can only restrict access.
+    /// Callers retain responsibility for updating local rules when their validity changes.
+    pub fn set_local_packet_acl(&mut self, rules: Vec<bee_core::management::PacketFilterRule>) {
+        self.access_gate.set_local_packet_acl(rules);
+    }
+
+    pub(crate) fn check_packet_acl(
+        &self,
+        peer: NodeId,
+        outgoing: bool,
+        packet: &[u8],
+        now: Option<u64>,
+    ) -> Result<()> {
+        self.access_gate
+            .check_packet_acl(self.id(), peer, outgoing, packet, now)
+    }
+}
