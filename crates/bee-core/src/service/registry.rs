@@ -16,7 +16,7 @@
 //! list is not a health verdict and grants no business permission; the caller must
 //! still check Policy/Path and the live connection. `decode_body` validates bytes only,
 //! never membership, ownership or authority.
-use super::{Kind, Record};
+use super::{Kind, Record, array, non_zero};
 use crate::identity::node_id;
 use crate::membership::{Members, Ticket};
 use crate::{Error, NetworkId, NodeId, Result};
@@ -37,17 +37,6 @@ pub const MAX_TOMBSTONES: usize = 1024;
 pub const MAX_ENDPOINT_BINDINGS: usize = 512;
 // At most two frontier proofs per Definition/Instance key can anchor extra revocations.
 const MAX_REVOCATION_ROWS: usize = MAX_TOMBSTONES + 2 * (MAX_DEFINITIONS + MAX_INSTANCES);
-
-fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
-    bytes[start..start + N].try_into().expect("width checked")
-}
-
-fn non_zero<const N: usize>(field: &[u8; N], code: &'static str) -> Result<()> {
-    if field.iter().all(|byte| *byte == 0) {
-        return Err(Error::Invalid(code));
-    }
-    Ok(())
-}
 
 /// ServiceID: BLAKE3(`mesh-service-id-v1\0` || NetworkID || OwnerPublic || NamespaceKey),
 /// first 16 bytes. Self-certifying: no receive order or ACL grants the name.

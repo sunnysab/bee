@@ -1,7 +1,7 @@
 //! Declarative network settings. Parsing, export and planning are read-only; only signed,
 //! root-confirmed governance commits synchronize changes. Host settings belong in `node.toml`.
 
-use bee_core::{Error, NetworkId, Result, management::*};
+use bee_core::{Error, NetworkId, Result, management::*, prefix::Prefix};
 use serde::{Deserialize, Serialize, de};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt, net::IpAddr, str::FromStr};
@@ -438,24 +438,11 @@ pub struct Cidr {
 
 impl Cidr {
     pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self> {
-        let prefix = Self {
+        Prefix::new(address, prefix_len).ok_or(Error::Invalid("BAD_NETWORK_CONFIG_CIDR"))?;
+        Ok(Self {
             address,
             prefix_len,
-        };
-        // A prefix is canonical if masking off the host bits changes nothing.
-        let canonical = match address {
-            IpAddr::V4(ip) if prefix_len <= 32 => {
-                u32::from(ip).trailing_zeros() >= u32::from(32 - prefix_len)
-            }
-            IpAddr::V6(ip) if prefix_len <= 128 => {
-                u128::from(ip).trailing_zeros() >= u32::from(128 - prefix_len)
-            }
-            _ => false,
-        };
-        if !canonical {
-            return Err(Error::Invalid("BAD_NETWORK_CONFIG_CIDR"));
-        }
-        Ok(prefix)
+        })
     }
 
     pub fn address(self) -> IpAddr {
@@ -1003,7 +990,7 @@ pub fn export_salvaged_toml(
     epoch: u64,
     realm: Option<RealmId>,
 ) -> Result<String> {
-    let mut c = NetworkConfig {
+    let c = NetworkConfig {
         network,
         epoch,
         realm: None,
@@ -1114,7 +1101,6 @@ pub fn export_salvaged_toml(
             })
             .collect(),
     };
-    sort_packets(&mut c.packet_acl);
     render_document(&c, network, epoch, realm)
 }
 

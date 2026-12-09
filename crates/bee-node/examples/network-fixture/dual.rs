@@ -12,8 +12,8 @@
 //! measurement of a real end-to-end application request and its echo, which includes both
 //! endpoints' scheduling and is not an underlay latency.
 use super::helpers::{
-    IPV4_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex, resources_json,
-    stats_json, unhex,
+    IPV4_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex, now_ms,
+    resources_json, stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
@@ -1559,22 +1559,9 @@ fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
 fn wait(
     node: &mut Node,
     started: Instant,
-    mut done: impl FnMut(&mut Node, u64) -> bool,
+    done: impl FnMut(&mut Node, u64) -> bool,
 ) -> Result<bool, String> {
-    loop {
-        let now = pump(node, started)?;
-        if done(node, now) {
-            return Ok(true);
-        }
-        if now >= DEADLINE_MS {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(STEP_MS));
-    }
-}
-
-fn now_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    wait_until(node, DEADLINE_MS, STEP_MS, |node| pump(node, started), done)
 }
 
 fn transport_json(transport: &ReadyTransport) -> Value {

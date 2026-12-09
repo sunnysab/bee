@@ -377,12 +377,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Bytes of the `management.state` prefix that carry the epoch, exposed for a caller that
-/// wants to show where the mismatch lives without decoding the whole file.
-pub fn epoch_prefix(epoch: u64) -> [u8; 8] {
-    epoch.to_be_bytes()
-}
-
 /// Identity of a store as `(network, owner, root, epoch)`, for comparing two hosts' files.
 pub fn context(state_file: &Path) -> Result<(NetworkId, NodeId, [u8; 32], u64)> {
     let (_, context) = Store::open_read_only(state_file)?;

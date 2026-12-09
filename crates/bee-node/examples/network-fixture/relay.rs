@@ -12,7 +12,7 @@
 //! raw payloads and ciphertext never leave the process; neither does an internal frame length.
 use super::helpers::{
     IPV4_HEADER as INNER_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex,
-    resources_json, stats_json, unhex,
+    now_ms, resources_json, stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, Error, NetworkId, NodeId,
@@ -897,22 +897,9 @@ fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
 fn wait(
     node: &mut Node,
     started: Instant,
-    mut done: impl FnMut(&mut Node, u64) -> bool,
+    done: impl FnMut(&mut Node, u64) -> bool,
 ) -> Result<bool, String> {
-    loop {
-        let now = pump(node, started)?;
-        if done(node, now) {
-            return Ok(true);
-        }
-        if now >= DEADLINE_MS {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(STEP_MS));
-    }
-}
-
-fn now_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    wait_until(node, DEADLINE_MS, STEP_MS, |node| pump(node, started), done)
 }
 
 /// The two Relay hop epochs are per Neighbor, so the same value twice is not two hops.

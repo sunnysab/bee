@@ -3,6 +3,7 @@
 //! This is a protocol model measurement of the real Noise/HopAuth/Session/Path data path. It is
 //! not an underlay measurement, not a TCP single-flow result, and not aggregation evidence.
 
+use super::hex;
 use crate::Node;
 use bee_core::{EpochId, Error, NodeId, PathId, Result};
 use serde_json::{Value, json};
@@ -606,15 +607,6 @@ fn elapsed_ms(start: Instant) -> u64 {
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(out, "{byte:02x}").expect("writing into String");
-    }
-    out
 }
 
 #[cfg(test)]

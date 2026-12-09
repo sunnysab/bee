@@ -1,9 +1,33 @@
 //! Shared codecs and report projections for the network fixture scenarios.
-use bee_node::{Resources, Stats};
+use bee_node::{Node, Resources, Stats};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(super) fn now_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// 先驱动节点，再检查完成条件和期限。
+pub(super) fn wait_until(
+    node: &mut Node,
+    deadline_ms: u64,
+    step_ms: u64,
+    mut pump: impl FnMut(&mut Node) -> Result<u64, String>,
+    mut done: impl FnMut(&mut Node, u64) -> bool,
+) -> Result<bool, String> {
+    loop {
+        let now = pump(node)?;
+        if done(node, now) {
+            return Ok(true);
+        }
+        if now >= deadline_ms {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(step_ms));
+    }
+}
 
 pub(super) const MAX_INPUT: usize = 4096;
 pub(super) const IPV4_HEADER: usize = 20;

@@ -8,7 +8,7 @@
 //! The guard below only refuses an obviously wrong context (initial user namespace, missing or
 //! mismatching owned-child netns inodes). Network isolation itself is proven by the harness
 //! preflight and its owned child chain; these values are not an OS sandbox.
-use super::helpers::{Probe, Verdict};
+use super::helpers::{Probe, Verdict, now_ms};
 use bee_core::identity::{Identity, Trust, network_id};
 use bee_node::{Limits, Node, Resources, Stats};
 use serde_json::{Value, json};
@@ -168,10 +168,6 @@ fn fail(isolation: Isolation, local: Option<SocketAddr>, elapsed_ms: u64, reason
         verdict: Verdict::Fail,
         report: measurement.report(Verdict::Fail, Some(reason)),
     }
-}
-
-fn now_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// One already-bound Node socket asks each server once, then polls its own socket until the

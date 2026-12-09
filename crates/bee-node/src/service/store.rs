@@ -3,6 +3,7 @@
 //! The store persists already accepted public signed objects plus restore hints
 //! (observed expiry / historical parent). Typed service handling must still restore members,
 //! Policy/Grant/Consent state and verify any current lease before authorizing.
+use crate::fs::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     membership::{TICKET_LEN, Ticket},
@@ -12,7 +13,6 @@ use bee_core::{
     },
 };
 use bee_wire::control::{SERVICE_OBJECT_MAX, SERVICE_OBJECT_MIN};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
@@ -54,14 +54,6 @@ pub(crate) struct Store {
     rows: Vec<Row>,
     unavailable: bool,
     poisoned: bool,
-}
-
-fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(DOMAIN);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
 }
 
 fn validate_authorities(authorities: &[[u8; 32]]) -> Result<()> {
@@ -177,7 +169,9 @@ fn decode_slot(
     bytes: &[u8],
 ) -> Result<(u64, bool, Vec<Row>)> {
     let corrupt = || Error::Invalid("SERVICE_STATE_CORRUPT");
-    if bytes.len() != SLOT || checksum(prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..] {
+    if bytes.len() != SLOT
+        || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..]
+    {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
@@ -220,7 +214,7 @@ fn encode_slot(
         let start = 11 + index * ROW;
         bytes[start..start + ROW].copy_from_slice(&encode_row(row)?);
     }
-    let hash = checksum(prefix, &bytes[..SLOT - 32]);
+    let hash = slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]);
     bytes[SLOT - 32..].copy_from_slice(&hash);
     Ok(bytes)
 }
@@ -564,7 +558,7 @@ mod tests {
         let start = PREFIX + slot * SLOT;
         let mut prefix = [0; PREFIX];
         prefix.copy_from_slice(&bytes[..PREFIX]);
-        let hash = checksum(&prefix, &bytes[start..start + SLOT - 32]);
+        let hash = slot_checksum(DOMAIN, &prefix, &bytes[start..start + SLOT - 32]);
         bytes[start + SLOT - 32..start + SLOT].copy_from_slice(&hash);
     }
 

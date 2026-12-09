@@ -29,6 +29,17 @@ pub fn rename_noreplace(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::rename_noreplace;

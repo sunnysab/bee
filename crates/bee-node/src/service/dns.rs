@@ -465,19 +465,6 @@ impl DnsServer {
         unreachable!("dynamic bind attempt count is nonzero")
     }
 
-    /// Starts on listeners that were already bound, for a caller that had to open them in
-    /// another namespace. Both sockets must name the same local address, so the paired
-    /// transports cannot end up on different ports.
-    pub fn from_listeners(
-        tcp: std::net::TcpListener,
-        udp: std::net::UdpSocket,
-        zone: DnsZone,
-    ) -> io::Result<Self> {
-        tcp.set_nonblocking(true)?;
-        udp.set_nonblocking(true)?;
-        Self::start(TcpListener::from_std(tcp)?, UdpSocket::from_std(udp)?, zone)
-    }
-
     fn start(tcp: TcpListener, udp: UdpSocket, zone: DnsZone) -> io::Result<Self> {
         let local_addr = tcp.local_addr()?;
         if udp.local_addr()? != local_addr {

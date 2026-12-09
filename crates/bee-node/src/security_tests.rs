@@ -10,7 +10,7 @@ mod abuse_tests;
 
 use crate::{
     Node,
-    experiment::{self, WALL},
+    experiment::{self, WALL, hex as to_hex},
 };
 use bee_core::{Error, NodeId, PathId, Result};
 use bee_wire::DataHeader;
@@ -717,15 +717,6 @@ const RAW_SCRIPT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/harness/raw-injection.py"
 );
-
-fn to_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(out, "{byte:02x}").expect("writing into String");
-    }
-    out
-}
 
 /// Runs the bounded injector; a missing raw-socket privilege surfaces as
 /// BLOCKED (exit 2) and fails the test instead of silently passing.

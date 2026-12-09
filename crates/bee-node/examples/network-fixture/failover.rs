@@ -17,7 +17,7 @@
 //! never leave the process; a sent frame is reduced to its literal `SHA256(DATA[4:-16])` digest.
 use super::helpers::{
     IPV4_HEADER as INNER_HEADER, MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, checksum,
-    hex, line, resources_json, stats_json, unhex,
+    hex, line, now_ms, resources_json, stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
@@ -2136,22 +2136,15 @@ fn wait(
     node: &mut Node,
     started: Instant,
     until: u64,
-    mut done: impl FnMut(&mut Node, u64) -> bool,
+    done: impl FnMut(&mut Node, u64) -> bool,
 ) -> Result<bool, String> {
-    loop {
-        let now = pump(node, started)?;
-        if done(node, now) {
-            return Ok(true);
-        }
-        if now >= until.min(DEADLINE_MS) {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(STEP_MS));
-    }
-}
-
-fn now_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    wait_until(
+        node,
+        until.min(DEADLINE_MS),
+        STEP_MS,
+        |node| pump(node, started),
+        done,
+    )
 }
 
 /// The literal fixture digest `SHA256(DATA[4:-16])`: the hop-mutable prefix and the trailing

@@ -32,6 +32,17 @@ const MAX_RECORD: usize = PREFIX_LEN + MAX_BODY + SIG_LEN;
 const MAX_SKEW_SECS: u64 = 5;
 const PERMANENT: u64 = u64::MAX;
 
+fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
+    bytes[start..start + N].try_into().expect("width checked")
+}
+
+fn non_zero<const N: usize>(field: &[u8; N], code: &'static str) -> Result<()> {
+    if field.iter().all(|byte| *byte == 0) {
+        return Err(Error::Invalid(code));
+    }
+    Ok(())
+}
+
 /// Object kind, signed in the prefix so types are domain separated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

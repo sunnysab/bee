@@ -6,6 +6,7 @@
 //! they grant no permission. `decode_body` never returns an "authorized" verdict; the
 //! caller must still perform signature, member, policy, current-head and local-consent
 //! checks before permitting any connection.
+use super::{array, non_zero};
 use crate::{Error, NetworkId, Result};
 
 const GUEST_ID_DOMAIN: &[u8] = b"mesh-guest-id-v1\0";
@@ -16,17 +17,6 @@ const MAX_CAPS: usize = 4;
 const MAX_CONNECTIONS: u16 = 16;
 const CONSENT_LEN: usize = 106;
 const REVOCATION_LEN: usize = 33;
-
-fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
-    bytes[start..start + N].try_into().expect("width checked")
-}
-
-fn non_zero<const N: usize>(field: &[u8; N], code: &'static str) -> Result<()> {
-    if field.iter().all(|byte| *byte == 0) {
-        return Err(Error::Invalid(code));
-    }
-    Ok(())
-}
 
 /// GuestID: BLAKE3(`mesh-guest-id-v1\0` || NetworkID || GuestPublic), 32 bytes.
 pub fn guest_id(network: NetworkId, guest_public: &[u8; 32]) -> [u8; 32] {

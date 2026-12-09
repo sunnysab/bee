@@ -8,6 +8,7 @@
 use super::*;
 use crate::firewall::Direction;
 use crate::identity::Identity;
+use crate::prefix::{Prefix, address_bits};
 use crate::routing::CidrPrefix;
 use crate::{Error, NetworkId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -100,42 +101,8 @@ fn address_bytes(address: IpAddr) -> [u8; 17] {
     out
 }
 
-/// Host bits must be zero: a pool is a network prefix, not an arbitrary address.
-fn canonical_prefix(address: IpAddr, prefix_len: u8) -> bool {
-    match address {
-        IpAddr::V4(v4) => prefix_len <= 32 && mask32(u32::from(v4), prefix_len) == u32::from(v4),
-        IpAddr::V6(v6) => {
-            prefix_len <= 128 && mask128(u128::from(v6), prefix_len) == u128::from(v6)
-        }
-    }
-}
-
 pub(super) fn contains(pool: IpAddr, prefix_len: u8, address: IpAddr) -> bool {
-    match (pool, address) {
-        (IpAddr::V4(pool), IpAddr::V4(host)) if prefix_len <= 32 => {
-            mask32(u32::from(pool), prefix_len) == mask32(u32::from(host), prefix_len)
-        }
-        (IpAddr::V6(pool), IpAddr::V6(host)) if prefix_len <= 128 => {
-            mask128(u128::from(pool), prefix_len) == mask128(u128::from(host), prefix_len)
-        }
-        _ => false,
-    }
-}
-
-fn mask32(bits: u32, prefix_len: u8) -> u32 {
-    if prefix_len == 0 {
-        0
-    } else {
-        bits & (u32::MAX << (32 - prefix_len))
-    }
-}
-
-fn mask128(bits: u128, prefix_len: u8) -> u128 {
-    if prefix_len == 0 {
-        0
-    } else {
-        bits & (u128::MAX << (128 - prefix_len))
-    }
+    prefix_len <= address_bits(pool) && Prefix::covering(pool, prefix_len).contains(address)
 }
 
 fn packet_address_bytes(value: PacketAddrMatch) -> [u8; 34] {
@@ -310,7 +277,7 @@ impl Action {
                 exact(body.len(), 55)?;
                 let address = address(&body[32..49])?;
                 let prefix_len = body[49];
-                if !canonical_prefix(address, prefix_len) {
+                if Prefix::new(address, prefix_len).is_none() {
                     return Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"));
                 }
                 Ok(Self::SetIpPool(SetIpPool {

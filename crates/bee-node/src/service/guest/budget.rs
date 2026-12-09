@@ -3,6 +3,7 @@
 //! The v2 ledger keeps the two-slot reservation transaction and adds a durable tombstone
 //! set for GrantIDs the caller has proven irrevocably expired or revoked. Reclamation is
 //! explicit, never LRU: an old account is released only after its tombstone is durable.
+use crate::fs::slot_checksum as checksum;
 use bee_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -83,14 +84,6 @@ impl Drop for Ledger {
         // A forked child may retain the file description after the logical owner retires.
         let _ = self.file.unlock();
     }
-}
-
-fn checksum(domain: &[u8], prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
 }
 
 fn encode_prefix(schema: u16, network: [u8; 32], owner: [u8; 32]) -> [u8; PREFIX] {
@@ -736,7 +729,7 @@ mod tests {
         ));
     }
     fn reseal(bytes: &mut [u8], slot: usize) {
-        let prefix = bytes[..PREFIX].try_into().unwrap();
+        let prefix: [u8; PREFIX] = bytes[..PREFIX].try_into().unwrap();
         let start = PREFIX + slot * SLOT;
         let hash = checksum(DOMAIN, &prefix, &bytes[start..start + SLOT - HASH]);
         bytes[start + SLOT - HASH..start + SLOT].copy_from_slice(&hash);

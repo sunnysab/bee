@@ -503,7 +503,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

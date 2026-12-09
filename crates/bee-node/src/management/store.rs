@@ -7,8 +7,8 @@
 //! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
 //! a locked reopen. The caller owns a trusted parent directory and runs this file work on
 //! a bounded background worker.
+use crate::fs::slot_checksum;
 use bee_core::{Error, NetworkId, NodeId, Result, management::State};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -65,14 +65,6 @@ pub struct Store {
     fault: Option<Fault>,
 }
 
-fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; HASH] {
-    let mut hash = Sha256::new();
-    hash.update(DOMAIN);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
-}
-
 fn encode_slot(prefix: &[u8; PREFIX], generation: u64, image: &[u8]) -> Result<Vec<u8>> {
     if image.len() > MAX_IMAGE {
         return Err(Error::Invalid("MANAGEMENT_STATE_IMAGE_TOO_LARGE"));
@@ -81,7 +73,7 @@ fn encode_slot(prefix: &[u8; PREFIX], generation: u64, image: &[u8]) -> Result<V
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
     bytes[8..HEADER].copy_from_slice(&(image.len() as u32).to_be_bytes());
     bytes[HEADER..HEADER + image.len()].copy_from_slice(image);
-    let hash = checksum(prefix, &bytes[..SLOT - HASH]);
+    let hash = slot_checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]);
     bytes[SLOT - HASH..].copy_from_slice(&hash);
     Ok(bytes)
 }
@@ -95,7 +87,9 @@ fn decode_slot(
     bytes: &[u8],
 ) -> Result<(u64, State)> {
     let corrupt = || Error::Invalid("MANAGEMENT_STATE_CORRUPT");
-    if bytes.len() != SLOT || checksum(prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..] {
+    if bytes.len() != SLOT
+        || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..]
+    {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));

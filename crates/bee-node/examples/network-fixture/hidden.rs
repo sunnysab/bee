@@ -19,7 +19,7 @@
 //! leave the process; neither does an internal frame length.
 use super::helpers::{
     IPV4_HEADER as INNER_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex,
-    resources_json, stats_json, unhex,
+    now_ms, resources_json, stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
@@ -2542,26 +2542,19 @@ fn wait_bounded(
     node: &mut Node,
     started: Instant,
     until: u64,
-    mut done: impl FnMut(&mut Node, u64) -> bool,
+    done: impl FnMut(&mut Node, u64) -> bool,
 ) -> Result<bool, String> {
-    loop {
-        let now = pump(node, started)?;
-        if done(node, now) {
-            return Ok(true);
-        }
-        if now >= until.min(DEADLINE_MS) {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(STEP_MS));
-    }
+    wait_until(
+        node,
+        until.min(DEADLINE_MS),
+        STEP_MS,
+        |node| pump(node, started),
+        done,
+    )
 }
 
 fn pump_until(node: &mut Node, started: Instant, until: u64) -> Result<(), String> {
     wait_bounded(node, started, until, |_, _| false).map(|_| ())
-}
-
-fn now_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn hint(measured: &Measured, role: Role) -> Result<SocketAddr, Outcome> {

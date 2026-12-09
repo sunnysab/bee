@@ -7,6 +7,7 @@ use crate::{
         test_fixtures::member_ticket,
         test_support::{self, PermitAnchors, member_limits, poll_nodes, poll_until},
     },
+    experiment::hex,
     permit::{HostPermit, fixture_build_authority},
 };
 use bee_core::{
@@ -803,15 +804,6 @@ fn per_second(bytes: u64, seconds: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(out, "{byte:02x}").expect("writing into String");
-    }
-    out
 }
 
 /// A drop-reason delta of one Node over one window: only positive differences, so a counter that

@@ -74,7 +74,7 @@ fn reseal(bytes: &mut [u8], slot: usize) {
     let start = PREFIX + slot * SLOT;
     let mut prefix = [0; PREFIX];
     prefix.copy_from_slice(&bytes[..PREFIX]);
-    let hash = checksum(&prefix, &bytes[start..start + SLOT - HASH]);
+    let hash = slot_checksum(DOMAIN, &prefix, &bytes[start..start + SLOT - HASH]);
     bytes[start + SLOT - HASH..start + SLOT].copy_from_slice(&hash);
 }
 

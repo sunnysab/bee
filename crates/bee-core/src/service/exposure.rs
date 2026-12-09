@@ -4,6 +4,8 @@
 //! membership, policy heads, lease lifetime, local configuration and bind permits.
 //! `public_bind` is metadata, not a real-network permit. Empty sources mean no IP
 //! filter, never strong identity; backends remain responsible for authentication.
+use super::array;
+use crate::prefix::{Prefix, address_bits};
 use crate::{Error, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -11,10 +13,6 @@ const PREFIX_LEN: usize = 52;
 const SOURCE_LEN: usize = 18;
 const SUFFIX_LEN: usize = 39;
 const MAX_SOURCES: usize = 4;
-
-fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
-    bytes[start..start + N].try_into().expect("width checked")
-}
 
 fn address(ip: IpAddr) -> (u8, [u8; 16]) {
     match ip {
@@ -36,22 +34,6 @@ fn decode_address(family: u8, bytes: [u8; 16]) -> Result<IpAddr> {
     }
 }
 
-fn masked(ip: IpAddr, prefix: u8) -> Option<u128> {
-    let (bits, width) = match ip {
-        IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32),
-        IpAddr::V6(ip) => (u128::from(ip), 128),
-    };
-    if prefix > width {
-        return None;
-    }
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (width - prefix)
-    };
-    Some(bits & mask)
-}
-
 /// A family-preserving CIDR. IPv4-mapped IPv6 addresses remain IPv6.
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd)]
 pub struct Source {
@@ -62,13 +44,7 @@ pub struct Source {
 impl Source {
     /// IP filtering only, not identity or authorization. Invalid prefixes never match.
     pub fn matches(&self, ip: IpAddr) -> bool {
-        if self.ip.is_ipv4() != ip.is_ipv4() {
-            return false;
-        }
-        match (masked(self.ip, self.prefix), masked(ip, self.prefix)) {
-            (Some(network), Some(candidate)) => network == candidate,
-            _ => false,
-        }
+        self.prefix <= address_bits(self.ip) && Prefix::covering(self.ip, self.prefix).contains(ip)
     }
 
     fn tuple(&self) -> [u8; SOURCE_LEN] {
@@ -82,11 +58,7 @@ impl Source {
 
     /// Checks that the range is canonically masked and its prefix fits its family.
     pub fn validate(&self) -> Result<()> {
-        let bits = match self.ip {
-            IpAddr::V4(ip) => u128::from(u32::from(ip)),
-            IpAddr::V6(ip) => u128::from(ip),
-        };
-        if masked(self.ip, self.prefix) != Some(bits) {
+        if Prefix::new(self.ip, self.prefix).is_none() {
             return Err(Error::Invalid("BAD_EXPOSURE_CIDR"));
         }
         Ok(())

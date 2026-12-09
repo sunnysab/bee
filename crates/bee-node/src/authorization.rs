@@ -1,10 +1,10 @@
 //! Durable receive-side authorization floors; signatures are verified by the caller.
+use crate::fs::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::node_id,
     membership::{TICKET_LEN, Ticket},
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -38,14 +38,6 @@ pub(crate) struct Store {
     poisoned: bool,
 }
 
-fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(DOMAIN);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
-}
-
 fn encode(
     prefix: &[u8; PREFIX],
     generation: u64,
@@ -65,14 +57,16 @@ fn encode(
             | (u8::from(entry.denied) << 2)
             | (u8::from(entry.cached) << 3);
     }
-    let hash = checksum(prefix, &bytes[..SLOT - 32]);
+    let hash = slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]);
     bytes[SLOT - 32..].copy_from_slice(&hash);
     Ok(bytes)
 }
 
 fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<NodeId, Entry>)> {
     let corrupt = || Error::Invalid("AUTHORIZATION_STORE_CORRUPT");
-    if bytes.len() != SLOT || checksum(prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..] {
+    if bytes.len() != SLOT
+        || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..]
+    {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));

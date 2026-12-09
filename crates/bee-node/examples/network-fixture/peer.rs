@@ -9,7 +9,7 @@
 //! the process, and no STUN mapping is ever used as a peer endpoint.
 use super::helpers::{
     IPV4_HEADER as INNER_HEADER, MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, checksum,
-    hex, line, resources_json, stats_json, unhex,
+    hex, line, now_ms, resources_json, stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId,
@@ -695,22 +695,9 @@ fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
 fn wait(
     node: &mut Node,
     started: Instant,
-    mut done: impl FnMut(&mut Node, u64) -> bool,
+    done: impl FnMut(&mut Node, u64) -> bool,
 ) -> Result<bool, String> {
-    loop {
-        let now = pump(node, started)?;
-        if done(node, now) {
-            return Ok(true);
-        }
-        if now >= DEADLINE_MS {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(STEP_MS));
-    }
-}
-
-fn now_ms(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    wait_until(node, DEADLINE_MS, STEP_MS, |node| pump(node, started), done)
 }
 
 /// One fixed, complete and checksummed IPv4 packet per (role, sequence), so the receiving side can
