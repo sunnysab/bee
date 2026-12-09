@@ -168,6 +168,8 @@ pub(crate) struct Plane {
     materialization_failed: bool,
     routes_required: bool,
     routes_version: u64,
+    #[cfg(target_os = "linux")]
+    kernel_routes: Option<(u64, u64, u64)>,
     worker: Option<JoinHandle<()>>,
     busy: bool,
     disabled: bool,
@@ -308,6 +310,8 @@ impl Plane {
             materialization_failed: false,
             routes_required: false,
             routes_version: 0,
+            #[cfg(target_os = "linux")]
+            kernel_routes: None,
             worker: Some(worker),
             busy: false,
             disabled: false,
@@ -1275,7 +1279,8 @@ impl Node {
         Ok(())
     }
 
-    pub fn require_address_routes(&mut self) -> Result<()> {
+    /// 只有当前治理地址视图经过逻辑转发表确认后，才允许成员业务数据。
+    pub fn require_address_forwarding(&mut self) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_none() {
             return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
@@ -1321,7 +1326,8 @@ impl Node {
             entries,
         })
     }
-    pub fn confirm_address_routes(&mut self, version: u64) -> Result<()> {
+    /// 确认逻辑转发表版本，不表示已安装内核路由。
+    pub fn confirm_address_forwarding(&mut self, version: u64) -> Result<()> {
         self.check_management_available()?;
         let plane = self
             .management_plane
@@ -1337,6 +1343,45 @@ impl Node {
         }
         Ok(())
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn confirm_address_routes(&mut self, address: u64, kernel: u64) -> Result<()> {
+        let routing = self.routing_version();
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != address
+        {
+            return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
+        }
+        plane.kernel_routes = Some((address, routing, kernel));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn withdraw_address_forwarding(&mut self) {
+        if let Some(plane) = &mut self.management_plane {
+            plane.routes_version = 0;
+            plane.kernel_routes = None;
+        }
+        if let Some(view) = &mut self.access_gate.management_view {
+            view.routes_version = 0;
+        }
+    }
+
+    /// 只有内核确实安装当前逻辑视图对应的路由时才返回版本。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kernel_route_version(&self) -> Option<u64> {
+        let plane = self.management_plane.as_ref()?;
+        let (address, routing, kernel) = plane.kernel_routes?;
+        (self.managed_business_ready()
+            && self
+                .address_view()
+                .is_some_and(|view| view.version == address)
+            && self.routing_version() == routing)
+            .then_some(kernel)
+    }
+
     pub(crate) fn business_ip(
         &self,
         peer: NodeId,

@@ -212,6 +212,20 @@ impl Routes {
         self.fence()
     }
 
+    pub(crate) fn check_host_device(&self) -> Result<()> {
+        match &self.context {
+            Context::Host { resource, .. } => resource.check(),
+            Context::Owned { .. } => Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED")),
+        }
+    }
+
+    pub(crate) fn close_host(&mut self) -> Result<()> {
+        match &mut self.context {
+            Context::Host { resource, .. } => resource.close(),
+            Context::Owned { .. } => Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED")),
+        }
+    }
+
     pub(crate) fn check_host(&self, endpoints: &BTreeSet<IpAddr>, deadline: Instant) -> Result<()> {
         let Context::Host { resource, .. } = &self.context else {
             return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
@@ -386,7 +400,7 @@ impl Routes {
             return Err(Error::Invalid("GATEWAY_REQUIRES_HOST_MODE"));
         };
         resource.sync_gateway(forward, masquerade, *deadline)?;
-        self.forward = forward || self.forward;
+        self.forward = forward;
         self.masquerade = masquerade.clone();
         Ok(())
     }

@@ -5,6 +5,7 @@ use bee_core::{
     service::leaf::{Endpoint, Mapping},
 };
 use std::{
+    os::unix::fs::MetadataExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -103,9 +104,6 @@ fn run(program: &'static str, arguments: &[String]) -> Result<()> {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-fn command(arguments: &[String]) -> Result<()> {
-    run("ip", arguments)
-}
 fn abort_arguments(
     v6: bool,
     local: String,
@@ -136,15 +134,88 @@ fn abort_arguments(
         format!(":{port}"),
     ]
 }
+#[derive(Clone, Copy)]
+pub(super) struct Device {
+    netns: (u64, u64),
+    index: u32,
+}
+
+impl Device {
+    pub(super) fn current() -> Result<Self> {
+        let ns = std::fs::metadata("/proc/thread-self/ns/net")?;
+        // SAFETY: the interface name is a static NUL-terminated C string.
+        let index = unsafe { libc::if_nametoindex(c"bee-guest0".as_ptr()) };
+        if index == 0 {
+            return Err(Error::Invalid("GUEST_TUN_LOST"));
+        }
+        Ok(Self {
+            netns: (ns.dev(), ns.ino()),
+            index,
+        })
+    }
+
+    pub(super) fn index(self) -> u32 {
+        self.index
+    }
+
+    fn check(self) -> Result<()> {
+        let live = Self::current()?;
+        if self.netns != live.netns || self.index != live.index {
+            return Err(Error::Invalid("GUEST_TUN_LOST"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Sibling(u32, u64),
+    Current(Device),
+}
+
+impl Scope {
+    fn run<T: Send + 'static>(self, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+        match self {
+            Self::Sibling(pid, inode) => tun::in_owned_namespace(pid, inode, f),
+            Self::Current(device) => {
+                device.check()?;
+                f()
+            }
+        }
+    }
+
+    fn command(self, program: &'static str, arguments: &[String]) -> Result<()> {
+        let program = match self {
+            Self::Current(device) => {
+                device.check()?;
+                if program == "ip" {
+                    "/usr/bin/ip"
+                } else {
+                    "/usr/bin/ss"
+                }
+            }
+            Self::Sibling(..) => program,
+        };
+        run(program, arguments)
+    }
+}
+
 pub(super) struct Network {
-    pid: u32,
-    inode: u64,
+    scope: Scope,
     undos: Vec<Vec<String>>,
     sockets: Vec<Vec<String>>,
     aborted: bool,
 }
 impl Network {
     pub fn open(pid: u32, inode: u64, mapping: Mapping, endpoint: Endpoint) -> Result<Self> {
+        Self::open_in(Scope::Sibling(pid, inode), mapping, endpoint)
+    }
+
+    pub(super) fn open_current(device: Device, mapping: Mapping) -> Result<Self> {
+        Self::open_in(Scope::Current(device), mapping, Endpoint::Member)
+    }
+
+    fn open_in(scope: Scope, mapping: Mapping, endpoint: Endpoint) -> Result<Self> {
         let changes = plan(mapping, endpoint);
         let local_service = matches!(
             (endpoint, mapping.direction()),
@@ -181,18 +252,21 @@ impl Network {
             ),
         ];
 
-        let undos = tun::in_owned_namespace(pid, inode, move || {
-            command(&[
-                "link".to_owned(),
-                "set".to_owned(),
-                "bee-guest0".to_owned(),
-                "up".to_owned(),
-            ])?;
+        let undos = scope.run(move || {
+            scope.command(
+                "ip",
+                &[
+                    "link".to_owned(),
+                    "set".to_owned(),
+                    "bee-guest0".to_owned(),
+                    "up".to_owned(),
+                ],
+            )?;
             let mut undos: Vec<Vec<String>> = Vec::new();
             for change in changes {
-                if let Err(error) = command(&change.add) {
+                if let Err(error) = scope.command("ip", &change.add) {
                     for undo in undos.iter().rev() {
-                        let _ = command(undo);
+                        let _ = scope.command("ip", undo);
                     }
                     return Err(error);
                 }
@@ -201,8 +275,7 @@ impl Network {
             Ok(undos)
         })?;
         Ok(Self {
-            pid,
-            inode,
+            scope,
             undos,
             sockets,
             aborted: false,
@@ -213,9 +286,10 @@ impl Network {
             return Ok(());
         }
         let commands = self.sockets.clone();
-        tun::in_owned_namespace(self.pid, self.inode, move || {
+        let scope = self.scope;
+        scope.run(move || {
             for arguments in commands {
-                run("ss", &arguments)?;
+                scope.command("ss", &arguments)?;
             }
             Ok(())
         })?;
@@ -229,9 +303,10 @@ impl Drop for Network {
             eprintln!("GUEST_SOCKET_CLEANUP_FAILED:{error}");
         }
         let undos = std::mem::take(&mut self.undos);
-        let _ = tun::in_owned_namespace(self.pid, self.inode, move || {
+        let scope = self.scope;
+        let _ = scope.run(move || {
             for undo in undos.iter().rev() {
-                let _ = command(undo);
+                let _ = scope.command("ip", undo);
             }
             Ok(())
         });

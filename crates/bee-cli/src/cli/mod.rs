@@ -6,15 +6,11 @@ mod admin;
 mod guest;
 mod help;
 #[cfg(target_os = "linux")]
-mod internal;
-#[cfg(target_os = "linux")]
 mod member;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
 mod provision;
-#[cfg(target_os = "linux")]
-mod supervise;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
 
@@ -25,10 +21,6 @@ fn bad_arguments() -> ExitCode {
 const MEMBER_SOCKET: &str = "/run/bee/home/member.sock";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    #[cfg(target_os = "linux")]
-    if let Some(result) = internal::dispatch(args) {
-        return result;
-    }
     if matches!(args, [version] if version == "--version") {
         println!("{}", crate::version_line());
         return ExitCode::SUCCESS;

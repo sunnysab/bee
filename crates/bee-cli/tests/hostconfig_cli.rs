@@ -1,7 +1,4 @@
-//! 宿主配置生成器的非 root 路径：参数形状与绝对路径检查，不触碰服务账户或写入文件。
-//!
-//! 需要 root 的成功写入与账户解析不在这里跑：CI 既没有 root，也不保证存在 `bee` 账户或同名组；
-//! 生成器本身只取账户的主组数字 gid，不要求组名。
+//! 宿主配置生成器的参数形状、绝对路径与写入权限。
 #![cfg(target_os = "linux")]
 use std::{
     ffi::OsStr,
@@ -91,10 +88,10 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
         ),
         // 相对输出路径在参数阶段就被拒。
         (&["host.toml"][..], "BAD_PROVISION_CONFIG"),
-        // 相对成员配置路径同样被拒。
+        // 已移除指定成员配置的参数。
         (
             &["--member-config", "member.toml", output][..],
-            "BAD_PROVISION_CONFIG",
+            "BAD_PROVISION_ARGUMENTS",
         ),
         // 只是把绝对路径写错位置也不行。
         (
@@ -109,11 +106,11 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
 }
 
 #[test]
-fn the_entry_needs_root_before_it_touches_the_service_account() {
+fn the_entry_needs_root_to_write_policy() {
     let owned = Owned::new("root");
     let dir = &owned.0;
     let output = host_config(dir);
-    // 参数本身合法，但普通用户的 euid 不是 0：先报 root 要求，再谈账户与写入。
+    // 参数合法的普通用户请求在写文件前被拒。
     // 以 root 跑测试时这条不成立，此时跳过而不是假装通过。
     // SAFETY: geteuid 只读取本进程的有效用户 ID。
     if unsafe { libc::geteuid() } == 0 {

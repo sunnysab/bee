@@ -1,12 +1,4 @@
-//! The one nftables table this helper owns, rendered from parameters only.
-//!
-//! The table name, the chain shapes and every rule are constants of this module: a caller can
-//! supply only the overlay interface name and the prefix set, and each prefix reaches the
-//! ruleset as a canonical `address/length` inside a named interval set. Nothing is assembled from
-//! remote strings, and no rule text ever comes from the member.
-//!
-//! Ownership is recorded in the table comment. A table with the same name but a different
-//! comment was not created by this helper, so it is refused rather than replaced or deleted.
+//! 宿主 LAN 转发使用的 nftables 规则。以实例标记确认归属，并用内核 handle 删除或更新。
 
 use bee_core::{Error, Result, routing::CidrPrefix};
 use std::collections::BTreeSet;
@@ -15,15 +7,16 @@ use std::collections::BTreeSet;
 pub(crate) const FAMILY: &str = "inet";
 pub(crate) const TABLE: &str = "bee_nat";
 /// Written into the table comment and compared verbatim on every later inspection.
-pub(crate) const MARKER: &str = "bee-nat-v1";
+#[cfg(test)]
+const MARKER: &str = "bee-nat-v1-test";
 
 /// What one `nft list tables` inspection found for [`TABLE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ownership {
     /// No table of that name exists.
     Absent,
-    /// The table carries this helper's marker.
-    Ours,
+    /// 表注释标识当前实例；handle 用于定位具体对象。
+    Ours(u64),
     /// A table of that name exists but was created by someone else.
     Foreign,
 }
@@ -33,7 +26,7 @@ pub(crate) enum Ownership {
 /// Every `table` entry is inspected, so a second table of the same name (impossible in nftables,
 /// but not impossible in a doctored document) cannot hide behind the first. A document that does
 /// not have the expected shape is refused instead of being read as "absent".
-pub(crate) fn ownership(document: &serde_json::Value) -> Result<Ownership> {
+pub(crate) fn ownership(document: &serde_json::Value, marker: &str) -> Result<Ownership> {
     let malformed = || Error::Invalid("HOST_NAT_SNAPSHOT_MALFORMED");
     let entries = document
         .get("nftables")
@@ -63,10 +56,15 @@ pub(crate) fn ownership(document: &serde_json::Value) -> Result<Ownership> {
             continue;
         }
         let comment = table.get("comment").and_then(|value| value.as_str());
-        found = if comment == Some(MARKER) {
+        found = if comment == Some(marker) {
             match found {
                 Ownership::Foreign => Ownership::Foreign,
-                _ => Ownership::Ours,
+                _ => Ownership::Ours(
+                    table
+                        .get("handle")
+                        .and_then(|h| h.as_u64())
+                        .ok_or_else(malformed)?,
+                ),
             }
         } else {
             Ownership::Foreign
@@ -86,7 +84,11 @@ pub(crate) fn ownership(document: &serde_json::Value) -> Result<Ownership> {
 ///
 /// `oifname` excludes the overlay link itself: a packet merely being tunnelled to another member
 /// must never be rewritten here.
-pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>) -> Result<String> {
+pub(crate) fn ruleset(
+    interface: &str,
+    masquerade: &BTreeSet<CidrPrefix>,
+    marker: &str,
+) -> Result<String> {
     if !valid_interface(interface) {
         return Err(Error::Invalid("HOST_NAT_INTERFACE"));
     }
@@ -109,8 +111,8 @@ pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>) -> Res
     }
     let quoted = format!("\"{interface}\"");
     let mut document = String::with_capacity(512 + masquerade.len() * 48);
-    document.push_str(&format!("table {FAMILY} {TABLE} {{\n"));
-    document.push_str(&format!("  comment \"{MARKER}\"\n"));
+    document.push_str(&format!("create table {FAMILY} {TABLE} {{\n"));
+    document.push_str(&format!("  comment \"{marker}\"\n"));
     document.push_str("  chain post {\n");
     // `masquerade` is a NAT statement: nftables only accepts it in a `type nat` chain, and a
     // `type filter` chain rejects the whole ruleset with "Operation not supported".
@@ -138,7 +140,7 @@ pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>) -> Res
 pub(crate) fn deletion(ownership: Ownership) -> Result<Option<String>> {
     match ownership {
         Ownership::Absent => Ok(None),
-        Ownership::Ours => Ok(Some(format!("delete table {FAMILY} {TABLE}\n"))),
+        Ownership::Ours(handle) => Ok(Some(format!("delete table {FAMILY} handle {handle}\n"))),
         // Never delete someone else's table, and never pretend the cleanup succeeded.
         Ownership::Foreign => Err(Error::Invalid("HOST_NAT_FOREIGN")),
     }
@@ -148,7 +150,7 @@ fn valid_interface(interface: &str) -> bool {
     (1..16).contains(&interface.len())
         && interface
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 #[cfg(test)]
@@ -177,9 +179,9 @@ mod tests {
 
     #[test]
     fn a_ruleset_names_the_table_marker_and_selects_the_published_destination() {
-        let document = ruleset("bee0", &prefixes(&["10.5.0.0/16", "fd00::/64"])).unwrap();
-        assert!(document.starts_with("table inet bee_nat {\n"));
-        assert!(document.contains("comment \"bee-nat-v1\""));
+        let document = ruleset("bee0", &prefixes(&["10.5.0.0/16", "fd00::/64"]), MARKER).unwrap();
+        assert!(document.starts_with("create table inet bee_nat {\n"));
+        assert!(document.contains("comment \"bee-nat-v1-test\""));
         assert!(document.contains("oifname \"bee0\" return"));
         // masquerade 是 NAT 语句，只有 `type nat` 链接受它；`type filter` 会让整份规则集
         // 在 nft 里以 "Operation not supported" 整份失败。
@@ -203,7 +205,8 @@ mod tests {
     fn every_masquerade_rule_is_confined_to_the_overlay_ingress() {
         let interface = "bee0";
         let quoted = format!("iifname \"{interface}\"");
-        let document = ruleset(interface, &prefixes(&["10.5.0.0/16", "fd00::/64"])).unwrap();
+        let document =
+            ruleset(interface, &prefixes(&["10.5.0.0/16", "fd00::/64"]), MARKER).unwrap();
         let mut rules = 0;
         for line in lines(&document) {
             if !line.contains("masquerade") {
@@ -267,7 +270,7 @@ mod tests {
             .is_some_and(|(ingress, destination)| ingress < destination);
         assert!(!accepted, "a destination-only rule must be refused: {line}");
         // And the real output is accepted by that same predicate.
-        let document = ruleset(interface, &prefixes(&["10.5.0.0/16"])).unwrap();
+        let document = ruleset(interface, &prefixes(&["10.5.0.0/16"]), MARKER).unwrap();
         let rule = lines(&document)
             .into_iter()
             .find(|line| line.contains("masquerade"))
@@ -282,29 +285,33 @@ mod tests {
 
     #[test]
     fn an_empty_set_or_a_bad_interface_is_refused_rather_than_rendered() {
-        assert!(ruleset("bee0", &prefixes(&[])).is_err());
-        assert!(ruleset("bee0;flush", &prefixes(&["10.5.0.0/16"])).is_err());
-        assert!(ruleset("", &prefixes(&["10.5.0.0/16"])).is_err());
+        assert!(ruleset("bee0", &prefixes(&[]), MARKER).is_err());
+        assert!(ruleset("bee0;flush", &prefixes(&["10.5.0.0/16"]), MARKER).is_err());
+        assert!(ruleset("", &prefixes(&["10.5.0.0/16"]), MARKER).is_err());
     }
 
     #[test]
     fn ownership_distinguishes_absent_ours_and_foreign() {
         let absent = serde_json::json!({"nftables": [{"metainfo": {}}]});
-        assert_eq!(ownership(&absent).unwrap(), Ownership::Absent);
+        assert_eq!(ownership(&absent, MARKER).unwrap(), Ownership::Absent);
         let ours = serde_json::json!({"nftables": [
             {"metainfo": {}},
-            {"table": {"family": "inet", "name": "bee_nat", "comment": "bee-nat-v1"}}
+            {"table": {"family": "inet", "name": "bee_nat", "comment": MARKER, "handle": 42}}
         ]});
-        assert_eq!(ownership(&ours).unwrap(), Ownership::Ours);
+        assert_eq!(ownership(&ours, MARKER).unwrap(), Ownership::Ours(42));
+        assert_eq!(
+            ownership(&ours, "different-instance").unwrap(),
+            Ownership::Foreign
+        );
         let foreign = serde_json::json!({"nftables": [
             {"table": {"family": "inet", "name": "bee_nat", "comment": null}}
         ]});
-        assert_eq!(ownership(&foreign).unwrap(), Ownership::Foreign);
+        assert_eq!(ownership(&foreign, MARKER).unwrap(), Ownership::Foreign);
         assert!(deletion(Ownership::Foreign).is_err());
         assert!(deletion(Ownership::Absent).unwrap().is_none());
         assert_eq!(
-            deletion(Ownership::Ours).unwrap().as_deref(),
-            Some("delete table inet bee_nat\n")
+            deletion(Ownership::Ours(42)).unwrap().as_deref(),
+            Some("delete table inet handle 42\n")
         );
     }
 }
@@ -332,7 +339,7 @@ mod nft_acceptance {
     #[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
     fn nft_accepts_the_generated_ruleset() {
         assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
-        let document = ruleset("bee0", &prefixes(&["10.5.0.0/16", "fd00::/64"])).unwrap();
+        let document = ruleset("bee0", &prefixes(&["10.5.0.0/16", "fd00::/64"]), MARKER).unwrap();
         let mut child = std::process::Command::new("nft")
             .args(["-f", "-"])
             .stdin(std::process::Stdio::piped())

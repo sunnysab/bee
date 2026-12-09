@@ -1,18 +1,18 @@
 //! Prevents host routes from capturing this member's real transport endpoints.
 use crate::Node;
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, routing::CidrPrefix};
 use std::{collections::BTreeSet, net::IpAddr};
 
 #[derive(Default)]
 pub(crate) struct Guard {
-    routes: BTreeSet<IpAddr>,
+    routes: BTreeSet<CidrPrefix>,
     endpoints: BTreeSet<IpAddr>,
     failed: bool,
 }
 
 impl Guard {
     fn check(&mut self, address: IpAddr) -> Result<()> {
-        if self.routes.contains(&address) {
+        if self.routes.iter().any(|route| route.contains(address)) {
             self.failed = true;
         }
         if self.failed {
@@ -108,7 +108,7 @@ impl Node {
     /// While materialization is pending, both old and requested destinations remain protected.
     pub(crate) fn protect_host_routes(
         &mut self,
-        routes: BTreeSet<IpAddr>,
+        routes: BTreeSet<CidrPrefix>,
         pending: bool,
     ) -> Result<()> {
         let endpoints = self.host_endpoints()?;
@@ -140,7 +140,9 @@ mod tests {
     #[test]
     fn endpoint_conflicts_are_sticky_and_unrelated_routes_are_allowed() {
         let mut guard = Guard::default();
-        guard.routes.insert("10.42.0.2".parse().unwrap());
+        guard
+            .routes
+            .insert(CidrPrefix::new("10.42.0.0".parse().unwrap(), 24).unwrap());
         assert!(guard.check("127.0.0.1".parse().unwrap()).is_ok());
         assert!(guard.check("10.42.0.2".parse().unwrap()).is_err());
         guard.routes.clear();
@@ -150,7 +152,9 @@ mod tests {
     #[test]
     fn endpoint_address_families_are_not_conflated() {
         let mut guard = Guard::default();
-        guard.routes.insert("fd42::2".parse().unwrap());
+        guard
+            .routes
+            .insert(CidrPrefix::new("fd42::2".parse().unwrap(), 128).unwrap());
         assert!(guard.check("10.42.0.2".parse().unwrap()).is_ok());
         assert!(guard.check("fd42::2".parse().unwrap()).is_err());
     }

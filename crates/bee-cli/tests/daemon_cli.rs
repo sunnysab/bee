@@ -170,30 +170,41 @@ fn bounded_bee(path: &[&str]) -> Command {
 fn member_mode_is_selected_by_args_not_config() {
     let directory = owned_directory();
     let socket = directory.join("control.sock");
-    for (index, path, cfg, error) in [
+    for (index, path, cfg, code, error) in [
         (
             0,
             &["member", "run"][..],
             json!({"duration_seconds": 1}),
-            "MEMBER_DAEMON_FAILED:",
+            1,
+            "REMOVED_MEMBER_CONFIG_FIELDS",
         ),
         (
             1,
             &["member", "run", "--mode", "daemon"],
-            json!({"duration_seconds": 1, "control_socket": socket}),
-            "MEMBER_DAEMON_FAILED:",
+            json!({"control_socket": socket}),
+            2,
+            "--mode requires host or userspace",
         ),
         (
             2,
             &["member", "run", "--mode", "once"],
-            json!({"duration_seconds": 1, "control_socket": socket}),
-            "MEMBER_FAILED:",
+            json!({"control_socket": socket}),
+            2,
+            "--mode requires host or userspace",
         ),
         (
             3,
-            &["member", "run", "--mode", "daemon"],
+            &["member", "run", "--mode", "userspace"],
             json!({"control_socket": "relative.sock"}),
-            "MEMBER_DAEMON_FAILED:",
+            1,
+            "UNSAFE_CONTROL_SOCKET",
+        ),
+        (
+            4,
+            &["member", "supervise"],
+            json!({"control_socket": socket}),
+            2,
+            "Unknown command",
         ),
     ] {
         let config = directory.join(format!("{index}.toml"));
@@ -205,13 +216,24 @@ fn member_mode_is_selected_by_args_not_config() {
             .unwrap();
         write!(file, "{}", toml_edit::ser::to_string(&cfg).unwrap()).unwrap();
         let result = bounded_bee(path).arg(&config).output().unwrap();
-        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
         assert!(result.stdout.is_empty());
         assert!(
-            String::from_utf8_lossy(&result.stderr).starts_with(error),
+            String::from_utf8_lossy(&result.stderr).contains(error),
             "{path:?}: {result:?}"
         );
         assert!(!directory.join("control.sock").exists());
+    }
+    for entry in [
+        "__namespace-keeper",
+        "__namespace-daemon",
+        "__host-service",
+        "__host-helper",
+        "__host-child",
+    ] {
+        let result = bounded_bee(&[entry]).output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{entry}: {result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Unknown command"));
     }
     fs::remove_dir_all(directory).unwrap();
 }
@@ -232,9 +254,9 @@ fn every_run_entry_accepts_an_optional_policy_file() {
     drop(file);
 
     for (path, bad_exit) in [
-        (&["member", "run", "--mode", "once"][..], 2),
-        (&["member", "run"], 1),
-        (&["member", "run", "--mode", "host"], 1),
+        (&["member", "run", "--mode", "userspace"][..], 2),
+        (&["member", "run"], 2),
+        (&["member", "run", "--mode", "host"], 2),
         (&["guest", "run"], 2),
     ] {
         for args in [
@@ -267,12 +289,7 @@ fn every_run_entry_accepts_an_optional_policy_file() {
     fs::remove_dir_all(directory).unwrap();
 }
 
-/// 一个无效或缺失的策略文件必须给出策略加载失败，而不是被当成“参数错误”跳过。
-///
-/// 仅比较“不是 2”会让一个丢掉了 `--policy` 的入口也能通过；这里核对的是那条路径真的被读了。
-/// 配置本身仍然是一份空文档：入口要么在读取配置时先拒绝，要么把那份无效策略当作拒绝原因，
-/// 两者都不能把“给了策略”退回成“没给策略”。host 模式是例外：它在读策略之前就先要求
-/// root，因此无特权跑不出策略错误，只核对它没有被当成参数形状问题。
+/// 显式策略加载失败不能静默换成 DirectPolicy，也不属于命令行参数错误。
 #[test]
 fn an_invalid_policy_file_fails_while_loading_it() {
     let directory = owned_directory();
@@ -295,7 +312,7 @@ fn an_invalid_policy_file_fails_while_loading_it() {
     let invalid = directory.join("policy.toml");
     let missing = directory.join("absent-policy.toml");
 
-    // 一份真实成员配置，让一次性入口走到读取策略这一步而不是先死在配置上。
+    // 用通过身份和票据检查的配置验证两种成员模式确实加载显式策略。
     let authority = Identity::generate().unwrap();
     let network = network_id(&authority.public());
     let identity_path = directory.join("member.id");
@@ -313,7 +330,7 @@ fn an_invalid_policy_file_fails_while_loading_it() {
             "state_dir": directory.join("state"),
             "bind": ["127.0.0.1:47817"],
             "bootstraps": [],
-            "duration_seconds": 1,
+            "control_socket": directory.join("control.sock"),
             "initialize": true,
             "management": {
                 "state_file": directory.join("management"),
@@ -332,16 +349,18 @@ fn an_invalid_policy_file_fails_while_loading_it() {
         .unwrap();
 
     // 缺失与无效各有一个不同的代码，不能把显式策略降级为默认策略。
-    for (policy, expected) in [(&invalid, "NATIVE_JSON"), (&missing, "NATIVE_FILE_OPEN")] {
-        let output = bounded_bee(&["member", "run", "--mode", "once"])
-            .arg("--policy")
-            .arg(policy)
-            .arg(&member)
-            .output()
-            .unwrap();
-        assert_ne!(output.status.code(), Some(2), "{policy:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(expected), "{policy:?}: {stderr}");
+    for mode in ["host", "userspace"] {
+        for (policy, expected) in [(&invalid, "NATIVE_JSON"), (&missing, "NATIVE_FILE_OPEN")] {
+            let output = bounded_bee(&["member", "run", "--mode", mode])
+                .arg("--policy")
+                .arg(policy)
+                .arg(&member)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{mode}: {policy:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected), "{mode}: {policy:?}: {stderr}");
+        }
     }
 
     for path in [

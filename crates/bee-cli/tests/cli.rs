@@ -64,7 +64,7 @@ fn member_cli_does_not_offer_network_fixture_modes() {
 #[test]
 fn subcommand_help_exits_zero_before_reading_inputs() {
     for (path, option) in [
-        (&["member", "run"][..], "--mode once|daemon|host"),
+        (&["member", "run"][..], "--mode host|userspace"),
         (&["member", "run"], "--policy"),
         (&["member", "status"], "--admin-key"),
         (&["member", "connectivity"], "--json"),
@@ -153,7 +153,6 @@ fn help_lists_only_immediate_commands() {
             &["member"][..],
             &[
                 "run",
-                "supervise",
                 "status",
                 "stop",
                 "show",
