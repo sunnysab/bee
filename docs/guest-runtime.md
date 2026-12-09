@@ -4,13 +4,13 @@ Guest 只取得具体 TCP 资源、目标成员、端口和单一方向的能力
 
 ## 启用成员侧入口
 
-先按[成员配置](member-daemon.md)配置自有业务 namespace 与服务面。宿主模式不接受 `guest_bind`。Member 可添加：
+先按[成员配置](member-daemon.md)以 host 模式配置服务面。Member 可添加：
 
 ```toml
 guest_bind = "127.0.0.1:47823"
 ```
 
-省略即不监听，签发 Grant 也不会创建 listener。`guest_bind` 只接受字面 `IP:PORT`（不像成员 `bind` 那样接受接口名），因此这里的地址必须已经在本机存在；不带 `--policy FILE` 时只能绑定 loopback，其他精确监听 tuple 必须由受保护的主机策略显式允许，不能从策略存在推导授权。Linux 运行需要 TUN、自有 user/network namespace、`ip` 和支持在该 namespace 清理 socket 的 `ss`；成员与业务 keeper 由同一协调器启动，进程、inode 和 UID 映射会核对。
+省略即不监听，签发 Grant 也不会创建 listener。`guest_bind` 只接受字面 `IP:PORT`（不像成员 `bind` 那样接受接口名），因此这里的地址必须已经在本机存在；不带 `--policy FILE` 时只能绑定 loopback，其他精确监听 tuple 必须由受保护的主机策略显式允许，不能从策略存在推导授权。成员的 host 模式在其当前 network namespace 运行。Guest 自身的业务 namespace 要求见下方配置。
 
 ## 身份、授权与证明
 
