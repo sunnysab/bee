@@ -4,20 +4,53 @@ use bee_core::{
     Error, Result,
     identity::{Identity, Trust},
 };
-use bee_node::{Node, tun::Tun};
+use bee_node::{
+    Node,
+    tun::{Tun, in_owned_namespace},
+};
 use serde_json::json;
 use std::{
     io::{BufRead, Read, Write},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::mpsc,
     time::{Duration, Instant},
 };
 const WALL: u64 = 1_800_000_000;
+const TUN_NAME: &str = "mesh0";
 
 fn namespace(pid: &str, inode: &str) -> Result<(u32, u64)> {
     match (pid.parse(), inode.parse()) {
         (Ok(pid), Ok(inode)) if pid != 0 && inode != 0 => Ok((pid, inode)),
         _ => Err(Error::Invalid("TUN_NAMESPACE_REQUIRED")),
     }
+}
+
+fn open_tun(pid: u32, inode: u64) -> Result<(Tun, OwnedFd)> {
+    in_owned_namespace(pid, inode, || {
+        let tun = Tun::open(TUN_NAME)?;
+        // SAFETY: socket 只创建未绑定的描述符，不引用任何外部内存。
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: 成功的 socket 调用返回由当前线程独占的描述符。
+        Ok((tun, unsafe { OwnedFd::from_raw_fd(fd) }))
+    })
+}
+
+fn tun_is_up(socket: &OwnedFd) -> Result<bool> {
+    // SAFETY: ifreq 由字符数组和 C union 组成；全零是合法的初始值。
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, byte) in request.ifr_name.iter_mut().zip(TUN_NAME.bytes()) {
+        *dst = byte as libc::c_char;
+    }
+    // SAFETY: socket 和可写的 ifreq 在 ioctl 调用期间都有效。
+    if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS, &mut request) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: SIOCGIFFLAGS 成功时写入 ifru_flags。
+    let flags = unsafe { request.ifr_ifru.ifru_flags };
+    Ok(i32::from(flags) & libc::IFF_UP != 0)
 }
 
 fn pump(nodes: &mut [Node], start: Instant) -> Result<()> {
@@ -55,9 +88,11 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let (pid_a, inode_a) = namespace(pid_a, inode_a)?;
     let (pid_b, inode_b) = namespace(pid_b, inode_b)?;
-    let mut tun_a = Tun::open_in_owned_namespace(pid_a, inode_a, "mesh0")?;
-    let mut tun_b = Tun::open_in_owned_namespace(pid_b, inode_b, "mesh0")?;
+    // 查询沿用 socket 所属的 namespace；两个 mesh0 可以同名。
+    let (mut tun_a, control_a) = open_tun(pid_a, inode_a)?;
+    let (mut tun_b, control_b) = open_tun(pid_b, inode_b)?;
     let start = Instant::now();
+    let deadline = start + Duration::from_secs(60);
     let identities = (0..3)
         .map(|_| Identity::generate())
         .collect::<Result<Vec<_>>>()?;
@@ -120,6 +155,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         pump(&mut nodes, start)?;
     }
+    // ready 通知协调器开始配置两端的 TUN；内核确认接口启用后才开始转发。
     println!(
         "{}",
         json!({"event":"ready","mtu":mtu,"budget":budget,"tun_mtu":1280,
@@ -132,9 +168,20 @@ pub fn run(args: &[String]) -> Result<()> {
         let _ = std::io::stdin().lock().take(16).read_line(&mut line);
         let _ = tx.send(());
     });
+    while !tun_is_up(&control_a)? || !tun_is_up(&control_b)? {
+        if rx.try_recv().is_ok() {
+            return Err(Error::Invalid("TUN_FORWARDING_STOPPED_BEFORE_READY"));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Invalid("TUN_READY_DEADLINE"));
+        }
+        pump(&mut nodes, start)?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop((control_a, control_b));
     let mut invalid = 0u64;
     let mut writes = [0u64; 2];
-    while start.elapsed() < Duration::from_secs(60) && rx.try_recv().is_err() {
+    while Instant::now() < deadline && rx.try_recv().is_err() {
         let now = start.elapsed().as_millis() as u64;
         for (index, tun, path) in [(0, &mut tun_a, ab), (2, &mut tun_b, ba)] {
             for _ in 0..16 {

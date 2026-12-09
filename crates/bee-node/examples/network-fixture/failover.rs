@@ -16,8 +16,8 @@
 //! final `result` line. Private, Noise, Hop, Session and business keys, ciphertext and raw payloads
 //! never leave the process; a sent frame is reduced to its literal `SHA256(DATA[4:-16])` digest.
 use super::helpers::{
-    IPV4_HEADER as INNER_HEADER, MAX_INPUT, ResourceFields, StatsFields, checksum, hex, line,
-    resources_json, stats_json, unhex,
+    IPV4_HEADER as INNER_HEADER, MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, checksum,
+    hex, line, resources_json, stats_json, unhex,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
@@ -93,43 +93,6 @@ const ECHOES: u64 = 5 + 2 * CYCLES;
 const LOST: u64 = 2 + CYCLES;
 /// The two cycle documents of one switch; only A is sent them.
 const CYCLE_STEPS: usize = 2 * CYCLES as usize;
-
-pub struct Probe {
-    verdict: Verdict,
-    report: Value,
-}
-impl Probe {
-    /// One compact JSON line; the harness parses exactly this.
-    pub fn line(&self) -> String {
-        self.report.to_string()
-    }
-    pub fn exit_code(&self) -> u8 {
-        self.verdict.code()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Pass,
-    Fail,
-    Blocked,
-}
-impl Verdict {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Pass => "PASS",
-            Self::Fail => "FAIL",
-            Self::Blocked => "BLOCKED",
-        }
-    }
-    fn code(self) -> u8 {
-        match self {
-            Self::Pass => 0,
-            Self::Fail => 1,
-            Self::Blocked => 2,
-        }
-    }
-}
 
 /// The four fixed roles; permissions and addresses are compile-time facts, never configurable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -2,9 +2,52 @@
 use bee_node::{Resources, Stats};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read};
+use std::sync::mpsc;
+use std::time::Duration;
 
 pub(super) const MAX_INPUT: usize = 4096;
 pub(super) const IPV4_HEADER: usize = 20;
+
+pub(super) struct Probe {
+    pub(super) verdict: Verdict,
+    pub(super) report: Value,
+}
+
+impl Probe {
+    /// 实验工具只解析一行紧凑的 JSON。
+    pub(super) fn line(&self) -> String {
+        self.report.to_string()
+    }
+
+    pub(super) fn exit_code(&self) -> u8 {
+        self.verdict.code()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Pass,
+    Fail,
+    Blocked,
+}
+
+impl Verdict {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Blocked => "BLOCKED",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Pass => 0,
+            Self::Fail => 1,
+            Self::Blocked => 2,
+        }
+    }
+}
 
 /// Read one document, including its newline if present. One extra byte lets callers distinguish
 /// oversized input from EOF at the limit, without buffering the rest of an oversized line.
@@ -14,6 +57,65 @@ pub(super) fn line(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
         .take((MAX_INPUT + 1) as u64)
         .read_until(b'\n', &mut buffer)?;
     Ok(buffer)
+}
+
+/// 独立线程限量读取标准输入。主线程不等待它结束，因此标准输入保持打开时进程也能退出。
+pub(super) struct Lines {
+    receiver: mpsc::Receiver<io::Result<Vec<u8>>>,
+}
+
+impl Lines {
+    pub(super) fn spawn(max_documents: usize) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stdin = io::stdin().lock();
+            for _ in 0..max_documents {
+                match line(&mut stdin) {
+                    Ok(buffer) => {
+                        let last = buffer.is_empty();
+                        let _ = sender.send(Ok(buffer));
+                        if last {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        Self { receiver }
+    }
+
+    fn text(read: io::Result<Vec<u8>>) -> Result<String, &'static str> {
+        let buffer = read.map_err(|_| "DOCUMENT_READ")?;
+        if buffer.is_empty() {
+            return Err("DOCUMENT_EMPTY");
+        }
+        if buffer.len() > MAX_INPUT {
+            return Err("DOCUMENT_TOO_LARGE");
+        }
+        String::from_utf8(buffer)
+            .map(|line| line.trim_end().to_string())
+            .map_err(|_| "DOCUMENT_UTF8")
+    }
+
+    pub(super) fn next(&self, wait_ms: u64) -> Result<String, &'static str> {
+        match self.receiver.recv_timeout(Duration::from_millis(wait_ms)) {
+            Ok(read) => Self::text(read),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("DOCUMENT_TIMEOUT"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("DOCUMENT_READ"),
+        }
+    }
+
+    pub(super) fn pending(&self) -> Option<Result<String, &'static str>> {
+        match self.receiver.try_recv() {
+            Ok(read) => Some(Self::text(read)),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("DOCUMENT_READ")),
+        }
+    }
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {

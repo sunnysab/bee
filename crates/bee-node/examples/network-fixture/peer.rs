@@ -8,8 +8,8 @@
 //! `result` line. Private keys, Noise/Session/Hop keys, ciphertext and payload bytes never leave
 //! the process, and no STUN mapping is ever used as a peer endpoint.
 use super::helpers::{
-    IPV4_HEADER as INNER_HEADER, MAX_INPUT, ResourceFields, StatsFields, checksum, hex, line,
-    resources_json, stats_json, unhex,
+    IPV4_HEADER as INNER_HEADER, MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, checksum,
+    hex, line, resources_json, stats_json, unhex,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId,
@@ -58,43 +58,6 @@ const LEASE: u16 = 60;
 const TTL: u8 = 8;
 const INNER_PROTOCOL: u8 = 253;
 const MARKER: &[u8] = b"mesh-pair-v1";
-
-pub struct Probe {
-    verdict: Verdict,
-    report: Value,
-}
-impl Probe {
-    /// One compact JSON line; the harness parses exactly this.
-    pub fn line(&self) -> String {
-        self.report.to_string()
-    }
-    pub fn exit_code(&self) -> u8 {
-        self.verdict.code()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Pass,
-    Fail,
-    Blocked,
-}
-impl Verdict {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Pass => "PASS",
-            Self::Fail => "FAIL",
-            Self::Blocked => "BLOCKED",
-        }
-    }
-    fn code(self) -> u8 {
-        match self {
-            Self::Pass => 0,
-            Self::Fail => 1,
-            Self::Blocked => 2,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
