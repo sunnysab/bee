@@ -3,7 +3,12 @@ mod flow;
 use crate::{Node, tun::Tun};
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_path::manager::FlowKey;
+#[cfg(not(feature = "fuzzing"))]
 use flow::ip_flow;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use flow::ip_flow;
+pub use flow::tcp_flow;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::IpAddr,
@@ -22,10 +27,6 @@ const MAX_TUN_PACKET: usize = 65_535;
 fn host_prefix(address: IpAddr) -> bee_core::routing::CidrPrefix {
     let len = if address.is_ipv4() { 32 } else { 128 };
     bee_core::routing::CidrPrefix::new(address, len).expect("host length fits the family")
-}
-
-pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
-    flow::tcp_flow(packet)
 }
 
 /// One monotonic version for a `Desired` built from two independent sources.

@@ -54,8 +54,9 @@ impl FirewallRule {
                         && valid_ports(self.src_ports)
                         && valid_ports(self.dst_ports)
                 }
-                1 => ipv4 && no_ports && matches!(self.icmp_type, 0 | 8),
-                58 => !ipv4 && no_ports && matches!(self.icmp_type, 128 | 129),
+                // Echo 规则按发起方匹配；对应的回复由连接跟踪处理。
+                1 => ipv4 && no_ports && self.icmp_type == 8,
+                58 => !ipv4 && no_ports && self.icmp_type == 128,
                 _ => false,
             }
     }
@@ -130,10 +131,11 @@ pub fn evaluate<'a>(
     if scope == [0; 32] {
         return Verdict::Deny(DenyReason::InvalidScope);
     }
+    let auth_cutoff = match table.observe_policy(scope, authorization, rules, now) {
+        Ok(cutoff) => cutoff,
+        Err(reason) => return Verdict::Deny(reason),
+    };
     let wall = authorization.wall_now;
-    if wall >= authorization.valid_until {
-        return Verdict::Deny(DenyReason::AuthorizationExpired);
-    }
     let Some(transport) = packet.firewall_transport() else {
         return Verdict::Deny(DenyReason::UntrackablePacket);
     };
@@ -146,10 +148,16 @@ pub fn evaluate<'a>(
     let (flow, segment) = Flow::from_packet(scope, direction, packet, transport);
     table.reap(now);
     let (key, entry, reason) = table.classify(flow, segment, authorization, now);
-    let Some(rule) = rules
+    let Some((rule, rule_cutoff)) = rules
         .iter()
-        .filter(|rule| wall < rule.valid_until && rule.matches(key))
-        .min_by_key(|rule| (rule.priority, rule.effect == Effect::Allow, rule.rule))
+        .filter(|rule| rule.matches(key))
+        .filter_map(|rule| {
+            let cutoff = table.rule_cutoff(rule);
+            cutoff
+                .is_none_or(|cutoff| now < cutoff)
+                .then_some((rule, cutoff))
+        })
+        .min_by_key(|(rule, _)| (rule.priority, rule.effect == Effect::Allow, rule.rule))
     else {
         return Verdict::Deny(DenyReason::NoMatchingRule);
     };
@@ -171,11 +179,15 @@ pub fn evaluate<'a>(
     let wall_deadline = entry.map_or(wall_deadline, |entry| {
         wall_deadline.min(entry.wall_deadline)
     });
-    let cutoff = now.checked_add(Duration::from_secs(wall_deadline - wall));
-    let cutoff = match (cutoff, entry.and_then(|entry| entry.policy_cutoff)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let cutoff = [
+        auth_cutoff,
+        rule_cutoff,
+        entry.and_then(|entry| entry.policy_cutoff),
+        now.checked_add(Duration::from_secs(wall_deadline - wall)),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     if let Update::Keep { deadline, .. } = update
         && cutoff.is_some_and(|cutoff| deadline.min(cutoff) <= now)
     {
@@ -230,7 +242,17 @@ mod tests {
     }
 
     fn tcp(direction: Direction, flags: u8, seq: u32, ack: u32) -> Vec<u8> {
-        let mut body = [0; 20];
+        tcp_with_payload(direction, flags, seq, ack, &[])
+    }
+
+    fn tcp_with_payload(
+        direction: Direction,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut body = vec![0; 20];
         let (src, dst): (u16, u16) = if direction == FORWARD {
             (30000, 8443)
         } else {
@@ -242,6 +264,7 @@ mod tests {
         body[8..12].copy_from_slice(&ack.to_be_bytes());
         body[12] = 0x50;
         body[13] = flags;
+        body.extend_from_slice(payload);
         ip(6, direction, &body)
     }
 
@@ -375,6 +398,10 @@ mod tests {
             packet(&mut table, &fin, REVERSE, &rules, now),
             AllowReason::Reply,
         );
+        allowed(
+            packet(&mut table, &tcp(FORWARD, 0x11, 0, 52), FORWARD, &rules, now),
+            AllowReason::Initiator,
+        );
         denied(
             packet(
                 &mut table,
@@ -382,6 +409,65 @@ mod tests {
                 REVERSE,
                 &rules,
                 now + Duration::from_secs(30),
+            ),
+            DenyReason::NoMatchingRule,
+        );
+    }
+
+    #[test]
+    fn tcp_half_close_refreshes_only_for_data_until_second_fin() {
+        let start = Instant::now();
+        let rules = [rule(6)];
+        let mut table = Conntrack::new(2);
+        for (direction, flags, seq, ack, reason) in [
+            (FORWARD, 0x02, 10, 0, AllowReason::NewFlow),
+            (REVERSE, 0x12, 50, 11, AllowReason::Reply),
+            (FORWARD, 0x10, 11, 51, AllowReason::Initiator),
+            (FORWARD, 0x11, 11, 51, AllowReason::Initiator),
+        ] {
+            allowed(
+                packet(
+                    &mut table,
+                    &tcp(direction, flags, seq, ack),
+                    direction,
+                    &rules,
+                    start,
+                ),
+                reason,
+            );
+        }
+        for (seconds, seq) in [(31, 51), (320, 52)] {
+            allowed(
+                packet(
+                    &mut table,
+                    &tcp_with_payload(REVERSE, 0x10, seq, 12, b"a"),
+                    REVERSE,
+                    &rules,
+                    start + Duration::from_secs(seconds),
+                ),
+                AllowReason::Reply,
+            );
+        }
+        let fin = tcp(REVERSE, 0x11, 53, 12);
+        for seconds in [325, 354] {
+            allowed(
+                packet(
+                    &mut table,
+                    &fin,
+                    REVERSE,
+                    &rules,
+                    start + Duration::from_secs(seconds),
+                ),
+                AllowReason::Reply,
+            );
+        }
+        denied(
+            packet(
+                &mut table,
+                &fin,
+                REVERSE,
+                &rules,
+                start + Duration::from_secs(355),
             ),
             DenyReason::NoMatchingRule,
         );
@@ -475,39 +561,19 @@ mod tests {
             packet(&mut table, &reply, REVERSE, &[deny, rules[0].clone()], now),
             AllowReason::Reply,
         );
-        for (scope, auth) in [
-            ([8; 32], AUTH),
-            (SCOPE, Authorization { version: 2, ..AUTH }),
-        ] {
-            let mut other_rules = [rule(17)];
-            other_rules[0].context = scope;
-            denied(
-                evaluate(
-                    &mut table,
-                    scope,
-                    PacketView::parse(&reply).unwrap(),
-                    REVERSE,
-                    &other_rules,
-                    auth,
-                    now,
-                ),
-                DenyReason::NoMatchingRule,
-            );
-        }
+        let mut other_rules = [rule(17)];
+        other_rules[0].context = [8; 32];
         denied(
             evaluate(
                 &mut table,
-                SCOPE,
+                other_rules[0].context,
                 PacketView::parse(&reply).unwrap(),
                 REVERSE,
-                &rules,
-                Authorization {
-                    wall_now: 1000,
-                    ..AUTH
-                },
+                &other_rules,
+                AUTH,
                 now,
             ),
-            DenyReason::AuthorizationExpired,
+            DenyReason::NoMatchingRule,
         );
         allowed(
             packet(
@@ -538,6 +604,128 @@ mod tests {
                 now + Duration::from_secs(30),
             ),
             AllowReason::NewFlow,
+        );
+        denied(
+            evaluate(
+                &mut table,
+                SCOPE,
+                PacketView::parse(&reply).unwrap(),
+                REVERSE,
+                &rules,
+                Authorization {
+                    wall_now: AUTH.valid_until,
+                    ..AUTH
+                },
+                now + Duration::from_secs(30),
+            ),
+            DenyReason::AuthorizationExpired,
+        );
+    }
+
+    #[test]
+    fn rule_expiry_survives_wall_clock_rollback_and_connection_reaping() {
+        let start = Instant::now();
+        let mut rules = [rule(17)];
+        rules[0].valid_until = AUTH.wall_now + 5;
+        let mut table = Conntrack::new(2);
+        allowed(
+            packet(&mut table, &udp(FORWARD, 30000), FORWARD, &rules, start),
+            AllowReason::NewFlow,
+        );
+        let rollback = Authorization {
+            wall_now: AUTH.wall_now - 1,
+            ..AUTH
+        };
+        allowed(
+            evaluate(
+                &mut table,
+                SCOPE,
+                PacketView::parse(&udp(FORWARD, 30001)).unwrap(),
+                FORWARD,
+                &rules,
+                rollback,
+                start + Duration::from_secs(4),
+            ),
+            AllowReason::NewFlow,
+        );
+        let cutoff = start + Duration::from_secs(5);
+        assert_eq!(table.reap(cutoff), 2);
+        for port in [30000, 30002] {
+            denied(
+                evaluate(
+                    &mut table,
+                    SCOPE,
+                    PacketView::parse(&udp(FORWARD, port)).unwrap(),
+                    FORWARD,
+                    &rules,
+                    rollback,
+                    cutoff,
+                ),
+                DenyReason::NoMatchingRule,
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_version_reclaims_only_its_scopes_slots() {
+        let now = Instant::now();
+        let mut table = Conntrack::new(2);
+        let mut rules = [rule(17), rule(17)];
+        let other_scope = [8; 32];
+        rules[1].context = other_scope;
+        for (scope, port) in [(SCOPE, 30000), (other_scope, 30001)] {
+            allowed(
+                evaluate(
+                    &mut table,
+                    scope,
+                    PacketView::parse(&udp(FORWARD, port)).unwrap(),
+                    FORWARD,
+                    &rules,
+                    AUTH,
+                    now,
+                ),
+                AllowReason::NewFlow,
+            );
+        }
+        let new_auth = Authorization {
+            version: AUTH.version + 1,
+            ..AUTH
+        };
+        denied(
+            evaluate(
+                &mut table,
+                SCOPE,
+                PacketView::parse(&udp(REVERSE, 30000)).unwrap(),
+                REVERSE,
+                &rules,
+                new_auth,
+                now,
+            ),
+            DenyReason::NoMatchingRule,
+        );
+        allowed(
+            evaluate(
+                &mut table,
+                SCOPE,
+                PacketView::parse(&udp(FORWARD, 30002)).unwrap(),
+                FORWARD,
+                &rules,
+                new_auth,
+                now,
+            ),
+            AllowReason::NewFlow,
+        );
+        allowed(
+            evaluate(
+                &mut table,
+                other_scope,
+                PacketView::parse(&udp(REVERSE, 30001)).unwrap(),
+                REVERSE,
+                &rules,
+                AUTH,
+                now,
+            ),
+            AllowReason::Reply,
         );
     }
 

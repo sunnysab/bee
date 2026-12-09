@@ -1,43 +1,27 @@
 #![no_main]
 //! 覆盖生产用的 IP 与 TUN 解析，不创建设备和会话。
-use bee_core::{Result, packet::PacketView};
+use bee_core::packet::PacketView;
+use bee_node::service::bridge::{ip_flow, tcp_flow};
 use bee_path::manager::FlowKey;
 use libfuzzer_sys::fuzz_target;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-fn ip_flow(packet: &[u8]) -> Result<FlowKey> {
-    let packet = PacketView::parse(packet)?;
-    let transport = packet.tun_transport()?;
-    let (source_port, destination_port) = transport.ports().unwrap_or_default();
-    Ok(FlowKey {
-        source: packet.source(),
-        destination: packet.destination(),
-        source_port,
-        destination_port,
-        protocol: transport.protocol(),
-    })
-}
 
 fn word(bytes: &[u8]) -> u16 {
     u16::from_be_bytes([bytes[0], bytes[1]])
 }
 
 fn inspect(packet: &[u8]) {
-    let tcp = PacketView::parse(packet).and_then(PacketView::tun_tcp);
+    let tcp = tcp_flow(packet).ok();
     let parsed = ip_flow(packet);
-    if let Ok(tcp) = tcp {
-        let parsed = parsed.as_ref().unwrap();
-        assert_eq!(parsed.protocol, tcp.protocol());
-        assert_eq!(
-            Some((parsed.source_port, parsed.destination_port)),
-            tcp.ports()
-        );
-    }
-    if let Ok(view) = PacketView::parse(packet) {
-        if let Some(transport) = view.firewall_transport() {
-            assert!(!view.is_fragment());
-            assert!(transport.ports().is_some() || transport.echo().is_some());
-        }
+    assert_eq!(
+        parsed.as_ref().ok().filter(|flow| flow.protocol == 6),
+        tcp.as_ref()
+    );
+    if let Ok(view) = PacketView::parse(packet)
+        && let Some(transport) = view.firewall_transport()
+    {
+        assert!(!view.is_fragment());
+        assert!(transport.ports().is_some() || transport.echo().is_some());
     }
     let Ok(parsed) = parsed else {
         return;

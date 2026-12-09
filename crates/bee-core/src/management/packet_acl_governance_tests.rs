@@ -424,11 +424,47 @@ fn firewall_action_layout_is_canonical() {
     };
     put.rule.protocol = 1;
     put.rule.dst_ports = (0, 0);
-    assert!(Action::PutFirewallRule(put.clone()).encode().is_ok());
     put.rule.icmp_type = 8;
     assert!(Action::PutFirewallRule(put.clone()).encode().is_ok());
     put.rule.icmp_type = 128;
     assert!(Action::PutFirewallRule(put).encode().is_err());
+}
+
+#[test]
+fn firewall_governance_rejects_echo_reply_rules() {
+    let root = Identity::generate().unwrap();
+    for (protocol, request, reply) in [(1, 8, 0), (58, 128, 129)] {
+        let mut state = State::new(NET, root.public(), 1).unwrap();
+        let Action::PutFirewallRule(mut put) = firewall_put([0; 32]) else {
+            unreachable!()
+        };
+        if protocol == 58 {
+            put.rule.src = CidrPrefix::new("2001:db8:1::".parse().unwrap(), 64).unwrap();
+            put.rule.dst = CidrPrefix::new("2001:db8:2::".parse().unwrap(), 64).unwrap();
+        }
+        put.rule.protocol = protocol;
+        put.rule.dst_ports = (0, 0);
+        put.rule.icmp_type = reply;
+        assert!(matches!(
+            apply(
+                &mut state,
+                &root,
+                &root,
+                claims(1, [0; 32], vec![]),
+                Action::PutFirewallRule(put.clone())
+            ),
+            Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_RULE"))
+        ));
+        put.rule.icmp_type = request;
+        apply(
+            &mut state,
+            &root,
+            &root,
+            claims(1, [0; 32], vec![]),
+            Action::PutFirewallRule(put),
+        )
+        .unwrap();
+    }
 }
 
 #[test]

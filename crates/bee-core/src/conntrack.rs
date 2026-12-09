@@ -1,5 +1,6 @@
 //! 按 peering 上下文和发起方向跟踪已投送的包，所有时间均由调用方提供。
-use crate::firewall::{AllowReason, Authorization, Direction};
+use crate::firewall::{AllowReason, Authorization, DenyReason, Direction, FirewallRule};
+use crate::management::RuleId;
 use crate::packet::{AddressFamily, Echo, PacketView, TcpHeader, TransportView};
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -143,6 +144,11 @@ pub(crate) enum FlowState {
         ack: [u32; 2],
         syn: [u32; 2],
     },
+    HalfClosed {
+        ack: [u32; 2],
+        syn: [u32; 2],
+        fin: [Option<u32>; 2],
+    },
     Closing {
         ack: [u32; 2],
         syn: [u32; 2],
@@ -245,9 +251,10 @@ impl Entry {
                     tcp_stream(ack, [init, reply], [None; 2], tcp, reverse, None, now)
                 }
             }
-            (FlowState::Closing { ack, syn, fin }, Segment::Tcp(tcp)) => {
-                tcp_stream(ack, syn, fin, tcp, reverse, Some(deadline), now)
-            }
+            (
+                FlowState::HalfClosed { ack, syn, fin } | FlowState::Closing { ack, syn, fin },
+                Segment::Tcp(tcp),
+            ) => tcp_stream(ack, syn, fin, tcp, reverse, Some(deadline), now),
             (FlowState::Udp, Segment::Udp) if reverse => retain(self.state),
             (FlowState::Udp, Segment::Udp) => keep(FlowState::Udp, now, UDP),
             (FlowState::Echo, Segment::Echo(echo)) if echo.request => retain(self.state),
@@ -288,7 +295,7 @@ fn tcp_stream(
     mut fin: [Option<u32>; 2],
     tcp: TcpHeader,
     reverse: bool,
-    closing: Option<Instant>,
+    deadline: Option<Instant>,
     now: Instant,
 ) -> Option<Update> {
     let side = usize::from(reverse);
@@ -299,6 +306,8 @@ fn tcp_stream(
     if tcp.flags & (SYN | RST | ACK) != ACK {
         return None;
     }
+    let both_closed = fin.iter().all(Option::is_some);
+    let side_open = fin[side].is_none();
     let is_fin = tcp.flags & FIN != 0;
     let end = tcp
         .sequence
@@ -313,20 +322,53 @@ fn tcp_stream(
     if later(tcp.acknowledgement, ack[side]) {
         ack[side] = tcp.acknowledgement;
     }
-    if fin != [None; 2] {
-        let deadline = closing.or_else(|| now.checked_add(TCP_CLOSING))?;
+    let retain = |state| {
         Some(Update::Keep {
-            state: FlowState::Closing { ack, syn, fin },
-            deadline,
+            state,
+            deadline: deadline?,
         })
-    } else {
-        keep(FlowState::Established { ack, syn }, now, TCP_ESTABLISHED)
+    };
+    match fin {
+        [None, None] => keep(FlowState::Established { ack, syn }, now, TCP_ESTABLISHED),
+        [Some(_), Some(_)] => {
+            let state = FlowState::Closing { ack, syn, fin };
+            if both_closed {
+                retain(state)
+            } else {
+                keep(state, now, TCP_CLOSING)
+            }
+        }
+        _ => {
+            let state = FlowState::HalfClosed { ack, syn, fin };
+            if side_open && (is_fin || tcp.payload_len != 0) {
+                keep(state, now, TCP_ESTABLISHED)
+            } else {
+                retain(state)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScopePolicy {
+    version: u64,
+    authorization_cutoff: Option<Instant>,
+    // 在连接回收后保留同一规则的期限。变更其他规则不延长这条规则。
+    rule_cutoffs: HashMap<(RuleId, u64), Option<Instant>>,
+}
+
+fn shorten_cutoff(cutoff: &mut Option<Instant>, wall_deadline: u64, wall: u64, now: Instant) {
+    if let Some(candidate) =
+        now.checked_add(Duration::from_secs(wall_deadline.saturating_sub(wall)))
+    {
+        *cutoff = Some(cutoff.map_or(candidate, |old| old.min(candidate)));
     }
 }
 
 pub struct Conntrack {
     entries: HashMap<Flow, Entry>,
     expirations: BTreeSet<(Instant, Flow)>,
+    policies: HashMap<[u8; 32], ScopePolicy>,
     capacity: usize,
     capacity_rejections: u64,
 }
@@ -337,6 +379,7 @@ impl Conntrack {
         Self {
             entries: HashMap::new(),
             expirations: BTreeSet::new(),
+            policies: HashMap::new(),
             capacity: capacity.min(MAX_ENTRIES),
             capacity_rejections: 0,
         }
@@ -370,6 +413,67 @@ impl Conntrack {
             count += 1;
         }
         count
+    }
+
+    pub(crate) fn observe_policy(
+        &mut self,
+        scope: [u8; 32],
+        auth: Authorization,
+        rules: &[FirewallRule],
+        now: Instant,
+    ) -> Result<Option<Instant>, DenyReason> {
+        let policy = self.policies.entry(scope).or_insert_with(|| ScopePolicy {
+            version: auth.version,
+            ..ScopePolicy::default()
+        });
+        if auth.version < policy.version {
+            return Err(DenyReason::AuthorizationExpired);
+        }
+        let rules = rules.iter().filter(|rule| rule.context == scope);
+        if auth.version > policy.version {
+            self.entries.retain(|flow, entry| {
+                if flow.context != scope {
+                    return true;
+                }
+                self.expirations.remove(&(entry.expiry(), *flow));
+                false
+            });
+            policy.version = auth.version;
+            policy.authorization_cutoff = None;
+            policy.rule_cutoffs.retain(|&(id, wall_deadline), _| {
+                rules
+                    .clone()
+                    .any(|rule| rule.rule == id && rule.valid_until == wall_deadline)
+            });
+        }
+        for rule in rules {
+            shorten_cutoff(
+                policy
+                    .rule_cutoffs
+                    .entry((rule.rule, rule.valid_until))
+                    .or_default(),
+                rule.valid_until,
+                auth.wall_now,
+                now,
+            );
+        }
+        shorten_cutoff(
+            &mut policy.authorization_cutoff,
+            auth.valid_until,
+            auth.wall_now,
+            now,
+        );
+        if policy
+            .authorization_cutoff
+            .is_some_and(|cutoff| cutoff <= now)
+        {
+            return Err(DenyReason::AuthorizationExpired);
+        }
+        Ok(policy.authorization_cutoff)
+    }
+
+    pub(crate) fn rule_cutoff(&self, rule: &FirewallRule) -> Option<Instant> {
+        self.policies[&rule.context].rule_cutoffs[&(rule.rule, rule.valid_until)]
     }
 
     pub(crate) fn classify(

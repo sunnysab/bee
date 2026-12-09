@@ -184,6 +184,7 @@ impl<'de> Deserialize<'de> for PrefixName {
 
 /// One scoped flow rule as the management API renders it.
 #[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallRuleDto {
     pub context: Hex<32>,
     pub rule: Hex<16>,
@@ -931,4 +932,37 @@ pub(crate) fn decode_base64(text: &str, max: usize) -> Result<Vec<u8>> {
         return Err(BAD);
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prepare_op_rejects_unknown_firewall_rule_fields() {
+        let mut params = json!({
+            "claims": {
+                "network": "01".repeat(32), "epoch": "1", "author_seq": "1", "issued": "100",
+                "expires": "1000", "capability_proof": "00".repeat(32), "parents": [],
+            },
+            "author_public": "02".repeat(32),
+            "action": {
+                "type": "put_firewall_rule", "expected_op": "00".repeat(32),
+                "rule": {
+                    "context": "03".repeat(32), "rule": "04".repeat(16), "priority": 10,
+                    "init_direction": "local_to_remote", "src": "10.1.0.0/24", "dst": "10.2.0.0/24",
+                    "protocol": 6, "src_port_start": 0, "src_port_end": 0, "dst_port_start": 443,
+                    "dst_port_end": 443, "icmp_type": 0, "icmp_code": 0, "effect": "allow",
+                    "valid_until": "200",
+                },
+            },
+        });
+        assert!(serde_json::from_value::<PrepareOp>(params.clone()).is_ok());
+        params["action"]["rule"]["unexpected"] = json!(true);
+        let Err(error) = serde_json::from_value::<PrepareOp>(params) else {
+            panic!("防火墙规则接受了未知字段");
+        };
+        assert!(error.to_string().contains("unknown field `unexpected`"));
+    }
 }
