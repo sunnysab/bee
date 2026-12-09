@@ -12,7 +12,8 @@
 a、b 的 wire_sent_data / 业务回显字节数与 exact）。任何断言失败都抛
 RuntimeError('RELAY_FALLBACK:...')，不降级为警告。调用者不需要手工加 unshare 参数：
 脚本检测到自己不在自有的 user+network namespace 里时，会自己在 unshare 里重跑自己，
-并把外层 netns 的 fd 交给子进程复核 inode。
+并把外层 netns 的 fd 交给子进程复核 inode。需要以 root 启动，使用带 `test-harness` feature
+的 Bee，并将 TMPDIR 指向短路径。
 """
 import argparse
 import importlib.util
@@ -37,10 +38,11 @@ HOME = 0
 A = 1
 B = 2
 ECHO_PORT = 9400
-RELAY_COUNTER = 'mesh_forwarded_packets_total'
+RELAY_COUNTER = 'forwarded_packets_total'
 BLOCK_TAG = 'bee_relay_fallback'
 BLOCK_CHAIN = 'BEE_RELAY_FB'
 ROLES = {HOME: 'home', A: 'a', B: 'b'}
+UNDERLAY = ('10.216.0.1', '10.216.0.2', '10.216.0.3')
 
 
 def require(ok, reason):
@@ -141,14 +143,12 @@ def load_base():
 
 
 class Blocker:
-    """只在当前隔离 netns 的 OUTPUT 上丢弃 a 端口与 b 端口之间的 UDP。
+    """在 a、b 各自的隔离 netns 内阻断对端 UDP，不影响与 home 的流量。"""
 
-    两条规则分别精确匹配源端口/目的端口与 127.0.0.1，不碰与 home 的流量。
-    netns 销毁时规则自然消失，但退出路径仍然显式删除。
-    """
-
-    def __init__(self, a_port, b_port):
-        self.ports = {A: a_port, B: b_port}
+    def __init__(self, base, namespaces, ports):
+        self.base = base
+        self.namespaces = namespaces
+        self.ports = ports
         self.nft = shutil.which('nft')
         self.iptables = shutil.which('iptables')
         require(self.nft is not None or self.iptables is not None,
@@ -158,41 +158,40 @@ class Blocker:
     def tool(self):
         return 'nft' if self.nft is not None else 'iptables'
 
-    def _call(self, argv, tolerate=False):
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=20,
-                                stdin=subprocess.DEVNULL)
+    def _call(self, index, argv, tolerate=False):
+        result = run(self.base.ns_command(self.namespaces[index], *argv))
         if not tolerate:
             require(result.returncode == 0,
                     f'RELAY_FALLBACK:FIREWALL_FAILED:{" ".join(argv)}:{result.stderr[:400]}')
-        return result
 
     def start(self):
         self.clear()
-        pairs = [(self.ports[A], self.ports[B]), (self.ports[B], self.ports[A])]
-        if self.nft is not None:
-            self._call([self.nft, 'add', 'table', 'inet', BLOCK_TAG])
-            self._call([self.nft, 'add', 'chain', 'inet', BLOCK_TAG, 'output',
-                        '{ type filter hook output priority 0 ; }'])
-            for source, target in pairs:
-                self._call([self.nft, 'add', 'rule', 'inet', BLOCK_TAG, 'output',
-                            'udp', 'sport', str(source), 'udp', 'dport', str(target),
-                            'ip', 'saddr', '127.0.0.1', 'ip', 'daddr', '127.0.0.1', 'drop'])
-        else:
-            self._call([self.iptables, '-N', BLOCK_CHAIN])
-            self._call([self.iptables, '-I', 'OUTPUT', '-j', BLOCK_CHAIN])
-            for source, target in pairs:
-                self._call([self.iptables, '-A', BLOCK_CHAIN, '-p', 'udp',
-                            '-s', '127.0.0.1', '--sport', str(source),
-                            '-d', '127.0.0.1', '--dport', str(target), '-j', 'DROP'])
+        for source, target in ((A, B), (B, A)):
+            if self.nft is not None:
+                self._call(source, [self.nft, 'add', 'table', 'inet', BLOCK_TAG])
+                self._call(source, [self.nft, 'add', 'chain', 'inet', BLOCK_TAG, 'output',
+                                    '{ type filter hook output priority 0 ; }'])
+                self._call(source, [self.nft, 'add', 'rule', 'inet', BLOCK_TAG, 'output',
+                                    'udp', 'sport', str(self.ports[source]),
+                                    'udp', 'dport', str(self.ports[target]),
+                                    'ip', 'saddr', UNDERLAY[source],
+                                    'ip', 'daddr', UNDERLAY[target], 'drop'])
+            else:
+                self._call(source, [self.iptables, '-N', BLOCK_CHAIN])
+                self._call(source, [self.iptables, '-I', 'OUTPUT', '-j', BLOCK_CHAIN])
+                self._call(source, [self.iptables, '-A', BLOCK_CHAIN, '-p', 'udp',
+                                    '-s', UNDERLAY[source], '--sport', str(self.ports[source]),
+                                    '-d', UNDERLAY[target], '--dport', str(self.ports[target]),
+                                    '-j', 'DROP'])
 
     def clear(self):
-        """幂等删除；规则不存在时也只是没有可删的东西。"""
-        if self.nft is not None:
-            self._call([self.nft, 'delete', 'table', 'inet', BLOCK_TAG], tolerate=True)
-        elif self.iptables is not None:
-            self._call([self.iptables, '-D', 'OUTPUT', '-j', BLOCK_CHAIN], tolerate=True)
-            self._call([self.iptables, '-F', BLOCK_CHAIN], tolerate=True)
-            self._call([self.iptables, '-X', BLOCK_CHAIN], tolerate=True)
+        for index in (A, B):
+            if self.nft is not None:
+                self._call(index, [self.nft, 'delete', 'table', 'inet', BLOCK_TAG], tolerate=True)
+            else:
+                self._call(index, [self.iptables, '-D', 'OUTPUT', '-j', BLOCK_CHAIN], tolerate=True)
+                self._call(index, [self.iptables, '-F', BLOCK_CHAIN], tolerate=True)
+                self._call(index, [self.iptables, '-X', BLOCK_CHAIN], tolerate=True)
 
 
 ECHO_SERVER = """
@@ -225,7 +224,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
 
 
 def hold(seconds):
-    """keeper 子进程：先报告自己的 pid 与 netns inode，再等 stdin 关闭。"""
+    """报告 fixture 子进程的 PID 与 netns inode，再等 stdin 关闭。"""
     require(60 <= seconds <= HOLD_DEADLINE, 'RELAY_FALLBACK:HOLD_DEADLINE')
     print(json.dumps({'pid': os.getpid(), 'inode': os.stat('/proc/self/ns/net').st_ino}),
           flush=True)
@@ -364,7 +363,7 @@ def inner(binary, deadline, outer_netns_fd):
         echo_serial = 0
 
         def exchange(tag, tolerate=False, timeout=20):
-            """b 的 keeper netns 里起一次性 UDP 回显，a 的 keeper netns 里发具名负载。"""
+            """在 b 的 netns 内启动 UDP 回显，在 a 的 netns 内发送具名负载。"""
             nonlocal echo_serial
             echo_serial += 1
             payload = named_payload(tag)
@@ -381,6 +380,13 @@ def inner(binary, deadline, outer_netns_fd):
                 result = run(base.ns_command(keepers[A], sys.executable, '-B', '-c', ECHO_CLIENT,
                                              destination, str(ECHO_PORT), payload.hex(),
                                              str(timeout)), timeout=timeout + 10)
+                if result.returncode != 0 and not tolerate:
+                    for index in (A, B, HOME):
+                        document = status(index)
+                        print(json.dumps({'role': ROLES[index], 'bridge': document['bridge'],
+                                          'mesh': document['mesh'],
+                                          'reachable': document['diagnostics']['reachable']},
+                                         ensure_ascii=False), file=sys.stderr, flush=True)
                 require(result.returncode == 0,
                         f'RELAY_FALLBACK:ECHO_EXIT:{tag}:{result.returncode}:'
                         f'{result.stderr[-400:]}')
@@ -562,14 +568,26 @@ def inner(binary, deadline, outer_netns_fd):
                 ports.append(holder.getsockname()[1])
             require(len(set(ports)) == 3, 'RELAY_FALLBACK:PORT_COLLISION')
 
-            # 三个 keeper netns 各自承载一个成员的 TUN 业务命名空间。
-            for index in range(3):
-                keeper = base.Actor(['unshare', '--net', '--', sys.executable, '-B', script,
-                                     '--hold'], work, f'keeper-{index}')
-                actors.append(keeper)
-                keepers.append(keeper.wait(timeout=30))
+            # 每个成员在独立 netns 内同时管理 underlay UDP 和 TUN。
+            checked(['ip', 'link', 'add', 'bee-underlay', 'type', 'bridge'])
+            checked(['ip', 'link', 'set', 'bee-underlay', 'up'])
+            for index, address in enumerate(UNDERLAY):
+                holder = base.Actor(['unshare', '--net', '--', sys.executable, '-B', script,
+                                     '--hold'], work, f'netns-{index}')
+                actors.append(holder)
+                row = holder.wait(timeout=30)
+                keepers.append(row)
+                interface = f'under{index}'
+                checked(['ip', 'link', 'add', interface, 'type', 'veth', 'peer', 'name', 'eth0',
+                         'netns', str(row['pid'])])
+                checked(['ip', 'link', 'set', interface, 'master', 'bee-underlay'])
+                checked(['ip', 'link', 'set', interface, 'up'])
+                for cmd in (['ip', 'link', 'set', 'lo', 'up'],
+                            ['ip', 'address', 'add', address + '/24', 'dev', 'eth0'],
+                            ['ip', 'link', 'set', 'eth0', 'up']):
+                    checked(base.ns_command(row, *cmd))
             require(len({row['inode'] for row in keepers}) == 3,
-                    'RELAY_FALLBACK:KEEPER_NETNS_DUPLICATE')
+                    'RELAY_FALLBACK:MEMBER_NETNS_DUPLICATE')
 
             for index, member in enumerate(members):
                 state = work / f'state-{index}'
@@ -577,29 +595,27 @@ def inner(binary, deadline, outer_netns_fd):
                 if index == HOME:
                     bootstraps = [
                         {'ticket_file': members[A]['ticket_file'],
-                         'endpoints': [f'127.0.0.1:{ports[A]}']},
+                         'endpoints': [f'{UNDERLAY[A]}:{ports[A]}']},
                         {'ticket_file': members[B]['ticket_file'],
-                         'endpoints': [f'127.0.0.1:{ports[B]}']},
+                         'endpoints': [f'{UNDERLAY[B]}:{ports[B]}']},
                     ]
                 else:
                     bootstraps = [{'ticket_file': members[HOME]['ticket_file'],
-                                   'endpoints': [f'127.0.0.1:{ports[HOME]}']}]
+                                   'endpoints': [f'{UNDERLAY[HOME]}:{ports[HOME]}']}]
                 configs.append({
                     'identity_file': member['identity_file'],
                     'ticket_file': member['ticket_file'],
                     'roots': public['roots'],
                     'state_dir': str(state),
-                    'scope': 'loopback',
-                    'bind': [f'127.0.0.1:{ports[index]}'],
+                    'bind': [f'{UNDERLAY[index]}:{ports[index]}'],
                     'initialize': True,
-                    'business_pid': keepers[index]['pid'],
-                    'business_inode': keepers[index]['inode'],
+                    'management': member['management'],
                     'bootstraps': bootstraps,
                     'control_socket': str(work / f'control-{index}.sock'),
                 })
 
             # 启动 daemon 前先阻断直连 UDP，只能经中继通信。
-            blocker = Blocker(ports[A], ports[B])
+            blocker = Blocker(base, keepers, ports)
             blocker.start()
             print(json.dumps({'status': 'blocked_outer_udp', 'tool': blocker.tool,
                               'a_port': ports[A], 'b_port': ports[B]}), flush=True)
@@ -610,46 +626,32 @@ def inner(binary, deadline, outer_netns_fd):
             for index in range(3):
                 path = work / f'config-{index}.toml'
                 write_toml(path, configs[index])
-                actor = base.Actor(['sh', '-c', 'exec "$@" </dev/null', 'relay-fallback',
-                                    binary, 'member', 'run', str(path)], work, f'member-{index}')
+                actor = base.Actor(base.ns_command(
+                    keepers[index], 'sh', '-c', 'exec "$@" </dev/null', 'relay-fallback',
+                    binary, 'member', 'run', '--mode', 'host', str(path)), work, f'member-{index}')
                 actors.append(actor)
                 daemons[index] = actor
-                # 与 systemd 一样 stdin 关闭；daemon 必须照常运行。
                 actor.process.stdin.close()
-                ready = actor.wait('ready', timeout=30)
+                try:
+                    ready = actor.wait('ready', timeout=30)
+                except (RuntimeError, OSError, queue.Empty) as error:
+                    raise RuntimeError(f'RELAY_FALLBACK:MEMBER_STARTUP:{index}:{error}:'
+                                       + Path(actor.stderr.name).read_text()) from error
                 require(actor.process.poll() is None,
-                        f'RELAY_FALLBACK:DAEMON_EXITED_AFTER_READY:{index}')
-                require(ready.get('business_inode') == keepers[index]['inode'],
-                        f'RELAY_FALLBACK:READY_INODE_MISMATCH:{index}')
+                        f'RELAY_FALLBACK:MEMBER_EXITED_AFTER_READY:{index}')
+                require(ready['mode'] == 'host' and ready['tun'] == 'bee',
+                        f'RELAY_FALLBACK:READY_HOST_TUN:{index}')
+                require(os.stat(f'/proc/{actor.process.pid}/ns/net').st_ino == keepers[index]['inode'],
+                        f'RELAY_FALLBACK:MEMBER_NETNS_MISMATCH:{index}')
                 require(ready.get('node_ipv4') == members[index]['ipv4'],
                         f'RELAY_FALLBACK:NODE_IPV4_MISMATCH:{index}')
                 require(ready.get('node_ipv6') == members[index]['ipv6'],
                         f'RELAY_FALLBACK:NODE_IPV6_MISMATCH:{index}')
                 readies[index] = ready
 
-            # keeper netns 内给 bee0 配本成员地址、另外两个成员的 /32 与 /128 路由。
-            for index in range(3):
-                commands = [
-                    ['ip', 'link', 'set', 'lo', 'up'],
-                    ['ip', 'address', 'add', readies[index]['node_ipv4'] + '/32',
-                     'dev', 'bee0'],
-                    ['ip', '-6', 'address', 'add', readies[index]['node_ipv6'] + '/128',
-                     'dev', 'bee0', 'nodad'],
-                    ['ip', 'link', 'set', 'bee0', 'up'],
-                ]
-                for peer in range(3):
-                    if peer == index:
-                        continue
-                    commands.append(['ip', 'route', 'add', members[peer]['ipv4'] + '/32',
-                                     'dev', 'bee0', 'advmss', '1096'])
-                    commands.append(['ip', '-6', 'route', 'add', members[peer]['ipv6'] + '/128',
-                                     'dev', 'bee0', 'advmss', '1096'])
-                for argv in commands:
-                    checked(base.ns_command(keepers[index], *argv))
-                checked(base.ns_command(keepers[index], 'ip', '-j', 'route', 'show'))
-
-            # 1. 初始阻断：a↔b 外层 UDP 被丢弃，业务必须经 home 中继。
-            wait_routes('blocked_initial', [(A, B, HOME)], 90)
+            # host 模式按治理状态自动安装本机地址和对端路由。
+            # 双向中继都就绪后才发首个业务请求，避免把反向路径尚未建立误报为丢包。
+            wait_routes('blocked_initial', [(A, B, HOME), (B, A, HOME)], 90)
             payload = exchange('blocked_initial')
             wait_routes('blocked_initial_reverse', [(A, B, HOME), (B, A, HOME)], 30)
             rows, flows = sample('blocked_initial', payload)
@@ -694,7 +696,7 @@ def inner(binary, deadline, outer_netns_fd):
             for index in range(3):
                 links = json.loads(checked(base.ns_command(keepers[index], 'ip', '-j', 'link',
                                                            'show')))
-                require(all(link['ifname'] != 'bee0' for link in links),
+                require(all(link['ifname'] != readies[index]['tun'] for link in links),
                         f'RELAY_FALLBACK:TUN_NOT_RELEASED:{index}')
             blocker.clear()
             print('PASS_RELAY_FALLBACK', flush=True)
@@ -735,12 +737,21 @@ def main():
         # 调用者已手工把进程放进自有的 user+network namespace，无需再进一层。
         return inner(binary, args.deadline, None)
     if args.outer_netns_fd is None:
-        # 自主进入 user+network namespace，把外层 netns fd 交给子进程复核 inode。
+        require(os.geteuid() == 0, 'RELAY_FALLBACK:HOST_MODE_REQUIRES_ROOT_OWNED_NETWORK_TOOLS')
+        maps = ['--map-root-user']
+        uid = int(os.environ.get('SUDO_UID', '0'))
+        gid = int(os.environ.get('SUDO_GID', '0'))
+        if uid:
+            maps.append(f'--map-users={uid}:{uid}:1')
+        if gid:
+            maps.append(f'--map-groups={gid}:{gid}:1')
         outer = os.open('/proc/self/ns/net', os.O_RDONLY)
         try:
             result = subprocess.run(
-                ['unshare', '--user', '--map-root-user', '--net', '--',
-                 sys.executable, '-B', str(Path(__file__).resolve()),
+                ['unshare', '--user', *maps, '--mount', '--net', '--', 'sh', '-ec',
+                 'if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; '
+                 'exec "$@"', 'bee-relay-fallback', sys.executable, '-B',
+                 str(Path(__file__).resolve()),
                  '--binary', binary, '--deadline', str(args.deadline),
                  '--outer-netns-fd', str(outer)],
                 stdin=subprocess.DEVNULL, pass_fds=(outer,))

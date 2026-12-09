@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Bee 私有 DHT 进程发现与数据面验收。
 
-只在本脚本自建的单个 user+network namespace 内运行：两个真实 `bee member run` 进程共用该
-namespace 的 127.0.0.1 underlay，DHT bootstrap 是同一 namespace 里的 router fixture。这不是
-物理双机，也不证明公网可达。
+脚本在自建的 user+network namespace 内运行，需要以 root 启动。两台 host 模式成员各用独立
+network namespace 管理 TUN，通过隔离 veth 网络互通。测试夹具公布 loopback UDP 端点，脚本
+在隔离 namespace 内用 nftables 地址转换保留这些端点。需要以 `test-harness` feature 构建 Bee，
+以 `test-harness,connectivity-dht` features 构建 `dht-private-lab`，并将 TMPDIR 指向短路径。
+这不验证物理双机或公网。
 
 工作线只有一条：成员静态配置里没有任何对端端点，两台成员只能通过共享密钥的私有 DHT 记录
 找到彼此，完成身份认证、安装邻居与路径，并跑通业务面 UDP 字节回显。负控在同一进程生命周期
@@ -25,19 +27,21 @@ import tomllib
 import traceback
 from toml_config import dumps as config_toml
 from pathlib import Path
+from queue import Empty
 
 DEADLINE = 600
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / 'scripts/netns-tcp-lab.py'
 TICKET_LEN = 189
 SECRET_LEN = 100
+UNDERLAY = ('10.217.0.1', '10.217.0.2', '10.217.0.3')
 # telemetry.rs 的 counter 名称；只读判定用到的五项。
 MONITORED = (
-    'mesh_dht_lookup_attempts_total',
-    'mesh_dht_announce_attempts_total',
-    'mesh_dht_bootstrap_failures_total',
-    'mesh_discovery_candidates_authenticated_total',
-    'mesh_candidate_to_path_success_total',
+    'dht_lookup_attempts_total',
+    'dht_announce_attempts_total',
+    'dht_bootstrap_failures_total',
+    'discovery_candidates_authenticated_total',
+    'candidate_to_path_success_total',
 )
 CASES = {}
 ACTORS = []
@@ -128,35 +132,69 @@ def mode_of(path):
 
 # ---------------------------------------------------------------- 网络与进程
 
-def keepers(count, tag):
+def member_namespaces(ports, bootstrap):
     rows = []
-    for index in range(count):
+    checked(['ip', 'link', 'add', 'bee-underlay', 'type', 'bridge'])
+    checked(['ip', 'address', 'add', UNDERLAY[2] + '/24', 'dev', 'bee-underlay'])
+    checked(['ip', 'link', 'set', 'bee-underlay', 'up'])
+    checked(['sysctl', '-qw', 'net.ipv4.conf.bee-underlay.route_localnet=1'])
+    routers = '{' + ','.join(endpoint.rsplit(':', 1)[1] for endpoint in bootstrap) + '}'
+    install_nat([], [
+        f'add rule ip bee_test pre ip daddr {UNDERLAY[2]} udp dport {routers} '
+        'dnat to 127.0.0.1',
+    ])
+    for index in range(2):
         actor = BASE.Actor(['unshare', '--net', '--', sys.executable, '-B', str(LAB), '--hold'],
-                           WORK, f'{tag}-keeper-{index}')
+                           WORK, f'dht-netns-{index}')
         ACTORS.append(actor)
-        rows.append(actor.wait())
+        row = actor.wait()
+        rows.append(row)
+        local, peer = UNDERLAY[index], UNDERLAY[1 - index]
+        iface = f'under{index}'
+        checked(['ip', 'link', 'add', iface, 'type', 'veth', 'peer', 'name', 'eth0',
+                 'netns', str(row['pid'])])
+        checked(['ip', 'link', 'set', iface, 'master', 'bee-underlay'])
+        checked(['ip', 'link', 'set', iface, 'up'])
+        for argv in (['ip', 'link', 'set', 'lo', 'up'],
+                     ['ip', 'address', 'add', local + '/24', 'dev', 'eth0'],
+                     ['ip', 'link', 'set', 'eth0', 'up'],
+                     ['sysctl', '-qw', 'net.ipv4.conf.eth0.route_localnet=1']):
+            checked(ns_command(row, *argv))
+        install_nat(ns_command(row), [
+            f'add rule ip bee_test out ip daddr 127.0.0.1 udp dport {routers} '
+            f'dnat to {UNDERLAY[2]}',
+            f'add rule ip bee_test out ip daddr 127.0.0.1 udp dport {ports[1 - index]} '
+            f'dnat to {peer}',
+            f'add rule ip bee_test post oifname "eth0" ip saddr 127.0.0.1 snat to {local}',
+            f'add rule ip bee_test pre ip daddr {local} udp dport {ports[index]} '
+            'dnat to 127.0.0.1',
+            f'add rule ip bee_test in ip saddr {peer} udp dport {ports[index]} '
+            'snat to 127.0.0.1',
+        ])
+    require(rows[0]['inode'] != rows[1]['inode'], 'MEMBER_NETNS_DUPLICATE')
     return rows
+
+
+def install_nat(prefix, rules):
+    # 转换只用于私有 fixture 的 UDP underlay；业务 IP 包仍通过 Bee 自己的 TUN。
+    commands = ['add table ip bee_test']
+    for name, hook, priority in (
+        ('pre', 'prerouting', 'dstnat'), ('out', 'output', 'dstnat'),
+        ('post', 'postrouting', 'srcnat'), ('in', 'input', 'srcnat'),
+    ):
+        commands.append(f'add chain ip bee_test {name} '
+                        f'{{ type nat hook {hook} priority {priority}; }}')
+    result = subprocess.run([*prefix, 'nft', '-f', '-'], text=True, capture_output=True,
+                            input='\n'.join([*commands, *rules]) + '\n', timeout=20)
+    require(result.returncode == 0, 'DHT_UNDERLAY_NAT:' + result.stderr)
 
 
 def ns_command(row, *argv):
     return BASE.ns_command(row, *argv)
 
 
-def apply_business_netns(row, own, peer, extra=()):
-    for argv in [
-        ['ip', 'link', 'set', 'lo', 'up'],
-        ['ip', 'address', 'add', own[0] + '/32', 'dev', 'bee0'],
-        ['ip', '-6', 'address', 'add', own[1] + '/128', 'dev', 'bee0', 'nodad'],
-        ['ip', 'link', 'set', 'bee0', 'up'],
-        ['ip', 'route', 'add', peer[0] + '/32', 'dev', 'bee0', 'advmss', '1096'],
-        ['ip', '-6', 'route', 'add', peer[1] + '/128', 'dev', 'bee0', 'advmss', '1096'],
-        *extra,
-    ]:
-        checked(ns_command(row, *argv))
-
-
 class Plane:
-    """两个 keeper netns 里的两个 daemon 模式成员；只为这一条工作线服务。"""
+    """两台真实 host 模式成员；只从共享私有 DHT 获得对端端点。"""
 
     def __init__(self, public, bootstrap, ports, directories):
         self.public = public
@@ -168,8 +206,8 @@ class Plane:
         self.daemons = {}
         self.readies = {}
 
-    def start_keepers(self):
-        self.slots = keepers(2, 'dht')
+    def start_namespaces(self):
+        self.slots = member_namespaces(self.ports, self.bootstrap)
 
     def write_config(self, index):
         member = self.public['members'][index]
@@ -180,10 +218,8 @@ class Plane:
             'roots': self.public['roots'],
             'state_dir': str(directory / 'state'),
             'bind': [f'127.0.0.1:{self.ports[index]}'],
-            'scope': 'loopback',
             'bootstraps': [],
-            'business_pid': self.slots[index]['pid'],
-            'business_inode': self.slots[index]['inode'],
+            'management': member['management'],
             'initialize': True,
             'control_socket': str(WORK / f'control-{index}.sock'),
             'connectivity': {
@@ -202,18 +238,20 @@ class Plane:
 
     def start(self, index):
         path = self.directories[index] / 'member.toml'
-        actor = BASE.Actor(['sh', '-c', 'exec "$@" </dev/null', 'dht-process-check',
-                            str(BINARY), 'member', 'run', str(path)],
-                           WORK, f'dht-daemon-{index}')
+        actor = BASE.Actor(ns_command(self.slots[index], 'sh', '-c', 'exec "$@" </dev/null',
+                                      'dht-process-check', str(BINARY), 'member', 'run',
+                                      '--mode', 'host', str(path)), WORK, f'dht-member-{index}')
         ACTORS.append(actor)
-        # 与 systemd 一样，stdin 关闭；daemon 必须照常运行。
         actor.process.stdin.close()
-        ready = actor.wait('ready', timeout=60)
-        require(actor.process.poll() is None, f'DAEMON_EXITED_AFTER_READY:{index}')
-        require(ready['business_inode'] == self.slots[index]['inode'],
-                f'READY_BUSINESS_INODE:{index}')
-        require(ready['business_pid'] == self.slots[index]['pid'],
-                f'READY_BUSINESS_PID:{index}')
+        try:
+            ready = actor.wait('ready', timeout=60)
+        except (RuntimeError, OSError, Empty) as error:
+            raise RuntimeError(f'MEMBER_STARTUP:{index}:{error}:'
+                               + Path(actor.stderr.name).read_text()) from error
+        require(actor.process.poll() is None, f'MEMBER_EXITED_AFTER_READY:{index}')
+        require(ready['mode'] == 'host' and ready['tun'] == 'bee', f'READY_HOST_TUN:{index}')
+        require(os.stat(f'/proc/{actor.process.pid}/ns/net').st_ino == self.slots[index]['inode'],
+                f'MEMBER_NETNS_MISMATCH:{index}')
         require(os.readlink(f'/proc/{actor.process.pid}/fd/0') == '/dev/null',
                 f'DAEMON_STDIN_NOT_DEVNULL:{index}')
         self.daemons[index] = actor
@@ -234,7 +272,7 @@ class Plane:
         return self.control(index, {'op': 'status'}, 'status')
 
     def wait_control(self, timeout=20):
-        """`ready` 先于控制监听建立；有界等两侧都能真正应答。"""
+        """有界等待两侧控制 socket 都能应答，确认成员已进入处理循环。"""
         started = time.monotonic()
         last = None
         while True:
@@ -271,7 +309,7 @@ class Plane:
         return {
             'dht_enabled': connectivity['enabled'],
             'dht': connectivity,
-            'lookup_attempts': counters['mesh_dht_lookup_attempts_total'],
+            'lookup_attempts': counters['dht_lookup_attempts_total'],
             'neighbors': status['diagnostics']['neighbors'],
             'reachable': status['diagnostics']['reachable'],
             'counters': {name: counters[name] for name in MONITORED},
@@ -303,10 +341,10 @@ class Plane:
         require(not Path(self.configs[index]['control_socket']).exists(),
                 f'SOCKET_NOT_REMOVED:{index}')
         links = json.loads(checked(ns_command(self.slots[index], 'ip', '-j', 'link', 'show')))
-        require(all(link['ifname'] != 'bee0' for link in links),
-                f'TUN_NOT_RELEASED:{index}')
+        tun = self.readies[index]['tun']
+        require(all(link['ifname'] != tun for link in links), f'TUN_NOT_RELEASED:{index}')
         return {'index': index, 'stop_event': reply.get('event'), 'exit': code,
-                'control_socket_removed': True, 'bee0_released': True}
+                'control_socket_removed': True, 'tun_released': True}
 
 
 # ---------------------------------------------------------------- 固定输入
@@ -354,7 +392,8 @@ def prepare(public, bootstrap, ports):
         require(discovered['event'] == 'discovery_ready', f'DISCOVERY_EVENT:{index}')
         require(discovered['network'] == network, f'DISCOVERY_NETWORK:{index}')
         require(discovered['bootstrap'] == bootstrap, f'DISCOVERY_BOOTSTRAP:{index}')
-        require(discovered['public_dht'] is False, f'DISCOVERY_PUBLIC_DHT:{index}')
+        require(all(endpoint.startswith('127.0.0.1:') for endpoint in discovered['bootstrap']),
+                f'DISCOVERY_BOOTSTRAP_NOT_LOOPBACK:{index}')
         require(discovered['announce'] is False, f'DISCOVERY_ANNOUNCE:{index}')
         require(discovered['secret_file'] == str(directory / 'discovery.secret'),
                 f'DISCOVERY_SECRET_PATH:{index}')
@@ -431,14 +470,14 @@ def require_no_connection(rows, code):
         require(row['dht_enabled'] is True, f'{code}_DHT_DISABLED:{index}')
         require(row['lookup_attempts'] >= 1, f'{code}_NO_LOOKUP:{index}')
         # lookup 计数在真正调用前就 +1；只有 bootstrap 零失败才能排除 DHT 打不开。
-        require(row['counters']['mesh_dht_bootstrap_failures_total'] == 0,
+        require(row['counters']['dht_bootstrap_failures_total'] == 0,
                 f'{code}_BOOTSTRAP_FAILURE:{index}')
         require(row['neighbors'] == [], f'{code}_NEIGHBORS:{index}')
         require(all(item['active_paths'] == 0 for item in row['reachable']),
                 f'{code}_ACTIVE_PATHS:{index}')
-        require(row['counters']['mesh_discovery_candidates_authenticated_total'] == 0,
+        require(row['counters']['discovery_candidates_authenticated_total'] == 0,
                 f'{code}_AUTHENTICATED_CANDIDATE:{index}')
-        require(row['counters']['mesh_candidate_to_path_success_total'] == 0,
+        require(row['counters']['candidate_to_path_success_total'] == 0,
                 f'{code}_CANDIDATE_PATH:{index}')
 
 
@@ -454,7 +493,7 @@ def positive_problems(rows, ports, members):
             continue
         neighbor = neighbors[0]
         counters = row['counters']
-        initiator = counters['mesh_discovery_candidates_authenticated_total'] >= 1
+        initiator = counters['discovery_candidates_authenticated_total'] >= 1
         allowed = {f'127.0.0.1:{ports[1 - index]}'}
         # 任何一侧的 configured 只允许是对方真实 bind 地址的子集。
         if any(address not in allowed for address in neighbor['configured']):
@@ -470,15 +509,15 @@ def positive_problems(rows, ports, members):
         reachable = [item for item in row['reachable'] if item['peer'].lower() == peer]
         if len(reachable) != 1 or reachable[0]['active_paths'] < 1:
             problems.append(f'POSITIVE_ACTIVE_PATHS:{index}')
-        if counters['mesh_dht_announce_attempts_total'] != 0:
+        if counters['dht_announce_attempts_total'] != 0:
             problems.append(f'POSITIVE_ANNOUNCE_COUNTER:{index}')
-        if counters['mesh_dht_bootstrap_failures_total'] != 0:
+        if counters['dht_bootstrap_failures_total'] != 0:
             problems.append(f'POSITIVE_BOOTSTRAP_FAILURE_COUNTER:{index}')
     # 交叉拨号只会让一侧成为发现拨号的发起方；这两个计数按两侧合计至少为 1。
     totals = counter_totals(rows)
-    if totals['mesh_discovery_candidates_authenticated_total'] < 1:
+    if totals['discovery_candidates_authenticated_total'] < 1:
         problems.append('POSITIVE_AUTHENTICATED_COUNTER_TOTAL')
-    if totals['mesh_candidate_to_path_success_total'] < 1:
+    if totals['candidate_to_path_success_total'] < 1:
         problems.append('POSITIVE_PATH_COUNTER_TOTAL')
     return problems
 
@@ -486,13 +525,13 @@ def positive_problems(rows, ports, members):
 def counter_totals(rows):
     return {
         name: sum(row['counters'][name] for row in rows.values())
-        for name in ('mesh_discovery_candidates_authenticated_total',
-                     'mesh_candidate_to_path_success_total')
+        for name in ('discovery_candidates_authenticated_total',
+                     'candidate_to_path_success_total')
     }
 
 
 def udp_ipv4(plane):
-    """业务面：keeper1 的 node_ipv4 上回显 1024 字节，客户端在 keeper0。"""
+    """业务面：成员 1 的 node_ipv4 上回显 1024 字节，客户端在成员 0 的 netns。"""
     destination = plane.addresses(1)[0]
     server = """
 import json, socket, sys
@@ -526,7 +565,7 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
     require(result == {'bytes': 1024, 'exact': True}, 'UDP_ECHO_INCOMPLETE')
     require(echo.wait('udp_echoed')['bytes'] == 1024, 'UDP_SERVER_INCOMPLETE')
     require(echo.process.wait(timeout=5) == 0, 'UDP_SERVER_FAILED')
-    return {'destination': destination, 'server_namespace': 'keeper-1', 'bytes': 1024,
+    return {'destination': destination, 'server_namespace': 'member-1', 'bytes': 1024,
             'exact': True, 'server_event_bytes': 1024}
 
 
@@ -551,9 +590,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
     WORK = Path(tempfile.mkdtemp(prefix='bee-dht-', dir=os.environ['TMPDIR']))
     os.chmod(WORK, 0o700)
     report = {
-        'scope': 'owned user+network namespace with one loopback underlay for two '
-                 'member daemon processes; the DHT router is a local fixture; not a physical '
-                 'dual-host deployment and not the public internet',
+        'scope': '自有 user+network namespace、veth underlay、私有 DHT fixture；不验证物理双机或公网',
         'namespace': {
             'uid_map': Path('/proc/self/uid_map').read_text().split(),
             'netns_inode': current_inode,
@@ -593,13 +630,12 @@ def inner(binary, router, out_dir, outer_netns_fd):
         directories = materials['directories']
 
         plane = Plane(public, bootstrap, ports, directories)
-        plane.start_keepers()
+        plane.start_namespaces()
         configs = {}
         for index in range(2):
             configs[index], member_path = plane.write_config(index)
             require(configs[index]['bootstraps'] == [],
                     f'MEMBER_BOOTSTRAP_NOT_EMPTY:{index}')
-            require(configs[index]['scope'] == 'loopback', f'MEMBER_SCOPE:{index}')
             require(configs[index]['connectivity']['dht']['announce'] is False,
                     f'MEMBER_ANNOUNCE:{index}')
             require(configs[index]['connectivity']['dht']['bootstrap'] == bootstrap,
@@ -615,7 +651,6 @@ def inner(binary, router, out_dir, outer_netns_fd):
             'profile_bootstrap': 'the peer public key and ticket file only',
             'member_bootstraps': [configs[index]['bootstraps'] for index in range(2)],
             'member_bind': [configs[index]['bind'][0] for index in range(2)],
-            'member_scope': [configs[index]['scope'] for index in range(2)],
             'dht_bootstrap': bootstrap,
             'dht_announce': False,
             'dht_secret': materials['secret'],
@@ -635,8 +670,8 @@ def inner(binary, router, out_dir, outer_netns_fd):
             report['daemons'].append({
                 'index': index,
                 'bind': ready['bind'],
-                'business_pid': ready['business_pid'],
-                'business_inode': ready['business_inode'],
+                'mode': ready['mode'],
+                'netns_inode': plane.slots[index]['inode'],
                 'tun': ready['tun'],
                 'stdin': '/dev/null',
                 'node_ipv4': ready['node_ipv4'],
@@ -781,9 +816,9 @@ def inner(binary, router, out_dir, outer_netns_fd):
         evidence = {}
         discoverers = []
         totals = counter_totals(rows)
-        require(totals['mesh_discovery_candidates_authenticated_total'] >= 1,
+        require(totals['discovery_candidates_authenticated_total'] >= 1,
                 'POSITIVE_AUTHENTICATED_COUNTER_TOTAL')
-        require(totals['mesh_candidate_to_path_success_total'] >= 1,
+        require(totals['candidate_to_path_success_total'] >= 1,
                 'POSITIVE_PATH_COUNTER_TOTAL')
         for index in range(2):
             row = rows[index]
@@ -795,7 +830,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
             require(neighbors[0]['hop_epoch_installed'] is True,
                     f'POSITIVE_HOP_EPOCH:{index}')
             counters = row['counters']
-            initiator = counters['mesh_discovery_candidates_authenticated_total'] >= 1
+            initiator = counters['discovery_candidates_authenticated_total'] >= 1
             if initiator:
                 discoverers.append(index)
             configured = neighbors[0]['configured']
@@ -810,9 +845,9 @@ def inner(binary, router, out_dir, outer_netns_fd):
                     f'POSITIVE_LIVE_ENDPOINT:{index}')
             require(len(reachable) == 1 and reachable[0]['active_paths'] >= 1,
                     f'POSITIVE_ACTIVE_PATHS:{index}')
-            require(counters['mesh_dht_announce_attempts_total'] == 0,
+            require(counters['dht_announce_attempts_total'] == 0,
                     f'POSITIVE_ANNOUNCE_COUNTER:{index}')
-            require(counters['mesh_dht_bootstrap_failures_total'] == 0,
+            require(counters['dht_bootstrap_failures_total'] == 0,
                     f'POSITIVE_BOOTSTRAP_FAILURE_COUNTER:{index}')
             inspected = plane.inspect(index)
             evidence[str(index)] = {
@@ -849,10 +884,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
             },
         }
 
-        # 业务面：只在 keeper 的私有业务 netns 里装地址与路由，再跑真实内核 UDP。
-        for index in range(2):
-            apply_business_netns(plane.slots[index], plane.addresses(index),
-                                 plane.addresses(1 - index))
+        # host 模式已按治理状态安装 TUN 地址和对端路由，此处验证实际 UDP 交付。
         CASES['udp_echo_ipv4'] = udp_ipv4(plane)
 
         stops = [plane.stop_clean(0), plane.stop_clean(1)]
@@ -867,7 +899,7 @@ def inner(binary, router, out_dir, outer_netns_fd):
             'router_stdin_closed': True,
             'router_exit': router_exit,
             'control_sockets_removed': True,
-            'bee0_released': True,
+            'tun_released': True,
         }
         status = 'PASS_DHT_PROC_DATAPLANE'
     except KeyboardInterrupt as error:
@@ -936,10 +968,20 @@ def main():
         status = inner(binary, router, output, args.outer_netns_fd)
         return 0 if status.startswith('PASS_') else 1
     if args.run:
+        require(os.geteuid() == 0, 'HOST_MODE_REQUIRES_ROOT_OWNED_NETWORK_TOOLS')
+        maps = ['--map-root-user']
+        uid = int(os.environ.get('SUDO_UID', '0'))
+        gid = int(os.environ.get('SUDO_GID', '0'))
+        if uid:
+            maps.append(f'--map-users={uid}:{uid}:1')
+        if gid:
+            maps.append(f'--map-groups={gid}:{gid}:1')
         with open('/proc/self/ns/net', 'rb') as outer:
             result = subprocess.run(
-                ['unshare', '--user', '--map-root-user', '--net', '--',
-                 sys.executable, '-B', str(Path(__file__).resolve()),
+                ['unshare', '--user', *maps, '--mount', '--net', '--', 'sh', '-ec',
+                 'if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; '
+                 'exec "$@"', 'bee-dht-process-check', sys.executable, '-B',
+                 str(Path(__file__).resolve()),
                  '--binary', binary, '--router', router,
                  '--inner', '--outer-netns-fd', str(outer.fileno()),
                  '--output', str(output)],
