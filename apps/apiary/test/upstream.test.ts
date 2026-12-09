@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { QueryClient } from '@tanstack/react-query'
-import { invoke } from '../src/api/bridge.ts'
+import { invoke, RpcError } from '../src/api/bridge.ts'
 import { activateUpstream, canSwitchUpstream, currentUpstream, selectUpstream } from '../src/state/upstream.ts'
 
 const home = { id: 'home', enabled: true }
@@ -54,5 +54,25 @@ test('RPC targets the selected network and rejects a stale response after switch
   } finally {
     Reflect.deleteProperty(globalThis, 'window')
     activateUpstream(null, cache)
+  }
+})
+
+test('RPC errors retain the retryable flag and operation status from the bridge', async () => {
+  const details = { state: 'queued' }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    __apiary: { invoke: async () => {
+      throw { code: 'WAIT_TIMEOUT', message: 'Commit not observed before the deadline', retryable: true, details }
+    } },
+  } })
+  try {
+    await assert.rejects(invoke('management.wait_commit'), (error) => {
+      assert.ok(error instanceof RpcError)
+      assert.equal(error.code, 'WAIT_TIMEOUT')
+      assert.equal(error.retryable, true)
+      assert.deepEqual(error.details, details)
+      return true
+    })
+  } finally {
+    Reflect.deleteProperty(globalThis, 'window')
   }
 })

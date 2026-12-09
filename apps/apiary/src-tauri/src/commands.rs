@@ -21,8 +21,8 @@ use crate::link::{BRIDGE_SOCKET, BridgeLink};
 
 /// 管理 API 的失败回帧。
 ///
-/// 字段与 `bee-apiary-core` 的线上约定一致：调用方按 `code` 判断结果，
-/// `retryable` 由 [`ErrorCode::is_retryable`] 决定，不在前端另建一份表。
+/// 字段与 `bee-apiary-core` 的线上约定一致：`code` 表示失败类别，
+/// `retryable` 保留服务端对这次请求的判定。
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiaryError {
     /// 线上错误码，序列化成 `MANAGEMENT_UNAVAILABLE` 这样的字符串。
@@ -31,16 +31,20 @@ pub struct ApiaryError {
     pub message: String,
     /// 同一请求在原条件下是否可能成功。
     pub retryable: bool,
+    /// 服务端附带的结构化错误信息。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 impl ApiaryError {
-    /// 按错误码的权威 `retryable` 判定构造错误。
+    /// 用码表的默认重试值构造本地错误。
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let retryable = code.is_retryable();
         Self {
             code,
             message: message.into(),
             retryable,
+            details: None,
         }
     }
 
@@ -58,16 +62,17 @@ impl ApiaryError {
             code: ErrorCode::from_wire("BRIDGE_DOWN"),
             message: message.into(),
             retryable: true,
+            details: None,
         }
     }
 
-    /// 按桥回的线上错误体构造。`retryable` 沿用 `ErrorBody` 的判定（已知码以
-    /// 权威表为准），不再采信对端布尔值。
+    /// 保留桥回的线上错误体。
     pub fn from_error_body(body: &bee_apiary_core::rpc::ErrorBody) -> Self {
         Self {
             code: body.code.clone(),
             message: body.message.clone(),
             retryable: body.is_retryable(),
+            details: body.details.clone(),
         }
     }
 }

@@ -424,6 +424,7 @@ fn strict_response_decoding() {
         br#"{"v":2,"id":"a","result":{}}"#.as_slice(),
         br#"{"v":1,"id":null,"result":{}}"#.as_slice(),
         br#"{"v":1,"id":"a","error":{"code":"INTERNAL","message":"m"}}"#.as_slice(),
+        br#"{"v":1,"id":"a","error":{"code":"WAIT_TIMEOUT","message":"m","retryable":true,"details":{},"extra":1}}"#.as_slice(),
     ] {
         assert!(
             Response::decode(bytes).is_err(),
@@ -434,20 +435,50 @@ fn strict_response_decoding() {
 }
 
 #[test]
+fn wait_timeout_preserves_operation_status() {
+    let frame = json!({
+        "v": 1,
+        "id": "wait",
+        "error": {
+            "code": "WAIT_TIMEOUT",
+            "message": "Commit not observed before the deadline",
+            "retryable": true,
+            "details": {
+                "op_id": "ab".repeat(32), "state": "queued", "committed": false,
+                "commit": null, "materialized": false, "business_materialized": false,
+                "head": {"ready": true}
+            }
+        }
+    });
+    let response = Response::decode(&serde_json::to_vec(&frame).unwrap()).unwrap();
+    let error = response.error_body().unwrap();
+    assert_eq!(error.code, ErrorCode::WaitTimeout);
+    assert_eq!(error.details.as_ref(), Some(&frame["error"]["details"]));
+    assert_eq!(serde_json::to_value(response).unwrap(), frame);
+
+    let mut frame = frame;
+    frame["error"]["details"] = json!(null);
+    let response = Response::decode(&serde_json::to_vec(&frame).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(response).unwrap(), frame);
+}
+
+#[test]
 fn error_body_reports_the_retryable_contract() {
     let body = rpc::ErrorBody::new(ErrorCode::WaitTimeout, "later");
     assert!(body.is_retryable());
     let body = rpc::ErrorBody::new(ErrorCode::PermissionDenied, "no");
     assert!(!body.is_retryable());
 
-    // 已知码的线上 retryable 与表冲突时按表归一；未知码保留线上值。
-    let body: rpc::ErrorBody =
-        serde_json::from_str(r#"{"code":"STALE_VERSION","message":"m","retryable":false}"#)
-            .unwrap();
-    assert!(body.is_retryable());
-    let body: rpc::ErrorBody =
-        serde_json::from_str(r#"{"code":"FUTURE_CODE","message":"m","retryable":true}"#).unwrap();
-    assert!(body.is_retryable());
+    for (code, retryable) in [
+        ("RESOURCE_EXHAUSTED", false),
+        ("RESOURCE_EXHAUSTED", true),
+        ("FUTURE_CODE", true),
+    ] {
+        let frame = json!({"code": code, "message": "m", "retryable": retryable});
+        let body: rpc::ErrorBody = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(body.is_retryable(), retryable, "{code}");
+        assert_eq!(serde_json::to_value(body).unwrap(), frame);
+    }
 }
 
 #[test]

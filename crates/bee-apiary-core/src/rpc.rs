@@ -558,53 +558,45 @@ pub enum ResponseBody {
     Error(ErrorBody),
 }
 
-/// 错误体：`{code, message, retryable}`。
+/// 错误体：`{code, message, retryable, details?}`。
 ///
-/// `retryable` 对已知码一律以 [`ErrorCode::is_retryable`] 的权威表为准：解码时若线上
-/// 值与表冲突，按表归一；未识别的码没有表项，保留线上值。这样调用方永远按 `code`
-/// 判断，而不是被对端的布尔值误导。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// `code` 表示失败类别；`retryable` 保留服务端对此次请求的判定。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorBody {
     /// 线上错误码。
     pub code: ErrorCode,
     /// 面向人的说明。
     pub message: String,
     retryable: bool,
+    /// 具体错误附带的结构化信息，例如 `WAIT_TIMEOUT` 的操作状态。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "error_details"
+    )]
+    pub details: Option<Value>,
+}
+
+/// 保留对端显式发送的 `null`，与没有发送 `details` 区分。
+fn error_details<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 impl ErrorBody {
-    /// 按码表构造错误体。
+    /// 用码表中的默认重试值构造本地产生的错误体。
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             retryable: code.is_retryable(),
             code,
             message: message.into(),
+            details: None,
         }
     }
 
     /// 是否可按原参数重试。
     pub fn is_retryable(&self) -> bool {
         self.retryable
-    }
-}
-
-impl<'de> Deserialize<'de> for ErrorBody {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wire {
-            code: ErrorCode,
-            message: String,
-            retryable: bool,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        let retryable = wire.code.known_retryable().unwrap_or(wire.retryable);
-        Ok(Self {
-            code: wire.code,
-            message: wire.message,
-            retryable,
-        })
     }
 }
 
@@ -630,6 +622,12 @@ impl Response {
             id,
             body: ResponseBody::Error(ErrorBody::new(code, message)),
         }
+    }
+
+    /// 关联调用方的请求 id，保留原响应体。
+    pub fn with_id(mut self, id: Id) -> Self {
+        self.id = Some(id);
+        self
     }
 
     /// 回帧 id。
