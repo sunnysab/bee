@@ -11,227 +11,116 @@
 use bee_core::transport::TransportKind;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Monotone counters. `ALL` is the one source of index order and names.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Counter {
-    PacketsSent,
-    BytesSent,
-    PacketsReceived,
-    BytesReceived,
-    TcpEnqueued,
-    TcpEnqueuedBytes,
-    DeliveredPackets,
-    DeliveredBytes,
-    ForwardedPackets,
-    PathQualityMoves,
-    ConfigSubmitAccepted,
-    ConfigSubmitRejected,
-    ConfigCommitted,
-    IpConflicts,
-    HopAuthFailures,
-    ReplayRejects,
-    RebindProbeStarted,
-    RebindProbeSucceeded,
-    /// Logical SDK create/renew tasks started, not wire RPC attempts.
-    PortMappingAttempts,
-    /// Accepted SDK create-task successes, not API enables or external reachability.
-    PortMappingSuccess,
-    /// Accepted SDK renewal-task successes, including the same external tuple.
-    PortMappingRenewSuccess,
-    PortMappingGatewayChanged,
-    /// Mapping answers contradicting this slot's local tuple, not all gateway refusals.
-    PortMappingConflicts,
-    DhtLookupAttempts,
-    DhtAnnounceAttempts,
-    DhtAnnounceSuccess,
-    DhtBootstrapFailures,
-    /// Node-refused selected discovery pairs, not all filtered raw addresses or cooldowns.
-    DiscoveryCandidatesRejected,
-    /// This Node's exact discovery-origin NeighborAuth attempts that reached mutual READY.
-    DiscoveryCandidatesAuthenticated,
-    /// Source Path READY received via its discovery-authenticated UDP4 first hop; not DATA use.
-    CandidateToPathSuccess,
-    /// A source-side READY made a single-hop path usable.
-    DirectSuccess,
-    /// The flow's active path left a dead single-hop path for a relayed one.
-    RelayFallback,
-    /// The flow's active path moved to a different hop sequence, whatever the reason.
-    PathSwitches,
-    /// Initiator half-open handshakes that reached their deadline.
-    DialTimeouts,
-    /// Calls to the Node mapping enable API, including refused calls.
-    PortMappingEnableAttempts,
-    /// Enable calls that created a local client, not gateway successes.
-    PortMappingEnableAccepted,
+macro_rules! metric_labels {
+    ($(#[$doc:meta])* $kind:ident { $($(#[$variant_doc:meta])* $variant:ident => $label:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[repr(usize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $kind {
+            $($(#[$variant_doc])* $variant),+
+        }
+
+        impl $kind {
+            pub const COUNT: usize = [$($label),+].len();
+            pub const ALL: [Self; Self::COUNT] = [$(Self::$variant),+];
+
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+        }
+    };
 }
 
-impl Counter {
-    pub const ALL: [Self; 36] = [
-        Self::PacketsSent,
-        Self::BytesSent,
-        Self::PacketsReceived,
-        Self::BytesReceived,
-        Self::TcpEnqueued,
-        Self::TcpEnqueuedBytes,
-        Self::DeliveredPackets,
-        Self::DeliveredBytes,
-        Self::ForwardedPackets,
-        Self::PathQualityMoves,
-        Self::ConfigSubmitAccepted,
-        Self::ConfigSubmitRejected,
-        Self::ConfigCommitted,
-        Self::IpConflicts,
-        Self::HopAuthFailures,
-        Self::ReplayRejects,
-        Self::RebindProbeStarted,
-        Self::RebindProbeSucceeded,
-        Self::PortMappingAttempts,
-        Self::PortMappingSuccess,
-        Self::PortMappingRenewSuccess,
-        Self::PortMappingGatewayChanged,
-        Self::PortMappingConflicts,
-        Self::DhtLookupAttempts,
-        Self::DhtAnnounceAttempts,
-        Self::DhtAnnounceSuccess,
-        Self::DhtBootstrapFailures,
-        Self::DiscoveryCandidatesRejected,
-        Self::DiscoveryCandidatesAuthenticated,
-        Self::CandidateToPathSuccess,
-        Self::DirectSuccess,
-        Self::RelayFallback,
-        Self::PathSwitches,
-        Self::DialTimeouts,
-        Self::PortMappingEnableAttempts,
-        Self::PortMappingEnableAccepted,
-    ];
-    pub const COUNT: usize = Self::ALL.len();
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::PacketsSent => "packets_sent_total",
-            Self::BytesSent => "bytes_sent_total",
-            Self::PacketsReceived => "packets_received_total",
-            Self::BytesReceived => "bytes_received_total",
-            Self::TcpEnqueued => "tcp_enqueued_total",
-            Self::TcpEnqueuedBytes => "tcp_enqueued_bytes_total",
-            Self::DeliveredPackets => "delivered_packets_total",
-            Self::DeliveredBytes => "delivered_bytes_total",
-            Self::ForwardedPackets => "forwarded_packets_total",
-            Self::PathQualityMoves => "path_quality_moves_total",
-            Self::ConfigSubmitAccepted => "config_submit_accepted_total",
-            Self::ConfigSubmitRejected => "config_submit_rejected_total",
-            Self::ConfigCommitted => "config_committed_total",
-            Self::IpConflicts => "ipam_conflicts_total",
-            Self::HopAuthFailures => "hop_auth_failures_total",
-            Self::ReplayRejects => "replay_rejects_total",
-            Self::RebindProbeStarted => "rebind_probe_started_total",
-            Self::RebindProbeSucceeded => "rebind_probe_succeeded_total",
-            Self::PortMappingAttempts => "port_mapping_attempts_total",
-            Self::PortMappingSuccess => "port_mapping_success_total",
-            Self::PortMappingRenewSuccess => "port_mapping_renew_success_total",
-            Self::PortMappingGatewayChanged => "port_mapping_gateway_changed_total",
-            Self::PortMappingConflicts => "port_mapping_conflicts_total",
-            Self::DhtLookupAttempts => "dht_lookup_attempts_total",
-            Self::DhtAnnounceAttempts => "dht_announce_attempts_total",
-            Self::DhtAnnounceSuccess => "dht_announce_success_total",
-            Self::DhtBootstrapFailures => "dht_bootstrap_failures_total",
-            Self::DiscoveryCandidatesRejected => "discovery_candidates_rejected_total",
-            Self::DiscoveryCandidatesAuthenticated => "discovery_candidates_authenticated_total",
-            Self::CandidateToPathSuccess => "candidate_to_path_success_total",
-            Self::DirectSuccess => "direct_success_total",
-            Self::RelayFallback => "relay_fallback_total",
-            Self::PathSwitches => "path_switches_total",
-            Self::DialTimeouts => "dial_timeouts_total",
-            Self::PortMappingEnableAttempts => "port_mapping_enable_attempts_total",
-            Self::PortMappingEnableAccepted => "port_mapping_enable_accepted_total",
-        }
+metric_labels! {
+    /// 单调递增的计数器，声明顺序与快照中的下标一致。
+    Counter {
+        PacketsSent => "packets_sent_total",
+        BytesSent => "bytes_sent_total",
+        PacketsReceived => "packets_received_total",
+        BytesReceived => "bytes_received_total",
+        TcpEnqueued => "tcp_enqueued_total",
+        TcpEnqueuedBytes => "tcp_enqueued_bytes_total",
+        DeliveredPackets => "delivered_packets_total",
+        DeliveredBytes => "delivered_bytes_total",
+        ForwardedPackets => "forwarded_packets_total",
+        PathQualityMoves => "path_quality_moves_total",
+        ConfigSubmitAccepted => "config_submit_accepted_total",
+        ConfigSubmitRejected => "config_submit_rejected_total",
+        ConfigCommitted => "config_committed_total",
+        IpConflicts => "ipam_conflicts_total",
+        HopAuthFailures => "hop_auth_failures_total",
+        ReplayRejects => "replay_rejects_total",
+        RebindProbeStarted => "rebind_probe_started_total",
+        RebindProbeSucceeded => "rebind_probe_succeeded_total",
+        /// Logical SDK create/renew tasks started, not wire RPC attempts.
+        PortMappingAttempts => "port_mapping_attempts_total",
+        /// Accepted SDK create-task successes, not API enables or external reachability.
+        PortMappingSuccess => "port_mapping_success_total",
+        /// Accepted SDK renewal-task successes, including the same external tuple.
+        PortMappingRenewSuccess => "port_mapping_renew_success_total",
+        PortMappingGatewayChanged => "port_mapping_gateway_changed_total",
+        /// Mapping answers contradicting this slot's local tuple, not all gateway refusals.
+        PortMappingConflicts => "port_mapping_conflicts_total",
+        DhtLookupAttempts => "dht_lookup_attempts_total",
+        DhtAnnounceAttempts => "dht_announce_attempts_total",
+        DhtAnnounceSuccess => "dht_announce_success_total",
+        DhtBootstrapFailures => "dht_bootstrap_failures_total",
+        /// Node-refused selected discovery pairs, not all filtered raw addresses or cooldowns.
+        DiscoveryCandidatesRejected => "discovery_candidates_rejected_total",
+        /// This Node's exact discovery-origin NeighborAuth attempts that reached mutual READY.
+        DiscoveryCandidatesAuthenticated => "discovery_candidates_authenticated_total",
+        /// Source Path READY received via its discovery-authenticated UDP4 first hop; not DATA use.
+        CandidateToPathSuccess => "candidate_to_path_success_total",
+        /// A source-side READY made a single-hop path usable.
+        DirectSuccess => "direct_success_total",
+        /// The flow's active path left a dead single-hop path for a relayed one.
+        RelayFallback => "relay_fallback_total",
+        /// The flow's active path moved to a different hop sequence, whatever the reason.
+        PathSwitches => "path_switches_total",
+        /// Initiator half-open handshakes that reached their deadline.
+        DialTimeouts => "dial_timeouts_total",
+        /// Calls to the Node mapping enable API, including refused calls.
+        PortMappingEnableAttempts => "port_mapping_enable_attempts_total",
+        /// Enable calls that created a local client, not gateway successes.
+        PortMappingEnableAccepted => "port_mapping_enable_accepted_total",
     }
 }
 
-/// Current levels; a later `set` replaces the previous value.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Gauge {
-    Neighbors,
-    Routes,
-    Pending,
-    Inbox,
-    TcpQueued,
-    RetainedBytes,
-    ReassemblyBytes,
-    SyncPending,
-    SyncLagSeconds,
-    GuestLeases,
-    PortMappingActive,
-    PortMappingVerified,
-}
-
-impl Gauge {
-    pub const ALL: [Self; 12] = [
-        Self::Neighbors,
-        Self::Routes,
-        Self::Pending,
-        Self::Inbox,
-        Self::TcpQueued,
-        Self::RetainedBytes,
-        Self::ReassemblyBytes,
-        Self::SyncPending,
-        Self::SyncLagSeconds,
-        Self::GuestLeases,
-        Self::PortMappingActive,
-        Self::PortMappingVerified,
-    ];
-    pub const COUNT: usize = Self::ALL.len();
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Neighbors => "neighbors",
-            Self::Routes => "routes",
-            Self::Pending => "pending",
-            Self::Inbox => "inbox",
-            Self::TcpQueued => "tcp_queued",
-            Self::RetainedBytes => "retained_bytes",
-            Self::ReassemblyBytes => "reassembly_bytes",
-            Self::SyncPending => "sync_pending",
-            Self::SyncLagSeconds => "sync_lag_seconds",
-            Self::GuestLeases => "guest_leases",
-            Self::PortMappingActive => "port_mapping_active",
-            Self::PortMappingVerified => "port_mapping_verified",
-        }
+metric_labels! {
+    /// Current levels; a later `set` replaces the previous value.
+    Gauge {
+        Neighbors => "neighbors",
+        Routes => "routes",
+        Pending => "pending",
+        Inbox => "inbox",
+        TcpQueued => "tcp_queued",
+        RetainedBytes => "retained_bytes",
+        ReassemblyBytes => "reassembly_bytes",
+        SyncPending => "sync_pending",
+        SyncLagSeconds => "sync_lag_seconds",
+        GuestLeases => "guest_leases",
+        PortMappingActive => "port_mapping_active",
+        PortMappingVerified => "port_mapping_verified",
     }
 }
 
-/// Closed drop classes. `classify` maps a stable error code to one of them; the code
-/// itself is never emitted, so an attacker-controlled string cannot create a label.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropReason {
-    Malformed,
-    Unauthorized,
-    Replay,
-    HopAuth,
-    Capacity,
-    Expired,
-    Transport,
-    Other,
-    PacketAclDenied,
+metric_labels! {
+    /// Closed drop classes. `classify` maps a stable error code to one of them; the code
+    /// itself is never emitted, so an attacker-controlled string cannot create a label.
+    DropReason {
+        Malformed => "malformed",
+        Unauthorized => "unauthorized",
+        Replay => "replay",
+        HopAuth => "hop_auth",
+        Capacity => "capacity",
+        Expired => "expired",
+        Transport => "transport",
+        Other => "other",
+        PacketAclDenied => "packet_acl_denied",
+    }
 }
 
 impl DropReason {
-    pub const ALL: [Self; 9] = [
-        Self::Malformed,
-        Self::Unauthorized,
-        Self::Replay,
-        Self::HopAuth,
-        Self::Capacity,
-        Self::Expired,
-        Self::Transport,
-        Self::Other,
-        Self::PacketAclDenied,
-    ];
-    pub const COUNT: usize = Self::ALL.len();
-
     /// Classifies stable codes without retaining peer-controlled strings as labels.
     pub fn classify(code: &str) -> Self {
         if code.ends_with("_RESOURCE_LIMITED")
@@ -273,61 +162,34 @@ impl DropReason {
             _ => Self::Other,
         }
     }
+}
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Malformed => "malformed",
-            Self::Unauthorized => "unauthorized",
-            Self::Replay => "replay",
-            Self::HopAuth => "hop_auth",
-            Self::Capacity => "capacity",
-            Self::Expired => "expired",
-            Self::Transport => "transport",
-            Self::Other => "other",
-            Self::PacketAclDenied => "packet_acl_denied",
-        }
+metric_labels! {
+    /// Why a port mapping request failed. The exact error code stays out of the
+    /// label, so the closed set below is the whole cardinality of the series.
+    MappingFailure {
+        /// Lab scope, HopAuth or TCP-only precondition.
+        Scope => "scope",
+        /// Management policy is absent, denied, pending or unavailable.
+        Policy => "policy",
+        /// The caller's binding does not name this Node's single IPv4 socket.
+        Binding => "binding",
+        /// The backend client, the slot lifecycle or the local generation.
+        Backend => "backend",
+        /// A refusal this module does not know, including a lost membership.
+        Other => "other",
+        /// The gateway operation timed out.
+        Timeout => "timeout",
+        /// The gateway explicitly refused the request.
+        Refused => "refused",
+        /// The requested operation is explicitly unsupported.
+        Unsupported => "unsupported",
+        /// Another asynchronous mapping failure.
+        Failed => "failed",
     }
 }
 
-/// Why a port mapping request failed. The exact error code stays out of the
-/// label, so the closed set below is the whole cardinality of the series.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MappingFailure {
-    /// Lab scope, HopAuth or TCP-only precondition.
-    Scope,
-    /// Management policy is absent, denied, pending or unavailable.
-    Policy,
-    /// The caller's binding does not name this Node's single IPv4 socket.
-    Binding,
-    /// The backend client, the slot lifecycle or the local generation.
-    Backend,
-    /// A refusal this module does not know, including a lost membership.
-    Other,
-    /// The gateway operation timed out.
-    Timeout,
-    /// The gateway explicitly refused the request.
-    Refused,
-    /// The requested operation is explicitly unsupported.
-    Unsupported,
-    /// Another asynchronous mapping failure.
-    Failed,
-}
-
 impl MappingFailure {
-    pub const ALL: [Self; 9] = [
-        Self::Scope,
-        Self::Policy,
-        Self::Binding,
-        Self::Backend,
-        Self::Other,
-        Self::Timeout,
-        Self::Refused,
-        Self::Unsupported,
-        Self::Failed,
-    ];
-    pub const COUNT: usize = Self::ALL.len();
-
     /// Classifies stable mapping failure codes without keeping the string.
     pub fn classify(code: &str) -> Self {
         match code {
@@ -355,36 +217,19 @@ impl MappingFailure {
             _ => Self::Other,
         }
     }
+}
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Scope => "scope",
-            Self::Policy => "policy",
-            Self::Binding => "binding",
-            Self::Backend => "backend",
-            Self::Other => "other",
-            Self::Timeout => "timeout",
-            Self::Refused => "refused",
-            Self::Unsupported => "unsupported",
-            Self::Failed => "failed",
-        }
+metric_labels! {
+    /// Result-count bucket of one completed DHT lookup: `0`, `1..=8`, `9..=32`, `33..=64`.
+    LookupSize {
+        Empty => "empty",
+        UpTo8 => "1_8",
+        UpTo32 => "9_32",
+        UpTo64 => "33_64",
     }
 }
 
-/// Result-count bucket of one completed DHT lookup: `0`, `1..=8`, `9..=32`, `33..=64`.
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LookupSize {
-    Empty,
-    UpTo8,
-    UpTo32,
-    UpTo64,
-}
-
 impl LookupSize {
-    pub const ALL: [Self; 4] = [Self::Empty, Self::UpTo8, Self::UpTo32, Self::UpTo64];
-    pub const COUNT: usize = Self::ALL.len();
-
     /// One bucket per count; anything above 64 lands in the last bucket, because the DHT accepts
     /// at most 64 results per lookup.
     pub fn of(count: usize) -> Self {
@@ -395,34 +240,13 @@ impl LookupSize {
             _ => Self::UpTo64,
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Empty => "empty",
-            Self::UpTo8 => "1_8",
-            Self::UpTo32 => "9_32",
-            Self::UpTo64 => "33_64",
-        }
-    }
 }
 
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistogramKind {
-    /// Confirmed application-probe RTT, never an underlay guess.
-    PathRttMicros,
-    ManagementPersistMicros,
-}
-
-impl HistogramKind {
-    pub const ALL: [Self; 2] = [Self::PathRttMicros, Self::ManagementPersistMicros];
-    pub const COUNT: usize = Self::ALL.len();
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::PathRttMicros => "path_rtt_micros",
-            Self::ManagementPersistMicros => "management_persist_micros",
-        }
+metric_labels! {
+    HistogramKind {
+        /// Confirmed application-probe RTT, never an underlay guess.
+        PathRttMicros => "path_rtt_micros",
+        ManagementPersistMicros => "management_persist_micros",
     }
 }
 
