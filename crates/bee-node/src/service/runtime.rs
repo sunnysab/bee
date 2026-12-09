@@ -1042,6 +1042,41 @@ fn abandon_first_start(
     }
 }
 
+fn open_initialized_service<T>(
+    node: &mut Node,
+    directory: &Path,
+    initialize: bool,
+    guest_bind: Option<SocketAddr>,
+    initialized: &mut bool,
+    open: impl FnOnce(&mut Node, Option<(SocketAddr, super::guest::budget::Ledger)>) -> Result<T>,
+) -> Result<T> {
+    let guest = guest_bind
+        .map(|bind| {
+            super::guest::budget::Ledger::open(
+                &directory.join("service").join(super::GUEST_BUDGET),
+                node.trust.network,
+                node.id(),
+                initialize,
+            )
+            .map(|budget| (bind, budget))
+        })
+        .transpose()?;
+    // 必需的持久状态已建立，后续设备或监听失败时用原状态启动。
+    *initialized = true;
+    open(node, guest)
+}
+
+fn emit_startup(
+    host: bool,
+    node: &mut Node,
+    prepare: impl FnOnce(&mut Node) -> Result<bool>,
+    publish: impl FnOnce(&Node, &str) -> Result<()>,
+) -> Result<bool> {
+    let ready = if host { prepare(node)? } else { true };
+    publish(node, if ready { "ready" } else { "started" })?;
+    Ok(ready)
+}
+
 /// Submit one local command; no automatic replay after an uncertain result.
 pub fn control(socket: &Path, command: &str) -> Result<Value> {
     crate::runtime::handle().block_on(super::control::client(socket, command))
@@ -1355,21 +1390,24 @@ async fn serve_config(
     }
     node.set_path_mode(path_mode)?;
     node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
-    let mut guest = guest_bind.map(|address| super::guest::member::Member::open(
-        &node, address, &directory.join("service").join(super::GUEST_BUDGET), initialize,
-    )).transpose()?;
-    // 持久状态已建立。设备、DNS 或运输启动失败时，下次仍使用既有状态。
-    *initialized = true;
-    for (ticket, endpoints) in bootstraps {
-        node.add_bootstrap(ticket, endpoints, initial, 0)?;
-    }
-    let mut bridge = match host {
-        Some(policy) => {
-            let (tun, routes) = super::host::open(policy)?;
-            Bridge::host(tun, routes)
+    let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
+        for (ticket, endpoints) in bootstraps {
+            node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
-        None => Bridge::default(),
-    };
+        let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
+        let bridge = match host {
+            Some(policy) => {
+                let (tun, routes) = super::host::open(policy)?;
+                Bridge::host(tun, routes)
+            }
+            None => Bridge::default(),
+        };
+        let guest = guest.map(|(bind, budget)| {
+            let policy = guest_policy.ok_or(Error::Invalid("GUEST_HOST_REQUIRES_HOST_MODE"))?;
+            super::guest::member::Member::open(node, bind, budget, policy)
+        }).transpose()?;
+        Ok((bridge, guest))
+    })?;
     let tun_name = bridge.tun_name().map(str::to_owned);
     let mut dns_published = dns_members(&node);
     if let Some(address) = dns_bind {
@@ -1408,11 +1446,6 @@ async fn serve_config(
             return bridge.close_host();
         }
     }
-    let addresses = node.addresses()?;
-    let ips = (
-        node.business_ip(node.id(), false, initial),
-        node.business_ip(node.id(), true, initial),
-    );
     let mut queued_command = None;
     let mut deferred_response: Option<(Result<Value>, tokio::sync::oneshot::Sender<Value>)> = None;
     let start = host_start;
@@ -1439,9 +1472,14 @@ async fn serve_config(
     };
     let result: Result<()> = async {
     // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
-    connectivity.start(&mut node, start.elapsed().as_millis() as u64)?;
-    let ready = json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"mode":if host_mode { "host" } else { "userspace" },"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()});
-    let _ = emit(ready);
+    let now = start.elapsed().as_millis() as u64;
+    connectivity.start(&mut node, now)?;
+    let publish_startup = |event: &str, node: &Node, wall| -> Result<()> {
+        let _ = emit(json!({"event":event,"node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":node.addresses()?,"node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall),"mode":if host_mode { "host" } else { "userspace" },"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()}));
+        Ok(())
+    };
+    let startup_wall = wall()?;
+    let mut ready = emit_startup(host_mode, &mut node, |node| bridge.prepare(node, now), |node, event| publish_startup(event, node, startup_wall))?;
 
         while !stop {
             inputs.check().await?;
@@ -1487,6 +1525,12 @@ async fn serve_config(
                 transport.tick(&mut node, wall, now)?;
             }
             bridge.pump(&mut node, wall, now)?;
+            if !ready && node.kernel_route_version().is_some()
+                && [false, true].into_iter().any(|v6| node.business_ip(node.id(), v6, wall).is_some())
+            {
+                publish_startup("ready", &node, wall)?;
+                ready = true;
+            }
             rpc.tick(&mut node, wall, now).await;
             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                 bridge: &bridge,
@@ -3039,6 +3083,84 @@ mod tests {
         assert!(!marker.exists());
         std::fs::remove_dir_all(&directory).unwrap();
     }
+    #[test]
+    fn host_startup_does_not_emit_ready_when_first_route_confirmation_fails() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let node = &mut lab.nodes[0];
+        let mut events = Vec::new();
+        let failure = emit_startup(
+            true,
+            node,
+            |_| Err(Error::Invalid("HOST_ROUTE_CONFLICT")),
+            |_, event| {
+                events.push(event.to_owned());
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            failure,
+            Err(Error::Invalid("HOST_ROUTE_CONFLICT"))
+        ));
+        assert!(events.is_empty());
+        for (host, result, event) in [
+            (true, false, "started"),
+            (true, true, "ready"),
+            (false, false, "ready"),
+        ] {
+            assert_eq!(
+                emit_startup(
+                    host,
+                    node,
+                    |_| Ok(result),
+                    |_, got| {
+                        assert_eq!(got, event);
+                        Ok(())
+                    }
+                )
+                .unwrap(),
+                event == "ready"
+            );
+        }
+    }
+
+    #[test]
+    fn guest_device_failure_keeps_first_start_marker_and_reopens_ledger() {
+        let directory = Dir::new();
+        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = first_start_marker(&directory.0).unwrap().unwrap();
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let node = &mut lab.nodes[0];
+        let mut initialized = false;
+        let bind = Some("127.0.0.1:0".parse().unwrap());
+        let result = open_initialized_service(
+            node,
+            &directory.0,
+            true,
+            bind,
+            &mut initialized,
+            |_, guest| {
+                assert!(guest.is_some());
+                Err::<(), _>(Error::Invalid("GUEST_DEVICE_TEST_FAILURE"))
+            },
+        );
+        let error =
+            abandon_first_start(&directory.0, Some(marker), initialized, result.unwrap_err());
+        assert!(matches!(error, Error::Invalid("GUEST_DEVICE_TEST_FAILURE")));
+        assert!(first_start_marker(&directory.0).unwrap().is_none());
+        open_initialized_service(
+            node,
+            &directory.0,
+            false,
+            bind,
+            &mut initialized,
+            |_, guest| {
+                assert!(guest.is_some());
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     fn member_control_socket_also_accepts_a_private_directory_outside_run_bee() {
         let dir = Dir::new();

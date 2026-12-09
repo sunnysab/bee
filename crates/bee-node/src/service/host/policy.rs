@@ -244,6 +244,7 @@ fn deserialize_gso<'de, D: serde::Deserializer<'de>>(
 }
 
 /// One parsed `HOST_CONFIG`.
+#[derive(Clone)]
 pub(crate) struct Config {
     pub(super) tun_name: String,
     pub(super) allowed_prefixes: Vec<Prefix>,
@@ -332,6 +333,28 @@ impl Config {
             // 本机地址同时被一条路由覆盖，会让它既本地又远端。
             if routes.iter().any(|route| route.contains(*address)) {
                 return Err(Error::Invalid(HOST_VIEW_OVERLAP));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_guest_addresses(
+        &self,
+        addresses: impl Iterator<Item = IpAddr>,
+    ) -> Result<()> {
+        for address in addresses {
+            // 固定的叶节点地址段独立于普通成员范围；其他治理地址须处于宿主允许的网段内。
+            let leaf = match address {
+                IpAddr::V4(ip) => ip.octets()[0] == 10 && ip.octets()[1] >= 240,
+                IpAddr::V6(ip) => ip.segments()[..4] == [0xfd42, 7, 0, 0],
+            };
+            if !leaf
+                && !self
+                    .allowed_prefixes
+                    .iter()
+                    .any(|prefix| prefix.contains(address))
+            {
+                return Err(Error::Invalid("HOST_GUEST_ADDRESS_OUTSIDE"));
             }
         }
         Ok(())

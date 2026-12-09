@@ -118,6 +118,157 @@ struct Observation {
     routes: Vec<(IpAddr, u8)>,
 }
 
+struct Snapshot {
+    links: Value,
+    v4: Value,
+    v6: Value,
+}
+
+impl Snapshot {
+    fn read(pin: &File, deadline: Instant) -> Result<Self> {
+        let read = |kind, words: &[&str]| {
+            let args: Vec<_> = words.iter().map(|word| (*word).to_owned()).collect();
+            ip_json(pin, kind, &args, deadline)
+        };
+        let routes = |family| {
+            read(
+                "HOST_IP_ROUTE_SHOW",
+                &["-j", family, "route", "show", "table", "all"],
+            )
+        };
+        Ok(Self {
+            links: read("HOST_IP_ADDRESS_SHOW", &["-j", "address", "show"])?,
+            v4: routes("-4")?,
+            v6: routes("-6")?,
+        })
+    }
+
+    fn foreign(&self, index: u32, interface: &str) -> Result<Observation> {
+        let mut routes = routes_of(interface, &self.v4, false)?;
+        routes.extend(routes_of(interface, &self.v6, true)?);
+        Ok(Observation {
+            local: addresses_of(index, &self.links)?,
+            routes,
+        })
+    }
+
+    fn contains(
+        &self,
+        index: u32,
+        interface: &str,
+        addresses: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<CidrPrefix>,
+    ) -> Result<bool> {
+        let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+        let Some(link) = self
+            .links
+            .as_array()
+            .ok_or_else(malformed)?
+            .iter()
+            .find(|link| {
+                link["ifindex"].as_u64() == Some(u64::from(index))
+                    && link["ifname"].as_str() == Some(interface)
+            })
+        else {
+            return Ok(false);
+        };
+        let mut installed_addresses = BTreeSet::new();
+        if let Some(entries) = link.get("addr_info") {
+            for entry in entries.as_array().ok_or_else(malformed)? {
+                let Some(address) = entry["local"]
+                    .as_str()
+                    .and_then(|ip| ip.parse::<IpAddr>().ok())
+                else {
+                    continue;
+                };
+                let width = if address.is_ipv4() { 32 } else { 128 };
+                if entry["prefixlen"].as_u64() == Some(width)
+                    && !["tentative", "dadfailed"]
+                        .iter()
+                        .any(|key| entry[key].as_bool() == Some(true))
+                {
+                    installed_addresses.insert(address);
+                }
+            }
+        }
+        if !addresses.is_subset(&installed_addresses) {
+            return Ok(false);
+        }
+        let mut installed_routes = BTreeSet::new();
+        for (value, ipv6) in [(&self.v4, false), (&self.v6, true)] {
+            for entry in value.as_array().ok_or_else(malformed)? {
+                if let Some(prefix) = installed_route(entry, interface, ipv6)? {
+                    installed_routes.insert(prefix);
+                }
+            }
+        }
+        Ok(routes.is_subset(&installed_routes))
+    }
+}
+
+/// 确认主表中的精确直连路由；同名前缀在其他表或通过其他下一跳不算已安装。
+fn installed_route(entry: &Value, interface: &str, ipv6: bool) -> Result<Option<CidrPrefix>> {
+    if entry["dev"].as_str() != Some(interface)
+        || !entry.get("table").is_none_or(|table| {
+            matches!(table.as_str(), Some("main" | "254")) || table.as_u64() == Some(254)
+        })
+        || !entry
+            .get("type")
+            .is_none_or(|kind| kind.as_str() == Some("unicast"))
+        || ["gateway", "via", "nexthops", "nhid", "encap", "from", "tos"]
+            .iter()
+            .any(|key| entry.get(key).is_some())
+    {
+        return Ok(None);
+    }
+    let destination = entry["dst"]
+        .as_str()
+        .ok_or(Error::Invalid("HOST_SNAPSHOT_MALFORMED"))?;
+    let (address, width) = match destination {
+        "default" if ipv6 => (std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+        "default" => (std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
+        _ => prefix_of(
+            destination.strip_prefix("unicast ").unwrap_or(destination),
+            ipv6,
+        )?,
+    };
+    Ok(Some(CidrPrefix::new(address, width)?))
+}
+
+pub(in crate::service) fn check_guest_binding(
+    config: &Config,
+    addresses: &BTreeSet<IpAddr>,
+    routes: &BTreeSet<CidrPrefix>,
+    endpoints: &BTreeSet<IpAddr>,
+    deadline: Instant,
+) -> Result<()> {
+    let snapshot = Snapshot::read(&pin_ip()?, deadline)?;
+    check_guest_snapshot(&snapshot, config, addresses, routes, endpoints)
+}
+
+fn check_guest_snapshot(
+    snapshot: &Snapshot,
+    config: &Config,
+    addresses: &BTreeSet<IpAddr>,
+    routes: &BTreeSet<CidrPrefix>,
+    endpoints: &BTreeSet<IpAddr>,
+) -> Result<()> {
+    config.check_guest_addresses(
+        addresses
+            .iter()
+            .copied()
+            .chain(routes.iter().map(CidrPrefix::addr)),
+    )?;
+    // 校验新绑定时连 Guest TUN 上已有的地址及路由也计入冲突检查。
+    conflicts(
+        &snapshot.foreign(0, "")?,
+        addresses,
+        routes,
+        &BTreeSet::new(),
+        endpoints,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rule {
     selector: Coexist,
@@ -168,6 +319,7 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
 impl Resource {
     /// 创建同一进程持有的 TUN；不创建其他 Bee 进程。
     pub(super) fn create(config: Config, deadline: Instant) -> Result<(Self, crate::tun::Tun)> {
+        require_tool_net_admin()?;
         let watcher = watch()?;
         let pin = pin_ip()?;
         let nft = pin_nft()?;
@@ -213,7 +365,12 @@ impl Resource {
             state: Mutex::new(State::default()),
         };
         resource.check()?;
-        if resource.nat_ownership(deadline)? != Ownership::Absent {
+        if resource.nat_ownership(deadline).inspect_err(|error| {
+            if matches!(error, Error::Invalid("HOST_NAT_LIST")) {
+                eprintln!("HOST_NAT_LIST: nft must be able to list tables in the current netns; verify inherited CAP_NET_ADMIN and the namespace permissions");
+            }
+        })? != Ownership::Absent {
+            eprintln!("HOST_NAT_FOREIGN: inet bee_nat has no ownership proof for this instance. Recreate the instance-owned netns after an unclean exit, or in a persistent netns verify the previous instance's table marker and ownership before removing its rules and reviewing forwarding settings. Leave external rules unchanged.");
             return Err(Error::Invalid("HOST_NAT_FOREIGN"));
         }
         let tun = crate::tun::Tun::from_file(file, &resource.name, resource.index, vnet)?;
@@ -352,6 +509,27 @@ impl Resource {
         Ok(())
     }
 
+    pub(crate) fn check_materialized(
+        &self,
+        addresses: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<CidrPrefix>,
+        masquerade: &BTreeSet<CidrPrefix>,
+        endpoints: &BTreeSet<IpAddr>,
+        deadline: Instant,
+    ) -> Result<bool> {
+        self.check()?;
+        let snapshot = self.snapshot(deadline)?;
+        conflicts(
+            &snapshot.foreign(self.index, &self.name)?,
+            addresses,
+            routes,
+            masquerade,
+            endpoints,
+        )?;
+        self.check()?;
+        snapshot.contains(self.index, &self.name, addresses, routes)
+    }
+
     /// Runs one fixed `ip` invocation against the recorded link within the request deadline.
     /// The argv shape, the device and the accepted view are re-checked first; an install also
     /// re-reads the host state and re-checks the whole accepted view against it. Nothing is looked
@@ -477,8 +655,14 @@ impl Resource {
             Some(delete) => delete + &ruleset,
             None => ruleset,
         };
-        self.nft_call("HOST_NAT_WRITE", &["-f", "-"], Some(&document), deadline)
-            .map(|_| ())
+        self.nft_call("HOST_NAT_WRITE", &["-f", "-"], Some(&document), deadline)?;
+        if ownership == Ownership::Absent {
+            eprintln!(
+                "HOST_NAT_OWNED: netns={}:{} table=inet/bee_nat marker={}",
+                self.netns.0, self.netns.1, self.nat_marker
+            );
+        }
+        Ok(())
     }
 
     fn remove_nat(&self, deadline: Instant) -> Result<()> {
@@ -633,46 +817,17 @@ impl Resource {
     /// Reads the current host addresses and every-table routes as JSON, all within one deadline.
     /// The write side stays on exact host routes in the main table; this is read-only inspection.
     fn observe(&self, deadline: Instant) -> Result<Observation> {
-        let links = self.json("HOST_IP_ADDRESS_SHOW", &["-j", "address", "show"], deadline)?;
-        let v4 = self.json(
-            "HOST_IP_ROUTE_SHOW",
-            &["-j", "-4", "route", "show", "table", "all"],
-            deadline,
-        )?;
-        let v6 = self.json(
-            "HOST_IP_ROUTE_SHOW",
-            &["-j", "-6", "route", "show", "table", "all"],
-            deadline,
-        )?;
-        let mut observation = Observation {
-            local: addresses_of(self.index, &links)?,
-            routes: Vec::new(),
-        };
-        for (value, ipv6) in [(&v4, false), (&v6, true)] {
-            observation
-                .routes
-                .extend(routes_of(&self.name, value, ipv6)?);
-        }
-        Ok(observation)
+        self.snapshot(deadline)?.foreign(self.index, &self.name)
     }
 
-    fn json(
-        &self,
-        kind: &'static str,
-        args: &[&str],
-        deadline: Instant,
-    ) -> Result<serde_json::Value> {
-        let words = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        self.read_json(kind, &words, deadline)
+    fn snapshot(&self, deadline: Instant) -> Result<Snapshot> {
+        Snapshot::read(&self.pin, deadline)
     }
 
     fn read_json(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<Value> {
-        let output = self.execute(kind, args, true, deadline)?;
-        serde_json::from_slice(&output).map_err(|_| Error::Invalid("HOST_SNAPSHOT_MALFORMED"))
+        ip_json(&self.pin, kind, args, deadline)
     }
 
-    /// Spawns the pinned `ip`, then supervises it until it exits or the request deadline passes.
-    /// Cleanup uses the same runner but is permitted after a stop signal.
     fn execute(
         &self,
         kind: &'static str,
@@ -680,36 +835,49 @@ impl Resource {
         capture: bool,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
-        if Instant::now() >= deadline {
-            return Err(Error::Invalid("HOST_IP_DEADLINE"));
-        }
-        // The executable is pinned by policy before the device exists; the descriptor, not the
-        // path, is what gets executed below.
-        let mut command = Command::new(format!("/proc/self/fd/{}", self.pin.as_raw_fd()));
-        command
-            .args(args)
-            // No inherited environment can influence the helper, not even a loader variable.
-            .env_clear()
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(if capture {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        let mut child = command
-            .spawn()
-            .map_err(|_| Error::Invalid("HOST_IP_SPAWN"))?;
-        let (status, output) = if capture {
-            collect(&mut child, deadline)?
+        execute_ip(&self.pin, kind, args, capture, deadline)
+    }
+}
+
+fn ip_json(pin: &File, kind: &'static str, args: &[String], deadline: Instant) -> Result<Value> {
+    let output = execute_ip(pin, kind, args, true, deadline)?;
+    serde_json::from_slice(&output).map_err(|_| Error::Invalid("HOST_SNAPSHOT_MALFORMED"))
+}
+
+/// 执行已验证、固定到文件描述符的 ip，并在期限内回收子进程。
+fn execute_ip(
+    pin: &File,
+    kind: &'static str,
+    args: &[String],
+    capture: bool,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    if Instant::now() >= deadline {
+        return Err(Error::Invalid("HOST_IP_DEADLINE"));
+    }
+    let mut command = Command::new(format!("/proc/self/fd/{}", pin.as_raw_fd()));
+    command
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(if capture {
+            Stdio::piped()
         } else {
-            (supervise(&mut child, deadline)?, Vec::new())
-        };
-        if status.success() {
-            Ok(output)
-        } else {
-            Err(Error::Invalid(kind))
-        }
+            Stdio::null()
+        });
+    let mut child = command
+        .spawn()
+        .map_err(|_| Error::Invalid("HOST_IP_SPAWN"))?;
+    let (status, output) = if capture {
+        collect(&mut child, deadline)?
+    } else {
+        (supervise(&mut child, deadline)?, Vec::new())
+    };
+    if status.success() {
+        Ok(output)
+    } else {
+        Err(Error::Invalid(kind))
     }
 }
 
@@ -771,6 +939,55 @@ fn write_document(mut pipe: ChildStdin, document: &str, deadline: Instant) -> Re
         }
     }
     Ok(())
+}
+
+fn require_tool_net_admin() -> Result<()> {
+    // Linux UAPI：普通可执行文件通过 ambient capability，或通过未禁用的 root exec 规则获得权限。
+    const CAP_NET_ADMIN: libc::c_ulong = 12;
+    // SAFETY: 这些查询只接受整数参数，不修改当前线程，也不访问指针。
+    let (ambient, uid, euid, securebits, bounding) = unsafe {
+        (
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+                CAP_NET_ADMIN,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ),
+            libc::getuid(),
+            libc::geteuid(),
+            libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0),
+            libc::prctl(
+                libc::PR_CAPBSET_READ,
+                CAP_NET_ADMIN,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ),
+        )
+    };
+    if child_receives_net_admin(
+        uid == 0 && euid == 0,
+        ambient == 1,
+        securebits,
+        bounding == 1,
+    ) {
+        return Ok(());
+    }
+    eprintln!(
+        "HOST_CHILD_NET_ADMIN_REQUIRED: ip and nft need CAP_NET_ADMIN after exec; use a root service with CAP_NET_ADMIN or configure AmbientCapabilities=CAP_NET_ADMIN. Setting a file capability on bee alone is insufficient."
+    );
+    Err(Error::Invalid("HOST_CHILD_NET_ADMIN_REQUIRED"))
+}
+
+fn child_receives_net_admin(
+    root: bool,
+    ambient: bool,
+    securebits: libc::c_int,
+    bounding: bool,
+) -> bool {
+    const SECBIT_NOROOT: libc::c_int = 1;
+    ambient || (root && securebits >= 0 && securebits & SECBIT_NOROOT == 0 && bounding)
 }
 
 fn pin_nft() -> Result<File> {
@@ -1275,10 +1492,12 @@ fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(I
     let mut prefixes = Vec::new();
     for entry in entries {
         let entry = entry.as_object().ok_or_else(malformed)?;
-        // The table is a name or a numeric id depending on the iproute2 release; only the `local`
-        // table is excluded, because it holds the addresses themselves.
+        // iproute2 可以用名称或数字表示路由表。普通成员单独核对本机地址；Guest 前置
+        // 检查也把 local 表中手动配置的目的前缀计入冲突。
         if let Some(table) = entry.get("table") {
-            if table.as_str() == Some("local") {
+            if !ours.is_empty()
+                && (matches!(table.as_str(), Some("local" | "255")) || table.as_u64() == Some(255))
+            {
                 continue;
             }
             if table.as_str().is_none() && table.as_u64().is_none() {
@@ -1302,10 +1521,11 @@ fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(I
             None => (declared.unwrap_or("unicast"), destination),
         };
         if address_derived(kind) {
-            // Reported by the address snapshot, not as a forwarding prefix.
-            continue;
-        }
-        if !forwarding(kind) {
+            if !ours.is_empty() {
+                // 普通成员的本地地址通过地址快照检查。
+                continue;
+            }
+        } else if !forwarding(kind) {
             return Err(malformed());
         }
         let device = match entry.get("dev") {
@@ -1321,7 +1541,7 @@ fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(I
         if prefix.1 == 0 {
             continue;
         }
-        if device == Some(ours) {
+        if !ours.is_empty() && device == Some(ours) {
             continue;
         }
         // A `throw` rule does not capture the prefix: it only records that this table has no
@@ -2169,6 +2389,85 @@ priority = 5200";
             routes_of("bee0", &v4, false).expect("ipv4 route snapshot"),
             routes_of("bee0", &v6, true).expect("ipv6 route snapshot"),
         )
+    }
+
+    #[test]
+    fn host_tools_need_ambient_capability_or_root_exec_capability() {
+        assert!(!child_receives_net_admin(false, false, 0, true));
+        assert!(child_receives_net_admin(false, true, 0, true));
+        assert!(child_receives_net_admin(true, false, 0, true));
+        assert!(!child_receives_net_admin(true, false, 0, false));
+        assert!(!child_receives_net_admin(true, false, 1, true));
+        assert!(!child_receives_net_admin(true, false, -1, true));
+    }
+
+    #[test]
+    fn a_deleted_host_route_or_address_is_no_longer_materialized() {
+        let addresses = set(&["10.7.0.1", "fd00::1"]);
+        let routes = prefixes(&["10.7.0.2", "fd00::2"]);
+        let mut snapshot = Snapshot {
+            links: serde_json::json!([{"ifindex": 4, "ifname": "bee0", "addr_info": [
+                {"family": "inet", "local": "10.7.0.1", "prefixlen": 32},
+                {"family": "inet6", "local": "fd00::1", "prefixlen": 128}
+            ]}]),
+            v4: serde_json::json!([{"dst": "10.7.0.2", "dev": "bee0"}]),
+            v6: serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "table": "main"}]),
+        };
+        assert!(snapshot.contains(4, "bee0", &addresses, &routes).unwrap());
+        let observed = snapshot.v6.clone();
+        for replacement in [
+            serde_json::json!([]),
+            serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "table": 100}]),
+            serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "gateway": "fd00::3"}]),
+        ] {
+            snapshot.v6 = replacement;
+            assert!(!snapshot.contains(4, "bee0", &addresses, &routes).unwrap());
+        }
+        snapshot.v6 = observed;
+        snapshot.links[0]["addr_info"].as_array_mut().unwrap().pop();
+        assert!(!snapshot.contains(4, "bee0", &addresses, &routes).unwrap());
+    }
+
+    #[test]
+    fn guest_binding_refuses_host_routes_in_any_table_before_install() {
+        let config = Config::defaults().unwrap();
+        let addresses = set(&["10.240.1.3", "fd42:7::3"]);
+        let routes = prefixes(&["10.240.1.2", "fd42:7::2"]);
+        let mut snapshot = Snapshot {
+            links: serde_json::json!([]),
+            v4: serde_json::json!([{"dst": "default", "dev": "wan0"}]),
+            v6: serde_json::json!([]),
+        };
+        let check = |snapshot: &Snapshot| {
+            check_guest_snapshot(snapshot, &config, &addresses, &routes, &BTreeSet::new())
+        };
+        check(&snapshot).unwrap();
+        snapshot.v4 = serde_json::json!([{"dst": "10.240.0.0/16", "dev": "lan0", "table": 100}]);
+        assert_eq!(failure(check(&snapshot)), "HOST_ROUTE_CONFLICT");
+        snapshot.v4 = serde_json::json!([]);
+        snapshot.v6 = serde_json::json!([{"type": "local", "dst": "fd42:7::/64", "dev": "lo", "table": "local"}]);
+        assert_eq!(failure(check(&snapshot)), "HOST_ROUTE_CONFLICT");
+        snapshot.v6 = serde_json::json!([]);
+        assert_eq!(
+            failure(check_guest_snapshot(
+                &snapshot,
+                &config,
+                &addresses,
+                &routes,
+                &set(&["fd42:7::2"])
+            )),
+            "HOST_ENDPOINT_CONFLICT"
+        );
+        assert_eq!(
+            failure(check_guest_snapshot(
+                &snapshot,
+                &config,
+                &addresses,
+                &prefixes(&["10.9.0.2"]),
+                &BTreeSet::new()
+            )),
+            "HOST_GUEST_ADDRESS_OUTSIDE"
+        );
     }
 
     #[test]

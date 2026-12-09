@@ -1,5 +1,5 @@
 //! Member-issued Guest metadata and explicitly isolated runtime components.
-mod budget;
+pub(super) mod budget;
 pub(super) mod bundle;
 pub(super) mod host;
 #[cfg(test)]

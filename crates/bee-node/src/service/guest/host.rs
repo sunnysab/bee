@@ -2,7 +2,7 @@
 use super::{budget::Ledger, bundle::refresh as credentials};
 use crate::{Bucket, Node, service::guest_admission::Initial, stream::Framed, tcp::Carrier};
 use bee_core::{
-    Error, NetworkId, NodeId, Result,
+    Error, Result,
     service::{
         channel::VerifiedGuestContext,
         grant::Capability,
@@ -16,8 +16,7 @@ use bee_wire::{FrameKind, classify};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::ErrorKind,
-    net::{SocketAddr, TcpListener},
-    path::Path,
+    net::{IpAddr, SocketAddr, TcpListener},
 };
 
 const CLIENTS: usize = 32;
@@ -228,12 +227,20 @@ fn guest_control(
 }
 
 impl Host {
+    #[cfg(test)]
     pub(crate) fn bind(
         bind: SocketAddr,
-        path: &Path,
-        network: NetworkId,
-        owner: NodeId,
+        path: &std::path::Path,
+        network: bee_core::NetworkId,
+        owner: bee_core::NodeId,
         initialize: bool,
+    ) -> Result<Self> {
+        Self::bind_with_budget(bind, || Ledger::open(path, network, owner, initialize))
+    }
+
+    pub(crate) fn bind_with_budget(
+        bind: SocketAddr,
+        budget: impl FnOnce() -> Result<Ledger>,
     ) -> Result<Self> {
         // An ordinary OS listener carries the guest control plane, which is unauthenticated up to
         // `guest_initial`: only a permit-less deployment that declared no host policy reaches
@@ -246,14 +253,11 @@ impl Host {
         let listener = TcpListener::bind(bind)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        Self::open(
+        Ok(Self::open(
             Listener::Lab(listener.into()),
             address,
-            path,
-            network,
-            owner,
-            initialize,
-        )
+            budget()?,
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -261,8 +265,7 @@ impl Host {
         node: &Node,
         permit: &crate::permit::HostPermit,
         bind: SocketAddr,
-        path: &Path,
-        initialize: bool,
+        budget: Ledger,
     ) -> Result<Self> {
         Self::native_context(node, permit)?;
         if bind.port() == 0 {
@@ -270,14 +273,7 @@ impl Host {
         }
         let mut listener = crate::stream::native_listener(permit, bind)?;
         let address = listener.local_addr()?;
-        Self::open(
-            Listener::Native(listener),
-            address,
-            path,
-            node.trust.network,
-            node.id(),
-            initialize,
-        )
+        Ok(Self::open(Listener::Native(listener), address, budget))
     }
 
     #[cfg(target_os = "linux")]
@@ -295,16 +291,8 @@ impl Host {
         permit.check()
     }
 
-    fn open(
-        listener: Listener,
-        address: SocketAddr,
-        path: &Path,
-        network: NetworkId,
-        owner: NodeId,
-        initialize: bool,
-    ) -> Result<Self> {
-        let budget = Ledger::open(path, network, owner, initialize)?;
-        Ok(Self {
+    fn open(listener: Listener, address: SocketAddr, budget: Ledger) -> Self {
+        Self {
             listener: Some(listener),
             address,
             clients: Vec::new(),
@@ -317,7 +305,31 @@ impl Host {
             rejected: 0,
             pull_rate: Bucket::new(8, 4),
             last_error: None,
-        })
+        }
+    }
+
+    pub(crate) fn endpoints(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        std::iter::once(self.address.ip()).chain(self.clients.iter().map(|client| client.peer.ip()))
+    }
+
+    pub(crate) fn reject_binding(
+        &mut self,
+        key: Key,
+        error: &Error,
+        node: &mut Node,
+        wall: u64,
+        now: u64,
+    ) {
+        if let Some(index) = self.clients.iter().position(|client| {
+            client
+                .active
+                .as_ref()
+                .is_some_and(|active| active.key() == key)
+        }) {
+            let mut client = self.clients.remove(index);
+            self.failure(error);
+            self.retire(&mut client, node, wall, now);
+        }
     }
 
     pub(crate) fn address(&self) -> Result<SocketAddr> {
@@ -983,8 +995,17 @@ impl Host {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn deliver(&mut self, write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.deliver_configured(|_| true, write)
+    }
+
     /// The nonblocking sink must accept a whole IP before it is removed from this queue.
-    pub(crate) fn deliver(&mut self, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    pub(crate) fn deliver_configured(
+        &mut self,
+        configured: impl Fn(Key) -> bool,
+        mut write: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         if self.closed {
             return Err(Error::Invalid("GUEST_HOST_CLOSED"));
         }
@@ -997,6 +1018,10 @@ impl Host {
                 break;
             };
             let key = *key;
+            if !configured(key) {
+                self.received.pop_front();
+                continue;
+            }
             let Some(index) = self.clients.iter().position(|client| {
                 client
                     .active
@@ -1152,8 +1177,8 @@ mod tests {
     #[test]
     fn ordinary_bind_stays_on_loopback_and_rejects_everything_else() {
         // The permit-less guest control plane has no host declaration behind it, so a wildcard,
-        // a group, a broadcast and an ordinary off-host unicast address are all refused before a
-        // ledger is opened. Only a loopback tuple reaches the OS listener.
+        // a group, a broadcast and an ordinary off-host unicast address are all refused. Only a
+        // loopback tuple reaches the OS listener.
         for address in [
             "0.0.0.0:49001",
             "[::]:49001",
@@ -1166,7 +1191,7 @@ mod tests {
                 matches!(
                     Host::bind(
                         address.parse().unwrap(),
-                        Path::new("unused-budget"),
+                        std::path::Path::new("unused-budget"),
                         [1; 32],
                         [2; 32],
                         true
