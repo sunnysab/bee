@@ -426,13 +426,22 @@ def reserve_onboarding_ipv6(plane, governance):
                         'onboarding governance materialized', timeout=20)
         result = run([str(BINARY), 'admin', 'ipam', 'reserve', '--socket',
                       plane.configs[0]['admin_socket'], '--admin-key', str(authority_file),
-                      '--signer', str(authority_file), '--wait', '--claim', secrets.token_hex(32),
+                      '--signer', str(authority_file), '--claim', secrets.token_hex(32),
                       '--pool', pool, '--node-id', device['node'], '--address', address])
         if result.returncode:
             state = plane.control(0, {'op': 'config_status'}, 'config_status')
             stderr = Path(plane.daemons[0].stderr.name).read_text()
             raise RuntimeError(f'ONBOARD_IPV6_RESERVE:{address}:{result.stderr.strip()}:'
                                f'{state}:MEMBER_STDERR:{stderr}')
+        op = json.loads(result.stdout)['op_id']
+
+        def committed():
+            # 用本机只读控制 socket 查提交结果；治理落盘期间 Admin 视图会暂时不可用。
+            row = json.loads(checked([str(BINARY), 'admin', '--socket',
+                                      plane.configs[0]['control_socket'], 'governance', 'op-status', op]))
+            return row if row['state'] == 'committed' else None
+
+        BASE.wait_until(committed, f'onboarding IPv6 reserve {address}: {op}', timeout=30)
     return assigned
 
 
