@@ -4,7 +4,7 @@ use crate::{
     identity,
     membership::Ticket,
 };
-use bee_wire::envelope::SignedFrame;
+use bee_wire::envelope::{SignedFrame, UDP_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerContextId([u8; 32]);
@@ -61,7 +61,41 @@ pub struct PeeringTrust {
     local: (NetworkId, NodeId),
     remote: (NetworkId, NodeId),
     authority: [u8; 32],
-    known_ticket: Option<Ticket>,
+    known: Option<KnownTicket>,
+}
+
+#[derive(Clone)]
+struct KnownTicket {
+    ticket: Ticket,
+    deadline: Option<u64>,
+}
+
+pub struct VerifiedPeeringControl {
+    context: PeerContextId,
+    envelope: Envelope,
+    ticket: Ticket,
+}
+
+impl VerifiedPeeringControl {
+    pub fn payload(&self) -> &Payload {
+        &self.envelope.payload
+    }
+
+    pub fn ticket(&self) -> &Ticket {
+        &self.ticket
+    }
+
+    pub(crate) fn into_parts(self, trust: &PeeringTrust, wall: u64) -> Result<(Payload, Ticket)> {
+        if self.context != trust.context
+            || self.envelope.recipient != trust.local.1
+            || self.envelope.origin != trust.remote.1
+            || self.envelope.expires <= wall
+            || self.envelope.issued > wall.saturating_add(crate::control::FUTURE_ISSUE_SKEW_SECS)
+        {
+            return Err(Error::Invalid("BAD_PEERING_CONTROL"));
+        }
+        Ok((self.envelope.payload, self.ticket))
+    }
 }
 
 impl PeeringTrust {
@@ -80,7 +114,7 @@ impl PeeringTrust {
             local,
             remote,
             authority,
-            known_ticket: None,
+            known: None,
         })
     }
 
@@ -97,12 +131,21 @@ impl PeeringTrust {
         self.local < self.remote
     }
 
+    pub fn authority(&self) -> [u8; 32] {
+        self.authority
+    }
+
+    pub fn known_ticket(&self) -> Option<&Ticket> {
+        self.known.as_ref().map(|known| &known.ticket)
+    }
+
     pub fn decode_control(
         &self,
-        parsed: &SignedFrame<'_>,
+        bytes: &[u8],
         pending_ticket: Option<&Ticket>,
         wall: u64,
-    ) -> Result<(Envelope, Ticket)> {
+    ) -> Result<VerifiedPeeringControl> {
+        let parsed = SignedFrame::decode(bytes, UDP_MAX)?;
         if *parsed.network != self.context.bytes()
             || *parsed.recipient != self.local.1
             || parsed.header.hop_limit != 1
@@ -110,7 +153,7 @@ impl PeeringTrust {
         {
             return Err(Error::Invalid("BAD_PEERING_CONTROL"));
         }
-        crate::control::check_freshness(parsed, wall)?;
+        crate::control::check_freshness(&parsed, wall)?;
         let payload = Payload::decode_peering(parsed.header.message_type, parsed.payload)?;
         let ticket = match &payload {
             Payload::Signal {
@@ -129,16 +172,22 @@ impl PeeringTrust {
             &parsed.signature_input(),
             parsed.signature,
         )?;
-        Ok((
-            Envelope::from_signed(parsed, self.remote.1, payload),
+        Ok(VerifiedPeeringControl {
+            context: self.context,
+            envelope: Envelope::from_signed(&parsed, self.remote.1, payload),
             ticket,
-        ))
+        })
     }
 
     /// 受保护的本机输入可提供历史签名票据，包括已知撤销。
     pub fn observe_ticket(&mut self, ticket: Ticket) -> Result<()> {
         self.check_ticket(&ticket, ticket.claims.not_before)?;
-        self.known_ticket = Some(ticket);
+        if self.known_ticket() != Some(&ticket) {
+            self.known = Some(KnownTicket {
+                ticket,
+                deadline: None,
+            });
+        }
         Ok(())
     }
 
@@ -147,7 +196,7 @@ impl PeeringTrust {
         if identity::node_id(&ticket.claims.subject) != self.remote.1 {
             return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
         }
-        if let Some(known) = &self.known_ticket {
+        if let Some(known) = self.known_ticket() {
             if ticket.claims.revision < known.claims.revision {
                 return Err(Error::Invalid("PEERING_STALE_REVISION"));
             }
@@ -173,8 +222,7 @@ impl PeeringTrust {
             && claims.data
             && (claims.not_before..claims.expires).contains(&wall)
             && self
-                .known_ticket
-                .as_ref()
+                .known_ticket()
                 .is_none_or(|known| claims.revision > known.claims.revision || ticket == known)
     }
 
@@ -185,7 +233,7 @@ impl PeeringTrust {
             && gateway.authority == self.authority
             && (gateway.not_before..gateway.expires).contains(&wall)
             && now < gateway.deadline
-            && self.known_ticket.as_ref().is_some_and(|known| {
+            && self.known_ticket().is_some_and(|known| {
                 known.claims.revision == gateway.revision
                     && !known.claims.revoked
                     && known.claims.data
@@ -193,28 +241,44 @@ impl PeeringTrust {
     }
 
     pub(crate) fn verified(
-        &self,
-        ticket: &Ticket,
+        &mut self,
+        ticket: Ticket,
         cert_expires: u64,
         wall: u64,
         now: u64,
     ) -> Result<VerifiedGateway> {
-        self.eligible(ticket, wall)?;
-        let expires = cert_expires.min(ticket.claims.expires);
+        self.eligible(&ticket, wall)?;
+        let claims = &ticket.claims;
+        let expires = cert_expires.min(claims.expires);
         if expires <= wall {
             return Err(Error::Invalid("PEERING_CERT_EXPIRED"));
         }
-        let deadline = now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000));
-        Ok(VerifiedGateway {
+        let monotonic = |expires: u64| now.saturating_add((expires - wall).saturating_mul(1000));
+        let ticket_deadline = self
+            .known
+            .as_ref()
+            .filter(|known| known.ticket == ticket)
+            .and_then(|known| known.deadline)
+            .unwrap_or_else(|| monotonic(claims.expires));
+        let deadline = ticket_deadline.min(monotonic(cert_expires));
+        if now >= deadline {
+            return Err(Error::Invalid("PEERING_TICKET_DENIED"));
+        }
+        let gateway = VerifiedGateway {
             context: self.context,
             network: self.remote.0,
             peer: self.remote.1,
             authority: self.authority,
-            revision: ticket.claims.revision,
-            not_before: ticket.claims.not_before,
+            revision: claims.revision,
+            not_before: claims.not_before,
             expires,
             deadline,
-        })
+        };
+        self.known = Some(KnownTicket {
+            ticket,
+            deadline: Some(ticket_deadline),
+        });
+        Ok(gateway)
     }
 }
 
@@ -255,7 +319,7 @@ impl VerifiedGateway {
 mod tests {
     use super::*;
     use crate::{
-        control::{ControlSender, SessionMode, UDP_MAX},
+        control::{ControlSender, SessionMode},
         identity::Identity,
         membership::TicketClaims,
     };
@@ -329,10 +393,8 @@ mod tests {
                 .unwrap()
         };
         let valid = send(&mut sender, &ticket);
-        let verify = |pin: &PeeringTrust, frame: &[u8], now| {
-            pin.decode_control(&SignedFrame::decode(frame, UDP_MAX).unwrap(), None, now)
-        };
-        assert_eq!(verify(&pin, &valid, 50).unwrap().1, ticket);
+        let verify = |pin: &PeeringTrust, frame: &[u8], now| pin.decode_control(frame, None, now);
+        assert_eq!(verify(&pin, &valid, 50).unwrap().ticket(), &ticket);
         assert!(verify(&pin, &valid, 90).is_err());
         for wrong in [
             Ticket::sign(claims.clone(), &wrong_root).unwrap(),

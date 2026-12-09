@@ -1,19 +1,24 @@
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
     Error, PathId, PeerContextId, Result, SessionScope,
-    control::{Envelope, Payload, SessionMode},
+    control::{Payload, SessionMode},
     label::Binding,
-    membership::Ticket,
-    peering::{PeeringTrust, VerifiedGateway},
+    membership::{TICKET_LEN, Ticket},
+    peering::{PeeringTrust, VerifiedGateway, VerifiedPeeringControl},
     session::{E2ePayload, PeeringHandshake, PeeringSession, REKEY_SECS},
 };
 use bee_wire::{
-    DATA_FRAME_MIN, FrameKind,
+    DATA_FRAME_MIN, FrameKind, classify,
     envelope::{SignedFrame, UDP_MAX},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
     net::SocketAddr,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -40,11 +45,96 @@ struct LocalTicket {
 
 struct Peer {
     config: GatewayConfig,
+    tickets: TicketStore,
     attempt: Option<Attempt>,
     active: Option<Channel>,
     next_dial: u64,
     endpoint_cursor: usize,
     last: Option<Accepted>,
+}
+
+struct TicketStore {
+    path: PathBuf,
+    _lock: File,
+    saved_revision: Option<u64>,
+}
+
+impl TicketStore {
+    fn open(directory: &Path, trust: &mut PeeringTrust) -> Result<Self> {
+        let mut name = format!("peering-{}-", u8::from(trust.initiates()));
+        for byte in trust.context().bytes().into_iter().chain(trust.authority()) {
+            write!(name, "{byte:02x}").expect("String writes cannot fail");
+        }
+        let path = directory.join(name).with_extension("ticket");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path.with_extension("lock"))?;
+        if !lock.metadata()?.is_file() {
+            return Err(Error::Invalid("BAD_PEERING_TICKET_STORE"));
+        }
+        lock.try_lock()
+            .map_err(|_| Error::Invalid("PEERING_TICKET_STORE_LOCKED"))?;
+        let saved_revision = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => {
+                if !file.metadata()?.is_file() {
+                    return Err(Error::Invalid("BAD_PEERING_TICKET_STORE"));
+                }
+                let mut bytes = Vec::new();
+                file.take((TICKET_LEN + 1) as u64).read_to_end(&mut bytes)?;
+                let ticket = Ticket::decode(&bytes)?;
+                let revision = ticket.claims.revision;
+                // 较新的本地票据优先，磁盘票据仍须通过固定 authority 的签名校验。
+                match trust.observe_ticket(ticket) {
+                    Ok(()) | Err(Error::Invalid("PEERING_STALE_REVISION")) => Some(revision),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut store = Self {
+            path,
+            _lock: lock,
+            saved_revision,
+        };
+        store.save(trust)?;
+        Ok(store)
+    }
+
+    fn save(&mut self, trust: &PeeringTrust) -> Result<()> {
+        let Some(ticket) = trust.known_ticket() else {
+            return Ok(());
+        };
+        let revision = Some(ticket.claims.revision);
+        if revision == self.saved_revision {
+            return Ok(());
+        }
+        let next = self.path.with_extension("next");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&next)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::Invalid("BAD_PEERING_TICKET_STORE"));
+        }
+        file.write_all(&ticket.encode()?)?;
+        file.sync_all()?;
+        fs::rename(next, &self.path)?;
+        File::open(self.path.parent().expect("ticket state directory"))?.sync_all()?;
+        self.saved_revision = revision;
+        Ok(())
+    }
 }
 
 struct Accepted {
@@ -81,6 +171,7 @@ struct Channel {
     id: PathId,
     local_label: u16,
     local_revision: u64,
+    local_fragmentation: bool,
     remote_ready: Option<(u16, u16, bool)>,
     ticket: Ticket,
     keys: PeeringSession,
@@ -95,14 +186,14 @@ impl Channel {
             && trust.allows(&self.keys.gateway, wall, now)
     }
 
-    fn ready(&self) -> Payload {
+    fn ready(&self, fragmentation: bool) -> Payload {
         Payload::PeeringReady {
             id: self.id,
             epoch: self.keys.data.epoch,
             hash: self.keys.data.hash,
             data_version: 1,
             control_version: 1,
-            fragmentation: true,
+            fragmentation,
             receive_label: self.local_label,
             frame_budget: FRAME_BUDGET,
         }
@@ -145,14 +236,23 @@ impl Peering {
     pub(crate) fn occupies(&self, address: SocketAddr) -> bool {
         self.endpoints.contains_key(&address)
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn endpoint_ips(&self) -> impl Iterator<Item = std::net::IpAddr> + '_ {
+        self.endpoints
+            .keys()
+            .map(|address| address.ip().to_canonical())
+    }
 }
 
 impl Node {
+    /// `state_dir` 是调用方管理的私有状态目录，重启后应继续使用同一目录。
     pub fn configure_peering(
         &mut self,
         configs: Vec<GatewayConfig>,
         local_ticket: Ticket,
         authorities: &[[u8; 32]],
+        state_dir: &Path,
         wall: u64,
         now: u64,
     ) -> Result<()> {
@@ -175,8 +275,9 @@ impl Node {
             return Err(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"));
         }
         let local = (self.trust.network, self.id());
+        let state_dir = state_dir.canonicalize()?;
         let mut state = Peering::default();
-        for config in configs {
+        for mut config in configs {
             let context = config.trust.context().bytes();
             if config.trust.local() != local
                 || context == local.0
@@ -199,10 +300,12 @@ impl Node {
                 self.peering_endpoint(address)?;
                 self.check_peering_transport(&config.trust, address)?;
             }
+            let tickets = TicketStore::open(&state_dir, &mut config.trust)?;
             state.peers.insert(
                 context,
                 Peer {
                     config,
+                    tickets,
                     attempt: None,
                     active: None,
                     next_dial: now,
@@ -230,7 +333,7 @@ impl Node {
         self.with_peering(context.bytes(), |node, peer| {
             peer.config.trust.observe_ticket(ticket)?;
             node.expire_peering(peer, wall, now);
-            Ok(())
+            peer.tickets.save(&peer.config.trust)
         })
     }
 
@@ -371,7 +474,7 @@ impl Node {
             return Err(Error::Invalid("BAD_PEERING_ENDPOINT"));
         }
         #[cfg(target_os = "linux")]
-        self.check_host_endpoint(address.ip())?;
+        self.check_host_endpoint(address.ip().to_canonical())?;
         self.native_io.transport_policy().check_peer(
             bee_core::native::Protocol::Udp,
             trust.remote().1,
@@ -389,7 +492,8 @@ impl Node {
         if self.transports.tcp_only
             || endpoint.tcp
             || bytes.len() > UDP_MAX
-            || !self.output.take(bytes.len(), now)
+            || (matches!(classify(bytes), FrameKind::Control | FrameKind::Cookie)
+                && !self.output.take(bytes.len(), now))
         {
             return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
         }
@@ -572,14 +676,14 @@ impl Node {
             Phase::Noise(phase) => phase.ticket.as_ref(),
             Phase::Ready(channel) => Some(&channel.ticket),
         });
-        let (envelope, ticket) = peer
+        let control = peer
             .config
             .trust
-            .decode_control(&parsed, pending_ticket, wall)?;
+            .decode_control(bytes, pending_ticket, wall)?;
         if step < 4 {
             self.admission.handshake(now)?;
         }
-        self.advance_peering(peer, (endpoint, id), envelope, ticket, (wall, now))?;
+        self.advance_peering(peer, (endpoint, id), control, (wall, now))?;
         peer.last = Some(Accepted {
             sequence: parsed.sequence,
             id,
@@ -593,18 +697,19 @@ impl Node {
         &mut self,
         peer: &mut Peer,
         (endpoint, id): (Endpoint, PathId),
-        envelope: Envelope,
-        ticket: Ticket,
+        control: VerifiedPeeringControl,
         (wall, now): (u64, u64),
     ) -> Result<()> {
         let (own_ticket, own_deadline) = self.live_local_peering(wall, now)?;
         let local_revision = own_ticket.claims.revision;
         let trust = &mut peer.config.trust;
-        match envelope.payload {
-            Payload::Signal { step: 1, noise, .. } => {
+        match *control.payload() {
+            Payload::Signal { step: 1, .. } => {
+                let ticket = control.ticket().clone();
                 let mut state = PeeringHandshake::new(&self.identity, trust, false, id, wall)?;
-                state.read(&noise, trust, &ticket, wall)?;
+                state.read(control, trust, wall)?;
                 trust.observe_ticket(ticket.clone())?;
+                peer.tickets.save(trust)?;
                 let reply = Payload::Signal {
                     mode: SessionMode::Peering,
                     id,
@@ -632,19 +737,21 @@ impl Node {
                 });
                 self.stats.noise_started += 1;
             }
-            Payload::Signal { step, noise, .. } => {
+            Payload::Signal { step, .. } => {
+                let ticket = control.ticket().clone();
                 let mut attempt = peer.attempt.take().expect("checked handshake");
                 let Phase::Noise(phase) = attempt.phase else {
                     unreachable!()
                 };
                 let mut state = phase.state;
-                state.read(&noise, trust, &ticket, wall)?;
+                state.read(control, trust, wall)?;
                 let noise = if step == 2 {
                     Some(state.write()?)
                 } else {
                     None
                 };
                 let keys = state.finish(trust, wall, now)?;
+                peer.tickets.save(trust)?;
                 if self.session_engine.session_count()
                     + self.peering.sessions()
                     + usize::from(peer.active.is_some())
@@ -653,7 +760,6 @@ impl Node {
                 {
                     return Err(Error::Invalid("PEERING_SESSION_RESOURCE_LIMITED"));
                 }
-                trust.observe_ticket(ticket.clone())?;
                 let lease = keys
                     .gateway
                     .deadline()
@@ -674,6 +780,7 @@ impl Node {
                     id,
                     local_label,
                     local_revision,
+                    local_fragmentation: true,
                     remote_ready: None,
                     ticket,
                     keys,
@@ -681,7 +788,7 @@ impl Node {
                     confirm: None,
                 };
                 let reply = noise.map_or_else(
-                    || ch.ready(),
+                    || ch.ready(ch.local_fragmentation),
                     |noise| Payload::Signal {
                         mode: SessionMode::Peering,
                         id,
@@ -725,19 +832,24 @@ impl Node {
                     || ch.keys.data.epoch != epoch
                     || ch.keys.data.hash != hash
                     || !ch.live(trust, local_revision, wall, now)
+                    || (!trust.initiates() && fragmentation && !ch.local_fragmentation)
                     || ch.remote_ready.is_some_and(|existing| existing != remote)
                 {
                     return Err(Error::Invalid("BAD_PEERING_READY"));
                 }
                 if ch.remote_ready.is_none() {
+                    let negotiated = ch.local_fragmentation && fragmentation;
                     if trust.initiates() {
-                        attempt.output =
-                            self.signer
-                                .encode_peering(&self.identity, trust, &ch.ready(), wall)?;
+                        attempt.output = self.signer.encode_peering(
+                            &self.identity,
+                            trust,
+                            &ch.ready(negotiated),
+                            wall,
+                        )?;
                     } else {
                         attempt.output.clear();
                     }
-                    ch.keys.data.negotiate_fragmentation(fragmentation)?;
+                    ch.keys.data.negotiate_fragmentation(negotiated)?;
                     ch.remote_ready = Some(remote);
                 }
             }
@@ -1017,7 +1129,9 @@ impl Node {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use bee_core::{identity::Identity, membership::TicketClaims};
+    use bee_core::{
+        control::Envelope, identity::Identity, membership::TicketClaims, routing::CidrPrefix,
+    };
     use bee_wire::DataHeader;
 
     const WALL: u64 = 10_000;
@@ -1040,7 +1154,38 @@ mod tests {
         }
     }
 
-    fn setup(dir: &std::path::Path) -> ([Node; 2], PeerContextId, Identity, Ticket) {
+    fn bind_member(
+        dir: &Path,
+        identity: Identity,
+        ticket: &Ticket,
+        root: [u8; 32],
+        name: &str,
+    ) -> Node {
+        let sequence_file = dir.join(name);
+        let initialize = !sequence_file.exists();
+        Node::bind_member(
+            identity,
+            crate::enrollment::Config {
+                ticket: ticket.clone(),
+                authorities: vec![root],
+                management: crate::management::Config {
+                    state_file: sequence_file.with_extension("management"),
+                    governance_public: root,
+                    realm: [1; 16],
+                    epoch: 1,
+                    initialize,
+                },
+                sequence_file,
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            crate::Limits::default(),
+            WALL,
+            0,
+        )
+        .unwrap()
+    }
+
+    fn setup(dir: &Path) -> ([Node; 2], PeerContextId, Identity, Ticket) {
         let a_root = Identity::generate().unwrap();
         let b_root = Identity::generate().unwrap();
         let a = Identity::generate().unwrap();
@@ -1065,31 +1210,8 @@ mod tests {
         };
         let a_ticket = ticket(&a_root, a_id.0, a.public());
         let b_ticket = ticket(&b_root, b_id.0, b.public());
-        let bind_member = |identity, ticket: &Ticket, root: &Identity, name| {
-            let sequence_file = dir.join(name);
-            Node::bind_member(
-                identity,
-                crate::enrollment::Config {
-                    ticket: ticket.clone(),
-                    authorities: vec![root.public()],
-                    management: crate::management::Config {
-                        state_file: sequence_file.with_extension("management"),
-                        governance_public: root.public(),
-                        realm: [1; 16],
-                        epoch: 1,
-                        initialize: true,
-                    },
-                    sequence_file,
-                },
-                &["127.0.0.1:0".parse().unwrap()],
-                crate::Limits::default(),
-                WALL,
-                0,
-            )
-            .unwrap()
-        };
-        let mut a = bind_member(a, &a_ticket, &a_root, "a");
-        let mut b = bind_member(b, &b_ticket, &b_root, "b");
+        let mut a = bind_member(dir, a, &a_ticket, a_root.public(), "a");
+        let mut b = bind_member(dir, b, &b_ticket, b_root.public(), "b");
         let pin_a = PeeringTrust::new(a_id, b_id, b_root.public()).unwrap();
         let context = pin_a.context();
         let pin_b = PeeringTrust::new(b_id, a_id, a_root.public()).unwrap();
@@ -1100,6 +1222,7 @@ mod tests {
             }],
             a_ticket.clone(),
             &[a_root.public()],
+            dir,
             WALL,
             0,
         )
@@ -1111,6 +1234,7 @@ mod tests {
             }],
             b_ticket,
             &[b_root.public()],
+            dir,
             WALL,
             0,
         )
@@ -1123,6 +1247,171 @@ mod tests {
         packet[0] = 0x45;
         packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
         packet
+    }
+
+    #[test]
+    fn peering_revocation_survives_node_restart_and_rejects_conflicting_revision() {
+        let dir = StateDir::new();
+        let ([mut a, mut b], context, root, old) = setup(&dir.0);
+        let key = context.bytes();
+        for _ in 0..4 {
+            a.poll(WALL, 0).unwrap();
+            b.poll(WALL, 0).unwrap();
+        }
+        assert!(b.verified_gateway(context, WALL, 0).is_some());
+        assert_eq!(b.peering.peers[&key].tickets.saved_revision, Some(1));
+        let revoked = Ticket::sign(
+            TicketClaims {
+                revision: 2,
+                revoked: true,
+                data: false,
+                ..old.claims.clone()
+            },
+            &root,
+        )
+        .unwrap();
+        b.observe_peering_ticket(context, revoked.clone(), WALL, 0)
+            .unwrap();
+        let mut identity = Vec::new();
+        b.identity.write_private(&mut identity).unwrap();
+        let enrollment = b.enrollment.as_ref().unwrap();
+        let local_ticket = enrollment.own.clone();
+        let local_root = enrollment.roots[0];
+        let (local, remote) = ((b.trust.network, b.id()), (a.trust.network, a.id()));
+        drop(b);
+
+        let b_identity = Identity::read_private(&mut identity.as_slice()).unwrap();
+        let mut restarted = bind_member(&dir.0, b_identity, &local_ticket, local_root, "b");
+        restarted
+            .configure_peering(
+                vec![GatewayConfig {
+                    trust: PeeringTrust::new(local, remote, root.public()).unwrap(),
+                    endpoints: a.addresses().unwrap(),
+                }],
+                local_ticket,
+                &[local_root],
+                &dir.0,
+                WALL,
+                0,
+            )
+            .unwrap();
+        let trust = &restarted.peering.peers[&key].config.trust;
+        assert_eq!(trust.known_ticket(), Some(&revoked));
+        let fresh = PeeringTrust::new(local, remote, root.public()).unwrap();
+        let a_trust = &a.peering.peers[&key].config.trust;
+        let id = [9; 16];
+        let mut noise = PeeringHandshake::new(&a.identity, a_trust, true, id, WALL).unwrap();
+        let bytes = a
+            .signer
+            .encode_peering(
+                &a.identity,
+                a_trust,
+                &Payload::Signal {
+                    mode: SessionMode::Peering,
+                    id,
+                    step: 1,
+                    cookie: [0; 16],
+                    noise: noise.write().unwrap(),
+                    ticket: Some(old.encode().unwrap()),
+                },
+                WALL,
+            )
+            .unwrap();
+        assert!(fresh.decode_control(&bytes, None, WALL).is_ok());
+        assert!(matches!(
+            trust.decode_control(&bytes, None, WALL),
+            Err(Error::Invalid("PEERING_STALE_REVISION"))
+        ));
+        let conflict = Ticket::sign(
+            TicketClaims {
+                revision: 2,
+                ..old.claims
+            },
+            &root,
+        )
+        .unwrap();
+        assert!(matches!(
+            restarted.observe_peering_ticket(context, conflict, WALL, 0),
+            Err(Error::Invalid("PEERING_REVISION_CONFLICT"))
+        ));
+    }
+
+    #[test]
+    fn peering_ready_cannot_confirm_unadvertised_fragmentation() {
+        let dir = StateDir::new();
+        let ([mut a, mut b], context, _, _) = setup(&dir.0);
+        let key = context.bytes();
+        for _ in 0..3 {
+            a.poll(WALL, 0).unwrap();
+            b.poll(WALL, 0).unwrap();
+        }
+        let a_addr = a.addresses().unwrap()[0];
+        let b_addr = b.addresses().unwrap()[0];
+        let responder = b.peering.peers.get_mut(&key).unwrap();
+        let attempt = responder.attempt.as_mut().unwrap();
+        let Phase::Ready(ch) = &mut attempt.phase else {
+            panic!("READY 未准备")
+        };
+        ch.local_fragmentation = false;
+        let mut offer = b
+            .signer
+            .encode_peering(&b.identity, &responder.config.trust, &ch.ready(false), WALL)
+            .unwrap();
+        attempt.output.clone_from(&offer);
+        a.datagram_at(0, b_addr, &mut offer, WALL, 0, true).unwrap();
+        let peer = &a.peering.peers[&key];
+        let active = peer.active.as_ref().unwrap();
+        let confirm = active.confirm.as_ref().unwrap();
+        let parsed = SignedFrame::decode(confirm, UDP_MAX).unwrap();
+        assert!(matches!(
+            Payload::decode_peering(parsed.header.message_type, parsed.payload).unwrap(),
+            Payload::PeeringReady {
+                fragmentation: false,
+                ..
+            }
+        ));
+        let mut inconsistent = a
+            .signer
+            .encode_peering(&a.identity, &peer.config.trust, &active.ready(true), WALL)
+            .unwrap();
+        assert!(matches!(
+            b.datagram_at(0, a_addr, &mut inconsistent, WALL, 0, true),
+            Err(Error::Invalid("BAD_PEERING_READY"))
+        ));
+        assert!(b.verified_gateway(context, WALL, 0).is_none());
+        b.poll(WALL, 0).unwrap();
+        assert!(b.verified_gateway(context, WALL, 0).is_some());
+        assert!(a.send_peering_ip(context, &packet(1280), WALL, 0).is_err());
+        assert!(b.send_peering_ip(context, &packet(1280), WALL, 0).is_err());
+    }
+
+    #[test]
+    fn peering_endpoint_conflicts_with_member_route_before_installation() {
+        let dir = StateDir::new();
+        let ([mut a, _], context, root, ticket) = setup(&dir.0);
+        let pin = a.peering.peers[&context.bytes()].config.trust.clone();
+        a.close_peering(0);
+        a.enable_host_guard();
+        let endpoint: SocketAddr = "192.0.2.21:51820".parse().unwrap();
+        let route = CidrPrefix::new("192.0.2.0".parse().unwrap(), 24).unwrap();
+        assert!(!a.host_endpoints().unwrap().contains(&endpoint.ip()));
+        a.configure_peering(
+            vec![GatewayConfig {
+                trust: pin,
+                endpoints: vec![endpoint],
+            }],
+            ticket,
+            &[root.public()],
+            &dir.0,
+            WALL,
+            0,
+        )
+        .unwrap();
+        assert!(a.host_endpoints().unwrap().contains(&endpoint.ip()));
+        assert!(matches!(
+            a.protect_host_routes([route].into(), true),
+            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+        ));
     }
 
     #[test]
@@ -1158,7 +1447,7 @@ mod tests {
         let Phase::Ready(channel) = &attempt.phase else {
             panic!("READY 未准备")
         };
-        let mut changed = channel.ready();
+        let mut changed = channel.ready(channel.local_fragmentation);
         let Payload::PeeringReady { receive_label, .. } = &mut changed else {
             unreachable!()
         };
@@ -1184,7 +1473,9 @@ mod tests {
         assert!(a.session_engine.sessions.is_empty() && b.session_engine.sessions.is_empty());
 
         let ip = packet(1280);
+        let output = std::mem::replace(&mut a.output, crate::Bucket::new(0, 0));
         a.send_peering_ip(context, &ip, WALL, 0).unwrap();
+        a.output = output;
         b.poll(WALL, 0).unwrap();
         assert!(b.receive_ip().is_none());
         let received = b.receive_peering_ip(WALL, 0).unwrap();

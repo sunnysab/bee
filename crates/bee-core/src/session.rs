@@ -7,7 +7,7 @@ use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
     hop::{self, HopKey},
     membership::Ticket,
-    peering::{PeeringTrust, VerifiedGateway},
+    peering::{PeeringTrust, VerifiedGateway, VerifiedPeeringControl},
     random,
 };
 use bee_wire::bench::BenchMessage;
@@ -384,6 +384,7 @@ impl Handshake {
 
 pub struct PeeringHandshake {
     state: Handshake,
+    id: PathId,
     remote_ticket: Option<Ticket>,
 }
 
@@ -407,6 +408,7 @@ impl PeeringHandshake {
                 Mode::Peering,
                 wall,
             )?,
+            id,
             remote_ticket: None,
         })
     }
@@ -417,22 +419,38 @@ impl PeeringHandshake {
 
     pub fn read(
         &mut self,
-        noise: &[u8],
+        control: VerifiedPeeringControl,
         trust: &PeeringTrust,
-        ticket: &Ticket,
         wall: u64,
     ) -> Result<()> {
+        let (payload, ticket) = control.into_parts(trust, wall)?;
+        let crate::control::Payload::Signal {
+            id, step, noise, ..
+        } = payload
+        else {
+            return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL"));
+        };
+        let expected_step = if self.state.noise.is_initiator() {
+            2
+        } else if self.remote_ticket.is_none() {
+            1
+        } else {
+            3
+        };
+        if self.id != id || step != expected_step {
+            return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL"));
+        }
         let (network, expected) = trust.remote();
         if self.state.scope != SessionScope::Peering(trust.context())
             || self
                 .remote_ticket
                 .as_ref()
-                .is_some_and(|known| known != ticket)
+                .is_some_and(|known| known != &ticket)
         {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
-        trust.eligible(ticket, wall)?;
-        self.state.read_payload(noise, |cert, peer, remote| {
+        trust.eligible(&ticket, wall)?;
+        self.state.read_payload(&noise, |cert, peer, remote| {
             if peer != expected {
                 return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
             }
@@ -449,24 +467,24 @@ impl PeeringHandshake {
                 },
             )
         })?;
-        self.remote_ticket = Some(ticket.clone());
+        self.remote_ticket = Some(ticket);
         Ok(())
     }
 
-    pub fn finish(self, trust: &PeeringTrust, wall: u64, now: u64) -> Result<PeeringSession> {
+    pub fn finish(self, trust: &mut PeeringTrust, wall: u64, now: u64) -> Result<PeeringSession> {
         let hash = self.state.authenticated(Mode::Peering)?;
         if self.state.scope != SessionScope::Peering(trust.context()) {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
+        let hop = self.state.hop_keys(hash)?;
         let gateway = trust.verified(
-            self.remote_ticket.as_ref().expect("authenticated ticket"),
+            self.remote_ticket.expect("authenticated ticket"),
             self.state
                 .peer_verified_until
                 .expect("authenticated certificate"),
             wall,
             now,
         )?;
-        let hop = self.state.hop_keys(hash)?;
         let data = self.state.finish_data(hash, now / 1000);
         Ok(PeeringSession { gateway, hop, data })
     }
@@ -1074,6 +1092,50 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
+    use crate::control::{ControlSender, Payload, SessionMode};
+    use crate::membership::TicketClaims;
+
+    fn peering_ticket(root: &Identity, network: NetworkId, peer: &Identity) -> Ticket {
+        Ticket::sign(
+            TicketClaims {
+                network,
+                subject: peer.public(),
+                revision: 1,
+                not_before: 1,
+                expires: 100,
+                relay: false,
+                data: true,
+                revoked: false,
+            },
+            root,
+        )
+        .unwrap()
+    }
+
+    fn signed_signal(
+        sender: (&Identity, &PeeringTrust),
+        id: PathId,
+        step: u8,
+        noise: Vec<u8>,
+        ticket: Option<&Ticket>,
+        wall: u64,
+    ) -> Vec<u8> {
+        ControlSender::default()
+            .encode_peering(
+                sender.0,
+                sender.1,
+                &Payload::Signal {
+                    mode: SessionMode::Peering,
+                    id,
+                    step,
+                    cookie: [0; 16],
+                    noise,
+                    ticket: ticket.map(|t| t.encode().unwrap()),
+                },
+                wall,
+            )
+            .unwrap()
+    }
 
     fn pair(mode: Mode) -> (Trust, Handshake, Handshake) {
         let a = Identity::generate().unwrap();
@@ -1129,44 +1191,154 @@ mod handshake_tests {
 
     #[test]
     fn peering_requires_the_ticket_subjects_noise_static() {
-        use crate::membership::TicketClaims;
         let local = Identity::generate().unwrap();
         let peer = Identity::fixture([22; 32], [11; 32], [12; 32]);
         let root = Identity::generate().unwrap();
         let left = ([1; 32], local.id());
         let right = ([2; 32], peer.id());
-        let pin = PeeringTrust::new(left, right, root.public()).unwrap();
+        let mut pin = PeeringTrust::new(left, right, root.public()).unwrap();
         let reverse = PeeringTrust::new(right, left, root.public()).unwrap();
-        let issue = |(network, _), subject| {
-            Ticket::sign(
-                TicketClaims {
-                    network,
-                    subject,
-                    revision: 1,
-                    not_before: 1,
-                    expires: 100,
-                    relay: false,
-                    data: true,
-                    revoked: false,
-                },
-                &root,
-            )
-            .unwrap()
-        };
-        let mut i = PeeringHandshake::new(&local, &pin, true, [1; 16], 10).unwrap();
-        let mut r = PeeringHandshake::new(&peer, &reverse, false, [1; 16], 10).unwrap();
+        let id = [1; 16];
+        let mut i = PeeringHandshake::new(&local, &pin, true, id, 10).unwrap();
+        let mut r = PeeringHandshake::new(&peer, &reverse, false, id, 10).unwrap();
+        let first = signed_signal(
+            (&local, &pin),
+            id,
+            1,
+            i.write().unwrap(),
+            Some(&peering_ticket(&root, left.0, &local)),
+            10,
+        );
         r.read(
-            &i.write().unwrap(),
+            reverse.decode_control(&first, None, 10).unwrap(),
             &reverse,
-            &issue(left, local.public()),
             10,
         )
         .unwrap();
+        let second = signed_signal(
+            (&peer, &reverse),
+            id,
+            2,
+            r.write().unwrap(),
+            Some(&peering_ticket(&root, right.0, &peer)),
+            10,
+        );
         assert!(matches!(
-            i.read(&r.write().unwrap(), &pin, &issue(right, peer.public()), 10),
+            i.read(pin.decode_control(&second, None, 10).unwrap(), &pin, 10),
             Err(Error::Invalid("CERT_EXPIRED_OR_STATIC_MISMATCH"))
         ));
-        assert!(i.finish(&pin, 10, 0).is_err());
+        assert!(i.finish(&mut pin, 10, 0).is_err());
+    }
+
+    #[test]
+    fn peering_without_verified_control_cannot_finish() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let root = Identity::generate().unwrap();
+        let left = ([1; 32], local.id());
+        let right = ([2; 32], peer.id());
+        let mut pin = PeeringTrust::new(left, right, root.public()).unwrap();
+        let reverse = PeeringTrust::new(right, left, root.public()).unwrap();
+        let id = [1; 16];
+        let mut i = PeeringHandshake::new(&local, &pin, true, id, 10).unwrap();
+        let mut r = PeeringHandshake::new(&peer, &reverse, false, id, 10).unwrap();
+        let first = signed_signal(
+            (&local, &pin),
+            id,
+            1,
+            i.write().unwrap(),
+            Some(&peering_ticket(&root, left.0, &local)),
+            10,
+        );
+        r.read(
+            reverse.decode_control(&first, None, 10).unwrap(),
+            &reverse,
+            10,
+        )
+        .unwrap();
+        let second = r.write().unwrap();
+        assert!(pin.decode_control(&second, None, 10).is_err());
+        let mut invalid = signed_signal(
+            (&peer, &reverse),
+            id,
+            2,
+            second,
+            Some(&peering_ticket(&root, right.0, &peer)),
+            10,
+        );
+        *invalid.last_mut().unwrap() ^= 1;
+        assert!(pin.decode_control(&invalid, None, 10).is_err());
+        assert!(matches!(
+            i.finish(&mut pin, 10, 0),
+            Err(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"))
+        ));
+        assert!(pin.known_ticket().is_none());
+    }
+
+    #[test]
+    fn peering_reauthentication_preserves_first_monotonic_ticket_deadline() {
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let root = Identity::generate().unwrap();
+        let left = ([1; 32], local.id());
+        let right = ([2; 32], peer.id());
+        let mut pin = PeeringTrust::new(left, right, root.public()).unwrap();
+        let reverse = PeeringTrust::new(right, left, root.public()).unwrap();
+        let local_ticket = peering_ticket(&root, left.0, &local);
+        let ticket = peering_ticket(&root, right.0, &peer);
+        let exchange = |pin: &mut PeeringTrust, ticket: &Ticket, id, wall, now| {
+            let mut i = PeeringHandshake::new(&local, pin, true, id, wall).unwrap();
+            let mut r = PeeringHandshake::new(&peer, &reverse, false, id, wall).unwrap();
+            let first = signed_signal(
+                (&local, pin),
+                id,
+                1,
+                i.write().unwrap(),
+                Some(&local_ticket),
+                wall,
+            );
+            r.read(
+                reverse.decode_control(&first, None, wall).unwrap(),
+                &reverse,
+                wall,
+            )
+            .unwrap();
+            let second = signed_signal(
+                (&peer, &reverse),
+                id,
+                2,
+                r.write().unwrap(),
+                Some(ticket),
+                wall,
+            );
+            i.read(pin.decode_control(&second, None, wall).unwrap(), pin, wall)
+                .unwrap();
+            i.write().unwrap();
+            i.finish(pin, wall, now).map(|session| session.gateway)
+        };
+        let first = exchange(&mut pin, &ticket, [1; 16], 50, 1_000).unwrap();
+        assert_eq!(first.deadline(), 51_000);
+        pin.observe_ticket(ticket.clone()).unwrap();
+        let later = exchange(&mut pin, &ticket, [2; 16], 60, 11_000).unwrap();
+        assert_eq!(later.deadline(), first.deadline());
+        let rollback = exchange(&mut pin, &ticket, [3; 16], 20, 21_000).unwrap();
+        assert_eq!(rollback.deadline(), first.deadline());
+        assert!(!pin.allows(&rollback, 20, 51_000));
+        assert!(matches!(
+            exchange(&mut pin, &ticket, [4; 16], 20, 51_000),
+            Err(Error::Invalid("PEERING_TICKET_DENIED"))
+        ));
+        let renewed = Ticket::sign(
+            TicketClaims {
+                revision: 2,
+                expires: 110,
+                ..ticket.claims
+            },
+            &root,
+        )
+        .unwrap();
+        let gateway = exchange(&mut pin, &renewed, [5; 16], 20, 51_001).unwrap();
+        assert_eq!(gateway.deadline(), 141_001);
     }
 
     #[test]
