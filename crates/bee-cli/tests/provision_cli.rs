@@ -109,7 +109,8 @@ fn host_config_writes_coexist_toml_only_when_requested() {
             .unwrap(),
     );
     assert_eq!(event["event"], "host_config_created");
-    assert_eq!(mode(&file), 0o600);
+    // 先以 0600 创建，避免读到未写完的配置；写完设为 0644，供 host 守护进程读取。
+    assert_eq!(mode(&file), 0o644);
     let text = fs::read_to_string(&file).unwrap();
     assert!(text.contains("# 禁止匹配此标记的流量访问上述前缀"));
     let document: toml_edit::DocumentMut = text.parse().unwrap();
