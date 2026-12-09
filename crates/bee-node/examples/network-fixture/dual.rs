@@ -12,7 +12,7 @@
 //! measurement of a real end-to-end application request and its echo, which includes both
 //! endpoints' scheduling and is not an underlay latency.
 use super::helpers::{
-    IPV4_HEADER, MAX_INPUT, ResourceFields, StatsFields, checksum, hex, line, resources_json,
+    IPV4_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex, resources_json,
     stats_json, unhex,
 };
 use bee_core::{
@@ -28,7 +28,6 @@ use std::{
     collections::BTreeSet,
     io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -58,43 +57,6 @@ const REQUESTS: u8 = 2 * KNOWN_PER_FAMILY + SELECTED;
 /// servers. A peer hint must be private, inside it and carry a real port.
 const PUBLIC_PREFIX: [u8; 3] = [192, 168, 170];
 const IPV6_HEADER: usize = 40;
-
-pub struct Probe {
-    verdict: Verdict,
-    report: Value,
-}
-impl Probe {
-    /// One compact JSON line; the harness parses exactly this.
-    pub fn line(&self) -> String {
-        self.report.to_string()
-    }
-    pub fn exit_code(&self) -> u8 {
-        self.verdict.code()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Pass,
-    Fail,
-    Blocked,
-}
-impl Verdict {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Pass => "PASS",
-            Self::Fail => "FAIL",
-            Self::Blocked => "BLOCKED",
-        }
-    }
-    fn code(self) -> u8 {
-        match self {
-            Self::Pass => 0,
-            Self::Fail => 1,
-            Self::Blocked => 2,
-        }
-    }
-}
 
 /// The two roles are two processes with one Node each: nothing here ever builds two Nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +189,7 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     }))
     .map_err(|()| Outcome::Failed("READY_WRITE", "the ready line could not be written".into()))?;
     // One bounded stdin reader serves every fixed document of this process; it is never joined.
-    let lines = Lines::spawn();
+    let lines = Lines::spawn(MAX_DOCUMENTS);
     let wait_ms = CONFIG_WAIT_MS.min(DEADLINE_MS.saturating_sub(now_ms(started)));
     let line = lines.next(wait_ms).map_err(|code| {
         let code = if code == "DOCUMENT_TIMEOUT" {
@@ -1578,62 +1540,6 @@ fn phase_document(line: &str) -> Result<Phase, &'static str> {
         .as_str()
         .and_then(Phase::parse)
         .ok_or("PHASE_NAME")
-}
-
-/// Bounded stdin lines read by one separate thread, so a stdin that stays open can never keep the
-/// process alive and the reader thread is never joined.
-struct Lines {
-    receiver: mpsc::Receiver<std::io::Result<Vec<u8>>>,
-}
-impl Lines {
-    fn spawn() -> Self {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin().lock();
-            for _ in 0..MAX_DOCUMENTS {
-                match line(&mut stdin) {
-                    Ok(buffer) => {
-                        let last = buffer.is_empty();
-                        let _ = sender.send(Ok(buffer));
-                        if last {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        break;
-                    }
-                }
-            }
-        });
-        Self { receiver }
-    }
-    fn text(read: std::io::Result<Vec<u8>>) -> Result<String, &'static str> {
-        let buffer = read.map_err(|_| "DOCUMENT_READ")?;
-        if buffer.is_empty() {
-            return Err("DOCUMENT_EMPTY");
-        }
-        if buffer.len() > MAX_INPUT {
-            return Err("DOCUMENT_TOO_LARGE");
-        }
-        String::from_utf8(buffer)
-            .map(|line| line.trim_end().to_string())
-            .map_err(|_| "DOCUMENT_UTF8")
-    }
-    fn next(&self, wait_ms: u64) -> Result<String, &'static str> {
-        match self.receiver.recv_timeout(Duration::from_millis(wait_ms)) {
-            Ok(read) => Self::text(read),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err("DOCUMENT_TIMEOUT"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("DOCUMENT_READ"),
-        }
-    }
-    fn pending(&self) -> Option<Result<String, &'static str>> {
-        match self.receiver.try_recv() {
-            Ok(read) => Some(Self::text(read)),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("DOCUMENT_READ")),
-        }
-    }
 }
 
 fn emit(value: &Value) -> Result<(), ()> {

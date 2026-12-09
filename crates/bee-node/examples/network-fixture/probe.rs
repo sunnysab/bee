@@ -8,6 +8,7 @@
 //! The guard below only refuses an obviously wrong context (initial user namespace, missing or
 //! mismatching owned-child netns inodes). Network isolation itself is proven by the harness
 //! preflight and its owned child chain; these values are not an OS sandbox.
+use super::helpers::{Probe, Verdict};
 use bee_core::identity::{Identity, Trust, network_id};
 use bee_node::{Limits, Node, Resources, Stats};
 use serde_json::{Value, json};
@@ -37,43 +38,6 @@ const SLEEP_MS: u64 = 5;
 const WALL: u64 = 1_800_000_000;
 /// The initial user namespace maps exactly this single range.
 const INITIAL_UID_MAP: (u64, u64, u64) = (0, 0, 4_294_967_295);
-
-pub struct Probe {
-    verdict: Verdict,
-    report: Value,
-}
-impl Probe {
-    /// One compact JSON line; the harness parses exactly this.
-    pub fn line(&self) -> String {
-        self.report.to_string()
-    }
-    pub fn exit_code(&self) -> std::process::ExitCode {
-        std::process::ExitCode::from(self.verdict.code())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Pass,
-    Fail,
-    Blocked,
-}
-impl Verdict {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Pass => "PASS",
-            Self::Fail => "FAIL",
-            Self::Blocked => "BLOCKED",
-        }
-    }
-    fn code(self) -> u8 {
-        match self {
-            Self::Pass => 0,
-            Self::Fail => 1,
-            Self::Blocked => 2,
-        }
-    }
-}
 
 pub fn run() -> Probe {
     let started = Instant::now();

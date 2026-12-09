@@ -41,36 +41,18 @@ fn main() -> ExitCode {
         [flag, mode] if flag == "--json" => mode.as_str(),
         _ => "",
     };
-    let (line, code) = match mode {
-        "nat_stun" => {
-            let report = probe::run();
-            (report.line(), report.exit_code())
-        }
-        "nat_peer" => {
-            let report = peer::run();
-            (report.line(), report.exit_code().into())
-        }
-        "nat_relay" => {
-            let report = relay::run();
-            (report.line(), report.exit_code().into())
-        }
-        "nat_hidden" => {
-            let report = hidden::run();
-            (report.line(), report.exit_code().into())
-        }
-        "nat_dual" => {
-            let report = dual::run();
-            (report.line(), report.exit_code().into())
-        }
-        "nat_failover" => {
-            let report = failover::run();
-            (report.line(), report.exit_code().into())
-        }
+    let report = match mode {
+        "nat_stun" => probe::run(),
+        "nat_peer" => peer::run(),
+        "nat_relay" => relay::run(),
+        "nat_hidden" => hidden::run(),
+        "nat_dual" => dual::run(),
+        "nat_failover" => failover::run(),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
-    println!("{line}");
-    code
+    println!("{}", report.line());
+    report.exit_code().into()
 }
