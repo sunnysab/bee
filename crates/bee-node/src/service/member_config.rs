@@ -2,7 +2,7 @@
 use super::{connectivity, runtime, transport};
 use crate::{
     MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment,
-    fs::protected,
+    fs::read_protected as protected,
     identity,
     network_config::{self, PacketAclSpec},
 };

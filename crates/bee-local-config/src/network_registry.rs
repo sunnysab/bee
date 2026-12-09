@@ -1,5 +1,5 @@
 //! Trusted local network registry shared by the bridge and node tooling.
-use crate::fs::protected;
+use crate::protected;
 use bee_core::membership::{TICKET_LEN, Ticket};
 use serde::Deserialize;
 use std::{
@@ -293,7 +293,8 @@ mod tests {
             &issuer,
         )
         .unwrap();
-        fs::write(&ticket_path, ticket.encode().unwrap()).unwrap();
+        let encoded = ticket.encode().unwrap();
+        fs::write(&ticket_path, &encoded).unwrap();
         fs::set_permissions(&ticket_path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(
             &member_path,
@@ -323,6 +324,16 @@ mod tests {
         assert!(!valid_instance("-leading"));
         assert!(!valid_instance(&"a".repeat(33)));
         assert!(hex32(&"AA".repeat(32)).is_err());
+
+        fs::write(&ticket_path, &encoded[..encoded.len() - 1]).unwrap();
+        let error = parse_entry(Path::new("home.toml"), entry.as_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), "invalid ticket: BAD_TICKET_LENGTH");
+
+        let mut bad_magic = encoded;
+        bad_magic[0] ^= 1;
+        fs::write(&ticket_path, bad_magic).unwrap();
+        let error = parse_entry(Path::new("home.toml"), entry.as_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), "invalid ticket: BAD_TICKET_MAGIC");
         fs::remove_dir_all(directory).unwrap();
     }
 }

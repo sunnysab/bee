@@ -1930,7 +1930,7 @@ mod tests {
         member_config::{parse_aggregate, parse_path_mode, statistics_config},
         *,
     };
-    use crate::{fs::protected, identity};
+    use crate::{fs::read_protected as protected, identity};
     use bee_core::membership::TicketClaims;
     use std::path::PathBuf;
 

@@ -17,7 +17,7 @@ use bee_apiary_core::{
     Error, ErrorCode,
     rpc::{self, Hex, Id, MAX_INPUT, Request, Response},
 };
-use bee_node::network_registry::{self, Network, Registry};
+use bee_local_config::network_registry::{self, Network, Registry};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::json;
 use std::{io, path::PathBuf, time::Duration};
@@ -32,7 +32,7 @@ const UPSTREAM_DEADLINE: Duration = Duration::from_secs(3);
 
 /// 治理 op 签名输入的上界：`OP_SIGN_DOMAIN`（20 字节）加 `MAX_OP`（800）。
 ///
-/// 与 `bee-core` 的 `management::MAX_OP` 同源；桥不依赖 `bee-core`，所以常数在这里
+/// 与 `bee-core` 的 `management::MAX_OP` 同源；桥不直接依赖 `bee-core`，所以常数在这里
 /// 重复一份，但只在本地做形状门控，真正的结构校验仍由 bee 完成。
 const SIGNING_INPUT_LIMIT: usize = 20 + 800;
 

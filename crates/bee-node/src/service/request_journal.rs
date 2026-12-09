@@ -1,6 +1,6 @@
 //! 本地管理请求的有界持久记录。
 use super::{mgmt_api::Unique, runtime};
-use crate::fs::protected;
+use crate::fs::read_protected as protected;
 use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

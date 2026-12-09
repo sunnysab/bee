@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 bee-apiary-core = { path = "../bee-apiary-core" }
-bee-node = { path = "../bee-node" }
+bee-local-config = { path = "../bee-local-config" }
 ed25519-dalek = "3.0.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 libc = "0.2"

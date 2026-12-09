@@ -1,6 +1,6 @@
 //! Owner-side compare-and-swap of the local TOML declaration.
 use super::{connectivity, member_config, runtime};
-use crate::{Node, fs::protected};
+use crate::{Node, fs::read_protected as protected};
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{

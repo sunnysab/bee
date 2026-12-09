@@ -44,6 +44,7 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 
 [dependencies]
 bee-core = { path = "../bee-core" }
+bee-local-config = { path = "../bee-local-config" }
 bee-wire = { path = "../bee-wire" }
 bee-path = { path = "../bee-path" }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }

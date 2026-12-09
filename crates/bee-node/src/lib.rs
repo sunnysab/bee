@@ -134,8 +134,6 @@ mod neighbor_transports;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
 pub mod network_config;
-#[cfg(target_os = "linux")]
-pub mod network_registry;
 #[cfg(test)]
 mod packet_acl_tests;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -173,7 +171,7 @@ mod tcp_tests;
 pub mod telemetry;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod test_support;
-pub mod toml_config;
+pub use bee_local_config::toml_config;
 #[cfg(target_os = "linux")]
 pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};

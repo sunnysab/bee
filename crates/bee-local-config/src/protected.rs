@@ -1,0 +1,113 @@
+use std::{
+    fmt,
+    fs::OpenOptions,
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+/// 受保护文件的读取错误，保留原来的错误码和 I/O 错误。
+#[derive(Debug)]
+pub enum ConfigError {
+    Invalid(&'static str),
+    Io(io::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(code) => f.write_str(code),
+            Self::Io(error) => write!(f, "I/O: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Invalid(_) => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+impl From<io::Error> for ConfigError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// 读取当前用户所有、组和其他用户无权访问的普通文件，结果不超过 `max` 字节。
+pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>, ConfigError> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let m = f.metadata()?;
+    // SAFETY: geteuid 仅返回当前进程的有效 UID。
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.permissions().mode() & 0o077 != 0
+        || m.len() > max as u64
+    {
+        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+    }
+    let mut b = Vec::new();
+    Read::by_ref(&mut f)
+        .take(max as u64 + 1)
+        .read_to_end(&mut b)?;
+    if b.len() > max {
+        return Err(ConfigError::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND"));
+    }
+    Ok(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, symlink},
+        path::PathBuf,
+    };
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn protected_preserves_mode_size_and_no_follow_checks() {
+        let path = std::env::temp_dir().join(format!(
+            "bee-protected-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(bee_core::random().unwrap()),
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = TempDir(path);
+        let file = dir.0.join("file");
+        fs::write(&file, b"test").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(protected(&file, 4).unwrap(), b"test");
+        assert!(matches!(
+            protected(&file, 3),
+            Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))
+        ));
+        let link = dir.0.join("link");
+        symlink(&file, &link).unwrap();
+        assert!(matches!(
+            protected(&link, 4),
+            Err(ConfigError::Io(error)) if error.raw_os_error() == Some(libc::ELOOP)
+        ));
+        for mode in [0o640, 0o644] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(
+                protected(&file, 4),
+                Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))
+            ));
+        }
+    }
+}

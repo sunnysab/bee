@@ -139,7 +139,7 @@ version = "0.1.0"
 dependencies = [
  "bee-apiary-core",
  "bee-core",
- "bee-node",
+ "bee-local-config",
  "ed25519-dalek",
  "futures-util",
  "libc",
@@ -195,10 +195,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bee-local-config"
+version = "0.1.0"
+dependencies = [
+ "bee-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml_edit",
+]
+
+[[package]]
 name = "bee-node"
 version = "0.1.0"
 dependencies = [
  "bee-core",
+ "bee-local-config",
  "bee-path",
  "bee-wire",
  "hmac",

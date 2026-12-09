@@ -40,37 +40,12 @@ pub(crate) fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 
     hash.finalize().into()
 }
 
-/// 读取当前用户所有、组和其他用户无权访问的普通文件，结果不超过 `max` 字节。
 #[cfg(target_os = "linux")]
-pub(crate) fn protected(path: &std::path::Path, max: usize) -> bee_core::Result<Vec<u8>> {
-    use bee_core::Error;
-    use std::{
-        fs::OpenOptions,
-        io::Read,
-        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    };
-
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
-    let m = f.metadata()?;
-    // SAFETY: geteuid 仅返回当前进程的有效 UID。
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.permissions().mode() & 0o077 != 0
-        || m.len() > max as u64
-    {
-        return Err(Error::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
-    }
-    let mut b = Vec::new();
-    Read::by_ref(&mut f)
-        .take(max as u64 + 1)
-        .read_to_end(&mut b)?;
-    if b.len() > max {
-        return Err(Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND"));
-    }
-    Ok(b)
+pub(crate) fn read_protected(path: &std::path::Path, max: usize) -> bee_core::Result<Vec<u8>> {
+    bee_local_config::protected(path, max).map_err(|error| match error {
+        bee_local_config::ConfigError::Invalid(code) => bee_core::Error::Invalid(code),
+        bee_local_config::ConfigError::Io(error) => bee_core::Error::Io(error),
+    })
 }
 
 #[cfg(test)]

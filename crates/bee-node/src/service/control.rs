@@ -95,7 +95,8 @@ pub(super) struct RuntimeDirectory {
 
 impl RuntimeDirectory {
     fn create(base: &Path, name: &str) -> Result<Self> {
-        if !crate::network_registry::valid_instance(name) || base.canonicalize()? != base {
+        if !bee_local_config::network_registry::valid_instance(name) || base.canonicalize()? != base
+        {
             return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
         }
         let parent = OpenOptions::new()

@@ -1,6 +1,6 @@
 //! Explicit local administrator workflow; the only interchange is public signed bytes.
 use super::{Context, IssueConfig, MAX_BUNDLE, REQUEST_LEN, Session};
-use crate::fs::protected;
+use crate::fs::read_protected as protected;
 use bee_core::{Error, Result, membership::Ticket};
 use serde::Deserialize;
 use std::{
