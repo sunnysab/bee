@@ -1,12 +1,9 @@
 //! Two real daemon-mode member processes that can only meet through a private DHT.
 //!
-//! Each cell runs inside one owned user/network namespace. The two daemons may use local Testnet
-//! routers or bootstrap directly from one another. The NAT-PMP fixture stays in this process.
-//! The business traffic cases require a TUN in each separate business namespace; the current host
-//! mode creates its TUN in the member's own namespace and does not accept a business PID/inode.
-//! No case resolves a name,
-//! reaches a public router, borrows a host route or touches a real gateway. Only the DHT record
-//! can supply the initial mesh tuple.
+//! 每个用例在独立的 network namespace 内运行，只使用私有 Testnet 路由器或对端成员做 DHT 引导。
+//! 业务字节用例在私有网桥上连接两个 host 成员，各自的 TUN、TCP 客户端和后端都在相应成员的
+//! network namespace 内。其余两个用例运行 userspace 成员，无需 TUN。NAT-PMP 应答器留在测试进程内。
+//! 用例不访问公网或宿主网络；只有 DHT 记录提供成员的初始对端地址。
 //!
 //! The publisher's first cycle runs at start, and its next cycle can publish once it has approval
 //! from its own mapping observation. With external routers the reader starts after publication;
@@ -16,25 +13,25 @@
 //! Nothing is skipped depending on the environment: the opt-in below refuses a parent user
 //! namespace or an unshared-but-identical network namespace instead of passing quietly.
 //!
-//! # Running it
+//! # 运行方法
 //!
-//! The cell needs one owned user and network namespace, so it is started through the explicit
-//! `timeout … unshare` entry, not through the shared test wrapper (its 85 s budget is shorter than
-//! one publication period and does not apply here):
+//! 先构建测试二进制，再进入隔离环境。host 用例需要可用的 `/dev/net/tun`，并以宿主 root
+//! 映射成 user namespace 的 root，使成员能验证 `/usr/bin/ip` 的所有者。工作树路径须能由映射后的
+//! root 访问，例如放在可遍历的目录下；临时目录由私有 mount namespace 内的 tmpfs 提供。
 //!
 //! ```text
 //! mkdir -p .tmp
 //! export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp"
-//! BIN=$(cargo test -p bee-cli --locked --test dht_process --no-run --message-format=json \
+//! BIN=$(cargo test -p bee-cli --locked --features test-harness --test dht_process --no-run --message-format=json \
 //!   | jq -r 'select(.reason=="compiler-artifact" and .executable
 //!            and .target.name=="dht_process") | .executable' | tail -1)
-//! timeout -k 10s 400s unshare --user --map-root-user --net -- \
-//!     env MESH_DHT_PROCESS_CELL=1 "$BIN" --exact \
-//!     private_dht_process_discovery_authenticates_tun_traffic --ignored --nocapture --test-threads=1
+//! timeout -k 10s 400s sudo -n unshare --user --map-root-user --net --mount --propagation private -- \
+//!   sh -ec 'mount -t tmpfs -o mode=0700,size=256m tmpfs "$PWD/.tmp"; \
+//!     export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp" MESH_DHT_PROCESS_CELL=1; exec "$@"' \
+//!   dht-process "$BIN" --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! The other tests use the same entry with their own `--exact` name. The outer `timeout` only
-//! backstops the cell's own stage budget; a failure normally reports its stage first.
+//! 可加 `--exact` 和用例名只运行一项。外层 `timeout` 为整组用例提供总时限。
 #![cfg(all(
     target_os = "linux",
     feature = "connectivity-dht",
@@ -359,9 +356,8 @@ struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "bee-dht-process-{}-{:032x}",
-            std::process::id(),
-            u128::from_be_bytes(bee_core::random().unwrap())
+            "dht-{:016x}",
+            u64::from_be_bytes(bee_core::random().unwrap())
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Self(dir.canonicalize().unwrap())
@@ -514,8 +510,8 @@ struct Natpmp {
 }
 
 impl Natpmp {
-    fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, PMP_PORT)).expect("owned NAT-PMP port");
+    fn start(gateway: Ipv4Addr, external: Ipv4Addr) -> Self {
+        let socket = UdpSocket::bind((gateway, PMP_PORT)).expect("owned NAT-PMP port");
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
@@ -536,7 +532,7 @@ impl Natpmp {
                         addresses += 1;
                         let mut response = vec![0, 0x80, 0, 0];
                         response.extend_from_slice(&0u32.to_be_bytes());
-                        response.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                        response.extend_from_slice(&external.octets());
                         response
                     }
                     [0, 1, 0, 0, private @ ..] if private.len() == 8 => {
@@ -585,7 +581,7 @@ impl Drop for Natpmp {
 struct Member {
     role: &'static str,
     id: NodeId,
-    keeper: Keeper,
+    keeper: Option<Keeper>,
     state: PathBuf,
     socket: PathBuf,
     config: PathBuf,
@@ -762,10 +758,48 @@ fn phase_diagnostics(cell: &Cell, phase: &Phase) -> String {
     }
     format!("phase={} members={}", phase.name, Value::Array(rows))
 }
-#[derive(Clone, Copy)]
-enum Rendezvous {
-    Testnet,
-    Member,
+/// 每个用例选择成员运行方式和 DHT 引导来源。
+enum Topology {
+    HostTestnet,
+    UserspaceTestnet,
+    UserspaceDirect,
+}
+
+const UNDERLAY_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 217, 0, 3);
+// 无路由器用例需要预先配置引导地址；用独立 namespace 内的固定端口，不做临时占位。
+const MEMBER_DHT_PORT: u16 = 16881;
+
+/// 私有网桥连通两个成员的 UDP underlay；业务地址只由成员配置在各自的 TUN 上。
+fn underlay(keepers: &[Keeper; 2], addresses: [Ipv4Addr; 2]) {
+    ip(None, &["link", "add", "bee-test", "type", "bridge"]);
+    ip(
+        None,
+        &[
+            "address",
+            "add",
+            &format!("{UNDERLAY_GATEWAY}/24"),
+            "dev",
+            "bee-test",
+        ],
+    );
+    ip(None, &["link", "set", "bee-test", "up"]);
+    for (index, (keeper, address)) in keepers.iter().zip(addresses).enumerate() {
+        let link = format!("underlay{index}");
+        let pid = keeper.child.id().to_string();
+        ip(
+            None,
+            &[
+                "link", "add", &link, "type", "veth", "peer", "name", "eth0", "netns", &pid,
+            ],
+        );
+        ip(None, &["link", "set", &link, "master", "bee-test"]);
+        ip(None, &["link", "set", &link, "up"]);
+        ip(
+            Some(&keeper.ns),
+            &["address", "add", &format!("{address}/24"), "dev", "eth0"],
+        );
+        ip(Some(&keeper.ns), &["link", "set", "eth0", "up"]);
+    }
 }
 
 /// One complete cell: NAT-PMP fixture, optional testnet, two keepers and two daemons.
@@ -784,49 +818,56 @@ struct Cell {
 }
 
 impl Cell {
-    /// Member `b` publishes. With no external testnet `a` uses `b` as its DHT bootstrap.
-    fn prepare(publisher: bool, rendezvous: Rendezvous) -> Self {
+    /// 成员 `b` 负责公告；没有 Testnet 时，`a` 从 `b` 引导 DHT。
+    fn prepare(publisher: bool, topology: Topology) -> Self {
         require_owned_cell();
+        // SAFETY: 验证外层 namespace 归属后，只为当前测试线程创建一个新的网络 namespace。
+        let isolated = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(isolated, 0, "cell unshare: {}", io::Error::last_os_error());
         ip(None, &["link", "set", "lo", "up"]);
         let temp = Temp::new();
         let dir = temp.0.clone();
-        let testnet = matches!(rendezvous, Rendezvous::Testnet)
-            .then(|| Testnet::builder(3).build().expect("private testnet"));
+        let host = matches!(topology, Topology::HostTestnet);
+        let (addresses, gateway, keepers) = if host {
+            let addresses = [Ipv4Addr::new(10, 217, 0, 1), Ipv4Addr::new(10, 217, 0, 2)];
+            let keepers = [Keeper::new(), Keeper::new()];
+            underlay(&keepers, addresses);
+            (addresses, UNDERLAY_GATEWAY, Some(keepers))
+        } else {
+            ([Ipv4Addr::LOCALHOST; 2], Ipv4Addr::LOCALHOST, None)
+        };
+        let direct = matches!(topology, Topology::UserspaceDirect);
+        let testnet = (!direct).then(|| {
+            Testnet::builder(3)
+                .bind_address(gateway)
+                .build()
+                .expect("private testnet")
+        });
         let bootstrap = testnet
             .as_ref()
             .map_or_else(Vec::new, |net| net.bootstrap.clone());
-        // Keep the reserved DHT port distinct from the mesh ports chosen below.
-        let port_reservation = matches!(rendezvous, Rendezvous::Member)
-            .then(|| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-        let first = port_reservation
-            .as_ref()
-            .map(|socket| socket.local_addr().unwrap());
-        let responder = Natpmp::start();
+        let responder = Natpmp::start(gateway, addresses[1]);
         let fixture = fixture(&dir);
         discovery_material(&dir, &fixture);
+        let mut keepers = keepers.into_iter().flatten();
         let members = fixture
             .nodes
             .iter()
-            .map(|node| {
+            .zip(addresses)
+            .map(|(node, addr)| {
                 let base = dir.join(node.role);
                 let state = base.join("state");
                 directory(&state);
                 let member = Member {
                     role: node.role,
                     id: node.id,
-                    keeper: Keeper::new(),
+                    keeper: keepers.next(),
                     state,
                     socket: base.join("control.sock"),
                     config: base.join("member.toml"),
                     stderr: base.join("daemon.stderr.log"),
                     daemon: None,
                 };
-                // One distinct loopback port per member, so the two daemons never collide. The
-                // port is reserved only to pick a free number; the daemon binds it itself and
-                // reports the actual tuple back in its own diagnostics.
-                let holder = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-                let mesh = holder.local_addr().unwrap().port();
-                drop(holder);
                 let mut connectivity = json!({
                     "dht": {
                         "secret_file": base.join("discovery.secret").to_str().unwrap(),
@@ -835,21 +876,25 @@ impl Cell {
                         "announce": node.role == "b" && publisher,
                     },
                 });
-                if let Some(first) = first {
+                if direct {
                     if node.role == "b" {
-                        connectivity["dht"]["listen_port"] = json!(first.port());
+                        connectivity["dht"]["listen_port"] = json!(MEMBER_DHT_PORT);
                     } else {
-                        connectivity["dht"]["bootstrap"] = json!([first.to_string()]);
+                        connectivity["dht"]["bootstrap"] =
+                            json!([
+                                SocketAddrV4::new(Ipv4Addr::LOCALHOST, MEMBER_DHT_PORT).to_string()
+                            ]);
                     }
                 }
                 // Only the publisher owns a mapping backend, so the reader has no tuple to publish
                 // even if its own announcement opt-in were flipped.
                 if node.role == "b" {
-                    connectivity["mapping"] = json!({
-                        "local_addr": "127.0.0.1",
-                        "gateway_addr": "127.0.0.1",
-                        "interface": "lo",
-                    });
+                    connectivity["mapping"] = if host {
+                        // 网桥上的固定网关可直接到达；用例不需要默认路由。
+                        json!({"gateway": gateway, "interface": "eth0"})
+                    } else {
+                        json!({"local_addr": addr, "gateway_addr": gateway, "interface": "lo"})
+                    };
                 }
                 let value = json!({
                     "identity_file": node.identity.to_str().unwrap(),
@@ -857,7 +902,7 @@ impl Cell {
                     "roots": [hex(&fixture.authority)],
                     "state_dir": member.state.to_str().unwrap(),
                     "management": node.management,
-                    "bind": [format!("127.0.0.1:{mesh}")],
+                    "bind": [SocketAddrV4::new(addr, 0).to_string()],
                     // No configured peer endpoint exists at all: only a DHT record can name one.
                     "bootstraps": [],
                     "initialize": true,
@@ -895,8 +940,23 @@ impl Cell {
             .find(|candidate| candidate.role == role)
             .expect("known role");
         let stderr = fs::File::create(&member.stderr).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_bee"))
-            .args(["member", "run"])
+        let mut command = if let Some(keeper) = &member.keeper {
+            let mut command = Command::new("nsenter");
+            command
+                .arg(format!("--net={}", keeper.ns.display()))
+                // 在成员的私有 mount namespace 使用内置 host 默认值，隔离宿主安装的配置。
+                .args(["--", "unshare", "--mount", "--propagation", "private", "--", "sh", "-ec"])
+                .arg("if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; exec \"$@\"")
+                .arg("dht-process")
+                .arg(env!("CARGO_BIN_EXE_bee"))
+                .args(["member", "run", "--mode", "host"]);
+            command
+        } else {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_bee"));
+            command.args(["member", "run", "--mode", "userspace"]);
+            command
+        };
+        let child = command
             .arg(&member.config)
             // A service manager gives the daemon no stdin at all.
             .stdin(Stdio::null())
@@ -959,7 +1019,7 @@ impl Cell {
         let (a, b) = (self.member("a"), self.member("b"));
         let b4 = &self.fixture.nodes[1].ipv4;
         let mut backend = Guarded::new(spawn_in(
-            Some(&b.keeper.ns),
+            Some(&b.keeper.as_ref().expect("host member b").ns),
             "python3",
             &[
                 "-B",
@@ -987,7 +1047,7 @@ impl Cell {
             "tcp backend never became ready: {readiness:?} {ready:?}"
         );
         let mut client = Guarded::new(spawn_in(
-            Some(&a.keeper.ns),
+            Some(&a.keeper.as_ref().expect("host member a").ns),
             "python3",
             &[
                 "-B",
@@ -1042,9 +1102,9 @@ impl Cell {
 }
 
 #[test]
-#[ignore = "needs one owned user/network namespace and both opt-in backends"]
+#[ignore = "requires root mapped in an owned user/network namespace, usable TUN, and MESH_DHT_PROCESS_CELL=1"]
 fn private_dht_process_discovery_authenticates_tun_traffic() {
-    let mut cell = Cell::prepare(true, Rendezvous::Testnet);
+    let mut cell = Cell::prepare(true, Topology::HostTestnet);
     // The whole cell shares one deadline; reaching it first names the phase, so the outer wrapper
     // timeout is only a backstop.
     let mut phase = Phase::at("configuration", Duration::from_secs(150));
@@ -1089,6 +1149,12 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
     let ready = phase.left("reader ready");
     cell.start("a");
     cell.await_ready("a", ready.min(READY));
+    for (role, tuple) in [("a", cell.mesh_tuple("a")), ("b", b_mesh)] {
+        assert!(
+            !cell.bootstrap.contains(&tuple.to_string()),
+            "{role}: the DHT bootstrap must never be a bound member endpoint"
+        );
+    }
     let (a_id, b_id) = (cell.fixture.nodes[0].id, cell.fixture.nodes[1].id);
     phase.enter("lookup authentication");
     let left = phase.left("a authenticated b from the DHT record");
@@ -1139,7 +1205,7 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
         "DHT_PROCESS_EVIDENCE {}",
         json!({
             "status": "PASS",
-            "topology": "two real member daemons in one owned user/network namespace",
+            "topology": "two host members with separate TUN namespaces on a private underlay",
             "private_dht_bootstrap": cell.bootstrap,
             "configured_bootstraps": [],
             "seeds_per_owner": true,
@@ -1162,9 +1228,9 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
 }
 
 #[test]
-#[ignore = "needs one owned user/network namespace and both opt-in backends"]
+#[ignore = "requires an owned user/network namespace and MESH_DHT_PROCESS_CELL=1"]
 fn two_daemons_discover_each_other_without_a_dht_router_fixture() {
-    let mut cell = Cell::prepare(true, Rendezvous::Member);
+    let mut cell = Cell::prepare(true, Topology::UserspaceDirect);
     let first = cell.member("b").config();
     let follower = cell.member("a").config();
     let port = first["connectivity"]["dht"]["listen_port"]
@@ -1237,9 +1303,9 @@ fn two_daemons_discover_each_other_without_a_dht_router_fixture() {
 }
 
 #[test]
-#[ignore = "needs one owned user/network namespace and both opt-in backends"]
+#[ignore = "requires an owned user/network namespace and MESH_DHT_PROCESS_CELL=1"]
 fn a_cell_without_announcement_reaches_no_authenticated_path() {
-    let mut cell = Cell::prepare(false, Rendezvous::Testnet);
+    let mut cell = Cell::prepare(false, Topology::UserspaceTestnet);
     let mut phase = Phase::at("ready", Duration::from_secs(150));
     let (a_id, b_id) = (cell.fixture.nodes[0].id, cell.fixture.nodes[1].id);
     let ready = phase.left("publisher ready");
@@ -1309,7 +1375,7 @@ fn a_cell_without_announcement_reaches_no_authenticated_path() {
         "DHT_PROCESS_NEGATIVE {}",
         json!({
             "status": "PASS",
-            "topology": "same cell with the announcement side off",
+            "topology": "two userspace members on a private testnet with announcements disabled",
             "private_dht_bootstrap": cell.bootstrap,
             "announce_attempts": 0,
             "neighbors": [],
