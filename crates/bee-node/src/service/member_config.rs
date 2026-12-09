@@ -21,7 +21,6 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
@@ -927,17 +926,12 @@ pub(super) type LocalPacketAclSpec = PacketAclSpec;
 
 /// The member-only DNS listener inside the owned business namespace.
 ///
-/// Only a member daemon owns a namespace to answer from: the host entry rejects the
-/// field before this point, and a one-shot member is refused here. The port must be
-/// fixed and the address must be loopback inside that owned namespace.
-fn dns_config(value: Option<Field<'_>>, daemon: bool) -> Result<Option<SocketAddr>> {
+// DNS 在当前 network namespace 的 loopback 同时监听 TCP 和 UDP。
+fn dns_config(value: Option<Field<'_>>) -> Result<Option<SocketAddr>> {
     let Some(field) = value else {
         return Ok(None);
     };
     field.keys(&["listen"])?;
-    if !daemon {
-        return Err(Error::Invalid("DNS_REQUIRES_MEMBER_DAEMON"));
-    }
     let listen = field.child("listen");
     let address = listen.parse::<SocketAddr>()?;
     if address.port() == 0 || !address.ip().is_loopback() {
@@ -946,18 +940,10 @@ fn dns_config(value: Option<Field<'_>>, daemon: bool) -> Result<Option<SocketAdd
     Ok(Some(address))
 }
 
-fn local_options(
-    cfg: &Field<'_>,
-    daemon: bool,
-) -> Result<(Option<PathBuf>, Vec<LocalPacketAclSpec>)> {
+fn local_options(cfg: &Field<'_>) -> Result<(Option<PathBuf>, Vec<LocalPacketAclSpec>)> {
     let admin_socket = cfg
         .optional("admin_socket")
-        .map(|field| {
-            if !daemon {
-                return Err(field.invalid());
-            }
-            field.socket_path("UNSAFE_ADMIN_SOCKET")
-        })
+        .map(|field| field.socket_path("UNSAFE_ADMIN_SOCKET"))
         .transpose()?;
     let mut specs = Vec::new();
     let mut ids = BTreeSet::new();
@@ -1018,7 +1004,7 @@ pub(super) fn hot_options(
         value,
         path: "$".into(),
     };
-    let (_, acl) = local_options(&cfg, true)?;
+    let (_, acl) = local_options(&cfg)?;
     let binds = node.addresses()?;
     preflight_stun(&cfg.child("connectivity"), &binds)?;
     let connectivity = connectivity::Config::parse(value.get("connectivity"))?;
@@ -1110,8 +1096,8 @@ pub(super) struct Config {
     pub directory: PathBuf,
     pub initialize: bool,
     pub initial: u64,
-    pub duration: Option<Duration>,
-    pub control_socket: Option<PathBuf>,
+    pub control_socket: PathBuf,
+    pub host_config: Option<PathBuf>,
     pub admin_socket: Option<PathBuf>,
     pub admin_access: Option<super::control::AdminAccess>,
     pub authority: Option<(Identity, bool)>,
@@ -1135,14 +1121,8 @@ pub(super) struct Config {
     pub routing: Option<crate::routing::Config>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
-    pub business: Option<(u32, u64)>,
-    /// The guest control-plane listener, when the deployment declares one.
-    ///
-    /// A permit-less member may only name a loopback tuple: that listener is not authenticated
-    /// until `guest_initial` succeeds, so an off-host address can only come from a permit that
-    /// declares it (`Host::bind_native`). The runtime re-checks the same rule before binding.
     pub guest_bind: Option<SocketAddr>,
-    /// The member-only DNS listener inside the owned business namespace, when declared.
+    /// DNS 在当前 namespace 中使用已确认的治理地址视图。
     pub dns: Option<SocketAddr>,
 }
 
@@ -1150,21 +1130,21 @@ impl Config {
     pub(super) fn load(
         path: &Path,
         permit_path: Option<&Path>,
-        daemon: bool,
-        host: bool,
-    ) -> Result<Self> {
-        Self::load_with_business(path, permit_path, daemon, host, None)
-    }
-
-    pub(super) fn load_with_business(
-        path: &Path,
-        permit_path: Option<&Path>,
-        daemon: bool,
-        host: bool,
-        business_override: Option<(u32, u64)>,
+        mode: runtime::Mode,
     ) -> Result<Self> {
         let bytes = runtime::protected(path, MAX_CONFIG_BYTES)?;
         let value = parse_toml(&bytes)?;
+        let removed: Vec<_> = ["duration_seconds", "business_pid", "business_inode"]
+            .into_iter()
+            .filter(|key| value.get(key).is_some())
+            .map(|key| key_path("$", key))
+            .collect();
+        if !removed.is_empty() {
+            return Err(diagnostic(
+                "REMOVED_MEMBER_CONFIG_FIELDS",
+                &removed.join(", "),
+            ));
+        }
         let cfg = Field {
             value: &value,
             path: "$".into(),
@@ -1183,10 +1163,8 @@ impl Config {
             "path_policy",
             "limits",
             "bootstraps",
-            "business_pid",
-            "business_inode",
             "initialize",
-            "duration_seconds",
+            "host_config",
             "control_socket",
             "admin_socket",
             "admin_public_key",
@@ -1207,24 +1185,16 @@ impl Config {
             "statistics",
             "routing",
         ])?;
-        if business_override.is_some()
-            && (value.get("business_pid").is_some() || value.get("business_inode").is_some())
+        if mode == runtime::Mode::Userspace
+            && let Some(field) = cfg.optional("guest_bind")
         {
-            return Err(Error::Invalid("SUPERVISE_BUSINESS_FIELDS_FORBIDDEN"));
+            return Err(field.error("GUEST_HOST_REQUIRES_HOST_MODE"));
         }
-        if host
-            && [
-                "business_pid",
-                "business_inode",
-                "duration_seconds",
-                "guest_bind",
-                "dns",
-            ]
-            .iter()
-            .any(|field| value.get(field).is_some())
-        {
-            return Err(Error::Invalid("HOST_MEMBER_CONFIG_FORBIDDEN_FIELD"));
-        }
+        let host_config = cfg
+            .optional("host_config")
+            .map(|field| field.absolute_path())
+            .transpose()?;
+        let dns = dns_config(cfg.optional("dns"))?;
         let native = permit_path.is_some();
         // 保留 TCP 在非原生入口、以及可选后端缺少 feature 时的明确拒绝。
         let tcp =
@@ -1250,26 +1220,10 @@ impl Config {
                 _ => error,
             },
         )?;
-        let (duration, control_socket) = if daemon {
-            if let Some(field) = cfg.optional("duration_seconds") {
-                return Err(field.invalid());
-            }
-            let path = cfg
-                .child("control_socket")
-                .socket_path("UNSAFE_CONTROL_SOCKET")?;
-            (None, Some(path))
-        } else {
-            if let Some(field) = cfg.optional("control_socket") {
-                return Err(field.invalid());
-            }
-            let field = cfg.child("duration_seconds");
-            let seconds = field.number()?;
-            if !(1..=900).contains(&seconds) {
-                return Err(field.invalid());
-            }
-            (Some(Duration::from_secs(seconds)), None)
-        };
-        let (admin_socket, packet_acl) = local_options(&cfg, daemon)?;
+        let control_socket = cfg
+            .child("control_socket")
+            .socket_path("UNSAFE_CONTROL_SOCKET")?;
+        let (admin_socket, packet_acl) = local_options(&cfg)?;
         let admin_public = match (admin_socket.as_ref(), cfg.optional("admin_public_key")) {
             (Some(_), Some(field)) => {
                 let public = field.decode::<32>()?;
@@ -1335,6 +1289,22 @@ impl Config {
             .map(|field| field.flag())
             .transpose()?
             .unwrap_or(false);
+        if mode == runtime::Mode::Userspace {
+            if routing
+                .as_ref()
+                .is_some_and(|routing| routing.publish.iter().any(|route| route.masquerade))
+            {
+                return Err(cfg
+                    .child("routing")
+                    .child("publish")
+                    .error("GATEWAY_REQUIRES_HOST_MODE"));
+            }
+            if exposure_enabled {
+                return Err(cfg
+                    .child("exposure_enabled")
+                    .error("EXPOSURE_REQUIRES_HOST_MODE"));
+            }
+        }
         let identity = identity::load(&cfg.child("identity_file").file_path()?)?;
         let ticket = cfg.child("ticket_file").ticket()?;
         let roots = cfg
@@ -1420,27 +1390,6 @@ impl Config {
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
         let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, initial)?;
-        let business = if host {
-            None
-        } else if let Some((pid, inode)) = business_override {
-            if pid == 0 || inode == 0 {
-                return Err(Error::Invalid("SUPERVISE_BUSINESS_FACTS_INVALID"));
-            }
-            Some((pid, inode))
-        } else {
-            let pid = cfg.child("business_pid");
-            let inode = cfg.child("business_inode");
-            let process = u32::try_from(pid.number()?)
-                .ok()
-                .filter(|pid| *pid != 0)
-                .ok_or_else(|| pid.invalid())?;
-            let namespace = inode.number()?;
-            if namespace == 0 {
-                return Err(inode.invalid());
-            }
-            // 实际的 PID、inode 与命名空间所有权仍由 TUN 入口在使用时核对。
-            Some((process, namespace))
-        };
         let guest_bind = cfg
             .optional("guest_bind")
             .map(|field| {
@@ -1453,8 +1402,6 @@ impl Config {
                         .core()
                         .check_bind(bee_core::native::Protocol::Tcp, address)?;
                 } else if !address.ip().is_loopback() {
-                    // Without a permit nothing declares an off-host guest address, so the
-                    // unauthenticated control plane stays on loopback.
                     return Err(field.error("BAD_GUEST_BIND"));
                 }
                 Ok(address)
@@ -1472,7 +1419,6 @@ impl Config {
                 None,
             ),
         };
-        let dns = dns_config(cfg.optional("dns"), daemon)?;
         Ok(Self {
             alias,
             auto_claim,
@@ -1495,8 +1441,8 @@ impl Config {
             directory,
             initialize,
             initial,
-            duration,
             control_socket,
+            host_config,
             source: (path.to_path_buf(), bytes),
             admin_socket,
             admin_access,
@@ -1516,7 +1462,6 @@ impl Config {
             routing,
             signer,
             bootstraps,
-            business,
             guest_bind,
             dns,
         })
@@ -1601,18 +1546,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supervised_business_facts_refuse_configured_fields() {
+    fn retired_member_fields_are_rejected_before_loading_identity() {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
 
         let path = std::env::temp_dir().join(format!(
-            "bee-supervised-config-{}-{}",
+            "bee-retired-config-{}-{}",
             std::process::id(),
             u64::from_be_bytes(bee_core::random().unwrap())
         ));
         for text in [
             "business_pid = 1\n",
             "business_inode = 1\n",
-            "business_pid = 1\nbusiness_inode = 1\n",
+            "duration_seconds = 1\nbusiness_pid = 1\nbusiness_inode = 1\n",
         ] {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -1622,12 +1567,14 @@ mod tests {
                 .unwrap();
             file.write_all(text.as_bytes()).unwrap();
             drop(file);
-            let error = Config::load_with_business(&path, None, true, false, Some((1, 1)))
-                .err()
-                .unwrap();
-            assert_eq!(error.to_string(), "SUPERVISE_BUSINESS_FIELDS_FORBIDDEN");
-            let original = Config::load(&path, None, true, false).err().unwrap();
-            assert_ne!(original.to_string(), "SUPERVISE_BUSINESS_FIELDS_FORBIDDEN");
+            for mode in [runtime::Mode::Host, runtime::Mode::Userspace] {
+                let error = Config::load(&path, None, mode).err().unwrap().to_string();
+                assert!(error.contains("REMOVED_MEMBER_CONFIG_FIELDS:"), "{error}");
+                for line in text.lines() {
+                    let (field, _) = line.split_once(" = ").unwrap();
+                    assert!(error.contains(&format!("$.{field}")), "{error}");
+                }
+            }
             std::fs::remove_file(&path).unwrap();
         }
     }
@@ -2014,25 +1961,18 @@ mod tests {
 
     #[test]
     fn local_admin_socket_has_the_same_path_constraints_as_control_socket() {
-        let options = |value: &Value, daemon| {
-            local_options(
-                &Field {
-                    value,
-                    path: "$".into(),
-                },
-                daemon,
-            )
+        let options = |value: &Value| {
+            local_options(&Field {
+                value,
+                path: "$".into(),
+            })
         };
-        assert_eq!(
-            options(&serde_json::json!({}), true).unwrap(),
-            (None, vec![])
-        );
+        assert_eq!(options(&serde_json::json!({})).unwrap(), (None, vec![]));
         let valid = serde_json::json!({ "admin_socket": "/run/bee/home/admin.sock" });
         assert_eq!(
-            options(&valid, true).unwrap().0,
+            options(&valid).unwrap().0,
             Some(PathBuf::from("/run/bee/home/admin.sock"))
         );
-        assert!(options(&valid, false).is_err());
         for path in ["", "/", "relative.sock", "/admin\0.sock"] {
             let value = serde_json::json!(path);
             let field = Field {
@@ -2044,7 +1984,7 @@ mod tests {
                 Err(Error::Invalid("UNSAFE_CONTROL_SOCKET"))
             ));
             assert!(matches!(
-                options(&serde_json::json!({"admin_socket": path}), true),
+                options(&serde_json::json!({"admin_socket": path})),
                 Err(Error::Invalid("UNSAFE_ADMIN_SOCKET"))
             ));
         }
@@ -2060,13 +2000,10 @@ mod tests {
         };
         let parse = |text: &str| {
             let value = parse_toml(text.as_bytes())?;
-            local_options(
-                &Field {
-                    value: &value,
-                    path: "$".into(),
-                },
-                true,
-            )
+            local_options(&Field {
+                value: &value,
+                path: "$".into(),
+            })
             .map(|(_, rules)| rules)
         };
         let valid = text(1, 2) + &text(2, 1);

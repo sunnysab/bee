@@ -735,28 +735,6 @@ impl Proxy {
         Ok(start_monitors(&inner))
     }
 
-    /// Start a disabled proxy around a permit-guarded listener.
-    ///
-    /// The listener stays in this thread's namespace; only backend and health-probe
-    /// sockets are created inside the verified namespace owned by `pid`/`inode`.
-    /// A failed owned-namespace connect is never replaced by a host connection.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn start_native(
-        listener: crate::native::tcp::GuardedListener,
-        limits: Limits,
-        backend_pid: u32,
-        backend_inode: u64,
-    ) -> io::Result<Self> {
-        Self::start_native_scoped(
-            listener,
-            limits,
-            BackendScope::Owned {
-                pid: backend_pid,
-                inode: backend_inode,
-            },
-        )
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn start_native_host(
         listener: crate::native::tcp::GuardedListener,

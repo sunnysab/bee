@@ -1,8 +1,12 @@
 //! Member-only Guest TUN/proxy seam; the ordinary Member bridge remains separate.
 use super::super::{runtime::hex, tcp};
-use super::{host::Host, mapping, network::Network};
+use super::{
+    host::Host,
+    mapping,
+    network::{Device, Network},
+};
 use crate::{Node, tun::Tun};
-use bee_core::{Result, service::leaf::Endpoint};
+use bee_core::Result;
 use serde_json::{Value, json};
 use std::{
     collections::{
@@ -30,21 +34,13 @@ pub(in crate::service) struct Member {
     host: Host,
     reading: bool,
     tun: Tun,
-    pid: u32,
-    inode: u64,
+    device: Device,
     proxies: BTreeMap<Key, tcp::Proxy>,
     next: u64,
     networks: BTreeMap<Owned, Network>,
 }
 impl Member {
-    pub fn open(
-        node: &Node,
-        bind: SocketAddr,
-        path: &Path,
-        initialize: bool,
-        pid: u32,
-        inode: u64,
-    ) -> Result<Self> {
+    pub fn open(node: &Node, bind: SocketAddr, path: &Path, initialize: bool) -> Result<Self> {
         #[cfg(target_os = "linux")]
         let host = match &node.native_io.native {
             Some(permit) => Host::bind_native(node, permit, bind, path, initialize)?,
@@ -52,12 +48,14 @@ impl Member {
         };
         #[cfg(not(target_os = "linux"))]
         let host = Host::bind(bind, path, node.trust.network, node.id(), initialize)?;
+        let file = crate::tun::create_exclusive("bee-guest0", false)?;
+        let device = Device::current()?;
+        let tun = Tun::from_file(file, "bee-guest0", device.index(), false)?;
         Ok(Self {
             host,
             reading: false,
-            tun: Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?,
-            pid,
-            inode,
+            tun,
+            device,
             proxies: BTreeMap::new(),
             next: 0,
             networks: BTreeMap::new(),
@@ -109,10 +107,8 @@ impl Member {
         for binding in &bindings {
             let key = (binding.grant, binding.index);
             if !self.networks.contains_key(&key) {
-                self.networks.insert(
-                    key,
-                    Network::open(self.pid, self.inode, binding.mapping, Endpoint::Member)?,
-                );
+                self.networks
+                    .insert(key, Network::open_current(self.device, binding.mapping)?);
             }
         }
 
@@ -169,9 +165,7 @@ impl Member {
                 match self.proxies.entry(key) {
                     Entry::Occupied(entry) => renew_proxy(entry, backend),
                     Entry::Vacant(entry) => {
-                        let proxy = mapping::proxy(
-                            self.pid,
-                            self.inode,
+                        let proxy = mapping::proxy_current(
                             listen,
                             backend,
                             binding.connections,

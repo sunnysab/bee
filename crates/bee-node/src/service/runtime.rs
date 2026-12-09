@@ -1,8 +1,7 @@
-//! Foreground member runtime: existing host transport plus owned business namespace/TUN.
+//! 常驻成员运行时，在部署方指定的 namespace 中运行。
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
-use crate::tun::Tun;
 use bee_core::NodeId;
 use serde_json::{Value, json};
 use std::{
@@ -90,138 +89,20 @@ pub(super) fn wall() -> Result<u64> {
 pub(super) fn emit(value: Value) -> Result<()> {
     super::output::emit(value)
 }
-fn respond(result: Result<Value>) -> Result<()> {
-    match result {
-        Ok(value) => emit(value),
-        Err(error) => emit(json!({"event":"command_error","reason":error.to_string()})),
-    }
-}
-
-struct CommandInput {
-    bytes: Vec<u8>,
-    reply: Option<tokio::sync::oneshot::Sender<Value>>,
-    admin: Option<super::control::AdminAccess>,
-    /// 本机订阅连接的内部动作；普通请求和外部 JSON 永远为 `None`。
-    subscription: Option<super::mgmt_api::Subscription>,
-}
-
-enum Inputs {
-    Stdin(Option<mpsc::Receiver<Option<Vec<u8>>>>),
-    Control(super::control::Server),
-}
-impl Inputs {
-    fn try_recv(&mut self) -> std::result::Result<Option<CommandInput>, mpsc::error::TryRecvError> {
-        match self {
-            Self::Stdin(rx) => rx
-                .as_mut()
-                .expect("stdin starts after ready")
-                .try_recv()
-                .map(|v| {
-                    v.map(|bytes| CommandInput {
-                        bytes,
-                        reply: None,
-                        admin: None,
-                        subscription: None,
-                    })
-                }),
-            Self::Control(server) => server.receiver.try_recv().map(|v| {
-                v.map(|request| CommandInput {
-                    bytes: request.bytes,
-                    reply: Some(request.reply),
-                    admin: request.admin,
-                    subscription: request.subscription,
-                })
-            }),
-        }
-    }
-    async fn recv(&mut self) -> Option<CommandInput> {
-        match self {
-            Self::Stdin(rx) => rx
-                .as_mut()
-                .expect("stdin starts after ready")
-                .recv()
-                .await
-                .flatten()
-                .map(|bytes| CommandInput {
-                    bytes,
-                    reply: None,
-                    admin: None,
-                    subscription: None,
-                }),
-            Self::Control(server) => {
-                server
-                    .receiver
-                    .recv()
-                    .await
-                    .flatten()
-                    .map(|request| CommandInput {
-                        bytes: request.bytes,
-                        reply: Some(request.reply),
-                        admin: request.admin,
-                        subscription: request.subscription,
-                    })
-            }
-        }
-    }
-    fn stop_accepting(&mut self) {
-        if let Self::Control(server) = self {
-            server.stop_accepting();
-        }
-    }
-    async fn check(&mut self) -> Result<()> {
-        if let Self::Control(server) = self {
-            server.check().await
-        } else {
-            Ok(())
-        }
-    }
-    fn start(&mut self) {
-        if let Self::Stdin(rx) = self {
-            *rx = Some(commands());
-        }
-    }
-    async fn quiesce(&mut self) -> Result<()> {
-        if let Self::Control(server) = self {
-            server.quiesce().await
-        } else {
-            Ok(())
-        }
-    }
-    async fn close(&mut self) -> Result<()> {
-        if let Self::Control(server) = self {
-            server.close().await
-        } else {
-            Ok(())
-        }
-    }
-}
-
-fn reply_to(
-    reply: Option<tokio::sync::oneshot::Sender<Value>>,
-    result: Result<Value>,
-) -> Result<()> {
-    if let Some(reply) = reply {
-        let value = result
-            .unwrap_or_else(|error| json!({"event":"command_error","reason":error.to_string()}));
-        // A disconnected local caller cannot undo a command or stop protocol maintenance.
-        let _ = reply.send(value);
-        Ok(())
-    } else {
-        respond(result)
-    }
+fn reply_to(reply: tokio::sync::oneshot::Sender<Value>, result: Result<Value>) {
+    let value =
+        result.unwrap_or_else(|error| json!({"event":"command_error","reason":error.to_string()}));
+    let _ = reply.send(value);
 }
 
 struct Signals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
 }
-async fn stop_signal(signals: &mut Option<Signals>) {
-    match signals {
-        Some(signals) => tokio::select! {
-            _ = signals.interrupt.recv() => {},
-            _ = signals.terminate.recv() => {},
-        },
-        None => std::future::pending().await,
+async fn stop_signal(signals: &mut Signals) {
+    tokio::select! {
+        _ = signals.interrupt.recv() => {},
+        _ = signals.terminate.recv() => {},
     }
 }
 
@@ -296,12 +177,10 @@ impl RetiringProxies {
     fn full(&self) -> bool {
         self.tasks.len() >= 32
     }
-    fn retire(&mut self, proxy: super::tcp::Proxy, daemon: bool) {
+    fn retire(&mut self, proxy: super::tcp::Proxy) {
         proxy.cancel();
-        if daemon {
-            self.tasks
-                .push(tokio::spawn(async move { proxy.close_async().await }));
-        }
+        self.tasks
+            .push(tokio::spawn(async move { proxy.close_async().await }));
     }
     async fn reap(&mut self, all: bool) -> Result<()> {
         let mut result = Ok(());
@@ -370,40 +249,28 @@ struct ManagedExposure {
     plan: super::exposure::Plan,
 }
 
-/// 当前实际运行表与本地入口事实的借用：本地 admin 的状态查询直接读代理与 Exposure 表，
-/// 代理与 Exposure 启停从同一处借出运行表、退役队列和业务命名空间身份。
-///
-/// 视图只包含运行项自身的字段与计数，不建立连接、不探测后端，也不表示该服务可连通。
-/// `guest` 是本机 Guest Host 的只读引用：未配置访客入口时为 `None`，同样不触发任何转发。
-/// `pid` 与 `inode` 是本机业务命名空间身份，不能由请求自报；监听由宿主 guard 还是该命名空间
-/// 持有，与 Exposure 一样由 `node.native_io.host_guard` 判定。
+/// 管理 RPC 使用的运行表及本机业务交付能力。
 pub(super) struct Running<'a> {
     proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
     exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
     retiring: &'a mut RetiringProxies,
+    host_io: bool,
     guest: Option<&'a super::guest::member::Member>,
-    pid: u32,
-    inode: u64,
-    daemon: bool,
 }
 impl<'a> Running<'a> {
     fn new(
         proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
         exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
         retiring: &'a mut RetiringProxies,
+        host_io: bool,
         guest: Option<&'a super::guest::member::Member>,
-        pid: u32,
-        inode: u64,
-        daemon: bool,
     ) -> Self {
         Self {
             proxies,
             exposures,
             retiring,
+            host_io,
             guest,
-            pid,
-            inode,
-            daemon,
         }
     }
 
@@ -418,6 +285,9 @@ impl<'a> Running<'a> {
         wall: u64,
         now: u64,
     ) -> Result<SocketAddr> {
+        if !self.host_io {
+            return Err(Error::Invalid("PROXY_REQUIRES_HOST_MODE"));
+        }
         if self.proxies.len() >= 16 || self.retiring.full() {
             return Err(Error::Invalid("SERVICE_PROXY_CAPACITY"));
         }
@@ -433,29 +303,15 @@ impl<'a> Running<'a> {
             return Err(Error::Invalid("VIP_CONFLICT"));
         }
         let listen = plan.listen;
-        let (pid, inode) = (self.pid, self.inode);
-        // 宿主入口在 `serve_config` 里先建立了 guard，之后不会再变；与 `exposure_proxy`
-        // 选同一个监听分支，不另带一份可以不同步的布尔值。
-        let proxy = if node.native_io.host_guard.is_some() {
-            super::tcp::Proxy::start(TcpListener::bind(listen)?, super::tcp::Limits::default())?
-        } else {
-            crate::tun::in_owned_namespace(pid, inode, move || {
-                let listener = TcpListener::bind(listen)?;
-                Ok(super::tcp::Proxy::start_owned(
-                    listener,
-                    super::tcp::Limits::default(),
-                    pid,
-                    inode,
-                )?)
-            })?
-        };
+        let proxy =
+            super::tcp::Proxy::start(TcpListener::bind(listen)?, super::tcp::Limits::default())?;
         if !plan.backends.is_empty()
             && let Err(error) = proxy.authorize(
                 plan.backends.clone(),
                 Instant::now() + Duration::from_secs(2),
             )
         {
-            self.retiring.retire(proxy, self.daemon);
+            self.retiring.retire(proxy);
             return Err(error.into());
         }
         self.proxies.insert(
@@ -473,7 +329,7 @@ impl<'a> Running<'a> {
     pub(super) fn stop_proxy(&mut self, service: [u8; 16]) -> bool {
         match self.proxies.remove(&service) {
             Some(removed) => {
-                self.retiring.retire(removed.proxy, self.daemon);
+                self.retiring.retire(removed.proxy);
                 true
             }
             None => false,
@@ -493,6 +349,9 @@ impl<'a> Running<'a> {
         wall: u64,
         now: u64,
     ) -> Result<SocketAddr> {
+        if !self.host_io {
+            return Err(Error::Invalid("EXPOSURE_REQUIRES_HOST_MODE"));
+        }
         if self.exposures.len() >= 16 || self.retiring.full() || self.exposures.contains_key(&id) {
             return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));
         }
@@ -507,16 +366,16 @@ impl<'a> Running<'a> {
         {
             return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));
         }
-        let proxy = exposure_proxy(node, &plan, self.pid, self.inode)?;
+        let proxy = exposure_proxy(node, &plan)?;
         let deadline = match exposure_deadline(&plan, now) {
             Ok(deadline) => deadline,
             Err(error) => {
-                self.retiring.retire(proxy, self.daemon);
+                self.retiring.retire(proxy);
                 return Err(error);
             }
         };
         if let Err(error) = proxy.authorize(plan.backends.clone(), deadline) {
-            self.retiring.retire(proxy, self.daemon);
+            self.retiring.retire(proxy);
             return Err(error.into());
         }
         let listen = plan.lease.listen;
@@ -525,17 +384,15 @@ impl<'a> Running<'a> {
     }
     /// 把一项移出运行表；已经在表外时原样返回。
     pub(super) fn stop_exposure(&mut self, id: [u8; 16]) {
-        retire_exposure(&mut *self.exposures, &mut *self.retiring, self.daemon, id);
+        retire_exposure(&mut *self.exposures, &mut *self.retiring, id);
     }
 
     /// 该服务资源当前本机已配置的转发绑定；没有访客入口时为空。
     pub(super) fn guest_bindings(&self, resource: &[u8; 16]) -> Vec<([u8; 32], usize)> {
         self.guest
-            .map(|guest| guest.resource_bindings(resource))
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |guest| guest.resource_bindings(resource))
     }
 
-    /// 该服务当前的 proxy 运行项；未运行时为 `None`。
     pub(super) fn proxy(&self, service: &[u8; 16]) -> Option<Value> {
         let managed = self.proxies.get(service)?;
         let stats = managed.proxy.stats();
@@ -596,7 +453,6 @@ fn maintain_exposures(
     wall: u64,
     now: u64,
     retired: &mut RetiringProxies,
-    daemon: bool,
 ) {
     let old = std::mem::take(entries);
     for (id, mut entry) in old {
@@ -626,7 +482,7 @@ fn maintain_exposures(
                 entries.insert(id, entry);
             }
             Err(_) => {
-                retired.retire(entry.proxy, daemon);
+                retired.retire(entry.proxy);
             }
         }
     }
@@ -654,11 +510,6 @@ type DnsMember = (NodeId, Option<Ipv4Addr>, Option<Ipv6Addr>);
 /// pending, unavailable or conflict-affected view is `None` and publishes no member names. One
 /// traversal then keeps the minimum address per node and family; there is no per-node rescan.
 fn dns_members(node: &Node) -> Vec<DnsMember> {
-    // The same active business view the data path forwards on: pending, unconfirmed or
-    // unavailable state has no member names to publish.
-    if !node.managed_business_ready() {
-        return Vec::new();
-    }
     let Some(view) = node.address_view() else {
         return Vec::new();
     };
@@ -699,12 +550,7 @@ fn publish_dns(node: &Node, server: &super::dns::DnsServer, published: &mut Vec<
     *published = members;
 }
 
-fn exposure_proxy(
-    node: &Node,
-    plan: &super::exposure::Plan,
-    pid: u32,
-    inode: u64,
-) -> Result<super::tcp::Proxy> {
+fn exposure_proxy(node: &Node, plan: &super::exposure::Plan) -> Result<super::tcp::Proxy> {
     let limits = super::tcp::Limits {
         max_connections: usize::from(plan.lease.connection_limit),
         bytes_per_second: u64::from(plan.lease.rate),
@@ -715,14 +561,9 @@ fn exposure_proxy(
         if permit.network_id() != node.trust.network || permit.local_node_id() != node.id() {
             return Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"));
         }
-        // Only backend/probe creation enters the business namespace; guards stay physical.
         let listener =
             crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
-        return Ok(if node.native_io.host_guard.is_some() {
-            super::tcp::Proxy::start_native_host(listener, limits)?
-        } else {
-            super::tcp::Proxy::start_native(listener, limits, pid, inode)?
-        });
+        return Ok(super::tcp::Proxy::start_native_host(listener, limits)?);
     }
     if !plan.lease.listen.ip().is_loopback() {
         return Err(Error::Invalid(
@@ -730,23 +571,18 @@ fn exposure_proxy(
         ));
     }
     let listener = TcpListener::bind(plan.lease.listen)?;
-    Ok(if node.native_io.host_guard.is_some() {
-        super::tcp::Proxy::start(listener, limits)?
-    } else {
-        super::tcp::Proxy::start_owned(listener, limits, pid, inode)?
-    })
+    Ok(super::tcp::Proxy::start(listener, limits)?)
 }
 
 /// 把一项移出运行表并交给既有退役队列；已经在表外时不做任何事。
 fn retire_exposure(
     exposures: &mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
     retiring: &mut RetiringProxies,
-    daemon: bool,
     id: [u8; 16],
 ) -> bool {
     match exposures.remove(&id) {
         Some(removed) => {
-            retiring.retire(removed.proxy, daemon);
+            retiring.retire(removed.proxy);
             true
         }
         None => false,
@@ -1083,174 +919,26 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
     })
 }
 
-pub fn run(config_path: &Path) -> Result<()> {
-    crate::runtime::handle().block_on(run_async(config_path))
+/// 可选的内核业务接口，缺省使用宿主 TUN。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Host,
+    Userspace,
 }
 
-pub async fn run_async(config_path: &Path) -> Result<()> {
-    let result = serve(config_path, None, None, None).await;
-    // 一次性 member 的主要响应仍是交付条件：flush 失败照旧让进程非零退出。
-    let flushed = super::output::flush().await;
-    result.and(flushed)
-}
-
-/// Explicit native entry: same member behaviour, but the transport needs one host permit.
-pub fn run_native(config_path: &Path, permit_path: &Path) -> Result<()> {
-    crate::runtime::handle().block_on(run_native_async(config_path, permit_path))
-}
-
-pub async fn run_native_async(config_path: &Path, permit_path: &Path) -> Result<()> {
-    let result = serve(config_path, Some(permit_path), None, None).await;
-    let flushed = super::output::flush().await;
-    result.and(flushed)
-}
-
-/// Embedded entry: same member behaviour as `run_async`, without owning process signals.
-///
-/// 嵌入式调用方（Android 应用、SDK 宿主）自己管理生命周期：这里不注册 SIGINT/SIGTERM，
-/// 也不把日志交付结果并进返回值——日志写不出去不等于成员运行失败。停机只走控制通道的
-/// `node.stop`，由 `inputs` 关闭分支驱动，因此这里不暴露任何停止句柄。
-pub fn serve_embedded(config_path: &Path) -> Result<()> {
-    crate::runtime::handle().block_on(serve_embedded_async(config_path))
-}
-
-async fn serve_embedded_async(config_path: &Path) -> Result<()> {
-    let result = serve(config_path, None, None, None).await;
-    // 日志交付失败不终止：控制通道才是权威的状态与停止通道。
-    let _ = super::output::flush().await;
-    result
-}
-
-/// 常驻入口的收尾：日志交付不参与返回值，控制 socket 才是权威的状态与停止通道。
-async fn finish_resident(result: Result<()>) -> Result<()> {
-    let _ = super::output::flush().await;
-    result
-}
-
-/// Explicit process entry: owns SIGINT/SIGTERM handlers, unlike the embedded SDK runtime.
-pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
-    run_daemon_with_business(config_path, permit_path, None)
-}
-
-/// Runs a supervised daemon with an ephemeral keeper identity, without changing its config file.
-pub fn run_supervised_daemon(
-    config_path: &Path,
-    permit_path: Option<&Path>,
-    pid: u32,
-    inode: u64,
-) -> Result<()> {
-    run_daemon_with_business(config_path, permit_path, Some((pid, inode)))
-}
-
-fn run_daemon_with_business(
-    config_path: &Path,
-    permit_path: Option<&Path>,
-    business: Option<(u32, u64)>,
-) -> Result<()> {
+/// 在当前 network namespace 前台运行成员，直到收到控制停止或信号。
+pub fn run(config_path: &Path, permit_path: Option<&Path>, mode: Mode) -> Result<()> {
     crate::runtime::handle().block_on(async {
         use tokio::signal::unix::{SignalKind, signal};
-        // Register before loading configuration or allocating persistent/network state.
         let signals = Signals {
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
         };
-        let result = if let Some(business) = business {
-            match member_config::Config::load_with_business(
-                config_path,
-                permit_path,
-                true,
-                false,
-                Some(business),
-            ) {
-                Ok(cfg) => serve_loaded(cfg, Some(signals), None, &mut false).await,
-                Err(error) => Err(error),
-            }
-        } else {
-            serve(config_path, permit_path, Some(signals), None).await
-        };
-        finish_resident(result).await
+        let result = serve(config_path, permit_path, signals, mode).await;
+        let _ = super::output::flush().await;
+        result
     })
-}
-
-/// Nonprivileged member service paired with the system socket-activated host helper.
-pub fn run_host_service(config: &Path, socket: &Path) -> Result<()> {
-    super::host::run_service(config, socket)
-}
-
-/// Privileged service entry for one activated connection.
-///
-/// # Safety
-/// This must run at process entry, before any other Rust value can own activation fd 3.
-pub unsafe fn run_host_activated(config: &Path, socket: &Path) -> Result<()> {
-    // SAFETY: the caller guarantees exclusive ownership of the activation descriptor.
-    unsafe { super::host::run_activated(config, socket) }
-}
-
-/// Explicit root process entry; the protocol executor is created only after permanent demotion.
-pub fn run_host(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
-    super::host::run(config_path, permit_path)
-}
-
-/// Internal process entry for the one inherited private host channel.
-///
-/// # Safety
-/// `fd` must be an inherited descriptor not owned by another Rust value in this process.
-pub unsafe fn run_host_internal(
-    fd: std::os::fd::RawFd,
-    config_path: &Path,
-    permit_path: Option<&Path>,
-) -> Result<()> {
-    // SAFETY: the process entry transfers its sole inherited descriptor as required above.
-    unsafe { super::host::child(fd, config_path, permit_path) }
-}
-
-/// 常驻入口只接受 /run/bee/<instance>/member.sock；目录和 socket 不得是符号链接。
-fn resident_control_socket(cfg: &member_config::Config) -> bool {
-    let Some(path) = cfg.control_socket.as_deref() else {
-        return false;
-    };
-    if !resident_socket_path(path) {
-        return false;
-    }
-    let base = Path::new("/run/bee");
-    let parent = path.parent().expect("resident socket has a parent");
-    // SAFETY: geteuid/getegid return the effective identity without side effects.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let safe_directory = |directory: &Path, mode| {
-        fs::symlink_metadata(directory).is_ok_and(|metadata| {
-            metadata.is_dir()
-                && metadata.uid() == uid
-                && metadata.gid() == gid
-                && metadata.mode() & 0o7777 == mode
-                && directory
-                    .canonicalize()
-                    .is_ok_and(|resolved| resolved == directory)
-        })
-    };
-    if !safe_directory(base, 0o755) {
-        return false;
-    }
-    match fs::symlink_metadata(parent) {
-        Ok(_) if !safe_directory(parent, 0o700) => return false,
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return false,
-        _ => {}
-    }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => !metadata.file_type().is_symlink(),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    }
-}
-
-fn resident_socket_path(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    path.file_name() == Some("member.sock".as_ref())
-        && parent.parent() == Some(Path::new("/run/bee"))
-        && parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(crate::network_registry::valid_instance)
 }
 
 /// 服务状态的首次启动标记，与状态放在同一目录。
@@ -1311,7 +999,7 @@ pub(super) fn first_start_marker(directory: &Path) -> Result<Option<(u64, u64)>>
 
 /// 恢复入口看到的首次启动判定：建立或验证标记失败一律回到原来的恢复拒绝，不另开入口。
 fn first_start(directory: &Path) -> Result<Option<(u64, u64)>> {
-    first_start_marker(directory).map_err(|_| Error::Invalid("HOST_SERVICE_RESTORE_REQUIRED"))
+    first_start_marker(directory).map_err(|_| Error::Invalid("MEMBER_RESTORE_REQUIRED"))
 }
 
 /// 首次初始化失败时撤掉本次自己建立的标记，下一次启动才能重新做首次初始化。
@@ -1340,11 +1028,7 @@ fn rollback_first_start(directory: &Path, marker: Option<(u64, u64)>, error: Err
     error
 }
 
-/// 首次启动已经走到 `ready` 之后才失败的退出不撤标记。
-///
-/// 标记只回答“这份状态有没有初始化过”。服务一旦发出 `ready`，持久状态、TUN 与 transport
-/// 都已建立，此后再出错属于运行期故障；撤掉标记会把已经初始化过的状态重新变回初始化模式，
-/// 下一次启动就会撞上成对检查。
+/// 持久状态初始化完成后保留标记，设备或运输故障不改变恢复语义。
 fn abandon_first_start(
     directory: &Path,
     marker: Option<(u64, u64)>,
@@ -1356,62 +1040,6 @@ fn abandon_first_start(
     } else {
         rollback_first_start(directory, marker, error)
     }
-}
-
-pub(super) fn run_host_child(
-    config_path: &Path,
-    permit_path: Option<&Path>,
-    client: super::host::Client,
-    restore_only: bool,
-) -> Result<()> {
-    crate::runtime::handle().block_on(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let signals = Signals {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        };
-        let result = match member_config::Config::load(config_path, permit_path, true, true) {
-            // systemd 可以自动重启，不能让它以初始化模式补建缺失的身份状态。首次启动标记
-            // 与状态同目录：标记已经存在就只恢复，绝不静默重建；标记建不起来保持原拒绝。
-            Ok(mut cfg) if restore_only && cfg.initialize => {
-                // 控制在建标记之前拒绝，免得改正配置后被迫走恢复语义。
-                if resident_control_socket(&cfg) {
-                    match first_start(&cfg.directory) {
-                        Ok(marker) => {
-                            // 标记先于状态落盘：初始化或恢复失败就撤掉本次自己建立的那个，
-                            // 免得一次性失败把后续启动永久钉在恢复语义上。已经到过 ready 的
-                            // 退出属于运行期故障，不撤标记。
-                            cfg.initialize = marker.is_some();
-                            let directory = cfg.directory.clone();
-                            let mut initialized = false;
-                            match serve_loaded(cfg, Some(signals), Some(client), &mut initialized)
-                                .await
-                            {
-                                Ok(()) => Ok(()),
-                                Err(error) => {
-                                    Err(abandon_first_start(&directory, marker, initialized, error))
-                                }
-                            }
-                        }
-                        Err(error) => Err(error),
-                    }
-                } else {
-                    Err(Error::Invalid("HOST_SERVICE_CONTROL_SOCKET_PATH"))
-                }
-            }
-            // 由 systemd 在进程退出后清理运行目录；Bee 自己仍拒绝覆盖现有路径。
-            Ok(cfg) if restore_only && !resident_control_socket(&cfg) => {
-                Err(Error::Invalid("HOST_SERVICE_CONTROL_SOCKET_PATH"))
-            }
-            Ok(cfg) => {
-                // 这条路径不建首次启动标记，`initialized` 只用来满足签名。
-                let mut initialized = false;
-                serve_loaded(cfg, Some(signals), Some(client), &mut initialized).await
-            }
-            Err(error) => Err(error),
-        };
-        finish_resident(result).await
-    })
 }
 
 /// Submit one local command; no automatic replay after an uncertain result.
@@ -1437,39 +1065,37 @@ fn require_service_state(directory: &Path) -> Result<()> {
 async fn serve(
     config_path: &Path,
     permit_path: Option<&Path>,
-    signals: Option<Signals>,
-    host: Option<super::host::Client>,
+    signals: Signals,
+    mode: Mode,
 ) -> Result<()> {
-    let cfg =
-        member_config::Config::load(config_path, permit_path, signals.is_some(), host.is_some())?;
-    let mut initialized = false;
-    // 独立启动的 once 和 daemon 模式不建首次启动标记，`initialized` 只用来满足签名。
-    serve_loaded(cfg, signals, host, &mut initialized).await
-}
-
-async fn serve_loaded(
-    cfg: member_config::Config,
-    signals: Option<Signals>,
-    host: Option<super::host::Client>,
-    initialized: &mut bool,
-) -> Result<()> {
-    // The instance directory outlives the socket guards and is only removed after a successful bind.
-    let mut runtime_directory = cfg
-        .control_socket
-        .as_deref()
-        .map(super::control::prepare_runtime_directory)
-        .transpose()?
-        .flatten();
-    let mut inputs = match cfg.control_socket.as_deref() {
-        Some(path) => Inputs::Control(super::control::Server::bind_pair(
-            path,
-            cfg.admin_socket.as_deref().zip(cfg.admin_access),
-        )?),
-        None => Inputs::Stdin(None),
+    let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
+    let host = match mode {
+        Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
+        Mode::Userspace => None,
     };
+    let mut runtime_directory = super::control::prepare_runtime_directory(&cfg.control_socket)?;
+    let mut inputs = super::control::Server::bind_pair(
+        &cfg.control_socket,
+        cfg.admin_socket.as_deref().zip(cfg.admin_access),
+    )?;
     if let Some(directory) = &mut runtime_directory {
         directory.mark_bound();
     }
+    let directory = cfg.directory.clone();
+    let marker = if cfg.initialize {
+        first_start(&directory)?
+    } else {
+        None
+    };
+    if cfg.initialize && marker.is_none() {
+        cfg.initialize = false;
+        cfg.management.initialize = false;
+        cfg.enrollment.management.initialize = false;
+        if let Some((_, initialize)) = &mut cfg.authority {
+            *initialize = false;
+        }
+    }
+    let mut initialized = false;
     let mut stop_reply = None;
     let result = serve_config(
         cfg,
@@ -1477,9 +1103,10 @@ async fn serve_loaded(
         &mut inputs,
         &mut stop_reply,
         host,
-        initialized,
+        &mut initialized,
     )
-    .await;
+    .await
+    .map_err(|error| abandon_first_start(&directory, marker, initialized, error));
     let result = result.and(inputs.quiesce().await);
     if let Some((reply, typed)) = stop_reply {
         let value = match (typed, &result) {
@@ -1564,25 +1191,14 @@ type StopReply = Option<(
 
 async fn serve_config(
     cfg: member_config::Config,
-    mut signals: Option<Signals>,
-    inputs: &mut Inputs,
+    mut signals: Signals,
+    inputs: &mut super::control::Server,
     stop_reply: &mut StopReply,
-    mut host: Option<super::host::Client>,
+    host: Option<super::host::policy::Config>,
     initialized: &mut bool,
 ) -> Result<()> {
-    let daemon = signals.is_some();
     let host_mode = host.is_some();
     let journal_enabled = cfg.admin_access.is_some();
-    // 常驻成员（daemon 模式及降权后的宿主子进程）把 stdout 当日志与观测通道，
-    // 由控制 socket 决定业务与停止结果；once 模式仍把响应写出作为交付条件。
-    let log = move |value: Value| {
-        if daemon {
-            let _ = emit(value);
-            Ok(())
-        } else {
-            emit(value)
-        }
-    };
     let member_config::Config {
         source,
         packet_acl,
@@ -1600,7 +1216,6 @@ async fn serve_config(
         directory,
         initialize,
         initial,
-        duration,
         tcp: tcp_config,
         mut connectivity,
         statistics_mode,
@@ -1618,7 +1233,6 @@ async fn serve_config(
         routing,
         signer,
         bootstraps,
-        business,
         guest_bind,
         dns: dns_bind,
         ..
@@ -1665,9 +1279,7 @@ async fn serve_config(
         node.enable_routing(routing, store, 0)?;
     }
     let mut rpc = super::mgmt_api::Dispatcher::new(
-        daemon
-            .then(|| super::reload::Reload::new(source))
-            .transpose()?,
+        Some(super::reload::Reload::new(source)?),
         exposure_enabled,
         statistics_mode,
         directory.clone(),
@@ -1737,66 +1349,41 @@ async fn serve_config(
     if let Some(signer) = signer {
         node.attach_management_signer(signer)?;
     }
-    node.require_address_routes()?;
+    node.require_address_forwarding()?;
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;
     }
     node.set_path_mode(path_mode)?;
     node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
+    let mut guest = guest_bind.map(|address| super::guest::member::Member::open(
+        &node, address, &directory.join("service").join(super::GUEST_BUDGET), initialize,
+    )).transpose()?;
+    // 持久状态已建立。设备、DNS 或运输启动失败时，下次仍使用既有状态。
+    *initialized = true;
     for (ticket, endpoints) in bootstraps {
         node.add_bootstrap(ticket, endpoints, initial, 0)?;
     }
-    let (pid, inode, tun) = match &mut host {
-        Some(client) => (0, 0, client.acquire()?),
-        None => {
-            let (pid, inode) = business.expect("非宿主入口已解析业务命名空间");
-            (pid, inode, Tun::open_in_owned_namespace(pid, inode, "bee0")?)
+    let mut bridge = match host {
+        Some(policy) => {
+            let (tun, routes) = super::host::open(policy)?;
+            Bridge::host(tun, routes)
         }
+        None => Bridge::default(),
     };
-    if let Some(permit) = &node.native_io.native {
-        permit.check()?;
+    let tun_name = bridge.tun_name().map(str::to_owned);
+    let mut dns_published = dns_members(&node);
+    if let Some(address) = dns_bind {
+        dns = Some(super::dns::DnsServer::bind(
+            address,
+            super::dns::member_zone(super::dns::DEFAULT_DOMAIN, super::dns::DEFAULT_TTL, dns_published.iter().copied()),
+        ).await?);
     }
-    let tun_name = tun.name().to_owned();
-    let mut bridge = if let Some(client) = host.take() {
-        Bridge::host(tun, client)
-    } else if node.management_state().is_some() {
-        Bridge::owned(tun, pid, inode)?
-    } else {
-        Bridge::new(tun)
-    };
-    if dns_bind.is_some() && node.management_state().is_none() {
-        return Err(Error::Invalid("DNS_REQUIRES_MANAGEMENT"));
-    }
-    let mut dns_published = Vec::new();
-    dns = match dns_bind {
-        None => None,
-        Some(address) => {
-            // The listener belongs to the owned business namespace; this process stays outside.
-            let (tcp, udp) = crate::tun::in_owned_namespace(pid, inode, move || {
-                let tcp = std::net::TcpListener::bind(address)?;
-                let local = tcp.local_addr()?;
-                let udp = std::net::UdpSocket::bind(local)?;
-                Ok((tcp, udp))
-            })?;
-            // The responder starts with the same snapshot the data path can already confirm.
-            dns_published = dns_members(&node);
-            Some(super::dns::DnsServer::from_listeners(
-                tcp,
-                udp,
-                super::dns::member_zone(
-                    super::dns::DEFAULT_DOMAIN,
-                    super::dns::DEFAULT_TTL,
-                    dns_published.iter().copied(),
-                ),
-            )?)
-        }
-    };
-    if host_mode || (connectivity.needs_management() && node.management_state().is_some()) {
+    if connectivity.needs_management() {
         let deadline = host_start + Duration::from_secs(5);
-        let prepared: Result<()> = async {
+        let prepared: Result<bool> = async {
             loop {
                 if Instant::now() >= deadline {
-                    return Err(Error::Invalid(if host_mode { "HOST_STARTUP_TIMEOUT" } else { "CONNECTIVITY_STARTUP_TIMEOUT" }));
+                    return Err(Error::Invalid("CONNECTIVITY_STARTUP_TIMEOUT"));
                 }
                 let now = host_start.elapsed().as_millis() as u64;
                 let wall = wall()?;
@@ -1809,38 +1396,25 @@ async fn serve_config(
                     if let Some(server) = &dns {
                         publish_dns(&node, server, &mut dns_published);
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 tokio::select! {
-                    _ = stop_signal(&mut signals) => return Err(Error::Invalid(if host_mode { "HOST_STARTUP_CANCELLED" } else { "CONNECTIVITY_STARTUP_CANCELLED" })),
+                    _ = stop_signal(&mut signals) => return Ok(false),
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {},
                 }
             }
         }.await;
-        if let Err(error) = prepared {
-            let _ = bridge.close_host().await;
-            return Err(error);
+        if !prepared? {
+            return bridge.close_host();
         }
     }
-    let mut guest = match guest_bind {
-        None => None,
-        Some(address) => Some(super::guest::member::Member::open(
-            &node,
-            address,
-            &directory.join("service").join(super::GUEST_BUDGET),
-            initialize,
-            pid,
-            inode,
-        )?),
-    };
-
     let addresses = node.addresses()?;
     let ips = (
         node.business_ip(node.id(), false, initial),
         node.business_ip(node.id(), true, initial),
     );
-    let mut queued_command: Option<Option<CommandInput>> = None;
-    let mut deferred_response: Option<(Result<Value>, Option<tokio::sync::oneshot::Sender<Value>>)> = None;
+    let mut queued_command = None;
+    let mut deferred_response: Option<(Result<Value>, tokio::sync::oneshot::Sender<Value>)> = None;
     let start = host_start;
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
@@ -1866,20 +1440,12 @@ async fn serve_config(
     let result: Result<()> = async {
     // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
     connectivity.start(&mut node, start.elapsed().as_millis() as u64)?;
-    let ready = json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":(!host_mode).then_some(pid),"business_inode":(!host_mode).then_some(inode),"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()});
-    // 常驻入口已建好 TUN、transport 与持久状态：ready 行写不出去不能把这些变成启动失败，
-    // 调用方本来就该用控制 socket 确认就绪。一次性 member 的响应仍然要交出去。
-    // 到这里持久状态、TUN 与 transport 都已建立：初始化完成，后续失败属于运行期故障。
-    // 这个判定不依赖 ready 行是否写得出去。
-    *initialized = true;
-    log(ready)?;
-    inputs.start();
+    let ready = json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"mode":if host_mode { "host" } else { "userspace" },"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()});
+    let _ = emit(ready);
 
-        while !stop && duration.is_none_or(|duration| start.elapsed() < duration) {
-            if daemon {
-                inputs.check().await?;
-                tokio::select! { biased; _ = stop_signal(&mut signals) => break, _ = std::future::ready(()) => {} }
-            }
+        while !stop {
+            inputs.check().await?;
+            tokio::select! { biased; _ = stop_signal(&mut signals) => break, _ = std::future::ready(()) => {} }
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
@@ -1906,7 +1472,7 @@ async fn serve_config(
             }
             connectivity.poll(&mut node, now)?;
             node.check_host_routes()?;
-            if daemon && node.native_io.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
+            if node.native_io.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
                 return Err(Error::Invalid("NATIVE_CAPABILITY_CLOSED"));
             }
             if node.management_pending() || node.service_pending() {
@@ -1924,25 +1490,22 @@ async fn serve_config(
             rpc.tick(&mut node, wall, now).await;
             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                 bridge: &bridge,
-                running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
+                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
                 *stop_reply = Some((reply, Some((id, journal, key))));
                 break;
             }
             node.bench_tick(now);
-            if let Some(active) = &mut guest
-                && let Err(error) = active.pump(&mut node, wall, now)
-            {
+            if let Some(active) = &mut guest && let Err(error) = active.pump(&mut node, wall, now) {
                 if let Err(cleanup) = active.close(&mut node, wall, now) {
-                    log(json!({"event":"guest_cleanup_failed","reason":cleanup.to_string()}))?;
+                    let _ = emit(json!({"event":"guest_cleanup_failed","reason":cleanup.to_string()}));
                 }
                 guest = None;
-                log(json!({"event":"guest_host_disabled","reason":error.to_string()}))?;
+                let _ = emit(json!({"event":"guest_host_disabled","reason":error.to_string()}));
             }
-
             if !node.management_pending() && !node.service_pending() && now >= next_proxy_refresh {
                 maintain_proxies(&mut node, &mut proxies, wall, now);
-                maintain_exposures(&mut node, &mut exposures, wall, now, &mut retiring, daemon);
+                maintain_exposures(&mut node, &mut exposures, wall, now, &mut retiring);
                 next_proxy_refresh = now.saturating_add(100);
             }
 
@@ -1950,30 +1513,16 @@ async fn serve_config(
                 && let Some((response, reply)) = deferred_response.take()
             {
                 let durable = node.service_plane.as_ref().map(|plane| plane.store.ensure_healthy()).unwrap_or(Ok(()));
-                reply_to(reply, durable.and(response))?;
+                reply_to(reply, durable.and(response));
             }
             for _ in 0..16 {
                 if node.service_pending() || deferred_response.is_some() { break; }
-                let input = match queued_command.take().map(Ok).unwrap_or_else(|| inputs.try_recv()) {
+                let input = match queued_command.take().map(Ok).unwrap_or_else(|| inputs.receiver.try_recv()) {
                     Ok(Some(input)) => input,
-                    Ok(None) => {
-                        if daemon { return Err(Error::Invalid("CONTROL_LISTENER_STOPPED")); }
-                        stop = true;
-                        break;
-                    }
                     Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(_) => {
-                        if daemon { return Err(Error::Invalid("CONTROL_LISTENER_STOPPED")); }
-                        stop = true;
-                        break;
-                    }
+                    _ => return Err(Error::Invalid("CONTROL_LISTENER_STOPPED")),
                 };
-                let CommandInput {
-                    bytes,
-                    mut reply,
-                    admin,
-                    mut subscription,
-                } = input;
+                let super::control::Request { bytes, reply, admin, mut subscription } = input;
                 // 订阅连接的内部动作先于 envelope 解析：它只由本机已认证连接构造，
                 // 外部 JSON 没有对应分支。已登记的后续拉取在这里消费；首帧登记继续走
                 // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
@@ -1987,22 +1536,21 @@ async fn serve_config(
                     else {
                         continue;
                     };
-                    if let Some(reply) = reply.take() {
+                    {
                         let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                             bridge: &bridge,
-                            running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
+                            running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
                         rpc.subscription(number, next, reply, &mut context);
                     }
                     continue;
                 }
-                if let Some(request) = reply.as_ref().and_then(|_| super::mgmt_api::parse(&bytes, admin.is_some())) {
-                    let reply = reply.take().expect("socket request");
+                if let Some(request) = super::mgmt_api::parse(&bytes, admin.is_some()) {
                     match request {
                         Err(response) => { let _ = reply.send(response); }
                         Ok(request) => {
                             let mut context = super::mgmt_api::Context { node: &mut node, connectivity: &mut connectivity, wall, now,
                                 bridge: &bridge,
-                                running: Running::new(&mut proxies, &mut exposures, &mut retiring, guest.as_ref(), pid, inode, daemon) };
+                                running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, subscription, &mut context) {
                                 *stop_reply = Some((reply, Some((id, journal, key))));
                                 stop = true;
@@ -2023,7 +1571,7 @@ async fn serve_config(
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
                             "members":node.trust.members.len(),
-                            "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
+                            "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"no_tun":bridge.stats.no_tun,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
@@ -2060,7 +1608,7 @@ async fn serve_config(
                         let proposal=bee_core::management::Op::decode(&bytes)?;let id=proposal.id()?;node.submit_config(proposal,wall,now)?;
                         Ok(json!({"event":"config_queued","id":hex(&id),"committed":false}))
                     },
-                    "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":hex(&state.head().1),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"business_materialized":node.managed_business_ready(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":hex(&entry.id),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
+                    "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":hex(&state.head().1),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":hex(&entry.id),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),
                     #[cfg(feature="connectivity-dht")]
                     "dht_seeds_refresh"=>dht_seeds_refresh_command(&mut node,&v),
@@ -2087,13 +1635,13 @@ async fn serve_config(
                     "proxy"=>{
                         keys(&v,&["op","service","ipv6"])?;
                         let service=decode::<16>(text(&v,"service")?)?;let family6=v.get("ipv6").and_then(Value::as_bool).ok_or_else(bad)?;
-                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
+                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,host_mode,guest.as_ref());
                         let listen=running.bind_proxy(&mut node,service,family6,wall,now).map_err(legacy_proxy_error)?;
                         Ok(json!({"event":"proxy","listen":listen,"service":hex(&service)}))
                     }
                     "stop_proxy"=>{
                         keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
-                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
+                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,host_mode,guest.as_ref());
                         if !running.stop_proxy(service){return Err(bad());}
                         Ok(json!({"event":"proxy_stopped","service":hex(&service)}))
                     }
@@ -2113,12 +1661,12 @@ async fn serve_config(
                         keys(&v,&["op","exposure"])?;
                         if !exposure_enabled{return Err(Error::Invalid("EXPOSURE_DISABLED"));}
                         let id=decode::<16>(text(&v,"exposure")?)?;
-                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,guest.as_ref(),pid,inode,daemon);
+                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,host_mode,guest.as_ref());
                         let listen=running.bind_exposure(&mut node,id,None,wall,now)?;
                         Ok(json!({"event":"exposed","exposure":hex(&id),"listen":listen}))
                     }
                     "exposure_status"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let entry=exposures.get(&id);Ok(match entry {Some(e)=>{let s=e.proxy.stats();json!({"event":"exposure_status","listening":true,"active":s.active,"accepted":s.accepted,"rejected":s.rejected,"bytes":s.bytes,"selections":s.backend_selections})},None=>json!({"event":"exposure_status","listening":false,"active":0})})}
-                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;if !retire_exposure(&mut exposures,&mut retiring,daemon,id){return Err(bad());}Ok(json!({"event":"exposure_stopped"}))}
+                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;if !retire_exposure(&mut exposures,&mut retiring,id){return Err(bad());}Ok(json!({"event":"exposure_stopped"}))}
                     "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
                     "bench_start"=>{
                         keys(&v,&["op","target","channel"])?;
@@ -2144,7 +1692,7 @@ async fn serve_config(
                 }
                 if node.service_pending() {
                     if matches!(&command, Err(Error::Invalid("SERVICE_COMMIT_BUSY"))) {
-                        queued_command = Some(Some(CommandInput {
+                        queued_command = Some(Some(super::control::Request {
                             bytes,
                             reply,
                             admin,
@@ -2155,11 +1703,11 @@ async fn serve_config(
                     }
                     break;
                 }
-                if stop && daemon && command.is_ok() {
-                    *stop_reply = reply.map(|reply| (reply, None));
+                if stop && command.is_ok() {
+                    *stop_reply = Some((reply, None));
                     break;
                 }
-                reply_to(reply, command)?;
+                reply_to(reply, command);
             }
             if stop { break; }
             let commands_enabled = queued_command.is_none() && deferred_response.is_none() && !node.service_pending();
@@ -2174,7 +1722,7 @@ async fn serve_config(
             let next_command = tokio::select! {
                 biased;
                 _ = stop_signal(&mut signals) => { break; },
-                command = inputs.recv(), if commands_enabled => Some(command),
+                command = inputs.receiver.recv(), if commands_enabled => Some(command.flatten()),
                 ready = std::future::poll_fn(|cx| {
                 let mut readiness = crate::runtime::Readiness::default();
                 readiness.add(node.poll_ready(cx).map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))));
@@ -2188,7 +1736,7 @@ async fn serve_config(
                 readiness.finish()
                 }) => { ready?; None },
                 // 每批都有固定的工作量上限；就绪的业务 I/O 优先，未就绪时直接推进测速。
-                _ = tokio::task::yield_now(), if node.bench.sending() => None,
+                _ = tokio::task::yield_now(), if bridge.delivery_pending() || node.bench.sending() => None,
                 _ = tokio::time::sleep(delay) => None,
             };
             if next_command.is_some() { queued_command = next_command; }
@@ -2206,7 +1754,10 @@ async fn serve_config(
     // TCP teardown closes the shared Native permit; release owned backends before that.
     let connectivity_cleanup = super::connectivity::shutdown(&mut node).await;
     connectivity_closed = true;
-    let host_cleanup = bridge.close_host().await;
+    let guest_cleanup = guest.as_mut().map_or(Ok(()), |active| {
+        active.close(&mut node, wall().unwrap_or(initial), start.elapsed().as_millis() as u64)
+    });
+    let host_cleanup = bridge.close_host();
     if let Some(transport) = &mut transport {
         transport.close_async().await;
         // Retire native Node state only after every owned connect result and task is gone.
@@ -2215,18 +1766,11 @@ async fn serve_config(
             start.elapsed().as_millis() as u64,
         );
     }
-    let guest_cleanup = if let Some(active) = &mut guest {
-        active.close(&mut node, wall().unwrap_or(initial), start.elapsed().as_millis() as u64)
-    } else {
-        Ok(())
-    };
     for entry in exposures.values() { entry.proxy.cancel(); }
     for entry in proxies.values() { entry.proxy.cancel(); }
     let mut proxy_cleanup = Ok(());
-    if daemon {
-        for entry in exposures.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
-        for entry in proxies.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
-    }
+    for entry in exposures.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
+    for entry in proxies.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
     drop(exposures);
     drop(proxies);
     proxy_cleanup = proxy_cleanup.and(retiring.reap(true).await);
@@ -2237,7 +1781,7 @@ async fn serve_config(
             Ok(()) => response,
             Err(_) => Err(Error::Invalid("SERVICE_PERSISTENCE_FAILED")),
         };
-        reply_to(reply, response)?;
+        reply_to(reply, response);
     }
     result.and(dns_cleanup)?;
     reload_cleanup?;
@@ -2247,7 +1791,7 @@ async fn serve_config(
     proxy_cleanup?;
     service_cleanup?;
     stopped_event = Some(
-        json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
+        json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"no_tun":bridge.stats.no_tun,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     );
     Ok(())
     }.await;
@@ -2269,15 +1813,11 @@ async fn serve_config(
     } else {
         super::connectivity::shutdown(&mut node).await
     };
-    if daemon && let Some(permit) = &node.native_io.native {
+    if let Some(permit) = &node.native_io.native {
         permit.close();
         let _ = node.poll(wall().unwrap_or(initial), 0);
     }
-    let management_cleanup = if daemon {
-        node.shutdown_management().await
-    } else {
-        Ok(())
-    };
+    let management_cleanup = node.shutdown_management().await;
     outcome
         .and(reload_cleanup)
         .and(cleanup)
@@ -2285,7 +1825,7 @@ async fn serve_config(
         .and(management_cleanup)
         .and(dns_cleanup)?;
     if let Some(event) = stopped_event {
-        log(event)?;
+        let _ = emit(event);
     }
     Ok(())
 }
@@ -2561,7 +2101,7 @@ mod tests {
             expires: 1000,
         };
         assert!(matches!(
-            exposure_proxy(&nodes[0], &plan, 0, 0),
+            exposure_proxy(&nodes[0], &plan),
             Err(Error::Invalid(
                 "SERVICE_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"
             ))
@@ -2571,7 +2111,7 @@ mod tests {
         });
         nodes[0].native_io.native = Some(unrelated);
         assert!(matches!(
-            exposure_proxy(&nodes[0], &plan, 0, 0),
+            exposure_proxy(&nodes[0], &plan),
             Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
         ));
         nodes[0].native_io.native = None;
@@ -2579,13 +2119,13 @@ mod tests {
             let network = node.trust.network;
             node.trust.network = [0; 32];
             assert!(matches!(
-                exposure_proxy(node, &plan, 0, 0),
+                exposure_proxy(node, &plan),
                 Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
             ));
             node.trust.network = network;
             node.native_io.native.as_ref().unwrap().close();
             assert!(matches!(
-                exposure_proxy(node, &plan, 0, 0),
+                exposure_proxy(node, &plan),
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
             ));
         });
@@ -2594,9 +2134,12 @@ mod tests {
     impl Dir {
         fn new() -> Self {
             let n = u64::from_be_bytes(bee_core::random().unwrap());
-            let name = format!("bee-native-{}-{n:x}", std::process::id());
+            let name = format!("m-{n:x}");
             let path = std::env::temp_dir().join(name);
-            std::fs::create_dir(&path).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
             Self(path)
         }
     }
@@ -2662,10 +2205,8 @@ mod tests {
             "state_dir": state,
             "bind": ["127.0.0.1:0"],
             "bootstraps": [],
-            "business_pid": std::process::id(),
-            "business_inode": 1,
             "initialize": true,
-            "duration_seconds": 1,
+            "control_socket": dir.0.join("control.sock"),
             "management": {
                 "state_file": state.join("management.state"),
                 "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16]),
@@ -2677,8 +2218,12 @@ mod tests {
         );
         // A declared permit path always produces one verified permit or an error, so a missing
         // file is a refusal and never a silent fall back to the direct policy.
-        let error = run_native(&dir.0.join("member.toml"), &dir.0.join("missing.permit"))
-            .expect_err("native entry without a usable permit must fail");
+        let error = run(
+            &dir.0.join("member.toml"),
+            Some(&dir.0.join("missing.permit")),
+            Mode::Userspace,
+        )
+        .expect_err("native entry without a usable permit must fail");
         assert!(
             matches!(&error, Error::Invalid("NATIVE_FILE_OPEN")),
             "unexpected permit error {error}"
@@ -2730,10 +2275,8 @@ mod tests {
             "state_dir": state,
             "bind": ["127.0.0.1:0"],
             "bootstraps": [],
-            "business_pid": std::process::id(),
-            "business_inode": 1,
             "initialize": false,
-            "duration_seconds": 1,
+            "control_socket": dir.0.join("control.sock"),
             "management": {"state_file": management.state_file,
                 "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16])},
         });
@@ -2748,7 +2291,7 @@ mod tests {
 
         // 一、空目录：缺成员序号日志，先于授权 floor 与 Service 检查拒绝。
         assert!(matches!(
-            run(&path),
+            run(&path, None, Mode::Userspace),
             Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
         ));
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
@@ -2760,7 +2303,7 @@ mod tests {
         );
         let pristine = std::fs::read(&sequence).unwrap();
         assert!(matches!(
-            run(&path),
+            run(&path, None, Mode::Userspace),
             Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
         ));
         assert!(!authorization.exists());
@@ -2802,7 +2345,7 @@ mod tests {
         };
         assert!(!service.exists());
         assert!(matches!(
-            run(&path),
+            run(&path, None, Mode::Userspace),
             Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
         ));
         assert_member_state_unchanged("缺 service 目录");
@@ -2817,7 +2360,7 @@ mod tests {
                 }
             }
             assert!(matches!(
-                run(&path),
+                run(&path, None, Mode::Userspace),
                 Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
             ));
             assert_member_state_unchanged(&format!("缺 {present}"));
@@ -2832,12 +2375,12 @@ mod tests {
         // An empty carrier declaration is well formed, so the next refusal is the missing member
         // configuration itself rather than a carrier error.
         write_protected(&path, b"[tcp]\nlisten = []\ndial = []\n");
-        assert!(run(&path).is_err());
+        assert!(run(&path, None, Mode::Userspace).is_err());
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("service").exists());
         // A wildcard listener is refused on its own shape, before any member state exists.
         write_protected(&path, b"[tcp]\nlisten = [\"0.0.0.0:49001\"]\ndial = []\n");
-        assert!(run(&path).is_err());
+        assert!(run(&path, None, Mode::Userspace).is_err());
         assert!(!dir.0.join("member.sequence").exists());
     }
     #[test]
@@ -2855,7 +2398,7 @@ mod tests {
             ),
         ] {
             write_protected(&path, bytes);
-            let error = run(&path).unwrap_err().to_string();
+            let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
             assert!(error.ends_with(field), "{error}");
             assert!(!error.contains("private value"));
             assert!(!dir.0.join("member.sequence").exists());
@@ -2883,7 +2426,7 @@ mod tests {
                 "[connectivity.dht]\nmode = 'lookup'\nseed_ids = ['{seed_id}']\nsecret_file = '/tmp/discovery'\nseeds_file = '/tmp/seeds'\nbootstrap = []\n{invalid}\n"
             );
             write_protected(&path, config.as_bytes());
-            let error = run(&path).unwrap_err().to_string();
+            let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
             assert!(error.ends_with(expected), "{error}");
             assert!(!error.contains("private value"), "{error}");
             assert!(!dir.0.join("member.sequence").exists());
@@ -2938,8 +2481,6 @@ mod tests {
             "state_dir": state,
             "bind": ["127.0.0.1:0"],
             "bootstraps": [],
-            "business_pid": std::process::id(),
-            "business_inode": 1,
             "initialize": true,
             "control_socket": control_socket,
             "management": {
@@ -3030,14 +2571,18 @@ mod tests {
                 &config_path,
                 toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
             );
-            let error = run_daemon(&config_path, None).unwrap_err().to_string();
+            let error = run(&config_path, None, Mode::Userspace)
+                .unwrap_err()
+                .to_string();
             assert!(error.ends_with(field), "{key}: {error}");
             assert!(!error.contains("private invalid"));
             assert!(!control_socket.exists());
             assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
             // 用同名文件区分「从未尝试绑定」和「绑定后清理」。
             write_protected(&control_socket, b"do not replace");
-            let error = run_daemon(&config_path, None).unwrap_err().to_string();
+            let error = run(&config_path, None, Mode::Userspace)
+                .unwrap_err()
+                .to_string();
             assert!(error.ends_with(field), "{key}: {error}");
             assert_eq!(std::fs::read(&control_socket).unwrap(), b"do not replace");
             assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
@@ -3051,7 +2596,9 @@ mod tests {
             &config_path,
             toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
         );
-        let error = run_daemon(&config_path, None).unwrap_err().to_string();
+        let error = run(&config_path, None, Mode::Userspace)
+            .unwrap_err()
+            .to_string();
         // A wildcard is not a unicast bind, even without a loopback restriction.
         assert!(error.ends_with("BAD_BIND_ADDRESSES: $.bind[0]"), "{error}");
         assert!(!control_socket.exists());
@@ -3066,8 +2613,13 @@ mod tests {
                 &config_path,
                 toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
             );
-            let error = run_daemon(&config_path, None).unwrap_err().to_string();
-            assert!(error.ends_with("BAD_GUEST_BIND: $.guest_bind"), "{error}");
+            let error = run(&config_path, None, Mode::Userspace)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.ends_with("GUEST_HOST_REQUIRES_HOST_MODE: $.guest_bind"),
+                "{error}"
+            );
             assert!(!control_socket.exists());
             assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
         }
@@ -3445,7 +2997,7 @@ mod tests {
         ));
         assert!(matches!(
             first_start(&directory),
-            Err(Error::Invalid("HOST_SERVICE_RESTORE_REQUIRED"))
+            Err(Error::Invalid("MEMBER_RESTORE_REQUIRED"))
         ));
         assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
         std::fs::remove_file(&marker).unwrap();
@@ -3488,28 +3040,14 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
     #[test]
-    fn resident_socket_paths_are_limited_to_instance_runtime_directories() {
-        for path in [
-            "/run/bee/home/member.sock",
-            "/run/bee/work/member.sock",
-            "/run/bee/3-a/member.sock",
-        ] {
-            assert!(resident_socket_path(Path::new(path)), "{path}");
-        }
-        for path in [
-            "/tmp/bee-home/member.sock",
-            "/run/anything/member.sock",
-            "/run/bee/home/../work/member.sock",
-            "/run/bee/home/nested/member.sock",
-            "/run/bee/home/admin.sock",
-            "/run/bee/-bad/member.sock",
-            "/run/bee/Home/member.sock",
-            "/run/bee/../member.sock",
-        ] {
-            assert!(!resident_socket_path(Path::new(path)), "{path}");
-        }
-        assert!(!resident_socket_path(
-            &Path::new("/run/bee").join("member.sock")
-        ));
+    fn member_control_socket_also_accepts_a_private_directory_outside_run_bee() {
+        let dir = Dir::new();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.0.join("control.sock");
+        assert!(
+            super::super::control::prepare_runtime_directory(&socket)
+                .unwrap()
+                .is_none()
+        );
     }
 }

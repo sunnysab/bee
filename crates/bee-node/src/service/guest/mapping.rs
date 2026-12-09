@@ -30,6 +30,22 @@ pub(super) fn proxy(
     proxy.authorize(vec![backend], Instant::now() + Duration::from_millis(500))?;
     Ok(proxy)
 }
+pub(super) fn proxy_current(
+    listen: SocketAddr,
+    backend: SocketAddr,
+    connections: u16,
+    rate: u32,
+) -> Result<tcp::Proxy> {
+    let limits = tcp::Limits {
+        max_connections: usize::from(connections),
+        bytes_per_second: u64::from(rate),
+        ..Default::default()
+    };
+    let proxy = tcp::Proxy::start(TcpListener::bind(listen)?, limits)?;
+    proxy.authorize(vec![backend], Instant::now() + Duration::from_millis(500))?;
+    Ok(proxy)
+}
+
 pub(super) fn renew(proxy: &tcp::Proxy, backend: SocketAddr) -> Result<()> {
     let until = Instant::now() + Duration::from_millis(500);
     proxy

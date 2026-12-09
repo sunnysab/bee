@@ -39,13 +39,8 @@ static ROOT: Command = group(
             &[
                 leaf(
                     "run",
-                    "[--mode once|daemon|host] [--policy FILE] <config>",
-                    "Run a member (mode defaults to daemon)",
-                ),
-                leaf(
-                    "supervise",
-                    "[--policy FILE] <config>",
-                    "Run a daemon with a managed business namespace",
+                    "[--mode host|userspace] [--policy FILE] <member.toml>",
+                    "Run a foreground member (defaults to host; userspace does not open a TUN)",
                 ),
                 leaf("status", READ_ONLY, "Read node status"),
                 leaf(
@@ -86,7 +81,7 @@ static ROOT: Command = group(
                 ),
                 leaf(
                     "host-config",
-                    "[--member-config PATH] [--tun-name NAME] [--prefix CIDR]... [--coexist-tailscale] [--coexist-fwmark MARK/MASK@PRIO]... <output>",
+                    "[--tun-name NAME] [--prefix CIDR]... [--coexist-tailscale] [--coexist-fwmark MARK/MASK@PRIO]... <output>",
                     "Write the root-owned host TUN configuration",
                 ),
                 group(
@@ -674,7 +669,7 @@ pub(super) fn print(command: &Resolved<'_>) {
     if command.domain == "member" {
         match *name {
             "run" => println!(
-                "\nModes:\n  daemon  Run until a local stop command or SIGINT/SIGTERM.\n  once    Run for the configured 1..900 seconds with stdin control.\n  host    Run with an administrator-owned host TUN configuration; needs root."
+                "\nModes:\n  host       Open a TUN in the current network namespace. Requires CAP_NET_ADMIN and access to /dev/net/tun.\n  userspace  Run without a TUN or kernel routes.\n\nBoth modes stop through the local control socket or on SIGINT/SIGTERM."
             ),
             "join" => println!(
                 "  --replace-config       Save the old configuration as <name>.previous\n  --node-config          Write node.toml instead of member.toml\n  --config-output PATH   Write to this absolute, canonical file path instead; its parent\n                         must be a real directory owned by you with no group or other access.\n                         Mutually exclusive with --node-config; does not change service configuration."

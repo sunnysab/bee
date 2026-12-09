@@ -2465,7 +2465,7 @@ impl Dispatcher {
                 // frozen plane, and it is reachable from the member socket.
                 Ok(
                     json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,
-                    "management_ready":node.management_ready(),"business_materialized":node.managed_business_ready(),
+                    "management_ready":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
                     "management":management_status(node),
                     "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),
                     "bind":node.addresses()?,"connectivity_summary":connectivity::status(node,now)}),
@@ -3049,7 +3049,7 @@ impl Dispatcher {
                     nodes.insert(node.id(), json!({
                         "node_id":hex(&node.id()), "network":view["network"], "epoch":view["epoch"],
                         "head_seq":view["head_seq"], "head_id":view["head_id"], "digest":view["digest"],
-                        "ready":node.management_ready(), "business_materialized":node.managed_business_ready(),
+                        "ready":node.management_ready(), "address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
                         "source":"local"}));
                     for member in state.configured_members() {
                         if member.node != node.id() && state.member(&member.node, wall).is_some() {
@@ -3948,7 +3948,7 @@ fn op_status(node: &Node, id: &OpId) -> Outcome {
     Ok(
         json!({"op_id":hex(id),"state":if seq.is_some() {"committed"} else if node.config_proposal_queued(id) {"queued"} else {"unknown"},
         "committed":seq.is_some(),"commit":commit,"materialized":seq.is_some()&&node.management_ready(),
-        "business_materialized":seq.is_some()&&node.managed_business_ready(),"head":head(node,state)?}),
+        "business_materialized":seq.is_some()&&node.kernel_route_version().is_some(),"head":head(node,state)?}),
     )
 }
 fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {

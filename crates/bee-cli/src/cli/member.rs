@@ -1,13 +1,12 @@
 use super::{MEMBER_SOCKET, admin, bad_arguments, json_result, result, tools};
 use crate::{bench_cli, inspect, onboarding};
 use bee_core::Error;
-use bee_node::service::runtime;
+use bee_node::service::runtime::{self, Mode};
 use std::{path::Path, process::ExitCode};
 
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     match command {
         "run" => run(args),
-        "supervise" => super::supervise::run(args),
         "status" => admin::read_status(admin::Status::Node, args),
         "connectivity" => admin::read_status(admin::Status::Connectivity, args),
         "stop" => match inspect_options(args, false) {
@@ -47,32 +46,6 @@ pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Once,
-    Daemon,
-    Host,
-}
-
-impl Mode {
-    fn bad_arguments(self) -> ExitCode {
-        match self {
-            Self::Once => {
-                eprintln!("MEMBER_BAD_ARGUMENTS");
-                bad_arguments()
-            }
-            Self::Daemon => {
-                eprintln!("MEMBER_DAEMON_BAD_ARGUMENTS");
-                ExitCode::FAILURE
-            }
-            Self::Host => result(
-                "MEMBER_HOST_FAILED",
-                Err(Error::Invalid("HOST_BAD_ARGUMENTS")),
-            ),
-        }
-    }
-}
-
 fn run(mut args: &[String]) -> ExitCode {
     let mut mode = None;
     let mut policy = None;
@@ -80,18 +53,17 @@ fn run(mut args: &[String]) -> ExitCode {
         match args {
             [flag, value, rest @ ..] if flag == "--mode" && mode.is_none() => {
                 mode = Some(match value.as_str() {
-                    "once" => Mode::Once,
-                    "daemon" => Mode::Daemon,
                     "host" => Mode::Host,
+                    "userspace" => Mode::Userspace,
                     _ => {
-                        eprintln!("--mode requires once, daemon, or host");
+                        eprintln!("--mode requires host or userspace");
                         return bad_arguments();
                     }
                 });
                 args = rest;
             }
             [flag, ..] if flag == "--mode" => {
-                eprintln!("--mode requires one of once, daemon, or host");
+                eprintln!("--mode requires a single host or userspace value");
                 return bad_arguments();
             }
             [flag, value, rest @ ..]
@@ -101,20 +73,16 @@ fn run(mut args: &[String]) -> ExitCode {
                 args = rest;
             }
             [config] if !config.starts_with("--") => break Path::new(config),
-            _ => return mode.unwrap_or(Mode::Daemon).bad_arguments(),
+            _ => {
+                eprintln!("MEMBER_BAD_ARGUMENTS");
+                return bad_arguments();
+            }
         }
     };
-    match mode.unwrap_or(Mode::Daemon) {
-        Mode::Once => result(
-            "MEMBER_FAILED",
-            match policy {
-                Some(policy) => runtime::run_native(config, policy),
-                None => runtime::run(config),
-            },
-        ),
-        Mode::Daemon => result("MEMBER_DAEMON_FAILED", runtime::run_daemon(config, policy)),
-        Mode::Host => result("MEMBER_HOST_FAILED", runtime::run_host(config, policy)),
-    }
+    result(
+        "MEMBER_FAILED",
+        runtime::run(config, policy, mode.unwrap_or_default()),
+    )
 }
 
 fn inspect_options(mut args: &[String], allow_json: bool) -> Option<(&Path, bool)> {

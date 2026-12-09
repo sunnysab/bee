@@ -1,30 +1,7 @@
-//! Exact local TUN resource protection for the privileged host-mode parent.
+//! 当前 namespace 中的独占 TUN 及宿主路由执行。
 //!
-//! The parent keeps one device and no second descriptor: [`Resource::create`] subscribes to
-//! rtnetlink link notifications *before* the interface exists, creates one exclusive
-//! non-persistent TUN through [`crate::tun::create_exclusive`], then records the namespace
-//! identity, the real ifindex and the read-side frame format the administrator approved. The only
-//! `File` goes back to the caller, which passes it to the unprivileged child over `SCM_RIGHTS` and
-//! drops its own copy; this module never holds a TUN descriptor, so it cannot read or write the
-//! data path and cannot keep the device alive.
-//!
-//! Address/route bookkeeping (version, desired set, delta, confirmation) stays in
-//! [`crate::management::routes`]; this module only answers "may this exact argv be executed
-//! against this exact link right now" and "does the current host state conflict with the desired
-//! view". Every mutating call takes the request's absolute deadline, so a request never gains a
-//! fresh time budget per kernel operation.
-//!
-//! Nothing here guesses: a missing link, a replaced link, an unreadable snapshot, an unexpected
-//! netlink frame or an argv shape outside the fixed list is refused. Renaming the interface, or
-//! creating a new one under the same name, is never accepted as a substitute for the recorded
-//! object.
-//!
-//! Conflict inspection reads *every* routing table (`ip route show table all`), so a LAN, VPN or
-//! policy-table prefix that would capture a requested address also refuses it. A `throw` rule is
-//! not such a prefix: it only ends that table's lookup and policy-rule iteration continues, so an
-//! identical host route elsewhere stays usable. Only the exact host routes on the recorded device
-//! are ever written, and only in the main table. Optional fwmark prohibit rules are scoped to
-//! the administrator's allowed prefixes and are independent of the child's address/route view.
+//! 创建前订阅链路通知，后续操作按 netns、设备名称、ifindex 核对归属。路由冲突检查覆盖
+//! 所有路由表；所有命令执行固定的已验证文件，并共享本次应用的期限。
 
 use super::nat::{self, Ownership};
 use super::policy::{Coexist, Config, Prefix, parse_mark};
@@ -47,9 +24,6 @@ use std::{
 /// `IFNAMSIZ` including the NUL. A local value instead of a `libc` constant: this is a number,
 /// not a layout, and the repo already keeps ABI values like this local.
 const IF_NAME_MAX: usize = 16;
-/// `sizeof(struct virtio_net_hdr)`. Only declared to the child when the administrator approved
-/// `tun_gso`; without it the device carries plain IP packets, which is reported as zero.
-const VNET_HDR: u32 = 10;
 /// `RTMGRP_LINK` from `uapi/linux/rtnetlink.h`: only link add/remove notifications.
 const RTMGRP_LINK: u32 = 0x1;
 /// Netlink message types this module must recognise. Anything else is an anomaly.
@@ -81,8 +55,6 @@ const FORWARD_V6: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
 pub(crate) struct Resource {
     name: String,
     index: u32,
-    /// Read-side frame format of the created device, declared verbatim in the handover.
-    vnet_hdr: u32,
     /// `(st_dev, st_ino)` of `/proc/self/ns/net` at creation time.
     netns: (u64, u64),
     /// `RTMGRP_LINK` subscription opened before the interface, never re-created.
@@ -92,10 +64,9 @@ pub(crate) struct Resource {
     pin: File,
     /// The verified `nft` object, pinned once so no replaced file or `PATH` entry can run.
     nft: File,
-    /// The host policy handed over by the parent; the parent no longer needs it.
     config: Config,
-    // 旧入口会主动停止自己的子进程；激活入口还须在有界收尾期间服务另一单元。
-    stop_on_signal: bool,
+    nat_marker: String,
+    closed: bool,
     /// Only rules for which this instance saw `ip rule add` succeed.
     owned_rules: Vec<Rule>,
     state: Mutex<State>,
@@ -194,57 +165,21 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
     })
 }
 
-/// What one `nft` invocation is for, which decides whether it needs a runnable member.
-///
-/// Only [`NatCall::Install`] writes a new table and must therefore be refused once the member is
-/// stopping. Both reads and the deletion belong to teardown and have to keep working while the
-/// stop signal is already set, or the table outlives the process that owns it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NatCall {
-    Install,
-    Inspect,
-    TearDown,
-}
-
-impl NatCall {
-    /// Whether this call is allowed while the member is stopping. Only teardown's two calls are:
-    /// inspecting the table we own and deleting it. An install still needs a runnable member.
-    fn allows_stop(self) -> bool {
-        self != Self::Install
-    }
-}
-
-/// The one place the "may still start" gate is applied to an `nft` call, with the stop state as a
-/// parameter rather than a read of the process flag. `nft_call` passes [`super::stopping`]; tests
-/// drive both sides of this decision without mutating a process-wide atomic.
-fn nft_gate(call: NatCall, stopping: bool) -> Result<()> {
-    if stopping && !call.allows_stop() {
-        return Err(Error::Invalid("HOST_STOPPING"));
-    }
-    Ok(())
-}
-
 impl Resource {
-    /// Subscribes to link notifications, creates the exclusive device and records its identity.
-    /// Returns the one and only TUN `File` after any coexistence rules are in place.
-    pub(super) fn create(
-        config: Config,
-        stop_on_signal: bool,
-        deadline: Instant,
-    ) -> Result<(Self, File)> {
-        // Ordering matters: the subscription must exist before the device, otherwise the device
-        // could already be replaced by the time the first notification is queued.
+    /// 创建同一进程持有的 TUN；不创建其他 Bee 进程。
+    pub(super) fn create(config: Config, deadline: Instant) -> Result<(Self, crate::tun::Tun)> {
         let watcher = watch()?;
         let pin = pin_ip()?;
         let nft = pin_nft()?;
-        // A same-named table this helper did not create is never adopted or overwritten: that
-        // would hand an attacker's rules this helper's authority.
-        check_nat_ownership(&nft, deadline)?;
+        let nat_marker = format!(
+            "bee-nat-v1-{}",
+            crate::service::runtime::hex(&bee_core::random::<16>()?)
+        );
         let name = config.tun_name.clone();
         // The namespace recorded below must be the one the device was created in, so a change
         // around the creation is refused rather than attributed to the wrong namespace.
         let before = netns()?;
-        // 交接只声明实际创建的格式；自动协商仅在能力不支持时回退。
+        // 自动协商仅在内核不支持 GSO 时回退。
         let (file, vnet) = match config.tun_gso {
             Some(false) => (crate::tun::create_exclusive(&name, false)?, false),
             Some(true) => (crate::tun::create_exclusive(&name, true)?, true),
@@ -256,7 +191,6 @@ impl Resource {
                 Err(error) => return Err(error.into()),
             },
         };
-        let vnet_hdr = created_vnet_hdr(vnet);
         let namespace = netns()?;
         if before != namespace {
             return Err(Error::Invalid("HOST_NETNS_CHANGED"));
@@ -268,21 +202,23 @@ impl Resource {
         let mut resource = Self {
             name,
             index,
-            vnet_hdr,
             netns: namespace,
             watcher,
             pin,
             nft,
             config,
-            stop_on_signal,
+            nat_marker,
+            closed: false,
             owned_rules: Vec::new(),
             state: Mutex::new(State::default()),
         };
-        // A device that vanished during creation fails creation here. Dropping `file` destroys the
-        // device, so a failed handover never leaves one behind.
         resource.check()?;
+        if resource.nat_ownership(deadline)? != Ownership::Absent {
+            return Err(Error::Invalid("HOST_NAT_FOREIGN"));
+        }
+        let tun = crate::tun::Tun::from_file(file, &resource.name, resource.index, vnet)?;
         resource.ensure_coexist(deadline)?;
-        Ok((resource, file))
+        Ok((resource, tun))
     }
 
     fn ensure_coexist(&mut self, deadline: Instant) -> Result<()> {
@@ -297,13 +233,11 @@ impl Resource {
             if desired.is_empty() {
                 continue;
             }
-            startup_running()?;
             let snapshot = self.rule_snapshot(family, deadline)?;
             let existing = existing_rules(&desired, &snapshot)?;
             missing.extend(desired.into_iter().filter(|rule| !existing.contains(rule)));
         }
         for rule in missing {
-            startup_running()?;
             self.check()?;
             // `add` is exclusive. A failed command, including a concurrent duplicate, never
             // confers ownership, even if the same rule is observable afterwards.
@@ -372,18 +306,6 @@ impl Resource {
     /// The recorded interface name, which is also the only `dev` argument ever accepted.
     pub(crate) fn interface(&self) -> &str {
         &self.name
-    }
-
-    /// The real ifindex of the recorded device, valid even when no descriptor is held.
-    pub(crate) fn index(&self) -> u32 {
-        self.index
-    }
-
-    /// The read-side frame format of the recorded device: 0 for a plain IP device, 10 when the
-    /// device was created with `virtio_net_hdr`. A constant of the created device, so it is
-    /// reported without any further kernel call.
-    pub(crate) fn vnet_hdr(&self) -> u32 {
-        self.vnet_hdr
     }
 
     /// Namespace, name and ifindex are still the recorded ones and the watcher saw no anomaly.
@@ -475,10 +397,7 @@ impl Resource {
                 return Err(Error::Invalid("HOST_FORWARD_LIMIT"));
             }
         }
-        let result = self
-            .check_signal()
-            .and_then(|()| self.execute(kind, args, false, deadline))
-            .map(|_| ());
+        let result = self.execute(kind, args, false, deadline).map(|_| ());
         // The link can be replaced while the child runs; a second check makes the instance fail
         // closed instead of reporting success for an operation it can no longer attribute.
         let verified = self.check();
@@ -492,41 +411,33 @@ impl Resource {
 
     /// Converges kernel forwarding and the one NAT table to the gateway half of one version.
     ///
-    /// Forwarding is a one-way switch: it is turned on when a gateway version asks for it and is
-    /// never turned back off, because other services on this host may rely on it and the member
-    /// never owned that setting. The NAT table is exactly this helper's, so it is replaced
-    /// atomically while it is needed and deleted when it is not.
+    /// 先取得本实例专用的 NAT 表，再启用转发；退出时按归属清理。
     pub(crate) fn sync_gateway(
         &self,
         forward: bool,
         masquerade: &BTreeSet<CidrPrefix>,
         deadline: Instant,
     ) -> Result<()> {
-        if forward {
-            self.enable_forwarding()?;
-        }
         if masquerade.is_empty() {
             self.remove_nat(deadline)
         } else {
-            self.install_nat(masquerade, deadline)
+            self.install_nat(masquerade, deadline)?;
+            if forward {
+                self.enable_forwarding()?;
+            }
+            Ok(())
         }
     }
 
-    /// Enables both procfs switches when they are not already on, recording which ones this
-    /// instance turned on so teardown can put exactly those back.
-    ///
-    /// A read failure is not treated as "off": the write is attempted anyway and its own error is
-    /// what surfaces. A failure part-way through keeps the switches already written recorded, so
-    /// the `Drop` that follows a failed start still restores them.
+    /// 只记录本实例成功从 0 改为 1 的转发开关。
     fn enable_forwarding(&self) -> Result<()> {
         for path in [FORWARD_V4, FORWARD_V6] {
-            if std::fs::read_to_string(path).is_ok_and(|value| !needs_enable(&value)) {
+            let value = std::fs::read_to_string(path)?;
+            if !needs_enable(&value) {
                 continue;
             }
-            // Recorded before the write is attempted: if it succeeds we must restore it, and if it
-            // fails the value did not change, so restoring is a no-op that cannot make it worse.
-            self.lock().forwarding_written.insert(path);
             std::fs::write(path, b"1\n").map_err(|_| Error::Invalid("HOST_FORWARD_WRITE"))?;
+            self.lock().forwarding_written.insert(path);
         }
         Ok(())
     }
@@ -534,22 +445,23 @@ impl Resource {
     /// Puts back only the forwarding switches this instance turned on. A switch the administrator
     /// already had on was never recorded, so it keeps its value; this never disables forwarding
     /// this instance is not responsible for.
-    fn restore_forwarding(&self) {
+    fn restore_forwarding(&self) -> Result<()> {
+        let mut result = Ok(());
         for path in [FORWARD_V4, FORWARD_V6] {
-            let written = {
-                let mut state = self.lock();
-                state.forwarding_written.remove(path)
-            };
-            // Only a value this instance set to 1 is restored to 0. If something else changed it
-            // in the meantime, leave it alone rather than clobber an external decision.
-            let value = std::fs::read_to_string(path).unwrap_or_default();
-            if !should_restore(written, &value) {
+            if !self.lock().forwarding_written.remove(path) {
                 continue;
             }
-            if std::fs::write(path, b"0\n").is_err() {
-                eprintln!("HOST_FORWARD_RESTORE_FAILED: {path}");
-            }
+            let restored = std::fs::read_to_string(path).and_then(|value| {
+                if should_restore(true, &value) {
+                    std::fs::write(path, b"0\n")
+                } else {
+                    Ok(())
+                }
+            });
+            result =
+                result.and(restored.map_err(|_| Error::Invalid("HOST_FORWARD_RESTORE_FAILED")));
         }
+        result
     }
 
     fn install_nat(&self, masquerade: &BTreeSet<CidrPrefix>, deadline: Instant) -> Result<()> {
@@ -559,84 +471,52 @@ impl Resource {
         if ownership == Ownership::Foreign {
             return Err(Error::Invalid("HOST_NAT_FOREIGN"));
         }
-        let ruleset = nat::ruleset(&self.name, masquerade)?;
-        // `destroy` + create in one transaction is the atomic replacement: the table never
-        // exists in a half-written state, and `nft -f -` applies the whole document or nothing.
-        let document = if ownership == Ownership::Ours {
-            format!("destroy table {} {}\n{ruleset}", nat::FAMILY, nat::TABLE)
-        } else {
-            ruleset
+        let ruleset = nat::ruleset(&self.name, masquerade, &self.nat_marker)?;
+        // 同一 nft 事务按旧 handle 删除，再独占创建新表。
+        let document = match nat::deletion(ownership)? {
+            Some(delete) => delete + &ruleset,
+            None => ruleset,
         };
-        self.nft_run("HOST_NAT_WRITE", &document, deadline)
+        self.nft_call("HOST_NAT_WRITE", &["-f", "-"], Some(&document), deadline)
+            .map(|_| ())
     }
 
     fn remove_nat(&self, deadline: Instant) -> Result<()> {
-        let Some(statement) = nat::deletion(self.nat_ownership(deadline)?)? else {
+        self.delete_nat(self.nat_ownership(deadline)?, deadline)
+    }
+
+    fn delete_nat(&self, ownership: Ownership, deadline: Instant) -> Result<()> {
+        let Some(statement) = nat::deletion(ownership)? else {
             return Ok(());
         };
-        self.nft_delete("HOST_NAT_DELETE", &statement, deadline)
+        self.nft_call("HOST_NAT_DELETE", &["-f", "-"], Some(&statement), deadline)
+            .map(|_| ())
     }
 
     fn nat_ownership(&self, deadline: Instant) -> Result<Ownership> {
-        let document = self.nft_capture("HOST_NAT_LIST", &["-j", "list", "tables"], deadline)?;
+        if netns()? != self.netns {
+            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+        }
+        let document = self.nft_call(
+            "HOST_NAT_LIST",
+            &["-j", "-a", "list", "tables"],
+            None,
+            deadline,
+        )?;
         let value: Value = serde_json::from_slice(&document)
             .map_err(|_| Error::Invalid("HOST_NAT_SNAPSHOT_MALFORMED"))?;
-        nat::ownership(&value)
+        nat::ownership(&value, &self.nat_marker)
     }
 
-    /// Runs one `nft` invocation with a ruleset on stdin. The program is the pinned descriptor,
-    /// the stdin write is bounded by the same deadline as the wait, and a non-zero exit is an
-    /// error rather than a warning.
-    fn nft_run(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
-        self.nft_call(
-            kind,
-            &["-f", "-"],
-            Some(document),
-            Some(deadline),
-            NatCall::Install,
-        )
-        .map(|_| ())
-    }
-
-    fn nft_capture(&self, kind: &'static str, args: &[&str], deadline: Instant) -> Result<Vec<u8>> {
-        self.nft_call(kind, args, None, Some(deadline), NatCall::Inspect)
-    }
-
-    /// The delete half of the ruleset. It is deliberately *not* gated on "may still start".
-    fn nft_delete(&self, kind: &'static str, document: &str, deadline: Instant) -> Result<()> {
-        self.nft_call(
-            kind,
-            &["-f", "-"],
-            Some(document),
-            Some(deadline),
-            NatCall::TearDown,
-        )
-        .map(|_| ())
-    }
-
-    /// One `nft` invocation through the pinned descriptor.
-    ///
-    /// `call` decides whether this invocation still needs the member to be allowed to start.
-    /// Inspection and deletion never do: they must remain possible while stopping, otherwise
-    /// teardown is blocked by the very check that guards startup. That was the defect — `Drop`
-    /// called `remove_nat`, which reached `check_signal`, which returned `HOST_STOPPING` forever
-    /// once the stop signal arrived, so `inet bee_nat` outlived the member.
     fn nft_call(
         &self,
         kind: &'static str,
         args: &[&str],
         stdin: Option<&str>,
-        deadline: Option<Instant>,
-        call: NatCall,
+        deadline: Instant,
     ) -> Result<Vec<u8>> {
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + super::TIMEOUT);
         if Instant::now() >= deadline {
             return Err(Error::Invalid("HOST_NAT_DEADLINE"));
-        }
-        // Teardown must run after the stop signal; only an install needs a runnable member.
-        nft_gate(call, super::stopping())?;
-        if !call.allows_stop() {
-            self.check_signal()?;
         }
         let mut command = Command::new(format!("/proc/self/fd/{}", self.nft.as_raw_fd()));
         command
@@ -782,7 +662,6 @@ impl Resource {
         args: &[&str],
         deadline: Instant,
     ) -> Result<serde_json::Value> {
-        self.check_signal()?;
         let words = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         self.read_json(kind, &words, deadline)
     }
@@ -790,13 +669,6 @@ impl Resource {
     fn read_json(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<Value> {
         let output = self.execute(kind, args, true, deadline)?;
         serde_json::from_slice(&output).map_err(|_| Error::Invalid("HOST_SNAPSHOT_MALFORMED"))
-    }
-
-    fn check_signal(&self) -> Result<()> {
-        if self.stop_on_signal {
-            startup_running()?;
-        }
-        Ok(())
     }
 
     /// Spawns the pinned `ip`, then supervises it until it exits or the request deadline passes.
@@ -841,28 +713,40 @@ impl Resource {
     }
 }
 
-impl Drop for Resource {
-    fn drop(&mut self) {
-        // One bounded window for teardown (also on partial startup failure), even if the TUN
-        // already disappeared. Policy rules belong to the namespace, not to the interface.
-        let deadline = Instant::now() + super::TIMEOUT;
-        // NAT 是全局表而不是链路对象：接口消失不会带走它，必须在同一个拆除窗口里删掉。
-        // 删除只删注释标记属于本进程的表；外来的同名表保持不动并报错。
-        if let Err(error) = self.remove_nat(deadline) {
-            eprintln!("HOST_NAT_CLEANUP_FAILED: {error}");
+impl Resource {
+    pub(crate) fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
         }
-        // The forwarding switches are process-global, not link-scoped: a value this instance set
-        // outlives its device unless it is put back here.
-        self.restore_forwarding();
+        self.closed = true;
+        if netns()? != self.netns {
+            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+        }
+        let deadline = Instant::now() + super::TIMEOUT;
+        let mut result = match self.nat_ownership(deadline) {
+            Ok(ownership @ (Ownership::Ours(_) | Ownership::Absent)) => self
+                .restore_forwarding()
+                .and(self.delete_nat(ownership, deadline)),
+            Ok(Ownership::Foreign) => Ok(()),
+            Err(error) => Err(error),
+        };
         for family in ["-4", "-6"] {
             if self
                 .owned_rules
                 .iter()
                 .any(|rule| family_of(rule.destination) == family)
-                && let Err(error) = self.cleanup_rules(family, deadline)
             {
-                eprintln!("HOST_COEXIST_CLEANUP_FAILED {family}: {error}");
+                result = result.and(self.cleanup_rules(family, deadline));
             }
+        }
+        result
+    }
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            eprintln!("HOST_CLEANUP_FAILED: {error}");
         }
     }
 }
@@ -891,47 +775,6 @@ fn write_document(mut pipe: ChildStdin, document: &str, deadline: Instant) -> Re
 
 fn pin_nft() -> Result<File> {
     super::policy::executable(std::path::Path::new(NFT))
-}
-
-/// Refuses startup when a table of this name already exists without this helper's marker.
-fn check_nat_ownership(nft: &File, deadline: Instant) -> Result<()> {
-    let document = run_capture(nft, "HOST_NAT_LIST", &["-j", "list", "tables"], deadline)?;
-    let value: Value = serde_json::from_slice(&document)
-        .map_err(|_| Error::Invalid("HOST_NAT_SNAPSHOT_MALFORMED"))?;
-    match nat::ownership(&value)? {
-        Ownership::Foreign => Err(Error::Invalid("HOST_NAT_FOREIGN")),
-        Ownership::Absent | Ownership::Ours => Ok(()),
-    }
-}
-
-/// One `nft` read through a descriptor that is not part of a `Resource` yet.
-fn run_capture(
-    nft: &File,
-    kind: &'static str,
-    args: &[&str],
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let mut child = Command::new(format!("/proc/self/fd/{}", nft.as_raw_fd()))
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| Error::Invalid("HOST_NAT_SPAWN"))?;
-    let (status, output) = collect(&mut child, deadline)?;
-    if status.success() {
-        Ok(output)
-    } else {
-        Err(Error::Invalid(kind))
-    }
-}
-
-fn startup_running() -> Result<()> {
-    if super::stopping() {
-        return Err(Error::Invalid("HOST_STOPPING"));
-    }
-    Ok(())
 }
 
 /// Reads only the priorities the administrator reserved for this family. Other rules need not
@@ -1151,14 +994,9 @@ fn native_u32(bytes: &[u8]) -> u32 {
 
 /// The read-side header length that goes with the creation flag. One function, so the value
 /// declared to the child and the device the kernel created can never disagree.
-fn created_vnet_hdr(gso: bool) -> u32 {
-    if gso { VNET_HDR } else { 0 }
-}
-
 /// Whether a forwarding switch read as `value` still has to be written to 1.
 ///
-/// A switch read as exactly `1` is already forwarding and belongs to whoever set it; anything
-/// else (including a value that could not be read) is written, and its own error surfaces.
+/// 读到 1 时保留管理员或其他服务已启用的转发。
 fn needs_enable(value: &str) -> bool {
     value.trim() != "1"
 }
@@ -2052,9 +1890,6 @@ mod tests {
         Config::parse(
             format!(
                 "\
-member_config = '/etc/bee/member.toml'
-runtime_uid = 1000
-runtime_gid = 1000
 tun_name = 'bee0'
 tun_gso = false
 allowed_prefixes = ['10.7.0.0/16', '10.8.0.0/16', 'fd42:6::/64']
@@ -2202,13 +2037,13 @@ priority = 5200";
         // A foreign rule at a requested priority in the other family prevents all writes.
         ip(&["-6", "rule", "add", "pref", "5200", "table", "main"]);
         assert_eq!(
-            failure(Resource::create(config(COEXIST), true, deadline())),
+            failure(Resource::create(config(COEXIST), deadline())),
             "HOST_COEXIST_RULE_CONFLICT"
         );
         assert_eq!(ip(&["-j", "-4", "rule", "show"]), before_v4);
         ip(&["-6", "rule", "del", "pref", "5200", "table", "main"]);
 
-        let (mut resource, file) = Resource::create(config(COEXIST), true, deadline()).unwrap();
+        let (mut resource, file) = Resource::create(config(COEXIST), deadline()).unwrap();
         assert_eq!(resource.owned_rules.len(), 2);
         let current_v4 = ip(&["-j", "-4", "rule", "show"]);
         let current_v6 = ip(&["-j", "-6", "rule", "show"]);
@@ -2698,15 +2533,6 @@ priority = 5200";
     }
 
     #[test]
-    fn the_declared_frame_format_follows_the_policy() {
-        // Off stays a plain IP device, which is what the child has always received.
-        assert_eq!(created_vnet_hdr(false), 0);
-        // On declares exactly sizeof(struct virtio_net_hdr), the only value the child decodes.
-        assert_eq!(created_vnet_hdr(true), VNET_HDR);
-        assert_eq!(VNET_HDR, 10);
-    }
-
-    #[test]
     fn link_frames_refuse_removal_overflow_and_malformed_datagrams() {
         let ours = 7u32;
         assert!(scan_links(ours, &[]).is_ok());
@@ -2780,13 +2606,13 @@ priority = 5200";
         let resource = Resource {
             name,
             index,
-            vnet_hdr: 0,
             netns: netns().unwrap(),
             watcher: watch().unwrap(),
             pin: File::open(IP).unwrap(),
             nft: File::open(NFT).unwrap(),
             config,
-            stop_on_signal: false,
+            nat_marker: "test-nat".to_owned(),
+            closed: true,
             owned_rules: Vec::new(),
             state: Mutex::new(State {
                 dead: false,
@@ -2863,32 +2689,6 @@ priority = 5200";
     /// Only an install needs a runnable member. Inspection and teardown run while stopping, which
     /// is what lets `Drop` delete `inet bee_nat` after the stop signal.
     ///
-    /// This drives the exact gate `nft_call` applies with `stopping = true` — the call that used
-    /// to return `HOST_STOPPING` and leave the table behind — without touching the process flag.
-    #[test]
-    fn teardown_calls_are_not_gated_on_starting() {
-        // While running, every call is allowed.
-        for call in [NatCall::Install, NatCall::Inspect, NatCall::TearDown] {
-            assert!(nft_gate(call, false).is_ok(), "{call:?} while running");
-        }
-        // While stopping, an install is refused but the delete that `Drop` issues is allowed.
-        assert!(matches!(
-            nft_gate(NatCall::Install, true),
-            Err(Error::Invalid("HOST_STOPPING"))
-        ));
-        assert!(nft_gate(NatCall::Inspect, true).is_ok());
-        assert!(nft_gate(NatCall::TearDown, true).is_ok());
-        // The exact document `remove_nat` passes to `TearDown`.
-        assert_eq!(
-            nat::deletion(Ownership::Ours).unwrap().as_deref(),
-            Some("delete table inet bee_nat\n")
-        );
-    }
-
-    /// 网关：真实装上 NAT、验证它确实存在，然后撤掉并验证表已消失。
-    ///
-    /// 这一条补的是 `sync_gateway` 的端到端路径——单元测试只比字符串，`nft` 是否接受
-    /// 生成的规则集、表是否真被创建与删除，只有真的跑一次才知道。需要 root。
     #[test]
     #[ignore = "requires root and a fresh unshare --net namespace with /dev/net/tun"]
     fn gateway_installs_and_removes_the_nat_table() {
@@ -2900,7 +2700,7 @@ priority = 5200";
                 .to_string_lossy()
         );
         let deadline = || Instant::now() + super::super::TIMEOUT;
-        let (resource, _file) = Resource::create(config(COEXIST), true, deadline()).unwrap();
+        let (resource, _file) = Resource::create(config(COEXIST), deadline()).unwrap();
         let table_exists = || {
             std::process::Command::new("nft")
                 .args(["list", "table", nat::FAMILY, nat::TABLE])

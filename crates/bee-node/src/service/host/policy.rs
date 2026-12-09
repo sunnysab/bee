@@ -1,10 +1,4 @@
-//! Static host policy for the ordinary-host member TUN entry.
-//!
-//! The privileged host side reads exactly one administrator-owned document, pins its own
-//! executable, and refuses anything outside that policy. This module checks policy only: it
-//! creates no device, installs no address or route, starts no process and speaks no parent/child
-//! protocol. Member identity, tickets and durable state stay with the unprivileged side, so
-//! `member_config` is validated as a path and never opened here.
+//! 本地管理员配置的宿主 TUN 策略。
 use bee_core::{Error, Result, routing::CidrPrefix};
 use serde::Deserialize;
 use std::{
@@ -20,7 +14,7 @@ use std::{
             fs::{MetadataExt, OpenOptionsExt},
         },
     },
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 /// `IFNAMSIZ` minus the NUL, the same bound the kernel interface name has.
@@ -34,8 +28,10 @@ const MAX_ENTRIES: usize = 512;
 const ROOT_UID: u32 = 0;
 /// Directories may not be writable by group or other users.
 const SHARED_WRITE: u32 = 0o022;
-/// The only accepted mode for the configuration file itself.
-const CONFIG_MODE: u32 = 0o600;
+pub(crate) const DEFAULT_TUN_NAME: &str = "bee";
+pub(crate) const DEFAULT_PREFIXES: [&str; 2] = ["172.29.0.0/16", "fd42:6::/64"];
+pub(crate) const DEFAULT_CONFIG_PATH: &str = "/etc/bee/host.toml";
+const REMOVED_FIELDS: [&str; 3] = ["member_config", "runtime_uid", "runtime_gid"];
 
 const HOST_CONFIG_PATH: &str = "HOST_CONFIG_PATH";
 const HOST_CONFIG_SYMLINK: &str = "HOST_CONFIG_SYMLINK";
@@ -47,9 +43,6 @@ const HOST_CONFIG_OWNER: &str = "HOST_CONFIG_OWNER";
 const HOST_CONFIG_MODE: &str = "HOST_CONFIG_MODE";
 const HOST_CONFIG_SIZE: &str = "HOST_CONFIG_SIZE";
 const HOST_CONFIG_JSON: &str = "HOST_CONFIG_JSON";
-const HOST_MEMBER_CONFIG_PATH: &str = "HOST_MEMBER_CONFIG_PATH";
-const HOST_RUNTIME_UID: &str = "HOST_RUNTIME_UID";
-const HOST_RUNTIME_GID: &str = "HOST_RUNTIME_GID";
 const HOST_TUN_NAME: &str = "HOST_TUN_NAME";
 const HOST_PREFIX_COUNT: &str = "HOST_PREFIX_COUNT";
 const HOST_PREFIX_FORMAT: &str = "HOST_PREFIX_FORMAT";
@@ -235,9 +228,6 @@ pub(crate) fn check_coexist(entries: &[Coexist]) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    member_config: String,
-    runtime_uid: u32,
-    runtime_gid: u32,
     tun_name: String,
     allowed_prefixes: Vec<String>,
     #[serde(default)]
@@ -255,9 +245,6 @@ fn deserialize_gso<'de, D: serde::Deserializer<'de>>(
 
 /// One parsed `HOST_CONFIG`.
 pub(crate) struct Config {
-    pub(super) member_config: PathBuf,
-    pub(super) runtime_uid: u32,
-    pub(super) runtime_gid: u32,
     pub(super) tun_name: String,
     pub(super) allowed_prefixes: Vec<Prefix>,
     pub(super) coexist: Vec<Coexist>,
@@ -266,34 +253,52 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    /// Reads and checks the document at `path`. The path must already be canonical; each level is
-    /// opened with `O_NOFOLLOW` relative to the previously pinned descriptor, so a component that
-    /// is replaced between the check and the open cannot redirect the read.
-    pub(super) fn load(path: &Path) -> Result<Self> {
-        let (directory, name) = pin_parent(path, HOST_CONFIG_PATH)?;
-        // O_NONBLOCK keeps a FIFO or device from stalling the open; O_NOCTTY keeps a privileged
-        // process from accidentally acquiring a controlling terminal. The shape is checked next.
-        let file = open_at(
-            &directory,
-            name,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
-        )?;
-        check_file(&file)?;
-        Self::parse(&read(file)?)
+    pub(super) fn defaults() -> Result<Self> {
+        Ok(Self {
+            tun_name: DEFAULT_TUN_NAME.to_owned(),
+            allowed_prefixes: DEFAULT_PREFIXES
+                .into_iter()
+                .map(Prefix::parse)
+                .collect::<Result<_>>()?,
+            coexist: Vec::new(),
+            tun_gso: None,
+        })
     }
 
-    /// Pure policy check of one document body, usable without root or any file.
+    /// 不跟随路径中的符号链接；只接受 root 拥有且不能被其他用户改写的文件。
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(Error::Invalid(HOST_CONFIG_PATH));
+        }
+        Self::parse(&read(open_config(path)?)?)
+    }
+
+    pub(crate) fn verify_output_parent(path: &Path) -> Result<()> {
+        pin_parent(path, HOST_CONFIG_PATH).map(|_| ())
+    }
+
+    /// 在读取成员身份或创建状态之前检查宿主策略，包括已移除的旧键。
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Invalid(HOST_CONFIG_SIZE));
+        }
+        let document =
+            crate::toml_config::document(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+        let removed: Vec<_> = REMOVED_FIELDS
+            .into_iter()
+            .filter(|field| document.get(field).is_some())
+            .collect();
+        if !removed.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("HOST_CONFIG_REMOVED_FIELDS: {}", removed.join(", ")),
+            )
+            .into());
         }
         let raw: Raw =
             crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         check_coexist(&raw.coexist)?;
         Ok(Self {
-            member_config: member_path(&raw.member_config)?,
-            runtime_uid: runtime_id(raw.runtime_uid, HOST_RUNTIME_UID)?,
-            runtime_gid: runtime_id(raw.runtime_gid, HOST_RUNTIME_GID)?,
             tun_name: tun_name(&raw.tun_name)?,
             allowed_prefixes: prefixes(&raw.allowed_prefixes)?,
             coexist: raw.coexist,
@@ -515,19 +520,15 @@ fn canonical_components<'a>(path: &'a Path, code: &'static str) -> Result<Vec<&'
     Ok(components)
 }
 
-fn member_path(value: &str) -> Result<PathBuf> {
-    let path = Path::new(value);
-    canonical_components(path, HOST_MEMBER_CONFIG_PATH)?;
-    Ok(path.to_path_buf())
-}
-
-/// Nobody may run the member as root, and `(uid_t) -1` is not a usable identity either.
-fn runtime_id(value: u32, code: &'static str) -> Result<u32> {
-    if (1..u32::MAX).contains(&value) {
-        Ok(value)
-    } else {
-        Err(Error::Invalid(code))
-    }
+fn open_config(path: &Path) -> Result<File> {
+    let (directory, name) = pin_parent(path, HOST_CONFIG_PATH)?;
+    let file = open_at(
+        &directory,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+    )?;
+    check_file(&file)?;
+    Ok(file)
 }
 
 fn tun_name(value: &str) -> Result<String> {
@@ -593,7 +594,7 @@ fn check_directory(directory: &File) -> Result<()> {
     Ok(())
 }
 
-/// The document itself: a root-owned, exactly `0600`, bounded regular file.
+/// 策略不含秘密；服务账号只需读权限。
 fn check_file(file: &File) -> Result<()> {
     let metadata = file
         .metadata()
@@ -604,7 +605,7 @@ fn check_file(file: &File) -> Result<()> {
     if metadata.uid() != ROOT_UID {
         return Err(Error::Invalid(HOST_CONFIG_OWNER));
     }
-    if metadata.mode() & 0o7777 != CONFIG_MODE {
+    if !matches!(metadata.mode() & 0o7777, 0o600 | 0o640 | 0o644) {
         return Err(Error::Invalid(HOST_CONFIG_MODE));
     }
     if metadata.len() > MAX_BYTES as u64 {
@@ -632,11 +633,8 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn document(member: &str, uid: u32, gid: u32, name: &str, prefixes: &[&str]) -> Vec<u8> {
+    fn document(name: &str, prefixes: &[&str]) -> Vec<u8> {
         toml_edit::ser::to_string(&json!({
-            "member_config": member,
-            "runtime_uid": uid,
-            "runtime_gid": gid,
             "tun_name": name,
             "allowed_prefixes": prefixes,
         }))
@@ -645,17 +643,11 @@ mod tests {
     }
 
     fn standard() -> Vec<u8> {
-        document(
-            "/etc/bee/member.toml",
-            1000,
-            1000,
-            "host_test0",
-            &["10.64.0.0/16", "fd00::/8"],
-        )
+        document("host_test0", &["10.64.0.0/16", "fd00::/8"])
     }
 
     fn single(prefix: &str) -> Vec<u8> {
-        document("/etc/bee/member.toml", 1000, 1000, "tun0", &[prefix])
+        document("tun0", &[prefix])
     }
 
     fn code<T>(result: Result<T>) -> &'static str {
@@ -677,8 +669,6 @@ mod tests {
     #[test]
     fn the_document_is_strict_and_complete() {
         let config = Config::parse(&standard()).expect("a complete document parses");
-        assert_eq!(config.member_config, PathBuf::from("/etc/bee/member.toml"));
-        assert_eq!((config.runtime_uid, config.runtime_gid), (1000, 1000));
         assert_eq!(config.tun_name, "host_test0");
         assert_eq!(config.allowed_prefixes.len(), 2);
         let v4 = "10.64.7.9".parse().unwrap();
@@ -705,7 +695,7 @@ mod tests {
             assert_eq!(code(Config::parse(invalid)), HOST_CONFIG_JSON);
         }
         // A repeated field is refused by the derived struct decoder, never resolved by "last wins".
-        let repeated = "runtime_uid = 1000\nruntime_uid = 1001\n";
+        let repeated = "tun_name = 'first'\ntun_name = 'second'\n";
         assert_eq!(code(Config::parse(repeated.as_bytes())), HOST_CONFIG_JSON);
         // A document above the unchanged 64 KiB ceiling is refused before parsing.
         let oversize = vec![b' '; MAX_BYTES + 1];
@@ -835,12 +825,6 @@ mod tests {
                 HOST_CONFIG_JSON,
                 "{fragment}"
             );
-            let root = text.replace("runtime_uid = 1000", "runtime_uid = 0");
-            assert_eq!(
-                code(Config::parse(root.as_bytes())),
-                HOST_RUNTIME_UID,
-                "{fragment}"
-            );
             let config = Config::parse(text.as_bytes()).expect("an accepted document");
             assert_eq!(config.allowed_prefixes.len(), 2);
             let empty: BTreeSet<IpAddr> = BTreeSet::new();
@@ -858,56 +842,14 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_identity_is_never_root() {
-        let member = "/etc/bee/member.toml";
-        assert_eq!(
-            code(Config::parse(&document(
-                member,
-                0,
-                1000,
-                "tun0",
-                &["10.0.0.0/8"]
-            ))),
-            HOST_RUNTIME_UID
+    fn all_removed_privilege_separation_fields_are_reported() {
+        let mut bytes = standard();
+        bytes.extend_from_slice(
+            b"member_config = '/etc/bee/member.toml'\nruntime_uid = 1\nruntime_gid = 2\n",
         );
-        assert_eq!(
-            code(Config::parse(&document(
-                member,
-                1000,
-                0,
-                "tun0",
-                &["10.0.0.0/8"]
-            ))),
-            HOST_RUNTIME_GID
-        );
-        for value in [0, u32::MAX] {
-            assert_eq!(
-                code(Config::parse(&document(
-                    member,
-                    value,
-                    value,
-                    "tun0",
-                    &["10.0.0.0/8"]
-                ))),
-                HOST_RUNTIME_UID
-            );
-        }
-        assert_eq!(
-            code(Config::parse(&document(
-                member,
-                1,
-                1,
-                "tun0",
-                &["10.0.0.0/8"]
-            ))),
-            "OK"
-        );
-        // Negative, fractional and string IDs never reach the field check.
-        for invalid in ["-1", "1.5", "\"1000\""] {
-            let body = String::from_utf8(standard())
-                .unwrap()
-                .replace("runtime_uid = 1000", &format!("runtime_uid = {invalid}"));
-            assert_eq!(code(Config::parse(body.as_bytes())), HOST_CONFIG_JSON);
+        let error = Config::parse(&bytes).err().unwrap().to_string();
+        for field in REMOVED_FIELDS {
+            assert!(error.contains(field), "{error}");
         }
     }
 
@@ -915,13 +857,7 @@ mod tests {
     fn the_interface_name_is_bounded_ascii() {
         for name in ["t", "tun0", "member_host-1", "0123456789abcde"] {
             assert_eq!(
-                code(Config::parse(&document(
-                    "/etc/bee/member.toml",
-                    1000,
-                    1000,
-                    name,
-                    &["10.0.0.0/8"]
-                ))),
+                code(Config::parse(&document(name, &["10.0.0.0/8"]))),
                 "OK",
                 "{name}"
             );
@@ -937,13 +873,7 @@ mod tests {
             "tun\n0",
         ] {
             assert_eq!(
-                code(Config::parse(&document(
-                    "/etc/bee/member.toml",
-                    1000,
-                    1000,
-                    name,
-                    &["10.0.0.0/8"]
-                ))),
+                code(Config::parse(&document(name, &["10.0.0.0/8"]))),
                 HOST_TUN_NAME,
                 "{name}"
             );
@@ -1039,22 +969,13 @@ mod tests {
             ["fc00::/7", "fd00::/8"],
         ] {
             assert_eq!(
-                code(Config::parse(&document(
-                    "/etc/bee/member.toml",
-                    1000,
-                    1000,
-                    "tun0",
-                    &pair
-                ))),
+                code(Config::parse(&document("tun0", &pair))),
                 HOST_PREFIX_OVERLAP,
                 "{pair:?}"
             );
         }
         assert_eq!(
             code(Config::parse(&document(
-                "/etc/bee/member.toml",
-                1000,
-                1000,
                 "tun0",
                 &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
             ))),
@@ -1065,13 +986,7 @@ mod tests {
     #[test]
     fn the_prefix_count_is_bounded() {
         assert_eq!(
-            code(Config::parse(&document(
-                "/etc/bee/member.toml",
-                1000,
-                1000,
-                "tun0",
-                &[]
-            ))),
+            code(Config::parse(&document("tun0", &[]))),
             HOST_PREFIX_COUNT
         );
         let many: Vec<String> = (0..MAX_PREFIXES + 1)
@@ -1079,29 +994,14 @@ mod tests {
             .collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert_eq!(
-            code(Config::parse(&document(
-                "/etc/bee/member.toml",
-                1000,
-                1000,
-                "tun0",
-                &many
-            ))),
+            code(Config::parse(&document("tun0", &many))),
             HOST_PREFIX_COUNT
         );
         let full: Vec<String> = (0..MAX_PREFIXES)
             .map(|index| format!("10.{index}.0.0/16"))
             .collect();
         let full: Vec<&str> = full.iter().map(String::as_str).collect();
-        assert_eq!(
-            code(Config::parse(&document(
-                "/etc/bee/member.toml",
-                1000,
-                1000,
-                "tun0",
-                &full
-            ))),
-            "OK"
-        );
+        assert_eq!(code(Config::parse(&document("tun0", &full))), "OK");
     }
 
     /// `10.64.0.0/16` addresses, and `198.51.x.y` endpoints, both counted by index.
@@ -1405,7 +1305,6 @@ mod tests {
             );
         }
         // Root's own mode is irrelevant: the document loader keeps its stricter 0600 rule.
-        assert_eq!(CONFIG_MODE, 0o600);
     }
 
     #[test]
@@ -1438,42 +1337,6 @@ mod tests {
         assert!(
             missing == HOST_CONFIG_OPEN || missing == HOST_CONFIG_DIRECTORY,
             "{missing}"
-        );
-    }
-
-    #[test]
-    fn the_member_configuration_is_only_a_canonical_path() {
-        for member in [
-            "",
-            "member.toml",
-            "./member.toml",
-            "/",
-            "/etc/member.toml/",
-            "/etc/./member.toml",
-            "/etc/../etc/member.toml",
-            "/etc//member.toml",
-        ] {
-            assert_eq!(
-                code(Config::parse(&document(
-                    member,
-                    1000,
-                    1000,
-                    "tun0",
-                    &["10.0.0.0/8"]
-                ))),
-                HOST_MEMBER_CONFIG_PATH,
-                "{member}"
-            );
-        }
-        assert!(
-            Config::parse(&document(
-                "/etc/bee/member.toml",
-                1000,
-                1000,
-                "tun0",
-                &["10.0.0.0/8"]
-            ))
-            .is_ok()
         );
     }
 }

@@ -7,6 +7,7 @@ use flow::ip_flow;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::IpAddr,
+    time::Instant,
 };
 
 /// A controlled aggregate flow may retain at most this many plaintext IP packets.
@@ -51,6 +52,7 @@ fn desired_version(address: u64, routing: u64) -> u64 {
 pub struct Stats {
     pub reads: u64,
     pub writes: u64,
+    pub no_tun: u64,
     pub dropped: u64,
     pub sent: u64,
     pub queued_packets: usize,
@@ -243,38 +245,42 @@ impl Inbound {
     }
 }
 
-pub struct Bridge {
+struct HostIo {
+    routes: crate::management::routes::Routes,
     tun: Tun,
+    endpoints: BTreeSet<IpAddr>,
+    next_check: u64,
+    write_blocked: bool,
+}
+
+#[derive(Default)]
+pub struct Bridge {
+    host: Option<HostIo>,
     reading: bool,
     delivery_pending: bool,
     queue: SendQueue,
-    routes: Option<crate::management::routes::Routes>,
-    host: Option<super::host::Client>,
     pub stats: Stats,
 }
 impl Bridge {
-    pub fn new(tun: Tun) -> Self {
+    pub(crate) fn host(tun: Tun, routes: crate::management::routes::Routes) -> Self {
         Self {
-            tun,
-            reading: true,
-            delivery_pending: false,
-            queue: SendQueue::default(),
-            routes: None,
-            host: None,
-            stats: Stats::default(),
+            host: Some(HostIo {
+                routes,
+                tun,
+                endpoints: BTreeSet::new(),
+                next_check: 0,
+                write_blocked: false,
+            }),
+            ..Self::default()
         }
     }
-    pub fn owned(tun: Tun, pid: u32, inode: u64) -> Result<Self> {
-        let routes = crate::management::routes::Routes::new(pid, inode, tun.name())?;
-        let mut bridge = Self::new(tun);
-        bridge.routes = Some(routes);
-        Ok(bridge)
+
+    pub(crate) fn tun_name(&self) -> Option<&str> {
+        self.host.as_ref().map(|host| host.tun.name())
     }
 
-    pub(crate) fn host(tun: Tun, client: super::host::Client) -> Self {
-        let mut bridge = Self::new(tun);
-        bridge.host = Some(client);
-        bridge
+    pub(crate) fn delivery_pending(&self) -> bool {
+        self.delivery_pending
     }
 
     pub(super) fn bench_resolve(&self, node: &Node, address: IpAddr, now: u64) -> Result<NodeId> {
@@ -299,21 +305,20 @@ impl Bridge {
     }
 
     /// Startup materialization must never consume or forward a business packet.
-    pub(crate) fn prepare(&mut self, node: &mut Node, _now: u64) -> Result<bool> {
-        Ok(Self::startup_ready(self.materialize(node)?))
+    pub(crate) fn prepare(&mut self, node: &mut Node, now: u64) -> Result<bool> {
+        Ok(Self::startup_ready(self.refresh_view(node, now)?))
     }
 
     fn startup_ready(materialized: Option<AddressView>) -> bool {
-        // Restored static claims are observed again before an own address becomes active.
         materialized.is_some_and(|(local, _)| !local.is_empty())
     }
 
-    pub(crate) async fn close_host(&mut self) -> Result<()> {
-        let result = match &mut self.host {
-            Some(host) => host.finish().await,
-            None => return Ok(()),
+    pub(crate) fn close_host(&mut self) -> Result<()> {
+        let Some(mut host) = self.host.take() else {
+            return Ok(());
         };
-        self.tun.close();
+        let result = host.routes.close_host();
+        host.tun.close();
         result
     }
 
@@ -321,15 +326,21 @@ impl Bridge {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        if !self.reading {
-            std::task::Poll::Pending
-        } else if self.delivery_pending {
-            std::task::Poll::Ready(Ok(()))
-        } else if self.queue.can_read() {
-            self.tun.poll_ready(cx)
-        } else {
-            std::task::Poll::Pending
+        let Some(host) = &mut self.host else {
+            return std::task::Poll::Pending;
+        };
+        let mut readiness = crate::runtime::Readiness::default();
+        if self.reading && self.queue.can_read() {
+            readiness.add(host.tun.poll_ready(cx));
         }
+        if host.write_blocked {
+            let writable = host.tun.poll_write_ready(cx);
+            if matches!(writable, std::task::Poll::Ready(Ok(()))) {
+                host.write_blocked = false;
+            }
+            readiness.add(writable);
+        }
+        readiness.finish()
     }
 
     pub(crate) fn maintenance_delay(&self) -> std::time::Duration {
@@ -433,14 +444,17 @@ impl Bridge {
             self.sync_queue_stats();
         }
     }
-    fn materialize(&mut self, node: &mut Node) -> Result<Option<AddressView>> {
+    fn refresh_view(&mut self, node: &mut Node, now: u64) -> Result<Option<AddressView>> {
         let Some(view) = node.address_view() else {
+            node.withdraw_address_forwarding();
             if let Some(host) = &mut self.host {
-                if host.fence()? {
+                host.write_blocked = false;
+                host.routes.check_host_device()?;
+                if host.routes.version().is_some() {
+                    host.routes
+                        .fence_host(Instant::now() + super::host::TIMEOUT)?;
                     node.protect_host_routes(BTreeSet::new(), false)?;
                 }
-            } else if let Some(routes) = &mut self.routes {
-                routes.fence()?;
             }
             self.discard_queue();
             return Ok(None);
@@ -457,6 +471,24 @@ impl Bridge {
                 local.push(entry.address);
             }
         }
+        if node.routing_enabled() {
+            node.routing_observe_members(addresses.clone(), now);
+        }
+        if let Some(host) = &mut self.host {
+            Self::materialize_host(host, node, view.version, &local, &addresses, now)?;
+        }
+        node.confirm_address_forwarding(view.version)?;
+        Ok(Some((local, addresses)))
+    }
+
+    fn materialize_host(
+        host: &mut HostIo,
+        node: &mut Node,
+        address_version: u64,
+        local: &[IpAddr],
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        now: u64,
+    ) -> Result<()> {
         let mut routes: BTreeSet<bee_core::routing::CidrPrefix> = addresses
             .iter()
             .filter(|(_, owner)| **owner != node.id())
@@ -507,7 +539,10 @@ impl Bridge {
                 conflicting = conflicting.saturating_add(1);
                 false
             });
-            forward = plan.forward;
+            forward = plan.forward && !masquerade.is_empty() && !local.is_empty();
+            if !forward {
+                masquerade.clear();
+            }
         }
         if conflicting > 0 {
             node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
@@ -516,29 +551,43 @@ impl Bridge {
             // 地址视图与路由解析是两个独立的版本来源，同一个 `Desired` 版本号下内容可以变化。
             // 这里把它折成一个单调的组合键：两次输入任一变，版本就变，冲突检测因此只有一处
             // 真相（`Routes::check_version`），而不是要求两个来源各自对齐。
-            version: desired_version(view.version, node.routing_version()),
+            version: desired_version(address_version, node.routing_version()),
             addresses: local.iter().copied().collect(),
             routes,
             masquerade,
             forward,
         };
-        if self.host.is_some() {
-            if !self.materialize_host(node, &desired)? {
-                self.discard_queue();
-                return Ok(None);
-            }
-        } else {
-            let routes = self
-                .routes
-                .as_mut()
-                .ok_or(Error::Invalid("MANAGEMENT_OWNED_ROUTES_REQUIRED"))?;
-            routes.apply(&desired)?;
-            if routes.version() != Some(desired.version) {
-                return Err(Error::Invalid("MANAGEMENT_ROUTES_NOT_MATERIALIZED"));
-            }
+        host.routes.check_host_device()?;
+        let endpoints = node.host_endpoints()?;
+        let deadline = Instant::now() + super::host::TIMEOUT;
+        if host.routes.version() != Some(desired.version) || host.endpoints != endpoints {
+            node.withdraw_address_forwarding();
+            let protected: BTreeSet<_> = desired
+                .addresses
+                .iter()
+                .copied()
+                .map(host_prefix)
+                .chain(desired.routes.iter().copied())
+                .chain(
+                    desired
+                        .masquerade
+                        .iter()
+                        .copied()
+                        .filter(|prefix| !prefix.is_default()),
+                )
+                .collect();
+            node.protect_host_routes(protected.clone(), true)?;
+            host.routes.apply_host(&desired, &endpoints, deadline)?;
+            node.protect_host_routes(protected, false)?;
+            host.endpoints = endpoints;
+            host.next_check = now.saturating_add(1_000);
+        } else if now >= host.next_check {
+            host.routes
+                .check_host(&endpoints, deadline)
+                .inspect_err(|_| node.withdraw_address_forwarding())?;
+            host.next_check = now.saturating_add(1_000);
         }
-        node.confirm_address_routes(view.version)?;
-        Ok(Some((local, addresses)))
+        node.confirm_address_routes(address_version, desired.version)
     }
 
     fn discard_queue(&mut self) {
@@ -547,55 +596,49 @@ impl Bridge {
         self.sync_queue_stats();
     }
 
-    fn materialize_host(
-        &mut self,
-        node: &mut Node,
-        desired: &crate::management::routes::Desired,
-    ) -> Result<bool> {
-        let mut protected: BTreeSet<_> = desired.addresses.clone();
-        protected.extend(desired.routes.iter().map(|prefix| prefix.addr()));
-        // 广前缀不能把本机真实端点吞进链路；端点仍按地址逐个保护。
-        protected.extend(desired.masquerade.iter().map(|prefix| prefix.addr()));
-        node.protect_host_routes(protected.clone(), true)?;
-        let endpoints = node.host_endpoints()?;
-        let ready = self
-            .host
-            .as_mut()
-            .ok_or(Error::Invalid("HOST_HELPER_REQUIRED"))?
-            .apply(desired, &endpoints)?;
-        if ready {
-            node.protect_host_routes(protected, false)?;
-        }
-        Ok(ready)
-    }
-
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.reading = false;
         self.delivery_pending = false;
         node.check_host_routes()?;
-        let Some((local, addresses)) = self.materialize(node)? else {
-            return Ok(());
-        };
-        // The routing table is rebuilt from the same address view and neighbour set the data
-        // plane is about to use, so a queued packet is re-authorized against what is current.
-        if node.routing_enabled() {
-            node.routing_observe_members(addresses.clone(), now);
+        let view = self.refresh_view(node, now)?;
+        if self.host.is_none() || view.is_none() {
+            // 无本机交付路径时逐批消费。控制与运输仍在每批之间运行。
+            let count = node.inbox.len().min(32);
+            node.inbox.drain(..count);
+            self.stats.dropped += count as u64;
+            if self.host.is_none() {
+                self.stats.no_tun += count as u64;
+            }
+        } else if let Some((local, addresses)) = view {
+            node.check_member_lease(node.id(), now, true)?;
+            self.reading = true;
+            self.flush(node, &addresses, &local, now);
+            self.read_tun(node, &local, &addresses, now)?;
+            self.deliver_to_tun(node, &local, &addresses, wall, now);
         }
-        node.check_member_lease(node.id(), now, true)?;
-        self.reading = true;
-        self.flush(node, &addresses, &local, now);
+        self.delivery_pending =
+            !node.inbox.is_empty() && self.host.as_ref().is_none_or(|host| !host.write_blocked);
+        Ok(())
+    }
+
+    fn read_tun(
+        &mut self,
+        node: &mut Node,
+        local: &[IpAddr],
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        now: u64,
+    ) -> Result<()> {
         for _ in 0..16 {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.
             if !self.queue.can_read() {
                 break;
             }
-            let Some(packet) = self.tun.read_packet()? else {
-                // Refused frames still count as drops even when no packet is delivered.
-                self.stats.dropped += self.tun.take_rejected();
+            let tun = &mut self.host.as_mut().expect("host mode").tun;
+            let packet = tun.read_packet()?;
+            self.stats.dropped += tun.take_rejected();
+            let Some(packet) = packet else {
                 break;
             };
-            // A call that both refused frames and handed out a packet still reports the refusals.
-            self.stats.dropped += self.tun.take_rejected();
             self.stats.reads += 1;
             let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,
@@ -610,7 +653,7 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
-            let Some(peer) = routed_peer(node, &addresses, flow.destination) else {
+            let Some(peer) = routed_peer(node, addresses, flow.destination) else {
                 self.stats.dropped += 1;
                 continue;
             };
@@ -660,6 +703,22 @@ impl Bridge {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn deliver_to_tun(
+        &mut self,
+        node: &mut Node,
+        local: &[IpAddr],
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        wall: u64,
+        now: u64,
+    ) {
+        let host = self.host.as_mut().expect("host mode");
+        if host.write_blocked && !node.inbox.is_empty() {
+            return;
+        }
+        host.write_blocked = false;
         for _ in 0..32 {
             let Some(received) = node.receive_ip() else {
                 break;
@@ -676,7 +735,7 @@ impl Bridge {
             if node.check_member_lease(received.peer, now, true).is_err()
                 || !source_allowed(
                     node,
-                    &addresses,
+                    addresses,
                     received.peer,
                     flow.source,
                     flow.destination,
@@ -715,15 +774,16 @@ impl Bridge {
                     continue;
                 }
             }
-            if self.tun.write_packet(&received.packet).is_ok() {
-                self.stats.writes += 1;
-            } else {
-                self.stats.dropped += 1;
+            match host.tun.write_packet(&received.packet) {
+                Ok(()) => self.stats.writes += 1,
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.stats.dropped += 1;
+                    host.write_blocked = !node.inbox.is_empty();
+                    break;
+                }
+                Err(_) => self.stats.dropped += 1,
             }
         }
-        // 用户态接收队列里的包不会再触发底层 socket 就绪。
-        self.delivery_pending = !node.inbox.is_empty();
-        Ok(())
     }
 }
 #[cfg(test)]
@@ -1041,6 +1101,32 @@ mod tests {
                 BTreeMap::new(),
             ))));
         }
+    }
+
+    #[test]
+    fn userspace_drains_in_bounded_batches_without_tun_readiness() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let peer = lab.nodes[1].id();
+        let node = &mut lab.nodes[0];
+        for _ in 0..65 {
+            node.inbox.push_back(crate::Received {
+                socket: 0,
+                ingress: peer,
+                peer,
+                epoch: [1; 16],
+                packet: packet(),
+            });
+        }
+        let mut bridge = Bridge::default();
+        for (dropped, remaining) in [(32, 33), (64, 1), (65, 0)] {
+            bridge.pump(node, 0, 0).unwrap();
+            assert_eq!(node.inbox.len(), remaining);
+            assert_eq!(bridge.stats.no_tun, dropped);
+            assert_eq!(bridge.stats.writes, 0);
+            assert_eq!(bridge.delivery_pending(), remaining != 0);
+        }
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(bridge.poll_ready(&mut cx).is_pending());
     }
 
     fn entry(packet: Vec<u8>) -> Queued {

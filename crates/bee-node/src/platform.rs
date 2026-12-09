@@ -221,7 +221,7 @@ impl Platform for Linux {
             .map_err(|_| bee_core::Error::Invalid("PLATFORM_DEVICE_NAME"))?;
         // SAFETY: name 在调用期间保持有效；if_nametoindex 只读取它，不保留指针。
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        crate::tun::Tun::from_host_file(std::fs::File::from(spec.fd), &spec.name, index, spec.vnet)
+        crate::tun::Tun::from_file(std::fs::File::from(spec.fd), &spec.name, index, spec.vnet)
     }
 
     fn apply_routes(&mut self, plan: &AddressPlan) -> Result<Applied> {

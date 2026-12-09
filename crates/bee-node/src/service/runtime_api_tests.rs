@@ -214,8 +214,7 @@ async fn call(
         result = &mut client => panic!("client did not reach owner: {result:?}"),
         input = server.receiver.recv() => input.unwrap().unwrap(),
     };
-    let (tun, _peer) = Tun::test_pair().unwrap();
-    let bridge = Bridge::new(tun);
+    let bridge = Bridge::default();
     let mut connectivity = super::super::connectivity::Config::default();
     let mut proxies = BTreeMap::new();
     let mut exposures = BTreeMap::new();
@@ -225,15 +224,7 @@ async fn call(
         connectivity: &mut connectivity,
         wall: WALL,
         now: NOW,
-        running: Running::new(
-            &mut proxies,
-            &mut exposures,
-            &mut retiring,
-            None,
-            1,
-            1,
-            true,
-        ),
+        running: Running::new(&mut proxies, &mut exposures, &mut retiring, true, None),
         bridge: &bridge,
     };
     match parse(&input.bytes, input.admin.is_some()).unwrap() {

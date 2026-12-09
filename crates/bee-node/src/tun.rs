@@ -1,13 +1,7 @@
-//! Non-blocking Linux TUN handle for the isolated overlay.
+//! Linux 非阻塞 TUN：MTU 1280，关闭最后一个文件描述符后由内核移除设备。
 //!
-//! One real `IFF_TUN | IFF_NO_PI` device with MTU 1280 and no persistence: `TUNSETPERSIST` is
-//! never called, so closing the `File` destroys the device. This module never configures
-//! addresses, routes, the default route or the link state; the interface is created down and the
-//! harness owns everything else. `open` also cannot prove that it runs inside an owned network
-//! namespace. Only the harness may call it, after its own owned-netns preflight has passed;
-//! nothing here is an isolation check and no public licence is granted. The separate host entry
-//! uses `create_exclusive` in its privileged manager and verifies the handed-over descriptor;
-//! it never relaxes the owned-namespace entry below.
+//! 宿主成员在当前 network namespace 独占创建设备并校验读写格式；地址和路由由宿主资源模块安装。
+//! 独立 Guest 和测试工具保留经验证的隔离 namespace 入口。
 //!
 //! Offload is a device contract, not a per-packet hope. A device created with `vnet` carries one
 //! ten-byte little-endian `virtio_net_hdr` before every frame in both directions, and only such a
@@ -163,11 +157,8 @@ impl Tun {
         in_owned_namespace(pid, inode, move || Ok(Tun::open(&name)?))
     }
 
-    /// Accepts only the exact TUN handed over on the authenticated private host channel. The
-    /// declared read-side format is re-read from the descriptor instead of being trusted, so a
-    /// device whose header size, endianness or flag differs from the declaration is refused
-    /// before one frame is parsed with the wrong layout.
-    pub(crate) fn from_host_file(file: File, name: &str, index: u32, vnet: bool) -> Result<Self> {
+    /// 核对独占设备的 ifindex、名称和实际 GSO 格式，再接入本地包循环。
+    pub(crate) fn from_file(file: File, name: &str, index: u32, vnet: bool) -> Result<Self> {
         check_name(name)?;
         let mut actual = request(name);
         // SAFETY: the owned descriptor and writable ifreq stay live for this ioctl.
@@ -192,7 +183,7 @@ impl Tun {
                 && descriptor_flags & libc::FD_CLOEXEC != 0
         };
         if !matches {
-            return Err(Error::Invalid("HOST_TUN_HANDOFF_MISMATCH"));
+            return Err(Error::Invalid("HOST_TUN_DESCRIPTOR_MISMATCH"));
         }
         match header_size(&file)? {
             Some(VNET_HDR) if vnet => {}
@@ -221,6 +212,19 @@ impl Tun {
         }
         match &mut self.file {
             Some(file) => file.poll_read_ready(cx),
+            None => std::task::Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "TUN_DEVICE_CLOSED",
+            ))),
+        }
+    }
+
+    pub(crate) fn poll_write_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut self.file {
+            Some(file) => file.poll_write_ready(cx),
             None => std::task::Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "TUN_DEVICE_CLOSED",
@@ -258,7 +262,7 @@ impl Tun {
                 .as_mut()
                 .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
             let len = loop {
-                match file.read(&mut buffer) {
+                match file.try_io(tokio::io::Interest::READABLE, |mut fd| fd.read(&mut buffer)) {
                     Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
                     Ok(len) => break len,
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -322,7 +326,9 @@ impl Tun {
             .as_mut()
             .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         let len = loop {
-            match file.read(&mut self.scratch) {
+            match file.try_io(tokio::io::Interest::READABLE, |mut fd| {
+                fd.read(&mut self.scratch)
+            }) {
                 Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
                 Ok(len) => break len,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -356,7 +362,7 @@ impl Tun {
             .as_mut()
             .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         loop {
-            match file.write(frame) {
+            match file.try_io(tokio::io::Interest::WRITABLE, |mut fd| fd.write(frame)) {
                 Ok(written) if written == frame.len() => return Ok(()),
                 Ok(_) => return Err(Error::Invalid("TUN_SHORT_WRITE")),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -1750,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn host_handoff_rejects_non_tun_descriptors() {
+    fn rejects_non_tun_descriptors() {
         for errno in [libc::EINVAL, libc::ENOTTY, libc::EOPNOTSUPP, libc::ENOSYS] {
             assert!(unsupported_offload(&classify_offload_error(
                 std::io::Error::from_raw_os_error(errno)
@@ -1765,9 +1771,9 @@ mod tests {
             ErrorKind::Unsupported
         )));
         let file = File::open("/dev/null").unwrap();
-        assert!(Tun::from_host_file(file, "beehost0", 1, false).is_err());
+        assert!(Tun::from_file(file, "beehost0", 1, false).is_err());
         let file = File::open("/dev/null").unwrap();
-        assert!(Tun::from_host_file(file, "beehost0", 1, true).is_err());
+        assert!(Tun::from_file(file, "beehost0", 1, true).is_err());
         assert_eq!(
             create_exclusive("", false).unwrap_err().kind(),
             ErrorKind::InvalidInput
@@ -1916,7 +1922,7 @@ mod tests {
             // SAFETY: the name is NUL-terminated in the request and the call only reads it.
             unsafe { libc::if_nametoindex(actual.ifr_name.as_ptr()) }
         };
-        let mut tun = Tun::from_host_file(file, "meshlab1", index, true)
+        let mut tun = Tun::from_file(file, "meshlab1", index, true)
             .expect("a negotiated device matches its own declaration");
         // The device is created down, so its queue is genuinely empty at this point.
         assert!(matches!(tun.read_packet(), Ok(None)));
