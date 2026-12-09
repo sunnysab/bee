@@ -162,7 +162,24 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
         wait_for("isolated business network namespace", || {
             fs::metadata(&ns).is_ok_and(|metadata| metadata.ino() != current)
         });
-        let inode = fs::metadata(ns).unwrap().ino();
+        let output = Command::new("nsenter")
+            .args([
+                "--target",
+                &pid.to_string(),
+                "--net",
+                "ip",
+                "link",
+                "set",
+                "lo",
+                "up",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let config = member.join("member.toml");
         let socket = member.join("member.sock");
         let admin_socket = member.join("admin.sock");
@@ -172,7 +189,7 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
             if line.starts_with("bind =") {
                 lines.push(format!("bind = [\"127.0.0.1:{}\"]", 51820 + index));
             } else if line.starts_with("control_socket =") {
-                lines.push(format!("control_socket = \"{}\"\nadmin_socket = \"{}\"\nadmin_public_key = \"{}\"\nadmin_local_operator = true\nbusiness_pid = {pid}\nbusiness_inode = {inode}", socket.display(), admin_socket.display(), admin["public"].as_str().unwrap()));
+                lines.push(format!("control_socket = \"{}\"\nadmin_socket = \"{}\"\nadmin_public_key = \"{}\"\nadmin_local_operator = true", socket.display(), admin_socket.display(), admin["public"].as_str().unwrap()));
             } else {
                 lines.push(line.to_owned());
             }
@@ -186,8 +203,10 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
         let log = fs::File::create(member.join("daemon.log")).unwrap();
         let stderr = log.try_clone().unwrap();
         lab.start(
-            Command::new(&bee)
-                .args(["member", "run", "--mode", "daemon", string(&config)])
+            Command::new("nsenter")
+                .args(["--target", &pid.to_string(), "--net"])
+                .arg(&bee)
+                .args(["member", "run", "--mode", "userspace", string(&config)])
                 .stdout(Stdio::from(log))
                 .stderr(Stdio::from(stderr)),
         );

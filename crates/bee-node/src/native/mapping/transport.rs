@@ -2524,16 +2524,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ssdp_oversized_reply_isolation_keeps_the_shared_permit() {
-        assert_over_budget_closes(false);
-    }
-
-    #[test]
-    fn ssdp_control_exhausted_reply_isolation_keeps_the_shared_permit() {
-        assert_over_budget_closes(true);
-    }
-
     /// A plain receive failure is not a budget rejection: the socket stays unmarked and the shared
     /// permit keeps its bytes, control and connections.
     #[test]

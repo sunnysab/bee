@@ -1,8 +1,10 @@
 //! Two real daemon-mode member processes that can only meet through a private DHT.
 //!
 //! Each cell runs inside one owned user/network namespace. The two daemons may use local Testnet
-//! routers or bootstrap directly from one another. The NAT-PMP fixture stays in this process, and
-//! each daemon creates its own TUN inside its own business namespace. No case resolves a name,
+//! routers or bootstrap directly from one another. The NAT-PMP fixture stays in this process.
+//! The business traffic cases require a TUN in each separate business namespace; the current host
+//! mode creates its TUN in the member's own namespace and does not accept a business PID/inode.
+//! No case resolves a name,
 //! reaches a public router, borrows a host route or touches a real gateway. Only the DHT record
 //! can supply the initial mesh tuple.
 //!
@@ -455,11 +457,9 @@ fn discovery_material(dir: &Path, fixture: &Fixture) {
     }
 }
 
-/// A business namespace that owns one TUN device. It is a child of this process, so the daemon's
-/// `Tun::open_in_owned_namespace` ownership checks see the same parent it does.
+/// A business namespace kept alive for the TUN traffic assertions.
 struct Keeper {
     child: Child,
-    inode: u64,
     ns: PathBuf,
 }
 
@@ -495,11 +495,7 @@ impl Keeper {
             "the reported and observed business namespaces differ"
         );
         ip(Some(&path), &["link", "set", "lo", "up"]);
-        Self {
-            child,
-            inode,
-            ns: path,
-        }
+        Self { child, ns: path }
     }
 }
 impl Drop for Keeper {
@@ -864,8 +860,6 @@ impl Cell {
                     "bind": [format!("127.0.0.1:{mesh}")],
                     // No configured peer endpoint exists at all: only a DHT record can name one.
                     "bootstraps": [],
-                    "business_pid": member.keeper.child.id(),
-                    "business_inode": member.keeper.inode,
                     "initialize": true,
                     "control_socket": member.socket.to_str().unwrap(),
                     "connectivity": connectivity,
