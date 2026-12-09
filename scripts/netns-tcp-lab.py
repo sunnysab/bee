@@ -42,7 +42,7 @@ def require(condition, code):
         raise RuntimeError(code)
 
 
-def checked(args, **kwargs):
+def checked(args, *, allowed_exits=(0,), **kwargs):
     started = time.monotonic()
     try:
         completed = subprocess.run(
@@ -77,7 +77,7 @@ def checked(args, **kwargs):
                 )
                 + '\n'
             )
-    if completed.returncode:
+    if completed.returncode not in allowed_exits:
         raise RuntimeError(
             f'OWNED_COMMAND_EXIT:{completed.returncode}:{completed.stderr[:2048]}'
         )
@@ -386,7 +386,7 @@ def wait_until(check, description, timeout=15):
 
 
 class Actor:
-    def __init__(self, args, directory, name, pass_fds=()):
+    def __init__(self, args, directory, name, pass_fds=(), stdin=subprocess.PIPE):
         self.name = name
         self.lines = queue.Queue(64)
         self.output = []
@@ -395,7 +395,7 @@ class Actor:
         self.stderr = (directory / (name + '.stderr.log')).open('w')
         self.process = subprocess.Popen(
             args,
-            stdin=subprocess.PIPE,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=self.stderr,
             text=True,
@@ -502,7 +502,10 @@ class Actor:
         try:
             if self.process.poll() is None:
                 try:
-                    self.process.stdin.close()
+                    if self.process.stdin is None:
+                        self.process.terminate()
+                    else:
+                        self.process.stdin.close()
                     self.process.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
                     self.process.terminate()
@@ -521,12 +524,27 @@ class Actor:
         return self.process.returncode
 
 
+class MemberActor(Actor):
+    def __init__(self, binary, keeper, config, control_socket, output, name):
+        self.control_argv = [str(binary), 'tools', 'control', str(control_socket)]
+        super().__init__(ns_command(keeper, str(binary), 'member', 'run', '--mode',
+                                    'host', str(config)), output, name,
+                         stdin=subprocess.DEVNULL)
+
+    def command(self, command, event):
+        row = json.loads(checked([*self.control_argv, json.dumps(command)], allowed_exits=(0, 3)))
+        if row['event'] == 'command_error':
+            raise RuntimeError('MEMBER_COMMAND:' + row['reason'])
+        require(row['event'] == event, 'MEMBER_COMMAND_EVENT:' + row['event'])
+        return row
+
+
 def requires_graceful_exit(args):
-    if not isinstance(args, (list, tuple)) or len(args) < 3 or args[2] != 'run':
+    if not isinstance(args, (list, tuple)):
         return False
-    return args[1] == 'guest' or (
-        args[1] == 'member' and len(args) >= 5 and args[3] == '--mode' and args[4] == 'once'
-    )
+    if args and args[0] == 'nsenter' and '--' in args:
+        args = args[args.index('--') + 1:]
+    return len(args) >= 3 and args[2] == 'run' and args[1] in ('member', 'guest')
 
 
 def cleanup(actors, fixture, work, output, report):
@@ -671,31 +689,48 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
         )
         report['inner_family'] = 6 if ipv6 else 4
 
+        def new_namespace(name):
+            keeper = Actor(
+                ['unshare', '--net', '--', sys.executable, '-B', script, '--hold'],
+                output, name,
+            )
+            actors.append(keeper)
+            info = keeper.wait()
+            require(info['pid'] == keeper.process.pid, 'KEEPER_PID_MISMATCH')
+            checked(ns_command(info, 'ip', 'link', 'set', 'lo', 'up'))
+            return info
+
+        # 把 underlay 放在独立的 namespace。网桥没有 IP 地址或宿主上联。
+        switch = new_namespace('underlay')
+        checked(ns_command(switch, 'ip', 'link', 'add', 'lab-bridge', 'type', 'bridge'))
+        checked(ns_command(switch, 'ip', 'link', 'set', 'lab-bridge', 'up'))
         keepers = []
         running = []
         root_ready = None
         for index, member in enumerate(members):
-            keeper = Actor(
-                ['unshare', '--net', '--', sys.executable, '-B', script, '--hold'],
-                output,
-                f'keeper-{index}',
-            )
-            actors.append(keeper)
-            info = keeper.wait()
+            info = new_namespace(f'keeper-{index}')
             keepers.append(info)
+            uplink = f'uplink{index}'
+            underlay_ip = f'10.200.0.{index + 1}'
+            checked(ns_command(switch, 'ip', 'link', 'add', uplink, 'type', 'veth',
+                               'peer', 'name', 'underlay0', 'netns', str(info['pid'])))
+            checked(ns_command(switch, 'ip', 'link', 'set', uplink, 'master', 'lab-bridge'))
+            checked(ns_command(switch, 'ip', 'link', 'set', uplink, 'up'))
+            checked(ns_command(info, 'ip', 'address', 'add', underlay_ip + '/24',
+                               'dev', 'underlay0'))
+            checked(ns_command(info, 'ip', 'link', 'set', 'underlay0', 'up'))
             directory = work / f'state-{index}'
             directory.mkdir(mode=0o700)
+            control_socket = directory / 'member.sock'
             config = {
                 'identity_file': member['identity_file'],
                 'ticket_file': member['ticket_file'],
                 'roots': public['roots'],
                 'state_dir': str(directory),
                 'management': member['management'],
-                'bind': [f'127.0.0.1:{(47817, 47819, 47821)[index]}'],
-                'business_pid': info['pid'],
-                'business_inode': info['inode'],
+                'bind': [f'{underlay_ip}:{(47817, 47819, 47821)[index]}'],
+                'control_socket': str(control_socket),
                 'initialize': True,
-                'duration_seconds': DEADLINE,
                 'bootstraps': [],
             }
             if scenario is not None:
@@ -708,23 +743,19 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
                     }
                 ]
             if configure_member is not None:
+                # <BROKEN> 覆盖 bind 为 loopback 的调用方仍依赖共享 namespace；
+                # 跨成员的 bootstrap 和传输端点必须使用 veth 地址。
                 configure_member(index, config)
             path = work / f'config-{index}.toml'
             path.write_text(config_toml(config), encoding='utf-8')
             path.chmod(0o600)
-            member_actor = Actor(
-                [str(binary), 'member', 'run', '--mode', 'once', str(path)], output, f'member-{index}'
-            )
+            member_actor = MemberActor(binary, info, path, control_socket, output, f'member-{index}')
             actors.append(member_actor)
             ready = member_actor.wait('ready')
+            require(ready['mode'] == 'host' and ready['tun'], 'HOST_TUN_NOT_READY')
             if not index:
                 root_ready = ready
             running.append(member_actor)
-            for command in (
-                ['link', 'set', 'lo', 'up'],
-                ['link', 'set', 'bee0', 'up'],
-            ):
-                checked(ns_command(info, 'ip', *command))
         for keeper in keepers:
             checked(ns_command(keeper, 'ip', '-j', 'route', 'show'))
             checked(ns_command(keeper, 'ip', '-6', '-j', 'route', 'show'))
@@ -1163,8 +1194,10 @@ def self_test():
                 return -15
 
         for role, args, expected in (
-            ('once', ['/tmp/bee', 'member', 'run', '--mode', 'once', 'config'], 'FAIL_CLEANUP'),
-            ('daemon', ['/tmp/bee', 'member', 'run', 'config'], 'PASS_TEST'),
+            ('host', ns_command({'pid': 123}, '/tmp/bee', 'member', 'run', '--mode',
+                                'host', 'config'), 'FAIL_CLEANUP'),
+            ('userspace', ['/tmp/bee', 'member', 'run', '--mode', 'userspace',
+                           'config'], 'FAIL_CLEANUP'),
             ('guest', ['/tmp/bee', 'guest', 'run', 'config'], 'FAIL_CLEANUP'),
             ('backend', ['python3', '-B', 'backend.py'], 'PASS_TEST'),
         ):

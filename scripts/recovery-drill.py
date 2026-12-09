@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Bounded owned offline recovery drill; default is offline validator selfcheck."""
+"""在隔离环境中执行离线状态恢复检查，默认只运行离线自检。
+
+实跑需要独立的 user、net 和 mount namespace，且 host 模式需能访问 TUN、
+执行 root 所有的 ip/nft。测试宿主策略须允许夹具的 10.19.0.0/24；在隔离
+挂载中提供策略，例如以 --host-config 指定 root 所有的 TOML 文件。
+如果通过 setpriv 传递 ambient capability，使用 --no-new-privs 让 setuid mount
+保留调用者的 namespace capability。
+"""
 
 import argparse
 import hashlib
@@ -14,6 +21,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -33,10 +41,13 @@ SOURCES = (
 )
 REQUIRED_FILES = frozenset((
     'state/member.sequence', 'state/member.sequence.auth',
-    'state/member.sequence.management-mode', 'state/service/service.state',
+    'state/service/.first-start', 'state/service/service.state',
     'state/service/service.sequence', 'management.state', 'management.state.ipam',
 ))
 DIRECTORIES = frozenset(('.', 'state', 'state/service'))
+# journal.rs：成员日志 v3 在固定头之后写入治理上下文和管理文件绝对路径。
+MEMBER_JOURNAL_FIXED_SIZE = 70 + 58 + 2 * 48
+SERVICE_JOURNAL_SIZE = 70 + 2 * 48
 # Management store.rs: PREFIX=108, slot HEADER=12; byte 120 is inside the
 # first slot image, not the context prefix, and is covered by its SHA-256.
 INJECTIONS = {
@@ -44,8 +55,9 @@ INJECTIONS = {
                      'remove_case_copy_file', None),
     'corrupt_management': ('management.state', 'MANAGEMENT_STATE_RECOVERY_REQUIRED',
                    'flip_checksummed_image_byte', 120),
+    # 两个 48 字节槽位在文件末尾，第一个槽位的校验和位于槽内第 16 字节。
     'corrupt_sequence': ('state/member.sequence', 'SEQUENCE_JOURNAL_CORRUPT',
-                         'flip_slot_checksum_byte', 84),
+                         'flip_slot_checksum_byte', -80),
     'corrupt_floor': ('state/member.sequence.auth', 'AUTHORIZATION_STORE_CORRUPT',
                       'append_byte_case_copy', None),
     'corrupt_service': ('state/service/service.state', 'SERVICE_STATE_CORRUPT', 'flip_slot_byte', 68),
@@ -154,7 +166,7 @@ def read_private(path):
     return value
 
 
-def validate_entries(entries, expected=None, allow_missing_ipam=False):
+def validate_entries(entries, management_path, expected=None, allow_missing_ipam=False):
     required = REQUIRED_FILES - ({'management.state.ipam'} if allow_missing_ipam else set())
     require(required <= set(entries), 'MANIFEST_FILE_SET_MISMATCH')
     if expected is not None:
@@ -165,8 +177,10 @@ def validate_entries(entries, expected=None, allow_missing_ipam=False):
                 'MANIFEST_UNSAFE_FILE')
         require(row['size'] > 0 and re.fullmatch('[0-9a-f]{64}', row['sha256']),
                 'MANIFEST_INVALID_ENTRY')
-    for name, size in (('state/member.sequence', 168), ('state/service/service.sequence', 166)):
-        require(entries[name]['size'] == size, 'MANIFEST_SEQUENCE_SIZE_MISMATCH')
+    member_size = MEMBER_JOURNAL_FIXED_SIZE + len(os.fsencode(management_path))
+    require(entries['state/member.sequence']['size'] == member_size
+            and entries['state/service/service.sequence']['size'] == SERVICE_JOURNAL_SIZE,
+            'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     if expected is not None:
         require(entries == expected, 'MANIFEST_CONTENT_MISMATCH')
 
@@ -201,7 +215,9 @@ def manifest(directory, expected=None, allow_missing_ipam=False):
                         'size': meta.st_size, 'sha256': digest(path),
                     }
     require(DIRECTORIES <= found_directories, 'MANIFEST_DIRECTORY_SET_MISMATCH')
-    validate_entries(entries, expected, allow_missing_ipam=allow_missing_ipam)
+    run = directory.relative_to(BASE).parts[0]
+    management_path = BASE / run / 'private/live/management.state'
+    validate_entries(entries, management_path, expected, allow_missing_ipam=allow_missing_ipam)
     check_deadline()
     return entries
 
@@ -270,18 +286,21 @@ def selfcheck():
     # Pure synthetic metadata: no processes, namespaces, sockets or filesystem writes.
     good = {name: {'kind': 'regular', 'uid': os.geteuid(), 'mode': 0o600,
                    'nlink': 1, 'size': 166, 'sha256': 'a' * 64} for name in REQUIRED_FILES}
-    good['state/member.sequence']['size'] = 168
-    validate_entries(good, good)
+    management_path = '/owned/live/management.state'
+    member_size = MEMBER_JOURNAL_FIXED_SIZE + len(management_path)
+    good['state/member.sequence']['size'] = member_size
+    validate_entries(good, management_path, good)
     tests = ['exact_set_and_hash']
     for name, key, size in (
-        ('member_legacy_size', 'state/member.sequence', 166),
-        ('service_member_size', 'state/service/service.sequence', 168),
+        ('member_legacy_size', 'state/member.sequence', 168),
+        ('member_wrong_binding_length', 'state/member.sequence', member_size + 1),
+        ('service_member_size', 'state/service/service.sequence', member_size),
     ):
         rows = {key: dict(value) for key, value in good.items()}
         rows[key]['size'] = size
         try:
             # No expected manifest: exercise the intrinsic size guard, not equality checks.
-            validate_entries(rows)
+            validate_entries(rows, management_path)
         except Failure as error:
             require(str(error) == 'MANIFEST_SEQUENCE_SIZE_MISMATCH',
                     'SELFCHECK_WRONG_SEQUENCE_ERROR')
@@ -307,7 +326,7 @@ def selfcheck():
         variants[name] = rows
     for name, rows in variants.items():
         try:
-            validate_entries(rows, good)
+            validate_entries(rows, management_path, good)
         except Failure:
             tests.append(name + '_rejected')
         else:
@@ -357,9 +376,10 @@ class SpawnHandoff:
 class Actor:
     """One directly owned child, bounded JSON output and private raw logs."""
 
-    def __init__(self, runner, argv, name, env=None):
+    def __init__(self, runner, argv, name, env=None, control=None):
         self.runner = runner
         self.name = name
+        self.control = control
         self.controller = '--case-job' in argv
         self.forced_termination = False
         self.lines = queue.Queue(128)
@@ -373,8 +393,8 @@ class Actor:
         try:
             with SpawnHandoff():
                 self.process = subprocess.Popen(
-                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=self.stderr, env=env or ENV, cwd=ROOT,
+                    argv, stdin=subprocess.DEVNULL if control else subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=self.stderr, env=env or ENV, cwd=ROOT,
                 )
                 runner.actors.append(self)
                 self.thread = threading.Thread(target=self.read, daemon=True)
@@ -418,6 +438,7 @@ class Actor:
                 self.reader_failed = True
 
     def wait(self, event=None, timeout=20):
+        events = (event,) if isinstance(event, str) else event
         end = time.monotonic() + self.runner.budget(timeout)
         while True:
             check_deadline(end)
@@ -429,16 +450,19 @@ class Actor:
             require(line is not None, 'CHILD_EXIT_BEFORE_EVENT')
             row = json.loads(line)
             require(row.get('event') != 'command_error', 'MEMBER_COMMAND_ERROR')
-            if event is None or row.get('event') == event:
+            if events is None or row.get('event') in events:
                 check_deadline(end)
                 check_deadline(self.runner.end)
                 return row
             require(time.monotonic() < end, 'CHILD_EVENT_DEADLINE')
 
     def command(self, value, event, timeout=20):
-        self.process.stdin.write((json.dumps(value) + '\n').encode())
-        self.process.stdin.flush()
-        return self.wait(event, timeout=timeout)
+        require(self.control is not None, 'MEMBER_CONTROL_SOCKET_REQUIRED')
+        reply = self.runner.run([*self.control, json.dumps(value)], self.name + '-control',
+                                timeout=timeout)
+        row = json.loads(reply)
+        require(row.get('event') == event, 'UNEXPECTED_MEMBER_COMMAND_EVENT')
+        return row
 
     def exited(self, timeout=20):
         end = time.monotonic() + self.runner.budget(timeout)
@@ -473,8 +497,9 @@ class Actor:
                 require(not self.thread.is_alive(), 'CHILD_READER_NOT_STOPPED')
             for stream in (self.process.stdin, self.process.stdout,
                            self.stderr, self.stdout_log):
-                self.runner.cleanup_budget()
-                stream.close()
+                if stream is not None:
+                    self.runner.cleanup_budget()
+                    stream.close()
             require(not self.reader_failed, 'CHILD_READER_FAILED')
             self.runner.cleanup_budget()
         except BaseException:
@@ -505,14 +530,14 @@ class Runner:
         check_deadline(self.cleanup_end)
         return min(seconds, self.cleanup_end - time.monotonic())
 
-    def actor(self, argv, name, env=None):
+    def actor(self, argv, name, env=None, control=None):
         self.budget()
         self.counter += 1
-        return Actor(self, argv, f'{self.counter:02d}-{name}', env)
+        return Actor(self, argv, f'{self.counter:02d}-{name}', env, control)
 
-    def run(self, argv, name, env=None):
+    def run(self, argv, name, env=None, timeout=20):
         actor = self.actor(argv, name, env)
-        require(actor.exited() == 0, 'OWNED_COMMAND_FAILED')
+        require(actor.exited(timeout) == 0, 'OWNED_COMMAND_FAILED')
         return b''.join(actor.raw).decode('utf-8')
 
     def cleanup(self):
@@ -604,7 +629,8 @@ def head_status(actor, head, require_address=True):
         time.sleep(0.05)
 
 
-def start_member(runner, binary, private, plan, initialize, label):
+def start_member(runner, binary, private, plan, initialize, label, socket_directory,
+                 host_config):
     keeper = runner.actor(['unshare', '--net', '--', sys.executable, '-B', str(HOLD), '--hold'],
                           label + '-keeper')
     info = keeper.wait()
@@ -613,21 +639,33 @@ def start_member(runner, binary, private, plan, initialize, label):
             'KEEPER_IDENTITY_MISMATCH')
     runner.run(['nsenter', f'--net=/proc/{info["pid"]}/ns/net', '--',
                 'ip', 'link', 'set', 'lo', 'up'], label + '-lo')
+    control_socket = socket_directory / (label + '.sock')
     config = {
         'identity_file': str(private / 'fixture/node0.id'),
         'ticket_file': str(private / 'fixture/node0.ticket'), 'roots': plan['roots'],
         'state_dir': str(private / 'live/state'), 'bind': ['127.0.0.1:0'],
-        'scope': 'loopback', 'bootstraps': [], 'business_pid': info['pid'],
-        'business_inode': info['inode'], 'initialize': initialize, 'duration_seconds': 180,
+        'bootstraps': [], 'initialize': initialize, 'control_socket': str(control_socket),
         'management': {'state_file': str(private / 'live/management.state'),
                        'root': plan['governance_root'], 'realm': plan['realm'],
                        'epoch': plan['epoch'],
                        'signer_file': str(private / 'fixture/node0.id')},
     }
+    if host_config:
+        config['host_config'] = host_config
     config_path = runner.private / (label + '-config.toml')
     save_config(config_path, config)
-    member = runner.actor([str(binary), 'member', 'run', '--mode', 'once', str(config_path)], label + '-member')
+    member = runner.actor(['nsenter', f'--net=/proc/{info["pid"]}/ns/net', '--',
+                           str(binary), 'member', 'run', '--mode', 'host', str(config_path)],
+                          label + '-member',
+                          control=[str(binary), 'tools', 'control', str(control_socket)])
     return member, keeper, info
+
+
+def member_startup(member, allow_unconfigured=False):
+    row = member.wait(('started', 'ready') if allow_unconfigured else 'ready')
+    require(row['mode'] == 'host' and row['tun'], 'HOST_TUN_NOT_STARTED')
+    require(row['policy'] == 'direct', 'TRANSPORT_POLICY_UNEXPECTED')
+    return row['event']
 
 
 def finish_member(runner, member, keeper, info):
@@ -731,7 +769,7 @@ def validate_copy_identity(copy, original):
             'CASE_COPY_IS_ORIGINAL_LIVE')
 
 
-def case_child(job_path):
+def case_child(job_path, socket_directory):
     global IO_DEADLINE
     # Internal entry has no arbitrary argv/config interface. Revalidate exact owned paths.
     ancestors(job_path.parent)
@@ -788,7 +826,8 @@ def case_child(job_path):
         require((private / 'live/management.state').resolve()
                 == private / 'live/management.state', 'LIVE_REALPATH_CHANGED')
         plan = read_private(private / 'fixture/recovery-plan.json')
-        member, keeper, info = start_member(runner, binary, private, plan, False, 'restored')
+        member, keeper, info = start_member(runner, binary, private, plan, False, 'restored',
+                                            socket_directory, job['host_config'])
         if job['injection']:
             # Wait for actual process exit, retain all raw text privately, and demand an
             # exact error token. No timeout/command_error is accepted as application rejection.
@@ -800,7 +839,7 @@ def case_child(job_path):
                     rows.append(json.loads(line))
                 except (ValueError, UnicodeError):
                     pass
-            require(not any(row.get('event') == 'ready' for row in rows),
+            require(not any(row.get('event') in ('started', 'ready') for row in rows),
                     'INJECTED_CASE_BECAME_READY')
             token = job['expected_error']
             stderr = member.stderr_path.read_text(errors='replace')
@@ -819,9 +858,7 @@ def case_child(job_path):
             result.update({'verdict': 'APPLICATION_REJECTED',
                            'tun_absent_while_keeper_live': True, 'keeper_exit': 0})
         else:
-            ready = member.wait('ready')
-            # A run without a policy file must report the production direct policy.
-            require(ready['policy'] == 'direct', 'TRANSPORT_POLICY_UNEXPECTED')
+            member_startup(member)
             status = head_status(member, job['head']['head'])
             require(status == job['head'], 'RESTORED_HEAD_OR_DIGEST_MISMATCH')
             result.update({'ready': True, 'head': status,
@@ -866,7 +903,7 @@ def new_private(path):
     return path
 
 
-def execute(args):
+def execute(args, socket_directory):
     global IO_DEADLINE
     started = time.monotonic()
     end, cleanup_end = started + 165, started + 180
@@ -895,7 +932,7 @@ def execute(args):
         pins = {'member': pinned(args.binary, args.binary_sha256),
                 'fixture': pinned(args.fixture_binary, args.fixture_sha256)}
         report.update({'source_sha256': source, 'binary_sha256': pins,
-                       'binary_argv': {'member_prefix': [str(args.binary), 'member', 'run', '--mode', 'once'],
+                       'binary_argv': {'member_prefix': [str(args.binary), 'member', 'run', '--mode', 'host'],
                                        'fixture': [str(args.fixture_binary), '--exact',
                                                    'prepare_recovery_fixture', '--nocapture']}})
         ns = namespace_facts(runner)
@@ -920,13 +957,19 @@ def execute(args):
         make_directory(private / 'snapshots')
         make_directory(private / 'cases')
         heads = {}
-        member, keeper, info = start_member(runner, args.binary, private, plan, True, 'initial')
-        require(member.wait('ready')['policy'] == 'direct', 'TRANSPORT_POLICY_UNEXPECTED')
+        host_config = str(args.host_config) if args.host_config else None
+        if args.host_config:
+            lexical(args.host_config)
+        member, keeper, info = start_member(runner, args.binary, private, plan, True, 'initial',
+                                            socket_directory, host_config)
+        startup = member_startup(member, allow_unconfigured=True)
         for head, command in enumerate(plan['configure'], start=1):
             member.command(command, 'config_queued')
             # A queued receipt is not a commit; dependent proposals need the prior durable view.
             head_status(member, head, require_address=False)
         heads['S0'] = head_status(member, 3)
+        if startup == 'started':
+            member_startup(member)
         receipt = definition(member, plan)
         report['initial_stop'] = finish_member(runner, member, keeper, info)
         expected['S0'] = manifest(live)
@@ -935,8 +978,9 @@ def execute(args):
         manifest_path = private / 'snapshots/S0-manifest.json'
         save(manifest_path, expected['S0'])
         evidence_hashes[str(manifest_path)] = digest(manifest_path)
-        member, keeper, info = start_member(runner, args.binary, private, plan, False, 'advance')
-        member.wait('ready')
+        member, keeper, info = start_member(runner, args.binary, private, plan, False, 'advance',
+                                            socket_directory, host_config)
+        member_startup(member)
         member.command(plan['advance'], 'config_queued')
         heads['S1'] = head_status(member, 4)
         report['advanced_stop'] = finish_member(runner, member, keeper, info)
@@ -987,13 +1031,15 @@ def execute(args):
                         output.write(b'\0')
                 else:
                     with path.open('r+b') as output:
-                        output.seek(injection['offset'])
+                        offset = injection['offset']
+                        output.seek(offset, os.SEEK_END if offset < 0 else os.SEEK_SET)
                         byte = output.read(1)
                         require(len(byte) == 1, 'INJECTION_TARGET_EMPTY')
-                        output.seek(injection['offset'])
+                        output.seek(-1, os.SEEK_CUR)
                         output.write(bytes([byte[0] ^ 0x80]))
             job = {'name': name, 'private': str(private), 'binary': str(args.binary),
                    'binary_sha256': pins['member'], 'source_sha256': source,
+                   'host_config': host_config,
                    'parent_ns': ns, 'head': heads[snapshot], 'fresh_head': heads['S1']['head'],
                    'definition': receipt, 'injection': injection, 'expected_error': error,
                    'expected_manifest': expected[snapshot], 'end': end,
@@ -1276,16 +1322,20 @@ def main():
     parser.add_argument('--fixture-binary', type=Path)
     parser.add_argument('--fixture-sha256')
     parser.add_argument('--directory', type=Path)
+    parser.add_argument('--host-config', type=Path)
     args = parser.parse_args()
-    if args.case_job:
-        return case_child(args.case_job)
-    if not args.execute:
+    if not (args.execute or args.case_job):
         require(not any((args.binary, args.binary_sha256, args.fixture_binary,
-                         args.fixture_sha256, args.directory)), 'EXECUTE_REQUIRED_FOR_ARGUMENTS')
+                         args.fixture_sha256, args.directory, args.host_config)),
+                'EXECUTE_REQUIRED_FOR_ARGUMENTS')
         return selfcheck()
-    require(all((args.binary, args.binary_sha256, args.fixture_binary,
-                 args.fixture_sha256, args.directory)), 'EXPLICIT_EXECUTE_ARGUMENTS_REQUIRED')
-    return execute(args)
+    # 控制 socket 独立于快照目录，短路径留出 sockaddr_un 的空间。
+    with tempfile.TemporaryDirectory(prefix='br-') as directory:
+        if args.case_job:
+            return case_child(args.case_job, Path(directory))
+        require(all((args.binary, args.binary_sha256, args.fixture_binary,
+                     args.fixture_sha256, args.directory)), 'EXPLICIT_EXECUTE_ARGUMENTS_REQUIRED')
+        return execute(args, Path(directory))
 
 
 if __name__ == '__main__':
