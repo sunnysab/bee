@@ -1,21 +1,43 @@
 #![no_main]
-//! The production member parser only: no TUN, network I/O, identity or authorization fixture.
-#[path = "../../crates/bee-node/src/service/bridge/flow.rs"]
-mod flow;
-
+//! 覆盖生产用的 IP 与 TUN 解析，不创建设备和会话。
+use bee_core::{Result, packet::PacketView};
 use bee_path::manager::FlowKey;
 use libfuzzer_sys::fuzz_target;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+fn ip_flow(packet: &[u8]) -> Result<FlowKey> {
+    let packet = PacketView::parse(packet)?;
+    let transport = packet.tun_transport()?;
+    let (source_port, destination_port) = transport.ports().unwrap_or_default();
+    Ok(FlowKey {
+        source: packet.source(),
+        destination: packet.destination(),
+        source_port,
+        destination_port,
+        protocol: transport.protocol(),
+    })
+}
 
 fn word(bytes: &[u8]) -> u16 {
     u16::from_be_bytes([bytes[0], bytes[1]])
 }
 
 fn inspect(packet: &[u8]) {
-    let tcp = flow::tcp_flow(packet);
-    let parsed = flow::ip_flow(packet);
+    let tcp = PacketView::parse(packet).and_then(PacketView::tun_tcp);
+    let parsed = ip_flow(packet);
     if let Ok(tcp) = tcp {
-        assert_eq!(parsed.as_ref().unwrap(), &tcp);
+        let parsed = parsed.as_ref().unwrap();
+        assert_eq!(parsed.protocol, tcp.protocol());
+        assert_eq!(
+            Some((parsed.source_port, parsed.destination_port)),
+            tcp.ports()
+        );
+    }
+    if let Ok(view) = PacketView::parse(packet) {
+        if let Some(transport) = view.firewall_transport() {
+            assert!(!view.is_fragment());
+            assert!(transport.ports().is_some() || transport.echo().is_some());
+        }
     }
     let Ok(parsed) = parsed else {
         return;
@@ -126,7 +148,7 @@ fn packet(v4: bool, protocol: u8, payload: &[u8]) -> Vec<u8> {
 fn accepted(v4: bool, protocol: u8, payload: &[u8]) -> FlowKey {
     let packet = packet(v4, protocol, payload);
     inspect(&packet);
-    flow::ip_flow(&packet).unwrap()
+    ip_flow(&packet).unwrap()
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -146,11 +168,11 @@ fuzz_target!(|data: &[u8]| {
         accepted(v4, 17, &udp);
         let mut malformed = udp.clone();
         malformed[4..6].copy_from_slice(&(len + 1).to_be_bytes());
-        assert!(flow::ip_flow(&packet(v4, 17, &malformed)).is_err());
+        assert!(ip_flow(&packet(v4, 17, &malformed)).is_err());
         malformed = udp.clone();
         malformed[2..4].fill(0);
-        assert!(flow::ip_flow(&packet(v4, 17, &malformed)).is_err());
-        assert!(flow::ip_flow(&packet(v4, 17, &udp[..7])).is_err());
+        assert!(ip_flow(&packet(v4, 17, &malformed)).is_err());
+        assert!(ip_flow(&packet(v4, 17, &udp[..7])).is_err());
 
         let mut tcp = vec![0; 20];
         tcp[..4].copy_from_slice(&[0, 1, 0, 2]);
@@ -158,7 +180,7 @@ fuzz_target!(|data: &[u8]| {
         tcp.extend_from_slice(bytes);
         accepted(v4, 6, &tcp);
         tcp[12] = 0;
-        assert!(flow::ip_flow(&packet(v4, 6, &tcp)).is_err());
+        assert!(ip_flow(&packet(v4, 6, &tcp)).is_err());
 
         let protocol = if v4 { 1 } else { 58 };
         for kind in if v4 { [0, 8] } else { [128, 129] } {
@@ -166,7 +188,7 @@ fuzz_target!(|data: &[u8]| {
             echo.extend_from_slice(bytes);
             accepted(v4, protocol, &echo);
             echo[1] = 1;
-            assert!(flow::ip_flow(&packet(v4, protocol, &echo)).is_err());
+            assert!(ip_flow(&packet(v4, protocol, &echo)).is_err());
         }
         // An error quotes only the original header and its first eight payload bytes.
         let mut quote = packet(v4, 17, &udp[..8]);
@@ -185,21 +207,21 @@ fuzz_target!(|data: &[u8]| {
             error.extend_from_slice(&quote);
             accepted(v4, protocol, &error);
             error[1] = max_code + 1;
-            assert!(flow::ip_flow(&packet(v4, protocol, &error)).is_err());
+            assert!(ip_flow(&packet(v4, protocol, &error)).is_err());
             error[1] = 0;
             error.pop();
-            assert!(flow::ip_flow(&packet(v4, protocol, &error)).is_err());
+            assert!(ip_flow(&packet(v4, protocol, &error)).is_err());
         }
 
         let mut unsupported = packet(v4, 17, &udp);
         if v4 {
             unsupported[0] = 0x46;
-            assert!(flow::ip_flow(&unsupported).is_err());
+            assert!(ip_flow(&unsupported).is_err());
             unsupported[0] = 0x45;
             unsupported[6] = 0x20;
         } else {
             unsupported[6] = 44;
         }
-        assert!(flow::ip_flow(&unsupported).is_err());
+        assert!(ip_flow(&unsupported).is_err());
     }
 });

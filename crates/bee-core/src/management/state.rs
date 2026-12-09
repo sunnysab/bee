@@ -46,6 +46,13 @@ struct PacketRuleEntry {
 }
 
 #[derive(Clone)]
+struct FirewallRuleEntry {
+    put: PutFirewallRule,
+    op: OpId,
+    deleted: Option<OpId>,
+}
+
+#[derive(Clone)]
 struct PoolEntry {
     pool: SetIpPool,
     op: OpId,
@@ -99,6 +106,7 @@ pub struct State {
     members: BTreeMap<NodeId, MemberEntry>,
     rules: BTreeMap<RuleId, RuleEntry>,
     packet_rules: BTreeMap<RuleId, PacketRuleEntry>,
+    firewall_rules: BTreeMap<([u8; 32], RuleId), FirewallRuleEntry>,
     pools: BTreeMap<PoolId, PoolEntry>,
     claims: BTreeMap<ClaimId, ClaimEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
@@ -139,6 +147,7 @@ impl State {
             members: BTreeMap::new(),
             rules: BTreeMap::new(),
             packet_rules: BTreeMap::new(),
+            firewall_rules: BTreeMap::new(),
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
             guests: BTreeMap::new(),
@@ -462,6 +471,16 @@ impl State {
                 !self.ops.contains_key(&remove.expected)
                     && op.claims.parents.contains(&remove.expected)
             }
+            Action::PutFirewallRule(put)
+                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
+            {
+                self.missing_firewall_parent(op, put.expected_op)
+            }
+            Action::RemoveFirewallRule(remove)
+                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
+            {
+                self.missing_firewall_parent(op, remove.expected_op)
+            }
             _ => false,
         };
         if missing_target {
@@ -713,6 +732,27 @@ impl State {
             .then(|| (entry.rule.clone(), entry.op))
     }
 
+    /// 当前可查询的已提交规则及操作 ID，包括过期规则，不含已删除规则。
+    pub fn configured_firewall_rules(&self, context: &[u8; 32]) -> Vec<(FirewallRule, OpId)> {
+        if self.unavailable {
+            return Vec::new();
+        }
+        self.firewall_rules
+            .range((*context, [0; 16])..=(*context, [u8::MAX; 16]))
+            .filter(|(_, entry)| entry.deleted.is_none())
+            .map(|(_, entry)| (entry.put.rule.clone(), entry.op))
+            .collect()
+    }
+
+    /// 写入规则时用作 CAS；已删除的键返回删除操作 ID。
+    pub fn firewall_rule_version(&self, context: &[u8; 32], rule: &RuleId) -> Option<OpId> {
+        if self.unavailable {
+            return None;
+        }
+        let entry = self.firewall_rules.get(&(*context, *rule))?;
+        Some(entry.deleted.unwrap_or(entry.op))
+    }
+
     pub fn pool(&self, pool: &PoolId) -> Option<PoolView> {
         if self.unavailable {
             return None;
@@ -907,6 +947,12 @@ impl State {
         Ok(())
     }
 
+    fn missing_firewall_parent(&self, op: &Op, expected: OpId) -> bool {
+        expected != [0; 32]
+            && !self.ops.contains_key(&expected)
+            && op.claims.parents.contains(&expected)
+    }
+
     fn check_action(&self, op: &Op, at: u64, mask: u16, scope: Scope) -> Result<()> {
         match &op.action {
             Action::GrantCapability(grant) => {
@@ -1033,6 +1079,31 @@ impl State {
                 if scope != Scope::Network {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
+            }
+            Action::PutFirewallRule(put) => {
+                require(mask, MANAGE_ACL)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+                if put.rule.valid_until != PERMANENT && put.rule.valid_until <= at {
+                    return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
+                }
+                let current = self
+                    .firewall_rule_version(&put.rule.context, &put.rule.rule)
+                    .unwrap_or([0; 32]);
+                check_firewall_version(op, put.expected_op, current)?;
+            }
+            Action::RemoveFirewallRule(remove) => {
+                require(mask, MANAGE_ACL)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+                let current = self
+                    .firewall_rules
+                    .get(&(remove.context, remove.rule))
+                    .filter(|entry| entry.deleted.is_none())
+                    .ok_or(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"))?;
+                check_firewall_version(op, remove.expected_op, current.op)?;
             }
             Action::SetIpPool(pool) => {
                 require(mask, MANAGE_IP_POOLS)?;
@@ -1208,8 +1279,16 @@ impl State {
                 self.path_policies.contains_key(&(policy.node, policy.peer)),
                 "path_policies",
             ),
+            Action::PutFirewallRule(put) => (
+                self.firewall_rules.len(),
+                MAX_FIREWALL_RULES,
+                self.firewall_rules
+                    .contains_key(&(put.rule.context, put.rule.rule)),
+                "firewall_rules",
+            ),
             Action::RemoveMember(_)
             | Action::RemoveAclRule(_)
+            | Action::RemoveFirewallRule(_)
             | Action::RemovePacketAclRule(_)
             | Action::RemovePathPolicy(_)
             | Action::ReleaseAddress(_) => (0, usize::MAX, true, ""),
@@ -1278,6 +1357,21 @@ impl State {
             }
             Action::RemovePacketAclRule(remove) => {
                 if let Some(entry) = self.packet_rules.get_mut(&remove.rule) {
+                    entry.deleted = Some(id);
+                }
+            }
+            Action::PutFirewallRule(put) => {
+                self.firewall_rules.insert(
+                    (put.rule.context, put.rule.rule),
+                    FirewallRuleEntry {
+                        put: put.clone(),
+                        op: id,
+                        deleted: None,
+                    },
+                );
+            }
+            Action::RemoveFirewallRule(remove) => {
+                if let Some(entry) = self.firewall_rules.get_mut(&(remove.context, remove.rule)) {
                     entry.deleted = Some(id);
                 }
             }
@@ -1380,6 +1474,16 @@ impl State {
     }
 }
 
+fn check_firewall_version(op: &Op, expected: OpId, current: OpId) -> Result<()> {
+    if expected != current {
+        return Err(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"));
+    }
+    if expected != [0; 32] && !op.claims.parents.contains(&expected) {
+        return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
+    }
+    Ok(())
+}
+
 fn require(mask: u16, bits: u16) -> Result<()> {
     if mask & bits != bits {
         Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
@@ -1454,6 +1558,15 @@ impl Salvage<'_> {
             .filter(|entry| entry.deleted.is_none())
             .map(|entry| &entry.rule)
             .collect()
+    }
+
+    /// 重建治理代时可导出的防火墙规则，不含已删除规则。
+    pub fn firewall_rules(&self) -> impl Iterator<Item = &FirewallRule> {
+        self.state
+            .firewall_rules
+            .values()
+            .filter(|entry| entry.deleted.is_none())
+            .map(|entry| &entry.put.rule)
     }
 
     /// Declared address pools. There is no governance action to delete one.

@@ -110,3 +110,54 @@ fn ipv6_extensions_tcp_and_icmp() {
     r.proto = PacketProto::Icmpv6;
     assert_eq!(verdict(&[r], &icmp), Access::Deny);
 }
+
+#[test]
+fn packet_view_separates_ip_shell_tun_and_tracking() {
+    let mut udp = ipv4_udp();
+    let view = PacketView::parse(&udp).unwrap();
+    assert_eq!(view.firewall_transport().unwrap().ports(), Some((1234, 53)));
+    udp[20..22].fill(0);
+    let view = PacketView::parse(&udp).unwrap();
+    assert!(view.tun_transport().is_ok());
+    assert!(view.firewall_transport().is_none());
+    udp[24..26].copy_from_slice(&7u16.to_be_bytes());
+    let malformed = PacketView::parse(&udp).unwrap();
+    assert!(malformed.tun_transport().is_err());
+    assert!(malformed.firewall_transport().is_none());
+    assert!(PacketView::parse(&udp[..27]).is_err());
+    udp[0] = 0x44;
+    assert!(PacketView::parse(&udp).is_err());
+    udp[0] = 0x45;
+    udp[6] = 0x20;
+    assert!(PacketView::parse(&udp).unwrap().is_fragment());
+
+    let mut echo = [0; 56];
+    echo[0] = 0x60;
+    echo[5] = 16;
+    echo[6] = 60;
+    echo[40] = 58;
+    echo[48] = 128;
+    echo[52..56].copy_from_slice(&[0, 23, 0, 7]);
+    let view = PacketView::parse(&echo).unwrap();
+    assert!(view.has_ipv6_extensions());
+    assert_eq!(view.protocol(), 60);
+    assert!(view.tun_transport().is_err());
+    let transport = view.firewall_transport().unwrap();
+    assert_eq!(transport.protocol(), 58);
+    assert_eq!(transport.echo().unwrap().identifier, 23);
+    assert_eq!(transport.echo().unwrap().sequence, 7);
+    echo[53] = 24;
+    let view = PacketView::parse(&echo).unwrap();
+    assert_eq!(
+        view.firewall_transport()
+            .unwrap()
+            .echo()
+            .unwrap()
+            .identifier,
+        24
+    );
+    echo[6] = 44;
+    let fragment = PacketView::parse(&echo).unwrap();
+    assert!(fragment.is_fragment());
+    assert!(fragment.firewall_transport().is_none());
+}

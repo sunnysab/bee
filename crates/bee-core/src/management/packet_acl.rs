@@ -1,6 +1,7 @@
 //! Stateless inspection and matching of inner IP packets.
 use super::{Access, Effect, NodeId, RuleId};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use crate::packet::PacketView;
+use std::net::IpAddr;
 
 #[cfg(test)]
 mod tests;
@@ -70,114 +71,6 @@ impl PacketFilterRule {
     }
 }
 
-struct Packet {
-    src: IpAddr,
-    dst: IpAddr,
-    proto: u8,
-    ports: Option<(u16, u16)>,
-}
-
-fn inspect(bytes: &[u8]) -> Option<Packet> {
-    let (src, dst, mut proto, mut payload) = match bytes.first()? >> 4 {
-        4 => {
-            if bytes.len() < 20 {
-                return None;
-            }
-            let header = usize::from(bytes[0] & 15) * 4;
-            let total = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
-            // Fragments cannot safely be matched against transport ports.
-            if header < 20
-                || total < header
-                || total != bytes.len()
-                || u16::from_be_bytes([bytes[6], bytes[7]]) & 0xbfff != 0
-            {
-                return None;
-            }
-            (
-                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[12..16]).ok()?)),
-                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[16..20]).ok()?)),
-                bytes[9],
-                &bytes[header..],
-            )
-        }
-        6 => {
-            if bytes.len() < 40
-                || usize::from(u16::from_be_bytes([bytes[4], bytes[5]])) != bytes.len() - 40
-            {
-                return None;
-            }
-            (
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?)),
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).ok()?)),
-                bytes[6],
-                &bytes[40..],
-            )
-        }
-        _ => return None,
-    };
-    if src.is_ipv6() {
-        // Each extension consumes at least eight bytes; the loop is bounded by packet size.
-        loop {
-            let len = match proto {
-                0 | 43 | 60 => (usize::from(*payload.get(1)?) + 1) * 8,
-                51 => {
-                    let len = (usize::from(*payload.get(1)?) + 2) * 4;
-                    if len < 12 {
-                        return None;
-                    }
-                    len
-                }
-                44 => return None,
-                _ => break,
-            };
-            if len < 8 || payload.len() < len {
-                return None;
-            }
-            proto = payload[0];
-            payload = &payload[len..];
-        }
-    }
-    let ports = match proto {
-        6 => {
-            if payload.len() < 20 {
-                return None;
-            }
-            let header = usize::from(payload[12] >> 4) * 4;
-            if header < 20 || header > payload.len() {
-                return None;
-            }
-            Some((
-                u16::from_be_bytes([payload[0], payload[1]]),
-                u16::from_be_bytes([payload[2], payload[3]]),
-            ))
-        }
-        17 => {
-            if payload.len() < 8
-                || usize::from(u16::from_be_bytes([payload[4], payload[5]])) != payload.len()
-            {
-                return None;
-            }
-            Some((
-                u16::from_be_bytes([payload[0], payload[1]]),
-                u16::from_be_bytes([payload[2], payload[3]]),
-            ))
-        }
-        1 | 58 => {
-            if payload.len() < 4 {
-                return None;
-            }
-            None
-        }
-        _ => None,
-    };
-    Some(Packet {
-        src,
-        dst,
-        proto,
-        ports,
-    })
-}
-
 fn addr_matches(rule: PacketAddrMatch, node: NodeId, ip: IpAddr) -> bool {
     match rule {
         PacketAddrMatch::Any => true,
@@ -197,22 +90,27 @@ pub fn evaluate_packet_rules(
     if rules.iter().any(|rule| !rule.is_valid()) {
         return Access::Deny;
     }
-    let Some(packet) = inspect(packet) else {
+    let Ok(packet) = PacketView::parse(packet) else {
         return Access::Deny;
     };
+    let Some(transport) = packet.acl_transport() else {
+        return Access::Deny;
+    };
+    let protocol = transport.protocol();
+    let ports = transport.ports();
     let mut result: Option<(u16, Effect)> = None;
     for rule in rules {
         let proto_matches = match rule.proto {
             PacketProto::Any => true,
-            PacketProto::Tcp => packet.proto == 6,
-            PacketProto::Udp => packet.proto == 17,
-            PacketProto::Icmp => packet.proto == 1,
-            PacketProto::Icmpv6 => packet.proto == 58,
-            PacketProto::Other(proto) => packet.proto == proto,
+            PacketProto::Tcp => protocol == 6,
+            PacketProto::Udp => protocol == 17,
+            PacketProto::Icmp => protocol == 1,
+            PacketProto::Icmpv6 => protocol == 58,
+            PacketProto::Other(proto) => protocol == proto,
         };
         let port_matches =
             |start, end, port| (start == 0 && end == 0) || (start..=end).contains(&port);
-        let ports_match = match packet.ports {
+        let ports_match = match ports {
             Some((src, dst)) => {
                 port_matches(rule.src_port_start, rule.src_port_end, src)
                     && port_matches(rule.dst_port_start, rule.dst_port_end, dst)
@@ -221,8 +119,8 @@ pub fn evaluate_packet_rules(
         };
         if proto_matches
             && ports_match
-            && addr_matches(rule.src, src_node, packet.src)
-            && addr_matches(rule.dst, dst_node, packet.dst)
+            && addr_matches(rule.src, src_node, packet.source())
+            && addr_matches(rule.dst, dst_node, packet.destination())
             && result.is_none_or(|(priority, effect)| {
                 rule.priority < priority
                     || (rule.priority == priority

@@ -3,9 +3,11 @@
 //! The core owns declarations and local accounting only. It never opens a socket, attests an
 //! OS fact or decides membership: [`policy::TransportPolicy`] answers whether one transport
 //! operation is admissible, and the caller that already holds the descriptor performs it.
+pub mod conntrack;
 pub mod control;
 pub mod cookie;
 pub mod discovery;
+pub mod firewall;
 pub mod fragment;
 pub mod hop;
 pub mod identity;
@@ -14,6 +16,7 @@ pub mod label;
 pub mod management;
 pub mod membership;
 pub mod native;
+pub mod packet;
 pub mod packetizer;
 pub mod path_policy;
 pub mod policy;
