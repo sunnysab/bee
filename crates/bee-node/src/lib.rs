@@ -60,7 +60,7 @@ pub mod autonomy;
 #[cfg(target_os = "linux")]
 mod bench;
 #[cfg(target_os = "linux")]
-pub mod bind;
+mod bind;
 #[cfg(all(
     target_os = "linux",
     any(feature = "connectivity", feature = "connectivity-dht")

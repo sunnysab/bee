@@ -465,6 +465,7 @@ impl Sync {
         (self.waiting.len(), staged)
     }
 
+    #[cfg(test)]
     pub fn hello(&mut self, state: &State) -> Result<Vec<u8>> {
         self.message(Message::Hello {
             base: state.base(),

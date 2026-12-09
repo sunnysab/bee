@@ -4,7 +4,7 @@ mod ipam_store;
 pub(crate) mod mode;
 pub(crate) mod routes;
 pub mod store;
-pub mod sync;
+pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 
