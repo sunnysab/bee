@@ -1,0 +1,397 @@
+use super::{Datagram, Node, address_fields, ingress::AdmittedControl, socket_address};
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+use bee_core::control::IngressMode;
+use bee_core::{Error, Result, control::Payload, session::Mode};
+use bee_path::{Access, Effect};
+
+impl Node {
+    pub(super) fn dispatch_control(
+        &mut self,
+        admitted: AdmittedControl<'_>,
+        wall: u64,
+        now: u64,
+    ) -> Result<Vec<Datagram>> {
+        let e = admitted.envelope();
+        let raw = admitted.raw();
+        let ingress = admitted.ingress();
+        let endpoint = admitted.endpoint();
+        let udp_arrival = admitted.udp_arrival();
+        let noise_precharged = admitted.noise_precharged();
+        let address = endpoint.address;
+        match &e.payload {
+            #[cfg(target_os = "linux")]
+            Payload::Punch { .. } => {
+                if !self.live(now).contains(&ingress)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"));
+                }
+                let result = self.receive_punch(e, ingress, address, raw, wall, now);
+                if e.recipient != self.id()
+                    && let Err(error) = &result
+                {
+                    self.record_relay_punch_error(e.id, now, error);
+                }
+                result
+            }
+            #[cfg(target_os = "linux")]
+            Payload::Management { message } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self
+                        .validated_until(ingress, endpoint)
+                        .is_some_and(|until| until > now)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("MANAGEMENT_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_management(ingress, message, wall, now)?;
+                Ok(Vec::new())
+            }
+            #[cfg(target_os = "linux")]
+            Payload::Autonomy { record } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self
+                        .validated_until(ingress, endpoint)
+                        .is_some_and(|until| until > now)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_autonomy_message(ingress, record, wall, now, Some(e.id))?;
+                Ok(Vec::new())
+            }
+            #[cfg(target_os = "linux")]
+            Payload::Route { record } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self
+                        .validated_until(ingress, endpoint)
+                        .is_some_and(|until| until > now)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("ROUTE_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_route_record(ingress, record, wall, now)?;
+                Ok(Vec::new())
+            }
+            #[cfg(target_os = "linux")]
+            Payload::ServiceObject {
+                record,
+                historical_ticket,
+            } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self
+                        .validated_until(ingress, endpoint)
+                        .is_some_and(|until| until > now)
+                    || !self.session_engine.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("SERVICE_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_service_record(
+                    ingress,
+                    record,
+                    historical_ticket.as_deref(),
+                    wall,
+                    now,
+                )?;
+                Ok(Vec::new())
+            }
+            Payload::Ack { id, .. } => {
+                if e.recipient != self.id() || e.origin != ingress {
+                    return Err(Error::Invalid("BAD_ACK"));
+                }
+                if self.pending.get(id).is_some_and(|p| {
+                    p.packet.next == ingress
+                        && !p.probe
+                        && p.packet.tcp == endpoint.tcp
+                        && p.packet.socket == endpoint.socket
+                        && p.packet.address == address
+                }) {
+                    self.pending.remove(id);
+                }
+                Ok(Vec::new())
+            }
+            Payload::Probe {
+                id,
+                path,
+                challenge,
+                candidate,
+            } => {
+                if e.recipient != self.id() || e.origin != ingress {
+                    return Err(Error::Invalid("BAD_PROBE"));
+                }
+                // The nil-Path/zero-candidate PROBE keeps its original lab meaning. A rebinding
+                // challenge must instead name an installed directed path this node sends on.
+                if *path != [0; 16] || *candidate != 0 {
+                    if *path == [0; 16] || *candidate == 0 {
+                        return Err(Error::Invalid("BAD_PROBE"));
+                    }
+                    // Direct authenticated Neighbor that this node sends to on that directed path;
+                    // the observed fields come from the real source, never from the payload.
+                    if !self.transports.neighbors.contains_key(&ingress)
+                        || !self.path_runtime.paths.sends_to(*path, ingress)
+                    {
+                        return Err(Error::Invalid("PROBE_NOT_AUTHORIZED"));
+                    }
+                }
+                let (family, port, ip) = address_fields(address);
+                let ack = Payload::ProbeAck {
+                    id: *id,
+                    path: *path,
+                    challenge: *challenge,
+                    candidate: *candidate,
+                    family,
+                    port,
+                    ip,
+                };
+                let packet = self.sign_packet(ingress, ingress, &ack, wall, now, Some(endpoint))?;
+                self.transmit(&packet, now)?;
+                Ok(vec![packet])
+            }
+            Payload::ProbeAck {
+                id,
+                path,
+                challenge,
+                candidate,
+                family,
+                port,
+                ip,
+            } => {
+                if e.recipient != self.id() || e.origin != ingress {
+                    return Err(Error::Invalid("BAD_PROBE_ACK"));
+                }
+                if *candidate != 0 || *path != [0; 16] {
+                    if endpoint.tcp {
+                        return Err(Error::Invalid("UNSOLICITED_PROBE_ACK"));
+                    }
+                    // Only the pending descriptor of this exact received tuple may authorize it.
+                    let local = self
+                        .transports
+                        .sockets
+                        .get(endpoint.socket)
+                        .ok_or(Error::Invalid("NO_SOCKET"))?
+                        .local_addr()?;
+                    let pending = self.transports.rebindings.by_tuple_at(
+                        self.trust.network,
+                        ingress,
+                        endpoint.socket as u32,
+                        local,
+                        address,
+                        now,
+                    );
+                    let Some(pending) = pending else {
+                        self.stats.rebind_rejected += 1;
+                        return Err(Error::Invalid("UNSOLICITED_PROBE_ACK"));
+                    };
+                    let expected = pending.challenge;
+                    if expected.id != *id
+                        || expected.path != *path
+                        || expected.candidate_id != *candidate
+                        || expected.token != *challenge
+                    {
+                        self.stats.rebind_rejected += 1;
+                        return Err(Error::Invalid("BAD_REBIND_ACK"));
+                    }
+                    self.rebind_confirm(pending, now)?;
+                    return Ok(Vec::new());
+                }
+                // A nil-path/zero-candidate ACK on a tuple that also has a live challenge is a
+                // mismatch, not the lab PROBE: count it and keep the descriptor untouched.
+                if !endpoint.tcp {
+                    self.rebind_ack_mismatch(ingress, endpoint, &e.payload, now);
+                }
+                let c = self
+                    .challenges
+                    .get(id)
+                    .ok_or(Error::Invalid("UNSOLICITED_PROBE_ACK"))?;
+                if e.recipient != self.id()
+                    || e.origin != ingress
+                    || c.peer != ingress
+                    || c.address != address
+                    || c.socket != endpoint.socket
+                    || c.tcp != endpoint.tcp
+                    || c.value != *challenge
+                    || c.path != *path
+                    || c.candidate != *candidate
+                    || c.expires <= now
+                {
+                    return Err(Error::Invalid("BAD_PROBE_ACK"));
+                }
+                let message_id = c.message_id;
+                self.pending.remove(&message_id);
+                self.challenges.remove(id);
+                self.refresh_validated_transport(ingress, endpoint, now)?;
+                // 反射观测定义在 `autonomy::reflection`，其前提是 Linux 的 permit 声明、
+                // 成员租约与 DHT 种子集合。Android 不做反射观测：这里不记录任何外部地址，
+                // 也就不会把未经声明的地址当作可发布的端点。
+                #[cfg(target_os = "linux")]
+                if udp_arrival && let Ok(external) = socket_address(*family, *port, *ip) {
+                    self.observe_bootstrap_address(ingress, endpoint, external, now);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (family, port, ip);
+                self.path_runtime.policy.live_neighbors.insert(ingress);
+                Ok(Vec::new())
+            }
+            Payload::Candidate { entries, .. } => {
+                if e.recipient != self.id() || e.origin != ingress {
+                    return Err(Error::Invalid("BAD_CANDIDATE"));
+                }
+                let mut staged = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let candidate = socket_address(entry.family, entry.port, entry.ip)?;
+                    if entry.transport != 1
+                        || !self.transports.neighbors[&ingress]
+                            .endpoints
+                            .contains_key(&candidate)
+                    {
+                        return Err(Error::Invalid("BAD_CANDIDATE"));
+                    }
+                    staged.push(((ingress, entry.id), (candidate, e.expires)));
+                }
+                let added = staged
+                    .iter()
+                    .filter(|(key, _)| !self.candidates.contains_key(key))
+                    .count();
+                if self.candidates.len() + added > 128 {
+                    return Err(Error::Invalid("CANDIDATE_RESOURCE_LIMITED"));
+                }
+                self.candidates.extend(staged);
+                Ok(Vec::new())
+            }
+            Payload::Signal {
+                mode: Mode::Peering,
+                ..
+            }
+            | Payload::PeeringReady { .. } => {
+                Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE"))
+            }
+            Payload::Signal { .. } | Payload::SessionReady { .. } => {
+                let neighbor_mode = matches!(
+                    &e.payload,
+                    Payload::Signal {
+                        mode: Mode::NeighborAuth,
+                        ..
+                    }
+                ) || matches!(&e.payload,Payload::SessionReady {id,..} if self.session_engine.handshakes.get(id).is_some_and(|h| h.mode == Mode::NeighborAuth));
+                if neighbor_mode && (e.origin != ingress || e.recipient != self.id()) {
+                    return Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"));
+                }
+                if e.recipient != self.id() {
+                    if !self.trust.member(&self.id())?.relay {
+                        return Err(Error::Invalid("RELAY_DENIED"));
+                    }
+                    let next = self.route_next(e.recipient)?;
+                    if next == ingress {
+                        return Err(Error::Invalid("CONTROL_LOOP"));
+                    }
+                    return self.effects(vec![Effect::Forward { next }], Some(raw), wall, now);
+                }
+                // Read Bench support from the bytes that just verified this signature, before the
+                // handler freezes it into the Session. A legacy sender reports false.
+                let peer_bench =
+                    matches!(&e.payload, Payload::SessionReady { .. }) && e.bench_supported(raw)?;
+                self.signal_at(
+                    e,
+                    wall,
+                    now,
+                    (Some(endpoint), udp_arrival),
+                    peer_bench,
+                    noise_precharged,
+                )
+            }
+            p if p.path().is_some() => {
+                if let Payload::Request(request) = p {
+                    self.check_path_budget(request, now)?;
+                    self.path_runtime.hops_policy_family(
+                        &request.hops,
+                        Some(address.is_ipv6()),
+                        self.id(),
+                    )?;
+                }
+                if !matches!(p, Payload::Release { .. } | Payload::Abort { .. })
+                    && let Some(hops) = p
+                        .path()
+                        .and_then(|(path, _)| self.path_runtime.paths.hops(path))
+                {
+                    self.path_runtime.check_path_policy_hops(hops, self.id())?;
+                    self.path_runtime.hops_policy_family(
+                        hops,
+                        Some(address.is_ipv6()),
+                        self.id(),
+                    )?;
+                }
+                // The source-side READY is the one transition that makes a path usable.
+                let established = match p {
+                    Payload::Ready { path, .. }
+                        if self.path_runtime.paths.phase(*path)
+                            == Some(bee_path::Phase::Pending) =>
+                    {
+                        Some(*path)
+                    }
+                    _ => None,
+                };
+                let neighbors = self.links(now);
+                let epochs = self.epochs();
+                let access = Access {
+                    trust: &self.trust,
+                    neighbors: &neighbors,
+                    epochs: &epochs,
+                };
+                let effects = self
+                    .path_runtime
+                    .paths
+                    .handle(e, ingress, now / 1000, &access)?;
+                if established.is_some_and(|path| {
+                    self.path_runtime.paths.route(path, now / 1000).is_ok()
+                        && self
+                            .path_runtime
+                            .paths
+                            .hops(path)
+                            .is_some_and(|hops| hops.len() == 2)
+                }) {
+                    self.telemetry
+                        .add(crate::telemetry::Counter::DirectSuccess, 1);
+                }
+                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                if let Some(path) = established
+                    && let Ok(route) = self.path_runtime.paths.route(path, now / 1000)
+                    && route.next == ingress
+                    && self
+                        .trust
+                        .member(&self.id())
+                        .is_ok_and(|member| member.data)
+                    && self
+                        .trust
+                        .member(&route.peer)
+                        .is_ok_and(|member| member.data)
+                    && self
+                        .trust
+                        .member(&route.next)
+                        .is_ok_and(|member| route.next == route.peer || member.relay)
+                    && self
+                        .session_engine
+                        .sessions
+                        .contains_key(&(route.peer, route.epoch))
+                    && let IngressMode::HopAuth { epoch } = route.mode
+                    && self.discovery_path_proven(
+                        ingress,
+                        (endpoint.socket, endpoint.address),
+                        epoch,
+                        udp_arrival,
+                        now,
+                    )
+                {
+                    self.telemetry
+                        .add(crate::telemetry::Counter::CandidateToPathSuccess, 1);
+                }
+                self.effects(effects, Some(raw), wall, now)
+            }
+            Payload::Error { .. } => Ok(Vec::new()),
+            _ => Err(Error::Invalid("UNSUPPORTED_CONTROL")),
+        }
+    }
+}
