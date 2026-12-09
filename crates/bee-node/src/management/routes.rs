@@ -119,6 +119,15 @@ struct Pinned {
     forward: bool,
 }
 
+impl Pinned {
+    fn matches(&self, desired: &Desired) -> bool {
+        self.addresses == desired.addresses
+            && self.routes == desired.routes
+            && self.masquerade == desired.masquerade
+            && self.forward == desired.forward
+    }
+}
+
 pub(crate) struct Routes {
     context: Context,
     interface: String,
@@ -163,6 +172,18 @@ impl Routes {
             masquerade: BTreeSet::new(),
             forward: false,
         }
+    }
+
+    /// 内核版本只随最终安装内容变化，与逻辑视图版本分别确认。
+    pub(crate) fn assign_host_version(&self, desired: &mut Desired) -> Result<()> {
+        desired.version = match &self.accepted {
+            Some((version, pinned)) if pinned.matches(desired) => *version,
+            Some((version, _)) => version
+                .checked_add(1)
+                .ok_or(Error::Invalid("HOST_ROUTES_VERSION_EXHAUSTED"))?,
+            None => 1,
+        };
+        Ok(())
     }
 
     /// Host requests share one deadline, including validation and every kernel operation.
@@ -226,15 +247,18 @@ impl Routes {
         }
     }
 
-    pub(crate) fn check_host(&self, endpoints: &BTreeSet<IpAddr>, deadline: Instant) -> Result<()> {
+    pub(crate) fn check_host(
+        &self,
+        endpoints: &BTreeSet<IpAddr>,
+        deadline: Instant,
+    ) -> Result<bool> {
         let Context::Host { resource, .. } = &self.context else {
             return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
         };
-        resource.validate(
+        resource.check_materialized(
             &self.addresses,
             &self.routes,
             &self.masquerade,
-            self.forward,
             endpoints,
             deadline,
         )
@@ -309,13 +333,7 @@ impl Routes {
     /// A successful version cannot later refer to different content.
     fn check_version(&self, desired: &Desired) -> Result<()> {
         match &self.accepted {
-            Some((version, pinned))
-                if *version == desired.version
-                    && (pinned.addresses != desired.addresses
-                        || pinned.routes != desired.routes
-                        || pinned.masquerade != desired.masquerade
-                        || pinned.forward != desired.forward) =>
-            {
+            Some((version, pinned)) if *version == desired.version && !pinned.matches(desired) => {
                 Err(Error::Invalid("OWNED_ROUTES_VERSION_CONFLICT"))
             }
             _ => Ok(()),

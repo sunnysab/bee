@@ -382,44 +382,37 @@ fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
     );
 }
 
-/// An address advance that carries no routing change is not a rewrite of the same version: the
-/// combined number moves, so `check_version` accepts it and `apply` finds the content equal. This
-/// is the shape the data plane produces when only the address view moves.
 #[test]
-fn an_address_only_advance_is_not_a_same_version_rewrite() {
+fn host_install_version_tracks_the_route_restored_after_endpoint_removal() {
     let mut routes = Routes::new(1, 1, "bee0").unwrap();
-    let pinned = Pinned {
-        addresses: set(&["10.20.0.1"]),
-        routes: prefixes(&["10.20.0.2"]),
-        masquerade: BTreeSet::new(),
-        forward: false,
-    };
-    routes.accepted = Some((7, pinned.clone()));
-    // Same number, same content: accepted, and `apply` would short-circuit on equality.
-    let same = Desired {
-        version: 7,
-        addresses: pinned.addresses.clone(),
-        routes: pinned.routes.clone(),
-        masquerade: pinned.masquerade.clone(),
-        forward: pinned.forward,
-    };
-    assert!(routes.check_version(&same).is_ok());
-    // A new number with identical route content is a fresh version, never a conflict.
-    let bumped = Desired {
-        version: 8,
-        ..same.clone()
-    };
-    assert!(routes.check_version(&bumped).is_ok());
-    // The conflict is only content changing under one number.
-    let rewritten = Desired {
-        version: 7,
-        routes: BTreeSet::new(),
-        ..same
+    let mut before = desired(0, &["172.29.0.1"], &[]);
+    routes.assign_host_version(&mut before).unwrap();
+    assert_eq!(before.version, 1);
+    routes.accepted = Some((
+        before.version,
+        Pinned {
+            addresses: before.addresses.clone(),
+            routes: before.routes.clone(),
+            masquerade: BTreeSet::new(),
+            forward: false,
+        },
+    ));
+    let mut unchanged = before.clone();
+    routes.assign_host_version(&mut unchanged).unwrap();
+    assert_eq!(unchanged.version, before.version);
+
+    // 底层端点消失，原先被排除的前缀恢复，治理地址与路由来源本身未变。
+    let mut restored = Desired {
+        routes: prefixes(&["10.42.0.0/24"]),
+        ..before
     };
     assert!(matches!(
-        routes.check_version(&rewritten),
+        routes.check_version(&restored),
         Err(Error::Invalid("OWNED_ROUTES_VERSION_CONFLICT"))
     ));
+    routes.assign_host_version(&mut restored).unwrap();
+    assert_eq!(restored.version, 2);
+    routes.check_version(&restored).unwrap();
 }
 
 /// An unverified pid must fail before `ip` is spawned, and the completed state and version stay

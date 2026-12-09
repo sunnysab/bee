@@ -1,10 +1,14 @@
 //! Exact leaf addresses/routes on the dedicated nonpersistent TUN, never host networking.
+use super::super::host::{self, policy::Config};
 use crate::tun;
 use bee_core::{
     Error, Result,
+    routing::CidrPrefix,
     service::leaf::{Endpoint, Mapping},
 };
 use std::{
+    collections::BTreeSet,
+    net::IpAddr,
     os::unix::fs::MetadataExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -211,7 +215,25 @@ impl Network {
         Self::open_in(Scope::Sibling(pid, inode), mapping, endpoint)
     }
 
-    pub(super) fn open_current(device: Device, mapping: Mapping) -> Result<Self> {
+    pub(super) fn open_current(
+        device: Device,
+        mapping: Mapping,
+        policy: &Config,
+        endpoints: &BTreeSet<IpAddr>,
+    ) -> Result<Self> {
+        device.check()?;
+        let addresses = BTreeSet::from([mapping.member4().into(), mapping.member6().into()]);
+        let routes = BTreeSet::from([
+            CidrPrefix::new(mapping.guest4().into(), 32)?,
+            CidrPrefix::new(mapping.guest6().into(), 128)?,
+        ]);
+        host::resource::check_guest_binding(
+            policy,
+            &addresses,
+            &routes,
+            endpoints,
+            Instant::now() + host::TIMEOUT,
+        )?;
         Self::open_in(Scope::Current(device), mapping, Endpoint::Member)
     }
 

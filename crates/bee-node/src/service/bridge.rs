@@ -29,24 +29,24 @@ fn host_prefix(address: IpAddr) -> bee_core::routing::CidrPrefix {
     bee_core::routing::CidrPrefix::new(address, len).expect("host length fits the family")
 }
 
-/// One monotonic version for a `Desired` built from two independent sources.
-///
-/// The address view and the route resolution each carry their own counter, and either can move
-/// while the other stays put, so neither alone identifies the desired content. The pair is folded
-/// into one ordered key — the address version high, the routing version low — so the content can
-/// only change when this number changes. `Routes::check_version` then refuses a same-number
-/// rewrite in exactly one place instead of asking two sources to stay in step.
-///
-/// This keeps a single monotonic truth rather than two separate version fields: the address
-/// advance that carries no routing change is *not* a conflict, it is a new version whose route
-/// content happens to be identical, and `Routes::apply` returns early on equal content.
-///
-/// The low half is masked so the two never interleave: an address advance outranks any routing
-/// value. Both are per-process counters that cannot reach 2^32, so a wrap is unreachable; if one
-/// ever did wrap, the colliding version would be refused as `OWNED_ROUTES_VERSION_CONFLICT`
-/// rather than silently applied.
-fn desired_version(address: u64, routing: u64) -> u64 {
-    (address << 32) | (routing & 0xffff_ffff)
+fn route_conflicts(
+    prefix: bee_core::routing::CidrPrefix,
+    local: &[IpAddr],
+    endpoints: &BTreeSet<IpAddr>,
+) -> bool {
+    local
+        .iter()
+        .chain(endpoints)
+        .any(|address| prefix.contains(*address))
+}
+
+fn confirm_host_routes(node: &mut Node, verified: bool, address: u64, kernel: u64) -> Result<bool> {
+    if verified {
+        node.confirm_address_routes(address, kernel)?;
+    } else {
+        node.withdraw_address_forwarding();
+    }
+    Ok(verified)
 }
 
 #[derive(Default, Debug, Clone)]
@@ -251,6 +251,7 @@ struct HostIo {
     tun: Tun,
     endpoints: BTreeSet<IpAddr>,
     next_check: u64,
+    verified: bool,
     write_blocked: bool,
 }
 
@@ -270,6 +271,7 @@ impl Bridge {
                 tun,
                 endpoints: BTreeSet::new(),
                 next_check: 0,
+                verified: false,
                 write_blocked: false,
             }),
             ..Self::default()
@@ -307,6 +309,7 @@ impl Bridge {
 
     /// Startup materialization must never consume or forward a business packet.
     pub(crate) fn prepare(&mut self, node: &mut Node, now: u64) -> Result<bool> {
+        node.check_host_routes()?;
         Ok(Self::startup_ready(self.refresh_view(node, now)?))
     }
 
@@ -450,6 +453,7 @@ impl Bridge {
             node.withdraw_address_forwarding();
             if let Some(host) = &mut self.host {
                 host.write_blocked = false;
+                host.verified = false;
                 host.routes.check_host_device()?;
                 if host.routes.version().is_some() {
                     host.routes
@@ -475,8 +479,11 @@ impl Bridge {
         if node.routing_enabled() {
             node.routing_observe_members(addresses.clone(), now);
         }
-        if let Some(host) = &mut self.host {
-            Self::materialize_host(host, node, view.version, &local, &addresses, now)?;
+        if let Some(host) = &mut self.host
+            && !Self::materialize_host(host, node, view.version, &local, &addresses, now)?
+        {
+            self.discard_queue();
+            return Ok(None);
         }
         node.confirm_address_forwarding(view.version)?;
         Ok(Some((local, addresses)))
@@ -489,7 +496,8 @@ impl Bridge {
         local: &[IpAddr],
         addresses: &BTreeMap<IpAddr, NodeId>,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let endpoints = node.host_endpoints()?;
         let mut routes: BTreeSet<bee_core::routing::CidrPrefix> = addresses
             .iter()
             .filter(|(_, owner)| **owner != node.id())
@@ -508,11 +516,8 @@ impl Bridge {
         // dropped and counted here, and the rest of the view still materializes.
         let mut conflicting = 0u64;
         if let Some(plan) = node.routing_plan() {
-            let endpoints = node.host_endpoints()?;
             for prefix in &plan.routes {
-                if local.iter().any(|address| prefix.contains(*address))
-                    || endpoints.iter().any(|endpoint| prefix.contains(*endpoint))
-                {
+                if route_conflicts(*prefix, local, &endpoints) {
                     conflicting = conflicting.saturating_add(1);
                     continue;
                 }
@@ -548,20 +553,18 @@ impl Bridge {
         if conflicting > 0 {
             node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
         }
-        let desired = crate::management::routes::Desired {
-            // 地址视图与路由解析是两个独立的版本来源，同一个 `Desired` 版本号下内容可以变化。
-            // 这里把它折成一个单调的组合键：两次输入任一变，版本就变，冲突检测因此只有一处
-            // 真相（`Routes::check_version`），而不是要求两个来源各自对齐。
-            version: desired_version(address_version, node.routing_version()),
+        let mut desired = crate::management::routes::Desired {
+            version: 0,
             addresses: local.iter().copied().collect(),
             routes,
             masquerade,
             forward,
         };
+        host.routes.assign_host_version(&mut desired)?;
         host.routes.check_host_device()?;
-        let endpoints = node.host_endpoints()?;
         let deadline = Instant::now() + super::host::TIMEOUT;
-        if host.routes.version() != Some(desired.version) || host.endpoints != endpoints {
+        let changed = host.routes.version() != Some(desired.version);
+        if changed {
             node.withdraw_address_forwarding();
             let protected: BTreeSet<_> = desired
                 .addresses
@@ -580,15 +583,16 @@ impl Bridge {
             node.protect_host_routes(protected.clone(), true)?;
             host.routes.apply_host(&desired, &endpoints, deadline)?;
             node.protect_host_routes(protected, false)?;
-            host.endpoints = endpoints;
-            host.next_check = now.saturating_add(1_000);
-        } else if now >= host.next_check {
-            host.routes
+        }
+        if changed || host.endpoints != endpoints || now >= host.next_check {
+            host.verified = host
+                .routes
                 .check_host(&endpoints, deadline)
                 .inspect_err(|_| node.withdraw_address_forwarding())?;
+            host.endpoints = endpoints;
             host.next_check = now.saturating_add(1_000);
         }
-        node.confirm_address_routes(address_version, desired.version)
+        confirm_host_routes(node, host.verified, address_version, desired.version)
     }
 
     fn discard_queue(&mut self) {
@@ -931,16 +935,26 @@ mod tests {
     }
 
     #[test]
-    fn desired_version_combines_both_inputs_monotonically() {
-        // A route change alone moves the version even when the address view is unchanged.
-        assert_ne!(desired_version(7, 1), desired_version(7, 2));
-        // An address change alone moves it even when routing stays put: the regression was an
-        // address bump that reused `view.version` and looked like a same-version rewrite.
-        assert_ne!(desired_version(7, 1), desired_version(8, 1));
-        // Both unchanged stays equal, so `Desired` equality still short-circuits.
-        assert_eq!(desired_version(7, 1), desired_version(7, 1));
-        // The key is ordered: an address advance always outranks any routing-only advance.
-        assert!(desired_version(8, 0) > desired_version(7, u64::MAX));
+    fn a_disappearing_underlay_endpoint_allows_its_prefix_again() {
+        let prefix = bee_core::routing::CidrPrefix::new("10.42.0.0".parse().unwrap(), 24).unwrap();
+        let endpoint = "10.42.0.2".parse().unwrap();
+        let local = ["172.29.0.1".parse().unwrap()];
+        assert!(route_conflicts(prefix, &local, &BTreeSet::from([endpoint])));
+        assert!(!route_conflicts(prefix, &local, &BTreeSet::new()));
+    }
+
+    #[test]
+    fn losing_verified_host_routes_withdraws_business_materialization() {
+        let mut lab = super::super::tests::enabled();
+        let node = &mut lab.nodes[0];
+        node.require_address_forwarding().unwrap();
+        let version = node.address_view().unwrap().version;
+        assert!(confirm_host_routes(node, true, version, 1).unwrap());
+        node.confirm_address_forwarding(version).unwrap();
+        assert_eq!(node.kernel_route_version(), Some(1));
+        assert!(!confirm_host_routes(node, false, version, 1).unwrap());
+        assert!(node.kernel_route_version().is_none());
+        assert!(!node.managed_business_ready());
     }
 
     #[test]

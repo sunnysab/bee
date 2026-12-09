@@ -1,12 +1,13 @@
 //! Member-only Guest TUN/proxy seam; the ordinary Member bridge remains separate.
-use super::super::{runtime::hex, tcp};
+use super::super::{host::policy::Config, runtime::hex, tcp};
 use super::{
+    budget::Ledger,
     host::Host,
     mapping,
     network::{Device, Network},
 };
 use crate::{Node, tun::Tun};
-use bee_core::Result;
+use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{
     collections::{
@@ -14,7 +15,6 @@ use std::{
         btree_map::{Entry, OccupiedEntry},
     },
     net::SocketAddr,
-    path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 type Key = ([u8; 32], usize, bool);
@@ -32,6 +32,7 @@ fn renew_proxy(entry: OccupiedEntry<'_, Key, tcp::Proxy>, backend: SocketAddr) {
 }
 pub(in crate::service) struct Member {
     host: Host,
+    policy: Config,
     reading: bool,
     tun: Tun,
     device: Device,
@@ -40,19 +41,20 @@ pub(in crate::service) struct Member {
     networks: BTreeMap<Owned, Network>,
 }
 impl Member {
-    pub fn open(node: &Node, bind: SocketAddr, path: &Path, initialize: bool) -> Result<Self> {
+    pub fn open(node: &Node, bind: SocketAddr, budget: Ledger, policy: Config) -> Result<Self> {
         #[cfg(target_os = "linux")]
         let host = match &node.native_io.native {
-            Some(permit) => Host::bind_native(node, permit, bind, path, initialize)?,
-            None => Host::bind(bind, path, node.trust.network, node.id(), initialize)?,
+            Some(permit) => Host::bind_native(node, permit, bind, budget)?,
+            None => Host::bind_with_budget(bind, || Ok(budget))?,
         };
         #[cfg(not(target_os = "linux"))]
-        let host = Host::bind(bind, path, node.trust.network, node.id(), initialize)?;
+        let host = Host::bind_with_budget(bind, || Ok(budget))?;
         let file = crate::tun::create_exclusive("bee-guest0", false)?;
         let device = Device::current()?;
         let tun = Tun::from_file(file, "bee-guest0", device.index(), false)?;
         Ok(Self {
             host,
+            policy,
             reading: false,
             tun,
             device,
@@ -106,9 +108,26 @@ impl Member {
 
         for binding in &bindings {
             let key = (binding.grant, binding.index);
-            if !self.networks.contains_key(&key) {
-                self.networks
-                    .insert(key, Network::open_current(self.device, binding.mapping)?);
+            if let Entry::Vacant(entry) = self.networks.entry(key) {
+                let mut endpoints = node.host_endpoints()?;
+                endpoints.extend(self.host.endpoints());
+                match Network::open_current(self.device, binding.mapping, &self.policy, &endpoints)
+                {
+                    Ok(network) => {
+                        entry.insert(network);
+                    }
+                    Err(
+                        error @ Error::Invalid(
+                            "HOST_GUEST_ADDRESS_OUTSIDE"
+                            | "HOST_LOCAL_CONFLICT"
+                            | "HOST_ROUTE_CONFLICT"
+                            | "HOST_ENDPOINT_CONFLICT",
+                        ),
+                    ) => {
+                        self.host.reject_binding(key, &error, node, wall, now);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
 
@@ -120,7 +139,10 @@ impl Member {
             .as_secs();
         self.host.poll(node, wall, now)?;
         let tun = &mut self.tun;
-        self.host.deliver(|packet| tun.write_packet(packet))?;
+        self.host.deliver_configured(
+            |key| self.networks.contains_key(&key),
+            |packet| tun.write_packet(packet),
+        )?;
         for _ in 0..32 {
             let Some(packet) = self.tun.read_packet()? else {
                 break;
