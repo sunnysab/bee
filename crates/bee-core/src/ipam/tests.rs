@@ -996,6 +996,159 @@ fn merged_partition_withdraws_routes_and_renumbers_the_loser() {
 }
 
 #[test]
+fn address_view_rejects_multiple_active_claims_at_one_address() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    let address = "10.0.0.42";
+    let mut input = fields(&lab.gov, POOL4, host().id(), address);
+    input.authority_proof = lab.host_cap;
+    let claim = Claim::signed(&host(), input).unwrap();
+    state.accept(claim, &lab.gov, NOW, 0).unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    let first = state.claims[&claim.id().unwrap()];
+    assert_eq!(
+        state.validated_member_entries_at(&lab.gov, NOW),
+        Some(vec![first.entry()])
+    );
+
+    // 直接构造查询快照，保留同址项的 Active 阶段，避免接收时的仲裁改变输入。
+    let active_slot = |claim: Claim| Slot {
+        id: claim.id().unwrap(),
+        claim,
+        ..first
+    };
+    for (node, proof) in [(peer(), lab.peer_cap), (third(), lab.third_cap)] {
+        let mut rival = fields(&lab.gov, POOL4, node.id(), address);
+        rival.authority_proof = proof;
+        let slot = active_slot(Claim::signed(&node, rival).unwrap());
+        state.claims.insert(slot.id, slot);
+        assert_eq!(
+            state.validated_member_entries_at(&lab.gov, NOW),
+            None,
+            "{} 条同址活动声明",
+            state.claims.len()
+        );
+    }
+
+    // 同一成员的两代声明同时活动时，按节点去重也会漏掉冲突。
+    state.claims.retain(|id, _| *id == first.id);
+    input.generation += 1;
+    let renewal = active_slot(Claim::signed(&host(), input).unwrap());
+    state.claims.insert(renewal.id, renewal);
+    assert_eq!(state.validated_member_entries_at(&lab.gov, NOW), None);
+}
+
+#[test]
+fn address_view_counts_authorized_guest_without_publishing_it() {
+    let mut lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    state
+        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
+        .unwrap();
+    let claim = state
+        .propose(
+            &host(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(0)),
+            Some(guest().id()),
+            NOW,
+            0,
+        )
+        .unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    let address = claim.address;
+    assert_eq!(state.owner_at(address, &lab.gov, NOW), Some(guest().id()));
+    assert_eq!(
+        state.validated_member_entries_at(&lab.gov, NOW),
+        Some(vec![])
+    );
+
+    let mut seq = 100;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::ReserveAddress(ReserveAddress {
+            claim: STATIC_A,
+            realm: REALM,
+            pool: POOL_GUEST,
+            node: peer().id(),
+            address,
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: PERMANENT,
+        }),
+    );
+    let mut member = State::new(NET, host().id(), REALM).unwrap();
+    member.tick(&lab.gov, NOW, 0).unwrap();
+    member.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(member.owner_at(address, &lab.gov, NOW), Some(peer().id()));
+    let member_entries = member.active();
+
+    // 合并分别活动的同址项，直接检查仲裁前的查询快照。
+    state.claims.extend(member.claims);
+    assert_eq!(state.owner_at(address, &lab.gov, NOW), None);
+    assert_eq!(state.validated_member_entries_at(&lab.gov, NOW), None);
+    assert_eq!(
+        state.validated_member_entries_at(&lab.gov, claim.valid_until),
+        Some(member_entries)
+    );
+}
+
+#[test]
+fn address_view_rejects_expired_or_revoked_signed_claims_before_tick() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    let mut input = fields(&lab.gov, POOL4, host().id(), "10.0.0.33");
+    input.authority_proof = lab.host_cap;
+    input.valid_until = NOW + 10;
+    let claim = Claim::signed(&host(), input).unwrap();
+    state.accept(claim, &lab.gov, NOW, 0).unwrap();
+    let mut other = fields(&lab.gov, POOL4, peer().id(), "10.0.0.34");
+    other.authority_proof = lab.peer_cap;
+    state
+        .accept(Claim::signed(&peer(), other).unwrap(), &lab.gov, NOW, 0)
+        .unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    let active = state.active();
+    assert_eq!(active.len(), 2);
+    let before_expiry = claim.valid_until - 1;
+    assert_eq!(
+        state.validated_member_entries_at(&lab.gov, before_expiry),
+        Some(active)
+    );
+
+    let mut revoked = lab.gov.clone();
+    let mut seq = 100;
+    seal(
+        &mut revoked,
+        &mut seq,
+        Action::RevokeCapability(RevokeCapability {
+            grant: lab.host_cap,
+        }),
+    );
+    for (reason, governance, wall) in [
+        ("恰好到期", &lab.gov, claim.valid_until),
+        ("到期前撤销分配授权", &revoked, before_expiry),
+    ] {
+        assert_eq!(state.owner(claim.address), Some(host().id()));
+        assert_eq!(
+            state.validated_member_entries_at(governance, wall),
+            None,
+            "{reason}"
+        );
+        assert_eq!(
+            state.owner_at(claim.address, governance, wall),
+            None,
+            "{reason}"
+        );
+        assert_eq!(
+            state.owner_at(other.address, governance, wall),
+            Some(peer().id())
+        );
+    }
+}
+
+#[test]
 fn expiry_and_generation_floors_never_revive() {
     let lab = lab();
     let mut state = State::new(NET, host().id(), REALM).unwrap();
