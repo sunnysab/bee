@@ -289,6 +289,13 @@ impl State {
                 old.rule == new.rule,
             )?;
         }
+        for (key, old) in &previous.firewall_rules {
+            let new = self
+                .firewall_rules
+                .get(key)
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+            self.latest(old.op, old.deleted, new.op, new.deleted, old.put == new.put)?;
+        }
         for (id, old) in &previous.claims {
             let new = self
                 .claims
@@ -623,6 +630,26 @@ impl State {
                 )?;
             }
         }
+        for entry in self.firewall_rules.values() {
+            add(
+                entry.op,
+                Action::PutFirewallRule(entry.put.clone()),
+                zero,
+                [0; 32],
+            )?;
+            if let Some(id) = entry.deleted {
+                add(
+                    id,
+                    Action::RemoveFirewallRule(RemoveFirewallRule {
+                        context: entry.put.rule.context,
+                        rule: entry.put.rule.rule,
+                        expected_op: entry.op,
+                    }),
+                    zero,
+                    [0; 32],
+                )?;
+            }
+        }
         for entry in self.pools.values() {
             add(
                 entry.op,
@@ -811,6 +838,7 @@ impl State {
                 && self.members.len() <= MAX_MEMBERS
                 && self.rules.len() <= MAX_RULES
                 && self.packet_rules.len() <= MAX_PACKET_RULES
+                && self.firewall_rules.len() <= MAX_FIREWALL_RULES
                 && self.pools.len() <= MAX_POOLS
                 && self.claims.len() <= MAX_CLAIMS
                 && self.guests.len() <= MAX_GUEST_POLICIES
@@ -862,6 +890,17 @@ impl State {
                 self.capabilities.contains_key(grant)
                     && self.ops.get(revoked) > self.ops.get(grant),
             )?;
+        }
+        for entry in self.firewall_rules.values() {
+            if entry.put.expected_op != [0; 32] {
+                ensure(
+                    self.ops.contains_key(&entry.put.expected_op)
+                        && self.ops.get(&entry.put.expected_op) < self.ops.get(&entry.op),
+                )?;
+            }
+            if let Some(deleted) = entry.deleted {
+                ensure(self.ops.get(&deleted) > self.ops.get(&entry.op))?;
+            }
         }
         for entry in self.path_policies.values() {
             if entry.expected_op != [0; 32] {

@@ -18,6 +18,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub use crate::firewall::FirewallRule;
 use crate::path_policy::{Enforcement, PathFamily, RoutePolicy};
 use crate::{NetworkId, NodeId};
 use std::net::IpAddr;
@@ -59,6 +60,7 @@ pub const MAX_CAPABILITIES: usize = 512;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_RULES: usize = 1024;
 pub const MAX_PACKET_RULES: usize = 256;
+pub const MAX_FIREWALL_RULES: usize = 256;
 pub const MAX_POOLS: usize = 16;
 pub const MAX_CLAIMS: usize = 1024;
 pub const MAX_GUEST_POLICIES: usize = 64;
@@ -201,6 +203,20 @@ pub struct RemovePacketAclRule {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutFirewallRule {
+    pub rule: FirewallRule,
+    /// 新键填零；更新或恢复已删除的键填当前版本。
+    pub expected_op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveFirewallRule {
+    pub context: [u8; 32],
+    pub rule: RuleId,
+    pub expected_op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetIpPool {
     pub pool: PoolId,
     pub realm: RealmId,
@@ -292,6 +308,8 @@ pub enum Action {
     RemovePacketAclRule(RemovePacketAclRule),
     PutPathPolicy(PutPathPolicy),
     RemovePathPolicy(RemovePathPolicy),
+    PutFirewallRule(PutFirewallRule),
+    RemoveFirewallRule(RemoveFirewallRule),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

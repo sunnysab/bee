@@ -6,7 +6,9 @@
 //! [`State`](super::State).
 
 use super::*;
+use crate::firewall::Direction;
 use crate::identity::Identity;
+use crate::routing::CidrPrefix;
 use crate::{Error, NetworkId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -449,6 +451,53 @@ impl Action {
                     },
                 }))
             }
+            16 => {
+                exact(body.len(), 139)?;
+                let rule = FirewallRule {
+                    context: fixed(&body[..32]),
+                    rule: fixed(&body[32..48]),
+                    priority: u16::from_be_bytes(fixed(&body[48..50])),
+                    init_direction: match body[50] {
+                        1 => Direction::LocalToRemote,
+                        2 => Direction::RemoteToLocal,
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_DIRECTION")),
+                    },
+                    src: CidrPrefix::new(address(&body[51..68])?, body[68])?,
+                    dst: CidrPrefix::new(address(&body[69..86])?, body[86])?,
+                    protocol: body[87],
+                    src_ports: (
+                        u16::from_be_bytes(fixed(&body[88..90])),
+                        u16::from_be_bytes(fixed(&body[90..92])),
+                    ),
+                    dst_ports: (
+                        u16::from_be_bytes(fixed(&body[92..94])),
+                        u16::from_be_bytes(fixed(&body[94..96])),
+                    ),
+                    icmp_type: body[96],
+                    icmp_code: body[97],
+                    effect: match body[98] {
+                        1 => Effect::Allow,
+                        2 => Effect::Deny,
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
+                    },
+                    valid_until: u64::from_be_bytes(fixed(&body[99..107])),
+                };
+                if !rule.is_valid() {
+                    return Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_RULE"));
+                }
+                Ok(Self::PutFirewallRule(PutFirewallRule {
+                    rule,
+                    expected_op: fixed(&body[107..139]),
+                }))
+            }
+            17 => {
+                exact(body.len(), 80)?;
+                Ok(Self::RemoveFirewallRule(RemoveFirewallRule {
+                    context: nonzero(fixed(&body[..32]), "MANAGEMENT_ZERO_CONTEXT")?,
+                    rule: nonzero(fixed(&body[32..48]), "MANAGEMENT_ZERO_RULE")?,
+                    expected_op: nonzero(fixed(&body[48..80]), "MANAGEMENT_ZERO_EXPECTED")?,
+                }))
+            }
             _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
@@ -572,6 +621,32 @@ impl Action {
                 out.push(15);
                 out.extend_from_slice(&remove.node);
                 out.extend_from_slice(&remove.peer);
+                out.extend_from_slice(&remove.expected_op);
+            }
+            Self::PutFirewallRule(put) => {
+                let rule = &put.rule;
+                out.push(16);
+                out.extend_from_slice(&rule.context);
+                out.extend_from_slice(&rule.rule);
+                out.extend_from_slice(&rule.priority.to_be_bytes());
+                out.push(rule.init_direction as u8);
+                for prefix in [rule.src, rule.dst] {
+                    out.extend_from_slice(&address_bytes(prefix.addr()));
+                    out.push(prefix.prefix_len());
+                }
+                out.push(rule.protocol);
+                for (first, last) in [rule.src_ports, rule.dst_ports] {
+                    out.extend_from_slice(&first.to_be_bytes());
+                    out.extend_from_slice(&last.to_be_bytes());
+                }
+                out.extend([rule.icmp_type, rule.icmp_code, rule.effect as u8]);
+                out.extend_from_slice(&rule.valid_until.to_be_bytes());
+                out.extend_from_slice(&put.expected_op);
+            }
+            Self::RemoveFirewallRule(remove) => {
+                out.push(17);
+                out.extend_from_slice(&remove.context);
+                out.extend_from_slice(&remove.rule);
                 out.extend_from_slice(&remove.expected_op);
             }
         }

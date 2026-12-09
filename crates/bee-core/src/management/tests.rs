@@ -674,7 +674,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
         (38, &[0; 8], Some("MANAGEMENT_ZERO_EPOCH")),
         // Author sequences start at one.
         (78, &[0; 8], Some("MANAGEMENT_ZERO_AUTHOR_SEQ")),
-        (action_at, &[16], Some("MANAGEMENT_BAD_ACTION_TAG")),
+        (action_at, &[18], Some("MANAGEMENT_BAD_ACTION_TAG")),
         (action_at - 1, &[0], Some("MANAGEMENT_BAD_ACTION_LENGTH")),
     ] {
         let mut malformed = bytes.clone();

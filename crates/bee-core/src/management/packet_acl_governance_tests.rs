@@ -1,5 +1,7 @@
 use super::*;
+use crate::firewall::Direction;
 use crate::identity::Identity;
+use crate::routing::CidrPrefix;
 use crate::{Error, Result};
 use std::net::IpAddr;
 
@@ -343,4 +345,169 @@ fn packet_rules_require_network_scope() {
         ),
         Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
+    assert!(matches!(
+        apply(
+            &mut state,
+            &root,
+            &admin,
+            claims(1, proof, vec![proof]),
+            firewall_put([0; 32]),
+        ),
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+    ));
+}
+
+fn firewall_put(expected_op: OpId) -> Action {
+    Action::PutFirewallRule(PutFirewallRule {
+        rule: FirewallRule {
+            context: [8; 32],
+            rule: [3; 16],
+            priority: 25,
+            init_direction: Direction::LocalToRemote,
+            src: CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap(),
+            dst: CidrPrefix::new("10.2.0.0".parse().unwrap(), 24).unwrap(),
+            protocol: 6,
+            src_ports: (0, 0),
+            dst_ports: (8443, 8443),
+            icmp_type: 0,
+            icmp_code: 0,
+            effect: Effect::Allow,
+            valid_until: NOW + 300,
+        },
+        expected_op,
+    })
+}
+
+fn firewall_remove(expected_op: OpId) -> Action {
+    Action::RemoveFirewallRule(RemoveFirewallRule {
+        context: [8; 32],
+        rule: [3; 16],
+        expected_op,
+    })
+}
+
+#[test]
+fn firewall_action_layout_is_canonical() {
+    for (action, tag, length) in [
+        (firewall_put([4; 32]), 16, 140),
+        (firewall_remove([4; 32]), 17, 81),
+    ] {
+        let bytes = action.encode().unwrap();
+        assert_eq!((bytes[0], bytes.len()), (tag, length));
+        assert_eq!(&bytes[1..33], &[8; 32]);
+        assert_eq!(&bytes[33..49], &[3; 16]);
+        assert_eq!(&bytes[length - 32..], &[4; 32]);
+        assert_eq!(Action::decode(&bytes).unwrap(), action);
+        for n in 0..bytes.len() {
+            assert!(Action::decode(&bytes[..n]).is_err());
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(Action::decode(&extra).is_err());
+        let mut zero_context = bytes.clone();
+        zero_context[1..33].fill(0);
+        assert!(Action::decode(&zero_context).is_err());
+        if tag == 16 {
+            assert_eq!(&bytes[49..53], &[0, 25, 1, 4]);
+            assert_eq!(&bytes[65..71], &[10, 1, 0, 0, 24, 4]);
+            assert_eq!(&bytes[83..89], &[10, 2, 0, 0, 24, 6]);
+            for (offset, value) in [(51, 0), (68, 1), (88, 1), (97, 8), (98, 1), (99, 0)] {
+                let mut bad = bytes.clone();
+                bad[offset] = value;
+                assert!(Action::decode(&bad).is_err(), "offset {offset}");
+            }
+        }
+    }
+    assert!(firewall_remove([0; 32]).encode().is_err());
+    let Action::PutFirewallRule(mut put) = firewall_put([0; 32]) else {
+        unreachable!()
+    };
+    put.rule.protocol = 1;
+    put.rule.dst_ports = (0, 0);
+    assert!(Action::PutFirewallRule(put.clone()).encode().is_ok());
+    put.rule.icmp_type = 8;
+    assert!(Action::PutFirewallRule(put.clone()).encode().is_ok());
+    put.rule.icmp_type = 128;
+    assert!(Action::PutFirewallRule(put).encode().is_err());
+}
+
+#[test]
+fn firewall_governance_requires_causal_version_and_recovers_removal() {
+    let root = Identity::generate().unwrap();
+    let admin = Identity::generate().unwrap();
+    let mut state = State::new(NET, root.public(), 1).unwrap();
+    let proof = apply(
+        &mut state,
+        &root,
+        &root,
+        claims(1, [0; 32], vec![]),
+        Action::GrantCapability(GrantCapability {
+            subject: principal_id(&admin.public()),
+            mask: MANAGE_ACL,
+            scope: Scope::Network,
+            not_before: NOW,
+            expires: PERMANENT,
+        }),
+    )
+    .unwrap();
+    let put = apply(
+        &mut state,
+        &root,
+        &admin,
+        claims(1, proof, vec![proof]),
+        firewall_put([0; 32]),
+    )
+    .unwrap();
+    assert_eq!(state.configured_firewall_rules(&[8; 32]).len(), 1);
+    assert!(state.configured_firewall_rules(&[9; 32]).is_empty());
+    assert!(matches!(
+        apply(
+            &mut state,
+            &root,
+            &admin,
+            claims(2, proof, vec![proof]),
+            firewall_remove(put)
+        ),
+        Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"))
+    ));
+    let mut parents = vec![put, proof];
+    parents.sort_unstable();
+    let removed = apply(
+        &mut state,
+        &root,
+        &admin,
+        claims(2, proof, parents),
+        firewall_remove(put),
+    )
+    .unwrap();
+    let snapshot = state.compact(&root).unwrap();
+    let mut restored = State::new(NET, root.public(), 1).unwrap();
+    restored.install_snapshot(&snapshot).unwrap();
+    assert_eq!(state.digest().unwrap(), restored.digest().unwrap());
+    assert!(restored.configured_firewall_rules(&[8; 32]).is_empty());
+    assert_eq!(restored.salvage().firewall_rules().count(), 0);
+    assert_eq!(
+        restored.firewall_rule_version(&[8; 32], &[3; 16]),
+        Some(removed)
+    );
+    assert!(matches!(
+        apply(
+            &mut restored,
+            &root,
+            &root,
+            claims(2, [0; 32], vec![put]),
+            firewall_put(put)
+        ),
+        Err(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"))
+    ));
+    let recreated = apply(
+        &mut restored,
+        &root,
+        &root,
+        claims(2, [0; 32], vec![removed]),
+        firewall_put(removed),
+    )
+    .unwrap();
+    assert_eq!(restored.configured_firewall_rules(&[8; 32])[0].1, recreated);
+    assert_eq!(restored.salvage().firewall_rules().count(), 1);
 }
