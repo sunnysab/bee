@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import os
 import socket
@@ -574,14 +575,30 @@ def run_flow(ctx, analysis):
     dump(output, 'flow.json', analysis)
 
 
-def configure_member(index, config):
+def member_bind(index):
     port = FIXED_PORTS[index]
+    return [f'127.0.0.1:{port}', f'[::1]:{port}']
+
+
+def reject_loopback_bind(endpoints):
+    for endpoint in endpoints:
+        address = endpoint.rsplit(':', 1)[0].strip('[]')
+        if ipaddress.ip_address(address).is_loopback:
+            raise SystemExit(
+                f'UNSUPPORTED_UNDERLAY_TOPOLOGY: member bind {endpoint} is loopback; '
+                'the benchmark requires veth endpoints and capture across member namespaces'
+            )
+
+
+def configure_member(index, config):
     config['path_mode'] = 'flow_balance'
-    config['bind'] = [f'127.0.0.1:{port}', f'[::1]:{port}']
+    config['bind'] = member_bind(index)
     config['exposure_enabled'] = False
 
 
 def execute(binary, output):
+    for index in range(len(FIXED_PORTS)):
+        reject_loopback_bind(member_bind(index))
     namespace = require_owned_namespace()
     base = load_base()
     stored = {}
