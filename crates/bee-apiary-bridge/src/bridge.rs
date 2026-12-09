@@ -17,6 +17,7 @@ use bee_apiary_core::{
     Error, ErrorCode,
     rpc::{self, Hex, Id, MAX_INPUT, Request, Response},
 };
+use bee_core::management::Op;
 use bee_local_config::network_registry::{self, Network, Registry};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::json;
@@ -29,12 +30,6 @@ use tokio::io::{
 // even when several registrations point at the same member socket within this enumeration.
 const UPSTREAM_CONCURRENCY: usize = 3;
 const UPSTREAM_DEADLINE: Duration = Duration::from_secs(3);
-
-/// 治理 op 签名输入的上界：`OP_SIGN_DOMAIN`（20 字节）加 `MAX_OP`（800）。
-///
-/// 与 `bee-core` 的 `management::MAX_OP` 同源；桥不直接依赖 `bee-core`，所以常数在这里
-/// 重复一份，但只在本地做形状门控，真正的结构校验仍由 bee 完成。
-const SIGNING_INPUT_LIMIT: usize = 20 + 800;
 
 /// 诊断上游协议不匹配时回显的应答前缀字节数。
 ///
@@ -115,30 +110,35 @@ impl Bridge {
 
     /// 用 admin 私钥签治理 op 的签名输入。
     ///
-    /// `signing_input_base64` 由 bee 的 `management.prepare_op` 产出，内容是
-    /// `OP_SIGN_DOMAIN ‖ Op::body()`，域已由服务端拼好。桥只做两件事：校验输入形状，
-    /// 用与 admin 帧同一把密钥做裸 Ed25519 签名。它不组装 op、不碰 `prepare_token`，
-    /// 也不返回任何私钥材料。
-    ///
-    /// 输入上界取 `OP_SIGN_DOMAIN`（20 字节）+ `MAX_OP`（800）——`bee-core` 对 op 的
-    /// 冻结上限；更长的输入必然不是合法签名输入，本地拒绝，避免桥成为任意字节的签名器。
-    fn sign_op(params: &serde_json::Value, key: &KeyState) -> Result<serde_json::Value, Error> {
+    /// `management.prepare_op` 产出 `OP_SIGN_DOMAIN ‖ Op::body()`。桥校验签名域、
+    /// 规范编码及提案所属网络和作者，然后用选定网络的 admin 私钥落签。
+    fn sign_op(params: &serde_json::Value, network: &Network) -> Result<serde_json::Value, Error> {
         let field = params
             .get("signing_input_base64")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| Error::invalid("`signing_input_base64` is required"))?;
         let input = base64_decode(field)
             .ok_or_else(|| Error::invalid("`signing_input_base64` is not valid base64"))?;
-        if input.is_empty() || input.len() > SIGNING_INPUT_LIMIT {
+        let op = Op::decode_signing_input(&input).map_err(|_| {
+            Error::invalid("`signing_input_base64` is not a governance op signing input")
+        })?;
+        if Hex::new(op.claims.network).to_hex() != network.network {
             return Err(Error::invalid(
-                "`signing_input_base64` is not a governance op signing input",
+                "The governance op belongs to a different network",
             ));
         }
-        let key = key.require()?;
+        let signer = network_signer(network);
+        let key = signer.require()?;
+        let public = key.public();
+        if op.author_public != public {
+            return Err(Error::invalid(
+                "The governance op author does not match the admin signing key",
+            ));
+        }
         let signature = key.sign_bytes(&input);
         Ok(json!({
             "signature": Hex::<64>::new(signature).to_hex(),
-            "public": Hex::<32>::new(key.public()).to_hex(),
+            "public": Hex::<32>::new(public).to_hex(),
         }))
     }
 
@@ -190,13 +190,10 @@ impl Bridge {
                         }),
                     )
                 }
-                policy::SIGN_OP => {
-                    let signer = network_signer(selected);
-                    match Self::sign_op(request.params(), &signer) {
-                        Ok(value) => Response::result(id, value),
-                        Err(error) => failure(id, &error),
-                    }
-                }
+                policy::SIGN_OP => match Self::sign_op(request.params(), selected) {
+                    Ok(value) => Response::result(id, value),
+                    Err(error) => failure(id, &error),
+                },
                 _ => Response::error(
                     Some(id),
                     ErrorCode::Unsupported,
@@ -890,6 +887,9 @@ mod registry_tests {
 
     #[test]
     fn each_signer_must_match_its_network_public_key() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use bee_core::management::{Action, Claims, MAX_OP, PERMANENT, RemoveMember};
+
         let directory =
             std::env::temp_dir().join(format!("bee-bridge-signers-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
@@ -902,18 +902,31 @@ mod registry_tests {
         let mut item = network("home");
         item.admin_public_key = Some(key::load(&a).require().unwrap().public());
         item.signer_file = Some(a.clone());
-        assert!(network_signer(&item).ready());
         let state = network_signer(&item);
-        let signed =
-            Bridge::sign_op(&json!({"signing_input_base64": "ZXhhbXBsZQ=="}), &state).unwrap();
-        let signature = signed["signature"].as_str().unwrap();
-        let bytes: Vec<u8> = (0..64)
-            .map(|index| u8::from_str_radix(&signature[index * 2..index * 2 + 2], 16).unwrap())
-            .collect();
-        let signature = ed25519_dalek::Signature::from_slice(&bytes).unwrap();
-        let public =
-            ed25519_dalek::VerifyingKey::from_bytes(&item.admin_public_key.unwrap()).unwrap();
-        assert!(public.verify_strict(b"example", &signature).is_ok());
+        assert!(state.ready());
+        let mut op = Op {
+            claims: Claims {
+                network: [1; 32],
+                epoch: 1,
+                author_seq: 1,
+                issued: 1,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            author_public: item.admin_public_key.unwrap(),
+            action: Action::RemoveMember(RemoveMember { node: [3; 32] }),
+            signature: [0; 64],
+        };
+        let input = op.signing_input().unwrap();
+        let params = |bytes: &[u8]| json!({"signing_input_base64": STANDARD.encode(bytes)});
+        let valid = params(&input);
+        let signed = Bridge::sign_op(&valid, &item).unwrap();
+        assert_eq!(signed["public"], Hex::new(op.author_public).to_hex());
+        op.signature = *Hex::<64>::from_hex(signed["signature"].as_str().unwrap())
+            .unwrap()
+            .bytes();
+        assert!(op.verify([1; 32], 1, 1).is_ok());
         let mismatched = NetworkSigner {
             key: state.require().unwrap(),
             network: &item.network,
@@ -926,27 +939,69 @@ mod registry_tests {
             )
             .is_err()
         );
-        for body in [
-            json!({}),
-            json!({"signing_input_base64": "not base64!"}),
-            json!({"signing_input_base64": ""}),
+        let domain = b"mesh-config-op-v1\0";
+        let naked_body = input.strip_prefix(domain).unwrap();
+        let mut wrong_domain = input.clone();
+        wrong_domain[0] ^= 1;
+        let mut oversized = input.clone();
+        oversized.resize(domain.len() + MAX_OP + 1, 0);
+        let mut trailing = input.clone();
+        trailing.push(0);
+        let mut wrong_author = op;
+        wrong_author.author_public = key::load(&b).require().unwrap().public();
+        for (case, body) in [
+            ("missing", json!({})),
+            (
+                "invalid base64",
+                json!({"signing_input_base64": "not base64!"}),
+            ),
+            ("empty", params(b"")),
+            ("plain text", params(b"example")),
+            ("no domain", params(naked_body)),
+            ("wrong domain", params(&wrong_domain)),
+            ("oversized body", params(&oversized)),
+            ("domain only", params(domain)),
+            ("truncated body", params(&input[..input.len() - 1])),
+            ("trailing byte", params(&trailing)),
+            (
+                "wrong author",
+                params(&wrong_author.signing_input().unwrap()),
+            ),
         ] {
             assert_eq!(
-                Bridge::sign_op(&body, &state).unwrap_err().code(),
-                ErrorCode::InvalidArgument
+                Bridge::sign_op(&body, &item).unwrap_err().code(),
+                ErrorCode::InvalidArgument,
+                "{case}"
             );
         }
-        item.signer_file = Some(b.clone());
+        let registry = Registry {
+            networks: vec![
+                item.clone(),
+                Network {
+                    instance: "work".into(),
+                    network: "02".repeat(32),
+                    ..item.clone()
+                },
+            ],
+            errors: vec![],
+        };
+        let selected = select_network(&registry, Some("work")).unwrap();
+        assert!(network_signer(selected).ready());
+        assert_eq!(
+            Bridge::sign_op(&valid, selected).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+
+        item.signer_file = Some(b);
         assert!(network_signer(&item).state().contains("does not match"));
+        assert_eq!(
+            Bridge::sign_op(&valid, &item).unwrap_err().code(),
+            ErrorCode::SignerUnavailable
+        );
         item.signer_file = None;
         assert!(!network_signer(&item).ready());
         assert_eq!(
-            Bridge::sign_op(
-                &json!({"signing_input_base64": "ZXhhbXBsZQ=="}),
-                &network_signer(&item)
-            )
-            .unwrap_err()
-            .code(),
+            Bridge::sign_op(&valid, &item).unwrap_err().code(),
             ErrorCode::SignerUnavailable
         );
         std::fs::remove_dir_all(directory).unwrap();

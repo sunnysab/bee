@@ -23,7 +23,8 @@ const COMMIT_ID_DOMAIN: &[u8] = b"mesh-config-commit-id-v1\0";
 const SCHEMA: u16 = 1;
 const SIG_LEN: usize = 64;
 /// magic + schema + network + epoch + author + seq + issued + expires + proof + count + len.
-const OP_FIXED: usize = 201;
+const OP_BODY_FIXED: usize = 137;
+const OP_FIXED: usize = OP_BODY_FIXED + SIG_LEN;
 /// magic + op_len + seq + previous + committed_at + signature.
 const COMMIT_OVERHEAD: usize = 118;
 /// A future `issued` is tolerated for at most five seconds.
@@ -651,7 +652,22 @@ impl Op {
 
     /// Bytes only: magic, schema, counts, lengths, ordering and value bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < OP_FIXED || bytes.len() > MAX_OP {
+        let (body, signature) = bytes
+            .split_last_chunk::<SIG_LEN>()
+            .ok_or(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"))?;
+        Self::decode_body(body, *signature)
+    }
+
+    /// 解码规范的治理提案签名输入。返回的提案尚未签名，`signature` 全为零。
+    pub fn decode_signing_input(bytes: &[u8]) -> Result<Self> {
+        let body = bytes
+            .strip_prefix(OP_SIGN_DOMAIN)
+            .ok_or(Error::Invalid("MANAGEMENT_BAD_OP_SIGN_DOMAIN"))?;
+        Self::decode_body(body, [0; SIG_LEN])
+    }
+
+    fn decode_body(bytes: &[u8], signature: [u8; SIG_LEN]) -> Result<Self> {
+        if !(OP_BODY_FIXED..=MAX_OP - SIG_LEN).contains(&bytes.len()) {
             return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
         if bytes[..4] != OP_MAGIC {
@@ -665,7 +681,7 @@ impl Op {
             return Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"));
         }
         let action_len_at = 135 + 32 * count;
-        if bytes.len() < action_len_at + 2 + SIG_LEN {
+        if bytes.len() < action_len_at + 2 {
             return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
         let action_len = usize::from(u16::from_be_bytes(fixed::<2>(
@@ -675,10 +691,10 @@ impl Op {
             return Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"));
         }
         // Rejects truncation and trailing bytes alike.
-        if bytes.len() != action_len_at + 2 + action_len + SIG_LEN {
+        let action_at = action_len_at + 2;
+        if bytes.len() != action_at + action_len {
             return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
-        let action_at = action_len_at + 2;
         let op = Self {
             claims: Claims {
                 network: fixed::<32>(&bytes[6..38]),
@@ -690,8 +706,8 @@ impl Op {
                 parents: bytes[135..action_len_at].as_chunks::<32>().0.to_vec(),
             },
             author_public: fixed::<32>(&bytes[46..78]),
-            action: Action::decode(&bytes[action_at..action_at + action_len])?,
-            signature: fixed::<64>(&bytes[action_at + action_len..]),
+            action: Action::decode(&bytes[action_at..])?,
+            signature,
         };
         op.validate()?;
         Ok(op)

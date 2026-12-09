@@ -107,10 +107,11 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 `apiary.sign_op {signing_input_base64}` 用同一把 admin 私钥对治理 op 的签名输入做
 裸 Ed25519 签名，返回 `{"signature":<128 hex>,"public":<64 hex>}`。输入就是
 `management.prepare_op` 的 `signing_input_base64`（`OP_SIGN_DOMAIN ‖ body`，域已由
-服务端拼好）；桥不组 op、不持 `prepare_token`、不返回私钥。输入须为标准 base64，
-解码后不超过 `OP_SIGN_DOMAIN` + `MAX_OP`（820 字节）；密钥未就绪时
-`SIGNER_UNAVAILABLE`。这是「同 UID 本地客户端可用」的签名入口，与
-`forward_admin` 暴露面相同，只额外限定输入必须是合法 op 签名输入的形状。
+服务端拼好）。桥在落签前校验签名域和提案的规范编码，并核对提案的网络和作者
+公钥与选定网络及其 `admin_public_key` 一致。输入须为标准 base64；`MAX_OP`
+限制的是含 64 字节签名的完整提案（800 字节）。密钥未就绪时返回
+`SIGNER_UNAVAILABLE`。桥不组装提案、不验证 `prepare_token`、不返回私钥；节点
+在接收提案时判断治理权限。
 
 ## 方法白名单
 

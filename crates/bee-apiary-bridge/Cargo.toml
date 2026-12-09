@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 bee-apiary-core = { path = "../bee-apiary-core" }
+bee-core = { path = "../bee-core" }
 bee-local-config = { path = "../bee-local-config" }
 ed25519-dalek = "3.0.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -23,5 +24,5 @@ tokio = { version = "1.54.1", default-features = false, features = ["io-util", "
 zeroize = "1.9"
 
 [dev-dependencies]
-bee-core = { path = "../bee-core" }
+base64 = "0.23.1"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
