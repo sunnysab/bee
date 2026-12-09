@@ -3,11 +3,12 @@ use super::{
     MemberFence, batch_valid, lock, managed_policy_allows, member_fence_current,
     native_participation_allows, wait_tests::diagnostic_fixture,
 };
+use crate::connectivity::{management_config, test_fixtures::member_ticket};
 use bee_core::{
     Error, Result,
     identity::Identity,
     management::DhtMode,
-    membership::{Members, Ticket, TicketClaims},
+    membership::{Members, Ticket},
 };
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -17,19 +18,7 @@ use std::{
 fn member() -> Result<(Identity, Identity, Members, Ticket)> {
     let authority = Identity::generate()?;
     let subject = Identity::generate()?;
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network: [7; 32],
-            subject: subject.public(),
-            revision: 1,
-            not_before: 1000,
-            expires: 1020,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let ticket = member_ticket([7; 32], subject.public(), &authority, 1000, 1020)?;
     let mut members = Members::new([7; 32], vec![authority.public()])?;
     members.apply(ticket.clone(), 1000, 0)?;
     Ok((authority, subject, members, ticket))
@@ -59,19 +48,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
     let authority = Identity::generate()?;
     let subject = Identity::generate()?;
     let id = subject.id();
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network: [7; 32],
-            subject: subject.public(),
-            revision: 1,
-            not_before: WALL,
-            expires: WALL + 120,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let ticket = member_ticket([7; 32], subject.public(), &authority, WALL, WALL + 120)?;
     let limits = crate::Limits::default();
     let root = Identity::generate()?;
     let mut node = Node::bind_member(
@@ -317,19 +294,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
     let authority = Identity::generate()?;
     let subject = Identity::generate()?;
     let id = subject.id();
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network: [7; 32],
-            subject: subject.public(),
-            revision: 1,
-            not_before: WALL,
-            expires: WALL + 120,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let ticket = member_ticket([7; 32], subject.public(), &authority, WALL, WALL + 120)?;
     let root = Identity::generate()?;
     let mut node = Node::bind_member(
         subject,
@@ -1006,18 +971,5 @@ fn worker_member_lock_poison_and_contention_withdraw() {
         }
         assert!(!discovery.allowed.load(Ordering::Acquire));
         assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
-    }
-}
-
-fn management_config(
-    state_file: std::path::PathBuf,
-    governance_public: [u8; 32],
-) -> crate::management::Config {
-    crate::management::Config {
-        state_file,
-        governance_public,
-        epoch: 1,
-        realm: [1; 16],
-        initialize: true,
     }
 }

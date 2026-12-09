@@ -1,5 +1,6 @@
 //! Authorized isolated Native mapping cases. These are never ordinary test-suite passes.
 use super::Scratch;
+use crate::connectivity::{management_config, test_fixtures::member_ticket};
 use crate::{
     Node,
     connectivity::test_support::{self, PermitAnchors},
@@ -648,8 +649,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
     let authority = Identity::generate()?;
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
-    let ticket =
-        test_support::member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
+    let ticket = member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let node_id = ids[0].id();
@@ -1169,8 +1169,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     let authority = Identity::generate()?;
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
-    let ticket =
-        test_support::member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
+    let ticket = member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let node_id = ids[0].id();
@@ -2638,17 +2637,4 @@ fn igd_table_refuses_new_entries_past_its_bound() {
         ledger.entry(TABLE_CAP as u32).map(|entry| entry.external),
         None
     );
-}
-
-fn management_config(
-    state_file: std::path::PathBuf,
-    governance_public: [u8; 32],
-) -> crate::management::Config {
-    crate::management::Config {
-        state_file,
-        governance_public,
-        epoch: 1,
-        realm: [1; 16],
-        initialize: true,
-    }
 }

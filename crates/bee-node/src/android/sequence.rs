@@ -57,52 +57,36 @@ pub(super) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Temp(std::path::PathBuf);
-    impl Temp {
-        fn new() -> Self {
-            let id = u64::from_be_bytes(bee_core::random().unwrap());
-            let path = std::env::temp_dir().join(format!(
-                "bee-android-sequence-{}-{id:x}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn restart_preserves_sequence_and_missing_journal_never_reinitializes() {
-        let directory = Temp::new();
-        let mut journal = open(&directory.0, [1; 32], [2; 32], true).unwrap();
+        let directory = TempDir::new("bee-android-sequence");
+        let mut journal = open(directory.path(), [1; 32], [2; 32], true).unwrap();
         assert_eq!(journal.reserve(5).unwrap(), 1..6);
         drop(journal);
-        let mut journal = open(&directory.0, [1; 32], [2; 32], true).unwrap();
+        let mut journal = open(directory.path(), [1; 32], [2; 32], true).unwrap();
         assert_eq!(journal.reserve(5).unwrap(), 6..11);
         drop(journal);
-        std::fs::remove_file(directory.0.join("android.sequence")).unwrap();
+        std::fs::remove_file(directory.path().join("android.sequence")).unwrap();
         for _ in 0..2 {
             assert!(matches!(
-                open(&directory.0, [1; 32], [2; 32], true),
+                open(directory.path(), [1; 32], [2; 32], true),
                 Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
             ));
-            assert!(!directory.0.join("android.sequence").exists());
+            assert!(!directory.path().join("android.sequence").exists());
         }
     }
 
     #[test]
     fn marker_without_journal_fails_closed_after_interrupted_initialization() {
-        let directory = Temp::new();
+        let directory = TempDir::new("bee-android-sequence");
         assert!(matches!(
-            open(&directory.0, [1; 32], [2; 32], false),
+            open(directory.path(), [1; 32], [2; 32], false),
             Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
         ));
         assert!(matches!(
-            open(&directory.0, [1; 32], [2; 32], true),
+            open(directory.path(), [1; 32], [2; 32], true),
             Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
         ));
     }

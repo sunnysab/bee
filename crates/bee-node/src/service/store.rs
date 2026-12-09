@@ -492,28 +492,20 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use bee_core::{identity::Identity, membership::TicketClaims, service::Claims};
 
     const NET: NetworkId = [7; 32];
     const OWNER: NodeId = [3; 32];
     const WALL: u64 = 1_000;
 
-    struct Temp(std::path::PathBuf);
+    struct Temp(TempDir);
     impl Temp {
         fn new() -> Self {
-            let id = u64::from_be_bytes(bee_core::random().unwrap());
-            let path =
-                std::env::temp_dir().join(format!("bee-state-{}-{id:x}", std::process::id()));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(TempDir::new("bee-state"))
         }
         fn path(&self) -> std::path::PathBuf {
-            self.0.join("service.state")
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            self.0.path().join("service.state")
         }
     }
 
@@ -704,7 +696,7 @@ mod tests {
             Err(Error::Invalid("UNSAFE_SERVICE_STATE"))
         ));
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
-        let link = temp.0.join("link");
+        let link = temp.0.path().join("link");
         std::os::unix::fs::symlink(temp.path(), &link).unwrap();
         assert!(
             Store::open(&link, NET, OWNER, vec![root.public()], false).is_err(),

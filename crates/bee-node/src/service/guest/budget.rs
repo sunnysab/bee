@@ -688,23 +688,20 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use std::{os::unix::fs::symlink, path::PathBuf};
 
     const NET: [u8; 32] = [7; 32];
     const OWNER: [u8; 32] = [3; 32];
     const GRANT: [u8; 32] = [9; 32];
 
-    struct Temp(PathBuf);
+    struct Temp(TempDir);
     impl Temp {
         fn new() -> Self {
-            let id = u64::from_be_bytes(bee_core::random().unwrap());
-            let path = std::env::temp_dir()
-                .join(format!("bee-guest-budget-{}-{id:x}", std::process::id()));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
+            Self(TempDir::new("bee-guest-budget"))
         }
         fn path(&self) -> PathBuf {
-            self.0.join("budget")
+            self.0.path().join("budget")
         }
         fn open(&self, initialize: bool) -> Result<Ledger> {
             Ledger::open(&self.path(), NET, OWNER, initialize)
@@ -713,11 +710,6 @@ mod tests {
             let path = self.path();
             std::fs::write(&path, bytes).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
         }
     }
 
@@ -851,10 +843,10 @@ mod tests {
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(temp.open(false).is_err());
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
-        let link = temp.0.join("link");
+        let link = temp.0.path().join("link");
         symlink(temp.path(), &link).unwrap();
         assert!(Ledger::open(&link, NET, OWNER, false).is_err());
-        assert!(Ledger::open(&temp.0, NET, OWNER, false).is_err());
+        assert!(Ledger::open(temp.0.path(), NET, OWNER, false).is_err());
     }
 
     #[derive(Debug, PartialEq)]
@@ -1118,7 +1110,8 @@ mod tests {
         assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0);
         assert!(ledger.retired.is_empty());
         assert_eq!(std::fs::metadata(temp.path()).unwrap().len(), LENGTH as u64);
-        assert!(!temp.0.join(format!("budget{MIGRATION_SUFFIX}")).exists());
+        let migration = temp.0.path().join(format!("budget{MIGRATION_SUFFIX}"));
+        assert!(!migration.exists());
         let upgraded = std::fs::read(temp.path()).unwrap();
         assert_eq!(&upgraded[..6], b"BDGT\0\x02");
         ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();

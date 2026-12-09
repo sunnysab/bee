@@ -265,11 +265,10 @@ fn owned_native_dht_lookup_filters_poison_and_releases_socket() -> Result<()> {
 fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()> {
     use super::{Scratch, protected_key, protected_seeds};
     use crate::Node;
-    use crate::connectivity::DiscoverySeeds;
+    use crate::connectivity::{DiscoverySeeds, test_fixtures::member_ticket};
     use bee_core::management::{
         Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy,
     };
-    use bee_core::membership::{Ticket, TicketClaims};
 
     const WALL: u64 = 1000;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -279,21 +278,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     let (spec, permit, [own, seed, _]) = fixture(32)?;
     let (own_id, seed_id) = (own.id(), seed.id());
     let authority = Identity::generate()?;
-    let ticket = |subject| {
-        Ticket::sign(
-            TicketClaims {
-                network: spec.network_id,
-                subject,
-                revision: 1,
-                not_before: WALL,
-                expires: WALL + 3600,
-                relay: true,
-                data: true,
-                revoked: false,
-            },
-            &authority,
-        )
-    };
+    let ticket = |subject| member_ticket(spec.network_id, subject, &authority, WALL, WALL + 3600);
     let own_ticket = ticket(own.public())?;
     let seed_ticket = ticket(seed.public())?;
     let governance = Identity::generate()?;

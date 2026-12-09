@@ -14,6 +14,7 @@
 ))]
 
 use super::{Scratch, protected_key};
+use crate::connectivity::{management_config, test_fixtures::member_ticket};
 use crate::{
     Node,
     connectivity::test_support::{self, PermitAnchors},
@@ -27,7 +28,7 @@ use bee_core::{
         PERMANENT, PoolKind, PutAclRule, RemoveMember, ReserveAddress, RevokeCapability, Scope,
         SetConnectivityPolicy, SetIpPool, node_resource, principal_id,
     },
-    membership::{Ticket, TicketClaims},
+    membership::Ticket,
     native::{
         ConnectionLease, Endpoint, Group, Host, HostBinding, Interface, Limits, Listener,
         MappingProtocol, Protocol, Source, Spec,
@@ -854,7 +855,7 @@ fn fixture(seed: bool) -> Result<()> {
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = test_support::unix_time("NATIVE_DHT_FIXTURE_CLOCK")?;
-    let ticket = test_support::member_ticket(network, subject, &authority, wall - 1, wall + 60)?;
+    let ticket = member_ticket(network, subject, &authority, wall - 1, wall + 60)?;
 
     // The record lives on a node the bootstrap never names; only iteration can reach it. The node
     // only ever sees the relay's address, while the record itself stays in a real DHT actor one
@@ -1239,7 +1240,7 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = test_support::unix_time("NATIVE_DHT_FIXTURE_CLOCK")?;
-    let ticket = test_support::member_ticket(network, subject, &authority, wall - 1, wall + 60)?;
+    let ticket = member_ticket(network, subject, &authority, wall - 1, wall + 60)?;
 
     // The bootstrap answers `ping` and `find_node` as usual and stays silent only for `get_peers`,
     // so the query under test really stays in flight and the bootstrap can still be reached.
@@ -2049,37 +2050,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("NATIVE_CHAIN_CLOCK"))?
         .as_secs();
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network,
-            subject,
-            revision: 1,
-            not_before: wall - 1,
-            expires: wall + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let ticket = member_ticket(network, subject, &authority, wall - 1, wall + 60)?;
     // Full keeps revision one; only a successfully admitted replacement may supply the new case's
     // peer seed after the strict withdrawal stage below.
     let mut ticket_a = ticket.clone();
     // Both tickets exist before either node enrolls: each side's protected seed carries the other
     // side's ticket, and the publisher's policy needs the peer id.
-    let ticket_b = Ticket::sign(
-        TicketClaims {
-            network,
-            subject: ids_b[0].public(),
-            revision: 1,
-            not_before: wall - 1,
-            expires: wall + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        &authority,
-    )?;
+    let ticket_b = member_ticket(network, ids_b[0].public(), &authority, wall - 1, wall + 60)?;
     // The protected record holds the key the Node announces and the read-back queries.
     let key = protected_key(&scratch, network)?;
 
@@ -4174,17 +4151,4 @@ fn chain_body(mode: ChainMode) -> Result<()> {
          source={SOURCE}"
     );
     Ok(())
-}
-
-fn management_config(
-    state_file: std::path::PathBuf,
-    governance_public: [u8; 32],
-) -> crate::management::Config {
-    crate::management::Config {
-        state_file,
-        governance_public,
-        epoch: 1,
-        realm: [1; 16],
-        initialize: true,
-    }
 }

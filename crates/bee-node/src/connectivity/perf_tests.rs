@@ -5,8 +5,8 @@
 mod network;
 use super::*;
 use crate::Limits;
-use crate::connectivity::mapping::Reachability;
-use bee_core::membership::{Ticket, TicketClaims};
+use crate::connectivity::{mapping::Reachability, test_fixtures::member_ticket};
+use bee_core::membership::Ticket;
 use portmapper::GatewayBinding;
 use serde_json::{Value, json};
 use std::{
@@ -210,18 +210,12 @@ fn lan_member(
     port: u16,
 ) -> Result<(Node, Ticket)> {
     let identity = read_identity(input, name)?;
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network: network_id(&root.public()),
-            subject: identity.public(),
-            revision: 1,
-            not_before: WALL,
-            expires: WALL + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
+    let ticket = member_ticket(
+        network_id(&root.public()),
+        identity.public(),
         root,
+        WALL,
+        WALL + 60,
     )?;
     let node = Node::bind_member(
         identity,

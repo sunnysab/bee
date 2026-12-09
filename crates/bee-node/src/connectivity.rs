@@ -58,3 +58,17 @@ mod test_fixtures;
     feature = "isolated-kernel-fixture"
 ))]
 mod test_support;
+
+#[cfg(all(test, feature = "connectivity-dht"))]
+fn management_config(
+    state_file: std::path::PathBuf,
+    governance_public: [u8; 32],
+) -> crate::management::Config {
+    crate::management::Config {
+        state_file,
+        governance_public,
+        epoch: 1,
+        realm: [1; 16],
+        initialize: true,
+    }
+}

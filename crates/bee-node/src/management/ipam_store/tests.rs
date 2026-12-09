@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::TempDir;
 
 const CONTEXT: Context = Context {
     network: [7; 32],
@@ -8,21 +9,13 @@ const CONTEXT: Context = Context {
     realm: [2; 16],
 };
 
-struct Temp(std::path::PathBuf);
+struct Temp(TempDir);
 impl Temp {
     fn new() -> Self {
-        let id = u64::from_be_bytes(bee_core::random().unwrap());
-        let path = std::env::temp_dir().join(format!("bee-ipam-{}-{id:x}", std::process::id()));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TempDir::new("bee-ipam"))
     }
     fn path(&self) -> std::path::PathBuf {
-        self.0.join("management.ipam")
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        self.0.path().join("management.ipam")
     }
 }
 
@@ -167,7 +160,7 @@ fn missing_lock_context_and_permission_policy() {
         ));
     }
 
-    let link = temp.0.join("link");
+    let link = temp.0.path().join("link");
     std::os::unix::fs::symlink(temp.path(), &link).unwrap();
     assert!(Store::open(&link, CONTEXT, false, &[]).is_err());
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();

@@ -309,21 +309,15 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Temp(std::path::PathBuf);
+    use crate::test_support::TempDir;
+
+    struct Temp(TempDir);
     impl Temp {
         fn new() -> Self {
-            let id = u64::from_be_bytes(bee_core::random().unwrap());
-            let p = std::env::temp_dir().join(format!("bee-journal-{}-{id:x}", std::process::id()));
-            std::fs::create_dir(&p).unwrap();
-            Self(p)
+            Self(TempDir::new("bee-journal"))
         }
         fn path(&self) -> std::path::PathBuf {
-            self.0.join("sequence")
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            self.0.path().join("sequence")
         }
     }
     #[test]
@@ -385,7 +379,7 @@ mod tests {
             Journal::open_existing(&path, [3; 32], [2; 32]),
             Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"))
         ));
-        let link = t.0.join("link");
+        let link = t.0.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let original_error = Journal::open(&link, [1; 32], [2; 32]).err().unwrap();
         let existing_error = Journal::open_existing(&link, [1; 32], [2; 32])
@@ -458,7 +452,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn management(t: &Temp) -> crate::management::Config {
         crate::management::Config {
-            state_file: t.0.join("governance.state"),
+            state_file: t.0.path().join("governance.state"),
             governance_public: [3; 32],
             epoch: 7,
             realm: [4; 16],
@@ -505,7 +499,7 @@ mod tests {
                 0 => other.governance_public = [5; 32],
                 1 => other.epoch += 1,
                 2 => other.realm = [6; 16],
-                _ => other.state_file = t.0.join("differentx.state"),
+                _ => other.state_file = t.0.path().join("differentx.state"),
             }
             assert!(Journal::open_member(&path, [1; 32], [2; 32], false, &other).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -567,7 +561,7 @@ mod tests {
         let path = t.path();
         let held = Journal::open(&path, [1; 32], [2; 32]).unwrap();
         drop(held);
-        let link = t.0.join("link");
+        let link = t.0.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(Journal::open(&link, [1; 32], [2; 32]).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();

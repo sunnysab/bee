@@ -5,9 +5,8 @@
 
 use crate::{Node, permit::HostPermit};
 use bee_core::{
-    Error, NetworkId, Result,
+    Error, Result,
     identity::Identity,
-    membership::{Ticket, TicketClaims},
     native::{Endpoint, Group, Host, HostBinding, Interface, Listener, Protocol, Source, Spec},
 };
 use mainline::Dht;
@@ -63,28 +62,6 @@ pub(super) fn hosts(ids: &[Identity; 3]) -> Vec<HostBinding> {
             group: Group::new("local").unwrap(),
         })
         .collect()
-}
-
-pub(super) fn member_ticket(
-    network: NetworkId,
-    subject: [u8; 32],
-    authority: &Identity,
-    not_before: u64,
-    expires: u64,
-) -> Result<Ticket> {
-    Ticket::sign(
-        TicketClaims {
-            network,
-            subject,
-            revision: 1,
-            not_before,
-            expires,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        authority,
-    )
 }
 
 pub(super) fn member_limits() -> crate::Limits {

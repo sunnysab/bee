@@ -16,6 +16,8 @@ pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_pa
 mod connectivity_tests;
 mod state;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use crate::firewall::FirewallRule;

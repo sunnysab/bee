@@ -544,24 +544,10 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use bee_core::control::{Payload, UDP_MAX};
     use bee_core::membership::TicketClaims;
     const WALL: u64 = 1000;
-    struct Temp(PathBuf);
-    impl Temp {
-        fn new() -> Self {
-            let n = u64::from_be_bytes(bee_core::random().unwrap());
-            let path =
-                std::env::temp_dir().join(format!("bee-enroll-{}-{n:x}", std::process::id()));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
     fn grant(root: &Identity, subject: [u8; 32], revision: u64, expires: u64) -> Ticket {
         Ticket::sign(
             TicketClaims {
@@ -603,7 +589,7 @@ mod tests {
         )
         .unwrap()
     }
-    fn prepare_pair(root: &Identity, temp: &Temp, tickets: [&Ticket; 2]) {
+    fn prepare_pair(root: &Identity, temp: &TempDir, tickets: [&Ticket; 2]) {
         use bee_core::management::{
             Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
             ReserveAddress, SetIpPool, State, node_resource,
@@ -663,7 +649,7 @@ mod tests {
         }
         for (name, owner) in ["a", "r"].into_iter().zip(ids) {
             crate::management::initialize_rejoin(
-                &management(root, &temp.0.join(name)),
+                &management(root, &temp.path().join(name)),
                 [7; 32],
                 owner,
                 state.clone(),
@@ -700,10 +686,10 @@ mod tests {
     #[test]
     fn fresh_member_journal_can_restore_prepared_governance() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let identity = Identity::generate().unwrap();
         let ticket = grant(&root, identity.public(), 1, WALL + 60);
-        let sequence = temp.0.join("prepared");
+        let sequence = temp.path().join("prepared");
         let config = management(&root, &sequence);
         let state = bee_core::management::State::new([7; 32], root.public(), 1).unwrap();
         crate::management::initialize_rejoin(&config, [7; 32], identity.id(), state).unwrap();
@@ -714,7 +700,7 @@ mod tests {
         assert!(node.management_ready());
     }
 
-    fn pair(root: &Identity, temp: &Temp, expires: u64) -> (Vec<Node>, Ticket) {
+    fn pair(root: &Identity, temp: &TempDir, expires: u64) -> (Vec<Node>, Ticket) {
         let a = Identity::generate().unwrap();
         let r = Identity::generate().unwrap();
         let at = grant(root, a.public(), 1, expires);
@@ -722,8 +708,8 @@ mod tests {
         prepare_pair(root, temp, [&at, &rt]);
         (
             vec![
-                node(root, a, at, temp.0.join("a")),
-                node(root, r, rt.clone(), temp.0.join("r")),
+                node(root, a, at, temp.path().join("a")),
+                node(root, r, rt.clone(), temp.path().join("r")),
             ],
             rt,
         )
@@ -1004,7 +990,7 @@ mod tests {
     #[test]
     fn an_unknown_subject_joins_from_ticket_and_bootstrap_only_after_cookie_and_noise() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1038,7 +1024,7 @@ mod tests {
     fn wrong_authority_or_subject_and_mutated_rights_never_commit_membership() {
         for mutation in 0..3 {
             let root = Identity::generate().unwrap();
-            let temp = Temp::new();
+            let temp = TempDir::new("bee-enroll");
             let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
             let a = nodes[0].id();
             let r = seed(&mut nodes, rt);
@@ -1064,7 +1050,7 @@ mod tests {
     #[test]
     fn a_valid_public_ticket_does_not_replace_signature_proof_of_possession() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1098,7 +1084,7 @@ mod tests {
 
     fn rejected_introduction_keeps_existing_member(case: RejectedIntroduction) {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let r = seed(&mut nodes, rt);
         nodes[0].begin_neighbor(r, WALL, 0).unwrap();
@@ -1129,7 +1115,7 @@ mod tests {
         } else {
             (address, None)
         };
-        let auth = temp.0.join("r.auth");
+        let auth = temp.path().join("r.auth");
         let before = std::fs::read(&auth).unwrap();
         let started = receiver.stats.noise_started;
         let id = [0xa1; 16];
@@ -1246,7 +1232,7 @@ mod tests {
 
     fn ticket_signal_quota_case(case: u8) {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let remote = seed(&mut nodes, rt);
         nodes[0].begin_neighbor(remote, WALL, 0).unwrap();
@@ -1340,7 +1326,7 @@ mod tests {
     #[test]
     fn ticket_signal_replayed_initial_does_not_refund_or_charge_again() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let remote = seed(&mut nodes, rt);
         nodes[0].begin_neighbor(remote, WALL, 0).unwrap();
@@ -1372,7 +1358,7 @@ mod tests {
 
     fn queued_data_is_rejected_after_lease_expiry(receiver: usize) {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 20);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1440,7 +1426,7 @@ mod tests {
     #[test]
     fn expiry_is_applied_before_next_batch_and_clears_old_business_state() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 20);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1468,11 +1454,11 @@ mod tests {
     #[test]
     fn record_and_control_reservations_survive_a_fresh_node_context_without_reuse() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let identity = Identity::generate().unwrap();
         let ticket = grant(&root, identity.public(), 1, WALL + 60);
         let id = identity.id();
-        let path = temp.0.join("sequence");
+        let path = temp.path().join("sequence");
         let mut first = node(&root, identity, ticket.clone(), path.clone());
         let prior = first.next_record_sequence().unwrap();
         let Node {
@@ -1493,7 +1479,7 @@ mod tests {
     #[test]
     fn a_new_authority_revision_on_a_known_tuple_does_not_keep_the_old_roles() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1534,7 +1520,7 @@ mod tests {
     #[test]
     fn a_sender_cannot_use_an_expired_authority_lease_just_before_its_next_poll() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 20);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1563,7 +1549,7 @@ mod tests {
     #[test]
     fn replaying_the_same_authority_ticket_does_not_undo_a_local_revocation() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1592,8 +1578,8 @@ mod tests {
         let root = Identity::generate().unwrap();
         let identity = Identity::generate().unwrap();
         let ticket = grant(&root, identity.public(), 1, WALL + 60);
-        let temp = Temp::new();
-        let sequence = temp.0.join("sequence");
+        let temp = TempDir::new("bee-enroll");
+        let sequence = temp.path().join("sequence");
         let config = management(&root, &sequence);
         let journal =
             Journal::open_member(&sequence, [7; 32], identity.id(), true, &config).unwrap();
@@ -1637,7 +1623,7 @@ mod tests {
             result,
             Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
         ));
-        assert!(!temp.0.join("sequence.auth").exists());
+        assert!(!temp.path().join("sequence.auth").exists());
         assert!(std::fs::read(&sequence).unwrap() == before);
         assert_eq!(
             std::fs::read(&state_file).unwrap(),
@@ -1648,10 +1634,10 @@ mod tests {
     #[test]
     fn missing_companion_state_never_reinitializes_a_used_identity_journal() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let identity = Identity::generate().unwrap();
         let ticket = grant(&root, identity.public(), 1, WALL + 60);
-        let path = temp.0.join("sequence");
+        let path = temp.path().join("sequence");
         let first = node(&root, identity, ticket.clone(), path.clone());
         let Node {
             identity,
@@ -1661,7 +1647,7 @@ mod tests {
         } = first;
         drop(enrollment);
         drop(management_plane);
-        std::fs::remove_file(temp.0.join("sequence.auth")).unwrap();
+        std::fs::remove_file(temp.path().join("sequence.auth")).unwrap();
         let result = Node::bind_member(
             identity,
             Config {
@@ -1683,7 +1669,7 @@ mod tests {
     #[test]
     fn local_denial_and_expired_authorization_survive_reopening_before_a_wall_rollback() {
         let root = Identity::generate().unwrap();
-        let temp = Temp::new();
+        let temp = TempDir::new("bee-enroll");
         let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
         let a = nodes[0].id();
         let r = seed(&mut nodes, rt);
@@ -1701,7 +1687,7 @@ mod tests {
         } = old;
         drop(enrollment);
         drop(management_plane);
-        let mut receiver = node(&root, identity, own, temp.0.join("r"));
+        let mut receiver = node(&root, identity, own, temp.path().join("r"));
         assert!(receiver.trust.member(&a).is_err());
         assert!(matches!(
             receiver.admit_member_ticket(ticket.clone(), WALL, 0),
@@ -1721,15 +1707,15 @@ mod tests {
     fn a_restarted_neighbor_recovers_with_or_without_an_inflight_ready() {
         for (hold_ready, expire_validation) in [(false, false), (true, false), (false, true)] {
             let root = Identity::generate().unwrap();
-            let temp = Temp::new();
+            let temp = TempDir::new("bee-enroll");
             let first = Identity::generate().unwrap();
             let second = Identity::generate().unwrap();
             let first_ticket = grant(&root, first.public(), 1, WALL + 3600);
             let ticket = grant(&root, second.public(), 1, WALL + 3600);
             prepare_pair(&root, &temp, [&first_ticket, &ticket]);
             let mut nodes = vec![
-                node(&root, first, first_ticket, temp.0.join("a")),
-                node(&root, second, ticket.clone(), temp.0.join("r")),
+                node(&root, first, first_ticket, temp.path().join("a")),
+                node(&root, second, ticket.clone(), temp.path().join("r")),
             ];
             let relay = seed(&mut nodes, ticket);
             nodes[0].begin_neighbor(relay, WALL, 0).unwrap();
@@ -1826,8 +1812,8 @@ mod tests {
                 Config {
                     ticket: own,
                     authorities: vec![root.public()],
-                    sequence_file: temp.0.join("r"),
-                    management: management(&root, &temp.0.join("r")),
+                    sequence_file: temp.path().join("r"),
+                    management: management(&root, &temp.path().join("r")),
                 },
                 &[address],
                 Limits::default(),

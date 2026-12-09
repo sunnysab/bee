@@ -4,6 +4,7 @@ use crate::{
     Node,
     connectivity::{
         DiscoverySeeds,
+        test_fixtures::member_ticket,
         test_support::{self, PermitAnchors, member_limits, poll_nodes, poll_until},
     },
     permit::{HostPermit, fixture_build_authority},
@@ -527,7 +528,7 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
 /// One signed Ticket for one peer of the fixture network; both peers share this authority and
 /// window, so a difference between them can only come from their own subject key.
 fn peer_ticket(network: NetworkId, subject: [u8; 32], authority: &Identity) -> Result<Ticket> {
-    test_support::member_ticket(network, subject, authority, WALL, WALL + 3600)
+    member_ticket(network, subject, authority, WALL, WALL + 3600)
 }
 
 fn peer_management(scratch: &Scratch, sequence: &str) -> Result<crate::management::Config> {

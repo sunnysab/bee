@@ -4,7 +4,7 @@ use crate::{
     Limits,
     connectivity::{DiscoverySecret, DiscoverySeeds, discovery::Config, test_fixtures},
 };
-use bee_core::membership::{TICKET_LEN, Ticket, TicketClaims};
+use bee_core::membership::{TICKET_LEN, Ticket};
 use sha2::Digest;
 use std::time::Instant;
 
@@ -32,19 +32,8 @@ fn bind_member(
         identity.id(),
         scratch.0.join(format!("{name}.management")),
     )?;
-    let ticket = Ticket::sign(
-        TicketClaims {
-            network: state.network(),
-            subject: identity.public(),
-            revision: 1,
-            not_before: WALL,
-            expires: WALL + 60,
-            relay: true,
-            data: true,
-            revoked: false,
-        },
-        root,
-    )?;
+    let ticket =
+        test_fixtures::member_ticket(state.network(), identity.public(), root, WALL, WALL + 60)?;
     let node = Node::bind_member(
         identity,
         crate::enrollment::Config {
