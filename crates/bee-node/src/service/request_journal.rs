@@ -1,5 +1,6 @@
 //! 本地管理请求的有界持久记录。
 use super::{mgmt_api::Unique, runtime};
+use crate::fs::protected;
 use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -182,7 +183,7 @@ impl Journal {
         let tmp = path.join("tmp");
         match fs::symlink_metadata(&tmp) {
             Ok(_) => {
-                runtime::protected(&tmp, MAX_FILE)?;
+                protected(&tmp, MAX_FILE)?;
                 fs::remove_file(&tmp)?;
                 dir.sync_all()?;
             }
@@ -190,7 +191,7 @@ impl Journal {
             Err(error) => return Err(error.into()),
         }
         let target = path.join("records.json");
-        let (contents, created) = match runtime::protected(&target, MAX_FILE) {
+        let (contents, created) = match protected(&target, MAX_FILE) {
             Ok(bytes) => {
                 let contents: Contents = serde_json::from_slice(&bytes).map_err(|_| CORRUPT)?;
                 if contents.version != 1

@@ -57,29 +57,6 @@ pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-pub(crate) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
-    let m = f.metadata()?;
-    // SAFETY: geteuid only returns this process's effective uid.
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.permissions().mode() & 0o077 != 0
-        || m.len() > max as u64
-    {
-        return Err(Error::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
-    }
-    let mut b = Vec::new();
-    Read::by_ref(&mut f)
-        .take(max as u64 + 1)
-        .read_to_end(&mut b)?;
-    if b.len() > max {
-        return Err(bad());
-    }
-    Ok(b)
-}
 pub(super) fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1953,7 +1930,7 @@ mod tests {
         member_config::{parse_aggregate, parse_path_mode, statistics_config},
         *,
     };
-    use crate::identity;
+    use crate::{fs::protected, identity};
     use bee_core::membership::TicketClaims;
     use std::path::PathBuf;
 

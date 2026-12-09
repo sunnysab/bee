@@ -1,5 +1,6 @@
 //! Explicit local administrator workflow; the only interchange is public signed bytes.
 use super::{Context, IssueConfig, MAX_BUNDLE, REQUEST_LEN, Session};
+use crate::fs::protected;
 use bee_core::{Error, Result, membership::Ticket};
 use serde::Deserialize;
 use std::{
@@ -223,8 +224,7 @@ pub fn run(config: &Path, issuer: bool) -> Result<()> {
 /// Print RJNQ as one hex line, accept one RJNB line, and publish only a complete new state.
 fn begin(config: &Path, deadline: Instant) -> Result<()> {
     let cfg: BeginConfig =
-        crate::toml_config::deserialize(&crate::service::runtime::protected(config, 65536)?)
-            .map_err(|_| bad())?;
+        crate::toml_config::deserialize(&protected(config, 65536)?).map_err(|_| bad())?;
     let session = Session::begin(cfg.anchors.into())?;
     output(session.request(), deadline)?;
     let bundle = receive(deadline)?;
@@ -235,15 +235,14 @@ fn begin(config: &Path, deadline: Instant) -> Result<()> {
 /// Issue once from the administrator-selected current store. Never accepts a supplied snapshot.
 fn issue(config: &Path, deadline: Instant) -> Result<()> {
     let cfg: IssuerConfig =
-        crate::toml_config::deserialize(&crate::service::runtime::protected(config, 65536)?)
-            .map_err(|_| bad())?;
-    let request_hex = crate::service::runtime::protected(&cfg.request_file, REQUEST_LEN * 2 + 1)?;
+        crate::toml_config::deserialize(&protected(config, 65536)?).map_err(|_| bad())?;
+    let request_hex = protected(&cfg.request_file, REQUEST_LEN * 2 + 1)?;
     let request = unhex(
         request_hex.strip_suffix(b"\n").unwrap_or(&request_hex),
         REQUEST_LEN,
     )?;
     let governance = crate::identity::load(&cfg.governance_identity_file)?;
-    let ticket = Ticket::decode(&crate::service::runtime::protected(&cfg.ticket_file, 189)?)?;
+    let ticket = Ticket::decode(&protected(&cfg.ticket_file, 189)?)?;
     let bundle = super::issue(
         &request,
         ticket,

@@ -1,7 +1,9 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
 use crate::{
-    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment, identity,
+    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment,
+    fs::protected,
+    identity,
     network_config::{self, PacketAclSpec},
 };
 use bee_core::{
@@ -145,7 +147,7 @@ impl<'a> Field<'a> {
         Ok(path)
     }
     fn ticket(&self) -> Result<Ticket> {
-        let bytes = runtime::protected(&self.file_path()?, TICKET_LEN)?;
+        let bytes = protected(&self.file_path()?, TICKET_LEN)?;
         Ticket::decode(&bytes)
     }
 }
@@ -1306,7 +1308,7 @@ impl Config {
         permit_path: Option<&Path>,
         mode: runtime::Mode,
     ) -> Result<Self> {
-        let bytes = runtime::protected(path, MAX_CONFIG_BYTES)?;
+        let bytes = protected(path, MAX_CONFIG_BYTES)?;
         let value = parse_toml(&bytes)?;
         let removed: Vec<_> = ["duration_seconds", "business_pid", "business_inode"]
             .into_iter()

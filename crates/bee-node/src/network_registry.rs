@@ -1,5 +1,5 @@
 //! Trusted local network registry shared by the bridge and node tooling.
-use crate::service::runtime;
+use crate::fs::protected;
 use bee_core::membership::{TICKET_LEN, Ticket};
 use serde::Deserialize;
 use std::{
@@ -121,7 +121,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     if !raw.member_config.is_absolute() || raw.member_config.file_name().is_none() {
         return Err(invalid("member_config must be an absolute file path"));
     }
-    let member = runtime::protected(&raw.member_config, MAX_CONFIG)
+    let member = protected(&raw.member_config, MAX_CONFIG)
         .map_err(|e| invalid(format!("member_config: {e}")))?;
     let member: serde_json::Value = crate::toml_config::value_tree(&member)
         .map_err(|_| invalid("invalid member configuration"))?;
@@ -129,7 +129,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         .get("ticket_file")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| invalid("missing ticket_file"))?;
-    let ticket = runtime::protected(Path::new(ticket_path), TICKET_LEN)
+    let ticket = protected(Path::new(ticket_path), TICKET_LEN)
         .map_err(|e| invalid(format!("ticket_file: {e}")))?;
     let ticket = Ticket::decode(&ticket).map_err(|e| invalid(format!("invalid ticket: {e}")))?;
     if ticket.claims.network != expected {

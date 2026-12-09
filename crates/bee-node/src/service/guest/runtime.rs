@@ -1,6 +1,6 @@
 //! A separate same-binary Guest role: private per-cap crypto, never an ordinary Member Node.
 use super::super::{
-    runtime::{commands, decode, emit, hex, keys, number, protected, text, wait, wall},
+    runtime::{commands, decode, emit, hex, keys, number, text, wait, wall},
     tcp,
 };
 use super::{
@@ -8,7 +8,7 @@ use super::{
     mapping,
     network::Network,
 };
-use crate::{identity, journal::Journal, stream::Framed, tcp::Carrier, tun::Tun};
+use crate::{fs::protected, identity, journal::Journal, stream::Framed, tcp::Carrier, tun::Tun};
 use bee_core::{
     Error, Result,
     control::{ControlSender, Payload},
