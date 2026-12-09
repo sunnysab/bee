@@ -1,0 +1,545 @@
+use super::Node;
+use crate::*;
+
+impl Node {
+    /// Waits for transport I/O without processing packets. The caller also schedules
+    /// protocol maintenance deadlines and samples both clocks after this wait.
+    pub async fn ready(&mut self) -> Result<()> {
+        std::future::poll_fn(|cx| self.poll_ready(cx)).await
+    }
+
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<()>> {
+        if let Err(error) = self
+            .check_native()
+            .and_then(|()| self.check_management_available())
+        {
+            return std::task::Poll::Ready(Err(error));
+        }
+        let mut readiness = runtime::Readiness::default();
+        #[cfg(target_os = "linux")]
+        if let Some(plane) = &mut self.service_plane {
+            readiness.add(plane.poll_ready(cx));
+        }
+        if !self.transports.tcp_only {
+            for socket in &mut self.transports.sockets {
+                readiness.add(socket.poll_read_ready(cx));
+            }
+        }
+        for edge in self.transports.tcp.values_mut() {
+            let carrier = &mut edge.carrier;
+            readiness.add(carrier.poll_ready(cx));
+        }
+        readiness.finish().map(|result| result.map_err(Into::into))
+    }
+
+    /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
+    pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.native_operation(|node| node.poll_active(wall, now))
+    }
+
+    fn poll_active(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.check_native()?;
+        #[cfg(target_os = "linux")]
+        self.check_native_sockets()?;
+        self.path_runtime.paths.observe_time(wall, now / 1000);
+        #[cfg(target_os = "linux")]
+        // shortcut: 授权下限同步落盘；若持久化耗时影响收发，再移出收发线程。
+        let enrollment = self.enrollment_tick(wall, now);
+        #[cfg(all(
+            target_os = "linux",
+            any(feature = "connectivity-dht", feature = "connectivity-mapping")
+        ))]
+        if enrollment.is_err() {
+            #[cfg(feature = "connectivity-dht")]
+            self.withdraw_native_discovery();
+            #[cfg(feature = "connectivity-mapping")]
+            self.port_mapping_stop_native();
+        }
+        #[cfg(target_os = "linux")]
+        enrollment?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.service_advance(wall, now)
+            && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))
+        {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.management_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(feature = "connectivity-dht", feature = "connectivity-mapping")
+        ))]
+        if self.native_io.native.is_some() {
+            // Preserve the owner's deadline ceiling even without an active consumer.
+            let _ = self.native_member_fence(now, wall);
+        }
+        // Re-reads local mapping authority only; the backend owns all mapping IO and renewal.
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+        self.port_mapping_tick(now);
+        if let Some(view) = &mut self.access_gate.management_view {
+            let version = view.version.load(std::sync::atomic::Ordering::Acquire);
+            if !view.active() || version != view.transport_version {
+                let stale: Vec<_> = self
+                    .transports
+                    .tcp
+                    .iter()
+                    .filter(|(_, edge)| edge.carrier.has_queued_data())
+                    .map(|(key, edge)| (*key, edge.peer))
+                    .collect();
+                if view.active() {
+                    view.transport_version = version;
+                }
+                // A partially emitted TCP frame cannot be removed without corrupting the stream.
+                for ((socket, address), peer) in stale {
+                    self.withdraw_endpoint(
+                        peer,
+                        Endpoint {
+                            socket,
+                            address,
+                            tcp: true,
+                        },
+                        now,
+                    );
+                }
+            }
+        }
+        self.rotate_cookies(now)?;
+        self.admission.prune(now);
+        self.peering_tick(wall, now);
+        self.path_runtime.policy.live_neighbors = self.live(now);
+        self.path_runtime.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay)
+            && self.management_relay_allowed(now);
+        let connections: Vec<_> = self.transports.tcp.keys().copied().collect();
+        for key in connections {
+            // Node mutation is exclusive during this bounded poll; refresh the fence for each carrier.
+            #[cfg(target_os = "linux")]
+            self.sync_mapping_publication(now);
+            #[cfg(target_os = "linux")]
+            let publication = self.current_local_publication(now);
+            #[cfg(not(target_os = "linux"))]
+            let publication = None;
+            let Some(edge) = self.transports.tcp.get_mut(&key) else {
+                continue;
+            };
+            let owner = edge.peer;
+            let transport = &mut edge.carrier;
+            let kind = if transport.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
+                TransportKind::Tcp6
+            } else {
+                TransportKind::Tcp4
+            };
+            let metrics = &mut self.path_runtime.path_metrics;
+            let telemetry = &self.telemetry;
+            let result =
+                transport.poll_tracked_publication(now, publication, |path, bytes, complete| {
+                    telemetry.tx(kind, bytes, complete);
+                    if let Some(metrics) = metrics.get_mut(&path) {
+                        metrics.record_tcp_write(kind, bytes, complete);
+                        metrics.first_tx_ms.get_or_insert(now);
+                        metrics.last_tx_ms = Some(now);
+                    }
+                });
+            match result {
+                Ok(frames) => {
+                    for mut frame in frames {
+                        self.stats.tcp_received_frames += 1;
+                        if let Err(error) = self.datagram_at_from(
+                            key.0,
+                            key.1,
+                            &mut frame,
+                            wall,
+                            now,
+                            (true, Some(kind)),
+                        ) {
+                            self.record_drop(error);
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.withdraw_endpoint(
+                        owner,
+                        Endpoint {
+                            socket: key.0,
+                            address: key.1,
+                            tcp: true,
+                        },
+                        now,
+                    );
+                    if !self.live(now).contains(&owner) {
+                        self.mark_down(owner, wall, now);
+                    }
+                }
+            }
+        }
+        let mut buffer = [0u8; 65536];
+        self.expire_udp_pmtu(now);
+        for socket_index in 0..if self.transports.tcp_only {
+            0
+        } else {
+            self.transports.sockets.len()
+        } {
+            self.drain_udp_errors(socket_index, now, None);
+            for _ in 0..128 {
+                let (n, address) = match self.recv_udp_checked(socket_index, &mut buffer) {
+                    Ok(v) => v,
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(Error::Io(error))
+                        if self.drain_udp_errors(socket_index, now, None)
+                            || error.raw_os_error() == Some(libc::EMSGSIZE) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        // Both carriers refuse one datagram the same way, so neither can end
+                        // the daemon loop: an unfillable bucket is a drop, not a shutdown.
+                        if datagram_refused(&error) {
+                            self.record_drop(error);
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = self.datagram_at_from(
+                    socket_index,
+                    address,
+                    &mut buffer[..n],
+                    wall,
+                    now,
+                    (
+                        !self.transports.trusted_sockets.contains(&socket_index),
+                        Some(if address.is_ipv6() {
+                            TransportKind::Udp6
+                        } else {
+                            TransportKind::Udp4
+                        }),
+                    ),
+                ) {
+                    self.record_drop(error);
+                }
+            }
+        }
+        self.maintain(wall, now)?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.service_tick(wall, now)
+            && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))
+        {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.autonomy_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        // 本机发布与过期清理；未配置路由时是一次常量检查。
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.routing_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.controller_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        // Discovery never fails the poll: a refused hint keeps every other heuristic intact.
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        if let Err(error) = self.discovery_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        self.statistics_tick(wall, now);
+        Ok(())
+    }
+    pub(crate) fn record_drop(&mut self, error: Error) {
+        self.record_drop_count(error, 1);
+    }
+    pub(crate) fn record_drop_count(&mut self, error: Error, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.stats.dropped = self.stats.dropped.saturating_add(count);
+        let reason = match error {
+            Error::Invalid(reason) => reason,
+            Error::Wire(_) => "BAD_DATA",
+            Error::Control(_) => "BAD_CONTROL_PAYLOAD",
+            Error::Noise(_) => "NOISE_INVALID",
+            Error::Io(_) => "IO_ERROR",
+        };
+        self.telemetry.record_drop_count(reason, count);
+        self.stats.last_drop = Some(reason);
+        let total = self.stats.drop_reasons.entry(reason).or_default();
+        *total = total.saturating_add(count);
+    }
+    #[cfg(test)]
+    pub(crate) fn datagram(
+        &mut self,
+        address: SocketAddr,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+        require_hop_auth: bool,
+    ) -> Result<()> {
+        let socket = self
+            .transports
+            .sockets
+            .iter()
+            .position(|s| {
+                s.local_addr()
+                    .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
+            })
+            .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
+        self.datagram_at(socket, address, bytes, wall, now, require_hop_auth)
+    }
+    #[cfg(test)]
+    pub(crate) fn datagram_at(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+        require_hop_auth: bool,
+    ) -> Result<()> {
+        // Injection and logical-frame delivery do not prove the physical arrival transport.
+        self.datagram_at_from(
+            socket_index,
+            address,
+            bytes,
+            wall,
+            now,
+            (require_hop_auth, None),
+        )
+    }
+
+    pub(crate) fn maintain(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.reassembler.expire(now);
+        let expired: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.next_at <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            let mut p = self.pending.remove(&id).expect("collected");
+            if p.attempt >= RETRIES.len() {
+                continue;
+            }
+            let valid = p.probe
+                || self.transports.neighbors
+                    .get(&p.packet.next)
+                    .and_then(|n| n.validated.get(&(p.packet.socket, p.packet.address)))
+                    .is_some_and(|t| *t > now)
+                // A locally initiated NeighborAuth request must survive loss before Cookie proof.
+                || bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX)
+                    .is_ok_and(|frame| {
+                        if frame.origin_public != &self.identity.public()
+                            || frame.recipient != &p.packet.next
+                        {
+                            return false;
+                        }
+                        let Ok(Payload::Signal {
+                            id, mode: Mode::NeighborAuth, step: 1, ..
+                        }) = Payload::decode(frame.header.message_type, frame.payload) else {
+                            return false;
+                        };
+                        self.session_engine.handshakes.get(&id).is_some_and(|h| {
+                            h.initiator && h.mode == Mode::NeighborAuth
+                                && h.expected_epoch.is_none() && h.expires > now
+                                && h.peer == p.packet.next && h.socket == p.packet.socket
+                                && h.address == Some(p.packet.address)
+                        })
+                    });
+            if valid {
+                let _ = self.transmit(&p.packet, now);
+                self.check_native()?;
+                self.stats.retries += 1;
+            }
+            p.attempt += 1;
+            p.next_at = now + RETRIES.get(p.attempt).copied().unwrap_or(3200);
+            self.pending.insert(id, p);
+        }
+        if self.last_maintenance == Some(now / 1000) {
+            return Ok(());
+        }
+        self.last_maintenance = Some(now / 1000);
+        let neighbors = self.links(now);
+        let epochs = self.epochs();
+        let access = Access {
+            trust: &self.trust,
+            neighbors: &neighbors,
+            epochs: &epochs,
+        };
+        let effects = self.path_runtime.paths.tick(now / 1000, &access);
+        let _ = self.effects(effects, None, wall, now);
+        let mut retained_paths = BTreeSet::new();
+        for edge in self.transports.tcp.values() {
+            let stream = &edge.carrier;
+            stream.retain_path_ids(&mut retained_paths);
+        }
+        for retired in self
+            .path_runtime
+            .paths
+            .reap_retired(wall, now / 1000, &retained_paths)
+        {
+            self.path_runtime.source_paths.remove(&retired);
+            self.path_runtime.path_metrics.remove(&retired);
+        }
+        for (id, h) in self.session_engine.expire_handshakes(now) {
+            #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+            let _ = id;
+            // A feedback entry belongs only to a started discovery-origin NeighborAuth dial.
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            if h.mode == Mode::NeighborAuth
+                && h.initiator
+                && let Some(address) = h.address
+            {
+                self.discovery_neighbor_finished(h.peer, address, id, true, now);
+            }
+            // One half-open dial that reached its own deadline instead of a mutual READY.
+            if h.initiator {
+                self.telemetry
+                    .add(crate::telemetry::Counter::DialTimeouts, 1);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.enrollment.is_some() {
+            let failed: Vec<_> = self
+                .challenges
+                .values()
+                .filter(|c| c.expires <= now && c.path == [0; 16] && c.candidate == 0)
+                .map(|c| {
+                    (
+                        c.peer,
+                        Endpoint {
+                            socket: c.socket,
+                            address: c.address,
+                            tcp: c.tcp,
+                        },
+                        c.message_id,
+                    )
+                })
+                .collect();
+            for (peer, endpoint, message) in failed {
+                self.pending.remove(&message);
+                self.withdraw_endpoint(peer, endpoint, now);
+                if !self.live(now).contains(&peer) {
+                    self.mark_down(peer, wall, now);
+                }
+            }
+        }
+        self.challenges.retain(|_, c| c.expires > now);
+        self.candidates.retain(|_, (_, expires)| *expires > wall);
+        self.label_rates
+            .retain(|label, _| self.path_runtime.paths.labels.get(*label).is_ok());
+        // Candidate/probe expiry, bounded probe retransmission and endpoint-table GC.
+        if self.rebind_tick(now).is_err() {
+            self.stats.control_errors += 1;
+        }
+        if let Err(error) = self.stun_tick_active(now) {
+            self.record_drop(error);
+        }
+        let idle: Vec<_> = self
+            .transports
+            .neighbors
+            .iter()
+            .filter(|(peer, neighbor)| {
+                // An in-flight attempt owns its tuple before that tuple is validated, so the
+                // placeholder lives exactly as long as the attempt does.
+                let attempting = self
+                    .session_engine
+                    .handshakes
+                    .values()
+                    .any(|h| h.peer == **peer);
+                neighbor.dynamic
+                    && !attempting
+                    && (neighbor.endpoints.values().all(|until| *until <= now)
+                        || (!self.session_engine.hop_preferred.contains_key(*peer)
+                            && !self.session_engine.preferred.contains_key(*peer)))
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in idle {
+            self.mark_down(peer, wall, now);
+            self.transports.neighbors.remove(&peer);
+            self.path_runtime.routes.retain(|_, next| *next != peer);
+        }
+        self.responses.retain(|_, c| c.expires > wall);
+        // Keep old keys while labels or source paths still reference their Epoch.
+        let mut needed = BTreeSet::new();
+        for label in 1..=u16::MAX {
+            if let Ok(b) = self.path_runtime.paths.labels.get(label)
+                && b.lease_until > now / 1000
+                && let Action::Deliver { peer, epoch } = b.action
+            {
+                needed.insert((peer, epoch));
+            }
+        }
+        for path in &self.path_runtime.source_paths {
+            if let Ok(r) = self.path_runtime.paths.route(*path, now / 1000) {
+                needed.insert((r.peer, r.epoch));
+            }
+        }
+        self.session_engine.retain_epochs(
+            needed,
+            self.path_runtime.paths.hop_references(),
+            &self.trust,
+        );
+        self.reassembler.retain_scoped_epochs(
+            SessionScope::Member(self.trust.network),
+            &self.session_engine.sessions.keys().copied().collect(),
+        );
+        #[cfg(target_os = "linux")]
+        let probe_interval = if self.enrollment.is_some() {
+            5000
+        } else {
+            PROBE_INTERVAL_MS
+        };
+        #[cfg(not(target_os = "linux"))]
+        let probe_interval = PROBE_INTERVAL_MS;
+        if now.saturating_sub(self.last_probe) >= probe_interval {
+            let result = self.probe_all(wall, now);
+            #[cfg(target_os = "linux")]
+            if self.enrollment.is_some() && result.is_err() {
+                self.stats.control_errors += 1;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = result;
+        }
+        Ok(())
+    }
+
+    /// One inbound datagram, accepted, authorized and charged by the transport policy.
+    pub(crate) fn recv_udp_checked(
+        &mut self,
+        index: usize,
+        buffer: &mut [u8],
+    ) -> Result<(usize, SocketAddr)> {
+        self.check_native_sockets()?;
+        let socket = self
+            .transports
+            .sockets
+            .get(index)
+            .ok_or(Error::Invalid("NO_SOCKET"))?;
+        let result = self.native_io.recv_udp(socket, buffer);
+        if result.is_err() {
+            self.check_native()?;
+        }
+        let (n, remote) = result?;
+        if self.native_io.native.is_none() {
+            let local = self.transports.sockets[index].local_addr()?;
+            if let Err(error) = self.native_io.check_received_udp(local, remote, n) {
+                self.check_native()?;
+                return Err(error);
+            }
+        }
+        Ok((n, remote))
+    }
+}
