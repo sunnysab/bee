@@ -221,8 +221,17 @@ impl Node {
                     return Err(Error::Invalid("BAD_PROBE_ACK"));
                 }
                 let message_id = c.message_id;
+                let sent_at = c.sent_at;
+                let retransmitted = c.retransmitted;
                 self.pending.remove(&message_id);
                 self.challenges.remove(id);
+                if let Some(sent_at) = sent_at {
+                    let rtt_us = (!retransmitted)
+                        .then(|| now.checked_sub(sent_at))
+                        .flatten()
+                        .map(|elapsed| elapsed.saturating_mul(1000).min(u32::MAX as u64) as u32);
+                    self.observe_neighbor_probe(ingress, endpoint, true, rtt_us);
+                }
                 self.refresh_validated_transport(ingress, endpoint, now)?;
                 // 反射观测定义在 `autonomy::reflection`，其前提是 Linux 的 permit 声明、
                 // 成员租约与 DHT 种子集合。Android 不做反射观测：这里不记录任何外部地址，

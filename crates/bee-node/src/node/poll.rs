@@ -358,6 +358,13 @@ impl Node {
                         })
                     });
             if valid {
+                if p.probe {
+                    for challenge in self.challenges.values_mut() {
+                        if challenge.message_id == id {
+                            challenge.retransmitted = true;
+                        }
+                    }
+                }
                 let _ = self.transmit(&p.packet, now);
                 self.check_native()?;
                 self.stats.retries += 1;
@@ -408,6 +415,24 @@ impl Node {
                 self.telemetry
                     .add(crate::telemetry::Counter::DialTimeouts, 1);
             }
+        }
+        let expired_probes: Vec<_> = self
+            .challenges
+            .values()
+            .filter(|c| c.expires <= now && c.sent_at.is_some())
+            .map(|c| {
+                (
+                    c.peer,
+                    Endpoint {
+                        socket: c.socket,
+                        address: c.address,
+                        tcp: c.tcp,
+                    },
+                )
+            })
+            .collect();
+        for (peer, endpoint) in expired_probes {
+            self.observe_neighbor_probe(peer, endpoint, false, None);
         }
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() {

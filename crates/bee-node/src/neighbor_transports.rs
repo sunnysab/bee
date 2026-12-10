@@ -80,6 +80,7 @@ impl NeighborTransports {
                     validated: BTreeMap::new(),
                     endpoints: BTreeMap::new(),
                     dynamic: true,
+                    probes: BTreeMap::new(),
 
                     output: Bucket::new(PEER_CONTROL_OUTPUT_BYTES, PEER_CONTROL_OUTPUT_BYTES),
                     signatures: Bucket::new(limits.neighbor.burst, limits.neighbor.per_second),
@@ -111,6 +112,7 @@ impl NeighborTransports {
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
                 validated: BTreeMap::new(),
                 dynamic: false,
+                probes: BTreeMap::new(),
                 output: Bucket::new(PEER_CONTROL_OUTPUT_BYTES, PEER_CONTROL_OUTPUT_BYTES),
                 signatures: Bucket::new(limits.neighbor.burst, limits.neighbor.per_second),
             },

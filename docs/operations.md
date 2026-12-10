@@ -2,6 +2,8 @@
 
 日常查询以实际运行 UID 执行 `bee member status`、`bee member show` 与 `bee member stats --json`。`show` 概览对端、路由与路径流量；`stats` 的 `bee.stats.v1` 记录进程生命周期计数，查询不会清零。统计不可得时退出 5 且输出状态文档与 `statistics_error`。本地计数、监听和已安装路径都不证明业务已送达；按[连通性诊断](member-connectivity.md#诊断顺序)用双端业务往返确认。进程模式、停止与控制错误见[成员配置](member-daemon.md#控制权限与结果)。
 
+`show` 的 `neighbor probe` 按邻居端点、socket 和传输类型报告已有健康探测。`rtt_us` 是未重传的应用探测 RTT 的 7/8 EWMA，单调时钟以毫秒采样并换算为微秒；`loss_ppm` 是已完成探测周期中的超时比例，重传后收到确认仍算成功。它们不代表 DATA 包丢失率或多跳路径端到端质量；路径级 `paths[].rtt_us` 和 `paths[].loss_ppm` 没有端到端探测样本时保持 `null`。每个邻居最多保留 128 个端点的统计；邻居移除或进程重启后，其统计随之清除。
+
 ## 时钟与证书
 
 两端 wall clock 需在约 1 秒内同步。每次握手签发从当前时间减 1 秒到加 7200 秒的绑定证书，过早或过期拒绝；运行中不要手工改表。票据与策略同样按墙钟过期；持久拒绝不能靠调回时钟清除，票据需按正常流程更高 revision 更新。

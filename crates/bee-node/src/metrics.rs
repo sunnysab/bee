@@ -13,6 +13,34 @@ pub struct TransportMetrics {
     pub rx_bytes: u64,
 }
 
+/// 邻居端点的应用探测统计；丢包率表示整个探测周期未收到确认的比例。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ProbeMetrics {
+    pub probe_sent: u64,
+    pub probe_received: u64,
+    pub rtt_us: Option<u32>,
+    pub loss_ppm: Option<u32>,
+}
+
+impl ProbeMetrics {
+    pub fn observe(&mut self, received: bool, rtt_us: Option<u32>) {
+        self.probe_sent += 1;
+        if received {
+            self.probe_received += 1;
+            if let Some(sample) = rtt_us {
+                self.rtt_us = Some(match self.rtt_us {
+                    None => sample,
+                    Some(previous) => ((previous as u64 * 7 + sample as u64) / 8) as u32,
+                });
+            }
+        }
+        self.loss_ppm = Some(
+            ((self.probe_sent - self.probe_received) as u128 * 1_000_000 / self.probe_sent as u128)
+                as u32,
+        );
+    }
+}
+
 /// Metrics for one authenticated path and installer generation.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct PathMetrics {
@@ -92,23 +120,18 @@ impl PathMetrics {
 
     /// `Some(rtt)` is a confirmed application probe; `None` is a timeout and
     /// never fabricates an RTT sample.
-    #[cfg(any(test, feature = "test-harness"))]
     pub fn observe_probe(&mut self, rtt_us: Option<u32>) {
-        self.probe_sent += 1;
-        if let Some(sample) = rtt_us {
-            self.probe_received += 1;
-            self.rtt_us = Some(match self.rtt_us {
-                None => sample,
-                Some(previous) => {
-                    // u64 intermediates keep the weighted sum from overflowing u32.
-                    ((previous as u64 * 7 + sample as u64) / 8) as u32
-                }
-            });
-        }
-        self.loss_ppm = Some(
-            ((self.probe_sent - self.probe_received) as u128 * 1_000_000 / self.probe_sent as u128)
-                as u32,
-        );
+        let mut probe = ProbeMetrics {
+            probe_sent: self.probe_sent,
+            probe_received: self.probe_received,
+            rtt_us: self.rtt_us,
+            loss_ppm: self.loss_ppm,
+        };
+        probe.observe(rtt_us.is_some(), rtt_us);
+        self.probe_sent = probe.probe_sent;
+        self.probe_received = probe.probe_received;
+        self.rtt_us = probe.rtt_us;
+        self.loss_ppm = probe.loss_ppm;
     }
 }
 
@@ -152,6 +175,17 @@ mod tests {
         assert_eq!(m.transports[2].rx_bytes, 5);
         assert_eq!(m.transports[3].rx_bytes, 11);
         assert_eq!(m.rx_verified_bytes, 16);
+    }
+
+    #[test]
+    fn retransmitted_confirmation_counts_as_received_without_rtt() {
+        let mut m = ProbeMetrics::default();
+        m.observe(true, Some(10_000));
+        m.observe(true, None);
+        m.observe(false, None);
+        assert_eq!((m.probe_sent, m.probe_received), (3, 2));
+        assert_eq!(m.rtt_us, Some(10_000));
+        assert_eq!(m.loss_ppm, Some(333_333));
     }
 
     #[test]

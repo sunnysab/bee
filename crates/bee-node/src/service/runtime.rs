@@ -729,6 +729,12 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
                 "peer": hex(peer),
                 "configured": configured.collect::<Vec<_>>(),
                 "live_endpoints": live.collect::<Vec<_>>(),
+                "probes": neighbor.probes.iter().map(|(endpoint, metrics)| json!({
+                    "address": endpoint.address,
+                    "socket": endpoint.socket,
+                    "transport": if endpoint.tcp { "tcp" } else { "udp" },
+                    "metrics": metrics,
+                })).collect::<Vec<_>>(),
                 "hop_epoch_installed": node.neighbor_epoch(*peer).is_some(),
                 "live_validated_tuples": neighbor
                     .validated

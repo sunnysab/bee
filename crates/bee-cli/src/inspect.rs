@@ -269,6 +269,7 @@ struct Neighbor {
     live: Vec<String>,
     hop_epoch: bool,
     validated_tuples: u64,
+    probes: Vec<Value>,
 }
 
 /// 一个远端成员。`active_paths` 为 `None` 表示它只出现在 `scheduler.paths` 里，
@@ -329,6 +330,11 @@ impl StatusView {
                         live: strings(neighbor, "live_endpoints"),
                         hop_epoch: flag(neighbor, "hop_epoch_installed", code)?,
                         validated_tuples: number(neighbor, "live_validated_tuples", code)?,
+                        probes: neighbor
+                            .get("probes")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default(),
                     },
                 ))
             })
@@ -967,6 +973,20 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             }
             writeln!(out, "  hop epoch: {}", yes_no(neighbor.hop_epoch))?;
             writeln!(out, "  validated tuples: {}", neighbor.validated_tuples)?;
+            for probe in &neighbor.probes {
+                let metrics = &probe["metrics"];
+                writeln!(
+                    out,
+                    "  neighbor probe: {} {} socket={} rtt_us={} loss_ppm={} probe={}/{}",
+                    probe["transport"].as_str().unwrap_or("?"),
+                    probe["address"].as_str().unwrap_or("?"),
+                    sample(probe["socket"].as_u64()),
+                    sample(metrics["rtt_us"].as_u64()),
+                    sample(metrics["loss_ppm"].as_u64()),
+                    sample(metrics["probe_sent"].as_u64()),
+                    sample(metrics["probe_received"].as_u64())
+                )?;
+            }
         }
         if let Some(active) = peer.active_paths {
             writeln!(out, "  active paths: {active}")?;

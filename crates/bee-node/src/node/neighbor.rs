@@ -11,6 +11,7 @@ pub(crate) struct Neighbor {
     pub(crate) dynamic: bool,
     pub(crate) output: Bucket,
     pub(crate) signatures: Bucket,
+    pub(crate) probes: BTreeMap<Endpoint, metrics::ProbeMetrics>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Endpoint {
@@ -46,6 +47,8 @@ pub(crate) struct Challenge {
     pub(crate) path: PathId,
     pub(crate) candidate: u32,
     pub(crate) message_id: PathId,
+    pub(crate) sent_at: Option<u64>,
+    pub(crate) retransmitted: bool,
     pub(crate) expires: u64,
 }
 
@@ -604,6 +607,8 @@ impl Node {
                     path: [0; 16],
                     candidate: 0,
                     message_id,
+                    sent_at: None,
+                    retransmitted: false,
                     expires: now + {
                         #[cfg(target_os = "linux")]
                         {
@@ -621,10 +626,31 @@ impl Node {
                 },
             );
             self.transmit(&packet, now)?;
+            if let Some(challenge) = self.challenges.get_mut(&id) {
+                challenge.sent_at = Some(now);
+            }
         }
         self.last_probe = now;
         Ok(())
     }
+    pub(super) fn observe_neighbor_probe(
+        &mut self,
+        peer: NodeId,
+        endpoint: Endpoint,
+        received: bool,
+        rtt_us: Option<u32>,
+    ) {
+        if let Some(neighbor) = self.transports.neighbors.get_mut(&peer)
+            && (neighbor.probes.contains_key(&endpoint) || neighbor.probes.len() < 128)
+        {
+            neighbor
+                .probes
+                .entry(endpoint)
+                .or_default()
+                .observe(received, rtt_us);
+        }
+    }
+
     pub(crate) fn refresh_validated_transport(
         &mut self,
         peer: NodeId,
@@ -865,4 +891,89 @@ pub(crate) fn socket_address(family: u8, port: u16, ip: [u8; 16]) -> Result<Sock
         return Err(Error::Invalid("BAD_CANDIDATE_PORT"));
     }
     Ok(SocketAddr::new(ip, port))
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use crate::experiment::{WALL, pump};
+    use bee_core::identity::{Identity, Trust};
+
+    fn pair() -> Vec<Node> {
+        let identities = [Identity::generate().unwrap(), Identity::generate().unwrap()];
+        let mut trust = Trust::new([7; 32]);
+        for identity in &identities {
+            trust.add(identity.public(), true, true);
+        }
+        let mut nodes: Vec<_> = identities
+            .into_iter()
+            .map(|identity| {
+                Node::bind_trusted_lab(identity, trust.clone(), &[([127, 0, 0, 1], 0).into()])
+                    .unwrap()
+            })
+            .collect();
+        let ids = [nodes[0].id(), nodes[1].id()];
+        let addresses = [nodes[0].addresses().unwrap(), nodes[1].addresses().unwrap()];
+        nodes[0].add_peer(ids[1], addresses[1].clone()).unwrap();
+        nodes[1].add_peer(ids[0], addresses[0].clone()).unwrap();
+        nodes
+    }
+
+    #[test]
+    fn neighbor_probe_samples_ack_timeout_and_retransmission() {
+        let mut nodes = pair();
+        let peer = nodes[1].id();
+        nodes[0].probe_all(WALL, 0).unwrap();
+        pump(&mut nodes, 100).unwrap();
+        let metrics = nodes[0].transports.neighbors[&peer]
+            .probes
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(
+            (
+                metrics.probe_sent,
+                metrics.probe_received,
+                metrics.rtt_us,
+                metrics.loss_ppm
+            ),
+            (1, 1, Some(100_000), Some(0))
+        );
+        assert!(nodes[0].path_metrics().is_empty());
+        nodes[0].probe_all(WALL + 1, 1000).unwrap();
+        nodes[0].maintain(WALL + 11, 11_000).unwrap();
+        let metrics = nodes[0].transports.neighbors[&peer]
+            .probes
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(
+            (
+                metrics.probe_sent,
+                metrics.probe_received,
+                metrics.rtt_us,
+                metrics.loss_ppm
+            ),
+            (2, 1, Some(100_000), Some(500_000))
+        );
+        let mut retried = pair();
+        let peer = retried[1].id();
+        retried[0].probe_all(WALL, 0).unwrap();
+        retried[0].maintain(WALL, 300).unwrap();
+        pump(&mut retried, 300).unwrap();
+        let metrics = retried[0].transports.neighbors[&peer]
+            .probes
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(
+            (
+                metrics.probe_sent,
+                metrics.probe_received,
+                metrics.rtt_us,
+                metrics.loss_ppm
+            ),
+            (1, 1, None, Some(0))
+        );
+    }
 }
