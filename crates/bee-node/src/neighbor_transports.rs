@@ -229,16 +229,37 @@ impl NeighborTransports {
         epochs: &BTreeMap<NodeId, EpochId>,
         rank: impl Fn(Endpoint) -> u8,
     ) -> Result<Endpoint> {
-        let preferred = self.ready_endpoint(peer, now, ipv6, &rank)?;
         let usable = |endpoint| {
             self.observed_udp_limit(peer, endpoint, now, epochs)
                 .is_none_or(|limit| limit >= DATA_FRAME_MIN)
         };
-        if usable(preferred) {
-            return Ok(preferred);
+        let preferred = self
+            .select_ready_endpoint(peer, now, ipv6, usable, &rank)
+            .ok_or_else(|| {
+                if self.ready_endpoint(peer, now, ipv6, &rank).is_err() {
+                    Error::Invalid("NO_VALIDATED_TRANSPORT")
+                } else {
+                    Error::Invalid("MTU_TOO_SMALL")
+                }
+            })?;
+        if !preferred.tcp
+            && bee_core::transport::is_shared_address_space(preferred.address.ip())
+            && let Some(public) = self.select_ready_endpoint(
+                peer,
+                now,
+                ipv6,
+                |endpoint| {
+                    !endpoint.tcp
+                        && rank(endpoint) == rank(preferred)
+                        && matches!(endpoint.address, SocketAddr::V4(address) if bee_core::native::public_dht_target(address))
+                        && usable(endpoint)
+                },
+                &rank,
+            )
+        {
+            return Ok(public);
         }
-        self.select_ready_endpoint(peer, now, ipv6, usable, rank)
-            .ok_or(Error::Invalid("MTU_TOO_SMALL"))
+        Ok(preferred)
     }
 
     pub(super) fn ready_control_endpoint(
