@@ -1,11 +1,9 @@
 //! Bind discovery in the calling thread's network namespace.
+//!
+//! 取数与类型判定由 `bee-interface` 提供；这里只保留选路策略。
 use bee_core::{Error, Result};
-use std::{
-    collections::BTreeMap,
-    ffi::CStr,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-};
+use bee_interface::{Address, InterfaceInfo, enumerate};
+use std::net::{IpAddr, SocketAddr};
 
 /// Maximum number of automatically selected devices or explicit bind declarations.
 pub const MAX_BIND_INTERFACES: usize = 4;
@@ -32,21 +30,7 @@ impl FamilyPreference {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Address {
-    pub ip: IpAddr,
-    /// Linux IFA_F_* flags (not interface IFF_* flags).
-    pub flags: u32,
-}
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Interface {
-    pub flags: u32,
-    pub hardware_type: u16,
-    /// Kernel IFLA_INFO_KIND, never inferred from a device's name.
-    pub kind: Option<String>,
-    pub addresses: Vec<Address>,
-}
-pub(crate) type Interfaces = BTreeMap<String, Interface>;
+pub(crate) type Interfaces = Vec<InterfaceInfo>;
 
 fn failed() -> Error {
     Error::Invalid("BIND_DISCOVERY_FAILED")
@@ -54,9 +38,12 @@ fn failed() -> Error {
 
 fn usable(address: &Address) -> bool {
     let ip = address.ip;
-    let bad_flags = libc::IFA_F_TENTATIVE | libc::IFA_F_DADFAILED | libc::IFA_F_DEPRECATED;
-    address.flags & bad_flags == 0
-        && !(ip.is_ipv6() && address.flags & libc::IFA_F_TEMPORARY != 0)
+    let flags = address.flags;
+    !flags.tentative
+        && !flags.duplicate
+        && !flags.deprecated
+        // IPv6 隐私地址；IPv4 的同一位表示次要地址，仍可绑定。
+        && !(ip.is_ipv6() && flags.temporary)
         && !ip.is_unspecified()
         && !ip.is_multicast()
         && !ip.is_loopback()
@@ -71,41 +58,38 @@ fn usable(address: &Address) -> bool {
         }
 }
 
-fn eligible(name: &str, interface: &Interface, tun_name: Option<&str>) -> bool {
-    interface.flags & libc::IFF_UP as u32 != 0
-        && interface.flags & libc::IFF_LOOPBACK as u32 == 0
-        && interface.flags & libc::IFF_POINTOPOINT as u32 == 0
-        && interface.hardware_type != libc::ARPHRD_NONE
-        && interface.hardware_type != libc::ARPHRD_LOOPBACK
-        && !matches!(
-            interface.kind.as_deref(),
-            Some("veth" | "tun" | "tap" | "wireguard" | "dummy" | "ifb")
-        )
-        && tun_name != Some(name)
-        && !["docker", "br-", "cni", "flannel", "virbr", "tailscale"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+/// 硬禁止档：任何显式声明都不能覆盖。
+fn permitted(interface: &InterfaceInfo) -> bool {
+    interface.up && !interface.loopback
 }
 
-/// Pure selection: map order, then IPv4/IPv6 and address bytes; never truncates.
-/// An explicit interface bypasses automatic device exclusions, not address qualification.
+/// 自动选择：硬禁止档之上再加设备类型判断。
+fn eligible(interface: &InterfaceInfo) -> bool {
+    permitted(interface) && bee_interface::is_eligible(interface)
+}
+
+/// Pure selection: snapshot order (names), then IPv4/IPv6 and address bytes; never
+/// truncates. An explicit interface bypasses the device-type exclusions, not the hard
+/// tier or address qualification.
 pub(crate) fn select(
-    interfaces: &Interfaces,
+    interfaces: &[InterfaceInfo],
     explicit: Option<&str>,
     port: u16,
-    tun_name: Option<&str>,
 ) -> Result<Vec<(String, SocketAddr)>> {
     if let Some(name) = explicit
-        && !interfaces.contains_key(name)
+        && !interfaces.iter().any(|interface| interface.name == name)
     {
         return Err(Error::Invalid("BIND_INTERFACE_NOT_FOUND"));
     }
     let mut result = Vec::new();
     let mut count = 0;
-    for (name, interface) in interfaces {
-        if explicit.is_some_and(|wanted| wanted != name)
-            || (explicit.is_none() && !eligible(name, interface, tun_name))
-        {
+    for interface in interfaces {
+        let name = interface.name.as_str();
+        let selected = match explicit {
+            Some(wanted) => wanted == name && permitted(interface),
+            None => eligible(interface),
+        };
+        if !selected {
             continue;
         }
         let mut addresses: Vec<_> = interface
@@ -129,7 +113,7 @@ pub(crate) fn select(
         result.extend(
             addresses
                 .into_iter()
-                .map(|ip| (name.clone(), SocketAddr::new(ip, port))),
+                .map(|ip| (name.to_owned(), SocketAddr::new(ip, port))),
         );
     }
     if result.is_empty() {
@@ -142,342 +126,41 @@ pub(crate) fn select(
     Ok(result)
 }
 
-fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
-    Ok(u16::from_ne_bytes(
-        bytes
-            .get(offset..offset + 2)
-            .ok_or_else(failed)?
-            .try_into()
-            .map_err(|_| failed())?,
-    ))
-}
-fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
-    Ok(u32::from_ne_bytes(
-        bytes
-            .get(offset..offset + 4)
-            .ok_or_else(failed)?
-            .try_into()
-            .map_err(|_| failed())?,
-    ))
-}
-fn aligned(len: usize) -> usize {
-    (len + 3) & !3
-}
-
-fn attributes(mut bytes: &[u8], mut visit: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<()> {
-    while !bytes.is_empty() {
-        let len = u16_at(bytes, 0)? as usize;
-        if len < 4 || len > bytes.len() {
-            return Err(failed());
-        }
-        visit(u16_at(bytes, 2)? & 0x3fff, &bytes[4..len])?;
-        if len == bytes.len() {
-            break;
-        }
-        bytes = bytes.get(aligned(len)..).ok_or_else(failed)?;
-    }
-    Ok(())
-}
-
-/// Rtnetlink supplies device kinds and per-address flags that getifaddrs omits.
-/// The socket and getifaddrs both observe this thread's namespace, unlike a host sysfs mount.
-fn dump(kind: u16, sequence: u32, mut visit: impl FnMut(u16, &[u8]) -> Result<()>) -> Result<()> {
-    // SAFETY: socket has no pointer arguments and its successful fd is owned below.
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::NETLINK_ROUTE,
-        )
-    };
-    if raw < 0 {
-        return Err(failed());
-    }
-    // SAFETY: raw is a newly created descriptor with no other owner.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let timeout = libc::timeval {
-        tv_sec: 2,
-        tv_usec: 0,
-    };
-    // SAFETY: timeout is a valid timeval for the duration of setsockopt.
-    if unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&timeout as *const libc::timeval).cast(),
-            std::mem::size_of_val(&timeout) as libc::socklen_t,
-        )
-    } != 0
-    {
-        return Err(failed());
-    }
-    let mut request = [0u8; 32];
-    request[..4].copy_from_slice(&32u32.to_ne_bytes());
-    request[4..6].copy_from_slice(&kind.to_ne_bytes());
-    request[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16).to_ne_bytes());
-    request[8..12].copy_from_slice(&sequence.to_ne_bytes());
-    // SAFETY: all-zero sockaddr_nl is valid before assigning AF_NETLINK; pid 0 is the kernel.
-    let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    kernel.nl_family = libc::AF_NETLINK as u16;
-    // SAFETY: request and kernel point to initialized objects with the stated lengths.
-    if unsafe {
-        libc::sendto(
-            fd.as_raw_fd(),
-            request.as_ptr().cast(),
-            request.len(),
-            0,
-            (&kernel as *const libc::sockaddr_nl).cast(),
-            std::mem::size_of_val(&kernel) as libc::socklen_t,
-        )
-    } != request.len() as isize
-    {
-        return Err(failed());
-    }
-    let mut buffer = [0u8; 32768];
-    loop {
-        // SAFETY: buffer is writable for its entire size. MSG_TRUNC reports oversized datagrams.
-        let len = unsafe {
-            libc::recv(
-                fd.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                libc::MSG_TRUNC,
-            )
-        };
-        if len <= 0 || len as usize > buffer.len() {
-            return Err(failed());
-        }
-        let mut bytes = &buffer[..len as usize];
-        while !bytes.is_empty() {
-            let len = u32_at(bytes, 0)? as usize;
-            if len < 16 || len > bytes.len() || u32_at(bytes, 8)? != sequence {
-                return Err(failed());
-            }
-            if u16_at(bytes, 6)? & libc::NLM_F_DUMP_INTR as u16 != 0 {
-                return Err(failed());
-            }
-            let kind = u16_at(bytes, 4)?;
-            if kind == libc::NLMSG_DONE as u16 {
-                if len >= 20 && u32_at(bytes, 16)? != 0 {
-                    return Err(failed());
-                }
-                return Ok(());
-            }
-            if kind == libc::NLMSG_ERROR as u16 || kind == libc::NLMSG_OVERRUN as u16 {
-                return Err(failed());
-            }
-            visit(kind, &bytes[16..len])?;
-            bytes = bytes.get(aligned(len)..).ok_or_else(failed)?;
-        }
-    }
-}
-
+/// 采集当前命名空间的网卡。失败时没有名字可供回退，只能整体失败。
 pub(crate) fn discover() -> Result<Interfaces> {
-    let mut head = std::ptr::null_mut();
-    // SAFETY: head is writable; the successful list is freed exactly once by List.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(failed());
-    }
-    struct List(*mut libc::ifaddrs);
-    impl Drop for List {
-        fn drop(&mut self) {
-            // SAFETY: this is the original getifaddrs list and has not been freed.
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-    let _list = List(head);
-    let mut interfaces = Interfaces::new();
-    let mut indices = BTreeMap::new();
-    let mut cursor = head;
-    while !cursor.is_null() {
-        // SAFETY: cursor follows the still-owned getifaddrs linked list.
-        let entry = unsafe { &*cursor };
-        if entry.ifa_name.is_null() {
-            return Err(failed());
-        }
-        // SAFETY: ifa_name is a NUL-terminated name owned by the list.
-        let name = unsafe { CStr::from_ptr(entry.ifa_name) }
-            .to_str()
-            .map_err(|_| failed())?;
-        let interface = interfaces.entry(name.to_owned()).or_default();
-        interface.flags = entry.ifa_flags;
-        // SAFETY: ifa_name remains NUL-terminated and owned by the live list.
-        let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
-        if index != 0 {
-            indices.insert(index, name.to_owned());
-        }
-        if !entry.ifa_addr.is_null() {
-            // SAFETY: sockaddr's family determines its concrete layout, supplied by getifaddrs.
-            let address = unsafe {
-                match (*entry.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => Some(IpAddr::V4(Ipv4Addr::from(
-                        (*entry.ifa_addr.cast::<libc::sockaddr_in>())
-                            .sin_addr
-                            .s_addr
-                            .to_ne_bytes(),
-                    ))),
-                    libc::AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(
-                        (*entry.ifa_addr.cast::<libc::sockaddr_in6>())
-                            .sin6_addr
-                            .s6_addr,
-                    ))),
-                    _ => None,
-                }
-            };
-            if let Some(ip) = address {
-                // IPv6 stays excluded until DAD/privacy metadata proves it stable.
-                interface.addresses.push(Address {
-                    ip,
-                    flags: if ip.is_ipv6() {
-                        libc::IFA_F_TENTATIVE
-                    } else {
-                        0
-                    },
-                });
-            }
-        }
-        cursor = entry.ifa_next;
-    }
-    let links = dump(libc::RTM_GETLINK, 1, |kind, bytes| {
-        if kind != libc::RTM_NEWLINK {
-            return Err(failed());
-        }
-        let index = u32_at(bytes, 4)?;
-        let hardware_type = u16_at(bytes, 2)?;
-        let flags = u32_at(bytes, 8)?;
-        let mut name = None;
-        let mut device_kind = None;
-        attributes(bytes.get(16..).ok_or_else(failed)?, |kind, data| {
-            match kind {
-                libc::IFLA_IFNAME => {
-                    name = Some(
-                        CStr::from_bytes_until_nul(data)
-                            .map_err(|_| failed())?
-                            .to_str()
-                            .map_err(|_| failed())?
-                            .to_owned(),
-                    )
-                }
-                libc::IFLA_LINKINFO => attributes(data, |kind, data| {
-                    if kind == libc::IFLA_INFO_KIND {
-                        device_kind = Some(
-                            CStr::from_bytes_until_nul(data)
-                                .map_err(|_| failed())?
-                                .to_str()
-                                .map_err(|_| failed())?
-                                .to_owned(),
-                        );
-                    }
-                    Ok(())
-                })?,
-                _ => {}
-            }
-            Ok(())
-        })?;
-        let name = name.ok_or_else(failed)?;
-        if let Some(interface) = interfaces.get_mut(&name) {
-            interface.flags = flags;
-            interface.hardware_type = hardware_type;
-            interface.kind = device_kind;
-            indices.insert(index, name);
-        }
-        Ok(())
-    });
-    if links.is_err() {
-        eprintln!(
-            "BIND_DISCOVERY_DEGRADED: link metadata unavailable; using interface flags and name exclusions"
-        );
-        for interface in interfaces.values_mut() {
-            interface.kind = None;
-            interface.hardware_type = 0;
-        }
-    }
-    let addresses = dump(libc::RTM_GETADDR, 2, |kind, bytes| {
-        if kind != libc::RTM_NEWADDR || bytes.len() < 8 {
-            return Err(failed());
-        }
-        let Some(name) = indices.get(&u32_at(bytes, 4)?) else {
-            return Ok(());
-        };
-        let mut flags = bytes[2] as u32;
-        let mut address = None;
-        let mut local = None;
-        attributes(&bytes[8..], |kind, data| {
-            if kind == libc::IFA_FLAGS {
-                flags = u32_at(data, 0)?;
-            }
-            if kind == libc::IFA_ADDRESS || kind == libc::IFA_LOCAL {
-                let ip = match bytes[0] as i32 {
-                    libc::AF_INET => IpAddr::V4(Ipv4Addr::from(
-                        <[u8; 4]>::try_from(data).map_err(|_| failed())?,
-                    )),
-                    libc::AF_INET6 => IpAddr::V6(Ipv6Addr::from(
-                        <[u8; 16]>::try_from(data).map_err(|_| failed())?,
-                    )),
-                    _ => return Ok(()),
-                };
-                if kind == libc::IFA_LOCAL {
-                    local = Some(ip);
-                } else {
-                    address = Some(ip);
-                }
-            }
-            Ok(())
-        })?;
-        if let Some(ip) = local.or(address)
-            && let Some(interface) = interfaces.get_mut(name)
-        {
-            for address in &mut interface.addresses {
-                if address.ip == ip {
-                    address.flags = flags;
-                }
-            }
-        }
-        Ok(())
-    });
-    if addresses.is_err() {
-        eprintln!(
-            "BIND_DISCOVERY_DEGRADED: address metadata unavailable; using namespace IPv6 status table"
-        );
-        // This proc table follows the calling thread, even after entering another network namespace.
-        if let Ok(text) = std::fs::read_to_string("/proc/thread-self/net/if_inet6") {
-            for line in text.lines() {
-                let parts: Vec<_> = line.split_ascii_whitespace().collect();
-                if let [hex, _, _, _, flags, name] = parts.as_slice()
-                    && let Ok(bits) = u128::from_str_radix(hex, 16)
-                    && let Ok(flags) = u32::from_str_radix(flags, 16)
-                    && let Some(interface) = interfaces.get_mut(*name)
-                {
-                    for address in &mut interface.addresses {
-                        if address.ip == IpAddr::V6(Ipv6Addr::from(bits)) {
-                            address.flags = flags;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(interfaces)
+    enumerate().map_err(|error| {
+        eprintln!("BIND_DISCOVERY_FAILED: {error}");
+        failed()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bee_interface::{AddressFlags, InterfaceKind, Medium};
 
-    pub(crate) fn device(ips: &[&str]) -> Interface {
-        Interface {
-            flags: libc::IFF_UP as u32,
-            hardware_type: libc::ARPHRD_ETHER,
-            kind: None,
+    fn device(name: &str, kind: InterfaceKind, medium: Medium, ips: &[&str]) -> InterfaceInfo {
+        InterfaceInfo {
+            name: name.to_owned(),
+            index: 1,
+            kind,
+            up: true,
+            loopback: false,
+            point_to_point: false,
+            medium,
             addresses: ips
                 .iter()
                 .map(|ip| Address {
                     ip: ip.parse().unwrap(),
-                    flags: 0,
+                    flags: AddressFlags::default(),
                 })
                 .collect(),
         }
+    }
+
+    fn wired(name: &str, ips: &[&str]) -> InterfaceInfo {
+        let medium = Medium::Ethernet;
+        device(name, InterfaceKind::Wired, medium, ips)
     }
 
     #[test]
@@ -487,8 +170,8 @@ mod tests {
             &["fd00::1"][..],
             &["fd00::1", "10.0.0.2", "10.0.0.1", "10.0.0.1"][..],
         ] {
-            let table = BTreeMap::from([("eth0".into(), device(ips))]);
-            let actual = select(&table, None, 42, None).unwrap();
+            let table = vec![wired("eth0", ips)];
+            let actual = select(&table, None, 42).unwrap();
             let mut expected: Vec<IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
             expected.sort_unstable();
             expected.dedup();
@@ -503,141 +186,160 @@ mod tests {
     }
 
     #[test]
-    fn excludes_virtual_down_loopback_and_owned_interfaces() {
-        for name in [
-            "docker0",
-            "br-123",
-            "cni0",
-            "flannel0",
-            "virbr0",
-            "tailscale0",
-            "bee0",
+    fn excludes_virtual_down_loopback_and_uplinkless_bridges() {
+        let ethernet = Medium::Ethernet;
+        for kind in [
+            InterfaceKind::Tunnel,
+            InterfaceKind::Container,
+            InterfaceKind::Loopback,
+            InterfaceKind::Bridge { has_uplink: false },
         ] {
-            let table = BTreeMap::from([(name.into(), device(&["10.0.0.1"]))]);
+            let table = vec![device("renamed", kind, ethernet, &["10.0.0.1"])];
             assert!(matches!(
-                select(&table, None, 42, Some("bee0")),
+                select(&table, None, 42),
                 Err(Error::Invalid("BIND_AUTO_EMPTY"))
             ));
         }
-        for kind in ["veth", "tun", "tap", "wireguard", "dummy", "ifb"] {
-            let mut interface = device(&["10.0.0.1"]);
-            interface.kind = Some(kind.into());
+        // 无链路层头、带上行口的网桥、无线与未知类型仍然合格。
+        let ethernet = Medium::Ethernet;
+        for interface in [
+            device(
+                "vmbr0",
+                InterfaceKind::Bridge { has_uplink: true },
+                ethernet,
+                &["10.0.0.1"],
+            ),
+            device("wlan0", InterfaceKind::Wireless, ethernet, &["10.0.0.1"]),
+            device("mystery0", InterfaceKind::Unknown, ethernet, &["10.0.0.1"]),
+        ] {
+            let kind = interface.kind;
+            let medium = interface.medium;
+            let name = interface.name.clone();
             assert!(
-                select(
-                    &BTreeMap::from([("renamed".into(), interface)]),
-                    None,
-                    42,
-                    None
-                )
-                .is_err()
+                select(std::slice::from_ref(&interface), None, 42).is_ok(),
+                "{name} {kind:?} {medium:?}"
             );
         }
-        for flags in [
-            0,
-            (libc::IFF_UP | libc::IFF_LOOPBACK) as u32,
-            (libc::IFF_UP | libc::IFF_POINTOPOINT) as u32,
-        ] {
-            let mut interface = device(&["10.0.0.1"]);
-            interface.flags = flags;
-            assert!(select(&BTreeMap::from([("lo".into(), interface)]), None, 42, None).is_err());
+        // 硬禁止档：显式声明也覆盖不了。
+        let hard: [fn(&mut InterfaceInfo); 2] = [
+            |interface| interface.up = false,
+            |interface| interface.loopback = true,
+        ];
+        for mutate in hard {
+            let mut interface = wired("eth0", &["10.0.0.1"]);
+            mutate(&mut interface);
+            let table = vec![interface];
+            assert!(select(&table, None, 42).is_err());
+            assert!(matches!(
+                select(&table, Some("eth0"), 42),
+                Err(Error::Invalid("BIND_INTERFACE_EMPTY"))
+            ));
         }
     }
 
     #[test]
     fn rejects_unstable_and_nonglobal_addresses() {
-        let mut interface = device(&[
-            "0.0.0.0",
-            "127.0.0.1",
-            "169.254.1.1",
-            "224.0.0.1",
-            "::",
-            "::1",
-            "fe80::1",
-            "ff02::1",
-            "::ffff:127.0.0.1",
-        ]);
-        for flag in [
-            libc::IFA_F_TENTATIVE,
-            libc::IFA_F_DADFAILED,
-            libc::IFA_F_DEPRECATED,
-            libc::IFA_F_TEMPORARY,
+        let mut interface = wired(
+            "eth0",
+            &[
+                "0.0.0.0",
+                "127.0.0.1",
+                "169.254.1.1",
+                "224.0.0.1",
+                "::",
+                "::1",
+                "fe80::1",
+                "ff02::1",
+                "::ffff:127.0.0.1",
+            ],
+        );
+        for flags in [
+            AddressFlags {
+                tentative: true,
+                ..AddressFlags::default()
+            },
+            AddressFlags {
+                duplicate: true,
+                ..AddressFlags::default()
+            },
+            AddressFlags {
+                deprecated: true,
+                ..AddressFlags::default()
+            },
+            AddressFlags {
+                temporary: true,
+                ..AddressFlags::default()
+            },
         ] {
             interface.addresses.push(Address {
                 ip: "fd00::1".parse().unwrap(),
-                flags: flag,
+                flags,
             });
         }
-        let table = BTreeMap::from([("eth0".into(), interface)]);
+        let table = vec![interface];
         assert!(matches!(
-            select(&table, None, 42, None),
+            select(&table, None, 42),
             Err(Error::Invalid("BIND_AUTO_EMPTY"))
         ));
         assert!(matches!(
-            select(&table, Some("eth0"), 42, None),
+            select(&table, Some("eth0"), 42),
             Err(Error::Invalid("BIND_INTERFACE_EMPTY"))
         ));
         assert!(matches!(
-            select(&table, Some("missing"), 42, None),
+            select(&table, Some("missing"), 42),
             Err(Error::Invalid("BIND_INTERFACE_NOT_FOUND"))
         ));
+        // IPv4 的 IFA_F_SECONDARY 表示次要地址，不走 IPv6 临时地址的排除。
+        let mut secondary = wired("eth1", &["10.0.0.5"]);
+        secondary.addresses[0].flags = AddressFlags {
+            temporary: true,
+            ..AddressFlags::default()
+        };
+        assert!(select(std::slice::from_ref(&secondary), None, 42).is_ok());
     }
 
     #[test]
     fn explicit_tun_is_allowed_but_unstable_addresses_are_not() {
-        let mut interface = device(&["10.10.0.1", "fd00::1", "fe80::1"]);
-        interface.kind = Some("tun".into());
-        interface.flags |= libc::IFF_POINTOPOINT as u32;
-        interface.addresses[1].flags = libc::IFA_F_TENTATIVE;
-        let table = BTreeMap::from([("vpn".into(), interface)]);
+        let mut interface = device(
+            "vpn",
+            InterfaceKind::Tunnel,
+            Medium::None,
+            &["10.10.0.1", "fd00::1", "fe80::1"],
+        );
+        interface.point_to_point = true;
+        interface.addresses[1].flags = AddressFlags {
+            tentative: true,
+            ..AddressFlags::default()
+        };
+        let table = vec![interface];
         assert!(matches!(
-            select(&table, None, 42, None),
+            select(&table, None, 42),
             Err(Error::Invalid("BIND_AUTO_EMPTY"))
         ));
         assert_eq!(
-            select(&table, Some("vpn"), 42, None).unwrap(),
+            select(&table, Some("vpn"), 42).unwrap(),
             vec![("vpn".into(), "10.10.0.1:42".parse().unwrap())]
         );
     }
 
     #[test]
-    fn netlink_attributes_handle_nested_flags_padding_and_truncation() {
-        let bytes = [7, 0, 1, 128, b't', b'u', b'n', 0, 4, 0, 2, 0];
-        let mut parsed = Vec::new();
-        attributes(&bytes, |kind, data| {
-            parsed.push((kind, data.to_vec()));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(parsed, vec![(1, b"tun".to_vec()), (2, vec![])]);
-        for malformed in [&[3, 0, 1, 0][..], &[8, 0, 1, 0][..], &[4, 0, 1][..]] {
-            assert!(attributes(malformed, |_, _| Ok(())).is_err());
-        }
-    }
-
-    #[test]
     fn limits_are_errors_not_truncation() {
-        let mut table = Interfaces::new();
-        for n in 0..5 {
-            table.insert(format!("eth{n}"), device(&["10.0.0.1"]));
-        }
+        let table: Vec<_> = (0..5)
+            .map(|n| wired(&format!("eth{n}"), &["10.0.0.1"]))
+            .collect();
         assert!(matches!(
-            select(&table, None, 42, None),
+            select(&table, None, 42),
             Err(Error::Invalid("TOO_MANY_BIND_INTERFACES"))
         ));
-        let mut interface = device(&[]);
+        let mut interface = wired("eth0", &[]);
         interface.addresses = (1..=9)
             .map(|n| Address {
-                ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)),
-                flags: 0,
+                ip: IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, n)),
+                flags: AddressFlags::default(),
             })
             .collect();
         assert!(matches!(
-            select(
-                &BTreeMap::from([("eth0".into(), interface)]),
-                None,
-                42,
-                None
-            ),
+            select(std::slice::from_ref(&interface), None, 42),
             Err(Error::Invalid("TOO_MANY_BIND_ADDRESSES"))
         ));
     }

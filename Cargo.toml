@@ -8,6 +8,7 @@ members = [
     "crates/bee-apiary-core",
     "crates/bee-apiary-bridge",
     "crates/bee-local-config",
+    "crates/bee-interface",
 ]
 default-members = ["crates/bee-cli"]
 exclude = [

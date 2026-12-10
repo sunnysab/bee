@@ -1455,6 +1455,12 @@ async fn serve_config(
         Ok((bridge, guest))
     })?;
     let tun_name = bridge.tun_name().map(str::to_owned);
+    // 自有 TUN 属于硬禁止档：显式声明也不能把它当作出口。
+    if let Some(name) = &tun_name
+        && bind_interfaces.iter().flatten().any(|bound| bound == name)
+    {
+        return Err(Error::Invalid("BIND_USES_OWN_TUN"));
+    }
     let mut dns_published = dns_members(&node);
     if let Some(address) = dns_bind {
         dns = Some(super::dns::DnsServer::bind(
@@ -1538,7 +1544,7 @@ async fn serve_config(
                 let stale = crate::bind::discover().map_or(true, |current| {
                     binds.iter().zip(&bind_interfaces).any(|(address, interface)| {
                         interface.as_ref().is_some_and(|name| {
-                            crate::bind::select(&current, Some(name), address.port(), None)
+                            crate::bind::select(&current, Some(name), address.port())
                                 .map_or(true, |addresses| !addresses.iter().any(|(_, live)| live == address))
                         })
                     })

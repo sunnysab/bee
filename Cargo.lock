@@ -196,6 +196,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bee-interface"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "netlink-packet-route 0.34.0",
+ "rtnetlink",
+ "tokio",
+]
+
+[[package]]
 name = "bee-local-config"
 version = "0.1.0"
 dependencies = [
@@ -211,6 +221,7 @@ name = "bee-node"
 version = "0.1.0"
 dependencies = [
  "bee-core",
+ "bee-interface",
  "bee-local-config",
  "bee-path",
  "bee-wire",
@@ -1783,6 +1794,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "netlink-proto"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "deb648c817503ada468a15b8fb7a37d2061079dc0905f2c6552392850279dd85"
+dependencies = [
+ "bytes",
+ "futures-channel",
+ "futures-util",
+ "log",
+ "netlink-packet-core",
+ "netlink-sys",
+]
+
+[[package]]
 name = "netlink-sys"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1815,7 +1840,7 @@ dependencies = [
  "netdev",
  "netlink-packet-core",
  "netlink-packet-route 0.33.0",
- "netlink-proto",
+ "netlink-proto 0.13.0",
  "netlink-sys",
  "noq-udp",
  "objc2-core-foundation",
@@ -2412,6 +2437,23 @@ dependencies = [
  "netlink-packet-route 0.34.0",
  "netlink-sys",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rtnetlink"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ebb223efd6a02c17e119412e8a06640abead288a44256e642377e1c09d2134c"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "log",
+ "netlink-packet-core",
+ "netlink-packet-route 0.34.0",
+ "netlink-proto 0.14.1",
+ "netlink-sys",
+ "nix",
+ "tokio",
 ]
 
 [[package]]

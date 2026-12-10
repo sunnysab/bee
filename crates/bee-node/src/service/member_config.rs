@@ -866,7 +866,7 @@ fn bind_declaration(text: &str, listen_port: u16) -> Option<BindDeclaration<'_>>
         None => (text, listen_port),
     };
     if name.is_empty()
-        || name.len() > 15
+        || name.len() > bee_interface::NAME_MAX
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -1052,7 +1052,7 @@ fn expand_binds(
         }
     };
     let Some(field) = cfg.optional("bind") else {
-        for (name, address) in bind::select(&lookup()?, None, listen_port, None)? {
+        for (name, address) in bind::select(&lookup()?, None, listen_port)? {
             push(address, Some(name), "$.bind");
         }
         return Ok(result);
@@ -1073,16 +1073,14 @@ fn expand_binds(
                 if table.is_none() {
                     table = Some(lookup()?);
                 }
-                for (name, address) in bind::select(
-                    table.as_ref().expect("loaded above"),
-                    Some(name),
-                    port,
-                    None,
-                )
-                .map_err(|error| match error {
-                    Error::Invalid(code) => field.error(code),
-                    other => other,
-                })? {
+                for (name, address) in
+                    bind::select(table.as_ref().expect("loaded above"), Some(name), port).map_err(
+                        |error| match error {
+                            Error::Invalid(code) => field.error(code),
+                            other => other,
+                        },
+                    )?
+                {
                     push(address, Some(name), &field.path);
                 }
             }
@@ -2038,7 +2036,7 @@ mod tests {
     }
 
     fn table() -> bind::Interfaces {
-        [
+        let mut table: Vec<_> = [
             ("v4", &["10.0.0.2"][..]),
             (
                 "dual",
@@ -2047,24 +2045,27 @@ mod tests {
             ("empty", &["::1"][..]),
         ]
         .into_iter()
-        .map(|(name, ips)| {
-            (
-                name.to_owned(),
-                bind::Interface {
-                    flags: libc::IFF_UP as u32,
-                    hardware_type: libc::ARPHRD_ETHER,
-                    kind: None,
-                    addresses: ips
-                        .iter()
-                        .map(|ip| bind::Address {
-                            ip: ip.parse().unwrap(),
-                            flags: 0,
-                        })
-                        .collect(),
-                },
-            )
+        .enumerate()
+        .map(|(index, (name, ips))| bee_interface::InterfaceInfo {
+            name: name.to_owned(),
+            index: index as u32 + 1,
+            kind: bee_interface::InterfaceKind::Wired,
+            up: true,
+            loopback: false,
+            point_to_point: false,
+            medium: bee_interface::Medium::Ethernet,
+            addresses: ips
+                .iter()
+                .map(|ip| bee_interface::Address {
+                    ip: ip.parse().unwrap(),
+                    flags: bee_interface::AddressFlags::default(),
+                })
+                .collect(),
         })
-        .collect()
+        .collect();
+        // `enumerate` 保证按名字排序，这里的夹具必须同序。
+        table.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        table
     }
 
     fn expand(value: &Value) -> Result<ExpandedBinds> {
