@@ -23,7 +23,7 @@ use std::{
     },
 };
 
-/// IPv6 minimum link MTU; the device is created with exactly this value.
+/// IPv6 最小链路 MTU；创建的设备使用此固定值。
 pub const MTU: usize = 1280;
 
 const DEVICE: &str = "/dev/net/tun";
@@ -84,6 +84,7 @@ const TUN_OFFLOAD: u32 = 0x07;
 pub struct Tun {
     file: Option<crate::runtime::Io<File>>,
     name: String,
+    mtu: usize,
     /// The device was created with, and is verified to still have, the ten-byte offload header.
     vnet: bool,
     /// Segments cut from one super packet, handed out before the next read.
@@ -105,9 +106,11 @@ impl Tun {
     /// inside the owned lab namespace; the name must be a caller-chosen constant, never remote
     /// input, and an empty name (kernel-chosen) is refused.
     pub fn open(name: &str) -> std::io::Result<Self> {
+        let mtu = MTU;
         Ok(Self {
-            file: Some(create_file(name, false, false)?.into()),
+            file: Some(create_file(name, false, false, mtu)?.into()),
             name: name.to_owned(),
+            mtu,
             vnet: false,
             segments: VecDeque::new(),
             scratch: Vec::new(),
@@ -141,6 +144,7 @@ impl Tun {
         Self {
             file: Some(file.into()),
             name: name.to_owned(),
+            mtu: MTU,
             vnet,
             segments: VecDeque::new(),
             scratch: Vec::new(),
@@ -193,6 +197,7 @@ impl Tun {
         Ok(Self {
             file: Some(file.into()),
             name: name.to_owned(),
+            mtu: get_mtu(name)?,
             vnet,
             segments: VecDeque::new(),
             scratch: Vec::new(),
@@ -243,6 +248,10 @@ impl Tun {
         &self.name
     }
 
+    pub(crate) fn mtu(&self) -> usize {
+        self.mtu
+    }
+
     /// `Ok(None)` means the queue was empty. Segments cut from an earlier super packet are handed
     /// out first, so one read yields at most one frame but possibly several packets that each pass
     /// the caller's own checks and budget. A frame longer than the super-packet bound is refused by
@@ -256,7 +265,7 @@ impl Tun {
             // is enough and the shared scratch stays unused on a plain device. The descriptor and
             // the buffer are two disjoint borrows, which is why the read loop lives here rather
             // than in a method that would borrow the whole handle twice.
-            let mut buffer = [0u8; MTU + 1];
+            let mut buffer = vec![0u8; self.mtu + 1];
             let file = self
                 .file
                 .as_mut()
@@ -271,16 +280,17 @@ impl Tun {
                 }
             };
             self.progressed = true;
-            validate_packet(&buffer[..len])?;
+            validate_packet_at(&buffer[..len], self.mtu)?;
             return Ok(Some(buffer[..len].to_vec()));
         }
         // At most this many frames are examined per call, so a device that keeps producing frames
         // this module refuses cannot hold the caller in one read indefinitely.
         for _ in 0..MAX_REFUSED_SCAN {
+            let mtu = self.mtu;
             let Some(frame) = self.read_super_frame()? else {
                 return Ok(None);
             };
-            let decoded = decode_frame(frame);
+            let decoded = decode_frame_at(frame, mtu);
             self.progressed = true;
             match decoded {
                 Ok(segments) => {
@@ -344,7 +354,7 @@ impl Tun {
     /// kernel and `VIRTIO_NET_HDR_F_DATA_VALID` is not claimed either. Without the header the frame
     /// is the packet itself, byte for byte.
     pub fn write_packet(&mut self, packet: &[u8]) -> Result<()> {
-        validate_packet(packet)?;
+        validate_packet_at(packet, self.mtu)?;
         if !self.vnet {
             return self.write_frame(packet);
         }
@@ -425,8 +435,13 @@ pub fn in_owned_namespace<T: Send + 'static>(
 /// the one inside `Session`, plus the device MTU bound. Empty packets, a bad IPv4 IHL or total
 /// length, and an IPv6 length that does not match (truncation or jumbogram) are refused here
 /// instead of being padded, truncated or panicked on.
+#[cfg(test)]
 pub fn validate_packet(packet: &[u8]) -> Result<()> {
-    if packet.len() > MTU {
+    validate_packet_at(packet, MTU)
+}
+
+fn validate_packet_at(packet: &[u8], mtu: usize) -> Result<()> {
+    if packet.len() > mtu {
         return Err(Error::Invalid("TUN_MTU_EXCEEDED"));
     }
     bee_core::session::validate_ip(packet)
@@ -439,10 +454,10 @@ pub fn validate_packet(packet: &[u8]) -> Result<()> {
 /// header byte order is set explicitly rather than left to the host's legacy default, because the
 /// handed-over descriptor is re-checked against that setting and both sides must agree on it.
 pub(crate) fn create_exclusive(name: &str, vnet: bool) -> std::io::Result<File> {
-    create_file(name, true, vnet)
+    create_file(name, true, vnet, MTU)
 }
 
-fn create_file(name: &str, exclusive: bool, vnet: bool) -> std::io::Result<File> {
+fn create_file(name: &str, exclusive: bool, vnet: bool, mtu: usize) -> std::io::Result<File> {
     check_name(name)?;
     let file = OpenOptions::new()
         .read(true)
@@ -480,7 +495,7 @@ fn create_file(name: &str, exclusive: bool, vnet: bool) -> std::io::Result<File>
     if vnet {
         negotiate(&file, name)?;
     }
-    set_mtu(name)?;
+    set_mtu(name, mtu)?;
     Ok(file)
 }
 
@@ -625,7 +640,24 @@ fn request(name: &str) -> libc::ifreq {
     request
 }
 
-fn set_mtu(name: &str) -> std::io::Result<()> {
+fn get_mtu(name: &str) -> std::io::Result<usize> {
+    // SAFETY: 新建 socket 用于读取设备属性，描述符立即转交给 OwnedFd。
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd 由上面的 socket 创建，此处取得唯一所有权。
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut request = request(name);
+    // SAFETY: request 是有效的 ifreq，接口名已验证且以 NUL 结尾。
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFMTU as _, &mut request) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: 成功的 SIOCGIFMTU 已初始化 ifru_mtu。
+    usize::try_from(unsafe { request.ifr_ifru.ifru_mtu }).map_err(|_| refused("TUN_MTU_INVALID"))
+}
+
+fn set_mtu(name: &str, mtu: usize) -> std::io::Result<()> {
     // SAFETY: plain fire-and-forget `socket(2)` call; the descriptor is immediately owned below.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -638,7 +670,7 @@ fn set_mtu(name: &str) -> std::io::Result<()> {
     // stores an integer member of its union, and SIOCSIFMTU reads exactly those members. The
     // socket is a valid descriptor used solely as its ioctl handle.
     let applied = unsafe {
-        request.ifr_ifru.ifru_mtu = MTU as libc::c_int;
+        request.ifr_ifru.ifru_mtu = mtu as libc::c_int;
         libc::ioctl(
             fd.as_raw_fd(),
             libc::SIOCSIFMTU as _,
@@ -686,7 +718,12 @@ impl Header {
 /// checksum is completed; a super packet is cut into one packet per `gso_size` payload slice. Every
 /// other header is refused, because a header this module does not complete must never reach the
 /// caller as if it were a plain packet.
+#[cfg(test)]
 fn decode_frame(frame: &mut [u8]) -> Result<VecDeque<Vec<u8>>> {
+    decode_frame_at(frame, MTU)
+}
+
+fn decode_frame_at(frame: &mut [u8], mtu: usize) -> Result<VecDeque<Vec<u8>>> {
     if frame.len() < VNET_HDR {
         return Err(Error::Invalid("TUN_VNET_TRUNCATED"));
     }
@@ -702,8 +739,8 @@ fn decode_frame(frame: &mut [u8]) -> Result<VecDeque<Vec<u8>>> {
     }
     let mut segments = VecDeque::new();
     match header.gso_type {
-        GSO_NONE => segments.push_back(plain(packet, &header)?),
-        GSO_TCPV4 | GSO_TCPV6 => split(packet, &header, &mut segments)?,
+        GSO_NONE => segments.push_back(plain(packet, &header, mtu)?),
+        GSO_TCPV4 | GSO_TCPV6 => split(packet, &header, &mut segments, mtu)?,
         // UDP segmentation, ECN marking and a UDP tunnel are all frames this module would have to
         // rebuild by other rules; they are refused instead of being forwarded as TCP or as plain.
         _ => return Err(Error::Invalid("TUN_GSO_TYPE")),
@@ -713,8 +750,8 @@ fn decode_frame(frame: &mut [u8]) -> Result<VecDeque<Vec<u8>>> {
 
 /// One packet that needs no segmentation. `NEEDS_CSUM` is completed in place; without it the
 /// packet is forwarded byte for byte, because nothing in the header asks for a repair.
-fn plain(packet: &[u8], header: &Header) -> Result<Vec<u8>> {
-    validate_packet(packet)?;
+fn plain(packet: &[u8], header: &Header, mtu: usize) -> Result<Vec<u8>> {
+    validate_packet_at(packet, mtu)?;
     let mut packet = packet.to_vec();
     if header.flags & NEEDS_CSUM == 0 {
         return Ok(packet);
@@ -749,7 +786,7 @@ fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
 /// Cuts one TCP super packet into MTU-sized segments. Every rule below is refused rather than
 /// guessed around: a header whose lengths, offsets or type do not describe exactly this packet
 /// would otherwise produce segments with a wrong payload, sequence or checksum.
-fn split(packet: &mut [u8], header: &Header, out: &mut VecDeque<Vec<u8>>) -> Result<()> {
+fn split(packet: &mut [u8], header: &Header, out: &mut VecDeque<Vec<u8>>, mtu: usize) -> Result<()> {
     if packet.len() > SUPER_MAX {
         return Err(Error::Invalid("TUN_SUPER_PACKET_EXCEEDED"));
     }
@@ -789,7 +826,7 @@ fn split(packet: &mut [u8], header: &Header, out: &mut VecDeque<Vec<u8>>) -> Res
     // MTU, so a slice is only as wide as both allow. Cutting at the smaller of the two is what the
     // kernel itself does when egress re-segments below the GSO size: the peer sees smaller segments
     // with a continuous sequence, which is the same connection.
-    let room = MTU
+    let room = mtu
         .checked_sub(ip + tcp)
         .filter(|room| *room > 0)
         .ok_or(Error::Invalid("TUN_SEGMENT_MTU"))?;
@@ -822,7 +859,7 @@ fn split(packet: &mut [u8], header: &Header, out: &mut VecDeque<Vec<u8>>) -> Res
         .map_err(|_| Error::Invalid("TUN_GSO_SPLIT"))?;
     for (mut segment, size) in buffers.into_iter().zip(sizes).take(written) {
         segment.truncate(size);
-        validate_packet(&segment)?;
+        validate_packet_at(&segment, mtu)?;
         out.push_back(segment);
     }
     Ok(())

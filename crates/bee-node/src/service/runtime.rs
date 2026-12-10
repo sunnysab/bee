@@ -1472,6 +1472,7 @@ async fn serve_config(
         let bridge = match host {
             Some(policy) => {
                 let (tun, routes) = super::host::open(policy)?;
+                node.transports.tun_mtu = tun.mtu();
                 Bridge::host(tun, routes)
             }
             None => Bridge::default(),

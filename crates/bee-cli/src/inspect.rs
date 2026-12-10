@@ -667,6 +667,9 @@ struct MemberStats<'a> {
     /// 同上：没有邻居事实时不写 0。
     #[serde(skip_serializing_if = "Option::is_none")]
     validated_tuples: Option<u64>,
+    /// 每项是邻居端点的探测统计，不代表端到端路径质量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    neighbor_probes: Option<&'a [Value]>,
     route: &'static str,
     observed: &'static str,
 }
@@ -743,6 +746,7 @@ fn member_stats<'a>(view: &'a StatusView, peer: &'a PeerView) -> Option<MemberSt
         active_paths,
         hop_epoch_installed: neighbor.map(|neighbor| neighbor.hop_epoch),
         validated_tuples: neighbor.map(|neighbor| neighbor.validated_tuples),
+        neighbor_probes: neighbor.map(|neighbor| neighbor.probes.as_slice()),
         route: view.route(&peer.node),
         observed: view.observed(&peer.node),
     })
