@@ -3932,10 +3932,14 @@ mod rebind_proof_tests {
         let key = nodes[1]
             .udp_pmtu_key(source, endpoint, 0)
             .expect("validated UDP tuple");
-        nodes[1]
-            .transports
-            .pmtu_egress
-            .insert((source, endpoint), PmtuLimit { key, limit: 1190 });
+        nodes[1].transports.pmtu_egress.insert(
+            (source, endpoint),
+            PmtuLimit {
+                key,
+                limit: 1190,
+                valid_until: 60_000,
+            },
+        );
         nodes[1].transports.pmtu_sent.push_back(PmtuSent {
             key,
             sent_at: 1_000,

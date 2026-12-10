@@ -355,7 +355,7 @@ fn peering_rejects_unauthorized_shapes_and_sends_time_exceeded() {
 
 #[test]
 fn peering_mtu_requires_member_fragmentation_at_the_default_floor() {
-    assert!(crate::peering::validate_forwarding_mtu(true).is_ok());
+    assert!(crate::peering::validate_forwarding_mtu(crate::tun::MTU, true).is_ok());
     let mut lab = crate::autonomy::tests::Lab::new(2);
     let gateway = lab.nodes[1].id();
     let local = &mut lab.nodes[0];
@@ -390,11 +390,11 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
     assert!(hop::decrement(&mut packet).unwrap());
     assert_eq!(packet[7], 1);
     assert!(!hop::decrement(&mut packet).unwrap());
-    let mut error = hop::time_exceeded(&packet, router.into(), src.into()).unwrap();
+    let mut error = hop::time_exceeded(&packet, router.into(), src.into(), crate::tun::MTU).unwrap();
     assert_eq!(error.len(), crate::tun::MTU);
     assert_eq!(error[40..42], [3, 0]);
-    let quote = hop::quoted_time_exceeded(PacketView::parse(&error).unwrap(), &error).unwrap();
+    let quote = hop::quoted_time_exceeded(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU).unwrap();
     assert_eq!(quote, packet);
     error[42] ^= 1;
-    assert!(hop::quoted_time_exceeded(PacketView::parse(&error).unwrap(), &error).is_none());
+    assert!(hop::quoted_time_exceeded(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU).is_none());
 }

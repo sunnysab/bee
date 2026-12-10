@@ -35,10 +35,11 @@ pub(super) fn time_exceeded(
     original: &[u8],
     source: IpAddr,
     destination: IpAddr,
+    mtu: usize,
 ) -> Result<Vec<u8>> {
     let v4 = source.is_ipv4();
     let header = if v4 { 20 } else { 40 };
-    let max = if v4 { 576 } else { crate::tun::MTU };
+    let max = if v4 { 576.min(mtu) } else { mtu };
     let quote = &original[..original.len().min(max - header - 8)];
     let len = header + 8 + quote.len();
     let mut bytes = vec![0; len];
@@ -73,7 +74,7 @@ pub(super) fn time_exceeded(
 }
 
 /// 仅接受转发超时的差错。用原报文长度补齐引文，供连接跟踪只读查询传输层元组。
-pub(super) fn quoted_time_exceeded(ip: PacketView<'_>, bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn quoted_time_exceeded(ip: PacketView<'_>, bytes: &[u8], mtu: usize) -> Option<Vec<u8>> {
     if ip.is_fragment() || ip.has_ipv4_options() {
         return None;
     }
@@ -106,7 +107,7 @@ pub(super) fn quoted_time_exceeded(ip: PacketView<'_>, bytes: &[u8]) -> Option<V
         1 | 17 | 58 => 8,
         _ => return None,
     };
-    if quote.len() < header_len + required || !(quote.len()..=crate::tun::MTU).contains(&declared) {
+    if quote.len() < header_len + required || !(quote.len()..=mtu).contains(&declared) {
         return None;
     }
     let mut quoted = quote.to_vec();

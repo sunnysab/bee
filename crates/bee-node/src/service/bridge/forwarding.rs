@@ -150,7 +150,7 @@ impl Bridge {
         let ForwardTo::Peering(context) = egress else {
             return Err(Error::Invalid("PEERING_MEMBER_INGRESS_DENIED"));
         };
-        check_len(&packet)?;
+        check_len(&packet, node.transports.tun_mtu)?;
         let (epoch, expires, remote) = node.peering_forwarding_session(context, wall, now)?;
         if matches!(ingress, LocalIngress::Tun) {
             node.check_packet_acl(remote, true, &packet, Some(now))?;
@@ -191,7 +191,7 @@ impl Bridge {
         addresses: &BTreeMap<IpAddr, NodeId>,
         clock @ (wall, now): (u64, u64),
     ) -> Result<()> {
-        check_len(&received.packet)?;
+        check_len(&received.packet, node.transports.tun_mtu)?;
         let SessionScope::Peering(context) = received.scope else {
             return Err(Error::Invalid("PEERING_WRONG_SCOPE"));
         };
@@ -228,7 +228,7 @@ impl Bridge {
             _ => return Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED")),
         };
         let flow = ip_flow(&received.packet)?;
-        let quote = hop::quoted_time_exceeded(ip, &received.packet);
+        let quote = hop::quoted_time_exceeded(ip, &received.packet, node.transports.tun_mtu);
         let quoted = quote.as_deref().map(PacketView::parse).transpose()?;
         if quoted.is_some_and(|quoted| {
             quoted.source() != destination
@@ -329,7 +329,7 @@ impl Bridge {
             node.business_ip(own, is_v6, wall)
         }
         .ok_or(Error::Invalid("PEERING_ICMP_NO_SOURCE"))?;
-        let error = hop::time_exceeded(original, source, ip.source())?;
+        let error = hop::time_exceeded(original, source, ip.source(), node.transports.tun_mtu)?;
         match reverse {
             ForwardTo::Member(peer) => {
                 node.send_mesh(peer, ip_flow(&error)?, &error, 8, now)?;
@@ -345,8 +345,8 @@ impl Bridge {
     }
 }
 
-fn check_len(packet: &[u8]) -> Result<()> {
-    if packet.len() > crate::tun::MTU {
+fn check_len(packet: &[u8], mtu: usize) -> Result<()> {
+    if packet.len() > mtu {
         return Err(Error::Invalid("PEERING_MTU_EXCEEDED"));
     }
     Ok(())

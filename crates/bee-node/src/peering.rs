@@ -31,15 +31,15 @@ mod routes;
 pub use routes::PeeringRoute;
 
 #[cfg(target_os = "linux")]
-pub(crate) fn validate_forwarding_mtu(member_fragmentation: bool) -> Result<()> {
+pub(crate) fn validate_forwarding_mtu(mtu: usize, member_fragmentation: bool) -> Result<()> {
     let whole = usize::from(FRAME_BUDGET)
         - bee_wire::HEADER_LEN
         - bee_wire::TAG_LEN
         - bee_wire::HOP_TAG_LEN;
     let chunk = whole - bee_wire::fragment::HEADER_LEN;
-    if crate::tun::MTU > bee_wire::fragment::MAX_PACKET_LEN
-        || crate::tun::MTU.div_ceil(chunk) > bee_wire::fragment::MAX_FRAGMENTS
-        || (crate::tun::MTU > whole && !member_fragmentation)
+    if mtu > bee_wire::fragment::MAX_PACKET_LEN
+        || mtu.div_ceil(chunk) > bee_wire::fragment::MAX_FRAGMENTS
+        || (mtu > whole && !member_fragmentation)
     {
         return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
     }
@@ -436,7 +436,7 @@ impl Node {
             - bee_wire::HEADER_LEN
             - bee_wire::TAG_LEN
             - bee_wire::HOP_TAG_LEN;
-        if crate::tun::MTU > whole && !(channel.local_fragmentation && remote_fragmentation) {
+        if self.transports.tun_mtu > whole && !(channel.local_fragmentation && remote_fragmentation) {
             return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
         }
         let deadline = channel

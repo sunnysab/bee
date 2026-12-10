@@ -41,7 +41,7 @@ impl Node {
         if !self.peering.routes.is_empty() {
             return Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"));
         }
-        super::validate_forwarding_mtu(self.session_engine.supports_fragmentation())?;
+        super::validate_forwarding_mtu(self.transports.tun_mtu, self.session_engine.supports_fragmentation())?;
         let mut contexts = BTreeSet::new();
         let mut prefixes = BTreeSet::<CidrPrefix>::new();
         for route in &routes {
