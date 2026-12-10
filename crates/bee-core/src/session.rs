@@ -586,6 +586,7 @@ impl Session {
         counter: u64,
         label: u16,
         ttl: u8,
+        hop_auth: bool,
     ) -> Result<Vec<u8>> {
         let header = DataHeader {
             ttl,
@@ -608,8 +609,10 @@ impl Session {
         if body.len() + HEADER_LEN > 65535 {
             return Err(Error::Invalid("MTU_TOO_SMALL"));
         }
-        let mut out = header.to_vec();
-        out.extend(body);
+        let capacity = header.len() + body.len() + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&body);
         Ok(out)
     }
 
@@ -622,6 +625,7 @@ impl Session {
             self.reserve(1, now)?,
             label,
             ttl,
+            false,
         )
     }
 
@@ -646,7 +650,7 @@ impl Session {
                 if *prefix == bee_wire::fragment::DATA_PREFIX {
                     payload[..8].copy_from_slice(&first.to_be_bytes());
                 }
-                self.seal(payload, *prefix, first + index as u64, label, ttl)
+                self.seal(payload, *prefix, first + index as u64, label, ttl, hop_auth)
             })
             .collect()
     }
@@ -670,6 +674,7 @@ impl Session {
             self.reserve(1, now)?,
             label,
             ttl,
+            false,
         )
     }
 
