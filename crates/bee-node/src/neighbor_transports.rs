@@ -1,6 +1,9 @@
 use super::*;
 
+const PMTU_EGRESS_TTL_MS: u64 = 60_000;
+
 pub(super) struct NeighborTransports {
+    pub(super) tun_mtu: usize,
     pub(super) neighbors: BTreeMap<NodeId, Neighbor>,
     pub(super) sockets: Vec<runtime::Io<UdpSocket>>,
     pub(super) tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
@@ -8,6 +11,7 @@ pub(super) struct NeighborTransports {
     pub(super) require_hop_auth: bool,
     pub(super) trusted_sockets: BTreeSet<usize>,
     pub(super) pmtu_egress: BTreeMap<(NodeId, Endpoint), PmtuLimit>,
+    pub(super) pmtu_confirmed: BTreeMap<(NodeId, Endpoint), (PmtuKey, usize, u64)>,
     /// Linux 上被内核错误引用的发送；Android 没有错误队列，因此没有这条记录。
     #[cfg(target_os = "linux")]
     pub(super) pmtu_sent: VecDeque<PmtuSent>,
@@ -37,6 +41,7 @@ impl NeighborTransports {
         rebindings: Rebindings,
     ) -> Self {
         Self {
+            tun_mtu: 1280,
             trusted_sockets: if require_hop_auth {
                 BTreeSet::new()
             } else {
@@ -48,6 +53,7 @@ impl NeighborTransports {
             require_hop_auth,
             neighbors: BTreeMap::new(),
             pmtu_egress: BTreeMap::new(),
+            pmtu_confirmed: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             pmtu_sent: VecDeque::new(),
             rebindings,
@@ -291,8 +297,8 @@ impl NeighborTransports {
     ) -> Result<Endpoint> {
         let preferred = self.ready_data_endpoint(peer, now, ipv6, epochs, &rank)?;
         if self
-            .observed_udp_limit(peer, preferred, now, epochs)
-            .is_none_or(|limit| limit >= len)
+            .outbound_budget(peer, preferred, now, epochs)
+            .is_ok_and(|limit| limit >= len)
         {
             return Ok(preferred);
         }
@@ -537,8 +543,9 @@ impl NeighborTransports {
         epochs: &BTreeMap<NodeId, EpochId>,
     ) -> Option<usize> {
         let observation = self.pmtu_egress.get(&(peer, endpoint))?;
-        (self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(observation.key))
-            .then_some(observation.limit)
+        (observation.valid_until > now
+            && self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(observation.key))
+        .then_some(observation.limit)
     }
 
     pub(super) fn outbound_budget(
@@ -549,6 +556,17 @@ impl NeighborTransports {
         epochs: &BTreeMap<NodeId, EpochId>,
     ) -> Result<usize> {
         let base = self.egress_budget(peer, endpoint)?;
+        let confirmed = self.pmtu_confirmed.get(&(peer, endpoint)).filter(
+            |(key, _, until)| {
+                *until > now && self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(*key)
+            },
+        );
+        let base = if let Some((_, confirmed, _)) = confirmed {
+            let declared = self.neighbors[&peer].mtus.contains_key(&endpoint);
+            (*confirmed).min(if declared { base } else { bee_wire::DATA_FRAME_MAX })
+        } else {
+            base
+        };
         match self.observed_udp_limit(peer, endpoint, now, epochs) {
             Some(limit) if limit < DATA_FRAME_MIN => Err(Error::Invalid("MTU_TOO_SMALL")),
             Some(limit) => Ok(base.min(limit)),
@@ -601,6 +619,7 @@ impl NeighborTransports {
 
     pub(super) fn forget_udp_pmtu(&mut self, matches: impl Fn(PmtuKey) -> bool) {
         self.pmtu_egress.retain(|_, value| !matches(value.key));
+        self.pmtu_confirmed.retain(|_, (key, _, _)| !matches(*key));
         #[cfg(target_os = "linux")]
         self.pmtu_sent.retain(|sent| !matches(sent.key));
     }
@@ -626,9 +645,10 @@ impl NeighborTransports {
         let sockets = &self.sockets;
         self.pmtu_egress.retain(|_, value| {
             let key = value.key;
-            sockets
-                .get(key.endpoint.socket)
-                .is_some_and(|socket| socket.generation() == key.socket_generation)
+            value.valid_until > now
+                && sockets
+                    .get(key.endpoint.socket)
+                    .is_some_and(|socket| socket.generation() == key.socket_generation)
                 && epochs.get(&key.peer) == Some(&key.hop_epoch)
                 && neighbors
                     .get(&key.peer)
@@ -636,6 +656,17 @@ impl NeighborTransports {
                         n.validated
                             .get(&(key.endpoint.socket, key.endpoint.address))
                     })
+                    .is_some_and(|until| *until > now)
+        });
+        self.pmtu_confirmed.retain(|_, (key, _, until)| {
+            *until > now
+                && sockets
+                    .get(key.endpoint.socket)
+                    .is_some_and(|socket| socket.generation() == key.socket_generation)
+                && epochs.get(&key.peer) == Some(&key.hop_epoch)
+                && neighbors
+                    .get(&key.peer)
+                    .and_then(|n| n.validated.get(&(key.endpoint.socket, key.endpoint.address)))
                     .is_some_and(|until| *until > now)
         });
         // 引用记录只在 Linux 上存在，TTL 也只属于它。
@@ -664,23 +695,22 @@ impl NeighborTransports {
         if self.udp_pmtu_key(key.peer, key.endpoint, now, epochs) != Some(key) {
             return;
         }
-        let Ok(base) = self.egress_budget(key.peer, key.endpoint) else {
-            return;
-        };
-        if base.min(
-            self.observed_udp_limit(key.peer, key.endpoint, now, epochs)
-                .unwrap_or(base),
-        ) <= limit
-        {
-            return;
-        }
+        let limit = self
+            .observed_udp_limit(key.peer, key.endpoint, now, epochs)
+            .map_or(limit, |current| current.min(limit));
         // One live observation per already bounded validated pair. Expire obsolete entries before
         // introducing a new one; never evict a live limit to accept an unrelated measurement.
         if !self.pmtu_egress.contains_key(&(key.peer, key.endpoint)) {
             self.expire_udp_pmtu(now, epochs);
         }
-        self.pmtu_egress
-            .insert((key.peer, key.endpoint), PmtuLimit { key, limit });
+        self.pmtu_egress.insert(
+            (key.peer, key.endpoint),
+            PmtuLimit {
+                key,
+                limit,
+                valid_until: now.saturating_add(PMTU_EGRESS_TTL_MS),
+            },
+        );
     }
 
     /// Applies one dequeued kernel error to the observed PMTU.

@@ -1364,6 +1364,15 @@ impl Installer {
         self.paths.len()
     }
 
+    /// Signed DATA frame budget for the exact path generation, including draining paths.
+    pub fn signed_frame_budget(&self, path: PathId, generation: u32) -> Result<u16> {
+        let entry = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        if entry.generation != generation {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        Ok(entry.frame_budget)
+    }
+
     /// Local transaction state for the controller; not a wire admission or READY proof.
     pub fn phase(&self, path: PathId) -> Option<Phase> {
         self.paths.get(&path).map(|p| p.phase)

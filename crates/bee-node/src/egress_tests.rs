@@ -293,6 +293,53 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
 }
 
 #[test]
+fn signed_budget_limits_destination_and_relay_without_consuming_replay() {
+    for chain in [vec![0, 1], vec![0, 1, 2]] {
+        let links: Vec<_> = chain.windows(2).map(|pair| (pair[0], pair[1])).collect();
+        let mut nodes = setup_hop(chain.len(), &links, false).unwrap();
+        for pair in chain.windows(2) {
+            declare(&mut nodes, pair[0], pair[1], false, 1500).unwrap();
+        }
+        let target = *chain.last().unwrap();
+        session(&mut nodes, 0, target, 0).unwrap();
+        let path = propose(&mut nodes, &chain, 1200, 0).unwrap();
+        let packet = ip(1280, false);
+        let frames = wire(&nodes[0], path, &packet, 1200, 1);
+        assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
+
+        let route = nodes[0].path_runtime.paths.route(path, 0).unwrap();
+        let crate::IngressMode::HopAuth { epoch } = route.mode else {
+            panic!("hop auth required")
+        };
+        let mut oversized = frames[0][..frames[0].len() - bee_wire::HOP_TAG_LEN].to_vec();
+        oversized.push(0);
+        let tag = nodes[0].session_engine.hop_keys[&(route.next, epoch)]
+            .send
+            .tag(path, route.generation, &oversized)
+            .unwrap();
+        oversized.extend(tag);
+        emit(&mut nodes, 0, path, &oversized, 1).unwrap();
+        pump(&mut nodes, 1).unwrap();
+        assert_eq!(
+            nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
+            Some(&1)
+        );
+        assert_eq!(nodes[1].stats.forwarded, 0);
+        assert!(nodes[target].receive_ip().is_none());
+
+        // 超长帧未消耗 Hop replay，同一分片随后仍可正常重组。
+        for frame in &frames {
+            emit(&mut nodes, 0, path, frame, 2).unwrap();
+        }
+        pump(&mut nodes, 2).unwrap();
+        assert_eq!(nodes[target].receive_ip().unwrap().packet, packet);
+        if chain.len() == 3 {
+            assert_eq!(nodes[1].stats.forwarded, 2);
+        }
+    }
+}
+
+#[test]
 fn an_inner_ipv6_1280_fragments_over_an_ipv6_1280_underlay() {
     let mut nodes = setup_hop(2, &[(0, 1)], true).unwrap();
     for (a, b) in [(0, 1), (1, 0)] {

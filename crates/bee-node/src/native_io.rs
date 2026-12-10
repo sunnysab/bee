@@ -280,6 +280,7 @@ impl Node {
         }
         self.transports.neighbors.clear();
         self.transports.pmtu_egress.clear();
+        self.transports.pmtu_confirmed.clear();
         #[cfg(target_os = "linux")]
         self.transports.pmtu_sent.clear();
         self.path_runtime.routes.clear();

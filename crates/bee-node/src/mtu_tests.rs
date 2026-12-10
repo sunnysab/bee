@@ -123,6 +123,140 @@ fn emsgsize_case(restrict: impl FnOnce(&UdpSocket)) {
 }
 
 #[test]
+fn confirmed_egress_budget_changes_sent_frames_and_expires_on_rebinding() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    let ids: Vec<_> = nodes.iter().map(Node::id).collect();
+    // 入站容量不依赖目标节点反方向的出站 MTU 声明。
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let endpoint = nodes[0].ready_data_endpoint(ids[1], 0, None).unwrap();
+    let key = nodes[0].udp_pmtu_key(ids[1], endpoint, 0).unwrap();
+    assert_eq!(nodes[0].outbound_budget(ids[1], endpoint, 0).unwrap(), 1200);
+    nodes[0]
+        .set_test_confirmed_udp_pmtu(key, 1452, 10_000, 0)
+        .unwrap();
+    let path = nodes[0]
+        .install_with_budget(ids.clone(), 60, 1452, WALL, 0)
+        .unwrap();
+    pump(&mut nodes, 0).unwrap();
+    let packet = large_packet();
+
+    let before = nodes[0].stats.udp_sent_frames;
+    let frames = nodes[0].send_packet(path, &packet, 8, None, 1).unwrap();
+    assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1324]);
+    assert_eq!(nodes[0].stats.udp_sent_frames - before, 1);
+    pump(&mut nodes, 1).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+
+    nodes[0]
+        .set_test_confirmed_udp_pmtu(key, 1200, 10_000, 2)
+        .unwrap();
+    let before = nodes[0].stats.udp_sent_frames;
+    let frames = nodes[0].send_packet(path, &packet, 8, None, 2).unwrap();
+    assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
+    assert_eq!(nodes[0].stats.udp_sent_frames - before, 2);
+    pump(&mut nodes, 2).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+
+    nodes[0]
+        .set_test_confirmed_udp_pmtu(key, 1452, 10_000, 3)
+        .unwrap();
+    let reverse = crate::experiment::path(&mut nodes, &[1, 0], 3).unwrap();
+    let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
+    replacement.set_nonblocking(true).unwrap();
+    let remote = replacement.local_addr().unwrap();
+    nodes[1].transports.sockets[0] = replacement.into();
+    nodes[1].send_packet(reverse, &packet, 8, None, 4).unwrap();
+    pump(&mut nodes, 4).unwrap();
+    let rebound = nodes[0].ready_data_endpoint(ids[1], 4, None).unwrap();
+    assert_eq!(rebound.address, remote);
+    assert_eq!(nodes[0].outbound_budget(ids[1], rebound, 4).unwrap(), 1200);
+    assert!(nodes[0].transports.pmtu_confirmed.is_empty());
+    assert!(nodes[0].set_test_confirmed_udp_pmtu(key, 1452, 10_000, 4).is_err());
+}
+
+#[test]
+fn egress_limit_expires_and_repeated_errors_refresh_it() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let peer = nodes[1].id();
+    let node = &mut nodes[0];
+    let endpoint = node.ready_data_endpoint(peer, 0, None).unwrap();
+    node.transports
+        .validate_transport(peer, endpoint, 1_000_000)
+        .unwrap();
+    let key = node.udp_pmtu_key(peer, endpoint, 0).unwrap();
+    node.set_test_confirmed_udp_pmtu(key, 1400, 600_000, 0)
+        .unwrap();
+    node.lower_udp_pmtu(key, 1200, 0);
+    assert_eq!(node.outbound_budget(peer, endpoint, 59_999).unwrap(), 1200);
+    node.lower_udp_pmtu(key, 1300, 59_999);
+    assert_eq!(node.outbound_budget(peer, endpoint, 60_000).unwrap(), 1200);
+    assert_eq!(node.outbound_budget(peer, endpoint, 119_998).unwrap(), 1200);
+    assert_eq!(node.outbound_budget(peer, endpoint, 119_999).unwrap(), 1400);
+    node.lower_udp_pmtu(key, 1250, 120_000);
+    assert_eq!(node.outbound_budget(peer, endpoint, 120_000).unwrap(), 1250);
+    node.transports
+        .expire_udp_pmtu(180_000, &node.session_engine.hop_preferred);
+    assert!(node.transports.pmtu_egress.is_empty());
+    assert_eq!(node.outbound_budget(peer, endpoint, 180_000).unwrap(), 1400);
+}
+
+#[test]
+fn expiring_egress_limit_changes_real_udp_frames_on_preapproved_path() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    let ids: Vec<_> = nodes.iter().map(Node::id).collect();
+    let source_address = nodes[0].addresses().unwrap()[0];
+    nodes[1]
+        .set_transport_mtu(ids[0], 0, source_address, 1500)
+        .unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let endpoint = nodes[0].ready_data_endpoint(ids[1], 0, None).unwrap();
+    let key = nodes[0].udp_pmtu_key(ids[1], endpoint, 0).unwrap();
+    nodes[0]
+        .set_test_confirmed_udp_pmtu(key, 1400, 600_000, 0)
+        .unwrap();
+    let path = nodes[0]
+        .install_with_budget(ids.clone(), 600, 1400, WALL, 0)
+        .unwrap();
+    pump(&mut nodes, 0).unwrap();
+    for (index, peer) in [(0, ids[1]), (1, ids[0])] {
+        let endpoint = nodes[index].ready_data_endpoint(peer, 0, None).unwrap();
+        nodes[index]
+            .transports
+            .validate_transport(peer, endpoint, 600_000)
+            .unwrap();
+    }
+    println!(
+        "capture source={} destination={}",
+        source_address, endpoint.address
+    );
+    nodes[0].lower_udp_pmtu(key, 1200, 0);
+    let packet = large_packet();
+    assert_eq!(
+        nodes[0]
+            .send_packet(path, &packet, 8, None, 1)
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        [1200, 192]
+    );
+    pump(&mut nodes, 1).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    assert_eq!(
+        nodes[0]
+            .send_packet(path, &packet, 8, None, 60_000)
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        [1324]
+    );
+    pump(&mut nodes, 60_000).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+}
+
+#[test]
 fn pending_udp_error_cannot_abort_control_or_change_its_peers_budget() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     session(&mut nodes, 0, 1, 0).unwrap();
