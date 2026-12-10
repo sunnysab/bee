@@ -12,11 +12,6 @@ use std::{
 };
 /// 重复选项的上限，与宿主策略的 `MAX_PREFIXES` 一致。
 const MAX_PREFIXES: usize = 16;
-const TAILSCALE: Coexist = Coexist {
-    fwmark: 0x80000,
-    mask: 0xff0000,
-    priority: 5200,
-};
 fn bad() -> Error {
     Error::Invalid("BAD_PROVISION_CONFIG")
 }
@@ -160,13 +155,8 @@ fn parse(arguments: &[String]) -> Result<Options> {
     let (tun_name, rest) = option(arguments, "--tun-name")?;
     let (prefixes, mut rest) = repeated(rest, "--prefix", MAX_PREFIXES)?;
     let mut coexist = Vec::new();
-    let mut tailscale = false;
     loop {
         let (entry, tail) = match rest {
-            [flag, tail @ ..] if flag == "--coexist-tailscale" && !tailscale => {
-                tailscale = true;
-                (TAILSCALE, tail)
-            }
             [flag, value, tail @ ..] if flag == "--coexist-fwmark" => (fwmark_option(value)?, tail),
             _ => break,
         };
@@ -381,7 +371,8 @@ mod tests {
         let arguments = [
             "--coexist-fwmark",
             "0x20/255@5100",
-            "--coexist-tailscale",
+            "--coexist-fwmark",
+            "0x40/255@5200",
             "/etc/bee/host.toml",
         ];
         let opts = parse(&arguments.map(str::to_owned)).unwrap();

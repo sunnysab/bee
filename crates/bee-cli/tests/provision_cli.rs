@@ -59,11 +59,16 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
         (&["--coexist-fwmark", "1/0xfe@10"], "HOST_COEXIST_MARK"),
         (&["--coexist-fwmark", "0/1@32766"], "HOST_COEXIST_PRIORITY"),
         (
-            &["--coexist-tailscale", "--coexist-fwmark", "1/1@5200"],
+            &[
+                "--coexist-fwmark",
+                "1/1@5200",
+                "--coexist-fwmark",
+                "2/2@5200",
+            ],
             "HOST_COEXIST_PRIORITY",
         ),
         (
-            &["--coexist-tailscale", "--coexist-tailscale"],
+            &["--coexist-fwmark", "1/1@5100", "--coexist-fwmark"],
             "BAD_PROVISION_ARGUMENTS",
         ),
     ] {
@@ -100,7 +105,8 @@ fn host_config_writes_coexist_toml_only_when_requested() {
             .args([
                 "member",
                 "host-config",
-                "--coexist-tailscale",
+                "--coexist-fwmark",
+                "0x80000/0xff0000@5200",
                 "--coexist-fwmark",
                 "16/255@5100",
             ])

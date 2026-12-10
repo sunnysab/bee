@@ -81,7 +81,7 @@ static ROOT: Command = group(
                 ),
                 leaf(
                     "host-config",
-                    "[--tun-name NAME] [--prefix CIDR]... [--coexist-tailscale] [--coexist-fwmark MARK/MASK@PRIO]... <output>",
+                    "[--tun-name NAME] [--prefix CIDR]... [--coexist-fwmark MARK/MASK@PRIO]... <output>",
                     "Write the root-owned host TUN configuration",
                 ),
                 group(
