@@ -247,21 +247,14 @@ impl Routes {
         }
     }
 
-    pub(crate) fn check_host(
+    pub(crate) fn host_check(
         &self,
         endpoints: &BTreeSet<IpAddr>,
-        deadline: Instant,
-    ) -> Result<bool> {
+    ) -> Result<crate::service::host::resource::MaterializedCheck> {
         let Context::Host { resource, .. } = &self.context else {
             return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
         };
-        resource.check_materialized(
-            &self.addresses,
-            &self.routes,
-            &self.masquerade,
-            endpoints,
-            deadline,
-        )
+        Ok(resource.materialized_check(&self.addresses, &self.routes, &self.masquerade, endpoints))
     }
 
     /// Version of the last fully applied state; a failed `apply` never advances it.
