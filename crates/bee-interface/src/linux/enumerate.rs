@@ -235,6 +235,7 @@ fn collect(message: LinkMessage) -> io::Result<LinkFacts> {
     let mut facts = LinkFacts {
         index: header.index,
         name: String::new(),
+        mtu: None,
         up: header.flags.contains(LinkFlags::Up),
         loopback: header.flags.contains(LinkFlags::Loopback),
         point_to_point: header.flags.contains(LinkFlags::Pointopoint),
@@ -250,6 +251,7 @@ fn collect(message: LinkMessage) -> io::Result<LinkFacts> {
     for attribute in message.attributes {
         match attribute {
             LinkAttribute::IfName(name) => facts.name = name,
+            LinkAttribute::Mtu(mtu) => facts.mtu = Some(mtu),
             LinkAttribute::LinkInfo(infos) => {
                 for info in infos {
                     if let LinkInfo::Kind(kind) = info {

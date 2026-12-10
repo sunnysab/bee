@@ -51,6 +51,8 @@ pub struct Address {
 pub struct LinkFacts {
     pub index: u32,
     pub name: String,
+    /// 链路 MTU，未由平台提供时为 None。
+    pub mtu: Option<u32>,
     /// 管理状态为 up。
     pub up: bool,
     /// 回环设备。
@@ -82,6 +84,8 @@ pub struct LinkFacts {
 pub struct InterfaceInfo {
     pub name: String,
     pub index: u32,
+    /// 链路 MTU，未由平台提供时为 None。
+    pub mtu: Option<u32>,
     pub kind: InterfaceKind,
     pub up: bool,
     pub loopback: bool,

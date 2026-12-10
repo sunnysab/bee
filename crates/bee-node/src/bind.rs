@@ -143,6 +143,7 @@ mod tests {
         InterfaceInfo {
             name: name.to_owned(),
             index: 1,
+            mtu: Some(1500),
             kind,
             up: true,
             loopback: false,

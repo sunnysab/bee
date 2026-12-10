@@ -2074,6 +2074,7 @@ mod tests {
         .map(|(index, (name, ips))| bee_interface::InterfaceInfo {
             name: name.to_owned(),
             index: index as u32 + 1,
+            mtu: Some(1500),
             kind: bee_interface::InterfaceKind::Wired,
             up: true,
             loopback: false,
