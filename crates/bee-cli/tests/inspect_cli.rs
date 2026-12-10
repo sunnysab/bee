@@ -456,8 +456,11 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
 #[test]
 fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
+    let mut current = status(5_000, "direct");
+    current["peers"] =
+        json!([{ "node": node(0xa1), "name": "work" }, { "node": node(0xb2), "name": null }]);
     let server = control.serve(vec![
-        line(&status(5_000, "direct")),
+        line(&current),
         line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
     ]);
     let output = show(control.socket());
@@ -471,10 +474,10 @@ fn show_prints_one_block_per_peer_without_secrets() {
     );
     // 每个对端一个块：假服务只给了两个 reachable 成员。
     assert_eq!(text.matches("\npeer: ").count(), 2, "{text}");
-    let direct_block = format!("peer: {}\n", node(0xa1));
-    let relay_block = format!("peer: {}\n", node(0xb2));
-    assert!(text.contains(&direct_block), "{text}");
-    assert!(text.contains(&relay_block), "{text}");
+    let direct_block = "peer: work (a1a1a1a1…)\n";
+    let relay_block = "peer: b2b2b2b2b2b2b2b2…\n";
+    assert!(text.contains(direct_block), "{text}");
+    assert!(text.contains(relay_block), "{text}");
     assert!(text.contains("  route: direct\n"), "{text}");
     assert!(
         text.contains("  transport policy: direct (no host allowlist"),

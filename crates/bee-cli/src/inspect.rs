@@ -275,6 +275,7 @@ struct Neighbor {
 /// 不是 `diagnostics.reachable` 成员，因此没有成员级计数可写。
 struct PeerView {
     node: String,
+    name: Option<String>,
     active_paths: Option<u64>,
 }
 
@@ -337,6 +338,7 @@ impl StatusView {
             .map(|reachable| {
                 Ok(PeerView {
                     node: text(reachable, "peer", code)?.to_string(),
+                    name: None,
                     active_paths: Some(number(reachable, "active_paths", code)?),
                 })
             })
@@ -346,8 +348,19 @@ impl StatusView {
             if !peers.iter().any(|peer| peer.node == path.peer) {
                 peers.push(PeerView {
                     node: path.peer.clone(),
+                    name: None,
                     active_paths: None,
                 });
+            }
+        }
+        if let Some(names) = status.get("peers").and_then(Value::as_array) {
+            for peer in &mut peers {
+                peer.name = names
+                    .iter()
+                    .find(|entry| entry.get("node").and_then(Value::as_str) == Some(&peer.node))
+                    .and_then(|entry| entry.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
             }
         }
         Ok(Self {
@@ -932,7 +945,18 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     }
     for peer in &view.peers {
         writeln!(out)?;
-        writeln!(out, "peer: {}", peer.node)?;
+        let node = &peer.node;
+        let short = |len| {
+            node.get(..len)
+                .filter(|prefix| prefix.is_ascii())
+                .map(|prefix| format!("{prefix}…"))
+                .unwrap_or_else(|| node.clone())
+        };
+        if let Some(name) = &peer.name {
+            writeln!(out, "peer: {} ({})", name, short(8))?;
+        } else {
+            writeln!(out, "peer: {}", short(16))?;
+        }
         // 邻居事实只对真邻居存在；不是邻居就不写这些行，免得被读成"没有 hop epoch"。
         if let Some(neighbor) = view.neighbors.get(&peer.node) {
             if !neighbor.configured.is_empty() {

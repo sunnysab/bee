@@ -1276,6 +1276,7 @@ pub(super) struct Config {
     pub identity: Identity,
     pub enrollment: enrollment::Config,
     pub alias: String,
+    pub peers: BTreeMap<NodeId, String>,
     pub auto_claim: Option<crate::management::AutoClaimPolicy>,
     pub binds: Vec<SocketAddr>,
     pub family_preference: bind::FamilyPreference,
@@ -1352,6 +1353,7 @@ impl Config {
             "roots",
             "state_dir",
             "alias",
+            "peers",
             "auto_claim",
             "bind",
             "listen_port",
@@ -1549,6 +1551,28 @@ impl Config {
         let (management, signer_file) = management_config(cfg.optional("management"), initialize)?;
         let auto_claim = auto_claim_config(cfg.optional("auto_claim"))?;
         let alias = alias_config(cfg.optional("alias"))?;
+        let peers = match cfg.optional("peers") {
+            Some(field) => field
+                .value
+                .as_object()
+                .ok_or_else(|| field.invalid())?
+                .iter()
+                .map(|(key, value)| {
+                    let entry = field.child(key);
+                    let id = runtime::decode::<32>(key).map_err(|_| entry.invalid())?;
+                    let name = value
+                        .as_str()
+                        .filter(|name| {
+                            !name.is_empty()
+                                && name.len() <= 128
+                                && !name.chars().any(char::is_control)
+                        })
+                        .ok_or_else(|| entry.invalid())?;
+                    Ok((id, name.to_owned()))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?,
+            None => BTreeMap::new(),
+        };
         let sequence_file = directory.join("member.sequence");
         // 原生授权与本机票据仍优先于创建状态；绑定入口会再次检查这些约束。
         let permit = permit_path
@@ -1648,6 +1672,7 @@ impl Config {
         };
         Ok(Self {
             alias,
+            peers,
             auto_claim,
             identity,
             enrollment: enrollment::Config {

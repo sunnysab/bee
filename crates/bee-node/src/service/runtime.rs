@@ -693,6 +693,26 @@ pub(super) fn routing_view(node: &Node) -> Value {
     })
 }
 
+pub(super) fn peer_status(node: &Node, now: u64) -> Vec<Value> {
+    let mut peers: std::collections::BTreeSet<_> = node
+        .trust
+        .members
+        .keys()
+        .copied()
+        .filter(|peer| *peer != node.id())
+        .collect();
+    peers.extend(
+        node.mesh_path_views(now)
+            .into_iter()
+            .take(64)
+            .map(|path| path.peer),
+    );
+    peers
+        .into_iter()
+        .map(|peer| json!({"node": hex(&peer), "name": node.peer_names.get(&peer)}))
+        .collect()
+}
+
 fn diagnostics(node: &Node, now: u64) -> Result<Value> {
     let neighbors = node
         .transports
@@ -1282,6 +1302,7 @@ async fn serve_config(
         packet_acl,
         identity,
         alias,
+        peers,
         auto_claim,
         enrollment,
         binds,
@@ -1345,6 +1366,7 @@ async fn serve_config(
         })
         .collect();
     node.alias = alias;
+    node.peer_names = peers;
     node.set_local_packet_acl(packet_acl.iter().map(Into::into).collect());
     // 路由广告只在显式声明时启用。只有会接收广告（从而记录版本下限）的声明才需要
     // 持久化文件，纯发布方缺省时不创建任何状态。
@@ -1667,6 +1689,7 @@ async fn serve_config(
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
                             "members":node.trust.members.len(),
+                            "peers":peer_status(&node,now),
                             "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"no_tun":bridge.stats.no_tun,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
@@ -2107,6 +2130,12 @@ mod tests {
         assert_eq!(view["resources"]["paths"], json!(0));
         lab.pump(0, 5000);
         seed_status_links(&mut lab, 1005, 5000);
+        let remote = lab.nodes[0].id();
+        lab.nodes[1].peer_names.insert(remote, "work".to_owned());
+        assert!(
+            peer_status(&lab.nodes[1], 5000)
+                .contains(&json!({"node": hex(&remote), "name": "work"}))
+        );
         let node = &lab.nodes[1];
         let sent = (
             node.stats.udp_sent_frames,
@@ -2336,6 +2365,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(typed["result"]["peering"], status["peering"]);
+                assert_eq!(typed["result"]["peers"], status["peers"]);
                 super::super::control::client(&socket, r#"{"op":"stop"}"#)
                     .await
                     .unwrap();
@@ -2354,7 +2384,8 @@ mod tests {
     #[test]
     fn userspace_start_without_peering_keeps_the_peering_store_absent() {
         let dir = Dir::new();
-        let (config, _) = member_peering_fixture(&dir);
+        let (mut config, _) = member_peering_fixture(&dir);
+        config["peers"] = json!({"01".repeat(32): "work"});
         let status = userspace_peering_status(&dir, &config);
         assert_eq!(status["peering"], json!({"configured":false,"mappings":[]}));
         assert_eq!(status["members"], 1);

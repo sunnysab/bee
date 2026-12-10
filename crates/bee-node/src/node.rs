@@ -170,6 +170,8 @@ pub struct Resources {
 pub struct Node {
     #[cfg(target_os = "linux")]
     pub(crate) alias: String,
+    #[cfg(target_os = "linux")]
+    pub(crate) peer_names: BTreeMap<NodeId, String>,
     #[cfg(all(
         target_os = "linux",
         any(feature = "connectivity-dht", feature = "connectivity-mapping")
@@ -409,6 +411,8 @@ impl Node {
         Ok(Self {
             #[cfg(target_os = "linux")]
             alias: "bee".to_owned(),
+            #[cfg(target_os = "linux")]
+            peer_names: BTreeMap::new(),
             #[cfg(all(
                 target_os = "linux",
                 any(feature = "connectivity-dht", feature = "connectivity-mapping")
