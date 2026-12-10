@@ -229,7 +229,7 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 
 ## 加密分片
 
-`FragmentID` 使用整组一次性预留的第一个 Counter，可为 0；各片各用独立 Counter。`TotalLen` 为完整 IP 长度（IPv4 最少 20，IPv6 最少 40，最大 65535），`Offset + ChunkLen` 不超过 TotalLen。生产路径每片最多 `frame_budget−56` 字节数据：12 字节 DATA 头、12 字节加密分片头、16 字节 AEAD tag、16 字节 HopTag。1200 字节预算下，一个 1280 字节内层包拆成 1144 和 136 字节，每帧分别为 1200、192 字节。默认签名预算 1200；IPv4/IPv6 基础 UDP/IP 开销分别为 28/48 字节，1500 MTU 上分别得 1472/1452 帧预算。其他外层隧道和选项须扣实际开销；可归因的 UDP MTU 错误可降低本地出站预算，具体行为见[外层 UDP MTU 降级](member-connectivity.md#外层-udp-mtu-降级)。
+`FragmentID` 使用整组一次性预留的第一个 Counter，可为 0；各片各用独立 Counter。`TotalLen` 为完整 IP 长度（IPv4 最少 20，IPv6 最少 40，最大 65535），`Offset + ChunkLen` 不超过 TotalLen。生产路径每片最多 `frame_budget−56` 字节数据：12 字节 DATA 头、12 字节加密分片头、16 字节 AEAD tag、16 字节 HopTag。1200 字节预算下，一个 1280 字节内层包拆成 1144 和 136 字节，每帧分别为 1200、192 字节。生产自动建路使用的签名预算为 1200 字节；IPv4/IPv6 基础 UDP/IP 开销分别为 28/48 字节，1500 MTU 上分别得 1472/1452 帧预算。其他外层隧道和选项须扣实际开销；可归因的 UDP MTU 错误可降低本地出站预算，具体行为见[外层 UDP MTU 降级](member-connectivity.md#外层-udp-mtu-降级)。
 
 重组键为 `(authenticated source NodeID, E2E Epoch, FragmentID)`，与 Path/Label 无关；按声明 TotalLen 预留，5 秒从第一片使用单调时钟固定计算。完全相同的已认证重复片幂等，不同内容、TotalLen 或交叠使整组失效。完成后再校验内层包长度。Epoch 退役或成员撤销清理相关组。
 
