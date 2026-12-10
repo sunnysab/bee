@@ -124,6 +124,51 @@ struct Snapshot {
     v6: Value,
 }
 
+/// 与宿主资源的可变状态分离，供后台线程核对一次已安装的内容。
+pub(crate) struct MaterializedCheck {
+    index: u32,
+    name: String,
+    addresses: BTreeSet<IpAddr>,
+    routes: BTreeSet<CidrPrefix>,
+    masquerade: BTreeSet<CidrPrefix>,
+    endpoints: BTreeSet<IpAddr>,
+}
+
+impl MaterializedCheck {
+    #[cfg(test)]
+    pub(crate) fn test_empty() -> Self {
+        Self {
+            index: 0,
+            name: "test".to_owned(),
+            addresses: BTreeSet::new(),
+            routes: BTreeSet::new(),
+            masquerade: BTreeSet::new(),
+            endpoints: BTreeSet::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_conflict() -> Self {
+        let address = IpAddr::from([192, 0, 2, 1]);
+        let mut check = Self::test_empty();
+        check.addresses.insert(address);
+        check.endpoints.insert(address);
+        check
+    }
+
+    pub(crate) fn run(self, deadline: Instant) -> Result<bool> {
+        let snapshot = Snapshot::read(deadline, Some((self.index, &self.name)))?;
+        conflicts(
+            &snapshot.foreign(self.index, &self.name)?,
+            &self.addresses,
+            &self.routes,
+            &self.masquerade,
+            &self.endpoints,
+        )?;
+        snapshot.contains(self.index, &self.name, &self.addresses, &self.routes)
+    }
+}
+
 impl Snapshot {
     fn read(deadline: Instant, owned: Option<(u32, &str)>) -> Result<Self> {
         let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
@@ -567,25 +612,21 @@ impl Resource {
         Ok(())
     }
 
-    pub(crate) fn check_materialized(
+    pub(crate) fn materialized_check(
         &self,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
         masquerade: &BTreeSet<CidrPrefix>,
         endpoints: &BTreeSet<IpAddr>,
-        deadline: Instant,
-    ) -> Result<bool> {
-        self.check()?;
-        let snapshot = self.snapshot(deadline)?;
-        conflicts(
-            &snapshot.foreign(self.index, &self.name)?,
-            addresses,
-            routes,
-            masquerade,
-            endpoints,
-        )?;
-        self.check()?;
-        snapshot.contains(self.index, &self.name, addresses, routes)
+    ) -> MaterializedCheck {
+        MaterializedCheck {
+            index: self.index,
+            name: self.name.clone(),
+            addresses: addresses.clone(),
+            routes: routes.clone(),
+            masquerade: masquerade.clone(),
+            endpoints: endpoints.clone(),
+        }
     }
 
     /// Runs one fixed `ip` invocation against the recorded link within the request deadline.
@@ -1665,6 +1706,23 @@ fn covers(prefix: (IpAddr, u8), address: IpAddr) -> bool {
     }
 }
 
+pub(crate) fn check_endpoints(
+    addresses: &BTreeSet<IpAddr>,
+    routes: &BTreeSet<CidrPrefix>,
+    masquerade: &BTreeSet<CidrPrefix>,
+    endpoints: &BTreeSet<IpAddr>,
+) -> Result<()> {
+    if addresses.iter().any(|address| endpoints.contains(address))
+        || routes
+            .iter()
+            .chain(masquerade.iter().filter(|prefix| !prefix.is_default()))
+            .any(|prefix| endpoints.iter().any(|endpoint| prefix.contains(*endpoint)))
+    {
+        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+    }
+    Ok(())
+}
+
 /// A requested address or route may not be an address of another interface, may not fall inside
 /// any other interface's capturing non-default prefix (LAN, VPN, another TUN, any routing table)
 /// and may not be an endpoint. A `throw` rule is not such a prefix.
@@ -1678,14 +1736,7 @@ fn conflicts(
     // A default route covers every endpoint by construction, so it is exempt from the endpoint
     // check just as it is exempt from the grant check: it is the exit role, not a network this
     // host is addressed in. Everything it carries is already bounded by `exit_blocked`.
-    if addresses.iter().any(|address| endpoints.contains(address))
-        || routes
-            .iter()
-            .chain(masquerade.iter().filter(|prefix| !prefix.is_default()))
-            .any(|prefix| endpoints.iter().any(|endpoint| prefix.contains(*endpoint)))
-    {
-        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
-    }
+    check_endpoints(addresses, routes, masquerade, endpoints)?;
     // `masquerade` gets the endpoint check only, never the local-address or foreign-route ones.
     // A gateway is *addressed inside the LAN it masquerades*: its own `10.20.0.1` and that LAN's
     // connected `10.20.0.0/24` route both have to overlap the published prefix, by definition.

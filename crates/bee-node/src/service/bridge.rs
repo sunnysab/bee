@@ -14,6 +14,8 @@ pub use flow::tcp_flow;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::IpAddr,
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    thread::JoinHandle,
     time::Instant,
 };
 
@@ -242,11 +244,61 @@ fn inbound(
     ForwardTo::Lan
 }
 
+struct HostCheck {
+    sender: Option<SyncSender<(u64, super::host::resource::MaterializedCheck, Instant)>>,
+    receiver: Receiver<(u64, Result<bool>)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HostCheck {
+    fn new() -> Result<Self> {
+        let (sender, requests) =
+            mpsc::sync_channel::<(u64, super::host::resource::MaterializedCheck, Instant)>(1);
+        let (results, receiver) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("bee-host-check".to_owned())
+            .spawn(move || {
+                while let Ok((generation, request, deadline)) = requests.recv() {
+                    let result = request.run(deadline).and_then(|verified| {
+                        if Instant::now() >= deadline {
+                            Err(Error::Invalid("HOST_CHECK_DEADLINE"))
+                        } else {
+                            Ok(verified)
+                        }
+                    });
+                    if results.send((generation, result)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            receiver,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for HostCheck {
+    fn drop(&mut self) {
+        self.sender.take();
+        // 退出时丢弃待处理结果，避免工作线程等待接收方消费。
+        while self.receiver.try_recv().is_ok() {}
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 struct HostIo {
     routes: crate::management::routes::Routes,
     tun: Tun,
     endpoints: BTreeSet<IpAddr>,
     next_check: u64,
+    check: Option<HostCheck>,
+    check_generation: u64,
+    check_pending: bool,
+    check_deadline: Option<Instant>,
     verified: bool,
     write_blocked: bool,
 }
@@ -268,6 +320,10 @@ impl Bridge {
                 tun,
                 endpoints: BTreeSet::new(),
                 next_check: 0,
+                check: None,
+                check_generation: 0,
+                check_pending: false,
+                check_deadline: None,
                 verified: false,
                 write_blocked: false,
             }),
@@ -451,12 +507,27 @@ impl Bridge {
             if let Some(host) = &mut self.host {
                 host.write_blocked = false;
                 host.verified = false;
-                host.routes.check_host_device()?;
+                host.check_generation = host.check_generation.wrapping_add(1);
+                host.next_check = 0;
+                host.routes.check_host_device().inspect_err(|_| {
+                    host.verified = false;
+                    node.withdraw_address_forwarding();
+                })?;
+                Self::poll_host_check(host, node)?;
                 if host.routes.version().is_some() {
                     host.routes
                         .fence_host(Instant::now() + super::host::TIMEOUT)?;
                     node.protect_host_routes(BTreeSet::new(), false)?;
                 }
+            }
+            if !self.queue.packets.is_empty() {
+                eprintln!(
+                    "DISCARD_QUEUE now={now} reason=address_view_missing len={} verified={:?} pending={:?} generation={:?}",
+                    self.queue.len(),
+                    self.host.as_ref().map(|host| host.verified),
+                    self.host.as_ref().map(|host| host.check_pending),
+                    self.host.as_ref().map(|host| host.check_generation),
+                );
             }
             self.discard_queue();
             return Ok(None);
@@ -479,6 +550,15 @@ impl Bridge {
         if let Some(host) = &mut self.host
             && !Self::materialize_host(host, node, view.version, &local, &addresses, now)?
         {
+            if !self.queue.packets.is_empty() {
+                eprintln!(
+                    "DISCARD_QUEUE now={now} reason=host_unverified len={} verified={:?} pending={:?} generation={:?}",
+                    self.queue.len(),
+                    self.host.as_ref().map(|host| host.verified),
+                    self.host.as_ref().map(|host| host.check_pending),
+                    self.host.as_ref().map(|host| host.check_generation),
+                );
+            }
             self.discard_queue();
             return Ok(None);
         }
@@ -572,9 +652,31 @@ impl Bridge {
             forward,
         };
         host.routes.assign_host_version(&mut desired)?;
-        host.routes.check_host_device()?;
+        host.routes.check_host_device().inspect_err(|_| {
+            host.verified = false;
+            node.withdraw_address_forwarding();
+        })?;
         let deadline = Instant::now() + super::host::TIMEOUT;
         let changed = host.routes.version() != Some(desired.version);
+        // 新端点先做内存冲突检查；变更路由时 apply_host 会同步校验并安装新内容。
+        // 已确认的视图在后台复查期间保持可用，首次确认或检查失败仍会拒绝转发。
+        if !changed && host.endpoints != endpoints {
+            super::host::resource::check_endpoints(
+                &desired.addresses,
+                &desired.routes,
+                &desired.masquerade,
+                &endpoints,
+            )
+            .inspect_err(|_| {
+                host.verified = false;
+                node.withdraw_address_forwarding();
+            })?;
+        }
+        if changed || host.endpoints != endpoints {
+            host.check_generation = host.check_generation.wrapping_add(1);
+            host.endpoints = endpoints.clone();
+            host.next_check = 0;
+        }
         if changed {
             node.withdraw_address_forwarding();
             let protected: BTreeSet<_> = desired
@@ -592,18 +694,69 @@ impl Bridge {
                 )
                 .collect();
             node.protect_host_routes(protected.clone(), true)?;
-            host.routes.apply_host(&desired, &endpoints, deadline)?;
+            host.routes
+                .apply_host(&desired, &endpoints, deadline)
+                .inspect_err(|_| {
+                    host.verified = false;
+                    node.withdraw_address_forwarding();
+                })?;
             node.protect_host_routes(protected, false)?;
         }
-        if changed || host.endpoints != endpoints || now >= host.next_check {
-            host.verified = host
-                .routes
-                .check_host(&endpoints, deadline)
+        if host.check.is_none() {
+            host.check = Some(HostCheck::new()?);
+        }
+        Self::poll_host_check(host, node)?;
+        let check = host.check.as_ref().expect("检查线程已创建");
+        if !host.check_pending && now >= host.next_check {
+            let request = host.routes.host_check(&endpoints).inspect_err(|_| {
+                host.verified = false;
+                node.withdraw_address_forwarding();
+            })?;
+            check
+                .sender
+                .as_ref()
+                .expect("检查线程仍在运行")
+                .try_send((host.check_generation, request, deadline))
+                .map_err(|_| Error::Invalid("HOST_CHECK_STOPPED"))
                 .inspect_err(|_| node.withdraw_address_forwarding())?;
-            host.endpoints = endpoints;
+            host.check_pending = true;
+            host.check_deadline = Some(deadline);
             host.next_check = now.saturating_add(1_000);
         }
         confirm_host_routes(node, host.verified, address_version, desired.version)
+    }
+
+    fn poll_host_check(host: &mut HostIo, node: &mut Node) -> Result<()> {
+        let Some(check) = &host.check else {
+            return Ok(());
+        };
+        if host
+            .check_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            host.verified = false;
+            node.withdraw_address_forwarding();
+            return Err(Error::Invalid("HOST_CHECK_DEADLINE"));
+        }
+        match check.receiver.try_recv() {
+            Ok((generation, result)) => {
+                host.check_pending = false;
+                host.check_deadline = None;
+                if generation == host.check_generation {
+                    host.verified = result.inspect_err(|_| {
+                        host.verified = false;
+                        node.withdraw_address_forwarding();
+                    })?;
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                host.verified = false;
+                node.withdraw_address_forwarding();
+                return Err(Error::Invalid("HOST_CHECK_STOPPED"));
+            }
+        }
+        Ok(())
     }
 
     fn discard_queue(&mut self) {
@@ -638,6 +791,9 @@ impl Bridge {
         } else {
             // 无可用地址视图时逐批消费，控制与运输仍在批次之间运行。
             let count = node.inbox.len().min(32);
+            if count > 0 {
+                eprintln!("BRIDGE_INBOX_DISCARD now={now} count={count}");
+            }
             node.inbox.drain(..count);
             self.stats.dropped += count as u64;
             if self.host.is_none() {
@@ -1137,6 +1293,115 @@ mod tests {
         assert!(!confirm_host_routes(node, false, version, 1).unwrap());
         assert!(node.kernel_route_version().is_none());
         assert!(!node.managed_business_ready());
+    }
+
+    #[test]
+    fn background_host_checks_apply_only_current_results_and_withdraw_on_error() {
+        let mut lab = super::super::tests::enabled();
+        let node = &mut lab.nodes[0];
+        node.require_address_forwarding().unwrap();
+        let version = node.address_view().unwrap().version;
+        let (tun, _peer) = Tun::test_pair().unwrap();
+        let routes = crate::management::routes::Routes::new(std::process::id(), 1, "test").unwrap();
+        let mut bridge = Bridge::host(tun, routes);
+        let host = bridge.host.as_mut().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        host.check = Some(HostCheck::new().unwrap());
+        host.check_generation = 1;
+        host.check_pending = true;
+        host.check_deadline = Some(deadline);
+        host.check
+            .as_ref()
+            .unwrap()
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send((
+                1,
+                super::super::host::resource::MaterializedCheck::test_empty(),
+                deadline,
+            ))
+            .unwrap();
+        while host.check_pending {
+            Bridge::poll_host_check(host, node).unwrap();
+            std::thread::yield_now();
+        }
+        assert!(host.verified);
+        assert!(confirm_host_routes(node, host.verified, version, 1).unwrap());
+        node.confirm_address_forwarding(version).unwrap();
+        assert!(node.managed_business_ready());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        host.check_pending = true;
+        host.check_deadline = Some(deadline);
+        host.check
+            .as_ref()
+            .unwrap()
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send((
+                1,
+                super::super::host::resource::MaterializedCheck::test_empty(),
+                deadline,
+            ))
+            .unwrap();
+        host.endpoints.insert("192.0.2.1".parse().unwrap());
+        host.check_generation = 2;
+        while host.check_pending {
+            Bridge::poll_host_check(host, node).unwrap();
+            std::thread::yield_now();
+        }
+        assert!(host.verified);
+        assert!(node.managed_business_ready());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        host.check_pending = true;
+        host.check_deadline = Some(deadline);
+        host.check
+            .as_ref()
+            .unwrap()
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send((
+                1,
+                super::super::host::resource::MaterializedCheck::test_conflict(),
+                deadline,
+            ))
+            .unwrap();
+        while host.check_pending {
+            Bridge::poll_host_check(host, node).unwrap();
+            std::thread::yield_now();
+        }
+        assert!(host.verified);
+        assert!(node.managed_business_ready());
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        host.check_pending = true;
+        host.check_deadline = Some(deadline);
+        host.check
+            .as_ref()
+            .unwrap()
+            .sender
+            .as_ref()
+            .unwrap()
+            .try_send((
+                2,
+                super::super::host::resource::MaterializedCheck::test_conflict(),
+                deadline,
+            ))
+            .unwrap();
+        let error = loop {
+            match Bridge::poll_host_check(host, node) {
+                Ok(()) => std::thread::yield_now(),
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(error, Error::Invalid("HOST_ENDPOINT_CONFLICT")));
+        assert!(!host.verified);
+        assert!(!node.managed_business_ready());
+        assert!(node.kernel_route_version().is_none());
     }
 
     #[test]
