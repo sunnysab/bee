@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(packetize(&exact, 1452, false, 1).unwrap().len(), 1);
         assert_eq!(packetize(&ip6(1425), 1452, false, 1).unwrap().len(), 2);
 
-        // ADR-0006 default 1200B budget with HopAuth: 1156 is one exact 1200B frame.
+        // 1200B 下限预算加 HopAuth：1156 字节恰好装入单个 DATA 帧。
         let exact = ip6(1156);
         assert_eq!(packetize(&exact, 1200, true, 0).unwrap().len(), 1);
         let split = packetize(&ip6(1157), 1200, true, 0).unwrap();

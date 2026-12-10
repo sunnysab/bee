@@ -25,6 +25,7 @@ pub(crate) struct PmtuSent {
 pub(crate) struct PmtuLimit {
     pub(crate) key: PmtuKey,
     pub(crate) limit: usize,
+    pub(crate) valid_until: u64,
 }
 
 impl Node {
@@ -35,11 +36,11 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
-        self.install_budgeted(hops, lease, 1200, wall, now)
+        self.install_budgeted(hops, lease, DATA_FRAME_MIN as u16, wall, now)
     }
 
     /// Effective PMTU of one explicitly configured, actual socket/remote transport.
-    /// Unknown and rebound tuples remain at the conservative 1200-byte default.
+    /// 未配置或重新绑定的 UDP 元组使用 1200 字节的保守预算。
     #[cfg(any(test, feature = "test-harness"))]
     pub fn set_transport_mtu(
         &mut self,
@@ -104,6 +105,27 @@ impl Node {
         self.transports
             .expire_udp_pmtu(now, &self.session_engine.hop_preferred);
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_confirmed_udp_pmtu(
+        &mut self,
+        key: PmtuKey,
+        limit: usize,
+        valid_until: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key)
+            || valid_until <= now
+            || !(DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX).contains(&limit)
+        {
+            return Err(Error::Invalid("INVALID_PMTU_OBSERVATION"));
+        }
+        self.transports.expire_udp_pmtu(now, &self.session_engine.hop_preferred);
+        self.transports
+            .pmtu_confirmed
+            .insert((key.peer, key.endpoint), (key, limit, valid_until));
+        Ok(())
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn lower_udp_pmtu(&mut self, key: PmtuKey, limit: usize, now: u64) {
         self.transports
@@ -169,15 +191,7 @@ impl Node {
             return Err(Error::Invalid("NO_NEIGHBOR"));
         }
         let budget = usize::from(request.frame_budget);
-        // Ingress retains the declared receive ceiling. Local outbound observations are not
-        // evidence about packets flowing to this Node on the preceding directed leg.
-        if let Some(peer) = previous {
-            for (endpoint, _) in self.ready_transports(peer, now) {
-                if self.egress_budget(peer, endpoint)? < budget {
-                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
-                }
-            }
-        }
+        // 本地出站预算只描述下一跳，不能推断上一跳的入站容量。
         if let Some(peer) = next
             && self.next_hop_budget(peer, now)? < budget
         {

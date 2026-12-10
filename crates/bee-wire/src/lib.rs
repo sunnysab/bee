@@ -12,7 +12,7 @@ pub const TAG_LEN: usize = 16;
 /// Per-hop HopAuth tag appended after the end-to-end DATA frame and its AEAD tag.
 pub const HOP_TAG_LEN: usize = 16;
 pub const MIN_LEN: usize = HEADER_LEN + TAG_LEN;
-/// Smallest DATA frame budget used by unproven links and paths.
+/// 最小可接受的 DATA 帧预算。
 pub const DATA_FRAME_MIN: usize = 1200;
 /// Largest DATA frame budget accepted on a verified path.
 pub const DATA_FRAME_MAX: usize = 1472;

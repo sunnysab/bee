@@ -126,10 +126,10 @@ impl Node {
                 .saturating_add(bytes.len() as u64);
         }
         let limit = if kind == FrameKind::Data {
-            if let Some(peer) = known {
-                self.egress_budget(peer, arrival)?
+            if validated {
+                bee_wire::DATA_FRAME_MAX
             } else {
-                1200
+                bee_wire::DATA_FRAME_MIN
             }
         } else {
             control_limit

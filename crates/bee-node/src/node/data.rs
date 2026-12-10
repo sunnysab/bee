@@ -45,6 +45,14 @@ impl Node {
         if binding.scope != SessionScope::Member(self.trust.network) || binding.ingress != peer {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));
         }
+        let budget = usize::from(
+            self.path_runtime
+                .paths
+                .signed_frame_budget(path, generation)?,
+        );
+        if bytes.len() > budget {
+            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+        }
         self.check_data_access(path, peer, binding.action, now)?;
         self.path_runtime
             .path_policy_family(path, Some(arrival.address.is_ipv6()), self.id())?;
@@ -69,6 +77,9 @@ impl Node {
                     } else {
                         0
                     };
+                if len > budget {
+                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                }
                 let family = self
                     .path_runtime
                     .path_policy_family(path, None, self.id())?;
