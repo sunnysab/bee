@@ -5,7 +5,7 @@
 //! `RTM_GETLINK` 与 `RTM_GETADDR` dump，经由一个常驻线程暴露成同步 API。
 //! 其他平台返回 [`std::io::ErrorKind::Unsupported`]，不猜名字，也不写没有构建
 //! 与测试覆盖的分支。
-use std::io;
+use std::{io, net::IpAddr, time::Instant};
 
 mod classify;
 mod info;
@@ -42,6 +42,49 @@ pub const NAME_MAX: usize = 128;
 /// 枚举调用线程所在 network namespace 的全部网卡，按名字排序，并已完成分类。
 pub fn enumerate() -> io::Result<Vec<InterfaceInfo>> {
     Ok(classify::interfaces(platform::Platform.links()?))
+}
+
+/// 网卡上的地址及其所属接口和内核前缀长度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddressInfo {
+    pub index: u32,
+    pub ip: IpAddr,
+    pub prefix_len: u8,
+    pub flags: AddressFlags,
+}
+
+/// 在调用线程所在的 network namespace 中采集地址，使用调用方的绝对期限。
+pub fn addresses(deadline: Instant) -> io::Result<Vec<AddressInfo>> {
+    platform::addresses(deadline)
+}
+
+/// 路由地址族。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressFamily {
+    Ipv4,
+    Ipv6,
+}
+
+/// 内核路由中用于宿主冲突和已安装路由检查的字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteInfo {
+    pub destination: IpAddr,
+    pub prefix_len: u8,
+    pub table: u32,
+    pub kind: u8,
+    pub interface: Option<u32>,
+    pub has_gateway: bool,
+    pub has_via: bool,
+    pub has_multipath: bool,
+    pub has_nhid: bool,
+    pub has_encap: bool,
+    pub has_source: bool,
+    pub has_tos: bool,
+}
+
+/// 在调用线程所在的 network namespace 中采集指定地址族的所有路由。
+pub fn routes(family: AddressFamily, deadline: Instant) -> io::Result<Vec<RouteInfo>> {
+    platform::routes(family, deadline)
 }
 
 /// 自动模式是否允许把该网卡当作出口。

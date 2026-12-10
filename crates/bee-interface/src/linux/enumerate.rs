@@ -5,7 +5,7 @@ use netlink_packet_route::{
     AddressFamily,
     address::{AddressAttribute, AddressFlags as NetlinkFlags, AddressMessage},
     link::{LinkAttribute, LinkFlags, LinkInfo, LinkLayerType, LinkMessage},
-    route::{RouteAttribute, RouteMessage, RouteType},
+    route::{RouteAddress, RouteAttribute, RouteMessage, RouteType},
 };
 use rtnetlink::Handle;
 use std::{
@@ -13,6 +13,138 @@ use std::{
     io,
     path::Path,
 };
+
+/// 每轮返回的事实数据保持有界。
+const DUMP_LIMIT: usize = 1 << 20;
+
+pub(super) async fn routes(
+    handle: &Handle,
+    family: crate::AddressFamily,
+) -> io::Result<Vec<crate::RouteInfo>> {
+    let mut request = RouteMessage::default();
+    request.header.address_family = match family {
+        crate::AddressFamily::Ipv4 => AddressFamily::Inet,
+        crate::AddressFamily::Ipv6 => AddressFamily::Inet6,
+    };
+    let mut dump = handle.route().get(request).execute();
+    let mut result = Vec::new();
+    while let Some(message) = dump
+        .try_next()
+        .await
+        .map_err(|error| io::Error::other(format!("route dump: {error}")))?
+    {
+        let width = match family {
+            crate::AddressFamily::Ipv4 => 32,
+            crate::AddressFamily::Ipv6 => 128,
+        };
+        let mut has_destination = false;
+        let mut route = crate::RouteInfo {
+            destination: match family {
+                crate::AddressFamily::Ipv4 => std::net::Ipv4Addr::UNSPECIFIED.into(),
+                crate::AddressFamily::Ipv6 => std::net::Ipv6Addr::UNSPECIFIED.into(),
+            },
+            prefix_len: message.header.destination_prefix_length,
+            table: u32::from(message.header.table),
+            kind: message.header.kind.into(),
+            interface: None,
+            has_gateway: false,
+            has_via: false,
+            has_multipath: false,
+            has_nhid: false,
+            has_encap: false,
+            has_source: message.header.source_prefix_length != 0,
+            has_tos: message.header.tos != 0,
+        };
+        for attribute in message.attributes {
+            match attribute {
+                RouteAttribute::Destination(RouteAddress::Inet(ip)) => {
+                    route.destination = ip.into();
+                    has_destination = true;
+                }
+                RouteAttribute::Destination(RouteAddress::Inet6(ip)) => {
+                    route.destination = ip.into();
+                    has_destination = true;
+                }
+                RouteAttribute::Destination(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected route destination",
+                    ));
+                }
+                RouteAttribute::Table(table) => route.table = table,
+                RouteAttribute::Oif(index) => route.interface = Some(index),
+                RouteAttribute::Gateway(_) => route.has_gateway = true,
+                RouteAttribute::Via(_) => route.has_via = true,
+                RouteAttribute::MultiPath(_) => route.has_multipath = true,
+                RouteAttribute::NhId(_) => route.has_nhid = true,
+                RouteAttribute::Encap(_) | RouteAttribute::EncapType(_) => route.has_encap = true,
+                RouteAttribute::Source(_) => route.has_source = true,
+                _ => {}
+            }
+        }
+        if route.prefix_len > width
+            || (route.prefix_len != 0 && !has_destination)
+            || route.destination.is_ipv4() != matches!(family, crate::AddressFamily::Ipv4)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid route destination",
+            ));
+        }
+        if result.len() >= DUMP_LIMIT / std::mem::size_of::<crate::RouteInfo>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "route dump too large",
+            ));
+        }
+        result.push(route);
+    }
+    Ok(result)
+}
+
+pub(super) async fn addresses(handle: &Handle) -> io::Result<Vec<crate::AddressInfo>> {
+    let mut result = Vec::new();
+    let mut dump = handle.address().get().execute();
+    while let Some(message) = dump
+        .try_next()
+        .await
+        .map_err(|error| io::Error::other(format!("address dump: {error}")))?
+    {
+        let prefix_len = message.header.prefix_len;
+        let family = message.header.family;
+        if let Some((index, address)) = address(message) {
+            let width = if address.ip.is_ipv4() { 32 } else { 128 };
+            if prefix_len > width
+                || index == 0
+                || (family == AddressFamily::Inet && !address.ip.is_ipv4())
+                || (family == AddressFamily::Inet6 && !address.ip.is_ipv6())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid address",
+                ));
+            }
+            if result.len() >= DUMP_LIMIT / std::mem::size_of::<crate::AddressInfo>() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "address dump too large",
+                ));
+            }
+            result.push(crate::AddressInfo {
+                index,
+                ip: address.ip,
+                prefix_len,
+                flags: address.flags,
+            });
+        } else if matches!(family, AddressFamily::Inet | AddressFamily::Inet6) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing address",
+            ));
+        }
+    }
+    Ok(result)
+}
 
 pub(super) async fn links(handle: &Handle) -> io::Result<Vec<LinkFacts>> {
     let messages: Vec<LinkMessage> = handle

@@ -11,11 +11,12 @@
 //!   完全不碰 tokio 的 API。
 mod enumerate;
 
-use crate::{InterfaceSource, info::LinkFacts};
+use crate::{AddressInfo, InterfaceSource, info::LinkFacts};
 use std::{
+    future::Future,
     io,
     sync::{OnceLock, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc as requests;
 
@@ -23,6 +24,77 @@ use tokio::sync::mpsc as requests;
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// 积压请求的上限。进程内真正并发调用 `enumerate` 的只有启动与每秒刷新两处。
 const BACKLOG: usize = 4;
+
+/// 线程从调用方继承 namespace；每次新建 socket，避免复用其他 namespace 的连接。
+pub(crate) fn addresses(deadline: Instant) -> io::Result<Vec<AddressInfo>> {
+    request_in_namespace(deadline, |handle| async move {
+        enumerate::addresses(&handle).await
+    })
+}
+
+pub(crate) fn routes(
+    family: crate::AddressFamily,
+    deadline: Instant,
+) -> io::Result<Vec<crate::RouteInfo>> {
+    request_in_namespace(deadline, move |handle| async move {
+        enumerate::routes(&handle, family).await
+    })
+}
+
+fn request_in_namespace<T, F, Fut>(deadline: Instant, operation: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(rtnetlink::Handle) -> Fut + Send + 'static,
+    Fut: Future<Output = io::Result<T>>,
+{
+    deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "netlink dump deadline expired"))?;
+    let (reply, answer) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("bee-netlink".to_owned())
+        .spawn(move || {
+            let result = (|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let remaining =
+                        deadline
+                            .checked_duration_since(Instant::now())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "netlink dump deadline expired",
+                                )
+                            })?;
+                    tokio::time::timeout(remaining, async {
+                        let (connection, handle, _) = rtnetlink::new_connection()?;
+                        tokio::spawn(connection);
+                        operation(handle).await
+                    })
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "netlink dump timed out")
+                    })?
+                })
+            })();
+            let _ = reply.send(result);
+        })?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "netlink dump deadline expired"))?;
+    let result = answer
+        .recv_timeout(remaining)
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "netlink dump timed out"))?;
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "netlink dump timed out",
+        ));
+    }
+    result
+}
 
 /// 本平台的取数入口。
 pub(crate) struct Platform;

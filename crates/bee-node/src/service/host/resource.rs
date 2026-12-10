@@ -125,21 +125,79 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(pin: &File, deadline: Instant) -> Result<Self> {
-        let read = |kind, words: &[&str]| {
-            let args: Vec<_> = words.iter().map(|word| (*word).to_owned()).collect();
-            ip_json(pin, kind, &args, deadline)
-        };
-        let routes = |family| {
-            read(
-                "HOST_IP_ROUTE_SHOW",
-                &["-j", family, "route", "show", "table", "all"],
-            )
+    fn read(deadline: Instant, owned: Option<(u32, &str)>) -> Result<Self> {
+        let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+        let addresses = bee_interface::addresses(deadline)?;
+        let mut links = std::collections::BTreeMap::<u32, Value>::new();
+        if let Some((index, name)) = owned {
+            links.insert(
+                index,
+                serde_json::json!({"ifindex": index, "ifname": name, "addr_info": []}),
+            );
+        }
+        for address in addresses {
+            if let std::collections::btree_map::Entry::Vacant(entry) = links.entry(address.index) {
+                let name = name_of(address.index)?;
+                entry.insert(
+                    serde_json::json!({"ifindex": address.index, "ifname": name, "addr_info": []}),
+                );
+            }
+            links.get_mut(&address.index).ok_or_else(malformed)?["addr_info"]
+                .as_array_mut()
+                .ok_or_else(malformed)?
+                .push(serde_json::json!({
+                    "family": if address.ip.is_ipv4() { "inet" } else { "inet6" },
+                    "local": address.ip.to_string(),
+                    "prefixlen": address.prefix_len,
+                    "tentative": address.flags.tentative,
+                    "dadfailed": address.flags.duplicate,
+                }));
+        }
+        let routes = |family| -> Result<Value> {
+            let mut entries = Vec::new();
+            for route in bee_interface::routes(family, deadline)? {
+                let kind = match route.kind {
+                    1 => "unicast",
+                    2 => "local",
+                    3 => "broadcast",
+                    4 => "anycast",
+                    5 => "multicast",
+                    6 => "blackhole",
+                    7 => "unreachable",
+                    8 => "prohibit",
+                    9 => "throw",
+                    10 => "nat",
+                    _ => return Err(malformed()),
+                };
+                let mut entry = serde_json::json!({
+                    "dst": format!("{}/{}", route.destination, route.prefix_len),
+                    "type": kind,
+                    "table": route.table,
+                });
+                if let Some(index) = route.interface {
+                    entry["dev"] = name_of(index)?.into();
+                }
+                for (present, key) in [
+                    (route.has_gateway, "gateway"),
+                    (route.has_via, "via"),
+                    (route.has_multipath, "nexthops"),
+                    (route.has_nhid, "nhid"),
+                    (route.has_encap, "encap"),
+                    (route.has_source, "from"),
+                    (route.has_tos, "tos"),
+                ] {
+                    if present {
+                        entry[key] = true.into();
+                    }
+                }
+                entries.push(entry);
+            }
+            Ok(Value::Array(entries))
         };
         Ok(Self {
-            links: read("HOST_IP_ADDRESS_SHOW", &["-j", "address", "show"])?,
-            v4: routes("-4")?,
-            v6: routes("-6")?,
+            links: Value::Array(links.into_values().collect()),
+            v4: routes(bee_interface::AddressFamily::Ipv4)?,
+            v6: routes(bee_interface::AddressFamily::Ipv6)?,
         })
     }
 
@@ -242,7 +300,7 @@ pub(in crate::service) fn check_guest_binding(
     endpoints: &BTreeSet<IpAddr>,
     deadline: Instant,
 ) -> Result<()> {
-    let snapshot = Snapshot::read(&pin_ip()?, deadline)?;
+    let snapshot = Snapshot::read(deadline, None)?;
     check_guest_snapshot(&snapshot, config, addresses, routes, endpoints)
 }
 
@@ -814,14 +872,14 @@ impl Resource {
         }
     }
 
-    /// Reads the current host addresses and every-table routes as JSON, all within one deadline.
+    /// Reads current host addresses and all routing tables within one deadline.
     /// The write side stays on exact host routes in the main table; this is read-only inspection.
     fn observe(&self, deadline: Instant) -> Result<Observation> {
         self.snapshot(deadline)?.foreign(self.index, &self.name)
     }
 
     fn snapshot(&self, deadline: Instant) -> Result<Snapshot> {
-        Snapshot::read(&self.pin, deadline)
+        Snapshot::read(deadline, Some((self.index, &self.name)))
     }
 
     fn read_json(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<Value> {
