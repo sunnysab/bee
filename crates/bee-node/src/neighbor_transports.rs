@@ -243,6 +243,8 @@ impl NeighborTransports {
                 }
             })?;
         if !preferred.tcp
+            && self.rebind_selected.get(&(peer, preferred.socket as u32))
+                != Some(&preferred.address)
             && bee_core::transport::is_shared_address_space(preferred.address.ip())
             && let Some(public) = self.select_ready_endpoint(
                 peer,
@@ -1222,5 +1224,39 @@ impl NeighborTransports {
         on_commit(challenge.peer, socket);
         stats.rebind_commits += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebound_cgnat_endpoint_precedes_old_public_endpoint() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), true, true);
+        let mut node =
+            Node::bind_trusted_lab(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let peer = [2; 32];
+        let shared = "100.64.0.1:1234".parse().unwrap();
+        let public = "116.148.100.112:1234".parse().unwrap();
+        let transports = &mut node.transports;
+        transports.insert_neighbor(peer, vec![shared, public], &Limits::default());
+        let neighbor = transports.neighbors.get_mut(&peer).unwrap();
+        neighbor.validated.insert((1, shared), 100);
+        neighbor.validated.insert((0, public), 100);
+        let select = |transports: &NeighborTransports| {
+            transports
+                .ready_data_endpoint(peer, 0, None, &BTreeMap::new(), |_| 0)
+                .unwrap()
+                .address
+        };
+        assert_eq!(select(transports), public);
+        transports.rebind_selected.insert((peer, 1), shared);
+        assert_eq!(select(transports), shared);
+        transports.rebind_selected.remove(&(peer, 1));
+        transports.rebind_selected.insert((peer, 0), public);
+        assert_eq!(select(transports), public);
     }
 }
