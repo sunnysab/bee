@@ -512,6 +512,7 @@ impl Node {
                         && self.trust.member(next).is_ok_and(|m| m.relay)
                 })
             })
+            .or_else(|| self.live(now).contains(&peer).then_some(peer))
     }
 
     fn punch_entries(&self, wall: u64, now: u64) -> Option<(u64, Vec<Candidate>)> {
@@ -745,10 +746,7 @@ impl Node {
     ) -> Result<bool> {
         if !self.transports.require_hop_auth
             || self.transports.tcp_only
-            || self
-                .enrollment
-                .as_ref()
-                .is_none_or(|e| e.autonomy.seeds.contains_key(&peer))
+            || self.enrollment.is_none()
             || !self.trust.member(&self.id())?.data
             || !self.trust.member(&peer)?.data
             || self.punch_entries(wall, now).is_none()

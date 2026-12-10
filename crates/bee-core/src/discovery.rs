@@ -356,12 +356,12 @@ impl Directory {
         self.next_family_attempt(now, excluded, &BTreeSet::new())
     }
 
-    /// Established UDP families consume no further credit, but another family may authenticate.
+    /// 已建立的 UDP 地址不再消耗探测额度，其他地址仍可认证。
     pub fn next_family_attempt(
         &mut self,
         now: u64,
         excluded: &BTreeSet<NodeId>,
-        validated: &BTreeSet<(NodeId, bool)>,
+        validated: &BTreeSet<(NodeId, SocketAddr)>,
     ) -> Option<(NodeId, SocketAddr)> {
         self.next_family_attempt_with_alternate(now, excluded, validated, |_, _, _| false)
     }
@@ -374,7 +374,7 @@ impl Directory {
         &mut self,
         now: u64,
         excluded: &BTreeSet<NodeId>,
-        validated: &BTreeSet<(NodeId, bool)>,
+        validated: &BTreeSet<(NodeId, SocketAddr)>,
         has_alternate: impl Fn(NodeId, SocketAddr, u8) -> bool,
     ) -> Option<(NodeId, SocketAddr)> {
         self.check_native().ok()?;
@@ -423,7 +423,7 @@ impl Directory {
                         *address == hint.address && *transport == hint.transport
                     })
                     .map_or(0, |(_, _, count)| *count);
-                if validated.contains(&(*id, hint.address.is_ipv6()))
+                if validated.contains(&(*id, hint.address))
                     || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
                     || self
                         .native
@@ -631,6 +631,30 @@ mod tests {
     }
 
     #[test]
+    fn validated_address_does_not_hide_other_ipv4_candidates() {
+        let (members, peer) = join([9; 32]);
+        let established = hint("127.0.0.1:9000", TransportKind::Udp4, 0);
+        let alternate = hint("127.0.0.2:9000", TransportKind::Udp4, 1);
+        let mut directory = Directory::new();
+        directory
+            .update(
+                update(peer, 1, vec![established.clone(), alternate.clone()]),
+                &members,
+                1000,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            directory.next_family_attempt(
+                0,
+                &BTreeSet::new(),
+                &BTreeSet::from([(peer, established.address)])
+            ),
+            Some((peer, alternate.address))
+        );
+    }
+
+    #[test]
     fn alternate_bindings_require_individual_directory_attempts() {
         let (members, peer) = join([9; 32]);
         let target = hint("127.0.0.1:9000", TransportKind::Udp4, 0);
@@ -671,7 +695,7 @@ mod tests {
                 None
             );
         }
-        validated.insert((peer, true));
+        validated.insert((peer, other.address));
         assert_eq!(
             directory.next_family_attempt(6000, &excluded, &validated),
             Some((peer, target.address))

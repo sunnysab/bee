@@ -1617,7 +1617,7 @@ impl Node {
                 n.validated
                     .iter()
                     .filter(|(_, until)| **until > now)
-                    .map(move |((_, address), _)| (*id, address.is_ipv6()))
+                    .map(move |((_, address), _)| (*id, *address))
             })
             .collect();
         if self.wait_for_native_punch_offer(wall, now) {
@@ -1645,7 +1645,16 @@ impl Node {
                                     })
                                 })
                     })
-                    .map(|peer| (peer, false)),
+                    .flat_map(|peer| {
+                        state.directory.current(&peer, now).into_iter().flat_map(
+                            move |(_, hints)| {
+                                hints
+                                    .iter()
+                                    .filter(|hint| hint.address.is_ipv4())
+                                    .map(move |hint| (peer, hint.address))
+                            },
+                        )
+                    }),
             );
         }
         excluded.extend(self.trust.members.keys().copied().filter(|peer| {
@@ -2866,6 +2875,7 @@ pub(crate) mod tests {
         let wall = WALL + now / 1000;
         let state = &mut node.enrollment.as_mut().unwrap().autonomy;
         state.queue.clear();
+        state.manual_punch_peers.insert(destination);
         state.next_publish = 10_000;
         state.next_entropy = 10_000;
         let body = state
