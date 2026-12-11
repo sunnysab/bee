@@ -61,6 +61,19 @@ pub struct DynamicPeeringAttempt {
     endpoint: Endpoint,
 }
 
+struct DynamicPeeringReceiver {
+    grant: MemberGrant,
+    expected: GrantExpectation,
+    attempt: Option<DynamicPeeringIncoming>,
+    session: Option<DynamicPeeringSession>,
+}
+
+struct DynamicPeeringIncoming {
+    state: DynamicPeeringHandshake,
+    endpoint: Endpoint,
+    deadline: u64,
+}
+
 impl Node {
     /// 向指定网关发送跨网握手首帧。双方使用协议版本 1 和空的附加授权引用。
     /// 调用方负责核验本地授权的签发资格、撤销状态及其上级有效期限。
@@ -179,6 +192,175 @@ impl Node {
         Ok(session)
     }
 
+    /// 配置一个跨网接收方。调用方负责核验本地授权的签发资格、撤销状态和上级有效期限。
+    /// 未实现会话登记、路由安装、与 PeeringTrust 路径互斥及多个并发握手。
+    /// 尚未实现 Cookie 地址验证和跨握手重放检查；预期中的成员公钥须由调用方事先提供。
+    pub fn configure_dynamic_peering_receiver(
+        &mut self,
+        grant: MemberGrant,
+        expected: GrantExpectation,
+    ) -> Result<()> {
+        if grant.publisher != self.trust.network
+            || grant.recipient != expected.publisher
+            || grant.subject != self.identity.public()
+            || grant.purpose != GrantPurpose::RecipientToPublisher
+            || expected.recipient != self.trust.network
+            || expected.purpose != GrantPurpose::PublisherToRecipient
+        {
+            return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
+        }
+        grant.encode()?;
+        self.peering.dynamic = Some(DynamicPeeringReceiver {
+            grant,
+            expected,
+            attempt: None,
+            session: None,
+        });
+        Ok(())
+    }
+
+    /// 取走已完成的接收方会话；调用方须约束授权有效期并决定何时开放 DATA。
+    pub fn take_dynamic_peering_session(&mut self) -> Option<DynamicPeeringSession> {
+        self.peering.dynamic.as_mut()?.session.take()
+    }
+
+    fn receive_dynamic_peering(
+        &mut self,
+        receiver: &mut DynamicPeeringReceiver,
+        endpoint: Endpoint,
+        local: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if endpoint.tcp || self.transports.tcp_only {
+            return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
+        }
+        let frame = SignedFrame::decode(bytes, UDP_MAX)?;
+        let payload = Payload::decode_peering(frame.header.message_type, frame.payload)?;
+        let (encoded, grant) = match &payload {
+            Payload::PeeringSignal {
+                instance,
+                step: 0,
+                grant,
+                ..
+            }
+            | Payload::PeeringAdmit {
+                instance, grant, ..
+            } => (instance, grant),
+            _ => return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL")),
+        };
+        let remote = SessionInstance::decode(encoded.as_ref())?;
+        let link = remote.link;
+        let expected_node = bee_core::identity::node_id(&receiver.expected.subject);
+        if link.local_network != receiver.expected.publisher
+            || link.remote_network != self.trust.network
+            || link.local_node != expected_node
+            || link.remote_node != self.identity.id()
+            || link.local_role != Role::Member
+            || link.remote_role != Role::Gateway
+            || frame.network
+                != &PeerContextId::derive(
+                    (link.local_network, link.local_node),
+                    (link.remote_network, link.remote_node),
+                )?
+                .bytes()
+            || frame.recipient != &self.identity.id()
+            || frame.origin_public != &receiver.expected.subject
+            || frame.header.hop_limit != 1
+            || frame.header.message_id == [0; 16]
+            || frame.sequence == 0
+            || frame.issued > wall.saturating_add(bee_core::control::FUTURE_ISSUE_SKEW_SECS)
+            || frame.expires <= wall
+            || frame.expires <= frame.issued
+            || frame.expires - frame.issued > 300
+            || !(receiver.grant.not_before..receiver.grant.expires).contains(&wall)
+        {
+            return Err(Error::Invalid("BAD_PEERING_CONTROL"));
+        }
+        #[cfg(target_os = "linux")]
+        self.native_io.check_ingress(
+            local,
+            endpoint.address,
+            Some(expected_node),
+            Some(endpoint.kind()),
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = local;
+        self.admission.signature(now)?;
+        bee_core::identity::verify_signature(
+            frame.origin_public,
+            &frame.signature_input(),
+            frame.signature,
+        )?;
+        let grant = MemberGrant::decode(grant)?;
+        bee_core::peering::verify_for_network(&grant, &receiver.expected, wall)?;
+        if receiver
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| now >= attempt.deadline)
+        {
+            receiver.attempt = None;
+        }
+        match payload {
+            Payload::PeeringSignal { .. } => {
+                if receiver.attempt.is_some() || receiver.session.is_some() {
+                    return Err(Error::Invalid("PEERING_HANDSHAKE_BUSY"));
+                }
+                self.peering_handshake_capacity()?;
+                self.admission.handshake(now)?;
+                let mut instance = remote;
+                std::mem::swap(
+                    &mut instance.link.local_network,
+                    &mut instance.link.remote_network,
+                );
+                std::mem::swap(
+                    &mut instance.link.local_node,
+                    &mut instance.link.remote_node,
+                );
+                std::mem::swap(
+                    &mut instance.link.local_role,
+                    &mut instance.link.remote_role,
+                );
+                let mut state =
+                    DynamicPeeringHandshake::new(&self.identity, instance, 1, &[], false, wall)?;
+                state.read(&payload, &grant, &receiver.expected, wall)?;
+                // 发起方先接收 Signal 1，再发送承载第三条 Noise 消息的 Admit。
+                let reply = Payload::PeeringSignal {
+                    instance: Box::new(instance.encode()?),
+                    step: 1,
+                    cookie: [0; 16],
+                    noise: state.write()?,
+                    grant: receiver.grant.encode()?,
+                };
+                self.send_dynamic_peering(endpoint, instance.link, &reply, wall, now)?;
+                receiver.attempt = Some(DynamicPeeringIncoming {
+                    state,
+                    endpoint,
+                    deadline: now.saturating_add(HALF_OPEN_TTL_MS),
+                });
+                Ok(())
+            }
+            Payload::PeeringAdmit { .. } => {
+                if receiver
+                    .attempt
+                    .as_ref()
+                    .is_none_or(|attempt| attempt.endpoint != endpoint)
+                {
+                    return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+                }
+                self.admission.handshake(now)?;
+                let mut attempt = receiver.attempt.take().expect("checked handshake");
+                attempt
+                    .state
+                    .read(&payload, &grant, &receiver.expected, wall)?;
+                receiver.session = Some(attempt.state.finish(wall, now)?);
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn send_dynamic_peering(
         &mut self,
         endpoint: Endpoint,
@@ -237,6 +419,7 @@ pub(crate) struct Peering {
     peers: BTreeMap<[u8; 32], Peer>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
+    dynamic: Option<DynamicPeeringReceiver>,
     own: Option<LocalTicket>,
     #[cfg(target_os = "linux")]
     routes: Vec<PeeringRoute>,
@@ -823,6 +1006,19 @@ impl Node {
         bytes: &[u8],
         (wall, now): (u64, u64),
     ) -> Option<Result<()>> {
+        // 按原始类型分流，格式损坏或验证失败的跨网帧也不能进入本网协议。
+        if *kind == FrameKind::Control
+            && bytes.starts_with(b"CTRL")
+            && matches!(bytes.get(5), Some(0x18 | 0x19))
+        {
+            let Some(mut receiver) = self.peering.dynamic.take() else {
+                return Some(Err(Error::Invalid("PEERING_NOT_CONFIGURED")));
+            };
+            let result =
+                self.receive_dynamic_peering(&mut receiver, arrival, local, bytes, wall, now);
+            self.peering.dynamic = Some(receiver);
+            return Some(result);
+        }
         if self.peering.peers.is_empty() {
             return None;
         }
@@ -1695,6 +1891,149 @@ mod tests {
         let other = responder.finish(WALL, 1).unwrap();
         assert_eq!(session.data.hash, other.data.hash);
         assert_eq!(session.hop.hash, other.hop.hash);
+    }
+
+    fn peering_dynamic_fixture(dir: &Path) -> (Node, Node, MemberGrant, MemberGrant, Identity) {
+        let ([a, mut b], _, issuer, _) = setup(dir);
+        let local = dynamic_grant(
+            &a.identity,
+            &issuer,
+            [1; 32],
+            [2; 32],
+            GrantPurpose::PublisherToRecipient,
+        );
+        let remote = dynamic_grant(
+            &b.identity,
+            &issuer,
+            [2; 32],
+            [1; 32],
+            GrantPurpose::RecipientToPublisher,
+        );
+        b.configure_dynamic_peering_receiver(remote.clone(), dynamic_expectation(&local))
+            .unwrap();
+        // 该地址未在接收方的既有 PeeringTrust 地址表中登记。
+        b.peering.endpoints.clear();
+        (a, b, local, remote, issuer)
+    }
+
+    fn peering_dynamic_first(
+        a: &mut Node,
+        b: &Node,
+        local: MemberGrant,
+        remote: &MemberGrant,
+    ) -> (DynamicPeeringAttempt, Vec<u8>, SocketAddr) {
+        let attempt = a
+            .start_dynamic_peering(
+                [2; 32],
+                local,
+                dynamic_expectation(remote),
+                b.addresses().unwrap()[0],
+                WALL,
+                0,
+            )
+            .unwrap();
+        let mut buffer = [0; UDP_MAX];
+        let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        (attempt, buffer[..n].to_vec(), source)
+    }
+
+    #[test]
+    fn peering_unknown_source_completes_dynamic_handshake_with_initiator() {
+        let dir = TempDir::new("bee-dynamic-receiver");
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
+        let (attempt, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        assert!(!b.peering.occupies(source));
+        b.datagram_at(0, source, &mut first, WALL, 0, true).unwrap();
+        let mut buffer = [0; UDP_MAX];
+        let (n, source_b) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        let session = a
+            .finish_dynamic_peering(attempt, source_b, &buffer[..n], WALL, 1)
+            .unwrap();
+        let (n, source_a) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
+            .unwrap();
+        let other = b.take_dynamic_peering_session().unwrap();
+        assert_eq!(session.data.hash, other.data.hash);
+        assert_eq!(session.hop.hash, other.hop.hash);
+        assert!(b.take_dynamic_peering_session().is_none());
+    }
+
+    #[test]
+    fn peering_rejects_invalid_grant_signature() {
+        let dir = TempDir::new("bee-dynamic-bad-grant");
+        let (mut a, mut b, mut local, remote, _) = peering_dynamic_fixture(dir.path());
+        local.signature[0] ^= 1;
+        let (_, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        assert!(b.datagram_at(0, source, &mut first, WALL, 0, true).is_err());
+        assert!(b.peering.dynamic.as_ref().unwrap().attempt.is_none());
+        assert!(b.take_dynamic_peering_session().is_none());
+    }
+
+    #[test]
+    fn peering_rejects_grant_network_mismatch() {
+        let dir = TempDir::new("bee-dynamic-wrong-network");
+        let (mut a, mut b, local, remote, issuer) = peering_dynamic_fixture(dir.path());
+        let (_, first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        let parsed = SignedFrame::decode(&first, UDP_MAX).unwrap();
+        let mut payload =
+            Payload::decode_peering(parsed.header.message_type, parsed.payload).unwrap();
+        let Payload::PeeringSignal { grant, .. } = &mut payload else {
+            unreachable!()
+        };
+        *grant = dynamic_grant(
+            &a.identity,
+            &issuer,
+            [3; 32],
+            [2; 32],
+            GrantPurpose::PublisherToRecipient,
+        )
+        .encode()
+        .unwrap();
+        let mut forged = a
+            .signer
+            .encode(&a.identity, *parsed.network, b.id(), &payload, WALL)
+            .unwrap();
+        forged[6] = 1;
+        assert!(
+            b.datagram_at(0, source, &mut forged, WALL, 0, true)
+                .is_err()
+        );
+        assert!(b.peering.dynamic.as_ref().unwrap().attempt.is_none());
+    }
+
+    #[test]
+    fn peering_invalid_frames_never_fall_back_to_member_protocol() {
+        let dir = TempDir::new("bee-dynamic-no-fallback");
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
+        let (_, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        first.truncate(10);
+        let endpoint = Endpoint {
+            address: source,
+            socket: 0,
+            tcp: false,
+        };
+        let local_address = b.addresses().unwrap()[0];
+        assert!(matches!(
+            b.peering_datagram(
+                endpoint,
+                local_address,
+                &classify(&first),
+                &first,
+                (WALL, 0)
+            ),
+            Some(Err(_))
+        ));
+        b.peering.dynamic = None;
+        assert!(matches!(
+            b.peering_datagram(
+                endpoint,
+                local_address,
+                &classify(&first),
+                &first,
+                (WALL, 0)
+            ),
+            Some(Err(Error::Invalid("PEERING_NOT_CONFIGURED")))
+        ));
     }
 
     fn packet(len: usize) -> Vec<u8> {
