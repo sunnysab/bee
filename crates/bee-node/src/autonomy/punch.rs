@@ -60,6 +60,9 @@ struct ReverseCheck {
     pair: CandidatePairKey,
     transaction: [u8; 16],
     deadline: u64,
+    /// 本项是否为端口漂移验证。为 true 时，发送必须带专用挑战，
+    /// 且对端应答必须回显该挑战，未回显或值不符一律拒绝。
+    drift: bool,
 }
 
 /// A phase-3 proof is final; NeighborAuth setup is separate and may be retried independently.
@@ -96,6 +99,8 @@ struct Round {
     remote_final: bool,
     replies: u8,
     sent: BTreeSet<CandidatePairKey>,
+    /// 本轮已发送专用挑战的 pair；即使观察被清理，应答仍须回显挑战。
+    drift_sent: BTreeSet<CandidatePairKey>,
     proved: BTreeSet<CandidatePairKey>,
     responses: BTreeMap<CandidatePairKey, u8>,
     tx: u32,
@@ -187,11 +192,33 @@ struct Deferred {
     bytes: Vec<u8>,
 }
 
+/// 一个经签名验证、但尚未经过回程挑战确认的远端地址。
+///
+/// 对称 NAT 会为每个目的地分配不同端口，所以通告的候选端口不可信。
+/// 进入这里只说明报文确实是这个成员签的，不说明这个地址真的可达。
+#[derive(Clone, Debug)]
+pub struct DriftObservation {
+    /// 观察到该地址的那一轮事务标识。
+    pub round: [u8; 16],
+    /// 仅发往该地址的随机挑战。
+    pub challenge: [u8; 16],
+    /// 本地 socket 编号。
+    pub socket: usize,
+    /// 本地 socket 代际；变了就作废。
+    pub generation: u64,
+    /// 实际观察到的远端完整地址。
+    pub remote: SocketAddr,
+    /// 截止时刻（单调毫秒）。
+    pub expires_at_ms: u64,
+}
+
 pub(super) struct Punches {
     generation: u64,
     bindings: BTreeMap<usize, LocalBinding>,
     context_live: bool,
     rounds: BTreeMap<NodeId, Round>,
+    /// 每个 peer 最多一个未完成的端口漂移观察。
+    drift: BTreeMap<NodeId, DriftObservation>,
     announcement_rejections: VecDeque<PunchAnnouncementRejection>,
     direct_probe_events: VecDeque<DirectProbeEvent>,
     relay_punch_events: VecDeque<RelayPunchEvent>,
@@ -204,10 +231,36 @@ pub(super) struct Punches {
     pub(super) immediate_last_probe: bool,
 }
 impl Punches {
+    /// 记录一个漂移观察，每个 peer 最多保留一个未过期的观察。
+    ///
+    /// 返回 false 表示已有观察且未过期，本次不覆盖也不延期。
+    pub fn observe_drift(&mut self, peer: NodeId, observation: DriftObservation, now: u64) -> bool {
+        if self
+            .drift
+            .get(&peer)
+            .is_some_and(|existing| existing.expires_at_ms > now)
+        {
+            return false;
+        }
+        self.drift.insert(peer, observation);
+        true
+    }
+
+    /// 取一个尚未过期的漂移观察。
+    pub fn drift(&self, peer: NodeId, now: u64) -> Option<&DriftObservation> {
+        self.drift.get(&peer).filter(|o| o.expires_at_ms > now)
+    }
+
+    /// 移除所有过期的漂移观察。
+    pub fn expire_drift(&mut self, now: u64) {
+        self.drift.retain(|_, o| o.expires_at_ms > now);
+    }
+
     pub(super) fn contains(&self, peer: &NodeId) -> bool {
         self.rounds.contains_key(peer)
     }
     pub(super) fn expire_deferred(&mut self, wall: u64, now: u64) {
+        self.expire_drift(now);
         self.deferred
             .retain(|held| held.expires > wall && held.deadline > now);
         // A borrowed reference never outlives the submitted frame's own window.
@@ -342,11 +395,18 @@ impl Punches {
         if self.reverse_checks.len() >= MAX_REVERSE_CHECKS {
             self.reverse_checks.pop_front();
         }
+        let drift = self.drift.get(&peer).is_some_and(|observation| {
+            observation.remote == pair.remote_address
+                && observation.socket == pair.local_socket
+                && observation.generation == pair.generation
+                && observation.expires_at_ms > now
+        });
         self.reverse_checks.push_back(ReverseCheck {
             peer,
             pair,
             transaction,
             deadline: round.deadline,
+            drift,
         });
     }
     /// Proof is already committed when this runs; a later tick may retry only the setup.
@@ -388,6 +448,7 @@ impl Punches {
     pub(super) fn remove(&mut self, peer: NodeId, own: NodeId) {
         if peer == own {
             self.rounds.clear();
+            self.drift.clear();
             self.announcement_rejections.clear();
             self.direct_probe_events.clear();
             self.relay_punch_events.clear();
@@ -398,6 +459,7 @@ impl Punches {
             self.anchor = None;
         } else {
             self.rounds.remove(&peer);
+            self.drift.remove(&peer);
             self.announcement_rejections
                 .retain(|event| event.peer != peer && event.ingress != peer);
             self.direct_probe_events.retain(|event| event.peer != peer);
@@ -418,6 +480,7 @@ impl Default for Punches {
             bindings: BTreeMap::new(),
             context_live: true,
             rounds: BTreeMap::new(),
+            drift: BTreeMap::new(),
             announcement_rejections: VecDeque::new(),
             direct_probe_events: VecDeque::new(),
             relay_punch_events: VecDeque::new(),
@@ -490,6 +553,15 @@ pub struct PunchCandidateStatus {
 }
 
 impl Node {
+    /// 排除与本机 UDP socket 绑定地址完全相同的来源地址。
+    fn local_binding(&self, address: SocketAddr) -> bool {
+        self.transports
+            .sockets
+            .iter()
+            .filter_map(|socket| socket.local_addr().ok())
+            .any(|local| local == address)
+    }
+
     fn punch_pair(&self, endpoint: Endpoint) -> Option<CandidatePairKey> {
         let socket = self.transports.sockets.get(endpoint.socket)?;
         Some(CandidatePairKey {
@@ -573,8 +645,8 @@ impl Node {
         peer: NodeId,
         phase: u8,
         id: [u8; 16],
-        wall: u64,
-        now: u64,
+        drift_challenge: Option<[u8; 16]>,
+        (wall, now): (u64, u64),
         max: usize,
     ) -> Result<Payload> {
         let (sequence, mut entries) = self
@@ -601,7 +673,7 @@ impl Node {
             expires: wall.saturating_add((r.deadline.saturating_sub(now) / 1000).max(1)),
             phase,
             entries,
-            drift_challenge: None,
+            drift_challenge,
         })
     }
 
@@ -662,11 +734,28 @@ impl Node {
                 })
             })
             .collect();
+        let drift: BTreeMap<_, _> = self
+            .enrollment
+            .iter()
+            .flat_map(|e| e.autonomy.punch.drift.iter())
+            .filter(|(_, observation)| observation.expires_at_ms > now)
+            .map(|(peer, observation)| {
+                (
+                    *peer,
+                    CandidatePairKey {
+                        local_socket: observation.socket,
+                        generation: observation.generation,
+                        remote_address: observation.remote,
+                    },
+                )
+            })
+            .collect();
         let live = |peer: &NodeId, pair: &CandidatePairKey| {
             pair_is_live(&bindings, pair)
-                && remote
+                && (remote
                     .get(peer)
                     .is_some_and(|addrs| addrs.contains(&pair.remote_address))
+                    || drift.get(peer) == Some(pair))
         };
         let Some(e) = self.enrollment.as_mut() else {
             return;
@@ -696,6 +785,7 @@ impl Node {
         p.context_live = !denied;
         if invalidating {
             p.rounds.clear();
+            p.drift.clear();
             p.deferred.clear();
             p.submissions.clear();
             p.reverse_checks.clear();
@@ -791,6 +881,7 @@ impl Node {
                     remote_final: false,
                     replies: 0,
                     sent: BTreeSet::new(),
+                    drift_sent: BTreeSet::new(),
                     proved: BTreeSet::new(),
                     responses: BTreeMap::new(),
                     tx: 0,
@@ -842,7 +933,7 @@ impl Node {
         let wait = last && (!r.both_ready() || !r.remote_final);
         if request {
             let phase = if synchronize { PUNCH_FINAL_REQUEST } else { 0 };
-            let payload = self.punch_payload(peer, phase, id, wall, now, 4)?;
+            let payload = self.punch_payload(peer, phase, id, None, (wall, now), 4)?;
             if self.send_new(relay, peer, &payload, wall, now).is_ok() {
                 self.punch_count(peer, true);
             }
@@ -875,7 +966,7 @@ impl Node {
             });
             return Ok(true);
         }
-        self.send_punch_probe(peer, pair, id, wall, now)?;
+        self.send_punch_probe(peer, pair, id, None, wall, now)?;
         Ok(true)
     }
 
@@ -884,6 +975,7 @@ impl Node {
         peer: NodeId,
         pair: CandidatePairKey,
         id: [u8; 16],
+        drift_challenge: Option<[u8; 16]>,
         wall: u64,
         now: u64,
     ) -> Result<()> {
@@ -903,19 +995,22 @@ impl Node {
         }
         let endpoint = pair.endpoint();
         self.reserve_discovery_tuple(peer, endpoint.address)?;
-        let payload = self.punch_payload(peer, 2, id, wall, now, 1)?;
+        let payload = self.punch_payload(peer, 2, id, drift_challenge, (wall, now), 1)?;
         let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(endpoint))?;
         self.transmit(&packet, now)?;
-        self.enrollment
+        let round = self
+            .enrollment
             .as_mut()
             .unwrap()
             .autonomy
             .punch
             .rounds
             .get_mut(&peer)
-            .unwrap()
-            .sent
-            .insert(pair);
+            .unwrap();
+        round.sent.insert(pair);
+        if drift_challenge.is_some() {
+            round.drift_sent.insert(pair);
+        }
         self.punch_count(peer, true);
         Ok(())
     }
@@ -931,7 +1026,7 @@ impl Node {
             if p.reverse_checks.is_empty() {
                 return;
             }
-            let mut due = Vec::new();
+            let mut due: Vec<(ReverseCheck, Option<[u8; 16]>)> = Vec::new();
             for _ in 0..p.reverse_checks.len() {
                 let check = p.reverse_checks.pop_front().expect("initial queue length");
                 if check.deadline <= now || !p.pair_live(&check.pair) {
@@ -952,13 +1047,35 @@ impl Node {
                     p.reverse_checks.push_back(check);
                     continue;
                 }
-                due.push(check);
+                let challenge = if check.drift {
+                    let Some(challenge) = p.drift.get(&check.peer).and_then(|observation| {
+                        (observation.round == check.transaction
+                            && observation.remote == check.pair.remote_address
+                            && observation.socket == check.pair.local_socket
+                            && observation.generation == check.pair.generation
+                            && observation.expires_at_ms > now)
+                            .then_some(observation.challenge)
+                    }) else {
+                        continue;
+                    };
+                    Some(challenge)
+                } else {
+                    None
+                };
+                due.push((check, challenge));
             }
             due
         };
-        for check in due {
+        for (check, challenge) in due {
             if self
-                .send_punch_probe(check.peer, check.pair, check.transaction, wall, now)
+                .send_punch_probe(
+                    check.peer,
+                    check.pair,
+                    check.transaction,
+                    challenge,
+                    wall,
+                    now,
+                )
                 .is_err()
             {
                 self.stats.control_errors += 1;
@@ -1054,7 +1171,7 @@ impl Node {
         }
     }
 
-    /// Every remote candidate fact is re-derived from the current signed directory and bindings.
+    /// 根据 Directory 或未过期的漂移观察重新检查远端候选。
     fn punch_pair_permitted(
         &self,
         peer: NodeId,
@@ -1082,7 +1199,7 @@ impl Node {
         if !state.punch.pair_live(&pair) {
             return false;
         }
-        state
+        (state
             .directory
             .current(&peer, now)
             .is_some_and(|(_, hints)| {
@@ -1091,6 +1208,11 @@ impl Node {
                         && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
                 })
             })
+            || state.punch.drift(peer, now).is_some_and(|observation| {
+                observation.remote == pair.remote_address
+                    && observation.socket == pair.local_socket
+                    && observation.generation == pair.generation
+            }))
             && self.transports.sockets[pair.local_socket]
                 .local_addr()
                 .is_ok_and(|local| local.is_ipv6() == pair.remote_address.is_ipv6())
@@ -1125,7 +1247,10 @@ impl Node {
             })
             .collect();
         for (peer, pair, id) in due {
-            if self.send_punch_probe(peer, pair, id, wall, now).is_err() {
+            if self
+                .send_punch_probe(peer, pair, id, None, wall, now)
+                .is_err()
+            {
                 self.stats.control_errors += 1;
             }
         }
@@ -1287,6 +1412,7 @@ impl Node {
                     remote_final: false,
                     replies: 0,
                     sent: BTreeSet::new(),
+                    drift_sent: BTreeSet::new(),
                     proved: BTreeSet::new(),
                     responses: BTreeMap::new(),
                     tx: 0,
@@ -1316,7 +1442,7 @@ impl Node {
         }
         if matches!(*phase, 0 | PUNCH_FINAL_REQUEST) && r.replies < 3 {
             r.replies += 1;
-            let ack = self.punch_payload(e.origin, 1, *id, wall, now, entries.len())?;
+            let ack = self.punch_payload(e.origin, 1, *id, None, (wall, now), entries.len())?;
             let packet = self.sign_packet(ingress, e.origin, &ack, wall, now, None)?;
             self.transmit(&packet, now)?;
             self.punch_count(e.origin, true);
@@ -1613,8 +1739,8 @@ impl Node {
         Ok(())
     }
 
-    /// Only this transaction's exact announced tuple may enter a signature check before Cookie.
-    /// This path cannot validate a transport or install keys, sessions, Labels, routes or READY.
+    /// 验签前检查事务、候选 IP 和本机绑定；phase 3 仍要求精确匹配已发送的地址对。
+    /// 此路径不验证传输，也不安装密钥、会话、Label、路由或 READY。
     pub(crate) fn punch_datagram(
         &mut self,
         endpoint: Endpoint,
@@ -1697,7 +1823,7 @@ impl Node {
             expires,
             phase,
             entries,
-            ..
+            drift_challenge,
         } = payload
         else {
             unreachable!()
@@ -1772,7 +1898,11 @@ impl Node {
             .directory
             .current(&peer, now)
             .ok_or(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))?;
-        if !hints.iter().any(|hint| hint.address == endpoint.address)
+        // 对称 NAT 的端口可能随目的地变化，实际地址仍需经过回程挑战验证。
+        if !hints
+            .iter()
+            .any(|hint| hint.address.ip() == endpoint.address.ip())
+            || self.local_binding(endpoint.address)
             || !self.autonomy_udp_permitted(peer, endpoint.address)
         {
             return Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"));
@@ -1806,7 +1936,7 @@ impl Node {
         self.punch_count(peer, false);
         *stage = if *phase == 2 { "probe" } else { "response" };
         if *phase == 2 {
-            {
+            let round_id = {
                 let r = self
                     .enrollment
                     .as_mut()
@@ -1822,14 +1952,35 @@ impl Node {
                     return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
                 }
                 *r.responses.entry(pair).or_default() += 1;
-            }
+                r.id
+            };
             // The inbound tuple is authenticated and not a replay. Ask for at most one reverse
             // phase-2 check on that exact pair; a later tick still revalidates every budget.
             if let Some(e) = self.enrollment.as_mut() {
+                // 对称 NAT 会为每个目的地分配不同端口，通告的候选端口不可信。
+                // 端口与候选不同的源地址先记为待验证观察，只有回程挑战能证明它可达。
+                if endpoint.address.ip().is_ipv4()
+                    && e.autonomy
+                        .directory
+                        .current(&peer, now)
+                        .is_some_and(|(_, hints)| {
+                            !hints.iter().any(|hint| hint.address == endpoint.address)
+                        })
+                {
+                    let observation = DriftObservation {
+                        round: round_id,
+                        challenge: bee_core::random()?,
+                        socket: endpoint.socket,
+                        generation: pair.generation,
+                        remote: endpoint.address,
+                        expires_at_ms: now.saturating_add(30_000),
+                    };
+                    e.autonomy.punch.observe_drift(peer, observation, now);
+                }
                 e.autonomy.punch.defer_reverse_check(peer, pair, now);
             }
             // The response has one candidate, as does the request: no reflection amplification.
-            let ack = self.punch_payload(peer, 3, *id, wall, now, 1)?;
+            let ack = self.punch_payload(peer, 3, *id, *drift_challenge, (wall, now), 1)?;
             self.reserve_discovery_tuple(peer, endpoint.address)?;
             let packet = self.sign_packet(peer, peer, &ack, wall, now, Some(endpoint))?;
             if packet.bytes.len() > bytes.len() {
@@ -1838,51 +1989,75 @@ impl Node {
             self.transmit(&packet, now)?;
             self.punch_count(peer, true);
         } else {
-            // The signed proof is final. It is committed before any retryable authentication setup.
-            self.enrollment
-                .as_mut()
-                .unwrap()
-                .autonomy
-                .punch
-                .rounds
-                .get_mut(&peer)
-                .unwrap()
-                .proved
-                .insert(pair);
-            // Either side can get the only proof. Resolve crossed attempts in NeighborAuth.
-            // Only a completed epoch plus this exact live tuple makes authentication redundant.
-            let redundant = self.neighbor_epoch(peer).is_some()
-                && self
-                    .transports
-                    .neighbors
-                    .get(&peer)
-                    .and_then(|n| n.validated.get(&(pair.local_socket, pair.remote_address)))
-                    .is_some_and(|until| *until > now);
-            let busy = self
-                .session_engine
-                .handshakes
-                .values()
-                .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth);
-            if !redundant && !busy {
-                let started = self
-                    .reserve_discovery_tuple(peer, pair.remote_address)
-                    .and_then(|_| {
-                        // The original chain remains the only authentication and installation
-                        // authority. A failure here never rolls back the proof above.
-                        self.begin_handshake_at_active(
-                            peer,
-                            Mode::NeighborAuth,
-                            wall,
-                            now,
-                            Some(pair.remote_address),
-                            Some(pair.local_socket),
-                        )
-                    });
-                if started.is_err()
-                    && let Some(e) = self.enrollment.as_mut()
-                {
-                    e.autonomy.punch.defer_auth_retry(peer, pair, *id, now);
-                }
+            self.accept_punch_response(peer, pair, *id, *drift_challenge, wall, now)?;
+        }
+        Ok(())
+    }
+
+    /// 在事务、签名和重放检查通过后核对回显，再将证明交给 NeighborAuth。
+    fn accept_punch_response(
+        &mut self,
+        peer: NodeId,
+        pair: CandidatePairKey,
+        id: [u8; 16],
+        drift_challenge: Option<[u8; 16]>,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let punch = &mut self.enrollment.as_mut().expect("enabled").autonomy.punch;
+        let round = punch.rounds.get_mut(&peer).expect("round checked");
+        if round.drift_sent.contains(&pair) {
+            let observation = punch
+                .drift
+                .get(&peer)
+                .filter(|o| {
+                    o.round == id
+                        && o.remote == pair.remote_address
+                        && o.socket == pair.local_socket
+                        && o.generation == pair.generation
+                })
+                .ok_or(Error::Invalid("PUNCH_DRIFT_CHALLENGE_UNVERIFIABLE"))?;
+            if drift_challenge != Some(observation.challenge) {
+                return Err(Error::Invalid("PUNCH_DRIFT_CHALLENGE_MISMATCH"));
+            }
+        } else if drift_challenge.is_some() {
+            return Err(Error::Invalid("PUNCH_DRIFT_CHALLENGE_UNEXPECTED"));
+        }
+        // The signed proof is final. It is committed before any retryable authentication setup.
+        round.proved.insert(pair);
+        // Either side can get the only proof. Resolve crossed attempts in NeighborAuth.
+        // Only a completed epoch plus this exact live tuple makes authentication redundant.
+        let redundant = self.neighbor_epoch(peer).is_some()
+            && self
+                .transports
+                .neighbors
+                .get(&peer)
+                .and_then(|n| n.validated.get(&(pair.local_socket, pair.remote_address)))
+                .is_some_and(|until| *until > now);
+        let busy = self
+            .session_engine
+            .handshakes
+            .values()
+            .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth);
+        if !redundant && !busy {
+            let started = self
+                .reserve_discovery_tuple(peer, pair.remote_address)
+                .and_then(|_| {
+                    // The original chain remains the only authentication and installation
+                    // authority. A failure here never rolls back the proof above.
+                    self.begin_handshake_at_active(
+                        peer,
+                        Mode::NeighborAuth,
+                        wall,
+                        now,
+                        Some(pair.remote_address),
+                        Some(pair.local_socket),
+                    )
+                });
+            if started.is_err()
+                && let Some(e) = self.enrollment.as_mut()
+            {
+                e.autonomy.punch.defer_auth_retry(peer, pair, id, now);
             }
         }
         Ok(())

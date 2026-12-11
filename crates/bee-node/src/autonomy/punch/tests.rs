@@ -978,7 +978,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         assert!(round.proved.is_empty());
         let round_id = round.id;
         let offers = [(0, 4), (2, 1)].map(|(phase, max)| {
-            node.punch_payload(peer, phase, round_id, wall, now, max)
+            node.punch_payload(peer, phase, round_id, None, (wall, now), max)
                 .unwrap()
         });
         let sequences = offers.each_ref().map(|payload| {
@@ -1218,7 +1218,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     );
     let node = &mut sites.lab.nodes[sender];
     assert!(matches!(
-        node.punch_payload(peer, 2, id, wall + 30, now + 30_000, 1),
+        node.punch_payload(peer, 2, id, None, (wall + 30, now + 30_000), 1),
         Err(Error::Invalid("PUNCH_NO_PUBLICATION"))
     ));
     let (current, _) = node.punch_entries(wall, now).unwrap();
@@ -1233,7 +1233,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         .unwrap()
         .announcement = Some(current + 1);
     assert!(matches!(
-        node.punch_payload(peer, 0, id, wall, now, 4),
+        node.punch_payload(peer, 0, id, None, (wall, now), 4),
         Err(Error::Invalid("PUNCH_NO_PUBLICATION"))
     ));
 }
@@ -1643,6 +1643,158 @@ fn probe_ready(sites: &Sites, victim: usize) -> bool {
         .is_some_and(|round| {
             round.remote.is_some() && round.sent.iter().any(|pair| pair.local_socket == 0)
         })
+}
+
+enum DriftReplyCase {
+    Cleared,
+    WrongChallenge,
+    OtherPair,
+}
+
+fn assert_drift_reply_rejected(case: DriftReplyCase) {
+    let mut sites = Sites::new();
+    sites.pump(0, 7500);
+    let home = sites.lab.nodes[1].id();
+    let work = sites.lab.nodes[2].id();
+    let now = pump_until(
+        &mut sites,
+        7500,
+        "双方已协商轮次且普通探测已发送",
+        |sites, _| {
+            let punch = &sites.lab.nodes[1]
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch;
+            punch
+                .rounds
+                .get(&work)
+                .is_some_and(|round| round.both_ready() && !round.sent.is_empty())
+        },
+    );
+    let wall = 1000 + now / 1000;
+    let sender = &mut sites.lab.nodes[2];
+    let tx = sender.enrollment.as_ref().unwrap().autonomy.punch.rounds[&home].id;
+    let request = sender
+        .punch_payload(home, 2, tx, None, (wall, now), 1)
+        .unwrap();
+    let bytes = ControlSender::default()
+        .encode(&sender.identity, sender.trust.network, home, &request, wall)
+        .unwrap();
+
+    // 专用回环端口代替 NAT 的映射；保留 socket，避免与夹具中的其他端口重合。
+    let translated = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let endpoint = Endpoint {
+        tcp: false,
+        socket: 0,
+        address: translated.local_addr().unwrap(),
+    };
+    let receiver = &mut sites.lab.nodes[1];
+    let pair = receiver.punch_pair(endpoint).unwrap();
+    let punch = &receiver.enrollment.as_ref().unwrap().autonomy.punch;
+    let ordinary = *punch.rounds[&work].sent.first().unwrap();
+    assert_ne!(ordinary, pair);
+    receiver
+        .punch_datagram(endpoint, &bytes, wall, now)
+        .unwrap()
+        .unwrap();
+    let punch = &receiver.enrollment.as_ref().unwrap().autonomy.punch;
+    let obs = punch.drift(work, now).unwrap();
+    let (round_id, challenge) = (obs.round, obs.challenge);
+    assert_eq!(
+        (obs.remote, obs.socket, obs.generation),
+        (pair.remote_address, pair.local_socket, pair.generation)
+    );
+    assert!(
+        punch
+            .reverse_checks
+            .iter()
+            .any(|c| c.peer == work && c.pair == pair && c.drift)
+    );
+    receiver.flush_reverse_checks(wall, now);
+    translated
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut frame = [0u8; bee_core::control::UDP_MAX];
+    // 该端口只收到对入站 phase 2 的应答，以及本方独立发出的反向挑战。
+    for phase in [3, 2] {
+        let len = translated.recv(&mut frame).unwrap();
+        let message = Envelope::decode(&frame[..len], &receiver.trust, wall).unwrap();
+        assert_eq!((message.origin, message.recipient), (home, work));
+        let Payload::Punch {
+            id,
+            phase: actual,
+            drift_challenge,
+            ..
+        } = message.payload
+        else {
+            panic!("预期收到 Punch");
+        };
+        assert_eq!(actual, phase);
+        if phase == 2 {
+            assert_eq!((id, drift_challenge), (round_id, Some(challenge)));
+        }
+    }
+
+    let punch = &mut receiver.enrollment.as_mut().unwrap().autonomy.punch;
+    let round = &punch.rounds[&work];
+    assert!(round.deadline > now + 1 && round.id == round_id);
+    assert!(round.sent.contains(&pair) && round.drift_sent.contains(&pair));
+    assert!(round.sent.contains(&ordinary) && !round.drift_sent.contains(&ordinary));
+    let (target, echo, error) = match case {
+        DriftReplyCase::Cleared => {
+            // 只让观察到期，保持轮次和已发送记录有效，避免因整轮到期而误通过。
+            punch.drift.get_mut(&work).unwrap().expires_at_ms = now + 1;
+            punch.expire_drift(now + 1);
+            assert!(!punch.drift.contains_key(&work));
+            assert!(punch.rounds[&work].drift_sent.contains(&pair));
+            (pair, None, "PUNCH_DRIFT_CHALLENGE_UNVERIFIABLE")
+        }
+        DriftReplyCase::WrongChallenge => {
+            let mut wrong = challenge;
+            wrong[0] ^= 1;
+            (pair, Some(wrong), "PUNCH_DRIFT_CHALLENGE_MISMATCH")
+        }
+        DriftReplyCase::OtherPair => (
+            ordinary,
+            Some(challenge),
+            "PUNCH_DRIFT_CHALLENGE_UNEXPECTED",
+        ),
+    };
+    let clean = |node: &Node| {
+        let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&work];
+        assert!(!round.proved.contains(&target));
+        assert!(
+            !node
+                .session_engine
+                .handshakes
+                .values()
+                .any(|h| h.peer == work)
+        );
+    };
+    clean(receiver);
+    let result = receiver.accept_punch_response(work, target, round_id, echo, wall, now + 1);
+    assert!(
+        matches!(result, Err(Error::Invalid(reason)) if reason == error),
+        "{result:?}"
+    );
+    clean(receiver);
+}
+
+#[test]
+fn a_cleared_drift_observation_never_accepts_an_unchallenged_answer() {
+    assert_drift_reply_rejected(DriftReplyCase::Cleared);
+}
+
+#[test]
+fn a_wrong_drift_challenge_is_rejected() {
+    assert_drift_reply_rejected(DriftReplyCase::WrongChallenge);
+}
+
+#[test]
+fn a_challenge_without_a_drift_probe_is_rejected() {
+    assert_drift_reply_rejected(DriftReplyCase::OtherPair);
 }
 
 fn assert_proved_second_socket_starts_neighbor_authentication(lower_id: bool) {
