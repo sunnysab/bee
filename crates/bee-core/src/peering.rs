@@ -1,6 +1,9 @@
 mod declaration;
 mod grant;
+mod link;
 mod scope;
+
+pub use link::{PeerLinkId, Role, SessionInstance, PEER_LINK_ID_BYTES, SESSION_INSTANCE_BYTES, PEERING_PROLOGUE_BYTES};
 
 pub use scope::{AddressScope, PEERING_MAX_CIDRS, PeeringScope, effective_scope};
 
