@@ -7,7 +7,10 @@ use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
     hop::{self, HopKey},
     membership::Ticket,
-    peering::{PeeringTrust, VerifiedGateway, VerifiedPeeringControl},
+    peering::{
+        GrantExpectation, GrantPurpose, MemberGrant, PeerContextId, PeerLinkId, PeeringTrust,
+        SessionInstance, VerifiedGateway, VerifiedPeeringControl,
+    },
     random,
 };
 use bee_wire::bench::BenchMessage;
@@ -197,9 +200,32 @@ impl Handshake {
             (peer, local.id())
         };
         let context = scoped_prologue(scope, i, r, handshake, mode);
+        Self::build_with_prologue(
+            local,
+            (scope, certificate_network),
+            (peer, is_initiator),
+            mode,
+            now,
+            &context,
+        )
+    }
+
+    pub(crate) fn build_with_prologue(
+        local: &Identity,
+        (scope, certificate_network): (SessionScope, NetworkId),
+        (peer, is_initiator): (NodeId, bool),
+        mode: Mode,
+        now: u64,
+        context: &[u8],
+    ) -> Result<Self> {
+        let (i, r) = if is_initiator {
+            (local.id(), peer)
+        } else {
+            (peer, local.id())
+        };
         let builder = snow::Builder::new(NOISE.parse()?)
             .local_private_key(local.private())?
-            .prologue(&context)?;
+            .prologue(context)?;
         let noise = if is_initiator {
             builder.build_initiator()?
         } else {
@@ -489,6 +515,165 @@ impl PeeringHandshake {
         let data = self.state.finish_data(hash, now / 1000);
         Ok(PeeringSession { gateway, hop, data })
     }
+}
+
+/// 无 IO 的跨网成员握手。调用方负责验证签发资格、撤销状态及传输信令。
+/// `read` 失败后应丢弃握手，Noise 状态可能已经推进。
+/// 会话建立后，调用方须继续约束凭据有效期并决定何时开放 DATA。
+pub struct DynamicPeeringHandshake {
+    state: Handshake,
+    instance: SessionInstance,
+    remote_grant: Option<MemberGrant>,
+}
+
+impl DynamicPeeringHandshake {
+    pub fn new(
+        local: &Identity,
+        instance: SessionInstance,
+        version: u8,
+        grants: &[[u8; 32]],
+        is_initiator: bool,
+        wall: u64,
+    ) -> Result<Self> {
+        instance.encode()?;
+        let link = instance.link;
+        if local.id() != link.local_node {
+            return Err(Error::Invalid("BAD_PEERING_ROLE"));
+        }
+        let context = PeerContextId::derive(
+            (link.local_network, link.local_node),
+            (link.remote_network, link.remote_node),
+        )?;
+        let prologue = instance.prologue(version, grants);
+        Ok(Self {
+            state: Handshake::build_with_prologue(
+                local,
+                (SessionScope::Peering(context), link.local_network),
+                (link.remote_node, is_initiator),
+                Mode::Peering,
+                wall,
+                &prologue,
+            )?,
+            instance,
+            remote_grant: None,
+        })
+    }
+
+    pub fn write(&mut self) -> Result<Vec<u8>> {
+        self.state.write()
+    }
+
+    pub fn read(
+        &mut self,
+        payload: &crate::control::Payload,
+        grant: &MemberGrant,
+        expectation: &GrantExpectation,
+        wall: u64,
+    ) -> Result<()> {
+        use crate::control::Payload;
+        let (instance, noise, encoded_grant) = match payload {
+            Payload::PeeringSignal {
+                instance,
+                step,
+                noise,
+                grant,
+                ..
+            } => {
+                // Signal 0 和 1 分别承载 Noise 第 1、2 条消息。
+                let expected = u8::from(self.state.noise.is_initiator());
+                if *step != expected || self.remote_grant.is_some() {
+                    return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL"));
+                }
+                (instance, noise, grant)
+            }
+            Payload::PeeringAdmit {
+                instance,
+                noise,
+                grant,
+            } => {
+                if self.state.noise.is_initiator() || self.remote_grant.is_none() {
+                    return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL"));
+                }
+                (instance, noise, grant)
+            }
+            _ => return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL")),
+        };
+        let remote = SessionInstance::decode(instance.as_ref())?;
+        let link = self.instance.link;
+        if remote.handshake_id != self.instance.handshake_id
+            || remote.epoch != self.instance.epoch
+            || remote.link.pair != link.pair
+            || remote.link.local_network != link.remote_network
+            || remote.link.remote_network != link.local_network
+            || remote.link.local_node != link.remote_node
+            || remote.link.remote_node != link.local_node
+            || remote.link.local_role != link.remote_role
+            || remote.link.remote_role != link.local_role
+        {
+            return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
+        }
+        if grant.publisher != link.remote_network
+            || grant.recipient != link.local_network
+            || self.remote_grant.as_ref().is_some_and(|old| old != grant)
+            || grant.encode()? != *encoded_grant
+        {
+            return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
+        }
+        crate::peering::verify_for_network(grant, expectation, wall)?;
+        // purpose 表示业务流向；应与 Noise 发起方向一致。
+        let initiator = matches!(grant.purpose, GrantPurpose::RecipientToPublisher);
+        if initiator != self.state.noise.is_initiator() {
+            return Err(Error::Invalid("BAD_PEERING_ROLE"));
+        }
+        self.state.read_payload(noise, |cert, peer, remote| {
+            if peer != link.remote_node {
+                return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+            }
+            crate::identity::verify_certificate(
+                cert,
+                link.remote_network,
+                remote,
+                wall,
+                |public, input, sig| {
+                    if public != &grant.subject || crate::identity::node_id(public) != peer {
+                        return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+                    }
+                    crate::identity::verify_signature(public, input, sig)
+                },
+            )
+        })?;
+        self.remote_grant = Some(grant.clone());
+        Ok(())
+    }
+
+    pub fn finish(self, wall: u64, now: u64) -> Result<DynamicPeeringSession> {
+        let hash = self.state.authenticated(Mode::Peering)?;
+        let grant = self
+            .remote_grant
+            .ok_or(Error::Invalid("PEERING_GRANT_REQUIRED"))?;
+        if !(grant.not_before..grant.expires).contains(&wall)
+            || self
+                .state
+                .peer_verified_until
+                .is_none_or(|until| wall >= until)
+        {
+            return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
+        }
+        let hop = self.state.hop_keys(hash)?;
+        let data = self.state.finish_data(hash, now / 1000);
+        Ok(DynamicPeeringSession {
+            link: self.instance.link,
+            hop,
+            data,
+        })
+    }
+}
+
+/// 握手完成后何时开放 DATA 由调用方决定。
+pub struct DynamicPeeringSession {
+    pub link: PeerLinkId,
+    pub hop: NeighborSession,
+    pub data: Session,
 }
 
 pub struct PeeringSession {
@@ -1550,5 +1735,259 @@ mod fragmentation_tests {
             a.encrypt(&tests::ip(), 1, 8, 0),
             Err(Error::Invalid("REKEY_REQUIRED"))
         ));
+    }
+}
+
+#[cfg(test)]
+mod dynamic_peering_tests {
+    use super::*;
+    use crate::control::Payload;
+    use crate::peering::{GrantAddress, NetworkPairId, Role};
+
+    struct Fixture {
+        a: Identity,
+        b: Identity,
+        issuer: Identity,
+        ai: SessionInstance,
+        bi: SessionInstance,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let a = Identity::generate().unwrap();
+            let b = Identity::generate().unwrap();
+            let issuer = Identity::generate().unwrap();
+            let link = PeerLinkId {
+                pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
+                local_network: [1; 32],
+                remote_network: [2; 32],
+                local_node: a.id(),
+                remote_node: b.id(),
+                local_role: Role::Member,
+                remote_role: Role::Gateway,
+            };
+            let ai = SessionInstance {
+                link,
+                handshake_id: [5; 16],
+                epoch: [6; 16],
+            };
+            let mut bi = ai;
+            std::mem::swap(&mut bi.link.local_network, &mut bi.link.remote_network);
+            std::mem::swap(&mut bi.link.local_node, &mut bi.link.remote_node);
+            std::mem::swap(&mut bi.link.local_role, &mut bi.link.remote_role);
+            Self {
+                a,
+                b,
+                issuer,
+                ai,
+                bi,
+            }
+        }
+        fn grant(
+            &self,
+            subject: &Identity,
+            publisher: [u8; 32],
+            recipient: [u8; 32],
+            purpose: GrantPurpose,
+        ) -> MemberGrant {
+            MemberGrant {
+                publisher,
+                recipient,
+                audience: [3; 32],
+                declaration: [4; 32],
+                subject: subject.public(),
+                issuer: self.issuer.public(),
+                generation: 1,
+                version: 1,
+                ticket_revision: 1,
+                sequence: 1,
+                not_before: 100,
+                expires: 400,
+                purpose,
+                addresses: vec![GrantAddress {
+                    address: "10.1.0.1".parse().unwrap(),
+                    generation: 1,
+                    expires: 400,
+                }],
+                signature: [0; 64],
+            }
+            .sign(&self.issuer)
+            .unwrap()
+        }
+        fn handshakes(&self) -> (DynamicPeeringHandshake, DynamicPeeringHandshake) {
+            (
+                DynamicPeeringHandshake::new(&self.a, self.ai, 1, &[[7; 32]], true, 200).unwrap(),
+                DynamicPeeringHandshake::new(&self.b, self.bi, 1, &[[7; 32]], false, 200).unwrap(),
+            )
+        }
+        fn a_grant(&self) -> MemberGrant {
+            self.grant(
+                &self.a,
+                [1; 32],
+                [2; 32],
+                GrantPurpose::PublisherToRecipient,
+            )
+        }
+        fn b_grant(&self) -> MemberGrant {
+            self.grant(
+                &self.b,
+                [2; 32],
+                [1; 32],
+                GrantPurpose::RecipientToPublisher,
+            )
+        }
+    }
+    fn expected(g: &MemberGrant) -> GrantExpectation {
+        GrantExpectation {
+            publisher: g.publisher,
+            recipient: g.recipient,
+            audience: g.audience,
+            declaration: g.declaration,
+            subject: g.subject,
+            issuer: g.issuer,
+            generation: g.generation,
+            version: g.version,
+            purpose: g.purpose,
+        }
+    }
+    fn signal(instance: SessionInstance, step: u8, noise: Vec<u8>, g: &MemberGrant) -> Payload {
+        Payload::PeeringSignal {
+            instance: Box::new(instance.encode().unwrap()),
+            step,
+            cookie: [0; 16],
+            noise,
+            grant: g.encode().unwrap(),
+        }
+    }
+    fn admit(instance: SessionInstance, noise: Vec<u8>, g: &MemberGrant) -> Payload {
+        Payload::PeeringAdmit {
+            instance: Box::new(instance.encode().unwrap()),
+            noise,
+            grant: g.encode().unwrap(),
+        }
+    }
+
+    #[test]
+    fn peering_dynamic_success_mirrored_links() {
+        let f = Fixture::new();
+        let (mut a, mut b) = f.handshakes();
+        let (ag, bg) = (f.a_grant(), f.b_grant());
+        b.read(
+            &signal(f.ai, 0, a.write().unwrap(), &ag),
+            &ag,
+            &expected(&ag),
+            200,
+        )
+        .unwrap();
+        a.read(
+            &signal(f.bi, 1, b.write().unwrap(), &bg),
+            &bg,
+            &expected(&bg),
+            200,
+        )
+        .unwrap();
+        b.read(
+            &admit(f.ai, a.write().unwrap(), &ag),
+            &ag,
+            &expected(&ag),
+            200,
+        )
+        .unwrap();
+        let a = a.finish(200, 1000).unwrap();
+        let b = b.finish(200, 1000).unwrap();
+        assert_eq!(a.link.pair, b.link.pair);
+        assert_eq!(a.link.local_network, b.link.remote_network);
+        assert_eq!(a.link.remote_network, b.link.local_network);
+        assert_eq!(a.link.local_node, b.link.remote_node);
+        assert_eq!(a.link.remote_node, b.link.local_node);
+        assert_eq!(a.link.local_role, b.link.remote_role);
+        assert_eq!(a.link.remote_role, b.link.local_role);
+        assert_eq!(a.data.hash, b.data.hash);
+        assert_eq!(a.hop.hash, b.hop.hash);
+    }
+
+    #[test]
+    fn peering_dynamic_rejects_network_signature_and_expiry() {
+        let f = Fixture::new();
+        let (mut a, mut b) = f.handshakes();
+        let g = f.a_grant();
+        let msg = signal(f.ai, 0, a.write().unwrap(), &g);
+        let mut e = expected(&g);
+        e.recipient = [9; 32];
+        assert!(b.read(&msg, &g, &e, 200).is_err());
+        assert!(b.read(&msg, &g, &expected(&g), 400).is_err());
+        let mut forged = g.clone();
+        forged.signature[0] ^= 1;
+        let msg = signal(
+            f.ai,
+            0,
+            match msg {
+                Payload::PeeringSignal { noise, .. } => noise,
+                _ => unreachable!(),
+            },
+            &forged,
+        );
+        assert!(b.read(&msg, &forged, &expected(&g), 200).is_err());
+    }
+
+    #[test]
+    fn peering_dynamic_rejects_wrong_certificate_subject() {
+        let f = Fixture::new();
+        let (mut a, mut b) = f.handshakes();
+        let ag = f.a_grant();
+        b.read(
+            &signal(f.ai, 0, a.write().unwrap(), &ag),
+            &ag,
+            &expected(&ag),
+            200,
+        )
+        .unwrap();
+        let other = Identity::generate().unwrap();
+        let g = f.grant(&other, [2; 32], [1; 32], GrantPurpose::RecipientToPublisher);
+        let msg = signal(f.bi, 1, b.write().unwrap(), &g);
+        assert!(a.read(&msg, &g, &expected(&g), 200).is_err());
+    }
+
+    #[test]
+    fn peering_dynamic_rejects_role_direction() {
+        let f = Fixture::new();
+        let (mut a, mut b) = f.handshakes();
+        let g = f.a_grant();
+        let mut wrong = f.ai;
+        wrong.link.local_role = Role::Gateway;
+        assert!(
+            b.read(
+                &signal(wrong, 0, a.write().unwrap(), &g),
+                &g,
+                &expected(&g),
+                200
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn peering_dynamic_rejects_different_prologue() {
+        let f = Fixture::new();
+        let mut a = DynamicPeeringHandshake::new(&f.a, f.ai, 1, &[[7; 32]], true, 200).unwrap();
+        let mut b = DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[[7; 32]], false, 200).unwrap();
+        let ag = f.a_grant();
+        let bg = f.b_grant();
+        b.read(
+            &signal(f.ai, 0, a.write().unwrap(), &ag),
+            &ag,
+            &expected(&ag),
+            200,
+        )
+        .unwrap();
+        assert!(
+            a.read(
+                &signal(f.bi, 1, b.write().unwrap(), &bg),
+                &bg,
+                &expected(&bg),
+                200
+            )
+            .is_err()
+        );
     }
 }
