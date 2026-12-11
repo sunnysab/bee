@@ -75,4 +75,6 @@ PCP、NAT-PMP 和 UPnP 都走受控客户端，不回退到普通 I/O。PCP SDK 
 3. 按业务对端 NodeID 查 `scheduler.paths[].peer`。`next_hop == peer` 是该条路径直连，其他值表示首跳走中继；同一对端可以同时有多条路径。`diagnostics.reachable[].active_paths` 可补足被截断的前 64 条视图，不能从列表为空得出不可达。`kind` 是这条路径的承载；`topology.links` 只是互认的邻接。`tcp_enqueued_*` 只表示入队。
 4. 用端到端业务往返配合两端路径、流绑定与收发计数确认实际选择。不要把本机 ACK、发送计数、映射成功或 DHT 提示当成交付。测试拓扑及独立验证入口见[集成工具](../scripts/harness/README.md)。
 
+`bee member connectivity --json` 的 `punch[].candidates` 列出该轮已发过探测的组合：`socket` 和 `generation` 标识本地 socket，`address` 是实际探测的远端地址。`bee member show` 的 `with_proved_tuple` 统计其中至少一个组合收到有效签名应答的轮数。通过 Tailscale 的应答也计入。`route: direct` 表示 Bee 的下一跳就是目标成员，即使底层走 Tailscale 也会这样显示。要确认公网路径是否在用，查看对应 peer 的 `live endpoints`，再核对 `path` 的本地和远端地址。
+
 停机或启动失败时本机先撤销公告资格与映射观察，再分别等待清理；失败应报告，不承诺后台任务有整体硬期限。协议机制的取舍见 [公共 DHT](adr/public-dht-discovery.md)。
