@@ -22,6 +22,7 @@ fn request(hops: Vec<NodeId>, frame_budget: u16) -> Request {
         lease: 60,
         policy_hint: 0,
         frame_budget,
+        family: 0,
     }
 }
 

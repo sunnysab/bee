@@ -2913,6 +2913,7 @@ fn granted_guest_signed_ordinary_udp_admin_gossip_route_and_path_controls_never_
             lease: 5,
             policy_hint: 0,
             frame_budget: 1200,
+            family: 0,
         }),
         Payload::NodeAnnounce {
             noise_static: [0xe3; 32],

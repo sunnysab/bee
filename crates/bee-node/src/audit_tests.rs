@@ -35,6 +35,7 @@ fn unconfirmed_session_epoch_cannot_prepare_a_receive_label() {
         lease: 60,
         policy_hint: 0,
         frame_budget: 1200,
+        family: 0,
     });
     let mut frame = ControlSender::default()
         .encode(

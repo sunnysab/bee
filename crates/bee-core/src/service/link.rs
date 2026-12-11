@@ -762,6 +762,7 @@ impl Link {
                 lease: LEASE,
                 policy_hint: 0,
                 frame_budget: bee_wire::DATA_FRAME_MAX as u16,
+                family: 0,
             }),
             wall,
         )?;
@@ -851,6 +852,7 @@ impl Link {
                         generation: 1,
                         action: 1,
                         lease: LEASE,
+                        capacity: None,
                     },
                     wall,
                 )?;
@@ -866,6 +868,7 @@ impl Link {
                 generation: 1,
                 action: 1,
                 lease: LEASE,
+                capacity: _,
             } => {
                 let send = self
                     .send_path

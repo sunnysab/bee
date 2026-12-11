@@ -61,9 +61,16 @@ pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
 pub const BENCH_CAPABILITY_TLV: u16 = 0x0001;
 /// 一跳 PMTU 探测能力，值为所支持的最大 UDP 负载长度。
 pub const PMTU_CAPABILITY_TLV: u16 = 0x0002;
+/// `PATH_MTU_REPORT` 接受的非零容量范围，单位为字节。
+pub const PATH_CAPACITY_MIN: u16 = 1200;
+pub const PATH_CAPACITY_MAX: u16 = 1472;
 /// Fixed `SESSION_READY` fields before `ExtensionsLen`.
 const SESSION_READY_FIXED: usize = 66;
 pub const PEERING_READY_TLV: u16 = 0x800a;
+/// `PATH_REQUEST` 所需的路径地址族。
+pub const PATH_MTU_PROFILE_TLV: u16 = 0x800b;
+/// 下游可承载的 Mesh 帧长，0 表示不可用。
+pub const PATH_MTU_TLV: u16 = 0x800c;
 /// The only accepted `BENCH_CAPABILITY_TLV` value, and its length is 1.
 const BENCH_CAPABILITY_VALUE: u8 = 1;
 
@@ -156,10 +163,15 @@ pub struct Request {
     pub lease: u16,
     pub policy_hint: u16,
     pub frame_budget: u16,
+    /// 0 表示不限地址族，4 表示仅 IPv4，6 表示仅 IPv6。
+    pub family: u8,
 }
 
 impl Request {
     pub fn validate(&self) -> Result<(), ControlError> {
+        if !matches!(self.family, 0 | 4 | 6) {
+            return Err(invalid("family"));
+        }
         if !((DATA_FRAME_MIN as u16)..=(DATA_FRAME_MAX as u16)).contains(&self.frame_budget) {
             return Err(invalid("frame budget"));
         }
@@ -210,6 +222,13 @@ pub enum Payload {
     /// One signed route advertisement for the addressed direct neighbour; never broadcast.
     Route {
         record: Vec<u8>,
+    },
+    /// 发给路径直接上游节点的签名容量报告。
+    PathMtuReport {
+        path: PathId,
+        generation: u32,
+        capacity: u16,
+        reference: [u8; 16],
     },
     Signal {
         mode: SessionMode,
@@ -267,6 +286,8 @@ pub enum Payload {
         generation: u32,
         action: u8,
         lease: u16,
+        /// 下游可承载的最大 Mesh 帧长；None 表示没有报告。
+        capacity: Option<u16>,
     },
     Commit {
         path: PathId,
@@ -335,6 +356,7 @@ impl Payload {
             Self::ServiceObject { .. } => 0x13,
             Self::Autonomy { .. } => 0x12,
             Self::Route { .. } => 0x16,
+            Self::PathMtuReport { .. } => 0x17,
             Self::Signal { .. } => 0x01,
             Self::SessionReady { .. } | Self::PeeringReady { .. } => 0x02,
             Self::Candidate { .. } => 0x03,
@@ -369,6 +391,7 @@ impl Payload {
                 // multiply traffic along every neighbour, so retransmission stays
                 // on the sender's own schedule.
                 | Self::Route { .. }
+                | Self::PathMtuReport { .. }
                 | Self::Ack { .. }
                 | Self::ProbeAck { .. }
                 | Self::NodeAnnounce { .. }
@@ -392,6 +415,9 @@ impl Payload {
             }
             | Self::Release { path, generation }
             | Self::Refresh {
+                path, generation, ..
+            }
+            | Self::PathMtuReport {
                 path, generation, ..
             } => Some((*path, *generation)),
             _ => None,
@@ -452,6 +478,17 @@ impl Payload {
             Self::Route { record } => {
                 b.extend(u16_len(record.len())?.to_be_bytes());
                 b.extend(record);
+            }
+            Self::PathMtuReport {
+                path,
+                generation,
+                capacity,
+                reference,
+            } => {
+                b.extend(path);
+                b.extend(generation.to_be_bytes());
+                b.extend(capacity.to_be_bytes());
+                b.extend(reference);
             }
             Self::Signal {
                 mode,
@@ -572,6 +609,11 @@ impl Payload {
                     tlv.extend(2u16.to_be_bytes());
                     tlv.extend(request.frame_budget.to_be_bytes());
                 }
+                if request.family != 0 {
+                    tlv.extend(PATH_MTU_PROFILE_TLV.to_be_bytes());
+                    tlv.extend(1u16.to_be_bytes());
+                    tlv.push(request.family);
+                }
             }
             Self::Offer {
                 ingress,
@@ -583,6 +625,7 @@ impl Payload {
                 generation,
                 action,
                 lease,
+                capacity,
             } => {
                 b.extend(path);
                 b.push(*index);
@@ -603,6 +646,11 @@ impl Payload {
                         tlv.push(2);
                         tlv.extend(epoch);
                     }
+                }
+                if let Some(capacity) = capacity {
+                    tlv.extend(PATH_MTU_TLV.to_be_bytes());
+                    tlv.extend(2u16.to_be_bytes());
+                    tlv.extend(capacity.to_be_bytes());
                 }
             }
             Self::Commit { path, generation } | Self::Release { path, generation } => {
@@ -938,6 +986,7 @@ impl Payload {
                     lease,
                     policy_hint,
                     frame_budget: DATA_FRAME_MIN as u16,
+                    family: 0,
                 })
             }
             0x07 => {
@@ -959,6 +1008,7 @@ impl Payload {
                     generation,
                     action,
                     lease,
+                    capacity: None,
                 }
             }
             0x08 => Self::Commit {
@@ -1050,6 +1100,12 @@ impl Payload {
                     record: c.take(len)?.to_vec(),
                 }
             }
+            0x17 => Self::PathMtuReport {
+                path: c.array()?,
+                generation: c.u32()?,
+                capacity: c.u16()?,
+                reference: c.array()?,
+            },
             _ => return Err(ControlError::UnknownCode(code)),
         };
         let ext_len = c.u16()? as usize;
@@ -1298,6 +1354,18 @@ impl Payload {
             Self::Route { record } => {
                 if !(1..=ROUTE_RECORD_MAX).contains(&record.len()) {
                     return Err(invalid("route record length"));
+                }
+            }
+            Self::PathMtuReport {
+                path,
+                generation,
+                capacity,
+                ..
+            } => {
+                path_nonzero(*path)?;
+                generation_nonzero(*generation)?;
+                if *capacity != 0 && !(PATH_CAPACITY_MIN..=PATH_CAPACITY_MAX).contains(capacity) {
+                    return Err(invalid("path capacity"));
                 }
             }
             Self::NodeAnnounce { .. } => {}
@@ -1581,6 +1649,31 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                     .try_into()
                     .map_err(|_| ControlError::Extensions("frame budget length"))?;
                 request.frame_budget = u16::from_be_bytes(bytes);
+            }
+            (PATH_MTU_PROFILE_TLV, Payload::Request(request)) => {
+                let family: [u8; 1] = value
+                    .try_into()
+                    .map_err(|_| ControlError::Extensions("mtu profile length"))?;
+                if !matches!(family[0], 0 | 4 | 6) {
+                    return Err(ControlError::Extensions("mtu profile family"));
+                }
+                request.family = family[0];
+            }
+            (PATH_MTU_PROFILE_TLV, _) => {
+                return Err(ControlError::Extensions("mtu profile requires request"));
+            }
+            (PATH_MTU_TLV, Payload::Offer { capacity, .. }) => {
+                let bytes: [u8; 2] = value
+                    .try_into()
+                    .map_err(|_| ControlError::Extensions("path mtu length"))?;
+                let value = u16::from_be_bytes(bytes);
+                if value != 0 && !(PATH_CAPACITY_MIN..=PATH_CAPACITY_MAX).contains(&value) {
+                    return Err(ControlError::Extensions("path mtu range"));
+                }
+                *capacity = Some(value);
+            }
+            (PATH_MTU_TLV, _) => {
+                return Err(ControlError::Extensions("path mtu requires offer"));
             }
             (MEMBERSHIP_TICKET_TLV, Payload::Signal { ticket, .. }) => {
                 if value.len() != MEMBERSHIP_TICKET_LEN {

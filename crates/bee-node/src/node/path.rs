@@ -265,6 +265,7 @@ impl Node {
             lease,
             policy_hint: 0,
             frame_budget,
+            family: 0,
         };
         self.check_path_budget(&request, now)?;
         let live = self.links(now);

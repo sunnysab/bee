@@ -316,6 +316,34 @@ impl Node {
                     noise_precharged,
                 )
             }
+            Payload::PathMtuReport {
+                path,
+                generation,
+                capacity,
+                reference: _,
+            } => {
+                if *capacity != 0 && !(1200..=1472).contains(capacity) {
+                    return Err(Error::Invalid("BAD_PATH_MTU_CAPACITY"));
+                }
+                if e.recipient != self.id()
+                    || e.origin != ingress
+                    || !self.path_runtime.paths.sends_to(*path, ingress)
+                {
+                    return Err(Error::Invalid("BAD_INGRESS"));
+                }
+                if self.path_runtime.paths.phase(*path) != Some(bee_path::Phase::Active) {
+                    return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+                }
+                // 暂用收到报告后的 40 秒；后续按轮次开始时间和路径租期计算。
+                self.path_runtime.paths.record_remote_capacity(
+                    *path,
+                    *generation,
+                    *capacity,
+                    now.saturating_add(40_000),
+                    None,
+                )?;
+                Ok(Vec::new())
+            }
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
                     self.check_path_budget(request, now)?;

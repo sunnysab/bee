@@ -90,6 +90,7 @@ impl Sim {
             hops: chain.iter().map(|i| self.ids[*i]).collect(),
             policy_hint: 0,
             frame_budget: 1200,
+            family: 0,
             lease,
         }
     }
@@ -549,6 +550,7 @@ fn foreign_network_access_is_rejected() {
         lease: 60,
         policy_hint: 0,
         frame_budget: 1200,
+        family: 0,
     };
     let err = inst.start(r, 0, &access).unwrap_err();
     assert!(matches!(err, bee_core::Error::Invalid("NETWORK_DENIED")));
@@ -879,6 +881,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
             generation: 1,
             action: 1,
             lease: 60,
+            capacity: None,
         },
     };
     let err = sim.try_handle(1, &offer, sim.ids[2], 0).unwrap_err();
@@ -1057,6 +1060,7 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
             generation: 1,
             action: 2,
             lease: 60,
+            capacity: None,
         },
     };
     let ingress = sim.ids[1];
@@ -1285,6 +1289,7 @@ fn offer_commit_and_ready_after_the_install_window_are_refused() {
             generation: 1,
             action: 1,
             lease: 60,
+            capacity: None,
         },
     };
     let peer = sim.ids[1];
@@ -1516,6 +1521,7 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
             generation: 1,
             action: 1,
             lease: 60,
+            capacity: None,
         },
     };
     assert!(matches!(

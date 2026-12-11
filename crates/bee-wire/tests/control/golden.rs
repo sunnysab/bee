@@ -86,6 +86,7 @@ fn request(count: u8, frame_budget: u16) -> Payload {
         lease: 5,
         policy_hint: 0x1234,
         frame_budget,
+        family: 0,
     })
 }
 
@@ -100,6 +101,7 @@ fn offer(ingress: IngressMode) -> Payload {
         generation: 0x0102_0304,
         action: 1,
         lease: 5,
+        capacity: None,
     }
 }
 
@@ -348,6 +350,12 @@ fn field_at(payload: &Payload, mut offset: usize) -> &'static str {
         Payload::ServiceObject { record, .. }
         | Payload::Autonomy { record }
         | Payload::Route { record } => vec![("record length", 2), ("record", record.len())],
+        Payload::PathMtuReport { .. } => vec![
+            ("path", 16),
+            ("generation", 4),
+            ("capacity", 2),
+            ("reference", 16),
+        ],
         Payload::Signal { noise, .. } => vec![
             ("id", 16),
             ("step", 1),
@@ -481,6 +489,28 @@ fn golden_minimal_payloads() {
         assert_eq!(payload.code(), code, "{name}: registry code");
         assert_golden(name, &payload, &payload.encode().unwrap());
     }
+}
+
+#[test]
+fn golden_path_mtu_report() {
+    let payload = Payload::PathMtuReport {
+        path: [1; 16],
+        generation: 0x0102_0304,
+        capacity: 1400,
+        reference: [2; 16],
+    };
+    let encoded = payload.encode().unwrap();
+    assert_eq!(payload.code(), 0x17);
+    assert_eq!(
+        hex(&encoded),
+        concat!(
+            "01010101010101010101010101010101",
+            "010203040578",
+            "02020202020202020202020202020202",
+            "0000"
+        )
+    );
+    assert_eq!(Payload::decode(0x17, &encoded).unwrap(), payload);
 }
 
 #[test]

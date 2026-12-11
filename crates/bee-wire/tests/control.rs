@@ -15,6 +15,7 @@ fn request() -> Request {
         lease: 60,
         policy_hint: 0,
         frame_budget: bee_wire::DATA_FRAME_MIN as u16,
+        family: 0,
     }
 }
 
@@ -89,6 +90,7 @@ fn samples() -> Vec<Payload> {
             generation: 7,
             action: 1,
             lease: 60,
+            capacity: None,
         },
         Payload::Commit {
             path: [1; 16],
@@ -236,11 +238,156 @@ fn all_registered_codes_keep_their_numbers() {
         let bytes = sample.encode().unwrap();
         assert_eq!(Payload::decode(code, &bytes).unwrap().code(), code);
     }
-    for code in [0x00, 0x17, 0xff] {
+    for code in [0x00, 0x18, 0xff] {
         assert_eq!(
             Payload::decode(code, &[0; 64]),
             Err(ControlError::UnknownCode(code)),
             "code {code:#04x}"
+        );
+    }
+}
+
+#[test]
+fn path_mtu_report_round_trips() {
+    let payload = Payload::PathMtuReport {
+        path: [1; 16],
+        generation: 1,
+        capacity: 1400,
+        reference: [2; 16],
+    };
+    let bytes = payload.encode().unwrap();
+    assert_eq!(payload.code(), 0x17);
+    assert!(!payload.needs_ack());
+    assert_eq!(payload.path(), Some(([1; 16], 1)));
+    assert_eq!(Payload::decode(0x17, &bytes).unwrap(), payload);
+    for n in 0..bytes.len() {
+        assert!(Payload::decode(0x17, &bytes[..n]).is_err());
+    }
+    let mut nil_path = bytes.clone();
+    nil_path[..16].fill(0);
+    assert!(Payload::decode(0x17, &nil_path).is_err());
+    let mut nil_generation = bytes;
+    nil_generation[16..20].fill(0);
+    assert!(Payload::decode(0x17, &nil_generation).is_err());
+}
+
+#[test]
+fn path_mtu_report_rejects_out_of_range_capacity() {
+    for (capacity, valid) in [
+        (1199u16, false),
+        (1473, false),
+        (0, true),
+        (1200, true),
+        (1472, true),
+    ] {
+        let payload = Payload::PathMtuReport {
+            path: [1; 16],
+            generation: 1,
+            capacity,
+            reference: [2; 16],
+        };
+        assert_eq!(payload.encode().is_ok(), valid, "capacity {capacity}");
+        let mut bytes = Payload::PathMtuReport {
+            path: [1; 16],
+            generation: 1,
+            capacity: 0,
+            reference: [2; 16],
+        }
+        .encode()
+        .unwrap();
+        bytes[20..22].copy_from_slice(&capacity.to_be_bytes());
+        assert_eq!(
+            Payload::decode(0x17, &bytes).is_ok(),
+            valid,
+            "capacity {capacity}"
+        );
+    }
+}
+
+#[test]
+fn request_carries_mtu_profile() {
+    for family in [0, 4, 6] {
+        let payload = Payload::Request(Request {
+            family,
+            ..request()
+        });
+        let bytes = payload.encode().unwrap();
+        if family == 0 {
+            assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+        } else {
+            assert_eq!(
+                &bytes[bytes.len() - 7..],
+                &[0, 5, 0x80, 0x0b, 0, 1, family]
+            );
+        }
+        assert_eq!(Payload::decode(payload.code(), &bytes).unwrap(), payload);
+    }
+    assert_eq!(
+        Payload::Request(Request {
+            family: 5,
+            ..request()
+        })
+        .encode(),
+        Err(ControlError::Invalid("family"))
+    );
+    let mut invalid = Payload::Request(Request {
+        family: 4,
+        ..request()
+    })
+    .encode()
+    .unwrap();
+    *invalid.last_mut().unwrap() = 5;
+    assert_eq!(
+        Payload::decode(6, &invalid),
+        Err(ControlError::Extensions("mtu profile family"))
+    );
+}
+
+#[test]
+fn offer_carries_path_mtu() {
+    for capacity in [None, Some(0), Some(1200), Some(1400), Some(1472)] {
+        let payload = Payload::Offer {
+            ingress: IngressMode::TrustedLab,
+            path: [1; 16],
+            index: 1,
+            label: 42,
+            downstream: [0; 32],
+            downstream_label: 0,
+            generation: 1,
+            action: 1,
+            lease: 60,
+            capacity,
+        };
+        let bytes = payload.encode().unwrap();
+        if let Some(capacity) = capacity {
+            let mut expected = vec![0x80, 0x0c, 0, 2];
+            expected.extend(capacity.to_be_bytes());
+            assert!(bytes.ends_with(&expected));
+        } else {
+            assert_eq!(
+                &bytes[bytes.len() - 23..bytes.len() - 17],
+                &[0, 21, 0x80, 3, 0, 17]
+            );
+        }
+        assert_eq!(Payload::decode(payload.code(), &bytes).unwrap(), payload);
+    }
+    for capacity in [1199u16, 1473] {
+        let payload = Payload::Offer {
+            ingress: IngressMode::TrustedLab,
+            path: [1; 16],
+            index: 1,
+            label: 42,
+            downstream: [0; 32],
+            downstream_label: 0,
+            generation: 1,
+            action: 1,
+            lease: 60,
+            capacity: Some(capacity),
+        };
+        let bytes = payload.encode().unwrap();
+        assert_eq!(
+            Payload::decode(7, &bytes),
+            Err(ControlError::Extensions("path mtu range"))
         );
     }
 }
@@ -309,6 +456,7 @@ fn exact_layouts() {
         generation: 7,
         action: 1,
         lease: 60,
+        capacity: None,
     };
     let mut expected = vec![1u8; 16];
     expected.extend([4, 0, 100]);
@@ -974,6 +1122,7 @@ fn field_semantics() {
                 generation: 1,
                 action: 2,
                 lease: 60,
+                capacity: None,
             }
             .encode()
             .is_err()
@@ -990,6 +1139,7 @@ fn field_semantics() {
             generation: 1,
             action: 2,
             lease: 60,
+            capacity: None,
         };
         assert_eq!(p.encode().is_ok(), label != 0);
     }
@@ -1005,6 +1155,7 @@ fn field_semantics() {
                 generation: 1,
                 action,
                 lease: 60,
+                capacity: None,
             }
             .encode()
             .is_err()
@@ -1231,6 +1382,7 @@ fn authenticated_context_extensions_are_required_and_strict() {
             generation: 1,
             action: 1,
             lease: 60,
+            capacity: None,
         };
         let bytes = payload.encode().unwrap();
         let offset = bytes.len() - 23;

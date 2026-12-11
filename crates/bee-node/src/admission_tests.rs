@@ -547,6 +547,7 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
         lease: 60,
         policy_hint: 0,
         frame_budget: 1200,
+        family: 0,
     });
     let mut raw = ControlSender::default()
         .encode(&client, node.trust.network, node.id(), &request, WALL)
@@ -859,6 +860,7 @@ fn path_and_inbox_caps_do_not_expand_or_replace_active_labels() {
         lease: 60,
         policy_hint: 0,
         frame_budget: 1200,
+        family: 0,
     });
     let mut raw = ControlSender::default()
         .encode(

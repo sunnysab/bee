@@ -27,6 +27,76 @@ pub const REASON_TIMEOUT: u16 = 4;
 pub const REASON_EXPIRED: u16 = 4;
 pub const REASON_REVOKED: u16 = 3;
 
+/// 一条路径上某一跳能承载的 Mesh 帧长。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Capacity {
+    /// 该出口不能承载 DATA。
+    Unusable,
+    /// 可用帧长，字节。
+    Bytes(u16),
+}
+
+/// 下游通告的容量样本，带自己的有效期。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    /// 可用帧长；0 表示已证不可用。
+    pub capacity: u16,
+    /// 样本的单调时钟截止时间，单位为毫秒。
+    pub expires_at_ms: u64,
+}
+
+/// 一条路径的容量属性，随路径释放。
+#[derive(Clone, Debug, Default)]
+pub struct PathMtu {
+    /// 下游报告的值；None 表示没有当前报告，不是 0 也不是 1472。
+    pub downstream: Option<Sample>,
+    /// 上次通告给上游的值，只在变化时才需异步通知。
+    pub advertised: Option<usize>,
+    /// 当前轮次的标识和开始时刻。
+    pub sample_round: Option<([u8; 16], u64)>,
+    /// 同一下游签名者的最近报告序号。
+    pub last_report_seq: Option<u64>,
+}
+
+impl PathMtu {
+    /// 返回当前有效的下游容量，过期时返回 None。
+    pub fn effective_downstream(&self, now_ms: u64) -> Option<Capacity> {
+        let sample = self.downstream?;
+        if sample.expires_at_ms <= now_ms {
+            return None;
+        }
+        if sample.capacity == 0 {
+            Some(Capacity::Unusable)
+        } else {
+            Some(Capacity::Bytes(sample.capacity))
+        }
+    }
+
+    /// 记录样本；调用方负责检查报告序号。
+    pub fn record(&mut self, sample: Sample) {
+        self.downstream = Some(sample);
+    }
+
+    /// 更新通告值，并返回该值是否发生变化。
+    pub fn advertise(&mut self, value: Option<usize>) -> bool {
+        if self.advertised == value {
+            return false;
+        }
+        self.advertised = value;
+        true
+    }
+}
+
+/// 折叠本跳与下游通告的容量，取较小值。
+///
+/// 任一跳不可用则整条路径不可用：下游送不到，上游再宽也没意义。
+pub fn fold_capacity(local: Capacity, downstream: Capacity) -> Capacity {
+    match (local, downstream) {
+        (Capacity::Unusable, _) | (_, Capacity::Unusable) => Capacity::Unusable,
+        (Capacity::Bytes(a), Capacity::Bytes(b)) => Capacity::Bytes(a.min(b)),
+    }
+}
+
 /// What the runtime must do with one control action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -71,6 +141,8 @@ pub enum Phase {
 
 struct Path {
     generation: u32,
+    /// 当前路径代次的容量属性。
+    mtu: PathMtu,
     hops: Vec<NodeId>,
     index: usize,
     epoch: EpochId,
@@ -341,6 +413,7 @@ impl Installer {
             r.path,
             Path {
                 generation: r.generation,
+                mtu: PathMtu::default(),
                 hops: r.hops.clone(),
                 index: 0,
                 epoch: r.epoch,
@@ -478,6 +551,7 @@ impl Installer {
         let retired = self.retirement(now);
         let p = self.paths.get_mut(&path).expect("checked");
         p.phase = Phase::Draining;
+        p.mtu = PathMtu::default();
         p.retired = p.retired.or(retired);
         p.deadline = 0;
         p.refresh_at = 0;
@@ -699,6 +773,7 @@ impl Installer {
             r.path,
             Path {
                 generation: r.generation,
+                mtu: PathMtu::default(),
                 hops: r.hops.clone(),
                 index,
                 epoch: r.epoch,
@@ -744,6 +819,7 @@ impl Installer {
             action,
             lease: granted,
             ingress: offered_ingress,
+            capacity: _,
         } = &e.payload
         else {
             return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
@@ -1166,6 +1242,7 @@ impl Installer {
         let retired = self.retirement(now);
         let path_state = self.paths.get_mut(path).expect("checked");
         path_state.phase = Phase::Draining;
+        path_state.mtu = PathMtu::default();
         path_state.retired = path_state.retired.or(retired);
         if pindex + 1 == n {
             Ok(Vec::new())
@@ -1234,6 +1311,7 @@ impl Installer {
             return;
         };
         p.phase = Phase::Dead;
+        p.mtu = PathMtu::default();
         p.retired = p.retired.or(retired);
         p.deadline = 0;
         p.refresh_at = 0;
@@ -1312,6 +1390,7 @@ impl Installer {
                 generation: p.generation,
                 action: if terminal { 1 } else { 2 },
                 lease: p.lease,
+                capacity: None,
             },
         })
     }
@@ -1362,6 +1441,65 @@ impl Installer {
     /// Includes tombstones; runtime admission must not recycle protocol state to evade a budget.
     pub fn path_count(&self) -> usize {
         self.paths.len()
+    }
+
+    /// 记录下游通告的容量。
+    ///
+    /// 只接受同一路径上更新序号的报告；旧包不能恢复已经下调的值。
+    /// `sequence` 为 None 时表示这是当前轮次的第一份报告。
+    pub fn record_remote_capacity(
+        &mut self,
+        path: PathId,
+        generation: u32,
+        capacity: u16,
+        expires_at_ms: u64,
+        sequence: Option<u64>,
+    ) -> Result<bool> {
+        let p = self.paths.get_mut(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        if p.generation != generation {
+            return Err(Error::Invalid("STALE_GENERATION"));
+        }
+        if let (Some(new), Some(old)) = (sequence, p.mtu.last_report_seq)
+            && new <= old
+        {
+            return Ok(false);
+        }
+        p.mtu.last_report_seq = sequence;
+        p.mtu.record(Sample {
+            capacity,
+            expires_at_ms,
+        });
+        Ok(true)
+    }
+
+    /// 读取路径当前有效的下游容量，供发送端计算帧长。
+    pub fn remote_capacity(&self, path: PathId, generation: u32, now_ms: u64) -> Option<Capacity> {
+        let p = self.paths.get(&path)?;
+        if p.generation != generation {
+            return None;
+        }
+        p.mtu.effective_downstream(now_ms)
+    }
+
+    /// 本跳应向入口通告的容量：本地与下游取较小值。
+    pub fn advertised_capacity(
+        &self,
+        path: PathId,
+        generation: u32,
+        local: Capacity,
+        now_ms: u64,
+    ) -> Capacity {
+        let Some(p) = self.paths.get(&path) else {
+            return local;
+        };
+        if p.generation != generation {
+            return local;
+        }
+        let downstream = p
+            .mtu
+            .effective_downstream(now_ms)
+            .unwrap_or(Capacity::Unusable);
+        fold_capacity(local, downstream)
     }
 
     /// Signed DATA frame budget for the exact path generation, including draining paths.
@@ -1526,6 +1664,75 @@ pub mod manager;
 mod retention_tests {
     use super::*;
     use bee_core::{control::Envelope, identity::Identity};
+
+    #[test]
+    fn any_unusable_makes_the_path_unusable() {
+        assert_eq!(
+            fold_capacity(Capacity::Unusable, Capacity::Bytes(1400)),
+            Capacity::Unusable
+        );
+        assert_eq!(
+            fold_capacity(Capacity::Bytes(1400), Capacity::Unusable),
+            Capacity::Unusable
+        );
+        assert_eq!(
+            fold_capacity(Capacity::Unusable, Capacity::Unusable),
+            Capacity::Unusable
+        );
+    }
+
+    #[test]
+    fn the_narrower_side_wins() {
+        assert_eq!(
+            fold_capacity(Capacity::Bytes(1472), Capacity::Bytes(1400)),
+            Capacity::Bytes(1400)
+        );
+        assert_eq!(
+            fold_capacity(Capacity::Bytes(1400), Capacity::Bytes(1472)),
+            Capacity::Bytes(1400)
+        );
+        assert_eq!(
+            fold_capacity(Capacity::Bytes(1400), Capacity::Bytes(1400)),
+            Capacity::Bytes(1400)
+        );
+    }
+
+    #[test]
+    fn folding_is_idempotent_only_when_both_sides_agree() {
+        let once = fold_capacity(Capacity::Bytes(1472), Capacity::Bytes(1300));
+        assert_eq!(fold_capacity(once, Capacity::Bytes(1472)), once);
+    }
+
+    #[test]
+    fn path_mtu_expires_by_its_own_deadline() {
+        let mut p = PathMtu::default();
+        p.record(Sample {
+            capacity: 1400,
+            expires_at_ms: 1000,
+        });
+        assert_eq!(p.effective_downstream(999), Some(Capacity::Bytes(1400)));
+        assert_eq!(p.effective_downstream(1000), None);
+        assert_eq!(p.effective_downstream(2000), None);
+    }
+
+    #[test]
+    fn zero_capacity_is_unusable_not_absent() {
+        let mut p = PathMtu::default();
+        p.record(Sample {
+            capacity: 0,
+            expires_at_ms: 1000,
+        });
+        assert_eq!(p.effective_downstream(500), Some(Capacity::Unusable));
+    }
+
+    #[test]
+    fn advertise_reports_only_real_changes() {
+        let mut p = PathMtu::default();
+        assert!(p.advertise(Some(1400)));
+        assert!(!p.advertise(Some(1400)));
+        assert!(p.advertise(Some(1200)));
+    }
+
     struct Fixture {
         source: NodeId,
         target: NodeId,
@@ -1569,6 +1776,7 @@ mod retention_tests {
                 lease: 600,
                 policy_hint: 0,
                 frame_budget: 1200,
+                family: 0,
             }
         }
         fn envelope(&self, r: Request, issued: u64) -> Envelope {
@@ -1590,6 +1798,52 @@ mod retention_tests {
             i
         }
     }
+    #[test]
+    fn a_stale_report_never_restores_a_lowered_value() {
+        let f = Fixture::new();
+        let mut installer = Installer::new(f.source, f.trust.network);
+        let path = [1; 16];
+        installer.start(f.request(1), 0, &f.access()).unwrap();
+        assert_eq!(installer.remote_capacity(path, 1, 0), None);
+        assert_eq!(
+            installer.advertised_capacity(path, 1, Capacity::Bytes(1500), 0),
+            Capacity::Unusable
+        );
+        assert!(
+            installer
+                .record_remote_capacity(path, 1, 1400, 1000, Some(5))
+                .unwrap()
+        );
+        assert_eq!(
+            installer.remote_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1400))
+        );
+        assert!(
+            installer
+                .record_remote_capacity(path, 1, 1200, 1000, Some(6))
+                .unwrap()
+        );
+        assert!(
+            !installer
+                .record_remote_capacity(path, 1, 1400, 1000, Some(5))
+                .unwrap()
+        );
+        assert_eq!(
+            installer.remote_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1200))
+        );
+        assert_eq!(
+            installer.advertised_capacity(path, 1, Capacity::Bytes(1500), 0),
+            Capacity::Bytes(1200)
+        );
+        assert_eq!(installer.remote_capacity(path, 1, 1000), None);
+        assert_eq!(installer.remote_capacity(path, 2, 0), None);
+        assert!(matches!(
+            installer.record_remote_capacity(path, 2, 1400, 1000, Some(7)),
+            Err(Error::Invalid("STALE_GENERATION"))
+        ));
+    }
+
     fn retired(f: &Fixture) -> Installer {
         let mut i = f.receiver();
         i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
