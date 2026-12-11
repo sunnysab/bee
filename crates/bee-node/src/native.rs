@@ -211,9 +211,24 @@ fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], us
         actual[..name.len()].copy_from_slice(&name);
         return Ok((actual, name.len(), index));
     }
+    let (actual, length) = socket_device(fd)?;
+    require(
+        length == name.as_bytes_with_nul().len()
+            && actual.get(..length) == Some(name.as_bytes_with_nul()),
+        "NATIVE_SOCKET_DEVICE",
+    )?;
+    // SAFETY: name is NUL-terminated and remains live throughout the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((actual, length, index))
+}
+
+fn socket_device(fd: RawFd) -> io::Result<([u8; libc::IFNAMSIZ], usize)> {
     let mut actual = [0u8; libc::IFNAMSIZ];
     let mut length = actual.len() as libc::socklen_t;
-    // SAFETY: actual and length are writable and describe the entire output buffer.
+    // SAFETY: actual 和 length 是有效的输出缓冲区。
     if unsafe {
         libc::getsockopt(
             fd,
@@ -224,19 +239,32 @@ fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], us
         )
     } < 0
     {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
-    require(
-        length as usize == name.as_bytes_with_nul().len()
-            && actual.get(..length as usize) == Some(name.as_bytes_with_nul()),
-        "NATIVE_SOCKET_DEVICE",
-    )?;
-    // SAFETY: name is NUL-terminated and remains live throughout the call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if index == 0 {
-        return Err(io::Error::last_os_error().into());
+    if length as usize > actual.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SO_BINDTODEVICE",
+        ));
     }
-    Ok((actual, length as usize, index))
+    Ok((actual, length as usize))
+}
+
+/// 只报告内核当前记录的 UDP 设备名称，读取失败或未绑定时不作推断。
+pub(crate) fn bound_udp_device(socket: &UdpSocket) -> Option<String> {
+    let (actual, length) = socket_device(socket.as_raw_fd()).ok()?;
+    let bytes = actual.get(..length)?.strip_suffix(&[0])?;
+    let name = std::str::from_utf8(bytes).ok()?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name
+            .bytes()
+            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 fn bind_device(fd: RawFd, name: &CString) -> io::Result<()> {

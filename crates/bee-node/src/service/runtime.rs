@@ -912,6 +912,22 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
     events
 }
 
+fn bound_device(
+    socket: Option<&std::net::UdpSocket>,
+    kind: bee_core::transport::TransportKind,
+    local: SocketAddr,
+) -> Option<String> {
+    if local.ip().is_unspecified()
+        || !matches!(
+            kind,
+            bee_core::transport::TransportKind::Udp4 | bee_core::transport::TransportKind::Udp6
+        )
+    {
+        return None;
+    }
+    crate::native::bound_udp_device(socket?)
+}
+
 fn scheduler_status(node: &Node, now: u64) -> Value {
     let paths = node.mesh_path_views(now);
     let flows = node.mesh_flow_bindings();
@@ -937,6 +953,7 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
             "next_hop":hex(&view.next_hop),"kind":format!("{:?}",view.kind),
             "label":view.label,"generation":view.generation,"socket":view.socket,
             "local":view.local_addr,"remote":view.remote_addr,"expires_at_ms":view.expires_at,
+            "dev":bound_device(node.transports.sockets.get(view.socket).map(|socket| &**socket), view.kind, view.local_addr),
             "rule_origin":origin,"route_constraint":route,"family_constraint":family,
             "outer_family":if view.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },
             "fallback_reason":fallback,
@@ -1304,9 +1321,9 @@ pub(super) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
     json!({
         "configured": !routes.is_empty(),
         "mappings": routes.iter().map(|route| {
-            let (role, handshake, rejection) = match node.peering_link_status(route.context, wall, now) {
-                Some((state, rejection)) => ("gateway", state, rejection),
-                None => ("member", "not_applicable", None),
+            let (role, handshake, rejection, traffic) = match node.peering_link_status(route.context, wall, now) {
+                Some((state, rejection, traffic)) => ("gateway", state, rejection, Some(traffic)),
+                None => ("member", "not_applicable", None, None),
             };
             json!({
                 "context": hex(&route.context.bytes()),
@@ -1314,6 +1331,7 @@ pub(super) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                 "role": role,
                 "handshake": handshake,
                 "last_rejection": rejection,
+                "traffic": traffic,
             })
         }).collect::<Vec<_>>(),
     })
@@ -1996,6 +2014,37 @@ mod tests {
     use crate::{fs::read_protected as protected, identity};
     use bee_core::membership::TicketClaims;
     use std::path::PathBuf;
+
+    #[test]
+    fn scheduler_device_uses_actual_udp_socket_binding() {
+        use bee_core::transport::TransportKind::{Tcp4, Udp4};
+        use std::os::fd::AsRawFd;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = socket.local_addr().unwrap();
+        assert_eq!(bound_device(Some(&socket), Udp4, local), None);
+        assert_eq!(bound_device(None, Udp4, local), None);
+        // SAFETY: socket 和 NUL 结尾的设备名在调用期间有效。
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                c"lo".as_ptr().cast(),
+                3,
+            )
+        };
+        if result == 0 {
+            assert_eq!(
+                bound_device(Some(&socket), Udp4, local).as_deref(),
+                Some("lo")
+            );
+            assert_eq!(
+                bound_device(Some(&socket), Udp4, "0.0.0.0:1".parse().unwrap()),
+                None
+            );
+            assert_eq!(bound_device(Some(&socket), Tcp4, local), None);
+        }
+    }
 
     #[test]
     fn statistics_modes_are_explicit_and_feature_gated() {

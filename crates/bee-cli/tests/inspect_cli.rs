@@ -436,6 +436,7 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     current["peering"] = json!({"configured":true,"mappings":[{
         "context":node(0x33),"local_gateway":node(0x22),"role":"gateway",
         "handshake":"handshaking","last_rejection":"PEERING_REVISION_CONFLICT",
+        "traffic":{"tx_frames":13,"tx_bytes":1300,"rx_frames":11,"rx_bytes":990},
     }]});
     let server = control.serve(vec![
         line(&current),
@@ -449,6 +450,9 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
         node(0x33),
         node(0x22)
     )));
+    assert!(
+        text.contains("    peering DATA: tx_frames=13 tx_bytes=1300 rx_frames=11 rx_bytes=990")
+    );
     assert!(text.contains("last rejection: PEERING_REVISION_CONFLICT"));
     assert_eq!(server.join().unwrap().len(), 2);
 }
@@ -457,6 +461,9 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
 fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
+    current["scheduler"]["paths"][0]["dev"] = json!("eth0");
+    current["path_metrics"][1]["metrics"]["rx_verified_frames"] = json!(0);
+    current["path_metrics"][1]["metrics"]["rx_verified_bytes"] = json!(0);
     current["peers"] =
         json!([{ "node": node(0xa1), "name": "work" }, { "node": node(0xb2), "name": null }]);
     let server = control.serve(vec![
@@ -493,20 +500,47 @@ fn show_prints_one_block_per_peer_without_secrets() {
         "{text}"
     );
     assert!(text.contains("  hop epoch: yes\n"), "{text}");
+    assert!(
+        text.contains("local=127.0.0.1:40000 dev=eth0 remote=127.0.0.1:40001"),
+        "{text}"
+    );
+    assert!(
+        text.contains("local=127.0.0.1:40000 remote=127.0.0.1:40002"),
+        "{text}"
+    );
     assert!(text.contains(" expires in 12s"), "{text}");
     assert!(
-        text.contains("  traffic: rx_frames=3 rx_bytes=270"),
+        text.contains(
+            "  member DATA (this path): tx_frames=1 tx_bytes=100 rx_frames=3 rx_bytes=270"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("  member DATA (this path): tx_frames=1 tx_bytes=100 rx_frames=0 rx_bytes=0"),
         "{text}"
     );
     assert!(text.contains("  observed: direct\n"), "{text}");
     assert!(text.contains("  observed: relay\n"), "{text}");
     // 没有探针样本时写 unknown，绝不给假值。
-    assert!(text.contains("rtt_us=unknown loss_ppm=unknown"), "{text}");
+    assert!(
+        text.contains("  application probe: rtt_us=unknown loss_ppm=unknown"),
+        "{text}"
+    );
     // 输出只有可观测字段，不含票据、cookie 或身份文件路径。
     assert!(!text.contains("ticket"), "{text}");
     assert!(!text.contains("identity_file"), "{text}");
     assert!(!text.contains("session_key"), "{text}");
     assert_eq!(server.join().unwrap().len(), 2);
+    for dev in [Value::Null, json!("")] {
+        let mut current = status(5_000, "direct");
+        current["scheduler"]["paths"][0]["dev"] = dev;
+        let server = control.serve(vec![line(&current), line(&statistics(5_000, 0, &[], 0))]);
+        let output = show(control.socket());
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains(" dev="), "{text}");
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
 }
 
 #[test]

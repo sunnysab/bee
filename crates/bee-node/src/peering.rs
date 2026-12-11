@@ -68,6 +68,7 @@ struct LocalTicket {
 
 struct Peer {
     config: GatewayConfig,
+    traffic: crate::metrics::TransportMetrics,
     tickets: TicketStore,
     attempt: Option<Attempt>,
     active: Option<Channel>,
@@ -334,6 +335,7 @@ impl Node {
                 context,
                 Peer {
                     config,
+                    traffic: Default::default(),
                     tickets,
                     attempt: None,
                     active: None,
@@ -359,7 +361,11 @@ impl Node {
         context: PeerContextId,
         wall: u64,
         now: u64,
-    ) -> Option<(&'static str, Option<&'static str>)> {
+    ) -> Option<(
+        &'static str,
+        Option<&'static str>,
+        &crate::metrics::TransportMetrics,
+    )> {
         let peer = self.peering.peers.get(&context.bytes())?;
         let state = if self.verified_gateway(context, wall, now).is_some() {
             "established"
@@ -380,7 +386,7 @@ impl Node {
                     .map(|_| "PEERING_REMOTE_TICKET_REVOKED")
             })
             .or(peer.last_rejection);
-        Some((state, rejection))
+        Some((state, rejection, &peer.traffic))
     }
 
     /// 接收部署方已验证来源的远端签发材料；不广播，也不更新成员表。
@@ -436,7 +442,8 @@ impl Node {
             - bee_wire::HEADER_LEN
             - bee_wire::TAG_LEN
             - bee_wire::HOP_TAG_LEN;
-        if self.transports.tun_mtu > whole && !(channel.local_fragmentation && remote_fragmentation) {
+        if self.transports.tun_mtu > whole && !(channel.local_fragmentation && remote_fragmentation)
+        {
             return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
         }
         let deadline = channel
@@ -502,6 +509,8 @@ impl Node {
             for mut frame in frames {
                 frame.extend(channel.keys.hop.send.tag(channel.id, 1, &frame)?);
                 node.peering_send(trust, channel.endpoint, &frame, now)?;
+                peer.traffic.tx_frames += 1;
+                peer.traffic.tx_bytes += frame.len() as u64;
                 node.stats.wire_sent_data += 1;
             }
             node.stats.sent_data += 1;
@@ -1068,6 +1077,9 @@ impl Node {
         if epoch != ch.keys.data.epoch {
             return Err(Error::Invalid("PEERING_EPOCH_MISMATCH"));
         }
+        // 和成员路径一样，按 Hop/Label 校验通过的 DATA 帧计数，包含每个分片。
+        peer.traffic.rx_frames += 1;
+        peer.traffic.rx_bytes += bytes.len() as u64;
         let scope = SessionScope::Peering(trust.context());
         let packet = match ch.keys.data.decrypt_e2e(&bytes[..len])? {
             E2ePayload::Packet(packet) => packet,
@@ -1591,6 +1603,18 @@ mod tests {
         b.send_peering_ip(context, &ip, WALL, 0).unwrap();
         a.poll(WALL, 0).unwrap();
         assert_eq!(a.receive_peering_ip(WALL, 0).unwrap().packet, ip);
+        let sent = &a.peering.peers[&key].traffic;
+        let received = &b.peering.peers[&key].traffic;
+        assert!(sent.tx_frames > 1 && sent.tx_bytes > ip.len() as u64);
+        assert_eq!(
+            (sent.tx_frames, sent.tx_bytes),
+            (received.rx_frames, received.rx_bytes)
+        );
+        assert_eq!(
+            (sent.rx_frames, sent.rx_bytes),
+            (received.tx_frames, received.tx_bytes)
+        );
+        assert!(a.path_metrics().is_empty() && b.path_metrics().is_empty());
 
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
         let old_epoch = channel.keys.data.epoch;

@@ -141,6 +141,7 @@ struct InstalledPath {
     next_hop: String,
     kind: String,
     local: String,
+    dev: Option<String>,
     remote: String,
     expires_at_ms: u64,
 }
@@ -154,6 +155,11 @@ impl InstalledPath {
             // status 用 Debug 名字给出传输种类，输出统一成小写。
             kind: text(value, "kind", code)?.to_ascii_lowercase(),
             local: text(value, "local", code)?.to_string(),
+            dev: value
+                .get("dev")
+                .and_then(Value::as_str)
+                .filter(|dev| !dev.is_empty())
+                .map(str::to_owned),
             remote: text(value, "remote", code)?.to_string(),
             expires_at_ms: number(value, "expires_at_ms", code)?,
         })
@@ -954,6 +960,16 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                 out,
                 "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
             )?;
+            if let Some(traffic) = mapping.get("traffic").filter(|value| !value.is_null()) {
+                writeln!(
+                    out,
+                    "    peering DATA: tx_frames={} tx_bytes={} rx_frames={} rx_bytes={}",
+                    number(traffic, "tx_frames", BAD)?,
+                    number(traffic, "tx_bytes", BAD)?,
+                    number(traffic, "rx_frames", BAD)?,
+                    number(traffic, "rx_bytes", BAD)?,
+                )?;
+            }
             if let Some(reason) = mapping["last_rejection"].as_str() {
                 writeln!(out, "    last rejection: {reason}")?;
             }
@@ -1024,23 +1040,41 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             Some(path) => writeln!(out, "  route: relay via {}", path.next_hop)?,
         }
         for path in view.paths.iter().filter(|path| path.peer == peer.node) {
+            write!(
+                out,
+                "  path: {} kind={} local={}",
+                path.path, path.kind, path.local,
+            )?;
+            if let Some(dev) = &path.dev {
+                write!(out, " dev={dev}")?;
+            }
             writeln!(
                 out,
-                "  path: {} kind={} local={} remote={} {}",
-                path.path,
-                path.kind,
-                path.local,
+                " remote={} {}",
                 path.remote,
                 expiry(path.expires_at_ms, monotonic),
             )?;
             let Some(metrics) = view.metrics.get(&path.path) else {
                 continue;
             };
+            let tx_frames: u64 = metrics
+                .transports
+                .iter()
+                .map(|counter| counter.tx_frames)
+                .sum();
+            let tx_bytes: u64 = metrics
+                .transports
+                .iter()
+                .map(|counter| counter.tx_bytes)
+                .sum();
             writeln!(
                 out,
-                "  traffic: rx_frames={} rx_bytes={} rtt_us={} loss_ppm={}",
-                metrics.rx_frames,
-                metrics.rx_bytes,
+                "  member DATA (this path): tx_frames={} tx_bytes={} rx_frames={} rx_bytes={}",
+                tx_frames, tx_bytes, metrics.rx_frames, metrics.rx_bytes,
+            )?;
+            writeln!(
+                out,
+                "  application probe: rtt_us={} loss_ppm={}",
                 sample(metrics.rtt_us),
                 sample(metrics.loss_ppm),
             )?;
