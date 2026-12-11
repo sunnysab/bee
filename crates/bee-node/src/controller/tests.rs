@@ -410,6 +410,8 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
         .get_mut(&peer)
         .unwrap();
     target.paths.push(Managed {
+        pressure: None,
+        last_raise_attempt_ms: None,
         id: old,
         hops,
         epoch,
@@ -444,8 +446,7 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
 
     node.controller_tick(WALL + 27, 27_200).unwrap();
     let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
-    let (_, replacing) = target.mtu_replacement.as_ref().unwrap();
-    let replacement = replacing.id;
+    let replacement = target.mtu_replacement.as_ref().unwrap().candidate.id;
     assert_ne!(replacement, old);
     assert_eq!(
         node.path_runtime.paths.phase(replacement),
@@ -457,10 +458,21 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
             .path,
         old
     );
+    // 注入记录验证降签完成后清除旧需求；真实业务记录由分片测试验证。
+    node.note_budget_pressure(peer, old, 27_201, 1400);
     lab.pump(27_225, 27_400);
 
     let node = &mut lab.nodes[0];
     assert_eq!(node.mesh_paths(peer, 27_400), [replacement]);
+    assert_eq!(
+        node.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .paths
+            .iter()
+            .find(|path| path.id == replacement)
+            .unwrap()
+            .pressure,
+        None
+    );
     assert_eq!(node.path_runtime.paths.phase(old), Some(Phase::Draining));
     let route = node.path_runtime.paths.route(replacement, 27).unwrap();
     assert_eq!(usize::from(route.frame_budget), bee_wire::DATA_FRAME_MIN);
@@ -482,6 +494,272 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     for _ in 0..3 {
         assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
     }
+}
+
+#[test]
+fn raise_attempt_interval_has_a_closed_600_second_boundary() {
+    assert!(raise_interval_elapsed(None, 0));
+    assert!(!raise_interval_elapsed(Some(1_000), 999));
+    assert!(!raise_interval_elapsed(Some(1_000), 600_999));
+    assert!(raise_interval_elapsed(Some(1_000), 601_000));
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RaiseCase {
+    Success,
+    InstallFailure,
+    CapacityDrops,
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stable_capacity_and_real_fragmentation_raise_managed_path_after_ready() {
+    managed_raise_with_real_reports(RaiseCase::Success);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_raise_preserves_old_path_and_records_attempt_time() {
+    managed_raise_with_real_reports(RaiseCase::InstallFailure);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_raise_is_abandoned_when_local_capacity_drops() {
+    managed_raise_with_real_reports(RaiseCase::CapacityDrops);
+}
+
+#[cfg(target_os = "linux")]
+fn managed_raise_with_real_reports(case: RaiseCase) {
+    let mut lab = Lab::with_bindings(2, true, crate::Limits::default(), |_| {
+        vec!["127.0.0.1:0".parse().unwrap()]
+    });
+    let peer = lab.nodes[1].id();
+    let source = lab.nodes[0].id();
+    lab.pump(0, 24_975);
+    for (index, neighbor) in [(0, peer), (1, source)] {
+        let node = &mut lab.nodes[index];
+        let endpoints: Vec<_> = node
+            .ready_transports(neighbor, 24_975)
+            .map(|(endpoint, _)| endpoint)
+            .collect();
+        assert_eq!(endpoints.len(), 1);
+        node.transports
+            .neighbors
+            .get_mut(&neighbor)
+            .unwrap()
+            .mtus
+            .insert(endpoints[0], 1500);
+    }
+    let address = lab.nodes[1].addresses().unwrap()[0];
+    lab.nodes[0]
+        .begin_neighbor_at(peer, address, WALL + 24, 24_975)
+        .unwrap();
+    lab.pump(24_976, 25_000);
+    lab.nodes[0].connect_mesh(peer).unwrap();
+    lab.pump(25_025, 26_500);
+    let node = &mut lab.nodes[0];
+    let paths = node.mesh_paths(peer, 26_500);
+    assert_eq!(paths.len(), 1);
+    let old = paths[0];
+    let route = node.path_runtime.paths.route(old, 26).unwrap();
+    assert_eq!(route.frame_budget, 1200);
+    let epoch = route.epoch;
+    let endpoint = node
+        .ready_data_endpoint(route.next, 26_500, Some(false))
+        .unwrap();
+    let local = node.outbound_budget(route.next, endpoint, 26_500).unwrap();
+    assert!(local >= 1324, "首跳容量 {local}");
+    node.enrollment
+        .as_mut()
+        .unwrap()
+        .controller
+        .targets
+        .get_mut(&peer)
+        .unwrap()
+        .next_path_attempt = u64::MAX;
+    let refresh = bee_core::control::Payload::Refresh {
+        path: old,
+        generation: route.generation,
+        lease: LEASE,
+    };
+    let r1 = node
+        .sign_packet(route.next, peer, &refresh, WALL + 26, 26_500, None)
+        .unwrap();
+    node.transmit(&r1, 26_500).unwrap();
+    lab.pump(26_500, 26_500);
+    let node = &mut lab.nodes[0];
+    assert!(
+        matches!(node.path_runtime.paths.confirmed_capacity(old, route.generation, 26_500), Some(bee_path::Capacity::Bytes(n)) if n >= 1324)
+    );
+    assert!(
+        node.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .mtu_replacement
+            .is_none()
+    );
+    let packet = Lab::ipv4(0, 1, &[0; 1260]);
+    assert!(
+        node.send_packet(old, &packet, 8, Some(false), 26_501)
+            .unwrap()
+            .len()
+            > 1
+    );
+    assert!(
+        node.enrollment.as_ref().unwrap().controller.targets[&peer].paths[0]
+            .pressure
+            .is_some()
+    );
+    lab.pump(26_501, 26_501);
+    assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+    let node = &mut lab.nodes[0];
+    node.controller_tick(WALL + 26, 26_600).unwrap();
+    assert!(
+        node.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .mtu_replacement
+            .is_none()
+    );
+    assert!(
+        node.wanted_signed_budget(
+            &node.enrollment.as_ref().unwrap().controller.targets[&peer].paths[0],
+            26_600
+        )
+        .is_none()
+    );
+    let r2 = node
+        .sign_packet(route.next, peer, &refresh, WALL + 26, 26_601, None)
+        .unwrap();
+    node.transmit(&r2, 26_601).unwrap();
+    lab.nodes[1].poll(WALL + 26, 26_601).unwrap();
+    lab.nodes[0].poll(WALL + 26, 26_601).unwrap();
+    if case == RaiseCase::InstallFailure {
+        let node = &mut lab.nodes[0];
+        let mut target = node
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .controller
+            .targets
+            .remove(&peer)
+            .unwrap();
+        let pressure = target.paths[0].pressure.take().unwrap();
+        assert!(
+            matches!(node.path_runtime.paths.stable_capacity(old, route.generation, 26_601), Some(bee_path::Capacity::Bytes(n)) if n >= 1324)
+        );
+        node.reconcile_mtu_replacement(peer, &mut target, epoch, WALL + 26, 26_601)
+            .unwrap();
+        assert!(target.mtu_replacement.is_none());
+        assert_eq!(target.paths[0].last_raise_attempt_ms, None);
+        target.paths[0].pressure = Some(pressure);
+        let limit = node.limits.paths;
+        node.limits.paths = node.path_runtime.paths.path_count();
+        assert!(matches!(
+            node.reconcile_mtu_replacement(peer, &mut target, epoch, WALL + 26, 26_601),
+            Err(Error::Invalid("PATH_RESOURCE_LIMITED"))
+        ));
+        assert_eq!(target.paths[0].last_raise_attempt_ms, Some(26_601));
+        assert_eq!(target.paths[0].pressure, Some(pressure));
+        assert!(target.mtu_replacement.is_none());
+        node.limits.paths = limit;
+        node.reconcile_mtu_replacement(peer, &mut target, epoch, WALL + 26, 26_602)
+            .unwrap();
+        assert!(target.mtu_replacement.is_none());
+        assert_eq!(target.paths[0].last_raise_attempt_ms, Some(26_601));
+        node.enrollment
+            .as_mut()
+            .unwrap()
+            .controller
+            .targets
+            .insert(peer, target);
+        assert!(
+            node.send_packet(old, &packet, 8, Some(false), 26_602)
+                .unwrap()
+                .len()
+                > 1
+        );
+        lab.pump(26_602, 26_602);
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+        return;
+    }
+    lab.nodes[0].poll(WALL + 26, 26_801).unwrap();
+    let node = &mut lab.nodes[0];
+    let replacement = node.enrollment.as_ref().unwrap().controller.targets[&peer]
+        .mtu_replacement
+        .as_ref()
+        .unwrap();
+    assert_eq!(replacement.old, old);
+    let candidate = replacement.candidate.id;
+    let requested = replacement.requested;
+    assert!(requested >= 1324);
+    assert_eq!(
+        node.path_runtime.paths.phase(candidate),
+        Some(Phase::Pending)
+    );
+    if case == RaiseCase::CapacityDrops {
+        node.transports
+            .neighbors
+            .get_mut(&peer)
+            .unwrap()
+            .mtus
+            .insert(endpoint, 1280);
+        let mut target = node
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .controller
+            .targets
+            .remove(&peer)
+            .unwrap();
+        node.reconcile_mtu_replacement(peer, &mut target, epoch, WALL + 26, 26_802)
+            .unwrap();
+        assert!(target.mtu_replacement.is_none());
+        assert_eq!(target.paths[0].id, old);
+        assert!(target.paths[0].pressure.is_some());
+        assert_eq!(
+            node.path_runtime.paths.phase(candidate),
+            Some(Phase::Draining)
+        );
+        assert!(node.is_active(old, 26_802));
+        node.enrollment
+            .as_mut()
+            .unwrap()
+            .controller
+            .targets
+            .insert(peer, target);
+        assert!(
+            node.send_packet(old, &packet, 8, Some(false), 26_802)
+                .unwrap()
+                .len()
+                > 1
+        );
+        lab.pump(26_802, 26_802);
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+        return;
+    }
+    assert!(
+        node.send_packet(old, &packet, 8, Some(false), 26_801)
+            .unwrap()
+            .len()
+            > 1
+    );
+    lab.pump(26_825, 27_200);
+    let node = &mut lab.nodes[0];
+    assert_eq!(node.mesh_paths(peer, 27_200), [candidate]);
+    let managed = &node.enrollment.as_ref().unwrap().controller.targets[&peer].paths[0];
+    assert_eq!(managed.pressure, None);
+    assert_eq!(managed.last_raise_attempt_ms, Some(26_801));
+    assert_eq!(node.path_runtime.paths.phase(old), Some(Phase::Draining));
+    let raised = node.path_runtime.paths.route(candidate, 27).unwrap();
+    assert_eq!(raised.frame_budget, requested);
+    assert_eq!(raised.epoch, epoch);
+    let frames = node
+        .send_packet(candidate, &packet, 8, Some(false), 27_201)
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].len() > 1200);
+    lab.pump(27_225, 27_225);
+    assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+    assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
 }
 
 #[test]
@@ -612,6 +890,170 @@ fn aggregate_preflight_rejects_unusable_remote_capacity_on_other_path() {
     assert_eq!(node.aggregate_queue(5000), queue);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_fragmentation_records_confirmed_capacity_for_only_its_path() {
+    let mut lab = Lab::dual(2);
+    let peer = lab.nodes[1].id();
+    let source = lab.nodes[0].id();
+    lab.pump(0, 24_975);
+    for (index, neighbor) in [(0, peer), (1, source)] {
+        let node = &mut lab.nodes[index];
+        let endpoints: Vec<_> = node
+            .ready_transports(neighbor, 24_975)
+            .map(|(endpoint, _)| endpoint)
+            .collect();
+        for endpoint in endpoints {
+            node.transports
+                .neighbors
+                .get_mut(&neighbor)
+                .unwrap()
+                .mtus
+                .insert(endpoint, 1500);
+        }
+    }
+    let address = lab.nodes[1]
+        .addresses()
+        .unwrap()
+        .into_iter()
+        .find(|addr| addr.is_ipv4())
+        .unwrap();
+    lab.nodes[0]
+        .begin_neighbor_at(peer, address, WALL + 24, 24_975)
+        .unwrap();
+    lab.pump(24_976, 25_000);
+    lab.nodes[0]
+        .set_path_mode(ScheduleMode::FlowBalance)
+        .unwrap();
+    lab.nodes[0].connect_mesh(peer).unwrap();
+    lab.pump(25_025, 26_500);
+    let views = lab.nodes[0].mesh_path_views(26_500);
+    assert_eq!(views.len(), 2);
+    let selected = views
+        .iter()
+        .find(|view| view.kind == bee_core::transport::TransportKind::Udp4)
+        .unwrap();
+    let path = selected.path;
+    let family = false;
+    let node = &mut lab.nodes[0];
+    assert_eq!(
+        node.path_runtime
+            .paths
+            .route(path, 26)
+            .unwrap()
+            .frame_budget,
+        1200
+    );
+    assert!(
+        node.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .paths
+            .iter()
+            .all(|p| p.pressure.is_none())
+    );
+    let refresh = bee_core::control::Payload::Refresh {
+        path,
+        generation: selected.generation,
+        lease: 60,
+    };
+    let control = node
+        .sign_packet(selected.next_hop, peer, &refresh, WALL + 26, 26_500, None)
+        .unwrap();
+    node.transmit(&control, 26_500).unwrap();
+    lab.pump(26_500, 26_500);
+    let node = &mut lab.nodes[0];
+    let route = node.path_runtime.paths.route(path, 26).unwrap();
+    let endpoint = node
+        .ready_data_endpoint(route.next, 26_500, Some(family))
+        .unwrap();
+    let local = node.outbound_budget(route.next, endpoint, 26_500).unwrap();
+    let Some(bee_path::Capacity::Bytes(remote)) =
+        node.path_runtime
+            .paths
+            .confirmed_capacity(path, route.generation, 26_500)
+    else {
+        panic!("缺少本轮容量报告: local={local} family={family} now=26500");
+    };
+    let wanted = local.min(usize::from(remote)) as u16;
+    assert!(
+        wanted >= 1324,
+        "local={local} remote={remote} family={family} now=26500"
+    );
+    let old_mtu = node
+        .transports
+        .neighbors
+        .get_mut(&selected.next_hop)
+        .unwrap()
+        .mtus
+        .insert(endpoint, 1280);
+    let large = Lab::ipv4(0, 1, &[0; 1260]);
+    assert!(
+        node.outbound_budget(selected.next_hop, endpoint, 26_500)
+            .unwrap()
+            < 1324
+    );
+    assert!(
+        node.send_packet(path, &large, 8, Some(family), 26_500)
+            .unwrap()
+            .len()
+            > 1
+    );
+    assert!(
+        node.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .paths
+            .iter()
+            .all(|p| p.pressure.is_none())
+    );
+    let mtus = &mut node
+        .transports
+        .neighbors
+        .get_mut(&selected.next_hop)
+        .unwrap()
+        .mtus;
+    if let Some(mtu) = old_mtu {
+        mtus.insert(endpoint, mtu);
+    } else {
+        mtus.remove(&endpoint);
+    }
+    lab.pump(26_500, 26_500);
+    assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, large);
+    let node = &mut lab.nodes[0];
+    let small = Lab::ipv4(0, 1, &[0; 4]);
+    node.send_packet(path, &small, 8, Some(family), 26_500)
+        .unwrap();
+    assert!(
+        node.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .paths
+            .iter()
+            .all(|p| p.pressure.is_none())
+    );
+    assert!(
+        node.send_packet(path, &large, 8, Some(family), 26_501)
+            .unwrap()
+            .len()
+            > 1
+    );
+    let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
+    assert_eq!(
+        target.paths.iter().find(|p| p.id == path).unwrap().pressure,
+        Some(BudgetPressure {
+            at_ms: 26_501,
+            wanted
+        })
+    );
+    assert!(
+        target
+            .paths
+            .iter()
+            .find(|p| p.id != path)
+            .unwrap()
+            .pressure
+            .is_none()
+    );
+    lab.pump(26_501, 26_501);
+    assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, small);
+    assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, large);
+}
+
 #[test]
 fn flow_balance_reserves_the_other_family_slot_in_a_single_family_graph() {
     let mut lab = Lab::new(3);
@@ -702,6 +1144,8 @@ fn native_disconnect_releases_two_managed_paths_without_losing_outer_context() {
         .unwrap();
     let original = &target.paths[0];
     target.paths.push(Managed {
+        pressure: None,
+        last_raise_attempt_ms: None,
         id: second,
         hops: original.hops.clone(),
         epoch: original.epoch,
@@ -938,6 +1382,8 @@ fn a_failed_direct_upgrade_keeps_both_ready_relay_paths() {
         paths: fallback
             .iter()
             .map(|(id, hops)| Managed {
+                pressure: None,
+                last_raise_attempt_ms: None,
                 id: *id,
                 hops: hops.clone(),
                 epoch,

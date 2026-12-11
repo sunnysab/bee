@@ -662,6 +662,104 @@ fn relay_async_reduction_compares_with_last_advertised_capacity() {
     assert_eq!(advertised(&nodes[1]), after);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn relay_rechecks_pending_commit_after_egress_budget_shrinks() {
+    use bee_core::control::Payload;
+    use bee_path::Phase;
+
+    let (mut nodes, ids, old) = three_node_path(1200);
+    assert!(nodes[0].is_active(old, 1_000));
+    assert_eq!(
+        nodes[0]
+            .path_runtime
+            .paths
+            .route(old, 1)
+            .unwrap()
+            .frame_budget,
+        1200
+    );
+
+    let candidate = nodes[0]
+        .install_with_budget(ids.to_vec(), 60, 1452, WALL + 1, 1_001)
+        .unwrap();
+    nodes[1].poll(WALL + 1, 1_001).unwrap();
+    assert_eq!(
+        nodes[1].path_runtime.paths.phase(candidate),
+        Some(Phase::Pending)
+    );
+    nodes[2].poll(WALL + 1, 1_001).unwrap();
+    nodes[1].poll(WALL + 1, 1_001).unwrap();
+    assert!(
+        nodes[1]
+            .path_runtime
+            .paths
+            .labels
+            .bindings()
+            .any(|(_, binding)| binding.path == candidate)
+    );
+    nodes[0].poll(WALL + 1, 1_001).unwrap();
+    assert_eq!(
+        nodes[1].path_runtime.paths.phase(candidate),
+        Some(Phase::Pending)
+    );
+    assert!(nodes[0].pending.values().any(|pending| {
+        bee_wire::envelope::SignedFrame::decode(
+            &pending.packet.bytes,
+            bee_wire::envelope::STREAM_MAX,
+        )
+        .ok()
+        .and_then(|frame| Payload::decode(frame.header.message_type, frame.payload).ok())
+        .is_some_and(|payload| {
+            matches!(payload, Payload::Commit { path, generation: 1 } if path == candidate)
+        })
+    }));
+
+    // REQUEST 已被接纳，COMMIT 尚在中继的接收队列。
+    let endpoint = nodes[1].ready_data_endpoint(ids[2], 1_002, None).unwrap();
+    let key = nodes[1].udp_pmtu_key(ids[2], endpoint, 1_002).unwrap();
+    nodes[1].lower_udp_pmtu(key, 1200, 1_002);
+    assert_eq!(
+        nodes[1].outbound_budget(ids[2], endpoint, 1_002).unwrap(),
+        1200
+    );
+    let rejected = nodes[1]
+        .stats
+        .drop_reasons
+        .get("PATH_MTU_EXCEEDED")
+        .copied()
+        .unwrap_or(0);
+    nodes[1].poll(WALL + 1, 1_002).unwrap();
+    assert_eq!(
+        nodes[1]
+            .stats
+            .drop_reasons
+            .get("PATH_MTU_EXCEEDED")
+            .copied(),
+        Some(rejected + 1)
+    );
+    assert_ne!(
+        nodes[1].path_runtime.paths.phase(candidate),
+        Some(Phase::Active)
+    );
+    assert!(!nodes[0].is_active(candidate, 1_002));
+    assert_ne!(
+        nodes[2].path_runtime.paths.phase(candidate),
+        Some(Phase::Active)
+    );
+
+    let packet = crate::experiment::ipv4(b"existing path");
+    nodes[0].send_ip(old, &packet, 8, None, 1_002).unwrap();
+    pump(&mut nodes, 1_002).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+    assert!(!nodes[0].is_active(candidate, 1_002));
+    assert_ne!(
+        nodes[1].path_runtime.paths.phase(candidate),
+        Some(Phase::Active)
+    );
+    assert!(nodes[0].is_active(old, 1_002));
+}
+
 #[test]
 fn pmtu_search_stops_after_three_consecutive_failures() {
     let nodes = setup_hop(2, &[(0, 1)], false).unwrap();

@@ -452,6 +452,21 @@ impl Node {
             self.transmit_data(route.next, endpoint, frame, now, path, route.mode)?;
             self.stats.sent_data += 1;
         }
+        #[cfg(target_os = "linux")]
+        if !options.single_frame
+            && frames.len() > 1
+            && packet.len() + overhead > usize::from(route.frame_budget)
+            && let Some(bee_path::Capacity::Bytes(confirmed)) = self
+                .path_runtime
+                .paths
+                .confirmed_capacity(path, route.generation, now)
+            && let Ok(local) = self.outbound_budget(route.next, endpoint, now)
+        {
+            let wanted = local.min(usize::from(confirmed));
+            if packet.len() + overhead <= wanted {
+                self.note_budget_pressure(route.peer, path, now, wanted as u16);
+            }
+        }
         Ok(frames)
     }
 

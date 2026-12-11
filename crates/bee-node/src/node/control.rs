@@ -448,6 +448,24 @@ impl Node {
                     }
                     _ => false,
                 };
+                if let Payload::Commit { path, generation } = p
+                    && activated
+                {
+                    let budget = self
+                        .path_runtime
+                        .paths
+                        .signed_frame_budget(*path, *generation)?;
+                    if usize::from(budget) > bee_wire::DATA_FRAME_MIN
+                        && let Some(next) = self.path_runtime.paths.hops(*path).and_then(|hops| {
+                            hops.iter()
+                                .position(|hop| *hop == self.id())
+                                .and_then(|index| hops.get(index + 1))
+                        })
+                        && self.next_hop_budget(*next, now)? < usize::from(budget)
+                    {
+                        return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                    }
+                }
                 let neighbors = self.links(now);
                 let epochs = self.epochs();
                 let access = Access {

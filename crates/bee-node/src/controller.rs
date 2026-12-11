@@ -15,7 +15,16 @@ use bee_path::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const MAX_TARGETS: usize = 32;
 const LEASE: u16 = 60;
+const MIN_RAISE_INTERVAL_MS: u64 = 600_000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BudgetPressure {
+    at_ms: u64,
+    wanted: u16,
+}
+
 struct Managed {
+    pressure: Option<BudgetPressure>,
+    last_raise_attempt_ms: Option<u64>,
     id: PathId,
     hops: Vec<NodeId>,
     epoch: EpochId,
@@ -37,9 +46,16 @@ impl Managed {
         }
     }
 }
+struct BudgetReplacement {
+    old: PathId,
+    candidate: Managed,
+    requested: u16,
+    old_generation: u32,
+}
+
 struct Target {
     paths: Vec<Managed>,
-    mtu_replacement: Option<(PathId, Managed)>,
+    mtu_replacement: Option<BudgetReplacement>,
     next_mtu_attempt: u64,
     next_session_attempt: u64,
     next_path_attempt: u64,
@@ -465,6 +481,8 @@ impl Node {
                     .entry(*peer)
                     .or_default()
                     .push(Managed {
+                        pressure: None,
+                        last_raise_attempt_ms: None,
                         id,
                         hops: plan.hops,
                         epoch,
@@ -706,11 +724,11 @@ impl Node {
         let Some(target) = e.controller.targets.remove(&peer) else {
             return Ok(());
         };
-        for path in target
-            .paths
-            .into_iter()
-            .chain(target.mtu_replacement.map(|(_, path)| path))
-        {
+        for path in target.paths.into_iter().chain(
+            target
+                .mtu_replacement
+                .map(|replacement| replacement.candidate),
+        ) {
             self.enrollment
                 .as_mut()
                 .expect("enabled")
@@ -937,6 +955,28 @@ impl Node {
         Ok(selected)
     }
 
+    pub(crate) fn note_budget_pressure(
+        &mut self,
+        peer: NodeId,
+        path: PathId,
+        now: u64,
+        wanted: u16,
+    ) {
+        let Some(managed) = self
+            .enrollment
+            .as_mut()
+            .and_then(|state| state.controller.targets.get_mut(&peer))
+            .and_then(|target| target.paths.iter_mut().find(|managed| managed.id == path))
+        else {
+            return;
+        };
+        if managed.pressure.is_none_or(|previous| {
+            now > previous.at_ms || (now == previous.at_ms && wanted >= previous.wanted)
+        }) {
+            managed.pressure = Some(BudgetPressure { at_ms: now, wanted });
+        }
+    }
+
     /// Counts one measured hop-sequence switch on a flow's active DATA path, plus one relay
     /// fallback when a no-longer-usable single-hop path is replaced by a relayed one. Telemetry
     /// only: the remembered path feeds neither selection, routing nor authorization.
@@ -1147,8 +1187,8 @@ impl Node {
             keep
         });
         if self.check_member_lease(peer, now, true).is_err() {
-            if let Some((_, replacement)) = target.mtu_replacement.take() {
-                let _ = self.release(replacement.id, wall, now);
+            if let Some(replacement) = target.mtu_replacement.take() {
+                let _ = self.release(replacement.candidate.id, wall, now);
             }
             return Ok(());
         }
@@ -1304,6 +1344,8 @@ impl Node {
                     let _ = self.release(removed.id, wall, now);
                 }
                 target.paths.push(Managed {
+                    pressure: None,
+                    last_raise_attempt_ms: None,
                     id: path,
                     hops: plan.hops.clone(),
                     epoch,
@@ -1388,37 +1430,92 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        if let Some((old_id, replacement)) = &target.mtu_replacement {
-            let old_slot = target
+        if let Some(replacement) = &target.mtu_replacement {
+            let mut registration_error = None;
+            let old_slot = target.paths.iter().position(|p| p.id == replacement.old);
+            let old_route = self
+                .path_runtime
                 .paths
-                .iter()
-                .position(|p| p.id == *old_id)
-                .filter(|_| self.needs_mtu_replacement(*old_id, now));
-            match (
-                old_slot,
-                self.path_runtime.paths.phase(replacement.id),
-                replacement.epoch == epoch,
-            ) {
-                (Some(_), Some(Phase::Pending), true) => return Ok(()),
-                (Some(slot), Some(Phase::Active), true) => {
-                    if let Ok(view) = replacement.transport(self, now) {
-                        // Register READY before the old ID leaves the scheduler or Installer.
-                        self.register_ready_path(peer, epoch, replacement, view, now)?;
-                        let (old_id, ready) = target.mtu_replacement.take().expect("checked");
-                        target.paths[slot] = ready;
-                        self.enrollment
-                            .as_mut()
-                            .expect("enabled")
-                            .controller
-                            .manager
-                            .withdraw(old_id);
-                        let _ = self.release(old_id, wall, now);
-                        return self.check_native();
+                .route(replacement.old, now / 1000)
+                .ok();
+            let valid = old_slot.is_some()
+                && replacement.candidate.epoch == epoch
+                && old_route.is_some_and(|route| {
+                    route.generation == replacement.old_generation
+                        && route.epoch == epoch
+                        && if replacement.requested > route.frame_budget {
+                            old_slot
+                                .and_then(|slot| {
+                                    self.available_raise_budget(&target.paths[slot], now)
+                                })
+                                .is_some_and(|budget| budget >= replacement.requested)
+                        } else {
+                            self.needs_mtu_replacement(replacement.old, now)
+                        }
+                });
+            if valid {
+                match self.path_runtime.paths.phase(replacement.candidate.id) {
+                    Some(Phase::Pending) => return Ok(()),
+                    Some(Phase::Active) => {
+                        let candidate = &replacement.candidate;
+                        let ready = candidate.transport(self, now).ok().and_then(|view| {
+                            let route = self
+                                .path_runtime
+                                .paths
+                                .route(candidate.id, now / 1000)
+                                .ok()?;
+                            let endpoint = crate::Endpoint {
+                                socket: view.socket,
+                                address: view.remote_addr,
+                                tcp: matches!(
+                                    view.kind,
+                                    bee_core::transport::TransportKind::Tcp4
+                                        | bee_core::transport::TransportKind::Tcp6
+                                ),
+                            };
+                            (route.epoch == epoch
+                                && route.frame_budget == replacement.requested
+                                && self
+                                    .effective_frame_budget(candidate.id, route, endpoint, now)
+                                    .is_ok_and(|budget| {
+                                        budget >= usize::from(replacement.requested)
+                                    }))
+                            .then_some(view)
+                        });
+                        if let Some(view) = ready {
+                            match self.register_ready_path(peer, epoch, candidate, view, now) {
+                                Ok(()) => {
+                                    let replacement =
+                                        target.mtu_replacement.take().expect("checked");
+                                    let slot = old_slot.expect("checked");
+                                    let mut candidate = replacement.candidate;
+                                    candidate.pressure = None;
+                                    candidate.last_raise_attempt_ms =
+                                        target.paths[slot].last_raise_attempt_ms;
+                                    target.paths[slot] = candidate;
+                                    self.enrollment
+                                        .as_mut()
+                                        .expect("enabled")
+                                        .controller
+                                        .manager
+                                        .withdraw(replacement.old);
+                                    let _ = self.release(replacement.old, wall, now);
+                                    return self.check_native();
+                                }
+                                Err(error) => registration_error = Some(error),
+                            }
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-            let (_, abandoned) = target.mtu_replacement.take().expect("checked");
+            let abandoned = target.mtu_replacement.take().expect("checked").candidate;
+            self.enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .manager
+                .withdraw(abandoned.id);
             if matches!(
                 self.path_runtime.paths.phase(abandoned.id),
                 Some(Phase::Pending | Phase::Active)
@@ -1426,37 +1523,78 @@ impl Node {
                 let _ = self.release(abandoned.id, wall, now);
                 self.check_native()?;
             }
+            if let Some(error) = registration_error {
+                return Err(error);
+            }
         }
-        if now < target.next_mtu_attempt {
-            return Ok(());
-        }
-        if let Some(old) = target
+
+        let downgrade = target
             .paths
             .iter()
-            .find(|path| self.needs_mtu_replacement(path.id, now))
-        {
+            .position(|path| self.needs_mtu_replacement(path.id, now));
+        let (slot, requested, raising) = if let Some(slot) = downgrade {
+            if now < target.next_mtu_attempt {
+                return Ok(());
+            }
             target.next_mtu_attempt = now.saturating_add(2_000);
-            // The local first leg only knows its own ceiling. The floor cannot ask any
-            // remote hop to duplicate a locally measured larger budget.
-            let path = self.install_budgeted(
-                old.hops.clone(),
-                LEASE,
-                bee_wire::DATA_FRAME_MIN as u16,
-                wall,
-                now,
-            )?;
-            target.mtu_replacement = Some((
-                old.id,
-                Managed {
-                    id: path,
-                    hops: old.hops.clone(),
-                    epoch,
-                    cost: old.cost,
-                    family: old.family,
-                },
-            ));
+            (slot, bee_wire::DATA_FRAME_MIN as u16, false)
+        } else {
+            let Some((slot, requested)) =
+                target.paths.iter().enumerate().find_map(|(slot, path)| {
+                    if path.epoch != epoch {
+                        return None;
+                    }
+                    self.wanted_signed_budget(path, now)
+                        .map(|wanted| (slot, wanted))
+                })
+            else {
+                return Ok(());
+            };
+            (slot, requested, true)
+        };
+        let old = &mut target.paths[slot];
+        if raising {
+            old.last_raise_attempt_ms = Some(now);
         }
+        let route = self.path_runtime.paths.route(old.id, now / 1000)?;
+        let id = self.install_budgeted(old.hops.clone(), LEASE, requested, wall, now)?;
+        target.mtu_replacement = Some(BudgetReplacement {
+            old: old.id,
+            requested,
+            old_generation: route.generation,
+            candidate: Managed {
+                pressure: None,
+                last_raise_attempt_ms: old.last_raise_attempt_ms,
+                id,
+                hops: old.hops.clone(),
+                epoch,
+                cost: old.cost,
+                family: old.family,
+            },
+        });
         Ok(())
+    }
+
+    fn wanted_signed_budget(&self, path: &Managed, now: u64) -> Option<u16> {
+        path.pressure?;
+        if !raise_interval_elapsed(path.last_raise_attempt_ms, now) {
+            return None;
+        }
+        self.available_raise_budget(path, now)
+    }
+
+    fn available_raise_budget(&self, path: &Managed, now: u64) -> Option<u16> {
+        let route = self.path_runtime.paths.route(path.id, now / 1000).ok()?;
+        let bee_path::Capacity::Bytes(remote) =
+            self.path_runtime
+                .paths
+                .stable_capacity(path.id, route.generation, now)?
+        else {
+            return None;
+        };
+        let local = self.next_hop_budget(route.next, now).ok()?;
+        let wanted = usize::from(remote).min(local);
+        (wanted > usize::from(route.frame_budget)).then_some(wanted as u16)
     }
 
     fn needs_mtu_replacement(&self, path: PathId, now: u64) -> bool {
@@ -1476,6 +1614,10 @@ impl Node {
             .is_ok_and(|budget| budget < signed)
     }
 }
+fn raise_interval_elapsed(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|last| now.saturating_sub(last) >= MIN_RAISE_INTERVAL_MS)
+}
+
 fn required_family(family: PathFamily) -> Option<bool> {
     match family {
         PathFamily::Any => None,

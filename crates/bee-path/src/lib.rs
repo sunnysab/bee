@@ -64,6 +64,9 @@ pub struct PathMtu {
     pub advertised: Option<usize>,
     /// 当前轮次的标识和实际采纳报告的截止时间。
     pub sample_round: Option<([u8; 16], u64)>,
+    /// 紧邻上一轮的确认样本及其 REFRESH 标识。
+    pub previous: Option<Sample>,
+    pub previous_round: Option<[u8; 16]>,
     /// 同一下游签名者的最近报告序号。
     pub last_report_seq: Option<u64>,
     /// 当前期望的 REFRESH 消息 ID。
@@ -77,6 +80,16 @@ pub struct PathMtu {
 impl PathMtu {
     fn expect_refresh(&mut self, id: [u8; 16]) {
         if self.expected_refresh != Some(id) {
+            let previous = self.sample_round.and_then(|(reference, deadline)| {
+                if reference == [0; 16] || self.expected_refresh != Some(reference) {
+                    return None;
+                }
+                let mut sample = self.downstream?;
+                sample.expires_at_ms = sample.expires_at_ms.min(deadline);
+                Some((sample, reference))
+            });
+            self.previous = previous.map(|(sample, _)| sample);
+            self.previous_round = previous.map(|(_, reference)| reference);
             self.expected_refresh = Some(id);
             self.sample_round = None;
             self.round_deadline = None;
@@ -94,6 +107,33 @@ impl PathMtu {
         } else {
             Some(Capacity::Bytes(sample.capacity))
         }
+    }
+
+    fn confirmed_capacity(&self, now_ms: u64) -> Option<Capacity> {
+        let (reference, deadline) = self.sample_round?;
+        if reference == [0; 16] || self.expected_refresh != Some(reference) || deadline <= now_ms {
+            return None;
+        }
+        self.effective_downstream(now_ms)
+    }
+
+    /// 返回紧邻两轮均未过期的确认容量中较小的值。
+    pub fn stable_capacity(&self, now_ms: u64) -> Option<Capacity> {
+        let current = self.confirmed_capacity(now_ms)?;
+        let (reference, _) = self.sample_round?;
+        let previous_reference = self.previous_round?;
+        let previous = self.previous?;
+        if previous_reference == [0; 16]
+            || previous_reference == reference
+            || previous.expires_at_ms <= now_ms
+        {
+            return None;
+        }
+        let capacity = match previous.capacity {
+            0 => Capacity::Unusable,
+            bytes => Capacity::Bytes(bytes),
+        };
+        Some(fold_capacity(current, capacity))
     }
 
     /// 记录样本；调用方负责检查报告序号。
@@ -1629,6 +1669,8 @@ impl Installer {
                 return Ok(false);
             }
             p.mtu.sample_round = None;
+            p.mtu.previous = None;
+            p.mtu.previous_round = None;
             if let Some(deadline) = &mut p.mtu.round_deadline {
                 *deadline = (*deadline).min(sample.expires_at_ms);
             }
@@ -1657,6 +1699,29 @@ impl Installer {
             return None;
         }
         p.mtu.effective_downstream(now_ms)
+    }
+
+    /// 源端有效路径上最近一轮的新鲜确认容量。
+    pub fn confirmed_capacity(
+        &self,
+        path: PathId,
+        generation: u32,
+        now_ms: u64,
+    ) -> Option<Capacity> {
+        let route = self.route(path, now_ms / 1000).ok()?;
+        if route.generation != generation {
+            return None;
+        }
+        self.paths.get(&path)?.mtu.confirmed_capacity(now_ms)
+    }
+
+    /// 源端有效路径上连续两轮的新鲜确认容量。
+    pub fn stable_capacity(&self, path: PathId, generation: u32, now_ms: u64) -> Option<Capacity> {
+        let route = self.route(path, now_ms / 1000).ok()?;
+        if route.generation != generation {
+            return None;
+        }
+        self.paths.get(&path)?.mtu.stable_capacity(now_ms)
     }
 
     /// 本跳应向入口通告的容量：本地与下游取较小值。
@@ -2632,6 +2697,134 @@ mod retention_tests {
         assert!(source.sent(&wrong_generation, [4; 16], 0).is_err());
         assert!(!record(&mut source, 1472, [4; 16], 3000, 7));
         assert!(record(&mut source, 1450, [3; 16], 3000, 7));
+    }
+
+    #[test]
+    fn stable_capacity_requires_two_adjacent_fresh_rounds() {
+        let (mut source, relay, _) = report_paths();
+        let path = [1; 16];
+        let entry = source.paths.get_mut(&path).unwrap();
+        entry.label = Some(1);
+        entry.next_mode = Some(IngressMode::TrustedLab);
+        entry.deadline = 100;
+        let refresh = Payload::Refresh {
+            path,
+            generation: 1,
+            lease: 600,
+        };
+        let record = |source: &mut Installer, reference, capacity, expires, sequence| {
+            source
+                .record_remote_capacity(
+                    TerminalReport {
+                        path,
+                        generation: 1,
+                        capacity,
+                        reference,
+                    },
+                    relay.local,
+                    expires,
+                    sequence,
+                    0,
+                )
+                .unwrap()
+        };
+        source.sent(&refresh, [1; 16], 0).unwrap();
+        assert!(record(&mut source, [1; 16], 1400, 7000, 1));
+        assert_eq!(
+            source.confirmed_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1400))
+        );
+        assert_eq!(source.stable_capacity(path, 1, 0), None);
+        source.sent(&refresh, [2; 16], 0).unwrap();
+        assert!(record(&mut source, [2; 16], 1300, 8000, 2));
+        assert_eq!(
+            source.stable_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1300))
+        );
+        source.sent(&refresh, [2; 16], 0).unwrap();
+        assert!(record(&mut source, [2; 16], 1450, 10000, 3));
+        assert_eq!(
+            source.stable_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1400))
+        );
+        assert_eq!(source.stable_capacity(path, 1, 7000), None);
+        assert_eq!(
+            source.confirmed_capacity(path, 1, 7000),
+            Some(Capacity::Bytes(1450))
+        );
+        assert_eq!(source.confirmed_capacity(path, 1, 8000), None);
+        source.sent(&refresh, [3; 16], 0).unwrap();
+        assert!(record(&mut source, [3; 16], 0, 10000, 4));
+        assert_eq!(source.stable_capacity(path, 1, 0), Some(Capacity::Unusable));
+        assert_eq!(source.stable_capacity(path, 1, 8000), None);
+        source.sent(&refresh, [4; 16], 0).unwrap();
+        assert!(record(&mut source, [4; 16], 1400, 10000, 5));
+        assert_eq!(source.stable_capacity(path, 1, 0), Some(Capacity::Unusable));
+        source.sent(&refresh, [5; 16], 0).unwrap();
+        source.sent(&refresh, [6; 16], 0).unwrap();
+        assert!(record(&mut source, [6; 16], 1400, 10000, 6));
+        assert_eq!(source.stable_capacity(path, 1, 0), None);
+    }
+
+    #[test]
+    fn asynchronous_reduction_breaks_stable_rounds_and_source_route_is_required() {
+        let (mut source, relay, _) = report_paths();
+        let path = [1; 16];
+        let entry = source.paths.get_mut(&path).unwrap();
+        entry.label = Some(1);
+        entry.next_mode = Some(IngressMode::TrustedLab);
+        entry.deadline = 5;
+        let refresh = Payload::Refresh {
+            path,
+            generation: 1,
+            lease: 600,
+        };
+        let record = |source: &mut Installer, reference, capacity, sequence| {
+            source
+                .record_remote_capacity(
+                    TerminalReport {
+                        path,
+                        generation: 1,
+                        capacity,
+                        reference,
+                    },
+                    relay.local,
+                    10000,
+                    sequence,
+                    0,
+                )
+                .unwrap()
+        };
+        source.sent(&refresh, [1; 16], 0).unwrap();
+        assert!(record(&mut source, [1; 16], 1400, 1));
+        source.sent(&refresh, [2; 16], 0).unwrap();
+        assert!(record(&mut source, [2; 16], 1400, 2));
+        assert_eq!(
+            source.stable_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1400))
+        );
+        assert_eq!(source.stable_capacity(path, 2, 0), None);
+        assert_eq!(source.stable_capacity(path, 1, 5000), None);
+        assert_eq!(source.confirmed_capacity(path, 1, 5000), None);
+        assert_eq!(relay.stable_capacity(path, 1, 0), None);
+        assert!(record(&mut source, [0; 16], 1200, 3));
+        assert_eq!(source.confirmed_capacity(path, 1, 0), None);
+        assert_eq!(source.stable_capacity(path, 1, 0), None);
+        assert!(record(&mut source, [2; 16], 1300, 4));
+        assert_eq!(
+            source.confirmed_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1300))
+        );
+        assert_eq!(source.stable_capacity(path, 1, 0), None);
+        source.sent(&refresh, [3; 16], 0).unwrap();
+        assert!(record(&mut source, [3; 16], 1400, 5));
+        assert_eq!(
+            source.stable_capacity(path, 1, 0),
+            Some(Capacity::Bytes(1300))
+        );
+        source.paths.get_mut(&path).unwrap().phase = Phase::Draining;
+        assert_eq!(source.stable_capacity(path, 1, 0), None);
+        assert_eq!(source.confirmed_capacity(path, 1, 0), None);
     }
 
     #[test]
