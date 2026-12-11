@@ -55,6 +55,7 @@ pub(super) enum Apply {
 
 pub(super) struct Reload {
     path: PathBuf,
+    bind_interfaces: Vec<Option<String>>,
     disk: Vec<u8>,
     document: DocumentMut,
     value: Value,
@@ -69,9 +70,13 @@ pub(super) struct Reload {
 }
 
 impl Reload {
-    pub fn new(source: member_config::Source) -> Result<Self> {
+    pub fn new(
+        source: member_config::Source,
+        bind_interfaces: Vec<Option<String>>,
+    ) -> Result<Self> {
         Ok(Self {
             path: std::path::absolute(source.path)?,
+            bind_interfaces,
             document: source.document,
             value: source.value,
             disk: source.bytes,
@@ -282,8 +287,13 @@ impl Reload {
             return Err(BAD);
         }
         let value = crate::toml_config::value_tree(rendered.as_bytes()).map_err(|_| BAD)?;
-        let (acl, connectivity, bootstraps) =
-            member_config::hot_options(&value, node, wall, reload_bootstraps)?;
+        let (acl, connectivity, bootstraps) = member_config::hot_options(
+            &value,
+            node,
+            wall,
+            reload_bootstraps,
+            &self.bind_interfaces,
+        )?;
         connectivity.preflight_reload(node, fields.dht, fields.stun, (wall, now))?;
         if let Some(pins) = &bootstraps {
             node.validate_bootstrap_reload(pins, wall, now)?;

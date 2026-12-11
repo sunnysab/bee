@@ -1412,7 +1412,7 @@ async fn serve_config(
         node.enable_routing(routing, store, 0)?;
     }
     let mut rpc = super::mgmt_api::Dispatcher::new(
-        Some(super::reload::Reload::new(source)?),
+        Some(super::reload::Reload::new(source, bind_interfaces.clone())?),
         exposure_enabled,
         statistics_mode,
         directory.clone(),

@@ -58,15 +58,7 @@ fn keys(value: &Value, allowed: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn socket(value: &Value) -> Result<usize> {
-    usize::try_from(
-        value
-            .get("socket")
-            .and_then(Value::as_u64)
-            .ok_or_else(bad)?,
-    )
-    .map_err(|_| bad())
-}
+#[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value.get(key).and_then(Value::as_str).ok_or_else(bad)
 }
@@ -94,29 +86,27 @@ fn flag(value: &Value, key: &str) -> Result<bool> {
 }
 
 impl Config {
+    #[cfg(test)]
     pub(super) fn parse(value: Option<&Value>) -> Result<Self> {
+        let mut config = Self::parse_backends(value)?;
+        let binds = vec!["127.0.0.1:1".parse().expect("valid address"); crate::MAX_BIND_ADDRESSES];
+        let interfaces = vec![None; binds.len()];
+        config.stun = super::member_config::resolve_stun(value, &binds, &interfaces)?;
+        Ok(config)
+    }
+
+    pub(super) fn set_stun(&mut self, stun: Vec<(usize, SocketAddr)>) {
+        self.stun = stun;
+    }
+
+    pub(super) fn parse_backends(value: Option<&Value>) -> Result<Self> {
         let Some(value) = value else {
             return Ok(Self::default());
         };
         keys(value, &["stun", "mapping", "dht"])?;
-        let mut config = Self::default();
-        if let Some(servers) = value.get("stun") {
-            let servers = servers.as_array().ok_or_else(bad)?;
-            if servers.len() > 8 {
-                return Err(bad());
-            }
-            for server in servers {
-                keys(server, &["socket", "server"])?;
-                let pair = (
-                    socket(server)?,
-                    text(server, "server")?.parse().map_err(|_| bad())?,
-                );
-                if config.stun.contains(&pair) {
-                    return Err(bad());
-                }
-                config.stun.push(pair);
-            }
-        }
+        let config = Self::default();
+        #[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
+        let mut config = config;
         if let Some(mapping) = value.get("mapping") {
             #[cfg(not(feature = "connectivity-mapping"))]
             {
@@ -607,6 +597,96 @@ mod tests {
         assert_eq!(node.stats.stun_requests, 2);
         assert_eq!(node.resources().paths, 0);
         assert_eq!(node.session_count(), 0);
+    }
+
+    #[test]
+    fn interface_stun_tracks_each_real_socket_independently() {
+        use bee_core::identity::{Identity, Trust};
+        use std::{thread, time::Duration};
+
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([0x11; 32]);
+        trust.add(identity.public(), true, true);
+        let binds: Vec<SocketAddr> = ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"]
+            .into_iter()
+            .map(|address| address.parse().unwrap())
+            .collect();
+        let mut node = Node::bind(identity, trust, &binds).unwrap();
+        let locals = node.addresses().unwrap();
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server_address = server.local_addr().unwrap();
+        let value = json!({"stun":[{"interface":"same","server":server_address.to_string()}]});
+        let interfaces = vec![
+            Some("same".into()),
+            Some("same".into()),
+            Some("other".into()),
+        ];
+        let pairs =
+            super::super::member_config::resolve_stun(Some(&value), &locals, &interfaces).unwrap();
+        assert_eq!(pairs, vec![(0, server_address), (1, server_address)]);
+        let mut config = Config::parse_backends(Some(&value)).unwrap();
+        config.set_stun(pairs);
+        for (now, answering) in [(0, 0), (20_000, 1)] {
+            if now != 0 {
+                node.poll(1_800_000_000, now).unwrap();
+            }
+            config.poll(&mut node, now).unwrap();
+            let mut sources = Vec::new();
+            for _ in 0..2 {
+                let mut request = [0; 64];
+                let (len, source) = server.recv_from(&mut request).unwrap();
+                assert_eq!(len, bee_wire::stun::REQUEST_LEN);
+                sources.push(source);
+                if source == locals[answering] {
+                    let transaction: [u8; 12] = request[8..20].try_into().unwrap();
+                    server
+                        .send_to(
+                            &bee_wire::stun::binding_success(&transaction, source),
+                            source,
+                        )
+                        .unwrap();
+                }
+            }
+            sources.sort();
+            let mut expected = vec![locals[0], locals[1]];
+            expected.sort();
+            assert_eq!(sources, expected);
+            for _ in 0..400 {
+                node.poll(1_800_000_000, now).unwrap();
+                if node.stun_observations(now).iter().any(|observation| {
+                    observation.socket == answering as u32 && observation.observed_at == now
+                }) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let observations = node.stun_observations(now);
+            assert!(
+                observations
+                    .iter()
+                    .any(|observation| observation.socket == answering as u32
+                        && observation.server == server_address
+                        && observation.observed_at == now)
+            );
+            assert!(
+                !observations
+                    .iter()
+                    .any(|observation| observation.socket == 2)
+            );
+            if now == 0 {
+                assert_eq!(observations.len(), 1);
+            } else {
+                assert!(
+                    observations
+                        .iter()
+                        .any(|observation| observation.socket == 0 && observation.observed_at == 0)
+                );
+                assert_eq!(observations.len(), 2);
+            }
+        }
     }
 
     #[cfg(feature = "connectivity-mapping")]

@@ -8,33 +8,37 @@
 
 ## 连通性配置
 
-`bind` 是 1–4 个不同的实际 Mesh UDP 地址，索引自 0 起并保持原顺序；条目可以是 `IFACE:PORT`（首选，启动时展开）或字面 `IP:PORT`。省略 `bind` 时按设备类型自动选择：排除回环、未 up、点对点、隧道（TUN/TAP/WireGuard 等）、容器侧设备（veth/ifb/dummy），以及没有上行口的网桥。网桥的上行口指挂在它上面的物理设备；没有从端口的网桥只看默认路由，持有默认路由时保留（部分 VPS 的 `vmbr0` 是整机唯一出口），空着的容器网桥因此被排除。有线、无线、VLAN/bond 与有上行口的网桥合格。显式声明可以越过设备类型判断，但未 up、回环与 Bee 自己的 TUN 仍被拒绝，后者报 `BIND_USES_OWN_TUN`。省略 `connectivity` 或留空时不启动可选后端；bootstrap 反射仍可用。下面仅展示各表形状，替换地址、接口与文件，只配置所需的后端（示例用固定的文档地址演示 `source_socket` 的索引语义，实际部署写接口名即可）：
+`bind` 非空时可声明 1–4 个接口或字面 `IP:PORT`；接口可写成 `IFACE` 或 `IFACE:PORT`，前者使用 `listen_port`。接口在启动时展开为合格地址，实际 Mesh UDP socket 按展开结果编号，索引从 0 开始。省略 `bind` 时，沿用设备分类器自动选择：排除回环、未 up、点对点、隧道（TUN/TAP/WireGuard 等）、容器侧设备（veth/ifb/dummy），以及没有上行口的网桥。网桥的上行口指挂在它上面的物理设备；没有从端口的网桥只看默认路由，持有默认路由时保留（部分 VPS 的 `vmbr0` 是整机唯一出口），空着的容器网桥因此被排除。有线、无线、VLAN/bond 与有上行口的网桥合格。显式声明可以越过设备类型判断，例如可指定 `tailscale0`，但未 up、回环与 Bee 自己的 TUN 仍被拒绝，后者报 `BIND_USES_OWN_TUN`。省略 `connectivity` 或留空时不启动可选后端；bootstrap 反射仍可用。
+
+以下示例使用接口名和 IPv4 STUN 服务器。请替换接口名与服务器地址；`192.0.2.1` 是文档示例地址，不能作为实际服务器使用：
+
+```toml
+bind = ["eno1"]
+listen_port = 47817
+
+[[connectivity.stun]]
+interface = "eno1"
+server = "192.0.2.1:3478"
+```
+
+### STUN 与 bootstrap 反射
+
+每个 `stun` 条目指定字面 socket 地址 `server`，以及 `interface` 或兼容用的 `socket` 索引，二者互斥。使用 `interface` 时，Bee 从当前已绑定的 Mesh UDP socket 中选择属于该接口且与 `server` 同地址族的全部 socket，不再枚举接口或按设备类型筛选；地址族由 `server` 决定，无须另配 `family` 或 `address`。单个 socket 的事务失败不妨碍其他 socket 的事务。若 `bind` 使用字面 IP 地址，可用 `socket = N` 指定对应的实际 socket 索引。
+
+所有条目展开后最多允许八个不同的 `(socket, server)` 组合。各条目的展开结果不得重叠；重复组合会被拒绝，不会静默去重。没有公共服务器默认列表。约每 20 秒新建事务，重传复用原请求 ID 与实际 Mesh socket/generation；从 500 ms 起指数退避，5 秒内最多四次。回复还要匹配服务器地址，停止、取消或换 socket 即作废。反射与 STUN 只说明特定观察目标看到的外部 tuple；多个不同目标上的分歧说明映射样本依赖目标，不应据此给 NAT 定型。STUN 配置不会自动修复 DHT、bootstrap 或入站可达性。
+
+### 网关映射
+
+以下示例与前面的 STUN 示例相互独立；请按实际绑定顺序、接口和网关修改 IP 地址及 `source_socket` 索引：
 
 ```toml
 bind = ["192.0.2.10:47817", "198.51.100.10:47817"]
-
-[[connectivity.stun]]
-socket = 0
-server = "192.0.2.1:3478"
 
 [connectivity.mapping]
 gateway = "198.51.100.1"
 interface = "eth1"
 source_socket = 1
-
-[connectivity.dht]
-secret_file = "/absolute/device/discovery.secret"
-seeds_file = "/absolute/device/discovery.seeds"
-bootstrap = ["198.51.100.7:6881"]
-source_socket = 0
-announce = false
 ```
-
-### STUN 与 bootstrap 反射
-
-`stun` 最多八个不同的 `(socket, server)`，`server` 为字面 socket 地址；没有公共服务器默认列表。约每 20 秒新建事务，重传复用原请求 ID 与实际 Mesh socket/generation；从 500 ms 起指数退避，5 秒内最多四次。回复还要匹配服务器地址，停止、取消或换 socket 即作废。反射与 STUN 只说明特定观察目标看到的外部 tuple；多个不同目标上的分歧说明映射样本依赖目标，不应据此给 NAT 定型。
-
-### 网关映射
 
 默认构建含 `connectivity-mapping`，功能仍需显式配置。`gateway = "auto"` 取唯一的默认路由，也可指定所选接口上可证明直连的 IPv4 网关；`interface` 省略时按 socket 本地地址唯一定位。可改用固定绑定 `local_addr`、`gateway_addr`、`interface`。`source_socket` 指 `bind` 中 IPv4 索引；省略时只能有一个合格的 IPv4 socket，多于一个必须显式选择。只可映射该 socket 实际端口，不接受任意目标端口。`PORT_MAPPING_BAD_BINDING` 时先核查本地地址、设备与路由，而非扩大许可。
 
@@ -43,6 +47,19 @@ PCP、NAT-PMP 和 UPnP 都走受控客户端，不回退到普通 I/O。PCP SDK 
 映射可见性受租期与绑定代次共同限制；同一条未更新观察不会续命。设备、路由或绑定失效时撤下原事实，后台公告在实际派发前重查绑定。`Verified` 只表示经该本地 socket 收到已认证入站，LAN 直拨也可满足；UPnP 所报告的归属不自动提高该等级。
 
 ### DHT 查询与公告
+
+以下示例与前面的 STUN 示例相互独立；请按实际绑定顺序修改 IP 地址和 `source_socket` 索引，并填写实际文件路径及 DHT bootstrap 地址：
+
+```toml
+bind = ["192.0.2.10:47817", "198.51.100.10:47817"]
+
+[connectivity.dht]
+secret_file = "/absolute/device/discovery.secret"
+seeds_file = "/absolute/device/discovery.seeds"
+bootstrap = ["198.51.100.7:6881"]
+source_socket = 0
+announce = false
+```
 
 默认构建含 `connectivity-dht`；无 feature 时显式配置会被拒绝。各成员使用同网络的受保护 SECR `secret_file`（必须已存在，绝对路径），可固定 `seeds_file`，来源见[部署](deployment.md#准备并接入两台设备)。`bootstrap` 显式列最多 8 个 IPv4 DHT 路由器；它们不是 Mesh bootstrap。`source_socket` 指本机 Mesh IPv4 socket 索引。私网路由器和公网路由器都可作为配置目标；公网目标必须确实是公网 IPv4。受管时，查询要求健康已提交的非 `Off` 策略，公告要求 `Announce`，局部配置不能放开这些权限。
 

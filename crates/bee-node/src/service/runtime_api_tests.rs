@@ -175,7 +175,13 @@ fn dispatcher(lab: &Lab, local: usize, declaration: &str) -> Dispatcher {
         member_config::Source::parse(lab.dir.join("member.toml"), declaration.as_bytes().to_vec())
             .unwrap();
     let mut rpc = Dispatcher::new(
-        Some(Reload::new(source).unwrap()),
+        Some(
+            Reload::new(
+                source,
+                vec![None; lab.nodes[local].addresses().unwrap().len()],
+            )
+            .unwrap(),
+        ),
         false,
         "off",
         lab.dir.clone(),
@@ -1043,6 +1049,61 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
             failed["result"]["measurements"][0]["error"],
             "BENCH_TIMEOUT"
         );
+    });
+}
+
+#[test]
+fn reload_stun_interface_uses_opened_socket_order_and_preserves_old_config_on_error() {
+    use super::super::reload::Apply;
+    use std::net::UdpSocket;
+
+    crate::runtime::handle().block_on(async {
+        let mut lab = make_lab();
+        let extra = UdpSocket::bind("127.0.0.1:0").unwrap();
+        extra.set_nonblocking(true).unwrap();
+        lab.nodes[0].transports.sockets.push(extra.into());
+        let addresses = lab.nodes[0].addresses().unwrap();
+        assert_eq!(addresses.len(), 2);
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let patch = json!({"connectivity":{"stun":[{"interface":"eno1","server":server.local_addr().unwrap().to_string()}]}});
+        let bad = json!({"connectivity":{"stun":[{"interface":"missing","server":server.local_addr().unwrap().to_string()}]}});
+        for (names, expected) in [
+            (vec![Some("eno2".to_owned()), Some("eno1".to_owned())], 1),
+            (vec![Some("eno1".to_owned()), Some("eno2".to_owned())], 0),
+        ] {
+            let source = member_config::Source::parse(lab.dir.join("member.toml"), Vec::new()).unwrap();
+            let mut reload = Reload::new(source, names).unwrap();
+            assert_eq!(reload.validate(1, &patch, &lab.nodes[0], WALL, NOW).unwrap()["valid"], true);
+            let before = reload.get();
+            assert!(reload.validate(1, &bad, &lab.nodes[0], WALL, NOW).unwrap_err().to_string().contains(".interface"));
+            assert_eq!(reload.get(), before);
+            let bridge = Bridge::default();
+            let mut connectivity = super::super::connectivity::Config::default();
+            let mut proxies = BTreeMap::new();
+            let mut exposures = BTreeMap::new();
+            let mut retiring = RetiringProxies::default();
+            let mut context = Context {
+                node: &mut lab.nodes[0], connectivity: &mut connectivity, wall: WALL, now: NOW,
+                bridge: &bridge,
+                running: Running::new(&mut proxies, &mut exposures, &mut retiring, true, None),
+            };
+            assert!(matches!(reload.apply(1, &patch, false, &mut context).unwrap(), Apply::Complete(_)));
+            let applied = reload.get();
+            assert!(reload.apply(2, &bad, false, &mut context).is_err());
+            assert_eq!(reload.get(), applied);
+            context.connectivity.poll(context.node, NOW).unwrap();
+            let mut bytes = [0; 128];
+            let from = (0..100).find_map(|_| match server.recv_from(&mut bytes) {
+                Ok((_, from)) => Some(from),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    None
+                }
+                Err(error) => panic!("{error}"),
+            }).expect("STUN 请求未到达本地接收端");
+            assert_eq!(from, addresses[expected]);
+        }
     });
 }
 

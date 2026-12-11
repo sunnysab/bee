@@ -207,13 +207,7 @@ fn tcp_fields(tcp: &Field<'_>) -> Result<()> {
 
 fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
     connectivity.keys(&["stun", "mapping", "dht"])?;
-    if let Some(stun) = connectivity.optional("stun") {
-        for item in stun.array(0..=8)? {
-            item.keys(&["socket", "server"])?;
-            item.child("socket").number()?;
-            item.child("server").parse::<SocketAddr>()?;
-        }
-    }
+    parse_stun(connectivity)?;
     #[cfg(feature = "connectivity-mapping")]
     if let Some(mapping) = connectivity.optional("mapping") {
         if let Some(gateway) = mapping.optional("gateway") {
@@ -283,22 +277,126 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
     Ok(())
 }
 
-fn preflight_stun(connectivity: &Field<'_>, binds: &[SocketAddr]) -> Result<()> {
+enum StunSource<'a> {
+    Socket(usize, Field<'a>),
+    Interface(&'a str, Field<'a>),
+}
+
+struct StunEntry<'a> {
+    entry: Field<'a>,
+    server_field: Field<'a>,
+    server: SocketAddr,
+    source: StunSource<'a>,
+}
+
+fn parse_stun<'a>(connectivity: &Field<'a>) -> Result<Vec<StunEntry<'a>>> {
+    let mut entries = Vec::new();
     if let Some(stun) = connectivity.optional("stun") {
         for entry in stun.array(0..=8)? {
-            let socket = entry.child("socket");
-            let local = usize::try_from(socket.number()?)
-                .ok()
-                .and_then(|index| binds.get(index))
-                .ok_or_else(|| socket.invalid())?;
-            let field = entry.child("server");
-            let server = field.parse::<SocketAddr>()?;
-            if local.is_ipv6() != server.is_ipv6() {
-                return Err(field.invalid());
-            }
+            entry.keys(&["socket", "interface", "server"])?;
+            let source = match (entry.optional("socket"), entry.optional("interface")) {
+                (Some(socket), None) => {
+                    let index = usize::try_from(socket.number()?).map_err(|_| socket.invalid())?;
+                    StunSource::Socket(index, socket)
+                }
+                (None, Some(interface)) => StunSource::Interface(interface.text()?, interface),
+                _ => return Err(entry.invalid()),
+            };
+            let server_field = entry.child("server");
+            let server = server_field.parse()?;
+            entries.push(StunEntry {
+                entry,
+                server_field,
+                server,
+                source,
+            });
         }
     }
-    Ok(())
+    Ok(entries)
+}
+
+pub(super) fn resolve_stun(
+    value: Option<&Value>,
+    binds: &[SocketAddr],
+    interfaces: &[Option<String>],
+) -> Result<Vec<(usize, SocketAddr)>> {
+    let empty = Value::Null;
+    preflight_stun(
+        &Field {
+            value: value.unwrap_or(&empty),
+            path: "$.connectivity".into(),
+        },
+        binds,
+        interfaces,
+    )
+}
+
+fn preflight_stun(
+    connectivity: &Field<'_>,
+    binds: &[SocketAddr],
+    interfaces: &[Option<String>],
+) -> Result<Vec<(usize, SocketAddr)>> {
+    resolve_stun_entries(parse_stun(connectivity)?, binds, interfaces)
+}
+
+fn resolve_stun_entries(
+    entries: Vec<StunEntry<'_>>,
+    binds: &[SocketAddr],
+    interfaces: &[Option<String>],
+) -> Result<Vec<(usize, SocketAddr)>> {
+    let mut pairs = Vec::new();
+    if interfaces.len() != binds.len() {
+        return Err(diagnostic(
+            "BAD_SERVICE_CONFIG_OR_COMMAND",
+            "$.connectivity",
+        ));
+    }
+    for StunEntry {
+        entry,
+        server_field: field,
+        server,
+        source,
+    } in entries
+    {
+        let indices: Vec<usize> = match source {
+            StunSource::Socket(index, socket) => {
+                let local = binds.get(index).ok_or_else(|| socket.invalid())?;
+                if local.is_ipv6() != server.is_ipv6() {
+                    return Err(field.invalid());
+                }
+                vec![index]
+            }
+            StunSource::Interface(name, interface) => {
+                if !interfaces
+                    .iter()
+                    .any(|source| source.as_deref() == Some(name))
+                {
+                    return Err(interface.error("STUN_INTERFACE_NOT_BOUND"));
+                }
+                let matched: Vec<_> = binds
+                    .iter()
+                    .zip(interfaces)
+                    .enumerate()
+                    .filter(|(_, (local, source))| {
+                        source.as_deref() == Some(name) && local.is_ipv6() == server.is_ipv6()
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if matched.is_empty() {
+                    return Err(interface.error("STUN_INTERFACE_NO_FAMILY"));
+                }
+                matched
+            }
+        };
+        for index in indices {
+            let pair = (index, server);
+            if pairs.contains(&pair) || pairs.len() == 8 {
+                return Err(entry.invalid());
+            }
+            pairs.push(pair);
+        }
+    }
+    Ok(pairs)
 }
 
 /// The transport ceilings implied by one declared connection bound.
@@ -1191,6 +1289,7 @@ pub(super) fn hot_options(
     node: &crate::Node,
     wall: u64,
     reload_bootstraps: bool,
+    bind_interfaces: &[Option<String>],
 ) -> Result<(
     Vec<LocalPacketAclSpec>,
     connectivity::Config,
@@ -1202,8 +1301,9 @@ pub(super) fn hot_options(
     };
     let (_, acl) = local_options(&cfg)?;
     let binds = node.addresses()?;
-    preflight_stun(&cfg.child("connectivity"), &binds)?;
-    let connectivity = connectivity::Config::parse(value.get("connectivity"))?;
+    let stun = resolve_stun(value.get("connectivity"), &binds, bind_interfaces)?;
+    let mut connectivity = connectivity::Config::parse_backends(value.get("connectivity"))?;
+    connectivity.set_stun(stun);
     let pins = if reload_bootstraps {
         let enrollment = node
             .enrollment
@@ -1409,8 +1509,8 @@ impl Config {
                 }
                 _ => error,
             })?;
-        let connectivity = connectivity::Config::parse(value.get("connectivity")).map_err(
-            |error| match error {
+        let mut connectivity = connectivity::Config::parse_backends(value.get("connectivity"))
+            .map_err(|error| match error {
                 Error::Invalid("BAD_CONNECTIVITY_CONFIG") => {
                     let field = cfg.child("connectivity");
                     connectivity_fields(&field)
@@ -1418,8 +1518,8 @@ impl Config {
                         .unwrap_or_else(|| field.error("BAD_CONNECTIVITY_CONFIG"))
                 }
                 _ => error,
-            },
-        )?;
+            })?;
+        let stun_entries = parse_stun(&cfg.child("connectivity"))?;
         let control_socket = cfg
             .child("control_socket")
             .socket_path("UNSAFE_CONTROL_SOCKET")?;
@@ -1605,7 +1705,8 @@ impl Config {
         let interfaces = interface_policies(&cfg, &expanded.interfaces)?;
         let binds = expanded.addresses;
         let bind_interfaces = expanded.interfaces;
-        preflight_stun(&cfg.child("connectivity"), &binds)?;
+        let stun = resolve_stun_entries(stun_entries, &binds, &bind_interfaces)?;
+        connectivity.set_stun(stun);
         // 实际打开 DHT 密钥会创建锁，只能由后端启动负责。这里仅校验路径格式。
         #[cfg(feature = "connectivity-dht")]
         if let Some(dht) = cfg.child("connectivity").optional("dht") {
@@ -2171,6 +2272,60 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn stun_interface_expands_only_matching_bound_sockets() {
+        let binds: Vec<SocketAddr> = ["127.0.0.1:1", "127.0.0.2:1", "[::1]:1", "127.0.0.3:1"]
+            .into_iter()
+            .map(|address| address.parse().unwrap())
+            .collect();
+        let interfaces = vec![
+            Some("tailscale0".into()),
+            Some("tailscale0".into()),
+            Some("tailscale0".into()),
+            Some("other".into()),
+        ];
+        let resolve = |value: &Value| {
+            preflight_stun(
+                &Field {
+                    value,
+                    path: "$.connectivity".into(),
+                },
+                &binds,
+                &interfaces,
+            )
+        };
+        let server: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        assert_eq!(resolve(&serde_json::json!({"stun":[{"interface":"tailscale0","server":server.to_string()}]})).unwrap(), vec![(0, server), (1, server)]);
+        assert_eq!(
+            resolve(&serde_json::json!({"stun":[{"socket":3,"server":server.to_string()}]}))
+                .unwrap(),
+            vec![(3, server)]
+        );
+        for entries in [
+            serde_json::json!([{"interface":"missing","server":"127.0.0.1:3478"}]),
+            serde_json::json!([{"interface":"other","server":"[::1]:3478"}]),
+            serde_json::json!([{"socket":0,"interface":"tailscale0","server":"127.0.0.1:3478"}]),
+            serde_json::json!([{"server":"127.0.0.1:3478"}]),
+            serde_json::json!([{"interface":"tailscale0","server":"127.0.0.1:3478"},{"socket":0,"server":"127.0.0.1:3478"}]),
+        ] {
+            assert!(resolve(&serde_json::json!({"stun":entries})).is_err());
+        }
+        let many_binds = vec!["127.0.0.1:1".parse().unwrap(); 9];
+        let many_interfaces = vec![Some("x".into()); 9];
+        let value = serde_json::json!({"stun":[{"interface":"x","server":"127.0.0.1:3478"}]});
+        assert!(
+            preflight_stun(
+                &Field {
+                    value: &value,
+                    path: "$.connectivity".into()
+                },
+                &many_binds,
+                &many_interfaces
+            )
+            .is_err()
+        );
     }
 
     #[test]
