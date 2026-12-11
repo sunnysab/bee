@@ -20,6 +20,7 @@
 //! Root grant to that cap reference.
 
 pub mod grant;
+pub mod issuer;
 
 use crate::identity::{Identity, node_id};
 use crate::management::{

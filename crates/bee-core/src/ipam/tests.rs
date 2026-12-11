@@ -2268,3 +2268,6 @@ fn peering_grant_rejects_active_dynamic_address() {
             .is_err()
     );
 }
+
+#[path = "issuer_tests.rs"]
+mod issuer_tests;
