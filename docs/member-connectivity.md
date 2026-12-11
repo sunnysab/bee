@@ -8,7 +8,7 @@
 
 ## 连通性配置
 
-`bind` 非空时可声明 1–4 个接口或字面 `IP:PORT`；接口可写成 `IFACE` 或 `IFACE:PORT`，前者使用 `listen_port`。接口在启动时展开为合格地址，实际 Mesh UDP socket 按展开结果编号，索引从 0 开始。省略 `bind` 时，沿用设备分类器自动选择：排除回环、未 up、点对点、隧道（TUN/TAP/WireGuard 等）、容器侧设备（veth/ifb/dummy），以及没有上行口的网桥。网桥的上行口指挂在它上面的物理设备；没有从端口的网桥只看默认路由，持有默认路由时保留（部分 VPS 的 `vmbr0` 是整机唯一出口），空着的容器网桥因此被排除。有线、无线、VLAN/bond 与有上行口的网桥合格。显式声明可以越过设备类型判断，例如可指定 `tailscale0`，但未 up、回环与 Bee 自己的 TUN 仍被拒绝，后者报 `BIND_USES_OWN_TUN`。省略 `connectivity` 或留空时不启动可选后端；bootstrap 反射仍可用。
+`bind` 非空时可声明 1–4 个接口或字面 `IP:PORT`；接口可写成 `IFACE` 或 `IFACE:PORT`，前者使用 `listen_port`。接口在启动时展开为合格地址，实际 Mesh UDP socket 按展开结果编号，索引从 0 开始。省略 `bind` 或设置 `bind = []` 时，沿用设备分类器自动选择：排除回环、未 up、点对点、隧道（TUN/TAP/WireGuard 等）、容器侧设备（veth/ifb/dummy），以及没有上行口的网桥。网桥的上行口指挂在它上面的物理设备；没有从端口的网桥只看默认路由，持有默认路由时保留（部分 VPS 的 `vmbr0` 是整机唯一出口），空着的容器网桥因此被排除。有线、无线、VLAN/bond 与有上行口的网桥合格。显式声明可以越过设备类型判断，例如可指定 `tailscale0`，但未 up、回环与 Bee 自己的 TUN 仍被拒绝，后者报 `BIND_USES_OWN_TUN`。省略 `connectivity` 或留空时不启动可选后端；bootstrap 反射仍可用。
 
 以下示例使用接口名和 IPv4 STUN 服务器。请替换接口名与服务器地址；`192.0.2.1` 是文档示例地址，不能作为实际服务器使用：
 

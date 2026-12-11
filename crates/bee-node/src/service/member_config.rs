@@ -1128,11 +1128,14 @@ fn expand_binds(
     listen_port: u16,
     mut lookup: impl FnMut() -> Result<bind::Interfaces>,
 ) -> Result<ExpandedBinds> {
+    let automatic = cfg
+        .optional("bind")
+        .is_none_or(|field| field.value.as_array().is_some_and(Vec::is_empty));
     let mut result = ExpandedBinds {
         addresses: Vec::new(),
         interfaces: Vec::new(),
         origins: Vec::new(),
-        automatic: cfg.optional("bind").is_none(),
+        automatic,
     };
     let mut push = |address, interface, path: &str| {
         if let Some(index) = result
@@ -1149,12 +1152,13 @@ fn expand_binds(
             result.origins.push(path.to_owned());
         }
     };
-    let Some(field) = cfg.optional("bind") else {
+    if automatic {
         for (name, address) in bind::select(&lookup()?, None, listen_port)? {
             push(address, Some(name), "$.bind");
         }
         return Ok(result);
-    };
+    }
+    let field = cfg.child("bind");
     let fields = field.array(1..=bind::MAX_BIND_INTERFACES)?;
     let mut literals = Vec::new();
     let mut table = None;
@@ -2252,7 +2256,6 @@ mod tests {
             );
         }
         for entries in [
-            serde_json::json!([]),
             serde_json::json!(["v4", "v4", "v4", "v4", "v4"]),
             serde_json::json!(["10.0.0.1:42", "10.0.0.1:42"]),
         ] {
@@ -2330,7 +2333,12 @@ mod tests {
 
     #[test]
     fn auto_bind_and_permit_filter_keep_device_provenance() {
-        let mut expanded = expand(&serde_json::json!({})).unwrap();
+        let empty = expand(&serde_json::json!({"bind":[]})).unwrap();
+        let automatic = expand(&serde_json::json!({})).unwrap();
+        assert!(empty.automatic);
+        assert_eq!(empty.addresses, automatic.addresses);
+        assert_eq!(empty.interfaces, automatic.interfaces);
+        let mut expanded = empty;
         permit_binds(&mut expanded, |address| {
             if address.is_ipv4() {
                 Ok(())
