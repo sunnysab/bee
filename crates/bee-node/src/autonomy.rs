@@ -2009,7 +2009,7 @@ pub(crate) mod tests {
             Self::with_bindings(count, relay_data, limits, |_| addresses.clone())
         }
 
-        pub(super) fn with_bindings(
+        pub(crate) fn with_bindings(
             count: usize,
             relay_data: bool,
             limits: Limits,

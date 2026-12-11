@@ -46,6 +46,8 @@ pub(super) struct HalfOpen {
     pub(super) initiator: bool,
     pub(super) tcp: bool,
     pub(super) socket: usize,
+    pub(super) udp_generation: Option<u64>,
+    pub(super) local_pmtu: Option<u16>,
     /// Exact tuple of this attempt, so a not-yet-validated address stays addressable until it ends.
     pub(super) address: Option<SocketAddr>,
     pub(super) cookie_retries: u8,
@@ -58,6 +60,8 @@ pub(crate) struct SessionEngine {
     fragmentation_enabled: bool,
     pub(super) preferred: BTreeMap<NodeId, EpochId>,
     pub(super) hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
+    pub(super) pmtu_bindings: BTreeMap<(NodeId, EpochId), crate::PmtuKey>,
+    pub(super) local_pmtu_bindings: BTreeMap<(NodeId, EpochId), (crate::PmtuKey, u16)>,
     pub(super) hop_preferred: BTreeMap<NodeId, EpochId>,
     cookies: CookieKeys,
     cookie_rotated: u64,
@@ -71,6 +75,8 @@ impl SessionEngine {
             fragmentation_enabled: true,
             preferred: BTreeMap::new(),
             hop_keys: BTreeMap::new(),
+            pmtu_bindings: BTreeMap::new(),
+            local_pmtu_bindings: BTreeMap::new(),
             hop_preferred: BTreeMap::new(),
             cookies: CookieKeys::new()?,
             cookie_rotated: 0,
@@ -190,6 +196,7 @@ pub(super) struct SignalInput<'a> {
     pub identity: &'a Identity,
     pub trust: &'a Trust,
     pub address: Option<Endpoint>,
+    pub udp_generation: Option<u64>,
     pub wall: u64,
     pub now: u64,
     pub limits: &'a Limits,
@@ -200,6 +207,7 @@ pub(super) struct ReadyInput<'a> {
     pub address: Option<Endpoint>,
     pub now: u64,
     pub bench: bool,
+    pub pmtu: Option<u16>,
     pub max_sessions: usize,
 }
 
@@ -217,6 +225,7 @@ enum Commit {
         epoch: EpochId,
         fragmentation: bool,
         bench: bool,
+        pmtu: Option<u16>,
         tcp: bool,
     },
 }
@@ -259,6 +268,7 @@ impl SessionEngine {
             identity,
             trust,
             address,
+            udp_generation,
             wall,
             now,
             limits,
@@ -326,6 +336,8 @@ impl SessionEngine {
                         initiator: false,
                         tcp: address.is_some_and(|a| a.tcp),
                         socket: address.map_or(0, |a| a.socket),
+                        udp_generation,
+                        local_pmtu: None,
                         address: address.map(|a| a.address),
                         cookie_retries: 0,
                         expires: now + HALF_OPEN_TTL_MS,
@@ -445,6 +457,7 @@ impl SessionEngine {
             address,
             now,
             bench,
+            pmtu,
             max_sessions,
         } = input;
         let Payload::SessionReady {
@@ -475,6 +488,7 @@ impl SessionEngine {
             || *data_version != 1
             || *control_version != 1
             || (h.mode == Mode::NeighborAuth && *fragmentation)
+            || (h.mode != Mode::NeighborAuth && pmtu.is_some())
             || expected_hash != Some(*hash)
         {
             return Err(Error::Invalid("BAD_SESSION_READY"));
@@ -511,6 +525,11 @@ impl SessionEngine {
                 epoch: *epoch,
                 fragmentation,
                 bench,
+                pmtu: if h.mode == Mode::NeighborAuth && !h.tcp {
+                    pmtu
+                } else {
+                    None
+                },
                 tcp: h.tcp,
             },
         })
@@ -548,6 +567,7 @@ impl SessionEngine {
                 epoch,
                 fragmentation,
                 bench,
+                pmtu,
                 ..
             } => {
                 let mut h = self
@@ -569,10 +589,9 @@ impl SessionEngine {
                         self.preferred.insert(prepared.peer, epoch);
                     }
                     Mode::NeighborAuth => {
-                        self.hop_keys.insert(
-                            (prepared.peer, epoch),
-                            h.neighbor.take().expect("prepared neighbor keys"),
-                        );
+                        let mut neighbor = h.neighbor.take().expect("prepared neighbor keys");
+                        neighbor.pmtu_max = pmtu;
+                        self.hop_keys.insert((prepared.peer, epoch), neighbor);
                         if !keep_udp_epoch {
                             effects.retired_epoch = self
                                 .hop_preferred
@@ -748,6 +767,8 @@ impl SessionEngine {
                 initiator: true,
                 tcp: target.tcp,
                 socket: target.socket,
+                udp_generation: None,
+                local_pmtu: None,
                 address: Some(target.address),
                 cookie_retries: 0,
                 expires: now + HALF_OPEN_TTL_MS,
@@ -802,6 +823,10 @@ impl SessionEngine {
                 .map(|(peer, epoch)| (*peer, *epoch)),
         );
         self.hop_keys.retain(|key, _| hop_needed.contains(key));
+        self.pmtu_bindings
+            .retain(|key, _| self.hop_keys.contains_key(key));
+        self.local_pmtu_bindings
+            .retain(|key, _| self.hop_keys.contains_key(key));
     }
 
     pub(super) fn check_cookie_retry(

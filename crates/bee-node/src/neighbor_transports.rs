@@ -1,17 +1,323 @@
 use super::*;
 
 const PMTU_EGRESS_TTL_MS: u64 = 60_000;
+const PMTU_PROBE_TIMER_MS: u64 = 16_000;
+const PMTU_CONFIRM_TIMER_MS: u64 = 30_000;
+const PMTU_VALID_MS: u64 = 120_000;
+const PMTU_RAISE_MS: u64 = 600_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PmtuPhase {
+    Base,
+    Searching,
+    SearchComplete,
+    Error,
+    Disabled,
+}
+
+impl PmtuPhase {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Searching => "searching",
+            Self::SearchComplete => "search_complete",
+            Self::Error => "error",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PmtuPurpose {
+    Base,
+    Search,
+    Confirm,
+    Recover,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PmtuFlight {
+    pub(super) nonce: [u8; 16],
+    pub(super) size: u16,
+    pub(super) purpose: PmtuPurpose,
+    pub(super) deadline: u64,
+}
+
+pub(super) struct Dplpmtud {
+    pub(super) key: PmtuKey,
+    pub(super) phase: PmtuPhase,
+    pub(super) confirmed: Option<(u16, u64)>,
+    pub(super) high: u16,
+    pub(super) hard_high: u16,
+    pub(super) failures: u8,
+    pub(super) pending: Option<PmtuFlight>,
+    pub(super) retry: Option<(u16, PmtuPurpose)>,
+    suspended_search: Option<(u8, Option<(u16, PmtuPurpose)>)>,
+    pub(super) next_at: u64,
+    pub(super) confirm_at: u64,
+    pub(super) raise_at: u64,
+    pub(super) backoff: u64,
+    pub(super) last_event: &'static str,
+}
+
+impl Dplpmtud {
+    pub(super) fn new(key: PmtuKey, high: u16, now: u64) -> Self {
+        Self {
+            key,
+            phase: PmtuPhase::Base,
+            confirmed: None,
+            high,
+            hard_high: high,
+            failures: 0,
+            pending: None,
+            retry: None,
+            suspended_search: None,
+            next_at: now,
+            confirm_at: u64::MAX,
+            raise_at: u64::MAX,
+            backoff: PMTU_PROBE_TIMER_MS,
+            last_event: "base",
+        }
+    }
+
+    pub(super) fn intent(&mut self, now: u64, cap: u16) -> Option<(u16, PmtuPurpose)> {
+        self.sync_bounds(self.hard_high, cap, now);
+        if cap < 1200 {
+            return None;
+        }
+        if let Some(flight) = self.pending {
+            if now < flight.deadline {
+                return None;
+            }
+            self.pending = None;
+            self.failures = self.failures.saturating_add(1);
+            self.last_event = "timeout";
+            if self.failures < 3 {
+                if self.failures == 2 && flight.purpose == PmtuPurpose::Search {
+                    self.high = self.high.min(flight.size.saturating_sub(1));
+                    let low = self.confirmed.map_or(1200, |(size, _)| size);
+                    let high = self.high.min(cap).max(low);
+                    let candidate = if high == low {
+                        flight.size
+                    } else {
+                        low + (high - low).div_ceil(2)
+                    };
+                    self.retry = Some((candidate, flight.purpose));
+                } else {
+                    self.retry = Some((flight.size, flight.purpose));
+                }
+            } else {
+                self.failures = 0;
+                self.retry = None;
+                match flight.purpose {
+                    PmtuPurpose::Search => {
+                        let low = self.confirmed.map_or(1200, |(size, _)| size);
+                        self.high = self.high.min(flight.size.saturating_sub(1)).max(low);
+                        self.phase = PmtuPhase::SearchComplete;
+                        self.raise_at = now.saturating_add(PMTU_RAISE_MS);
+                    }
+                    PmtuPurpose::Confirm => {
+                        self.confirmed = None;
+                        self.suspended_search = None;
+                        self.phase = PmtuPhase::Base;
+                    }
+                    PmtuPurpose::Base => {
+                        self.confirmed = None;
+                        self.phase = PmtuPhase::Error;
+                        self.next_at = now.saturating_add(self.backoff);
+                        self.backoff = self.backoff.saturating_mul(2).min(PMTU_RAISE_MS);
+                    }
+                    PmtuPurpose::Recover => {
+                        self.phase = PmtuPhase::Disabled;
+                        self.next_at = now.saturating_add(self.backoff);
+                        self.backoff = self.backoff.saturating_mul(2).min(PMTU_RAISE_MS);
+                    }
+                }
+            }
+        }
+        if now < self.next_at {
+            return None;
+        }
+        if self.confirmed.is_some() && now >= self.confirm_at && self.suspended_search.is_none() {
+            self.suspended_search = Some((self.failures, self.retry.take()));
+            self.failures = 0;
+        }
+        if let Some(retry) = self.retry {
+            return Some(retry);
+        }
+        if self.suspended_search.is_some() {
+            return self.confirmed.map(|(size, _)| (size, PmtuPurpose::Confirm));
+        }
+        if self.phase == PmtuPhase::Disabled {
+            return Some((1200, PmtuPurpose::Recover));
+        }
+        if self.phase == PmtuPhase::Error {
+            return Some((1200, PmtuPurpose::Recover));
+        }
+        if self.phase == PmtuPhase::Base {
+            return Some((1200, PmtuPurpose::Base));
+        }
+        if now >= self.confirm_at {
+            return self.confirmed.map(|(size, _)| (size, PmtuPurpose::Confirm));
+        }
+        if self.phase == PmtuPhase::SearchComplete {
+            if now < self.raise_at {
+                return None;
+            }
+            self.phase = PmtuPhase::Searching;
+            self.high = self.hard_high;
+        }
+        let (low, _) = self.confirmed?;
+        let high = self.high.min(cap);
+        if low >= high {
+            self.phase = PmtuPhase::SearchComplete;
+            self.raise_at = now.saturating_add(PMTU_RAISE_MS);
+            return None;
+        }
+        let size = if self.high == self.hard_high {
+            high
+        } else {
+            low + (high - low).div_ceil(2)
+        };
+        Some((size, PmtuPurpose::Search))
+    }
+
+    pub(super) fn sent(&mut self, nonce: [u8; 16], size: u16, purpose: PmtuPurpose, now: u64) {
+        self.pending = Some(PmtuFlight {
+            nonce,
+            size,
+            purpose,
+            deadline: now.saturating_add(PMTU_PROBE_TIMER_MS),
+        });
+        self.retry = None;
+        self.last_event = "sent";
+    }
+
+    fn expire_confirmation(&mut self, now: u64) {
+        if self.confirmed.is_some_and(|(_, until)| until <= now) {
+            self.confirmed = None;
+            self.phase = PmtuPhase::Base;
+            self.pending = None;
+            self.retry = None;
+            self.suspended_search = None;
+            self.failures = 0;
+            self.high = self.hard_high;
+            self.last_event = "expired";
+        }
+    }
+
+    pub(super) fn ack(&mut self, nonce: [u8; 16], size: u16, now: u64) -> bool {
+        self.expire_confirmation(now);
+        let Some(flight) = self.pending else {
+            return false;
+        };
+        if flight.nonce != nonce || flight.size != size || now >= flight.deadline {
+            return false;
+        }
+        self.pending = None;
+        self.failures = 0;
+        if flight.purpose == PmtuPurpose::Confirm
+            && let Some((failures, retry)) = self.suspended_search.take()
+        {
+            self.failures = failures;
+            self.retry = retry;
+        }
+        self.confirmed = Some((size, now.saturating_add(PMTU_VALID_MS)));
+        self.confirm_at = now.saturating_add(PMTU_CONFIRM_TIMER_MS);
+        self.next_at = now.saturating_add(1_000);
+        self.backoff = PMTU_PROBE_TIMER_MS;
+        self.last_event = "ack";
+        if flight.purpose != PmtuPurpose::Confirm {
+            self.phase = PmtuPhase::Searching;
+        }
+        true
+    }
+
+    pub(super) fn defer(&mut self) {
+        self.pending = None;
+        self.retry = None;
+        self.suspended_search = None;
+        self.failures = 0;
+        self.last_event = "deferred";
+    }
+
+    /// 同步真实硬上限与当前 PTB 上限；撤销不再合法的确认和在途工作。
+    pub(super) fn sync_bounds(&mut self, hard: u16, cap: u16, now: u64) {
+        let cap = cap.min(hard);
+        self.expire_confirmation(now);
+        let previous_hard = self.hard_high;
+        self.hard_high = hard;
+        if self.high == previous_hard && self.phase == PmtuPhase::Searching {
+            self.high = hard;
+        } else {
+            self.high = self.high.min(hard);
+        }
+        if cap < 1200 {
+            self.confirmed = None;
+            self.pending = None;
+            self.retry = None;
+            self.suspended_search = None;
+            self.failures = 0;
+            if !matches!(self.phase, PmtuPhase::Error | PmtuPhase::Disabled) {
+                self.phase = PmtuPhase::Error;
+                self.next_at = now.saturating_add(self.backoff);
+            }
+            return;
+        }
+        if self.confirmed.is_some_and(|(size, _)| size > cap) {
+            self.confirmed = None;
+            self.pending = None;
+            self.retry = None;
+            self.suspended_search = None;
+            self.failures = 0;
+            self.phase = PmtuPhase::Base;
+            self.next_at = now;
+            return;
+        }
+        let cancelled = self.pending.is_some_and(|flight| flight.size > cap)
+            || self.retry.is_some_and(|(size, _)| size > cap)
+            || self
+                .suspended_search
+                .is_some_and(|(_, retry)| retry.is_some_and(|(size, _)| size > cap));
+        if cancelled {
+            self.pending = None;
+            self.retry = None;
+            self.suspended_search = None;
+            self.failures = 0;
+        }
+        if let Some((confirmed, _)) = self.confirmed {
+            if confirmed == cap {
+                if self.phase == PmtuPhase::Searching {
+                    self.phase = PmtuPhase::SearchComplete;
+                    self.raise_at = now.saturating_add(PMTU_RAISE_MS);
+                }
+            } else if cancelled {
+                self.phase = PmtuPhase::Searching;
+                self.retry = Some((cap, PmtuPurpose::Search));
+            }
+        }
+    }
+
+    pub(super) fn lower(&mut self, limit: usize, now: u64) {
+        self.sync_bounds(self.hard_high, limit.min(u16::MAX as usize) as u16, now);
+        self.last_event = "ptb";
+    }
+}
 
 pub(super) struct NeighborTransports {
     pub(super) tun_mtu: usize,
     pub(super) neighbors: BTreeMap<NodeId, Neighbor>,
     pub(super) sockets: Vec<runtime::Io<UdpSocket>>,
+    /// 每个真实 UDP socket 是否已成功启用禁止分片的探测配置。
+    pub(super) pmtu_socket_ready: Vec<Option<u64>>,
     pub(super) tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
     pub(super) tcp_only: bool,
     pub(super) require_hop_auth: bool,
     pub(super) trusted_sockets: BTreeSet<usize>,
     pub(super) pmtu_egress: BTreeMap<(NodeId, Endpoint), PmtuLimit>,
-    pub(super) pmtu_confirmed: BTreeMap<(NodeId, Endpoint), (PmtuKey, usize, u64)>,
+    pub(super) pmtud: BTreeMap<(NodeId, Endpoint), Dplpmtud>,
+    pub(super) pmtu_requests: Bucket,
+    pub(super) pmtu_cursor: usize,
     /// Linux 上被内核错误引用的发送；Android 没有错误队列，因此没有这条记录。
     #[cfg(target_os = "linux")]
     pub(super) pmtu_sent: VecDeque<PmtuSent>,
@@ -37,6 +343,7 @@ pub(super) struct RebindObservation {
 impl NeighborTransports {
     pub(super) fn new(
         sockets: Vec<runtime::Io<UdpSocket>>,
+        pmtu_socket_ready: Vec<Option<u64>>,
         require_hop_auth: bool,
         rebindings: Rebindings,
     ) -> Self {
@@ -48,12 +355,15 @@ impl NeighborTransports {
                 (0..sockets.len()).collect()
             },
             sockets,
+            pmtu_socket_ready,
             tcp: BTreeMap::new(),
             tcp_only: false,
             require_hop_auth,
             neighbors: BTreeMap::new(),
             pmtu_egress: BTreeMap::new(),
-            pmtu_confirmed: BTreeMap::new(),
+            pmtud: BTreeMap::new(),
+            pmtu_requests: Bucket::new(8, 8),
+            pmtu_cursor: 0,
             #[cfg(target_os = "linux")]
             pmtu_sent: VecDeque::new(),
             rebindings,
@@ -63,6 +373,12 @@ impl NeighborTransports {
             next_transport: 1,
         }
     }
+    pub(super) fn pmtu_platform_ready(&self, socket: usize) -> bool {
+        self.sockets.get(socket).is_some_and(|current| {
+            self.pmtu_socket_ready.get(socket).copied().flatten() == Some(current.generation())
+        })
+    }
+
     // Callers must first validate the identity and tuple; this only reserves a bounded placeholder.
     pub(super) fn reserve_discovery_tuple(
         &mut self,
@@ -240,6 +556,10 @@ impl NeighborTransports {
         let usable = |endpoint| {
             self.observed_udp_limit(peer, endpoint, now, epochs)
                 .is_none_or(|limit| limit >= DATA_FRAME_MIN)
+                && !self.pmtud.get(&(peer, endpoint)).is_some_and(|state| {
+                    self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(state.key)
+                        && matches!(state.phase, PmtuPhase::Error | PmtuPhase::Disabled)
+                })
         };
         let preferred = self
             .select_ready_endpoint(peer, now, ipv6, usable, &rank)
@@ -556,16 +876,28 @@ impl NeighborTransports {
         epochs: &BTreeMap<NodeId, EpochId>,
     ) -> Result<usize> {
         let base = self.egress_budget(peer, endpoint)?;
-        let confirmed = self.pmtu_confirmed.get(&(peer, endpoint)).filter(
-            |(key, _, until)| {
-                *until > now && self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(*key)
-            },
-        );
-        let base = if let Some((_, confirmed, _)) = confirmed {
+        let state = self
+            .pmtud
+            .get(&(peer, endpoint))
+            .filter(|state| self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(state.key));
+        if state.is_some_and(|state| matches!(state.phase, PmtuPhase::Error | PmtuPhase::Disabled))
+        {
+            return Err(Error::Invalid("MTU_TOO_SMALL"));
+        }
+        let base = if let Some((confirmed, _)) = state
+            .and_then(|state| state.confirmed)
+            .filter(|(_, until)| *until > now)
+        {
             let declared = self.neighbors[&peer].mtus.contains_key(&endpoint);
-            (*confirmed).min(if declared { base } else { bee_wire::DATA_FRAME_MAX })
-        } else {
+            usize::from(confirmed).min(if declared {
+                base
+            } else {
+                bee_wire::DATA_FRAME_MAX
+            })
+        } else if endpoint.tcp {
             base
+        } else {
+            base.min(DATA_FRAME_MIN)
         };
         match self.observed_udp_limit(peer, endpoint, now, epochs) {
             Some(limit) if limit < DATA_FRAME_MIN => Err(Error::Invalid("MTU_TOO_SMALL")),
@@ -619,7 +951,7 @@ impl NeighborTransports {
 
     pub(super) fn forget_udp_pmtu(&mut self, matches: impl Fn(PmtuKey) -> bool) {
         self.pmtu_egress.retain(|_, value| !matches(value.key));
-        self.pmtu_confirmed.retain(|_, (key, _, _)| !matches(*key));
+        self.pmtud.retain(|_, state| !matches(state.key));
         #[cfg(target_os = "linux")]
         self.pmtu_sent.retain(|sent| !matches(sent.key));
     }
@@ -658,15 +990,18 @@ impl NeighborTransports {
                     })
                     .is_some_and(|until| *until > now)
         });
-        self.pmtu_confirmed.retain(|_, (key, _, until)| {
-            *until > now
-                && sockets
-                    .get(key.endpoint.socket)
-                    .is_some_and(|socket| socket.generation() == key.socket_generation)
+        self.pmtud.retain(|_, state| {
+            let key = state.key;
+            sockets
+                .get(key.endpoint.socket)
+                .is_some_and(|socket| socket.generation() == key.socket_generation)
                 && epochs.get(&key.peer) == Some(&key.hop_epoch)
                 && neighbors
                     .get(&key.peer)
-                    .and_then(|n| n.validated.get(&(key.endpoint.socket, key.endpoint.address)))
+                    .and_then(|n| {
+                        n.validated
+                            .get(&(key.endpoint.socket, key.endpoint.address))
+                    })
                     .is_some_and(|until| *until > now)
         });
         // 引用记录只在 Linux 上存在，TTL 也只属于它。
@@ -702,6 +1037,13 @@ impl NeighborTransports {
         // introducing a new one; never evict a live limit to accept an unrelated measurement.
         if !self.pmtu_egress.contains_key(&(key.peer, key.endpoint)) {
             self.expire_udp_pmtu(now, epochs);
+        }
+        if let Some(state) = self
+            .pmtud
+            .get_mut(&(key.peer, key.endpoint))
+            .filter(|state| state.key == key)
+        {
+            state.lower(limit, now);
         }
         self.pmtu_egress.insert(
             (key.peer, key.endpoint),
@@ -740,7 +1082,10 @@ impl NeighborTransports {
                     let limit = if mtu == 0 {
                         DATA_FRAME_MIN.min(len.saturating_sub(1))
                     } else {
-                        bee_core::packetizer::udp_payload_limit(mtu, remote.is_ipv6())
+                        bee_core::packetizer::udp_payload_limit(
+                            mtu,
+                            remote.ip().to_canonical().is_ipv6(),
+                        )
                     };
                     if limit < len {
                         self.lower_udp_pmtu(key, limit, now, epochs);
@@ -748,7 +1093,10 @@ impl NeighborTransports {
                 }
             }
             native::MeshUdpError::PacketTooBig { remote, mtu, quote } => {
-                let limit = bee_core::packetizer::udp_payload_limit(mtu, remote.is_ipv6());
+                let limit = bee_core::packetizer::udp_payload_limit(
+                    mtu,
+                    remote.ip().to_canonical().is_ipv6(),
+                );
                 let Some(position) = self.pmtu_sent.iter().rposition(|sent| {
                     sent.key.endpoint.socket == socket
                         && sent.key.endpoint.address == remote

@@ -271,6 +271,8 @@ impl Node {
         self.session_engine.handshakes.clear();
         self.session_engine.sessions.clear();
         self.session_engine.hop_keys.clear();
+        self.session_engine.pmtu_bindings.clear();
+        self.session_engine.local_pmtu_bindings.clear();
         self.session_engine.hop_preferred.clear();
         self.session_engine.preferred.clear();
         for peer in self.transports.neighbors.keys().copied() {
@@ -280,7 +282,7 @@ impl Node {
         }
         self.transports.neighbors.clear();
         self.transports.pmtu_egress.clear();
-        self.transports.pmtu_confirmed.clear();
+        self.transports.pmtud.clear();
         #[cfg(target_os = "linux")]
         self.transports.pmtu_sent.clear();
         self.path_runtime.routes.clear();

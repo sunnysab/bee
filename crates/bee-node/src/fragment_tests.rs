@@ -45,30 +45,33 @@ fn real_three_node_dual_stack_fragment_forwarding_never_creates_relay_session() 
 fn path_budget_is_immutable_and_each_hop_rejects_an_oversized_proposal() {
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     let ids: Vec<_> = nodes.iter().map(Node::id).collect();
-    // Only A-R has 1500; R-B stays at the unproven conservative budget.
+    // A-R 经真实探测确认高预算；R-B 的本地上限保持 1200。
     let remote = nodes[1].addresses().unwrap()[0];
     nodes[0].set_transport_mtu(ids[1], 0, remote, 1500).unwrap();
     let remote = nodes[0].addresses().unwrap()[0];
     nodes[1].set_transport_mtu(ids[0], 0, remote, 1500).unwrap();
+    let remote = nodes[2].addresses().unwrap()[0];
+    nodes[1].set_transport_mtu(ids[2], 0, remote, 1228).unwrap();
     session(&mut nodes, 0, 2, 0).unwrap();
+    pump(&mut nodes, 1_000).unwrap();
     let rejected = nodes[0]
-        .install_with_budget(ids.clone(), 60, 1452, WALL, 0)
+        .install_with_budget(ids.clone(), 60, 1452, WALL + 1, 1_000)
         .unwrap();
-    pump(&mut nodes, 0).unwrap();
-    assert!(!nodes[0].is_active(rejected, 0));
+    pump(&mut nodes, 1_000).unwrap();
+    assert!(!nodes[0].is_active(rejected, 1_000));
     assert_eq!(
         nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
         Some(&1)
     );
     assert_eq!(nodes[1].resources().paths, 0);
-    let safe = nodes[0].install(ids.clone(), 60, WALL, 0).unwrap();
-    pump(&mut nodes, 0).unwrap();
-    assert!(nodes[0].is_active(safe, 0));
+    let safe = nodes[0].install(ids.clone(), 60, WALL + 1, 1_000).unwrap();
+    pump(&mut nodes, 1_000).unwrap();
+    assert!(nodes[0].is_active(safe, 1_000));
     let remote = nodes[1].addresses().unwrap()[0];
     assert!(nodes[0].set_transport_mtu(ids[1], 0, remote, 1280).is_err());
     assert_eq!(
         nodes[0]
-            .send_packet(safe, &ip(1280, true), 8, None, 0)
+            .send_packet(safe, &ip(1280, true), 8, None, 1_000)
             .unwrap()
             .len(),
         2
@@ -84,17 +87,18 @@ fn proven_1500_budget_sends_1280_without_fragmentation() {
         nodes[a].set_transport_mtu(ids[b], 0, remote, 1500).unwrap();
     }
     session(&mut nodes, 0, 2, 0).unwrap();
+    pump(&mut nodes, 1_000).unwrap();
     let p = nodes[0]
-        .install_with_budget(ids, 60, 1452, WALL, 0)
+        .install_with_budget(ids, 60, 1452, WALL + 1, 1_000)
         .unwrap();
-    pump(&mut nodes, 0).unwrap();
-    assert!(nodes[0].is_active(p, 0));
+    pump(&mut nodes, 1_000).unwrap();
+    assert!(nodes[0].is_active(p, 1_000));
     let packet = ip(1280, true);
-    let frames = nodes[0].send_packet(p, &packet, 8, None, 0).unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, None, 1_000).unwrap();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].len(), 1324);
     assert_eq!(frames[0][0], 0x11);
-    pump(&mut nodes, 0).unwrap();
+    pump(&mut nodes, 1_000).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
 }
 

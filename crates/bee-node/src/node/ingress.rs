@@ -22,6 +22,7 @@ pub(super) struct AdmittedControl<'a> {
     // 只有显式的 UDP 承载才提供真实的 UDP 入向证据。
     udp_arrival: bool,
     noise_precharged: bool,
+    peer_pmtu: Option<u16>,
 }
 
 impl<'a> AdmittedControl<'a> {
@@ -43,6 +44,10 @@ impl<'a> AdmittedControl<'a> {
 
     pub(super) fn udp_arrival(&self) -> bool {
         self.udp_arrival
+    }
+
+    pub(super) fn peer_pmtu(&self) -> Option<u16> {
+        self.peer_pmtu
     }
 
     pub(super) fn noise_precharged(&self) -> bool {
@@ -125,7 +130,9 @@ impl Node {
                 .unverified_input_bytes
                 .saturating_add(bytes.len() as u64);
         }
-        let limit = if kind == FrameKind::Data {
+        let limit = if kind == FrameKind::Pmtu && validated && udp_arrival {
+            bee_wire::DATA_FRAME_MAX
+        } else if kind == FrameKind::Data {
             if validated {
                 bee_wire::DATA_FRAME_MAX
             } else {
@@ -141,6 +148,74 @@ impl Node {
         let dynamic_udp4 = self
             .native_io
             .check_ingress(local, address, known, transport)?;
+        if kind == FrameKind::Pmtu {
+            if !udp_arrival || !validated || !self.transports.pmtu_platform_ready(socket_index) {
+                return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+            }
+            let peer = known.ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
+            self.trust.member(&self.id())?;
+            self.trust.member(&peer)?;
+            self.path_runtime.check_neighbor_policy(peer)?;
+            self.path_runtime
+                .check_policy_family(peer, address.is_ipv6())?;
+            #[cfg(target_os = "linux")]
+            self.check_member_lease(peer, now, false)?;
+            let key = self
+                .udp_pmtu_key(peer, arrival, now)
+                .ok_or(Error::Invalid("INGRESS_NOT_VALIDATED"))?;
+            let packet = bee_wire::pmtu::Packet::decode(bytes)?;
+            match packet.kind() {
+                bee_wire::pmtu::Kind::Request => {
+                    let maximum = self
+                        .local_pmtu_capability(key)
+                        .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+                    if packet.measured_len() > maximum {
+                        return Err(Error::Invalid("BAD_PMTU_CONTEXT"));
+                    }
+                }
+                bee_wire::pmtu::Kind::Ack => {
+                    self.pmtu_capability(key)
+                        .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+                }
+            }
+            let session = self
+                .session_engine
+                .hop_keys
+                .get(&(peer, key.hop_epoch))
+                .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+            if packet.epoch() != &key.hop_epoch {
+                return Err(Error::Invalid("BAD_PMTU_CONTEXT"));
+            }
+            session
+                .receive
+                .verify_pmtu(packet.authenticated_bytes(), packet.mac())?;
+            let nonce = *packet.nonce();
+            let size = packet.measured_len();
+            match packet.kind() {
+                bee_wire::pmtu::Kind::Request => {
+                    let mut reply =
+                        bee_wire::pmtu::Packet::ack(nonce, size, key.hop_epoch, [0; 16])?;
+                    let tag = session.send.pmtu_tag(&reply[..reply.len() - 16]);
+                    let offset = reply.len() - 16;
+                    reply[offset..].copy_from_slice(&tag);
+                    return self.transmit_on(peer, arrival, &reply, now, None);
+                }
+                bee_wire::pmtu::Kind::Ack => {
+                    let (hard, cap) = self.pmtu_bounds(key, now)?;
+                    let state = self
+                        .transports
+                        .pmtud
+                        .get_mut(&(peer, arrival))
+                        .filter(|state| state.key == key)
+                        .ok_or(Error::Invalid("UNSOLICITED_PMTU_ACK"))?;
+                    state.sync_bounds(hard, cap, now);
+                    if !state.ack(nonce, size, now) {
+                        return Err(Error::Invalid("UNSOLICITED_PMTU_ACK"));
+                    }
+                    return Ok(());
+                }
+            }
+        }
         // A strict pending match is the only frame STUN may take. Everything else keeps its
         // existing Cookie, DATA and Control path, including unknown tuples.
         if !arrival.tcp
@@ -159,7 +234,7 @@ impl Node {
             FrameKind::Data => {
                 bee_wire::hop_fields(bytes)?;
             }
-            _ => {}
+            FrameKind::Control | FrameKind::Cookie | FrameKind::Pmtu => {}
         }
         #[cfg(target_os = "linux")]
         if udp_arrival
@@ -406,6 +481,13 @@ impl Node {
                     Envelope::decode_with_limit(bytes, &self.trust, wall, control_limit)?,
                     false,
                 );
+                // 能力只从刚完成签名验证的同一份原始报文提取。
+                let peer_pmtu = if matches!(envelope.payload, Payload::SessionReady { .. }) {
+                    let signed = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
+                    bee_wire::control::session_ready_pmtu(signed.payload)?
+                } else {
+                    None
+                };
                 // Registering the codec must not activate service handling or transit by itself.
                 #[cfg(target_os = "linux")]
                 let service_enabled = self.service_plane.is_some();
@@ -531,6 +613,62 @@ impl Node {
                     return Err(Error::Invalid("POLICY_FAMILY_DENIED"));
                 }
                 if !self.replay.check(&envelope, bytes, wall)? {
+                    let cached = self.responses.get(&(envelope.origin, envelope.id));
+                    if cached
+                        .and_then(|c| c.ready_ingress)
+                        .is_some_and(|(bound, generation)| {
+                            bound != arrival
+                                || generation.is_some_and(|generation| {
+                                    self.transports
+                                        .sockets
+                                        .get(arrival.socket)
+                                        .is_none_or(|socket| socket.generation() != generation)
+                                })
+                        })
+                    {
+                        return Err(Error::Invalid("READY_WRONG_TRANSPORT"));
+                    }
+                    let missing_ready_ack = cached.is_some_and(|c| {
+                        matches!(envelope.payload, Payload::SessionReady { .. })
+                            && c.ready_ingress.is_some()
+                            && !c.output.iter().any(|packet| {
+                                bee_wire::envelope::SignedFrame::decode(
+                                    &packet.bytes,
+                                    bee_wire::envelope::STREAM_MAX,
+                                )
+                                .ok()
+                                .and_then(|frame| {
+                                    Payload::decode(frame.header.message_type, frame.payload).ok()
+                                })
+                                .is_some_and(|payload| {
+                                    matches!(
+                                        payload,
+                                        Payload::Ack { id, stage: 0 } if id == envelope.id
+                                    )
+                                })
+                            })
+                    });
+                    if missing_ready_ack {
+                        if cached.is_some_and(|c| c.output.len() >= MAX_OUTPUTS) {
+                            return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
+                        }
+                        let ack = self.sign_packet(
+                            peer,
+                            peer,
+                            &Payload::Ack {
+                                id: envelope.id,
+                                stage: 0,
+                            },
+                            wall,
+                            now,
+                            Some(arrival),
+                        )?;
+                        self.responses
+                            .get_mut(&(envelope.origin, envelope.id))
+                            .expect("READY 缓存仍存在")
+                            .output
+                            .push(ack);
+                    }
                     let outputs = self
                         .responses
                         .get(&(envelope.origin, envelope.id))
@@ -720,7 +858,10 @@ impl Node {
                 // Other ACKs track transport receipt, not business success. For local Noise
                 // completion a failed reply must leave the peer free to retry this message.
                 let completion = envelope.recipient == self.id()
-                    && matches!(envelope.payload, Payload::Signal { step: 2 | 3, .. });
+                    && matches!(
+                        envelope.payload,
+                        Payload::Signal { step: 2 | 3, .. } | Payload::SessionReady { .. }
+                    );
                 if !initial
                     && !completion
                     && envelope.payload.needs_ack()
@@ -757,6 +898,7 @@ impl Node {
                         endpoint: arrival,
                         udp_arrival,
                         noise_precharged,
+                        peer_pmtu,
                     },
                     wall,
                     now,
@@ -823,6 +965,24 @@ impl Node {
                         Cached {
                             expires: envelope.expires,
                             output: outputs,
+                            ready_ingress: (envelope.recipient == self.id()
+                                && (matches!(envelope.payload, Payload::SessionReady { .. })
+                                    || (!arrival.tcp
+                                        && matches!(
+                                            envelope.payload,
+                                            Payload::Signal {
+                                                mode: Mode::NeighborAuth,
+                                                ..
+                                            }
+                                        ))))
+                            .then(|| {
+                                (
+                                    arrival,
+                                    (!arrival.tcp).then(|| {
+                                        self.transports.sockets[arrival.socket].generation()
+                                    }),
+                                )
+                            }),
                         },
                     );
                 }
@@ -835,7 +995,9 @@ impl Node {
                 }
                 Ok(())
             }
-            _ => Err(Error::Invalid("UNSUPPORTED_DATAGRAM")),
+            FrameKind::Unknown | FrameKind::Stun | FrameKind::Cookie | FrameKind::Pmtu => {
+                Err(Error::Invalid("UNSUPPORTED_DATAGRAM"))
+            }
         }
     }
 
@@ -857,6 +1019,15 @@ impl Node {
                 matches!(Payload::decode(e.header.message_type, e.payload), Ok(Payload::Signal {id,step:1,..}) if id == retry.handshake))
         }).ok_or(Error::Invalid("COOKIE_RETRY_WRONG_SOURCE"))?;
         let old_id = *old_id;
+        let udp_generation = pending.udp_generation;
+        if udp_generation.is_some_and(|generation| {
+            self.transports
+                .sockets
+                .get(endpoint.socket)
+                .is_none_or(|socket| socket.generation() != generation)
+        }) {
+            return Err(Error::Invalid("HANDSHAKE_SOCKET_CHANGED"));
+        }
         let next = pending.packet.next;
         let socket = pending.packet.socket;
         if next != peer {
@@ -884,6 +1055,7 @@ impl Node {
                 next_at: now.saturating_add(RETRIES[0]),
                 attempt: 0,
                 probe: false,
+                udp_generation,
             },
         );
         self.session_engine.cookie_retry_sent(retry.handshake);
@@ -957,6 +1129,7 @@ impl Node {
                 endpoint,
                 udp_arrival,
                 noise_precharged: false,
+                peer_pmtu: None,
             },
             wall,
             now,

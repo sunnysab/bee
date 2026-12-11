@@ -447,6 +447,7 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
                         next_at: 200,
                         attempt: 0,
                         probe: false,
+                        udp_generation: None,
                     },
                 );
             }
@@ -456,6 +457,7 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
                     Cached {
                         expires: WALL + 60,
                         output: vec![],
+                        ready_ingress: None,
                     },
                 );
             }
@@ -477,6 +479,8 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
                         expected_epoch: None,
                         initiator: false,
                         socket: 0,
+                        udp_generation: None,
+                        local_pmtu: None,
                         address: None,
                         cookie_retries: 0,
                         expires: 10_000,
@@ -950,4 +954,378 @@ fn cookie_admission_and_timeout_do_not_replace_preset_control_routes() {
     node.poll(WALL + 10, 10_000).unwrap();
     assert!(!node.transports.neighbors.contains_key(&client.id()));
     assert_eq!(node.path_runtime.routes[&client.id()], relay.id());
+}
+
+#[test]
+fn failed_ready_reply_keeps_remote_ready_retryable() {
+    let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+    let wall = crate::experiment::WALL;
+    let peer = nodes[1].id();
+    let id = nodes[0].begin_session(peer, wall, 0).unwrap();
+    let mut ready = None;
+    for _ in 0..16 {
+        nodes[0].poll(wall, 0).unwrap();
+        nodes[1].poll(wall, 0).unwrap();
+        if let Some((id, pending)) = nodes[1].pending.iter().find(|(_, pending)| {
+            bee_wire::envelope::SignedFrame::decode(
+                &pending.packet.bytes,
+                bee_wire::envelope::STREAM_MAX,
+            )
+            .is_ok_and(|frame| frame.header.message_type == 2)
+        }) {
+            ready = Some((*id, pending.packet.clone()));
+            break;
+        }
+    }
+    let ready = ready.expect("对端发送 READY");
+    for n in 0..nodes[0].limits.pending {
+        let mut key = [0xff; 16];
+        key[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        nodes[0].pending.insert(
+            key,
+            Pending {
+                packet: ready.1.clone(),
+                next_at: u64::MAX,
+                attempt: 0,
+                probe: false,
+                udp_generation: None,
+            },
+        );
+    }
+    nodes[0].poll(wall, 0).unwrap();
+    assert!(nodes[0].session_engine.handshakes.contains_key(&id));
+    nodes[1].poll(wall, 0).unwrap();
+    assert!(
+        nodes[1].pending.contains_key(&ready.0),
+        "未成功应答时对端应继续重传 READY"
+    );
+    nodes[0].pending.clear();
+    crate::experiment::pump(&mut nodes, 200).unwrap();
+    assert!(nodes[0].session_epoch(peer).is_some());
+}
+
+#[test]
+fn ready_ack_signing_failure_is_retried_after_commit() {
+    let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+    let wall = crate::experiment::WALL;
+    let peer = nodes[1].id();
+    nodes[0].begin_session(peer, wall, 0).unwrap();
+    let mut ready = None;
+    for _ in 0..16 {
+        nodes[0].poll(wall, 0).unwrap();
+        nodes[1].poll(wall, 0).unwrap();
+        if let Some((id, pending)) = nodes[1].pending.iter().find(|(_, pending)| {
+            bee_wire::envelope::SignedFrame::decode(
+                &pending.packet.bytes,
+                bee_wire::envelope::STREAM_MAX,
+            )
+            .is_ok_and(|frame| frame.header.message_type == 2)
+        }) {
+            ready = Some((*id, pending.packet.clone()));
+            break;
+        }
+    }
+    let (message, ready) = ready.expect("对端已发送 READY");
+    nodes[0].signer =
+        bee_core::control::ControlSender::with_sequence_range(1_000_000..1_000_001).unwrap();
+    let source = nodes[1].addresses().unwrap()[0];
+    let mut frame = ready.bytes.clone();
+    assert!(matches!(
+        nodes[0].datagram(source, &mut frame, wall, 0, true),
+        Err(Error::Invalid("SEQUENCE_EXHAUSTED"))
+    ));
+    let epoch = nodes[0].session_epoch(peer).expect("READY 已提交");
+    assert_eq!(nodes[0].signer.remaining(), 0);
+    assert!(matches!(
+        nodes[0].datagram(source, &mut frame, wall, 0, true),
+        Err(Error::Invalid("SEQUENCE_EXHAUSTED"))
+    ));
+    nodes[0].signer =
+        bee_core::control::ControlSender::with_sequence_range(1_000_001..1_000_100).unwrap();
+    nodes[0]
+        .datagram(source, &mut frame, wall, 0, true)
+        .unwrap();
+    assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
+    crate::experiment::pump(&mut nodes, 0).unwrap();
+    assert!(!nodes[1].pending.contains_key(&message), "重传后应收到 ACK");
+}
+
+#[test]
+fn tcp_session_ready_above_udp_limit_is_accepted() {
+    let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+    let wall = crate::experiment::WALL;
+    let ids = [nodes[0].id(), nodes[1].id()];
+    let addresses = [
+        nodes[0].addresses().unwrap()[0],
+        nodes[1].addresses().unwrap()[0],
+    ];
+    let (left, right) = crate::stream::lab_pair(0).unwrap();
+    nodes[0]
+        .attach_tcp(ids[1], 0, addresses[1], left, wall, 0)
+        .unwrap();
+    nodes[1]
+        .attach_tcp(ids[0], 0, addresses[0], right, wall, 0)
+        .unwrap();
+    nodes[0].require_tcp();
+    nodes[1].require_tcp();
+    nodes[0].begin_neighbor(ids[1], wall, 0).unwrap();
+    crate::experiment::pump(&mut nodes, 0).unwrap();
+    nodes[0].begin_session(ids[1], wall, 0).unwrap();
+    let mut ready = None;
+    for _ in 0..64 {
+        nodes[0].poll(wall, 0).unwrap();
+        nodes[1].poll(wall, 0).unwrap();
+        if let Some(pending) = nodes[1].pending.values().find(|pending| {
+            pending.packet.tcp
+                && bee_wire::envelope::SignedFrame::decode(
+                    &pending.packet.bytes,
+                    bee_wire::envelope::STREAM_MAX,
+                )
+                .is_ok_and(|frame| frame.header.message_type == 2)
+        }) {
+            ready = Some(pending.packet.bytes.clone());
+            break;
+        }
+    }
+    let mut frame = ready.expect("TCP READY 已发送");
+    let parsed =
+        bee_wire::envelope::SignedFrame::decode(&frame, bee_wire::envelope::STREAM_MAX).unwrap();
+    let payload_start = parsed.payload.as_ptr() as usize - frame.as_ptr() as usize;
+    let payload_len = parsed.payload.len();
+    let ext_start = payload_start + 66;
+    let ext_len = usize::from(u16::from_be_bytes([frame[ext_start], frame[ext_start + 1]]));
+    let mut insert = ext_start + 2;
+    while insert < ext_start + 2 + ext_len {
+        let ty = u16::from_be_bytes([frame[insert], frame[insert + 1]]);
+        if ty > 3 {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([frame[insert + 2], frame[insert + 3]]));
+        insert += 4 + len;
+    }
+    let extra = bee_core::control::UDP_MAX + 1 - frame.len();
+    assert!(extra >= 4 && ext_len + extra <= bee_wire::control::MAX_EXTENSION_BYTES);
+    let mut tlv = vec![0; extra];
+    tlv[..2].copy_from_slice(&3u16.to_be_bytes());
+    tlv[2..4].copy_from_slice(&((extra - 4) as u16).to_be_bytes());
+    frame.splice(insert..insert, tlv);
+    frame[ext_start..ext_start + 2].copy_from_slice(&((ext_len + extra) as u16).to_be_bytes());
+    frame[payload_start - 2..payload_start]
+        .copy_from_slice(&((payload_len + extra) as u16).to_be_bytes());
+    let body = u16::from_be_bytes([frame[7], frame[8]]) as usize;
+    frame[7..9].copy_from_slice(&((body + extra) as u16).to_be_bytes());
+    let end = frame.len() - 64;
+    let mut signed = b"mesh-control-v1\0".to_vec();
+    signed.extend_from_slice(&frame[4..6]);
+    signed.extend_from_slice(&frame[9..25]);
+    signed.extend_from_slice(&frame[25..end]);
+    frame[end..].copy_from_slice(&nodes[1].identity.sign(&signed));
+    assert_eq!(frame.len(), bee_core::control::UDP_MAX + 1);
+    assert!(
+        Envelope::decode_with_limit(
+            &frame,
+            &nodes[0].trust,
+            wall,
+            bee_wire::envelope::STREAM_MAX
+        )
+        .is_ok()
+    );
+    nodes[0]
+        .datagram_at_from(
+            0,
+            addresses[1],
+            &mut frame,
+            wall,
+            0,
+            (true, Some(bee_core::transport::TransportKind::Tcp4)),
+        )
+        .unwrap();
+    assert!(nodes[0].session_epoch(ids[1]).is_some());
+}
+
+#[test]
+fn tcp_ready_cache_is_retired_with_its_connection_only() {
+    let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+    let wall = crate::experiment::WALL;
+    let ids = [nodes[0].id(), nodes[1].id()];
+    let addresses = [
+        nodes[0].addresses().unwrap()[0],
+        nodes[1].addresses().unwrap()[0],
+    ];
+    let (left, right) = crate::stream::lab_pair(0).unwrap();
+    nodes[0]
+        .attach_tcp(ids[1], 0, addresses[1], left, wall, 0)
+        .unwrap();
+    nodes[1]
+        .attach_tcp(ids[0], 0, addresses[0], right, wall, 0)
+        .unwrap();
+    nodes[0].require_tcp();
+    nodes[1].require_tcp();
+    nodes[0].begin_neighbor(ids[1], wall, 0).unwrap();
+    crate::experiment::pump(&mut nodes, 0).unwrap();
+    nodes[0].begin_session(ids[1], wall, 0).unwrap();
+    let mut ready = None;
+    for _ in 0..64 {
+        nodes[0].poll(wall, 0).unwrap();
+        nodes[1].poll(wall, 0).unwrap();
+        if let Some((id, pending)) = nodes[1].pending.iter().find(|(_, pending)| {
+            pending.packet.tcp
+                && bee_wire::envelope::SignedFrame::decode(
+                    &pending.packet.bytes,
+                    bee_wire::envelope::STREAM_MAX,
+                )
+                .is_ok_and(|frame| frame.header.message_type == 2)
+        }) {
+            ready = Some((*id, pending.packet.clone()));
+            break;
+        }
+    }
+    let (message, ready) = ready.expect("TCP READY 已发送");
+    crate::experiment::pump(&mut nodes, 0).unwrap();
+    let key = (ids[1], message);
+    let bound = nodes[0].responses[&key].ready_ingress.unwrap().0;
+    assert!(bound.tcp);
+    let before = nodes[0].stats.tcp_sent_frames;
+    nodes[1].transmit(&ready, 0).unwrap();
+    crate::experiment::pump(&mut nodes, 0).unwrap();
+    assert!(
+        nodes[0].stats.tcp_sent_frames > before,
+        "原连接重传 READY 应获得缓存响应"
+    );
+    let other = (ids[1], [0xaa; 16]);
+    let generation = nodes[0].transports.sockets[0].generation();
+    nodes[0].responses.insert(
+        other,
+        Cached {
+            expires: wall + 60,
+            output: Vec::new(),
+            ready_ingress: Some((
+                Endpoint {
+                    tcp: false,
+                    ..bound
+                },
+                Some(generation),
+            )),
+        },
+    );
+    let (left, right) = crate::stream::lab_pair(0).unwrap();
+    nodes[0]
+        .attach_tcp(ids[1], 0, addresses[1], left, wall, 0)
+        .unwrap();
+    nodes[1]
+        .attach_tcp(ids[0], 0, addresses[0], right, wall, 0)
+        .unwrap();
+    assert!(!nodes[0].responses.contains_key(&key));
+    assert!(nodes[0].responses.contains_key(&other));
+    nodes[0].begin_neighbor(ids[1], wall, 1).unwrap();
+    crate::experiment::pump(&mut nodes, 1).unwrap();
+    assert!(nodes[0].transports.tcp[&(0, addresses[1])].ready);
+    let before = nodes[0].stats.tcp_sent_frames;
+    nodes[1].transmit(&ready, 1).unwrap();
+    nodes[1].poll(wall, 1).unwrap();
+    nodes[0].poll(wall, 1).unwrap();
+    assert_eq!(
+        nodes[0].stats.tcp_sent_frames, before,
+        "新连接不得重发旧 READY 的缓存响应"
+    );
+}
+
+#[test]
+fn new_ready_handshake_succeeds_after_real_udp_rebinding() {
+    let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+    let wall = crate::experiment::WALL;
+    let ids = [nodes[0].id(), nodes[1].id()];
+    crate::experiment::session(&mut nodes, 0, 1, 0).unwrap();
+    let reverse = crate::experiment::path(&mut nodes, &[1, 0], 0).unwrap();
+    let prior_hop = nodes[0].neighbor_epoch(ids[1]).unwrap();
+    let prior_session = nodes[0].session_epoch(ids[1]).unwrap();
+    let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
+    replacement.set_nonblocking(true).unwrap();
+    let remote = replacement.local_addr().unwrap();
+    nodes[1].transports.sockets[0] = replacement.into();
+    let packet = crate::experiment::ipv4(&[0x5a; 100]);
+    nodes[1].send_packet(reverse, &packet, 8, None, 1).unwrap();
+    crate::experiment::pump(&mut nodes, 1).unwrap();
+    assert_eq!(
+        nodes[0]
+            .ready_data_endpoint(ids[1], 1, None)
+            .unwrap()
+            .address,
+        remote
+    );
+    nodes[0].begin_neighbor_at(ids[1], remote, wall, 2).unwrap();
+    crate::experiment::pump(&mut nodes, 2).unwrap();
+    assert_ne!(nodes[0].neighbor_epoch(ids[1]), Some(prior_hop));
+    nodes[0].begin_session(ids[1], wall, 3).unwrap();
+    crate::experiment::pump(&mut nodes, 3).unwrap();
+    assert_ne!(nodes[0].session_epoch(ids[1]), Some(prior_session));
+    assert_eq!(
+        nodes[0].session_epoch(ids[1]),
+        nodes[1].session_epoch(ids[0])
+    );
+}
+
+#[test]
+fn duplicate_local_ready_on_another_udp_tuple_is_not_replayed() {
+    let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], true).unwrap();
+    let wall = crate::experiment::WALL;
+    let peer = nodes[1].id();
+    nodes[0].begin_session(peer, wall, 0).unwrap();
+    let mut ready = None;
+    for _ in 0..16 {
+        nodes[0].poll(wall, 0).unwrap();
+        nodes[1].poll(wall, 0).unwrap();
+        if let Some((id, pending)) = nodes[1].pending.iter().find(|(_, pending)| {
+            bee_wire::envelope::SignedFrame::decode(
+                &pending.packet.bytes,
+                bee_wire::envelope::STREAM_MAX,
+            )
+            .is_ok_and(|frame| frame.header.message_type == 2)
+        }) {
+            ready = Some((*id, pending.packet.clone()));
+            break;
+        }
+    }
+    let (message, ready) = ready.expect("对端发送 READY");
+    assert!(!ready.address.is_ipv6());
+    nodes[0].poll(wall, 0).unwrap();
+    assert!(nodes[0].responses.contains_key(&(peer, message)));
+    let before = nodes[0].stats.udp_sent_frames;
+    let alternate = nodes[0].addresses().unwrap()[1];
+    nodes[1].transports.sockets[1]
+        .send_to(&ready.bytes, alternate)
+        .unwrap();
+    nodes[0].poll(wall, 0).unwrap();
+    assert_eq!(
+        nodes[0].stats.udp_sent_frames, before,
+        "另一个已验证 tuple 不得触发 READY 缓存重发"
+    );
+    assert_eq!(
+        nodes[0].stats.drop_reasons.get("READY_WRONG_TRANSPORT"),
+        Some(&1)
+    );
+    let original = nodes[0].addresses().unwrap()[0];
+    nodes[1].transports.sockets[0]
+        .send_to(&ready.bytes, original)
+        .unwrap();
+    nodes[0].poll(wall, 0).unwrap();
+    assert!(
+        nodes[0].stats.udp_sent_frames > before,
+        "原 tuple 的重复 READY 应继续重发缓存响应"
+    );
+    let replacement = nodes[0].transports.sockets[0].try_clone().unwrap();
+    nodes[0].transports.sockets[0] = replacement.into();
+    let after = nodes[0].stats.udp_sent_frames;
+    nodes[1].transports.sockets[0]
+        .send_to(&ready.bytes, original)
+        .unwrap();
+    nodes[0].poll(wall, 0).unwrap();
+    assert_eq!(
+        nodes[0].stats.udp_sent_frames, after,
+        "相同地址的新 socket 代次不得继承旧 READY 缓存"
+    );
+    assert_eq!(
+        nodes[0].stats.drop_reasons.get("READY_WRONG_TRANSPORT"),
+        Some(&2)
+    );
 }

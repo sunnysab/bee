@@ -341,6 +341,7 @@ impl Handshake {
             hash,
             send: Arc::new(send),
             receive: Arc::new(receive),
+            pmtu_max: None,
         })
     }
 
@@ -501,6 +502,8 @@ pub struct NeighborSession {
     pub hash: [u8; 32],
     pub send: Arc<HopKey>,
     pub receive: Arc<HopKey>,
+    /// 邻居通过当前 epoch 的签名 READY 声明的探测上限。
+    pub pmtu_max: Option<u16>,
 }
 
 pub struct Session {

@@ -126,13 +126,22 @@ fn both_declared_families_cap_the_whole_chain_at_1452() {
         }
     }
     session(&mut nodes, 0, 2, 0).unwrap();
-    // The IPv6 seat proves 1452 only, so 1472 is refused by the same chain that just worked.
-    assert!(propose(&mut nodes, &[0, 1, 2], 1472, 0).is_none());
-    let p = propose(&mut nodes, &[0, 1, 2], 1452, 10).unwrap();
+    pump(&mut nodes, 16_000).unwrap();
+    pump(&mut nodes, 17_000).unwrap();
+    // 未在当前 epoch 协商的 IPv4 元组保持 1200，不能借用 IPv6 的确认。
+    assert!(propose(&mut nodes, &[0, 1, 2], 1452, 17_000).is_none());
+    for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+        prefer_family(&mut nodes, a, b, true);
+    }
+    // IPv6 真实 ACK 确认 1452，整个路径受该出口限制。
+    assert!(propose(&mut nodes, &[0, 1, 2], 1472, 17_000).is_none());
+    let p = propose(&mut nodes, &[0, 1, 2], 1452, 17_010).unwrap();
     let packet = ip(1408, true);
-    let frames = nodes[0].send_packet(p, &packet, 8, Some(true), 10).unwrap();
+    let frames = nodes[0]
+        .send_packet(p, &packet, 8, Some(true), 17_010)
+        .unwrap();
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1452]);
-    pump(&mut nodes, 10).unwrap();
+    pump(&mut nodes, 17_010).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
 }
 
@@ -210,15 +219,16 @@ fn the_send_guard_admits_an_exact_budget_frame_and_refuses_one_more_byte() {
         declare(&mut nodes, a, b, false, 1500).unwrap();
     }
     session(&mut nodes, 0, 1, 0).unwrap();
-    let p = propose(&mut nodes, &[0, 1], 1472, 0).unwrap();
-    let frames = wire(&nodes[0], p, &ip(1428, false), 1472, 10);
+    pump(&mut nodes, 1_000).unwrap();
+    let p = propose(&mut nodes, &[0, 1], 1472, 1_000).unwrap();
+    let frames = wire(&nodes[0], p, &ip(1428, false), 1472, 1_010);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].len(), 1472);
     let before = (
         nodes[0].stats.udp_sent_frames,
         nodes[0].stats.wire_sent_data,
     );
-    emit(&mut nodes, 0, p, &frames[0], 10).unwrap();
+    emit(&mut nodes, 0, p, &frames[0], 1_010).unwrap();
     assert_eq!(
         (
             nodes[0].stats.udp_sent_frames,
@@ -226,13 +236,13 @@ fn the_send_guard_admits_an_exact_budget_frame_and_refuses_one_more_byte() {
         ),
         (before.0 + 1, before.1 + 1)
     );
-    pump(&mut nodes, 10).unwrap();
+    pump(&mut nodes, 1_010).unwrap();
     assert_eq!(nodes[1].receive_ip().unwrap().packet, ip(1428, false));
     // One byte more is over the selected seat and must not be counted as a send.
     let mut over = frames[0].clone();
     over.push(0);
     assert!(matches!(
-        emit(&mut nodes, 0, p, &over, 20),
+        emit(&mut nodes, 0, p, &over, 1_020),
         Err(Error::Invalid("PATH_MTU_EXCEEDED"))
     ));
     assert_eq!(
@@ -242,7 +252,7 @@ fn the_send_guard_admits_an_exact_budget_frame_and_refuses_one_more_byte() {
         ),
         (before.0 + 1, before.1 + 1)
     );
-    pump(&mut nodes, 20).unwrap();
+    pump(&mut nodes, 1_020).unwrap();
     assert!(nodes[1].receive_ip().is_none());
 }
 
@@ -260,24 +270,50 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
     prefer_family(&mut nodes, 1, 0, false);
     prefer_family(&mut nodes, 1, 2, true);
     prefer_family(&mut nodes, 2, 1, true);
+    let first_peer = nodes[1].id();
+    let first_remote = nodes[1].addresses().unwrap()[socket_of(&nodes[1], false)];
+    nodes[0]
+        .begin_neighbor_at(first_peer, first_remote, WALL, 0)
+        .unwrap();
+    pump(&mut nodes, 0).unwrap();
     session(&mut nodes, 0, 2, 0).unwrap();
-    let p = propose(&mut nodes, &[0, 1, 2], 1452, 0).unwrap();
+    pump(&mut nodes, 16_000).unwrap();
+    pump(&mut nodes, 17_000).unwrap();
+    let ingress = nodes[0]
+        .ready_data_endpoint(nodes[1].id(), 17_000, Some(false))
+        .unwrap();
+    let egress = nodes[1]
+        .ready_data_endpoint(nodes[2].id(), 17_000, Some(true))
+        .unwrap();
+    assert_eq!(
+        nodes[0]
+            .outbound_budget(nodes[1].id(), ingress, 17_000)
+            .unwrap(),
+        1472
+    );
+    assert_eq!(
+        nodes[1]
+            .outbound_budget(nodes[2].id(), egress, 17_000)
+            .unwrap(),
+        1452
+    );
+    let p = propose(&mut nodes, &[0, 1, 2], 1452, 17_000).unwrap();
     let packet = ip(1408, false);
     let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(false), 10)
+        .send_packet(p, &packet, 8, Some(false), 17_010)
         .unwrap();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].len(), 1452);
-    pump(&mut nodes, 10).unwrap();
+    pump(&mut nodes, 17_010).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
     assert_eq!(nodes[1].stats.forwarded, 1);
     assert_eq!(nodes[1].session_count(), 0);
     // The ingress seat proves 1472, the egress seat only 1452: the relay must use the egress one.
-    let over = wire(&nodes[0], p, &ip(1409, false), 1453, 10);
+    let over = wire(&nodes[0], p, &ip(1409, false), 1453, 17_010);
     assert_eq!(over.len(), 1);
     assert_eq!(over[0].len(), 1453);
-    emit(&mut nodes, 0, p, &over[0], 20).unwrap();
-    pump(&mut nodes, 20).unwrap();
+    emit(&mut nodes, 0, p, &over[0], 17_020).unwrap();
+    pump(&mut nodes, 17_020).unwrap();
     assert_eq!(
         nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
         Some(&1)
@@ -287,8 +323,10 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
     assert!(nodes[2].receive_ip().is_none());
     // The rejected frame never reaches the end-to-end Session, Counter or Label.
     let next = ip(1000, false);
-    nodes[0].send_packet(p, &next, 8, Some(false), 30).unwrap();
-    pump(&mut nodes, 30).unwrap();
+    nodes[0]
+        .send_packet(p, &next, 8, Some(false), 17_030)
+        .unwrap();
+    pump(&mut nodes, 17_030).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, next);
 }
 
@@ -302,12 +340,13 @@ fn signed_budget_limits_destination_and_relay_without_consuming_replay() {
         }
         let target = *chain.last().unwrap();
         session(&mut nodes, 0, target, 0).unwrap();
-        let path = propose(&mut nodes, &chain, 1200, 0).unwrap();
+        pump(&mut nodes, 1_000).unwrap();
+        let path = propose(&mut nodes, &chain, 1200, 1_000).unwrap();
         let packet = ip(1280, false);
-        let frames = wire(&nodes[0], path, &packet, 1200, 1);
+        let frames = wire(&nodes[0], path, &packet, 1200, 1_001);
         assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
 
-        let route = nodes[0].path_runtime.paths.route(path, 0).unwrap();
+        let route = nodes[0].path_runtime.paths.route(path, 1).unwrap();
         let crate::IngressMode::HopAuth { epoch } = route.mode else {
             panic!("hop auth required")
         };
@@ -318,8 +357,8 @@ fn signed_budget_limits_destination_and_relay_without_consuming_replay() {
             .tag(path, route.generation, &oversized)
             .unwrap();
         oversized.extend(tag);
-        emit(&mut nodes, 0, path, &oversized, 1).unwrap();
-        pump(&mut nodes, 1).unwrap();
+        emit(&mut nodes, 0, path, &oversized, 1_001).unwrap();
+        pump(&mut nodes, 1_001).unwrap();
         assert_eq!(
             nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
             Some(&1)
@@ -329,9 +368,9 @@ fn signed_budget_limits_destination_and_relay_without_consuming_replay() {
 
         // 超长帧未消耗 Hop replay，同一分片随后仍可正常重组。
         for frame in &frames {
-            emit(&mut nodes, 0, path, frame, 2).unwrap();
+            emit(&mut nodes, 0, path, frame, 1_002).unwrap();
         }
-        pump(&mut nodes, 2).unwrap();
+        pump(&mut nodes, 1_002).unwrap();
         assert_eq!(nodes[target].receive_ip().unwrap().packet, packet);
         if chain.len() == 3 {
             assert_eq!(nodes[1].stats.forwarded, 2);
@@ -343,17 +382,24 @@ fn signed_budget_limits_destination_and_relay_without_consuming_replay() {
 fn an_inner_ipv6_1280_fragments_over_an_ipv6_1280_underlay() {
     let mut nodes = setup_hop(2, &[(0, 1)], true).unwrap();
     for (a, b) in [(0, 1), (1, 0)] {
-        // The IPv4 seat stays large so the IPv6 link alone sets the 1232B budget.
+        // 两族都声明 MTU，仅在已完成协商的 IPv6 元组上建立高预算路径。
         declare(&mut nodes, a, b, false, 1500).unwrap();
         declare(&mut nodes, a, b, true, 1280).unwrap();
     }
+    for (a, b) in [(0, 1), (1, 0)] {
+        prefer_family(&mut nodes, a, b, true);
+    }
     session(&mut nodes, 0, 1, 0).unwrap();
-    let p = propose(&mut nodes, &[0, 1], 1232, 0).unwrap();
+    pump(&mut nodes, 16_000).unwrap();
+    pump(&mut nodes, 17_000).unwrap();
+    let p = propose(&mut nodes, &[0, 1], 1232, 17_000).unwrap();
     let packet = ip(1280, true);
-    let frames = nodes[0].send_packet(p, &packet, 8, Some(true), 10).unwrap();
+    let frames = nodes[0]
+        .send_packet(p, &packet, 8, Some(true), 17_010)
+        .unwrap();
     // 1232 - 44 = 1188 payload ceiling: 1176 + 104 chunk bytes, whole frames 1232B and 160B.
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1232, 160]);
-    pump(&mut nodes, 10).unwrap();
+    pump(&mut nodes, 17_010).unwrap();
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
 }
 
@@ -364,14 +410,18 @@ fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
         declare(&mut nodes, a, b, false, 1500).unwrap();
     }
     session(&mut nodes, 0, 1, 0).unwrap();
-    let ab = propose(&mut nodes, &[0, 1], 1452, 0).unwrap();
-    let ba = propose(&mut nodes, &[1, 0], 1452, 0).unwrap();
+    pump(&mut nodes, 1_000).unwrap();
+    let ab = propose(&mut nodes, &[0, 1], 1452, 1_000).unwrap();
+    let ba = propose(&mut nodes, &[1, 0], 1452, 1_000).unwrap();
     let packet = ip(1280, true);
     assert_eq!(
-        nodes[0].send_packet(ab, &packet, 8, None, 0).unwrap().len(),
+        nodes[0]
+            .send_packet(ab, &packet, 8, None, 1_000)
+            .unwrap()
+            .len(),
         1
     );
-    pump(&mut nodes, 0).unwrap();
+    pump(&mut nodes, 1_000).unwrap();
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     let source = nodes[0].id();
     let epoch = nodes[1].session_epoch(source).unwrap();
@@ -383,19 +433,19 @@ fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
     nodes[0].transports.sockets[0] = replacement.into();
     // A conservative authenticated trigger can pay for the reachability challenge.
     nodes[0]
-        .send_ip(ab, &ip(900, false), 8, None, 1000)
+        .send_ip(ab, &ip(900, false), 8, None, 2_000)
         .unwrap();
-    pump(&mut nodes, 1000).unwrap();
+    pump(&mut nodes, 2_000).unwrap();
     assert_eq!(nodes[1].stats.rebind_commits, 1);
-    assert_eq!(nodes[1].endpoint(source, 1000, None).unwrap(), address);
+    assert_eq!(nodes[1].endpoint(source, 2_000, None).unwrap(), address);
     assert_eq!(nodes[1].session_epoch(source), Some(epoch));
-    let frames = nodes[1].send_packet(ba, &packet, 8, None, 1001).unwrap();
+    let frames = nodes[1].send_packet(ba, &packet, 8, None, 2_001).unwrap();
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
-    pump(&mut nodes, 1001).unwrap();
+    pump(&mut nodes, 2_001).unwrap();
     assert_eq!(nodes[0].receive_ip().unwrap().packet, packet);
     let hops = vec![nodes[1].id(), source];
     assert!(matches!(
-        nodes[1].install_with_budget(hops, 60, 1452, WALL + 1, 1001),
+        nodes[1].install_with_budget(hops, 60, 1452, WALL + 2, 2_001),
         Err(Error::Invalid("PATH_MTU_EXCEEDED"))
     ));
 }

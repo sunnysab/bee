@@ -420,6 +420,10 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
 }
 
 impl Resource {
+    pub(super) fn index(&self) -> u32 {
+        self.index
+    }
+
     /// 创建同一进程持有的 TUN；不创建其他 Bee 进程。
     pub(super) fn create(config: Config, deadline: Instant) -> Result<(Self, crate::tun::Tun)> {
         require_tool_net_admin()?;

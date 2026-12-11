@@ -301,14 +301,18 @@ impl Node {
                 }
                 // Read Bench support from the bytes that just verified this signature, before the
                 // handler freezes it into the Session. A legacy sender reports false.
-                let peer_bench =
-                    matches!(&e.payload, Payload::SessionReady { .. }) && e.bench_supported(raw)?;
+                let peer_bench = matches!(&e.payload, Payload::SessionReady { .. })
+                    && e.bench_supported_with_limit(raw, self.control_carrier_limit(endpoint))?;
+                let peer_pmtu = admitted.peer_pmtu();
+                if !neighbor_mode && peer_pmtu.is_some() {
+                    return Err(Error::Invalid("PMTU_READY_REQUIRES_NEIGHBOR"));
+                }
                 self.signal_at(
                     e,
                     wall,
                     now,
                     (Some(endpoint), udp_arrival),
-                    peer_bench,
+                    (peer_bench, peer_pmtu),
                     noise_precharged,
                 )
             }

@@ -59,6 +59,8 @@ pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
 /// Old senders omit it, old receivers ignore it, and a relay forwards the signed
 /// bytes unchanged. It only extends the existing signature domain.
 pub const BENCH_CAPABILITY_TLV: u16 = 0x0001;
+/// 一跳 PMTU 探测能力，值为所支持的最大 UDP 负载长度。
+pub const PMTU_CAPABILITY_TLV: u16 = 0x0002;
 /// Fixed `SESSION_READY` fields before `ExtensionsLen`.
 const SESSION_READY_FIXED: usize = 66;
 pub const PEERING_READY_TLV: u16 = 0x800a;
@@ -735,6 +737,31 @@ impl Payload {
         Ok(b)
     }
 
+    /// 对邻居 SESSION_READY 增加非关键 PMTU 能力字段。
+    pub fn encode_session_ready_with_pmtu(&self, max_udp: u16) -> Result<Vec<u8>, ControlError> {
+        if !matches!(self, Self::SessionReady { .. }) {
+            return Err(invalid("pmtu capability requires session ready"));
+        }
+        if !(1200..=1472).contains(&max_udp) {
+            return Err(ControlError::Extensions("pmtu capability"));
+        }
+        let mut b = self.encode()?;
+        let ext = b.split_off(SESSION_READY_FIXED);
+        if ext.len() < 2 || usize::from(u16::from_be_bytes([ext[0], ext[1]])) != ext.len() - 2 {
+            return Err(ControlError::Extensions("extension length mismatch"));
+        }
+        let len = ext.len() - 2 + 6;
+        if len > MAX_EXTENSION_BYTES {
+            return Err(ControlError::Extensions("extension block too large"));
+        }
+        b.extend(u16_len(len)?.to_be_bytes());
+        b.extend(PMTU_CAPABILITY_TLV.to_be_bytes());
+        b.extend(2u16.to_be_bytes());
+        b.extend(max_udp.to_be_bytes());
+        b.extend_from_slice(&ext[2..]);
+        Ok(b)
+    }
+
     pub fn decode(code: u8, b: &[u8]) -> Result<Self, ControlError> {
         Self::decode_in_scope(code, b, false)
     }
@@ -1403,6 +1430,27 @@ pub fn session_ready_has_bench(payload: &[u8]) -> Result<bool, ControlError> {
     Ok(bench)
 }
 
+/// 从已经验证的 SESSION_READY 原始负载读取 PMTU 能力。
+pub fn session_ready_pmtu(payload: &[u8]) -> Result<Option<u16>, ControlError> {
+    if !matches!(
+        Payload::decode(0x02, payload)?,
+        Payload::SessionReady { .. }
+    ) {
+        return Err(invalid("pmtu capability requires session ready"));
+    }
+    let mut rest = &payload[SESSION_READY_FIXED + 2..];
+    while !rest.is_empty() {
+        let ty = u16::from_be_bytes([rest[0], rest[1]]);
+        let len = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        let value = &rest[4..4 + len];
+        if ty == PMTU_CAPABILITY_TLV {
+            return Ok(Some(u16::from_be_bytes([value[0], value[1]])));
+        }
+        rest = &rest[4 + len..];
+    }
+    Ok(None)
+}
+
 /// Walks a bounded strictly ordered TLV block without re-encoding signed bytes.
 fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError> {
     if rest.len() > MAX_EXTENSION_BYTES {
@@ -1515,6 +1563,19 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                     return Err(ControlError::Extensions("bench capability"));
                 }
             }
+            (PMTU_CAPABILITY_TLV, Payload::SessionReady { .. }) => {
+                let [a, b] = *value else {
+                    return Err(ControlError::Extensions("pmtu capability length"));
+                };
+                if !(1200..=1472).contains(&u16::from_be_bytes([a, b])) {
+                    return Err(ControlError::Extensions("pmtu capability"));
+                }
+            }
+            (PMTU_CAPABILITY_TLV, _) => {
+                return Err(ControlError::Extensions(
+                    "pmtu capability requires session ready",
+                ));
+            }
             (FRAME_BUDGET_TLV, Payload::Request(request)) => {
                 let bytes: [u8; 2] = value
                     .try_into()
@@ -1586,6 +1647,30 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod peering_tests {
     use super::*;
+
+    #[test]
+    fn ready_pmtu_capability_is_optional_and_strict() {
+        let ready = Payload::SessionReady {
+            id: [1; 16],
+            epoch: [2; 16],
+            hash: [3; 32],
+            data_version: 1,
+            control_version: 1,
+            fragmentation: false,
+        };
+        assert_eq!(session_ready_pmtu(&ready.encode().unwrap()).unwrap(), None);
+        for max in [1200, 1472] {
+            let payload = ready.encode_session_ready_with_pmtu(max).unwrap();
+            assert_eq!(Payload::decode(0x02, &payload).unwrap(), ready);
+            assert_eq!(session_ready_pmtu(&payload).unwrap(), Some(max));
+        }
+        assert!(ready.encode_session_ready_with_pmtu(1199).is_err());
+        assert!(ready.encode_session_ready_with_pmtu(1473).is_err());
+        let mut malformed = ready.encode_session_ready_with_pmtu(1472).unwrap();
+        malformed[SESSION_READY_FIXED + 6..SESSION_READY_FIXED + 8]
+            .copy_from_slice(&1473u16.to_be_bytes());
+        assert!(session_ready_pmtu(&malformed).is_err());
+    }
 
     #[test]
     fn tickets_are_required_on_the_first_two_peering_signals_only() {

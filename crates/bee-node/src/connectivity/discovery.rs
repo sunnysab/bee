@@ -3904,7 +3904,7 @@ mod rebind_proof_tests {
             .enable_time()
             .build()?;
         let scratch = Scratch::new()?;
-        let mut nodes = experiment::setup_hop(2, &[(0, 1)], false)?;
+        let mut nodes = experiment::setup_hop(2, &[(0, 1)], true)?;
         experiment::session(&mut nodes, 0, 1, 0)?;
         let path = experiment::path(&mut nodes, &[0, 1], 0)?;
         let source = nodes[0].id();
@@ -3928,7 +3928,11 @@ mod rebind_proof_tests {
         let epoch = nodes[1]
             .neighbor_epoch(source)
             .expect("authenticated neighbor");
-        let endpoint = nodes[1].ready_data_endpoint(source, 0, None)?;
+        let endpoint = nodes[1].ready_data_endpoint(source, 0, Some(false))?;
+        let sibling = nodes[1].ready_data_endpoint(source, 0, Some(true))?;
+        let sibling_key = nodes[1]
+            .udp_pmtu_key(source, sibling, 0)
+            .expect("validated sibling UDP tuple");
         let key = nodes[1]
             .udp_pmtu_key(source, endpoint, 0)
             .expect("validated UDP tuple");
@@ -3945,6 +3949,12 @@ mod rebind_proof_tests {
             sent_at: 1_000,
             len: 1200,
             quote: [0; crate::native::PMTU_QUOTE_LEN],
+        });
+        nodes[1].transports.pmtu_sent.push_back(PmtuSent {
+            key: sibling_key,
+            sent_at: 1_000,
+            len: 1200,
+            quote: [0x5a; crate::native::PMTU_QUOTE_LEN],
         });
         let discovery = nodes[1].discovery.as_mut().expect("enabled discovery");
         let generation = discovery.generation.load(Ordering::Acquire);
@@ -3966,7 +3976,7 @@ mod rebind_proof_tests {
         replacement.set_nonblocking(true)?;
         nodes[0].transports.sockets[0] = replacement.into();
         let frame = experiment::ipv4(&[0x5a; 880]);
-        nodes[0].send_ip(path, &frame, 8, None, 1_000)?;
+        nodes[0].send_ip(path, &frame, 8, Some(false), 1_000)?;
         nodes[1].poll(experiment::WALL + 1, 1_000)?;
         nodes[0].poll(experiment::WALL + 1, 1_000)?;
         nodes[1].poll(experiment::WALL + 1, 1_000)?;
@@ -3978,7 +3988,16 @@ mod rebind_proof_tests {
                 .pmtu_egress
                 .contains_key(&(source, endpoint))
         );
-        assert!(nodes[1].transports.pmtu_sent.is_empty());
+        assert!(
+            nodes[1]
+                .transports
+                .pmtu_sent
+                .iter()
+                .all(|sent| sent.key != key)
+        );
+        assert!(nodes[1].transports.pmtu_sent.iter().any(|sent| {
+            sent.key == sibling_key && sent.quote == [0x5a; crate::native::PMTU_QUOTE_LEN]
+        }));
         assert_eq!(
             nodes[1].discovery.as_ref().unwrap().admission.attempts[&(source, old_v4)]
                 .authenticated,

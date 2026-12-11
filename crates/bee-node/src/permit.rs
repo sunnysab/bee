@@ -1307,6 +1307,7 @@ pub(crate) mod tests {
                     next_at: 0,
                     attempt: 0,
                     probe: true,
+                    udp_generation: None,
                 },
             );
         }

@@ -63,6 +63,7 @@ impl Bucket {
 pub(crate) struct Cached {
     pub(crate) expires: u64,
     pub(crate) output: Vec<Datagram>,
+    pub(crate) ready_ingress: Option<(Endpoint, Option<u64>)>,
 }
 
 #[derive(Default, Debug)]
@@ -393,6 +394,7 @@ impl Node {
         #[cfg(not(target_os = "linux"))]
         let rebindings = Rebindings::new(rebind_config)?;
         let mut sockets = Vec::new();
+        let mut pmtu_socket_ready = Vec::new();
         for address in addresses {
             // Linux 的外层 socket 由 permit 声明并在创建后开启 PMTU 错误归属；
             // Android 没有 permit，也没有 `IP_RECVERR` 错误队列，直接建普通 UDP socket。
@@ -405,8 +407,20 @@ impl Node {
             let socket = UdpSocket::bind(address)?;
             socket.set_nonblocking(true)?;
             #[cfg(target_os = "linux")]
-            native::configure_mesh_pmtu(&socket)?;
-            sockets.push(socket.into());
+            let pmtu_ready = {
+                let configured = native::configure_mesh_pmtu(&socket).is_ok();
+                // 无法确定 DirectPolicy 的出口时只停用主动测量，继续使用原 UDP socket。
+                configured
+                    && match &permit {
+                        Some(_) => !socket.local_addr()?.ip().to_canonical().is_unspecified(),
+                        None => native::bind_direct_pmtu_device(&socket),
+                    }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let pmtu_ready = false;
+            let socket: runtime::Io<UdpSocket> = socket.into();
+            pmtu_socket_ready.push(pmtu_ready.then_some(socket.generation()));
+            sockets.push(socket);
         }
         Ok(Self {
             #[cfg(target_os = "linux")]
@@ -446,7 +460,12 @@ impl Node {
             admission: Admission::new(&limits),
             limits,
             label_rates: BTreeMap::new(),
-            transports: NeighborTransports::new(sockets, require_hop_auth, rebindings),
+            transports: NeighborTransports::new(
+                sockets,
+                pmtu_socket_ready,
+                require_hop_auth,
+                rebindings,
+            ),
             native_io: NativeIo::new(permit, policy),
             native_depth: 0,
             signer: ControlSender::default(),
@@ -549,6 +568,23 @@ impl Node {
     pub fn id(&self) -> NodeId {
         self.identity.id()
     }
+    /// 自有 TUN 不能作为主动 PMTU 探测的出口；DATA socket 保持原样。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exclude_tun_pmtu(&mut self, tun_index: u32) {
+        for (socket, ready) in self
+            .transports
+            .sockets
+            .iter()
+            .zip(&mut self.transports.pmtu_socket_ready)
+        {
+            if tun_index == 0
+                || native::bound_udp_interface(socket).is_none_or(|index| index == tun_index)
+            {
+                *ready = None;
+            }
+        }
+    }
+
     pub fn addresses(&self) -> Result<Vec<SocketAddr>> {
         self.transports
             .sockets
@@ -697,6 +733,270 @@ impl Node {
 mod node_flow_tests {
     use super::*;
     use crate::experiment::{WALL, setup_hop};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_tun_disables_pmtu_without_changing_udp_data() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        for mode in 0..3 {
+            let identity = Identity::generate().unwrap();
+            let mut trust = Trust::new(bee_core::identity::network_id(&identity.public()));
+            trust.add(identity.public(), true, true);
+            let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
+            let index = native::bound_udp_interface(&node.transports.sockets[0]).unwrap();
+            assert!(node.transports.pmtu_platform_ready(0));
+            let tun_index = if mode == 1 { index + 1 } else { index };
+            if mode == 2 {
+                let unbound = UdpSocket::bind("127.0.0.1:0").unwrap();
+                unbound.set_nonblocking(true).unwrap();
+                node.transports.sockets[0] = unbound.into();
+                node.transports.pmtu_socket_ready[0] =
+                    Some(node.transports.sockets[0].generation());
+                assert_eq!(
+                    native::bound_udp_interface(&node.transports.sockets[0]),
+                    None
+                );
+            }
+            let before = node.transports.sockets[0].generation();
+            node.exclude_tun_pmtu(tun_index);
+            assert_eq!(node.transports.pmtu_platform_ready(0), mode == 1);
+            assert_eq!(node.transports.sockets[0].generation(), before);
+            node.send_udp_checked(0, None, receiver.local_addr().unwrap(), b"data")
+                .unwrap();
+            let mut bytes = [0; 8];
+            let (length, _) = receiver.recv_from(&mut bytes).unwrap();
+            assert_eq!(&bytes[..length], b"data");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_device_bind_failure_disables_pmtu_and_keeps_udp_data() {
+        use crate::native::socket_test::{self, Fault};
+
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new(bee_core::identity::network_id(&identity.public()));
+        trust.add(identity.public(), true, true);
+        let mut node = socket_test::with(Vec::new(), "127.0.0.1:0".parse().unwrap(), |state| {
+            state.borrow_mut().inject(Fault::BindDevice);
+            let node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
+            assert_eq!(state.borrow().consumed, 1);
+            node
+        });
+        assert!(!node.transports.pmtu_platform_ready(0));
+        let mut recverr: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&recverr) as libc::socklen_t;
+        // SAFETY: recverr and length are valid writable buffers for an integer socket option.
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    std::os::fd::AsRawFd::as_raw_fd(&node.transports.sockets[0]),
+                    libc::IPPROTO_IP,
+                    libc::IP_RECVERR,
+                    std::ptr::from_mut(&mut recverr).cast(),
+                    &mut length,
+                )
+            },
+            0
+        );
+        assert_eq!(recverr, 1);
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        node.send_udp_checked(0, None, receiver.local_addr().unwrap(), b"data")
+            .unwrap();
+        let mut buffer = [0; 8];
+        let (len, _) = receiver.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..len], b"data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wildcard_socket_disables_pmtud_and_keeps_udp_data() {
+        use bee_core::native::Protocol;
+        use std::{
+            net::{IpAddr, SocketAddrV4},
+            os::fd::AsRawFd,
+        };
+
+        struct WildcardPolicy(DirectPolicy);
+        impl TransportPolicy for WildcardPolicy {
+            fn check_alive(&self) -> Result<()> {
+                self.0.check_alive()
+            }
+            fn check_identity(&self, peer: NodeId) -> Result<()> {
+                self.0.check_identity(peer)
+            }
+            fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
+                self.0.check_endpoint(protocol, remote)
+            }
+            fn check_peer(
+                &self,
+                protocol: Protocol,
+                peer: NodeId,
+                remote: SocketAddr,
+            ) -> Result<()> {
+                self.0.check_peer(protocol, peer, remote)
+            }
+            fn check_bind(&self, _protocol: Protocol, _address: SocketAddr) -> Result<u32> {
+                Ok(0)
+            }
+            fn check_outbound_source(
+                &self,
+                _protocol: Protocol,
+                _local: SocketAddr,
+            ) -> Result<u32> {
+                Ok(0)
+            }
+            fn check_accept(
+                &self,
+                protocol: Protocol,
+                local: SocketAddr,
+                remote: SocketAddr,
+            ) -> Result<u32> {
+                self.0.check_accept(protocol, local, remote)
+            }
+            fn check_discovery_endpoint(
+                &self,
+                protocol: Protocol,
+                remote: SocketAddr,
+            ) -> Result<()> {
+                self.0.check_discovery_endpoint(protocol, remote)
+            }
+            fn check_discovery_peer(
+                &self,
+                protocol: Protocol,
+                peer: NodeId,
+                remote: SocketAddr,
+            ) -> Result<()> {
+                self.0.check_discovery_peer(protocol, peer, remote)
+            }
+            fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+                self.0.check_dht_endpoint(remote)
+            }
+            fn interface_index(&self, address: IpAddr) -> Result<u32> {
+                self.0.interface_index(address)
+            }
+            fn charge_datagram(&self, amount: usize) -> Result<()> {
+                self.0.charge_datagram(amount)
+            }
+            fn charge_bytes(&self, amount: usize) -> Result<()> {
+                self.0.charge_bytes(amount)
+            }
+            fn charge_control(&self, amount: usize) -> Result<()> {
+                self.0.charge_control(amount)
+            }
+            fn with_write_budget(
+                &self,
+                amount: usize,
+                write: &mut dyn FnMut() -> std::io::Result<usize>,
+            ) -> Result<std::io::Result<usize>> {
+                self.0.with_write_budget(amount, write)
+            }
+            fn limits(&self) -> bee_core::native::Limits {
+                self.0.limits()
+            }
+        }
+
+        let first = Identity::generate().unwrap();
+        let second = Identity::generate().unwrap();
+        let third = Identity::generate().unwrap();
+        let mut trust = Trust::new(bee_core::identity::network_id(&first.public()));
+        trust.add(first.public(), true, true);
+        trust.add(second.public(), true, true);
+        trust.add(third.public(), true, true);
+        let wildcard = Node::bind_with_policy(
+            first,
+            trust.clone(),
+            &["0.0.0.0:0".parse().unwrap()],
+            Limits::default(),
+            Arc::new(WildcardPolicy(DirectPolicy::default())),
+        )
+        .unwrap();
+        let concrete =
+            Node::bind(second, trust.clone(), &["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let wildcard6 = Node::bind_with_policy(
+            third,
+            trust,
+            &["[::]:0".parse().unwrap()],
+            Limits::default(),
+            Arc::new(WildcardPolicy(DirectPolicy::default())),
+        )
+        .unwrap();
+        assert!(!wildcard.transports.pmtu_platform_ready(0));
+        assert!(!wildcard6.transports.pmtu_platform_ready(0));
+        assert!(concrete.transports.pmtu_platform_ready(0));
+        for (node, level, option, expected) in [
+            (
+                &wildcard,
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                libc::IP_PMTUDISC_PROBE,
+            ),
+            (&wildcard, libc::IPPROTO_IP, libc::IP_RECVERR, 1),
+            (
+                &wildcard6,
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                libc::IP_PMTUDISC_PROBE,
+            ),
+            (&wildcard6, libc::IPPROTO_IP, libc::IP_RECVERR, 1),
+            (
+                &wildcard6,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                libc::IP_PMTUDISC_PROBE,
+            ),
+            (&wildcard6, libc::IPPROTO_IPV6, libc::IPV6_RECVERR, 1),
+        ] {
+            let mut value: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+            // SAFETY: value and len are valid writable buffers for an integer socket option.
+            let result = unsafe {
+                libc::getsockopt(
+                    node.transports.sockets[0].as_raw_fd(),
+                    level,
+                    option,
+                    std::ptr::from_mut(&mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(len as usize, std::mem::size_of_val(&value));
+            assert_eq!(value, expected);
+        }
+        let mut nodes = vec![wildcard, concrete];
+        let ids = [nodes[0].id(), nodes[1].id()];
+        let wildcard_address =
+            SocketAddr::from(([127, 0, 0, 1], nodes[0].addresses().unwrap()[0].port()));
+        let concrete_address = nodes[1].addresses().unwrap()[0];
+        nodes[0].add_peer(ids[1], vec![concrete_address]).unwrap();
+        nodes[1].add_peer(ids[0], vec![wildcard_address]).unwrap();
+        nodes[0].set_route(ids[1], ids[1]).unwrap();
+        nodes[1].set_route(ids[0], ids[0]).unwrap();
+        for node in &mut nodes {
+            node.probe_all(WALL, 0).unwrap();
+        }
+        crate::experiment::pump(&mut nodes, 0).unwrap();
+        nodes[0].begin_neighbor(ids[1], WALL, 0).unwrap();
+        crate::experiment::pump(&mut nodes, 0).unwrap();
+        let epoch = nodes[0].neighbor_epoch(ids[1]).unwrap();
+        assert!(
+            nodes[1].session_engine.hop_keys[&(ids[0], epoch)]
+                .pmtu_max
+                .is_none()
+        );
+        crate::experiment::session(&mut nodes, 0, 1, 0).unwrap();
+        let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
+        let packet = crate::experiment::ipv4(&[0x42; 32]);
+        nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
+        crate::experiment::pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    }
 
     fn receive_signal(node: &Node, step: u8) -> (SocketAddr, Vec<u8>) {
         let mut buf = [0; UDP_MAX];

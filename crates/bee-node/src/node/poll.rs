@@ -2,6 +2,87 @@ use super::Node;
 use crate::*;
 
 impl Node {
+    fn poll_pmtud(&mut self, now: u64) -> Result<()> {
+        let mut paths = Vec::new();
+        for &peer in self.transports.neighbors.keys() {
+            for (endpoint, _) in self.transports.ready_transports(peer, now) {
+                if endpoint.tcp || !self.transports.pmtu_platform_ready(endpoint.socket) {
+                    continue;
+                }
+                let Some(key) = self.udp_pmtu_key(peer, endpoint, now) else {
+                    continue;
+                };
+                if self.pmtu_capability(key).is_none() {
+                    continue;
+                }
+                let allowed = self.path_runtime.check_neighbor_policy(peer).is_ok()
+                    && self
+                        .path_runtime
+                        .check_policy_family(peer, endpoint.address.is_ipv6())
+                        .is_ok();
+                paths.push((key, allowed));
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let start = self.transports.pmtu_cursor % paths.len();
+        self.transports.pmtu_cursor = (start + 1) % paths.len();
+        for index in 0..paths.len() {
+            let (key, allowed) = paths[(start + index) % paths.len()];
+            let endpoint = key.endpoint;
+            if !allowed {
+                if let Some(state) = self
+                    .transports
+                    .pmtud
+                    .get_mut(&(key.peer, endpoint))
+                    .filter(|state| state.key == key)
+                {
+                    state.defer();
+                }
+                continue;
+            }
+            let (hard_max, cap) = self.pmtu_bounds(key, now)?;
+            let state = self
+                .transports
+                .pmtud
+                .entry((key.peer, endpoint))
+                .or_insert_with(|| crate::neighbor_transports::Dplpmtud::new(key, hard_max, now));
+            if state.key != key {
+                *state = crate::neighbor_transports::Dplpmtud::new(key, hard_max, now);
+            }
+            state.sync_bounds(hard_max, cap, now);
+            let Some((size, purpose)) = state.intent(now, cap) else {
+                continue;
+            };
+            if !self.transports.pmtu_requests.take(1, now) {
+                continue;
+            }
+            let nonce = bee_core::random::<16>()?;
+            let mut request = bee_wire::pmtu::Packet::request(nonce, size, key.hop_epoch, [0; 16])?;
+            let session = &self.session_engine.hop_keys[&(key.peer, key.hop_epoch)];
+            let offset = request.len() - 16;
+            let tag = session.send.pmtu_tag(&request[..offset]);
+            request[offset..].copy_from_slice(&tag);
+            if self
+                .transmit_on(key.peer, endpoint, &request, now, None)
+                .is_ok()
+            {
+                if let Some(state) = self
+                    .transports
+                    .pmtud
+                    .get_mut(&(key.peer, endpoint))
+                    .filter(|state| state.key == key)
+                {
+                    state.sent(nonce, size, purpose, now);
+                }
+            } else if let Some(state) = self.transports.pmtud.get_mut(&(key.peer, endpoint)) {
+                state.last_event = "deferred";
+            }
+        }
+        Ok(())
+    }
+
     /// Waits for transport I/O without processing packets. The caller also schedules
     /// protocol maintenance deadlines and samples both clocks after this wait.
     pub async fn ready(&mut self) -> Result<()> {
@@ -226,6 +307,7 @@ impl Node {
             }
         }
         self.maintain(wall, now)?;
+        self.poll_pmtud(now)?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_tick(wall, now)
             && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))
@@ -329,6 +411,14 @@ impl Node {
             .collect();
         for id in expired {
             let mut p = self.pending.remove(&id).expect("collected");
+            if p.udp_generation.is_some_and(|generation| {
+                self.transports
+                    .sockets
+                    .get(p.packet.socket)
+                    .is_none_or(|socket| socket.generation() != generation)
+            }) {
+                continue;
+            }
             if p.attempt >= RETRIES.len() {
                 continue;
             }

@@ -70,6 +70,31 @@ impl Node {
         self.transports
             .udp_pmtu_key(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
+    pub(crate) fn pmtu_capability(&self, key: PmtuKey) -> Option<u16> {
+        if self
+            .session_engine
+            .pmtu_bindings
+            .get(&(key.peer, key.hop_epoch))
+            != Some(&key)
+            || !self.transports.pmtu_platform_ready(key.endpoint.socket)
+        {
+            return None;
+        }
+        self.session_engine
+            .hop_keys
+            .get(&(key.peer, key.hop_epoch))
+            .and_then(|session| session.pmtu_max)
+    }
+    pub(crate) fn local_pmtu_capability(&self, key: PmtuKey) -> Option<u16> {
+        if !self.transports.pmtu_platform_ready(key.endpoint.socket) {
+            return None;
+        }
+        self.session_engine
+            .local_pmtu_bindings
+            .get(&(key.peer, key.hop_epoch))
+            .filter(|(bound, _)| *bound == key)
+            .map(|(_, maximum)| *maximum)
+    }
     pub(crate) fn observed_udp_limit(
         &self,
         peer: NodeId,
@@ -105,27 +130,6 @@ impl Node {
         self.transports
             .expire_udp_pmtu(now, &self.session_engine.hop_preferred);
     }
-    #[cfg(test)]
-    pub(crate) fn set_test_confirmed_udp_pmtu(
-        &mut self,
-        key: PmtuKey,
-        limit: usize,
-        valid_until: u64,
-        now: u64,
-    ) -> Result<()> {
-        if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key)
-            || valid_until <= now
-            || !(DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX).contains(&limit)
-        {
-            return Err(Error::Invalid("INVALID_PMTU_OBSERVATION"));
-        }
-        self.transports.expire_udp_pmtu(now, &self.session_engine.hop_preferred);
-        self.transports
-            .pmtu_confirmed
-            .insert((key.peer, key.endpoint), (key, limit, valid_until));
-        Ok(())
-    }
-
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn lower_udp_pmtu(&mut self, key: PmtuKey, limit: usize, now: u64) {
         self.transports

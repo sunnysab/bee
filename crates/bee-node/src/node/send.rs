@@ -14,9 +14,34 @@ pub(crate) struct Pending {
     pub(crate) next_at: u64,
     pub(crate) attempt: usize,
     pub(crate) probe: bool,
+    pub(crate) udp_generation: Option<u64>,
 }
 
 impl Node {
+    pub(super) fn pmtu_bounds(&self, key: PmtuKey, now: u64) -> Result<(u16, u16)> {
+        if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key) {
+            return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+        }
+        let peer_max = self
+            .pmtu_capability(key)
+            .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+        let local = self
+            .transports
+            .neighbors
+            .get(&key.peer)
+            .and_then(|neighbor| neighbor.mtus.get(&key.endpoint))
+            .map(|mtu| {
+                bee_core::packetizer::udp_payload_limit(*mtu, key.endpoint.address.is_ipv6())
+            })
+            .unwrap_or(bee_wire::DATA_FRAME_MAX);
+        let hard = usize::from(peer_max).min(local) as u16;
+        let cap = self
+            .observed_udp_limit(key.peer, key.endpoint, now)
+            .unwrap_or(usize::from(hard))
+            .min(usize::from(hard)) as u16;
+        Ok((hard, cap))
+    }
+
     /// One outbound datagram, authorized and charged by the transport policy.
     pub(crate) fn send_udp_checked(
         &mut self,
@@ -158,6 +183,37 @@ impl Node {
         } else {
             None
         };
+        if kind == FrameKind::Pmtu {
+            self.path_runtime.check_neighbor_policy(next)?;
+            self.path_runtime
+                .check_policy_family(next, endpoint.address.is_ipv6())?;
+            if endpoint.tcp || !self.transports.pmtu_platform_ready(endpoint.socket) {
+                return Err(Error::Invalid("PMTU_PLATFORM_DISABLED"));
+            }
+            let packet = bee_wire::pmtu::Packet::decode(bytes)?;
+            let key = self
+                .udp_pmtu_key(next, endpoint, now)
+                .ok_or(Error::Invalid("INGRESS_NOT_VALIDATED"))?;
+            let peer_max = match packet.kind() {
+                bee_wire::pmtu::Kind::Request => self.pmtu_capability(key),
+                bee_wire::pmtu::Kind::Ack => self.local_pmtu_capability(key),
+            }
+            .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+            let session = self
+                .session_engine
+                .hop_keys
+                .get(&(next, key.hop_epoch))
+                .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+            if packet.epoch() != &key.hop_epoch
+                || (packet.kind() == bee_wire::pmtu::Kind::Request
+                    && packet.measured_len() > peer_max)
+            {
+                return Err(Error::Invalid("BAD_PMTU_CONTEXT"));
+            }
+            session
+                .send
+                .verify_pmtu(packet.authenticated_bytes(), packet.mac())?;
+        }
         if kind == FrameKind::Data {
             let budget = self.outbound_budget(next, endpoint, now)?;
             if bytes.len() > budget {
@@ -221,11 +277,35 @@ impl Node {
                     return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
                 }
             }
-            let key = match mode {
-                Some(IngressMode::HopAuth { epoch }) if kind == FrameKind::Data => self
+            if kind == FrameKind::Pmtu
+                && bee_wire::pmtu::Packet::decode(bytes)?.kind() == bee_wire::pmtu::Kind::Request
+            {
+                let key = self
                     .udp_pmtu_key(next, endpoint, now)
-                    .filter(|key| key.hop_epoch == epoch),
-                _ => None,
+                    .ok_or(Error::Invalid("INGRESS_NOT_VALIDATED"))?;
+                let (_, cap) = self.pmtu_bounds(key, now)?;
+                if bytes.len() > usize::from(cap) {
+                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                }
+            }
+            let key = match kind {
+                FrameKind::Data => match mode {
+                    Some(IngressMode::HopAuth { epoch }) => self
+                        .udp_pmtu_key(next, endpoint, now)
+                        .filter(|key| key.hop_epoch == epoch),
+                    Some(IngressMode::TrustedLab) | None => None,
+                },
+                FrameKind::Pmtu => {
+                    let packet = bee_wire::pmtu::Packet::decode(bytes)?;
+                    if packet.kind() == bee_wire::pmtu::Kind::Request {
+                        self.udp_pmtu_key(next, endpoint, now)
+                    } else {
+                        None
+                    }
+                }
+                FrameKind::Control | FrameKind::Cookie | FrameKind::Stun | FrameKind::Unknown => {
+                    None
+                }
             };
             let sent = match self.send_udp_checked(endpoint.socket, Some(next), address, bytes) {
                 Ok(sent) => sent,
@@ -294,7 +374,14 @@ impl Node {
         now: u64,
         target: Option<Endpoint>,
     ) -> Result<Datagram> {
-        self.sign_packet_with(next, recipient, payload, (wall, now), target, false)
+        self.sign_packet_with(
+            next,
+            recipient,
+            payload,
+            (wall, now),
+            target,
+            (false, false),
+        )
     }
 
     /// `announce_bench` is set only for an E2E SESSION_READY this build can answer;
@@ -306,7 +393,7 @@ impl Node {
         payload: &Payload,
         (wall, now): (u64, u64),
         target: Option<Endpoint>,
-        announce_bench: bool,
+        (announce_bench, announce_pmtu): (bool, bool),
     ) -> Result<Datagram> {
         self.path_runtime.paths.observe_time(wall, now / 1000);
         self.trust.member(&self.id())?;
@@ -341,6 +428,15 @@ impl Node {
                 wall,
                 limit,
             )?
+        } else if announce_pmtu {
+            self.signer.encode_session_ready_with_pmtu_with_limit(
+                &self.identity,
+                self.trust.network,
+                recipient,
+                payload,
+                wall,
+                limit,
+            )?
         } else {
             self.signer.encode_with_limit(
                 &self.identity,
@@ -367,6 +463,20 @@ impl Node {
             bytes,
         };
         if payload.needs_ack() {
+            let neighbor_handshake = match payload {
+                Payload::Signal {
+                    mode: Mode::NeighborAuth,
+                    ..
+                } => true,
+                Payload::SessionReady { id, .. } => self
+                    .session_engine
+                    .handshakes
+                    .get(id)
+                    .is_some_and(|handshake| handshake.mode == Mode::NeighborAuth),
+                _ => false,
+            };
+            let udp_generation = (neighbor_handshake && !target.tcp)
+                .then(|| self.transports.sockets[target.socket].generation());
             self.pending.insert(
                 id,
                 Pending {
@@ -374,6 +484,7 @@ impl Node {
                     next_at: now + RETRIES[0],
                     attempt: 0,
                     probe: matches!(payload, Payload::Probe { .. }),
+                    udp_generation,
                 },
             );
         }
@@ -403,8 +514,14 @@ impl Node {
         now: u64,
         announce_bench: bool,
     ) -> Result<Datagram> {
-        let packet =
-            self.sign_packet_with(next, recipient, payload, (wall, now), None, announce_bench)?;
+        let packet = self.sign_packet_with(
+            next,
+            recipient,
+            payload,
+            (wall, now),
+            None,
+            (announce_bench, false),
+        )?;
         self.transmit(&packet, now)?;
         Ok(packet)
     }
@@ -480,6 +597,7 @@ impl Node {
                             next_at: now + 200,
                             attempt: 0,
                             probe: false,
+                            udp_generation: None,
                         },
                     );
                     packet

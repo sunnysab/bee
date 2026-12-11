@@ -350,29 +350,53 @@ fn completed_session_does_not_wait_out_its_retry_before_installing_the_first_pat
 fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     use crate::mtu_tests::{large_packet, limit_ipv6};
 
-    let mut lab = Lab::dual(2);
-    lab.pump(0, 4975);
+    let mut lab = Lab::with_bindings(2, true, crate::Limits::default(), |_| {
+        vec!["[::1]:0".parse().unwrap()]
+    });
+    lab.pump(0, 24_975);
     let peer = lab.nodes[1].id();
     let source = lab.nodes[0].id();
     for (index, neighbor) in [(0, peer), (1, source)] {
         let node = &mut lab.nodes[index];
         let transports: Vec<_> = node
-            .ready_transports(neighbor, 4975)
+            .ready_transports(neighbor, 24_975)
             .map(|(endpoint, _)| endpoint)
             .collect();
-        assert_eq!(transports.len(), 2);
+        assert_eq!(transports.len(), 1);
+        assert!(transports[0].address.is_ipv6());
         let profiles = &mut node.transports.neighbors.get_mut(&neighbor).unwrap().mtus;
         for endpoint in transports {
             profiles.insert(endpoint, 1500);
         }
     }
-    lab.nodes[0].begin_session(peer, WALL + 5, 5000).unwrap();
-    lab.pump(5025, 5500);
+    let remote = lab.nodes[1].addresses().unwrap()[0];
+    lab.nodes[0]
+        .begin_neighbor_at(peer, remote, WALL + 24, 24_975)
+        .unwrap();
+    lab.pump(24_976, 25_000);
+    lab.nodes[0].begin_session(peer, WALL + 25, 25_000).unwrap();
+    lab.pump(25_025, 26_500);
+    for (index, neighbor) in [(0, peer), (1, source)] {
+        let node = &lab.nodes[index];
+        let endpoint = node
+            .ready_data_endpoint(neighbor, 26_500, Some(true))
+            .unwrap();
+        let key = node.udp_pmtu_key(neighbor, endpoint, 26_500).unwrap();
+        assert!(node.pmtu_capability(key).is_some());
+        assert_eq!(
+            node.outbound_budget(neighbor, endpoint, 26_500).unwrap(),
+            1452
+        );
+        assert_eq!(
+            node.transports.pmtud[&(neighbor, endpoint)].last_event,
+            "ack"
+        );
+    }
     let hops = vec![source, peer];
     let old = lab.nodes[0]
-        .install_with_budget(hops.clone(), LEASE, 1452, WALL + 5, 5500)
+        .install_with_budget(hops.clone(), LEASE, 1452, WALL + 26, 26_500)
         .unwrap();
-    lab.pump(5525, 5750);
+    lab.pump(26_525, 26_750);
 
     let node = &mut lab.nodes[0];
     let epoch = node.session_epoch(peer).unwrap();
@@ -395,28 +419,30 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     // Drive reconciliation in isolation from unrelated automatic path discovery.
     target.next_path_attempt = u64::MAX;
     let quiet = node.signer.remaining();
-    node.controller_tick(WALL + 6, 6000).unwrap();
+    node.controller_tick(WALL + 27, 27_000).unwrap();
     assert_eq!(
         node.signer.remaining(),
         quiet,
         "unchanged MTU creates no control traffic"
     );
-    assert_eq!(node.mesh_paths(peer, 6000), [old]);
+    assert_eq!(node.mesh_paths(peer, 27_000), [old]);
 
-    let socket = node.path_transport(old, true, 6001).unwrap().socket;
+    let socket = node.path_transport(old, true, 27_001).unwrap().socket;
     limit_ipv6(&node.transports.sockets[socket], 1280);
     let mut packet = large_packet();
     packet[8..24].copy_from_slice(&"fd00::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
     packet[24..40].copy_from_slice(&"fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
     assert!(
-        matches!(node.send_mesh(peer, flow(), &packet, 8, 6001), Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EMSGSIZE))
+        matches!(node.send_mesh(peer, flow(), &packet, 8, 27_001), Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EMSGSIZE))
     );
     assert_eq!(
-        node.send_mesh(peer, flow(), &packet, 8, 6002).unwrap().path,
+        node.send_mesh(peer, flow(), &packet, 8, 27_002)
+            .unwrap()
+            .path,
         old
     );
 
-    node.controller_tick(WALL + 6, 6200).unwrap();
+    node.controller_tick(WALL + 27, 27_200).unwrap();
     let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
     let (_, replacing) = target.mtu_replacement.as_ref().unwrap();
     let replacement = replacing.id;
@@ -426,29 +452,33 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
         Some(Phase::Pending)
     );
     assert_eq!(
-        node.send_mesh(peer, flow(), &packet, 8, 6201).unwrap().path,
+        node.send_mesh(peer, flow(), &packet, 8, 27_201)
+            .unwrap()
+            .path,
         old
     );
-    lab.pump(6225, 6400);
+    lab.pump(27_225, 27_400);
 
     let node = &mut lab.nodes[0];
-    assert_eq!(node.mesh_paths(peer, 6400), [replacement]);
+    assert_eq!(node.mesh_paths(peer, 27_400), [replacement]);
     assert_eq!(node.path_runtime.paths.phase(old), Some(Phase::Draining));
-    let route = node.path_runtime.paths.route(replacement, 6).unwrap();
+    let route = node.path_runtime.paths.route(replacement, 27).unwrap();
     assert_eq!(usize::from(route.frame_budget), bee_wire::DATA_FRAME_MIN);
     assert_eq!(route.epoch, epoch);
     assert_eq!(
-        node.send_mesh(peer, flow(), &packet, 8, 6401).unwrap().path,
+        node.send_mesh(peer, flow(), &packet, 8, 27_401)
+            .unwrap()
+            .path,
         replacement
     );
     let quiet = node.signer.remaining();
-    node.controller_tick(WALL + 6, 6600).unwrap();
+    node.controller_tick(WALL + 27, 27_600).unwrap();
     assert_eq!(
         node.signer.remaining(),
         quiet,
         "settled MTU creates no new path proposal"
     );
-    lab.pump(6625, 6625);
+    lab.pump(27_625, 27_625);
     for _ in 0..3 {
         assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
     }

@@ -270,6 +270,7 @@ struct Neighbor {
     hop_epoch: bool,
     validated_tuples: u64,
     probes: Vec<Value>,
+    pmtu: Vec<Value>,
 }
 
 /// 一个远端成员。`active_paths` 为 `None` 表示它只出现在 `scheduler.paths` 里，
@@ -332,6 +333,11 @@ impl StatusView {
                         validated_tuples: number(neighbor, "live_validated_tuples", code)?,
                         probes: neighbor
                             .get("probes")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default(),
+                        pmtu: neighbor
+                            .get("pmtu")
                             .and_then(Value::as_array)
                             .cloned()
                             .unwrap_or_default(),
@@ -977,6 +983,22 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             }
             writeln!(out, "  hop epoch: {}", yes_no(neighbor.hop_epoch))?;
             writeln!(out, "  validated tuples: {}", neighbor.validated_tuples)?;
+            for pmtu in &neighbor.pmtu {
+                writeln!(
+                    out,
+                    "  pmtu: {} {} socket={} state={} confirmed={} cap={} probe={} failures={} valid_for_ms={} event={}",
+                    pmtu["family"].as_str().unwrap_or("?"),
+                    pmtu["address"].as_str().unwrap_or("?"),
+                    sample(pmtu["socket"].as_u64()),
+                    pmtu["state"].as_str().unwrap_or("unknown"),
+                    sample(pmtu["confirmed_frame_bytes"].as_u64()),
+                    sample(pmtu["observed_cap_bytes"].as_u64()),
+                    sample(pmtu["probe_size_bytes"].as_u64()),
+                    sample(pmtu["probe_count"].as_u64()),
+                    sample(pmtu["valid_for_ms"].as_u64()),
+                    pmtu["last_event"].as_str().unwrap_or("unknown"),
+                )?;
+            }
             for probe in &neighbor.probes {
                 let metrics = &probe["metrics"];
                 writeln!(

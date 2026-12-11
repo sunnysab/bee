@@ -182,7 +182,7 @@ impl Node {
         };
         #[cfg(not(target_os = "linux"))]
         let ticket: Option<Vec<u8>> = None;
-        let (id, half_open, payload) = SessionEngine::begin_signal(
+        let (id, mut half_open, payload) = SessionEngine::begin_signal(
             &self.identity,
             &self.trust,
             (peer, mode),
@@ -190,6 +190,13 @@ impl Node {
             target,
             ticket,
         )?;
+        if mode == Mode::NeighborAuth && !target.tcp {
+            half_open.udp_generation = self
+                .transports
+                .sockets
+                .get(target.socket)
+                .map(|socket| socket.generation());
+        }
         let packet = self.sign_packet(next, peer, &payload, wall, now, Some(target))?;
         if let Err(error) = self.transmit(&packet, now) {
             let message_id: PathId = packet.bytes[9..25].try_into().expect("encoded header");
@@ -238,7 +245,7 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn signal(&mut self, e: &Envelope, wall: u64, now: u64) -> Result<Vec<Datagram>> {
         // A direct call carries no received bytes, so no peer Bench capability exists.
-        self.signal_at(e, wall, now, (None, false), false, false)
+        self.signal_at(e, wall, now, (None, false), (false, None), false)
     }
     fn authorize_session(&self, mode: Mode, peer: NodeId, address: Option<Endpoint>) -> Result<()> {
         if mode == Mode::NeighborAuth {
@@ -273,13 +280,18 @@ impl Node {
         announce: bool,
         (wall, now): (u64, u64),
     ) -> Result<(Datagram, session_engine::Prepared)> {
+        let announce_pmtu = prepared.mode() == Mode::NeighborAuth
+            && matches!(prepared.reply(), Some(Payload::SessionReady { .. }))
+            && address.is_some_and(|endpoint| {
+                !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket)
+            });
         let packet = match self.sign_packet_with(
             next,
             peer,
             prepared.reply().expect("prepared reply"),
             (wall, now),
             address,
-            announce,
+            (announce, announce_pmtu),
         ) {
             Ok(packet) => packet,
             Err(error) => {
@@ -294,6 +306,16 @@ impl Node {
                 .send_failed(prepared, error, Some(message));
             return Err(self.session_failure(failure));
         }
+        if announce_pmtu
+            && let Some(Payload::SessionReady { id, .. }) = prepared.reply()
+            && let Some(handshake) = self.session_engine.handshakes.get_mut(id)
+        {
+            let signed = bee_wire::envelope::SignedFrame::decode(
+                &packet.bytes,
+                bee_wire::envelope::STREAM_MAX,
+            )?;
+            handshake.local_pmtu = bee_wire::control::session_ready_pmtu(signed.payload)?;
+        }
         Ok((packet, prepared))
     }
 
@@ -304,10 +326,33 @@ impl Node {
         wall: u64,
         now: u64,
         arrival: (Option<Endpoint>, bool),
-        peer_bench: bool,
+        (peer_bench, peer_pmtu): (bool, Option<u16>),
         noise_precharged: bool,
     ) -> Result<Vec<Datagram>> {
         let (address, udp_arrival) = arrival;
+        let handshake_id = match &e.payload {
+            Payload::Signal {
+                mode: Mode::NeighborAuth,
+                id,
+                step: 2 | 3,
+                ..
+            } => Some(*id),
+            Payload::SessionReady { id, .. } => Some(*id),
+            _ => None,
+        };
+        if let Some(handshake) = handshake_id.and_then(|id| self.session_engine.handshakes.get(&id))
+            && handshake.mode == Mode::NeighborAuth
+            && !handshake.tcp
+            && let Some(endpoint) = address
+            && handshake.udp_generation
+                != self
+                    .transports
+                    .sockets
+                    .get(endpoint.socket)
+                    .map(|socket| socket.generation())
+        {
+            return Err(Error::Invalid("HANDSHAKE_SOCKET_CHANGED"));
+        }
         #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
         let _ = udp_arrival;
         let limits = self.peering.member_limits(&self.limits);
@@ -408,6 +453,10 @@ impl Node {
                         identity: &self.identity,
                         trust: &self.trust,
                         address,
+                        udp_generation: address
+                            .filter(|endpoint| !endpoint.tcp)
+                            .and_then(|endpoint| self.transports.sockets.get(endpoint.socket))
+                            .map(|socket| socket.generation()),
                         wall,
                         now,
                         limits: &limits,
@@ -472,6 +521,14 @@ impl Node {
                             address,
                             now,
                             bench: peer_bench && self.bench_announce(),
+                            pmtu: if address.is_some_and(|endpoint| {
+                                !endpoint.tcp
+                                    && self.transports.pmtu_platform_ready(endpoint.socket)
+                            }) {
+                                peer_pmtu
+                            } else {
+                                None
+                            },
                             max_sessions: limits.sessions,
                         })?;
                 let mode = prepared.mode();
@@ -521,6 +578,41 @@ impl Node {
                     Vec::new()
                 };
                 let effects = self.session_engine.sent(prepared, keep_udp_epoch);
+                if mode == Mode::NeighborAuth
+                    && let Payload::SessionReady { epoch, .. } = &e.payload
+                    && peer_pmtu.is_some()
+                    && let Some(endpoint) = address.filter(|endpoint| {
+                        !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket)
+                    })
+                    && let Some(socket) = self.transports.sockets.get(endpoint.socket)
+                {
+                    let key = PmtuKey {
+                        peer: e.origin,
+                        endpoint,
+                        socket_generation: socket.generation(),
+                        hop_epoch: *epoch,
+                    };
+                    self.session_engine
+                        .pmtu_bindings
+                        .insert((e.origin, *epoch), key);
+                }
+                if mode == Mode::NeighborAuth
+                    && let Payload::SessionReady { epoch, .. } = &e.payload
+                    && let Some(handshake) = effects.handshake.as_ref()
+                    && let Some(maximum) = handshake.local_pmtu
+                    && let Some(endpoint) = address.filter(|endpoint| !endpoint.tcp)
+                    && let Some(generation) = handshake.udp_generation
+                {
+                    let key = PmtuKey {
+                        peer: e.origin,
+                        endpoint,
+                        socket_generation: generation,
+                        hop_epoch: *epoch,
+                    };
+                    self.session_engine
+                        .local_pmtu_bindings
+                        .insert((e.origin, *epoch), (key, maximum));
+                }
                 // 消费这份握手效果的两处都在 Linux：DHT 的成员就绪通知与映射的入向证据。
                 #[cfg(all(
                     target_os = "linux",

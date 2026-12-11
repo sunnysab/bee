@@ -239,7 +239,11 @@ fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], us
     Ok((actual, length as usize, index))
 }
 
-fn set_device(fd: RawFd, name: &CString, index: u32) -> Result<()> {
+fn bind_device(fd: RawFd, name: &CString) -> io::Result<()> {
+    #[cfg(test)]
+    if socket_test::bind_failure(fd) {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
     // SAFETY: name is readable for the supplied length, including its trailing NUL.
     if unsafe {
         libc::setsockopt(
@@ -251,9 +255,84 @@ fn set_device(fd: RawFd, name: &CString, index: u32) -> Result<()> {
         )
     } < 0
     {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+fn set_device(fd: RawFd, name: &CString, index: u32) -> Result<()> {
+    bind_device(fd, name)?;
     check_device(fd, name, index)
+}
+
+/// 返回内核记录的 socket 绑定设备索引；未绑定或不可读取时不推断设备。
+pub(crate) fn bound_udp_interface(socket: &UdpSocket) -> Option<u32> {
+    let mut index: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: index and length are writable buffers of the required size.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTOIFINDEX,
+            std::ptr::from_mut(&mut index).cast(),
+            &mut length,
+        )
+    } < 0
+        || length as usize != size_of::<libc::c_int>()
+    {
+        return None;
+    }
+    u32::try_from(index).ok().filter(|index| *index != 0)
+}
+
+fn direct_interface_index(
+    local: std::net::IpAddr,
+    addresses: &[bee_interface::AddressInfo],
+) -> Option<u32> {
+    if local.is_unspecified() {
+        return None;
+    }
+    let mut indices = addresses
+        .iter()
+        .filter(|address| address.ip.to_canonical() == local.to_canonical())
+        .map(|address| address.index);
+    let index = indices.next().filter(|index| *index != 0)?;
+    indices.all(|other| other == index).then_some(index)
+}
+
+pub(crate) fn bind_direct_pmtu_device(socket: &UdpSocket) -> bool {
+    let Ok(local) = socket.local_addr() else {
+        return false;
+    };
+    let local = local.ip().to_canonical();
+    if local.is_unspecified() {
+        return false;
+    }
+    let Ok(addresses) =
+        bee_interface::addresses(std::time::Instant::now() + std::time::Duration::from_secs(2))
+    else {
+        return false;
+    };
+    bind_direct_pmtu_device_for_addresses(socket, local, &addresses)
+}
+
+fn bind_direct_pmtu_device_for_addresses(
+    socket: &UdpSocket,
+    local: std::net::IpAddr,
+    addresses: &[bee_interface::AddressInfo],
+) -> bool {
+    let Some(index) = direct_interface_index(local, addresses) else {
+        return false;
+    };
+    let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
+    // SAFETY: name is writable for IFNAMSIZ bytes, as required by if_indextoname.
+    if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
+        return false;
+    }
+    // SAFETY: successful if_indextoname writes a NUL-terminated name into the buffer.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_owned();
+    bind_device(socket.as_raw_fd(), &name).is_ok()
 }
 
 pub(crate) fn bind_udp(permit: &HostPermit, local: SocketAddr) -> Result<UdpSocket> {
@@ -578,6 +657,7 @@ pub(crate) mod socket_test {
         Name,
         Index,
         EmptyReadback,
+        BindDevice,
     }
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Io {
@@ -730,6 +810,23 @@ pub(crate) mod socket_test {
                 .map(|entry| entry.local)
         })
     }
+    pub(super) fn bind_failure(fd: RawFd) -> bool {
+        ACTIVE.with(|active| {
+            let active = active.borrow();
+            let Some(state) = active.as_ref() else {
+                return false;
+            };
+            let mut state = state.borrow_mut();
+            if (state.entries.is_empty() || matches(&state, fd))
+                && state.fault == Some(Fault::BindDevice)
+            {
+                state.consumed += 1;
+                return true;
+            }
+            false
+        })
+    }
+
     pub(super) fn device(fd: RawFd) -> Option<(Vec<u8>, u32)> {
         ACTIVE.with(|active| {
             let active = active.borrow();
@@ -746,6 +843,7 @@ pub(crate) mod socket_test {
                     Fault::Name => name = b"other-device\0".to_vec(),
                     Fault::Index => index += 1,
                     Fault::EmptyReadback => name.clear(),
+                    Fault::BindDevice => {}
                 }
             }
             Some((name, index))
@@ -789,6 +887,106 @@ pub(crate) mod socket_test {
 mod tests {
     use super::*;
     use std::net::{Ipv6Addr, SocketAddrV6};
+
+    #[test]
+    fn direct_pmtu_device_requires_one_interface_per_address() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let local = socket.local_addr().unwrap().ip();
+        let address = |index| bee_interface::AddressInfo {
+            index,
+            ip: local,
+            prefix_len: 8,
+            flags: Default::default(),
+        };
+        assert!(direct_interface_index(local, &[address(1), address(1)]).is_some());
+        let mapped = std::net::IpAddr::V6("::ffff:127.0.0.1".parse().unwrap());
+        assert_eq!(direct_interface_index(mapped, &[address(1)]), Some(1));
+        assert!(direct_interface_index(local, &[address(1), address(2)]).is_none());
+        assert!(!bind_direct_pmtu_device_for_addresses(
+            &socket,
+            local,
+            &[address(1), address(2)]
+        ));
+        assert!(!bind_direct_pmtu_device_for_addresses(&socket, local, &[]));
+        socket
+            .send_to(b"data", receiver.local_addr().unwrap())
+            .unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(receiver.recv_from(&mut bytes).unwrap().0, 4);
+        assert_eq!(&bytes[..4], b"data");
+    }
+
+    #[test]
+    fn direct_pmtu_binds_the_concrete_socket_to_its_interface() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(bind_direct_pmtu_device(&socket));
+        let name = device_name("lo").unwrap();
+        // SAFETY: name is a valid NUL-terminated interface name.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        assert_ne!(index, 0);
+        check_device(socket.as_raw_fd(), &name, index).unwrap();
+    }
+
+    #[test]
+    fn direct_pmtu_device_set_failure_preserves_udp_data() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        socket_test::with(
+            vec![socket_test::identity(socket.as_raw_fd())],
+            socket.local_addr().unwrap(),
+            |state| {
+                state.borrow_mut().inject(socket_test::Fault::BindDevice);
+                assert!(!bind_direct_pmtu_device(&socket));
+                assert_eq!(state.borrow().consumed, 1);
+            },
+        );
+        socket
+            .send_to(b"data", receiver.local_addr().unwrap())
+            .unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(receiver.recv_from(&mut bytes).unwrap().0, 4);
+        assert_eq!(&bytes[..4], b"data");
+    }
+
+    #[test]
+    fn direct_pmtu_device_does_not_depend_on_device_readback() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket_test::with(
+            vec![socket_test::identity(socket.as_raw_fd())],
+            socket.local_addr().unwrap(),
+            |state| {
+                state.borrow_mut().inject(socket_test::Fault::EmptyReadback);
+                assert!(bind_direct_pmtu_device(&socket));
+                assert_eq!(state.borrow().observations, 0);
+                let name = device_name("lo").unwrap();
+                assert!(check_device(socket.as_raw_fd(), &name, 1).is_err());
+                assert_eq!(state.borrow().consumed, 1);
+            },
+        );
+    }
+
+    #[test]
+    fn direct_pmtu_wildcard_keeps_udp_data_available() {
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        assert!(!bind_direct_pmtu_device(&socket));
+        socket
+            .send_to(b"data", receiver.local_addr().unwrap())
+            .unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(receiver.recv_from(&mut bytes).unwrap().0, 4);
+        assert_eq!(&bytes[..4], b"data");
+    }
 
     #[test]
     fn namespace_cookies_compare_the_actual_descriptor_with_the_observer() {

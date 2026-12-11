@@ -474,6 +474,11 @@ impl Node {
                 && packet.address == endpoint.address
         };
         self.pending.retain(|_, p| !owned(&p.packet));
+        self.responses.retain(|_, cached| {
+            cached
+                .ready_ingress
+                .is_none_or(|(ingress, _)| ingress != endpoint)
+        });
         for cached in self.responses.values_mut() {
             cached.output.retain(|packet| !owned(packet));
         }

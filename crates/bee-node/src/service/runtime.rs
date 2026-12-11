@@ -735,6 +735,32 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
                     "transport": if endpoint.tcp { "tcp" } else { "udp" },
                     "metrics": metrics,
                 })).collect::<Vec<_>>(),
+                "pmtu": neighbor.validated.iter().filter_map(|(&(socket, address), &until)| {
+                    if until <= now { return None; }
+                    let endpoint = crate::Endpoint { socket, address, tcp: false };
+                    let key = node.udp_pmtu_key(*peer, endpoint, now)?;
+                    let platform = node.transports.pmtu_platform_ready(socket);
+                    let capability = node.pmtu_capability(key);
+                    let state = node.transports.pmtud.get(&(*peer, endpoint))
+                        .filter(|state| state.key == key);
+                    let confirmed = state.and_then(|state| state.confirmed)
+                        .filter(|(_, expires)| *expires > now);
+                    Some(json!({
+                        "direction": "tx",
+                        "family": if address.is_ipv6() { "ipv6" } else { "ipv4" },
+                        "socket": socket,
+                        "address": address,
+                        "state": if !platform { "disabled/platform" }
+                            else if capability.is_none() { "disabled/capability" }
+                            else { state.map_or("base", |state| state.phase.name()) },
+                        "confirmed_frame_bytes": confirmed.map(|(size, _)| size),
+                        "observed_cap_bytes": node.observed_udp_limit(*peer, endpoint, now),
+                        "probe_size_bytes": state.and_then(|state| state.pending.map(|flight| flight.size)),
+                        "probe_count": state.map_or(0, |state| state.failures),
+                        "last_event": state.map(|state| state.last_event),
+                        "valid_for_ms": confirmed.map(|(_, expires)| expires.saturating_sub(now)),
+                    }))
+                }).collect::<Vec<_>>(),
                 "hop_epoch_installed": node.neighbor_epoch(*peer).is_some(),
                 "live_validated_tuples": neighbor
                     .validated
@@ -1471,7 +1497,8 @@ async fn serve_config(
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
         let bridge = match host {
             Some(policy) => {
-                let (tun, routes) = super::host::open(policy)?;
+                let (tun, routes, tun_index) = super::host::open(policy)?;
+                node.exclude_tun_pmtu(tun_index);
                 node.transports.tun_mtu = tun.mtu();
                 Bridge::host(tun, routes)
             }

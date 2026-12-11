@@ -124,6 +124,33 @@ impl HopKey {
         ))
     }
 
+    /// 使用独立认证域验证一跳 PMTU 数据报，密钥方向与当前 epoch 保持一致。
+    fn pmtu_mac(&self, authenticated: &[u8]) -> HmacSha256 {
+        mac(
+            &self.key,
+            &[
+                b"mesh-hop-pmtu-v1\0",
+                &self.scope.bytes(),
+                &self.epoch,
+                authenticated,
+            ],
+        )
+    }
+
+    pub fn pmtu_tag(&self, authenticated: &[u8]) -> [u8; HOP_TAG_LEN] {
+        let bytes = self.pmtu_mac(authenticated).finalize().into_bytes();
+        bytes[..HOP_TAG_LEN].try_into().expect("fixed size")
+    }
+
+    pub fn verify_pmtu(&self, authenticated: &[u8], tag: &[u8]) -> Result<()> {
+        if tag.len() != HOP_TAG_LEN {
+            return Err(Error::Invalid("BAD_HOP_TAG_LENGTH"));
+        }
+        self.pmtu_mac(authenticated)
+            .verify_truncated_left(tag)
+            .map_err(|_| Error::Invalid("BAD_HOP_MAC"))
+    }
+
     /// Authenticates the entire DATA frame, excluding the HopTag itself.
     pub fn tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
         let bytes = self
@@ -217,6 +244,35 @@ mod tests {
     pub(crate) fn unhex<const N: usize>(text: &str) -> [u8; N] {
         assert_eq!(text.len(), N * 2);
         std::array::from_fn(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
+    }
+
+    #[test]
+    fn pmtu_mac_binds_bytes_direction_and_epoch() {
+        let (forward, reverse) = derive(
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+            &[0xaa; 32],
+            &[0x44; 32],
+            &[0x55; 32],
+        )
+        .unwrap();
+        let message = b"PMTU probe";
+        let tag = forward.pmtu_tag(message);
+        assert!(forward.verify_pmtu(message, &tag).is_ok());
+        assert!(reverse.verify_pmtu(message, &tag).is_err());
+        assert!(forward.verify_pmtu(b"PMTU altered", &tag).is_err());
+        assert!(forward.verify_pmtu(message, &tag[..15]).is_err());
+        let (new_epoch, _) = derive(
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+            &[0xab; 32],
+            &[0x44; 32],
+            &[0x55; 32],
+        )
+        .unwrap();
+        assert!(new_epoch.verify_pmtu(message, &tag).is_err());
     }
 
     #[test]

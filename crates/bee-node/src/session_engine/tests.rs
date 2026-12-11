@@ -22,6 +22,7 @@ fn accept(node: &mut Node, envelope: &Envelope) -> std::result::Result<Accepted,
         identity: &node.identity,
         trust: &node.trust,
         address: None,
+        udp_generation: None,
         wall: WALL,
         now: 0,
         limits: &node.limits,
@@ -144,8 +145,12 @@ fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noi
             Mode::NeighborAuth => a.begin_neighbor(b.id(), WALL, 0),
         }
         .unwrap();
-        let (_, _, first) = receive(b, 1);
-        b.signal(&first, WALL, 0).unwrap();
+        let (source, mut bytes, first) = receive(b, 1);
+        if mode == Mode::NeighborAuth {
+            b.datagram(source, &mut bytes, WALL, 0, true).unwrap();
+        } else {
+            b.signal(&first, WALL, 0).unwrap();
+        }
         for (node, step) in [(&mut *a, 2), (&mut *b, 3)] {
             let (_, _, signal) = receive(node, step);
             let original = prepare(node, &signal);

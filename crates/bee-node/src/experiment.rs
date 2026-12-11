@@ -772,6 +772,7 @@ mod control_v02_tests {
                     next_at: 200,
                     attempt: 0,
                     probe: false,
+                    udp_generation: None,
                 },
             );
         }

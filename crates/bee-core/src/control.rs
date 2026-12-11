@@ -182,6 +182,29 @@ impl ControlSender {
         )
     }
 
+    /// 使用签名覆盖邻居 SESSION_READY 中的 PMTU 能力。
+    pub fn encode_session_ready_with_pmtu_with_limit(
+        &mut self,
+        identity: &Identity,
+        network: [u8; 32],
+        recipient: NodeId,
+        payload: &Payload,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let p = payload.encode_session_ready_with_pmtu(bee_wire::DATA_FRAME_MAX as u16)?;
+        let slot = self.next_id()?;
+        encode_body(
+            identity,
+            network,
+            recipient,
+            (payload.code(), &p),
+            now,
+            slot,
+            limit,
+        )
+    }
+
     /// One sequence reservation and one random message id for either encoding.
     fn next_id(&mut self) -> Result<(PathId, u64)> {
         if self.next >= self.end {
@@ -628,6 +651,43 @@ mod tests {
         assert!(e.bench_supported(&large).is_err());
         assert!(e.bench_supported_with_limit(&large, STREAM_MAX).unwrap());
         assert!(e.bench_supported_with_limit(&frame, STREAM_MAX).is_err());
+    }
+
+    #[test]
+    fn signed_ready_pmtu_capability_rejects_tampering() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), true, true);
+        let payload = Payload::SessionReady {
+            id: [1; 16],
+            epoch: [2; 16],
+            hash: [3; 32],
+            data_version: 1,
+            control_version: 1,
+            fragmentation: false,
+        };
+        let mut sender = ControlSender::default();
+        let frame = sender
+            .encode_session_ready_with_pmtu_with_limit(
+                &identity,
+                trust.network,
+                [2; 32],
+                &payload,
+                100,
+                UDP_MAX,
+            )
+            .unwrap();
+        let envelope = Envelope::decode(&frame, &trust, 100).unwrap();
+        assert_eq!(envelope.payload, payload);
+        let signed = SignedFrame::decode(&frame, UDP_MAX).unwrap();
+        assert_eq!(
+            bee_wire::control::session_ready_pmtu(signed.payload).unwrap(),
+            Some(1472)
+        );
+        let position = signed.payload.as_ptr() as usize - frame.as_ptr() as usize + 66 + 2 + 4;
+        let mut tampered = frame.clone();
+        tampered[position..position + 2].copy_from_slice(&1400u16.to_be_bytes());
+        assert!(Envelope::decode(&tampered, &trust, 100).is_err());
     }
 
     #[test]
