@@ -1054,6 +1054,7 @@ fn ready_ack_signing_failure_is_retried_after_commit() {
 
 #[test]
 fn tcp_session_ready_above_udp_limit_is_accepted() {
+    const PADDING_TLV: u16 = 0x7fff;
     let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
     let wall = crate::experiment::WALL;
     let ids = [nodes[0].id(), nodes[1].id()];
@@ -1099,7 +1100,7 @@ fn tcp_session_ready_above_udp_limit_is_accepted() {
     let mut insert = ext_start + 2;
     while insert < ext_start + 2 + ext_len {
         let ty = u16::from_be_bytes([frame[insert], frame[insert + 1]]);
-        if ty > 3 {
+        if ty > PADDING_TLV {
             break;
         }
         let len = usize::from(u16::from_be_bytes([frame[insert + 2], frame[insert + 3]]));
@@ -1108,7 +1109,7 @@ fn tcp_session_ready_above_udp_limit_is_accepted() {
     let extra = bee_core::control::UDP_MAX + 1 - frame.len();
     assert!(extra >= 4 && ext_len + extra <= bee_wire::control::MAX_EXTENSION_BYTES);
     let mut tlv = vec![0; extra];
-    tlv[..2].copy_from_slice(&3u16.to_be_bytes());
+    tlv[..2].copy_from_slice(&PADDING_TLV.to_be_bytes());
     tlv[2..4].copy_from_slice(&((extra - 4) as u16).to_be_bytes());
     frame.splice(insert..insert, tlv);
     frame[ext_start..ext_start + 2].copy_from_slice(&((ext_len + extra) as u16).to_be_bytes());
