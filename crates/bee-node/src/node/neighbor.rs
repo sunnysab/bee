@@ -528,7 +528,11 @@ impl Node {
                 let _ = socket;
                 policy.live_neighbors.insert(peer);
             },
-        )
+        )?;
+        self.forget_udp_pmtu(|key| {
+            key.peer == challenge.peer && key.endpoint.socket == challenge.socket as usize
+        });
+        Ok(())
     }
 
     pub(super) fn rebind_prune(&mut self) {

@@ -2,7 +2,7 @@ use super::{Endpoint, Node, ReadyTransport};
 use crate::*;
 
 /// Direction is always local egress: a measured UDP route says nothing about inbound DATA.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PmtuKey {
     pub(crate) peer: NodeId,
     pub(crate) endpoint: Endpoint,
@@ -71,29 +71,24 @@ impl Node {
             .udp_pmtu_key(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
     pub(crate) fn pmtu_capability(&self, key: PmtuKey) -> Option<u16> {
-        if self
-            .session_engine
-            .pmtu_bindings
-            .get(&(key.peer, key.hop_epoch))
-            != Some(&key)
-            || !self.transports.pmtu_platform_ready(key.endpoint.socket)
-        {
+        if !self.transports.pmtu_platform_ready(key.endpoint.socket) {
             return None;
         }
         self.session_engine
-            .hop_keys
-            .get(&(key.peer, key.hop_epoch))
-            .and_then(|session| session.pmtu_max)
+            .pmtu_bindings
+            .get(&key)
+            .filter(|_| {
+                self.session_engine
+                    .hop_keys
+                    .contains_key(&(key.peer, key.hop_epoch))
+            })
+            .copied()
     }
     pub(crate) fn local_pmtu_capability(&self, key: PmtuKey) -> Option<u16> {
         if !self.transports.pmtu_platform_ready(key.endpoint.socket) {
             return None;
         }
-        self.session_engine
-            .local_pmtu_bindings
-            .get(&(key.peer, key.hop_epoch))
-            .filter(|(bound, _)| *bound == key)
-            .map(|(_, maximum)| *maximum)
+        self.session_engine.local_pmtu_bindings.get(&key).copied()
     }
     pub(crate) fn observed_udp_limit(
         &self,
@@ -142,12 +137,27 @@ impl Node {
         self.transports.remember_udp_send(key, bytes, now);
     }
     pub(super) fn forget_udp_pmtu(&mut self, matches: impl Fn(PmtuKey) -> bool) {
-        self.transports.forget_udp_pmtu(matches);
+        self.transports.forget_udp_pmtu(&matches);
+        self.session_engine
+            .pmtu_bindings
+            .retain(|key, _| !matches(*key));
+        self.session_engine
+            .local_pmtu_bindings
+            .retain(|key, _| !matches(*key));
     }
 
     pub(super) fn expire_udp_pmtu(&mut self, now: u64) {
         self.transports
             .expire_udp_pmtu(now, &self.session_engine.hop_preferred);
+        let transports = &self.transports;
+        let epochs = &self.session_engine.hop_preferred;
+        let live = |key: &PmtuKey| {
+            transports.udp_pmtu_key(key.peer, key.endpoint, now, epochs) == Some(*key)
+        };
+        self.session_engine.pmtu_bindings.retain(|key, _| live(key));
+        self.session_engine
+            .local_pmtu_bindings
+            .retain(|key, _| live(key));
     }
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn lower_udp_pmtu(&mut self, key: PmtuKey, limit: usize, now: u64) {

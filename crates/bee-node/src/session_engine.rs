@@ -60,8 +60,8 @@ pub(crate) struct SessionEngine {
     fragmentation_enabled: bool,
     pub(super) preferred: BTreeMap<NodeId, EpochId>,
     pub(super) hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
-    pub(super) pmtu_bindings: BTreeMap<(NodeId, EpochId), crate::PmtuKey>,
-    pub(super) local_pmtu_bindings: BTreeMap<(NodeId, EpochId), (crate::PmtuKey, u16)>,
+    pub(super) pmtu_bindings: BTreeMap<crate::PmtuKey, u16>,
+    pub(super) local_pmtu_bindings: BTreeMap<crate::PmtuKey, u16>,
     pub(super) hop_preferred: BTreeMap<NodeId, EpochId>,
     cookies: CookieKeys,
     cookie_rotated: u64,
@@ -81,6 +81,29 @@ impl SessionEngine {
             cookies: CookieKeys::new()?,
             cookie_rotated: 0,
         })
+    }
+
+    pub(super) fn bind_pmtu(&mut self, key: crate::PmtuKey, peer: Option<u16>, local: Option<u16>) {
+        const MAX_TUPLES_PER_PEER: usize = crate::MAX_BIND_ADDRESSES * crate::REBIND_MAX_ENDPOINTS;
+        if peer.is_none() && local.is_none() {
+            return;
+        }
+        let existing: BTreeSet<_> = self
+            .pmtu_bindings
+            .keys()
+            .chain(self.local_pmtu_bindings.keys())
+            .filter(|candidate| candidate.peer == key.peer)
+            .copied()
+            .collect();
+        if !existing.contains(&key) && existing.len() >= MAX_TUPLES_PER_PEER {
+            return;
+        }
+        if let Some(maximum) = peer {
+            self.pmtu_bindings.insert(key, maximum);
+        }
+        if let Some(maximum) = local {
+            self.local_pmtu_bindings.insert(key, maximum);
+        }
     }
 
     pub(super) fn cookies(&self) -> &CookieKeys {
@@ -824,9 +847,9 @@ impl SessionEngine {
         );
         self.hop_keys.retain(|key, _| hop_needed.contains(key));
         self.pmtu_bindings
-            .retain(|key, _| self.hop_keys.contains_key(key));
+            .retain(|key, _| self.hop_keys.contains_key(&(key.peer, key.hop_epoch)));
         self.local_pmtu_bindings
-            .retain(|key, _| self.hop_keys.contains_key(key));
+            .retain(|key, _| self.hop_keys.contains_key(&(key.peer, key.hop_epoch)));
     }
 
     pub(super) fn check_cookie_retry(

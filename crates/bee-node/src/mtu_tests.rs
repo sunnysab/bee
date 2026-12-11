@@ -1897,6 +1897,55 @@ fn pmtu_request_requires_local_ready_advertisement() {
 }
 
 #[test]
+fn separate_tuple_bindings_keep_their_own_capabilities() {
+    let mut nodes = setup_hop(2, &[(0, 1)], true).unwrap();
+    let peer = nodes[1].id();
+    let ipv4 = nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap();
+    let ipv6 = nodes[0].ready_data_endpoint(peer, 1, Some(true)).unwrap();
+    let key4 = nodes[0].udp_pmtu_key(peer, ipv4, 1).unwrap();
+    let key6 = nodes[0].udp_pmtu_key(peer, ipv6, 1).unwrap();
+    assert_eq!(key4.hop_epoch, key6.hop_epoch);
+
+    // 仅检验存储；目前握手不能为同一 epoch 的两条路径分别提交 READY。
+    nodes[0]
+        .session_engine
+        .bind_pmtu(key4, Some(1300), Some(1400));
+    nodes[0]
+        .session_engine
+        .bind_pmtu(key6, Some(1450), Some(1500));
+    assert_eq!(nodes[0].pmtu_capability(key4), Some(1300));
+    assert_eq!(nodes[0].pmtu_capability(key6), Some(1450));
+    assert_eq!(nodes[0].local_pmtu_capability(key4), Some(1400));
+    assert_eq!(nodes[0].local_pmtu_capability(key6), Some(1500));
+
+    nodes[0].withdraw_endpoint(peer, ipv4, 1);
+    assert_eq!(nodes[0].pmtu_capability(key4), None);
+    assert_eq!(nodes[0].local_pmtu_capability(key4), None);
+    assert_eq!(nodes[0].pmtu_capability(key6), Some(1450));
+    assert_eq!(nodes[0].local_pmtu_capability(key6), Some(1500));
+}
+
+#[test]
+fn pmtu_bindings_are_bounded_per_peer() {
+    let mut nodes = setup_hop(2, &[(0, 1)], true).unwrap();
+    let peer = nodes[1].id();
+    let endpoint = nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap();
+    let mut key = nodes[0].udp_pmtu_key(peer, endpoint, 1).unwrap();
+    let limit = crate::MAX_BIND_ADDRESSES * crate::REBIND_MAX_ENDPOINTS;
+    nodes[0].session_engine.pmtu_bindings.clear();
+    nodes[0].session_engine.local_pmtu_bindings.clear();
+    for generation in 0..=limit {
+        key.socket_generation = generation as u64;
+        nodes[0]
+            .session_engine
+            .bind_pmtu(key, Some(1300), Some(1400));
+    }
+    assert_eq!(nodes[0].session_engine.pmtu_bindings.len(), limit);
+    assert_eq!(nodes[0].session_engine.local_pmtu_bindings.len(), limit);
+    assert!(!nodes[0].session_engine.pmtu_bindings.contains_key(&key));
+}
+
+#[test]
 fn pmtu_capability_is_limited_to_the_ready_tuple() {
     use bee_core::identity::{Identity, Trust, network_id};
 

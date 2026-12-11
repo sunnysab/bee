@@ -580,7 +580,7 @@ impl Node {
                 let effects = self.session_engine.sent(prepared, keep_udp_epoch);
                 if mode == Mode::NeighborAuth
                     && let Payload::SessionReady { epoch, .. } = &e.payload
-                    && peer_pmtu.is_some()
+                    && let Some(maximum) = peer_pmtu
                     && let Some(endpoint) = address.filter(|endpoint| {
                         !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket)
                     })
@@ -592,9 +592,7 @@ impl Node {
                         socket_generation: socket.generation(),
                         hop_epoch: *epoch,
                     };
-                    self.session_engine
-                        .pmtu_bindings
-                        .insert((e.origin, *epoch), key);
+                    self.session_engine.bind_pmtu(key, Some(maximum), None);
                 }
                 if mode == Mode::NeighborAuth
                     && let Payload::SessionReady { epoch, .. } = &e.payload
@@ -609,9 +607,7 @@ impl Node {
                         socket_generation: generation,
                         hop_epoch: *epoch,
                     };
-                    self.session_engine
-                        .local_pmtu_bindings
-                        .insert((e.origin, *epoch), (key, maximum));
+                    self.session_engine.bind_pmtu(key, None, Some(maximum));
                 }
                 // 消费这份握手效果的两处都在 Linux：DHT 的成员就绪通知与映射的入向证据。
                 #[cfg(all(
@@ -655,7 +651,7 @@ impl Node {
                         edge.ready = true;
                     }
                     if let Some(old) = effects.retired_epoch {
-                        self.forget_udp_pmtu(|key| key.peer == e.origin);
+                        self.forget_udp_pmtu(|key| key.peer == e.origin && key.hop_epoch == old);
                         self.transports.rebindings.invalidate_epoch(old);
                         self.rebind_prune();
                     }
