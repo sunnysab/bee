@@ -23,7 +23,7 @@ server = "192.0.2.1:3478"
 
 ### STUN 与 bootstrap 反射
 
-每个 `stun` 条目指定字面 socket 地址 `server`，以及 `interface` 或兼容用的 `socket` 索引，二者互斥。使用 `interface` 时，Bee 从当前已绑定的 Mesh UDP socket 中选择属于该接口且与 `server` 同地址族的全部 socket，不再枚举接口或按设备类型筛选；地址族由 `server` 决定，无须另配 `family` 或 `address`。单个 socket 的事务失败不妨碍其他 socket 的事务。若 `bind` 使用字面 IP 地址，可用 `socket = N` 指定对应的实际 socket 索引。
+每个 `stun` 条目指定字面 socket 地址 `server`，可选 `interface` 或兼容用的 `socket` 索引，二者互斥。两者都省略时，Bee 使用设备分类器识别已绑定地址所属的有线或无线接口，选择与服务器同地址族的全部 socket；虚拟接口、无法唯一确定所属接口的地址和通配地址不参与自动选择。使用 `interface` 时，Bee 从当前已绑定的 Mesh UDP socket 中选择属于该接口且与 `server` 同地址族的全部 socket，不再按设备类型筛选，因此也可显式选择虚拟接口；地址族由 `server` 决定，无须另配 `family` 或 `address`。单个 socket 的事务失败不妨碍其他 socket 的事务。若 `bind` 使用字面 IP 地址，也可用 `socket = N` 指定对应的实际 socket 索引。设备分类取决于系统提供的信息，虚拟机中的网卡可能被识别为有线设备；绑定地址也不保证实际路由经过该接口。
 
 所有条目展开后最多允许八个不同的 `(socket, server)` 组合。各条目的展开结果不得重叠；重复组合会被拒绝，不会静默去重。没有公共服务器默认列表。约每 20 秒新建事务，重传复用原请求 ID 与实际 Mesh socket/generation；从 500 ms 起指数退避，5 秒内最多四次。回复还要匹配服务器地址，停止、取消或换 socket 即作废。反射与 STUN 只说明特定观察目标看到的外部 tuple；多个不同目标上的分歧说明映射样本依赖目标，不应据此给 NAT 定型。STUN 配置不会自动修复 DHT、bootstrap 或入站可达性。
 

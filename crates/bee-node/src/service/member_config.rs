@@ -278,6 +278,7 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
 }
 
 enum StunSource<'a> {
+    Automatic,
     Socket(usize, Field<'a>),
     Interface(&'a str, Field<'a>),
 }
@@ -300,6 +301,7 @@ fn parse_stun<'a>(connectivity: &Field<'a>) -> Result<Vec<StunEntry<'a>>> {
                     StunSource::Socket(index, socket)
                 }
                 (None, Some(interface)) => StunSource::Interface(interface.text()?, interface),
+                (None, None) => StunSource::Automatic,
                 _ => return Err(entry.invalid()),
             };
             let server_field = entry.child("server");
@@ -344,6 +346,23 @@ fn resolve_stun_entries(
     binds: &[SocketAddr],
     interfaces: &[Option<String>],
 ) -> Result<Vec<(usize, SocketAddr)>> {
+    let physical = if entries
+        .iter()
+        .any(|entry| matches!(entry.source, StunSource::Automatic))
+    {
+        bind::discover()?
+    } else {
+        Vec::new()
+    };
+    resolve_stun_with_interfaces(entries, binds, interfaces, &physical)
+}
+
+fn resolve_stun_with_interfaces(
+    entries: Vec<StunEntry<'_>>,
+    binds: &[SocketAddr],
+    interfaces: &[Option<String>],
+    physical: &[bee_interface::InterfaceInfo],
+) -> Result<Vec<(usize, SocketAddr)>> {
     let mut pairs = Vec::new();
     if interfaces.len() != binds.len() {
         return Err(diagnostic(
@@ -359,6 +378,34 @@ fn resolve_stun_entries(
     } in entries
     {
         let indices: Vec<usize> = match source {
+            StunSource::Automatic => binds
+                .iter()
+                .zip(interfaces)
+                .enumerate()
+                .filter(|(_, (local, name))| {
+                    if local.is_ipv6() != server.is_ipv6() || local.ip().is_unspecified() {
+                        return false;
+                    }
+                    let mut owners = physical.iter().filter(|interface| {
+                        interface
+                            .addresses
+                            .iter()
+                            .any(|address| address.ip == local.ip())
+                    });
+                    let Some(owner) = owners.next() else {
+                        return false;
+                    };
+                    owners.next().is_none()
+                        && name.as_ref().is_none_or(|name| name == &owner.name)
+                        && owner.up
+                        && matches!(
+                            owner.kind,
+                            bee_interface::InterfaceKind::Wired
+                                | bee_interface::InterfaceKind::Wireless
+                        )
+                })
+                .map(|(index, _)| index)
+                .collect(),
             StunSource::Socket(index, socket) => {
                 let local = binds.get(index).ok_or_else(|| socket.invalid())?;
                 if local.is_ipv6() != server.is_ipv6() {
@@ -2310,7 +2357,6 @@ mod tests {
             serde_json::json!([{"interface":"missing","server":"127.0.0.1:3478"}]),
             serde_json::json!([{"interface":"other","server":"[::1]:3478"}]),
             serde_json::json!([{"socket":0,"interface":"tailscale0","server":"127.0.0.1:3478"}]),
-            serde_json::json!([{"server":"127.0.0.1:3478"}]),
             serde_json::json!([{"interface":"tailscale0","server":"127.0.0.1:3478"},{"socket":0,"server":"127.0.0.1:3478"}]),
         ] {
             assert!(resolve(&serde_json::json!({"stun":entries})).is_err());
@@ -2328,6 +2374,80 @@ mod tests {
                 &many_interfaces
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn stun_automatic_selects_bound_physical_addresses() {
+        let mut snapshot = table();
+        let mut tunnel = snapshot[0].clone();
+        tunnel.name = "tailscale0".into();
+        tunnel.kind = bee_interface::InterfaceKind::Tunnel;
+        tunnel.addresses.truncate(1);
+        tunnel.addresses[0].ip = "100.64.0.1".parse().unwrap();
+        snapshot.push(tunnel);
+        let binds: Vec<SocketAddr> = ["10.0.0.1:1", "10.0.0.3:1", "100.64.0.1:1", "10.0.0.2:1"]
+            .into_iter()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        let names = vec![
+            Some("dual".into()),
+            Some("dual".into()),
+            Some("tailscale0".into()),
+            None,
+        ];
+        let value =
+            serde_json::json!({"stun":[{"server":"192.0.2.1:3478"}, {"server":"192.0.2.2:3478"}]});
+        let field = Field {
+            value: &value,
+            path: "$.connectivity".into(),
+        };
+        let pairs =
+            resolve_stun_with_interfaces(parse_stun(&field).unwrap(), &binds, &names, &snapshot)
+                .unwrap();
+        assert_eq!(
+            pairs.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![0, 1, 3, 0, 1, 3]
+        );
+        let ipv6_binds = ["[fd20:1::5]:1".parse().unwrap(), binds[0]];
+        let ipv6_names = [Some("dual".into()), Some("dual".into())];
+        let ipv6_value = serde_json::json!({"stun":[{"server":"[2001:db8::1]:3478"}]});
+        let ipv6_field = Field {
+            value: &ipv6_value,
+            path: "$.connectivity".into(),
+        };
+        assert_eq!(
+            resolve_stun_with_interfaces(
+                parse_stun(&ipv6_field).unwrap(),
+                &ipv6_binds,
+                &ipv6_names,
+                &snapshot
+            )
+            .unwrap()[0]
+                .0,
+            0
+        );
+        let virtual_value =
+            serde_json::json!({"stun":[{"interface":"tailscale0", "server":"192.0.2.1:3478"}]});
+        let field = Field {
+            value: &virtual_value,
+            path: "$.connectivity".into(),
+        };
+        assert_eq!(
+            resolve_stun_with_interfaces(parse_stun(&field).unwrap(), &binds, &names, &snapshot)
+                .unwrap()[0]
+                .0,
+            2
+        );
+        let many = vec!["10.0.0.1:1".parse().unwrap(); 9];
+        let many_names = vec![Some("dual".into()); 9];
+        let auto = Field {
+            value: &value,
+            path: "$.connectivity".into(),
+        };
+        assert!(
+            resolve_stun_with_interfaces(parse_stun(&auto).unwrap(), &many, &many_names, &snapshot)
+                .is_err()
         );
     }
 
