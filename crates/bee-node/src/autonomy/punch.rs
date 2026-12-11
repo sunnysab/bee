@@ -292,29 +292,30 @@ impl Punches {
         })
     }
 
-    fn active_pair(&self, round: &Round, address: SocketAddr) -> Option<CandidatePairKey> {
+    fn active_pair(
+        &self,
+        round: &Round,
+        address: SocketAddr,
+        mapped: impl Fn(&CandidatePairKey) -> bool,
+    ) -> Option<CandidatePairKey> {
+        let pairs = || self.pairs(address, round.first_socket);
         if round.room_for_pair()
-            && let Some(pair) = self
-                .pairs(address, round.first_socket)
-                .find(|pair| round.untried(pair))
+            && let Some(pair) = pairs()
+                .filter(|pair| round.untried(pair))
+                .min_by_key(|pair| !mapped(pair))
         {
             return Some(pair);
         }
-        // If a new binding was just sampled, repeat it for the coordinated final probe.
+        // 重试优先复用有公网映射的 socket；同级时保留最近一次尝试。
         round
             .attempted
             .iter()
             .rev()
-            .find(|pair| pair.remote_address == address && round.sent.contains(pair))
+            .filter(|pair| pair.remote_address == address && round.sent.contains(pair))
+            .min_by_key(|pair| !mapped(pair))
             .copied()
-            .or_else(|| {
-                self.pairs(address, round.first_socket)
-                    .find(|pair| round.sent.contains(pair))
-            })
-            .or_else(|| {
-                self.pairs(address, round.first_socket)
-                    .find(|pair| round.attempted.contains(pair))
-            })
+            .or_else(|| pairs().find(|pair| round.sent.contains(pair)))
+            .or_else(|| pairs().find(|pair| round.attempted.contains(pair)))
     }
     /// One authenticated, non-replayed phase 2 may ask for one reverse check on exactly the tuple
     /// that reached us. A retransmission, an already-sent pair or an already-proved pair adds none.
@@ -796,9 +797,22 @@ impl Node {
                 },
             );
         }
+        // STUN 只决定公网候选先走哪个出口，仍由签名应答和 NeighborAuth 验证路径。
+        let public_v4 =
+            matches!(address, SocketAddr::V4(v4) if bee_core::native::public_dht_target(v4));
         let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
         let pair = p
-            .active_pair(&p.rounds[&peer], address)
+            .active_pair(&p.rounds[&peer], address, |pair| {
+                public_v4
+                    && p.bindings.get(&pair.local_socket).is_some_and(|binding| {
+                        self.stun.has_public_v4_mapping(
+                            pair.local_socket,
+                            pair.generation,
+                            binding.address,
+                            now,
+                        )
+                    })
+            })
             .ok_or(Error::Invalid("NO_PUNCH_PAIR"))?;
         let (id, request) = {
             let r = self

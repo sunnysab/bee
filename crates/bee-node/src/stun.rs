@@ -194,6 +194,21 @@ impl Collector {
         self.now
     }
 
+    /// 只采用与当前 socket 及其本地地址相符、仍有效的公网 IPv4 观察。
+    pub(super) fn has_public_v4_mapping(
+        &self,
+        socket: usize,
+        generation: u64,
+        local: SocketAddr,
+        now: u64,
+    ) -> bool {
+        self.observations.values().any(|fact| {
+            fact.socket as usize == socket && fact.generation == generation && fact.local_addr == local
+                && fact.expires_at > now.max(self.now)
+                && matches!(fact.external_addr, SocketAddr::V4(addr) if bee_core::native::public_dht_target(addr))
+        })
+    }
+
     /// Expiry plus replaced socket addresses: an old local address makes its transaction and
     /// observation unusable, so neither stays as a hint about the previous binding.
     pub(super) fn sweep(&mut self, now: u64, locals: &[Option<(u64, SocketAddr)>]) {
