@@ -367,6 +367,7 @@ actions! {
     RemovePathPolicy => RemovePathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32> },
     PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Hex<32> },
     RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Hex<16>, expected_op: Hex<32> },
+    PeeringApproval => PeeringApproval { import_key: Hex<32>, generation: Decimal, version: Decimal, digest: Hex<32>, limits: Hex<32>, expected_op: Hex<32>, enabled: bool },
 }
 
 #[derive(Clone, Serialize, Deserialize)]

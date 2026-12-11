@@ -1,3 +1,10 @@
+mod declaration;
+mod grant;
+
+pub use grant::{GrantAddress, GrantExpectation, GrantPurpose, MemberGrant, MEMBER_GRANT_MAX_BYTES, MEMBER_GRANT_MAX_TTL_SECS, MEMBER_GRANT_MIN_BYTES, verify_for_network};
+
+pub use declaration::NetworkPairId;
+
 use crate::{
     Error, NetworkId, NodeId, Result,
     control::{Envelope, Payload},
