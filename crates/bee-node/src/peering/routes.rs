@@ -41,10 +41,40 @@ impl Node {
         if !self.peering.routes.is_empty() {
             return Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"));
         }
-        super::validate_forwarding_mtu(self.transports.tun_mtu, self.session_engine.supports_fragmentation())?;
-        let mut contexts = BTreeSet::new();
-        let mut prefixes = BTreeSet::<CidrPrefix>::new();
-        for route in &routes {
+        self.validate_peering_routes(&routes)?;
+        self.peering.routes = routes;
+        Ok(())
+    }
+
+    /// 增量添加路由；本机网关须先注册对应的静态或动态跨网会话。
+    pub fn add_peering_route(&mut self, route: PeeringRoute) -> Result<()> {
+        if self.peering.routes.is_empty() {
+            return self.configure_peering_routes(vec![route]);
+        }
+        self.validate_peering_routes(std::slice::from_ref(&route))?;
+        self.peering.routes.push(route);
+        Ok(())
+    }
+
+    fn validate_peering_routes(&self, routes: &[PeeringRoute]) -> Result<()> {
+        super::validate_forwarding_mtu(
+            self.transports.tun_mtu,
+            self.session_engine.supports_fragmentation(),
+        )?;
+        let mut contexts: BTreeSet<_> = self
+            .peering
+            .routes
+            .iter()
+            .map(|route| route.context)
+            .collect();
+        let mut prefixes: BTreeSet<CidrPrefix> = self
+            .peering
+            .routes
+            .iter()
+            .flat_map(|route| route.export_prefixes.iter().chain(&route.import_prefixes))
+            .copied()
+            .collect();
+        for route in routes {
             if route.context.bytes() == self.trust.network
                 || !contexts.insert(route.context)
                 || route.local_gateway == [0; 32]
@@ -88,7 +118,6 @@ impl Node {
         {
             return Err(Error::Invalid("PEERING_UNDERLAY_PREFIX_CONFLICT"));
         }
-        self.peering.routes = routes;
         Ok(())
     }
 
@@ -226,5 +255,69 @@ impl Node {
                         .owner_at(address, &view.state, view.wall_at(Some(now)))
                         .is_none()
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autonomy::tests::Lab;
+
+    fn route(index: u8) -> PeeringRoute {
+        PeeringRoute {
+            context: PeerContextId::derive(([index; 32], [1; 32]), ([index + 20; 32], [2; 32]))
+                .unwrap(),
+            local_gateway: [42; 32],
+            export_prefixes: vec![CidrPrefix::new([10, index, 0, 0].into(), 24).unwrap()],
+            import_prefixes: vec![CidrPrefix::new([10, index + 20, 0, 0].into(), 24).unwrap()],
+        }
+    }
+
+    #[test]
+    fn peering_add_routes_and_reject_conflicts() {
+        let mut lab = Lab::new(1);
+        let node = &mut lab.nodes[0];
+        let first = route(1);
+        let second = route(2);
+        node.add_peering_route(first.clone()).unwrap();
+        assert_eq!(
+            node.peering_import([10, 21, 0, 1].into()).unwrap().context,
+            first.context
+        );
+        node.add_peering_route(second.clone()).unwrap();
+        assert_eq!(
+            node.peering_import([10, 22, 0, 1].into()).unwrap().context,
+            second.context
+        );
+        assert!(matches!(
+            node.add_peering_route(first.clone()),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        let mut overlap = route(3);
+        overlap.export_prefixes = first.import_prefixes.clone();
+        assert!(matches!(
+            node.add_peering_route(overlap),
+            Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"))
+        ));
+        assert!(matches!(
+            node.configure_peering_routes(vec![route(4)]),
+            Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"))
+        ));
+        assert!(node.configure_peering_routes(vec![]).is_ok());
+        assert_eq!(node.peering_routes().len(), 2);
+    }
+
+    #[test]
+    fn peering_add_requires_registered_local_gateway_context() {
+        let mut lab = Lab::new(1);
+        let node = &mut lab.nodes[0];
+        node.add_peering_route(route(1)).unwrap();
+        let mut missing = route(2);
+        missing.local_gateway = node.id();
+        assert!(matches!(
+            node.add_peering_route(missing),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        assert_eq!(node.peering_routes().len(), 1);
     }
 }
