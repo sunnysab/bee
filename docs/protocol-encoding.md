@@ -241,6 +241,10 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 | `0x13` ServiceObject | `byte_len:u16 \|\| SERV \|\| ExtensionsLen:u16 \|\| TLVs`；对象 176–800 字节，payload ≤989，能力位 `1<<16` |
 | `0x14` Management | `byte_len:u16 \|\| message \|\| ExtensionsLen:u16=0`；message 1–985 字节，能力位 `1<<17` |
 | `0x15` Punch | `id[16] \|\| generation:u64 \|\| announcement:u64 \|\| expires:u64 \|\| phase:u8 \|\| count:u8 \|\| Candidate[count] \|\| ExtensionsLen:u16 \|\| TLVs` |
+| `0x18` PeeringSignal | `instance_len:u16=194 \|\| instance[194] \|\| step:u8 \|\| cookie[16] \|\| noise_len:u16 \|\| noise \|\| grant_len:u16 \|\| grant \|\| ExtensionsLen:u16 \|\| TLVs`；step 0 请求、1 响应 |
+| `0x19` PeeringAdmit | `instance_len:u16=194 \|\| instance[194] \|\| noise_len:u16 \|\| noise \|\| grant_len:u16 \|\| grant \|\| ExtensionsLen:u16 \|\| TLVs` |
+
+跨网消息的 `instance` 为 SessionInstance 编码，`noise` 最多 1024 字节，`grant` 为 MemberGrant 编码，最多 512 字节；两者在编码层允许为空。无扩展时 PeeringSignal payload 长度为 219–1755 字节，PeeringAdmit 为 202–1738 字节。内容和授权验证由接收方执行；UDP 整帧限制另行适用。
 
 Punch phase：0 中继请求、1 中继确认、2 直发探测、3 直发应答、4 中继最终请求（只提交原已计费的最后一次重复探测）。`id/generation/announcement/expires` 非零，1–4 个 27 字节 UDP Candidate，候选 ID 与 tuple 各自唯一；无扩展时 payload `44+27N` 字节。要求 `now < expires <= now+24`（墙上秒），不发通用 ACK。各 phase 的运行衔接见[邻接与候选](protocol.md#邻接候选与重绑定)。
 

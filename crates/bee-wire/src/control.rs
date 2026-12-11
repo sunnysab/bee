@@ -16,6 +16,11 @@ use crate::{DATA_FRAME_MAX, DATA_FRAME_MIN};
 pub const TCP_PAYLOAD_MAX: usize = STREAM_PAYLOAD_MAX;
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
+/// 跨网会话实例的编码长度。
+pub const PEERING_INSTANCE_LEN: usize = 194;
+/// 跨网 Noise 消息与成员授权的长度上限。
+pub const PEERING_NOISE_MAX: usize = 1024;
+pub const PEERING_GRANT_MAX: usize = 512;
 /// A relayed Punch request that commits the sender's last already charged repeat probe.
 pub const PUNCH_FINAL_REQUEST: u8 = 4;
 pub const MAX_EXTENSIONS: usize = 32;
@@ -243,6 +248,20 @@ pub enum Payload {
         noise: Vec<u8>,
         ticket: Option<Vec<u8>>,
     },
+    /// 携带跨网会话实例、Noise 消息和成员授权的信令。
+    PeeringSignal {
+        instance: Box<[u8; PEERING_INSTANCE_LEN]>,
+        step: u8,
+        cookie: [u8; 16],
+        noise: Vec<u8>,
+        grant: Vec<u8>,
+    },
+    /// 携带跨网会话实例、Noise 消息和成员授权的准入消息。
+    PeeringAdmit {
+        instance: Box<[u8; PEERING_INSTANCE_LEN]>,
+        noise: Vec<u8>,
+        grant: Vec<u8>,
+    },
     SessionReady {
         id: [u8; 16],
         epoch: [u8; 16],
@@ -363,6 +382,8 @@ impl Payload {
             Self::Route { .. } => 0x16,
             Self::PathMtuReport { .. } => 0x17,
             Self::Signal { .. } => 0x01,
+            Self::PeeringSignal { .. } => 0x18,
+            Self::PeeringAdmit { .. } => 0x19,
             Self::SessionReady { .. } | Self::PeeringReady { .. } => 0x02,
             Self::Candidate { .. } => 0x03,
             Self::Probe { .. } => 0x04,
@@ -522,6 +543,34 @@ impl Payload {
                     tlv.extend((MEMBERSHIP_TICKET_LEN as u16).to_be_bytes());
                     tlv.extend(ticket);
                 }
+            }
+            Self::PeeringSignal {
+                instance,
+                step,
+                cookie,
+                noise,
+                grant,
+            } => {
+                b.extend((PEERING_INSTANCE_LEN as u16).to_be_bytes());
+                b.extend(instance.as_ref());
+                b.push(*step);
+                b.extend(cookie);
+                b.extend(u16_len(noise.len())?.to_be_bytes());
+                b.extend(noise);
+                b.extend(u16_len(grant.len())?.to_be_bytes());
+                b.extend(grant);
+            }
+            Self::PeeringAdmit {
+                instance,
+                noise,
+                grant,
+            } => {
+                b.extend((PEERING_INSTANCE_LEN as u16).to_be_bytes());
+                b.extend(instance.as_ref());
+                b.extend(u16_len(noise.len())?.to_be_bytes());
+                b.extend(noise);
+                b.extend(u16_len(grant.len())?.to_be_bytes());
+                b.extend(grant);
             }
             Self::SessionReady {
                 id,
@@ -826,7 +875,7 @@ impl Payload {
     }
 
     pub fn decode_peering(code: u8, b: &[u8]) -> Result<Self, ControlError> {
-        if !matches!(code, 0x01 | 0x02) {
+        if !matches!(code, 0x01 | 0x02 | 0x18 | 0x19) {
             return Err(invalid("peering message type"));
         }
         Self::decode_in_scope(code, b, true)
@@ -908,6 +957,41 @@ impl Payload {
                     step,
                     cookie,
                     noise,
+                }
+            }
+            0x18 | 0x19 => {
+                if c.u16()? as usize != PEERING_INSTANCE_LEN {
+                    return Err(invalid("peering instance length"));
+                }
+                let instance = Box::new(c.array()?);
+                let (step, cookie) = if code == 0x18 {
+                    (Some(c.u8()?), Some(c.array()?))
+                } else {
+                    (None, None)
+                };
+                let noise_len = c.u16()? as usize;
+                if noise_len > PEERING_NOISE_MAX {
+                    return Err(invalid("peering noise length"));
+                }
+                let noise = c.take(noise_len)?.to_vec();
+                let grant_len = c.u16()? as usize;
+                if grant_len > PEERING_GRANT_MAX {
+                    return Err(invalid("peering grant length"));
+                }
+                let grant = c.take(grant_len)?.to_vec();
+                match (step, cookie) {
+                    (Some(step), Some(cookie)) => Self::PeeringSignal {
+                        instance,
+                        step,
+                        cookie,
+                        noise,
+                        grant,
+                    },
+                    _ => Self::PeeringAdmit {
+                        instance,
+                        noise,
+                        grant,
+                    },
                 }
             }
             0x02 if peering => Self::PeeringReady {
@@ -1235,6 +1319,27 @@ impl Payload {
                 // Fixed fields 35B + ExtensionsLen 2B + required mode TLV 5B.
                 if noise.len() > TCP_PAYLOAD_MAX - 42 {
                     return Err(ControlError::TooLong);
+                }
+            }
+            Self::PeeringSignal {
+                step, noise, grant, ..
+            } => {
+                if *step > 1 {
+                    return Err(invalid("peering step"));
+                }
+                if noise.len() > PEERING_NOISE_MAX {
+                    return Err(invalid("peering noise length"));
+                }
+                if grant.len() > PEERING_GRANT_MAX {
+                    return Err(invalid("peering grant length"));
+                }
+            }
+            Self::PeeringAdmit { noise, grant, .. } => {
+                if noise.len() > PEERING_NOISE_MAX {
+                    return Err(invalid("peering noise length"));
+                }
+                if grant.len() > PEERING_GRANT_MAX {
+                    return Err(invalid("peering grant length"));
                 }
             }
             Self::SessionReady {

@@ -364,6 +364,24 @@ fn field_at(payload: &Payload, mut offset: usize) -> &'static str {
             ("noise length", 2),
             ("noise", noise.len()),
         ],
+        Payload::PeeringSignal { noise, grant, .. } => vec![
+            ("instance length", 2),
+            ("instance", 194),
+            ("step", 1),
+            ("cookie", 16),
+            ("noise length", 2),
+            ("noise", noise.len()),
+            ("grant length", 2),
+            ("grant", grant.len()),
+        ],
+        Payload::PeeringAdmit { noise, grant, .. } => vec![
+            ("instance length", 2),
+            ("instance", 194),
+            ("noise length", 2),
+            ("noise", noise.len()),
+            ("grant length", 2),
+            ("grant", grant.len()),
+        ],
         Payload::SessionReady { .. } | Payload::PeeringReady { .. } => vec![
             ("id", 16),
             ("epoch", 16),
@@ -826,5 +844,43 @@ fn golden_extension_limits_are_enforced() {
     assert_eq!(
         Payload::decode(0x0f, &with_extensions(&payload, &extensions)),
         Err(ControlError::Extensions("too many tlvs"))
+    );
+}
+
+#[test]
+fn peering_golden_payloads() {
+    let instance = [0x11; 194];
+    let prefix = "11".repeat(194);
+    let signal = Payload::PeeringSignal {
+        instance: Box::new(instance),
+        step: 1,
+        cookie: [0x22; 16],
+        noise: vec![0x33, 0x44],
+        grant: vec![0x55, 0x66, 0x77],
+    };
+    let admit = Payload::PeeringAdmit {
+        instance: Box::new(instance),
+        noise: vec![0x33, 0x44],
+        grant: vec![0x55, 0x66, 0x77],
+    };
+    assert_eq!(signal.code(), 0x18);
+    assert_eq!(
+        hex(&signal.encode().unwrap()),
+        format!("00c2{prefix}01{}0002334400035566770000", "22".repeat(16))
+    );
+    assert_eq!(admit.code(), 0x19);
+    assert_eq!(
+        hex(&admit.encode().unwrap()),
+        format!("00c2{prefix}0002334400035566770000")
+    );
+}
+
+#[test]
+fn peering_existing_signal_golden_regression() {
+    assert_eq!(signal(1, None).code(), 0x01);
+    assert_golden(
+        "signal_min",
+        &signal(1, None),
+        &signal(1, None).encode().unwrap(),
     );
 }

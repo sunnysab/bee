@@ -29,7 +29,7 @@ pub struct Header {
 
 impl Header {
     fn validate(&self) -> Result<(), WireError> {
-        if !(1..=0x17).contains(&self.message_type)
+        if !(1..=0x19).contains(&self.message_type)
             || !(1..=8).contains(&self.hop_limit)
             || (self.body_len as usize) < BODY_MIN
             || HEADER_LEN + self.body_len as usize > STREAM_MAX
@@ -153,7 +153,7 @@ mod tests {
             message_id: [1; 16],
         };
         assert!(header.encode().is_ok());
-        for code in [0x14, 0x15, 0x16, 0x17] {
+        for code in [0x14, 0x15, 0x16, 0x17, 0x18, 0x19] {
             assert!(
                 Header {
                     message_type: code,
@@ -166,7 +166,7 @@ mod tests {
         }
         assert!(
             Header {
-                message_type: 0x18,
+                message_type: 0x1a,
                 ..header.clone()
             }
             .encode()
@@ -177,7 +177,7 @@ mod tests {
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_err());
         frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(1);
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
-        for code in [0x14, 0x15, 0x16, 0x17] {
+        for code in [0x14, 0x15, 0x16, 0x17, 0x18, 0x19] {
             frame[5] = code;
             frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(1);
             assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
