@@ -118,7 +118,7 @@ impl Binding {
         )
     }
 
-    fn pending_scoped(
+    pub fn pending_scoped(
         scope: SessionScope,
         path: PathId,
         generation: u32,
@@ -197,6 +197,21 @@ impl Labels {
         }
         Err(Error::Invalid("NO_LABEL"))
     }
+    /// 从指定范围选择未占用的 Label，包含隔离期内的槽位。
+    pub fn allocate_from(&mut self, start: u16, binding: Binding) -> Result<u16> {
+        for label in start.max(1)..=u16::MAX {
+            if self.slots[label as usize].is_none() {
+                self.slots[label as usize] = Some(Slot {
+                    binding,
+                    auth: None,
+                });
+                self.occupied += 1;
+                return Ok(label);
+            }
+        }
+        Err(Error::Invalid("NO_LABEL"))
+    }
+
     pub fn get(&self, label: u16) -> Result<&Binding> {
         self.slots
             .get(label as usize)
@@ -406,6 +421,35 @@ impl Labels {
         frame: &[u8],
         now: u64,
     ) -> Result<(NodeId, EpochId, usize)> {
+        if gateway.deadline() <= now {
+            let (_, label) = hop_fields(frame)?;
+            if label != expected_label {
+                return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+            }
+            let b = self.get(label)?;
+            if b.scope != SessionScope::Peering(gateway.context()) || b.ingress != gateway.peer() {
+                return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+            }
+            return Err(Error::Invalid("PEERING_LABEL_INACTIVE"));
+        }
+        self.receive_scoped(
+            SessionScope::Peering(gateway.context()),
+            gateway.peer(),
+            expected_label,
+            frame,
+            now,
+        )
+    }
+
+    /// 根据会话范围和入站节点验证接收 Label 与 Hop 认证。
+    pub fn receive_scoped(
+        &mut self,
+        scope: SessionScope,
+        ingress: NodeId,
+        expected_label: u16,
+        frame: &[u8],
+        now: u64,
+    ) -> Result<(NodeId, EpochId, usize)> {
         let (_, label) = hop_fields(frame)?;
         if label != expected_label {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));
@@ -416,16 +460,16 @@ impl Labels {
             .and_then(Option::as_mut)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         let b = &slot.binding;
-        if b.scope != SessionScope::Peering(gateway.context()) || b.ingress != gateway.peer() {
+        if b.scope != scope || b.ingress != ingress {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));
         }
-        if b.state != State::Active || b.lease_until_ms <= now || gateway.deadline() <= now {
+        if b.state != State::Active || b.lease_until_ms <= now {
             return Err(Error::Invalid("PEERING_LABEL_INACTIVE"));
         }
         let Action::Deliver { peer, epoch } = b.action else {
             return Err(Error::Invalid("PEERING_FORWARD_FORBIDDEN"));
         };
-        if peer != gateway.peer() {
+        if peer != ingress {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));
         }
         let len = slot
@@ -545,6 +589,86 @@ mod tests {
             60,
         )
     }
+    #[test]
+    fn peering_receive_scoped_dynamic_authenticates_scope() {
+        use crate::peering::{NetworkPairId, PeerLinkId, Role};
+        let link = PeerLinkId {
+            pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
+            local_network: [1; 32],
+            remote_network: [2; 32],
+            local_node: [3; 32],
+            remote_node: [4; 32],
+            local_role: Role::Member,
+            remote_role: Role::Gateway,
+        };
+        let scope = SessionScope::Dynamic(link);
+        let (send, _) =
+            crate::hop::derive_scoped(scope, [4; 32], [3; 32], &[5; 32], &[6; 32], &[7; 32])
+                .unwrap();
+        let key = Arc::new(send);
+        let mut labels = Labels::default();
+        let label = labels
+            .allocate_from(
+                0x8000,
+                Binding::pending_scoped(
+                    scope,
+                    [9; 16],
+                    1,
+                    link.remote_node,
+                    Action::Deliver {
+                        peer: link.remote_node,
+                        epoch: [8; 16],
+                    },
+                    IngressMode::HopAuth { epoch: key.epoch() },
+                    1000,
+                ),
+            )
+            .unwrap();
+        labels.authenticate(label, Arc::clone(&key)).unwrap();
+        labels.activate_ms(label, [9; 16], 1, 0).unwrap();
+        let mut frame = DataHeader {
+            ttl: 1,
+            label,
+            counter: 1,
+        }
+        .encode_prefix()
+        .unwrap()
+        .to_vec();
+        frame.extend([0; 16]);
+        frame.extend(key.tag([9; 16], 1, &frame).unwrap());
+        assert!(
+            labels
+                .receive_scoped(
+                    SessionScope::Member([1; 32]),
+                    link.remote_node,
+                    label,
+                    &frame,
+                    1
+                )
+                .is_err()
+        );
+        assert!(
+            labels
+                .receive_scoped(scope, [7; 32], label, &frame, 1)
+                .is_err()
+        );
+        assert_eq!(
+            labels
+                .receive_scoped(scope, link.remote_node, label, &frame, 1)
+                .unwrap(),
+            (
+                link.remote_node,
+                [8; 16],
+                frame.len() - bee_wire::HOP_TAG_LEN
+            )
+        );
+        assert!(
+            labels
+                .receive_scoped(scope, link.remote_node, label, &frame, 1)
+                .is_err()
+        );
+    }
+
     #[test]
     fn millisecond_lease_and_transitions_keep_the_fractional_second() {
         let mut labels = Labels::default();

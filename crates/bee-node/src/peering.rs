@@ -1,8 +1,9 @@
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
     Error, NetworkId, NodeId, PathId, PeerContextId, Result, SessionScope,
+    control::IngressMode,
     control::{Payload, SessionMode},
-    label::Binding,
+    label::{Action, Binding},
     membership::{TICKET_LEN, Ticket},
     peering::{
         GrantExpectation, GrantPurpose, MemberGrant, NetworkPairId, PeerLinkId, PeeringTrust, Role,
@@ -65,6 +66,8 @@ pub struct DynamicPeeringAttempt {
 /// 已登记的动态跨网会话，时间分别使用 Unix 秒和节点单调毫秒。
 pub struct DynamicPeeringEntry {
     pub instance: SessionInstance,
+    pub local_label: u16,
+    endpoint: Endpoint,
     pub established_at_ms: u64,
     pub last_active_ms: u64,
     pub credential_expires: u64,
@@ -146,7 +149,7 @@ impl Node {
     }
 
     /// 校验响应并发送第三条 Noise 消息，返回已建立的会话。
-    /// 未实现运行时数据报分发；调用方须约束上级授权有效期并决定何时开放 DATA。
+    /// 调用方须约束上级授权有效期，并向发送方提供本端接收 Label。
     pub fn finish_dynamic_peering(
         &mut self,
         mut attempt: DynamicPeeringAttempt,
@@ -202,14 +205,22 @@ impl Node {
         };
         let session = attempt.state.finish(wall, now)?;
         self.send_dynamic_peering(attempt.endpoint, link, &admit, wall, now)?;
-        let entry = DynamicPeeringEntry::new(
+        let mut entry = DynamicPeeringEntry::new(
             attempt.instance,
             session,
+            attempt.endpoint,
             attempt.grant.expires.min(remote_grant.expires),
             wall,
             now,
         );
-        self.peering.dynamic_sessions.insert(link, entry);
+        self.register_dynamic_label(&mut entry, now)?;
+        if let Some(old) = self.peering.dynamic_sessions.insert(link, entry) {
+            let _ = self
+                .path_runtime
+                .paths
+                .labels
+                .revoke_ms(old.local_label, now);
+        }
         Ok(&self
             .peering
             .dynamic_sessions
@@ -269,7 +280,7 @@ impl Node {
             return Err(Error::Invalid("PEERING_SESSION_EXPIRED"));
         }
         self.dynamic_peering_capacity(link, wall, now)?;
-        let entry = self
+        let mut entry = self
             .peering
             .dynamic
             .as_mut()
@@ -277,7 +288,21 @@ impl Node {
             .session
             .take()
             .expect("session exists");
-        self.peering.dynamic_sessions.insert(link, entry);
+        if let Err(error) = self.register_dynamic_label(&mut entry, now) {
+            self.peering
+                .dynamic
+                .as_mut()
+                .expect("receiver exists")
+                .session = Some(entry);
+            return Err(error);
+        }
+        if let Some(old) = self.peering.dynamic_sessions.insert(link, entry) {
+            let _ = self
+                .path_runtime
+                .paths
+                .labels
+                .revoke_ms(old.local_label, now);
+        }
         Ok(Some(
             &self
                 .peering
@@ -291,9 +316,14 @@ impl Node {
     /// 清理到期会话。调用方须在查询、使用会话及周期维护时传入当前双时钟。
     /// 撤销仅依靠凭据到期生效；不支持实时撤销、续期或并发握手去重。
     pub fn reap_dynamic_peering_sessions(&mut self, wall: u64, now: u64) {
-        self.peering
-            .dynamic_sessions
-            .retain(|_, entry| wall < entry.credential_expires && now < entry.expires_at_ms);
+        let labels = &mut self.path_runtime.paths.labels;
+        self.peering.dynamic_sessions.retain(|_, entry| {
+            let live = wall < entry.credential_expires && now < entry.expires_at_ms;
+            if !live {
+                let _ = labels.revoke_ms(entry.local_label, now);
+            }
+            live
+        });
     }
 
     fn dynamic_peering_capacity(&mut self, link: PeerLinkId, wall: u64, now: u64) -> Result<()> {
@@ -336,7 +366,46 @@ impl Node {
 
     /// 显式关闭会话。
     pub fn close_dynamic_peering_session(&mut self, link: PeerLinkId) -> bool {
-        self.peering.dynamic_sessions.remove(&link).is_some()
+        if let Some(entry) = self.peering.dynamic_sessions.remove(&link) {
+            let _ = self
+                .path_runtime
+                .paths
+                .labels
+                .revoke_ms(entry.local_label, entry.expires_at_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn register_dynamic_label(&mut self, entry: &mut DynamicPeeringEntry, now: u64) -> Result<()> {
+        let link = entry.instance.link;
+        let path = entry.instance.handshake_id;
+        let hop = &entry.session.hop.receive;
+        let binding = Binding::pending_scoped(
+            SessionScope::Dynamic(link),
+            path,
+            1,
+            link.remote_node,
+            Action::Deliver {
+                peer: link.remote_node,
+                epoch: entry.session.data.epoch,
+            },
+            IngressMode::HopAuth { epoch: hop.epoch() },
+            entry.expires_at_ms,
+        );
+        let labels = &mut self.path_runtime.paths.labels;
+        // shortcut: 双方独立从 0x8000 分配，发送方须另行获知接收 Label；需要跨端自动发现时增加协议协商。
+        let label = labels.allocate_from(0x8000, binding)?;
+        if let Err(error) = labels
+            .authenticate(label, Arc::clone(hop))
+            .and_then(|()| labels.activate_ms(label, path, 1, now))
+        {
+            let _ = labels.revoke_ms(label, now);
+            return Err(error);
+        }
+        entry.local_label = label;
+        Ok(())
     }
 
     fn receive_dynamic_peering(
@@ -474,6 +543,7 @@ impl Node {
                 receiver.session = Some(DynamicPeeringEntry::new(
                     attempt.instance,
                     session,
+                    endpoint,
                     receiver.grant.expires.min(grant.expires),
                     wall,
                     now,
@@ -536,12 +606,15 @@ impl DynamicPeeringEntry {
     fn new(
         instance: SessionInstance,
         session: DynamicPeeringSession,
+        endpoint: Endpoint,
         credential_expires: u64,
         wall: u64,
         now: u64,
     ) -> Self {
         Self {
             instance,
+            local_label: 0,
+            endpoint,
             established_at_ms: now,
             last_active_ms: now,
             credential_expires,
@@ -973,17 +1046,27 @@ impl Node {
 
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
         while let Some(packet) = self.peering.inbox.pop_front() {
-            let context = match packet.scope {
-                SessionScope::Peering(context) => context,
-                // 此收件队列只验证静态跨网会话。
-                SessionScope::Member(_) | SessionScope::Dynamic(_) => continue,
+            let valid = match packet.scope {
+                SessionScope::Peering(context) => {
+                    self.verified_gateway(context, wall, now).is_some()
+                        && self.peering.peers[&context.bytes()]
+                            .active
+                            .as_ref()
+                            .is_some_and(|c| c.keys.data.epoch == packet.epoch)
+                }
+                SessionScope::Dynamic(link) => self
+                    .peering
+                    .dynamic_sessions
+                    .get(&link)
+                    .is_some_and(|entry| {
+                        wall < entry.credential_expires
+                            && now < entry.expires_at_ms
+                            && entry.session.data.epoch == packet.epoch
+                            && link.remote_node == packet.peer
+                    }),
+                SessionScope::Member(_) => false,
             };
-            if self.verified_gateway(context, wall, now).is_some()
-                && self.peering.peers[&context.bytes()]
-                    .active
-                    .as_ref()
-                    .is_some_and(|c| c.keys.data.epoch == packet.epoch)
-            {
+            if valid {
                 return Some(packet);
             }
         }
@@ -1164,6 +1247,18 @@ impl Node {
                 self.receive_dynamic_peering(&mut receiver, arrival, local, bytes, wall, now);
             self.peering.dynamic = Some(receiver);
             return Some(result);
+        }
+        if *kind == FrameKind::Data {
+            self.reap_dynamic_peering_sessions(wall, now);
+            if let Ok((_, label)) = bee_wire::hop_fields(bytes)
+                && let Some(link) = self
+                    .peering
+                    .dynamic_sessions
+                    .iter()
+                    .find_map(|(link, entry)| (entry.local_label == label).then_some(*link))
+            {
+                return Some(self.dynamic_peering_data(link, arrival, local, bytes, wall, now));
+            }
         }
         if self.peering.peers.is_empty() {
             return None;
@@ -1570,6 +1665,86 @@ impl Node {
                 .encode_peering(&self.identity, &peer.config.trust, payload, wall)?;
         phase.retries += 1;
         self.flush_peering(peer, wall, now)
+    }
+
+    fn dynamic_peering_data(
+        &mut self,
+        link: PeerLinkId,
+        endpoint: Endpoint,
+        local: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let entry = self
+            .peering
+            .dynamic_sessions
+            .get_mut(&link)
+            .ok_or(Error::Invalid("PEERING_SESSION_EXPIRED"))?;
+        if entry.endpoint != endpoint
+            || endpoint.tcp
+            || self.transports.tcp_only
+            || wall >= entry.credential_expires
+            || now >= entry.expires_at_ms
+        {
+            return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
+        }
+        if bytes.len() > usize::from(FRAME_BUDGET) {
+            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+        }
+        if self.inbox.len() + self.peering.inbox.len() >= self.limits.inbox {
+            return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
+        }
+        #[cfg(target_os = "linux")]
+        self.native_io.check_ingress(
+            local,
+            endpoint.address,
+            Some(link.remote_node),
+            Some(endpoint.kind()),
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = local;
+        self.native_io.transport_policy().check_peer(
+            bee_core::native::Protocol::Udp,
+            link.remote_node,
+            endpoint.address,
+        )?;
+        let scope = SessionScope::Dynamic(link);
+        let (source, epoch, len) = self.path_runtime.paths.labels.receive_scoped(
+            scope,
+            link.remote_node,
+            entry.local_label,
+            bytes,
+            now,
+        )?;
+        if epoch != entry.session.data.epoch {
+            return Err(Error::Invalid("PEERING_EPOCH_MISMATCH"));
+        }
+        let packet = match entry.session.data.decrypt_e2e(&bytes[..len])? {
+            E2ePayload::Packet(packet) => packet,
+            E2ePayload::Fragment(fragment) => {
+                let Some(packet) = self
+                    .reassembler
+                    .insert_scoped(scope, source, epoch, fragment, now)?
+                else {
+                    return Ok(());
+                };
+                packet
+            }
+            E2ePayload::Bench(_) => return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN")),
+        };
+        entry.last_active_ms = entry.last_active_ms.max(now);
+        self.telemetry.rx(endpoint.kind(), bytes.len());
+        self.peering.inbox.push_back(Received {
+            scope,
+            socket: endpoint.socket,
+            ingress: source,
+            peer: source,
+            epoch,
+            packet,
+        });
+        self.stats.delivered += 1;
+        Ok(())
     }
 
     fn peering_data(
@@ -2143,6 +2318,101 @@ mod tests {
         assert!(b.close_dynamic_peering_session(
             b.peering.dynamic_sessions.keys().next().copied().unwrap()
         ));
+    }
+
+    #[test]
+    fn peering_dynamic_data_registers_label_and_delivers() {
+        let dir = TempDir::new("bee-dynamic-data");
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
+        let (attempt, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        b.datagram_at(0, source, &mut first, WALL, 0, true).unwrap();
+        let mut buffer = [0; UDP_MAX];
+        let (n, source_b) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        a.finish_dynamic_peering(attempt, source_b, &buffer[..n], WALL, 1)
+            .unwrap();
+        let (n, source_a) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
+            .unwrap();
+        b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
+        let a_entry = a.peering.dynamic_sessions.values().next().unwrap();
+        let b_entry = b.peering.dynamic_sessions.values().next().unwrap();
+        assert!(a_entry.local_label >= 0x8000 && b_entry.local_label >= 0x8000);
+        assert_eq!(
+            b.path_runtime
+                .paths
+                .labels
+                .get(b_entry.local_label)
+                .unwrap()
+                .scope,
+            SessionScope::Dynamic(b_entry.instance.link)
+        );
+        let ip = packet(20);
+        let mut frame = a_entry
+            .session
+            .data
+            .encrypt(&ip, b_entry.local_label, 1, 1)
+            .unwrap();
+        frame.extend(
+            a_entry
+                .session
+                .hop
+                .send
+                .tag(a_entry.instance.handshake_id, 1, &frame)
+                .unwrap(),
+        );
+        let scope = SessionScope::Dynamic(b_entry.instance.link);
+        b.datagram_at(0, source_a, &mut frame, WALL, 2, true)
+            .unwrap();
+        assert_eq!(b.peering.inbox.front().unwrap().scope, scope);
+        let received = b.receive_peering_ip(WALL, 2).unwrap();
+        assert_eq!(received.scope, scope);
+        assert_eq!(received.packet, ip);
+        assert!(
+            b.datagram_at(0, source_a, &mut frame, WALL, 2, true)
+                .is_err()
+        );
+
+        // 同时存在动态会话时，静态跨网 DATA 仍由静态会话处理。
+        let context = a
+            .peering
+            .peers
+            .values()
+            .next()
+            .unwrap()
+            .config
+            .trust
+            .context();
+        b.peering.endpoints.insert(source_a, context.bytes());
+        for _ in 0..6 {
+            a.poll(WALL, 2).unwrap();
+            b.poll(WALL, 2).unwrap();
+        }
+        assert!(a.verified_gateway(context, WALL, 2).is_some());
+        assert!(b.verified_gateway(context, WALL, 2).is_some());
+        a.send_peering_ip(context, &ip, WALL, 2).unwrap();
+        b.poll(WALL, 2).unwrap();
+        let static_packet = b.receive_peering_ip(WALL, 2).unwrap();
+        assert_eq!(static_packet.scope, SessionScope::Peering(context));
+        assert_eq!(static_packet.packet, ip);
+
+        // 同时存在动态会话时，本网成员 DATA 仍由成员路径接收。
+        let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+        crate::experiment::session(&mut nodes, 0, 1, 0).unwrap();
+        let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
+        let mut dynamic = b.peering.dynamic_sessions.pop_first().unwrap().1;
+        dynamic.credential_expires = crate::experiment::WALL + 200;
+        nodes[1].register_dynamic_label(&mut dynamic, 1).unwrap();
+        nodes[1]
+            .peering
+            .dynamic_sessions
+            .insert(dynamic.instance.link, dynamic);
+        let member_ip = crate::experiment::ipv4(b"member data with dynamic session");
+        nodes[0]
+            .send_ip(path, &member_ip, 8, Some(false), 0)
+            .unwrap();
+        crate::experiment::pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, member_ip);
+        assert_eq!(nodes[1].peering.dynamic_sessions.len(), 1);
     }
 
     #[test]
