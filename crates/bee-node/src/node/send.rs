@@ -453,7 +453,7 @@ impl Node {
             .paths
             .observe_sent(payload, signed.issued, signed.expires);
         if matches!(payload, Payload::Commit { .. } | Payload::Refresh { .. }) {
-            self.path_runtime.paths.sent(payload, id, now / 1000)?;
+            self.path_runtime.paths.sent_ms(payload, id, now)?;
         }
         let packet = Datagram {
             next,

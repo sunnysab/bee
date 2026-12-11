@@ -345,7 +345,7 @@ impl Node {
                 if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_INGRESS"));
                 }
-                // 暂用收到报告后的 40 秒；后续按轮次开始时间和路径租期计算。
+                // Installer 还会按本机轮次起点收紧确认截止时间。
                 if !self.path_runtime.paths.record_remote_capacity(
                     TerminalReport {
                         path: *path,
@@ -473,10 +473,10 @@ impl Node {
                     neighbors: &neighbors,
                     epochs: &epochs,
                 };
-                let mut effects =
-                    self.path_runtime
-                        .paths
-                        .handle(e, ingress, now / 1000, &access)?;
+                let mut effects = self
+                    .path_runtime
+                    .paths
+                    .handle_ms(e, ingress, now, &access)?;
                 if established.is_some_and(|path| {
                     self.path_runtime.paths.route(path, now / 1000).is_ok()
                         && self

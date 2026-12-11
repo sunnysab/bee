@@ -71,14 +71,19 @@ pub struct PathMtu {
     pub last_report_seq: Option<u64>,
     /// 当前期望的 REFRESH 消息 ID。
     expected_refresh: Option<[u8; 16]>,
-    /// 当前轮首次确认的截止时间，异步下调不会重置。
+    /// 当前轮的最晚确认截止时间，后续报告只能收紧。
     round_deadline: Option<u64>,
     /// 中继已处理的最新源 REFRESH 序号。
     last_refresh_seq: Option<u64>,
 }
 
 impl PathMtu {
+    #[cfg(test)]
     fn expect_refresh(&mut self, id: [u8; 16]) {
+        self.expect_refresh_at(id, 0);
+    }
+
+    fn expect_refresh_at(&mut self, id: [u8; 16], now_ms: u64) {
         if self.expected_refresh != Some(id) {
             let previous = self.sample_round.and_then(|(reference, deadline)| {
                 if reference == [0; 16] || self.expected_refresh != Some(reference) {
@@ -92,7 +97,7 @@ impl PathMtu {
             self.previous_round = previous.map(|(_, reference)| reference);
             self.expected_refresh = Some(id);
             self.sample_round = None;
-            self.round_deadline = None;
+            self.round_deadline = Some(now_ms.saturating_add(40_000));
         }
     }
 
@@ -513,6 +518,28 @@ impl Installer {
         now: u64,
         access: &Access,
     ) -> Result<Vec<Effect>> {
+        self.handle_at(e, ingress, now, now.saturating_mul(1000), access)
+    }
+
+    /// 使用单调毫秒精度处理 CONTROL；其他路径状态沿用秒时钟。
+    pub fn handle_ms(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        now_ms: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
+        self.handle_at(e, ingress, now_ms / 1000, now_ms, access)
+    }
+
+    fn handle_at(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        now: u64,
+        now_ms: u64,
+        access: &Access,
+    ) -> Result<Vec<Effect>> {
         self.access_ok(access)?;
         let was_retired = e
             .payload
@@ -524,7 +551,7 @@ impl Installer {
             Payload::Offer { .. } => self.on_offer(e, ingress, now, access),
             Payload::Commit { .. } => self.on_commit(e, ingress, now, access),
             Payload::Ready { .. } => self.on_ready(e, ingress, now, access),
-            Payload::Refresh { .. } => self.on_refresh(e, ingress, now, access),
+            Payload::Refresh { .. } => self.on_refresh(e, ingress, now, now_ms, access),
             // Teardown keeps its own origin/ingress checks; it must work after ACL loss.
             Payload::Release { .. } => self.on_release(e, ingress, now),
             Payload::Abort { .. } => self.on_abort(e, ingress, now),
@@ -540,6 +567,15 @@ impl Installer {
     /// READY can be correlated. `deadline` is later derived from this sent instant,
     /// never from READY receipt.
     pub fn sent(&mut self, payload: &Payload, id: PathId, now: u64) -> Result<()> {
+        self.sent_at(payload, id, now, now.saturating_mul(1000))
+    }
+
+    /// 使用单调毫秒精度记录源端签出的消息。
+    pub fn sent_ms(&mut self, payload: &Payload, id: PathId, now_ms: u64) -> Result<()> {
+        self.sent_at(payload, id, now_ms / 1000, now_ms)
+    }
+
+    fn sent_at(&mut self, payload: &Payload, id: PathId, now: u64, now_ms: u64) -> Result<()> {
         let (path, generation, lease) = match payload {
             Payload::Commit { path, generation } => (*path, *generation, None),
             Payload::Refresh {
@@ -574,7 +610,7 @@ impl Installer {
         }
         p.pending.entry(id).or_insert((now, lease));
         if matches!(payload, Payload::Refresh { .. }) {
-            p.mtu.expect_refresh(id);
+            p.mtu.expect_refresh_at(id, now_ms);
         }
         Ok(())
     }
@@ -1200,6 +1236,7 @@ impl Installer {
         e: &Envelope,
         ingress: NodeId,
         now: u64,
+        now_ms: u64,
         access: &Access,
     ) -> Result<Vec<Effect>> {
         let Payload::Refresh {
@@ -1260,7 +1297,7 @@ impl Installer {
             .is_none_or(|sequence| e.sequence > sequence)
         {
             mtu.last_refresh_seq = Some(e.sequence);
-            mtu.expect_refresh(e.id);
+            mtu.expect_refresh_at(e.id, now_ms);
         }
         if pindex + 1 == n {
             Ok(vec![Effect::New {
@@ -2439,6 +2476,149 @@ mod retention_tests {
             relay.relay_report(path, 1, Capacity::Bytes(1472), [3; 16], 1000),
             Some(report(1300, [3; 16]))
         );
+    }
+
+    #[test]
+    fn refresh_report_deadline_uses_exact_source_and_relay_start_times() {
+        let mut f = Fixture::new();
+        let r1_id = Identity::generate().unwrap();
+        let r2_id = Identity::generate().unwrap();
+        for identity in [&r1_id, &r2_id] {
+            f.trust.add(identity.public(), true, true);
+            f.neighbors.insert(identity.id(), IngressMode::TrustedLab);
+        }
+        let mut request = f.request(1);
+        request.hops = vec![f.source, r1_id.id(), r2_id.id(), f.target];
+        let path = request.path;
+        let mut source = Installer::new(f.source, f.trust.network);
+        let mut r1 = Installer::new(r1_id.id(), f.trust.network);
+        let mut r2 = Installer::new(r2_id.id(), f.trust.network);
+        source.start(request.clone(), 0, &f.access()).unwrap();
+        let mut envelope = f.envelope(request, 100);
+        for (relay, previous, next) in [
+            (&mut r1, f.source, r2_id.id()),
+            (&mut r2, r1_id.id(), f.target),
+        ] {
+            relay
+                .handle_ms(&envelope, previous, 0, &f.access())
+                .unwrap();
+            let label = relay
+                .allocate(
+                    path,
+                    1,
+                    (previous, IngressMode::TrustedLab),
+                    Action::Forward {
+                        next,
+                        label: 42,
+                        mode: IngressMode::TrustedLab,
+                    },
+                    10,
+                )
+                .unwrap();
+            relay.labels.activate(label, path, 1, 0).unwrap();
+            let entry = relay.paths.get_mut(&path).unwrap();
+            entry.label = Some(label);
+            entry.phase = Phase::Active;
+        }
+        let refresh = Payload::Refresh {
+            path,
+            generation: 1,
+            lease: 600,
+        };
+        envelope.payload = refresh.clone();
+        envelope.id = [2; 16];
+        envelope.sequence = 10;
+        source.sent_ms(&refresh, envelope.id, 1000).unwrap();
+        r1.handle_ms(&envelope, f.source, 1234, &f.access())
+            .unwrap();
+        r2.handle_ms(&envelope, r1_id.id(), 2345, &f.access())
+            .unwrap();
+        let report = TerminalReport {
+            path,
+            generation: 1,
+            capacity: 1400,
+            reference: envelope.id,
+        };
+        // 两个中继各自用收到并验证 REFRESH 时的本地毫秒起点。
+        for (installer, downstream, deadline) in [
+            (&mut source, r1_id.id(), 41_000),
+            (&mut r1, r2_id.id(), 41_234),
+            (&mut r2, f.target, 42_345),
+        ] {
+            assert!(
+                installer
+                    .record_remote_capacity(report, downstream, 73_000, 1, 33_000)
+                    .unwrap()
+            );
+            assert_eq!(
+                installer.paths[&path].mtu.sample_round,
+                Some((envelope.id, deadline))
+            );
+        }
+        source.sent_ms(&refresh, envelope.id, 34_000).unwrap();
+        envelope.sequence = 11;
+        r1.handle_ms(&envelope, f.source, 34_000, &f.access())
+            .unwrap();
+        r2.handle_ms(&envelope, r1_id.id(), 34_000, &f.access())
+            .unwrap();
+        for (installer, downstream, deadline) in [
+            (&mut source, r1_id.id(), 41_000),
+            (&mut r1, r2_id.id(), 41_234),
+            (&mut r2, f.target, 42_345),
+        ] {
+            assert!(
+                installer
+                    .record_remote_capacity(report, downstream, 80_000, 2, deadline - 1)
+                    .unwrap()
+            );
+            assert_eq!(
+                installer.remote_capacity(path, 1, deadline - 1),
+                Some(Capacity::Bytes(1400))
+            );
+            assert!(
+                !installer
+                    .record_remote_capacity(report, downstream, 80_000, 3, deadline)
+                    .unwrap()
+            );
+            assert_eq!(installer.remote_capacity(path, 1, deadline), None);
+        }
+        envelope.id = [3; 16];
+        envelope.sequence = 12;
+        source.sent_ms(&refresh, envelope.id, 50_000).unwrap();
+        r1.handle_ms(&envelope, f.source, 51_234, &f.access())
+            .unwrap();
+        r2.handle_ms(&envelope, r1_id.id(), 52_345, &f.access())
+            .unwrap();
+        let late = TerminalReport {
+            reference: envelope.id,
+            ..report
+        };
+        let negative = TerminalReport {
+            capacity: 1200,
+            reference: [0; 16],
+            ..report
+        };
+        for (installer, downstream, deadline) in [
+            (&mut source, r1_id.id(), 90_000),
+            (&mut r1, r2_id.id(), 91_234),
+            (&mut r2, f.target, 92_345),
+        ] {
+            // 无正向确认也拒绝超时报告，初始负限制仍独立有效。
+            assert!(
+                !installer
+                    .record_remote_capacity(late, downstream, 130_000, 3, deadline)
+                    .unwrap()
+            );
+            assert!(
+                installer
+                    .record_remote_capacity(negative, downstream, 130_000, 3, deadline)
+                    .unwrap()
+            );
+            assert_eq!(
+                installer.remote_capacity(path, 1, deadline),
+                Some(Capacity::Bytes(1200))
+            );
+        }
     }
 
     #[test]
