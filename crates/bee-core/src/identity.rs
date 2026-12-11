@@ -145,12 +145,14 @@ pub struct Member {
 pub struct Trust {
     pub network: NetworkId,
     pub members: BTreeMap<NodeId, Member>,
+    pub external: BTreeMap<NodeId, Member>,
 }
 impl Trust {
     pub fn new(network: NetworkId) -> Self {
         Self {
             network,
             members: BTreeMap::new(),
+            external: BTreeMap::new(),
         }
     }
     pub fn add(&mut self, public: [u8; 32], relay: bool, data: bool) {
@@ -163,8 +165,27 @@ impl Trust {
             },
         );
     }
+    pub fn add_external(&mut self, public: [u8; 32], relay: bool, data: bool) {
+        self.external.insert(
+            node_id(&public),
+            Member {
+                public,
+                relay,
+                data,
+            },
+        );
+    }
+    pub fn is_external(&self, id: &NodeId) -> bool {
+        self.external.contains_key(id)
+    }
     pub fn member(&self, id: &NodeId) -> Result<&Member> {
         self.members.get(id).ok_or(Error::Invalid("NOT_AUTHORIZED"))
+    }
+    pub fn external(&self, id: &NodeId) -> Result<&Member> {
+        self.external.get(id).ok_or(Error::Invalid("NOT_AUTHORIZED"))
+    }
+    pub fn known(&self, id: &NodeId) -> Option<&Member> {
+        self.members.get(id).or_else(|| self.external.get(id))
     }
     pub fn verify(&self, public: [u8; 32], input: &[u8], signature: &[u8]) -> Result<NodeId> {
         let id = node_id(&public);
@@ -222,6 +243,55 @@ pub(crate) fn verify_certificate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peering_external_identity_is_not_a_member() {
+        let local = Identity::generate().unwrap();
+        let external = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(local.public(), false, true);
+        trust.add_external(external.public(), true, false);
+        let message = b"identity isolation";
+
+        assert_eq!(
+            trust.verify(local.public(), message, &local.sign(message)).unwrap(),
+            local.id()
+        );
+        assert!(matches!(
+            trust.verify(external.public(), message, &external.sign(message)),
+            Err(Error::Invalid("NOT_AUTHORIZED"))
+        ));
+        assert!(matches!(
+            trust.member(&external.id()),
+            Err(Error::Invalid("NOT_AUTHORIZED"))
+        ));
+        assert_eq!(
+            trust.external(&external.id()).unwrap().public,
+            external.public()
+        );
+        assert!(trust.is_external(&external.id()));
+        assert!(!trust.is_external(&local.id()));
+        assert!(trust.external(&local.id()).is_err());
+        assert!(trust.known(&[0; 32]).is_none());
+        assert!(trust.external(&[0; 32]).is_err());
+        assert_eq!(
+            trust.known(&external.id()).unwrap().public,
+            external.public()
+        );
+    }
+    #[test]
+    fn peering_known_prefers_local_member() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), false, true);
+        trust.add_external(identity.public(), true, false);
+
+        let known = trust.known(&identity.id()).unwrap();
+        assert!(!known.relay);
+        assert!(known.data);
+        let external = trust.external(&identity.id()).unwrap();
+        assert!(external.relay);
+        assert!(!external.data);
+    }
     #[test]
     fn certificate_tamper_expiry_and_trust() {
         let a = Identity::generate().unwrap();
