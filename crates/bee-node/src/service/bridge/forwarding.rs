@@ -3,7 +3,7 @@ use crate::{Node, Received};
 use bee_core::{
     EpochId, Error, NodeId, PeerContextId, Result, SessionScope,
     conntrack::{self, Conntrack},
-    firewall::{self, Authorization, Direction, FirewallRule, Verdict},
+    firewall::{self, Authorization, DenyReason, Direction, FirewallRule, Verdict},
     management::CommitId,
     packet::PacketView,
 };
@@ -160,14 +160,13 @@ impl Bridge {
                 .policy(node, context, (epoch, expires), clock)?;
         let instant = Instant::now();
         let ip = PacketView::parse(&packet)?;
-        let Verdict::Allow { change, .. } = firewall::evaluate(
-            table,
+        let Verdict::Allow { change, .. } = table.evaluate(
             context.bytes(),
             ip,
             Direction::LocalToRemote,
             rules,
-            authorization,
-            instant,
+            (authorization, instant),
+            None,
         ) else {
             return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
         };
@@ -281,18 +280,22 @@ impl Bridge {
             }
             None
         } else {
-            let Verdict::Allow { change, .. } = firewall::evaluate(
-                table,
+            match table.evaluate(
                 context.bytes(),
                 ip,
                 Direction::RemoteToLocal,
                 rules,
-                authorization,
-                instant,
-            ) else {
-                return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
-            };
-            Some(change)
+                (authorization, instant),
+                Some(&received.scope),
+            ) {
+                Verdict::Allow { change, .. } => Some(change),
+                Verdict::Deny(DenyReason::Capacity)
+                    if matches!(received.scope, SessionScope::Dynamic(_)) =>
+                {
+                    return Err(Error::Invalid("PEERING_FLOW_CAPACITY"));
+                }
+                Verdict::Deny(_) => return Err(Error::Invalid("PEERING_FIREWALL_DENIED")),
+            }
         };
         match egress {
             ForwardTo::Tun => write_tun(self.host.as_mut(), &received.packet)?,
