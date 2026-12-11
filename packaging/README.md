@@ -20,7 +20,7 @@ Arch 现在打**两个包**，取代原来的单个 `bee`：
 
 | 包 | 内容 |
 | --- | --- |
-| `bee-cli` | `bee` 二进制、`bee.service`、`bee-host.socket`、`bee-host@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee` 的 tmpfiles、许可证 |
+| `bee-cli` | `bee` 二进制、`bee.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
 | `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary@.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
 
 `bee-apiary` 依赖 `bee-cli`（桥以 `bee` 账户运行，`apiary.conf` 用 `m bee apiary` 建立
@@ -59,17 +59,17 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 安装：
 
 ```sh
-sudo pacman -U bee-cli-0.1.0-1-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U bee-cli-0.1.0-2-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-两个包都不启用、不启动服务；`bee-cli` 的钩子创建账户、按 tmpfiles 建好
-`/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主权限，然后 `daemon-reload`；
+`bee-cli` 将服务单元作为受 pacman `backup` 保护的 `/etc/systemd/system/bee.service` 安装，并在 `/usr/lib/systemd/system/bee.service` 提供指向它的链接，兼容已有启用链接。包提供 `/usr/lib/tmpfiles.d/bee-cli.conf`，开机时重建位于 tmpfs 的 `/run/bee`；安装和升级钩子也读取同一规则。
+两个包都不启用、不启动服务；`bee-cli` 的钩子创建账户、按 tmpfiles 建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主权限，然后 `daemon-reload`；
 `bee-apiary` 的钩子创建 `apiary` 组、建好 `/run/apiary` 并提示把用户加组。之后的人工
 步骤（含每步验证）见[docs/apiary-install.md](../docs/apiary-install.md)。
 
 与安装脚本的差异：软件包不校验既有 `bee` 账户或路径，也不备份被替换的旧二进制和单元；
 用 `scripts/install-bee.sh` 装过的机器上，那些文件不属于任何包，首次 `pacman -U` 需要
-`--overwrite` 接管 `/usr/local/bin/bee`、`/usr/local/libexec/bee/bee`、三个单元和 `/usr/lib/tmpfiles.d/bee-cli.conf`。
+`--overwrite` 接管 `/usr/local/bin/bee`、`/usr/local/libexec/bee/bee`、`/etc/systemd/system/bee.service`、`/usr/lib/systemd/system/bee.service` 和 `/usr/lib/tmpfiles.d/bee-cli.conf` 中与现有手工安装冲突的路径。
 
 ## Debian / Ubuntu
 
@@ -89,7 +89,7 @@ dpkg-buildpackage -b -us -uc
 
 生成的 `.deb` 在仓库的父目录。此配方只面向二进制包构建，预编译二进制与匹配版本的仓库单元必须由构建者提供，不生成可独立重建的 Debian 源码包。确认后用系统包管理器手动安装；这些检查不涵盖安装后服务运行。
 
-Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/usr/bin/bee`；两个服务单元的可执行路径也在构建时改为 `/usr/lib/bee/bee`。Arch 包与脚本使用 `/usr/local/libexec/bee/bee` 和 `/usr/local/bin/bee`。三个 systemd 单元均位于 `/usr/lib/systemd/system`，配置与状态路径不变。不要把软件包与 `scripts/install-bee.sh` 当作可互换的覆盖升级方式：脚本只识别自己的 `/usr/local` 布局和受保护路径。
+Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/usr/bin/bee`；两个服务单元的可执行路径也在构建时改为 `/usr/lib/bee/bee`。Arch 包与脚本使用 `/usr/local/libexec/bee/bee` 和 `/usr/local/bin/bee`。Debian 的 systemd 单元位于 `/usr/lib/systemd/system`；Arch 的 `bee.service` 位于 `/etc/systemd/system`，并由 `/usr/lib/systemd/system` 中的链接指向。配置与状态路径不变。不要把软件包与 `scripts/install-bee.sh` 当作可互换的覆盖升级方式：脚本只识别自己的 `/usr/local` 布局和受保护路径。
 
 ## 安装后的人工步骤
 
@@ -104,4 +104,4 @@ sudo install -d -o bee -g bee -m 0700 /etc/bee/member /var/lib/bee
 sudo -u bee bee identity create /var/lib/bee/identity
 ```
 
-确保 `/etc/bee` 可由 `bee` 遍历、不可由组或其他用户写入，两个私有目录均属于 `bee:bee` 且为 0700。通过可信渠道完成设备票据及对端 profile 的签发和配置，再按[部署指南](../docs/deployment.md#准备并接入两台设备)执行 `bee member join` 和 `bee member host-config`，生成 `/etc/bee/member/member.toml`、`/etc/bee/host.toml` 及所需状态。仅在这些准备工作完成后，管理员手动执行 `sudo systemctl enable --now bee.service`；该单元依赖并按需启动宿主助手 socket。随后按部署指南检查服务、接口、路由和两端业务连通性。
+确保 `/etc/bee` 可由 `bee` 遍历、不可由组或其他用户写入，两个私有目录均属于 `bee:bee` 且为 0700。通过可信渠道完成设备票据及对端 profile 的签发和配置，再按[部署指南](../docs/deployment.md#准备并接入两台设备)执行 `bee member join` 和 `bee member host-config`，生成 `/etc/bee/member/member.toml`、`/etc/bee/host.toml` 及所需状态。仅在这些准备工作完成后，管理员手动执行 `sudo systemctl enable --now bee.service`；该单元在当前网络命名空间中运行。随后按部署指南检查服务、接口、路由和两端业务连通性。

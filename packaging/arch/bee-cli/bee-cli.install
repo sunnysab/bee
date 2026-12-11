@@ -1,6 +1,4 @@
-# bee.service 以 ProtectSystem=strict 启动，只把 /etc/bee/member 列为 ReadWritePaths；
-# 该目录必须在第一次启动前就存在，否则 systemd 以 226/NAMESPACE 拒绝启动。目录由
-# tmpfiles 声明（/usr/lib/tmpfiles.d/bee-cli.conf），安装与升级两条路径都执行一次。
+# bee.service 启动前需要 bee 账户和状态目录；安装和升级时按相同规则创建。
 
 # 逐条核对 tmpfiles 的期望：存在、是普通目录、属主与权限一致。任一项不符都打印实际值
 # 并返回非零，不让安装「看起来成功」。
@@ -32,7 +30,8 @@ PATHS
 
 # tmpfiles 失败时同样要报告：这些目录缺失会让 bee.service 直接起不来。
 create_directories() {
-    if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf; then
+    if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf
+    then
         printf 'bee-cli: systemd-tmpfiles 执行失败，/etc/bee/member 等目录可能没有创建。\n' >&2
         return 1
     fi
@@ -43,14 +42,12 @@ report_directories() {
     if create_directories && verify_directories; then
         return 0
     fi
-    printf '修正后重新执行：\n' >&2
-    printf '  sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf\n' >&2
-    printf '然后用 ls -ld /etc/bee /etc/bee/member /var/lib/bee /run/bee 核对属主和权限。\n' >&2
+    printf '请按 bee-cli 安装说明核对 /etc/bee/member、/var/lib/bee 与 /run/bee 的属主和权限。\n' >&2
     return 1
 }
 
 post_install() {
-    systemd-sysusers /usr/lib/sysusers.d/bee.conf
+    printf '%s\n' 'u bee - "Bee Mesh" /var/lib/bee /usr/bin/nologin' | systemd-sysusers -
     systemctl daemon-reload >/dev/null 2>&1 || true
     if report_directories; then
         echo 'Bee CLI 已安装，但服务未启用、未启动。'
@@ -63,7 +60,7 @@ post_install() {
 }
 
 post_upgrade() {
-    systemd-sysusers /usr/lib/sysusers.d/bee.conf
+    printf '%s\n' 'u bee - "Bee Mesh" /var/lib/bee /usr/bin/nologin' | systemd-sysusers -
     systemctl daemon-reload >/dev/null 2>&1 || true
     # 升级可能是第一次引入这些目录（旧包完全没有 tmpfiles），因此与安装同样执行并核对。
     if report_directories; then
@@ -72,7 +69,7 @@ post_upgrade() {
 }
 
 pre_remove() {
-    systemctl stop bee.service bee-host.socket >/dev/null 2>&1 || true
+    systemctl stop bee.service >/dev/null 2>&1 || true
     systemctl disable bee.service >/dev/null 2>&1 || true
 }
 
