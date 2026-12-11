@@ -33,7 +33,7 @@ fn host(prefix: CidrPrefix, address: IpAddr) -> bool {
 }
 
 impl Node {
-    /// 启动时固定映射；网关须先通过 `configure_peering` 注册对应的会话配置。
+    /// 固定路由映射；本机网关须先注册对应的静态或动态跨网会话。
     pub fn configure_peering_routes(&mut self, routes: Vec<PeeringRoute>) -> Result<()> {
         if routes.is_empty() {
             return Ok(());
@@ -48,8 +48,7 @@ impl Node {
             if route.context.bytes() == self.trust.network
                 || !contexts.insert(route.context)
                 || route.local_gateway == [0; 32]
-                || (route.local_gateway == self.id())
-                    != self.peering.peers.contains_key(&route.context.bytes())
+                || (route.local_gateway == self.id()) != self.has_peering_context(route.context)
                 || route.export_prefixes.is_empty()
                 || route.import_prefixes.is_empty()
             {
@@ -91,6 +90,15 @@ impl Node {
         }
         self.peering.routes = routes;
         Ok(())
+    }
+
+    pub(crate) fn has_peering_context(&self, context: PeerContextId) -> bool {
+        self.peering.peers.contains_key(&context.bytes())
+            || self
+                .peering
+                .dynamic_sessions
+                .keys()
+                .any(|link| link.context().is_ok_and(|id| id == context))
     }
 
     pub(crate) fn peering_routes(&self) -> &[PeeringRoute] {

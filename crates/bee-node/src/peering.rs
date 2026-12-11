@@ -2646,12 +2646,7 @@ mod tests {
             export_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
             import_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
         };
-        assert!(matches!(
-            b.configure_peering_routes(vec![route.clone()]),
-            Err(Error::Invalid("BAD_PEERING_ROUTE"))
-        ));
-        // 直接布置测试路由；公开配置入口要求存在同一上下文的静态网关。
-        b.peering.routes.push(route);
+        b.configure_peering_routes(vec![route]).unwrap();
         assert!(matches!(
             ingress(&mut b, source, destination),
             Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"))
@@ -2664,6 +2659,70 @@ mod tests {
             ingress(&mut b, source, [10, 3, 0, 1]),
             Err(Error::Invalid("PEERING_PREFIX_DENIED"))
         ));
+    }
+
+    #[test]
+    fn peering_routes_validate_static_dynamic_unknown_and_duplicate_contexts() {
+        let dir = TempDir::new("bee-peering-route-contexts");
+        let (mut a, mut b, _) = peering_dynamic_registered(dir.path());
+        let context = a
+            .peering
+            .dynamic_sessions
+            .keys()
+            .next()
+            .unwrap()
+            .context()
+            .unwrap();
+        let unknown = PeerContextId::derive(([3; 32], [4; 32]), ([5; 32], [6; 32])).unwrap();
+        let route = PeeringRoute {
+            context,
+            local_gateway: a.id(),
+            export_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
+            import_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
+        };
+        a.peering.dynamic_sessions.clear();
+        let unknown_route = PeeringRoute {
+            context: unknown,
+            ..route.clone()
+        };
+        assert!(matches!(
+            a.configure_peering_routes(vec![PeeringRoute {
+                local_gateway: b.id(),
+                ..unknown_route.clone()
+            }]),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        assert!(matches!(
+            a.configure_peering_routes(vec![unknown_route]),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        assert!(matches!(
+            a.configure_peering_routes(vec![route.clone(), route.clone()]),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        a.configure_peering_routes(vec![route]).unwrap();
+
+        let route = PeeringRoute {
+            context,
+            local_gateway: b.id(),
+            export_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
+            import_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
+        };
+        b.peering.peers.remove(&context.bytes()).unwrap();
+        assert!(b.has_peering_context(context));
+        assert!(matches!(
+            b.configure_peering_routes(vec![route.clone(), route.clone()]),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        let unknown_route = PeeringRoute {
+            context: unknown,
+            ..route.clone()
+        };
+        assert!(matches!(
+            b.configure_peering_routes(vec![unknown_route]),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        b.configure_peering_routes(vec![route]).unwrap();
     }
 
     #[test]
