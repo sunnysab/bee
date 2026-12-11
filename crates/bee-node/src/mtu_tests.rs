@@ -155,6 +155,202 @@ fn emsgsize_case(restrict: impl FnOnce(&UdpSocket)) {
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
 }
 
+fn wide_three_node_path() -> (Vec<Node>, [bee_core::NodeId; 3], bee_core::PathId) {
+    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    let ids = [nodes[0].id(), nodes[1].id(), nodes[2].id()];
+    for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+        let remote = nodes[b].addresses().unwrap()[0];
+        nodes[a].set_transport_mtu(ids[b], 0, remote, 1500).unwrap();
+    }
+    session(&mut nodes, 0, 2, 0).unwrap();
+    pump(&mut nodes, 1_000).unwrap();
+    let path = nodes[0]
+        .install_with_budget(ids.to_vec(), 60, 1452, WALL + 1, 1_000)
+        .unwrap();
+    pump(&mut nodes, 1_000).unwrap();
+    assert!(nodes[0].is_active(path, 1_000));
+    let endpoint = nodes[0].ready_data_endpoint(ids[1], 1_000, None).unwrap();
+    assert_eq!(
+        nodes[0].outbound_budget(ids[1], endpoint, 1_000).unwrap(),
+        1472
+    );
+    assert_eq!(
+        nodes[0]
+            .path_runtime
+            .paths
+            .route(path, 1)
+            .unwrap()
+            .frame_budget,
+        1452
+    );
+    (nodes, ids, path)
+}
+
+fn send_capacity_report(
+    nodes: &mut [Node],
+    sender: usize,
+    recipient: bee_core::NodeId,
+    path: bee_core::PathId,
+    capacity: u16,
+    now: u64,
+) {
+    let payload = bee_core::control::Payload::PathMtuReport {
+        path,
+        generation: 1,
+        capacity,
+        reference: [0; 16],
+    };
+    let packet = nodes[sender]
+        .sign_packet(recipient, recipient, &payload, WALL + now / 1000, now, None)
+        .unwrap();
+    nodes[sender].transmit(&packet, now).unwrap();
+}
+
+#[test]
+fn downstream_capacity_controls_real_packetization_until_expiry() {
+    use bee_path::Capacity;
+
+    let (mut nodes, ids, path) = wide_three_node_path();
+    send_capacity_report(&mut nodes, 1, ids[0], path, 1472, 1_000);
+    pump(&mut nodes, 1_000).unwrap();
+    let route = nodes[0].path_runtime.paths.route(path, 1).unwrap();
+    let endpoint = nodes[0].ready_data_endpoint(ids[1], 1_000, None).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_000),
+        Some(Capacity::Bytes(1472))
+    );
+    assert_eq!(
+        nodes[0]
+            .effective_frame_budget(path, route, endpoint, 1_000)
+            .unwrap(),
+        1452
+    );
+    let packet = large_packet();
+    let initial = nodes[0].send_packet(path, &packet, 8, None, 1_000).unwrap();
+    assert_eq!(initial.len(), 1);
+    pump(&mut nodes, 1_000).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+
+    // 中继签名的异步报告实际经过 UDP 和控制消息验证。
+    send_capacity_report(&mut nodes, 1, ids[0], path, 1200, 1_001);
+    pump(&mut nodes, 1_001).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1200))
+    );
+    // 缩短样本有效期，在同一已验证传输和路径租约内检查截止边界。
+    assert!(
+        nodes[0]
+            .path_runtime
+            .paths
+            .record_remote_capacity(path, 1, ids[1], 1200, 1_100, u64::MAX - 1)
+            .unwrap()
+    );
+    assert!(matches!(
+        nodes[0].send_ip(path, &packet, 8, None, 1_099),
+        Err(Error::Invalid("MTU_TOO_SMALL"))
+    ));
+    let frames = nodes[0].send_packet(path, &packet, 8, None, 1_099).unwrap();
+    assert!(frames.len() > 1);
+    assert!(frames.iter().all(|frame| frame.len() <= 1200));
+    pump(&mut nodes, 1_099).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+    assert!(nodes[2].receive_ip().is_none());
+
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_100),
+        None
+    );
+    let restored = nodes[0].send_ip(path, &packet, 8, None, 1_100).unwrap();
+    assert_eq!(restored.len(), initial[0].len());
+    pump(&mut nodes, 1_100).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+
+    assert!(
+        nodes[0]
+            .path_runtime
+            .paths
+            .record_remote_capacity(path, 1, ids[1], 0, 2_000, u64::MAX)
+            .unwrap()
+    );
+    let before = (nodes[0].stats.sent_data, nodes[0].stats.udp_sent_frames);
+    let small = crate::experiment::ipv4(b"mtu");
+    assert!(matches!(
+        nodes[0].send_ip(path, &small, 8, None, 1_101),
+        Err(Error::Invalid("MTU_TOO_SMALL"))
+    ));
+    assert!(matches!(
+        nodes[0].send_packet(path, &small, 8, None, 1_101),
+        Err(Error::Invalid("MTU_TOO_SMALL"))
+    ));
+    assert_eq!(
+        (nodes[0].stats.sent_data, nodes[0].stats.udp_sent_frames),
+        before
+    );
+    pump(&mut nodes, 1_101).unwrap();
+    assert!(nodes[2].receive_ip().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn effective_frame_budget_uses_the_selected_first_hop_limit() {
+    use bee_path::Capacity;
+
+    let (mut nodes, ids, path) = wide_three_node_path();
+    send_capacity_report(&mut nodes, 1, ids[0], path, 1472, 1_000);
+    pump(&mut nodes, 1_000).unwrap();
+    let route = nodes[0].path_runtime.paths.route(path, 1).unwrap();
+    let endpoint = nodes[0].ready_data_endpoint(ids[1], 1_000, None).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_000),
+        Some(Capacity::Bytes(1472))
+    );
+    let key = nodes[0].udp_pmtu_key(ids[1], endpoint, 1_001).unwrap();
+    nodes[0].lower_udp_pmtu(key, 1200, 1_001);
+    assert_eq!(
+        nodes[0].outbound_budget(ids[1], endpoint, 1_001).unwrap(),
+        1200
+    );
+    assert_eq!(
+        nodes[0]
+            .effective_frame_budget(path, route, endpoint, 1_001)
+            .unwrap(),
+        1200
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn relay_advertises_narrow_local_egress_to_wide_upstream() {
+    use bee_path::Capacity;
+
+    let (mut nodes, ids, path) = wide_three_node_path();
+    let endpoint = nodes[1].ready_data_endpoint(ids[2], 1_001, None).unwrap();
+    let key = nodes[1].udp_pmtu_key(ids[2], endpoint, 1_001).unwrap();
+    nodes[1].lower_udp_pmtu(key, 1200, 1_001);
+    assert_eq!(
+        nodes[1].outbound_budget(ids[2], endpoint, 1_001).unwrap(),
+        1200
+    );
+    // 终点的较宽报告经中继折叠后再通过真实控制消息送回源端。
+    send_capacity_report(&mut nodes, 2, ids[1], path, 1472, 1_001);
+    pump(&mut nodes, 1_001).unwrap();
+    assert_eq!(
+        nodes[1].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1472))
+    );
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1200))
+    );
+    let packet = large_packet();
+    let frames = nodes[0].send_packet(path, &packet, 8, None, 1_001).unwrap();
+    assert!(frames.len() > 1);
+    assert!(frames.iter().all(|frame| frame.len() <= 1200));
+    pump(&mut nodes, 1_001).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+}
+
 #[test]
 fn pmtu_search_stops_after_three_consecutive_failures() {
     let nodes = setup_hop(2, &[(0, 1)], false).unwrap();

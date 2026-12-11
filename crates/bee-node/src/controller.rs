@@ -847,8 +847,7 @@ impl Node {
                 let route = self.path_runtime.paths.route(path.id, now / 1000)?;
                 let ipv6 = view.kind == bee_core::transport::TransportKind::Udp6;
                 let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;
-                let budget = usize::from(route.frame_budget)
-                    .min(self.outbound_budget(route.next, endpoint, now)?);
+                let budget = self.effective_frame_budget(path.id, route, endpoint, now)?;
                 if packet.len() + 44 > budget
                     || !matches!(route.mode, bee_core::control::IngressMode::HopAuth { .. })
                 {

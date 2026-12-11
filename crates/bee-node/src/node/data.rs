@@ -4,6 +4,12 @@ use crate::{
     TransportKind, metrics, telemetry,
 };
 
+struct SendOptions {
+    single_frame: bool,
+    #[cfg(target_os = "linux")]
+    peering: Option<bee_core::PeerContextId>,
+}
+
 pub(super) struct AdmittedData<'a> {
     bytes: &'a mut [u8],
     data_len: usize,
@@ -270,35 +276,20 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<u8>> {
-        self.check_native()?;
-        #[cfg(target_os = "linux")]
-        self.check_member_lease(
-            self.path_runtime.paths.route(path, now / 1000)?.peer,
+        self.send_packet_inner(
+            path,
+            packet,
+            ttl,
+            ipv6,
             now,
-            true,
-        )?;
-        let route = self.path_runtime.paths.route(path, now / 1000)?;
-        let ipv6 = self
-            .path_runtime
-            .path_policy_family(path, ipv6, self.id())?;
-        let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
-            44
-        } else {
-            28
-        };
-        self.transports
-            .neighbors
-            .get(&route.next)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
-        let budget =
-            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
-        if packet.len() + overhead > budget {
-            return Err(Error::Invalid("MTU_TOO_SMALL"));
-        }
-        self.send_packet(path, packet, ttl, ipv6, now)?
-            .pop()
-            .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
+            SendOptions {
+                single_frame: true,
+                #[cfg(target_os = "linux")]
+                peering: None,
+            },
+        )?
+        .pop()
+        .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
     }
 
     /// Complete IP packet entry; every output fragment uses the existing Session and Hop gates.
@@ -332,6 +323,29 @@ impl Node {
         now: u64,
         #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<Vec<Vec<u8>>> {
+        self.send_packet_inner(
+            path,
+            packet,
+            ttl,
+            ipv6,
+            now,
+            SendOptions {
+                single_frame: false,
+                #[cfg(target_os = "linux")]
+                peering,
+            },
+        )
+    }
+
+    fn send_packet_inner(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+        options: SendOptions,
+    ) -> Result<Vec<Vec<u8>>> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_member_lease(
@@ -345,7 +359,7 @@ impl Node {
             .path_policy_family(path, ipv6, self.id())?;
         self.check_management_access(route.peer, true, Some(now))?;
         #[cfg(target_os = "linux")]
-        if let Some(context) = peering {
+        if let Some(context) = options.peering {
             let ip = bee_core::packet::PacketView::parse(packet)?;
             if !self.peering_gateway_member_shape(
                 context,
@@ -389,12 +403,15 @@ impl Node {
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
         let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
         #[cfg(target_os = "linux")]
-        if peering.is_some() && endpoint.tcp {
+        if options.peering.is_some() && endpoint.tcp {
             // TCP 排队成功不等于包已投送，跨网连接跟踪只接受同步投送结果。
             return Err(Error::Invalid("PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"));
         }
-        let budget =
-            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
+        let budget = self.effective_frame_budget(path, route, endpoint, now)?;
+        let overhead = if hop_auth { 44 } else { 28 };
+        if options.single_frame && packet.len() + overhead > budget {
+            return Err(Error::Invalid("MTU_TOO_SMALL"));
+        }
         let session = self
             .session_engine
             .sessions

@@ -547,6 +547,68 @@ fn flow_balance_builds_two_real_families_and_keeps_tcp_bindings_sticky() {
 }
 
 #[test]
+fn aggregate_preflight_rejects_unusable_remote_capacity_on_other_path() {
+    let mut lab = Lab::dual(2);
+    lab.nodes[0]
+        .set_path_mode(ScheduleMode::FlowBalance)
+        .unwrap();
+    let peer = lab.nodes[1].id();
+    lab.nodes[0].connect_mesh(peer).unwrap();
+    lab.pump(0, 5000);
+    let (flow, packet) = tcp_business(50_000);
+    let node = &mut lab.nodes[0];
+    let views = node.mesh_path_views(5000);
+    assert_eq!(views.len(), 2);
+    let selected = node.send_mesh(peer, flow, &packet, 8, 5000).unwrap();
+    let other = views
+        .iter()
+        .find(|view| view.path != selected.path)
+        .unwrap();
+    assert!(
+        node.path_runtime
+            .paths
+            .record_remote_capacity(
+                other.path,
+                other.generation,
+                other.next_hop,
+                0,
+                6000,
+                u64::MAX,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        node.path_runtime
+            .paths
+            .remote_capacity(other.path, other.generation, 5000),
+        Some(bee_path::Capacity::Unusable)
+    );
+    node.send_packet(
+        selected.path,
+        &packet,
+        8,
+        Some(selected.kind == bee_core::transport::TransportKind::Udp6),
+        5000,
+    )
+    .unwrap();
+    node.configure_aggregate(AggregateConfig {
+        flow,
+        capacity_bps: [1_000_000; 2],
+        latency_us: [0; 2],
+    })
+    .unwrap();
+    node.set_path_mode(ScheduleMode::Aggregate).unwrap();
+    let sent = node.stats.sent_data;
+    let queue = node.aggregate_queue(5000);
+    assert!(matches!(
+        node.send_mesh(peer, flow, &packet, 8, 5000),
+        Err(Error::Invalid("MTU_TOO_SMALL"))
+    ));
+    assert_eq!(node.stats.sent_data, sent);
+    assert_eq!(node.aggregate_queue(5000), queue);
+}
+
+#[test]
 fn flow_balance_reserves_the_other_family_slot_in_a_single_family_graph() {
     let mut lab = Lab::new(3);
     lab.nodes[0]

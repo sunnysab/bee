@@ -113,6 +113,25 @@ impl Node {
         self.transports
             .outbound_budget(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
+    pub(crate) fn effective_frame_budget(
+        &self,
+        path: PathId,
+        route: bee_path::Outbound,
+        endpoint: Endpoint,
+        now: u64,
+    ) -> Result<usize> {
+        let budget =
+            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
+        match self
+            .path_runtime
+            .paths
+            .remote_capacity(path, route.generation, now)
+        {
+            Some(bee_path::Capacity::Unusable) => Err(Error::Invalid("MTU_TOO_SMALL")),
+            Some(bee_path::Capacity::Bytes(capacity)) => Ok(budget.min(usize::from(capacity))),
+            None => Ok(budget),
+        }
+    }
     pub(crate) fn next_hop_budget(&self, peer: NodeId, now: u64) -> Result<usize> {
         self.transports
             .next_hop_budget(peer, now, &self.session_engine.hop_preferred)
