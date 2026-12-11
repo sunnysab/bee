@@ -1,7 +1,7 @@
 use super::{Datagram, Node, address_fields, ingress::AdmittedControl, socket_address};
 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 use bee_core::control::IngressMode;
-use bee_core::{Error, PathId, Result, control::Payload, session::Mode};
+use bee_core::{Error, NodeId, PathId, Result, control::Payload, session::Mode};
 use bee_path::{Access, Capacity, Effect, TerminalReport};
 
 fn path_mtu_payload(report: TerminalReport) -> Payload {
@@ -10,6 +10,14 @@ fn path_mtu_payload(report: TerminalReport) -> Payload {
         generation: report.generation,
         capacity: report.capacity,
         reference: report.reference,
+    }
+}
+
+fn path_mtu_effect(upstream: NodeId, report: TerminalReport) -> Effect {
+    Effect::New {
+        next: upstream,
+        recipient: upstream,
+        payload: path_mtu_payload(report),
     }
 }
 
@@ -339,20 +347,69 @@ impl Node {
                 }
                 // 暂用收到报告后的 40 秒；后续按轮次开始时间和路径租期计算。
                 if !self.path_runtime.paths.record_remote_capacity(
-                    *path,
-                    *generation,
+                    TerminalReport {
+                        path: *path,
+                        generation: *generation,
+                        capacity: *capacity,
+                        reference: *reference,
+                    },
                     ingress,
-                    *capacity,
                     now.saturating_add(40_000),
                     e.sequence,
+                    now,
                 )? {
                     return Ok(Vec::new());
                 }
-                if let Some(effect) = self.path_mtu_report(*path, *generation, *reference, now) {
-                    self.effects(vec![effect], None, wall, now)
-                } else {
-                    Ok(Vec::new())
+                let Some(hops) = self.path_runtime.paths.hops(*path) else {
+                    return Ok(Vec::new());
+                };
+                let Some(index) = hops.iter().position(|hop| *hop == self.id()) else {
+                    return Ok(Vec::new());
+                };
+                let Some(upstream) = index
+                    .checked_sub(1)
+                    .and_then(|index| hops.get(index))
+                    .copied()
+                else {
+                    return Ok(Vec::new());
+                };
+                let local_egress = hops
+                    .get(index + 1)
+                    .and_then(|next| self.next_hop_budget(*next, now).ok())
+                    .filter(|budget| *budget >= bee_wire::DATA_FRAME_MIN)
+                    .map(|budget| Capacity::Bytes(budget.min(bee_wire::DATA_FRAME_MAX) as u16))
+                    .unwrap_or(Capacity::Unusable);
+                let Some(report) = self.path_runtime.paths.relay_report(
+                    *path,
+                    *generation,
+                    local_egress,
+                    *reference,
+                    now,
+                ) else {
+                    return Ok(Vec::new());
+                };
+                let decreased = self.path_runtime.paths.needs_async_relay_report(report);
+                let mut effects = Vec::new();
+                if decreased {
+                    effects.push(path_mtu_effect(
+                        upstream,
+                        TerminalReport {
+                            reference: [0; 16],
+                            ..report
+                        },
+                    ));
                 }
+                if *reference != [0; 16] {
+                    effects.push(path_mtu_effect(upstream, report));
+                }
+                if effects.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let sent = self.effects(effects, None, wall, now)?;
+                if !sent.is_empty() {
+                    self.path_runtime.paths.note_relay_report(report);
+                }
+                Ok(sent)
             }
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
@@ -447,17 +504,11 @@ impl Node {
                 }
                 let report = match p {
                     Payload::Commit { path, generation } if activated => {
-                        self.path_mtu_report(*path, *generation, e.id, now)
+                        self.path_mtu_terminal_report(*path, *generation, e.id)
                     }
-                    Payload::Ready {
-                        path,
-                        generation,
-                        request_id,
-                        ..
-                    } => self.path_mtu_report(*path, *generation, *request_id, now),
                     Payload::Refresh {
                         path, generation, ..
-                    } => self.path_mtu_report(*path, *generation, e.id, now),
+                    } => self.path_mtu_terminal_report(*path, *generation, e.id),
                     _ => None,
                 };
                 if let Some(effect) = report {
@@ -470,36 +521,21 @@ impl Node {
         }
     }
 
-    fn path_mtu_report(
+    fn path_mtu_terminal_report(
         &self,
         path: PathId,
         generation: u32,
         reference: [u8; 16],
-        now: u64,
     ) -> Option<Effect> {
         let hops = self.path_runtime.paths.hops(path)?;
         let index = hops.iter().position(|hop| *hop == self.id())?;
         let upstream = *hops.get(index.checked_sub(1)?)?;
-        let ceiling = bee_wire::DATA_FRAME_MAX as u16;
-        let report = self
-            .path_runtime
-            .paths
-            .terminal_report(path, generation, ceiling, reference)
-            .or_else(|| {
-                let local_egress = hops
-                    .get(index + 1)
-                    .and_then(|next| self.next_hop_budget(*next, now).ok())
-                    .filter(|budget| *budget >= bee_wire::DATA_FRAME_MIN)
-                    .map(|budget| Capacity::Bytes(budget.min(bee_wire::DATA_FRAME_MAX) as u16))
-                    .unwrap_or(Capacity::Unusable);
-                self.path_runtime
-                    .paths
-                    .relay_report(path, generation, local_egress, reference, now)
-            })?;
-        Some(Effect::New {
-            next: upstream,
-            recipient: upstream,
-            payload: path_mtu_payload(report),
-        })
+        let report = self.path_runtime.paths.terminal_report(
+            path,
+            generation,
+            bee_wire::DATA_FRAME_MAX as u16,
+            reference,
+        )?;
+        Some(path_mtu_effect(upstream, report))
     }
 }

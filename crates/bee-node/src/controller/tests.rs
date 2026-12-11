@@ -568,12 +568,16 @@ fn aggregate_preflight_rejects_unusable_remote_capacity_on_other_path() {
         node.path_runtime
             .paths
             .record_remote_capacity(
-                other.path,
-                other.generation,
+                bee_path::TerminalReport {
+                    path: other.path,
+                    generation: other.generation,
+                    capacity: 0,
+                    reference: [0; 16],
+                },
                 other.next_hop,
-                0,
                 6000,
                 u64::MAX,
+                5000,
             )
             .unwrap()
     );

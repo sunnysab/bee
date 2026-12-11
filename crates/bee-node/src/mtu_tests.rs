@@ -155,7 +155,7 @@ fn emsgsize_case(restrict: impl FnOnce(&UdpSocket)) {
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
 }
 
-fn wide_three_node_path() -> (Vec<Node>, [bee_core::NodeId; 3], bee_core::PathId) {
+fn three_node_path(frame_budget: u16) -> (Vec<Node>, [bee_core::NodeId; 3], bee_core::PathId) {
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     let ids = [nodes[0].id(), nodes[1].id(), nodes[2].id()];
     for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
@@ -165,7 +165,7 @@ fn wide_three_node_path() -> (Vec<Node>, [bee_core::NodeId; 3], bee_core::PathId
     session(&mut nodes, 0, 2, 0).unwrap();
     pump(&mut nodes, 1_000).unwrap();
     let path = nodes[0]
-        .install_with_budget(ids.to_vec(), 60, 1452, WALL + 1, 1_000)
+        .install_with_budget(ids.to_vec(), 60, frame_budget, WALL + 1, 1_000)
         .unwrap();
     pump(&mut nodes, 1_000).unwrap();
     assert!(nodes[0].is_active(path, 1_000));
@@ -181,9 +181,43 @@ fn wide_three_node_path() -> (Vec<Node>, [bee_core::NodeId; 3], bee_core::PathId
             .route(path, 1)
             .unwrap()
             .frame_budget,
-        1452
+        frame_budget
     );
     (nodes, ids, path)
+}
+
+fn wide_three_node_path() -> (Vec<Node>, [bee_core::NodeId; 3], bee_core::PathId) {
+    three_node_path(1452)
+}
+
+fn sign_refresh(
+    nodes: &mut [Node],
+    ids: [bee_core::NodeId; 3],
+    path: bee_core::PathId,
+    now: u64,
+    transmit: bool,
+) -> [u8; 16] {
+    let payload = bee_core::control::Payload::Refresh {
+        path,
+        generation: 1,
+        lease: 60,
+    };
+    let packet = nodes[0]
+        .sign_packet(ids[1], ids[2], &payload, WALL + now / 1000, now, None)
+        .unwrap();
+    let envelope =
+        bee_core::control::Envelope::decode(&packet.bytes, &nodes[0].trust, WALL + now / 1000)
+            .unwrap();
+    assert_eq!(envelope.origin, ids[0]);
+    assert!(
+        matches!(envelope.payload, bee_core::control::Payload::Refresh { path: p, generation: 1, .. } if p == path)
+    );
+    assert_ne!(envelope.id, [0; 16]);
+    let id = envelope.id;
+    if transmit {
+        nodes[0].transmit(&packet, now).unwrap();
+    }
+    id
 }
 
 fn send_capacity_report(
@@ -192,13 +226,14 @@ fn send_capacity_report(
     recipient: bee_core::NodeId,
     path: bee_core::PathId,
     capacity: u16,
+    reference: [u8; 16],
     now: u64,
 ) {
     let payload = bee_core::control::Payload::PathMtuReport {
         path,
         generation: 1,
         capacity,
-        reference: [0; 16],
+        reference,
     };
     let packet = nodes[sender]
         .sign_packet(recipient, recipient, &payload, WALL + now / 1000, now, None)
@@ -211,7 +246,8 @@ fn downstream_capacity_controls_real_packetization_until_expiry() {
     use bee_path::Capacity;
 
     let (mut nodes, ids, path) = wide_three_node_path();
-    send_capacity_report(&mut nodes, 1, ids[0], path, 1472, 1_000);
+    let reference = sign_refresh(&mut nodes, ids, path, 1_000, false);
+    send_capacity_report(&mut nodes, 1, ids[0], path, 1472, reference, 1_000);
     pump(&mut nodes, 1_000).unwrap();
     let route = nodes[0].path_runtime.paths.route(path, 1).unwrap();
     let endpoint = nodes[0].ready_data_endpoint(ids[1], 1_000, None).unwrap();
@@ -231,20 +267,44 @@ fn downstream_capacity_controls_real_packetization_until_expiry() {
     pump(&mut nodes, 1_000).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
 
-    // 中继签名的异步报告实际经过 UDP 和控制消息验证。
-    send_capacity_report(&mut nodes, 1, ids[0], path, 1200, 1_001);
-    pump(&mut nodes, 1_001).unwrap();
-    assert_eq!(
-        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_001),
-        Some(Capacity::Bytes(1200))
-    );
-    // 缩短样本有效期，在同一已验证传输和路径租约内检查截止边界。
+    // 为新的已签发轮次设置短有效期，零引用下调不能延长该期限。
+    let reference = sign_refresh(&mut nodes, ids, path, 1_001, false);
+    let payload = bee_core::control::Payload::PathMtuReport {
+        path,
+        generation: 1,
+        capacity: 1472,
+        reference,
+    };
+    let report = nodes[1]
+        .sign_packet(ids[0], ids[0], &payload, WALL + 1, 1_001, None)
+        .unwrap();
+    let sequence = bee_core::control::Envelope::decode(&report.bytes, &nodes[0].trust, WALL + 1)
+        .unwrap()
+        .sequence;
     assert!(
         nodes[0]
             .path_runtime
             .paths
-            .record_remote_capacity(path, 1, ids[1], 1200, 1_100, u64::MAX - 1)
+            .record_remote_capacity(
+                bee_path::TerminalReport {
+                    path,
+                    generation: 1,
+                    capacity: 1472,
+                    reference,
+                },
+                ids[1],
+                1_100,
+                sequence,
+                1_001,
+            )
             .unwrap()
+    );
+    // 中继签名的异步报告实际经过 UDP 和控制消息验证。
+    send_capacity_report(&mut nodes, 1, ids[0], path, 1200, [0; 16], 1_001);
+    pump(&mut nodes, 1_001).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1200))
     );
     assert!(matches!(
         nodes[0].send_ip(path, &packet, 8, None, 1_099),
@@ -270,7 +330,18 @@ fn downstream_capacity_controls_real_packetization_until_expiry() {
         nodes[0]
             .path_runtime
             .paths
-            .record_remote_capacity(path, 1, ids[1], 0, 2_000, u64::MAX)
+            .record_remote_capacity(
+                bee_path::TerminalReport {
+                    path,
+                    generation: 1,
+                    capacity: 0,
+                    reference: [0; 16],
+                },
+                ids[1],
+                2_000,
+                u64::MAX,
+                1_101,
+            )
             .unwrap()
     );
     let before = (nodes[0].stats.sent_data, nodes[0].stats.udp_sent_frames);
@@ -297,7 +368,8 @@ fn effective_frame_budget_uses_the_selected_first_hop_limit() {
     use bee_path::Capacity;
 
     let (mut nodes, ids, path) = wide_three_node_path();
-    send_capacity_report(&mut nodes, 1, ids[0], path, 1472, 1_000);
+    let reference = sign_refresh(&mut nodes, ids, path, 1_000, false);
+    send_capacity_report(&mut nodes, 1, ids[0], path, 1472, reference, 1_000);
     pump(&mut nodes, 1_000).unwrap();
     let route = nodes[0].path_runtime.paths.route(path, 1).unwrap();
     let endpoint = nodes[0].ready_data_endpoint(ids[1], 1_000, None).unwrap();
@@ -332,9 +404,32 @@ fn relay_advertises_narrow_local_egress_to_wide_upstream() {
         nodes[1].outbound_budget(ids[2], endpoint, 1_001).unwrap(),
         1200
     );
-    // 终点的较宽报告经中继折叠后再通过真实控制消息送回源端。
-    send_capacity_report(&mut nodes, 2, ids[1], path, 1472, 1_001);
+    // 源端真实发送 REFRESH，终点与中继分别签发本轮容量报告。
+    let reference = sign_refresh(&mut nodes, ids, path, 1_001, true);
     pump(&mut nodes, 1_001).unwrap();
+    let terminal = &nodes[2];
+    assert!(
+        terminal
+            .responses
+            .values()
+            .flat_map(|r| &r.output)
+            .any(|packet| {
+                bee_core::control::Envelope::decode(&packet.bytes, &terminal.trust, WALL + 1)
+                    .is_ok_and(|envelope| {
+                        envelope.origin == ids[2]
+                            && envelope.recipient == ids[1]
+                            && matches!(
+                                envelope.payload,
+                                bee_core::control::Payload::PathMtuReport {
+                                    path: report_path,
+                                    generation: 1,
+                                    capacity: 1472,
+                                    reference: report_reference,
+                                } if report_path == path && report_reference == reference
+                            )
+                    })
+            })
+    );
     assert_eq!(
         nodes[1].path_runtime.paths.remote_capacity(path, 1, 1_001),
         Some(Capacity::Bytes(1472))
@@ -349,6 +444,222 @@ fn relay_advertises_narrow_local_egress_to_wide_upstream() {
     assert!(frames.iter().all(|frame| frame.len() <= 1200));
     pump(&mut nodes, 1_001).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+}
+
+fn cached_capacity_report(
+    node: &Node,
+    path: bee_core::PathId,
+    capacity: u16,
+    reference: [u8; 16],
+) -> bool {
+    node.responses
+        .values()
+        .flat_map(|r| &r.output)
+        .any(|packet| {
+            bee_core::control::Envelope::decode(&packet.bytes, &node.trust, WALL + 1).is_ok_and(
+                |envelope| {
+                    envelope.origin == node.id()
+                        && matches!(
+                            envelope.payload,
+                            bee_core::control::Payload::PathMtuReport {
+                                path: report_path,
+                                generation: 1,
+                                capacity: report_capacity,
+                                reference: report_reference,
+                            } if report_path == path
+                                && report_capacity == capacity
+                                && report_reference == reference
+                        )
+                },
+            )
+        })
+}
+
+#[test]
+fn relay_waits_for_each_refresh_and_enforces_downstream_reduction() {
+    use bee_path::Capacity;
+
+    let (mut nodes, ids, path) = wide_three_node_path();
+    let first = sign_refresh(&mut nodes, ids, path, 1_001, true);
+    pump(&mut nodes, 1_001).unwrap();
+    assert!(cached_capacity_report(&nodes[2], path, 1472, first));
+    assert_eq!(
+        nodes[1].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1472))
+    );
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1472))
+    );
+
+    // 只让中继处理第二轮，终点尚未处理该 REFRESH。
+    let second = sign_refresh(&mut nodes, ids, path, 1_002, true);
+    assert_ne!(first, second);
+    nodes[1].poll(WALL + 1, 1_002).unwrap();
+    assert!(!cached_capacity_report(&nodes[1], path, 1472, second));
+    nodes[0].poll(WALL + 1, 1_002).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_002),
+        Some(Capacity::Bytes(1472))
+    );
+    assert!(!cached_capacity_report(&nodes[2], path, 1472, second));
+    nodes[2].poll(WALL + 1, 1_002).unwrap();
+    assert!(cached_capacity_report(&nodes[2], path, 1472, second));
+    nodes[1].poll(WALL + 1, 1_002).unwrap();
+    assert!(cached_capacity_report(&nodes[1], path, 1472, second));
+    nodes[0].poll(WALL + 1, 1_002).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_002),
+        Some(Capacity::Bytes(1472))
+    );
+
+    // 终点异步下调；源端暂不读取通知，数据仍按旧预算到达中继。
+    send_capacity_report(&mut nodes, 2, ids[1], path, 1200, [0; 16], 1_003);
+    nodes[1].poll(WALL + 1, 1_003).unwrap();
+    assert_eq!(
+        nodes[1].path_runtime.paths.remote_capacity(path, 1, 1_003),
+        Some(Capacity::Bytes(1200))
+    );
+    assert!(cached_capacity_report(&nodes[1], path, 1200, [0; 16]));
+    assert!(!cached_capacity_report(&nodes[1], path, 1200, second));
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_003),
+        Some(Capacity::Bytes(1472))
+    );
+    let large = large_packet();
+    let small = crate::experiment::ipv4(b"relay mtu");
+    assert_eq!(
+        nodes[0]
+            .send_packet(path, &large, 8, None, 1_003)
+            .unwrap()
+            .len(),
+        1
+    );
+    nodes[0].send_ip(path, &small, 8, None, 1_003).unwrap();
+    let before = nodes[1].stats.forwarded;
+    let rejected = nodes[1]
+        .stats
+        .drop_reasons
+        .get("PATH_MTU_EXCEEDED")
+        .copied()
+        .unwrap_or(0);
+    nodes[1].poll(WALL + 1, 1_003).unwrap();
+    assert_eq!(nodes[1].stats.forwarded, before + 1);
+    assert_eq!(
+        nodes[1]
+            .stats
+            .drop_reasons
+            .get("PATH_MTU_EXCEEDED")
+            .copied()
+            .unwrap_or(0),
+        rejected + 1
+    );
+    nodes[2].poll(WALL + 1, 1_003).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, small);
+    assert!(nodes[2].receive_ip().is_none());
+    nodes[0].poll(WALL + 1, 1_003).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_003),
+        Some(Capacity::Bytes(1200))
+    );
+}
+
+#[test]
+fn relay_sends_async_reduction_with_matching_refresh_report() {
+    use bee_path::Capacity;
+
+    let (mut nodes, ids, path) = wide_three_node_path();
+    let first = sign_refresh(&mut nodes, ids, path, 1_001, true);
+    pump(&mut nodes, 1_001).unwrap();
+    assert!(cached_capacity_report(&nodes[2], path, 1472, first));
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1472))
+    );
+    let second = sign_refresh(&mut nodes, ids, path, 1_002, true);
+    nodes[1].poll(WALL + 1, 1_002).unwrap();
+    assert!(!cached_capacity_report(&nodes[1], path, 1472, second));
+    // 终点签名的本轮下调模拟接收端容量变化。
+    send_capacity_report(&mut nodes, 2, ids[1], path, 1200, second, 1_002);
+    nodes[1].poll(WALL + 1, 1_002).unwrap();
+    assert_eq!(
+        nodes[1].path_runtime.paths.remote_capacity(path, 1, 1_002),
+        Some(Capacity::Bytes(1200))
+    );
+    assert!(cached_capacity_report(&nodes[1], path, 1200, second));
+    assert!(cached_capacity_report(&nodes[1], path, 1200, [0; 16]));
+    nodes[0].poll(WALL + 1, 1_002).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_002),
+        Some(Capacity::Bytes(1200))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn relay_async_reduction_compares_with_last_advertised_capacity() {
+    use bee_core::control::{Envelope, Payload};
+    use bee_path::Capacity;
+
+    let (mut nodes, ids, path) = wide_three_node_path();
+    let first = sign_refresh(&mut nodes, ids, path, 1_001, true);
+    pump(&mut nodes, 1_001).unwrap();
+    assert!(cached_capacity_report(&nodes[1], path, 1472, first));
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_001),
+        Some(Capacity::Bytes(1472))
+    );
+    let endpoint = nodes[1].ready_data_endpoint(ids[2], 1_002, None).unwrap();
+    let key = nodes[1].udp_pmtu_key(ids[2], endpoint, 1_002).unwrap();
+    nodes[1].lower_udp_pmtu(key, 1200, 1_002);
+    assert_eq!(
+        nodes[1].outbound_budget(ids[2], endpoint, 1_002).unwrap(),
+        1200
+    );
+
+    // 按签名消息 ID 去重，缓存里的重复回复不会被当成新的通告。
+    let advertised = |node: &Node| -> std::collections::BTreeSet<bee_core::PathId> {
+        node.responses
+            .values()
+            .flat_map(|response| &response.output)
+            .filter_map(|packet| {
+                let envelope = Envelope::decode(&packet.bytes, &node.trust, WALL + 1).ok()?;
+                (envelope.origin == ids[1]
+                    && envelope.recipient == ids[0]
+                    && matches!(
+                        envelope.payload,
+                        Payload::PathMtuReport {
+                            path: report_path,
+                            generation: 1,
+                            capacity: 1200,
+                            reference,
+                        } if report_path == path && reference == [0; 16]
+                    ))
+                .then_some(envelope.id)
+            })
+            .collect()
+    };
+    let before = advertised(&nodes[1]);
+    send_capacity_report(&mut nodes, 2, ids[1], path, 1400, [0; 16], 1_002);
+    nodes[1].poll(WALL + 1, 1_002).unwrap();
+    assert_eq!(
+        nodes[1].path_runtime.paths.remote_capacity(path, 1, 1_002),
+        Some(Capacity::Bytes(1400))
+    );
+    let after = advertised(&nodes[1]);
+    assert_eq!(after.difference(&before).count(), 1);
+    nodes[0].poll(WALL + 1, 1_002).unwrap();
+    assert_eq!(
+        nodes[0].path_runtime.paths.remote_capacity(path, 1, 1_002),
+        Some(Capacity::Bytes(1200))
+    );
+    send_capacity_report(&mut nodes, 2, ids[1], path, 1300, [0; 16], 1_003);
+    nodes[1].poll(WALL + 1, 1_003).unwrap();
+    assert_eq!(
+        nodes[1].path_runtime.paths.remote_capacity(path, 1, 1_003),
+        Some(Capacity::Bytes(1300))
+    );
+    assert_eq!(advertised(&nodes[1]), after);
 }
 
 #[test]

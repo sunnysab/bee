@@ -86,6 +86,19 @@ impl Node {
                 if len > budget {
                     return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
                 }
+                match self
+                    .path_runtime
+                    .paths
+                    .remote_capacity(path, generation, now)
+                {
+                    Some(bee_path::Capacity::Unusable) => {
+                        return Err(Error::Invalid("MTU_TOO_SMALL"));
+                    }
+                    Some(bee_path::Capacity::Bytes(capacity)) if len > usize::from(capacity) => {
+                        return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                    }
+                    _ => {}
+                }
                 let family = self
                     .path_runtime
                     .path_policy_family(path, None, self.id())?;
