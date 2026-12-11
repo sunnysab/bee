@@ -1,6 +1,6 @@
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
-    Error, NetworkId, PathId, PeerContextId, Result, SessionScope,
+    Error, NetworkId, NodeId, PathId, PeerContextId, Result, SessionScope,
     control::{Payload, SessionMode},
     label::Binding,
     membership::{TICKET_LEN, Ticket},
@@ -28,6 +28,7 @@ use std::{
     sync::Arc,
 };
 
+const DYNAMIC_SESSION_LIMIT: usize = 64;
 const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 
@@ -61,17 +62,28 @@ pub struct DynamicPeeringAttempt {
     endpoint: Endpoint,
 }
 
+/// 已登记的动态跨网会话，时间分别使用 Unix 秒和节点单调毫秒。
+pub struct DynamicPeeringEntry {
+    pub instance: SessionInstance,
+    pub established_at_ms: u64,
+    pub last_active_ms: u64,
+    pub credential_expires: u64,
+    pub expires_at_ms: u64,
+    pub session: DynamicPeeringSession,
+}
+
 struct DynamicPeeringReceiver {
     grant: MemberGrant,
     expected: GrantExpectation,
     attempt: Option<DynamicPeeringIncoming>,
-    session: Option<DynamicPeeringSession>,
+    session: Option<DynamicPeeringEntry>,
 }
 
 struct DynamicPeeringIncoming {
     state: DynamicPeeringHandshake,
     endpoint: Endpoint,
     deadline: u64,
+    instance: SessionInstance,
 }
 
 impl Node {
@@ -134,7 +146,7 @@ impl Node {
     }
 
     /// 校验响应并发送第三条 Noise 消息，返回已建立的会话。
-    /// 未实现运行时数据报分发和会话登记；调用方须约束授权有效期并决定何时开放 DATA。
+    /// 未实现运行时数据报分发；调用方须约束上级授权有效期并决定何时开放 DATA。
     pub fn finish_dynamic_peering(
         &mut self,
         mut attempt: DynamicPeeringAttempt,
@@ -142,7 +154,7 @@ impl Node {
         frame: &[u8],
         wall: u64,
         now: u64,
-    ) -> Result<DynamicPeeringSession> {
+    ) -> Result<&DynamicPeeringSession> {
         if source != attempt.endpoint.address
             || !(attempt.grant.not_before..attempt.grant.expires).contains(&wall)
         {
@@ -182,6 +194,7 @@ impl Node {
         attempt
             .state
             .read(&payload, &remote_grant, &attempt.expected, wall)?;
+        self.dynamic_peering_capacity(link, wall, now)?;
         let admit = Payload::PeeringAdmit {
             instance: Box::new(attempt.instance.encode()?),
             noise: attempt.state.write()?,
@@ -189,11 +202,24 @@ impl Node {
         };
         let session = attempt.state.finish(wall, now)?;
         self.send_dynamic_peering(attempt.endpoint, link, &admit, wall, now)?;
-        Ok(session)
+        let entry = DynamicPeeringEntry::new(
+            attempt.instance,
+            session,
+            attempt.grant.expires.min(remote_grant.expires),
+            wall,
+            now,
+        );
+        self.peering.dynamic_sessions.insert(link, entry);
+        Ok(&self
+            .peering
+            .dynamic_sessions
+            .get(&link)
+            .expect("inserted session")
+            .session)
     }
 
     /// 配置一个跨网接收方。调用方负责核验本地授权的签发资格、撤销状态和上级有效期限。
-    /// 未实现会话登记、路由安装、与 PeeringTrust 路径互斥及多个并发握手。
+    /// 未实现路由安装、与 PeeringTrust 路径互斥及多个并发握手。
     /// 尚未实现 Cookie 地址验证和跨握手重放检查；预期中的成员公钥须由调用方事先提供。
     pub fn configure_dynamic_peering_receiver(
         &mut self,
@@ -219,9 +245,98 @@ impl Node {
         Ok(())
     }
 
-    /// 取走已完成的接收方会话；调用方须约束授权有效期并决定何时开放 DATA。
-    pub fn take_dynamic_peering_session(&mut self) -> Option<DynamicPeeringSession> {
-        self.peering.dynamic.as_mut()?.session.take()
+    /// 登记已完成的接收方会话，容量不足时保留待登记会话。
+    pub fn take_dynamic_peering_session(
+        &mut self,
+        wall: u64,
+        now: u64,
+    ) -> Result<Option<&DynamicPeeringSession>> {
+        let Some(entry) = self
+            .peering
+            .dynamic
+            .as_ref()
+            .and_then(|r| r.session.as_ref())
+        else {
+            return Ok(None);
+        };
+        let link = entry.instance.link;
+        if wall >= entry.credential_expires || now >= entry.expires_at_ms {
+            self.peering
+                .dynamic
+                .as_mut()
+                .expect("receiver exists")
+                .session = None;
+            return Err(Error::Invalid("PEERING_SESSION_EXPIRED"));
+        }
+        self.dynamic_peering_capacity(link, wall, now)?;
+        let entry = self
+            .peering
+            .dynamic
+            .as_mut()
+            .expect("receiver exists")
+            .session
+            .take()
+            .expect("session exists");
+        self.peering.dynamic_sessions.insert(link, entry);
+        Ok(Some(
+            &self
+                .peering
+                .dynamic_sessions
+                .get(&link)
+                .expect("inserted session")
+                .session,
+        ))
+    }
+
+    /// 清理到期会话。调用方须在查询、使用会话及周期维护时传入当前双时钟。
+    /// 撤销仅依靠凭据到期生效；不支持实时撤销、续期或并发握手去重。
+    pub fn reap_dynamic_peering_sessions(&mut self, wall: u64, now: u64) {
+        self.peering
+            .dynamic_sessions
+            .retain(|_, entry| wall < entry.credential_expires && now < entry.expires_at_ms);
+    }
+
+    fn dynamic_peering_capacity(&mut self, link: PeerLinkId, wall: u64, now: u64) -> Result<()> {
+        self.reap_dynamic_peering_sessions(wall, now);
+        if !self.peering.dynamic_sessions.contains_key(&link)
+            && self.peering.dynamic_sessions.len() >= DYNAMIC_SESSION_LIMIT
+        {
+            return Err(Error::Invalid("PEERING_SESSION_CAPACITY"));
+        }
+        Ok(())
+    }
+
+    /// 按网络和节点筛选会话；None 表示不限制该字段。查询前清理到期项。
+    pub fn dynamic_peering_sessions(
+        &mut self,
+        network: Option<NetworkId>,
+        node: Option<NodeId>,
+        wall: u64,
+        now: u64,
+    ) -> impl Iterator<Item = &DynamicPeeringEntry> {
+        self.reap_dynamic_peering_sessions(wall, now);
+        self.peering.dynamic_sessions.values().filter(move |entry| {
+            network.is_none_or(|id| entry.instance.link.remote_network == id)
+                && node.is_none_or(|id| entry.instance.link.remote_node == id)
+        })
+    }
+
+    /// 更新活跃时间并提供会话的可变访问；仅在成功处理有效流量时调用。
+    pub fn dynamic_peering_session_mut(
+        &mut self,
+        link: PeerLinkId,
+        wall: u64,
+        now: u64,
+    ) -> Option<&mut DynamicPeeringSession> {
+        self.reap_dynamic_peering_sessions(wall, now);
+        let entry = self.peering.dynamic_sessions.get_mut(&link)?;
+        entry.last_active_ms = entry.last_active_ms.max(now);
+        Some(&mut entry.session)
+    }
+
+    /// 显式关闭会话。
+    pub fn close_dynamic_peering_session(&mut self, link: PeerLinkId) -> bool {
+        self.peering.dynamic_sessions.remove(&link).is_some()
     }
 
     fn receive_dynamic_peering(
@@ -338,6 +453,7 @@ impl Node {
                     state,
                     endpoint,
                     deadline: now.saturating_add(HALF_OPEN_TTL_MS),
+                    instance,
                 });
                 Ok(())
             }
@@ -354,7 +470,14 @@ impl Node {
                 attempt
                     .state
                     .read(&payload, &grant, &receiver.expected, wall)?;
-                receiver.session = Some(attempt.state.finish(wall, now)?);
+                let session = attempt.state.finish(wall, now)?;
+                receiver.session = Some(DynamicPeeringEntry::new(
+                    attempt.instance,
+                    session,
+                    receiver.grant.expires.min(grant.expires),
+                    wall,
+                    now,
+                ));
                 Ok(())
             }
             _ => unreachable!(),
@@ -409,6 +532,26 @@ impl Node {
     }
 }
 
+impl DynamicPeeringEntry {
+    fn new(
+        instance: SessionInstance,
+        session: DynamicPeeringSession,
+        credential_expires: u64,
+        wall: u64,
+        now: u64,
+    ) -> Self {
+        Self {
+            instance,
+            established_at_ms: now,
+            last_active_ms: now,
+            credential_expires,
+            expires_at_ms: now
+                .saturating_add(credential_expires.saturating_sub(wall).saturating_mul(1000)),
+            session,
+        }
+    }
+}
+
 pub struct GatewayConfig {
     pub trust: PeeringTrust,
     pub endpoints: Vec<SocketAddr>,
@@ -417,6 +560,7 @@ pub struct GatewayConfig {
 #[derive(Default)]
 pub(crate) struct Peering {
     peers: BTreeMap<[u8; 32], Peer>,
+    dynamic_sessions: BTreeMap<PeerLinkId, DynamicPeeringEntry>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
     dynamic: Option<DynamicPeeringReceiver>,
@@ -1952,10 +2096,154 @@ mod tests {
         let (n, source_a) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
         b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
             .unwrap();
-        let other = b.take_dynamic_peering_session().unwrap();
+        let other = b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
         assert_eq!(session.data.hash, other.data.hash);
         assert_eq!(session.hop.hash, other.hop.hash);
-        assert!(b.take_dynamic_peering_session().is_none());
+        assert!(b.take_dynamic_peering_session(WALL, 1).unwrap().is_none());
+        let a_id = a.id();
+        let b_id = b.id();
+        let entries: Vec<_> = a
+            .dynamic_peering_sessions(Some([2; 32]), Some(b_id), WALL, 1)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let link = entries[0].instance.link;
+        assert_eq!(entries[0].credential_expires, WALL + 200);
+        assert_eq!(entries[0].established_at_ms, 1);
+        assert_eq!(entries[0].expires_at_ms, 200_001);
+        assert_eq!(
+            b.dynamic_peering_sessions(Some([1; 32]), Some(a_id), WALL, 1)
+                .count(),
+            1
+        );
+        assert_eq!(
+            a.dynamic_peering_sessions(Some([9; 32]), None, WALL, 1)
+                .count(),
+            0
+        );
+        assert_eq!(
+            a.dynamic_peering_sessions(None, Some([9; 32]), WALL, 1)
+                .count(),
+            0
+        );
+        assert!(a.dynamic_peering_session_mut(link, WALL, 2).is_some());
+        assert_eq!(
+            a.dynamic_peering_sessions(None, None, WALL, 2)
+                .next()
+                .unwrap()
+                .last_active_ms,
+            2
+        );
+        assert_eq!(
+            a.dynamic_peering_sessions(None, None, WALL - 5, 200_001)
+                .count(),
+            0
+        );
+        assert!(b.close_dynamic_peering_session(
+            b.peering.dynamic_sessions.keys().next().copied().unwrap()
+        ));
+    }
+
+    #[test]
+    fn peering_dynamic_session_capacity_and_duplicate_key() {
+        let dir = TempDir::new("bee-dynamic-capacity");
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
+        let mut original = None;
+        for i in 0..DYNAMIC_SESSION_LIMIT {
+            let now = (i as u64) * 2_000;
+            let attempt = a
+                .start_dynamic_peering(
+                    [2; 32],
+                    local.clone(),
+                    dynamic_expectation(&remote),
+                    b.addresses().unwrap()[0],
+                    WALL,
+                    now,
+                )
+                .unwrap();
+            let link = attempt.instance.link;
+            let mut buf = [0; UDP_MAX];
+            let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
+            b.datagram_at(0, source, &mut buf[..n], WALL, now, true)
+                .unwrap();
+            let (n, source) = a.transports.sockets[0].recv_from(&mut buf).unwrap();
+            a.finish_dynamic_peering(attempt, source, &buf[..n], WALL, now + 1)
+                .unwrap();
+            let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
+            b.datagram_at(0, source, &mut buf[..n], WALL, now + 1, true)
+                .unwrap();
+            b.peering.dynamic.as_mut().unwrap().session = None;
+            let mut entry = a.peering.dynamic_sessions.remove(&link).unwrap();
+            entry.instance.link.remote_node = [i as u8 + 1; 32];
+            entry.session.link = entry.instance.link;
+            if i == 0 {
+                original = Some(entry.instance.link);
+            }
+            a.peering
+                .dynamic_sessions
+                .insert(entry.instance.link, entry);
+        }
+        let now = (DYNAMIC_SESSION_LIMIT as u64) * 2_000;
+        let existing = original.unwrap();
+        assert!(a.dynamic_peering_capacity(existing, WALL, now).is_ok());
+        let mut new_link = existing;
+        new_link.remote_node = [255; 32];
+        assert!(a.dynamic_peering_capacity(new_link, WALL, now).is_err());
+        let attempt = a
+            .start_dynamic_peering(
+                [2; 32],
+                local.clone(),
+                dynamic_expectation(&remote),
+                b.addresses().unwrap()[0],
+                WALL,
+                now,
+            )
+            .unwrap();
+        let real_link = attempt.instance.link;
+        let mut buf = [0; UDP_MAX];
+        let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
+        b.datagram_at(0, source, &mut buf[..n], WALL, now, true)
+            .unwrap();
+        let (n, source) = a.transports.sockets[0].recv_from(&mut buf).unwrap();
+        assert!(matches!(
+            a.finish_dynamic_peering(attempt, source, &buf[..n], WALL, now + 1),
+            Err(Error::Invalid("PEERING_SESSION_CAPACITY"))
+        ));
+        assert_eq!(a.peering.dynamic_sessions.len(), DYNAMIC_SESSION_LIMIT);
+
+        b.peering.dynamic.as_mut().unwrap().attempt = None;
+        let mut entry = a.peering.dynamic_sessions.remove(&existing).unwrap();
+        entry.instance.link = real_link;
+        entry.session.link = real_link;
+        a.peering.dynamic_sessions.insert(real_link, entry);
+        let now = now + 2_000;
+        let attempt = a
+            .start_dynamic_peering(
+                [2; 32],
+                local,
+                dynamic_expectation(&remote),
+                b.addresses().unwrap()[0],
+                WALL,
+                now,
+            )
+            .unwrap();
+        let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
+        b.datagram_at(0, source, &mut buf[..n], WALL, now, true)
+            .unwrap();
+        let (n, source) = a.transports.sockets[0].recv_from(&mut buf).unwrap();
+        a.finish_dynamic_peering(attempt, source, &buf[..n], WALL, now + 1)
+            .unwrap();
+        assert_eq!(a.peering.dynamic_sessions.len(), DYNAMIC_SESSION_LIMIT);
+        let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
+        b.datagram_at(0, source, &mut buf[..n], WALL, now + 1, true)
+            .unwrap();
+        b.peering.dynamic_sessions = std::mem::take(&mut a.peering.dynamic_sessions);
+        assert!(matches!(
+            b.take_dynamic_peering_session(WALL, now + 1),
+            Err(Error::Invalid("PEERING_SESSION_CAPACITY"))
+        ));
+        assert!(b.peering.dynamic.as_ref().unwrap().session.is_some());
+        b.reap_dynamic_peering_sessions(WALL + 200, now);
+        assert!(b.peering.dynamic_sessions.is_empty());
     }
 
     #[test]
@@ -1966,7 +2254,7 @@ mod tests {
         let (_, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
         assert!(b.datagram_at(0, source, &mut first, WALL, 0, true).is_err());
         assert!(b.peering.dynamic.as_ref().unwrap().attempt.is_none());
-        assert!(b.take_dynamic_peering_session().is_none());
+        assert!(b.take_dynamic_peering_session(WALL, 1).unwrap().is_none());
     }
 
     #[test]
