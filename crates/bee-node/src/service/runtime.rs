@@ -1579,6 +1579,7 @@ async fn serve_config(
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
     let mut retiring = RetiringProxies::default();
     let mut establishing = EstablishState::default();
+    let mut udp_buffer = Box::new([0; 65536]);
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
     let mut stop = false;
@@ -1630,7 +1631,7 @@ async fn serve_config(
             if node.expire_initial_handshakes(now) > 0 {
                 let _ = emit(json!({"event":"handshake_expired"}));
             }
-            node.poll(wall, now)?;
+            node.poll_with_buffer(wall, now, &mut udp_buffer)?;
             if let Some(server) = &dns {
                 publish_dns(&node, server, &mut dns_published);
             }

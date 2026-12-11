@@ -865,15 +865,15 @@ impl Resource {
         if state.dead {
             return Err(Error::Invalid("HOST_TUN_LOST"));
         }
-        let mut buffer = [0u8; WATCH_BUFFER];
         loop {
-            let size = match pending(&self.watcher, &mut buffer) {
+            let size = match pending(&self.watcher) {
                 // Nothing queued: every notification so far has been checked.
                 Ok(None) => return Ok(()),
-                Ok(Some(size)) if size > 0 && size <= buffer.len() => size,
+                Ok(Some(size)) if size > 0 && size <= WATCH_BUFFER => size,
                 Ok(_) => return Err(lost(&mut state, "HOST_LINK_TRUNCATED")),
                 Err(_) => return Err(lost(&mut state, "HOST_LINK_WATCH")),
             };
+            let mut buffer = [0u8; WATCH_BUFFER];
             match take(&self.watcher, &mut buffer[..size]) {
                 Ok(read) if read == size => {}
                 _ => return Err(lost(&mut state, "HOST_LINK_TRUNCATED")),
@@ -1171,15 +1171,14 @@ fn rule_destination(entry: &serde_json::Map<String, Value>) -> Option<(IpAddr, u
 
 /// Reports the queued datagram's real size without consuming it. `Ok(None)` means the queue is
 /// empty.
-fn pending(fd: &OwnedFd, buffer: &mut [u8]) -> std::io::Result<Option<usize>> {
+fn pending(fd: &OwnedFd) -> std::io::Result<Option<usize>> {
     loop {
-        // SAFETY: `buffer` is live and writable for its whole length, `fd` owns a netlink socket,
-        // and MSG_PEEK|MSG_TRUNC only writes header metadata and reports the datagram length.
+        // SAFETY: Linux 的 netlink socket 支持用 MSG_TRUNC 查询完整报文长度；长度为零时不写缓冲区。
         let size = unsafe {
             libc::recv(
                 fd.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
+                std::ptr::null_mut(),
+                0,
                 libc::MSG_PEEK | libc::MSG_TRUNC,
             )
         };

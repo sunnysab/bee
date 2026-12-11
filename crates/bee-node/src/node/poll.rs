@@ -118,10 +118,19 @@ impl Node {
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
-        self.native_operation(|node| node.poll_active(wall, now))
+        self.poll_with_buffer(wall, now, &mut [0; 65536])
     }
 
-    fn poll_active(&mut self, wall: u64, now: u64) -> Result<()> {
+    pub(crate) fn poll_with_buffer(
+        &mut self,
+        wall: u64,
+        now: u64,
+        buffer: &mut [u8; 65536],
+    ) -> Result<()> {
+        self.native_operation(|node| node.poll_active(wall, now, buffer))
+    }
+
+    fn poll_active(&mut self, wall: u64, now: u64, buffer: &mut [u8; 65536]) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
@@ -259,7 +268,6 @@ impl Node {
                 }
             }
         }
-        let mut buffer = [0u8; 65536];
         self.expire_udp_pmtu(now);
         for socket_index in 0..if self.transports.tcp_only {
             0
@@ -268,7 +276,7 @@ impl Node {
         } {
             self.drain_udp_errors(socket_index, now, None);
             for _ in 0..128 {
-                let (n, address) = match self.recv_udp_checked(socket_index, &mut buffer) {
+                let (n, address) = match self.recv_udp_checked(socket_index, buffer) {
                     Ok(v) => v,
                     Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(Error::Io(error))

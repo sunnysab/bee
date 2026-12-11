@@ -31,6 +31,7 @@ pub fn verify_signature(public: &[u8; 32], input: &[u8], signature: &[u8]) -> Re
 
 pub struct Identity {
     signing: SigningKey,
+    id: NodeId,
     private: Zeroizing<Vec<u8>>,
     public_dh: [u8; 32],
 }
@@ -40,6 +41,7 @@ impl Identity {
         let signing = SigningKey::from_bytes(&seed);
         let pair = snow::Builder::new(NOISE.parse()?).generate_keypair()?;
         Ok(Self {
+            id: node_id(signing.verifying_key().as_bytes()),
             signing,
             private: Zeroizing::new(pair.private),
             public_dh: pair
@@ -50,8 +52,10 @@ impl Identity {
     }
     #[cfg(test)]
     pub(crate) fn fixture(seed: [u8; 32], private: [u8; 32], public_dh: [u8; 32]) -> Self {
+        let signing = SigningKey::from_bytes(&seed);
         Self {
-            signing: SigningKey::from_bytes(&seed),
+            id: node_id(signing.verifying_key().as_bytes()),
+            signing,
             private: Zeroizing::new(private.to_vec()),
             public_dh,
         }
@@ -96,8 +100,10 @@ impl Identity {
         if dh.pubkey() != &bytes[68..100] {
             return Err(Error::Invalid("IDENTITY_DH_MISMATCH"));
         }
+        let signing = SigningKey::from_bytes(bytes[4..36].try_into().expect("fixed identity"));
         Ok(Self {
-            signing: SigningKey::from_bytes(bytes[4..36].try_into().expect("fixed identity")),
+            id: node_id(signing.verifying_key().as_bytes()),
+            signing,
             private: Zeroizing::new(bytes[36..68].to_vec()),
             public_dh: bytes[68..100].try_into().expect("fixed identity"),
         })
@@ -107,7 +113,7 @@ impl Identity {
         self.signing.verifying_key().to_bytes()
     }
     pub fn id(&self) -> NodeId {
-        node_id(&self.public())
+        self.id
     }
     pub(crate) fn private(&self) -> &[u8] {
         &self.private
