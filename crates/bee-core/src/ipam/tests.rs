@@ -2007,3 +2007,264 @@ fn pool_validation_rejects_vip_non_ula_and_overlaps() {
         Err(Error::Invalid("MANAGEMENT_POOL_OVERLAP"))
     ));
 }
+
+fn peering_reserved_fixture() -> (Lab, State, IpAddr) {
+    let mut lab = lab();
+    let address = STATIC_IP.parse().unwrap();
+    let mut seq = 100;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::ReserveAddress(ReserveAddress {
+            claim: STATIC_A,
+            realm: REALM,
+            pool: POOL4,
+            node: host().id(),
+            address,
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: NOW + 600,
+        }),
+    );
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    state.tick(&lab.gov, NOW, 0).unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    (lab, state, address)
+}
+
+#[test]
+fn peering_grant_persistence_duplicate_and_expiry() {
+    let (lab, state, address) = peering_reserved_fixture();
+    let mut index = grant::Occupancy::new(NET).unwrap();
+    let mut stored = Vec::new();
+    index
+        .reserve(
+            &state,
+            &lab.gov,
+            host().id(),
+            address,
+            [1; 32],
+            NOW,
+            NOW + 300,
+            |image| {
+                stored = image.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(
+        index
+            .reserve(
+                &state,
+                &lab.gov,
+                host().id(),
+                address,
+                [1; 32],
+                NOW,
+                NOW + 300,
+                |_| Ok(())
+            )
+            .is_err()
+    );
+    let restored = grant::Occupancy::decode(&stored, NET).unwrap();
+    assert!(
+        restored
+            .check_assignment(REALM, address, peer().id(), NOW + 299)
+            .is_err()
+    );
+    assert!(
+        restored
+            .check_assignment(REALM, address, peer().id(), NOW + 300)
+            .is_ok()
+    );
+    assert!(
+        restored
+            .check_assignment(REALM, address, peer().id(), NOW - 1)
+            .is_err()
+    );
+    assert!(grant::Occupancy::decode(&stored[..stored.len() - 1], NET).is_err());
+}
+
+#[test]
+fn peering_grant_release_and_multiple_expiries() {
+    let (lab, state, address) = peering_reserved_fixture();
+    let mut index = grant::Occupancy::new(NET).unwrap();
+    for (id, expires) in [(1, NOW + 100), (2, NOW + 300)] {
+        index
+            .reserve(
+                &state,
+                &lab.gov,
+                host().id(),
+                address,
+                [id; 32],
+                NOW,
+                expires,
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+    assert!(index.check_release(REALM, address, NOW + 100).is_err());
+    assert!(
+        index
+            .check_assignment(REALM, address, peer().id(), NOW + 100)
+            .is_err()
+    );
+    assert!(index.check_release(REALM, address, NOW + 300).is_ok());
+    assert!(
+        index
+            .check_assignment(REALM, address, peer().id(), NOW + 300)
+            .is_ok()
+    );
+}
+
+#[test]
+fn peering_grant_requires_reserved_address_and_successful_persistence() {
+    let (lab, state, address) = peering_reserved_fixture();
+    let mut index = grant::Occupancy::new(NET).unwrap();
+    assert!(
+        index
+            .reserve(
+                &state,
+                &lab.gov,
+                peer().id(),
+                address,
+                [1; 32],
+                NOW,
+                NOW + 300,
+                |_| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        index
+            .reserve(
+                &state,
+                &lab.gov,
+                host().id(),
+                address,
+                [1; 32],
+                NOW,
+                NOW + 601,
+                |_| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        index
+            .reserve(
+                &state,
+                &lab.gov,
+                host().id(),
+                "10.0.0.199".parse().unwrap(),
+                [1; 32],
+                NOW,
+                NOW + 300,
+                |_| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        index
+            .reserve(
+                &state,
+                &lab.gov,
+                host().id(),
+                address,
+                [2; 32],
+                NOW,
+                NOW + 300,
+                |_| Err(Error::Invalid("STORE_FAILED"))
+            )
+            .is_err()
+    );
+    assert!(index.check_release(REALM, address, NOW).is_err());
+}
+
+#[test]
+fn peering_grant_guarded_governance_release_and_reassignment() {
+    let (mut lab, mut state, address) = peering_reserved_fixture();
+    let mut index = grant::Occupancy::new(NET).unwrap();
+    index
+        .reserve(
+            &state,
+            &lab.gov,
+            host().id(),
+            address,
+            [1; 32],
+            NOW,
+            NOW + 300,
+            |_| Ok(()),
+        )
+        .unwrap();
+
+    // 调用方在同一锁内检查后才提交；这些检查尚未接入实际治理路径。
+    assert!(index.check_release(REALM, address, NOW + 299).is_err());
+    assert!(
+        index
+            .check_assignment(REALM, address, peer().id(), NOW + 299)
+            .is_err()
+    );
+    assert!(index.check_release(REALM, address, NOW + 300).is_ok());
+    let mut seq = 101;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::ReleaseAddress(ReleaseAddress { claim: STATIC_A }),
+    );
+    assert!(
+        index
+            .check_assignment(REALM, address, peer().id(), NOW + 300)
+            .is_ok()
+    );
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::ReserveAddress(ReserveAddress {
+            claim: STATIC_B,
+            realm: REALM,
+            pool: POOL4,
+            node: peer().id(),
+            address,
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: NOW + 600,
+        }),
+    );
+    state.tick(&lab.gov, NOW + 300, OBSERVE_MS + 1).unwrap();
+    state.tick(&lab.gov, NOW + 300, OBSERVE_MS * 2 + 1).unwrap();
+    assert_eq!(
+        state.member_owner_at(address, &lab.gov, NOW + 300),
+        Some(peer().id())
+    );
+}
+
+#[test]
+fn peering_grant_rejects_active_dynamic_address() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    let mut input = fields(&lab.gov, POOL4, host().id(), "10.0.0.61");
+    input.authority_proof = lab.host_cap;
+    state
+        .accept(Claim::signed(&host(), input).unwrap(), &lab.gov, NOW, 0)
+        .unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(
+        state.member_owner_at(input.address, &lab.gov, NOW),
+        Some(host().id())
+    );
+    let mut index = grant::Occupancy::new(NET).unwrap();
+    assert!(
+        index
+            .reserve(
+                &state,
+                &lab.gov,
+                host().id(),
+                input.address,
+                [1; 32],
+                NOW,
+                NOW + 300,
+                |_| Ok(())
+            )
+            .is_err()
+    );
+}

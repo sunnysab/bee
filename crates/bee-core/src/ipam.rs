@@ -19,6 +19,8 @@
 //! bytes and claim schema stay unchanged: only a Guest `authority_proof` moved from a
 //! Root grant to that cap reference.
 
+pub mod grant;
+
 use crate::identity::{Identity, node_id};
 use crate::management::{
     self, ALLOCATE_ADDRESSES, ClaimId, ClaimKind, OpId, PoolId, PoolKind, PoolView, RealmId, Scope,
