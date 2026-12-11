@@ -948,6 +948,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             port,
             ip,
         }],
+        drift_challenge: None,
     };
     let stranger = bee_core::identity::Identity::generate().unwrap();
     for fault in 0..8 {

@@ -601,6 +601,7 @@ impl Node {
             expires: wall.saturating_add((r.deadline.saturating_sub(now) / 1000).max(1)),
             phase,
             entries,
+            drift_challenge: None,
         })
     }
 
@@ -1160,6 +1161,7 @@ impl Node {
             expires,
             phase,
             entries,
+            ..
         } = &e.payload
         else {
             unreachable!()
@@ -1695,6 +1697,7 @@ impl Node {
             expires,
             phase,
             entries,
+            ..
         } = payload
         else {
             unreachable!()

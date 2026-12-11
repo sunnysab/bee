@@ -28,6 +28,7 @@ fn final_request_needs_the_already_installed_remote_transaction() {
                     expires: wall + 6,
                     phase,
                     entries: entries.clone(),
+                    drift_challenge: None,
                 },
                 wall,
             )
@@ -89,6 +90,7 @@ fn verified_relay_request_outlives_one_rate_limited_egress_attempt() {
                 announcement,
                 expires: wall + 6,
                 entries,
+                drift_challenge: None,
             },
             wall,
         )
@@ -493,6 +495,7 @@ fn waiting_punch_target_and_ordinary_recipient_take_turns() {
                     expires: wall + 20,
                     phase: 0,
                     entries: entries.clone(),
+                    drift_challenge: None,
                 },
                 wall,
                 now,
@@ -648,6 +651,7 @@ fn assert_relay_punch_wait(record_first: bool) {
                     expires,
                     phase,
                     entries: entries.clone(),
+                    drift_challenge: None,
                 },
                 wall,
                 now,
@@ -718,6 +722,7 @@ fn assert_relay_punch_wait(record_first: bool) {
                 expires: wall + 20,
                 phase: 2,
                 entries,
+                drift_challenge: None,
             },
             wall,
             now,
@@ -1344,6 +1349,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
         expires: wall + 20,
         phase: 0,
         entries,
+        drift_challenge: None,
     };
     let mut future = request.clone();
     if let Payload::Punch { announcement, .. } = &mut future {
@@ -1591,6 +1597,7 @@ fn probe_ack_frame(
         expires: wall + 13,
         phase: 3,
         entries,
+        drift_challenge: None,
     };
     let bytes = ControlSender::default()
         .encode(
@@ -1833,6 +1840,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
         expires: wall + 20,
         phase: 3,
         entries: vec![entry],
+        drift_challenge: None,
     };
     // Three independently signed frames carrying that identical ACK, one per call below.
     let frames: [Vec<u8>; 3] = std::array::from_fn(|_| {
@@ -2057,6 +2065,7 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
         expires: wall + 13,
         phase: 0,
         entries,
+        drift_challenge: None,
     };
     let mut fresh = request.clone();
     if let Payload::Punch { id, .. } = &mut fresh {
@@ -2332,6 +2341,7 @@ fn authenticated_phase_two_enqueues_one_deduplicated_reverse_check() {
         expires: wall + 20,
         phase: 2,
         entries,
+        drift_challenge: None,
     };
     // Two independently signed frames with the same semantic payload simulate retransmission
     // past replay de-duplication; only the first may enqueue the reverse check.

@@ -61,6 +61,8 @@ pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
 pub const BENCH_CAPABILITY_TLV: u16 = 0x0001;
 /// 一跳 PMTU 探测能力，值为所支持的最大 UDP 负载长度。
 pub const PMTU_CAPABILITY_TLV: u16 = 0x0002;
+/// 非关键 `PUNCH` 扩展：端口漂移验证挑战。值必须是 16 字节。
+pub const PUNCH_DRIFT_CHALLENGE_TLV: u16 = 0x0003;
 /// `PATH_MTU_REPORT` 接受的非零容量范围，单位为字节。
 pub const PATH_CAPACITY_MIN: u16 = 1200;
 pub const PATH_CAPACITY_MAX: u16 = 1472;
@@ -206,6 +208,9 @@ pub enum Payload {
         expires: u64,
         phase: u8,
         entries: Vec<Candidate>,
+        /// 仅发往某个具体地址的验证挑战；普通轮次为 None。
+        /// 对端在 phase 3 原样回显，用来证明它能在该地址收到包。
+        drift_challenge: Option<[u8; 16]>,
     },
     /// Untrusted management bytes; a valid CONTROL signature grants no governance authority.
     Management {
@@ -438,6 +443,7 @@ impl Payload {
                 expires,
                 phase,
                 entries,
+                drift_challenge,
             } => {
                 b.extend(id);
                 b.extend(generation.to_be_bytes());
@@ -453,6 +459,11 @@ impl Payload {
                     b.extend(entry.priority.to_be_bytes());
                     b.extend(entry.port.to_be_bytes());
                     b.extend(entry.ip);
+                }
+                if let Some(challenge) = drift_challenge {
+                    tlv.extend(PUNCH_DRIFT_CHALLENGE_TLV.to_be_bytes());
+                    tlv.extend(16u16.to_be_bytes());
+                    tlv.extend(challenge);
                 }
             }
             Self::Management { message } => {
@@ -862,6 +873,7 @@ impl Payload {
                     expires,
                     phase,
                     entries,
+                    drift_challenge: None,
                 }
             }
             0x14 => {
@@ -1135,7 +1147,13 @@ impl Payload {
                 expires,
                 phase,
                 entries,
+                drift_challenge,
             } => {
+                if drift_challenge.is_some() && !matches!(phase, 2 | 3) {
+                    return Err(ControlError::Extensions(
+                        "drift challenge requires phase 2 or 3",
+                    ));
+                }
                 if *id == [0; 16]
                     || *generation == 0
                     || *announcement == 0
@@ -1547,6 +1565,20 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
         let value = &rest[4..4 + len];
         rest = &rest[4 + len..];
         match (ty, &mut *payload) {
+            (
+                PUNCH_DRIFT_CHALLENGE_TLV,
+                Payload::Punch {
+                    drift_challenge, ..
+                },
+            ) => {
+                let bytes: [u8; 16] = value
+                    .try_into()
+                    .map_err(|_| ControlError::Extensions("drift challenge length"))?;
+                *drift_challenge = Some(bytes);
+            }
+            (PUNCH_DRIFT_CHALLENGE_TLV, _) => {
+                return Err(ControlError::Extensions("drift challenge requires punch"));
+            }
             (
                 HISTORICAL_MEMBERSHIP_TLV,
                 Payload::ServiceObject {

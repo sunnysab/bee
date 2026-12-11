@@ -20,6 +20,7 @@ fn punch(phase: u8, count: u32) -> Payload {
         expires: 3,
         phase,
         entries: (1..=count).map(candidate).collect(),
+        drift_challenge: None,
     }
 }
 

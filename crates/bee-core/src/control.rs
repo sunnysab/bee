@@ -944,6 +944,7 @@ mod punch_contract_tests {
             announcement: 3,
             expires: 124,
             phase: 0,
+            drift_challenge: None,
             entries: vec![Candidate {
                 id: 1,
                 family: 4,

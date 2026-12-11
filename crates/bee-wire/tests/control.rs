@@ -31,6 +31,83 @@ fn candidate(id: u32) -> Candidate {
     }
 }
 
+fn punch(phase: u8, drift_challenge: Option<[u8; 16]>) -> Payload {
+    Payload::Punch {
+        id: [1; 16],
+        generation: 1,
+        announcement: 1,
+        expires: 1,
+        phase,
+        entries: vec![candidate(1)],
+        drift_challenge,
+    }
+}
+
+#[test]
+fn punch_carries_the_drift_challenge() {
+    for phase in [2, 3] {
+        for challenge in [None, Some([7; 16])] {
+            let payload = punch(phase, challenge);
+            let bytes = payload.encode().unwrap();
+            if challenge.is_none() {
+                assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+            } else {
+                assert_eq!(
+                    &bytes[bytes.len() - 22..bytes.len() - 16],
+                    &[0, 20, 0, 3, 0, 16]
+                );
+            }
+            assert_eq!(Payload::decode(0x15, &bytes), Ok(payload));
+        }
+    }
+
+    let mut short = punch(2, Some([7; 16])).encode().unwrap();
+    short.pop();
+    let end = short.len();
+    short[end - 21..end - 19].copy_from_slice(&19u16.to_be_bytes());
+    short[end - 17..end - 15].copy_from_slice(&15u16.to_be_bytes());
+    assert_eq!(
+        Payload::decode(0x15, &short),
+        Err(ControlError::Extensions("drift challenge length"))
+    );
+
+    let mut duplicate = punch(2, Some([7; 16])).encode().unwrap();
+    let end = duplicate.len();
+    let tlv = duplicate[end - 20..].to_vec();
+    duplicate[end - 22..end - 20].copy_from_slice(&40u16.to_be_bytes());
+    duplicate.extend(tlv);
+    assert_eq!(
+        Payload::decode(0x15, &duplicate),
+        Err(ControlError::Extensions("tlv type not ascending"))
+    );
+
+    let mut ack = Payload::Ack {
+        id: [1; 16],
+        stage: 0,
+    }
+    .encode()
+    .unwrap();
+    ack[17..19].copy_from_slice(&20u16.to_be_bytes());
+    ack.extend(PUNCH_DRIFT_CHALLENGE_TLV.to_be_bytes());
+    ack.extend(16u16.to_be_bytes());
+    ack.extend([7; 16]);
+    assert_eq!(
+        Payload::decode(0x0f, &ack),
+        Err(ControlError::Extensions("drift challenge requires punch"))
+    );
+}
+
+#[test]
+fn punch_rejects_a_drift_challenge_outside_phase_two_or_three() {
+    for phase in [0, 1, 4] {
+        let error = ControlError::Extensions("drift challenge requires phase 2 or 3");
+        assert_eq!(punch(phase, Some([7; 16])).encode(), Err(error.clone()));
+        let mut bytes = punch(2, Some([7; 16])).encode().unwrap();
+        bytes[40] = phase;
+        assert_eq!(Payload::decode(0x15, &bytes), Err(error));
+    }
+}
+
 fn service_object(size: usize) -> Vec<u8> {
     let mut record = vec![0; size];
     record[..4].copy_from_slice(b"SERV");

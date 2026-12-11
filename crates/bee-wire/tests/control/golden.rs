@@ -72,6 +72,7 @@ fn punch(count: u32) -> Payload {
         expires: 0x2122_2324_2526_2728,
         phase: 0,
         entries: (1..=count).map(candidate).collect(),
+        drift_challenge: None,
     }
 }
 
