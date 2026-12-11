@@ -176,6 +176,124 @@ impl SendQueue {
 
 type AddressView = (Vec<IpAddr>, BTreeMap<IpAddr, NodeId>);
 
+/// 调用方提供已建立的跨网会话及其已核验的路由和链路事实。
+/// `expires_at_ms`、`last_active_ms` 与 `select_gateway` 的 `now` 使用同一单调毫秒时钟；
+/// 调用方须将双方授权、声明、地址租约和撤销状态的期限一并折算到截止时刻。
+pub struct GatewaySession<'a> {
+    pub session: &'a bee_core::session::DynamicPeeringSession,
+    /// 两份许可均须转换为本地发布方、远端接收方视角。
+    pub local_scope: &'a bee_core::peering::PeeringScope,
+    pub remote_scope: &'a bee_core::peering::PeeringScope,
+    /// 该网关在已批准导入声明中可服务的目标前缀。
+    pub import_prefixes: &'a [bee_core::routing::CidrPrefix],
+    pub gateway_addresses: &'a [IpAddr],
+    /// 已验证可达的底层端点。
+    pub endpoint: std::net::SocketAddr,
+    pub expires_at_ms: u64,
+    pub rtt_us: Option<u64>,
+    pub last_active_ms: u64,
+}
+
+/// 被选中的会话和底层端点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayCandidate {
+    pub link: bee_core::peering::PeerLinkId,
+    pub endpoint: std::net::SocketAddr,
+}
+
+/// 从调用方维护的已建立跨网会话中选择网关。
+/// 会话登记、READY 状态维护、数据转发及内核路由安装尚未实现。
+pub struct GatewaySelector<'a> {
+    pub sessions: &'a [GatewaySession<'a>],
+}
+
+struct GatewayFacts<'a> {
+    link: bee_core::peering::PeerLinkId,
+    local_scope: &'a bee_core::peering::PeeringScope,
+    remote_scope: &'a bee_core::peering::PeeringScope,
+    import_prefixes: &'a [bee_core::routing::CidrPrefix],
+    gateway_addresses: &'a [IpAddr],
+    endpoint: std::net::SocketAddr,
+    expires_at_ms: u64,
+    needs_rekey: bool,
+    rtt_us: Option<u64>,
+    last_active_ms: u64,
+}
+
+impl GatewaySelector<'_> {
+    /// 输入许可须统一为本地到远端的视角；无匹配时不回退至其他路由。
+    pub fn select_gateway(&self, destination: IpAddr, now: u64) -> Option<GatewayCandidate> {
+        select_gateway_facts(
+            self.sessions.iter().map(|entry| GatewayFacts {
+                link: entry.session.link,
+                local_scope: entry.local_scope,
+                remote_scope: entry.remote_scope,
+                import_prefixes: entry.import_prefixes,
+                gateway_addresses: entry.gateway_addresses,
+                endpoint: entry.endpoint,
+                expires_at_ms: entry.expires_at_ms,
+                needs_rekey: entry.session.data.needs_rekey(now / 1000),
+                rtt_us: entry.rtt_us,
+                last_active_ms: entry.last_active_ms,
+            }),
+            destination,
+            now,
+        )
+    }
+}
+
+fn select_gateway_facts<'a>(
+    sessions: impl Iterator<Item = GatewayFacts<'a>>,
+    destination: IpAddr,
+    now: u64,
+) -> Option<GatewayCandidate> {
+    sessions
+        .filter_map(|entry| {
+            if entry.link.remote_role != bee_core::peering::Role::Gateway
+                || now >= entry.expires_at_ms
+                || entry.needs_rekey
+                || !entry
+                    .import_prefixes
+                    .iter()
+                    .any(|p| p.contains(destination))
+            {
+                return None;
+            }
+            let scope =
+                bee_core::peering::effective_scope(entry.local_scope, entry.remote_scope).ok()?;
+            let direction = &scope.publisher_to_recipient;
+            if direction.sources.is_empty()
+                || !direction
+                    .destinations
+                    .iter()
+                    .any(|p| p.contains(destination))
+            {
+                return None;
+            }
+            let candidate = GatewayCandidate {
+                link: entry.link,
+                endpoint: entry.endpoint,
+            };
+            Some((
+                candidate,
+                entry.gateway_addresses.contains(&destination),
+                entry.rtt_us,
+                entry.last_active_ms,
+            ))
+        })
+        .min_by_key(|(candidate, exact, rtt, activity)| {
+            (
+                !exact,
+                !candidate.endpoint.is_ipv6(),
+                rtt.unwrap_or(u64::MAX),
+                std::cmp::Reverse(*activity),
+                candidate.link,
+                candidate.endpoint,
+            )
+        })
+        .map(|(candidate, _, _, _)| candidate)
+}
+
 /// Next hop for one destination: exact members and routed subnets come from the same table.
 fn routed_peer(
     node: &Node,
@@ -1779,5 +1897,147 @@ mod tests {
             }),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod peering_gateway_tests {
+    use super::*;
+    use bee_core::peering::{AddressScope, NetworkPairId, PeerLinkId, PeeringScope, Role};
+    use bee_core::routing::CidrPrefix;
+
+    fn scope() -> PeeringScope {
+        PeeringScope {
+            publisher_to_recipient: AddressScope {
+                sources: vec![CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap()],
+                destinations: vec![CidrPrefix::new("10.2.0.0".parse().unwrap(), 24).unwrap()],
+            },
+            ..Default::default()
+        }
+    }
+
+    fn facts<'a>(scope: &'a PeeringScope, id: u8, endpoint: &str) -> GatewayFacts<'a> {
+        GatewayFacts {
+            link: PeerLinkId {
+                pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
+                local_network: [1; 32],
+                remote_network: [2; 32],
+                local_node: [3; 32],
+                remote_node: [id; 32],
+                local_role: Role::Member,
+                remote_role: Role::Gateway,
+            },
+            local_scope: scope,
+            remote_scope: scope,
+            import_prefixes: &scope.publisher_to_recipient.destinations,
+            gateway_addresses: &[],
+            endpoint: endpoint.parse().unwrap(),
+            expires_at_ms: 5000,
+            needs_rekey: false,
+            rtt_us: Some(100),
+            last_active_ms: 100,
+        }
+    }
+
+    #[test]
+    fn peering_gateway_matching_import() {
+        let scope = scope();
+        let found = select_gateway_facts(
+            [facts(&scope, 4, "192.0.2.1:1234")].into_iter(),
+            "10.2.0.20".parse().unwrap(),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(found.link.remote_node, [4; 32]);
+    }
+
+    #[test]
+    fn peering_gateway_rejects_nonmatching_or_unapproved_prefix() {
+        let scope = scope();
+        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
+        assert!(
+            select_gateway_facts(
+                [facts(&scope, 4, "192.0.2.1:1234")].into_iter(),
+                "10.3.0.1".parse().unwrap(),
+                1000
+            )
+            .is_none()
+        );
+        entry.import_prefixes = &[];
+        assert!(
+            select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none()
+        );
+        let mut narrowed = scope.clone();
+        narrowed.publisher_to_recipient.destinations.clear();
+        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
+        entry.remote_scope = &narrowed;
+        assert!(
+            select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none()
+        );
+    }
+
+    #[test]
+    fn peering_gateway_own_address_precedes_ipv6() {
+        let scope = scope();
+        let addresses = ["10.2.0.20".parse().unwrap()];
+        let mut own = facts(&scope, 4, "192.0.2.1:1234");
+        own.gateway_addresses = &addresses;
+        let v6 = facts(&scope, 5, "[2001:db8::1]:1234");
+        assert_eq!(
+            select_gateway_facts([v6, own].into_iter(), addresses[0], 1000)
+                .unwrap()
+                .link
+                .remote_node,
+            [4; 32]
+        );
+    }
+
+    #[test]
+    fn peering_gateway_ranks_ipv6_rtt_and_activity() {
+        let scope = scope();
+        let dst = "10.2.0.1".parse().unwrap();
+        let mut v4 = facts(&scope, 4, "192.0.2.1:1234");
+        v4.rtt_us = Some(1);
+        let mut slow = facts(&scope, 5, "[2001:db8::1]:1234");
+        slow.rtt_us = Some(50);
+        let mut earlier = facts(&scope, 6, "[2001:db8::2]:1234");
+        earlier.rtt_us = Some(10);
+        let mut recent = facts(&scope, 7, "[2001:db8::3]:1234");
+        recent.rtt_us = Some(10);
+        recent.last_active_ms = 200;
+        assert_eq!(
+            select_gateway_facts([v4, slow, earlier, recent].into_iter(), dst, 1000)
+                .unwrap()
+                .link
+                .remote_node,
+            [7; 32]
+        );
+    }
+
+    #[test]
+    fn peering_gateway_session_expiry_and_rekey() {
+        let scope = scope();
+        let dst = "10.2.0.1".parse().unwrap();
+        assert!(
+            select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 4999)
+                .is_some()
+        );
+        assert!(
+            select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 5000)
+                .is_none()
+        );
+        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
+        entry.needs_rekey = true;
+        assert!(select_gateway_facts([entry].into_iter(), dst, 1000).is_none());
+    }
+
+    #[test]
+    fn peering_gateway_no_available_session() {
+        let scope = scope();
+        let dst = "10.2.0.1".parse().unwrap();
+        assert!(select_gateway_facts(std::iter::empty(), dst, 1000).is_none());
+        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
+        entry.link.remote_role = Role::Member;
+        assert!(select_gateway_facts([entry].into_iter(), dst, 1000).is_none());
     }
 }
