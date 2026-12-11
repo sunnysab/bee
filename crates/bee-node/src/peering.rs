@@ -214,7 +214,10 @@ impl Node {
             wall,
             now,
         );
+        Self::validate_dynamic_identity(&entry)?;
         self.register_dynamic_label(&mut entry, now)?;
+        self.trust
+            .add_external(entry.session.grant.subject, false, true);
         if let Some(old) = self.peering.dynamic_sessions.insert(link, entry) {
             let _ = self
                 .path_runtime
@@ -280,6 +283,7 @@ impl Node {
                 .session = None;
             return Err(Error::Invalid("PEERING_SESSION_EXPIRED"));
         }
+        Self::validate_dynamic_identity(entry)?;
         self.dynamic_peering_capacity(link, wall, now)?;
         let mut entry = self
             .peering
@@ -297,6 +301,8 @@ impl Node {
                 .session = Some(entry);
             return Err(error);
         }
+        self.trust
+            .add_external(entry.session.grant.subject, false, true);
         if let Some(old) = self.peering.dynamic_sessions.insert(link, entry) {
             let _ = self
                 .path_runtime
@@ -318,13 +324,18 @@ impl Node {
     /// 撤销仅依靠凭据到期生效；不支持实时撤销、续期或并发握手去重。
     pub fn reap_dynamic_peering_sessions(&mut self, wall: u64, now: u64) {
         let labels = &mut self.path_runtime.paths.labels;
+        let mut removed = Vec::new();
         self.peering.dynamic_sessions.retain(|_, entry| {
             let live = wall < entry.credential_expires && now < entry.expires_at_ms;
             if !live {
                 let _ = labels.revoke_ms(entry.local_label, now);
+                removed.push(entry.instance.link.remote_node);
             }
             live
         });
+        for node in removed {
+            self.remove_dynamic_external_if_unused(node);
+        }
     }
 
     fn dynamic_peering_capacity(&mut self, link: PeerLinkId, wall: u64, now: u64) -> Result<()> {
@@ -373,9 +384,30 @@ impl Node {
                 .paths
                 .labels
                 .revoke_ms(entry.local_label, entry.expires_at_ms);
+            self.remove_dynamic_external_if_unused(link.remote_node);
             true
         } else {
             false
+        }
+    }
+
+    fn validate_dynamic_identity(entry: &DynamicPeeringEntry) -> Result<()> {
+        if entry.session.link != entry.instance.link
+            || entry.session.grant.node_id() != entry.instance.link.remote_node
+        {
+            return Err(Error::Invalid("IDENTITY_MISMATCH"));
+        }
+        Ok(())
+    }
+
+    fn remove_dynamic_external_if_unused(&mut self, node: NodeId) {
+        if !self
+            .peering
+            .dynamic_sessions
+            .keys()
+            .any(|link| link.remote_node == node)
+        {
+            self.trust.external.remove(&node);
         }
     }
 
@@ -2395,6 +2427,11 @@ mod tests {
         assert!(b.take_dynamic_peering_session(WALL, 1).unwrap().is_none());
         let a_id = a.id();
         let b_id = b.id();
+        assert_eq!(a.trust.external(&b_id).unwrap().public, b.identity.public());
+        assert_eq!(b.trust.external(&a_id).unwrap().public, a.identity.public());
+        assert!(a.trust.is_external(&b_id));
+        assert!(b.trust.is_external(&a_id));
+        assert!(a.trust.external(&a_id).is_err());
         let entries: Vec<_> = a
             .dynamic_peering_sessions(Some([2; 32]), Some(b_id), WALL, 1)
             .collect();
@@ -2431,9 +2468,13 @@ mod tests {
                 .count(),
             0
         );
+        assert!(a.trust.external(&b_id).is_err());
+        assert!(!a.trust.is_external(&b_id));
         assert!(b.close_dynamic_peering_session(
             b.peering.dynamic_sessions.keys().next().copied().unwrap()
         ));
+        assert!(b.trust.external(&a_id).is_err());
+        assert!(!b.trust.is_external(&a_id));
     }
 
     fn peering_dynamic_registered(dir: &Path) -> (Node, Node, SocketAddr) {
@@ -2449,6 +2490,70 @@ mod tests {
             .unwrap();
         b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
         (a, b, source_a)
+    }
+
+    #[test]
+    fn peering_external_survives_until_last_session_closes() {
+        let dir = TempDir::new("bee-dynamic-external-multiple");
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
+        let (attempt, mut first, source) =
+            peering_dynamic_first(&mut a, &b, local.clone(), &remote);
+        b.datagram_at(0, source, &mut first, WALL, 0, true).unwrap();
+        let mut buffer = [0; UDP_MAX];
+        let (n, source) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        a.finish_dynamic_peering(attempt, source, &buffer[..n], WALL, 1)
+            .unwrap();
+        let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true)
+            .unwrap();
+        b.take_dynamic_peering_session(WALL, 1).unwrap();
+        let original = *a.peering.dynamic_sessions.keys().next().unwrap();
+        let mut entry = a.peering.dynamic_sessions.remove(&original).unwrap();
+        entry.instance.link.remote_network = [3; 32];
+        entry.session.link = entry.instance.link;
+        let second = entry.instance.link;
+        a.peering.dynamic_sessions.insert(second, entry);
+        let (attempt, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        b.datagram_at(0, source, &mut first, WALL, 2_000, true)
+            .unwrap();
+        let (n, source) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        a.finish_dynamic_peering(attempt, source, &buffer[..n], WALL, 2_001)
+            .unwrap();
+        assert!(a.close_dynamic_peering_session(original));
+        assert!(a.trust.is_external(&b.id()));
+        a.reap_dynamic_peering_sessions(WALL + 200, 2_002);
+        assert!(!a.trust.is_external(&b.id()));
+    }
+
+    #[test]
+    fn peering_rejects_mismatched_external_identity_before_registration() {
+        let dir = TempDir::new("bee-dynamic-external-mismatch");
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
+        let (attempt, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        b.datagram_at(0, source, &mut first, WALL, 0, true).unwrap();
+        let mut buffer = [0; UDP_MAX];
+        let (n, source) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        a.finish_dynamic_peering(attempt, source, &buffer[..n], WALL, 1)
+            .unwrap();
+        let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true)
+            .unwrap();
+        b.peering
+            .dynamic
+            .as_mut()
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .session
+            .grant
+            .subject = b.identity.public();
+        assert!(matches!(
+            b.take_dynamic_peering_session(WALL, 1),
+            Err(Error::Invalid("IDENTITY_MISMATCH"))
+        ));
+        assert!(b.peering.dynamic_sessions.is_empty());
+        assert!(!b.trust.is_external(&a.id()));
     }
 
     #[test]
