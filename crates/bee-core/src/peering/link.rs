@@ -65,6 +65,20 @@ impl PeerLinkId {
         out
     }
 
+    /// 返回双方一致的链路身份 BLAKE3 摘要。
+    pub fn bytes(&self) -> [u8; 32] {
+        let mut link = *self;
+        if link.local_network > link.remote_network {
+            std::mem::swap(&mut link.local_network, &mut link.remote_network);
+            std::mem::swap(&mut link.local_node, &mut link.remote_node);
+            std::mem::swap(&mut link.local_role, &mut link.remote_role);
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"bee-peering-link-scope-v1\0");
+        hash.update(&link.encoded());
+        *hash.finalize().as_bytes()
+    }
+
     pub fn encode(&self) -> Result<[u8; PEER_LINK_ID_BYTES]> {
         self.validate()?;
         Ok(self.encoded())
@@ -173,6 +187,43 @@ mod tests {
             handshake_id: [5; 16],
             epoch: [6; 16],
         }
+    }
+
+    #[test]
+    fn peering_dynamic_scope_bytes() {
+        use super::super::SessionScope;
+
+        let link = instance().link;
+        let scope = SessionScope::Dynamic(link);
+        let decoded = PeerLinkId::decode(&link.encode().unwrap()).unwrap();
+        assert_eq!(scope.bytes(), SessionScope::Dynamic(decoded).bytes());
+        assert_eq!(
+            scope.bytes(),
+            [
+                233, 30, 6, 144, 224, 244, 115, 136, 126, 86, 192, 244, 233, 86, 88, 190,
+                81, 238, 162, 160, 178, 242, 156, 22, 133, 82, 36, 202, 191, 134, 106, 182,
+            ]
+        );
+
+        let mut remote = link;
+        std::mem::swap(&mut remote.local_network, &mut remote.remote_network);
+        std::mem::swap(&mut remote.local_node, &mut remote.remote_node);
+        std::mem::swap(&mut remote.local_role, &mut remote.remote_role);
+        assert_eq!(scope.bytes(), SessionScope::Dynamic(remote).bytes());
+
+        let mut other = link;
+        other.remote_node[0] ^= 1;
+        assert_ne!(scope.bytes(), SessionScope::Dynamic(other).bytes());
+    }
+
+    #[test]
+    fn peering_existing_scope_bytes_unchanged() {
+        use super::super::{PeerContextId, SessionScope};
+
+        let network = [7; 32];
+        let context = PeerContextId::derive(([1; 32], [3; 32]), ([2; 32], [4; 32])).unwrap();
+        assert_eq!(SessionScope::Member(network).bytes(), network);
+        assert_eq!(SessionScope::Peering(context).bytes(), context.bytes());
     }
 
     #[test]

@@ -192,8 +192,12 @@ impl Bridge {
         clock @ (wall, now): (u64, u64),
     ) -> Result<()> {
         check_len(&received.packet, node.transports.tun_mtu)?;
-        let SessionScope::Peering(context) = received.scope else {
-            return Err(Error::Invalid("PEERING_WRONG_SCOPE"));
+        let context = match received.scope {
+            SessionScope::Peering(context) => context,
+            // 此转发路径只接受静态跨网会话。
+            SessionScope::Member(_) | SessionScope::Dynamic(_) => {
+                return Err(Error::Invalid("PEERING_WRONG_SCOPE"));
+            }
         };
         let ip = PacketView::parse(&received.packet)?;
         let source = ip.source();

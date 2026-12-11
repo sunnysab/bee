@@ -57,6 +57,7 @@ impl PeerContextId {
 pub enum SessionScope {
     Member(NetworkId),
     Peering(PeerContextId),
+    Dynamic(PeerLinkId),
 }
 
 impl SessionScope {
@@ -64,6 +65,7 @@ impl SessionScope {
         match self {
             Self::Member(network) => network,
             Self::Peering(context) => context.bytes(),
+            Self::Dynamic(link) => link.bytes(),
         }
     }
 }

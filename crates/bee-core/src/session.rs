@@ -721,8 +721,14 @@ pub enum E2ePayload {
 impl Session {
     /// Check both READY capabilities without freezing either one.
     pub fn check_capabilities(&self, fragmentation: bool, bench: bool) -> Result<()> {
-        if bench && matches!(self.aad.scope, SessionScope::Peering(_)) {
-            return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN"));
+        if bench {
+            match self.aad.scope {
+                SessionScope::Member(_) => {}
+                SessionScope::Peering(_) | SessionScope::Dynamic(_) => {
+                    // 跨网会话不支持 Bench 能力。
+                    return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN"));
+                }
+            }
         }
         if self.fragmentation.is_some_and(|old| old != fragmentation)
             || self.bench.is_some_and(|old| old != bench)

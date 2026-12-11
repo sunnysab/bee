@@ -973,8 +973,10 @@ impl Node {
 
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
         while let Some(packet) = self.peering.inbox.pop_front() {
-            let SessionScope::Peering(context) = packet.scope else {
-                continue;
+            let context = match packet.scope {
+                SessionScope::Peering(context) => context,
+                // 此收件队列只验证静态跨网会话。
+                SessionScope::Member(_) | SessionScope::Dynamic(_) => continue,
             };
             if self.verified_gateway(context, wall, now).is_some()
                 && self.peering.peers[&context.bytes()]
