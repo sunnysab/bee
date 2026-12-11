@@ -3,7 +3,7 @@ use bee_core::{
     Error, NetworkId, NodeId, PathId, PeerContextId, Result, SessionScope,
     control::IngressMode,
     control::{Payload, SessionMode},
-    label::{Action, Binding},
+    label::{Action, Binding, State as LabelState},
     membership::{TICKET_LEN, Ticket},
     peering::{
         GrantExpectation, GrantPurpose, MemberGrant, NetworkPairId, PeerLinkId, PeeringTrust, Role,
@@ -14,8 +14,6 @@ use bee_core::{
         PeeringSession, REKEY_SECS,
     },
 };
-#[cfg(target_os = "linux")]
-use bee_core::label::State as LabelState;
 use bee_wire::{
     DATA_FRAME_MIN, FrameKind, classify,
     envelope::{SignedFrame, UDP_MAX},
@@ -32,6 +30,7 @@ use std::{
 };
 
 const DYNAMIC_SESSION_LIMIT: usize = 64;
+const DYNAMIC_FIRST_LABEL: u16 = 0x8000;
 const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 
@@ -151,7 +150,7 @@ impl Node {
     }
 
     /// 校验响应并发送第三条 Noise 消息，返回已建立的会话。
-    /// 调用方须约束上级授权有效期，并向发送方提供本端接收 Label。
+    /// 调用方须约束上级授权有效期。
     pub fn finish_dynamic_peering(
         &mut self,
         mut attempt: DynamicPeeringAttempt,
@@ -397,8 +396,8 @@ impl Node {
             entry.expires_at_ms,
         );
         let labels = &mut self.path_runtime.paths.labels;
-        // shortcut: 双方独立从 0x8000 分配，发送方须另行获知接收 Label；需要跨端自动发现时增加协议协商。
-        let label = labels.allocate_from(0x8000, binding)?;
+        // 双方独立登记接收 Label；出站 DATA 使用双方首个槽位的固定约定。
+        let label = labels.allocate_from(DYNAMIC_FIRST_LABEL, binding)?;
         if let Err(error) = labels
             .authenticate(label, Arc::clone(hop))
             .and_then(|()| labels.activate_ms(label, path, 1, now))
@@ -1061,7 +1060,6 @@ impl Node {
         ))
     }
 
-    #[cfg(target_os = "linux")]
     fn live_dynamic_forwarding(&self, entry: &DynamicPeeringEntry, wall: u64, now: u64) -> bool {
         wall < entry.credential_expires
             && now < entry.expires_at_ms
@@ -1128,6 +1126,7 @@ impl Node {
     }
 
     /// 只发送已通过上层授权的完整 IP 包，不选择业务路由或跨网转接。
+    /// 有静态配置时沿用静态会话；仅在没有静态配置时查找动态会话。
     pub fn send_peering_ip(
         &mut self,
         context: PeerContextId,
@@ -1136,6 +1135,9 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         self.check_native()?;
+        if !self.peering.peers.contains_key(&context.bytes()) {
+            return self.send_dynamic_peering_ip(context, packet, wall, now);
+        }
         let revision = self.live_local_peering(wall, now)?.0.claims.revision;
         self.with_peering(context.bytes(), |node, peer| {
             let trust = &peer.config.trust;
@@ -1163,6 +1165,66 @@ impl Node {
             node.stats.sent_data += 1;
             Ok(())
         })
+    }
+
+    fn send_dynamic_peering_ip(
+        &mut self,
+        context: PeerContextId,
+        packet: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_management_available()?;
+        let entry = self
+            .peering
+            .dynamic_sessions
+            .values()
+            .find(|entry| {
+                entry.instance.link.context().is_ok_and(|id| id == context)
+                    && self.live_dynamic_forwarding(entry, wall, now)
+            })
+            .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+        // shortcut: 签发的 Grant 不含接收 Label，双方须各自占用首个槽位 0x8000。
+        // 发送仅支持这一会话，不处理多会话并发发送、Label 协商或失败重试。
+        if entry.local_label != DYNAMIC_FIRST_LABEL {
+            return Err(Error::Invalid("PEERING_REMOTE_LABEL_UNKNOWN"));
+        }
+        let endpoint = entry.endpoint;
+        let instance = entry.instance;
+        if self.transports.tcp_only
+            || endpoint.tcp
+            || !bee_core::transport::is_unicast_target(endpoint.address)
+        {
+            return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
+        }
+        let mut frames = entry.session.data.encrypt_packet(
+            packet,
+            DYNAMIC_FIRST_LABEL,
+            1,
+            usize::from(FRAME_BUDGET),
+            true,
+            now / 1000,
+        )?;
+        let hop = &entry.session.hop.send;
+        for frame in &mut frames {
+            frame.extend(hop.tag(instance.handshake_id, 1, frame)?);
+        }
+        for frame in frames {
+            if self.send_udp_checked(
+                endpoint.socket,
+                Some(instance.link.remote_node),
+                endpoint.address,
+                &frame,
+            )? != frame.len()
+            {
+                return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+            }
+            self.stats.udp_sent_frames += 1;
+            self.stats.wire_sent_data += 1;
+            self.telemetry.tx(endpoint.kind(), frame.len(), true);
+        }
+        self.stats.sent_data += 1;
+        Ok(())
     }
 
     fn live_local_peering(&self, wall: u64, now: u64) -> Result<(&Ticket, u64)> {
@@ -2496,6 +2558,77 @@ mod tests {
         assert!(matches!(
             ingress(&mut b, source, [10, 3, 0, 1]),
             Err(Error::Invalid("PEERING_PREFIX_DENIED"))
+        ));
+    }
+
+    #[test]
+    fn peering_dynamic_send_data_and_receiver_decrypts() {
+        let dir = TempDir::new("bee-dynamic-send");
+        let (mut a, mut b, _) = peering_dynamic_registered(dir.path());
+        let context = a
+            .peering
+            .dynamic_sessions
+            .keys()
+            .next()
+            .unwrap()
+            .context()
+            .unwrap();
+        let ip = packet(20);
+        assert!(matches!(
+            a.send_peering_ip(context, &ip, WALL, 2),
+            Err(Error::Invalid("PEERING_NOT_READY"))
+        ));
+        for node in [&mut a, &mut b] {
+            node.peering.peers.remove(&context.bytes()).unwrap();
+            node.peering.endpoints.clear();
+            node.peering.own = None;
+        }
+
+        let exchange = |sender: &mut Node, receiver: &mut Node| {
+            let entry = receiver.peering.dynamic_sessions.values().next().unwrap();
+            let scope = SessionScope::Dynamic(entry.instance.link);
+            assert_eq!(entry.local_label, 0x8000);
+            sender.send_peering_ip(context, &ip, WALL, 2).unwrap();
+            let mut frame = [0; UDP_MAX];
+            let (n, source) = receiver.transports.sockets[0]
+                .recv_from(&mut frame)
+                .unwrap();
+            assert_eq!(source, sender.addresses().unwrap()[0]);
+            assert_eq!(classify(&frame[..n]), FrameKind::Data);
+            assert_eq!(bee_wire::hop_fields(&frame[..n]).unwrap(), (1, 0x8000));
+            receiver
+                .datagram_at(0, source, &mut frame[..n], WALL, 2, true)
+                .unwrap();
+            let received = receiver.receive_peering_ip(WALL, 2).unwrap();
+            assert_eq!(received.scope, scope);
+            assert_eq!(received.peer, sender.id());
+            assert_eq!(received.packet, ip);
+        };
+        exchange(&mut a, &mut b);
+        exchange(&mut b, &mut a);
+    }
+
+    #[test]
+    fn peering_send_rejects_missing_or_expired_dynamic_session() {
+        let dir = TempDir::new("bee-dynamic-send-unavailable");
+        let (mut node, _, _) = peering_dynamic_registered(dir.path());
+        let entry = node.peering.dynamic_sessions.values().next().unwrap();
+        let link = entry.instance.link;
+        let context = link.context().unwrap();
+        let deadlines = [(entry.credential_expires, 2), (WALL, entry.expires_at_ms)];
+        node.peering.peers.remove(&context.bytes()).unwrap();
+        node.peering.own = None;
+        let ip = packet(20);
+        for (wall, now) in deadlines {
+            assert!(matches!(
+                node.send_peering_ip(context, &ip, wall, now),
+                Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+            ));
+        }
+        assert!(node.close_dynamic_peering_session(link));
+        assert!(matches!(
+            node.send_peering_ip(context, &ip, WALL, 2),
+            Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
         ));
     }
 
