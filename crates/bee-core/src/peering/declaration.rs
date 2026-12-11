@@ -1,3 +1,6 @@
+mod types;
+pub use types::*;
+
 use crate::{Error, NetworkId, Result};
 
 /// 两个不同网络共有的策略作用域，不包含网关身份。
