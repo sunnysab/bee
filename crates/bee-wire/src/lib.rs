@@ -5,6 +5,7 @@ pub mod cookie;
 pub mod envelope;
 pub mod fragment;
 pub mod guest;
+pub mod pmtu;
 pub mod stun;
 
 pub const HEADER_LEN: usize = 12;
@@ -88,6 +89,7 @@ pub enum FrameKind {
     Control,
     Cookie,
     Stun,
+    Pmtu,
     Unknown,
 }
 
@@ -104,6 +106,9 @@ pub fn classify_with_stun(frame: &[u8], expected_transaction: Option<&[u8; 12]>)
     }
     if frame.starts_with(b"COOK") {
         return FrameKind::Cookie;
+    }
+    if frame.starts_with(pmtu::MAGIC) {
+        return FrameKind::Pmtu;
     }
     if frame.len() >= 20
         && frame[0] & 0xc0 == 0
@@ -197,6 +202,17 @@ mod demux_tests {
         assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Stun);
         frame[4] ^= 1;
         assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Data);
+    }
+
+    #[test]
+    fn pmtu_magic_has_its_own_class_even_for_malformed_packets() {
+        assert_eq!(classify(b"PMTU"), FrameKind::Pmtu);
+        assert_eq!(classify_with_stun(b"PMTU", Some(&[7; 12])), FrameKind::Pmtu);
+        assert_eq!(classify(b"PMT"), FrameKind::Unknown);
+        assert_eq!(classify(b"CTRL"), FrameKind::Control);
+        assert_eq!(classify(b"COOK"), FrameKind::Cookie);
+        assert_eq!(classify(&[DATA_PREFIX]), FrameKind::Data);
+        assert_eq!(classify(&[fragment::DATA_PREFIX]), FrameKind::Data);
     }
 
     #[test]

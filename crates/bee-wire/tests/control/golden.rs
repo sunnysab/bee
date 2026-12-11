@@ -782,7 +782,7 @@ fn golden_extension_limits_are_enforced() {
     }
     let mut extensions = Vec::new();
     for ty in 1..=MAX_EXTENSIONS as u16 + 1 {
-        extensions.extend_from_slice(&ty.to_be_bytes());
+        extensions.extend_from_slice(&(0x200 + ty).to_be_bytes());
         extensions.extend_from_slice(&[0, 0]);
         if usize::from(ty) == MAX_EXTENSIONS {
             assert_eq!(

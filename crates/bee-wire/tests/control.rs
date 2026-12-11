@@ -636,7 +636,7 @@ fn extension_bounds() {
     // 33 TLVs exceed the per-message count.
     let mut many = Vec::new();
     for i in 0..33u16 {
-        many.extend((i * 2).to_be_bytes());
+        many.extend((0x200 + i * 2).to_be_bytes());
         many.extend([0, 0]);
     }
     assert_eq!(

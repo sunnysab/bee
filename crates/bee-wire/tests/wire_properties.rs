@@ -107,15 +107,21 @@ proptest! {
         prop_assert_eq!(classify(&frame), FrameKind::Control);
     }
 
-    /// Short frames that carry neither DATA nor CTRL prefix are Unknown.
+    /// 不具有已知完整前缀的短报文归类为 Unknown。
     #[test]
     fn non_prefix_short_frames_unknown(
         prefix: u8,
         rest in prop::collection::vec(any::<u8>(), 0..16),
     ) {
-        prop_assume!(prefix != DATA_PREFIX && prefix != bee_wire::fragment::DATA_PREFIX && prefix != b'M');
         let mut frame = vec![prefix];
         frame.extend(rest);
+        prop_assume!(
+            !frame.starts_with(&[DATA_PREFIX])
+                && !frame.starts_with(&[bee_wire::fragment::DATA_PREFIX])
+                && !frame.starts_with(b"CTRL")
+                && !frame.starts_with(b"COOK")
+                && !frame.starts_with(bee_wire::pmtu::MAGIC)
+        );
         prop_assert_eq!(classify(&frame), FrameKind::Unknown);
     }
 
