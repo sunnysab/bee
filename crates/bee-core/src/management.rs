@@ -9,6 +9,10 @@
 
 mod codec;
 mod packet_acl;
+mod peering;
+pub use peering::{
+    MAX_PEERING_CONTENT, MAX_PEERING_CONTENT_BYTES, PeeringContentStore, peering_content_digest,
+};
 #[cfg(test)]
 mod packet_acl_governance_tests;
 pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_packet_rules};
