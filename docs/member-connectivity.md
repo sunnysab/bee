@@ -85,7 +85,7 @@ announce = false
 
 ## 诊断顺序
 
-用运行 UID 和正确控制路径检查 `bee member connectivity`、`bee member show --socket PATH`；取原始成员快照可用 `bee tools control PATH '{"op":"status"}'`。受管后端可能先等地址、路由与已确认策略；进程 ready 不证明后端成功。
+用受信的 `bee` 组成员账号或 root 和正确控制路径检查 `bee member connectivity`、`bee member show --socket PATH`；取原始成员快照可用 `bee tools control PATH '{"op":"status"}'`。受管后端可能先等地址、路由与已确认策略；进程 ready 不证明后端成功。
 
 1. 查 `connectivity.dht` 的 `last_error` / `last_announce_error`、`hints_count` 与 `read_only`；`false` 只表示允许参与应答。查 `mapping`、`mapping_samples` 和 `stun` 的 socket/generation、来源、外部地址和期限；少于两个不同目标 IP 是证据不足。
 2. 查 `diagnostics.bootstrap_observations` 与 `connectivity.punch`。`probing` / `authenticating` 尚未建路；`direct` 只表示本地仍有优选认证下一跳，不证明业务实际直连。`punch_announcement_rejections` 与 `direct_probe_events` 可按消息 ID 对照双方日志；`verified` 仅指信封校验通过。

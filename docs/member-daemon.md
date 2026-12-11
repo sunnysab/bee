@@ -42,7 +42,7 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 
 ## 控制权限与结果
 
-socket 路径的父目录须为运行用户所有的安全目录，socket 限制同 UID 访问；同 UID 进程不构成隔离边界。以运行用户操作，以下假设 `SOCKET` 是配置的绝对路径：
+成员控制 socket 的父目录须为运行用户所有的安全目录。打包服务的 `/run/bee/home` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0660`；受信的 `bee` 组成员和 root 可连接，服务端不再比较调用者 UID。成员控制包含 `stop`，应只向可信用户授予组权限。以下假设 `SOCKET` 是配置的绝对路径：
 
 ```bash
 bee member status --socket "$SOCKET"

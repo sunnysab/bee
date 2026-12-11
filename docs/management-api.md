@@ -4,8 +4,8 @@
 
 ## 连接与消息
 
-- `member.sock`（缺省 `/run/bee/home/member.sock`）由实际 Unix peer UID 限制。仅支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 这六项版本化读取。
-- `admin.sock`（缺省 `/run/bee/home/admin.sock`）还需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络和 CSPRNG nonce 各 32 字节，以十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[32] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；同 UID 和配置公钥均不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
+- `member.sock`（缺省 `/run/bee/home/member.sock`）在打包服务中为 `bee:bee`、权限 `0660`，父目录为 `0755`；受信的 `bee` 组成员和 root 可连接，服务端不比较调用者 UID。版本化 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项读取。成员控制还包含 `stop`，并非只读入口。
+- `admin.sock`（缺省 `/run/bee/home/admin.sock`，权限 `0600`）限制同 UID，且需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络和 CSPRNG nonce 各 32 字节，以十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[32] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；同 UID 和配置公钥均不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
 - 请求如 `{"v":1,"id":"check-1","method":"node.status","params":{}}`；需要幂等的请求另加 `idempotency_key`。`id` 为 1–128 UTF-8 字节，`method` 最多 64 字节；拒绝未知信封字段、重复键和不符合方法结构的参数。成功 `{"v":1,"id":"check-1","result":…}`；失败用 `error:{code,message,retryable,details?}`，超长 ID 的错误回帧使用 `null`。`code` 表示失败类别，`retryable` 表示此次请求能否按原参数重试；`WAIT_TIMEOUT` 的 `details` 是当前操作状态，无法获取时为 `null`。
 - 普通连接一请求一响应，最多八个连接，普通期限 5 秒。输入 ≤64 KiB、输出 ≤256 KiB，不交付截断的 JSON。定长标识符用小写十六进制，秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
 - 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，成功结果写 JSON 到 stdout。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示已输出 JSON 但缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。

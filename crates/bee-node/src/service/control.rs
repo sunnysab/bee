@@ -1,4 +1,4 @@
-//! Bounded, same-user local control. Protocol state stays in the member owner.
+//! 受目录与 socket 权限约束的本地控制；协议状态由成员持有。
 use crate::{
     Error, Result,
     management_rpc::{self, Hex},
@@ -125,7 +125,7 @@ impl RuntimeDirectory {
         let (directory, created) = match open_directory() {
             Ok(directory) => (directory, false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let created = match std::fs::DirBuilder::new().mode(0o700).create(&anchored) {
+                let created = match std::fs::DirBuilder::new().mode(0o755).create(&anchored) {
                     Ok(()) => true,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
                     Err(error) => return Err(error.into()),
@@ -134,11 +134,14 @@ impl RuntimeDirectory {
             }
             Err(error) => return Err(error.into()),
         };
+        if created {
+            directory.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
         let metadata = directory.metadata()?;
         if !metadata.is_dir()
             || metadata.uid() != user
             || metadata.gid() != group
-            || metadata.mode() & 0o7777 != 0o700
+            || metadata.mode() & 0o7777 != 0o755
         {
             return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
         }
@@ -218,7 +221,7 @@ struct SocketPath {
 }
 
 impl SocketPath {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path, server: bool) -> Result<Self> {
         if !path.is_absolute() {
             return Err(invalid("UNSAFE_CONTROL_SOCKET"));
         }
@@ -232,7 +235,10 @@ impl SocketPath {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(parent)?;
         let metadata = directory.metadata()?;
-        if !metadata.is_dir() || metadata.uid() != uid() || metadata.mode() & 0o7777 != 0o700 {
+        if !metadata.is_dir()
+            || (server && metadata.uid() != uid())
+            || metadata.mode() & 0o7022 != 0
+        {
             return Err(invalid("UNSAFE_CONTROL_DIRECTORY"));
         }
         // Compare the checked path with the pinned directory before using it. A later rename
@@ -368,7 +374,7 @@ impl Server {
         sender: mpsc::Sender<Option<Request>>,
         limits: Limits,
     ) -> Result<()> {
-        let path = SocketPath::open(path)?;
+        let path = SocketPath::open(path, true)?;
         match path.metadata() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => return Err(invalid("CONTROL_SOCKET_EXISTS")),
@@ -384,7 +390,12 @@ impl Server {
         if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || stat.st_uid != uid() {
             return Err(invalid("UNSAFE_CONTROL_SOCKET"));
         }
-        std::fs::set_permissions(&guard.path.anchored, std::fs::Permissions::from_mode(0o600))?;
+        let directory = guard.path.directory.metadata()?;
+        if admin.is_none() && stat.st_gid != directory.gid() {
+            return Err(invalid("UNSAFE_CONTROL_SOCKET"));
+        }
+        let mode = if admin.is_some() { 0o600 } else { 0o660 };
+        std::fs::set_permissions(&guard.path.anchored, std::fs::Permissions::from_mode(mode))?;
         let owned_tasks = self.tasks.clone();
         let slots = Arc::new(Semaphore::new(CONNECTIONS));
         let accept = tokio::spawn(async move {
@@ -399,7 +410,7 @@ impl Server {
                     drop(stream);
                     continue;
                 };
-                if !same_user(&stream) {
+                if admin.is_some() && !same_user(&stream) {
                     continue;
                 }
                 let sender = sender.clone();
@@ -946,19 +957,23 @@ async fn client_inner(
     let request: Value =
         serde_json::from_str(command).map_err(|_| invalid("BAD_CONTROL_COMMAND"))?;
     let wait = identity.is_some() && is_wait(&request);
-    let path = SocketPath::open(path)?;
+    let path = SocketPath::open(path, false)?;
     let stat = path.metadata()?;
-    if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK
-        || stat.st_uid != uid()
-        || stat.st_mode & 0o7777 != 0o600
-    {
+    let directory = path.directory.metadata()?;
+    let mode = stat.st_mode & 0o7777;
+    let shared = identity.is_none()
+        && mode == 0o660
+        && stat.st_uid == directory.uid()
+        && stat.st_gid == directory.gid();
+    let private = mode == 0o600 && stat.st_uid == uid() && stat.st_uid == directory.uid();
+    if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || !(shared || private) {
         return Err(invalid("UNSAFE_CONTROL_SOCKET"));
     }
     let deadline = Instant::now() + DEADLINE;
     let stream = timeout_at(deadline, UnixStream::connect(&path.anchored))
         .await
         .map_err(|_| invalid("CONTROL_CONNECT_TIMEOUT"))??;
-    if !same_user(&stream) {
+    if identity.is_some() && !same_user(&stream) {
         return Err(invalid("UNSAFE_CONTROL_PEER"));
     }
     let mut request = if let Some(identity) = identity {
@@ -1048,9 +1063,14 @@ mod tests {
             drop(guard);
             assert!(!path.parent().unwrap().exists());
             std::fs::DirBuilder::new()
-                .mode(0o700)
+                .mode(0o755)
                 .create(path.parent().unwrap())
                 .unwrap();
+            std::fs::set_permissions(
+                path.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
             let mut existing = RuntimeDirectory::create(&root.0, "home").unwrap();
             let mut server = Server::bind(&path).unwrap();
             existing.mark_bound();
@@ -1087,6 +1107,46 @@ mod tests {
                     .file_type()
                     .is_symlink()
             );
+        });
+    }
+
+    #[test]
+    fn member_and_admin_socket_permissions_follow_their_roles() {
+        run(async {
+            let directory = Directory::new();
+            std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let member = directory.0.join("member.sock");
+            let admin = directory.0.join("admin.sock");
+            let identity = bee_core::identity::Identity::generate().unwrap();
+            let access = AdminAccess {
+                network: [3; 32],
+                public: identity.public(),
+                local_operator: true,
+            };
+            let mut server = Server::bind_pair(&member, Some((&admin, access))).unwrap();
+            assert_eq!(
+                std::fs::symlink_metadata(&member).unwrap().mode() & 0o7777,
+                0o660
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&admin).unwrap().mode() & 0o7777,
+                0o600
+            );
+            let client_path = member.clone();
+            let waiting =
+                tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+            let request = server.receiver.recv().await.unwrap().unwrap();
+            request.reply.send(json!({"ok":true})).unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap(), json!({"ok":true}));
+            // 旧版私有 member socket 仍可由同 UID 客户端使用。
+            std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let client_path = member.clone();
+            let waiting =
+                tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+            let request = server.receiver.recv().await.unwrap().unwrap();
+            request.reply.send(json!({"ok":true})).unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap(), json!({"ok":true}));
+            server.close().await.unwrap();
         });
     }
 
@@ -1149,7 +1209,7 @@ mod tests {
         run(async {
             let directory = Directory::new();
             let path = directory.0.join("control.sock");
-            std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o775)).unwrap();
             assert!(matches!(
                 Server::bind(&path),
                 Err(Error::Invalid("UNSAFE_CONTROL_DIRECTORY"))
