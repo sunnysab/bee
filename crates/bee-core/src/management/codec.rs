@@ -466,6 +466,27 @@ impl Action {
                     expected_op: nonzero(fixed(&body[48..80]), "MANAGEMENT_ZERO_EXPECTED")?,
                 }))
             }
+            18 => {
+                exact(body.len(), 145)?;
+                let generation = u64::from_be_bytes(fixed(&body[32..40]));
+                let version = u64::from_be_bytes(fixed(&body[40..48]));
+                if generation == 0 || version == 0 {
+                    return Err(Error::Invalid("PEERING_BAD_VERSION"));
+                }
+                Ok(Self::PeeringApproval(PeeringApproval {
+                    import_key: nonzero(fixed(&body[..32]), "PEERING_ZERO_IMPORT_KEY")?,
+                    generation,
+                    version,
+                    digest: nonzero(fixed(&body[48..80]), "PEERING_ZERO_DIGEST")?,
+                    limits: nonzero(fixed(&body[80..112]), "PEERING_ZERO_LIMITS")?,
+                    expected_op: fixed(&body[112..144]),
+                    enabled: match body[144] {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(Error::Invalid("PEERING_BAD_ENABLED")),
+                    },
+                }))
+            }
             _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
@@ -473,6 +494,16 @@ impl Action {
     fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
+            Self::PeeringApproval(approval) => {
+                out.push(18);
+                out.extend_from_slice(&approval.import_key);
+                out.extend_from_slice(&approval.generation.to_be_bytes());
+                out.extend_from_slice(&approval.version.to_be_bytes());
+                out.extend_from_slice(&approval.digest);
+                out.extend_from_slice(&approval.limits);
+                out.extend_from_slice(&approval.expected_op);
+                out.push(u8::from(approval.enabled));
+            }
             Self::GrantCapability(grant) => {
                 out.push(1);
                 out.extend_from_slice(&grant.subject.0);

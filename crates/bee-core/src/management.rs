@@ -292,7 +292,27 @@ pub struct PathPolicyEntry {
     deleted: Option<OpId>,
 }
 
-/// Frozen action tags 1 through 15; no opaque bytes and no arbitrary JSON.
+/// 跨网声明的治理批准引用；正文和范围内容由调用方另行保存、验证。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringApproval {
+    /// 待接入协议层 ImportKey 的规范摘要，包含发布和接收方向。
+    pub import_key: [u8; 32],
+    pub generation: u64,
+    pub version: u64,
+    pub digest: [u8; 32],
+    pub limits: [u8; 32],
+    pub expected_op: OpId,
+    /// false 保留撤销事实；重新批准须使用更高版本。
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringApprovalEntry {
+    pub approval: PeeringApproval,
+    pub op: OpId,
+}
+
+/// 固定长度的治理操作编码。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     GrantCapability(GrantCapability),
@@ -312,6 +332,7 @@ pub enum Action {
     RemovePathPolicy(RemovePathPolicy),
     PutFirewallRule(PutFirewallRule),
     RemoveFirewallRule(RemoveFirewallRule),
+    PeeringApproval(PeeringApproval),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -112,6 +112,7 @@ pub struct State {
     guests: BTreeMap<ResourceId, GuestEntry>,
     connectivity: BTreeMap<NodeId, ConnectivityEntry>,
     path_policies: BTreeMap<(NodeId, NodeId), PathPolicyEntry>,
+    peering_approvals: BTreeMap<[u8; 32], PeeringApprovalEntry>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -153,6 +154,7 @@ impl State {
             guests: BTreeMap::new(),
             connectivity: BTreeMap::new(),
             path_policies: BTreeMap::new(),
+            peering_approvals: BTreeMap::new(),
             diagnostics: Vec::new(),
         })
     }
@@ -172,6 +174,14 @@ impl State {
     }
     pub fn op_sequence(&self, id: &OpId) -> Option<u64> {
         self.ops.get(id).copied()
+    }
+
+    /// 返回已提交的引用；调用方仍须验证正文、签发者和撤销状态。
+    pub fn peering_approval(&self, key: &[u8; 32]) -> Option<&PeeringApprovalEntry> {
+        if self.unavailable {
+            return None;
+        }
+        self.peering_approvals.get(key)
     }
 
     /// Current directed policy; removed entries are retained internally for CAS only.
@@ -1164,6 +1174,29 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
+            Action::PeeringApproval(approval) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                }
+                let current = self.peering_approvals.get(&approval.import_key);
+                if approval.expected_op != current.map_or([0; 32], |entry| entry.op) {
+                    return Err(Error::Invalid("PEERING_VERSION_CONFLICT"));
+                }
+                if let Some(entry) = current {
+                    let old = &entry.approval;
+                    let new_version = (approval.generation, approval.version);
+                    let old_version = (old.generation, old.version);
+                    if new_version < old_version
+                        || (new_version == old_version && approval.digest != old.digest)
+                    {
+                        return Err(Error::Invalid("PEERING_VERSION_CONFLICT"));
+                    }
+                    if !old.enabled && approval.enabled && new_version <= old_version {
+                        return Err(Error::Invalid("PEERING_VERSION_CONFLICT"));
+                    }
+                }
+            }
             Action::PutPathPolicy(policy) => {
                 require(mask, MANAGE_PEERING)?;
                 if scope != Scope::Network {
@@ -1278,6 +1311,12 @@ impl State {
                 MAX_PATH_POLICIES,
                 self.path_policies.contains_key(&(policy.node, policy.peer)),
                 "path_policies",
+            ),
+            Action::PeeringApproval(approval) => (
+                self.peering_approvals.len(),
+                MAX_PATH_POLICIES,
+                self.peering_approvals.contains_key(&approval.import_key),
+                "peering_approvals",
             ),
             Action::PutFirewallRule(put) => (
                 self.firewall_rules.len(),
@@ -1413,6 +1452,15 @@ impl State {
                     policy.node,
                     ConnectivityEntry {
                         policy: policy.clone(),
+                        op: id,
+                    },
+                );
+            }
+            Action::PeeringApproval(approval) => {
+                self.peering_approvals.insert(
+                    approval.import_key,
+                    PeeringApprovalEntry {
+                        approval: approval.clone(),
                         op: id,
                     },
                 );

@@ -692,6 +692,14 @@ impl State {
                 [0; 32],
             )?;
         }
+        for entry in self.peering_approvals.values() {
+            add(
+                entry.op,
+                Action::PeeringApproval(entry.approval.clone()),
+                zero,
+                [0; 32],
+            )?;
+        }
         for entry in self.path_policies.values() {
             add(
                 entry.op,
@@ -843,7 +851,8 @@ impl State {
                 && self.claims.len() <= MAX_CLAIMS
                 && self.guests.len() <= MAX_GUEST_POLICIES
                 && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES
-                && self.path_policies.len() <= MAX_PATH_POLICIES,
+                && self.path_policies.len() <= MAX_PATH_POLICIES
+                && self.peering_approvals.len() <= MAX_PATH_POLICIES,
         )?;
         for (id, cap) in &self.capabilities {
             ensure(cap.revoked == self.revocations.get(id).copied())?;
