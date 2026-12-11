@@ -665,6 +665,7 @@ impl DynamicPeeringHandshake {
             link: self.instance.link,
             hop,
             data,
+            grant,
         })
     }
 }
@@ -674,6 +675,8 @@ pub struct DynamicPeeringSession {
     pub link: PeerLinkId,
     pub hop: NeighborSession,
     pub data: Session,
+    /// 握手中验证过的对端成员凭据。
+    pub grant: MemberGrant,
 }
 
 pub struct PeeringSession {
@@ -1904,6 +1907,8 @@ mod dynamic_peering_tests {
         .unwrap();
         let a = a.finish(200, 1000).unwrap();
         let b = b.finish(200, 1000).unwrap();
+        assert_eq!(a.grant, bg);
+        assert_eq!(b.grant, ag);
         assert_eq!(a.data.aad.scope, SessionScope::Dynamic(f.ai.link));
         assert_eq!(b.data.aad.scope, SessionScope::Dynamic(f.bi.link));
         assert_eq!(a.data.aad.scope.bytes(), b.data.aad.scope.bytes());
