@@ -1456,6 +1456,72 @@ fn random_boundary_failures_cancel_only_the_new_install() {
 }
 
 #[test]
+fn pending_path_keeps_the_newer_signed_mtu_report_through_ready() {
+    use bee_core::control::{Envelope, Payload};
+    let (mut lab, peer) = install_lab(false);
+    let source = lab.nodes[0].id();
+    let (wall, now) = (WALL + 5, 5000);
+    let path = lab.nodes[0]
+        .install(vec![source, peer], 60, wall, now)
+        .unwrap();
+    lab.nodes[1].poll(wall, now).unwrap();
+    lab.nodes[0].poll(wall, now).unwrap();
+    lab.nodes[1].poll(wall, now).unwrap();
+
+    // READY 已发送且尚未处理；先交付同一下游签发的异步下调，再让源节点读队列。
+    let terminal = &mut lab.nodes[1];
+    let older = terminal.responses.values().flat_map(|r| &r.output).find_map(|p| {
+        let e = Envelope::decode(&p.bytes, &terminal.trust, wall).ok()?;
+        matches!(e.payload, Payload::PathMtuReport { path: id, capacity: 1472, .. } if id == path)
+            .then_some((e, p.bytes.clone()))
+    }).expect("COMMIT 应触发终点签发容量报告");
+    let report = Payload::PathMtuReport {
+        path,
+        generation: 1,
+        capacity: 1200,
+        reference: [0; 16],
+    };
+    let bytes = terminal
+        .signer
+        .encode(
+            &terminal.identity,
+            terminal.trust.network,
+            source,
+            &report,
+            wall,
+        )
+        .unwrap();
+    let node = &mut lab.nodes[0];
+    let envelope = Envelope::decode(&bytes, &node.trust, wall).unwrap();
+    let address = *node.transports.neighbors[&peer]
+        .configured
+        .iter()
+        .next()
+        .unwrap();
+    assert!(older.0.sequence < envelope.sequence);
+    node.control(&envelope, peer, address, &bytes, wall, now)
+        .unwrap();
+    assert!(
+        node.control(&older.0, peer, address, &older.1, wall, now)
+            .unwrap()
+            .is_empty()
+    );
+    let expected = Some(bee_path::Capacity::Bytes(1200));
+    assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Pending));
+    assert_eq!(
+        node.path_runtime.paths.remote_capacity(path, 1, now),
+        expected
+    );
+    assert!(node.path_runtime.paths.route(path, now / 1000).is_err());
+    node.poll(wall, now).unwrap();
+    assert!(node.is_active(path, now));
+    assert_eq!(
+        node.path_runtime.paths.remote_capacity(path, 1, now),
+        expected
+    );
+}
+
+#[test]
 fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_other_paths() {
     use bee_core::control::{Envelope, Payload};
     for (stage, ready) in [("late OFFER", false), ("late READY", true)] {

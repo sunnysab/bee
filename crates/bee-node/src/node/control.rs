@@ -1,8 +1,17 @@
 use super::{Datagram, Node, address_fields, ingress::AdmittedControl, socket_address};
 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 use bee_core::control::IngressMode;
-use bee_core::{Error, Result, control::Payload, session::Mode};
-use bee_path::{Access, Effect};
+use bee_core::{Error, PathId, Result, control::Payload, session::Mode};
+use bee_path::{Access, Capacity, Effect, TerminalReport};
+
+fn path_mtu_payload(report: TerminalReport) -> Payload {
+    Payload::PathMtuReport {
+        path: report.path,
+        generation: report.generation,
+        capacity: report.capacity,
+        reference: report.reference,
+    }
+}
 
 impl Node {
     pub(super) fn dispatch_control(
@@ -320,29 +329,30 @@ impl Node {
                 path,
                 generation,
                 capacity,
-                reference: _,
+                reference,
             } => {
                 if *capacity != 0 && !(1200..=1472).contains(capacity) {
                     return Err(Error::Invalid("BAD_PATH_MTU_CAPACITY"));
                 }
-                if e.recipient != self.id()
-                    || e.origin != ingress
-                    || !self.path_runtime.paths.sends_to(*path, ingress)
-                {
+                if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_INGRESS"));
                 }
-                if self.path_runtime.paths.phase(*path) != Some(bee_path::Phase::Active) {
-                    return Err(Error::Invalid("PATH_NOT_ACTIVE"));
-                }
                 // 暂用收到报告后的 40 秒；后续按轮次开始时间和路径租期计算。
-                self.path_runtime.paths.record_remote_capacity(
+                if !self.path_runtime.paths.record_remote_capacity(
                     *path,
                     *generation,
+                    ingress,
                     *capacity,
                     now.saturating_add(40_000),
-                    None,
-                )?;
-                Ok(Vec::new())
+                    e.sequence,
+                )? {
+                    return Ok(Vec::new());
+                }
+                if let Some(effect) = self.path_mtu_report(*path, *generation, *reference, now) {
+                    self.effects(vec![effect], None, wall, now)
+                } else {
+                    Ok(Vec::new())
+                }
             }
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
@@ -375,6 +385,12 @@ impl Node {
                     }
                     _ => None,
                 };
+                let activated = match p {
+                    Payload::Commit { path, .. } => {
+                        self.path_runtime.paths.phase(*path) == Some(bee_path::Phase::Pending)
+                    }
+                    _ => false,
+                };
                 let neighbors = self.links(now);
                 let epochs = self.epochs();
                 let access = Access {
@@ -382,10 +398,10 @@ impl Node {
                     neighbors: &neighbors,
                     epochs: &epochs,
                 };
-                let effects = self
-                    .path_runtime
-                    .paths
-                    .handle(e, ingress, now / 1000, &access)?;
+                let mut effects =
+                    self.path_runtime
+                        .paths
+                        .handle(e, ingress, now / 1000, &access)?;
                 if established.is_some_and(|path| {
                     self.path_runtime.paths.route(path, now / 1000).is_ok()
                         && self
@@ -429,10 +445,61 @@ impl Node {
                     self.telemetry
                         .add(crate::telemetry::Counter::CandidateToPathSuccess, 1);
                 }
+                let report = match p {
+                    Payload::Commit { path, generation } if activated => {
+                        self.path_mtu_report(*path, *generation, e.id, now)
+                    }
+                    Payload::Ready {
+                        path,
+                        generation,
+                        request_id,
+                        ..
+                    } => self.path_mtu_report(*path, *generation, *request_id, now),
+                    Payload::Refresh {
+                        path, generation, ..
+                    } => self.path_mtu_report(*path, *generation, e.id, now),
+                    _ => None,
+                };
+                if let Some(effect) = report {
+                    effects.push(effect);
+                }
                 self.effects(effects, Some(raw), wall, now)
             }
             Payload::Error { .. } => Ok(Vec::new()),
             _ => Err(Error::Invalid("UNSUPPORTED_CONTROL")),
         }
+    }
+
+    fn path_mtu_report(
+        &self,
+        path: PathId,
+        generation: u32,
+        reference: [u8; 16],
+        now: u64,
+    ) -> Option<Effect> {
+        let hops = self.path_runtime.paths.hops(path)?;
+        let index = hops.iter().position(|hop| *hop == self.id())?;
+        let upstream = *hops.get(index.checked_sub(1)?)?;
+        let ceiling = bee_wire::DATA_FRAME_MAX as u16;
+        let report = self
+            .path_runtime
+            .paths
+            .terminal_report(path, generation, ceiling, reference)
+            .or_else(|| {
+                let local_egress = hops
+                    .get(index + 1)
+                    .and_then(|next| self.next_hop_budget(*next, now).ok())
+                    .filter(|budget| *budget >= bee_wire::DATA_FRAME_MIN)
+                    .map(|budget| Capacity::Bytes(budget.min(bee_wire::DATA_FRAME_MAX) as u16))
+                    .unwrap_or(Capacity::Unusable);
+                self.path_runtime
+                    .paths
+                    .relay_report(path, generation, local_egress, reference, now)
+            })?;
+        Some(Effect::New {
+            next: upstream,
+            recipient: upstream,
+            payload: path_mtu_payload(report),
+        })
     }
 }

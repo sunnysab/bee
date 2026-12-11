@@ -36,6 +36,16 @@ pub enum Capacity {
     Bytes(u16),
 }
 
+/// 向上游通告的路径容量。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalReport {
+    pub path: PathId,
+    pub generation: u32,
+    /// 0 表示路径不可用。
+    pub capacity: u16,
+    pub reference: [u8; 16],
+}
+
 /// 下游通告的容量样本，带自己的有效期。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -1443,28 +1453,85 @@ impl Installer {
         self.paths.len()
     }
 
+    /// 终点构造本机接收容量报告。
+    ///
+    /// `reference` 为本次刷新的签名消息 ID，全零用于异步下调。
+    pub fn terminal_report(
+        &self,
+        path: PathId,
+        generation: u32,
+        local_ceiling: u16,
+        reference: [u8; 16],
+    ) -> Option<TerminalReport> {
+        let p = self.paths.get(&path)?;
+        if p.generation != generation || p.phase != Phase::Active || p.index + 1 != p.hops.len() {
+            return None;
+        }
+        Some(TerminalReport {
+            path,
+            generation,
+            capacity: local_ceiling,
+            reference,
+        })
+    }
+
+    /// 中继根据本地出站容量和有效的下游报告构造上游报告。
+    pub fn relay_report(
+        &self,
+        path: PathId,
+        generation: u32,
+        local_egress: Capacity,
+        reference: [u8; 16],
+        now_ms: u64,
+    ) -> Option<TerminalReport> {
+        let p = self.paths.get(&path)?;
+        if p.generation != generation
+            || p.phase != Phase::Active
+            || p.index == 0
+            || p.index + 1 == p.hops.len()
+        {
+            return None;
+        }
+        let downstream = p.mtu.effective_downstream(now_ms)?;
+        let capacity = match fold_capacity(local_egress, downstream) {
+            Capacity::Unusable => 0,
+            Capacity::Bytes(bytes) => bytes,
+        };
+        Some(TerminalReport {
+            path,
+            generation,
+            capacity,
+            reference,
+        })
+    }
+
     /// 记录下游通告的容量。
     ///
     /// 只接受同一路径上更新序号的报告；旧包不能恢复已经下调的值。
-    /// `sequence` 为 None 时表示这是当前轮次的第一份报告。
+    /// `sequence` 是直接下游签名信封的递增序号，`reference` 只关联刷新轮次。
     pub fn record_remote_capacity(
         &mut self,
         path: PathId,
         generation: u32,
+        downstream: NodeId,
         capacity: u16,
         expires_at_ms: u64,
-        sequence: Option<u64>,
+        sequence: u64,
     ) -> Result<bool> {
         let p = self.paths.get_mut(&path).ok_or(Error::Invalid("NO_PATH"))?;
         if p.generation != generation {
             return Err(Error::Invalid("STALE_GENERATION"));
         }
-        if let (Some(new), Some(old)) = (sequence, p.mtu.last_report_seq)
-            && new <= old
-        {
+        if !matches!(p.phase, Phase::Pending | Phase::Active) {
+            return Err(Error::Invalid("PATH_DEAD"));
+        }
+        if p.hops.get(p.index + 1) != Some(&downstream) {
+            return Err(Error::Invalid("BAD_INGRESS"));
+        }
+        if p.mtu.last_report_seq.is_some_and(|old| sequence <= old) {
             return Ok(false);
         }
-        p.mtu.last_report_seq = sequence;
+        p.mtu.last_report_seq = Some(sequence);
         p.mtu.record(Sample {
             capacity,
             expires_at_ms,
@@ -1798,6 +1865,140 @@ mod retention_tests {
             i
         }
     }
+    fn report_paths() -> (Installer, Installer, Installer) {
+        let mut f = Fixture::new();
+        let relay = Identity::generate().unwrap();
+        f.trust.add(relay.public(), true, true);
+        f.neighbors.insert(relay.id(), IngressMode::TrustedLab);
+        let mut request = f.request(1);
+        request.hops.insert(1, relay.id());
+        let mut source = Installer::new(f.source, f.trust.network);
+        let mut middle = Installer::new(relay.id(), f.trust.network);
+        let mut target = Installer::new(f.target, f.trust.network);
+        source.start(request.clone(), 0, &f.access()).unwrap();
+        let envelope = f.envelope(request, 100);
+        middle.handle(&envelope, f.source, 0, &f.access()).unwrap();
+        target
+            .handle(&envelope, relay.id(), 0, &f.access())
+            .unwrap();
+        for installer in [&mut source, &mut middle, &mut target] {
+            installer.paths.get_mut(&[1; 16]).unwrap().phase = Phase::Active;
+        }
+        (source, middle, target)
+    }
+
+    #[test]
+    fn only_the_terminal_reports_its_own_ceiling() {
+        let (mut source, mut relay, mut terminal) = report_paths();
+        let path = [1; 16];
+        let reference = [2; 16];
+        let report = TerminalReport {
+            path,
+            generation: 1,
+            capacity: 1400,
+            reference,
+        };
+        assert_eq!(
+            terminal.terminal_report(path, 1, 1400, reference),
+            Some(report)
+        );
+        assert_eq!(terminal.terminal_report(path, 2, 1400, reference), None);
+        assert_eq!(relay.terminal_report(path, 1, 1400, reference), None);
+        assert_eq!(source.terminal_report(path, 1, 1400, reference), None);
+        relay
+            .record_remote_capacity(path, 1, terminal.local, 1400, 1000, 1)
+            .unwrap();
+        source
+            .record_remote_capacity(path, 1, relay.local, 1400, 1000, 1)
+            .unwrap();
+        assert_eq!(
+            relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 999),
+            Some(report)
+        );
+        assert_eq!(
+            relay.relay_report(path, 1, Capacity::Bytes(1200), reference, 999),
+            Some(TerminalReport {
+                capacity: 1200,
+                ..report
+            })
+        );
+        assert_eq!(
+            relay.relay_report(path, 1, Capacity::Unusable, reference, 999),
+            Some(TerminalReport {
+                capacity: 0,
+                ..report
+            })
+        );
+        assert_eq!(
+            relay.relay_report(path, 2, Capacity::Bytes(1500), reference, 999),
+            None
+        );
+        assert_eq!(
+            source.relay_report(path, 1, Capacity::Bytes(1500), reference, 999),
+            None
+        );
+        assert_eq!(
+            terminal.relay_report(path, 1, Capacity::Bytes(1500), reference, 999),
+            None
+        );
+        terminal.paths.get_mut(&path).unwrap().phase = Phase::Dead;
+        assert_eq!(terminal.terminal_report(path, 1, 1400, reference), None);
+        relay.paths.get_mut(&path).unwrap().phase = Phase::Draining;
+        assert_eq!(
+            relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 999),
+            None
+        );
+    }
+
+    #[test]
+    fn a_relay_without_a_downstream_report_says_nothing() {
+        let (_, mut relay, terminal) = report_paths();
+        let path = [1; 16];
+        let reference = [2; 16];
+        assert_eq!(
+            relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 0),
+            None
+        );
+        relay
+            .record_remote_capacity(path, 1, terminal.local, 0, 1000, 1)
+            .unwrap();
+        assert_eq!(
+            relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 999),
+            Some(TerminalReport {
+                path,
+                generation: 1,
+                capacity: 0,
+                reference
+            })
+        );
+        assert_eq!(
+            relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 1000),
+            None
+        );
+    }
+
+    #[test]
+    fn mtu_report_requires_the_current_downstream_and_a_live_phase() {
+        let f = Fixture::new();
+        let mut source = Installer::new(f.source, f.trust.network);
+        let request = f.request(1);
+        let path = request.path;
+        source.start(request, 0, &f.access()).unwrap();
+        assert!(matches!(
+            source.record_remote_capacity(path, 1, f.source, 1252, 5000, 1),
+            Err(Error::Invalid("BAD_INGRESS"))
+        ));
+        assert!(!source.sends_to(path, f.target));
+        for phase in [Phase::Draining, Phase::Dead] {
+            source.paths.get_mut(&path).unwrap().phase = phase;
+            assert!(matches!(
+                source.record_remote_capacity(path, 1, f.target, 1400, 5000, 1),
+                Err(Error::Invalid("PATH_DEAD"))
+            ));
+            assert_eq!(source.remote_capacity(path, 1, 1000), None);
+        }
+    }
+
     #[test]
     fn a_stale_report_never_restores_a_lowered_value() {
         let f = Fixture::new();
@@ -1811,7 +2012,7 @@ mod retention_tests {
         );
         assert!(
             installer
-                .record_remote_capacity(path, 1, 1400, 1000, Some(5))
+                .record_remote_capacity(path, 1, f.target, 1400, 1000, 5)
                 .unwrap()
         );
         assert_eq!(
@@ -1820,14 +2021,16 @@ mod retention_tests {
         );
         assert!(
             installer
-                .record_remote_capacity(path, 1, 1200, 1000, Some(6))
+                .record_remote_capacity(path, 1, f.target, 1200, 1000, 6)
                 .unwrap()
         );
-        assert!(
-            !installer
-                .record_remote_capacity(path, 1, 1400, 1000, Some(5))
-                .unwrap()
-        );
+        for stale in [5, 6] {
+            assert!(
+                !installer
+                    .record_remote_capacity(path, 1, f.target, 1400, 2000, stale)
+                    .unwrap()
+            );
+        }
         assert_eq!(
             installer.remote_capacity(path, 1, 0),
             Some(Capacity::Bytes(1200))
@@ -1839,7 +2042,7 @@ mod retention_tests {
         assert_eq!(installer.remote_capacity(path, 1, 1000), None);
         assert_eq!(installer.remote_capacity(path, 2, 0), None);
         assert!(matches!(
-            installer.record_remote_capacity(path, 2, 1400, 1000, Some(7)),
+            installer.record_remote_capacity(path, 2, f.target, 1400, 1000, 7),
             Err(Error::Invalid("STALE_GENERATION"))
         ));
     }

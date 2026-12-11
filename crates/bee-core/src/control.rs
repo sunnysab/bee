@@ -878,6 +878,7 @@ mod binding_signature_tests {
             generation: 1,
             action: 1,
             lease: 60,
+            capacity: None,
         };
         assert_signed_mutation_rejected(payload, |frame| {
             let epoch = frame.len() - 64 - 16;
