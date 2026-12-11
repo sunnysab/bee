@@ -10,8 +10,13 @@
 mod codec;
 mod packet_acl;
 mod peering;
+mod peering_observations;
 pub use peering::{
     MAX_PEERING_CONTENT, MAX_PEERING_CONTENT_BYTES, PeeringContentStore, peering_content_digest,
+};
+pub use peering_observations::{
+    MAX_PEERING_OBSERVATIONS, MAX_PEERING_OBSERVATIONS_BYTES, PeeringObservationKey,
+    PeeringObservationStore, PeeringVersion,
 };
 #[cfg(test)]
 mod packet_acl_governance_tests;
