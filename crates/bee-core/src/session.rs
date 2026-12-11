@@ -540,7 +540,7 @@ impl DynamicPeeringHandshake {
         if local.id() != link.local_node {
             return Err(Error::Invalid("BAD_PEERING_ROLE"));
         }
-        let context = PeerContextId::derive(
+        PeerContextId::derive(
             (link.local_network, link.local_node),
             (link.remote_network, link.remote_node),
         )?;
@@ -548,7 +548,7 @@ impl DynamicPeeringHandshake {
         Ok(Self {
             state: Handshake::build_with_prologue(
                 local,
-                (SessionScope::Peering(context), link.local_network),
+                (SessionScope::Dynamic(link), link.local_network),
                 (link.remote_node, is_initiator),
                 Mode::Peering,
                 wall,
@@ -1513,7 +1513,10 @@ mod handshake_tests {
             i.read(pin.decode_control(&second, None, wall).unwrap(), pin, wall)
                 .unwrap();
             i.write().unwrap();
-            i.finish(pin, wall, now).map(|session| session.gateway)
+            i.finish(pin, wall, now).map(|session| {
+                assert_eq!(session.data.aad.scope, SessionScope::Peering(pin.context()));
+                session.gateway
+            })
         };
         let first = exchange(&mut pin, &ticket, [1; 16], 50, 1_000).unwrap();
         assert_eq!(first.deadline(), 51_000);
@@ -1901,6 +1904,9 @@ mod dynamic_peering_tests {
         .unwrap();
         let a = a.finish(200, 1000).unwrap();
         let b = b.finish(200, 1000).unwrap();
+        assert_eq!(a.data.aad.scope, SessionScope::Dynamic(f.ai.link));
+        assert_eq!(b.data.aad.scope, SessionScope::Dynamic(f.bi.link));
+        assert_eq!(a.data.aad.scope.bytes(), b.data.aad.scope.bytes());
         assert_eq!(a.link.pair, b.link.pair);
         assert_eq!(a.link.local_network, b.link.remote_network);
         assert_eq!(a.link.remote_network, b.link.local_network);
@@ -1910,6 +1916,26 @@ mod dynamic_peering_tests {
         assert_eq!(a.link.remote_role, b.link.local_role);
         assert_eq!(a.data.hash, b.data.hash);
         assert_eq!(a.hop.hash, b.hop.hash);
+        let mut b_data = b.data;
+        let packet = tests::ip();
+        assert_eq!(
+            b_data
+                .decrypt(&a.data.encrypt(&packet, 1, 8, 1).unwrap())
+                .unwrap(),
+            packet
+        );
+        let mut frame = vec![0; 28];
+        frame[..12].copy_from_slice(
+            &bee_wire::DataHeader {
+                ttl: 8,
+                label: 1,
+                counter: 0,
+            }
+            .encode_prefix()
+            .unwrap(),
+        );
+        let tag = a.hop.send.tag([9; 16], 1, &frame).unwrap();
+        b.hop.receive.verify([9; 16], 1, &frame, &tag).unwrap();
     }
 
     #[test]
