@@ -74,7 +74,11 @@ pub(super) fn time_exceeded(
 }
 
 /// 仅接受转发超时的差错。用原报文长度补齐引文，供连接跟踪只读查询传输层元组。
-pub(super) fn quoted_time_exceeded(ip: PacketView<'_>, bytes: &[u8], mtu: usize) -> Option<Vec<u8>> {
+pub(super) fn quoted_time_exceeded(
+    ip: PacketView<'_>,
+    bytes: &[u8],
+    mtu: usize,
+) -> Option<Vec<u8>> {
     if ip.is_fragment() || ip.has_ipv4_options() {
         return None;
     }
