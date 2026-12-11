@@ -7,7 +7,7 @@ pub use link::{PeerLinkId, Role, SessionInstance, PEER_LINK_ID_BYTES, SESSION_IN
 
 pub use scope::{AddressScope, PEERING_MAX_CIDRS, PeeringScope, effective_scope};
 
-pub use grant::{GrantAddress, GrantExpectation, GrantPurpose, MemberGrant, MEMBER_GRANT_MAX_BYTES, MEMBER_GRANT_MAX_TTL_SECS, MEMBER_GRANT_MIN_BYTES, verify_for_network};
+pub use grant::{GrantAddress, GrantExpectation, GrantPurpose, MemberGrant, GRANT_EXPECTATION_BYTES, MEMBER_GRANT_MAX_BYTES, MEMBER_GRANT_MAX_TTL_SECS, MEMBER_GRANT_MIN_BYTES, verify_for_network};
 
 pub use declaration::{ExportDeclaration, GatewayEntry, NetworkPairId, Withdrawal, WithdrawalTarget, EXPORT_DECLARATION_MAX_BYTES};
 

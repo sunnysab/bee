@@ -249,7 +249,12 @@ impl MemberGrant {
     }
 }
 
+const EXPECTATION_MAGIC: &[u8; 4] = b"PEX1";
+/// 一份独立批准的网络对预期，不含签名。
+pub const GRANT_EXPECTATION_BYTES: usize = 5 + 32 * 6 + 8 * 2 + 1;
+
 /// 调用方从已批准的声明和受限委派中取得的精确预期。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrantExpectation {
     pub publisher: NetworkId,
     pub recipient: NetworkId,
@@ -260,6 +265,76 @@ pub struct GrantExpectation {
     pub generation: u64,
     pub version: u64,
     pub purpose: GrantPurpose,
+}
+
+impl GrantExpectation {
+    /// 确定性编码：固定长度、固定字段顺序，不含签名。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(GRANT_EXPECTATION_BYTES);
+        out.extend_from_slice(EXPECTATION_MAGIC);
+        out.push(1);
+        for field in [
+            self.publisher,
+            self.recipient,
+            self.audience,
+            self.declaration,
+            self.subject,
+            self.issuer,
+        ] {
+            out.extend_from_slice(&field);
+        }
+        for value in [self.generation, self.version] {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        out.push(self.purpose as u8);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != GRANT_EXPECTATION_BYTES
+            || &bytes[..4] != EXPECTATION_MAGIC
+            || bytes[4] != 1
+        {
+            return Err(Error::Invalid("PEERING_BAD_EXPECTATION"));
+        }
+        let mut i = 5;
+        fn take<const N: usize>(bytes: &[u8], i: &mut usize) -> Result<[u8; N]> {
+            let end = i
+                .checked_add(N)
+                .ok_or(Error::Invalid("PEERING_BAD_EXPECTATION"))?;
+            let value = bytes
+                .get(*i..end)
+                .ok_or(Error::Invalid("PEERING_BAD_EXPECTATION"))?
+                .try_into()
+                .expect("width checked");
+            *i = end;
+            Ok(value)
+        }
+        let publisher = take(bytes, &mut i)?;
+        let recipient = take(bytes, &mut i)?;
+        let audience = take(bytes, &mut i)?;
+        let declaration = take(bytes, &mut i)?;
+        let subject = take(bytes, &mut i)?;
+        let issuer = take(bytes, &mut i)?;
+        let generation = u64::from_be_bytes(take(bytes, &mut i)?);
+        let version = u64::from_be_bytes(take(bytes, &mut i)?);
+        let purpose = match take::<1>(bytes, &mut i)?[0] {
+            1 => GrantPurpose::PublisherToRecipient,
+            2 => GrantPurpose::RecipientToPublisher,
+            _ => return Err(Error::Invalid("PEERING_BAD_GRANT_PURPOSE")),
+        };
+        Ok(Self {
+            publisher,
+            recipient,
+            audience,
+            declaration,
+            subject,
+            issuer,
+            generation,
+            version,
+            purpose,
+        })
+    }
 }
 
 /// 核验签名和精确预期。调用方还需核对 Ticket 水位、撤销状态和上级期限。
@@ -356,6 +431,21 @@ mod tests {
         let mut short = grant.clone();
         short.addresses.pop();
         assert_eq!(short.encode().unwrap().len(), MEMBER_GRANT_MIN_BYTES);
+    }
+
+    #[test]
+    fn peering_expectation_roundtrip_and_size() {
+        let (_, expected) = grant();
+        let bytes = expected.encode();
+        assert_eq!(bytes.len(), GRANT_EXPECTATION_BYTES);
+        assert_eq!(GrantExpectation::decode(&bytes).unwrap(), expected);
+        assert!(GrantExpectation::decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut wrong = bytes.clone();
+        wrong[0] ^= 1;
+        assert!(GrantExpectation::decode(&wrong).is_err());
+        let mut purpose = bytes;
+        *purpose.last_mut().unwrap() = 9;
+        assert!(GrantExpectation::decode(&purpose).is_err());
     }
 
     #[test]
