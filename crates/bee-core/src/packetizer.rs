@@ -12,6 +12,9 @@ use bee_wire::{
 };
 use std::net::SocketAddr;
 
+/// IPv6 最低 MTU，也是出口未知时的回退值，并非内部 IP 包的固定上限。
+pub const DEFAULT_INNER_MTU: usize = 1280;
+
 const IPV4_UDP_OVERHEAD: usize = 28;
 const IPV6_UDP_OVERHEAD: usize = 48;
 
@@ -23,6 +26,19 @@ pub fn udp_payload_limit(mtu: usize, ipv6: bool) -> usize {
         IPV4_UDP_OVERHEAD
     };
     mtu.saturating_sub(overhead).min(DATA_FRAME_MAX)
+}
+
+/// 根据合规 UDP 出口计算无需分片的内部 IP 包长度上限。
+///
+/// 每项为链路 MTU 和外层地址族（`true` 表示 IPv6）。不足 DATA 最小帧长的
+/// 出口不参与计算；没有合规出口时返回 `None`。结果不应用 IPv6 设备 MTU 下限。
+pub fn inner_ip_mtu(egresses: impl IntoIterator<Item = (usize, bool)>) -> Option<usize> {
+    egresses
+        .into_iter()
+        .map(|(mtu, ipv6)| udp_payload_limit(mtu, ipv6))
+        .filter(|budget| *budget >= DATA_FRAME_MIN)
+        .map(|budget| budget.saturating_sub(DATA_HEADER_LEN + TAG_LEN + HOP_TAG_LEN))
+        .min()
 }
 
 /// UDP payload budget for a verified link MTU, excluding outer UDP/IP overhead.
@@ -146,6 +162,18 @@ mod tests {
                 Err(Error::Invalid("MTU_TOO_SMALL"))
             ));
         }
+    }
+
+    #[test]
+    fn inner_ip_mtu_uses_eligible_udp_egresses() {
+        assert_eq!(inner_ip_mtu([(1500, false)]), Some(1428));
+        assert_eq!(inner_ip_mtu([(1500, false), (1500, true)]), Some(1408));
+        assert_eq!(inner_ip_mtu([(1492, false)]), Some(1420));
+        assert_eq!(inner_ip_mtu([(1280, true)]), Some(1188));
+        assert_eq!(inner_ip_mtu([(0, false), (1, true)]), None);
+        assert_eq!(inner_ip_mtu([]), None);
+        assert_eq!(inner_ip_mtu([(0, false), (1500, true)]), Some(1408));
+        assert_eq!(inner_ip_mtu([(usize::MAX, false)]), Some(1428));
     }
 
     #[test]

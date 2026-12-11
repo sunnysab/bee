@@ -49,7 +49,8 @@ impl Member {
         };
         #[cfg(not(target_os = "linux"))]
         let host = Host::bind_with_budget(bind, || Ok(budget))?;
-        let file = crate::tun::create_exclusive("bee-guest0", false)?;
+        // Guest 通道没有协商 MTU，保持 IPv6 最低值。
+        let file = crate::tun::create_exclusive_with_mtu("bee-guest0", false, crate::tun::MTU)?;
         let device = Device::current()?;
         let tun = Tun::from_file(file, "bee-guest0", device.index(), false)?;
         Ok(Self {

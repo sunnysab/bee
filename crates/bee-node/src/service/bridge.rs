@@ -335,6 +335,17 @@ impl Bridge {
         self.host.as_ref().map(|host| host.tun.name())
     }
 
+    pub(crate) fn refresh_owned_mtu(&mut self, requested: usize) -> Result<usize> {
+        let host = self
+            .host
+            .as_mut()
+            .ok_or(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"))?;
+        host.routes.check_host_device()?;
+        let actual = host.tun.set_owned_mtu(requested)?;
+        host.routes.check_host_device()?;
+        Ok(actual)
+    }
+
     pub(crate) fn delivery_pending(&self) -> bool {
         self.delivery_pending
     }

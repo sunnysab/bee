@@ -1,4 +1,4 @@
-//! Linux 非阻塞 TUN：MTU 1280，关闭最后一个文件描述符后由内核移除设备。
+//! Linux 非阻塞 TUN：关闭最后一个文件描述符后由内核移除设备。
 //!
 //! 宿主成员在当前 network namespace 独占创建设备并校验读写格式；地址和路由由宿主资源模块安装。
 //! 独立 Guest 和测试工具保留经验证的隔离 namespace 入口。
@@ -23,8 +23,8 @@ use std::{
     },
 };
 
-/// IPv6 最小链路 MTU；创建的设备使用此固定值。
-pub const MTU: usize = 1280;
+/// IPv6 最低 MTU 和出口未知时的保守回退值。
+pub const MTU: usize = bee_core::packetizer::DEFAULT_INNER_MTU;
 
 const DEVICE: &str = "/dev/net/tun";
 /// `IFNAMSIZ` is 16 including the NUL, so a usable name is at most 15 bytes.
@@ -85,6 +85,7 @@ pub struct Tun {
     file: Option<crate::runtime::Io<File>>,
     name: String,
     mtu: usize,
+    owned_identity: Option<(u32, u64)>,
     /// The device was created with, and is verified to still have, the ten-byte offload header.
     vnet: bool,
     /// Segments cut from one super packet, handed out before the next read.
@@ -106,11 +107,13 @@ impl Tun {
     /// inside the owned lab namespace; the name must be a caller-chosen constant, never remote
     /// input, and an empty name (kernel-chosen) is refused.
     pub fn open(name: &str) -> std::io::Result<Self> {
+        // 隔离环境没有已知的成员 UDP 出口，使用保守回退值。
         let mtu = MTU;
         Ok(Self {
             file: Some(create_file(name, false, false, mtu)?.into()),
             name: name.to_owned(),
             mtu,
+            owned_identity: None,
             vnet: false,
             segments: VecDeque::new(),
             scratch: Vec::new(),
@@ -145,6 +148,7 @@ impl Tun {
             file: Some(file.into()),
             name: name.to_owned(),
             mtu: MTU,
+            owned_identity: None,
             vnet,
             segments: VecDeque::new(),
             scratch: Vec::new(),
@@ -162,6 +166,12 @@ impl Tun {
     }
 
     /// 核对独占设备的 ifindex、名称和实际 GSO 格式，再接入本地包循环。
+    pub(crate) fn from_owned_file(file: File, name: &str, index: u32, vnet: bool) -> Result<Self> {
+        let mut tun = Self::from_file(file, name, index, vnet)?;
+        tun.owned_identity = Some((index, current_netns_inode()?));
+        Ok(tun)
+    }
+
     pub(crate) fn from_file(file: File, name: &str, index: u32, vnet: bool) -> Result<Self> {
         check_name(name)?;
         let mut actual = request(name);
@@ -198,12 +208,50 @@ impl Tun {
             file: Some(file.into()),
             name: name.to_owned(),
             mtu: get_mtu(name)?,
+            owned_identity: None,
             vnet,
             segments: VecDeque::new(),
             scratch: Vec::new(),
             rejected: 0,
             progressed: false,
         })
+    }
+
+    pub(crate) fn set_owned_mtu(&mut self, mtu: usize) -> Result<usize> {
+        let (index, namespace) = self.owned_identity.ok_or(Error::Invalid("TUN_NOT_OWNED"))?;
+        if current_netns_inode()? != namespace {
+            return Err(Error::Invalid("TUN_NAMESPACE_MISMATCH"));
+        }
+        let file = self
+            .file
+            .as_ref()
+            .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
+        let mut actual = request(&self.name);
+        // SAFETY: 文件描述符有效，内核向 ifreq 写入设备信息。
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETIFF, &mut actual) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: TUNGETIFF 已写入名称与标志，名称以 NUL 结尾。
+        let matches = unsafe {
+            std::ffi::CStr::from_ptr(actual.ifr_name.as_ptr()).to_bytes() == self.name.as_bytes()
+                && actual.ifr_ifru.ifru_flags & (IFF_TUN | IFF_NO_PI) == IFF_TUN | IFF_NO_PI
+                && libc::if_nametoindex(actual.ifr_name.as_ptr()) == index
+        };
+        if !matches {
+            return Err(Error::Invalid("HOST_TUN_DESCRIPTOR_MISMATCH"));
+        }
+        let current = get_mtu(&self.name)?;
+        if current != mtu {
+            set_mtu(&self.name, mtu)?;
+        }
+        let actual = if current == mtu {
+            current
+        } else {
+            get_mtu(&self.name)?
+        };
+        self.mtu = actual;
+        self.segments.retain(|segment| segment.len() <= actual);
+        Ok(actual)
     }
 
     pub(crate) fn poll_ready(
@@ -453,8 +501,17 @@ fn validate_packet_at(packet: &[u8], mtu: usize) -> Result<()> {
 /// honour it is refused here instead of being run with a layout one side does not understand. The
 /// header byte order is set explicitly rather than left to the host's legacy default, because the
 /// handed-over descriptor is re-checked against that setting and both sides must agree on it.
+#[cfg(test)]
 pub(crate) fn create_exclusive(name: &str, vnet: bool) -> std::io::Result<File> {
-    create_file(name, true, vnet, MTU)
+    create_exclusive_with_mtu(name, vnet, MTU)
+}
+
+pub(crate) fn create_exclusive_with_mtu(
+    name: &str,
+    vnet: bool,
+    mtu: usize,
+) -> std::io::Result<File> {
+    create_file(name, true, vnet, mtu)
 }
 
 fn create_file(name: &str, exclusive: bool, vnet: bool, mtu: usize) -> std::io::Result<File> {
@@ -640,6 +697,11 @@ fn request(name: &str) -> libc::ifreq {
     request
 }
 
+fn current_netns_inode() -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(File::open("/proc/thread-self/ns/net")?.metadata()?.ino())
+}
+
 fn get_mtu(name: &str) -> std::io::Result<usize> {
     // SAFETY: 新建 socket 用于读取设备属性，描述符立即转交给 OwnedFd。
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -665,12 +727,14 @@ fn set_mtu(name: &str, mtu: usize) -> std::io::Result<()> {
     }
     // SAFETY: `fd` was just created here and is not owned by anything else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mtu = libc::c_int::try_from(mtu)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "TUN_MTU_INVALID"))?;
     let mut request = request(name);
     // SAFETY: `request` is a live `ifreq` whose name field is NUL-terminated; the MTU write only
     // stores an integer member of its union, and SIOCSIFMTU reads exactly those members. The
     // socket is a valid descriptor used solely as its ioctl handle.
     let applied = unsafe {
-        request.ifr_ifru.ifru_mtu = mtu as libc::c_int;
+        request.ifr_ifru.ifru_mtu = mtu;
         libc::ioctl(
             fd.as_raw_fd(),
             libc::SIOCSIFMTU as _,
@@ -786,7 +850,12 @@ fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
 /// Cuts one TCP super packet into MTU-sized segments. Every rule below is refused rather than
 /// guessed around: a header whose lengths, offsets or type do not describe exactly this packet
 /// would otherwise produce segments with a wrong payload, sequence or checksum.
-fn split(packet: &mut [u8], header: &Header, out: &mut VecDeque<Vec<u8>>, mtu: usize) -> Result<()> {
+fn split(
+    packet: &mut [u8],
+    header: &Header,
+    out: &mut VecDeque<Vec<u8>>,
+    mtu: usize,
+) -> Result<()> {
     if packet.len() > SUPER_MAX {
         return Err(Error::Invalid("TUN_SUPER_PACKET_EXCEEDED"));
     }
@@ -1951,7 +2020,8 @@ mod tests {
             std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some(),
             "set BEE_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
         );
-        let file = create_exclusive("meshlab1", true).expect("owned netns with CAP_NET_ADMIN");
+        let file = create_exclusive_with_mtu("meshlab1", true, 1428)
+            .expect("owned netns with CAP_NET_ADMIN");
         // The negotiation is observable on the descriptor, so the handover checks have real input.
         assert_eq!(header_size(&file).unwrap(), Some(VNET_HDR));
         let index = {
@@ -1959,8 +2029,27 @@ mod tests {
             // SAFETY: the name is NUL-terminated in the request and the call only reads it.
             unsafe { libc::if_nametoindex(actual.ifr_name.as_ptr()) }
         };
-        let mut tun = Tun::from_file(file, "meshlab1", index, true)
+        let mut tun = Tun::from_owned_file(file, "meshlab1", index, true)
             .expect("a negotiated device matches its own declaration");
+        assert_eq!(tun.mtu(), 1428);
+        assert_eq!(get_mtu("meshlab1").unwrap(), 1428);
+        let saved = tun.owned_identity;
+        tun.owned_identity = Some((index, current_netns_inode().unwrap().wrapping_add(1)));
+        assert!(matches!(
+            tun.set_owned_mtu(1408),
+            Err(Error::Invalid("TUN_NAMESPACE_MISMATCH"))
+        ));
+        assert_eq!(get_mtu("meshlab1").unwrap(), 1428);
+        tun.owned_identity = None;
+        assert!(matches!(
+            tun.set_owned_mtu(1408),
+            Err(Error::Invalid("TUN_NOT_OWNED"))
+        ));
+        assert_eq!(get_mtu("meshlab1").unwrap(), 1428);
+        tun.owned_identity = saved;
+        assert_eq!(tun.set_owned_mtu(1408).unwrap(), 1408);
+        assert_eq!(tun.mtu(), 1408);
+        assert_eq!(get_mtu("meshlab1").unwrap(), 1408);
         // The device is created down, so its queue is genuinely empty at this point.
         assert!(matches!(tun.read_packet(), Ok(None)));
         // A write is only accepted once the link is up: the kernel refuses every packet with EIO

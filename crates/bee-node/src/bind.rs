@@ -126,6 +126,75 @@ pub(crate) fn select(
     Ok(result)
 }
 
+/// 以实际许可的绑定地址计算成员 TUN 的内层 MTU。
+/// 无法确定出口或链路 MTU 时返回 None，由调用方采用保守值。
+pub(crate) fn member_tun_mtu(
+    interfaces: &[InterfaceInfo],
+    binds: &[SocketAddr],
+    names: &[Option<String>],
+    tun_name: &str,
+) -> Option<usize> {
+    if binds.is_empty() || binds.len() != names.len() {
+        return None;
+    }
+    let mut links = Vec::new();
+    for (bind, name) in binds.iter().zip(names) {
+        let ip = bind.ip();
+        // 通配地址没有足够信息确定所有可能的出口。
+        if ip.is_unspecified() {
+            return None;
+        }
+        if let Some(name) = name {
+            if name == tun_name || name == "bee-guest0" {
+                return None;
+            }
+            // 指定地址出现在其他接口时，原来源无法确认。
+            if interfaces.iter().any(|interface| {
+                &interface.name != name
+                    && interface.addresses.iter().any(|address| address.ip == ip)
+            }) {
+                return None;
+            }
+            let Some(interface) = interfaces.iter().find(|interface| &interface.name == name)
+            else {
+                continue;
+            };
+            if !permitted(interface)
+                || !interface
+                    .addresses
+                    .iter()
+                    .any(|address| address.ip == ip && usable(address))
+            {
+                continue;
+            }
+            let mtu = usize::try_from(interface.mtu.filter(|mtu| *mtu != 0)?).ok()?;
+            links.push((mtu, ip.is_ipv6()));
+            continue;
+        }
+        let mut matched = false;
+        for interface in interfaces {
+            if !interface
+                .addresses
+                .iter()
+                .any(|address| address.ip == ip && usable(address))
+            {
+                continue;
+            }
+            if interface.name == tun_name || interface.name == "bee-guest0" || !permitted(interface)
+            {
+                return None;
+            }
+            let mtu = usize::try_from(interface.mtu.filter(|mtu| *mtu != 0)?).ok()?;
+            links.push((mtu, ip.is_ipv6()));
+            matched = true;
+        }
+        if !matched {
+            return None;
+        }
+    }
+    bee_core::packetizer::inner_ip_mtu(links)
+}
+
 /// 采集当前命名空间的网卡。失败时没有名字可供回退，只能整体失败。
 pub(crate) fn discover() -> Result<Interfaces> {
     enumerate().map_err(|error| {
@@ -320,6 +389,201 @@ mod tests {
         assert_eq!(
             select(&table, Some("vpn"), 42).unwrap(),
             vec![("vpn".into(), "10.10.0.1:42".parse().unwrap())]
+        );
+    }
+
+    #[test]
+    fn member_mtu_uses_only_bound_addresses_and_named_sources() {
+        let mut eth = wired("eth0", &["10.0.0.1", "fd00::1"]);
+        eth.mtu = Some(1500);
+        let mut other = wired("eth1", &["10.0.1.1"]);
+        other.mtu = Some(1000);
+        let mut tun = device("bee0", InterfaceKind::Tunnel, Medium::None, &["10.0.2.1"]);
+        tun.mtu = Some(500);
+        let mut guest = device(
+            "bee-guest0",
+            InterfaceKind::Tunnel,
+            Medium::None,
+            &["10.0.3.1"],
+        );
+        guest.mtu = Some(600);
+        let mut outer = device("vpn0", InterfaceKind::Tunnel, Medium::None, &["10.0.4.1"]);
+        outer.mtu = Some(1300);
+        let interfaces = vec![eth, other, tun, guest, outer];
+        let v4 = ["10.0.0.1:51830".parse().unwrap()];
+        let v6 = ["[fd00::1]:51830".parse().unwrap()];
+        let named = [Some("eth0".to_owned())];
+        let literal = [None];
+        let v4_mtu = member_tun_mtu(&interfaces, &v4, &named, "bee0").unwrap();
+        let v6_mtu = member_tun_mtu(&interfaces, &v6, &named, "bee0").unwrap();
+        assert_eq!(
+            v4_mtu,
+            bee_core::packetizer::inner_ip_mtu([(1500, false)]).unwrap()
+        );
+        assert_eq!(
+            v6_mtu,
+            bee_core::packetizer::inner_ip_mtu([(1500, true)]).unwrap()
+        );
+        assert_eq!(
+            member_tun_mtu(&interfaces, &v4, &literal, "bee0"),
+            Some(v4_mtu)
+        );
+        assert_eq!(
+            member_tun_mtu(&interfaces, &v4, &[Some("eth1".into())], "bee0"),
+            None
+        );
+        assert_eq!(
+            member_tun_mtu(
+                &interfaces,
+                &["0.0.0.0:51830".parse().unwrap()],
+                &literal,
+                "bee0"
+            ),
+            None
+        );
+        assert_eq!(
+            member_tun_mtu(
+                &interfaces,
+                &["10.0.2.1:51830".parse().unwrap()],
+                &literal,
+                "bee0"
+            ),
+            None
+        );
+        assert_eq!(
+            member_tun_mtu(
+                &interfaces,
+                &["10.0.3.1:51830".parse().unwrap()],
+                &literal,
+                "bee0"
+            ),
+            None
+        );
+        assert_eq!(
+            member_tun_mtu(
+                &interfaces,
+                &["10.0.4.1:51830".parse().unwrap()],
+                &literal,
+                "bee0"
+            ),
+            bee_core::packetizer::inner_ip_mtu([(1300, false)])
+        );
+    }
+
+    #[test]
+    fn member_mtu_tracks_changes_and_rejects_unknown_links() {
+        let mut interface = wired("vmbr0", &["10.0.0.1"]);
+        interface.kind = InterfaceKind::Bridge { has_uplink: false };
+        let binds = ["10.0.0.1:51830".parse().unwrap()];
+        let names = [Some("vmbr0".to_owned())];
+        let initial =
+            member_tun_mtu(std::slice::from_ref(&interface), &binds, &names, "bee0").unwrap();
+        interface.mtu = Some(1400);
+        let changed =
+            member_tun_mtu(std::slice::from_ref(&interface), &binds, &names, "bee0").unwrap();
+        assert!(changed < initial);
+        interface.mtu = None;
+        assert_eq!(
+            member_tun_mtu(std::slice::from_ref(&interface), &binds, &names, "bee0"),
+            None
+        );
+        interface.up = false;
+        assert_eq!(member_tun_mtu(&[interface], &binds, &names, "bee0"), None);
+        assert_eq!(member_tun_mtu(&[], &binds, &[], "bee0"), None);
+    }
+
+    /// 在独立测试进程执行；父进程须准备隔离 sibling netns 和双栈 dummy。
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要父进程持有隔离 netns、双栈 beemtutest0 和 /dev/net/tun"]
+    fn isolated_dummy_bind_mtu_updates_owned_tun() {
+        use std::{ffi::CString, net::UdpSocket};
+
+        assert!(std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some());
+        let pid: u32 = std::env::var("BEE_LAB_NETNS_PID").unwrap().parse().unwrap();
+        let inode: u64 = std::env::var("BEE_LAB_NETNS_INODE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        crate::tun::in_owned_namespace(pid, inode, || {
+            const DUMMY: &str = "beemtutest0";
+            const TUN: &str = "bee-mtu-test0";
+            let interfaces = discover()?;
+            let dummy = interfaces.iter().find(|entry| entry.name == DUMMY).unwrap();
+            assert_eq!(dummy.mtu, Some(1500));
+            let selected = select(&interfaces, Some(DUMMY), 0)?;
+            let v4 = selected
+                .iter()
+                .find(|(_, address)| address.is_ipv4())
+                .unwrap()
+                .1;
+            let v6 = selected
+                .iter()
+                .find(|(_, address)| address.is_ipv6())
+                .unwrap()
+                .1;
+            // 只绑定固定 dummy 上发现的地址，不自动选择其他接口。
+            let socket4 = UdpSocket::bind(v4)?;
+            let socket6 = UdpSocket::bind(v6)?;
+            let binds4 = [socket4.local_addr()?];
+            let binds6 = [socket6.local_addr()?];
+            let names = [Some(DUMMY.to_owned())];
+            let mtu4 = member_tun_mtu(&interfaces, &binds4, &names, TUN).unwrap();
+            let mtu6 = member_tun_mtu(&interfaces, &binds6, &names, TUN).unwrap();
+            assert!(mtu6 < mtu4);
+            let file =
+                crate::tun::create_exclusive_with_mtu(TUN, false, mtu4.max(crate::tun::MTU))?;
+            let name = CString::new(TUN).unwrap();
+            // SAFETY: CString 包含有效且以 NUL 结尾的固定接口名。
+            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            assert_ne!(index, 0);
+            let mut tun = crate::tun::Tun::from_owned_file(file, TUN, index, false)?;
+            assert_eq!(tun.mtu(), mtu4.max(crate::tun::MTU));
+            let next = mtu6.max(crate::tun::MTU);
+            assert!(next < tun.mtu());
+            assert_eq!(tun.set_owned_mtu(next)?, next);
+            assert_eq!(tun.mtu(), next);
+            let readback = discover()?;
+            assert_eq!(
+                readback.iter().find(|entry| entry.name == TUN).unwrap().mtu,
+                Some(next as u32)
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn member_mtu_recalculates_when_named_bind_disappears_and_returns() {
+        let v4 = wired("eth0", &["10.0.0.1"]);
+        let v6 = wired("eth1", &["fd00::1"]);
+        let binds = [
+            "10.0.0.1:51830".parse().unwrap(),
+            "[fd00::1]:51830".parse().unwrap(),
+        ];
+        let names = [Some("eth0".to_owned()), Some("eth1".to_owned())];
+        let both = member_tun_mtu(&[v4.clone(), v6.clone()], &binds, &names, "bee0").unwrap();
+        let ipv4 = member_tun_mtu(std::slice::from_ref(&v4), &binds, &names, "bee0").unwrap();
+        assert_eq!(
+            ipv4,
+            bee_core::packetizer::inner_ip_mtu([(1500, false)]).unwrap()
+        );
+        assert!(both < ipv4);
+        let mut down = v6.clone();
+        down.up = false;
+        assert_eq!(
+            member_tun_mtu(&[v4.clone(), down], &binds, &names, "bee0"),
+            Some(ipv4)
+        );
+        let mut removed = v6.clone();
+        removed.addresses.clear();
+        assert_eq!(
+            member_tun_mtu(&[v4.clone(), removed], &binds, &names, "bee0"),
+            Some(ipv4)
+        );
+        assert_eq!(
+            member_tun_mtu(&[v4, v6], &binds, &names, "bee0"),
+            Some(both)
         );
     }
 

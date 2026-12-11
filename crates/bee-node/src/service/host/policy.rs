@@ -246,7 +246,7 @@ fn deserialize_gso<'de, D: serde::Deserializer<'de>>(
 /// One parsed `HOST_CONFIG`.
 #[derive(Clone)]
 pub(crate) struct Config {
-    pub(super) tun_name: String,
+    pub(crate) tun_name: String,
     pub(super) allowed_prefixes: Vec<Prefix>,
     pub(super) coexist: Vec<Coexist>,
     /// 缺省为自动协商，显式值指定是否强制启用。
@@ -254,6 +254,15 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    /// 路由功能可能允许转发授权网段之外的 IPv6，需保留 IPv6 的最小 MTU。
+    pub(crate) fn supports_ipv6(&self, routing_enabled: bool) -> bool {
+        routing_enabled
+            || self
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| prefix.address.is_ipv6())
+    }
+
     pub(super) fn defaults() -> Result<Self> {
         Ok(Self {
             tun_name: DEFAULT_TUN_NAME.to_owned(),
@@ -725,6 +734,14 @@ mod tests {
         let full = vec![b' '; MAX_BYTES];
         assert_eq!(code(Config::parse(&oversize)), HOST_CONFIG_SIZE);
         assert_eq!(code(Config::parse(&full)), HOST_CONFIG_JSON);
+    }
+
+    #[test]
+    fn inner_mtu_family_accounts_for_transit_routes() {
+        let v4 = Config::parse(b"tun_name = 'bee0'\nallowed_prefixes = ['10.0.0.0/8']\n").unwrap();
+        assert!(!v4.supports_ipv6(false));
+        assert!(v4.supports_ipv6(true));
+        assert!(Config::defaults().unwrap().supports_ipv6(false));
     }
 
     #[test]

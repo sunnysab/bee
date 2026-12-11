@@ -29,8 +29,8 @@ pub(super) fn load(path: Option<&Path>) -> Result<policy::Config> {
     }
 }
 
-pub(super) fn open(config: policy::Config) -> Result<(Tun, Routes, u32)> {
-    let (resource, tun) = resource::Resource::create(config, Instant::now() + TIMEOUT)?;
+pub(super) fn open(config: policy::Config, mtu: usize) -> Result<(Tun, Routes, u32)> {
+    let (resource, tun) = resource::Resource::create(config, mtu, Instant::now() + TIMEOUT)?;
     let index = resource.index();
     Ok((tun, Routes::host(resource), index))
 }

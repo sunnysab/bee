@@ -1337,6 +1337,15 @@ pub(super) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
     })
 }
 
+fn host_tun_mtu(raw: Option<usize>, ipv6: bool) -> usize {
+    let mtu = raw.unwrap_or(bee_core::packetizer::DEFAULT_INNER_MTU);
+    if ipv6 {
+        mtu.max(bee_core::packetizer::DEFAULT_INNER_MTU)
+    } else {
+        mtu
+    }
+}
+
 async fn serve_config(
     cfg: member_config::Config,
     mut signals: Signals,
@@ -1387,6 +1396,9 @@ async fn serve_config(
         dns: dns_bind,
         ..
     } = cfg;
+    let host_ipv6 = host
+        .as_ref()
+        .is_some_and(|policy| policy.supports_ipv6(routing.is_some() || !peering.is_empty()));
     // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
     // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
     let startup = crate::enrollment::Startup {
@@ -1507,6 +1519,7 @@ async fn serve_config(
     node.set_path_mode(path_mode)?;
     let service_dir = directory.join("service");
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
+    let mut last_host_mtu = None;
     let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
@@ -1515,7 +1528,14 @@ async fn serve_config(
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
         let bridge = match host {
             Some(policy) => {
-                let (tun, routes, tun_index) = super::host::open(policy)?;
+                let mtu = if node.transports.tcp_only {
+                    bee_core::packetizer::DEFAULT_INNER_MTU
+                } else {
+                    host_tun_mtu(crate::bind::discover().ok()
+                        .and_then(|current| crate::bind::member_tun_mtu(&current, &binds, &bind_interfaces, &policy.tun_name)), host_ipv6)
+                };
+                let (tun, routes, tun_index) = super::host::open(policy, mtu)?;
+                last_host_mtu = Some(mtu);
                 node.exclude_tun_pmtu(tun_index);
                 node.transports.tun_mtu = tun.mtu();
                 Bridge::host(tun, routes)
@@ -1614,17 +1634,28 @@ async fn serve_config(
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
-            if now >= next_bind_refresh && bind_interfaces.iter().any(Option::is_some) {
+            if now >= next_bind_refresh && (host_mode || bind_interfaces.iter().any(Option::is_some)) {
                 next_bind_refresh = now.saturating_add(1_000);
-                let stale = crate::bind::discover().map_or(true, |current| {
-                    binds.iter().zip(&bind_interfaces).any(|(address, interface)| {
-                        interface.as_ref().is_some_and(|name| {
-                            crate::bind::select(&current, Some(name), address.port())
-                                .map_or(true, |addresses| !addresses.iter().any(|(_, live)| live == address))
+                let current = crate::bind::discover();
+                if bind_interfaces.iter().any(Option::is_some) {
+                    let stale = current.as_ref().map_or(true, |current| {
+                        binds.iter().zip(&bind_interfaces).any(|(address, interface)| {
+                            interface.as_ref().is_some_and(|name| {
+                                crate::bind::select(current, Some(name), address.port())
+                                    .map_or(true, |addresses| !addresses.iter().any(|(_, live)| live == address))
+                            })
                         })
-                    })
-                });
-                node.set_bind_stale(stale);
+                    });
+                    node.set_bind_stale(stale);
+                }
+                if !node.transports.tcp_only && let Some(name) = bridge.tun_name() {
+                    let requested = host_tun_mtu(current.as_ref().ok()
+                        .and_then(|current| crate::bind::member_tun_mtu(current, &binds, &bind_interfaces, name)), host_ipv6);
+                    if last_host_mtu != Some(requested) {
+                        node.transports.tun_mtu = bridge.refresh_owned_mtu(requested)?;
+                        last_host_mtu = Some(requested);
+                    }
+                }
             }
             // A probe with no answer must not block the next attempt forever: the lab controller
             // expires half-open handshakes itself, and a native loop has no other mechanism.
@@ -2015,6 +2046,14 @@ mod tests {
     use crate::{fs::read_protected as protected, identity};
     use bee_core::membership::TicketClaims;
     use std::path::PathBuf;
+
+    #[test]
+    fn host_tun_mtu_respects_inner_family_and_unknown_capacity() {
+        assert_eq!(host_tun_mtu(Some(1208), false), 1208);
+        assert_eq!(host_tun_mtu(Some(1188), true), 1280);
+        assert_eq!(host_tun_mtu(Some(1428), true), 1428);
+        assert_eq!(host_tun_mtu(None, false), 1280);
+    }
 
     #[test]
     fn scheduler_device_uses_actual_udp_socket_binding() {

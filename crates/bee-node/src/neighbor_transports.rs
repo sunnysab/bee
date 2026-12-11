@@ -348,7 +348,7 @@ impl NeighborTransports {
         rebindings: Rebindings,
     ) -> Self {
         Self {
-            tun_mtu: 1280,
+            tun_mtu: bee_core::packetizer::DEFAULT_INNER_MTU,
             trusted_sockets: if require_hop_auth {
                 BTreeSet::new()
             } else {

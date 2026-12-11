@@ -425,7 +425,11 @@ impl Resource {
     }
 
     /// 创建同一进程持有的 TUN；不创建其他 Bee 进程。
-    pub(super) fn create(config: Config, deadline: Instant) -> Result<(Self, crate::tun::Tun)> {
+    pub(super) fn create(
+        config: Config,
+        mtu: usize,
+        deadline: Instant,
+    ) -> Result<(Self, crate::tun::Tun)> {
         require_tool_net_admin()?;
         let watcher = watch()?;
         let pin = pin_ip()?;
@@ -440,13 +444,20 @@ impl Resource {
         let before = netns()?;
         // 自动协商仅在内核不支持 GSO 时回退。
         let (file, vnet) = match config.tun_gso {
-            Some(false) => (crate::tun::create_exclusive(&name, false)?, false),
-            Some(true) => (crate::tun::create_exclusive(&name, true)?, true),
-            None => match crate::tun::create_exclusive(&name, true) {
+            Some(false) => (
+                crate::tun::create_exclusive_with_mtu(&name, false, mtu)?,
+                false,
+            ),
+            Some(true) => (
+                crate::tun::create_exclusive_with_mtu(&name, true, mtu)?,
+                true,
+            ),
+            None => match crate::tun::create_exclusive_with_mtu(&name, true, mtu) {
                 Ok(file) => (file, true),
-                Err(error) if crate::tun::unsupported_offload(&error) => {
-                    (crate::tun::create_exclusive(&name, false)?, false)
-                }
+                Err(error) if crate::tun::unsupported_offload(&error) => (
+                    crate::tun::create_exclusive_with_mtu(&name, false, mtu)?,
+                    false,
+                ),
                 Err(error) => return Err(error.into()),
             },
         };
@@ -480,7 +491,7 @@ impl Resource {
             eprintln!("HOST_NAT_FOREIGN: inet bee_nat has no ownership proof for this instance. Recreate the instance-owned netns after an unclean exit, or in a persistent netns verify the previous instance's table marker and ownership before removing its rules and reviewing forwarding settings. Leave external rules unchanged.");
             return Err(Error::Invalid("HOST_NAT_FOREIGN"));
         }
-        let tun = crate::tun::Tun::from_file(file, &resource.name, resource.index, vnet)?;
+        let tun = crate::tun::Tun::from_owned_file(file, &resource.name, resource.index, vnet)?;
         resource.ensure_coexist(deadline)?;
         Ok((resource, tun))
     }
@@ -2369,13 +2380,22 @@ priority = 5200";
         // A foreign rule at a requested priority in the other family prevents all writes.
         ip(&["-6", "rule", "add", "pref", "5200", "table", "main"]);
         assert_eq!(
-            failure(Resource::create(config(COEXIST), deadline())),
+            failure(Resource::create(
+                config(COEXIST),
+                bee_core::packetizer::DEFAULT_INNER_MTU,
+                deadline()
+            )),
             "HOST_COEXIST_RULE_CONFLICT"
         );
         assert_eq!(ip(&["-j", "-4", "rule", "show"]), before_v4);
         ip(&["-6", "rule", "del", "pref", "5200", "table", "main"]);
 
-        let (mut resource, file) = Resource::create(config(COEXIST), deadline()).unwrap();
+        let (mut resource, file) = Resource::create(
+            config(COEXIST),
+            bee_core::packetizer::DEFAULT_INNER_MTU,
+            deadline(),
+        )
+        .unwrap();
         assert_eq!(resource.owned_rules.len(), 2);
         let current_v4 = ip(&["-j", "-4", "rule", "show"]);
         let current_v6 = ip(&["-j", "-6", "rule", "show"]);
@@ -3111,7 +3131,12 @@ priority = 5200";
                 .to_string_lossy()
         );
         let deadline = || Instant::now() + super::super::TIMEOUT;
-        let (resource, _file) = Resource::create(config(COEXIST), deadline()).unwrap();
+        let (resource, _file) = Resource::create(
+            config(COEXIST),
+            bee_core::packetizer::DEFAULT_INNER_MTU,
+            deadline(),
+        )
+        .unwrap();
         let table_exists = || {
             std::process::Command::new("nft")
                 .args(["list", "table", nat::FAMILY, nat::TABLE])
