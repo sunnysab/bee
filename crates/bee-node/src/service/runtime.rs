@@ -1390,6 +1390,7 @@ async fn serve_config(
         management,
         routing,
         peering,
+        peering_dynamic,
         signer,
         bootstraps,
         guest_bind,
@@ -1525,6 +1526,9 @@ async fn serve_config(
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
+        if let Some(spec) = peering_dynamic {
+            node.configure_dynamic_peering_receiver(spec.grant, spec.expectation)?;
+        }
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
         let bridge = match host {
             Some(policy) => {

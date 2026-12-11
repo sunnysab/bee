@@ -663,6 +663,41 @@ pub(super) struct PeeringMapping {
     pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
 }
 
+/// 成员直连对端网关所需的全部材料；全部来自运维独立取得的文件。
+/// 对端网络由 `expectation.publisher` 给出，不另存一份。
+pub(super) struct DynamicPeeringSpec {
+    pub expectation: bee_core::peering::GrantExpectation,
+    pub grant: bee_core::peering::MemberGrant,
+}
+
+fn dynamic_peering_config(field: Field<'_>, local_network: NetworkId) -> Result<DynamicPeeringSpec> {
+    use bee_core::peering::{GrantExpectation, MemberGrant};
+
+    field.keys(&["remote_network", "expectation_file", "grant_file"])?;
+    let remote_network = field.child("remote_network").decode::<32>()?;
+    if remote_network == local_network {
+        return Err(field.child("remote_network").error("PEERING_SAME_NETWORK"));
+    }
+    let expectation_field = field.child("expectation_file");
+    let expectation_bytes = protected(Path::new(expectation_field.text()?), 1024)?;
+    let expectation = GrantExpectation::decode(&expectation_bytes)
+        .map_err(|_| expectation_field.error("PEERING_BAD_EXPECTATION"))?;
+    if expectation.publisher != remote_network || expectation.recipient != local_network {
+        return Err(expectation_field.error("PEERING_EXPECTATION_DIRECTION"));
+    }
+    let grant_field = field.child("grant_file");
+    let grant_bytes = protected(Path::new(grant_field.text()?), 1024)?;
+    let grant = MemberGrant::decode(&grant_bytes)
+        .map_err(|_| grant_field.error("PEERING_BAD_GRANT"))?;
+    if grant.publisher != local_network || grant.recipient != remote_network {
+        return Err(grant_field.error("PEERING_GRANT_DIRECTION"));
+    }
+    Ok(DynamicPeeringSpec {
+        expectation,
+        grant,
+    })
+}
+
 fn peering_config(
     field: Field<'_>,
     local: (NetworkId, NodeId),
@@ -1468,6 +1503,8 @@ pub(super) struct Config {
     /// Route advertisement declaration; absent keeps the whole feature off.
     pub routing: Option<crate::routing::Config>,
     pub peering: Vec<PeeringMapping>,
+    /// 成员直连对端网关的独立配置；与静态 `[[peering]]` 互不覆盖。
+    pub peering_dynamic: Option<DynamicPeeringSpec>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
     pub guest_bind: Option<SocketAddr>,
@@ -1535,6 +1572,7 @@ impl Config {
             "statistics",
             "routing",
             "peering",
+            "peering_dynamic",
         ])?;
         if mode == runtime::Mode::Userspace
             && let Some(field) = cfg.optional("guest_bind")
@@ -1793,6 +1831,16 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
+        let peering_dynamic = cfg
+            .optional("peering_dynamic")
+            .map(|field| dynamic_peering_config(field, network))
+            .transpose()?;
+        if peering_dynamic.is_some() && !peering.is_empty() {
+            return Err(diagnostic(
+                "PEERING_DYNAMIC_WITH_STATIC",
+                "$.peering_dynamic, $.peering",
+            ));
+        }
         let guest_bind = cfg
             .optional("guest_bind")
             .map(|field| {
@@ -1865,6 +1913,7 @@ impl Config {
             management,
             routing,
             peering,
+            peering_dynamic,
             signer,
             bootstraps,
             guest_bind,
@@ -2079,6 +2128,127 @@ mod routing_tests {
         ));
         // 白名单字段仍然可热重载，说明拒绝来自字段表而不是整个 patch 被拒。
         assert!(crate::service::reload::flatten(&serde_json::json!({"packet_acl": []})).is_ok());
+    }
+
+    /// 动态 peering 的两份文件都由运维独立取得：验签的期望值和本机要出示的凭据。
+    #[test]
+    fn peering_dynamic_reads_expectation_and_grant_files() {
+        use bee_core::{
+            identity::Identity,
+            peering::{GrantAddress, GrantExpectation, GrantPurpose, MemberGrant},
+        };
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "bee-dynamic-peering-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(bee_core::random().unwrap())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+            path
+        };
+        let issuer = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let publisher = [0x11u8; 32];
+        let recipient = [0x22u8; 32];
+        let expectation = GrantExpectation {
+            publisher,
+            recipient,
+            audience: [0x33; 32],
+            declaration: [0x44; 32],
+            subject: subject.public(),
+            issuer: issuer.public(),
+            generation: 1,
+            version: 2,
+            purpose: GrantPurpose::PublisherToRecipient,
+        };
+        let grant = MemberGrant {
+            // 本机出示的凭据：发布方是本机网络，接收方是对端网络。
+            publisher: recipient,
+            recipient: publisher,
+            audience: expectation.audience,
+            declaration: expectation.declaration,
+            subject: subject.public(),
+            issuer: issuer.public(),
+            generation: 1,
+            version: 2,
+            ticket_revision: 3,
+            sequence: 4,
+            not_before: 1,
+            expires: 301,
+            purpose: GrantPurpose::PublisherToRecipient,
+            addresses: vec![GrantAddress {
+                address: "10.1.0.1".parse().unwrap(),
+                generation: 1,
+                expires: 400,
+            }],
+            signature: [0; 64],
+        }
+        .sign(&issuer)
+        .unwrap();
+        let expectation_file = write("expectation", &expectation.encode());
+        let grant_file = write("grant", &grant.encode().unwrap());
+        let value = serde_json::json!({
+            "remote_network": hex(&publisher),
+            "expectation_file": expectation_file.to_str().unwrap(),
+            "grant_file": grant_file.to_str().unwrap(),
+        });
+        let parsed = dynamic_peering_config(
+            Field {
+                value: &value,
+                path: "$.peering_dynamic".into(),
+            },
+            recipient,
+        )
+        .unwrap();
+        assert_eq!(parsed.expectation, expectation);
+        assert_eq!(parsed.grant, grant);
+
+        // 方向相反的两份材料不能拼在一起。
+        let wrong = serde_json::json!({
+            "remote_network": hex(&recipient),
+            "expectation_file": expectation_file.to_str().unwrap(),
+            "grant_file": grant_file.to_str().unwrap(),
+        });
+        assert!(
+            dynamic_peering_config(
+                Field {
+                    value: &wrong,
+                    path: "$.peering_dynamic".into(),
+                },
+                recipient,
+            )
+            .is_err()
+        );
+
+        // 缺文件是配置错误，不是默认值。
+        let missing = serde_json::json!({
+            "remote_network": hex(&publisher),
+        });
+        assert!(
+            dynamic_peering_config(
+                Field {
+                    value: &missing,
+                    path: "$.peering_dynamic".into(),
+                },
+                recipient,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn hex(value: &[u8; 32]) -> String {
+        value.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }
 
