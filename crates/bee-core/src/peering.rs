@@ -65,7 +65,7 @@ impl SessionScope {
         match self {
             Self::Member(network) => network,
             Self::Peering(context) => context.bytes(),
-            Self::Dynamic(link) => link.bytes(),
+            Self::Dynamic(link) => link.context().map_or([0; 32], PeerContextId::bytes),
         }
     }
 }

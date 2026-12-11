@@ -194,8 +194,8 @@ impl Bridge {
         check_len(&received.packet, node.transports.tun_mtu)?;
         let context = match received.scope {
             SessionScope::Peering(context) => context,
-            // 此转发路径只接受静态跨网会话。
-            SessionScope::Member(_) | SessionScope::Dynamic(_) => {
+            SessionScope::Dynamic(link) => link.context()?,
+            SessionScope::Member(_) => {
                 return Err(Error::Invalid("PEERING_WRONG_SCOPE"));
             }
         };
@@ -203,8 +203,22 @@ impl Bridge {
         let source = ip.source();
         let destination = ip.destination();
         let (epoch, expires, remote) = node.peering_forwarding_session(context, wall, now)?;
-        if epoch != received.epoch || remote != received.peer || remote != received.ingress {
+        if remote != received.peer || remote != received.ingress {
             return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+        }
+        match received.scope {
+            SessionScope::Dynamic(link) => {
+                let grant = node
+                    .peering_dynamic_grant(context, link, epoch, received.epoch, clock)
+                    .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))?;
+                if grant.node_id() != link.remote_node
+                    || !grant.addresses.iter().any(|entry| entry.address == source)
+                {
+                    return Err(Error::Invalid("PEERING_SOURCE_NOT_GRANTED"));
+                }
+            }
+            _ if epoch != received.epoch => return Err(Error::Invalid("PEERING_WRONG_ORIGIN")),
+            _ => {}
         }
         let route = node
             .peering_import(source)
@@ -308,6 +322,15 @@ impl Bridge {
             _ => self.stats.sent += 1,
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peering_test_ingress(
+        node: &mut Node,
+        received: Received,
+        clock: (u64, u64),
+    ) -> Result<()> {
+        Self::default().remote_peering(node, received, &BTreeMap::new(), clock)
     }
 
     fn return_time_exceeded(

@@ -1,4 +1,4 @@
-use super::NetworkPairId;
+use super::{NetworkPairId, PeerContextId};
 use crate::{Error, NetworkId, NodeId, Result};
 
 const BAD: Error = Error::Invalid("PEERING_BAD_LINK");
@@ -63,6 +63,14 @@ impl PeerLinkId {
         out[160] = self.local_role as u8;
         out[161] = self.remote_role as u8;
         out
+    }
+
+    /// 按双方的网络和节点身份派生转发上下文，忽略链路角色。
+    pub fn context(&self) -> Result<PeerContextId> {
+        PeerContextId::derive(
+            (self.local_network, self.local_node),
+            (self.remote_network, self.remote_node),
+        )
     }
 
     /// 返回双方一致的链路身份 BLAKE3 摘要。
@@ -190,6 +198,23 @@ mod tests {
     }
 
     #[test]
+    fn peering_context_matches_both_link_perspectives() {
+        let link = instance().link;
+        let remote = PeerLinkId {
+            local_network: link.remote_network,
+            remote_network: link.local_network,
+            local_node: link.remote_node,
+            remote_node: link.local_node,
+            local_role: link.remote_role,
+            remote_role: link.local_role,
+            ..link
+        };
+        let expected = PeerContextId::derive(([1; 32], [3; 32]), ([2; 32], [4; 32])).unwrap();
+        assert_eq!(link.context().unwrap(), expected);
+        assert_eq!(remote.context().unwrap(), expected);
+    }
+
+    #[test]
     fn peering_dynamic_scope_bytes() {
         use super::super::SessionScope;
 
@@ -199,10 +224,7 @@ mod tests {
         assert_eq!(scope.bytes(), SessionScope::Dynamic(decoded).bytes());
         assert_eq!(
             scope.bytes(),
-            [
-                233, 30, 6, 144, 224, 244, 115, 136, 126, 86, 192, 244, 233, 86, 88, 190,
-                81, 238, 162, 160, 178, 242, 156, 22, 133, 82, 36, 202, 191, 134, 106, 182,
-            ]
+            SessionScope::Peering(link.context().unwrap()).bytes()
         );
 
         let mut remote = link;
@@ -214,6 +236,9 @@ mod tests {
         let mut other = link;
         other.remote_node[0] ^= 1;
         assert_ne!(scope.bytes(), SessionScope::Dynamic(other).bytes());
+
+        other.remote_node = other.local_node;
+        assert_eq!(SessionScope::Dynamic(other).bytes(), [0; 32]);
     }
 
     #[test]

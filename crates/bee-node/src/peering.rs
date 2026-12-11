@@ -14,6 +14,8 @@ use bee_core::{
         PeeringSession, REKEY_SECS,
     },
 };
+#[cfg(target_os = "linux")]
+use bee_core::label::State as LabelState;
 use bee_wire::{
     DATA_FRAME_MIN, FrameKind, classify,
     envelope::{SignedFrame, UDP_MAX},
@@ -1007,12 +1009,27 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<(bee_core::EpochId, u64, bee_core::NodeId)> {
+        let Some(peer) = self.peering.peers.get(&context.bytes()) else {
+            let entry = self
+                .peering
+                .dynamic_sessions
+                .values()
+                .find(|entry| {
+                    entry
+                        .instance
+                        .link
+                        .context()
+                        .is_ok_and(|id| id == context)
+                        && self.live_dynamic_forwarding(entry, wall, now)
+                })
+                .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+            return Ok((
+                entry.instance.epoch,
+                entry.credential_expires,
+                entry.instance.link.remote_node,
+            ));
+        };
         let (ticket, local_deadline) = self.live_local_peering(wall, now)?;
-        let peer = self
-            .peering
-            .peers
-            .get(&context.bytes())
-            .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
         let channel = peer
             .active
             .as_ref()
@@ -1042,6 +1059,43 @@ impl Node {
             expires,
             channel.keys.gateway.peer(),
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn live_dynamic_forwarding(&self, entry: &DynamicPeeringEntry, wall: u64, now: u64) -> bool {
+        wall < entry.credential_expires
+            && now < entry.expires_at_ms
+            && self
+                .path_runtime
+                .paths
+                .labels
+                .get(entry.local_label)
+                .is_ok_and(|binding| {
+                    binding.state == LabelState::Active
+                        && binding.scope == SessionScope::Dynamic(entry.instance.link)
+                        && binding.path == entry.instance.handshake_id
+                        && now < binding.lease_until_ms()
+                })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peering_dynamic_grant(
+        &self,
+        context: PeerContextId,
+        link: PeerLinkId,
+        instance_epoch: bee_core::EpochId,
+        data_epoch: bee_core::EpochId,
+        (wall, now): (u64, u64),
+    ) -> Option<&MemberGrant> {
+        if self.peering.peers.contains_key(&context.bytes()) {
+            return None;
+        }
+        let entry = self.peering.dynamic_sessions.get(&link)?;
+        // DATA 使用 Noise 握手摘要派生的 epoch，会话实例则使用握手首帧声明的 epoch。
+        (entry.instance.epoch == instance_epoch
+            && entry.session.data.epoch == data_epoch
+            && self.live_dynamic_forwarding(entry, wall, now))
+            .then_some(&entry.session.grant)
     }
 
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
@@ -2320,12 +2374,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn peering_dynamic_data_registers_label_and_delivers() {
-        let dir = TempDir::new("bee-dynamic-data");
-        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
-        let (attempt, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
-        b.datagram_at(0, source, &mut first, WALL, 0, true).unwrap();
+    fn peering_dynamic_registered(dir: &Path) -> (Node, Node, SocketAddr) {
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir);
+        let (attempt, mut first, source_a) = peering_dynamic_first(&mut a, &b, local, &remote);
+        b.datagram_at(0, source_a, &mut first, WALL, 0, true).unwrap();
         let mut buffer = [0; UDP_MAX];
         let (n, source_b) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
         a.finish_dynamic_peering(attempt, source_b, &buffer[..n], WALL, 1)
@@ -2334,6 +2386,123 @@ mod tests {
         b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
             .unwrap();
         b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
+        (a, b, source_a)
+    }
+
+    #[test]
+    fn peering_dynamic_forwarding_session_requires_live_registration_and_prefers_static() {
+        let dir = TempDir::new("bee-dynamic-forwarding");
+        let (_, mut node, _) = peering_dynamic_registered(dir.path());
+        let entry = node.peering.dynamic_sessions.values().next().unwrap();
+        let context = entry.instance.link.context().unwrap();
+        let expected = (
+            entry.instance.epoch,
+            entry.credential_expires,
+            entry.instance.link.remote_node,
+        );
+        let expiry = entry.credential_expires;
+        let deadline = entry.expires_at_ms;
+        let label = entry.local_label;
+
+        assert!(matches!(
+            node.peering_forwarding_session(context, WALL, 1),
+            Err(Error::Invalid("PEERING_NOT_READY"))
+        ));
+        node.peering.peers.remove(&context.bytes()).unwrap();
+        node.peering.own = None;
+        assert_eq!(
+            node.peering_forwarding_session(context, WALL, 1).unwrap(),
+            expected
+        );
+        assert_eq!(
+            node.peering_forwarding_session(context, expiry - 1, deadline - 1)
+                .unwrap(),
+            expected
+        );
+        for (wall, now) in [(expiry, 1), (WALL, deadline)] {
+            assert!(matches!(
+                node.peering_forwarding_session(context, wall, now),
+                Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+            ));
+        }
+        node.path_runtime.paths.labels.revoke_ms(label, 2).unwrap();
+        assert!(matches!(
+            node.peering_forwarding_session(context, WALL, 2),
+            Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+        ));
+    }
+
+    #[test]
+    fn peering_dynamic_ingress_requires_exact_granted_source_and_route() {
+        use crate::service::bridge::Bridge;
+
+        let dir = TempDir::new("bee-dynamic-ingress");
+        let (a, mut b, source_a) = peering_dynamic_registered(dir.path());
+        let a_entry = a.peering.dynamic_sessions.values().next().unwrap();
+        let b_entry = b.peering.dynamic_sessions.values().next().unwrap();
+        let context = b_entry.instance.link.context().unwrap();
+        let local_label = b_entry.local_label;
+        b.peering.peers.remove(&context.bytes()).unwrap();
+
+        let ingress = |node: &mut Node, src: [u8; 4], dst: [u8; 4]| {
+            let mut ip = packet(20);
+            ip[12..16].copy_from_slice(&src);
+            ip[16..20].copy_from_slice(&dst);
+            let mut frame = a_entry
+                .session
+                .data
+                .encrypt(&ip, local_label, 1, 1)
+                .unwrap();
+            frame.extend(
+                a_entry
+                    .session
+                    .hop
+                    .send
+                    .tag(a_entry.instance.handshake_id, 1, &frame)
+                    .unwrap(),
+            );
+            node.datagram_at(0, source_a, &mut frame, WALL, 2, true)
+                .unwrap();
+            let received = node.receive_peering_ip(WALL, 2).unwrap();
+            Bridge::peering_test_ingress(node, received, (WALL, 2))
+        };
+        let source = [10, 1, 0, 1];
+        let destination = [10, 2, 0, 1];
+        assert!(matches!(
+            ingress(&mut b, source, destination),
+            Err(Error::Invalid("PEERING_PREFIX_DENIED"))
+        ));
+
+        let route = PeeringRoute {
+            context,
+            local_gateway: b.id(),
+            export_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
+            import_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
+        };
+        assert!(matches!(
+            b.configure_peering_routes(vec![route.clone()]),
+            Err(Error::Invalid("BAD_PEERING_ROUTE"))
+        ));
+        // 直接布置测试路由；公开配置入口要求存在同一上下文的静态网关。
+        b.peering.routes.push(route);
+        assert!(matches!(
+            ingress(&mut b, source, destination),
+            Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"))
+        ));
+        assert!(matches!(
+            ingress(&mut b, [10, 1, 0, 2], destination),
+            Err(Error::Invalid("PEERING_SOURCE_NOT_GRANTED"))
+        ));
+        assert!(matches!(
+            ingress(&mut b, source, [10, 3, 0, 1]),
+            Err(Error::Invalid("PEERING_PREFIX_DENIED"))
+        ));
+    }
+
+    #[test]
+    fn peering_dynamic_data_registers_label_and_delivers() {
+        let dir = TempDir::new("bee-dynamic-data");
+        let (mut a, mut b, source_a) = peering_dynamic_registered(dir.path());
         let a_entry = a.peering.dynamic_sessions.values().next().unwrap();
         let b_entry = b.peering.dynamic_sessions.values().next().unwrap();
         assert!(a_entry.local_label >= 0x8000 && b_entry.local_label >= 0x8000);
