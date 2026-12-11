@@ -571,21 +571,38 @@ impl Node {
         })
     }
 
+    pub(super) fn punch_relays(&self, peer: NodeId, now: u64) -> Vec<NodeId> {
+        let Some(enrollment) = self.enrollment.as_ref() else {
+            return Vec::new();
+        };
+        let live = self.live(now);
+        let mut relays = Vec::new();
+        let mut add = |candidate| {
+            if relays.len() < 8 && !relays.contains(&candidate) {
+                relays.push(candidate);
+            }
+        };
+        if let Some(next) = self.path_runtime.routes.get(&peer).copied()
+            && next != peer
+            && live.contains(&next)
+        {
+            add(next);
+        }
+        for next in enrollment.autonomy.seeds.keys().copied() {
+            if next != peer && live.contains(&next) && self.trust.member(&next).is_ok_and(|m| m.relay)
+            {
+                add(next);
+            }
+        }
+        if live.contains(&peer) {
+            add(peer);
+        }
+        // 动态跨网会话待会话登记接入后填充。
+        relays
+    }
+
     pub(super) fn punch_relay(&self, peer: NodeId, now: u64) -> Option<NodeId> {
-        let e = self.enrollment.as_ref()?;
-        self.path_runtime
-            .routes
-            .get(&peer)
-            .copied()
-            .filter(|next| *next != peer && self.live(now).contains(next))
-            .or_else(|| {
-                e.autonomy.seeds.keys().copied().find(|next| {
-                    *next != peer
-                        && self.live(now).contains(next)
-                        && self.trust.member(next).is_ok_and(|m| m.relay)
-                })
-            })
-            .or_else(|| self.live(now).contains(&peer).then_some(peer))
+        self.punch_relays(peer, now).first().copied()
     }
 
     fn punch_entries(&self, wall: u64, now: u64) -> Option<(u64, Vec<Candidate>)> {

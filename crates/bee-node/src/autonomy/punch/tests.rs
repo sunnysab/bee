@@ -5,6 +5,70 @@ use crate::autonomy::{
 };
 
 #[test]
+fn peering_relays_prioritize_route_seeds_and_target_without_duplicates() {
+    let mut lab = Lab::new(4);
+    lab.pump(0, 5000);
+    let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
+    let node = &mut lab.nodes[0];
+    let (route, seed, target) = (ids[1], ids[2], ids[3]);
+    assert!([route, seed, target].iter().all(|id| node.live(5000).contains(id)));
+    node.path_runtime.routes.insert(target, route);
+    let seeds = &mut node.enrollment.as_mut().unwrap().autonomy.seeds;
+    seeds.insert(route, Vec::new());
+    seeds.insert(seed, Vec::new());
+    seeds.insert(target, Vec::new());
+    assert_eq!(node.punch_relays(target, 5000), vec![route, seed, target]);
+    assert_eq!(node.punch_relay(target, 5000), Some(route));
+
+    node.path_runtime.routes.remove(&target);
+    let mut expected = vec![route, seed];
+    expected.sort();
+    expected.push(target);
+    assert_eq!(node.punch_relays(target, 5000), expected);
+    assert_eq!(node.punch_relay(target, 5000), expected.first().copied());
+}
+
+#[test]
+fn peering_relays_empty_and_direct_fallback() {
+    let mut lab = Lab::new(2);
+    let target = lab.nodes[0].id();
+    let node = &lab.nodes[1];
+    assert!(node.punch_relays(target, 0).is_empty());
+    assert_eq!(node.punch_relay(target, 0), None);
+    lab.pump(0, 5000);
+    let node = &mut lab.nodes[1];
+    node.path_runtime.routes.remove(&target);
+    node.enrollment.as_mut().unwrap().autonomy.seeds.clear();
+    assert_eq!(node.punch_relays(target, 5000), vec![target]);
+    assert_eq!(node.punch_relay(target, 5000), Some(target));
+    node.enrollment = None;
+    assert!(node.punch_relays(target, 5000).is_empty());
+    assert_eq!(node.punch_relay(target, 5000), None);
+}
+
+#[test]
+fn peering_relays_limit_preserves_priority() {
+    let mut lab = Lab::new(11);
+    lab.pump(0, 5000);
+    let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
+    let node = &mut lab.nodes[0];
+    let target = ids[10];
+    let route = ids[1];
+    assert!(ids[1..].iter().all(|id| node.live(5000).contains(id)));
+    node.path_runtime.routes.insert(target, route);
+    let seeds = &mut node.enrollment.as_mut().unwrap().autonomy.seeds;
+    for id in &ids[1..] {
+        seeds.insert(*id, Vec::new());
+    }
+    let mut ordered = ids[2..10].to_vec();
+    ordered.sort();
+    let mut expected = vec![route];
+    expected.extend(ordered.into_iter().take(7));
+    assert_eq!(node.punch_relays(target, 5000), expected);
+    assert_eq!(node.punch_relay(target, 5000), Some(route));
+}
+
+#[test]
 fn final_request_needs_the_already_installed_remote_transaction() {
     let mut lab = Lab::new(3);
     lab.pump(0, 5000);
