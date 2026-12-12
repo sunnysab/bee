@@ -182,6 +182,17 @@ pub(crate) struct DynamicLink {
     next_attempt_ms: u64,
 }
 
+impl DynamicLink {
+    fn schedule_retry(&mut self, now: u64) {
+        // 握手可能在首个探测间隔内失败。接收方恢复探测时仍须遵守发送间隔。
+        let delay = match self.id.local_role {
+            Role::Member => 1_000,
+            Role::Gateway => PUNCH_INTERVAL_MS,
+        };
+        self.next_attempt_ms = now.saturating_add(delay);
+    }
+}
+
 enum DynamicAttempt {
     Noise(Box<DynamicPeeringAttempt>),
     // 已安装 Hop 接收密钥；双方确认 READY 后才开放 DATA。
@@ -849,7 +860,7 @@ impl Node {
                         .labels
                         .revoke_ms(entry.local_label, now);
                 }
-                link.next_attempt_ms = now.saturating_add(1000);
+                link.schedule_retry(now);
             }
             if link
                 .active
@@ -862,7 +873,7 @@ impl Node {
                     .paths
                     .labels
                     .revoke_ms(entry.local_label, now);
-                link.next_attempt_ms = now.saturating_add(1000);
+                link.schedule_retry(now);
                 expired.push((key, link.id));
             } else if link.route.is_none() && link.active.is_none() && link.attempt.is_none() {
                 expired.push((key, link.id));
@@ -1209,7 +1220,7 @@ impl Node {
                 let Some(DynamicAttempt::Noise(attempt)) = link.attempt.take() else {
                     unreachable!()
                 };
-                link.next_attempt_ms = now.saturating_add(1000);
+                link.schedule_retry(now);
                 self.finish_dynamic_noise(*attempt, payload, wall, now)
             }
             _ => Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL")),
@@ -2707,6 +2718,37 @@ mod tests {
             b.peering.dynamic_session(context).unwrap().last_active_ms,
             6002
         );
+    }
+
+    #[test]
+    fn failed_admit_does_not_accelerate_receiver_punches() {
+        let dir = TempDir::new("bee-direct-punch-retry");
+        let (mut left, mut right, _) = dynamic_pair(dir.path(), WALL + 300);
+        left.node
+            .register_dynamic_link(link_config(&left, right.node.addresses().unwrap()))
+            .unwrap();
+        right
+            .node
+            .register_dynamic_link(link_config(&right, left.node.addresses().unwrap()))
+            .unwrap();
+        let (mut a, mut b) = (left.node, right.node);
+        b.peering_dynamic_tick(WALL, 0).unwrap();
+        assert!(bee_wire::stun::is_binding_request(&deliver(&mut a, 0)));
+        a.peering_dynamic_tick(WALL, 1).unwrap();
+        deliver(&mut b, 1);
+        deliver(&mut a, 2);
+        let (source, mut admit) = datagram(&b);
+        let output = std::mem::replace(&mut b.output, crate::Bucket::new(1, 1));
+        assert!(matches!(
+            b.datagram_at(0, source, &mut admit, WALL, 3, true),
+            Err(Error::Invalid("PEERING_OUTPUT_DENIED"))
+        ));
+        b.output = output;
+        let sent = b.stats.udp_sent_frames;
+        b.peering_dynamic_tick(WALL, PUNCH_INTERVAL_MS - 1).unwrap();
+        assert_eq!(b.stats.udp_sent_frames, sent);
+        b.peering_dynamic_tick(WALL, 3 + PUNCH_INTERVAL_MS).unwrap();
+        assert!(bee_wire::stun::is_binding_request(&datagram(&a).1));
     }
 
     #[test]
