@@ -1,3 +1,4 @@
+mod common;
 use bee_core::{
     identity::Identity,
     peering::{GrantExpectation, GrantPurpose, MemberGrant, verify_for_network},
@@ -92,4 +93,125 @@ fn grant_cli_signs_expected_grant() {
     std::fs::remove_file(output).unwrap();
     std::fs::remove_file(issuer_path).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn declaration_round_trip_and_rejected_arguments() {
+    use bee_core::{management::peering_content_digest, peering::ExportDeclaration};
+    let dir = common::OwnedDir::new("ped");
+    let signer = bee_node::identity::create(&dir.path().join("root")).unwrap();
+    let delegate = Identity::generate().unwrap().public();
+    let issuer = common::hex(&delegate);
+    let root = common::hex(&signer.public());
+    let run = |extra: &[&str]| {
+        common::bee_command()
+            .current_dir(dir.path())
+            .args([
+                "peering",
+                "declaration",
+                "--signer",
+                "root",
+                "--local-network",
+                &"01".repeat(32),
+                "--remote-network",
+                &"02".repeat(32),
+                "--generation",
+                "2",
+                "--version",
+                "3",
+                "--valid-seconds",
+                "3600",
+                "--purpose",
+                "recipient-to-publisher",
+                "--source",
+                "10.1.0.0/24",
+                "--destination",
+                "10.2.0.0/24",
+                "--out",
+                "declaration",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let path = dir.path().join("declaration");
+    for extra in [
+        &[][..],
+        &[
+            "--credential-issuer",
+            &issuer,
+            "--credential-issuer",
+            &issuer,
+        ],
+        &["--credential-issuer", &issuer, "--source", "10.1.0.1/24"],
+        &["--credential-issuer", &issuer, "--version", "4"],
+        &["--credential-issuer", &issuer, "--unknown", "1"],
+    ] {
+        assert!(!run(extra).status.success());
+        assert!(!path.exists());
+    }
+    let extra = ["--credential-issuer", &issuer, "--credential-issuer", &root];
+    let result = run(&extra);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(common::mode(&path), 0o600);
+    let bytes = std::fs::read(&path).unwrap();
+    let declaration = ExportDeclaration::decode(&bytes).unwrap();
+    declaration
+        .verify_for_network([1; 32], [2; 32], common::wall())
+        .unwrap();
+    assert_eq!(declaration.issuer, signer.public());
+    assert_eq!(declaration.direction, GrantPurpose::RecipientToPublisher);
+    assert_eq!((declaration.generation, declaration.version), (2, 3));
+    assert_eq!(declaration.expires - declaration.not_before, 3600);
+    assert_eq!(declaration.scope.sources[0].to_string(), "10.1.0.0/24");
+    assert_eq!(declaration.scope.destinations[0].to_string(), "10.2.0.0/24");
+    assert!(declaration.credential_issuers.contains(&delegate));
+    assert!(declaration.credential_issuers.contains(&signer.public()));
+    assert_eq!(declaration.encode().unwrap(), bytes);
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        common::hex(&peering_content_digest(&bytes))
+    );
+    assert!(!run(&extra).status.success());
+
+    let observe = |root: &str| {
+        common::bee_command()
+            .current_dir(dir.path())
+            .args([
+                "peering",
+                "observation",
+                "--local-network",
+                &"02".repeat(32),
+                "--remote-network",
+                &"01".repeat(32),
+                "--remote-root",
+                root,
+                "--audience",
+                &"03".repeat(32),
+                "--purpose",
+                "recipient-to-publisher",
+                "--declaration-file",
+                "declaration",
+                "--out",
+                "observations",
+                "--initialize",
+                "--state-file",
+                "state",
+            ])
+            .output()
+            .unwrap()
+    };
+    let reject = |result: std::process::Output, code: &str| {
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(code),
+            "{result:?}"
+        );
+        assert!(!dir.path().join("observations").exists());
+    };
+    reject(observe(&issuer), "PEERING_ISSUER_NOT_DELEGATED");
+    let mut corrupted = bytes;
+    *corrupted.last_mut().unwrap() ^= 1;
+    common::rewrite(&path, &corrupted);
+    reject(observe(&root), "BAD_SIGNATURE");
 }

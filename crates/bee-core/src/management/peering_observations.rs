@@ -210,10 +210,10 @@ impl PeeringObservationStore {
             .unwrap_or(Path::new("."));
         let name = crate::random::<16>()?;
         let temp = parent.join(format!(".peering-{:032x}.tmp", u128::from_be_bytes(name)));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.write(true).create_new(true).open(&temp)?;
         let result = (|| -> Result<()> {
             file.write_all(&self.encode())?;
             file.sync_all()?;

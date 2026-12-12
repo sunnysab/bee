@@ -65,7 +65,39 @@ import_prefixes = ["10.50.0.0/24"]
 
 1. 双方通过可信渠道分别核对并固定对端 NetworkID 和治理根公钥。各自用治理根签署 `ExportDeclaration`，在 `credential_issuers` 列出获委派的签发公钥。发布方是出示 grant 的网络，接收方是另一网络；A 的方向为 `PublisherToRecipient`，B 的方向为 `RecipientToPublisher`。两份声明的 `scope.sources` 均覆盖 A 的来源范围，`scope.destinations` 均覆盖 B 的目标范围。
 2. 每侧验证对端声明的根签名、有效期和范围，保存完整的 `PED1` 编码。用 `peering_content_digest` 计算完整编码的 BLAKE3 摘要。`PeeringObservationKey` 使用声明的发布方、接收方、方向和 grant 的 `audience` 作为 `scope`。将核实后的代次、版本及摘要写入本地 `PeeringObservationStore` 并持久化，保留已有拒绝和暂停状态。通过本地治理提交 `peering_approval`，以该键的 `digest()` 为 `import_key`，批准相同代次、版本及声明摘要。
-3. 用 `bee peering grant` 生成本机凭据，用 `bee peering expectation` 生成对端预期；各自的 `--declaration` 使用对应发布方的声明摘要。声明及观察记录由治理侧通过 `bee-core` 生成，以上两条 CLI 命令只生成凭据和预期。两端更新材料后重启成员，再检查应用往返。
+3. 用 `bee peering grant` 生成本机凭据，用 `bee peering expectation` 生成对端预期；各自的 `--declaration` 使用对应发布方的声明摘要。两端更新材料后重启成员，再检查应用往返。
+
+### 签发、观察和批准
+
+以下 Bash 示例在 Linux 上以各自治理服务的运行账户执行。`A`、`B` 为 NetworkID，`RA`、`RB` 为独立核实的治理根公钥，`AUD` 是双方约定的非零准入组标识；这些值均为 64 位小写十六进制。`KEY` 为本侧治理根身份文件，`DIR` 为本侧独占的 `0700` 目录。示例使用治理根签发本网 grant，也可以将 `--credential-issuer` 换成获委派的签发公钥。`--credential-issuer`、`--source` 和 `--destination` 可以重复，每项传一个值。
+
+```bash
+# A 侧。B 侧改为 LOCAL=$B REMOTE=$A ROOT=$RB OTHER=$RA SEND=recipient-to-publisher RECV=publisher-to-recipient
+LOCAL=$A REMOTE=$B ROOT=$RA OTHER=$RB SEND=publisher-to-recipient RECV=recipient-to-publisher
+pair=(--local-network "$LOCAL" --remote-network "$REMOTE")
+local_digest=$(bee peering declaration "${pair[@]}" --signer "$KEY" \
+  --generation 1 --version 1 --valid-seconds 86400 --purpose "$SEND" \
+  --credential-issuer "$ROOT" --source 10.40.0.0/24 --destination 10.50.0.0/24 \
+  --out "$DIR/local-declaration")
+```
+
+双方只交换签好的声明，在本地以 `0600` 保存为 `$DIR/remote-declaration`。`STATE` 指向本侧运行中治理服务的 `management.state`，`CONTROL` 和 `ADMIN` 分别是该服务的成员和管理 socket。治理服务与转发成员可以分开部署。执行以下命令时保持观察文件由单一写入者维护：
+
+```bash
+remote=("${pair[@]}" --remote-root "$OTHER" --audience "$AUD" \
+  --purpose "$RECV" --declaration-file "$DIR/remote-declaration")
+observe=("${remote[@]}" --socket "$CONTROL" --state-file "$STATE" --out "$DIR/observations")
+bee peering observation "${observe[@]}" --initialize
+# 核对输出的签发者、范围、期限、版本和对端提供的摘要，将确认的摘要设为 REMOTE_DIGEST。
+bee peering approve "${remote[@]}" --declaration "$REMOTE_DIGEST" \
+  --observations-file "$DIR/observations" --admin-key "$KEY" --signer "$KEY" \
+  --socket "$ADMIN" --wait
+bee peering observation "${observe[@]}"
+```
+
+`--initialize` 仅用于首次新建观察文件。后续观察省略它，缺失、损坏或权限不符的文件会报错。同版本异文会持久化暂停并返回 `PEERING_VERSION_CONFLICT`。批准引用完整声明作为范围上限，转发仍受本地前缀限制。更新批准时加 `--expected-op`，值取自观察结果的 `expected_op`。已批准的声明更新后，旧权限会被拒绝；治理确认更高版本的批准后，显式执行 `bee peering observation "${observe[@]}" --clear-denial` 解除拒绝。该操作会核验拒绝时记录的治理操作、代次、版本和摘要。确认 `permitted` 为 `true` 后，将对端声明和观察文件分发给本侧转发成员。若提交后等待时出错，用错误中给出的 `OpId` 执行 `bee admin governance op-status OP_ID --socket "$ADMIN" --admin-key "$KEY"` 核实提交结果。
+
+本侧 `grant` 使用 `--declaration "$local_digest" --purpose "$SEND"` 和本侧设备公钥，`expectation` 使用 `--declaration "$REMOTE_DIGEST" --purpose "$RECV"` 和对端设备公钥；各自的代次、版本和签发者均与对应声明一致。`grant` 的有效期最多 300 秒，重启前重新签发。签发者私钥保留在签发端。
 
 成员在启动时读取委派及观察记录，在握手和数据转发时复核本地批准。缺少委派字段返回 `PEERING_DELEGATION_REQUIRED`，签发者未获委派返回 `PEERING_ISSUER_NOT_DELEGATED`，签名无效返回 `BAD_SIGNATURE`，本地批准与观察记录不符或已拒绝返回 `PEERING_APPROVAL_REQUIRED`。每侧会话最晚在双方 grant 和该侧验证的对端声明三者中最早的期限结束。对端缩权或撤销由治理侧验签并更新观察记录，再重启成员加载；成员不自动订阅对端撤销通告。
 

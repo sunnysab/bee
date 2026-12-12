@@ -171,7 +171,16 @@ fn help_lists_only_immediate_commands() {
         (&["network"], &["create", "profile", "member"]),
         (&["identity"], &["create", "show"]),
         (&["ticket"], &["issue"]),
-        (&["peering"], &["expectation", "grant"]),
+        (
+            &["peering"],
+            &[
+                "declaration",
+                "observation",
+                "approve",
+                "expectation",
+                "grant",
+            ],
+        ),
         (
             &["admin"],
             &[

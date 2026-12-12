@@ -80,6 +80,10 @@ pub(crate) fn wall() -> Result<u64> {
 }
 
 fn read_config(path: &Path) -> Result<Vec<u8>> {
+    read_protected(path, MAX_CONFIG)
+}
+
+pub(crate) fn read_protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -89,15 +93,15 @@ fn read_config(path: &Path) -> Result<Vec<u8>> {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.permissions().mode() & 0o777 != 0o600
-        || metadata.len() > MAX_CONFIG as u64
+        || metadata.len() > limit as u64
     {
         return Err(Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"));
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
-        .take(MAX_CONFIG as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_CONFIG {
+    if bytes.len() > limit {
         return Err(bad());
     }
     Ok(bytes)

@@ -3,6 +3,7 @@ mod client;
 mod epoch;
 mod governance;
 mod operations;
+mod peering;
 
 use self::client::Client;
 use bee_node::management_rpc::{ActionDto, decode};
@@ -56,6 +57,8 @@ impl<'a> Args<'a> {
         while let Some(word) = iter.next() {
             match word {
                 "--json"
+                | "--initialize"
+                | "--clear-denial"
                 | "--wait"
                 | "--scope-network"
                 | "--relay"
@@ -322,6 +325,19 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         _ => return operations::run(client, &mut args, &words),
     };
     client.output(&result)
+}
+
+pub(super) fn peering(command: &str, args: &[String]) -> ExitCode {
+    exit(Args::parse(args).and_then(|(client, mut args)| {
+        if !args.words.is_empty() {
+            return Err(BAD.into());
+        }
+        match command {
+            "observation" => peering::observe(&client, &mut args),
+            "approve" => governance::mutate(&client, &mut args, &["peering", "approve"]),
+            _ => Err(BAD.into()),
+        }
+    }))
 }
 
 pub(super) fn dispatch(args: &[String]) -> ExitCode {

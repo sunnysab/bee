@@ -2,11 +2,14 @@ use super::result;
 use crate::provision;
 use bee_core::{
     Error, Result,
+    management::peering_content_digest,
     peering::{
-        GrantAddress, GrantExpectation, GrantPurpose, MEMBER_GRANT_MAX_TTL_SECS, MemberGrant,
-        NetworkPairId,
+        AddressScope, ExportDeclaration, GrantAddress, GrantExpectation, GrantPurpose,
+        MEMBER_GRANT_MAX_TTL_SECS, MemberGrant, NetworkPairId,
     },
+    routing::CidrPrefix,
 };
+use bee_node::{management_rpc::hex, network_config::Cidr};
 use std::{collections::HashMap, net::IpAddr, path::Path, process::ExitCode};
 
 fn bad() -> Error {
@@ -14,38 +17,81 @@ fn bad() -> Error {
 }
 
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
+    if matches!(command, "observation" | "approve") {
+        return super::admin::peering(command, args);
+    }
     result("PEERING_FAILED", run(command, args))
 }
 
 fn run(command: &str, args: &[String]) -> Result<()> {
     let mut options = HashMap::new();
     let mut addresses = Vec::new();
+    let mut credential_issuers = Vec::new();
+    let mut scope = AddressScope::default();
     for pair in args.chunks(2) {
         let [name, value] = pair else {
             return Err(bad());
         };
-        if name == "--address" && command == "grant" {
-            addresses.push(value.as_str());
-        } else if !name.starts_with("--") || options.insert(name.as_str(), value.as_str()).is_some()
-        {
+        if value.is_empty() || value.starts_with("--") || !name.starts_with("--") {
             return Err(bad());
+        }
+        match (command, name.as_str()) {
+            ("grant", "--address") => addresses.push(value.as_str()),
+            ("declaration", "--credential-issuer") => {
+                credential_issuers.push(provision::decode(value)?)
+            }
+            ("declaration", "--source") => scope.sources.push(prefix(value)?),
+            ("declaration", "--destination") => scope.destinations.push(prefix(value)?),
+            _ if options.insert(name.as_str(), value.as_str()).is_some() => return Err(bad()),
+            _ => {}
         }
     }
     let mut get = |name| options.remove(name).ok_or_else(bad);
     let local = provision::decode(get("--local-network")?)?;
     let remote = provision::decode(get("--remote-network")?)?;
     NetworkPairId::derive(local, remote)?;
+    let generation = number(get("--generation")?)?;
+    let version = number(get("--version")?)?;
+    let purpose = purpose(get("--purpose")?)?;
+    let output = std::path::absolute(get("--out")?)?;
+    if command == "declaration" {
+        let signer = get("--signer")?;
+        let seconds = number(get("--valid-seconds")?)?;
+        if !options.is_empty()
+            || credential_issuers.is_empty()
+            || scope.sources.is_empty()
+            || scope.destinations.is_empty()
+        {
+            return Err(bad());
+        }
+        credential_issuers.sort_unstable();
+        scope.sources.sort_unstable();
+        scope.destinations.sort_unstable();
+        let signer = bee_node::identity::load(Path::new(signer))?;
+        let now = provision::wall()?;
+        let declaration = ExportDeclaration {
+            publisher: local,
+            recipient: remote,
+            version,
+            issuer: signer.public(),
+            generation,
+            not_before: now,
+            expires: now.checked_add(seconds).ok_or_else(bad)?,
+            gateways: Vec::new(),
+            scope,
+            credential_issuers,
+            direction: purpose,
+            signature: [0; 64],
+        }
+        .sign(&signer)?;
+        let bytes = declaration.encode()?;
+        provision::publish(&output, &bytes, "bee-peering")?;
+        println!("{}", hex(&peering_content_digest(&bytes)));
+        return Ok(());
+    }
     let audience = provision::decode(get("--audience")?)?;
     let declaration = provision::decode(get("--declaration")?)?;
     let subject = provision::decode(get("--subject")?)?;
-    let generation = number(get("--generation")?)?;
-    let version = number(get("--version")?)?;
-    let purpose = match get("--purpose")? {
-        "publisher-to-recipient" => GrantPurpose::PublisherToRecipient,
-        "recipient-to-publisher" => GrantPurpose::RecipientToPublisher,
-        _ => return Err(bad()),
-    };
-    let output = get("--out")?;
     if [audience, declaration, subject].contains(&[0; 32]) {
         return Err(bad());
     }
@@ -108,13 +154,23 @@ fn run(command: &str, args: &[String]) -> Result<()> {
     if !options.is_empty() {
         return Err(bad());
     }
-    let output = Path::new(output);
-    let output = if output.is_absolute() {
-        output.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(output)
-    };
     provision::publish(&output, &bytes, "bee-peering")
+}
+
+pub(super) fn purpose(value: &str) -> Result<GrantPurpose> {
+    match value {
+        "publisher-to-recipient" => Ok(GrantPurpose::PublisherToRecipient),
+        "recipient-to-publisher" => Ok(GrantPurpose::RecipientToPublisher),
+        _ => Err(bad()),
+    }
+}
+
+fn prefix(value: &str) -> Result<CidrPrefix> {
+    let cidr = value.parse::<Cidr>()?;
+    if cidr.to_string() != value {
+        return Err(bad());
+    }
+    CidrPrefix::new(cidr.address(), cidr.prefix_len())
 }
 
 fn number(value: &str) -> Result<u64> {

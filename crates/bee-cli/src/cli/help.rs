@@ -185,6 +185,21 @@ static ROOT: Command = group(
             "Prepare cross-network peering material",
             &[
                 leaf(
+                    "declaration",
+                    "--signer FILE --local-network HEX --remote-network HEX --generation N --version N --purpose publisher-to-recipient|recipient-to-publisher --valid-seconds N --credential-issuer HEX... --source CIDR... --destination CIDR... --out FILE",
+                    "签发本网跨网声明，输出声明摘要",
+                ),
+                leaf(
+                    "observation",
+                    "--local-network HEX --remote-network HEX --remote-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --state-file FILE --out FILE [--initialize | --clear-denial] [--socket FILE] [--json]",
+                    "验证对端声明并持久化观察记录",
+                ),
+                leaf(
+                    "approve",
+                    "--local-network HEX --remote-network HEX --remote-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --declaration HEX --observations-file FILE --signer FILE --admin-key FILE [--expected-op HEX] [--proof HEX] [--socket FILE] [--wait] [--timeout MS] [--json]",
+                    "通过本地治理批准已观察的对端声明",
+                ),
+                leaf(
                     "expectation",
                     "--remote-network HEX --local-network HEX --audience HEX --declaration HEX --subject HEX --issuer HEX --generation N --version N --purpose publisher-to-recipient|recipient-to-publisher --out FILE",
                     "Write a grant expectation file from an approved declaration",
