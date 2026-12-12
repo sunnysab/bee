@@ -55,7 +55,7 @@ const FORWARD_V6: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
 pub(crate) struct Resource {
     name: String,
     index: u32,
-    /// `(st_dev, st_ino)` of `/proc/self/ns/net` at creation time.
+    /// `(st_dev, st_ino)` of `/proc/thread-self/ns/net` at creation time.
     netns: (u64, u64),
     /// `RTMGRP_LINK` subscription opened before the interface, never re-created.
     watcher: OwnedFd,
@@ -903,29 +903,33 @@ impl Resource {
         if state.dead {
             return Err(Error::Invalid("HOST_TUN_LOST"));
         }
-        let current = netns().ok();
-        let mapped = match index_of(&self.name) {
-            Ok(index) => name_of(index).ok().map(|name| (index, name)),
-            Err(_) => None,
-        };
-        let verdict = match (current, mapped) {
-            (Some(current), Some((index, name))) => {
-                if current != self.netns {
-                    Err("HOST_NETNS_CHANGED")
-                } else if index != self.index {
-                    Err("HOST_TUN_IFINDEX")
-                } else if name != self.name {
-                    Err("HOST_TUN_NAME")
-                } else {
-                    Ok(())
-                }
-            }
-            _ => Err("HOST_TUN_LOST"),
-        };
-        match verdict {
-            Ok(()) => Ok(()),
-            Err(code) => Err(lost(&mut state, code)),
+        // watcher 固定在创建设备的网络命名空间；每次都先确认调用线程仍在其中。
+        match netns() {
+            Ok(current) if current == self.netns => {}
+            Ok(_) => return Err(lost(&mut state, "HOST_NETNS_CHANGED")),
+            Err(_) => return Err(lost(&mut state, "HOST_TUN_LOST")),
         }
+        // 在已打开的 netlink socket 上查询双向映射，避免 libc 为每个方向创建临时 socket。
+        let fd = self.watcher.as_raw_fd();
+        let mut request = crate::tun::request(&self.name);
+        let expected = request.ifr_name;
+        // SAFETY: watcher 存活，接口名在创建时已验证，request 是可写的 Linux ifreq。
+        if unsafe { libc::ioctl(fd, libc::SIOCGIFINDEX as _, &mut request) } != 0 {
+            return Err(lost(&mut state, "HOST_TUN_LOST"));
+        }
+        // SAFETY: 成功的 SIOCGIFINDEX 已写入 ifru_ifindex。
+        if unsafe { request.ifr_ifru.ifru_ifindex } as u32 != self.index {
+            return Err(lost(&mut state, "HOST_TUN_IFINDEX"));
+        }
+        request.ifr_name.fill(0);
+        // SAFETY: 同一个 ifreq 仍持有刚查询的索引，ifr_name 可供内核写入。
+        if unsafe { libc::ioctl(fd, libc::SIOCGIFNAME as _, &mut request) } != 0 {
+            return Err(lost(&mut state, "HOST_TUN_LOST"));
+        }
+        if request.ifr_name != expected {
+            return Err(lost(&mut state, "HOST_TUN_NAME"));
+        }
+        Ok(())
     }
 
     /// Reads current host addresses and all routing tables within one deadline.
@@ -1338,7 +1342,7 @@ fn should_restore(written: bool, value: &str) -> bool {
 }
 
 fn netns() -> Result<(u64, u64)> {
-    let metadata = std::fs::metadata("/proc/self/ns/net")
+    let metadata = std::fs::metadata("/proc/thread-self/ns/net")
         .map_err(|_| Error::Invalid("HOST_NETNS_UNAVAILABLE"))?;
     Ok((metadata.dev(), metadata.ino()))
 }
@@ -3017,24 +3021,12 @@ priority = 5200";
         );
     }
 
-    /// The argv shapes the helper actually emits are subcommands — `["link","set",…]`,
-    /// `["-4","address","add",…]` — never a program path. A check comparing `args[0]` with the
-    /// pinned `ip` path therefore refused every request, and testing `check_args` alone could not
-    /// catch it: `check_args` was always the correct half.
-    ///
-    /// This drives `run()` itself, the function that had the defect, with the real pinned `ip`
-    /// and the real `lo` interface. Nothing needs root: the point is which error comes back. A
-    /// gate that refuses returns HOST_COMMAND_REFUSED before any child exists; an accepted shape
-    /// reaches `execve`, so it can only come back Ok or with the child's own exit code
-    /// (`HOST_IP_TEST`, here EPERM for a link write). Those are the only two outcomes a spawned
-    /// child can produce, which is what makes "the gate passed" observable.
-    #[test]
-    fn run_drives_the_three_subcommand_shapes_without_refusing() {
+    fn loopback_resource() -> Resource {
         let name = String::from("lo");
         let index = index_of(&name).unwrap();
         let mut config = config("");
         config.tun_name = name.clone();
-        let resource = Resource {
+        Resource {
             name,
             index,
             netns: netns().unwrap(),
@@ -3056,7 +3048,40 @@ priority = 5200";
                     endpoints: set(&[]),
                 }),
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn host_identity_rechecks_the_index_and_keeps_a_failed_device_closed() {
+        let mut resource = loopback_resource();
+        resource.check().unwrap();
+        let index = resource.index;
+        resource.index = index + 1;
+        assert!(matches!(
+            resource.check(),
+            Err(Error::Invalid("HOST_TUN_IFINDEX"))
+        ));
+        resource.index = index;
+        assert!(matches!(
+            resource.check(),
+            Err(Error::Invalid("HOST_TUN_LOST"))
+        ));
+    }
+
+    /// The argv shapes the helper actually emits are subcommands — `["link","set",…]`,
+    /// `["-4","address","add",…]` — never a program path. A check comparing `args[0]` with the
+    /// pinned `ip` path therefore refused every request, and testing `check_args` alone could not
+    /// catch it: `check_args` was always the correct half.
+    ///
+    /// This drives `run()` itself, the function that had the defect, with the real pinned `ip`
+    /// and the real `lo` interface. Nothing needs root: the point is which error comes back. A
+    /// gate that refuses returns HOST_COMMAND_REFUSED before any child exists; an accepted shape
+    /// reaches `execve`, so it can only come back Ok or with the child's own exit code
+    /// (`HOST_IP_TEST`, here EPERM for a link write). Those are the only two outcomes a spawned
+    /// child can produce, which is what makes "the gate passed" observable.
+    #[test]
+    fn run_drives_the_three_subcommand_shapes_without_refusing() {
+        let resource = loopback_resource();
         let deadline = Instant::now() + Duration::from_secs(10);
         for argv in [
             vec!["link", "set", "dev", "lo", "up"],

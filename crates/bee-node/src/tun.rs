@@ -687,7 +687,7 @@ fn check_name(name: &str) -> std::io::Result<()> {
     }
 }
 
-fn request(name: &str) -> libc::ifreq {
+pub(crate) fn request(name: &str) -> libc::ifreq {
     // SAFETY: `ifreq` is C plain old data (a name array and a union of integers/pointers); all
     // zero is a valid value, and the name is copied byte-wise below.
     let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
