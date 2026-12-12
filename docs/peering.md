@@ -46,12 +46,14 @@ B 网络的普通成员按对称关系配置。每份成员配置最多 32 项 p
 
 每侧管理员须通过其治理链提交匹配该 context 的 firewall 规则；成员级 ACL、packet ACL、Service 授权及网关 firewall 分别生效。`bee member status --json` 的 `peering.mappings[].context` 给出规则所需的 context，`role`、`handshake` 和 `last_rejection` 报告本机状态。治理 API 的 `management.prepare_op` / `management.submit_op` 接受 `put_firewall_rule` 操作，规则包含 context、规则 ID、优先级、发起方向、源目的前缀、协议、端口或 ICMP 类型、效果及有效期；签名和提交方式见[管理 API](management-api.md)。确认两边的规则和会话均有效，再以两端应用往返检查交付。
 
-## 动态成员到网关的委派
+## 动态成员直连
 
-`[peering_dynamic]` 与 `[[peering]]` 互斥。以下为 A 成员主动连接 B 网关的配置片段。B 侧交换网络和前缀、固定 A 的治理根，省略 `endpoints`，使用 B 本机凭据和 A 的声明、预期及本地观察记录。四个文件都应由运行成员的用户拥有，权限设为 `0600`。
+`[[peering_dynamic]]` 与 `[[peering]]` 互斥。每个对端配置一项，最多 64 项；单条链路也可使用 `[peering_dynamic]`。以下为 A1 主动连接 B1 的配置片段。B1 侧交换网络和前缀、固定 A 的治理根，使用 B1 本机凭据和 A1 的声明、预期及本地观察记录。四个文件都应由运行成员的用户拥有，权限设为 `0600`。
+
+动态直连只使用成员地址，IPv4 写 `/32`，IPv6 写 `/128`。导出地址必须属于本机且列在本机 grant 中，导入地址必须列在该对端握手出示的 grant 中。不同链路可以重复导出同一个本机地址。例如 A1 连接 B2 时，另加一项，保留 `10.40.0.1/32`，将导入地址改为 `10.50.0.2/32`，并使用 B2 对应的预期和 endpoint。各链路导入地址全局唯一，不能与导出或底层地址重叠。同一项内不能重复前缀。静态映射仍禁止任何前缀重叠。
 
 ```toml
-[peering_dynamic]
+[[peering_dynamic]]
 remote_network = "B_NETWORK_ID"
 remote_root = "B_GOVERNANCE_PUBLIC_KEY"
 declaration_file = "/var/lib/bee/peering/remote-declaration"
@@ -59,8 +61,8 @@ observations_file = "/var/lib/bee/peering/observations"
 expectation_file = "/var/lib/bee/peering/expectation"
 grant_file = "/var/lib/bee/peering/grant"
 endpoints = ["192.0.2.20:51820"]
-export_prefixes = ["10.40.0.0/24"]
-import_prefixes = ["10.50.0.0/24"]
+export_prefixes = ["10.40.0.1/32"]
+import_prefixes = ["10.50.0.1/32"]
 ```
 
 1. 双方通过可信渠道分别核对并固定对端 NetworkID 和治理根公钥。各自用治理根签署 `ExportDeclaration`，在 `credential_issuers` 列出获委派的签发公钥。发布方是出示 grant 的网络，接收方是另一网络；A 的方向为 `PublisherToRecipient`，B 的方向为 `RecipientToPublisher`。两份声明的 `scope.sources` 均覆盖 A 的来源范围，`scope.destinations` 均覆盖 B 的目标范围。

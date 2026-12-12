@@ -1398,9 +1398,10 @@ async fn serve_config(
         dns: dns_bind,
         ..
     } = cfg;
-    let host_ipv6 = host
-        .as_ref()
-        .is_some_and(|policy| policy.supports_ipv6(routing.is_some() || !peering.is_empty()));
+    let host_ipv6 = host.as_ref().is_some_and(|policy| {
+        policy
+            .supports_ipv6(routing.is_some() || !peering.is_empty() || !peering_dynamic.is_empty())
+    });
     // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
     // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
     let startup = crate::enrollment::Startup {
@@ -1530,6 +1531,8 @@ async fn serve_config(
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
+        let mut links = Vec::with_capacity(peering_dynamic.len());
+        let mut renewals = Vec::with_capacity(peering_dynamic.len());
         for spec in peering_dynamic {
             let trust = node.authorize_dynamic_peering(
                 spec.expectation,
@@ -1538,14 +1541,17 @@ async fn serve_config(
                 &spec.observations,
                 initial,
             )?;
-            let context = node.register_dynamic_link(crate::peering::DynamicLinkConfig {
+            links.push(crate::peering::DynamicLinkConfig {
                 local_grant: spec.grant,
                 trust,
                 endpoints: spec.endpoints,
                 export_prefixes: spec.export_prefixes,
                 import_prefixes: spec.import_prefixes,
-            })?;
-            if let Some((authority, delegation)) = spec.renewal {
+            });
+            renewals.push(spec.renewal);
+        }
+        for (context, renewal) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
+            if let Some((authority, delegation)) = renewal {
                 node.enable_link_grant_renewal(context, authority, delegation, initial)?;
             }
         }

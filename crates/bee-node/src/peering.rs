@@ -35,6 +35,8 @@ pub use dynamic::{
 
 #[cfg(target_os = "linux")]
 mod routes;
+#[cfg(target_os = "linux")]
+pub(crate) use routes::member_prefix;
 
 /// 本机静态批准的跨网地址范围；仅本网指定网关建立对应的 peering 会话。
 #[derive(Clone, Debug)]
@@ -332,6 +334,8 @@ impl Peering {
     pub(crate) fn endpoint_ips(&self) -> impl Iterator<Item = std::net::IpAddr> + '_ {
         self.endpoints
             .keys()
+            .copied()
+            .chain(self.dynamic_endpoints())
             .map(|address| address.ip().to_canonical())
     }
 }
@@ -1419,7 +1423,7 @@ mod tests {
     ) -> Node {
         let sequence_file = dir.join(name);
         let initialize = !sequence_file.with_extension("management").exists();
-        Node::bind_member(
+        let mut node = Node::bind_member(
             identity,
             crate::enrollment::Config {
                 ticket: ticket.clone(),
@@ -1438,7 +1442,23 @@ mod tests {
             WALL,
             0,
         )
-        .unwrap()
+        .unwrap();
+        if !node.management_state().unwrap().claims().is_empty() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                node.management_tick(WALL, bee_core::ipam::OBSERVE_MS)
+                    .unwrap();
+                if node
+                    .address_view()
+                    .is_some_and(|view| !view.entries.is_empty())
+                {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
+        node
     }
 
     fn setup(dir: &Path) -> ([Node; 2], PeerContextId, Identity, Ticket) {
@@ -1465,34 +1485,64 @@ mod tests {
         node: &Identity,
         root: &Identity,
         declaration: &ExportDeclaration,
+        address: [u8; 4],
     ) {
-        use bee_core::management::{Action, Claims, Op, PERMANENT, PeeringApproval, State};
+        use bee_core::management::{
+            self as gov, Action, Claims, Op, PERMANENT, PeeringApproval, State,
+        };
         let network = declaration.recipient;
         let mut state = State::new(network, root.public(), 1).unwrap();
-        let op = Op::signed(
-            root,
-            Claims {
-                network,
-                epoch: 1,
-                author_seq: 1,
-                issued: WALL,
-                expires: PERMANENT,
-                capability_proof: [0; 32],
-                parents: vec![],
-            },
-            Action::PeeringApproval(PeeringApproval {
-                import_key: observation_key(declaration).digest().unwrap(),
-                generation: declaration.generation,
-                version: declaration.version,
-                digest: peering_content_digest(&declaration.encode().unwrap()),
-                limits: [5; 32],
-                expected_op: [0; 32],
-                enabled: true,
-            }),
-        )
-        .unwrap();
-        let commit = state.prepare(op, root, WALL).unwrap();
-        state.accept(commit).unwrap();
+        let mut apply = |action| {
+            let op = Op::signed(
+                root,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: state.next_root_sequence().unwrap(),
+                    issued: WALL,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, root, WALL).unwrap();
+            state.accept(commit).unwrap();
+        };
+        apply(Action::SetIpPool(gov::SetIpPool {
+            pool: [1; 16],
+            realm: [1; 16],
+            address: [address[0], address[1], address[2], 0].into(),
+            prefix_len: 24,
+            kind: gov::PoolKind::Member,
+            lease_secs: 3600,
+        }));
+        apply(Action::AddMember(gov::AddMember {
+            node: node.id(),
+            expires: PERMANENT,
+            relay: false,
+            data: true,
+        }));
+        apply(Action::ReserveAddress(gov::ReserveAddress {
+            claim: [1; 32],
+            realm: [1; 16],
+            pool: [1; 16],
+            node: node.id(),
+            address: address.into(),
+            kind: gov::ClaimKind::Static,
+            generation: 1,
+            valid_until: PERMANENT,
+        }));
+        apply(Action::PeeringApproval(PeeringApproval {
+            import_key: observation_key(declaration).digest().unwrap(),
+            generation: declaration.generation,
+            version: declaration.version,
+            digest: peering_content_digest(&declaration.encode().unwrap()),
+            limits: [5; 32],
+            expected_op: [0; 32],
+            enabled: true,
+        }));
         crate::management::initialize_rejoin(
             &crate::management::Config {
                 state_file: dir.join(name).with_extension("management"),
@@ -1537,8 +1587,8 @@ mod tests {
         let a_ticket = ticket(&a_root, a_id.0, a.public());
         let b_ticket = ticket(&b_root, b_id.0, b.public());
         if let Some([local, remote]) = declarations {
-            approve(dir, "a", &a, &a_root, remote);
-            approve(dir, "b", &b, &b_root, local);
+            approve(dir, "a", &a, &a_root, remote, [10, 1, 0, 1]);
+            approve(dir, "b", &b, &b_root, local, [10, 2, 0, 1]);
         }
         let mut a = bind_member(dir, a, &a_ticket, a_root.public(), "a");
         let mut b = bind_member(dir, b, &b_ticket, b_root.public(), "b");

@@ -1,13 +1,75 @@
-use super::PeeringRoute;
+use super::{DynamicLink, PeeringRoute};
 use crate::Node;
 use bee_core::{
     Error, NodeId, PeerContextId, Result,
     packet::PacketView,
+    peering::MemberGrant,
     routing::{CidrPrefix, reserved_destination},
 };
-use std::{collections::BTreeSet, net::IpAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
+
+pub(crate) fn member_prefix(prefix: CidrPrefix) -> bool {
+    prefix.prefix_len() == if prefix.addr().is_ipv4() { 32 } else { 128 }
+}
+
+fn granted(prefixes: &[CidrPrefix], grant: &MemberGrant) -> bool {
+    prefixes
+        .iter()
+        .all(|p| grant.addresses.iter().any(|a| a.address == p.addr()))
+}
 
 impl PeeringRoute {
+    pub(super) fn check_import_grant(&self, grant: &MemberGrant) -> Result<()> {
+        if !granted(&self.import_prefixes, grant) {
+            return Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_export_grant(&self, grant: &MemberGrant) -> Result<()> {
+        if !granted(&self.export_prefixes, grant) {
+            return Err(Error::Invalid("PEERING_EXPORT_NOT_GRANTED"));
+        }
+        Ok(())
+    }
+
+    // 只有动态直连的本机精确导出可以复用；记录最近一次导出的 context，拒绝链路内重复。
+    fn check_prefixes(
+        &self,
+        prefixes: &mut BTreeMap<CidrPrefix, Option<PeerContextId>>,
+        dynamic: bool,
+    ) -> Result<()> {
+        for (side, opposite, export) in [
+            (&self.export_prefixes, &self.import_prefixes, true),
+            (&self.import_prefixes, &self.export_prefixes, false),
+        ] {
+            for &prefix in side {
+                let shared = dynamic && export;
+                if prefix.is_default()
+                    || !prefix.routable()
+                    || prefix.addr().to_canonical() != prefix.addr()
+                    || (dynamic && !member_prefix(prefix))
+                    || prefixes.iter().any(|(other, owner)| {
+                        other.overlaps(&prefix)
+                            && !(shared
+                                && *other == prefix
+                                && owner.is_some_and(|id| id != self.context))
+                    })
+                    || !opposite
+                        .iter()
+                        .any(|p| p.addr().is_ipv4() == prefix.addr().is_ipv4())
+                {
+                    return Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"));
+                }
+                prefixes.insert(prefix, shared.then_some(self.context));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn exports(&self, address: IpAddr) -> bool {
         self.export_prefixes.iter().any(|p| host(*p, address))
     }
@@ -33,7 +95,7 @@ impl Node {
         if !self.peering.routes.is_empty() {
             return Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"));
         }
-        self.validate_peering_routes(&routes, None)?;
+        self.validate_peering_routes(&routes, &[])?;
         self.peering.routes = routes;
         Ok(())
     }
@@ -43,7 +105,7 @@ impl Node {
         if self.peering.routes.is_empty() {
             return self.configure_peering_routes(vec![route]);
         }
-        self.validate_peering_routes(std::slice::from_ref(&route), None)?;
+        self.validate_peering_routes(std::slice::from_ref(&route), &[])?;
         self.peering.routes.push(route);
         Ok(())
     }
@@ -51,58 +113,60 @@ impl Node {
     pub(super) fn validate_peering_routes(
         &self,
         routes: &[PeeringRoute],
-        candidate: Option<PeerContextId>,
+        candidates: &[DynamicLink],
     ) -> Result<()> {
         super::validate_forwarding_mtu(
             self.transports.tun_mtu,
             self.session_engine.supports_fragmentation(),
         )?;
-        let mut contexts: BTreeSet<_> = self
-            .peering
-            .routes
+        let mut contexts = BTreeSet::new();
+        let mut endpoints = self.host_endpoints()?;
+        let mut prefixes = BTreeMap::new();
+        for route in &self.peering.routes {
+            contexts.insert(route.context);
+            let dynamic = self.peering.dynamic_session(route.context).is_some()
+                && !self.peering.peers.contains_key(&route.context.bytes());
+            route.check_prefixes(&mut prefixes, dynamic)?;
+        }
+        let pending = candidates
             .iter()
-            .map(|route| route.context)
-            .collect();
-        let mut prefixes: BTreeSet<CidrPrefix> = self
-            .peering
-            .routes
-            .iter()
-            .flat_map(|route| route.export_prefixes.iter().chain(&route.import_prefixes))
-            .copied()
-            .collect();
-        for route in routes {
-            if route.context.bytes() == self.trust.network
+            .filter_map(|link| link.route.as_ref().map(|route| (route, Some(link))));
+        for (route, candidate) in routes.iter().map(|route| (route, None)).chain(pending) {
+            let key = route.context.bytes();
+            let registered = self.peering.dynamic_links.get(&key);
+            if key == self.trust.network
                 || !contexts.insert(route.context)
                 || route.local_gateway == [0; 32]
                 || (route.local_gateway == self.id())
-                    != (candidate == Some(route.context) || self.has_peering_context(route.context))
+                    != (candidate.is_some() || self.has_peering_context(route.context))
+                || (candidate.is_none()
+                    && registered.is_some()
+                    && !self.has_peering_context(route.context))
                 || route.export_prefixes.is_empty()
                 || route.import_prefixes.is_empty()
             {
                 return Err(Error::Invalid("BAD_PEERING_ROUTE"));
             }
-            if let Some(entry) = self.peering.dynamic_session(route.context) {
-                entry
-                    .trust
-                    .check_routes(&route.export_prefixes, &route.import_prefixes)?;
-            }
-            for (side, opposite) in [
-                (&route.export_prefixes, &route.import_prefixes),
-                (&route.import_prefixes, &route.export_prefixes),
-            ] {
-                for &prefix in side {
-                    if prefix.is_default()
-                        || !prefix.routable()
-                        || prefix.addr().to_canonical() != prefix.addr()
-                        || prefixes.iter().any(|p| p.overlaps(&prefix))
-                        || !opposite
-                            .iter()
-                            .any(|p| p.addr().is_ipv4() == prefix.addr().is_ipv4())
-                    {
-                        return Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"));
-                    }
-                    prefixes.insert(prefix);
+            let dynamic =
+                candidate.or_else(|| registered.filter(|_| !self.peering.peers.contains_key(&key)));
+            route.check_prefixes(&mut prefixes, dynamic.is_some())?;
+            if let Some(link) = dynamic {
+                self.check_direct_route(route, &link.local_grant)?;
+                for &endpoint in &link.endpoints {
+                    self.peering_endpoint(endpoint)?;
+                    endpoints.insert(endpoint.ip().to_canonical());
                 }
+            }
+        }
+        // 尚未完成握手的长期链路也已占用对应前缀。
+        for route in self
+            .peering
+            .dynamic_links
+            .values()
+            .filter_map(|link| link.route.as_ref())
+        {
+            if !contexts.contains(&route.context) {
+                route.check_prefixes(&mut prefixes, true)?;
             }
         }
         if self
@@ -113,12 +177,36 @@ impl Node {
         {
             return Err(Error::Invalid("BAD_PEERING_ROUTE"));
         }
-        let endpoints = self.host_endpoints()?;
         if prefixes
-            .iter()
+            .keys()
             .any(|prefix| endpoints.iter().any(|ip| prefix.contains(*ip)))
         {
             return Err(Error::Invalid("PEERING_UNDERLAY_PREFIX_CONFLICT"));
+        }
+        Ok(())
+    }
+
+    fn check_direct_route(&self, route: &PeeringRoute, grant: &MemberGrant) -> Result<()> {
+        route.check_export_grant(grant)?;
+        // 启动时转发表尚未发布，直接按当前治理视图核对非 Guest 成员归属。
+        let view = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        let wall = view.wall_at(None);
+        if route
+            .export_prefixes
+            .iter()
+            .any(|p| view.addresses.member_owner_at(p.addr(), &view.state, wall) != Some(self.id()))
+        {
+            return Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"));
+        }
+        if let Some(entry) = self.peering.dynamic_session(route.context) {
+            entry
+                .trust
+                .check_routes(&route.export_prefixes, &route.import_prefixes)?;
+            route.check_import_grant(&entry.session.grant)?;
         }
         Ok(())
     }
@@ -268,6 +356,24 @@ mod tests {
             local_gateway: [42; 32],
             export_prefixes: vec![CidrPrefix::new([10, index, 0, 0].into(), 24).unwrap()],
             import_prefixes: vec![CidrPrefix::new([10, index + 20, 0, 0].into(), 24).unwrap()],
+        }
+    }
+
+    #[test]
+    fn only_dynamic_host_exports_can_repeat() {
+        let mut a = route(1);
+        let mut b = route(2);
+        a.export_prefixes = vec![CidrPrefix::new("fd40::1".parse().unwrap(), 128).unwrap()];
+        b.export_prefixes = a.export_prefixes.clone();
+        a.import_prefixes = vec![CidrPrefix::new("fd50::1".parse().unwrap(), 128).unwrap()];
+        b.import_prefixes = vec![CidrPrefix::new("fd50::2".parse().unwrap(), 128).unwrap()];
+        for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut prefixes = BTreeMap::new();
+            a.check_prefixes(&mut prefixes, first).unwrap();
+            assert_eq!(
+                b.check_prefixes(&mut prefixes, second).is_ok(),
+                first && second
+            );
         }
     }
 

@@ -54,13 +54,21 @@ impl DynamicPeeringTrust {
                 (node.trust.network, node.id()),
                 (grant.publisher, grant.node_id()),
             )?;
+            // 首次握手尚未发布路由，替换握手也必须核对新凭据。
             if let Some(route) = node
                 .peering
-                .routes
-                .iter()
-                .find(|route| route.context == context)
+                .dynamic_links
+                .get(&context.bytes())
+                .and_then(|link| link.route.as_ref())
+                .or_else(|| {
+                    node.peering
+                        .routes
+                        .iter()
+                        .find(|route| route.context == context)
+                })
             {
                 self.check_routes(&route.export_prefixes, &route.import_prefixes)?;
+                route.check_import_grant(grant)?;
             }
         }
         let allowed = match grant.purpose {
@@ -163,7 +171,7 @@ pub(crate) struct DynamicLink {
     pub(crate) local_grant: MemberGrant,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
-    endpoints: Vec<SocketAddr>,
+    pub(super) endpoints: Vec<SocketAddr>,
     // 手动发起的单次会话由调用方安装路由，关闭时一并释放链路。
     pub(super) route: Option<PeeringRoute>,
     attempt: Option<DynamicAttempt>,
@@ -197,6 +205,20 @@ fn dynamic_roles(local: GrantPurpose, remote: GrantPurpose) -> Result<(Role, Rol
 }
 
 impl Peering {
+    #[cfg(target_os = "linux")]
+    pub(super) fn dynamic_endpoints(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.dynamic_links.values().flat_map(|link| {
+            link.endpoints
+                .iter()
+                .copied()
+                .chain(link.active.as_ref().map(|entry| entry.endpoint.address))
+                .chain(link.attempt.as_ref().map(|attempt| match attempt {
+                    DynamicAttempt::Noise(noise) => noise.endpoint.address,
+                    DynamicAttempt::Pending(entry) => entry.endpoint.address,
+                }))
+        })
+    }
+
     pub(super) fn dynamic_handshakes(&self) -> usize {
         self.dynamic_links
             .values()
@@ -252,25 +274,41 @@ impl Node {
 
     /// 注册长期链路。调用方负责核验本地授权的签发资格、撤销状态和上级有效期限。
     pub fn register_dynamic_link(&mut self, config: DynamicLinkConfig) -> Result<PeerContextId> {
-        let DynamicLinkConfig {
-            local_grant,
-            trust,
-            endpoints,
-            export_prefixes,
-            import_prefixes,
-        } = config;
-        let id = self.dynamic_link_id(&local_grant, &trust.expected)?;
-        let context = id.context()?;
-        let key = context.bytes();
-        if self.peering.peers.contains_key(&key) || self.peering.dynamic_links.contains_key(&key) {
-            return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
+        Ok(self.register_dynamic_links(vec![config])?[0])
+    }
+
+    /// 全部候选通过校验后再注册，避免配置顺序决定哪条链路先占用路由。
+    pub(crate) fn register_dynamic_links(
+        &mut self,
+        configs: Vec<DynamicLinkConfig>,
+    ) -> Result<Vec<PeerContextId>> {
+        if configs.is_empty() {
+            return Ok(Vec::new());
         }
-        trust.check_approval(self)?;
-        trust.check_routes(&export_prefixes, &import_prefixes)?;
-        local_grant.encode()?;
-        self.peering.dynamic_links.insert(
-            key,
-            DynamicLink {
+        let mut contexts = Vec::with_capacity(configs.len());
+        let mut links = Vec::with_capacity(configs.len());
+        for config in configs {
+            let DynamicLinkConfig {
+                local_grant,
+                trust,
+                endpoints,
+                export_prefixes,
+                import_prefixes,
+            } = config;
+            let id = self.dynamic_link_id(&local_grant, &trust.expected)?;
+            let context = id.context()?;
+            let key = context.bytes();
+            if self.peering.peers.contains_key(&key)
+                || self.peering.dynamic_links.contains_key(&key)
+                || contexts.contains(&context)
+            {
+                return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
+            }
+            trust.check_approval(self)?;
+            trust.check_routes(&export_prefixes, &import_prefixes)?;
+            local_grant.encode()?;
+            contexts.push(context);
+            links.push(DynamicLink {
                 id,
                 trust,
                 local_grant,
@@ -286,9 +324,14 @@ impl Node {
                 attempt: None,
                 active: None,
                 next_attempt_ms: 0,
-            },
-        );
-        Ok(context)
+            });
+        }
+        #[cfg(target_os = "linux")]
+        self.validate_peering_routes(&[], &links)?;
+        self.peering
+            .dynamic_links
+            .extend(contexts.iter().map(|context| context.bytes()).zip(links));
+        Ok(contexts)
     }
 
     /// `remote_root` 须从可信渠道独立固定；声明内的公钥不提供信任依据。
@@ -736,12 +779,10 @@ impl Node {
     /// 校验候选路由时尚未发布会话；提交前再检查一次并发握手安装的前缀。
     #[cfg(target_os = "linux")]
     fn dynamic_candidate_route(&self, key: [u8; 32]) -> Result<Option<&PeeringRoute>> {
-        let Some(route) = self
-            .peering
-            .dynamic_links
-            .get(&key)
-            .and_then(|link| link.route.as_ref())
-        else {
+        let Some(link) = self.peering.dynamic_links.get(&key) else {
+            return Ok(None);
+        };
+        let Some(route) = &link.route else {
             return Ok(None);
         };
         if self
@@ -752,7 +793,7 @@ impl Node {
         {
             return Ok(None);
         }
-        self.validate_peering_routes(std::slice::from_ref(route), Some(route.context))?;
+        self.validate_peering_routes(&[], std::slice::from_ref(link))?;
         Ok(Some(route))
     }
 
@@ -948,7 +989,15 @@ impl Node {
             return Err(Error::Invalid("PEERING_SESSION_RESOURCE_LIMITED"));
         }
         #[cfg(target_os = "linux")]
-        self.dynamic_candidate_route(link.context()?.bytes())?;
+        if let Some(route) = self
+            .peering
+            .dynamic_links
+            .get(&link.context()?.bytes())
+            .and_then(|link| link.route.as_ref())
+        {
+            route.check_export_grant(local_grant)?;
+            self.dynamic_candidate_route(link.context()?.bytes())?;
+        }
         self.prepare_dynamic_label(&mut entry, now)?;
         Ok(entry)
     }
@@ -1485,7 +1534,7 @@ mod tests {
             expires: WALL + 200,
             purpose: declaration.direction,
             addresses: vec![bee_core::peering::GrantAddress {
-                address: "10.1.0.1".parse().unwrap(),
+                address: [10, declaration.publisher[0], 0, 1].into(),
                 generation: 1,
                 expires: WALL + 200,
             }],
@@ -1792,13 +1841,12 @@ mod tests {
         assert_eq!(session.hop.hash, other.hop.hash);
     }
 
-    /// 一对最小的 IPv4 前缀：两侧不能重叠，所以取两个不同的网段。
     fn prefixes() -> Vec<CidrPrefix> {
-        vec![CidrPrefix::new("10.91.0.0".parse().unwrap(), 24).unwrap()]
+        vec![CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap()]
     }
 
     fn import_prefixes() -> Vec<CidrPrefix> {
-        vec![CidrPrefix::new("10.92.0.0".parse().unwrap(), 24).unwrap()]
+        vec![CidrPrefix::new([10, 2, 0, 1].into(), 32).unwrap()]
     }
 
     fn peering_dynamic_fixture(
@@ -1825,8 +1873,8 @@ mod tests {
             .configure_dynamic_peering_receiver(
                 right.grant,
                 right.trust,
-                prefixes(),
                 import_prefixes(),
+                prefixes(),
             )
             .unwrap();
         // 该地址未在接收方的既有 PeeringTrust 地址表中登记。
@@ -1910,8 +1958,12 @@ mod tests {
             local_grant: side.grant.clone(),
             trust: side.trust.clone(),
             endpoints,
-            export_prefixes: prefixes(),
-            import_prefixes: import_prefixes(),
+            export_prefixes: vec![CidrPrefix::new(side.grant.addresses[0].address, 32).unwrap()],
+            import_prefixes: if side.grant.purpose == GrantPurpose::PublisherToRecipient {
+                import_prefixes()
+            } else {
+                prefixes()
+            },
         }
     }
 
@@ -1937,6 +1989,74 @@ mod tests {
     }
 
     #[test]
+    fn registration_checks_all_direct_routes_before_installing_any_link() {
+        let dir = TempDir::new("bee-direct-routes");
+        let (mut a, _, issuer) = dynamic_pair(dir.path(), WALL + 300);
+        let other = Identity::generate().unwrap().public();
+        let second = CidrPrefix::new([10, 2, 0, 2].into(), 32).unwrap();
+        for (exports, imports, endpoint, expected) in [
+            (
+                prefixes(),
+                import_prefixes(),
+                None,
+                "BAD_PEERING_ROUTE_PREFIX",
+            ),
+            (prefixes(), prefixes(), None, "BAD_PEERING_ROUTE_PREFIX"),
+            (
+                [prefixes(), prefixes()].concat(),
+                vec![second],
+                None,
+                "BAD_PEERING_ROUTE_PREFIX",
+            ),
+            (
+                prefixes(),
+                vec![second, second],
+                None,
+                "BAD_PEERING_ROUTE_PREFIX",
+            ),
+            (
+                prefixes(),
+                vec![second],
+                Some("10.2.0.1:10000"),
+                "PEERING_UNDERLAY_PREFIX_CONFLICT",
+            ),
+        ] {
+            let first = link_config(&a, vec![]);
+            let mut next = link_config(
+                &a,
+                endpoint.map(|ip| ip.parse().unwrap()).into_iter().collect(),
+            );
+            next.trust.expected.subject = other;
+            next.export_prefixes = exports;
+            next.import_prefixes = imports;
+            assert!(
+                matches!(a.node.register_dynamic_links(vec![first, next]), Err(Error::Invalid(code)) if code == expected)
+            );
+            assert!(a.node.peering.dynamic_links.is_empty());
+        }
+        let mut wrong = link_config(&a, vec![]);
+        wrong.local_grant.addresses[0].address = [10, 1, 0, 2].into();
+        wrong.local_grant = wrong.local_grant.sign(&issuer).unwrap();
+        wrong.export_prefixes = vec![CidrPrefix::new([10, 1, 0, 2].into(), 32).unwrap()];
+        assert!(matches!(
+            a.node.register_dynamic_link(wrong),
+            Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"))
+        ));
+        let first = link_config(&a, vec![]);
+        let mut next = link_config(&a, vec![]);
+        next.trust.expected.subject = other;
+        next.import_prefixes = vec![second];
+        assert_eq!(
+            a.node
+                .register_dynamic_links(vec![first, next])
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(a.node.peering_routes().is_empty());
+    }
+
+    #[test]
     fn registration_rejects_equal_grant_purposes() {
         let dir = TempDir::new("bee-dynamic-purpose");
         let (a, b, _) = dynamic_pair(dir.path(), WALL + 300);
@@ -1957,6 +2077,7 @@ mod tests {
         let (mut a, mut b, _) = dynamic_pair(dir.path(), WALL + 300);
         let mut dormant = link_config(&a, vec![]);
         dormant.trust.expected.subject = Identity::generate().unwrap().public();
+        dormant.import_prefixes = vec![CidrPrefix::new([10, 2, 0, 2].into(), 32).unwrap()];
         let dormant = a.node.register_dynamic_link(dormant).unwrap();
         let context = a
             .node
@@ -2041,7 +2162,7 @@ mod tests {
             &root,
         )
         .unwrap();
-        approve(dir.path(), "c", &identity, &root, &remote);
+        approve(dir.path(), "c", &identity, &root, &remote, [10, 1, 0, 2]);
         let mut c = bind_member(dir.path(), identity, &ticket, root.public(), "c");
         for node in [&mut a, &mut gateway] {
             node.peering.peers.clear();
@@ -2049,10 +2170,12 @@ mod tests {
         }
         let gateway_grant = dynamic_grant(&gateway.identity, &issuer, &remote);
         let mut contexts = Vec::new();
-        for (member, octet) in [(&mut a, 91), (&mut c, 93)] {
-            let grant = dynamic_grant(&member.identity, &issuer, &local);
-            let local_prefix = vec![CidrPrefix::new([10, octet, 0, 0].into(), 24).unwrap()];
-            let remote_prefix = vec![CidrPrefix::new([10, octet + 1, 0, 0].into(), 24).unwrap()];
+        for (member, octet) in [(&mut a, 1), (&mut c, 2)] {
+            let mut grant = dynamic_grant(&member.identity, &issuer, &local);
+            grant.addresses[0].address = [10, 1, 0, octet].into();
+            let grant = grant.sign(&issuer).unwrap();
+            let local_prefix = vec![CidrPrefix::new(grant.addresses[0].address, 32).unwrap()];
+            let remote_prefix = import_prefixes();
             for (node, own, peer, declaration, endpoints, export, import) in [
                 (
                     &mut *member,
@@ -2100,6 +2223,13 @@ mod tests {
         }
         assert_eq!(gateway.peering.dynamic_sessions().count(), 2);
         assert_eq!(gateway.peering_routes().len(), 2);
+        for (i, context) in contexts.iter().enumerate() {
+            let route = gateway
+                .peering_import([10, 1, 0, (i + 1) as u8].into())
+                .unwrap();
+            assert_eq!(route.context, *context);
+            assert_eq!(route.export_prefixes, import_prefixes());
+        }
         let mut labels = Vec::new();
         for (member, context) in [&mut a, &mut c].into_iter().zip(contexts) {
             let member_label = member.peering.dynamic_session(context).unwrap().local_label;
@@ -2366,7 +2496,7 @@ mod tests {
                 trust,
                 endpoints: endpoints.clone(),
                 export_prefixes: prefixes(),
-                import_prefixes: prefixes(),
+                import_prefixes: vec![CidrPrefix::new([10, 2, 0, 2].into(), 32).unwrap()],
             })
             .unwrap();
         a.peering_dynamic_tick(WALL, 0).unwrap();
@@ -2375,7 +2505,7 @@ mod tests {
         let (n, source) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
         assert!(matches!(
             a.datagram_at(0, source, &mut buffer[..n], WALL, 1, true),
-            Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"))
+            Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))
         ));
         let link = &a.peering.dynamic_links[&context.bytes()];
         assert_eq!(link.local_grant, local);
@@ -2526,8 +2656,8 @@ mod tests {
         b.add_peering_route(PeeringRoute {
             context: member,
             local_gateway: [4; 32],
-            export_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
-            import_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
+            export_prefixes: vec![CidrPrefix::new([10, 3, 0, 0].into(), 24).unwrap()],
+            import_prefixes: vec![CidrPrefix::new([10, 4, 0, 0].into(), 24).unwrap()],
         })
         .unwrap();
         b.reap_dynamic_peering_sessions(WALL + 200, 2);
@@ -2847,20 +2977,13 @@ mod tests {
         };
         let source = [10, 1, 0, 1];
         let destination = [10, 2, 0, 1];
+        let route = b.peering.routes.pop().unwrap();
         assert!(matches!(
             ingress(&mut b, source, destination),
             Err(Error::Invalid("PEERING_PREFIX_DENIED"))
         ));
-
-        let route = PeeringRoute {
-            context,
-            local_gateway: b.id(),
-            export_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
-            import_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
-        };
-        // 会话登记已自动装上路由；这里换一组前缀验证精确匹配。
-        b.peering.routes.clear();
         b.configure_peering_routes(vec![route]).unwrap();
+        assert_eq!(b.peering_import(source.into()).unwrap().context, context);
         assert!(matches!(
             ingress(&mut b, source, destination),
             Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"))
@@ -2915,8 +3038,8 @@ mod tests {
         let route = PeeringRoute {
             context,
             local_gateway: b.id(),
-            export_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
-            import_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
+            export_prefixes: import_prefixes(),
+            import_prefixes: prefixes(),
         };
         b.peering.peers.remove(&context.bytes()).unwrap();
         assert!(b.has_peering_context(context));

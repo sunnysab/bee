@@ -125,6 +125,7 @@ fn fixture(local: bool) -> (Lab, MemberGrant) {
     service
         .enable_peering_grants(signer, vec![delegation(d.clone(), &lab.dir)], true, WALL)
         .unwrap();
+    lab.pump(0, 3_000);
     let node = &mut lab.nodes[index];
     let expectation = GrantExpectation {
         publisher: REMOTE,
@@ -144,8 +145,8 @@ fn fixture(local: bool) -> (Lab, MemberGrant) {
     node.configure_dynamic_peering_receiver(
         initial.clone(),
         trust,
-        vec![CidrPrefix::new("10.0.0.0".parse().unwrap(), 24).unwrap()],
-        vec![CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap()],
+        vec![CidrPrefix::new(initial.addresses[0].address, 32).unwrap()],
+        vec![CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap()],
     )
     .unwrap();
     node.enable_peering_grant_renewal(authority, delegation(d, &lab.dir), WALL)
@@ -156,7 +157,7 @@ fn fixture(local: bool) -> (Lab, MemberGrant) {
 #[test]
 fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
     let (mut lab, old) = fixture(false);
-    lab.pump(0, 10_000);
+    lab.pump(3_000, 10_000);
     let authority = lab.nodes[0].id();
     let node = &mut lab.nodes[1];
     let (context, grant) = node.local_peering_grant(PURPOSE).unwrap();
@@ -203,7 +204,7 @@ fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
 #[test]
 fn self_issuance_protects_the_reservation_and_respects_live_denial() {
     let (mut lab, old) = fixture(true);
-    lab.pump(0, 5_000);
+    lab.pump(3_000, 5_000);
     let node = &mut lab.nodes[0];
     let (context, issued) = node.local_peering_grant(PURPOSE).unwrap();
     let issued = issued.clone();
@@ -252,7 +253,7 @@ fn self_issuance_protects_the_reservation_and_respects_live_denial() {
 #[test]
 fn grant_packets_are_direct_and_cannot_select_a_different_member_or_network() {
     let (mut lab, old) = fixture(false);
-    lab.pump(0, 10_000);
+    lab.pump(3_000, 10_000);
     let peer = lab.nodes[1].id();
     let node = &mut lab.nodes[0];
     let mut request = PeeringGrantRequest {

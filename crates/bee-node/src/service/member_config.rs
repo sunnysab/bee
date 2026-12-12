@@ -819,7 +819,7 @@ fn dynamic_peering_config(
             .into_iter()
             .map(|item| {
                 let prefix = routing_prefix(&item)?;
-                if prefix.is_default()
+                if !crate::peering::member_prefix(prefix)
                     || !prefix.routable()
                     || prefix.addr().to_canonical() != prefix.addr()
                     || prefix.to_string() != item.text()?
@@ -2401,8 +2401,8 @@ mod routing_tests {
             "observations_file": observations_file,
             "expectation_file": expectation_file.to_str().unwrap(),
             "grant_file": grant_file.to_str().unwrap(),
-            "export_prefixes": ["10.91.0.0/24"],
-            "import_prefixes": ["10.92.0.0/24"],
+            "export_prefixes": ["10.1.0.1/32"],
+            "import_prefixes": ["10.2.0.1/32"],
         });
         let parsed = dynamic_peering_config(
             Field {
@@ -2417,6 +2417,20 @@ mod routing_tests {
         assert_eq!(parsed.expectation, expectation);
         assert_eq!(parsed.grant, grant);
 
+        for invalid in ["10.1.0.0/24", "fd01::/64"] {
+            let mut broad = value.clone();
+            broad["export_prefixes"] = serde_json::json!([invalid]);
+            assert!(
+                dynamic_peering_config(
+                    Field {
+                        value: &broad,
+                        path: "$.peering_dynamic".into()
+                    },
+                    recipient
+                )
+                .is_err()
+            );
+        }
         let mut other = value.clone();
         other["endpoints"] = serde_json::json!(["127.0.0.1:47000"]);
         let links = dynamic_peering_links(
@@ -2454,8 +2468,8 @@ mod routing_tests {
             "remote_network": hex(&recipient),
             "expectation_file": expectation_file.to_str().unwrap(),
             "grant_file": grant_file.to_str().unwrap(),
-            "export_prefixes": ["10.91.0.0/24"],
-            "import_prefixes": ["10.92.0.0/24"],
+            "export_prefixes": ["10.1.0.1/32"],
+            "import_prefixes": ["10.2.0.1/32"],
         });
         assert!(
             dynamic_peering_config(
@@ -2471,8 +2485,8 @@ mod routing_tests {
         // 缺文件是配置错误，不是默认值。
         let missing = serde_json::json!({
             "remote_network": hex(&publisher),
-            "export_prefixes": ["10.91.0.0/24"],
-            "import_prefixes": ["10.92.0.0/24"],
+            "export_prefixes": ["10.1.0.1/32"],
+            "import_prefixes": ["10.2.0.1/32"],
         });
         assert!(
             dynamic_peering_config(
