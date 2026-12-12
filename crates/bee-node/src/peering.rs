@@ -769,6 +769,16 @@ impl Node {
         bytes: &[u8],
         (wall, now): (u64, u64),
     ) -> Option<Result<()>> {
+        // 冷启动和保活只借用 Binding 请求的线格式，不回复，也不参与 STUN 事务或地址学习。
+        if !arrival.tcp
+            && bee_wire::stun::is_binding_request(bytes)
+            && self
+                .peering
+                .dynamic_endpoints()
+                .any(|address| address == arrival.address)
+        {
+            return Some(Ok(()));
+        }
         // READY 与成员、静态会话共用类型码，按签名信封内的上下文分流。
         let control_key = (*kind == FrameKind::Control && bytes.starts_with(b"CTRL"))
             .then(|| bytes.get(bee_wire::envelope::HEADER_LEN..bee_wire::envelope::HEADER_LEN + 32))

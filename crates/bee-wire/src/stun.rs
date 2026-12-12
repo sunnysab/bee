@@ -33,6 +33,14 @@ pub fn binding_request(transaction: &[u8; TRANSACTION_LEN]) -> [u8; REQUEST_LEN]
     out
 }
 
+/// 仅识别与 `binding_request` 相同的无属性请求，不解释事务 ID。
+pub fn is_binding_request(frame: &[u8]) -> bool {
+    frame.len() == REQUEST_LEN
+        && frame[..2] == BINDING_REQUEST.to_be_bytes()
+        && frame[2..4] == [0; 2]
+        && frame[4..8] == MAGIC
+}
+
 /// XOR mask for an address: RFC 5389/8489 XORs IPv4 with the 4-byte magic cookie only, and
 /// IPv6 with cookie + the 12-byte transaction ID of the very same message.
 fn address_mask(transaction: &[u8; TRANSACTION_LEN]) -> [u8; 16] {
@@ -175,6 +183,15 @@ mod tests {
 
     #[test]
     fn request_golden_and_strict_response_round_trip() {
+        let request = binding_request(&[7; 12]);
+        assert!(is_binding_request(&request));
+        assert!(!is_binding_request(&request[..REQUEST_LEN - 1]));
+        assert!(!is_binding_request(&binding_success(&[7; 12], v4())));
+        for index in 0..8 {
+            let mut bad = request;
+            bad[index] ^= 1;
+            assert!(!is_binding_request(&bad));
+        }
         assert_eq!(
             binding_request(&[7; 12]),
             [
