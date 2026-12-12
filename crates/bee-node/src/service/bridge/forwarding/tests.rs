@@ -404,3 +404,86 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
             .is_none()
     );
 }
+
+impl Bridge {
+    pub(crate) fn test_peering_send(
+        &mut self,
+        node: &mut Node,
+        packet: &[u8],
+        clock: (u64, u64),
+    ) -> Result<()> {
+        self.local_peering(
+            node,
+            LocalIngress::Tun,
+            ip_flow(packet)?,
+            packet.to_vec(),
+            clock,
+        )
+    }
+
+    pub(crate) fn test_peering_receive(
+        &mut self,
+        node: &mut Node,
+        clock: (u64, u64),
+    ) -> Result<()> {
+        let addresses = node
+            .address_view()
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| (e.address, e.node))
+            .collect();
+        let received = node.receive_peering_ip(clock.0, clock.1).unwrap();
+        self.remote_peering(node, received, &addresses, clock)
+    }
+}
+
+#[test]
+fn static_forwarding_epoch_change_invalidates_a_reply() {
+    let (mut lab, now) = Lab::new();
+    let node = &lab.gateways[0];
+    let clock = (WALL + now / 1000, now);
+    let mut session = node
+        .peering_forwarding_session(lab.context, clock.0, now)
+        .unwrap();
+    assert_eq!(
+        session.identity,
+        ForwardingIdentity::Static(session.data_epoch)
+    );
+    let table = &mut lab.bridges[0].forwarding;
+    let instant = Instant::now();
+    let (ct, rules, auth) = table
+        .policy(node, lab.context, session, instant, clock)
+        .unwrap();
+    assert!(auth.dynamic_lease.is_none());
+    let request = udp(1, 2, (30000, 8443), 8, 28);
+    let Verdict::Allow { change, .. } = ct.evaluate(
+        lab.context.bytes(),
+        PacketView::parse(&request).unwrap(),
+        Direction::LocalToRemote,
+        rules,
+        (auth, instant),
+        None,
+    ) else {
+        panic!("首包应允许")
+    };
+    change.commit();
+    session.data_epoch[0] ^= 1;
+    session.identity = ForwardingIdentity::Static(session.data_epoch);
+    let (ct, rules, next) = table
+        .policy(node, lab.context, session, instant, clock)
+        .unwrap();
+    assert_eq!(next.version, auth.version + 1);
+    let reply = udp(2, 1, (8443, 30000), 8, 28);
+    assert!(matches!(
+        ct.evaluate(
+            lab.context.bytes(),
+            PacketView::parse(&reply).unwrap(),
+            Direction::RemoteToLocal,
+            rules,
+            (next, instant),
+            None
+        ),
+        Verdict::Deny(_)
+    ));
+}

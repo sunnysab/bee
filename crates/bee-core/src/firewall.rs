@@ -1,5 +1,5 @@
 //! Peering 防火墙。调用方先验证入口身份、地址归属、前缀和其他逐包策略。
-use crate::conntrack::{Conntrack, Flow, Pending, Update};
+use crate::conntrack::{Conntrack, DynamicLease, Flow, Pending, Update};
 use crate::management::{Effect, RuleId};
 use crate::packet::PacketView;
 use crate::routing::CidrPrefix;
@@ -83,6 +83,8 @@ fn port_matches((first, last): (u16, u16), port: u16) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct Authorization {
     pub wall_now: u64,
+    /// 仅用于已验证连续性的动态链路；每个包仍受自身会话的 valid_until 限制。
+    pub dynamic_lease: Option<DynamicLease>,
     /// 调用方已核验的会话、成员租约和其他授权的最早墙钟期限，右开区间。
     pub valid_until: u64,
     /// 每个 scope 的授权版本。撤权或改变配置时递增；同一 scope 不复用旧版本。
@@ -178,7 +180,11 @@ pub fn evaluate<'a>(
         table.note_capacity_rejection();
         return Verdict::Deny(DenyReason::Capacity);
     }
-    let wall_deadline = rule.valid_until.min(authorization.valid_until);
+    let wall_deadline = if authorization.dynamic_lease.is_some() {
+        rule.valid_until
+    } else {
+        rule.valid_until.min(authorization.valid_until)
+    };
     let wall_deadline = entry.map_or(wall_deadline, |entry| {
         wall_deadline.min(entry.wall_deadline)
     });
@@ -210,6 +216,7 @@ mod tests {
     const FORWARD: Direction = Direction::LocalToRemote;
     const REVERSE: Direction = Direction::RemoteToLocal;
     const AUTH: Authorization = Authorization {
+        dynamic_lease: None,
         wall_now: 100,
         valid_until: 1000,
         version: 1,
@@ -732,15 +739,32 @@ mod tests {
         );
     }
 
+    fn dynamic(start: Instant, generation: u64, seconds: u64) -> Authorization {
+        let valid_until = AUTH.wall_now + seconds;
+        Authorization {
+            valid_until,
+            dynamic_lease: Some(DynamicLease {
+                generation,
+                valid_until,
+                deadline: start + Duration::from_secs(seconds),
+            }),
+            ..AUTH
+        }
+    }
+
     #[test]
-    fn session_overlap_keeps_only_outstanding_echoes_with_their_original_deadline() {
-        let now = Instant::now();
-        let rules = [rule(1), rule(6)];
+    fn dynamic_renewal_preserves_flows_but_not_expired_packets_or_rules() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let old = dynamic(start, 1, 2);
+        let active = dynamic(start, 2, 6);
+        let mut rules = [rule(1), rule(17)];
+        rules[0].valid_until = AUTH.wall_now + 4;
         let mut table = Conntrack::new(4);
         for request in [
             echo(FORWARD, 20, 1),
             echo(FORWARD, 20, 2),
-            tcp(FORWARD, 2, 10, 0),
+            udp(FORWARD, 30000),
         ] {
             allowed(
                 evaluate(
@@ -749,51 +773,104 @@ mod tests {
                     PacketView::parse(&request).unwrap(),
                     FORWARD,
                     &rules,
-                    Authorization {
-                        valid_until: AUTH.wall_now + 1,
-                        ..AUTH
-                    },
-                    now,
+                    old,
+                    start,
                 ),
                 AllowReason::NewFlow,
             );
         }
-        let next = Authorization {
-            version: AUTH.version + 1,
-            ..AUTH
+        let bytes = udp(FORWARD, 30000);
+        let packet = PacketView::parse(&bytes).unwrap();
+        let related = |table: &mut Conntrack, auth, seconds| {
+            allows_related(table, SCOPE, packet, FORWARD, &rules, auth, at(seconds))
         };
-        table.renew_echo_requests(SCOPE, AUTH.version, next.version);
-        let first = echo(REVERSE, 20, 1);
+        assert!(related(&mut table, active, 1));
+        // 迟到包仍能投送，但不能把连接期限改回旧授权。
         allowed(
-            evaluate(
-                &mut table,
+            evaluate(&mut table, SCOPE, packet, FORWARD, &rules, old, at(1)),
+            AllowReason::Initiator,
+        );
+        assert!(!related(&mut table, old, 2));
+        assert!(related(&mut table, active, 2));
+        let echo_reply = |table: &mut Conntrack, seq, seconds, expected| {
+            let bytes = echo(REVERSE, 20, seq);
+            let verdict = evaluate(
+                table,
                 SCOPE,
-                PacketView::parse(&first).unwrap(),
+                PacketView::parse(&bytes).unwrap(),
                 REVERSE,
                 &rules,
-                next,
-                now,
-            ),
-            AllowReason::Reply,
-        );
-        for (response, instant) in [
-            (first, now),
-            (tcp(REVERSE, 0x12, 20, 11), now),
-            (echo(REVERSE, 20, 2), now + Duration::from_secs(1)),
+                active,
+                at(seconds),
+            );
+            if expected {
+                allowed(verdict, AllowReason::Reply);
+            } else {
+                assert!(matches!(verdict, Verdict::Deny(_)));
+            }
+        };
+        echo_reply(&mut table, 1, 2, true);
+        echo_reply(&mut table, 1, 2, false);
+        echo_reply(&mut table, 2, 4, false);
+        assert!(!related(
+            &mut table,
+            Authorization {
+                wall_now: active.valid_until,
+                ..active
+            },
+            5
+        ));
+        assert!(!related(&mut table, dynamic(start, 2, 20), 6));
+        assert!(!related(&mut table, dynamic(start, 1, 20), 6));
+    }
+
+    #[test]
+    fn dynamic_renewal_does_not_refresh_tcp_idle_deadline() {
+        let start = Instant::now();
+        let mut table = Conntrack::new(1);
+        let rules = [rule(6)];
+        for (dir, flags, seq, ack, reason) in [
+            (FORWARD, 2, 10, 0, AllowReason::NewFlow),
+            (REVERSE, 0x12, 50, 11, AllowReason::Reply),
+            (FORWARD, 0x10, 11, 51, AllowReason::Initiator),
         ] {
-            assert!(matches!(
+            allowed(
                 evaluate(
                     &mut table,
                     SCOPE,
-                    PacketView::parse(&response).unwrap(),
-                    REVERSE,
+                    PacketView::parse(&tcp(dir, flags, seq, ack)).unwrap(),
+                    dir,
                     &rules,
-                    next,
-                    instant
+                    dynamic(start, 1, 200),
+                    start,
                 ),
-                Verdict::Deny(_)
-            ));
+                reason,
+            );
         }
+        let bytes = tcp(FORWARD, 0x10, 11, 51);
+        let packet = PacketView::parse(&bytes).unwrap();
+        let active = dynamic(start, 2, 450);
+        assert!(allows_related(
+            &mut table,
+            SCOPE,
+            packet,
+            FORWARD,
+            &rules,
+            active,
+            start + Duration::from_secs(299)
+        ));
+        denied(
+            evaluate(
+                &mut table,
+                SCOPE,
+                packet,
+                FORWARD,
+                &rules,
+                active,
+                start + Duration::from_secs(300),
+            ),
+            DenyReason::UnexpectedPacket,
+        );
     }
 
     #[test]

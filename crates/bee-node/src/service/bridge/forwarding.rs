@@ -1,14 +1,22 @@
 use super::{Bridge, HostIo, ip_flow};
-use crate::{Node, Received};
+use crate::{
+    Node, Received,
+    peering::{ForwardingIdentity, ForwardingSession},
+};
 use bee_core::{
-    EpochId, Error, NodeId, PeerContextId, Result, SessionScope,
-    conntrack::{self, Conntrack},
+    Error, NodeId, PeerContextId, Result, SessionScope,
+    conntrack::{self, Conntrack, DynamicLease},
     firewall::{self, Authorization, DenyReason, Direction, FirewallRule, Verdict},
     management::CommitId,
     packet::PacketView,
 };
 use bee_path::manager::FlowKey;
-use std::{collections::BTreeMap, net::IpAddr, sync::atomic::Ordering, time::Instant};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 mod hop;
 #[cfg(test)]
@@ -41,7 +49,7 @@ pub(super) struct Forwarding {
 }
 
 struct Policy {
-    facts: (CommitId, u64, EpochId),
+    facts: (CommitId, u64, ForwardingIdentity),
     version: u64,
     rules: Vec<FirewallRule>,
 }
@@ -60,7 +68,8 @@ impl Forwarding {
         &mut self,
         node: &Node,
         context: PeerContextId,
-        session: (EpochId, u64),
+        session: ForwardingSession,
+        instant: Instant,
         (wall, now): (u64, u64),
     ) -> Result<(&mut Conntrack, &[FirewallRule], Authorization)> {
         let state = node.authorized_config()?;
@@ -73,7 +82,7 @@ impl Forwarding {
         let facts = (
             state.head().1,
             view.version.load(Ordering::Acquire),
-            session.0,
+            session.identity,
         );
         let new_rules = || {
             state
@@ -88,30 +97,35 @@ impl Forwarding {
             rules: new_rules(),
         });
         if policy.facts != facts {
-            let previous = policy.version;
             policy.version = policy
                 .version
                 .checked_add(1)
                 .ok_or(Error::Invalid("PEERING_POLICY_VERSION_EXHAUSTED"))?;
-            if policy.facts.0 == facts.0
-                && policy.facts.1 == facts.1
-                && node.overlapping_dynamic_epochs(context, policy.facts.2, facts.2, (wall, now))
-            {
-                self.table
-                    .renew_echo_requests(context.bytes(), previous, policy.version);
-            }
             // 只有治理头改变时，规则集合才可能改变。
             if policy.facts.0 != facts.0 {
                 policy.rules = new_rules();
             }
             policy.facts = facts;
         }
+        let dynamic_lease = match session.identity {
+            ForwardingIdentity::Static(_) => None,
+            ForwardingIdentity::Dynamic(_) => Some(DynamicLease {
+                generation: session.generation,
+                valid_until: session.expires,
+                deadline: instant
+                    .checked_add(Duration::from_millis(
+                        session.expires_at_ms.saturating_sub(now),
+                    ))
+                    .ok_or(Error::Invalid("PEERING_SESSION_EXPIRED"))?,
+            }),
+        };
         Ok((
             &mut self.table,
             &policy.rules,
             Authorization {
                 wall_now: view.wall_at(Some(now)).max(wall),
-                valid_until: session.1,
+                valid_until: session.expires,
+                dynamic_lease,
                 version: policy.version,
             },
         ))
@@ -159,14 +173,14 @@ impl Bridge {
             return Err(Error::Invalid("PEERING_MEMBER_INGRESS_DENIED"));
         };
         check_len(&packet, node.transports.tun_mtu)?;
-        let (epoch, expires, remote) = node.peering_forwarding_session(context, wall, now)?;
+        let session = node.peering_forwarding_session(context, wall, now)?;
         if matches!(ingress, LocalIngress::Tun) {
-            node.check_packet_acl(remote, true, &packet, Some(now))?;
+            node.check_packet_acl(session.remote, true, &packet, Some(now))?;
         }
-        let (table, rules, authorization) =
-            self.forwarding
-                .policy(node, context, (epoch, expires), clock)?;
         let instant = Instant::now();
+        let (table, rules, authorization) = self
+            .forwarding
+            .policy(node, context, session, instant, clock)?;
         let ip = PacketView::parse(&packet)?;
         let Verdict::Allow { change, .. } = table.evaluate(
             context.bytes(),
@@ -202,10 +216,10 @@ impl Bridge {
         let ip = PacketView::parse(&received.packet)?;
         let source = ip.source();
         let destination = ip.destination();
-        let (context, (epoch, expires, remote), grant) = match received.scope {
+        let (context, session, grant) = match received.scope {
             SessionScope::Peering(context) => {
                 let forwarding = node.peering_forwarding_session(context, wall, now)?;
-                if forwarding.0 != received.epoch {
+                if forwarding.data_epoch != received.epoch {
                     return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
                 }
                 (context, forwarding, None)
@@ -216,6 +230,7 @@ impl Bridge {
             }
             SessionScope::Member(_) => return Err(Error::Invalid("PEERING_WRONG_SCOPE")),
         };
+        let remote = session.remote;
         if remote != received.peer || remote != received.ingress {
             return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
         }
@@ -268,10 +283,10 @@ impl Bridge {
                 return Err(Error::Invalid("SERVICE_ACL_DENIED"));
             }
         }
-        let (table, rules, authorization) =
-            self.forwarding
-                .policy(node, context, (epoch, expires), clock)?;
         let instant = Instant::now();
+        let (table, rules, authorization) = self
+            .forwarding
+            .policy(node, context, session, instant, clock)?;
         let change = if let Some(quoted) = quoted {
             if !firewall::allows_related(
                 table,
@@ -371,7 +386,7 @@ impl Bridge {
                 node.send_mesh(peer, ip_flow(&error)?, &error, 8, now)?;
             }
             ForwardTo::Peering(context) => {
-                let (_, _, remote) = node.peering_forwarding_session(context, wall, now)?;
+                let remote = node.peering_forwarding_session(context, wall, now)?.remote;
                 node.check_packet_acl(remote, true, &error, Some(now))?;
                 node.send_peering_ip(context, &error, wall, now)?;
             }

@@ -363,10 +363,19 @@ fn tcp_stream(
     }
 }
 
+/// 当前连续授权下，本机已确认的动态会话。代次仅由本地链路在提交时递增。
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicLease {
+    pub generation: u64,
+    pub valid_until: u64,
+    pub deadline: Instant,
+}
+
 #[derive(Default)]
 struct ScopePolicy {
     version: u64,
-    authorization_cutoff: Option<Instant>,
+    static_cutoff: Option<Instant>,
+    dynamic_lease: Option<DynamicLease>,
     // 在连接回收后保留同一规则的期限。变更其他规则不延长这条规则。
     rule_cutoffs: HashMap<(RuleId, u64), Option<Instant>>,
 }
@@ -492,27 +501,6 @@ impl Conntrack {
         count
     }
 
-    /// 同一链路的两代会话同时有效、治理和地址授权不变时，允许在途 Echo 跨代应答。
-    /// 只更新请求归属的版本；原请求的标识、单次应答限制、规则和授权期限全部保留。
-    pub fn renew_echo_requests(&mut self, scope: [u8; 32], previous: u64, next: u64) {
-        if previous >= next
-            || self
-                .policies
-                .get(&scope)
-                .is_none_or(|p| p.version != previous)
-        {
-            return;
-        }
-        for (flow, entry) in &mut self.entries {
-            if flow.context == scope
-                && entry.version == previous
-                && matches!(entry.state, FlowState::Echo)
-            {
-                entry.version = next;
-            }
-        }
-    }
-
     pub(crate) fn observe_policy(
         &mut self,
         scope: [u8; 32],
@@ -530,7 +518,7 @@ impl Conntrack {
         let rules = rules.iter().filter(|rule| rule.context == scope);
         if auth.version > policy.version {
             self.entries.retain(|flow, entry| {
-                if flow.context != scope || entry.version == auth.version {
+                if flow.context != scope {
                     return true;
                 }
                 self.expirations.remove(&(entry.expiry(), *flow));
@@ -538,7 +526,8 @@ impl Conntrack {
                 false
             });
             policy.version = auth.version;
-            policy.authorization_cutoff = None;
+            policy.static_cutoff = None;
+            policy.dynamic_lease = None;
             policy.rule_cutoffs.retain(|&(id, wall_deadline), _| {
                 rules
                     .clone()
@@ -556,19 +545,39 @@ impl Conntrack {
                 now,
             );
         }
+        if let Some(lease) = auth.dynamic_lease {
+            if policy.static_cutoff.is_some()
+                || auth.wall_now >= auth.valid_until
+                || lease.generation == 0
+                || lease.deadline <= now
+                || lease.valid_until <= auth.wall_now
+            {
+                return Err(DenyReason::AuthorizationExpired);
+            }
+            // 两次投送之间可能完成多次续签；是否连续由提交 READY 的一方判定。
+            let current = policy.dynamic_lease.get_or_insert(lease);
+            if lease.generation > current.generation {
+                *current = lease;
+            }
+            if current.deadline <= now || current.valid_until <= auth.wall_now {
+                return Err(DenyReason::AuthorizationExpired);
+            }
+            // 动态授权按 scope 核对，连接只记录规则和协议期限。
+            return Ok(None);
+        }
+        if policy.dynamic_lease.is_some() {
+            return Err(DenyReason::AuthorizationExpired);
+        }
         shorten_cutoff(
-            &mut policy.authorization_cutoff,
+            &mut policy.static_cutoff,
             auth.valid_until,
             auth.wall_now,
             now,
         );
-        if policy
-            .authorization_cutoff
-            .is_some_and(|cutoff| cutoff <= now)
-        {
+        if policy.static_cutoff.is_some_and(|cutoff| cutoff <= now) {
             return Err(DenyReason::AuthorizationExpired);
         }
-        Ok(policy.authorization_cutoff)
+        Ok(policy.static_cutoff)
     }
 
     pub(crate) fn rule_cutoff(&self, rule: &FirewallRule) -> Option<Instant> {
@@ -721,6 +730,7 @@ mod tests {
     }
 
     const AUTH: Authorization = Authorization {
+        dynamic_lease: None,
         wall_now: 100,
         valid_until: 1000,
         version: 1,

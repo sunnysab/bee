@@ -201,6 +201,23 @@ fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
 }
 
 #[test]
+fn renewing_a_grant_preserves_the_management_version() {
+    use std::sync::atomic::Ordering;
+    let (mut lab, _) = fixture(true);
+    lab.pump(0, 5_000);
+    let node = &mut lab.nodes[0];
+    let previous = node.local_peering_grant(PURPOSE).unwrap().1.sequence;
+    // 单独运行续签，排除 management_tick 同时发布地址和治理变更的影响。
+    let mut plane = node.management_plane.take().unwrap();
+    let version = plane.version.load(Ordering::Acquire);
+    node.renew_peering_grant(&mut plane, WALL + 245, 245_000)
+        .unwrap();
+    assert!(node.local_peering_grant(PURPOSE).unwrap().1.sequence > previous);
+    assert_eq!(plane.version.load(Ordering::Acquire), version);
+    node.management_plane = Some(plane);
+}
+
+#[test]
 fn self_issuance_protects_the_reservation_and_respects_live_denial() {
     let (mut lab, old) = fixture(true);
     lab.pump(0, 5_000);

@@ -147,7 +147,9 @@ pub struct DynamicPeeringEntry {
     pub instance: SessionInstance,
     pub local_label: u16,
     remote_ready: Option<RemoteReady>,
-    local_grant_sequence: u64,
+    local_grant: MemberGrant,
+    continuity: [u8; 16],
+    generation: u64,
     flight: DynamicFlight,
     not_before: u64,
     endpoint: Endpoint,
@@ -212,7 +214,7 @@ impl DynamicLink {
         if self.id.local_role != Role::Member || self.route.is_none() {
             return None;
         }
-        if self.local_grant.sequence > active.local_grant_sequence {
+        if self.local_grant.sequence > active.local_grant.sequence {
             return Some(0);
         }
         let due = active.expires_at_ms.saturating_sub(HALF_OPEN_TTL_MS);
@@ -836,6 +838,20 @@ impl Node {
         self.dynamic_peering_capacity(link.id)?;
         #[cfg(target_os = "linux")]
         let route = self.dynamic_candidate_route(key)?.cloned();
+        // 路由在链路存续期间固定，已发布的路由由 dynamic_candidate_route 再次核对。
+        // 必须在双方 READY 成功时仍有重叠；不能从已退役的通道恢复连接状态。
+        let renewal = link
+            .active
+            .as_ref()
+            .filter(|old| self.live_dynamic_forwarding(old, wall, now) && entry.continues(old))
+            .map(|old| {
+                let generation = old
+                    .generation
+                    .checked_add(1)
+                    .ok_or(Error::Invalid("PEERING_GENERATION_EXHAUSTED"))?;
+                Ok::<_, Error>((old.continuity, generation))
+            })
+            .transpose()?;
         let label = entry.local_label;
         let path = entry.instance.handshake_id;
         if link.id.local_role == Role::Member {
@@ -860,19 +876,30 @@ impl Node {
         let Some(DynamicAttempt::Pending(mut entry)) = link.attempt.take() else {
             unreachable!()
         };
+        if let Some((continuity, generation)) = renewal {
+            entry.continuity = continuity;
+            entry.generation = generation;
+        }
         entry.established_at_ms = now;
         entry.last_active_ms = now;
         let subject = entry.session.grant.subject;
-        let displaced = link.active.replace(*entry).and_then(|old| {
-            // Draining 会立即拒收 DATA，因此旧 Label 在重叠窗口内保持 Active。
-            link.retiring.replace(RetiringChannel {
+        let displaced = link.retiring.take();
+        let mut previous = link.active.replace(*entry);
+        if renewal.is_some()
+            && let Some(old) = previous.take()
+        {
+            // Draining 会立即拒收 DATA，因此只在授权连续时保留旧 Label。
+            link.retiring = Some(RetiringChannel {
                 retire_at_ms: old.expires_at_ms.min(now.saturating_add(HALF_OPEN_TTL_MS)),
                 channel: old,
-            })
-        });
+            });
+        }
         link.schedule_keepalive(now);
         if let Some(old) = displaced {
             self.retire_dynamic_channel(&old.channel, now);
+        }
+        if let Some(old) = previous {
+            self.retire_dynamic_channel(&old, now);
         }
         self.trust.add_external(subject, false, true);
         #[cfg(target_os = "linux")]
@@ -1107,7 +1134,9 @@ impl Node {
             flight,
             local_label: 0,
             remote_ready: None,
-            local_grant_sequence: local_grant.sequence,
+            local_grant: local_grant.clone(),
+            continuity: bee_core::random()?,
+            generation: 1,
             established_at_ms: now,
             last_active_ms: now,
             not_before: local_grant.not_before.max(session.grant.not_before),
@@ -1435,38 +1464,6 @@ impl Node {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn overlapping_dynamic_epochs(
-        &self,
-        context: PeerContextId,
-        previous: EpochId,
-        next: EpochId,
-        (wall, now): (u64, u64),
-    ) -> bool {
-        let Some(link) = self.peering.dynamic_links.get(&context.bytes()) else {
-            return false;
-        };
-        let (Some(active), Some(old)) = (&link.active, &link.retiring) else {
-            return false;
-        };
-        let epochs = (active.instance.epoch, old.channel.instance.epoch);
-        let a = &active.session.grant;
-        let b = &old.channel.session.grant;
-        now < old.retire_at_ms
-            && (epochs == (previous, next) || epochs == (next, previous))
-            && self.live_dynamic_forwarding(active, wall, now)
-            && self.live_dynamic_forwarding(&old.channel, wall, now)
-            && a.ticket_revision == b.ticket_revision
-            && a.issuer == b.issuer
-            && a.audience == b.audience
-            && a.declaration == b.declaration
-            && a.addresses
-                .iter()
-                .map(|g| (g.address, g.generation))
-                .eq(b.addresses.iter().map(|g| (g.address, g.generation)))
-    }
-
-    // DATA epoch 来自 Noise 摘要，转发授权使用匹配到的会话实例 epoch。
     pub(super) fn dynamic_ingress_channel(
         &self,
         link: PeerLinkId,
@@ -1516,7 +1513,8 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> bool {
-        !entry.expired(wall, now)
+        wall >= entry.not_before
+            && !entry.expired(wall, now)
             && entry.trust.check_approval(self).is_ok()
             && self
                 .path_runtime
@@ -1733,18 +1731,48 @@ fn verify_dynamic_control(
     )
 }
 
+// 有效期、序号和签名随续签变化。地址按协议规定的 IPv4、IPv6 顺序编码。
+fn same_grant_scope(a: &MemberGrant, b: &MemberGrant) -> bool {
+    a.publisher == b.publisher
+        && a.recipient == b.recipient
+        && a.subject == b.subject
+        && a.issuer == b.issuer
+        && a.audience == b.audience
+        && a.purpose == b.purpose
+        && a.generation == b.generation
+        && a.version == b.version
+        && a.declaration == b.declaration
+        && a.ticket_revision == b.ticket_revision
+        && a.addresses
+            .iter()
+            .map(|g| (g.address, g.generation))
+            .eq(b.addresses.iter().map(|g| (g.address, g.generation)))
+}
+
 impl DynamicPeeringEntry {
+    fn continues(&self, previous: &Self) -> bool {
+        self.instance.link == previous.instance.link
+            && self.trust.approval_key == previous.trust.approval_key
+            && self.trust.approval_op == previous.trust.approval_op
+            && self.trust.scope == previous.trust.scope
+            && same_grant_scope(&self.local_grant, &previous.local_grant)
+            && same_grant_scope(&self.session.grant, &previous.session.grant)
+    }
+
     fn expired(&self, wall: u64, now: u64) -> bool {
         wall >= self.credential_expires || now >= self.expires_at_ms
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn forwarding(&self) -> super::ForwardingSession {
-        (
-            self.instance.epoch,
-            self.credential_expires,
-            self.instance.link.remote_node,
-        )
+        super::ForwardingSession {
+            identity: super::ForwardingIdentity::Dynamic(self.continuity),
+            generation: self.generation,
+            data_epoch: self.session.data.epoch,
+            expires: self.credential_expires,
+            expires_at_ms: self.expires_at_ms,
+            remote: self.instance.link.remote_node,
+        }
     }
 
     fn ready(&self, fragmentation: bool) -> Payload {
@@ -2473,7 +2501,15 @@ mod tests {
             &root,
         )
         .unwrap();
-        approve(dir.path(), "c", &identity, &root, &remote, [10, 1, 0, 2]);
+        approve(
+            dir.path(),
+            "c",
+            &identity,
+            &root,
+            &remote,
+            [10, 1, 0, 2],
+            gateway.id(),
+        );
         let mut c = bind_member(dir.path(), identity, &ticket, root.public(), "c");
         for node in [&mut a, &mut gateway] {
             node.peering.peers.clear();
@@ -2749,6 +2785,155 @@ mod tests {
         }
     }
 
+    struct TcpSide {
+        node: Node,
+        bridge: crate::service::bridge::Bridge,
+        tun: std::os::unix::net::UnixDatagram,
+    }
+
+    impl TcpSide {
+        fn new(node: Node) -> Self {
+            let (device, tun) = crate::tun::Tun::test_pair().unwrap();
+            let routes =
+                crate::management::routes::Routes::new(std::process::id(), 1, "test").unwrap();
+            Self {
+                node,
+                bridge: crate::service::bridge::Bridge::host(device, routes),
+                tun,
+            }
+        }
+
+        fn transmit(&mut self, receiver: &mut Self, bytes: &[u8], now: u64) -> Result<()> {
+            let clock = (WALL + now / 1000, now);
+            self.bridge
+                .test_peering_send(&mut self.node, bytes, clock)?;
+            let (source, mut frame) = datagram(&receiver.node);
+            receiver
+                .node
+                .datagram_at(0, source, &mut frame, clock.0, now, true)?;
+            receiver
+                .bridge
+                .test_peering_receive(&mut receiver.node, clock)?;
+            let mut buf = [0; 1500];
+            let n = receiver.tun.recv(&mut buf)?;
+            assert_eq!(&buf[..n], bytes);
+            Ok(())
+        }
+    }
+
+    fn tcp(flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+        let mut ip = packet(40 + payload.len());
+        ip[8] = 64;
+        ip[9] = 6;
+        let (from, to, src, dst): (_, _, u16, u16) = if flags == 0x12 {
+            (2, 1, 8443, 30000)
+        } else {
+            (1, 2, 30000, 8443)
+        };
+        ip[12..20].copy_from_slice(&[10, from, 0, 1, 10, to, 0, 1]);
+        ip[20..22].copy_from_slice(&src.to_be_bytes());
+        ip[22..24].copy_from_slice(&dst.to_be_bytes());
+        ip[24..28].copy_from_slice(&seq.to_be_bytes());
+        ip[28..32].copy_from_slice(&ack.to_be_bytes());
+        ip[32] = 0x50;
+        ip[33] = flags;
+        ip[40..].copy_from_slice(payload);
+        ip
+    }
+
+    fn established_tcp(dir: &Path) -> (TcpSide, TcpSide, Identity) {
+        let (mut a, mut b, _, issuer) = pending_with_issuer(dir);
+        finish_handshake(&mut a, &mut b, 2);
+        let (mut a, mut b) = (TcpSide::new(a), TcpSide::new(b));
+        a.transmit(&mut b, &tcp(2, 10, 0, &[]), 3).unwrap();
+        b.transmit(&mut a, &tcp(0x12, 50, 11, &[]), 4).unwrap();
+        a.transmit(&mut b, &tcp(0x10, 11, 51, b"abc"), 5).unwrap();
+        (a, b, issuer)
+    }
+
+    #[test]
+    fn tcp_survives_noise_replacement_and_original_grant_expiry() {
+        let dir = TempDir::new("bee-tcp-renew");
+        let (mut a, mut b, issuer) = established_tcp(dir.path());
+        let old = only_link(&a.node).active.as_ref().unwrap();
+        let (label, session) = (old.local_label, old.forwarding());
+        let original = only_link(&b.node).active.as_ref().unwrap().endpoint.address;
+        let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        let address = replacement.local_addr().unwrap();
+        assert_ne!(address, original);
+        a.node.transports.sockets[0] = replacement.into();
+        renew_grants(&mut a.node, &mut b.node, &issuer);
+        start_handshake(&mut a.node, &mut b.node, 2000);
+        finish_handshake(&mut a.node, &mut b.node, 2002);
+        let new = only_link(&a.node).active.as_ref().unwrap();
+        assert_eq!(
+            only_link(&b.node).active.as_ref().unwrap().endpoint.address,
+            address
+        );
+        assert_ne!(new.local_label, label);
+        assert_ne!(new.session.data.epoch, session.data_epoch);
+        assert_eq!(session.identity, new.forwarding().identity);
+        assert_eq!(session.expires, WALL + 200);
+        assert!(session.expires_at_ms < 201_000);
+        for (i, now) in [2003, 199_999, 200_001, 201_000].into_iter().enumerate() {
+            a.transmit(
+                &mut b,
+                &tcp(0x18, 14 + i as u32 * 256, 51, &[i as u8; 256]),
+                now,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn tcp_rejects_changed_authorization_or_interrupted_renewal() {
+        for change in ["declaration", "address", "ticket", "expired"] {
+            let dir = TempDir::new("bee-tcp-reauthorize");
+            let (mut a, mut b, issuer) = established_tcp(dir.path());
+            let old = only_link(&a.node).active.as_ref().unwrap().forwarding();
+            let mut now = 2000;
+            match change {
+                "declaration" => {
+                    // 模拟首代已经批准另一份声明，保持下一代实际握手与信任配置一致。
+                    let previous = &mut only_link_mut(&mut a.node)
+                        .active
+                        .as_mut()
+                        .unwrap()
+                        .local_grant;
+                    previous.declaration[0] ^= 1;
+                    *previous = previous.clone().sign(&issuer).unwrap();
+                }
+                "address" => only_link_mut(&mut a.node).local_grant.addresses[0].generation += 1,
+                "ticket" => only_link_mut(&mut b.node).local_grant.ticket_revision += 1,
+                "expired" => {
+                    now = old.expires_at_ms + 1000;
+                    for node in [&mut a.node, &mut b.node] {
+                        node.reap_dynamic_peering_sessions(WALL + 200, old.expires_at_ms);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            renew_grants(&mut a.node, &mut b.node, &issuer);
+            start_handshake(&mut a.node, &mut b.node, now);
+            finish_handshake(&mut a.node, &mut b.node, now + 2);
+            let link = only_link(&a.node);
+            assert_ne!(
+                old.identity,
+                link.active.as_ref().unwrap().forwarding().identity,
+                "{change}"
+            );
+            assert!(link.retiring.is_none());
+            assert!(
+                matches!(
+                    a.transmit(&mut b, &tcp(0x18, 14, 51, b"def"), now + 3),
+                    Err(Error::Invalid("PEERING_FIREWALL_DENIED"))
+                ),
+                "{change}"
+            );
+        }
+    }
+
     #[test]
     fn renewal_delivers_every_packet_across_ready_and_uses_the_decrypting_grant() {
         use crate::service::bridge::Bridge;
@@ -2791,25 +2976,13 @@ mod tests {
         let new = b.peering.dynamic_session(context).unwrap();
         let new_epoch = new.session.data.epoch;
         assert_ne!(old_epoch, new_epoch);
-        assert_ne!(old_forwarding.0, new.instance.epoch);
+        assert_eq!(old_forwarding.identity, new.forwarding().identity);
+        assert_eq!(old_forwarding.generation + 1, new.forwarding().generation);
         assert_eq!(new.session.grant.sequence, old_grant.sequence + 1);
         assert_eq!(
             b.peering_forwarding_session(context, WALL, 2005).unwrap(),
             new.forwarding()
         );
-        for (from, to) in [
-            (old_forwarding.0, new.instance.epoch),
-            (new.instance.epoch, old_forwarding.0),
-        ] {
-            assert!(b.overlapping_dynamic_epochs(context, from, to, (WALL, 2005)));
-            assert!(!b.overlapping_dynamic_epochs(
-                context,
-                from,
-                to,
-                (WALL, 2005 + HALF_OPEN_TTL_MS)
-            ));
-            assert!(!b.overlapping_dynamic_epochs(context, from, to, (old_grant.expires, 2005)));
-        }
         let now = 2005 + HALF_OPEN_TTL_MS - 1;
         b.datagram_at(0, source, &mut late, WALL, now, true)
             .unwrap();
@@ -3005,7 +3178,8 @@ mod tests {
             a.peering
                 .dynamic_session(context)
                 .unwrap()
-                .local_grant_sequence,
+                .local_grant
+                .sequence,
             old.sequence
         );
     }
@@ -3646,11 +3820,9 @@ mod tests {
         let (_, mut node, _) = peering_dynamic_registered(dir.path());
         let entry = node.peering.dynamic_sessions().next().unwrap();
         let context = entry.instance.link.context().unwrap();
-        let expected = (
-            entry.instance.epoch,
-            entry.credential_expires,
-            entry.instance.link.remote_node,
-        );
+        let expected = entry.forwarding();
+        assert_eq!(expected.data_epoch, entry.session.data.epoch);
+        assert_eq!(expected.generation, 1);
         let expiry = entry.credential_expires;
         let deadline = entry.expires_at_ms;
         let label = entry.local_label;

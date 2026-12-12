@@ -24,7 +24,22 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-pub(crate) type ForwardingSession = (EpochId, u64, NodeId);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardingIdentity {
+    Static(EpochId),
+    Dynamic([u8; 16]),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ForwardingSession {
+    pub identity: ForwardingIdentity,
+    pub generation: u64,
+    pub data_epoch: EpochId,
+    pub expires: u64,
+    pub expires_at_ms: u64,
+    pub remote: NodeId,
+}
 
 const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
@@ -540,11 +555,14 @@ impl Node {
             .expires()
             .min(ticket.claims.expires)
             .min(wall.saturating_add((deadline - now).div_ceil(1000)));
-        Ok((
-            channel.keys.data.epoch,
+        Ok(ForwardingSession {
+            identity: ForwardingIdentity::Static(channel.keys.data.epoch),
+            generation: 0,
+            data_epoch: channel.keys.data.epoch,
             expires,
-            channel.keys.gateway.peer(),
-        ))
+            expires_at_ms: deadline,
+            remote: channel.keys.gateway.peer(),
+        })
     }
 
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
@@ -1486,6 +1504,7 @@ mod tests {
         root: &Identity,
         declaration: &ExportDeclaration,
         address: [u8; 4],
+        remote: NodeId,
     ) {
         use bee_core::management::{
             self as gov, Action, Claims, Op, PERMANENT, PeeringApproval, State,
@@ -1533,6 +1552,31 @@ mod tests {
             kind: gov::ClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
+        }));
+        use bee_core::firewall::{Direction, FirewallRule};
+        let context =
+            PeerContextId::derive((network, node.id()), (declaration.publisher, remote)).unwrap();
+        apply(Action::PutFirewallRule(gov::PutFirewallRule {
+            rule: FirewallRule {
+                context: context.bytes(),
+                rule: [8; 16],
+                priority: 10,
+                init_direction: if network == [1; 32] {
+                    Direction::LocalToRemote
+                } else {
+                    Direction::RemoteToLocal
+                },
+                src: CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap(),
+                dst: CidrPrefix::new([10, 2, 0, 1].into(), 32).unwrap(),
+                protocol: 6,
+                src_ports: (0, 0),
+                dst_ports: (8443, 8443),
+                icmp_type: 0,
+                icmp_code: 0,
+                effect: gov::Effect::Allow,
+                valid_until: PERMANENT,
+            },
+            expected_op: [0; 32],
         }));
         apply(Action::PeeringApproval(PeeringApproval {
             import_key: observation_key(declaration).digest().unwrap(),
@@ -1587,8 +1631,8 @@ mod tests {
         let a_ticket = ticket(&a_root, a_id.0, a.public());
         let b_ticket = ticket(&b_root, b_id.0, b.public());
         if let Some([local, remote]) = declarations {
-            approve(dir, "a", &a, &a_root, remote, [10, 1, 0, 1]);
-            approve(dir, "b", &b, &b_root, local, [10, 2, 0, 1]);
+            approve(dir, "a", &a, &a_root, remote, [10, 1, 0, 1], b.id());
+            approve(dir, "b", &b, &b_root, local, [10, 2, 0, 1], a.id());
         }
         let mut a = bind_member(dir, a, &a_ticket, a_root.public(), "a");
         let mut b = bind_member(dir, b, &b_ticket, b_root.public(), "b");
